@@ -1010,6 +1010,7 @@ another”. Explore (`explore`) is the default.
 | `duration` | Target seconds at the route's own speeds, excluding stops: 300–21,600 by bike, 360–21,600 on foot. |
 | `seed` | Signed 64-bit integer, default 0. The same request and map give the same route; increment for another choice. A constrained street network may give similar choices. |
 | `sides`, `avoid` | As for `/v1/route`. |
+| `passPlaces` | Optional: pass a few places worth seeing, inside the loop's length (since 1.3.0; [Places on a loop](#places-on-a-loop), below). |
 
 The answer is exactly one `/v1/route` path, with `geometry.coordinates` starting and ending
 at the same snapped point, ordinary instructions, and one extra field:
@@ -1062,6 +1063,65 @@ those across an anchor. Among acceptable candidates, Explore weighs its share
 of busy roads first; length error, reuse and the model's cost per metre break
 close choices. The design and its measurements are in
 archive/LOOPS.md.
+
+
+### Places on a loop
+
+Since 1.3.0 (#209). With `passPlaces`, a loop passes a few places worth seeing, chosen by the engine from the places index (or a places file, `serve --place-list`), and says which. It's the same option as a route's, with the same floors, and the same section in the answer:
+
+```json
+{"from": [-90.2555, 38.6075], "mode": "bike", "distance": 15000, "seed": 2,
+ "passPlaces": {"interests": ["art", "history"]}}
+```
+
+The engine plans the loop as asked first, without places: the **plain loop**, exactly the answer the request would have without `passPlaces`. Then it takes the places within the loop's reach of its start that meet the floors (as a route's: `interests`, `minDetourScore`, `minQuality`, `chains`, `exclude`). For each of 24 headings round the start, the places near the triangle a loop on that heading starts from (within a quarter of its side, at least 150 m and at most 1.5 km) make a set: the best at most `max` of them, by worth less half a point for each minute of the way out to the place and back, at least 180 m apart. The seed picks a set. Then the loop is planned again on the set's heading, with its places as pass-by points on its legs: the same target (within 15%), reuse limit, spur cutting and turn rules as any loop. **The places fit inside the loop's length**; they never add to it.
+
+Each loop the search makes within the target is checked as the rider would see it, against the plain loop: with `busyGuard` (by bike), no more riding on busy streets than the plain loop's plus 25 m and 1% of its length, and no more unlit busy crossings; on every trip, no more spurs; and the places it names worth more (by `detourScore`, else `quality`) than those the plain loop passes anyway. A loop that fails sways a little round the start and tries again; the first that passes is the answer. When none does, the engine tries one more set (half the seeds' order on, so it isn't the next seed's), and then answers the plain loop.
+
+- **The seed** picks the set: seed 0 the best; each seed after it the set sharing the fewest places with the sets before it, then the one on the heading farthest round from theirs. So "try another" gives other places first, then another direction past the same ones. Where there are fewer sets than seeds, they come round again. The same request, map and places give the same answer.
+- **Fields:** a route's `passPlaces` fields, but not `maxExtraDuration`, `maxExtraShare` or `corridor` (400): a loop's budget is its length, and its places are found round its start, not along a line. `within` (40 m), `max` (3) and `busyGuard` (by bike, not on foot) are as for a route.
+- **By bike and on foot** alike; only `busyGuard`'s default differs.
+- No places nearby, none that qualify or none a loop of that length can pass are not errors: the answer is the plain loop, with an empty `places`.
+
+**The answer** is the loop past the places (or the plain loop), with `loop` as always, `meta.places`, the places' credits in `attribution`, and the `passPlaces` section of a route's, but for two fields:
+
+```json
+"passPlaces": {
+  "places": [
+    {"id": "p0c43qa6wze8c", "name": "Compton Hill Water Tower", "detourScore": 8.5, "quality": 9.1, ...,
+     "planned": true, "at": 2330, "off": 36, "side": "right", "index": 31},
+    {"id": "pbv6jqczm5y9z", "name": "Anheuser-Busch Brewery", "detourScore": 6.2, "quality": 9.7, ...,
+     "planned": true, "at": 8116, "off": 36, "side": "left", "index": 74},
+    {"id": "p5xj8zv8kr5mk", "name": "Lemp Mansion", "detourScore": 7.0, "quality": 8.5, ...,
+     "planned": true, "at": 9238, "off": 20, "side": "left", "index": 78}
+  ],
+  "dropped": [],
+  "extraDuration": 0,
+  "plain": {"distance": 16552, "duration": 4088},
+  "unknown": []
+}
+```
+
+That's a 15 km Explore loop from Tower Grove Park in St. Louis (Missouri's map, with places from North America's index of 2026-11-16 in a places file): 14.3 km past the three places, where the plain loop for seed 2 was 16.6 km past none.
+
+| Field | Means, on a loop |
+|---|---|
+| `places` | As a route's, in the order the loop passes them: `planned` is `true` for a place the loop was planned past, `false` for one it passes anyway. A place has no `extraDuration`: a loop doesn't price places one by one. |
+| `dropped` | As a route's: `too_costly` means no loop of the length asked passed it (the length is the budget); `unreachable`, `busy_streets`, `unlit_crossings`, `spur` and `work` as for a route. |
+| `extraDuration` | Seconds the answered loop takes over the plain loop's, never below 0. Both keep to the target, so it's small, and 0 when the answer is the plain loop. |
+| `plain` | The plain loop's `{distance, duration}`. |
+| `budget` | Not answered: a loop's budget is its target. |
+| `unknown`, `error` | As a route's. |
+
+**Work.** Each set tried has an allowance of its own beside the plain loop's, the same size (0.5 to 8 million settled directions, scaled to the target); `meta.work` counts every search. A loop with `passPlaces` takes two to three times as long as one without.
+
+**Caching** as for a route's `passPlaces`: key by `meta.places[].builtAt` too.
+
+**Refusals**, beside the loop's own and a route's `passPlaces` checks:
+
+| Status | Code | Message | When |
+|---|---|---|---|
+| 400 | `bad_request` | passPlaces.maxExtraDuration is for routes: a loop's places fit inside its length. | Also for `maxExtraShare` and `corridor` |
 
 
 ## POST /v1/detours

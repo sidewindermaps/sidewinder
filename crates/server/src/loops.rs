@@ -19,6 +19,9 @@ pub struct LoopBody {
     pub seed: i64,
     #[serde(default)]
     pub avoid: Avoid,
+    /// Places worth seeing, passed on the loop (#209, `pass_places::on_loops`).
+    #[serde(default, rename = "passPlaces")]
+    pub pass_places: Option<crate::PassPlaces>,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -71,6 +74,8 @@ impl App {
             p.sides = sides;
         }
         let target = body.target()?;
+        // Places worth seeing (#209): checked before anything is searched.
+        let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
         let maps = self.plan(&[start, start])?;
         let map = maps[0];
         let resolved = body.avoid.resolve(map, &p);
@@ -83,12 +88,41 @@ impl App {
         if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(stopped(SearchStopped::Cancelled));
         }
-        let route = result
+        let mut route = result
             .map_err(stopped)?
             .ok_or_else(|| Problem::new(422, "no_route", "Couldn't find a loop that length here. Try another length or start."))?;
+        // Places worth seeing (#209): the plain loop above, then a loop
+        // past places, where one passes the checks.
+        let mut settled = route.settled;
+        let passed_places = match &pass_places {
+            None => None,
+            Some(ask) => {
+                let trip = crate::pass_places::LoopTrip {
+                    p: &p,
+                    map,
+                    m: &m,
+                    start: &start,
+                    target,
+                    seed: body.seed,
+                    control,
+                };
+                let found = self.loop_past_places(ask, &trip, &route)?;
+                settled += found.outcome.work;
+                if let Some(past) = found.route {
+                    route = past;
+                }
+                Some((ask, found.outcome))
+            }
+        };
         let mut out = shape(map.g, &m, std::slice::from_ref(&route), &map.crossings);
         out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
-        out["meta"] = self.meta(started, Some(route.settled), &maps);
+        out["meta"] = self.meta(started, Some(settled), &maps);
+        if let Some((ask, outcome)) = &passed_places {
+            out["passPlaces"] = outcome.answer(&out, ask.within());
+            // The places index consulted, and the credits of the places named.
+            out["meta"]["places"] = json!(outcome.snapshot.iter().collect::<Vec<_>>());
+            sidewinder_core::credit::merge(out["attribution"].as_array_mut().expect("credits"), &outcome.credits);
+        }
         body.avoid.respond(&mut out, &[(&resolved, Some(&route))], true);
         out["loop"] =
             json!({"target": match target { Target::Distance(m) => json!({"distance": m}), Target::Time(s) => json!({"duration": s}) }, "seed": body.seed});
@@ -101,10 +135,17 @@ pub(super) async fn handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body: LoopBody = match crate::read_gated(&app, &grant, body) {
+    let (body, mut uses): (LoopBody, _) = match crate::read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return r,
     };
+    // Places passed is a request gate, as on a route.
+    if body.pass_places.is_some() {
+        uses.push(crate::gates::Capability::PASS_PLACES);
+    }
+    if let Err(r) = crate::gates::check(&app, &grant, &uses) {
+        return r;
+    }
     let street = body.street().clone();
     let what = street::log_line("loop", &street, 1);
     run(app, what, move |app, control| {

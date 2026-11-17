@@ -565,16 +565,43 @@ impl Search {
     /// U-turn), nor rides a direction `passes` bans. Not for drives: None.
     /// `stages_reached` says how far a search that found nothing got.
     pub fn route_passing(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, passes: &crate::pass::Passes) -> Option<Found> {
+        self.route_passing_with(g, m, src, dst, passes, |de| m.weight(de))
+    }
+
+    /// `route_passing` for a loop's leg (`loops::plan_past`): streets in
+    /// `used` cost eight times as much, as `route_penalized`'s do. The
+    /// estimate stays the model's own, so it still bounds.
+    pub fn route_passing_penalized(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        passes: &crate::pass::Passes,
+        used: &HashSet<u32>,
+    ) -> Option<Found> {
+        self.route_passing_with(g, m, src, dst, passes, |de| m.weight(de) * if used.contains(&(de >> 1)) { 8.0 } else { 1.0 })
+    }
+
+    fn route_passing_with(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        passes: &crate::pass::Passes,
+        weight: impl Fn(u32) -> f32,
+    ) -> Option<Found> {
         if m.is_car() {
             self.stages_reached = 0;
             return None;
         }
         if m.sided() {
-            self.route_staged::<false, true>(g, m, src, dst, passes)
+            self.route_staged::<false, true>(g, m, src, dst, passes, weight)
         } else if m.has_via_bans() {
-            self.route_staged::<true, false>(g, m, src, dst, passes)
+            self.route_staged::<true, false>(g, m, src, dst, passes, weight)
         } else {
-            self.route_staged::<false, false>(g, m, src, dst, passes)
+            self.route_staged::<false, false>(g, m, src, dst, passes, weight)
         }
     }
 
@@ -585,25 +612,14 @@ impl Search {
         src: &Snap,
         dst: &Snap,
         passes: &crate::pass::Passes,
+        weight: impl Fn(u32) -> f32,
     ) -> Option<Found> {
         let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
         self.trim();
         let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
         let mut heap = BinaryHeap::new();
-        let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(
-            g,
-            m,
-            src,
-            dst,
-            4,
-            |de| m.weight(de),
-            &scratch,
-            &blend,
-            passes,
-            &mut labels,
-            &mut heap,
-        );
+        let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(g, m, src, dst, 4, weight, &scratch, &blend, passes, &mut labels, &mut heap);
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
         found

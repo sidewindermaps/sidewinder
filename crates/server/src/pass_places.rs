@@ -39,6 +39,9 @@ use sidewinder_core::search::{SearchControl, Snap};
 use sidewinder_core::snap::Snapper;
 use std::sync::Arc;
 
+mod on_loops;
+pub(crate) use on_loops::LoopTrip;
+
 /// Worth a minute of extra time costs (DECISIONS, #136).
 const PER_MINUTE: f64 = 0.5;
 /// Two picked places at least this far apart along the line (a client's `APART_M`).
@@ -109,6 +112,25 @@ fn ranged(v: Option<f64>, default: f64, range: std::ops::RangeInclusive<f64>, me
 }
 
 impl PassPlaces {
+    /// Checked for a loop (#209): as for a route, without the fields a
+    /// loop has no use for. A loop's places fit inside its length, so it
+    /// has no time budget, and it finds its places around its start, not
+    /// along a line.
+    pub(crate) fn check_loop(&self, foot: bool) -> Result<Ask, Problem> {
+        for (field, sent) in [
+            ("maxExtraDuration", self.max_extra_duration.is_some()),
+            ("maxExtraShare", self.max_extra_share.is_some()),
+            ("corridor", self.corridor.is_some()),
+        ] {
+            if sent {
+                return Err(Problem::bad(format!(
+                    "passPlaces.{field} is for routes: a loop's places fit inside its length."
+                )));
+            }
+        }
+        self.check(foot)
+    }
+
     /// Checked before any search, with the mode's defaults (`foot`).
     pub(crate) fn check(&self, foot: bool) -> Result<Ask, Problem> {
         const INTERESTS: &str = "Couldn't read that request: interests are up to 64 slugs of 1 to 64 characters.";
@@ -579,6 +601,9 @@ pub(crate) struct Outcome {
     pub work: usize,
     /// The answered route's time, seconds.
     duration: f64,
+    /// A loop's (#209): no time budget, and no place priced alone, so
+    /// neither `budget` nor a place's `extraDuration` is answered.
+    for_loop: bool,
 }
 
 struct Named {
@@ -731,6 +756,7 @@ impl App {
             credits: Vec::new(),
             work: 0,
             duration: plain_time,
+            for_loop: false,
         };
         let (line, starts) = joined(plain);
         let cum = cumulative(&line);
@@ -1071,7 +1097,7 @@ impl Outcome {
                 .unwrap_or(0);
             row["index"] = json!(index);
             row["planned"] = json!(n.planned);
-            if n.planned {
+            if n.planned && !self.for_loop {
                 row["extraDuration"] = json!(n.extra.round() as i64);
             }
             places.push((at, row));
@@ -1086,6 +1112,9 @@ impl Outcome {
             "plain": {"distance": self.plain.0.round() as i64, "duration": self.plain.1.round() as i64},
             "unknown": self.unknown,
         });
+        if self.for_loop {
+            v.as_object_mut().expect("an object").remove("budget");
+        }
         if let Some(e) = self.error {
             v["error"] = json!(e);
         }
