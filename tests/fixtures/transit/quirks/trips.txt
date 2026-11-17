@@ -1,0 +1,13 @@
+route_id,service_id,trip_id,trip_headsign,block_id,bikes_allowed,wheelchair_accessible
+R1,WK,T1,,B1,,1
+R1,WK,T2,,B1,,
+R2,CD,T3,QUIRK LINE TO SIX,,2,2
+R2,CD,T4,,,,
+R2,CD,T5,,,,
+R1,WK,T6,,,,
+R1,WK,T7,,,,
+R1,WK,T8,,,,
+R3,WK,T9,,,,
+R4,WK,T10,,,,
+R1,WK,T11,,,,
+R1,WK,T12,,,,

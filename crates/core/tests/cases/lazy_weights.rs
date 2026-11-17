@@ -1,0 +1,63 @@
+use super::support::at;
+use sidewinder_core::{
+    cost::{Metric, Overlay, Params},
+    search::{Found, Search},
+};
+use std::{collections::HashSet, sync::Arc};
+
+fn equal(a: Option<Found>, b: Option<Found>) {
+    assert_eq!(a.is_some(), b.is_some());
+    if let (Some(a), Some(b)) = (a, b) {
+        assert_eq!(a.weight.to_bits(), b.weight.to_bits());
+        assert_eq!(a.des, b.des);
+        assert_eq!(a.sides, b.sides);
+        assert_eq!(a.same_edge, b.same_edge);
+        assert_eq!(a.settled, b.settled);
+    }
+}
+
+#[test]
+fn lazy_memo_matches_cached_routes_bits_sides_and_overlays() {
+    for seed in 1..=3 {
+        let mut g = crate::varied_grid(seed);
+        // Exercise known attached and absent sides as well as unknown.
+        g.way_sides = Box::leak(
+            (0..g.ways.len())
+                .map(|i| [0, 1 | (2 << 2), 2 | (1 << 2)][i % 3])
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let mut search = Search::new(&g);
+        for name in ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore"] {
+            for overrides in [None, Some(r#"{"hills":"avoid","hills_strength":2.0,"cargo":true,"step_free":true}"#)] {
+                let params = Params::builtin(name, overrides).unwrap();
+                let lazy = Metric::lazy(&g, params.clone());
+                let mut cached = Metric::cached(&g, params);
+                // Cached has a tighter measured lower bound today. Equalize
+                // only the test's heuristic to isolate storage/memo behavior.
+                cached.min_per_m = lazy.min_per_m;
+                for penalties in [Vec::new(), (0..g.n_edges() as u32).step_by(3).map(|e| (e, 123.25)).collect()] {
+                    let overlay = Arc::new(Overlay::new(penalties));
+                    let l = lazy.with_overlay(overlay.clone());
+                    let c = cached.with_overlay(overlay);
+                    for de in 0..g.n_edges() as u32 * 2 {
+                        assert_eq!(l.weight(de).to_bits(), c.weight(de).to_bits());
+                        assert_eq!(l.seconds(de).to_bits(), c.seconds(de).to_bits());
+                    }
+                    let used: HashSet<_> = (0..g.n_edges() as u32).step_by(4).collect();
+                    for src in [0, 4, 12, 23] {
+                        for dst in 0..g.n_edges() as u32 {
+                            let (a, b) = (at(&g, src, 0.2), at(&g, dst, 0.7));
+                            equal(search.route(&g, &l, &a, &b), search.route(&g, &c, &a, &b));
+                            equal(search.route_penalized(&g, &l, &a, &b, &used), search.route_penalized(&g, &c, &a, &b, &used));
+                            equal(
+                                search.route_corridor(&g, &l, &a, &b, |de| (de % 5) as f32),
+                                search.route_corridor(&g, &c, &a, &b, |de| (de % 5) as f32),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

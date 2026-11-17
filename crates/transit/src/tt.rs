@@ -1,0 +1,723 @@
+//! The timetable file (docs/TRANSIT.md, "The timetable"): flat arrays of plain
+//! numbers in the graph's sections format, magic `BYWAYT01`, memory-mapped
+//! and read in place. `Tables` owns them while they're built; `Timetable`
+//! reads them, from a file or from `Tables`.
+//!
+//! Times are seconds. A trip's times are seconds after the UTC midnight of a
+//! day it runs, and the days are a bit set from day 0 (the UTC day before the
+//! build) for `DAYS` days.
+
+use anyhow::{Context, Result, bail};
+use bytemuck::{Pod, Zeroable};
+use serde_json::Value;
+use std::path::Path;
+
+pub const MAGIC: &[u8; 8] = b"BYWAYT01";
+pub const FORMAT: u32 = 4;
+pub const DAYS: usize = 128;
+pub type Days = [u64; DAYS / 64];
+pub const NONE: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct StopRec {
+    /// 10⁻⁷ degrees, as the graph's.
+    pub lon: i32,
+    pub lat: i32,
+    pub station: u32,
+    pub name: u32,
+    /// The feed's stop_id, a string.
+    pub gtfs: u32,
+    pub feed: u16,
+    /// Index into the meta's time zones.
+    pub tz: u16,
+    /// GTFS wheelchair_boarding: 0 unknown, 1 yes, 2 no.
+    pub wheelchair: u8,
+    pub reserved: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct StationRec {
+    pub lon: i32,
+    pub lat: i32,
+    pub name: u32,
+    /// Its stops: station_stops[stops_at..next station's stops_at].
+    pub stops_at: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct LineRec {
+    /// What riders call it ("Bus 13", "MetroLink Red Line").
+    pub name: u32,
+    pub short: u32,
+    pub long: u32,
+    /// The agency's name, and its GTFS id.
+    pub agency: u32,
+    pub agency_id: u32,
+    pub gtfs: u32,
+    /// 0x01RRGGBB; 0 for none.
+    pub color: u32,
+    pub text: u32,
+    pub feed: u16,
+    pub mode: u8,
+    /// For trips whose feed doesn't say: bikes::YES, NO, UNKNOWN or RULES.
+    pub bikes: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct RouteRec {
+    pub stops_at: u32,
+    pub n_stops: u32,
+    pub trips_at: u32,
+    pub n_trips: u32,
+    pub line: u32,
+    /// Index into the shapes; NONE for straight lines between stops.
+    pub shape: u32,
+    /// The union of its trips' days, an index into day_sets.
+    pub days: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct TripRec {
+    /// Seconds after the UTC midnight of a day it runs.
+    pub first_dep: u32,
+    /// Offset in `profiles` of its (arrival, departure) offsets, a pair a stop.
+    pub profile: u32,
+    pub days: u32,
+    pub headsign: u32,
+    /// Its GTFS trip, numbered across the timetable's feeds (`gtfs_trip_id`).
+    pub gtfs: u32,
+    /// The trip it continues as (a block), or NONE.
+    pub next: u32,
+    /// GTFS bikes_allowed (bikes::UNKNOWN, YES, NO).
+    pub bikes: u8,
+    pub wheelchair: u8,
+    pub flags: u16,
+}
+
+/// Optional provenance parallel to trips. Dates are days since the Unix epoch;
+/// the bitset is relative to the UTC date of t0, but denotes original GTFS dates.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+pub struct Provenance {
+    pub dates: Days,
+    pub start: u32,
+    pub zone: u16,
+    /// 0 scheduled, 1 exact frequency, 2 approximate frequency.
+    pub timing: u16,
+}
+
+/// Where a stop meets the map: a point on a stretch (its segment and the
+/// share along it), and the extra walk from there to the stop (inside a
+/// station, or across a gap to the street).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug)]
+pub struct LinkRec {
+    pub edge: u32,
+    pub seg: u32,
+    pub t: f32,
+    /// Seconds on foot from the stretch to the stop, at 5 km/h.
+    pub extra: u16,
+    /// Metres from the stop to the point on the stretch, at most 65,535.
+    pub dist: u16,
+}
+
+impl Default for LinkRec {
+    fn default() -> Self {
+        LinkRec {
+            edge: NONE,
+            seg: 0,
+            t: 0.0,
+            extra: 0,
+            dist: 0,
+        }
+    }
+}
+
+impl LinkRec {
+    pub fn linked(&self) -> bool {
+        self.edge != NONE
+    }
+}
+
+/// A feed's rule between two trips (transfers.txt with trip ids).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TripRule {
+    pub from: u32,
+    pub to: u32,
+    /// GTFS: 1 timed, 2 minimum, 3 forbidden, 4 stay seated, 5 change vehicles.
+    pub kind: u32,
+    pub min: u32,
+    pub from_stop: u32,
+    pub to_stop: u32,
+}
+
+/// Bit 0: boarding allowed; bit 1: alighting allowed.
+pub const BOARD: u8 = 1;
+pub const ALIGHT: u8 = 2;
+
+/// Everything in a timetable file, owned, as it's built.
+#[derive(Default, Clone)]
+pub struct Tables {
+    pub meta: Value,
+    pub stops: Vec<StopRec>,
+    /// Seconds to change at the same stop after a ride.
+    pub stop_change: Vec<u16>,
+    pub stations: Vec<StationRec>,
+    pub station_stops: Vec<u32>,
+    pub lines: Vec<LineRec>,
+    pub routes: Vec<RouteRec>,
+    pub route_stop: Vec<u32>,
+    pub route_flags: Vec<u8>,
+    pub route_maxdep: Vec<u32>,
+    pub route_minarr: Vec<u32>,
+    /// Where each route stop falls on its route's shape (a point index).
+    pub route_shape_at: Vec<u32>,
+    pub trips: Vec<TripRec>,
+    pub provenance: Vec<Provenance>,
+    pub profiles: Vec<u32>,
+    pub day_sets: Vec<Days>,
+    pub stop_routes_at: Vec<u32>,
+    pub stop_routes: Vec<[u32; 2]>,
+    pub foot_out_at: Vec<u32>,
+    pub foot_out: Vec<[u32; 2]>,
+    /// Parallel to foot_out: 0 routed, 1 station, 2 street crossing.
+    pub foot_kind: Vec<u8>,
+    pub foot_in_at: Vec<u32>,
+    pub foot_in: Vec<[u32; 2]>,
+    pub trip_rules: Vec<TripRule>,
+    pub link_foot: Vec<LinkRec>,
+    pub local_foot: Vec<LinkRec>,
+    pub link_bike: Vec<LinkRec>,
+    pub local_bike: Vec<LinkRec>,
+    pub shape_at: Vec<u32>,
+    pub shape_pts: Vec<[i32; 2]>,
+    /// Per GTFS trip (across feeds): its trip_id, a string.
+    pub gtfs_trip_id: Vec<u32>,
+    pub str_offsets: Vec<u32>,
+    pub str_bytes: Vec<u8>,
+    pub coverage: Vec<[i32; 3]>,
+}
+
+macro_rules! sections {
+    ($m:ident) => {
+        $m!(stops, StopRec);
+        $m!(stop_change, u16);
+        $m!(stations, StationRec);
+        $m!(station_stops, u32);
+        $m!(lines, LineRec);
+        $m!(routes, RouteRec);
+        $m!(route_stop, u32);
+        $m!(route_flags, u8);
+        $m!(route_maxdep, u32);
+        $m!(route_minarr, u32);
+        $m!(route_shape_at, u32);
+        $m!(trips, TripRec);
+        $m!(provenance, Provenance);
+        $m!(profiles, u32);
+        $m!(day_sets, Days);
+        $m!(stop_routes_at, u32);
+        $m!(stop_routes, [u32; 2]);
+        $m!(foot_out_at, u32);
+        $m!(foot_out, [u32; 2]);
+        $m!(foot_kind, u8);
+        $m!(foot_in_at, u32);
+        $m!(foot_in, [u32; 2]);
+        $m!(trip_rules, TripRule);
+        $m!(link_foot, LinkRec);
+        $m!(local_foot, LinkRec);
+        $m!(link_bike, LinkRec);
+        $m!(local_bike, LinkRec);
+        $m!(shape_at, u32);
+        $m!(shape_pts, [i32; 2]);
+        $m!(gtfs_trip_id, u32);
+        $m!(str_offsets, u32);
+        $m!(str_bytes, u8);
+        $m!(coverage, [i32; 3]);
+    };
+}
+
+/// A timetable, read in place.
+#[derive(Clone, Copy)]
+pub struct Timetable<'a> {
+    pub meta: &'a Value,
+    pub stops: &'a [StopRec],
+    pub stop_change: &'a [u16],
+    pub stations: &'a [StationRec],
+    pub station_stops: &'a [u32],
+    pub lines: &'a [LineRec],
+    pub routes: &'a [RouteRec],
+    pub route_stop: &'a [u32],
+    pub route_flags: &'a [u8],
+    pub route_maxdep: &'a [u32],
+    pub route_minarr: &'a [u32],
+    pub route_shape_at: &'a [u32],
+    pub trips: &'a [TripRec],
+    pub provenance: &'a [Provenance],
+    pub profiles: &'a [u32],
+    pub day_sets: &'a [Days],
+    pub stop_routes_at: &'a [u32],
+    pub stop_routes: &'a [[u32; 2]],
+    pub foot_out_at: &'a [u32],
+    pub foot_out: &'a [[u32; 2]],
+    pub foot_kind: &'a [u8],
+    pub foot_in_at: &'a [u32],
+    pub foot_in: &'a [[u32; 2]],
+    pub trip_rules: &'a [TripRule],
+    pub link_foot: &'a [LinkRec],
+    pub local_foot: &'a [LinkRec],
+    pub link_bike: &'a [LinkRec],
+    pub local_bike: &'a [LinkRec],
+    pub shape_at: &'a [u32],
+    pub shape_pts: &'a [[i32; 2]],
+    pub gtfs_trip_id: &'a [u32],
+    pub str_offsets: &'a [u32],
+    pub str_bytes: &'a [u8],
+    pub coverage: &'a [[i32; 3]],
+    /// Unix seconds of day 0's UTC midnight.
+    pub t0: i64,
+}
+
+impl Tables {
+    /// Copy a checked timetable for re-linking on a new map.
+    pub fn from_view(tt: &Timetable<'_>) -> Self {
+        let mut tables = Self {
+            meta: tt.meta.clone(),
+            ..Self::default()
+        };
+        macro_rules! copy {
+            ($name:ident, $t:ty) => {
+                tables.$name = tt.$name.to_vec();
+            };
+        }
+        sections!(copy);
+        tables
+    }
+
+    pub fn view(&self) -> Timetable<'_> {
+        Timetable {
+            meta: &self.meta,
+            stops: &self.stops,
+            stop_change: &self.stop_change,
+            stations: &self.stations,
+            station_stops: &self.station_stops,
+            lines: &self.lines,
+            routes: &self.routes,
+            route_stop: &self.route_stop,
+            route_flags: &self.route_flags,
+            route_maxdep: &self.route_maxdep,
+            route_minarr: &self.route_minarr,
+            route_shape_at: &self.route_shape_at,
+            trips: &self.trips,
+            provenance: &self.provenance,
+            profiles: &self.profiles,
+            day_sets: &self.day_sets,
+            stop_routes_at: &self.stop_routes_at,
+            stop_routes: &self.stop_routes,
+            foot_out_at: &self.foot_out_at,
+            foot_out: &self.foot_out,
+            foot_kind: &self.foot_kind,
+            foot_in_at: &self.foot_in_at,
+            foot_in: &self.foot_in,
+            trip_rules: &self.trip_rules,
+            link_foot: &self.link_foot,
+            local_foot: &self.local_foot,
+            link_bike: &self.link_bike,
+            local_bike: &self.local_bike,
+            shape_at: &self.shape_at,
+            shape_pts: &self.shape_pts,
+            gtfs_trip_id: &self.gtfs_trip_id,
+            str_offsets: &self.str_offsets,
+            str_bytes: &self.str_bytes,
+            coverage: &self.coverage,
+            t0: self.meta["t0"].as_i64().unwrap_or(0),
+        }
+    }
+
+    /// Writes the file; returns its size. An existing file is replaced
+    /// atomically (written beside it, then renamed).
+    pub fn write(&self, path: &Path) -> Result<u64> {
+        let meta = serde_json::to_vec(&self.meta)?;
+        let mut secs: Vec<(&str, &[u8])> = vec![("meta", &meta)];
+        macro_rules! push {
+            ($name:ident, $t:ty) => {
+                if stringify!($name) != "provenance" || !self.$name.is_empty() {
+                    secs.push((stringify!($name), bytemuck::cast_slice::<$t, u8>(&self.$name)));
+                }
+            };
+        }
+        sections!(push);
+        let tmp = path.with_extension("transit.tmp");
+        let size = sidewinder_core::sections::write(&tmp, MAGIC, &secs)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(size)
+    }
+}
+
+fn cast<T: Pod>(found: &std::collections::HashMap<String, &'static [u8]>, name: &str) -> Result<&'static [T]> {
+    let bytes = found.get(name).copied().with_context(|| format!("no {name} section"))?;
+    bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("section {name}: {e:?}"))
+}
+
+impl Timetable<'static> {
+    /// Maps a timetable file. A format this binary doesn't know is refused.
+    pub fn load(path: &Path) -> Result<Timetable<'static>> {
+        let found = sidewinder_core::sections::read(path, MAGIC)?;
+        let meta: &'static Value = Box::leak(Box::new(serde_json::from_slice(found.get("meta").context("no meta section")?)?));
+        if meta["format"].as_u64() != Some(u64::from(FORMAT)) {
+            bail!("{}: timetable format {} isn't {FORMAT}", path.display(), meta["format"]);
+        }
+        let mut tt = Timetable::empty(meta);
+        tt.t0 = meta["t0"].as_i64().context("no t0")?;
+        macro_rules! get {
+            ($name:ident, $t:ty) => {
+                tt.$name = if matches!(stringify!($name), "local_foot" | "local_bike" | "provenance") && !found.contains_key(stringify!($name)) {
+                    &[]
+                } else {
+                    cast::<$t>(&found, stringify!($name))?
+                };
+            };
+        }
+        sections!(get);
+        tt.check()?;
+        Ok(tt)
+    }
+}
+
+impl<'a> Timetable<'a> {
+    fn empty(meta: &'a Value) -> Timetable<'a> {
+        Timetable {
+            meta,
+            stops: &[],
+            stop_change: &[],
+            stations: &[],
+            station_stops: &[],
+            lines: &[],
+            routes: &[],
+            route_stop: &[],
+            route_flags: &[],
+            route_maxdep: &[],
+            route_minarr: &[],
+            route_shape_at: &[],
+            trips: &[],
+            provenance: &[],
+            profiles: &[],
+            day_sets: &[],
+            stop_routes_at: &[],
+            stop_routes: &[],
+            foot_out_at: &[],
+            foot_out: &[],
+            foot_kind: &[],
+            foot_in_at: &[],
+            foot_in: &[],
+            trip_rules: &[],
+            link_foot: &[],
+            local_foot: &[],
+            link_bike: &[],
+            local_bike: &[],
+            shape_at: &[],
+            shape_pts: &[],
+            gtfs_trip_id: &[],
+            str_offsets: &[],
+            str_bytes: &[],
+            coverage: &[],
+            t0: 0,
+        }
+    }
+
+    /// Main-network link and, when present, a nearby island link. Footpaths
+    /// deliberately read only link_foot instead.
+    pub fn stop_links(&self, s: u32, bike: bool) -> impl Iterator<Item = LinkRec> + '_ {
+        let (main, local) = if bike {
+            (self.link_bike, self.local_bike)
+        } else {
+            (self.link_foot, self.local_foot)
+        };
+        std::iter::once(main[s as usize]).chain(local.get(s as usize).copied()).filter(|l| l.linked())
+    }
+
+    /// The lengths agree with each other, so reading never goes out of bounds.
+    pub fn check(&self) -> Result<()> {
+        let n = self.stops.len();
+        let ok = (self.provenance.is_empty() || self.provenance.len() == self.trips.len())
+            && self
+                .provenance
+                .iter()
+                .all(|p| p.timing <= 2 && (p.zone as usize) < self.meta["timeZones"].as_array().map_or(0, Vec::len))
+            && self.stop_change.len() == n
+            && self.stop_routes_at.len() == n + 1
+            && self.foot_kind.len() == self.foot_out.len()
+            && self.foot_kind.iter().all(|&k| k <= 2)
+            && self.foot_out_at.len() == n + 1
+            && self.foot_in_at.len() == n + 1
+            && self.link_foot.len() == n
+            && (self.local_foot.is_empty() || self.local_foot.len() == n)
+            && self.link_bike.len() == n
+            && (self.local_bike.is_empty() || self.local_bike.len() == n)
+            && self.route_flags.len() == self.route_stop.len()
+            && self.route_maxdep.len() == self.route_stop.len()
+            && self.route_minarr.len() == self.route_stop.len()
+            && self.route_shape_at.len() == self.route_stop.len()
+            && self.stop_routes_at.last().is_some_and(|&l| l as usize == self.stop_routes.len())
+            && self.foot_out_at.last().is_some_and(|&l| l as usize == self.foot_out.len())
+            && self.foot_in_at.last().is_some_and(|&l| l as usize == self.foot_in.len())
+            && self.str_offsets.last().is_some_and(|&l| l as usize == self.str_bytes.len())
+            && self.shape_at.last().is_some_and(|&l| l as usize == self.shape_pts.len())
+            && self.routes.iter().all(|r| {
+                u64::from(r.stops_at) + u64::from(r.n_stops) <= self.route_stop.len() as u64
+                    && u64::from(r.trips_at) + u64::from(r.n_trips) <= self.trips.len() as u64
+                    && (r.line as usize) < self.lines.len()
+                    && (r.days as usize) < self.day_sets.len()
+                    && (r.shape == NONE || (r.shape as usize) + 1 < self.shape_at.len())
+            })
+            && self
+                .trips
+                .iter()
+                .all(|t| (t.days as usize) < self.day_sets.len() && (t.gtfs as usize) < self.gtfs_trip_id.len())
+            && self.route_stop.iter().all(|&s| (s as usize) < n)
+            && self.stops.iter().all(|s| (s.station as usize) < self.stations.len());
+        let offsets = |v: &[u32]| v.first() == Some(&0) && v.windows(2).all(|w| w[0] <= w[1]);
+        let edges = self.meta["map"]["stretches"].as_u64();
+        let contents = offsets(self.str_offsets)
+            && offsets(self.shape_at)
+            && offsets(self.stop_routes_at)
+            && offsets(self.foot_out_at)
+            && offsets(self.foot_in_at)
+            && self
+                .stop_routes
+                .iter()
+                .all(|&[r, p]| self.routes.get(r as usize).is_some_and(|r| p < r.n_stops))
+            && self.foot_out.iter().chain(self.foot_in).all(|&[s, _]| (s as usize) < n)
+            && self
+                .link_foot
+                .iter()
+                .chain(self.link_bike)
+                .chain(self.local_foot)
+                .chain(self.local_bike)
+                .all(|l| !l.linked() || edges.is_some_and(|n| u64::from(l.edge) < n) && l.t.is_finite() && (0.0..=1.0).contains(&l.t))
+            && self.trips.iter().all(|t| t.next == NONE || (t.next as usize) < self.trips.len())
+            && self
+                .trip_rules
+                .iter()
+                .all(|r| [r.from_stop, r.to_stop].iter().all(|&s| s == NONE || (s as usize) < n));
+        if !ok || !contents {
+            bail!("a timetable whose sections don't agree");
+        }
+        // Every trip's profile fits within the profiles.
+        for r in self.routes {
+            for t in &self.trips[r.trips_at as usize..(r.trips_at + r.n_trips) as usize] {
+                if t.profile as usize + 2 * r.n_stops as usize > self.profiles.len() {
+                    bail!("a trip's times past the end of the profiles");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn str(&self, id: u32) -> &'a str {
+        let i = id as usize;
+        if i + 1 >= self.str_offsets.len() {
+            return "";
+        }
+        std::str::from_utf8(&self.str_bytes[self.str_offsets[i] as usize..self.str_offsets[i + 1] as usize]).unwrap_or("")
+    }
+
+    /// Accessibility of a ride's vehicle and boarding/alighting platforms.
+    pub fn step_free(&self, trip: u32, from: u32, to: u32) -> &'static str {
+        let values = [
+            self.trips[trip as usize].wheelchair,
+            self.stops[from as usize].wheelchair,
+            self.stops[to as usize].wheelchair,
+        ];
+        if values.contains(&2) {
+            "no"
+        } else if values.iter().all(|&v| v == 1) {
+            "yes"
+        } else {
+            "unknown"
+        }
+    }
+
+    pub fn coord(&self, stop: u32) -> [f64; 2] {
+        let s = &self.stops[stop as usize];
+        [f64::from(s.lon) * 1e-7, f64::from(s.lat) * 1e-7]
+    }
+
+    pub fn route_stops(&self, r: u32) -> &'a [u32] {
+        let r = &self.routes[r as usize];
+        &self.route_stop[r.stops_at as usize..(r.stops_at + r.n_stops) as usize]
+    }
+
+    pub fn stop_routes(&self, s: u32) -> &'a [[u32; 2]] {
+        &self.stop_routes[self.stop_routes_at[s as usize] as usize..self.stop_routes_at[s as usize + 1] as usize]
+    }
+
+    pub fn foot_out(&self, s: u32) -> &'a [[u32; 2]] {
+        &self.foot_out[self.foot_out_at[s as usize] as usize..self.foot_out_at[s as usize + 1] as usize]
+    }
+
+    pub fn foot_in(&self, s: u32) -> &'a [[u32; 2]] {
+        &self.foot_in[self.foot_in_at[s as usize] as usize..self.foot_in_at[s as usize + 1] as usize]
+    }
+
+    pub fn station_stops(&self, st: u32) -> &'a [u32] {
+        let a = self.stations[st as usize].stops_at as usize;
+        let b = self.stations.get(st as usize + 1).map_or(self.station_stops.len(), |s| s.stops_at as usize);
+        &self.station_stops[a..b]
+    }
+
+    pub fn line_of(&self, route: u32) -> &'a LineRec {
+        &self.lines[self.routes[route as usize].line as usize]
+    }
+
+    pub fn runs(&self, trip: u32, day: i64) -> bool {
+        (0..DAYS as i64).contains(&day) && self.day_sets[self.trips[trip as usize].days as usize][day as usize / 64] & (1 << (day % 64)) != 0
+    }
+
+    pub fn route_runs(&self, route: u32, day: i64) -> bool {
+        (0..DAYS as i64).contains(&day) && self.day_sets[self.routes[route as usize].days as usize][day as usize / 64] & (1 << (day % 64)) != 0
+    }
+
+    /// Arrival and departure (seconds after t0) of a trip on a day at its
+    /// route's i-th stop. Every time the search reads comes through here, so
+    /// realtime can change it in one place (docs/TRANSIT.md, "Realtime").
+    #[inline]
+    pub fn at(&self, trip: u32, day: i64, i: usize) -> (i64, i64) {
+        let t = &self.trips[trip as usize];
+        let base = day * 86_400 + i64::from(t.first_dep);
+        let p = t.profile as usize + 2 * i;
+        (base + i64::from(self.profiles[p]), base + i64::from(self.profiles[p + 1]))
+    }
+
+    /// The earliest trip of `route` leaving its i-th stop at or after `t` that
+    /// `ok` accepts: (trip, day, departure). Looks at trips of today and the
+    /// two days before, which may still be running (times past 24:00).
+    pub fn earliest(&self, route: u32, i: usize, t: i64, mut ok: impl FnMut(u32, i64, i64) -> bool) -> Option<(u32, i64, i64)> {
+        let r = &self.routes[route as usize];
+        let maxdep = i64::from(self.route_maxdep[r.stops_at as usize + i]);
+        let trips = &self.trips[r.trips_at as usize..(r.trips_at + r.n_trips) as usize];
+        let mut best: Option<(u32, i64, i64)> = None;
+        let today = t.div_euclid(86_400);
+        for back in 0..=2 {
+            let day = today - back;
+            if !(0..DAYS as i64).contains(&day) || !self.route_runs(route, day) {
+                continue;
+            }
+            let local = t - day * 86_400;
+            if local - maxdep >= 86_400 {
+                continue;
+            }
+            let from = trips.partition_point(|x| i64::from(x.first_dep) + maxdep < local);
+            for (k, x) in trips.iter().enumerate().skip(from) {
+                let j = r.trips_at + k as u32;
+                if let Some(b) = best
+                    && day * 86_400 + i64::from(x.first_dep) > b.2
+                {
+                    break;
+                }
+                if !self.runs(j, day) {
+                    continue;
+                }
+                let dep = self.at(j, day, i).1;
+                if dep >= t && ok(j, day, dep) {
+                    if best.is_none_or(|b| dep < b.2) {
+                        best = Some((j, day, dep));
+                    }
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// The latest trip of `route` arriving at its i-th stop at or before `t`
+    /// that `ok` accepts: (trip, day, arrival). Trips of today and the two
+    /// days before.
+    pub fn latest(&self, route: u32, i: usize, t: i64, mut ok: impl FnMut(u32, i64, i64) -> bool) -> Option<(u32, i64, i64)> {
+        let r = &self.routes[route as usize];
+        let minarr = i64::from(self.route_minarr[r.stops_at as usize + i]);
+        let trips = &self.trips[r.trips_at as usize..(r.trips_at + r.n_trips) as usize];
+        let mut best: Option<(u32, i64, i64)> = None;
+        let today = t.div_euclid(86_400);
+        for back in 0..=2 {
+            let day = today - back;
+            if !(0..DAYS as i64).contains(&day) || !self.route_runs(route, day) {
+                continue;
+            }
+            let local = t - day * 86_400;
+            // Trips whose earliest arrival here is after t can't be in time.
+            let to = trips.partition_point(|x| i64::from(x.first_dep) + minarr <= local);
+            for k in (0..to).rev() {
+                let j = r.trips_at + k as u32;
+                if !self.runs(j, day) {
+                    continue;
+                }
+                let arr = self.at(j, day, i).0;
+                if let Some(b) = best
+                    && arr <= b.2
+                {
+                    break;
+                }
+                if arr <= t && ok(j, day, arr) {
+                    best = Some((j, day, arr));
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// The feed's rule between two GTFS trips, if it has one.
+    pub fn trip_rule(&self, from_gtfs: u32, to_gtfs: u32) -> Option<&'a TripRule> {
+        let i = self.trip_rules.partition_point(|r| (r.from, r.to) < (from_gtfs, to_gtfs));
+        self.trip_rules.get(i).filter(|r| r.from == from_gtfs && r.to == to_gtfs)
+    }
+
+    pub fn trip_rule_at(&self, from: u32, to: u32, from_stop: u32, to_stop: u32) -> Option<&'a TripRule> {
+        let i = self.trip_rules.partition_point(|r| (r.from, r.to) < (from, to));
+        self.trip_rules[i..]
+            .iter()
+            .take_while(|r| (r.from, r.to) == (from, to))
+            .find(|r| (r.from_stop == NONE || r.from_stop == from_stop) && (r.to_stop == NONE || r.to_stop == to_stop))
+    }
+
+    pub fn has_rules_from(&self, from_gtfs: u32) -> bool {
+        let i = self.trip_rules.partition_point(|r| r.from < from_gtfs);
+        self.trip_rules.get(i).is_some_and(|r| r.from == from_gtfs)
+    }
+
+    /// Unix seconds of a time the search counts from t0.
+    pub fn unix(&self, t: i64) -> i64 {
+        self.t0 + t
+    }
+
+    pub fn tz(&self, stop: u32) -> chrono_tz::Tz {
+        let i = self.stops[stop as usize].tz as usize;
+        self.meta["timeZones"][i].as_str().and_then(|s| s.parse().ok()).unwrap_or(chrono_tz::UTC)
+    }
+
+    /// The shape of a route between two of its stops, as [lng, lat] points;
+    /// straight lines between the stops where it has none.
+    pub fn shape_between(&self, route: u32, board: usize, alight: usize) -> Vec<[f64; 2]> {
+        let r = &self.routes[route as usize];
+        let stops = self.route_stops(route);
+        if r.shape != NONE {
+            let pts = &self.shape_pts[self.shape_at[r.shape as usize] as usize..self.shape_at[r.shape as usize + 1] as usize];
+            let a = self.route_shape_at[r.stops_at as usize + board] as usize;
+            let b = self.route_shape_at[r.stops_at as usize + alight] as usize;
+            if a < b && b < pts.len() {
+                let mut out: Vec<[f64; 2]> = Vec::with_capacity(b - a + 3);
+                out.push(self.coord(stops[board]));
+                out.extend(pts[a..=b].iter().map(|p| [f64::from(p[0]) * 1e-7, f64::from(p[1]) * 1e-7]));
+                out.push(self.coord(stops[alight]));
+                return out;
+            }
+        }
+        stops[board..=alight].iter().map(|&s| self.coord(s)).collect()
+    }
+}

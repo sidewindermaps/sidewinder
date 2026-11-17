@@ -1,0 +1,172 @@
+//! `sidewinder route`: one route, with its turns.
+use crate::maps::{load_hierarchy, rider_rule};
+use crate::{parse_point, peak_rss_mb};
+use anyhow::Result;
+use sidewinder_core::cost;
+use sidewinder_core::graph;
+use sidewinder_core::instructions;
+use sidewinder_core::landmarks;
+use sidewinder_core::plan::Planner;
+use sidewinder_core::snap;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(clap::Args)]
+pub struct Args {
+    #[arg(long)]
+    graph: PathBuf,
+    /// A built-in profile's model by name, as `Params::builtin` has them
+    /// (safer by default). Not with --mode, --profile or --modifiers.
+    #[arg(long)]
+    model: Option<String>,
+    /// Changes to the model, as JSON: '{"cross_busy": 0}'.
+    #[arg(long)]
+    params: Option<String>,
+    /// How you travel: bike, walk or car (foot works too).
+    #[arg(long)]
+    mode: Option<String>,
+    /// A built-in profile of the mode: bike safer, direct, explore or
+    /// scofflaw; walk chill, direct or explore; car fastest, no-highways or
+    /// fewer-turns. The old ids (calm, wander, alleycat, no-motorways) work.
+    #[arg(long)]
+    profile: Option<String>,
+    /// The profile's preferences, as JSON: '{"parks": 1.5}' (bike and walk;
+    /// see `route-trips --preferences`).
+    #[arg(long, alias = "tune")]
+    preferences: Option<String>,
+    /// Facts about this rider, as JSON: '{"newRider": true, "cargo": false,
+    /// "stepFree": false}' (bike and walk).
+    #[arg(long)]
+    modifiers: Option<String>,
+    #[arg(long)]
+    from: String,
+    #[arg(long)]
+    to: String,
+}
+
+pub fn run(args: Args) -> Result<()> {
+    let Args {
+        graph,
+        model,
+        params,
+        mode,
+        profile,
+        preferences,
+        modifiers,
+        from,
+        to,
+    } = args;
+    let p = if model.is_some() || (mode.is_none() && profile.is_none() && modifiers.is_none()) {
+        anyhow::ensure!(
+            mode.is_none() && profile.is_none() && modifiers.is_none(),
+            "--model names a model whole: don't give --mode, --profile or --modifiers with it"
+        );
+        let p = cost::Params::builtin(model.as_deref().unwrap_or("safer"), params.as_deref())?;
+        match preferences.as_deref() {
+            Some(json) => sidewinder_core::preferences::on(&p, model.as_deref().unwrap_or("safer"), json)?,
+            None => p,
+        }
+    } else {
+        anyhow::ensure!(params.is_none(), "--params changes a model named with --model");
+        model_from_words(
+            mode.as_deref().unwrap_or("bike"),
+            profile.as_deref(),
+            modifiers.as_deref(),
+            preferences.as_deref(),
+        )?
+    };
+    let t0 = Instant::now();
+    let g = graph::load(&graph)?;
+    let m = cost::Metric::new(&g, p);
+    let t_metric = t0.elapsed();
+    let snapper = snap::Snapper::new(&g);
+    let t_snap = t0.elapsed() - t_metric;
+    // Private streets (#92) as `serve` has them on this map: the
+    // landmark file's mark where there's a file, and the hierarchy's
+    // weights' where they load (only their mark is used here).
+    let alt = landmarks::path_for(&graph);
+    let pool = if g.rider_ends { load_hierarchy(&g, &graph) } else { None };
+    let marks = sidewinder_core::rider_ends::Marks {
+        landmarks: alt.exists().then(|| landmarks::rider_ends_mark(&alt)),
+        hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
+    };
+    drop(pool);
+    let rider_ends = rider_rule(&g, &graph, marks);
+    let mut p = Planner::new(&g, &m, &snapper).with_rider_ends(rider_ends);
+    let t = Instant::now();
+    let r = p.plan_capped(parse_point(&from)?, parse_point(&to)?)?;
+    let took = t.elapsed();
+    println!(
+        "{:.2} mi, {:.0} min, up {:.0} m, down {:.0} m; {} directions settled in {:.1?} (metric {:.1?}, snap index {:.1?}); peak memory {:.0} MB",
+        r.distance / 1609.344,
+        r.time / 60.0,
+        r.ascent,
+        r.descent,
+        r.settled,
+        took,
+        t_metric,
+        t_snap,
+        peak_rss_mb()
+    );
+    for i in instructions::instructions(&g, p.leg.as_ref().unwrap_or(&m), &r) {
+        println!("  {:>6.0} m  [{:>3}] {}", i.distance, i.sign, i.text());
+    }
+
+    Ok(())
+}
+
+/// A model from a request's own words: the mode, a built-in profile's id (the
+/// old ids calm, wander, alleycat and no-motorways work too), the modifiers and
+/// the preferences (design notes). The modifiers are the rider's and
+/// the trip's facts, which are never saved in a profile.
+fn model_from_words(mode: &str, profile: Option<&str>, modifiers: Option<&str>, preferences: Option<&str>) -> Result<cost::Params> {
+    let (mut new_rider, mut cargo, mut step_free) = (false, false, false);
+    if let Some(json) = modifiers {
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("Couldn't read those modifiers: {e}"))?;
+        let object = v
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("The modifiers are a JSON object: {{\"newRider\": true}}"))?;
+        for (key, value) in object {
+            let flag = value.as_bool().ok_or_else(|| anyhow::anyhow!("The modifier {key} is true or false."))?;
+            match key.as_str() {
+                "newRider" => new_rider = flag,
+                "cargo" => cargo = flag,
+                "stepFree" => step_free = flag,
+                other => anyhow::bail!("There's no modifier called {other}: newRider, cargo or stepFree."),
+            }
+        }
+    }
+    if mode == "car" {
+        anyhow::ensure!(modifiers.is_none() && preferences.is_none(), "a drive takes no modifiers or preferences yet");
+    }
+    // v1's names for the same modes and profiles still work here.
+    let mode = match mode {
+        "foot" => "walk",
+        other => other,
+    };
+    let profile = profile.map(|id| match (mode, id) {
+        ("bike", "calm") => "safer",
+        ("bike", "alleycat") => "scofflaw",
+        ("walk", "calm") => "chill",
+        ("bike" | "walk", "wander") => "explore",
+        ("car", "direct") => "fastest",
+        ("car", "no-motorways") => "no-highways",
+        (_, other) => other,
+    });
+    let words = |e: String| {
+        if e.starts_with("There's no ") && e.ends_with(" mode.") {
+            anyhow::anyhow!(e.replace(" mode.", " mode: bike, walk or car."))
+        } else {
+            anyhow::anyhow!(e)
+        }
+    };
+    let (mode, start, base) = sidewinder_core::preferences::start(mode, profile).map_err(words)?;
+    let prefs = match preferences {
+        Some(json) => sidewinder_core::preferences::Preferences::parse(mode == "walk", json)?,
+        None => sidewinder_core::preferences::Preferences::none(mode == "walk"),
+    };
+    let modifiers = sidewinder_core::preferences::Modifiers { new_rider, cargo, step_free };
+    Ok(sidewinder_core::preferences::finish(mode, start, &base, prefs, modifiers)
+        .map_err(words)?
+        .params)
+}

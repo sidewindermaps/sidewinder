@@ -1,0 +1,461 @@
+//! `sidewinder hierarchy`: builds the hierarchy for long trips (#87,
+//! design notes, milestone 2) and the pool's weights, and
+//! prints what it measures.
+//!
+//! By default the node-based hierarchy: the junctions ordered by nested
+//! dissection, contracted, and written as `<graph>.hier`; then each profile
+//! given to `--customize`, customized on it and written as
+//! `<graph>.hier.<key hash>`. `--expanded` is milestone 1's measurement
+//! instead: the turn-expanded hierarchy, measured and never written.
+use anyhow::{Context, Result};
+use serde_json::json;
+use sidewinder_core::hierarchy::{self, Hierarchy, Junctions, Lift, OrderParams, Union, customize, reuse, weights};
+use sidewinder_core::{cost, graph};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// The parameters a pool name is customized for: a built-in (`safer`), or
+/// a built-in at another distance influence (`safer-at-1600`: a rung of
+/// its detour cap's retries, `plan::DETOUR_STEPS`, whose retries between
+/// it and the built-in blend the two, #17).
+fn pool_params(name: &str) -> Result<cost::Params> {
+    if let Some((base, influence)) = name.split_once("-at-") {
+        let influence: f32 = influence.parse().with_context(|| format!("{name}: a distance influence after -at-"))?;
+        anyhow::ensure!(influence.is_finite() && influence > 0.0, "{name}: a distance influence over 0");
+        return Ok(cost::Params {
+            distance_influence: influence,
+            ..cost::Params::builtin(base, None)?
+        });
+    }
+    cost::Params::builtin(name, None)
+}
+
+pub struct Args {
+    pub graph: PathBuf,
+    pub out: Option<PathBuf>,
+    pub dry_run: bool,
+    pub customize: Vec<String>,
+    pub leaf: usize,
+    pub balance: f64,
+    pub threads: Option<usize>,
+    pub order_file: Option<PathBuf>,
+    pub fresh_order: bool,
+    pub order_rules: reuse::Rules,
+    pub expanded: bool,
+    pub lift: String,
+    pub collapse: bool,
+    pub within: Option<String>,
+}
+
+/// The most this process has held in memory, bytes (the graph's pages
+/// touched included: it is mapped).
+pub fn peak_rss() -> u64 {
+    // SAFETY: getrusage fills the struct it's given and keeps no pointer.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let peak = usage.ru_maxrss as u64;
+    // Bytes on macOS, kilobytes on Linux.
+    if cfg!(target_os = "macos") { peak } else { peak * 1024 }
+}
+
+/// Lower triangles: the work a customization does, a pair of upward
+/// neighbours of each place.
+fn triangles(h: &Hierarchy) -> u64 {
+    (0..h.n_states() as u32)
+        .map(|x| {
+            let d = h.up(x).len() as u64;
+            d * d.saturating_sub(1) / 2
+        })
+        .sum()
+}
+
+/// FNV-1a over the codes: equal weights files have equal hashes.
+fn codes_hash(up: &[u16], down: &[u16]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &c in up.iter().chain(down) {
+        hash = (hash ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn run(a: Args) -> Result<()> {
+    if a.expanded {
+        return expanded(a);
+    }
+    anyhow::ensure!(
+        a.within.is_none() && !a.collapse,
+        "--within and --collapse measure the turn-expanded hierarchy: add --expanded"
+    );
+    let t0 = Instant::now();
+    let p = OrderParams {
+        leaf: a.leaf,
+        balance: a.balance,
+        ..OrderParams::default()
+    };
+    let profiles: Vec<(String, cost::Params)> = a.customize.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(a.threads.unwrap_or(0)).build()?;
+    let threads = pool.current_num_threads();
+    let g = graph::load(&a.graph)?;
+    let j = Junctions::of(&g);
+    anyhow::ensure!(a.order_file.is_some() || !a.fresh_order, "--fresh-order goes with --order-file");
+    let built_at = g.meta()["built_at_unix"].as_i64();
+    let saved = reuse::load(a.order_file.as_deref(), a.fresh_order);
+    let made = pool.install(|| reuse::ordered(&j, g.node_osm, built_at, saved, &a.order_rules, &p))?;
+    let (order_s, contract_s) = (made.order_s, made.contract_s);
+    let r = &made.report;
+    if made.reused {
+        eprintln!(
+            "hierarchy: order reused (build {} since the fresh one, {:.1} days old): {} junctions known, {} new in {} pieces ({} joining cells), {} moved up, {} gone; {:+.2}% arcs a junction, tree {:+.2}% deeper than fresh; in {order_s:.1} s on {threads} threads",
+            made.reuses,
+            r["age_days"].as_f64().unwrap_or(0.0),
+            r["known"],
+            r["new"],
+            r["new_pieces"],
+            r["joining_pieces"],
+            r["moved"],
+            r["dropped"],
+            r["over_fresh"]["arcs_per_junction"].as_f64().unwrap_or(0.0) * 100.0,
+            r["over_fresh"]["depth"].as_f64().unwrap_or(0.0) * 100.0,
+        );
+    } else {
+        eprintln!(
+            "hierarchy: order fresh ({}): {} junctions in {order_s:.1} s on {threads} threads",
+            r["reason"].as_str().unwrap_or_default(),
+            made.order.len()
+        );
+    }
+    let h = &made.hierarchy;
+    let t = Instant::now();
+    let down = h.down();
+    let down_s = t.elapsed().as_secs_f64();
+    let (n, arcs) = (h.n_states(), h.n_arcs());
+    let depth = h.depth();
+    let levels = customize::levels(h).0.len() - 1;
+    let lower_triangles = triangles(h);
+    let id = h.id();
+    eprintln!(
+        "hierarchy: {arcs} arcs ({:.2} a junction), tree depth {} (mean {:.0}), {levels} levels, {lower_triangles} lower triangles, in {contract_s:.2} s",
+        arcs as f64 / n as f64,
+        depth.0,
+        depth.1
+    );
+    let out = a.out.clone().unwrap_or_else(|| hierarchy::path_for(&a.graph));
+    let t = Instant::now();
+    let file_bytes = if a.dry_run {
+        None
+    } else {
+        let meta = json!({
+            "graph": hierarchy::stamp_of(&g),
+            "order": p.junction_meta(),
+            "tree_depth": {"max": depth.0, "mean": depth.1},
+            "seconds": {"order": order_s, "contract": contract_s},
+            "order_made": {"reused": made.reused, "reuses": made.reuses, "fresh": made.fresh},
+            "threads": threads,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let size = h.write(&out, &meta)?;
+        eprintln!("hierarchy: wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
+        Some(size)
+    };
+    let write_s = t.elapsed().as_secs_f64();
+    // The order, for the next build to start from. Losing it only costs the
+    // next build a fresh order, so a failure here warns and goes on.
+    let saved = match (&a.order_file, a.dry_run) {
+        (Some(path), false) => match reuse::write(path, g.node_osm, &made.order, &made.hierarchy.parent, &p, &made.fresh, made.reuses) {
+            Ok(bytes) => {
+                eprintln!("hierarchy: order saved to {} ({:.1} MB)", path.display(), bytes as f64 / 1e6);
+                json!({"file": path.display().to_string(), "bytes": bytes})
+            }
+            Err(e) => {
+                eprintln!("hierarchy: warning: order not saved to {}: {e:#}; the next build orders afresh", path.display());
+                json!({"file": path.display().to_string(), "error": format!("{e:#}")})
+            }
+        },
+        _ => serde_json::Value::Null,
+    };
+    let mut pool_out = Vec::new();
+    for (name, params) in &profiles {
+        let profile = weights::Profile::of(&g, name, params);
+        let c = pool.install(|| weights::customize(&g, h, &down, &profile));
+        let path = weights::path_for(&out, &profile);
+        let t = Instant::now();
+        let bytes = if a.dry_run {
+            None
+        } else {
+            let meta = json!({
+                "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2]},
+                "threads": threads,
+                "version": env!("CARGO_PKG_VERSION"),
+            });
+            Some(weights::write(&path, &g, &id, &profile, &c, &meta)?)
+        };
+        let write_s = t.elapsed().as_secs_f64();
+        let directions = 2.0 * arcs as f64;
+        eprintln!(
+            "hierarchy: {name} customized (least turn {}, opened {}): weights {:.2} s, triangles {:.2} s, rounding {:.2} s, write {write_s:.2} s; {:.4}% saturated, {:.2}% no way{}",
+            profile.least_turn,
+            profile.opened,
+            c.seconds[0],
+            c.seconds[1],
+            c.seconds[2],
+            c.counts.saturated as f64 / directions * 100.0,
+            c.counts.none as f64 / directions * 100.0,
+            bytes.map_or(String::new(), |b| format!("; wrote {} ({:.1} MB)", path.display(), b as f64 / 1e6)),
+        );
+        pool_out.push(json!({
+            "profile": name,
+            "key_hash": profile.key_hash(),
+            "least_turn": profile.least_turn,
+            "opened": profile.opened,
+            "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2], "write": write_s},
+            "file": bytes.map(|_| path.display().to_string()),
+            "file_bytes": bytes,
+            "counts": c.counts,
+            "saturated_share": c.counts.saturated as f64 / directions,
+            "no_way_share": c.counts.none as f64 / directions,
+            "codes_hash": codes_hash(&c.up, &c.down),
+        }));
+    }
+    let summary = json!({
+        "graph": a.graph.display().to_string(),
+        "junctions": n,
+        "stretches": g.n_edges(),
+        "order": p.junction_meta(),
+        "order_made": made.report,
+        "order_saved": saved,
+        "threads": threads,
+        "hierarchy": {
+            "id": id,
+            "arcs": arcs,
+            "arcs_per_junction": arcs as f64 / n as f64,
+            "tree_depth": {"max": depth.0, "mean": depth.1},
+            "levels": levels,
+            "lower_triangles": lower_triangles,
+            // What a query reads (rank, upward arcs, parent), and the
+            // downward lists customization reads, as the file lays them out.
+            "bytes": {"query": 12 * n as u64 + 4 * arcs as u64, "down": 4 * n as u64 + 8 * arcs as u64},
+            "file_bytes": file_bytes,
+        },
+        "seconds": {"order": order_s, "contract": contract_s, "down": down_s, "write": write_s, "total": t0.elapsed().as_secs_f64()},
+        "pool": pool_out,
+        "peak_rss_bytes": peak_rss(),
+    });
+    println!("{summary}");
+    Ok(())
+}
+
+/// What one turn-expanded hierarchy came to.
+struct Measured {
+    states: usize,
+    transitions: usize,
+    original: usize,
+    arcs: usize,
+    depth: (u32, f64),
+    max_up: usize,
+    roots: usize,
+    order_s: f64,
+    contract_s: f64,
+    usable: usize,
+    up_arcs: usize,
+    down_arcs: usize,
+    triangles: u64,
+    directions_s: f64,
+}
+
+fn measure(u: &Union, p: &OrderParams, pool: &rayon::ThreadPool) -> Result<(Hierarchy, Measured)> {
+    let t = Instant::now();
+    let order = pool.install(|| hierarchy::order(u, p));
+    let order_s = t.elapsed().as_secs_f64();
+    eprintln!("hierarchy: ordered {} states in {order_s:.1} s", order.len());
+    let t = Instant::now();
+    let h = hierarchy::contract(u, &order)?;
+    let contract_s = t.elapsed().as_secs_f64();
+    drop(order);
+    let t = Instant::now();
+    let (up, down, triangles) = h.directions(u);
+    let directions_s = t.elapsed().as_secs_f64();
+    let up_arcs = up.iter().filter(|&&b| b).count();
+    let down_arcs = down.iter().filter(|&&b| b).count();
+    let usable = up.iter().zip(&down).filter(|(a, b)| **a || **b).count();
+    drop((up, down));
+    eprintln!(
+        "hierarchy: {usable} arcs can carry a path ({up_arcs} up, {down_arcs} down), alpha {:.3}; {triangles} lower triangles; in {directions_s:.1} s",
+        usable as f64 / h.n_states() as f64
+    );
+    let depth = h.depth();
+    let max_up = (0..h.n_states()).map(|x| h.up(x as u32).len()).max().unwrap_or(0);
+    let roots = h.parent.iter().filter(|&&p| p == graph::NONE).count();
+    let m = Measured {
+        states: h.n_states(),
+        transitions: u.n_transitions(),
+        original: h.original_arcs,
+        arcs: h.n_arcs(),
+        depth,
+        max_up,
+        roots,
+        order_s,
+        contract_s,
+        usable,
+        up_arcs,
+        down_arcs,
+        triangles,
+        directions_s,
+    };
+    eprintln!(
+        "hierarchy: {} arcs ({} transitions as {} pairs, {} fill) in {contract_s:.1} s: alpha {:.3}, tree depth {} (mean {:.0})",
+        m.arcs,
+        m.transitions,
+        m.original,
+        m.arcs - m.original,
+        m.arcs as f64 / m.states as f64,
+        depth.0,
+        depth.1
+    );
+    Ok((h, m))
+}
+
+fn report(m: &Measured) -> serde_json::Value {
+    json!({
+        "states": m.states,
+        "transitions": m.transitions,
+        "transition_pairs": m.original,
+        "arcs": m.arcs,
+        "fill": m.arcs - m.original,
+        "alpha": m.arcs as f64 / m.states as f64,
+        "tree_depth": {"max": m.depth.0, "mean": m.depth.1},
+        "max_up_degree": m.max_up,
+        "roots": m.roots,
+        "order_s": m.order_s,
+        "contract_s": m.contract_s,
+        // The design's formula: rank, up and down CSRs, parent.
+        "bytes_16s_12a": 16 * m.states as u64 + 12 * m.arcs as u64,
+        // Arcs that can carry a path one way or both, for some metric.
+        "directed": {
+            "arcs": m.usable,
+            "alpha": m.usable as f64 / m.states as f64,
+            "up": m.up_arcs,
+            "down": m.down_arcs,
+            "seconds": m.directions_s,
+        },
+        "lower_triangles": m.triangles,
+    })
+}
+
+/// Milestone 1's measurement: the turn-expanded hierarchy (every direction
+/// a state, the via clones, every mode's transitions), measured and never
+/// written.
+fn expanded(a: Args) -> Result<()> {
+    let t0 = Instant::now();
+    let lift = Lift::parse(&a.lift).context("--lift is stretch or junction")?;
+    anyhow::ensure!(a.customize.is_empty(), "--customize customizes the junction hierarchy: drop --expanded");
+    let p = OrderParams {
+        lift,
+        leaf: a.leaf,
+        balance: a.balance,
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(a.threads.unwrap_or(0)).build()?;
+    let g = graph::load(&a.graph)?;
+    let t = Instant::now();
+    let u = Union::from_graph(&g)?;
+    let u = match &a.within {
+        None => u,
+        Some(b) => {
+            let b: Vec<f64> = b
+                .split(',')
+                .map(|x| x.trim().parse())
+                .collect::<Result<_, _>>()
+                .context("--within is west,south,east,north")?;
+            anyhow::ensure!(b.len() == 4, "--within is west,south,east,north");
+            let bbox = [0, 1, 2, 3].map(|i| (b[i] * 1e7).round() as i32);
+            u.within(bbox)
+        }
+    };
+    let union_s = t.elapsed().as_secs_f64();
+    // Junction degrees: the transitions grow as their squares.
+    let (mut d1, mut d2, mut d3, mut sum, mut squares) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for v in 0..u.n_junctions() as u32 {
+        let d = u.out_arcs(v).len() as u64;
+        match d {
+            1 => d1 += 1,
+            2 => d2 += 1,
+            0 => {}
+            _ => d3 += 1,
+        }
+        sum += d;
+        squares += d * d;
+    }
+    eprintln!(
+        "hierarchy: {} junctions ({d1} of degree 1, {d2} of 2, {d3} of 3 or more), {} stretches, {} states ({} bike and {} car clones), {} transitions, in {union_s:.1} s",
+        u.n_junctions(),
+        u.n_stretches(),
+        u.n_states(),
+        u.bike_clones,
+        u.clone_of.len() - u.bike_clones,
+        u.n_transitions()
+    );
+    let (h, m) = measure(&u, &p, &pool)?;
+    // The same junction order on the junction graph without turns: a
+    // calibration of the dissection. Only the junction lift has one.
+    let node_based = if lift == Lift::Junction {
+        let mut by_rank = vec![0u32; h.n_states()];
+        for (x, &r) in h.rank.iter().enumerate() {
+            by_rank[r as usize] = x as u32;
+        }
+        let nb = hierarchy::junction_hierarchy(&u.junctions(), &hierarchy::junctions_of_states(&u, &by_rank))?;
+        let node_based = json!({
+            "junctions": nb.n_states(),
+            "stretch_pairs": nb.original_arcs,
+            "arcs": nb.n_arcs(),
+            "arcs_per_junction": nb.n_arcs() as f64 / nb.n_states() as f64,
+            "tree_depth": nb.depth().0,
+        });
+        eprintln!("hierarchy: node-based on the same junction order: {node_based}");
+        node_based
+    } else {
+        serde_json::Value::Null
+    };
+    drop(h);
+    let peak_main = peak_rss();
+    let mut summary = json!({
+        "graph": a.graph.display().to_string(),
+        "junctions": u.n_junctions(),
+        "stretches": u.n_stretches(),
+        "degree": {"1": d1, "2": d2, "3+": d3, "mean": sum as f64 / u.n_junctions() as f64, "weighted_mean": squares as f64 / sum as f64},
+        "clones": {"bike": u.bike_clones, "car": u.clone_of.len() - u.bike_clones},
+        "order": p.meta(),
+        "threads": pool.current_num_threads(),
+        "within": a.within,
+        "hierarchy": report(&m),
+        "node_based": node_based,
+        "seconds": {"union": union_s, "order": m.order_s, "contract": m.contract_s},
+        "peak_rss_bytes": peak_main,
+    });
+    if a.collapse {
+        let t = Instant::now();
+        let c = u.collapsed()?;
+        eprintln!(
+            "hierarchy, degree-2 chains collapsed: {} junctions, {} stretches, {} states, in {:.1} s",
+            c.n_junctions(),
+            c.n_stretches(),
+            c.n_states(),
+            t.elapsed().as_secs_f64()
+        );
+        let (_, cm) = measure(&c, &p, &pool)?;
+        let before = 16 * m.states as u64 + 12 * m.arcs as u64;
+        let after = 16 * cm.states as u64 + 12 * cm.arcs as u64;
+        summary["collapsed"] = json!({
+            "junctions": c.n_junctions(),
+            "stretches": c.n_stretches(),
+            "hierarchy": report(&cm),
+            "saves": {
+                "states": 1.0 - cm.states as f64 / m.states as f64,
+                "arcs": 1.0 - cm.arcs as f64 / m.arcs as f64,
+                "bytes": 1.0 - after as f64 / before as f64,
+            },
+        });
+    }
+    summary["seconds"]["total"] = json!(t0.elapsed().as_secs_f64());
+    summary["peak_rss_bytes_with_collapse"] = json!(peak_rss());
+    println!("{summary}");
+    Ok(())
+}

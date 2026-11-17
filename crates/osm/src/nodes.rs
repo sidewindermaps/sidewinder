@@ -1,0 +1,139 @@
+//! Where the nodes a reader wants are, by id: a bit per node id, a count
+//! per 512 bits, and their locations in id order (0 for none yet; a
+//! location is stored with its longitude offset by 2^31, so it's never 0).
+//!
+//! The usual pass: [`Nodes::new`] for the extract's highest node id, then
+//! [`Nodes::want`] for each node the ways and relations use (from any
+//! thread), [`Nodes::seal`], then [`Nodes::put`] from the node blocks on
+//! every core, and [`Nodes::get`]. Memory is a bit per possible id plus 8
+//! bytes per wanted node; pages are only taken as they're written.
+
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub struct Nodes {
+    bits: Vec<AtomicU64>,
+    rank: Vec<u64>,
+    locs: Vec<AtomicU64>,
+}
+
+/// Zeroed atomics, from calloc: pages are only taken as they're written.
+fn zeroed_atomics(n: usize) -> Vec<AtomicU64> {
+    let v = std::mem::ManuallyDrop::new(vec![0u64; n]);
+    // SAFETY: AtomicU64 has the size, alignment and bit validity of u64;
+    // the allocation is handed over whole, with its length and capacity.
+    unsafe { Vec::from_raw_parts(v.as_ptr() as *mut AtomicU64, v.len(), v.capacity()) }
+}
+
+fn pack(lon: i32, lat: i32) -> u64 {
+    ((i64::from(lon) + (1i64 << 31)) as u64) << 32 | u64::from(lat as u32)
+}
+
+fn unpack(v: u64) -> [i32; 2] {
+    [((v >> 32) as i64 - (1i64 << 31)) as i32, v as u32 as i32]
+}
+
+impl Nodes {
+    pub fn new(max_id: i64) -> Nodes {
+        Nodes {
+            bits: zeroed_atomics((max_id.max(0) as usize >> 6) + 1),
+            rank: Vec::new(),
+            locs: Vec::new(),
+        }
+    }
+
+    /// Marks a node as wanted; ids past `new`'s and below 0 are ignored.
+    pub fn want(&self, id: i64) {
+        if id >= 0 && ((id as usize) >> 6) < self.bits.len() {
+            self.bits[id as usize >> 6].fetch_or(1 << (id & 63), Ordering::Relaxed);
+        }
+    }
+
+    /// Ends the wanting: counts the wanted nodes and makes room for them.
+    pub fn seal(&mut self) {
+        let mut rank = Vec::with_capacity(self.bits.len() / 8 + 1);
+        let mut n = 0u64;
+        for (i, w) in self.bits.iter().enumerate() {
+            if i % 8 == 0 {
+                rank.push(n);
+            }
+            n += u64::from(w.load(Ordering::Relaxed).count_ones());
+        }
+        self.rank = rank;
+        self.locs = zeroed_atomics(n as usize);
+    }
+
+    #[inline]
+    fn index(&self, id: i64) -> Option<usize> {
+        if id < 0 {
+            return None;
+        }
+        let w = id as usize >> 6;
+        let word = self.bits.get(w)?.load(Ordering::Relaxed);
+        let bit = 1u64 << (id & 63);
+        if word & bit == 0 {
+            return None;
+        }
+        let mut r = self.rank[w / 8];
+        for b in &self.bits[(w / 8) * 8..w] {
+            r += u64::from(b.load(Ordering::Relaxed).count_ones());
+        }
+        r += u64::from((word & (bit - 1)).count_ones());
+        Some(r as usize)
+    }
+
+    /// A wanted node's location (1e-7 degrees); others are ignored.
+    pub fn put(&self, id: i64, lon: i32, lat: i32) {
+        if let Some(i) = self.index(id) {
+            self.locs[i].store(pack(lon, lat), Ordering::Relaxed);
+        }
+    }
+
+    /// A wanted node's location, once put: [lon, lat] in 1e-7 degrees.
+    pub fn get(&self, id: i64) -> Option<[i32; 2]> {
+        let v = self.locs[self.index(id)?].load(Ordering::Relaxed);
+        (v != 0).then(|| unpack(v))
+    }
+
+    /// How many nodes are wanted (0 until sealed).
+    pub fn wanted(&self) -> usize {
+        self.locs.len()
+    }
+
+    /// How many wanted nodes have their location.
+    pub fn found(&self) -> usize {
+        self.locs.par_iter().filter(|v| v.load(Ordering::Relaxed) != 0).count()
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        (self.bits.len() + self.rank.len() + self.locs.len()) * 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wanted_nodes_keep_their_places_and_others_have_none() {
+        let mut n = Nodes::new(1000);
+        for id in [3, 64, 511, 512, 999] {
+            n.want(id);
+        }
+        n.want(-1);
+        n.want(5000);
+        n.seal();
+        n.put(3, -1_800_000_000, 900_000_000);
+        n.put(512, 0, 0);
+        n.put(999, 123, -456);
+        n.put(4, 1, 1);
+        assert_eq!(n.get(3), Some([-1_800_000_000, 900_000_000]));
+        assert_eq!(n.get(512), Some([0, 0]), "0, 0 is a place, not none");
+        assert_eq!(n.get(999), Some([123, -456]));
+        assert_eq!(n.get(64), None, "wanted, never put");
+        assert_eq!(n.get(4), None, "put, never wanted");
+        assert_eq!(n.get(-1), None);
+        assert_eq!(n.get(5000), None);
+        assert_eq!((n.wanted(), n.found()), (5, 3));
+    }
+}

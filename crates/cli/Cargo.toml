@@ -1,0 +1,28 @@
+[package]
+name = "sidewinder"
+description = "The sidewinder command: build graphs, serve routes, run the bench"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sidewinder_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sidewinder"
+path = "src/main.rs"
+
+[dependencies]
+sidewinder-core.workspace = true
+sidewinder-build.workspace = true
+sidewinder-server.workspace = true
+sidewinder-transit.workspace = true
+rayon.workspace = true
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tokio.workspace = true

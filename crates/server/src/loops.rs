@@ -1,0 +1,269 @@
+use super::*;
+use crate::admission::run;
+use axum::extract::State;
+use serde::Deserialize;
+use sidewinder_core::loops::{self, Target};
+use sidewinder_core::search::{Search, SearchControl};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopBody {
+    pub from: Vec<f64>,
+    #[serde(default)]
+    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    pub sides: Option<bool>,
+    pub distance: Option<f64>,
+    /// Target seconds at the route's own speeds.
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub seed: i64,
+    #[serde(default)]
+    pub avoid: Avoid,
+    #[serde(skip)]
+    pub street: Option<sidewinder_core::preferences::Resolved>,
+}
+
+street_request! { LoopBody => Loop }
+
+impl LoopBody {
+    fn target(&self) -> Result<Target, Problem> {
+        let mode = self.street().mode;
+        let foot = mode == "walk";
+        match (self.distance, self.duration) {
+            (Some(m), None) if m.is_finite() && m > 0.0 => {
+                let (min, max) = if foot { (500.0, 30_000.0) } else { (1000.0, 100_000.0) };
+                if m > max {
+                    return Err(Problem::new(400, "too_far", too_far(mode)));
+                }
+                if m < min {
+                    return Err(Problem::bad(format!("A loop needs at least {min} metres.")));
+                }
+                Ok(Target::Distance(m))
+            }
+            (None, Some(s)) if s.is_finite() && s > 0.0 => {
+                let min = if foot { 360.0 } else { 300.0 };
+                if s > 21_600.0 {
+                    return Err(Problem::new(400, "too_far", "A loop can take up to six hours."));
+                }
+                if s < min {
+                    return Err(Problem::bad(format!("A loop needs at least {min} seconds.")));
+                }
+                Ok(Target::Time(s))
+            }
+            _ => Err(Problem::bad("Give a loop one positive distance in metres or duration in seconds.")),
+        }
+    }
+}
+
+impl App {
+    pub fn loop_route(&self, body: &LoopBody) -> Result<Value, Problem> {
+        self.loop_controlled(body, &SearchControl::request())
+    }
+
+    pub(super) fn loop_controlled(&self, body: &LoopBody, control: &SearchControl) -> Result<Value, Problem> {
+        let started = Instant::now();
+        let start = point(&body.from)?;
+        let mut p = body.street().params.clone();
+        if body.sides == Some(true) && !p.foot {
+            return Err(Problem::bad("Sides is a walking setting."));
+        }
+        if let Some(sides) = body.sides {
+            p.sides = sides;
+        }
+        let target = body.target()?;
+        let maps = self.plan(&[start, start])?;
+        let map = maps[0];
+        let resolved = body.avoid.resolve(map, &p);
+        let m = resolved.metric.clone();
+        let start = map.snap(&m, start)?;
+        let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(map.g));
+        search.control = control.clone();
+        let result = loops::plan(map.g, &m, &map.snapper, &mut search, &start, target, body.seed);
+        map.return_search(search);
+        if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(stopped(SearchStopped::Cancelled));
+        }
+        let route = result
+            .map_err(stopped)?
+            .ok_or_else(|| Problem::new(422, "no_route", "Couldn't find a loop that length here. Try another length or start."))?;
+        let mut out = shape(map.g, &m, std::slice::from_ref(&route), &map.crossings);
+        out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
+        out["meta"] = self.meta(started, Some(route.settled), &maps);
+        body.avoid.respond(&mut out, &[(&resolved, Some(&route))], true);
+        out["loop"] =
+            json!({"target": match target { Target::Distance(m) => json!({"distance": m}), Target::Time(s) => json!({"duration": s}) }, "seed": body.seed});
+        Ok(out)
+    }
+}
+
+pub(super) async fn handler(
+    State(app): State<Arc<App>>,
+    axum::Extension(grant): axum::Extension<crate::gates::Grant>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let body: LoopBody = match crate::read_gated(&app, &grant, body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let street = body.street().clone();
+    let what = street::log_line("loop", &street, 1);
+    run(app, what, move |app, control| {
+        app.loop_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
+    use tower::ServiceExt;
+
+    fn app() -> Arc<App> {
+        static G: OnceLock<&'static Graph> = OnceLock::new();
+        let g = G.get_or_init(|| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower-grove.osm.pbf");
+            let ex = sidewinder_build::osm::Extract::read(&path, &std::env::temp_dir()).unwrap();
+            Box::leak(Box::new(sidewinder_build::build(ex, None).unwrap().0))
+        });
+        Arc::new(App::new(g))
+    }
+    fn body(value: Value) -> LoopBody {
+        crate::street::read(value).unwrap()
+    }
+    fn request() -> Value {
+        json!({"from":[-90.2555,38.6075],"distance":2000})
+    }
+
+    #[tokio::test]
+    async fn endpoint_returns_one_closed_route_and_is_deterministic() {
+        let app = app();
+        for mode in ["bike", "walk"] {
+            let mut value = request();
+            value["mode"] = json!(mode);
+            let req = Request::post("/v1/loop")
+                .header("content-type", "application/json")
+                .body(Body::from(value.to_string()))
+                .unwrap();
+            let response = router(app.clone()).oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let mut a: Value = serde_json::from_slice(&bytes).unwrap();
+            let mut b = app.loop_route(&body(value.clone())).unwrap();
+            a["meta"]["ms"] = json!(0);
+            b["meta"]["ms"] = json!(0);
+            // The HTTP answer adds the profile it was routed on.
+            assert!(a.as_object_mut().unwrap().remove("profile").is_some());
+            assert_eq!(a, b);
+            assert_eq!(a["loop"], json!({"target":{"distance":2000.0},"seed":0}));
+            let coords = a["geometry"]["coordinates"].as_array().unwrap();
+            assert_eq!(coords.first(), coords.last());
+            assert!((1700.0..=2300.0).contains(&a["distance"].as_f64().unwrap()));
+            for key in ["duration", "ascent", "descent", "steps", "classes", "infra", "crossings", "meta"] {
+                assert!(!a[key].is_null(), "{key}");
+            }
+            assert!(
+                a["steps"].as_array().unwrap().iter().all(|s| s["maneuver"] != "waypoint"),
+                "artificial anchors aren't stops"
+            );
+            let p = app.builtin(mode, "explore");
+            let map = &app.maps[0];
+            let m = map.metric(&p);
+            let start = map.snap(&m, [-90.2555, 38.6075]).unwrap();
+            let r = loops::plan(map.g, &m, &map.snapper, &mut Search::new(map.g), &start, Target::Distance(2000.0), 0)
+                .unwrap()
+                .unwrap();
+            assert!(loops::reuse(map.g, &r, &start) <= 0.15);
+            let mut timed = value;
+            timed.as_object_mut().unwrap().remove("distance");
+            timed["duration"] = json!(r.time);
+            let timed = app.loop_route(&body(timed)).unwrap();
+            assert!((timed["duration"].as_f64().unwrap() / r.time - 1.0).abs() <= 0.151);
+        }
+    }
+
+    #[test]
+    fn validates_targets_mode_profile_rider_and_coverage() {
+        let app = app();
+        let cases = [
+            (json!({"distance":null}), "bad_request"),
+            (json!({"distance":-1}), "bad_request"),
+            (json!({"distance":0}), "bad_request"),
+            (json!({"distance":999}), "bad_request"),
+            (json!({"distance":100001}), "too_far"),
+            (json!({"mode":"walk","distance":30001}), "too_far"),
+            (json!({"mode":"walk","distance":499}), "bad_request"),
+            (json!({"duration":1000}), "bad_request"),
+            (json!({"distance":null,"duration":0}), "bad_request"),
+            (json!({"distance":null,"duration":21601}), "too_far"),
+            (json!({"distance":null,"duration":299}), "bad_request"),
+            (json!({"mode":"car"}), "bad_request"),
+            (json!({"profile":"scofflaw"}), "bad_request"),
+            (json!({"profile":"scenic"}), "bad_request"),
+            (json!({"preferences": {"hills": 9}}), "bad_request"),
+            (json!({"from":[181,0]}), "bad_request"),
+            (json!({"from":[0]}), "bad_request"),
+            (json!({"from":[0,0]}), "off_map"),
+            (json!({"from":[-90.29,38.69]}), "not_near"),
+            (json!({"distance":100000}), "no_route"),
+        ];
+        for (changes, code) in cases {
+            let mut value = request();
+            value.as_object_mut().unwrap().extend(changes.as_object().unwrap().clone());
+            assert_eq!(crate::street::read::<LoopBody>(value).and_then(|b| app.loop_route(&b)).unwrap_err().code, code);
+        }
+        for (mode, distance) in [("bike", 1000), ("bike", 100000), ("walk", 500), ("walk", 30000)] {
+            let b = body(json!({"from":[0,0],"mode":mode,"distance":distance}));
+            assert!(b.target().is_ok());
+        }
+        assert_eq!(
+            app.loop_route(&body(json!({"from":[-90.29,38.69],"distance":2000}))).unwrap_err().code,
+            "not_near"
+        );
+        assert_eq!(
+            app.loop_route(&body(json!({"from":[-90.2555,38.6075],"distance":100000}))).unwrap_err().code,
+            "no_route"
+        );
+        let mut b = body(request());
+        b.distance = Some(f64::NAN);
+        assert!(b.target().is_err());
+        b.distance = Some(f64::INFINITY);
+        assert!(b.target().is_err());
+        assert!(serde_json::from_value::<LoopBody>(json!({"from":[0,0],"distance":2000,"seed":0.5})).is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_json_method_and_body_limits_match_route() {
+        let base = app();
+        let app = Arc::new(App::new(base.maps[0].g).with_keys(vec!["test".into()]));
+        for (method, auth, payload, status, code) in [
+            ("POST", false, request().to_string(), 401, "unauthorized"),
+            ("GET", true, String::new(), 405, "method_not_allowed"),
+            ("POST", true, "{".into(), 400, "bad_request"),
+            ("POST", true, " ".repeat((1 << 20) + 1), 413, "too_large"),
+        ] {
+            let mut req = Request::builder().method(method).uri("/v1/loop").header("content-type", "application/json");
+            if auth {
+                req = req.header("authorization", "Bearer test");
+            }
+            let r = router(app.clone()).oneshot(req.body(Body::from(payload)).unwrap()).await.unwrap();
+            assert_eq!(r.status().as_u16(), status);
+            let bytes = to_bytes(r.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["code"], code);
+        }
+    }
+
+    #[test]
+    fn controlled_endpoint_does_not_hide_cancellation_or_work_limit() {
+        let app = app();
+        let body = body(request());
+        let control = SearchControl {
+            max_settled: 0,
+            ..SearchControl::default()
+        };
+        assert_eq!(app.loop_controlled(&body, &control).unwrap_err().code, "search_exhausted");
+        control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(app.loop_controlled(&body, &control).unwrap_err().code, "cancelled");
+    }
+}

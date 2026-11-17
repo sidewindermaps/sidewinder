@@ -1,0 +1,202 @@
+//! A found route, put together: its line, the stretches it rides, and the
+//! facts each stretch carries (street, class, posted speed, lanes, how busy).
+
+use crate::cost::Metric;
+use crate::geo::{haversine, to_deg};
+use crate::graph::Graph;
+use crate::search::{Found, Snap};
+
+/// One stretch of the route, in the direction travelled. The first and last
+/// may be partial: they start or end at the snapped points.
+#[derive(Clone)]
+pub struct Piece {
+    pub de: u32,
+    pub pts: Vec<[f64; 2]>,
+    /// Elevation at each point, metres (NaN where unknown).
+    pub ele: Vec<f32>,
+    pub len: f64,
+    pub secs: f64,
+    pub tail_real: bool,
+    pub head_real: bool,
+}
+
+#[derive(Clone)]
+pub struct Route {
+    pub pieces: Vec<Piece>,
+    /// Chosen travel-relative sidewalk sides, empty on direction-only routes.
+    pub sides: Vec<u8>,
+    /// Where each piece starts in `coords`.
+    pub piece_first: Vec<usize>,
+    pub coords: Vec<[f64; 2]>,
+    /// Elevation at each coordinate, metres (NaN where unknown).
+    pub ele: Vec<f32>,
+    pub distance: f64,
+    pub time: f64,
+    pub weight: f32,
+    pub ascent: f64,
+    pub descent: f64,
+    pub settled: usize,
+}
+
+fn edge_pts(g: &Graph, e: u32) -> Vec<[f64; 3]> {
+    let ele = g.edge_ele(e as usize);
+    g.edge_points(e as usize)
+        .iter()
+        .zip(ele)
+        .map(|(p, z)| [to_deg(p[0]), to_deg(p[1]), z as f64])
+        .collect()
+}
+
+fn line_len(pts: &[[f64; 2]]) -> f64 {
+    pts.windows(2).map(|w| haversine(w[0], w[1])).sum()
+}
+
+/// A snapped point with its elevation, between its segment's ends.
+fn at_snap(pts: &[[f64; 3]], s: &Snap) -> [f64; 3] {
+    let i = (s.seg as usize).min(pts.len() - 2);
+    let (a, b) = (pts[i], pts[i + 1]);
+    let whole = haversine([a[0], a[1]], [b[0], b[1]]);
+    let t = if whole > 0.0 {
+        (haversine([a[0], a[1]], s.point) / whole).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [s.point[0], s.point[1], a[2] + (b[2] - a[2]) * t]
+}
+
+/// The part of a direction between the snapped points at its cut ends (all
+/// of it where there's no cut), in the order travelled, with elevations.
+fn partial(g: &Graph, de: u32, from: Option<&Snap>, to: Option<&Snap>) -> (Vec<[f64; 2]>, Vec<f32>) {
+    let pts = edge_pts(g, de >> 1);
+    let n = pts.len();
+    let forward = de & 1 == 0;
+    // Cut in edge order, then reverse for a backward direction.
+    let (start, end) = if forward { (from, to) } else { (to, from) };
+    let mut out: Vec<[f64; 3]> = Vec::with_capacity(n + 2);
+    match start {
+        Some(s) => {
+            out.push(at_snap(&pts, s));
+            out.extend_from_slice(&pts[(s.seg as usize + 1).min(n)..]);
+        }
+        None => out.extend_from_slice(&pts),
+    }
+    if let Some(e) = end {
+        // Keep the points up to and including the end segment's first.
+        let keep = match start {
+            Some(s) => (e.seg as usize + 1).saturating_sub(s.seg as usize + 1) + 1,
+            None => e.seg as usize + 1,
+        };
+        out.truncate(keep.min(out.len()));
+        out.push(at_snap(&pts, e));
+    }
+    if !forward {
+        out.reverse();
+    }
+    out.dedup_by(|a, b| a[0] == b[0] && a[1] == b[1]);
+    if out.len() < 2 {
+        let p = out.first().copied().unwrap_or(pts[0]);
+        out = vec![p, p];
+    }
+    (out.iter().map(|p| [p[0], p[1]]).collect(), out.iter().map(|p| p[2] as f32).collect())
+}
+
+/// Metres climbed and descended along a profile, ignoring wiggles under a metre.
+pub fn climbing(ele: &[f32]) -> (f64, f64) {
+    let (mut up, mut down) = (0.0f64, 0.0f64);
+    let mut anchor: Option<f32> = None;
+    for &z in ele.iter().filter(|z| z.is_finite()) {
+        match anchor {
+            None => anchor = Some(z),
+            Some(a) if (z - a).abs() >= 1.0 => {
+                if z > a {
+                    up += (z - a) as f64
+                } else {
+                    down += (a - z) as f64
+                }
+                anchor = Some(z);
+            }
+            _ => {}
+        }
+    }
+    (up, down)
+}
+
+pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> Route {
+    let n = found.des.len();
+    let mut pieces = Vec::with_capacity(n);
+    for (i, &de) in found.des.iter().enumerate() {
+        let first = i == 0;
+        let last = i == n - 1;
+        let (pts, ele) = partial(g, de, first.then_some(src), last.then_some(dst));
+        let full = g.edge_len[(de >> 1) as usize] as f64;
+        let len = if first || last { line_len(&pts) } else { full };
+        let secs = m.seconds(de) as f64 * if full > 0.0 { len / full } else { 0.0 };
+        pieces.push(Piece {
+            de,
+            pts,
+            ele,
+            len,
+            secs,
+            tail_real: !first,
+            head_real: !last,
+        });
+    }
+    let mut coords: Vec<[f64; 2]> = Vec::new();
+    let mut ele: Vec<f32> = Vec::new();
+    let mut piece_first = Vec::with_capacity(n);
+    for p in &pieces {
+        if coords.is_empty() {
+            piece_first.push(0);
+            coords.extend_from_slice(&p.pts);
+            ele.extend_from_slice(&p.ele);
+        } else {
+            piece_first.push(coords.len() - 1);
+            coords.extend_from_slice(&p.pts[1..]);
+            ele.extend_from_slice(&p.ele[1..]);
+        }
+    }
+    let distance = pieces.iter().map(|p| p.len).sum();
+    let mut time: f64 = pieces.iter().map(|p| p.secs).sum();
+    if m.is_car() {
+        // A drive's time includes its turns and its waits at lights and
+        // signs: time a driver spends, not a preference.
+        time += found.des.windows(2).map(|w| f64::from(m.car_turn_seconds(w[0], w[1]))).sum::<f64>();
+        for (i, w) in found.des.windows(2).enumerate() {
+            pieces[i + 1].secs += f64::from(m.car_turn_seconds(w[0], w[1]));
+        }
+    }
+    let (ascent, descent) = climbing(&ele);
+    Route {
+        sides: found.sides.clone(),
+        pieces,
+        piece_first,
+        coords,
+        ele,
+        distance,
+        time,
+        weight: found.weight,
+        ascent,
+        descent,
+        settled: found.settled,
+    }
+}
+
+/// GraphHopper-style details: [from, to, value] over coordinate indices,
+/// merged where the value doesn't change.
+pub fn details<T: PartialEq + Clone>(r: &Route, value: impl Fn(&Piece) -> T) -> Vec<(usize, usize, T)> {
+    let mut out: Vec<(usize, usize, T)> = Vec::new();
+    for (i, p) in r.pieces.iter().enumerate() {
+        let a = r.piece_first[i];
+        let b = a + p.pts.len() - 1;
+        let v = value(p);
+        if let Some(last) = out.last_mut()
+            && last.2 == v
+            && last.1 == a
+        {
+            last.1 = b;
+            continue;
+        }
+        out.push((a, b, v));
+    }
+    out
+}

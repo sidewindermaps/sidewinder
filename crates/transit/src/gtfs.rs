@@ -1,0 +1,554 @@
+//! A GTFS feed read from its zip into plain tables, one feed at a time.
+//! `stop_times.txt` and `shapes.txt` are streamed from the zip, never held as
+//! text; the rest is small. Quirks seen in the pilot's feeds (docs/TRANSIT.md,
+//! "Feed quirks") are handled here or counted in `warnings`.
+
+use anyhow::{Context, Result, bail};
+use chrono::{Datelike, NaiveDate};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+
+pub struct Agency {
+    pub id: String,
+    pub name: String,
+    pub tz: chrono_tz::Tz,
+}
+
+pub struct Stop {
+    pub id: String,
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+    /// 0 a stop or platform, 1 a station, 2 an entrance, 3 a node, 4 a boarding area.
+    pub location_type: u8,
+    pub wheelchair: u8,
+    pub parent: String,
+    pub tz: Option<chrono_tz::Tz>,
+}
+
+pub struct Route {
+    pub id: String,
+    pub agency: u32,
+    pub short: String,
+    pub long: String,
+    pub rtype: u16,
+    pub color: String,
+    pub text_color: String,
+}
+
+pub struct Trip {
+    pub id: String,
+    pub route: u32,
+    pub service: u32,
+    pub headsign: String,
+    /// GTFS bikes_allowed: 0 unknown, 1 yes, 2 no.
+    pub bikes: u8,
+    pub wheelchair: u8,
+    /// Interned block id; 0 for none.
+    pub block: u32,
+    /// Interned shape id; 0 for none.
+    pub shape: u32,
+}
+
+/// One row of stop_times, before grouping by trip.
+#[derive(Clone, Copy)]
+pub struct StopTime {
+    pub trip: u32,
+    pub seq: u32,
+    pub stop: u32,
+    /// Seconds after noon minus 12 h of the service day; -1 when empty.
+    pub arr: i32,
+    pub dep: i32,
+    /// Interned stop headsign; 0 is "".
+    pub headsign: u32,
+    pub pickup: u8,
+    pub drop: u8,
+}
+
+/// A row of transfers.txt, by index into this feed's stops, trips and routes.
+#[derive(Clone, Copy, Debug)]
+pub struct Transfer {
+    pub from_stop: Option<u32>,
+    pub to_stop: Option<u32>,
+    pub from_trip: Option<u32>,
+    pub to_trip: Option<u32>,
+    pub from_route: Option<u32>,
+    pub to_route: Option<u32>,
+    pub kind: u8,
+    pub min: Option<u32>,
+}
+
+pub struct Frequency {
+    pub trip: u32,
+    pub start: i32,
+    pub end: i32,
+    pub headway: i32,
+    pub exact: bool,
+}
+
+pub struct Feed {
+    pub id: String,
+    pub agencies: Vec<Agency>,
+    pub stops: Vec<Stop>,
+    pub stop_index: HashMap<String, u32>,
+    pub routes: Vec<Route>,
+    pub trips: Vec<Trip>,
+    /// Service id -> the local dates it runs, within the window asked for.
+    pub services: Vec<Vec<NaiveDate>>,
+    /// Sorted by trip, then sequence.
+    pub stop_times: Vec<StopTime>,
+    pub headsigns: Vec<String>,
+    pub blocks: Vec<String>,
+    pub shape_ids: Vec<String>,
+    pub transfers: Vec<Transfer>,
+    pub frequencies: Vec<Frequency>,
+    /// The feed's own last service date (before clipping), for "valid until".
+    pub last_date: Option<NaiveDate>,
+    pub first_date: Option<NaiveDate>,
+    /// Counts of quirks met: name -> how many.
+    pub warnings: std::collections::BTreeMap<String, usize>,
+}
+
+impl Feed {
+    pub fn warn(&mut self, what: &str, n: usize) {
+        if n > 0 {
+            *self.warnings.entry(what.to_string()).or_default() += n;
+        }
+    }
+
+    pub fn agency_of_route(&self, route: u32) -> &Agency {
+        &self.agencies[self.routes[route as usize].agency as usize]
+    }
+}
+
+/// Columns of a table by name: headers trimmed of spaces and a byte-order mark
+/// (Metra writes `agency_id, agency_name, ...`).
+struct Columns(HashMap<String, usize>);
+
+impl Columns {
+    fn of(headers: &csv::ByteRecord) -> Columns {
+        Columns(
+            headers
+                .iter()
+                .enumerate()
+                .map(|(i, h)| (String::from_utf8_lossy(h).trim_start_matches('\u{feff}').trim().to_string(), i))
+                .collect(),
+        )
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        self.0.get(name).copied()
+    }
+}
+
+/// A field, trimmed (Metra pads values after commas too), decoded tolerantly:
+/// a feed that isn't UTF-8 (Pace's licence file is Windows-1252) gets
+/// replacement characters, not an error.
+fn field(r: &csv::ByteRecord, c: Option<usize>) -> std::borrow::Cow<'_, str> {
+    let bytes = c.and_then(|c| r.get(c)).unwrap_or(b"");
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s.trim()),
+        Err(_) => std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).trim().to_string()),
+    }
+}
+
+/// GTFS H:MM:SS, hours past 24 allowed; -1 when empty or unreadable.
+pub fn seconds(t: &str) -> i32 {
+    let mut it = t.trim().split(':');
+    let (Some(h), Some(m), Some(s)) = (it.next(), it.next(), it.next()) else {
+        return -1;
+    };
+    match (h.trim().parse::<i32>(), m.parse::<i32>(), s.parse::<i32>()) {
+        (Ok(h), Ok(m), Ok(s)) if (0..60).contains(&m) && (0..61).contains(&s) && h >= 0 => h * 3600 + m * 60 + s,
+        _ => -1,
+    }
+}
+
+fn date(s: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s.trim(), "%Y%m%d").ok()
+}
+
+fn reader<R: Read>(r: R) -> csv::Reader<R> {
+    csv::ReaderBuilder::new().flexible(true).has_headers(true).from_reader(r)
+}
+
+/// A feed: its zip, or a directory of its text files (the test fixtures).
+pub enum Archive {
+    Zip(zip::ZipArchive<std::fs::File>),
+    Dir(std::path::PathBuf),
+}
+
+impl Archive {
+    pub fn open(path: &Path) -> Result<Archive> {
+        if path.is_dir() {
+            return Ok(Archive::Dir(path.to_path_buf()));
+        }
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Ok(Archive::Zip(
+            zip::ZipArchive::new(file).with_context(|| format!("{} isn't a zip", path.display()))?,
+        ))
+    }
+
+    /// A file of the feed, streamed; None if it hasn't one.
+    fn file(&mut self, name: &str) -> Result<Option<Box<dyn Read + '_>>> {
+        match self {
+            Archive::Zip(z) => match z.by_name(name) {
+                Ok(e) => Ok(Some(Box::new(e))),
+                Err(zip::result::ZipError::FileNotFound) => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+            Archive::Dir(d) => match std::fs::File::open(d.join(name)) {
+                Ok(f) => Ok(Some(Box::new(std::io::BufReader::new(f)))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            },
+        }
+    }
+}
+
+/// Reads every row of a table with `each`, if the feed has it and it isn't excluded.
+fn table(z: &mut Archive, name: &str, exclude: &HashSet<String>, mut each: impl FnMut(&Columns, &csv::ByteRecord) -> Result<()>) -> Result<bool> {
+    if exclude.contains(name) {
+        return Ok(false);
+    }
+    let Some(entry) = z.file(name)? else { return Ok(false) };
+    let mut rows = reader(entry);
+    let cols = Columns::of(rows.byte_headers()?);
+    let mut r = csv::ByteRecord::new();
+    while rows.read_byte_record(&mut r).with_context(|| format!("reading {name}"))? {
+        each(&cols, &r)?;
+    }
+    Ok(true)
+}
+
+struct Interner {
+    strings: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl Interner {
+    fn new() -> Interner {
+        Interner {
+            strings: vec![String::new()],
+            index: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&i) = self.index.get(s) {
+            return i;
+        }
+        self.strings.push(s.to_string());
+        self.index.insert(s.to_string(), self.strings.len() as u32 - 1);
+        self.strings.len() as u32 - 1
+    }
+}
+
+/// What to read: the dates wanted (service dates outside are dropped), and
+/// the files the ledger leaves out.
+pub struct Options {
+    pub first: NaiveDate,
+    pub last: NaiveDate,
+    pub exclude: HashSet<String>,
+}
+
+pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
+    let mut z = Archive::open(path)?;
+    let ex = &opts.exclude;
+    let mut feed = Feed {
+        id: id.to_string(),
+        agencies: Vec::new(),
+        stops: Vec::new(),
+        stop_index: HashMap::new(),
+        routes: Vec::new(),
+        trips: Vec::new(),
+        services: Vec::new(),
+        stop_times: Vec::new(),
+        headsigns: Vec::new(),
+        blocks: Vec::new(),
+        shape_ids: Vec::new(),
+        transfers: Vec::new(),
+        frequencies: Vec::new(),
+        last_date: None,
+        first_date: None,
+        warnings: Default::default(),
+    };
+
+    let mut agency_index: HashMap<String, u32> = HashMap::new();
+    let mut agencies = Vec::new();
+    table(&mut z, "agency.txt", ex, |c, r| {
+        let tz = field(r, c.get("agency_timezone"));
+        let tz: chrono_tz::Tz = tz.parse().map_err(|_| anyhow::anyhow!("{id}: agency time zone {tz:?} isn't known"))?;
+        let aid = field(r, c.get("agency_id")).to_string();
+        agency_index.insert(aid.clone(), agencies.len() as u32);
+        agencies.push(Agency {
+            id: aid,
+            name: field(r, c.get("agency_name")).to_string(),
+            tz,
+        });
+        Ok(())
+    })?;
+    if agencies.is_empty() {
+        bail!("{id}: no agency.txt");
+    }
+    feed.agencies = agencies;
+
+    let mut stops = Vec::new();
+    let mut stop_index = HashMap::new();
+    let mut zero = 0;
+    table(&mut z, "stops.txt", ex, |c, r| {
+        let sid = field(r, c.get("stop_id")).to_string();
+        let lat: f64 = field(r, c.get("stop_lat")).parse().unwrap_or(0.0);
+        let lon: f64 = field(r, c.get("stop_lon")).parse().unwrap_or(0.0);
+        if lat.abs() < 1e-6 && lon.abs() < 1e-6 {
+            zero += 1;
+        }
+        stop_index.insert(sid.clone(), stops.len() as u32);
+        stops.push(Stop {
+            id: sid,
+            name: field(r, c.get("stop_name")).to_string(),
+            lat,
+            lon,
+            location_type: field(r, c.get("location_type")).parse().unwrap_or(0),
+            parent: field(r, c.get("parent_station")).to_string(),
+            tz: field(r, c.get("stop_timezone")).parse().ok(),
+            wheelchair: field(r, c.get("wheelchair_boarding")).parse::<u8>().unwrap_or(0).min(2),
+        });
+        Ok(())
+    })?;
+    feed.stops = stops;
+    feed.stop_index = stop_index;
+    feed.warn("stops at 0,0 (not boardable)", zero);
+
+    let mut route_index = HashMap::new();
+    let mut routes = Vec::new();
+    let single_agency = feed.agencies.len() == 1;
+    let mut unknown_agency = 0;
+    table(&mut z, "routes.txt", ex, |c, r| {
+        let aid = field(r, c.get("agency_id"));
+        let agency = match agency_index.get(aid.as_ref()) {
+            Some(&a) => a,
+            None if single_agency || aid.is_empty() => 0,
+            None => {
+                unknown_agency += 1;
+                0
+            }
+        };
+        let rid = field(r, c.get("route_id")).to_string();
+        route_index.insert(rid.clone(), routes.len() as u32);
+        routes.push(Route {
+            id: rid,
+            agency,
+            short: field(r, c.get("route_short_name")).to_string(),
+            long: field(r, c.get("route_long_name")).to_string(),
+            rtype: field(r, c.get("route_type")).parse().unwrap_or(3),
+            color: field(r, c.get("route_color")).to_string(),
+            text_color: field(r, c.get("route_text_color")).to_string(),
+        });
+        Ok(())
+    })?;
+    feed.routes = routes;
+    feed.warn("routes naming an unknown agency", unknown_agency);
+
+    // Services: calendar, then calendar_dates' additions and removals, kept
+    // within the window (a day either side, for the change to UTC).
+    let lo = opts.first.pred_opt().unwrap_or(opts.first);
+    let hi = opts.last.succ_opt().unwrap_or(opts.last);
+    let mut service_index: HashMap<String, u32> = HashMap::new();
+    let mut services: Vec<BTreeSet<NaiveDate>> = Vec::new();
+    let mut svc = |sid: &str, services: &mut Vec<BTreeSet<NaiveDate>>| -> u32 {
+        *service_index.entry(sid.to_string()).or_insert_with(|| {
+            services.push(Default::default());
+            services.len() as u32 - 1
+        })
+    };
+    let (mut first_date, mut last_date): (Option<NaiveDate>, Option<NaiveDate>) = (None, None);
+    let mut note = |d: NaiveDate| {
+        first_date = Some(first_date.map_or(d, |f| f.min(d)));
+        last_date = Some(last_date.map_or(d, |l| l.max(d)));
+    };
+    table(&mut z, "calendar.txt", ex, |c, r| {
+        let s = svc(&field(r, c.get("service_id")), &mut services) as usize;
+        let (Some(start), Some(end)) = (date(&field(r, c.get("start_date"))), date(&field(r, c.get("end_date")))) else {
+            return Ok(());
+        };
+        let days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map(|d| field(r, c.get(d)) == "1");
+        if days.iter().any(|&d| d) {
+            note(start);
+            note(end);
+        }
+        let mut d = start.max(lo);
+        while d <= end.min(hi) {
+            if days[d.weekday().num_days_from_monday() as usize] {
+                services[s].insert(d);
+            }
+            d = d.succ_opt().unwrap();
+        }
+        Ok(())
+    })?;
+    table(&mut z, "calendar_dates.txt", ex, |c, r| {
+        let s = svc(&field(r, c.get("service_id")), &mut services) as usize;
+        let Some(d) = date(&field(r, c.get("date"))) else { return Ok(()) };
+        match field(r, c.get("exception_type")).as_ref() {
+            "1" => {
+                note(d);
+                if (lo..=hi).contains(&d) {
+                    services[s].insert(d);
+                }
+            }
+            "2" => {
+                services[s].remove(&d);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    feed.first_date = first_date;
+    feed.last_date = last_date;
+
+    let mut trip_index = HashMap::new();
+    let mut trips = Vec::new();
+    let mut blocks = Interner::new();
+    let mut shapes = Interner::new();
+    let mut no_route = 0;
+    table(&mut z, "trips.txt", ex, |c, r| {
+        let Some(&route) = route_index.get(field(r, c.get("route_id")).as_ref()) else {
+            no_route += 1;
+            return Ok(());
+        };
+        let tid = field(r, c.get("trip_id")).to_string();
+        trip_index.insert(tid.clone(), trips.len() as u32);
+        trips.push(Trip {
+            id: tid,
+            route,
+            service: svc(&field(r, c.get("service_id")), &mut services),
+            headsign: field(r, c.get("trip_headsign")).to_string(),
+            bikes: field(r, c.get("bikes_allowed")).parse().unwrap_or(0),
+            wheelchair: field(r, c.get("wheelchair_accessible")).parse().unwrap_or(0),
+            block: blocks.get(&field(r, c.get("block_id"))),
+            shape: shapes.get(&field(r, c.get("shape_id"))),
+        });
+        Ok(())
+    })?;
+    feed.trips = trips;
+    feed.blocks = blocks.strings;
+    feed.shape_ids = shapes.strings;
+    feed.services = services.into_iter().map(|s| s.into_iter().collect()).collect();
+    feed.warn("trips naming an unknown route", no_route);
+
+    let mut headsigns = Interner::new();
+    let mut rows = Vec::new();
+    let mut unknown = 0;
+    let has_times = table(&mut z, "stop_times.txt", ex, |c, r| {
+        let (Some(&trip), Some(&stop)) = (
+            trip_index.get(field(r, c.get("trip_id")).as_ref()),
+            feed.stop_index.get(field(r, c.get("stop_id")).as_ref()),
+        ) else {
+            unknown += 1;
+            return Ok(());
+        };
+        rows.push(StopTime {
+            trip,
+            seq: field(r, c.get("stop_sequence")).parse().unwrap_or(0),
+            stop,
+            arr: seconds(&field(r, c.get("arrival_time"))),
+            dep: seconds(&field(r, c.get("departure_time"))),
+            headsign: headsigns.get(&field(r, c.get("stop_headsign"))),
+            pickup: field(r, c.get("pickup_type")).parse().unwrap_or(0),
+            drop: field(r, c.get("drop_off_type")).parse().unwrap_or(0),
+        });
+        Ok(())
+    })?;
+    if !has_times {
+        bail!("{id}: no stop_times.txt");
+    }
+    feed.warn("stop times naming an unknown trip or stop", unknown);
+    rows.sort_unstable_by_key(|r| (r.trip, r.seq));
+    let dupes = rows.windows(2).filter(|w| w[0].trip == w[1].trip && w[0].seq == w[1].seq).count();
+    feed.warn("duplicate stop sequence numbers", dupes);
+    feed.stop_times = rows;
+    feed.headsigns = headsigns.strings;
+
+    let mut transfers = Vec::new();
+    table(&mut z, "transfers.txt", ex, |c, r| {
+        let opt = |col: &str, index: &HashMap<String, u32>| -> Option<u32> {
+            let v = field(r, c.get(col));
+            if v.is_empty() { None } else { index.get(v.as_ref()).copied() }
+        };
+        transfers.push(Transfer {
+            from_stop: opt("from_stop_id", &feed.stop_index),
+            to_stop: opt("to_stop_id", &feed.stop_index),
+            from_trip: opt("from_trip_id", &trip_index),
+            to_trip: opt("to_trip_id", &trip_index),
+            from_route: opt("from_route_id", &route_index),
+            to_route: opt("to_route_id", &route_index),
+            kind: field(r, c.get("transfer_type")).parse().unwrap_or(0),
+            min: field(r, c.get("min_transfer_time")).parse().ok(),
+        });
+        Ok(())
+    })?;
+    feed.transfers = transfers;
+
+    let mut frequencies = Vec::new();
+    table(&mut z, "frequencies.txt", ex, |c, r| {
+        if let Some(&trip) = trip_index.get(field(r, c.get("trip_id")).as_ref()) {
+            let (start, end) = (seconds(&field(r, c.get("start_time"))), seconds(&field(r, c.get("end_time"))));
+            let headway: i32 = field(r, c.get("headway_secs")).parse().unwrap_or(0);
+            if start >= 0 && end > start && headway > 0 {
+                frequencies.push(Frequency {
+                    trip,
+                    start,
+                    end,
+                    headway,
+                    exact: field(r, c.get("exact_times")) == "1",
+                });
+            }
+        }
+        Ok(())
+    })?;
+    feed.frequencies = frequencies;
+    Ok(feed)
+}
+
+/// The points of the shapes asked for, in order: shape id -> [lon, lat] each.
+/// Streamed from shapes.txt, keeping only those wanted.
+pub fn shapes(path: &Path, wanted: &HashSet<&str>, exclude: &HashSet<String>) -> Result<HashMap<String, Vec<[f64; 2]>>> {
+    let mut z = Archive::open(path)?;
+    let mut rows: HashMap<String, Vec<(u32, [f64; 2])>> = HashMap::new();
+    table(&mut z, "shapes.txt", exclude, |c, r| {
+        let sid = field(r, c.get("shape_id"));
+        if !wanted.contains(sid.as_ref()) {
+            return Ok(());
+        }
+        let seq: u32 = field(r, c.get("shape_pt_sequence")).parse().unwrap_or(0);
+        let lat: f64 = field(r, c.get("shape_pt_lat")).parse().unwrap_or(0.0);
+        let lon: f64 = field(r, c.get("shape_pt_lon")).parse().unwrap_or(0.0);
+        match rows.get_mut(sid.as_ref()) {
+            Some(v) => v.push((seq, [lon, lat])),
+            None => {
+                rows.insert(sid.to_string(), vec![(seq, [lon, lat])]);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(k, mut v)| {
+            v.sort_by_key(|p| p.0);
+            (k, v.into_iter().map(|p| p.1).collect())
+        })
+        .collect())
+}
+
+/// A text file from the zip, decoded tolerantly (licence files).
+pub fn text(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let mut z = Archive::open(path)?;
+    let Some(mut entry) = z.file(name)? else { return Ok(None) };
+    let mut out = Vec::new();
+    entry.read_to_end(&mut out)?;
+    Ok(Some(out))
+}

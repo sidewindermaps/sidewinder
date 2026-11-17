@@ -1,0 +1,289 @@
+//! A places file (`serve --place-list`, docs/API.md, "A places file") read by
+//! `passPlaces` and a pass-by point's `place`: the trips of
+//! external place-source tests, on the Tower Grove
+//! routing fixture (tests/fixtures/tower-grove.osm.pbf, OSM ODbL), over
+//! `tests/fixtures/place-list.geojson`: a statue on Explore's way through
+//! the park, one a hundred metres off it, a garden with an outline and a
+//! chain's café.
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use serde_json::{Value, json};
+use sidewinder_core::graph::Graph;
+use sidewinder_server::place_list::PlaceList;
+use sidewinder_server::{App, router};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use tower::ServiceExt;
+
+const FROM: [f64; 2] = [-90.2432, 38.6036];
+const TO: [f64; 2] = [-90.2600, 38.6080];
+const OFF_THE_WAY: [f64; 2] = [-90.25291, 38.60585];
+const GARDEN: [f64; 2] = [-90.2525, 38.6030];
+
+fn list_file() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/place-list.geojson")
+}
+
+fn graph() -> &'static Graph {
+    static G: OnceLock<&'static Graph> = OnceLock::new();
+    G.get_or_init(|| {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower-grove.osm.pbf");
+        let ex = sidewinder_build::osm::Extract::read(&path, &std::env::temp_dir()).expect("read the fixture");
+        Box::leak(Box::new(sidewinder_build::build(ex, None).expect("build the fixture").0))
+    })
+}
+
+fn app() -> Arc<App> {
+    static APP: OnceLock<Arc<App>> = OnceLock::new();
+    APP.get_or_init(|| {
+        let list = PlaceList::load(&list_file()).expect("the fixture loads");
+        assert_eq!(list.len(), 4);
+        Arc::new(App::new(graph()).with_place_source(Arc::new(list)))
+    })
+    .clone()
+}
+
+async fn post(body: Value) -> (StatusCode, Value) {
+    let req = Request::post("/v1/route")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = router(app()).oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), 64 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).expect("a JSON answer"))
+}
+
+async fn explore(pass_places: Option<Value>) -> Value {
+    let mut body = json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore"});
+    if let Some(p) = pass_places {
+        body["passPlaces"] = p;
+    }
+    let (s, v) = post(body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+fn names(v: &Value) -> Vec<(&str, bool)> {
+    v["passPlaces"]["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["planned"].as_bool().unwrap()))
+        .collect()
+}
+
+fn route_only(v: &Value) -> Value {
+    let mut v = v.clone();
+    let o = v.as_object_mut().unwrap();
+    o.remove("passPlaces");
+    // The file's credit comes with a place named, as the index's do.
+    o["attribution"].as_array_mut().unwrap().retain(|c| c["source"] != "made-up");
+    let meta = o["meta"].as_object_mut().unwrap();
+    meta.remove("ms");
+    meta.remove("places");
+    meta.remove("work");
+    v
+}
+
+#[tokio::test]
+async fn places_worth_seeing_are_passed_and_named() {
+    let plain = explore(None).await;
+    assert!(plain.get("passPlaces").is_none() && plain["meta"].get("places").is_none(), "{}", plain["meta"]);
+    let v = explore(Some(json!({}))).await;
+    let pp = &v["passPlaces"];
+    // The statue on the way is passed anyway; the one off it is planned. The chain's café isn't asked for.
+    assert_eq!(names(&v), vec![("Statue On The Way", false), ("Statue Off The Way", true)], "{pp}");
+    assert_eq!((pp["dropped"].clone(), pp["unknown"].clone()), (json!([]), json!([])));
+    assert_eq!(pp["plain"], json!({"distance": plain["distance"], "duration": plain["duration"]}));
+    assert!(pp["extraDuration"].as_i64().unwrap() > 0 && pp["error"].is_null());
+    assert_ne!(v["geometry"], plain["geometry"]);
+    // The row is /v1/places/along's: the file's fields, and null where it has none.
+    let row = &pp["places"][1];
+    for (k, expected) in [
+        ("id", json!("statue-off-the-way")),
+        ("kind", json!("statue")),
+        ("cat", json!("statue")),
+        ("detourScore", json!(10.0)),
+        ("quality", json!(6.0)),
+        ("interests", json!(["art"])),
+        ("point", json!(OFF_THE_WAY)),
+        ("chain", json!(false)),
+        ("catLabel", Value::Null),
+        ("street", Value::Null),
+        ("area", Value::Null),
+        ("confidence", Value::Null),
+        ("heritage", json!(false)),
+        ("facts", json!([])),
+        ("cats", json!([])),
+        ("planned", json!(true)),
+    ] {
+        assert_eq!(row[k], expected, "{k} in {row}");
+    }
+    for k in ["at", "off", "side", "index", "extraDuration"] {
+        assert!(row.get(k).is_some(), "{k} in {row}");
+    }
+    assert!((0..=40).contains(&row["off"].as_i64().unwrap()), "{row}");
+    // The stamp, and the file's credit beside OpenStreetMap's, once each.
+    assert_eq!(v["meta"]["places"], json!([{"region": "tower-grove", "builtAt": "2026-11-17T00:00:00Z"}]));
+    let credits = v["attribution"].as_array().unwrap();
+    assert_eq!(credits.iter().filter(|c| c["source"] == "made-up").count(), 1, "{credits:?}");
+    assert_eq!(credits.iter().filter(|c| c["credit"] == "© OpenStreetMap contributors").count(), 1);
+}
+
+#[tokio::test]
+async fn max_and_the_budget_and_floors_work_as_with_the_index() {
+    let plain = explore(None).await;
+    let v = explore(Some(json!({"max": 1}))).await;
+    assert_eq!(names(&v), vec![("Statue On The Way", false)]);
+    assert_eq!(route_only(&v), route_only(&plain), "the plain route, byte for byte but for passPlaces and meta");
+    let v = explore(Some(json!({"maxExtraDuration": 0, "maxExtraShare": 0}))).await;
+    assert_eq!(names(&v), vec![("Statue On The Way", false)]);
+    assert_eq!(route_only(&v), route_only(&plain));
+    // A floor nothing meets: no place qualifies, the route is the plain one.
+    let v = explore(Some(json!({"minDetourScore": 10, "corridor": 50, "within": 10}))).await;
+    assert_eq!(route_only(&v), route_only(&plain));
+}
+
+#[tokio::test]
+async fn excluded_places_interests_and_chains() {
+    // The garden, 130 m from the way at its edge, is next; the route rides into it.
+    let v = explore(Some(json!({"exclude": ["statue-off-the-way"]}))).await;
+    assert_eq!(
+        names(&v),
+        vec![("Statue On The Way", false), ("Garden With An Edge", true)],
+        "{}",
+        v["passPlaces"]
+    );
+    assert_eq!(v["passPlaces"]["places"][1]["off"], json!(0), "{}", v["passPlaces"]["places"][1]);
+    // Excluding both leaves only the one passed anyway.
+    let v = explore(Some(json!({"exclude": ["statue-off-the-way", "garden"]}))).await;
+    assert_eq!(names(&v), vec![("Statue On The Way", false)]);
+    // An interest: only places with it (below the floor of 6 quality, a scored place always qualifies).
+    let v = explore(Some(json!({"interests": ["nature"]}))).await;
+    assert_eq!(names(&v), vec![("Garden With An Edge", true)], "{}", v["passPlaces"]);
+    // Unknown interests are told, and nothing qualifies.
+    let plain = explore(None).await;
+    let v = explore(Some(json!({"interests": ["no-such-interest"]}))).await;
+    assert_eq!(v["passPlaces"]["unknown"], json!(["no-such-interest"]));
+    assert_eq!(v["passPlaces"]["places"], json!([]));
+    assert_eq!(route_only(&v), route_only(&plain));
+    // The chain's café, a few metres from the statue on the way, only when chains are asked for.
+    let v = explore(Some(json!({"chains": true}))).await;
+    assert!(names(&v).contains(&("A Chain Café", false)), "{}", v["passPlaces"]);
+    let cafe = v["passPlaces"]["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "A Chain Café")
+        .unwrap();
+    assert_eq!((cafe["chain"].clone(), cafe["id"].clone()), (json!(true), json!("a-chain-café")));
+}
+
+#[tokio::test]
+async fn on_foot_too() {
+    let (s, v) = post(json!({"waypoints": [FROM, TO], "mode": "walk", "profile": "explore", "passPlaces": {}})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(names(&v).contains(&("Statue On The Way", false)), "{}", v["passPlaces"]);
+}
+
+#[tokio::test]
+async fn a_pass_by_point_with_a_place_is_passed_at_its_outline() {
+    let body = |place: Option<&str>| {
+        let mut w = json!({"point": GARDEN, "pass": true, "id": "g"});
+        if let Some(p) = place {
+            w["place"] = json!(p);
+        }
+        json!({"waypoints": [FROM, w, TO], "mode": "bike", "profile": "explore"})
+    };
+    let (s, at_point) = post(body(None)).await;
+    assert_eq!(s, StatusCode::OK, "{at_point}");
+    let (s, at_edge) = post(body(Some("garden"))).await;
+    assert_eq!(s, StatusCode::OK, "{at_edge}");
+    let (p, e) = (&at_point["passes"][0], &at_edge["passes"][0]);
+    assert_eq!((p["passed"].clone(), e["passed"].clone()), (json!(true), json!(true)), "{p} {e}");
+    assert!(p.get("place").is_none());
+    assert_eq!((e["place"].as_str(), e["id"].as_str()), (Some("garden"), Some("g")));
+    // Within 40 m of the garden's edge is sooner than within 40 m of its point.
+    assert!(at_edge["duration"].as_i64().unwrap() <= at_point["duration"].as_i64().unwrap(), "{e} {p}");
+    assert!(e["off"].as_i64().unwrap() <= 40);
+    // A place with no outline, and an unknown one: passed at the point sent.
+    for place in ["statue-on-the-way", "no-such-place"] {
+        let (s, v) = post(body(Some(place))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["geometry"], at_point["geometry"], "{place}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_place_source_the_route_is_the_plain_one() {
+    let bare = Arc::new(App::new(graph()));
+    let body = json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": {}});
+    let req = Request::post("/v1/route")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = router(bare).oneshot(req).await.unwrap();
+    let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 64 << 20).await.unwrap()).unwrap();
+    assert_eq!((v["passPlaces"]["places"].clone(), v["meta"]["places"].clone()), (json!([]), json!([])));
+}
+
+// ---------------------------------------------------------------- the file
+
+fn temp(name: &str, text: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sidewinder-place-list-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn refused(path: &Path) -> String {
+    PlaceList::load(path).err().expect("a refusal")
+}
+
+#[test]
+fn a_bad_file_is_refused_naming_the_feature_and_the_problem() {
+    let two_alike = r#"{"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"id": "a", "name": "A"}, "geometry": {"type": "Point", "coordinates": [0, 0]}},
+        {"type": "Feature", "properties": {"id": "a", "name": "B"}, "geometry": {"type": "Point", "coordinates": [1, 1]}}]}"#;
+    let no_name = r#"{"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"id": "a"}, "geometry": {"type": "Point", "coordinates": [0, 0]}}]}"#;
+    let bad_score = r#"{"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"id": "a", "name": "A", "score": 12}, "geometry": {"type": "Point", "coordinates": [0, 0]}}]}"#;
+    let path = temp("two-alike.geojson", two_alike);
+    let e = refused(&path);
+    assert!(e.starts_with("the place list "), "{e}");
+    assert!(
+        e.contains("two-alike.geojson") && e.ends_with("feature 2 (id \"a\"): the id is used by an earlier feature"),
+        "{e}"
+    );
+    assert!(refused(&temp("no-name.geojson", no_name)).ends_with("feature 1 (id \"a\"): name is missing"));
+    assert!(refused(&temp("bad-score.geojson", bad_score)).ends_with("feature 1 (id \"a\"): score is a number from 0 to 10"));
+    assert!(refused(&temp("not-json.geojson", "places")).contains("not JSON"));
+    assert!(refused(&temp("missing.geojson", "{}")).ends_with("expected a GeoJSON FeatureCollection (\"type\": \"FeatureCollection\")"));
+    let missing = std::env::temp_dir().join("sidewinder-place-list-no-such-file.geojson");
+    assert!(refused(&missing).contains("No such file"), "{}", refused(&missing));
+}
+
+#[test]
+fn a_list_with_no_builtat_is_stamped_with_the_files_time() {
+    let path = temp("stamped.geojson", r#"{"type": "FeatureCollection", "features": []}"#);
+    let list = PlaceList::load(&path).unwrap();
+    assert!(list.is_empty());
+    let line = [[0.0, 0.0], [0.01, 0.0]];
+    let ask = sidewinder_server::place_source::AlongAsk {
+        corridor: 100.0,
+        limit: 5,
+        interests: &[],
+        exclude: &[],
+        chains: false,
+        qualifies: &|_, _| true,
+    };
+    use sidewinder_server::place_source::PlaceSource;
+    let along = list.along(&line, &ask).unwrap().unwrap();
+    assert_eq!(along.stamp["region"], json!("place-list"));
+    let built = along.stamp["builtAt"].as_str().unwrap();
+    assert!(built.len() == 20 && built.ends_with('Z') && built.starts_with("20"), "{built}");
+}

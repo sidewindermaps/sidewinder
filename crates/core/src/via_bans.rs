@@ -1,0 +1,233 @@
+//! Extra search directions for the prefixes of banned bike sequences.
+//! They share the original stretch's geometry and price. Ordinary directions
+//! stay unchanged; only turns at marked junctions need the sparse table.
+use crate::graph::{Graph, NONE};
+use crate::kinds::{N_CAR_BAN, N_VIA_BAN};
+
+impl Graph {
+    #[inline]
+    pub fn physical<const VIA: bool>(&self, state: u32) -> u32 {
+        if VIA && state as usize >= self.n_edges() * 2 {
+            self.via_states[state as usize - self.n_edges() * 2]
+        } else {
+            state
+        }
+    }
+
+    #[inline]
+    pub fn next_state<const VIA: bool>(&self, state: u32, next: u32) -> u32 {
+        if !VIA {
+            return next;
+        }
+        let turns = self.via_turns_at(state, self.head(self.physical::<VIA>(state)));
+        turns.binary_search_by_key(&next, |r| r[1]).map_or(next, |i| turns[i][2])
+    }
+
+    #[inline]
+    pub fn via_turns_at(&self, state: u32, node: u32) -> &[[u32; 3]] {
+        if self.node_flags[node as usize] & N_VIA_BAN == 0 {
+            return &[];
+        }
+        let first = self.via_turns.partition_point(|r| r[0] < state);
+        let end = first + self.via_turns[first..].partition_point(|r| r[0] == state);
+        &self.via_turns[first..end]
+    }
+
+    pub fn states<const VIA: bool>(&self, de: u32) -> impl Iterator<Item = u32> + '_ {
+        let extra = if VIA && self.node_flags[self.head(de) as usize] & N_VIA_BAN != 0 {
+            let first = self.via_clones.partition_point(|r| r[0] < de);
+            &self.via_clones[first..]
+        } else {
+            &[]
+        };
+        std::iter::once(de).chain(extra.iter().take_while(move |r| r[0] == de).map(|r| r[1]))
+    }
+
+    /// Incoming states in the expanded graph, for the backward detour tree.
+    pub fn predecessors<const VIA: bool>(&self, state: u32) -> impl Iterator<Item = u32> + '_ {
+        let de = self.physical::<VIA>(state);
+        let ordinary = self
+            .out_arcs(self.tail(de))
+            .iter()
+            .map(|&a| a ^ 1)
+            .filter(move |&a| self.next_state::<VIA>(a, de) == state);
+        let extra = if VIA {
+            let first = self.via_back.partition_point(|r| r[0] < state);
+            &self.via_back[first..]
+        } else {
+            &[]
+        };
+        ordinary.chain(extra.iter().take_while(move |r| r[0] == state).map(|r| r[1]))
+    }
+
+    pub fn has_via_bans(&self) -> bool {
+        !self.via_turns.is_empty()
+    }
+
+    /// The via-way states a point search reads: the bike's (as the methods
+    /// above), or the car's own (`car_via_*`, marked by `N_CAR_BAN`).
+    #[inline]
+    pub fn via_tables(&self, car: bool) -> ViaTables<'_> {
+        if car {
+            ViaTables {
+                g: self,
+                states: self.car_via_states,
+                turns: self.car_via_turns,
+                flag: N_CAR_BAN,
+            }
+        } else {
+            ViaTables {
+                g: self,
+                states: self.via_states,
+                turns: self.via_turns,
+                flag: N_VIA_BAN,
+            }
+        }
+    }
+}
+
+/// One traveller's via-way automaton over a graph: `Graph::physical`,
+/// `next_state` and `via_turns_at`, over the bike's tables or the car's.
+#[derive(Clone, Copy)]
+pub struct ViaTables<'g> {
+    g: &'g Graph,
+    states: &'g [u32],
+    turns: &'g [[u32; 3]],
+    flag: u16,
+}
+
+impl ViaTables<'_> {
+    /// Directions and extra states together: what a search's state holds.
+    pub fn len(&self) -> usize {
+        self.g.n_edges() * 2 + self.states.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn physical<const VIA: bool>(&self, state: u32) -> u32 {
+        if VIA && state as usize >= self.g.n_edges() * 2 {
+            self.states[state as usize - self.g.n_edges() * 2]
+        } else {
+            state
+        }
+    }
+
+    #[inline]
+    pub fn next_state<const VIA: bool>(&self, state: u32, next: u32) -> u32 {
+        if !VIA {
+            return next;
+        }
+        let turns = self.turns_at(state, self.g.head(self.physical::<VIA>(state)));
+        turns.binary_search_by_key(&next, |r| r[1]).map_or(next, |i| turns[i][2])
+    }
+
+    #[inline]
+    pub fn turns_at(&self, state: u32, node: u32) -> &[[u32; 3]] {
+        if self.g.node_flags[node as usize] & self.flag == 0 {
+            return &[];
+        }
+        let first = self.turns.partition_point(|r| r[0] < state);
+        let end = first + self.turns[first..].partition_point(|r| r[0] == state);
+        &self.turns[first..end]
+    }
+}
+
+/// Compiled at build time, stored as optional flat graph sections.
+#[derive(Default)]
+pub struct Expanded {
+    pub states: Vec<u32>,
+    pub turns: Vec<[u32; 3]>,
+    pub back: Vec<[u32; 2]>,
+    pub clones: Vec<[u32; 2]>,
+    pub junctions: Vec<u32>,
+}
+
+#[derive(Default)]
+struct Prefix {
+    next: std::collections::BTreeMap<u32, usize>,
+    fail: usize,
+    banned: bool,
+    last: u32,
+    depth: usize,
+}
+
+/// A prefix trie with suffix links keeps overlapping restrictions together.
+/// `bans` includes the forbidden alternatives along an only_* sequence.
+pub fn expand(bans: &[Vec<u32>], directions: usize, head: impl Fn(u32) -> u32, outgoing: impl Fn(u32) -> Vec<u32>) -> Expanded {
+    let mut trie = vec![Prefix::default()];
+    for path in bans {
+        let mut at = 0;
+        for &de in path {
+            let next = if let Some(&n) = trie[at].next.get(&de) {
+                n
+            } else {
+                let n = trie.len();
+                trie.push(Prefix {
+                    last: de,
+                    depth: trie[at].depth + 1,
+                    ..Default::default()
+                });
+                trie[at].next.insert(de, n);
+                n
+            };
+            at = next;
+        }
+        trie[at].banned = true;
+    }
+    let step = |trie: &[Prefix], mut at: usize, de| {
+        while at != 0 && !trie[at].next.contains_key(&de) {
+            at = trie[at].fail;
+        }
+        trie[at].next.get(&de).copied().unwrap_or(0)
+    };
+    let mut queue: std::collections::VecDeque<usize> = trie[0].next.values().copied().collect();
+    while let Some(at) = queue.pop_front() {
+        for (de, n) in trie[at].next.clone() {
+            trie[n].fail = step(&trie, trie[at].fail, de);
+            trie[n].banned |= trie[trie[n].fail].banned;
+            queue.push_back(n);
+        }
+    }
+    let mut out = Expanded::default();
+    let mut ids = vec![NONE; trie.len()];
+    for (i, p) in trie.iter().enumerate().skip(1).filter(|(_, p)| !p.banned) {
+        ids[i] = if p.depth == 1 {
+            p.last
+        } else {
+            let id = directions as u32 + out.states.len() as u32;
+            out.states.push(p.last);
+            out.clones.push([p.last, id]);
+            id
+        };
+    }
+    for (i, p) in trie.iter().enumerate().skip(1).filter(|(_, p)| !p.banned) {
+        let state = ids[i];
+        out.junctions.push(head(p.last));
+        for de in outgoing(p.last) {
+            let next = step(&trie, i, de);
+            let to = if trie[next].banned {
+                NONE
+            } else if trie[next].depth > 1 {
+                ids[next]
+            } else {
+                de
+            };
+            if to != de || p.depth > 1 {
+                out.turns.push([state, de, to]);
+            }
+            // Ordinary incoming states are enumerated from the street graph.
+            if to != NONE && p.depth > 1 {
+                out.back.push([to, state]);
+            }
+        }
+    }
+    out.turns.sort_unstable();
+    out.back.sort_unstable();
+    out.clones.sort_unstable();
+    out.junctions.sort_unstable();
+    out.junctions.dedup();
+    out
+}

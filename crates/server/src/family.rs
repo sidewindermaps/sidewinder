@@ -1,0 +1,170 @@
+//! Endpoint families (design notes, section 2): a set of
+//! endpoints with their own state, mounted on the server. A family shares
+//! the server's admission (its keys, limits and queues), its errors, its
+//! health and its upkeep. Places' and geocode's endpoints are families
+//! (mounted places and geocode
+//! `GeocodeFamily`).
+//!
+//! A family's handlers take `State<Arc<App>>` for the server, and their own
+//! state from an `Extension` layered on the family's routes.
+//!
+//! What a family may use of the server is this module (design 2.1): it's
+//! the server's extension surface, and what a reviewer checks when a family
+//! asks for more.
+
+use crate::admission::Admission;
+use crate::{App, Map};
+use axum::Json;
+use axum::extract::rejection::JsonRejection;
+use axum::response::Response;
+use axum::routing::MethodRouter;
+use serde_json::Value;
+use sidewinder_core::search::SearchControl;
+use std::any::Any;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
+
+// Errors, as every endpoint answers them.
+pub use crate::Problem;
+/// Words for a point that isn't a [lng, lat].
+pub const NOT_A_POINT: &str = crate::NOT_A_POINT;
+
+/// An answer, or the problem refusing it, as JSON.
+pub fn answer(r: Result<Value, Problem>) -> Response {
+    crate::answer(r)
+}
+
+/// A request body as JSON, or the response refusing it.
+#[allow(clippy::result_large_err)]
+pub fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Response> {
+    crate::json_body(body)
+}
+
+/// The response refusing a body that isn't JSON, or is too large.
+pub fn unreadable(e: JsonRejection) -> Response {
+    crate::unreadable(e)
+}
+
+// Admission: what a request's key may use, and the queues.
+pub use crate::admission::{Endpoint, QueueKind, take_admitted};
+pub use crate::gates::{Capability, Grant, street_uses};
+
+/// Whether `grant` may use `uses`: the first closed one's 403.
+#[allow(clippy::result_large_err)]
+pub fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(), Response> {
+    crate::gates::check(app, grant, uses)
+}
+
+/// A place in a queue, without waiting: for a handler that takes a second
+/// queue once its body says so.
+pub fn try_queue(app: &App, name: &str) -> Option<OwnedSemaphorePermit> {
+    app.admission.try_queue(name)
+}
+
+/// A search within the server's pools, by `wait` from `started`.
+pub async fn search(
+    app: Arc<App>,
+    what: String,
+    started: Instant,
+    wait: Duration,
+    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
+) -> Result<Value, Problem> {
+    crate::admission::search_within_limits(app, what, started, wait, false, f).await
+}
+
+/// How long a search waits for the server's pools.
+pub const SEARCH_WAIT: Duration = crate::QUEUE_WAIT;
+
+// Every answer's meta and credits.
+/// `meta`: the engine, its version, how long, how much work, the maps used.
+pub fn meta(app: &App, started: Instant, work: Option<usize>, maps: &[&Map]) -> Value {
+    app.meta(started, work, maps)
+}
+pub use sidewinder_core::credit;
+
+// For along's detours.
+pub use crate::DetoursBody;
+pub use crate::detours::DEFAULT_MAX_EXTRA_S;
+pub use crate::street::{Endpoint as StreetEndpoint, choice};
+
+/// What a detours search answers.
+pub fn detours(app: &App, body: &DetoursBody, control: &SearchControl) -> Result<Value, Problem> {
+    app.detours_controlled(body, control)
+}
+
+/// A street search's log line: the endpoint, the choice, how many points.
+pub fn log_line(endpoint: &str, street: &sidewinder_core::preferences::Resolved, count: usize) -> String {
+    crate::street::log_line(endpoint, street, count)
+}
+
+// Usage and health.
+pub use crate::health::{Blocks, Place};
+pub use crate::usage::Label;
+
+// What a route reads of places.
+pub use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource};
+
+/// A set of endpoints with their own state.
+pub trait Family: Any + Send + Sync {
+    /// Its queues and endpoints, registered once, before the router is built.
+    fn mount(self: Arc<Self>, m: &mut Mount);
+    /// Its health blocks, from what it last published: never opens or waits.
+    fn health(&self, _internal: bool, _blocks: &mut Blocks) {}
+    /// Every two seconds, off the async threads (`places_upkeep`).
+    fn upkeep(&self) {}
+}
+
+/// What a family registers when it's mounted: its queues, and its endpoints
+/// with their handlers.
+pub struct Mount<'a> {
+    admission: &'a mut Admission,
+    routes: Vec<(Endpoint, MethodRouter<Arc<App>>)>,
+}
+
+impl Mount<'_> {
+    /// A queue of `size` its endpoints wait in, by name, and the 503 a full
+    /// one answers.
+    pub fn queue(&mut self, name: &'static str, size: usize, kind: QueueKind, busy: fn() -> Problem) {
+        self.admission.register(name, size, kind, busy);
+    }
+
+    /// An endpoint and its handler.
+    pub fn route(&mut self, endpoint: Endpoint, handler: MethodRouter<Arc<App>>) {
+        self.routes.push((endpoint, handler));
+    }
+}
+
+/// A family as it's mounted: the family, and its routes.
+pub(crate) struct Mounted {
+    pub(crate) family: Arc<dyn Family>,
+    pub(crate) routes: Vec<(Endpoint, MethodRouter<Arc<App>>)>,
+}
+
+impl App {
+    /// Mounts a family: its queues now, its routes in the router after the
+    /// engine's, in the order families are mounted. Mounting a family of a
+    /// type already mounted replaces it, in its place.
+    pub fn mount(mut self, family: Arc<dyn Family>) -> App {
+        let mut m = Mount {
+            admission: &mut self.admission,
+            routes: Vec::new(),
+        };
+        family.clone().mount(&mut m);
+        let mounted = Mounted { routes: m.routes, family };
+        let kind = Any::type_id(&*mounted.family);
+        match self.families.iter_mut().find(|f| Any::type_id(&*f.family) == kind) {
+            Some(f) => *f = mounted,
+            None => self.families.push(mounted),
+        }
+        self
+    }
+
+    /// The mounted family of type `T`.
+    pub fn family<T: Family>(&self) -> Option<Arc<T>> {
+        self.families.iter().find_map(|f| {
+            let any: Arc<dyn Any + Send + Sync> = f.family.clone();
+            any.downcast::<T>().ok()
+        })
+    }
+}

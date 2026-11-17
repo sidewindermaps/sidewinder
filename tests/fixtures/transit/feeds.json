@@ -1,0 +1,44 @@
+{
+  "feeds": [
+    {
+      "id": "stl-tower-grove",
+      "name": "Metro St. Louis, around Tower Grove Park (a cut for tests)",
+      "region": "fixture",
+      "url": "bench/transit/fixture.py from https://www.metrostlouis.org/Transit/google_transit.zip",
+      "licence": {
+        "kind": "agency-terms",
+        "url": "https://metrostlouis.org/developer-resources",
+        "commercial": "yes",
+        "credit": "Schedules from Metro St. Louis",
+        "link": "https://www.metrostlouis.org/",
+        "checked": "2026-11-02",
+        "by": "Engine"
+      },
+      "bikes": {"default": "yes", "rules": []},
+      "names": {"title_case": true}
+    },
+    {
+      "id": "quirks",
+      "name": "A synthetic feed with the pilot's quirks",
+      "region": "fixture",
+      "url": "engine/tests/fixtures/transit/quirks",
+      "licence": {
+        "kind": "cc0",
+        "url": "written for Sidewinder's tests",
+        "commercial": "yes",
+        "credit": "Synthetic",
+        "checked": "2026-11-02",
+        "by": "Engine"
+      },
+      "exclude_files": ["ticketing_identifiers.txt"],
+      "exclude_agencies": ["INT"],
+      "bikes": {
+        "default": "yes",
+        "rules": [
+          {"modes": ["rail"], "days": "Mo-Fr", "times": ["07:00-09:00"], "bikes": "no", "why": "a rush-hour rule"}
+        ]
+      },
+      "names": {"title_case": true}
+    }
+  ]
+}

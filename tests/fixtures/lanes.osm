@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Synthetic streets for the graph's bike layer (sidewinder lanes, #82). No OSM data.
+     PBF: osmium cat engine/tests/fixtures/lanes.osm -o engine/tests/fixtures/lanes.osm.pbf -->
+<osm version="0.6" generator="byway-test">
+  <node id="1" lat="38.0000000" lon="-90.0000000" version="1"/>
+  <node id="2" lat="38.0000000" lon="-89.9990000" version="1"/>
+  <node id="3" lat="38.0000000" lon="-89.9980000" version="1"/>
+  <node id="4" lat="38.0000000" lon="-89.9970000" version="1"/>
+  <node id="5" lat="38.0010000" lon="-89.9990000" version="1"/>
+  <node id="6" lat="38.0010000" lon="-89.9980000" version="1"/>
+  <node id="7" lat="37.9990000" lon="-89.9990000" version="1"/>
+  <node id="8" lat="37.9990000" lon="-89.9980000" version="1"/>
+  <node id="9" lat="38.0000003" lon="-89.9960001" version="1"/>
+  <node id="11" lat="38.0020000" lon="-89.9990000" version="1"/>
+  <node id="12" lat="38.0030000" lon="-89.9980000" version="1"/>
+  <node id="13" lat="38.0020000" lon="-89.9970000" version="1"/>
+  <!-- A track on the right, paint on the left of a two-way street, crossed twice. -->
+  <way id="10" version="1"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><tag k="highway" v="secondary"/><tag k="name" v="Track Street"/><tag k="cycleway:right" v="track"/><tag k="cycleway:left" v="lane"/></way>
+  <!-- Paint both sides, drawn against the crossing streets' order. -->
+  <way id="20" version="1"><nd ref="6"/><nd ref="5"/><tag k="highway" v="residential"/><tag k="name" v="Paint Street"/><tag k="cycleway:both" v="lane"/></way>
+  <way id="21" version="1"><nd ref="7"/><nd ref="2"/><nd ref="5"/><nd ref="11"/><tag k="highway" v="residential"/><tag k="name" v="Cross West"/></way>
+  <way id="22" version="1"><nd ref="8"/><nd ref="3"/><nd ref="6"/><tag k="highway" v="residential"/><tag k="name" v="Cross East"/></way>
+  <!-- A one-way street with a contraflow lane. -->
+  <way id="30" version="1"><nd ref="7"/><nd ref="8"/><tag k="highway" v="residential"/><tag k="name" v="Contraflow Street"/><tag k="oneway" v="yes"/><tag k="cycleway:left" v="opposite_lane"/></way>
+  <!-- A one-way cycleway. -->
+  <way id="40" version="1"><nd ref="4"/><nd ref="9"/><tag k="highway" v="cycleway"/><tag k="oneway" v="yes"/></way>
+  <!-- A closed cycleway loop, met by a street at one point. -->
+  <way id="50" version="1"><nd ref="11"/><nd ref="12"/><nd ref="13"/><nd ref="11"/><tag k="highway" v="cycleway"/><tag k="name" v="Loop Path"/></way>
+  <!-- No bike infrastructure: not in the layer. -->
+  <way id="60" version="1"><nd ref="6"/><nd ref="13"/><tag k="highway" v="residential"/><tag k="name" v="Plain Street"/></way>
+</osm>

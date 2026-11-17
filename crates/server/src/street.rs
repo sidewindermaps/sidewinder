@@ -1,0 +1,273 @@
+//! The street choice (#138, design notes 1.2): every endpoint that
+//! plans on streets takes `mode`, `profile`, `preferences` and `modifiers`,
+//! checked and resolved here into the model it routes on. Each request is
+//! read strictly: an unknown field is refused, naming it.
+
+use super::*;
+use serde::de::DeserializeOwned;
+use sidewinder_core::preferences::{self, Preferences, Resolved};
+
+/// The endpoints that take a street choice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Endpoint {
+    Route,
+    Snap,
+    Loop,
+    Sketch,
+    Detours,
+    Matrix,
+    Annotate,
+    Isochrone,
+    Prepare,
+    Transit,
+}
+
+impl Endpoint {
+    /// The request's name, for messages and the log.
+    pub fn name(self) -> &'static str {
+        match self {
+            Endpoint::Route => "route",
+            Endpoint::Snap => "snap",
+            Endpoint::Loop => "loop",
+            Endpoint::Sketch => "sketch",
+            Endpoint::Detours => "detours",
+            Endpoint::Matrix => "matrix",
+            Endpoint::Annotate => "annotate",
+            Endpoint::Isochrone => "isochrone",
+            Endpoint::Prepare => "prepare",
+            Endpoint::Transit => "transit",
+        }
+    }
+
+    /// The mode when a request names none: a bike, or a walk to transit.
+    fn default_mode(self) -> &'static str {
+        if self == Endpoint::Transit { "walk" } else { "bike" }
+    }
+
+    /// The profile when a request names none (a loop explores).
+    fn default_profile(self, mode: &str) -> &'static str {
+        match (self, mode) {
+            (_, "car") => "fastest",
+            (Endpoint::Loop, _) => "explore",
+            (_, "walk") => "chill",
+            _ => "safer",
+        }
+    }
+
+    /// Whether drives are planned here (for keys whose plan drives).
+    fn drives(self) -> bool {
+        matches!(self, Endpoint::Route | Endpoint::Snap)
+    }
+}
+
+/// A request with a street choice: its own fields, read by serde (strictly:
+/// `deny_unknown_fields`), and the model the choice resolves to.
+pub trait Request: DeserializeOwned {
+    const ENDPOINT: Endpoint;
+    fn resolved(&mut self, street: Resolved);
+}
+
+/// A request's street choice, once read: `street::read` sets it.
+pub fn of(street: &Option<Resolved>) -> &Resolved {
+    street.as_ref().expect("a request read by street::read")
+}
+
+/// A request body read and its street choice resolved, or the problem with
+/// it, in a rider's words.
+pub fn read<B: Request>(body: Value) -> Result<B, Problem> {
+    read_tuned(body, None)
+}
+
+/// `read`, with a bench server's fixed walking parameters (never over HTTP).
+pub(crate) fn read_tuned<B: Request>(body: Value, walk: Option<&HashMap<String, Params>>) -> Result<B, Problem> {
+    let Value::Object(mut v) = body else {
+        return Err(Problem::bad("Couldn't read that request: it isn't a JSON object."));
+    };
+    let street = choice(&mut v, B::ENDPOINT, walk)?;
+    let mut b: B = fields(Value::Object(v), B::ENDPOINT.name())?;
+    b.resolved(street);
+    Ok(b)
+}
+
+/// The rest of a request, read strictly: an unknown field named in a rider's
+/// words (a preference or modifier sent on its own is told where it goes).
+pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, Problem> {
+    let mut top = Vec::new();
+    if let Value::Object(o) = &v {
+        top = o.keys().cloned().collect();
+        for key in o.keys() {
+            if preferences::is_name(key) {
+                return Err(Problem::bad(format!(
+                    "{key} is a preference: send it in preferences, like {{\"preferences\": {{\"{key}\": 2}}}}."
+                )));
+            }
+            if matches!(key.as_str(), "newRider" | "cargo" | "stepFree") {
+                return Err(Problem::bad(format!(
+                    "{key} is a modifier: send it in modifiers, like {{\"modifiers\": {{\"{key}\": true}}}}."
+                )));
+            }
+        }
+    }
+    serde_json::from_value(v).map_err(|e| unreadable_field(&e.to_string(), request, &top))
+}
+
+/// serde's error as a message: an unknown field at the top of the request
+/// (`top`, its keys) by its name; one inside a heads-up or a waypoint as
+/// serde says it.
+pub(crate) fn unreadable_field(e: &str, request: &str, top: &[String]) -> Problem {
+    if let Some(rest) = e.strip_prefix("unknown field `")
+        && let Some(name) = rest.split('`').next()
+        && top.iter().any(|k| k == name)
+    {
+        let a = if request.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+        return Problem::bad(format!("There's no field called {name} in {a} {request} request."));
+    }
+    Problem::bad(format!("Couldn't read that request: {e}"))
+}
+
+/// `profile` sent as a mode: the one old name with words of its own, as the
+/// mistake is otherwise baffling.
+const TRAP: &str = "profile is the kind of route (safer, direct, explore, scofflaw, chill, fastest, or blank) and mode is bike, walk or car.";
+
+/// Takes `mode`, `profile`, `preferences` and `modifiers` out of a request
+/// and resolves them.
+pub fn choice(v: &mut serde_json::Map<String, Value>, endpoint: Endpoint, walk: Option<&HashMap<String, Params>>) -> Result<Resolved, Problem> {
+    let mode = match v.remove("mode") {
+        None => endpoint.default_mode().to_string(),
+        Some(Value::String(m)) => m,
+        Some(_) => return Err(Problem::bad("mode is bike, walk or car.")),
+    };
+    let profile = match v.remove("profile") {
+        None => None,
+        Some(Value::String(p)) => Some(p),
+        Some(_) => return Err(Problem::bad("profile is a built-in profile's id, or blank.")),
+    };
+    if let Some(m) = match profile.as_deref() {
+        Some("bike") => Some("bike"),
+        Some("walk" | "foot") => Some("walk"),
+        Some("car") => Some("car"),
+        _ => None,
+    } {
+        return Err(Problem::bad(format!("{TRAP} Send mode: \"{m}\".")));
+    }
+    if mode == "car" && !endpoint.drives() {
+        return Err(Problem::bad(format!("There's no car mode for {}.", endpoint.name())));
+    }
+    if endpoint == Endpoint::Transit && !matches!(mode.as_str(), "walk" | "bike") {
+        return Err(Problem::bad("A transit trip's mode is walk or bike."));
+    }
+    let modifiers = modifiers(v.remove("modifiers"))?;
+    let profile = profile.unwrap_or_else(|| endpoint.default_profile(&mode).to_string());
+    resolve(&mode, &profile, v.remove("preferences"), modifiers, endpoint, walk)
+}
+
+/// One mode's profile and preferences, with the request's modifiers (a
+/// journey's `walk` and `bike` too).
+pub(crate) fn resolve(
+    mode: &str,
+    profile: &str,
+    raw_preferences: Option<Value>,
+    modifiers: preferences::Modifiers,
+    endpoint: Endpoint,
+    walk: Option<&HashMap<String, Params>>,
+) -> Result<Resolved, Problem> {
+    // A modifier for the other mode would do nothing: refuse it.
+    if mode == "bike" && modifiers.step_free {
+        return Err(Problem::bad("stepFree is a walking modifier."));
+    }
+    if mode == "walk" && (modifiers.new_rider || modifiers.cargo) {
+        let which = if modifiers.new_rider { "newRider" } else { "cargo" };
+        return Err(Problem::bad(format!("{which} is a bike modifier.")));
+    }
+    let (mode, start, mut base) = preferences::start(mode, Some(profile)).map_err(Problem::bad)?;
+    if start == "scofflaw" && matches!(endpoint, Endpoint::Loop | Endpoint::Sketch) {
+        return Err(Problem::bad(format!(
+            "{} can be safer, direct, explore or blank.",
+            if endpoint == Endpoint::Loop { "Loops" } else { "Sketches" }
+        )));
+    }
+    if mode == "walk"
+        && start != "blank"
+        && let Some(changes) = walk
+    {
+        walk_tuning::apply(&mut base, start, changes);
+    }
+    let prefs = match &raw_preferences {
+        None | Some(Value::Null) => Preferences::none(mode == "walk"),
+        Some(p) => Preferences::from_value(mode == "walk", p).map_err(Problem::bad)?,
+    };
+    preferences::finish(mode, start, &base, prefs, modifiers).map_err(Problem::bad)
+}
+
+/// The modifiers: newRider, cargo and stepFree, each true or false.
+pub(crate) fn modifiers(v: Option<Value>) -> Result<preferences::Modifiers, Problem> {
+    let mut out = preferences::Modifiers::default();
+    let object = match v {
+        None | Some(Value::Null) => return Ok(out),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(Problem::bad("modifiers is an object, like {\"newRider\": true}.")),
+    };
+    for (key, value) in object {
+        let flag = match key.as_str() {
+            "newRider" => &mut out.new_rider,
+            "cargo" => &mut out.cargo,
+            "stepFree" => &mut out.step_free,
+            other => return Err(Problem::bad(format!("There's no modifier called {other}: newRider, cargo or stepFree."))),
+        };
+        *flag = value.as_bool().ok_or_else(|| Problem::bad(format!("The modifier {key} is true or false.")))?;
+    }
+    Ok(out)
+}
+
+/// A model by the new names, for tests: mode, profile, preferences, modifiers.
+#[cfg(test)]
+pub(crate) fn model(mode: &str, profile: &str, preferences: Value, modifiers: Value) -> Params {
+    let modifiers = self::modifiers(Some(modifiers)).unwrap();
+    resolve(mode, profile, Some(preferences), modifiers, Endpoint::Route, None).unwrap().params
+}
+
+/// What the log says of a request: only fixed words, never the request's.
+pub(crate) fn log_line(endpoint: &str, street: &Resolved, count: usize) -> String {
+    let custom = if street.params.custom { " custom" } else { "" };
+    format!("{endpoint} {}/{}{custom} {count} items", street.mode, street.start)
+}
+
+/// The worst of several maps' estimates is the highest: `own` is best,
+/// `none` (no bound, none coming) worst.
+pub(crate) fn estimate_rank(e: &str) -> usize {
+    ["own", "shared", "preparing", "none"].iter().position(|x| *x == e).unwrap_or(3)
+}
+
+/// The echo of a street choice: its start, the preferences as used, the id,
+/// and how long legs were bounded on `regions`' maps (the worst of them).
+pub(crate) fn echo(app: &App, street: &Resolved, regions: &[String]) -> Value {
+    let estimate = app
+        .maps
+        .iter()
+        .filter(|m| regions.iter().any(|r| r == &m.region))
+        .map(|m| m.estimate_of(&street.params))
+        .max_by_key(|e| estimate_rank(e))
+        .unwrap_or("none");
+    let mut profile = street.echo();
+    profile["estimate"] = json!(estimate);
+    profile
+}
+
+/// The regions an answer's `meta.maps` names.
+pub(crate) fn regions(out: &Value) -> Vec<String> {
+    out["meta"]["maps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["region"].as_str().map(String::from))
+        .collect()
+}
+
+/// An answer with its `profile`.
+pub(crate) fn with_profile(app: &App, mut out: Value, street: &Resolved) -> Value {
+    out["profile"] = echo(app, street, &regions(&out));
+    out
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,23 @@
+[package]
+name = "sidewinder-build"
+description = "Building Sidewinder graphs from OpenStreetMap extracts and elevation tiles"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sidewinder_build"
+
+[dependencies]
+sidewinder-core.workspace = true
+anyhow.workspace = true
+sidewinder-osm.workspace = true
+rayon.workspace = true
+tiff.workspace = true
+serde_json.workspace = true
+bytemuck.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+
+[dev-dependencies]
+sidewinder-server.workspace = true

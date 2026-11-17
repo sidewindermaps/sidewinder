@@ -1,0 +1,555 @@
+//! Who may ask, and when: keys and plans, usage metering, the queues and
+//! search pools (`Admission`), the upload deadline, and running a request on
+//! a search thread within the server's limits. Every keyed endpoint passes
+//! through here.
+
+use crate::gates::Capability;
+use crate::{App, MAX_BODY_BYTES, Problem, ProblemCode, QUEUE_WAIT, answer, busy, clients, gates, isochrone, usage};
+use axum::body::{Body, to_bytes};
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{HeaderMap, Method, header};
+use axum::middleware::Next;
+use axum::response::Response;
+use serde_json::Value;
+use sidewinder_core::search::SearchControl;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use subtle::{Choice, ConstantTimeEq};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// The routing queue's name: every engine endpoint's.
+pub const ROUTING: &str = "routing";
+
+/// What kind of queue an endpoint waits in: routing's, or a search's
+/// (typing and map pans: places, geocode, the blended search). A search
+/// counts in a key's second bucket and skips the portal routing pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueKind {
+    Routing,
+    Search,
+}
+
+/// An endpoint, as it's mounted (design notes 1.5): the
+/// route as axum matches it, usage's name for it, the queue it waits in,
+/// its endpoint gate, and whether requests other than POSTs are counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub path: &'static str,
+    /// Usage's name: the path, but one name for every places tile.
+    pub label: &'static str,
+    /// Its queue, by name: `routing`, `places`, `geocode` or `blended`.
+    pub queue: &'static str,
+    /// The capability a key's plan needs to use it at all.
+    pub capability: Option<Capability>,
+    /// Every request is counted, whatever its method, as POSTs are
+    /// everywhere: places' categories and tiles, which are GETs.
+    pub counted_gets: bool,
+}
+
+impl Endpoint {
+    /// An endpoint at `path`, waiting in `queue`, counted under its path.
+    pub const fn new(path: &'static str, queue: &'static str) -> Endpoint {
+        Endpoint {
+            path,
+            label: path,
+            queue,
+            capability: None,
+            counted_gets: false,
+        }
+    }
+    pub const fn gated(self, capability: Capability) -> Endpoint {
+        Endpoint {
+            capability: Some(capability),
+            ..self
+        }
+    }
+    pub const fn labelled(self, label: &'static str) -> Endpoint {
+        Endpoint { label, ..self }
+    }
+    pub const fn counting_gets(self) -> Endpoint {
+        Endpoint { counted_gets: true, ..self }
+    }
+}
+
+/// A queue: requests admitted at once, taken without waiting before the
+/// body is read; full, it answers its family's 503.
+struct Queue {
+    semaphore: Arc<Semaphore>,
+    kind: QueueKind,
+    busy: fn() -> Problem,
+}
+
+/// Who waits where (design notes 1.1): every queue a request
+/// can be admitted to, by name, and the search pools a request waits in
+/// until its deadline. The engine registers `routing`; places and geocode
+/// register theirs. A family's own workers stay its own: they're how it runs
+/// work it has already admitted.
+pub struct Admission {
+    queues: HashMap<&'static str, Queue>,
+    /// The search workers: searches that may run at once, one a hardware thread.
+    pub search: Arc<Semaphore>,
+    /// Drives admitted before competing for a search worker: a sixth of
+    /// them (at least one), or `--car-workers`.
+    pub car: Arc<Semaphore>,
+    /// Isochrones at once: a third of the workers (`isochrone::slots`).
+    pub isochrone: Arc<Semaphore>,
+    workers: usize,
+    /// How long a request body may take to arrive, from the request's
+    /// arrival (`UPLOAD_WAIT`; a test shortens it instead of waiting it out).
+    pub(crate) upload_wait: Duration,
+}
+
+impl Admission {
+    /// The engine's queue and pools for `workers` searches at once.
+    pub(crate) fn new(workers: usize) -> Admission {
+        let mut a = Admission {
+            queues: HashMap::new(),
+            search: Arc::new(Semaphore::new(1)),
+            car: Arc::new(Semaphore::new(1)),
+            isochrone: Arc::new(Semaphore::new(1)),
+            workers: 1,
+            upload_wait: UPLOAD_WAIT,
+        };
+        a.set_workers(workers);
+        a
+    }
+
+    /// At most `n` searches at once: the routing queue is twice that, the
+    /// isochrone slots a third and the car slots a sixth (at least one each).
+    pub(crate) fn set_workers(&mut self, n: usize) {
+        let n = n.max(1);
+        self.workers = n;
+        self.search = Arc::new(Semaphore::new(n));
+        self.isochrone = isochrone::slots(n);
+        self.car = Arc::new(Semaphore::new((n / 6).max(1)));
+        self.register(ROUTING, n * 2, QueueKind::Routing, busy);
+    }
+
+    /// At most `n` drives at once, within the search workers.
+    pub(crate) fn set_car_workers(&mut self, n: usize) {
+        self.car = Arc::new(Semaphore::new(n.max(1)));
+    }
+
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// A queue of `size`, by name (again replaces it).
+    pub(crate) fn register(&mut self, name: &'static str, size: usize, kind: QueueKind, busy: fn() -> Problem) {
+        self.queues.insert(
+            name,
+            Queue {
+                semaphore: Arc::new(Semaphore::new(size)),
+                kind,
+                busy,
+            },
+        );
+    }
+
+    fn named(&self, name: &str) -> &Queue {
+        self.queues.get(name).unwrap_or_else(|| panic!("no queue called {name}"))
+    }
+
+    /// Whether a registered queue is there.
+    pub fn has_queue(&self, name: &str) -> bool {
+        self.queues.contains_key(name)
+    }
+
+    /// A queue's kind: routing's, or a search's.
+    pub fn kind(&self, name: &str) -> QueueKind {
+        self.named(name).kind
+    }
+
+    /// A queue's semaphore (tests that fill or count it).
+    pub fn queue(&self, name: &str) -> &Arc<Semaphore> {
+        &self.named(name).semaphore
+    }
+
+    /// A place in a queue, without waiting, or its family's 503.
+    pub(crate) fn admit(&self, name: &str) -> Result<OwnedSemaphorePermit, Problem> {
+        let q = self.named(name);
+        q.semaphore.clone().try_acquire_owned().map_err(|_| (q.busy)())
+    }
+
+    /// A place in a queue, without waiting: for a handler that takes a
+    /// second queue once its body says so (places search with `types`
+    /// takes `blended`), or a family's work given no place.
+    pub fn try_queue(&self, name: &str) -> Option<OwnedSemaphorePermit> {
+        self.named(name).semaphore.clone().try_acquire_owned().ok()
+    }
+}
+
+/// The key check's state: the server, and its endpoints by route, as the
+/// router was built (one exact lookup a request).
+#[derive(Clone)]
+pub(crate) struct Keyed {
+    pub(crate) app: Arc<App>,
+    pub(crate) endpoints: Arc<HashMap<&'static str, Endpoint>>,
+}
+
+/// Runs a request off the async threads once a search is free, and logs it:
+/// what was asked and how it went, never where (riders' places stay out of logs).
+#[doc(hidden)]
+pub async fn run(app: Arc<App>, what: String, f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static) -> Response {
+    run_within(app, what, queue_started(), QUEUE_WAIT, f).await
+}
+
+/// `run` for a request that arrived at `started` and has `wait` in all to get
+/// a search: a wait it already spent (on an isochrone slot) is not given twice.
+pub(crate) async fn run_within(
+    app: Arc<App>,
+    what: String,
+    started: Instant,
+    wait: Duration,
+    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
+) -> Response {
+    run_within_limits(app, what, started, wait, false, f).await
+}
+
+pub(crate) async fn run_within_limits(
+    app: Arc<App>,
+    what: String,
+    started: Instant,
+    wait: Duration,
+    car: bool,
+    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
+) -> Response {
+    answer(search_within_limits(app, what, started, wait, car, f).await)
+}
+
+/// `run_within_limits`' answer before it's a response: along's detours
+/// (mounted places handlers) route this way too.
+#[doc(hidden)]
+pub async fn search_within_limits(
+    app: Arc<App>,
+    what: String,
+    started: Instant,
+    wait: Duration,
+    car: bool,
+    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
+) -> Result<Value, Problem> {
+    if started.elapsed() >= wait {
+        return Err(busy());
+    }
+    let ms = |t: Instant| (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    let car_permit = if car {
+        let Ok(Ok(permit)) = tokio::time::timeout_at((started + wait).into(), app.admission.car.clone().acquire_owned()).await else {
+            eprintln!("{what}: busy after {} ms", ms(started));
+            return Err(busy());
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let Ok(Ok(permit)) = tokio::time::timeout_at((started + wait).into(), app.admission.search.clone().acquire_owned()).await else {
+        eprintln!("{what}: busy after {} ms", ms(started));
+        return Err(busy());
+    };
+    if started.elapsed() >= wait {
+        return Err(busy());
+    }
+    // The request's routing queue place goes back now it has a worker: the
+    // queue bounds requests waiting, not running. A family's place (places
+    // along's detours) isn't this search's to give back.
+    let _ = ADMITTED.try_with(|a| {
+        if a.queue == ROUTING {
+            a.permit.lock().unwrap().take();
+        }
+    });
+    struct CancelOnDrop(SearchControl);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let control = SearchControl::request();
+    let _cancel = CancelOnDrop(control.clone());
+    let work = control.work.clone();
+    let worker = app.clone();
+    let metered = METERED.try_with(Clone::clone).ok();
+    let r = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _car_permit = car_permit;
+        // Includes failures and cancelled requests; the lease lasts until this
+        // blocking work exits, even if the HTTP future has been dropped.
+        struct WorkRecord(Option<Metered>, SearchControl, Instant);
+        impl Drop for WorkRecord {
+            fn drop(&mut self) {
+                if let Some(m) = &self.0 {
+                    m.ticket
+                        .work(self.1.work.legs() as u64, self.1.work.used() as u64, self.2.elapsed().as_millis() as u64);
+                }
+            }
+        }
+        let _record = WorkRecord(metered, control.clone(), Instant::now());
+        f(&worker, &control)
+    })
+    .await
+    .unwrap_or_else(|_| Err(Problem::new(500, "internal", "Couldn't get a route. Try again in a moment.")));
+    match &r {
+        Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms", v["distance"], ms(started)),
+        Ok(v) => eprintln!("{what}: {} settled in {} ms", v["meta"]["work"], ms(started)),
+        Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
+    }
+    eprintln!("request work: {} settled", work.used());
+    r
+}
+
+// New keys have 256 random bits: SHA-256 is appropriate, and
+// HashMap lookup timing leaks nothing useful about that unguessable space.
+// Only hashes remain in memory in store mode. Legacy keys retain their old
+// comparison when no store is configured.
+// Keys are padded once at startup. Both bytes and lengths are compared with
+// subtle; every configured key is checked, irrespective of a previous match.
+pub(crate) const KEY_BYTES: usize = 1024;
+pub(crate) struct PaddedKey {
+    bytes: [u8; KEY_BYTES],
+    len: usize,
+}
+impl PaddedKey {
+    pub(crate) fn new(key: &[u8]) -> Self {
+        let mut bytes = [0; KEY_BYTES];
+        let n = key.len().min(KEY_BYTES);
+        bytes[..n].copy_from_slice(&key[..n]);
+        Self { bytes, len: key.len() }
+    }
+    pub(crate) fn same(&self, other: &Self) -> Choice {
+        self.bytes.ct_eq(&other.bytes) & self.len.ct_eq(&other.len)
+    }
+}
+#[cfg(test)]
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    bool::from(PaddedKey::new(a).same(&PaddedKey::new(b)))
+}
+/// A key as a request presents it: the key, trimmed, and its SHA-256 hex,
+/// worked out once.
+pub struct Presented<'a> {
+    pub key: &'a str,
+    pub digest: &'a str,
+}
+
+/// What a set of keys says of a key.
+pub enum Who {
+    Key(clients::Identity),
+    /// Known here and refused (a revoked store key): 401, and no wrapper
+    /// may look the key up in its own lists.
+    Refused,
+    /// Not known here: a wrapper may try its own keys.
+    Unknown,
+}
+
+/// A capability a key's plan leaves out, and its name for a person.
+pub struct Refusal {
+    pub capability: Capability,
+    pub name: String,
+}
+
+/// Who may ask, and on what terms (design notes 1.2): the
+/// one extension point for keys. `ClientKeys` (clients.rs) by default;
+/// downstream `AccountKeys` wraps it with portal keys and tiers.
+pub trait Keys: std::any::Any + Send + Sync {
+    /// The key a request presents. Called only with exactly one well-formed
+    /// bearer key.
+    fn identify(&self, key: &Presented) -> Who;
+    /// Whether requests without a key are served (a server with no keys).
+    fn open(&self) -> bool;
+    /// Of the capabilities a request uses, the first its plan leaves out.
+    fn refuse(&self, _who: &clients::Identity, _uses: &[Capability]) -> Option<Refusal> {
+        None
+    }
+    /// Whether any plan on this server can include a capability (driving).
+    fn offers(&self, _capability: Capability) -> bool {
+        false
+    }
+    /// Every five seconds, off the async threads.
+    fn reload(&self, _meter: &usage::Meter) {}
+    /// What one request on this key holds beside the server's own pools
+    /// while it runs (a place in its class's pool), or the 429 if it's full.
+    fn hold(&self, _who: &clients::Identity, _endpoint: &Endpoint, _kind: QueueKind) -> Result<Hold, usage::Limited> {
+        Ok(Hold::none())
+    }
+    /// Its blocks for health, each at its place in health's order.
+    fn health(&self, _internal: bool, _blocks: &mut crate::health::Blocks) {}
+}
+
+/// Who a request's key is: exactly one `Authorization: Bearer` header, a
+/// key of at most `KEY_BYTES`, known to the server's keys.
+pub fn identity(app: &App, headers: &HeaderMap) -> Option<clients::Identity> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return None;
+    }
+    let key = headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")?.trim();
+    if key.len() > KEY_BYTES {
+        return None;
+    }
+    let digest = clients::hash(key);
+    match app.keys.identify(&Presented { key, digest: &digest }) {
+        Who::Key(identity) => Some(identity),
+        Who::Refused | Who::Unknown => None,
+    }
+}
+
+/// What one request on a key holds beside the server's own pools while it
+/// runs (`Keys::hold`: accounts' portal pools), until its blocking work exits.
+#[derive(Default)]
+pub struct Hold(Vec<OwnedSemaphorePermit>);
+
+impl Hold {
+    pub fn none() -> Hold {
+        Hold::default()
+    }
+    pub fn with(mut self, permit: OwnedSemaphorePermit) -> Hold {
+        self.0.push(permit);
+        self
+    }
+}
+
+/// How long a request body may take to arrive (`Admission::upload_wait` starts here).
+pub(crate) const UPLOAD_WAIT: Duration = Duration::from_secs(15);
+/// The queue a request was admitted to, and its place there, until a
+/// search worker (routing's) or the family's work (its own) takes it.
+#[doc(hidden)]
+pub struct Admitted {
+    pub queued: Instant,
+    pub permit: Mutex<Option<OwnedSemaphorePermit>>,
+    pub queue: &'static str,
+}
+tokio::task_local! { #[doc(hidden)] pub static ADMITTED: Admitted; }
+pub(crate) fn queue_started() -> Instant {
+    ADMITTED.try_with(|a| a.queued).unwrap_or_else(|_| Instant::now())
+}
+/// The place the request was admitted with, for a family that holds it
+/// through its work (places, geocode).
+pub fn take_admitted() -> Option<OwnedSemaphorePermit> {
+    ADMITTED.try_with(|a| a.permit.lock().unwrap_or_else(|e| e.into_inner()).take()).ok().flatten()
+}
+
+/// A metered request's ticket, its lease on its key's limits, and what it
+/// holds beside the server's pools, until its blocking work exits.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Metered {
+    pub ticket: usage::Ticket,
+    pub _lease: Arc<usage::Lease>,
+    pub _hold: Arc<Hold>,
+}
+tokio::task_local! { #[doc(hidden)] pub static METERED: Metered; }
+
+pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, next: Next) -> Response {
+    let app = keyed.app.clone();
+    let arrived = Instant::now();
+    let arrival_day = usage::now();
+    let client = identity(&app, req.headers());
+    if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 || (!app.keys.open() && client.is_none()) {
+        app.usage.unauthenticated();
+        return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
+    }
+    req.extensions_mut().insert(gates::Grant::of(client.as_ref()));
+    // The endpoint, as it was declared when the router was built: only
+    // declared routes reach this layer.
+    let Some(endpoint) = req.extensions().get::<MatchedPath>().and_then(|m| keyed.endpoints.get(m.as_str())).copied() else {
+        return answer(Err(Problem::new(500, "internal", "That endpoint isn't declared.")));
+    };
+    // The endpoint gate, before any metering (no rate token, quota or pool
+    // slot) and before unmetered GETs leave (transit's board and sources).
+    // Only a tier's key is ever refused, so there's a client to count it on.
+    if let Some(capability) = endpoint.capability
+        && let Some(client) = &client
+        && let Some(refusal) = app.keys.refuse(client, &[capability])
+    {
+        app.usage
+            .refused(client, endpoint.label, app.admission.kind(endpoint.queue), arrival_day, "not_in_plan");
+        return gates::refusal(refusal);
+    }
+    // Counting follows the method: POSTs, and every request to an endpoint
+    // that counts its GETs (places' categories and tiles). The rest leave
+    // here, after the key and the endpoint gate, taking nothing.
+    if req.method() != Method::POST && !endpoint.counted_gets {
+        return next.run(req).await;
+    }
+    let Some(client) = client else {
+        return admit(app, endpoint, req, next, arrived).await;
+    };
+    let kind = app.admission.kind(endpoint.queue);
+    // The key's limits (month, day, concurrency, rate), then what the key
+    // holds beside the server's pools (accounts: the portal pools).
+    let (mut ticket, lease) = app.usage.begin(&client, endpoint.label, kind, arrival_day, arrived);
+    let admitted = lease.and_then(|lease| Ok((lease, app.keys.hold(&client, &endpoint, kind)?)));
+    let mut portal_busy = false;
+    let response = match admitted {
+        Err(limit) => {
+            portal_busy = limit.portal_busy;
+            let mut response = answer(Err(Problem::new(429, limit.code, limit.message)));
+            response.headers_mut().insert(header::RETRY_AFTER, limit.seconds.to_string().parse().unwrap());
+            response
+        }
+        Ok((lease, hold)) => {
+            METERED
+                .scope(
+                    Metered {
+                        ticket: ticket.clone(),
+                        _lease: lease,
+                        _hold: Arc::new(hold),
+                    },
+                    admit(app, endpoint, req, next, arrived),
+                )
+                .await
+        }
+    };
+    // A request its body labelled (places search with `types`) is counted there.
+    if let Some(label) = response.extensions().get::<usage::Label>() {
+        ticket.relabel(label.0);
+    }
+    ticket.answer(
+        response.status().as_u16(),
+        if portal_busy {
+            Some("portal_busy")
+        } else {
+            response.extensions().get::<ProblemCode>().map(|c| c.0)
+        },
+    );
+    response
+}
+
+pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next: Next, arrived: Instant) -> Response {
+    // Each endpoint's queue, bounded, taken before its body is read:
+    // routing's, or places', geocode's or the blended search's (their
+    // families), whose pools take the place over.
+    let permit = match app.admission.admit(endpoint.queue) {
+        Ok(permit) => Some(permit),
+        Err(full) => return answer(Err(full)),
+    };
+    let (parts, body) = req.into_parts();
+    // Bound collection before the JSON extractor. Upload has its own deadline
+    // so a 1 MB annotation at 2 Mbit/s retains the full queue allowance.
+    let bytes = match tokio::time::timeout_at((arrived + app.admission.upload_wait).into(), to_bytes(body, MAX_BODY_BYTES)).await {
+        Err(_) => return answer(Err(Problem::new(408, "timeout", "The request took too long to arrive."))),
+        Ok(Err(e)) => {
+            use std::error::Error;
+            if e.source().is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) {
+                return answer(Err(Problem::new(413, "too_large", "Requests can be up to 1 MB.")));
+            }
+            return answer(Err(Problem::bad("Couldn't read that request: the upload stopped.")));
+        }
+        Ok(Ok(bytes)) => bytes,
+    };
+    if arrived.elapsed() >= app.admission.upload_wait {
+        return answer(Err(Problem::new(408, "timeout", "The request took too long to arrive.")));
+    }
+    ADMITTED
+        .scope(
+            Admitted {
+                queued: Instant::now(),
+                permit: Mutex::new(permit),
+                queue: endpoint.queue,
+            },
+            next.run(Request::from_parts(parts, Body::from(bytes))),
+        )
+        .await
+}
+
+#[cfg(test)]
+mod load_tests;
+#[cfg(test)]
+mod pin_tests;

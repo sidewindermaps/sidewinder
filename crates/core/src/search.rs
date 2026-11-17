@@ -1,0 +1,2063 @@
+//! Finding a route: A* over directions of stretches, so a turn can cost
+//! something, from a point on one stretch to a point on another.
+//!
+//! The estimate is the straight-line distance to the finish times the least a
+//! metre can cost, so it never overestimates and the route found is the
+//! cheapest.
+//!
+//! Search state lives in pages of 4,096 directions, allocated only where a
+//! search goes and reset by a stamp per page. Stretches are numbered along a
+//! Hilbert curve, so a city trip touches few pages: a search costs memory for
+//! the area it explores, not for the whole graph. Lazy point searches also
+//! use a disposable 512 KiB weight memo, independent of the map's size.
+
+use crate::cost::{INF, Metric};
+use crate::geo::haversine;
+use crate::graph::{Graph, NONE};
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+};
+
+pub mod bidirectional;
+mod isochrone;
+pub mod potential;
+pub use isochrone::{CapCheck, Fastest, Sampled, Sampling, Timed};
+#[cfg(feature = "lazy-profile")]
+pub mod lazy_profile;
+pub mod sides;
+mod stages;
+mod weights;
+use stages::{Labels, Plain, StagedLabels};
+pub(crate) use stages::{Machine, Stage};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Snap {
+    pub edge: u32,
+    /// How far along the edge from `edge_from`, as a share of its length.
+    pub frac: f64,
+    pub point: [f64; 2],
+    /// The segment of the edge's line the point is on.
+    pub seg: u32,
+    pub dist_m: f32,
+    /// Original query point; None means the centreline (either side within 2 m).
+    pub original: Option<[f64; 2]>,
+}
+
+/// How many directions one search may settle before giving up (GraphHopper's
+/// max_visited_nodes is 1M). Missouri's longest 90-mile trips settle 1.7M,
+/// Los Angeles to Oceanside (75 miles crow-fly) 5.8M.
+pub const MAX_SETTLED: usize = 8_000_000;
+
+/// Roundoff allowance on the whole lower bound, before weighted A* inflates
+/// it. Ten parts per million is well above the relative error in the few f32
+/// products, divisions and conversions used by straight-line and ALT bounds.
+/// Landmark Dijkstra must accumulate in f64: long f32 sums can exceed this
+/// allowance, and the tables' one-unit quantization allowance cannot cover them.
+pub const LOWER_BOUND_SCALE: f32 = 1.0 - 1e-5;
+
+/// Keep a snap's share (and its complement near an endpoint) in f64 through
+/// the multiplication, then round to the search's f32 cost, length or time.
+fn portion(value: f32, share: f64) -> f32 {
+    (f64::from(value) * share) as f32
+}
+
+/// MAX_SETTLED, or SIDEWINDER_MAX_SETTLED from the environment (for tests).
+fn max_settled() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| crate::env::var("MAX_SETTLED").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_SETTLED))
+}
+
+/// Actual settled work shared by every search in a request, including failures.
+/// Core planners may be reused across requests, so their default is unlimited;
+/// the server explicitly installs a fresh request budget.
+pub struct WorkBudget {
+    limit: usize,
+    used: AtomicUsize,
+    legs: AtomicUsize,
+    total: Option<Arc<WorkBudget>>,
+}
+impl WorkBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+            legs: AtomicUsize::new(0),
+            total: None,
+        }
+    }
+    /// Route/loop leg searches begun, including unsuccessful loop attempts.
+    pub fn legs(&self) -> usize {
+        self.legs.load(AtomicOrdering::Relaxed)
+    }
+    pub fn used(&self) -> usize {
+        self.used.load(AtomicOrdering::Relaxed)
+    }
+    pub fn exhausted(&self) -> bool {
+        self.used() >= self.limit
+    }
+}
+
+/// Per-search work and request lifetime, shared by point and tree searches.
+#[derive(Clone)]
+pub struct SearchControl {
+    pub max_settled: usize,
+    pub cancelled: Arc<AtomicBool>,
+    pub work: Arc<WorkBudget>,
+}
+impl Default for SearchControl {
+    fn default() -> Self {
+        Self {
+            max_settled: max_settled(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            work: Arc::new(WorkBudget::new(usize::MAX)),
+        }
+    }
+}
+impl SearchControl {
+    pub fn request() -> Self {
+        Self {
+            work: Arc::new(WorkBudget::new(64_000_000)),
+            ..Self::default()
+        }
+    }
+    /// A fresh leg allowance, retaining cancellation and request work telemetry.
+    pub fn for_leg(&self) -> Self {
+        self.work.legs.fetch_add(1, AtomicOrdering::Relaxed);
+        Self {
+            work: Arc::new(WorkBudget {
+                limit: self.work.limit,
+                used: AtomicUsize::new(0),
+                legs: AtomicUsize::new(0),
+                total: Some(self.work.clone()),
+            }),
+            ..self.clone()
+        }
+    }
+    /// One allowance of `limit` settled directions shared by every leg of a
+    /// request (a drive's 16 M, `car::REQUEST_WORK`), counted into the
+    /// request's own as `for_leg` is. Each search keeps its own `max_settled`.
+    pub fn shared(&self, limit: usize) -> Self {
+        Self {
+            work: Arc::new(WorkBudget {
+                limit,
+                used: AtomicUsize::new(0),
+                legs: AtomicUsize::new(0),
+                total: Some(self.work.clone()),
+            }),
+            ..self.clone()
+        }
+    }
+    /// An allowance of `limit` settled directions of its own beside this
+    /// control's, never drawn from it, counted into the request's work as
+    /// this one's is: a leg's searches past pass-by points (#135), so the
+    /// leg without them always has the whole of its own.
+    pub fn beside(&self, limit: usize) -> Self {
+        Self {
+            work: Arc::new(WorkBudget {
+                limit,
+                used: AtomicUsize::new(0),
+                legs: AtomicUsize::new(0),
+                total: self.work.total.clone(),
+            }),
+            ..self.clone()
+        }
+    }
+    /// The control for a request's next leg: a fresh allowance (`for_leg`),
+    /// or a turn of `shared`'s, which its earlier legs have drawn on.
+    pub fn leg_of(&self, shared: Option<&SearchControl>) -> Self {
+        match shared {
+            Some(s) => {
+                self.work.legs.fetch_add(1, AtomicOrdering::Relaxed);
+                s.clone()
+            }
+            None => self.for_leg(),
+        }
+    }
+    pub fn request_result(&self) -> Result<(), SearchStopped> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            Err(SearchStopped::Cancelled)
+        } else if self.work.exhausted() {
+            Err(SearchStopped::Exhausted)
+        } else {
+            Ok(())
+        }
+    }
+    /// Charge one direction immediately before settling it. Failed searches
+    /// keep their charge; cloning a control never resets the request counter.
+    pub fn settle(&self, settled: usize) -> Option<SearchStopped> {
+        if let Some(reason) = self.stop(settled) {
+            return Some(reason);
+        }
+        if self
+            .work
+            .used
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |n| (n < self.work.limit).then(|| n + 1))
+            .is_err()
+        {
+            return Some(SearchStopped::Exhausted);
+        }
+        if let Some(total) = &self.work.total {
+            total.used.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        None
+    }
+    fn stop(&self, settled: usize) -> Option<SearchStopped> {
+        if self.cancelled.load(AtomicOrdering::Relaxed) {
+            Some(SearchStopped::Cancelled)
+        } else if settled >= self.max_settled || self.work.exhausted() {
+            Some(SearchStopped::Exhausted)
+        } else {
+            None
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStopped {
+    Exhausted,
+    Cancelled,
+}
+
+const PAGE_BITS: u32 = 12;
+const PAGE: usize = 1 << PAGE_BITS;
+/// Retain at most 32 MiB of reusable state, heap and turn-buffer allocations.
+/// The fixed graph-sized page directory is separate from this budget.
+const MAX_BYTES_KEPT: usize = 32 * 1024 * 1024;
+
+/// Per-direction state in pages, valid only for the current search.
+struct Pages<T: Copy> {
+    pages: Vec<Option<Box<[T]>>>,
+    stamp: Vec<u32>,
+    cur: u32,
+    held: usize,
+    empty: T,
+}
+
+impl<T: Copy> Pages<T> {
+    fn new(n: usize, empty: T) -> Self {
+        let n_pages = n.div_ceil(PAGE);
+        Pages {
+            pages: (0..n_pages).map(|_| None).collect(),
+            stamp: vec![0; n_pages],
+            cur: 0,
+            held: 0,
+            empty,
+        }
+    }
+
+    fn ensure(&mut self, n: usize) {
+        let n = n.div_ceil(PAGE);
+        if n > self.pages.len() {
+            self.pages.resize_with(n, || None);
+            self.stamp.resize(n, 0);
+        }
+    }
+
+    fn directory_bytes(&self) -> usize {
+        self.pages.capacity() * std::mem::size_of::<Option<Box<[T]>>>() + self.stamp.capacity() * 4
+    }
+
+    /// A new search: everything reads as empty again.
+    fn reset(&mut self) {
+        if self.bytes() > MAX_BYTES_KEPT {
+            self.release();
+        }
+        if self.cur == u32::MAX {
+            self.stamp.iter_mut().for_each(|s| *s = 0);
+            self.cur = 0;
+        }
+        self.cur += 1;
+    }
+
+    fn release(&mut self) {
+        self.pages.iter_mut().for_each(|p| *p = None);
+        self.stamp.fill(0);
+        self.held = 0;
+    }
+
+    #[inline]
+    fn get(&self, de: u32) -> T {
+        let p = (de >> PAGE_BITS) as usize;
+        match &self.pages[p] {
+            Some(page) if self.stamp[p] == self.cur => page[de as usize & (PAGE - 1)],
+            _ => self.empty,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, de: u32, v: T) {
+        let p = (de >> PAGE_BITS) as usize;
+        if self.stamp[p] != self.cur {
+            match &mut self.pages[p] {
+                Some(page) => page.fill(self.empty),
+                None => {
+                    self.pages[p] = Some(vec![self.empty; PAGE].into_boxed_slice());
+                    self.held += 1;
+                }
+            }
+            self.stamp[p] = self.cur;
+        }
+        self.pages[p].as_mut().unwrap()[de as usize & (PAGE - 1)] = v;
+    }
+
+    /// Every id set in this search, with its value (pages written this search, in id order).
+    fn written(&self) -> impl Iterator<Item = (u32, T)> + '_ {
+        self.pages.iter().enumerate().filter(|&(p, _)| self.stamp[p] == self.cur).flat_map(|(p, page)| {
+            page.iter()
+                .flat_map(move |page| page.iter().enumerate().map(move |(i, &v)| (((p << PAGE_BITS) | i) as u32, v)))
+        })
+    }
+
+    /// Bytes of state held now.
+    fn bytes(&self) -> usize {
+        self.held * PAGE * std::mem::size_of::<T>()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Item {
+    key: f32,
+    /// The cost so far when pushed: a stale entry is one that's since been beaten.
+    d: f32,
+    de: u32,
+}
+impl PartialEq for Item {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key
+    }
+}
+impl Eq for Item {}
+impl PartialOrd for Item {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Item {
+    fn cmp(&self, o: &Self) -> Ordering {
+        // A min-heap on key.
+        o.key.partial_cmp(&self.key).unwrap_or(Ordering::Equal)
+    }
+}
+
+pub struct Found {
+    pub weight: f32,
+    /// Directions travelled, in order; the first and last are partial.
+    pub des: Vec<u32>,
+    /// Travel-relative sides, aligned with des; empty for ordinary searches.
+    pub sides: Vec<u8>,
+    /// The trip stays on one stretch.
+    pub same_edge: bool,
+    /// How many directions were settled (the work done).
+    pub settled: usize,
+}
+
+impl Found {
+    /// What the route's stretches cost alone: their shares at the ends, and
+    /// on a sided walk each side's factor. The rest of its weight is what
+    /// its turns and crossings cost.
+    pub fn stretch_cost(&self, m: &Metric, src: &Snap, dst: &Snap) -> f64 {
+        let n = self.des.len();
+        let mut sum = 0.0;
+        for (i, &de) in self.des.iter().enumerate() {
+            let forward = de & 1 == 0;
+            let share = if n == 1 {
+                (dst.frac - src.frac).abs()
+            } else if i == 0 {
+                if forward { 1.0 - src.frac } else { src.frac }
+            } else if i == n - 1 {
+                if forward { dst.frac } else { 1.0 - dst.frac }
+            } else {
+                1.0
+            };
+            let factor = self.sides.get(i).map_or(1.0, |&side| sides::factor(m, de, side));
+            sum += f64::from(m.weight(de) * factor) * share;
+        }
+        sum
+    }
+}
+
+pub struct Search {
+    /// (cost so far, the direction it came from) per direction.
+    state: Pages<(f32, u32)>,
+    heap: BinaryHeap<Item>,
+    /// Turn costs out of the junction being settled.
+    turns: Vec<f32>,
+    rings: sides::Rings,
+    /// The last search stopped at the limit on its work, not for want of a way.
+    pub gave_up: bool,
+    /// Work done by the last point search, including an unsuccessful one.
+    pub settled: usize,
+    pub control: SearchControl,
+    pub stopped: Option<SearchStopped>,
+    /// The potential's scratch, when the metric has one (#87).
+    pub potential: potential::Query,
+    /// The blended profile's, when the estimate has one (#17).
+    pub blend: potential::Query,
+    /// After a search past pass-by points (`route_passing`, #135): the most
+    /// of them any way it explored had passed, in order. When it found no
+    /// route, the next one is the first no way could pass.
+    pub stages_reached: usize,
+}
+
+impl Search {
+    pub fn new(g: &Graph) -> Self {
+        Search {
+            state: Pages::new(g.n_edges() * 2 + g.via_states.len(), (INF, NONE)),
+            heap: BinaryHeap::new(),
+            turns: Vec::new(),
+            rings: sides::Rings::default(),
+            gave_up: false,
+            settled: 0,
+            control: SearchControl::default(),
+            stopped: None,
+            potential: potential::Query::default(),
+            blend: potential::Query::default(),
+            stages_reached: 0,
+        }
+    }
+
+    /// Retained state, heap and turn-buffer bytes (excluding the fixed page directory).
+    pub fn bytes(&self) -> usize {
+        self.rings.bytes()
+            + self.state.bytes()
+            + self.heap.capacity() * std::mem::size_of::<Item>()
+            + self.turns.capacity() * std::mem::size_of::<f32>()
+            + self.potential.bytes()
+            + self.blend.bytes()
+    }
+
+    /// Return an idle workspace to its retention budget. Call after consuming
+    /// the result, before pooling it; small searches keep all their allocations.
+    pub fn trim(&mut self) {
+        if self.bytes() > MAX_BYTES_KEPT {
+            self.state.release();
+            self.rings = sides::Rings::default();
+            self.heap.clear();
+            self.heap.shrink_to_fit();
+            self.turns.clear();
+            self.turns.shrink_to_fit();
+            self.potential = potential::Query::default();
+            self.blend = potential::Query::default();
+        }
+    }
+
+    pub fn directory_bytes(&self) -> usize {
+        self.state.directory_bytes()
+    }
+
+    #[inline]
+    fn get(&self, de: u32) -> f32 {
+        self.state.get(de).0
+    }
+
+    pub fn route(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
+        if m.is_car() {
+            self.drive::<false>(g, m, src, dst, 4)
+        } else if m.sided() {
+            self.route_with::<false, false, true>(g, m, src, dst, 4, |de| m.weight(de))
+        } else if m.has_via_bans() {
+            self.route_with::<true, false, false>(g, m, src, dst, 4, |de| m.weight(de))
+        } else {
+            self.route_with::<false, false, false>(g, m, src, dst, 4, |de| m.weight(de))
+        }
+    }
+
+    /// A drive (#91): the car's via-way bans, and the ends-only rule (#92).
+    /// A private or `destination` direction is usable only in the ends-only
+    /// area the drive starts or ends in, looked up once here. The check is
+    /// this search's own weight callback, which `route_with` reads wherever
+    /// it relaxes a stretch; it never enters the metric's weights, which
+    /// every request on the map shares.
+    fn drive<const TIGHT: bool>(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, active: usize) -> Option<Found> {
+        // fewer-turns prices a turn by the leg's length (#95): this leg's own
+        // copy of the model, never the shared one.
+        let leg;
+        let m = if m.p.car_turn_per_km > 0.0 {
+            leg = m.for_drive_leg(haversine(src.point, dst.point));
+            &leg
+        } else {
+            m
+        };
+        let ends = crate::car::Ends::of(m, src.edge, dst.edge);
+        let weight = |de| {
+            let w = m.weight(de);
+            if !w.is_finite() || ends.admits(g, de) { w } else { INF }
+        };
+        if m.has_via_bans() {
+            self.route_with::<true, TIGHT, false>(g, m, src, dst, active, weight)
+        } else {
+            self.route_with::<false, TIGHT, false>(g, m, src, dst, active, weight)
+        }
+    }
+
+    /// Bench experiment: include the final partial stretch in the landmark
+    /// bound and choose how many landmarks are active. Not the server default.
+    pub fn route_tight(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, active: usize) -> Option<Found> {
+        if m.is_car() {
+            self.drive::<true>(g, m, src, dst, active)
+        } else if m.sided() {
+            self.route_with::<false, true, true>(g, m, src, dst, active, |de| m.weight(de))
+        } else if m.has_via_bans() {
+            self.route_with::<true, true, false>(g, m, src, dst, active, |de| m.weight(de))
+        } else {
+            self.route_with::<false, true, false>(g, m, src, dst, active, |de| m.weight(de))
+        }
+    }
+
+    /// Loop legs use the same search and turn rules with an extra nonnegative
+    /// street cost. The base metric and its admissible bounds stay unchanged.
+    pub fn route_penalized(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, used: &HashSet<u32>) -> Option<Found> {
+        let weight = |de| m.weight(de) * if used.contains(&(de >> 1)) { 8.0 } else { 1.0 };
+        if m.sided() {
+            self.route_with::<false, false, true>(g, m, src, dst, 4, weight)
+        } else if m.has_via_bans() {
+            self.route_with::<true, false, false>(g, m, src, dst, 4, weight)
+        } else {
+            self.route_with::<false, false, false>(g, m, src, dst, 4, weight)
+        }
+    }
+
+    /// A sketch corridor adds nonnegative costs, or closes streets outside
+    /// it. Keep the model's access, turns and via-way history in one search.
+    /// `extra` must be nonnegative (infinity is allowed), preserving bounds.
+    pub fn route_corridor(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, extra: impl Fn(u32) -> f32) -> Option<Found> {
+        let weight = |de| m.weight(de) + extra(de);
+        if m.sided() {
+            self.route_with::<false, false, true>(g, m, src, dst, 4, weight)
+        } else if m.has_via_bans() {
+            self.route_with::<true, false, false>(g, m, src, dst, 4, weight)
+        } else {
+            self.route_with::<false, false, false>(g, m, src, dst, 4, weight)
+        }
+    }
+
+    /// The search, with the potential's scratch lent to the leg's estimate,
+    /// and the search's own labels and queue to its one stage.
+    fn route_with<const VIA: bool, const TIGHT: bool, const SIDES: bool>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        active: usize,
+        weight: impl Fn(u32) -> f32,
+    ) -> Option<Found> {
+        let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
+        let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
+        self.trim();
+        let mut labels = std::mem::replace(&mut self.state, Pages::new(0, (INF, NONE)));
+        let mut heap = std::mem::take(&mut self.heap);
+        let found = self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(g, m, src, dst, active, weight, &scratch, &blend, &Plain, &mut labels, &mut heap);
+        self.state = labels;
+        self.heap = heap;
+        self.potential = scratch.into_inner();
+        self.blend = blend.into_inner();
+        found
+    }
+
+    /// The model's best route from `src` to `dst` that passes each of
+    /// `passes`' points, in order (#135, design notes): one search
+    /// over (direction, points passed so far), with the leg's own estimate
+    /// at every stage, so the hierarchy, landmarks and the long-leg
+    /// weighting work as on any leg. It never turns back on a stretch (no
+    /// U-turn), nor rides a direction `passes` bans. Not for drives: None.
+    /// `stages_reached` says how far a search that found nothing got.
+    pub fn route_passing(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, passes: &crate::pass::Passes) -> Option<Found> {
+        if m.is_car() {
+            self.stages_reached = 0;
+            return None;
+        }
+        if m.sided() {
+            self.route_staged::<false, true>(g, m, src, dst, passes)
+        } else if m.has_via_bans() {
+            self.route_staged::<true, false>(g, m, src, dst, passes)
+        } else {
+            self.route_staged::<false, false>(g, m, src, dst, passes)
+        }
+    }
+
+    fn route_staged<const VIA: bool, const SIDES: bool>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        passes: &crate::pass::Passes,
+    ) -> Option<Found> {
+        let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
+        let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
+        self.trim();
+        let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
+        let mut heap = BinaryHeap::new();
+        let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(
+            g,
+            m,
+            src,
+            dst,
+            4,
+            |de| m.weight(de),
+            &scratch,
+            &blend,
+            passes,
+            &mut labels,
+            &mut heap,
+        );
+        self.potential = scratch.into_inner();
+        self.blend = blend.into_inner();
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_inner<const VIA: bool, const TIGHT: bool, const SIDES: bool, M: Machine, L: Labels<M::S>>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dst: &Snap,
+        active: usize,
+        weight: impl Fn(u32) -> f32,
+        scratch: &std::cell::RefCell<potential::Query>,
+        blend_scratch: &std::cell::RefCell<potential::Query>,
+        machine: &M,
+        labels: &mut L,
+        heap: &mut BinaryHeap<<M::S as Stage>::Entry>,
+    ) -> Option<Found> {
+        #[cfg(feature = "lazy-profile")]
+        let _profile = lazy_profile::begin(m);
+        let cached = m.is_cached();
+        #[cfg(feature = "lazy-profile")]
+        let cached = cached || crate::env::var_os("PROFILE_UNCACHED").is_some();
+        let weights = weights::Weights::new(cached, weight);
+        let weight = |de| weights.get(de);
+        // The bike's via-way states, or the car's (which can be more).
+        let via = g.via_tables(m.is_car());
+        if SIDES {
+            labels.grow(sides::offset(g) as usize + g.n_edges() * 2);
+            self.rings.reset();
+        }
+        if VIA {
+            labels.grow(via.len());
+        }
+        labels.clear_all();
+        heap.clear();
+        self.gave_up = false;
+        self.settled = 0;
+        self.stopped = None;
+        self.stages_reached = 0;
+        let start = M::S::default();
+        let entry = <M::S as Stage>::entry;
+        if let Some(reason) = self.control.stop(0) {
+            self.stopped = Some(reason);
+            self.gave_up = reason == SearchStopped::Exhausted;
+            return None;
+        }
+        let target = dst.point;
+        let k = m.min_per_m;
+        let (es, et) = (src.edge, dst.edge);
+        let (enter_f, enter_b) = (g.edge_from[et as usize], g.edge_to[et as usize]);
+        // The straight line, or the landmarks' bound to either end of the
+        // last stretch when that's higher.
+        let (from, to) = (g.edge_from[es as usize], enter_f);
+        let alt = m.alt.as_ref().map(|(lm, div)| (lm, *div, lm.active_count(from, to, active)));
+        // Regional landmarks (L03), when the leg's midpoint tile has a table:
+        // ahead of the continental set.
+        let tile = if SIDES {
+            None
+        } else {
+            m.tiles.as_ref().and_then(|(c, div)| {
+                c.table_for(src.point, target)
+                    .map(|t| (t.prepare_bound(enter_f, enter_b, &t.active(from, to)), *div))
+            })
+        };
+        let partial = |de, share| if m.usable(de) { portion(weight(de), share) } else { INF };
+        // A customized junction hierarchy (#87): the way on over stretches
+        // alone, from either end of the last stretch with its share of it.
+        // Turns and crossings are left out, or only their least, so it's
+        // used only where none costs less than nothing.
+        let pot = if TIGHT || !m.bounded_by_potential() { None } else { m.potential.as_ref() };
+        // A blend of two profiles' potentials (#17, `hierarchy::Pool`'s
+        // `blend`): the second seeded as the first, so the two parts'
+        // shares of the last stretch add up to its weight.
+        let blend = pot.and_then(|e| e.blend.as_ref());
+        if let Some(e) = pot {
+            let seeds = [(enter_f, partial(et * 2, dst.frac)), (enter_b, partial(et * 2 + 1, 1.0 - dst.frac))];
+            scratch.borrow_mut().prepare(&e.potentials, &seeds);
+            if let Some((b, _)) = blend {
+                blend_scratch.borrow_mut().prepare(b, &seeds);
+            }
+        }
+        // A way on to the finish runs at least the straight line to it, less
+        // the last stretch (whose share the potential's seeds already carry):
+        // what an estimate's weight a metre is added for (`cost::bound`).
+        let last_m = f64::from(g.edge_len[et as usize]);
+        let h = |v: u32| {
+            let metres = haversine(g.coord(v), target);
+            let mut straight = metres as f32 * k;
+            // Two lower bounds' greater is one: the potential with tiles or
+            // landmarks where both are given.
+            if let Some(e) = pot {
+                let mut more = if e.per_m > 0.0 { e.per_m * (metres - last_m).max(0.0) as f32 } else { 0.0 };
+                if let Some((b, share)) = blend {
+                    more += share * blend_scratch.borrow_mut().get(b, v);
+                }
+                straight = straight.max(scratch.borrow_mut().get(&e.potentials, v) / e.divide + more);
+            }
+            if let Some((t, div)) = &tile {
+                return straight.max(t.bound(v) / div);
+            }
+            match &alt {
+                Some((lm, div, act)) if TIGHT => {
+                    let f = lm.bound(v, enter_f, act) / div + partial(et * 2, dst.frac);
+                    let b = lm.bound(v, enter_b, act) / div + partial(et * 2 + 1, 1.0 - dst.frac);
+                    straight.max(f.min(b))
+                }
+                Some((lm, div, act)) => straight.max(lm.bound(v, enter_f, act).min(lm.bound(v, enter_b, act)) / div),
+                None => straight,
+            }
+        };
+        // On a long leg the bound is inflated (weighted A*, #13): search
+        // usually settles far fewer junctions. A city trip stays exact. The
+        // inflation-factor guarantee needs reopening for inconsistent bounds.
+        let hw = if pot.is_some() || haversine(src.point, target) < f64::from(m.p.long_leg_m) {
+            1.0
+        } else if tile.is_some() {
+            m.p.tile_leg_weight
+        } else {
+            m.p.long_leg_weight
+        };
+        // Past pass-by points (#135): at a stage with points still ahead, the
+        // way on must pass them too, so the greater of the two bounds holds.
+        if M::STAGED {
+            machine.prepare(g, dst, k, &h, pot);
+        }
+        let h = |v: u32, s: M::S| {
+            let raw = h(v);
+            let raw = if M::STAGED { raw.max(machine.bound(s, g, v, k)) } else { raw };
+            raw * LOWER_BOUND_SCALE * hw
+        };
+        // A direction is reopened whenever a cheaper way into it turns up.
+        // Landmark bounds are admissible but not consistent (they're rounded,
+        // and leave out turns), and settling each direction once would then
+        // break the guarantee that the route costs at most hw times the best
+        // (historical notes: 18 against a best of 10 at weight 1.2).
+        let mut best = INF;
+        let mut best_end: Option<(u32, M::S, u32)> = None;
+        let (sf, sb) = (es * 2, es * 2 + 1);
+        let (tf, tb) = (et * 2, et * 2 + 1);
+        let target_sides = if SIDES {
+            [
+                sides::snap_sides(g, dst, dst.original.unwrap_or(dst.point), tf),
+                sides::snap_sides(g, dst, dst.original.unwrap_or(dst.point), tb),
+            ]
+        } else {
+            [Vec::new(), Vec::new()]
+        };
+        // The share of the start's stretch each seed rides, and of the
+        // stretch a trip on one stretch rides, as `Snap::frac` counts.
+        let seeded = |de: u32| if de == sf { (src.frac, 1.0) } else { (0.0, src.frac) };
+        let passed_along = |de: u32| {
+            let (lo, hi) = if de == sf { (src.frac, dst.frac) } else { (dst.frac, src.frac) };
+            machine.done(machine.after(start, de, lo, hi))
+        };
+        // Past pass-by points (#135), a route never turns back onto the
+        // stretch it came along, nor rides a direction they ban.
+        let barred = |from: u32, arc: u32| M::STAGED && (arc == from ^ 1 || !machine.allows(arc));
+        if SIDES {
+            for (de, share) in [(sf, 1.0 - src.frac), (sb, src.frac)] {
+                if !m.usable(de) || (M::STAGED && !machine.allows(de)) {
+                    continue;
+                }
+                let (lo, hi) = seeded(de);
+                let stage = machine.after(start, de, lo, hi);
+                for side in sides::snap_sides(g, src, src.original.unwrap_or(src.point), de) {
+                    let id = sides::id(g, de, side);
+                    let w = weight(de) * sides::factor(m, de, side);
+                    if es == et
+                        && ((de == sf && dst.frac >= src.frac) || (de == sb && dst.frac <= src.frac))
+                        && target_sides[(de & 1) as usize].contains(&side)
+                        && passed_along(de)
+                    {
+                        let d = portion(w, (dst.frac - src.frac).abs());
+                        if d < best {
+                            best = d;
+                            best_end = Some((NONE, start, id));
+                        }
+                    }
+                    let d = portion(w, share);
+                    labels.put(id, stage, d, NONE, start);
+                    heap.push(entry(d + h(g.head(de), stage), d, id, stage));
+                }
+            }
+        } else {
+            let allowed = |de: u32| !M::STAGED || machine.allows(de);
+            if es == et {
+                if dst.frac >= src.frac && m.usable(sf) && allowed(sf) && passed_along(sf) {
+                    best = portion(weight(sf), dst.frac - src.frac);
+                    best_end = Some((NONE, start, sf));
+                }
+                if dst.frac <= src.frac && m.usable(sb) && allowed(sb) && passed_along(sb) {
+                    let c = portion(weight(sb), src.frac - dst.frac);
+                    if c < best {
+                        best = c;
+                        best_end = Some((NONE, start, sb));
+                    }
+                }
+            }
+            for (de, share) in [(sf, 1.0 - src.frac), (sb, src.frac)] {
+                if m.usable(de) && allowed(de) {
+                    let (lo, hi) = seeded(de);
+                    let stage = machine.after(start, de, lo, hi);
+                    let d = portion(weight(de), share);
+                    labels.put(de, stage, d, NONE, start);
+                    heap.push(entry(d + h(g.head(de), stage), d, de, stage));
+                }
+            }
+        }
+        // The share of the finish's stretch a way onto it rides.
+        let finishing = |arc: u32| if arc & 1 == 0 { (0.0, dst.frac) } else { (dst.frac, 1.0) };
+        let (wf, wb) = (weight(tf), weight(tb));
+        let mut settled = 0usize;
+        let nonnegative_turns = m.nonnegative_turns();
+        let mut turns = std::mem::take(&mut self.turns);
+        while let Some(item) = heap.pop() {
+            let (key, d, de, stage) = M::S::parts(item);
+            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+                self.stopped = Some(SearchStopped::Cancelled);
+                self.turns = turns;
+                return None;
+            }
+            if key >= best {
+                break;
+            }
+            if d > labels.cost(de, stage) {
+                continue; // a stale entry
+            }
+            let (physical, side) = if SIDES {
+                sides::decode(g, de)
+            } else {
+                (via.physical::<VIA>(de), sides::UNSIDED)
+            };
+            let v = g.head(physical);
+            if let Some(reason) = self.control.settle(settled) {
+                self.stopped = Some(reason);
+                self.gave_up = reason == SearchStopped::Exhausted;
+                self.turns = turns;
+                return None;
+            }
+            #[cfg(feature = "lazy-profile")]
+            lazy_profile::settle(de);
+            settled += 1;
+            self.settled = settled;
+            if M::STAGED {
+                self.stages_reached = self.stages_reached.max(stage.index());
+            }
+            if SIDES {
+                let arcs = g.out_arcs(v);
+                let ring = if arcs.iter().any(|&a| sides::sided(g, a)) {
+                    Some(self.rings.at(g, m, v))
+                } else {
+                    None
+                };
+                if ring.is_none() {
+                    m.turns_from(physical, &mut turns);
+                }
+                let i = arcs.iter().position(|&a| a == physical ^ 1).unwrap();
+                for (j, &arc) in arcs.iter().enumerate() {
+                    if barred(physical, arc) {
+                        continue;
+                    }
+                    let w = weight(arc);
+                    if !w.is_finite() {
+                        continue;
+                    }
+                    let next_stage = machine.after(stage, arc, 0.0, 1.0);
+                    for &os in sides::choices(g, arc) {
+                        let t = ring.map_or_else(|| turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j));
+                        if !t.is_finite() {
+                            continue;
+                        }
+                        let w = w * sides::factor(m, arc, os);
+                        let next = sides::id(g, arc, os);
+                        if arc >> 1 == et && target_sides[(arc & 1) as usize].contains(&os) && {
+                            let (lo, hi) = finishing(arc);
+                            machine.done(machine.after(stage, arc, lo, hi))
+                        } {
+                            let c = d + t + portion(w, if arc & 1 == 0 { dst.frac } else { 1.0 - dst.frac });
+                            if c < best {
+                                best = c;
+                                best_end = Some((de, stage, next));
+                            }
+                        }
+                        let nd = d + t + w;
+                        if nd < labels.cost(next, next_stage) {
+                            labels.put(next, next_stage, nd, de, stage);
+                            heap.push(entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
+                        }
+                    }
+                }
+            } else {
+                // Finishing from here, onto the last stretch: past every
+                // pass-by point (#135).
+                let finishes = |arc: u32| {
+                    let (lo, hi) = finishing(arc);
+                    !barred(physical, arc) && machine.done(machine.after(stage, arc, lo, hi))
+                };
+                if v == enter_f && wf.is_finite() && via.next_state::<VIA>(de, tf) != NONE && finishes(tf) {
+                    let c = d + m.turn(physical, tf) + portion(wf, dst.frac);
+                    if c < best {
+                        best = c;
+                        best_end = Some((de, stage, tf));
+                    }
+                }
+                if v == enter_b && wb.is_finite() && via.next_state::<VIA>(de, tb) != NONE && finishes(tb) {
+                    let c = d + m.turn(physical, tb) + portion(wb, 1.0 - dst.frac);
+                    if c < best {
+                        best = c;
+                        best_end = Some((de, stage, tb));
+                    }
+                }
+                // Finish checks above use the partial target stretch. Only
+                // full-stretch relaxations may be ruled out by d + w here:
+                // with nonnegative turns, (d + t) + w cannot improve it.
+                // Via overrides have separate state labels; keep their old
+                // path rather than compare them to an ordinary arc's label.
+                let via_turns = if VIA { via.turns_at(de, v) } else { &[] };
+                m.turns_from_allowed(physical, &mut turns, |arc| {
+                    let w = weight(arc);
+                    w.is_finite()
+                        && !barred(physical, arc)
+                        && (!nonnegative_turns || !via_turns.is_empty() || d + w < labels.cost(arc, machine.after(stage, arc, 0.0, 1.0)))
+                });
+                let mut relax = |arc, next, t: f32| {
+                    let w = weight(arc);
+                    if !w.is_finite() || !t.is_finite() {
+                        return;
+                    }
+                    let nd = d + t + w;
+                    let next_stage = machine.after(stage, arc, 0.0, 1.0);
+                    if nd < labels.cost(next, next_stage) {
+                        labels.put(next, next_stage, nd, de, stage);
+                        heap.push(entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
+                    }
+                };
+                // Ordinary junctions keep their original inner loop. Resolve the
+                // sparse override list once, only where a restriction can apply.
+                if via_turns.is_empty() {
+                    for (&arc, &t) in g.out_arcs(v).iter().zip(&turns) {
+                        relax(arc, arc, t);
+                    }
+                } else {
+                    for (&arc, &t) in g.out_arcs(v).iter().zip(&turns) {
+                        let next = via_turns.binary_search_by_key(&arc, |r| r[1]).map_or(arc, |i| via_turns[i][2]);
+                        if next != NONE {
+                            relax(arc, next, t);
+                        }
+                    }
+                }
+            }
+        }
+        self.turns = turns;
+        let (last, last_stage, end) = best_end?;
+        let (end_de, end_side) = if SIDES { sides::decode(g, end) } else { (end, sides::UNSIDED) };
+        let mut chosen = if SIDES { vec![end_side] } else { Vec::new() };
+        let mut des = vec![end_de];
+        let (mut cur, mut cur_stage) = (last, last_stage);
+        while cur != NONE {
+            if SIDES {
+                let (arc, side) = sides::decode(g, cur);
+                des.push(arc);
+                chosen.push(side);
+            } else {
+                des.push(via.physical::<VIA>(cur));
+            }
+            (cur, cur_stage) = labels.parent(cur, cur_stage);
+        }
+        des.reverse();
+        chosen.reverse();
+        Some(Found {
+            sides: chosen,
+            weight: best,
+            des,
+            same_edge: last == NONE,
+            settled,
+        })
+    }
+}
+
+/// One-to-many from a point, or many-to-one into it: the cost, length and
+/// riding time to (or from) every direction within `limit` weight. For "how much
+/// detour does each candidate stop add" in two searches, not one per stop.
+pub type Tree = TreeSearch<false>;
+
+/// A tree whose states retain the winning seed. No existing caller uses this.
+pub type SeedTree = TreeSearch<true>;
+
+/// A snapped origin (or destination), with accumulated model cost and real seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Seed {
+    pub snap: Snap,
+    pub cost: f32,
+    pub seconds: f32,
+    pub label: u32,
+}
+
+impl Seed {
+    fn zero(snap: Snap) -> Self {
+        Self {
+            snap,
+            cost: 0.0,
+            seconds: 0.0,
+            label: 0,
+        }
+    }
+}
+
+struct SeedData {
+    // Seed index and whether this is its initial partial stretch.
+    labels: Pages<(u32, bool)>,
+    seeds: Vec<Seed>,
+}
+
+/// Shared implementation; LABELS removes label work from ordinary trees.
+pub struct TreeSearch<const LABELS: bool> {
+    seeds: Option<Box<SeedData>>,
+    /// (cost, metres, seconds) per direction.
+    state: Pages<(f32, f32, f32)>,
+    turns: Vec<f32>,
+    rings: sides::Rings,
+    pub settled: usize,
+    pub control: SearchControl,
+    stopped: Option<SearchStopped>,
+    /// A reach search paused before its own end (`forward_time_reach`), for `resume`.
+    paused: Option<Paused>,
+    /// The least cost the last search left queued: everything cheaper is final.
+    frontier: f32,
+}
+
+#[derive(Clone, Copy)]
+enum ForwardBound {
+    Trip { goal: [f64; 2], cost: f32 },
+    Time(f32),
+}
+
+/// What a paused time-bounded search needs to go on exactly as if it hadn't stopped.
+struct Paused {
+    heap: BinaryHeap<Item>,
+    limit: f32,
+    bound: ForwardBound,
+    pending: Option<HashSet<u32>>,
+    /// A cost to stop at as well (`forward_time_capped`): `factor` times the
+    /// cost at which as many settled directions are past the time bound as
+    /// within it, once they are; and a number of directions settled.
+    cap: Cap,
+}
+
+/// How far past its time bound a `forward_within` or `backward_within`
+/// search still goes on: far enough that a stop the rider's cheapest route
+/// reaches a little too late is known to be late, rather than reached by a
+/// pricier route just in time that the routed way wouldn't take (#102).
+/// At 1.0, 2 of the 54 pilot trips' options changed (one left 2 minutes
+/// sooner for the same train); at 1.1 none, for a fifth more work.
+const WITHIN_SLACK: f32 = 1.1;
+
+#[derive(Clone, Copy)]
+struct Cap {
+    factor: f32,
+    at: f32,
+    /// Directions settled within the time bound, and past it.
+    within: u32,
+    past: u32,
+    /// The search stops here too, whatever it costs: at this many settled.
+    budget: usize,
+    /// Go on from no direction whose end is past this many times the time
+    /// bound (`forward_within`, `backward_within`; infinite otherwise).
+    prune: f32,
+}
+
+impl Cap {
+    const NONE: Cap = Cap::new(INF, usize::MAX);
+
+    const fn new(factor: f32, budget: usize) -> Cap {
+        Cap {
+            factor,
+            at: INF,
+            within: 0,
+            past: 0,
+            budget,
+            prune: INF,
+        }
+    }
+
+    /// No cost cap, no going on well past the time bound, and at most `budget` settled.
+    const fn within(budget: usize) -> Cap {
+        Cap {
+            prune: WITHIN_SLACK,
+            ..Cap::new(INF, budget)
+        }
+    }
+}
+
+/// Reach's early stop: the points that could be in time ("near"), and which
+/// of them may still change. Once none may, the search pauses.
+struct Early {
+    /// Search states of the near points' streets not yet settled.
+    pending: HashSet<u32>,
+    /// Near points whose answer isn't final yet.
+    open: Vec<Snap>,
+    /// Final answers can be read from cost only when no turn costs less than nothing.
+    finality: bool,
+    /// Pops until the next look at `open`, and between looks.
+    countdown: usize,
+    interval: usize,
+    /// The start's stretch, whose seeded directions have no entry.
+    start: u32,
+}
+
+/// How often a reach that can pause looks at which of its points are final:
+/// after 16 pops, then twice as long each time, up to 512 pops or 32 per point
+/// still open. Small searches stop within a few pops of their last point, and
+/// large ones spend about one point's look per 32 pops.
+const FINAL_CHECK_FIRST: usize = 16;
+const FINAL_CHECK_PER_POINT: usize = 32;
+const FINAL_CHECK_MIN: usize = 512;
+
+/// How much of a street fits before time runs out; zero-length connectors fit.
+fn time_share(seconds: f32, remaining: f32) -> f32 {
+    if seconds > 0.0 { (remaining / seconds).min(1.0) } else { 1.0 }
+}
+
+impl<const LABELS: bool> TreeSearch<LABELS> {
+    pub fn new(g: &Graph) -> Self {
+        Self {
+            seeds: None,
+            state: Pages::new(g.n_edges() * 2 + g.via_states.len(), (INF, 0.0, 0.0)),
+            turns: Vec::new(),
+            rings: sides::Rings::default(),
+            settled: 0,
+            control: SearchControl::default(),
+            stopped: None,
+            paused: None,
+            frontier: INF,
+        }
+    }
+
+    fn prepare_seeds(&mut self, g: &Graph, seeds: &[Seed]) {
+        if LABELS {
+            let n = (sides::offset(g) as usize + g.n_edges() * 2).max(g.n_edges() * 2 + g.via_states.len());
+            let data = self.seeds.get_or_insert_with(|| {
+                Box::new(SeedData {
+                    labels: Pages::new(n, (NONE, false)),
+                    seeds: Vec::new(),
+                })
+            });
+            data.labels.reset();
+            data.seeds.clear();
+            data.seeds.extend_from_slice(seeds);
+        }
+    }
+
+    #[inline]
+    fn set_seed(&mut self, state: u32, seed: usize) {
+        if LABELS {
+            self.seeds.as_mut().unwrap().labels.set(state, (seed as u32, true));
+        }
+    }
+
+    #[inline]
+    fn copy_label(seeds: &mut Option<Box<SeedData>>, from: u32, to: u32) {
+        if LABELS {
+            let data = seeds.as_mut().unwrap();
+            data.labels.set(to, (data.labels.get(from).0, false));
+        }
+    }
+
+    /// Retained state and turn-buffer bytes (the tree's heap is request-local).
+    pub fn bytes(&self) -> usize {
+        (if LABELS {
+            self.seeds
+                .as_ref()
+                .map_or(0, |s| s.labels.bytes() + s.seeds.capacity() * std::mem::size_of::<Seed>())
+        } else {
+            0
+        }) + self.rings.bytes()
+            + self.state.bytes()
+            + self.turns.capacity() * std::mem::size_of::<f32>()
+    }
+
+    /// Discard oversized state after consuming the tree, before pooling it.
+    /// Small city trees keep their pages for the next request.
+    pub fn trim(&mut self) {
+        self.paused = None;
+        if self.bytes() > MAX_BYTES_KEPT {
+            self.state.release();
+            if LABELS {
+                self.seeds = None;
+            }
+            self.rings = sides::Rings::default();
+            self.turns.clear();
+            self.turns.shrink_to_fit();
+        }
+    }
+
+    /// Partial trees must never be presented as unavailable destinations.
+    pub fn result(&self) -> Result<(), SearchStopped> {
+        self.stopped.map_or(Ok(()), Err)
+    }
+
+    /// Every search state the last search gave a cost, with (cost, metres, seconds).
+    pub fn reached(&self) -> impl Iterator<Item = (u32, (f32, f32, f32))> + '_ {
+        self.state.written().filter(|(_, v)| v.0 < INF)
+    }
+
+    #[inline]
+    fn get(&self, de: u32) -> f32 {
+        self.state.get(de).0
+    }
+
+    #[inline]
+    fn len(&self, de: u32) -> f32 {
+        self.state.get(de).1
+    }
+
+    #[inline]
+    fn time(&self, de: u32) -> f32 {
+        self.state.get(de).2
+    }
+
+    /// Forward from `src`: the cost of reaching the end of each direction,
+    /// within `limit` of a trip on to `goal`. Directions that couldn't be on
+    /// such a trip, even in a straight line from there, aren't explored: the
+    /// search covers an ellipse around the trip, not a circle.
+    pub fn forward(&mut self, g: &Graph, m: &Metric, src: &Snap, goal: [f64; 2], limit: f32) {
+        self.forward_bounded(g, m, src, ForwardBound::Trip { goal, cost: limit }, None, None, Cap::NONE);
+    }
+
+    /// The same cost-ordered tree, covering every preferred route within
+    /// `seconds`. Time never replaces cost when choosing a rider's route.
+    pub fn forward_time(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32) {
+        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), None, None, Cap::NONE);
+    }
+
+    /// `forward_time`, stopped also at `factor` times the cost at which half
+    /// the directions it has settled are past `seconds`: by then the area
+    /// within reach is mostly settled, and a route the rider's model prices
+    /// far above its others (a long busy road) would otherwise draw the
+    /// search across the whole map. And at `budget` directions settled,
+    /// wherever it stands. Every answer cheaper than `frontier()` is final,
+    /// as in any tree; `timed_streets` bounds the rest.
+    pub fn forward_time_capped(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, factor: f32, budget: usize) {
+        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), None, None, Cap::new(factor, budget));
+    }
+
+    /// Forward from `src`: for every direction, the rider's cheapest route
+    /// to it among those that stay within `seconds` (times `WITHIN_SLACK`)
+    /// all the way, and that route's length and time. Unlike `forward_time`,
+    /// the search goes on from no direction it reaches that late, so it
+    /// covers the area in time and a rim, without first proving, out to
+    /// whatever a busy road's price allows, that cheaper routes beyond are
+    /// too slow: 65-85% of a capped `forward_time`'s work by bike in Paris
+    /// or Los Angeles. Every direction whose cheapest route is in time, or
+    /// in the rim, gets that same route; one whose cheapest route is slower
+    /// still may get a pricier one in time. For the ways to transit stops
+    /// (#102), where only what's in time is wanted. And at `budget`
+    /// directions settled, wherever it stands.
+    pub fn forward_within(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, budget: usize) {
+        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), None, None, Cap::within(budget));
+    }
+
+    /// Whether the last search ran to its own bound: not paused at a cap or
+    /// a budget, nor stopped. Every answer in time is then final.
+    pub fn finished(&self) -> bool {
+        self.paused.is_none() && self.stopped.is_none()
+    }
+
+    /// The least cost the last forward search left queued (infinite if it ran
+    /// out): every direction, and every point, cheaper than this is final.
+    pub fn frontier(&self) -> f32 {
+        self.frontier
+    }
+
+    /// Carry a `forward_time_capped` search that stopped at its cap on, to
+    /// `factor` times that cap, or `budget` directions settled in all. Says
+    /// whether it had stopped there.
+    pub fn widen(&mut self, g: &Graph, m: &Metric, factor: f32, budget: usize) -> bool {
+        let Some(mut paused) = self.paused.take() else { return false };
+        paused.cap.at *= factor;
+        paused.cap.budget = budget;
+        if m.sided() {
+            self.run::<false, true>(g, m, paused, None)
+        } else if !m.p.foot && g.has_via_bans() {
+            self.run::<true, false>(g, m, paused, None)
+        } else {
+            self.run::<false, false>(g, m, paused, None)
+        }
+        true
+    }
+
+    /// Stop sooner once every requested point's answer is final: every search
+    /// state of both usable directions of its street is settled, or no
+    /// unsettled direction could make it any cheaper. Far or disconnected
+    /// points still stop at the time bound.
+    pub fn forward_time_to(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, targets: &[Snap]) {
+        self.forward_time_reach(g, m, src, seconds, targets, &[]);
+    }
+
+    /// `forward_time_to` for `near` and `far` points together, where the
+    /// caller knows the far ones can't be reached in time (a straight line at
+    /// the profile's top speed takes longer). It pauses as soon as every near
+    /// point's answer is final, and says whether it did: the near answers are
+    /// then the same as the whole search's, and `resume` carries the search on
+    /// to where it would have stopped had it not paused, the far points' states
+    /// included. The pause never comes later than that stop.
+    pub fn forward_time_reach(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, near: &[Snap], far: &[Snap]) -> bool {
+        let near_states = self.target_states(g, m, src, near);
+        let mut pending = near_states.clone();
+        pending.extend(self.target_states(g, m, src, far));
+        let early = (!far.is_empty() || !near.is_empty()).then(|| Early {
+            pending: near_states,
+            open: near.to_vec(),
+            finality: m.nonnegative_turns(),
+            countdown: FINAL_CHECK_FIRST,
+            interval: FINAL_CHECK_FIRST,
+            start: src.edge,
+        });
+        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), Some(pending), early, Cap::NONE);
+        self.paused.is_some()
+    }
+
+    /// Carry a paused `forward_time_reach` on to its own end, as if it had never
+    /// paused. Nothing happens if it didn't pause.
+    pub fn resume(&mut self, g: &Graph, m: &Metric) {
+        let Some(paused) = self.paused.take() else { return };
+        if m.sided() {
+            self.run::<false, true>(g, m, paused, None)
+        } else if !m.p.foot && g.has_via_bans() {
+            self.run::<true, false>(g, m, paused, None)
+        } else {
+            self.run::<false, false>(g, m, paused, None)
+        }
+    }
+
+    /// Whether every near reach point's answer is final, `next` being the
+    /// least cost still queued. Every unsettled direction ends up costing at
+    /// least `next`, and with no negative turn costs every way to a point
+    /// through one costs that much too; a point already cheaper than `next`
+    /// can't change. Its streets needn't be settled: a point partway along a
+    /// street Calm avoids is final long before the street's far end is.
+    fn near_points_final(&self, g: &Graph, m: &Metric, e: &mut Early, next: f32) -> bool {
+        if e.pending.is_empty() {
+            return true;
+        }
+        if !e.finality {
+            return false;
+        }
+        if e.countdown > 0 {
+            e.countdown -= 1;
+            return false;
+        }
+        e.open.retain(|s| !self.point_final(g, m, s, e.start, next));
+        e.interval = (e.interval * 2).min(FINAL_CHECK_MIN.max(FINAL_CHECK_PER_POINT * e.open.len()));
+        e.countdown = e.interval;
+        e.open.is_empty()
+    }
+
+    /// Whether `to_point(s)` can no longer change, `next` being the least cost
+    /// still queued. A way to the point enters its street at one end or the
+    /// other: through a search state of one of its directions, `entry` cost
+    /// plus the share of the street up to the point. A state's entry is final
+    /// once it's below `next` (whatever arrives later costs `next` or more,
+    /// plus a turn of nothing or more); one that isn't, or isn't reached yet,
+    /// enters at `next` at least, so it can't beat a point already cheaper
+    /// than that plus its share. On the start's own street the seeded
+    /// directions have no entry: there, only a point cheaper than `next` is.
+    /// A point with no entry reached yet isn't final either way (any way to it
+    /// so far is through an unsettled arrival), and costs no more to look at.
+    fn point_final(&self, g: &Graph, m: &Metric, s: &Snap, start: u32, next: f32) -> bool {
+        if LABELS {
+            return self.to_point(g, m, s).is_some_and(|v| v.0 < next);
+        }
+        // (state, its weight, the share of its direction up to the point).
+        let mut entries: Vec<(u32, f32, f64)> = Vec::with_capacity(4);
+        for de in [s.edge * 2, s.edge * 2 + 1] {
+            if !m.usable(de) {
+                continue;
+            }
+            let share = if de & 1 == 0 { s.frac } else { 1.0 - s.frac };
+            if m.sided() {
+                for side in sides::snap_sides(g, s, s.original.unwrap_or(s.point), de) {
+                    entries.push((sides::id(g, de, side), m.weight(de) * sides::factor(m, de, side), share));
+                }
+            } else if !m.p.foot && g.has_via_bans() {
+                entries.extend(g.states::<true>(de).map(|state| (state, m.weight(de), share)));
+            } else {
+                entries.push((de, m.weight(de), share));
+            }
+        }
+        if s.edge != start && entries.iter().all(|&(state, _, _)| !self.get(state).is_finite()) {
+            return false;
+        }
+        let Some((best, _, _)) = self.to_point(g, m, s) else { return false };
+        if best < next {
+            return true;
+        }
+        if s.edge == start || !next.is_finite() {
+            return false;
+        }
+        // f32 rounding in `before + w`: only an entry clearly below `next` counts.
+        let below = next - next.abs() * 1e-6;
+        entries.iter().all(|&(state, w, share)| {
+            let reached = self.get(state);
+            (reached.is_finite() && reached - w < below) || next + portion(w, share) > best
+        })
+    }
+
+    /// Every search state that settles a reach point's street, both ways.
+    fn target_states(&self, g: &Graph, m: &Metric, src: &Snap, targets: &[Snap]) -> HashSet<u32> {
+        let via = !m.p.foot && g.has_via_bans();
+        let states = |de: u32| -> Vec<u32> {
+            if m.sided() {
+                sides::choices(g, de).iter().map(|&side| sides::id(g, de, side)).collect()
+            } else if via {
+                g.states::<true>(de).collect()
+            } else {
+                vec![de]
+            }
+        };
+        let mut pending = HashSet::new();
+        for target in targets {
+            for de in [target.edge * 2, target.edge * 2 + 1] {
+                if !m.usable(de) {
+                    continue;
+                }
+                pending.extend(states(de));
+                if target.edge == src.edge {
+                    // A point behind the start may need a loop back onto
+                    // this street. Its seeded direction alone can't tell us.
+                    for &out in g.out_arcs(g.tail(de)) {
+                        let arr = out ^ 1;
+                        if m.usable(arr) && (m.sided() || m.turn(arr, de).is_finite()) {
+                            pending.extend(states(arr));
+                        }
+                    }
+                }
+            }
+        }
+        pending
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_bounded(&mut self, g: &Graph, m: &Metric, src: &Snap, bound: ForwardBound, pending: Option<HashSet<u32>>, early: Option<Early>, cap: Cap) {
+        if m.sided() {
+            self.forward_with::<false, true>(g, m, &[Seed::zero(*src)], bound, pending, early, cap)
+        } else if !m.p.foot && g.has_via_bans() {
+            self.forward_with::<true, false>(g, m, &[Seed::zero(*src)], bound, pending, early, cap)
+        } else {
+            self.forward_with::<false, false>(g, m, &[Seed::zero(*src)], bound, pending, early, cap)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with<const VIA: bool, const SIDES: bool>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        seeds: &[Seed],
+        bound: ForwardBound,
+        pending: Option<HashSet<u32>>,
+        early: Option<Early>,
+        cap: Cap,
+    ) {
+        let mut limit = match bound {
+            ForwardBound::Trip { cost, .. } => cost,
+            ForwardBound::Time(_) => 0.0,
+        };
+        self.trim();
+        if SIDES {
+            self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
+            self.rings.reset();
+        }
+        self.state.reset();
+        self.prepare_seeds(g, seeds);
+        self.settled = 0;
+        self.frontier = INF;
+        self.stopped = self.control.stop(0);
+        if self.stopped.is_some() {
+            return;
+        }
+        if pending.as_ref().is_some_and(HashSet::is_empty) {
+            return;
+        }
+        let mut heap = BinaryHeap::new();
+        for (seed_index, seed) in seeds.iter().enumerate() {
+            let src = &seed.snap;
+            let el = g.edge_len[src.edge as usize];
+            for (de, share) in [(src.edge * 2, 1.0 - src.frac), (src.edge * 2 + 1, src.frac)] {
+                if m.usable(de) {
+                    let choices = if SIDES {
+                        sides::snap_sides(g, src, src.original.unwrap_or(src.point), de)
+                    } else {
+                        vec![sides::UNSIDED]
+                    };
+                    for side in choices {
+                        let id = if SIDES { sides::id(g, de, side) } else { de };
+                        let w = m.weight(de) * if SIDES { sides::factor(m, de, side) } else { 1.0 };
+                        let part = portion(w, share);
+                        let time = portion(m.seconds(de), share);
+                        let d = if LABELS { seed.cost + part } else { part };
+                        let t = if LABELS { seed.seconds + time } else { time };
+                        if let ForwardBound::Time(seconds) = bound {
+                            limit = limit.max(if LABELS {
+                                seed.cost + part * time_share(time, (seconds - seed.seconds).max(0.0))
+                            } else {
+                                d * time_share(t, seconds)
+                            });
+                        }
+                        if LABELS && d >= self.get(id) {
+                            continue;
+                        }
+                        self.set_seed(id, seed_index);
+                        self.state.set(id, (d, portion(el, share), t));
+                        heap.push(Item { key: d, d, de: id });
+                    }
+                }
+            }
+        }
+        self.run::<VIA, SIDES>(
+            g,
+            m,
+            Paused {
+                heap,
+                limit,
+                bound,
+                pending,
+                cap,
+            },
+            early,
+        );
+    }
+
+    /// The loop of `forward_with`, from wherever it stands.
+    fn run<const VIA: bool, const SIDES: bool>(&mut self, g: &Graph, m: &Metric, at: Paused, mut early: Option<Early>) {
+        let Paused {
+            mut heap,
+            mut limit,
+            bound,
+            mut pending,
+            mut cap,
+        } = at;
+        let mut bounded_at = None;
+        loop {
+            // Before each settle: pause once every near reach point is final.
+            // Nothing below changes for it, so the search goes on (`resume`)
+            // exactly as if it hadn't paused.
+            // Or at the cost cap or the budget, short of the bound: `widen`
+            // goes on from there.
+            let next = heap.peek().map_or(INF, |i| i.key);
+            let capped = (next > cap.at || self.settled >= cap.budget) && next <= limit;
+            if capped || early.as_mut().is_some_and(|e| self.near_points_final(g, m, e, next)) {
+                if capped || LABELS {
+                    self.frontier = next;
+                }
+                self.paused = Some(Paused {
+                    heap,
+                    limit,
+                    bound,
+                    pending,
+                    cap,
+                });
+                return;
+            }
+            let Some(Item { key, de, .. }) = heap.pop() else { break };
+            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+                self.stopped = Some(SearchStopped::Cancelled);
+                return;
+            }
+            if key > limit {
+                bounded_at = Some(key);
+                break;
+            }
+            if key > self.get(de) {
+                continue;
+            }
+            self.stopped = self.control.settle(self.settled);
+            if self.stopped.is_some() {
+                if LABELS {
+                    self.frontier = key;
+                }
+                return;
+            }
+            self.settled += 1;
+            // Labelled trees keep near targets only in Early: emptying them
+            // must pause before the next settle, after expanding this state.
+            if LABELS && let Some(e) = &mut early {
+                e.pending.remove(&de);
+            }
+            // Ordinary trees' near states are among their targets.
+            if let Some(targets) = &mut pending
+                && targets.remove(&de)
+            {
+                if !LABELS && let Some(e) = &mut early {
+                    e.pending.remove(&de);
+                }
+                if targets.is_empty() {
+                    break;
+                }
+            }
+            let (d, l, t) = self.state.get(de);
+            if let ForwardBound::Time(seconds) = bound
+                && cap.at == INF
+                && cap.factor < INF
+            {
+                if t > seconds {
+                    cap.past += 1;
+                } else {
+                    cap.within += 1;
+                }
+                if cap.past >= cap.within {
+                    cap.at = cap.factor * key;
+                }
+            }
+            if let ForwardBound::Time(seconds) = bound
+                && t > seconds * cap.prune
+            {
+                continue;
+            }
+            let (physical, side) = if SIDES {
+                sides::decode(g, de)
+            } else {
+                (g.physical::<VIA>(de), sides::UNSIDED)
+            };
+            let v = g.head(physical);
+            let arcs = g.out_arcs(v);
+            let ring = if SIDES && arcs.iter().any(|&a| sides::sided(g, a)) {
+                Some(self.rings.at(g, m, v))
+            } else {
+                None
+            };
+            let i = if SIDES { arcs.iter().position(|&a| a == physical ^ 1).unwrap() } else { 0 };
+            if !SIDES || ring.is_none() {
+                m.turns_from(physical, &mut self.turns);
+            }
+            for (j, &arc) in arcs.iter().enumerate() {
+                for &os in if SIDES { sides::choices(g, arc) } else { &[sides::UNSIDED] } {
+                    let turn = if SIDES {
+                        ring.map_or_else(|| self.turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j))
+                    } else {
+                        self.turns[j]
+                    };
+                    let w = m.weight(arc) * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
+                    if !w.is_finite() {
+                        continue;
+                    }
+                    let before = d + turn;
+                    let nd = before + w;
+                    let mut travel_time = None;
+                    if let ForwardBound::Time(seconds) = bound
+                        && t <= seconds
+                        && nd.is_finite()
+                    {
+                        // Every in-time route has an in-time prefix. Cover all
+                        // of the next street that fits, including its turn cost.
+                        // Its far end needn't fit: to_point takes back the rest.
+                        let secs = m.seconds(arc);
+                        travel_time = Some(secs);
+                        limit = limit.max(before + w * time_share(secs, seconds - t));
+                    }
+                    let within = match bound {
+                        ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                        // Keep these queued: a later in-time prefix may raise
+                        // the bound. Cheaper slow paths must still win on cost.
+                        ForwardBound::Time(_) => true,
+                    };
+                    let next = if SIDES { sides::id(g, arc, os) } else { g.next_state::<VIA>(de, arc) };
+                    if next != NONE && nd < self.state.get(next).0 && within {
+                        Self::copy_label(&mut self.seeds, de, next);
+                        self.state.set(
+                            next,
+                            (nd, l + g.edge_len[(arc >> 1) as usize], t + travel_time.unwrap_or_else(|| m.seconds(arc))),
+                        );
+                        heap.push(Item { key: nd, d: nd, de: next });
+                    }
+                }
+            }
+        }
+        self.frontier = bounded_at.unwrap_or_else(|| heap.peek().map_or(INF, |i| i.key));
+    }
+
+    /// Backward into `dst`: the cost from the start of each direction,
+    /// travelling it, to `dst`, within `limit` of a trip from `origin`.
+    pub fn backward(&mut self, g: &Graph, m: &Metric, dst: &Snap, origin: [f64; 2], limit: f32) {
+        self.backward_bounded(g, m, dst, ForwardBound::Trip { goal: origin, cost: limit }, Cap::NONE);
+    }
+
+    /// Backward into `dst`, covering every preferred route into it that
+    /// takes `seconds` or less: `forward_time`'s mirror, for the ways from
+    /// many places (transit stops) to one finish. Time never replaces cost
+    /// when choosing the route. As `forward_time_capped`, it stops too at
+    /// `factor` times the cost at which half the directions it has settled
+    /// are past `seconds` (INF for no such stop).
+    pub fn backward_time(&mut self, g: &Graph, m: &Metric, dst: &Snap, seconds: f32, factor: f32) {
+        self.backward_bounded(g, m, dst, ForwardBound::Time(seconds), Cap::new(factor, usize::MAX));
+    }
+
+    /// `forward_within`'s mirror: into `dst`, the rider's cheapest route
+    /// from every direction among those that keep within `seconds` all the
+    /// way, going on from no direction too far out in time.
+    pub fn backward_within(&mut self, g: &Graph, m: &Metric, dst: &Snap, seconds: f32, budget: usize) {
+        self.backward_bounded(g, m, dst, ForwardBound::Time(seconds), Cap::within(budget));
+    }
+
+    fn backward_bounded(&mut self, g: &Graph, m: &Metric, dst: &Snap, bound: ForwardBound, cap: Cap) {
+        if m.sided() {
+            self.backward_with::<false, true>(g, m, &[Seed::zero(*dst)], bound, cap)
+        } else if !m.p.foot && g.has_via_bans() {
+            self.backward_with::<true, false>(g, m, &[Seed::zero(*dst)], bound, cap)
+        } else {
+            self.backward_with::<false, false>(g, m, &[Seed::zero(*dst)], bound, cap)
+        }
+    }
+
+    fn backward_with<const VIA: bool, const SIDES: bool>(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], bound: ForwardBound, mut cap: Cap) {
+        let (origin, mut limit) = match bound {
+            ForwardBound::Trip { goal, cost } => (goal, cost),
+            ForwardBound::Time(_) => ([0.0, 0.0], 0.0),
+        };
+        self.trim();
+        if SIDES {
+            self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
+            self.rings.reset();
+        }
+        self.state.reset();
+        self.prepare_seeds(g, seeds);
+        self.settled = 0;
+        self.stopped = self.control.stop(0);
+        if self.stopped.is_some() {
+            return;
+        }
+        let mut heap = BinaryHeap::new();
+        for (seed_index, seed) in seeds.iter().enumerate() {
+            let dst = &seed.snap;
+            let el = g.edge_len[dst.edge as usize];
+            for (de, share) in [(dst.edge * 2, dst.frac), (dst.edge * 2 + 1, 1.0 - dst.frac)] {
+                if m.usable(de) {
+                    let choices = if SIDES {
+                        sides::snap_sides(g, dst, dst.original.unwrap_or(dst.point), de)
+                    } else {
+                        vec![sides::UNSIDED]
+                    };
+                    for side in choices {
+                        let part = portion(m.weight(de) * if SIDES { sides::factor(m, de, side) } else { 1.0 }, share);
+                        let time = portion(m.seconds(de), share);
+                        let d = if LABELS { seed.cost + part } else { part };
+                        let t = if LABELS { seed.seconds + time } else { time };
+                        if let ForwardBound::Time(seconds) = bound {
+                            limit = limit.max(if LABELS {
+                                seed.cost + part * time_share(time, (seconds - seed.seconds).max(0.0))
+                            } else {
+                                d * time_share(time, seconds)
+                            });
+                        }
+                        for state in g.states::<VIA>(de) {
+                            let state = if SIDES { sides::id(g, de, side) } else { state };
+                            if LABELS && d >= self.get(state) {
+                                continue;
+                            }
+                            self.set_seed(state, seed_index);
+                            self.state.set(state, (d, portion(el, share), t));
+                            heap.push(Item { key: d, d, de: state });
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(Item { key, de, .. }) = heap.pop() {
+            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+                self.stopped = Some(SearchStopped::Cancelled);
+                return;
+            }
+            if key > limit || key > cap.at || self.settled >= cap.budget {
+                break;
+            }
+            if key > self.get(de) {
+                continue;
+            }
+            self.stopped = self.control.settle(self.settled);
+            if self.stopped.is_some() {
+                return;
+            }
+            self.settled += 1;
+            let (d, l, t) = self.state.get(de);
+            if let ForwardBound::Time(seconds) = bound
+                && cap.at == INF
+                && cap.factor < INF
+            {
+                if t > seconds {
+                    cap.past += 1;
+                } else {
+                    cap.within += 1;
+                }
+                if cap.past >= cap.within {
+                    cap.at = cap.factor * key;
+                }
+            }
+            if let ForwardBound::Time(seconds) = bound
+                && t > seconds * cap.prune
+            {
+                continue;
+            }
+            let (physical, side) = if SIDES {
+                sides::decode(g, de)
+            } else {
+                (g.physical::<VIA>(de), sides::UNSIDED)
+            };
+            let v = g.tail(physical);
+            let arcs = g.out_arcs(v);
+            let ring = if SIDES && arcs.iter().any(|&a| sides::sided(g, a)) {
+                Some(self.rings.at(g, m, v))
+            } else {
+                None
+            };
+            let j = if SIDES { arcs.iter().position(|&a| a == physical).unwrap() } else { 0 };
+            // Every direction that arrives where this one starts.
+            for state in g.predecessors::<VIA>(if SIDES { physical } else { de }) {
+                let arc = g.physical::<VIA>(state);
+                let i = if SIDES { arcs.iter().position(|&a| a == arc ^ 1).unwrap() } else { 0 };
+                for &os in if SIDES { sides::choices(g, arc) } else { &[sides::UNSIDED] } {
+                    let state = if SIDES { sides::id(g, arc, os) } else { state };
+                    let w = m.weight(arc) * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
+                    if !w.is_finite() {
+                        continue;
+                    }
+                    let turn = if SIDES {
+                        ring.map_or_else(|| m.turn(arc, physical), |r| r.turn(g, m, arc, os, physical, side, i, j))
+                    } else {
+                        m.turn(arc, physical)
+                    };
+                    let nd = d + turn + w;
+                    let within = match bound {
+                        ForwardBound::Trip { .. } => nd + haversine(origin, g.coord(g.tail(arc))) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                        ForwardBound::Time(seconds) => {
+                            // As forward_time: every in-time route has an
+                            // in-time part next to the finish; cover all of
+                            // the next street that fits.
+                            if t <= seconds && nd.is_finite() {
+                                limit = limit.max(d + turn + w * time_share(m.seconds(arc), seconds - t));
+                            }
+                            true
+                        }
+                    };
+                    if nd < self.state.get(state).0 && within {
+                        Self::copy_label(&mut self.seeds, de, state);
+                        self.state.set(state, (nd, l + g.edge_len[(arc >> 1) as usize], t + m.seconds(arc)));
+                        heap.push(Item { key: nd, d: nd, de: state });
+                    }
+                }
+            }
+        }
+    }
+
+    /// From the forward tree: (cost, metres, seconds) to reach a point on an
+    /// edge, arriving at one of its ends and riding along it to the point.
+    pub fn to_point(&self, g: &Graph, m: &Metric, s: &Snap) -> Option<(f32, f32, f32)> {
+        if LABELS {
+            return self.labelled_point(g, m, s, false).map(|v| v.0);
+        }
+        if m.sided() {
+            self.to_point_with::<false, true>(g, m, s)
+        } else if !m.p.foot && g.has_via_bans() {
+            self.to_point_with::<true, false>(g, m, s)
+        } else {
+            self.to_point_with::<false, false>(g, m, s)
+        }
+    }
+
+    fn to_point_with<const VIA: bool, const SIDES: bool>(&self, g: &Graph, m: &Metric, s: &Snap) -> Option<(f32, f32, f32)> {
+        if SIDES {
+            return self.sided_point(g, m, s, false);
+        }
+        let e = s.edge;
+        let el = g.edge_len[e as usize];
+        let mut best: Option<(f32, f32, f32)> = None;
+        // Forward along it from edge_from, or back along it from edge_to.
+        for (node, de, share) in [(g.edge_from[e as usize], e * 2, s.frac), (g.edge_to[e as usize], e * 2 + 1, 1.0 - s.frac)] {
+            let w = m.weight(de);
+            if !w.is_finite() {
+                continue;
+            }
+            // Through the point to de's end (from a start on this edge, or
+            // ridden in from elsewhere): take back the part after the point.
+            for state in g.states::<VIA>(de) {
+                let reached = self.get(state);
+                let c = reached - portion(w, 1.0 - share);
+                if c.is_finite() && c >= 0.0 && best.is_none_or(|b| c < b.0) {
+                    let len = (self.len(state) - portion(el, 1.0 - share)).max(0.0);
+                    best = Some((c, len, (self.time(state) - portion(m.seconds(de), 1.0 - share)).max(0.0)));
+                }
+            }
+            for state in g.out_arcs(node).iter().flat_map(|&out| g.states::<VIA>(out ^ 1)) {
+                let arr = g.physical::<VIA>(state);
+                let d = self.get(state);
+                if !d.is_finite() || g.next_state::<VIA>(state, de) == NONE {
+                    continue;
+                }
+                let c = d + m.turn(arr, de) + portion(w, share);
+                if c.is_finite() && best.is_none_or(|b| c < b.0) {
+                    best = Some((c, self.len(state) + portion(el, share), self.time(state) + portion(m.seconds(de), share)));
+                }
+            }
+        }
+        best
+    }
+
+    /// From the backward tree: (cost, metres, seconds) from a point on an edge
+    /// to the target, riding along the edge from the point to one of its ends.
+    pub fn from_point(&self, g: &Graph, m: &Metric, s: &Snap) -> Option<(f32, f32, f32)> {
+        if LABELS {
+            return self.labelled_point(g, m, s, true).map(|v| v.0);
+        }
+        if m.sided() {
+            self.cost_from_point::<false, true>(g, m, s)
+        } else if !m.p.foot && g.has_via_bans() {
+            self.cost_from_point::<true, false>(g, m, s)
+        } else {
+            self.cost_from_point::<false, false>(g, m, s)
+        }
+    }
+
+    fn cost_from_point<const VIA: bool, const SIDES: bool>(&self, g: &Graph, m: &Metric, s: &Snap) -> Option<(f32, f32, f32)> {
+        if SIDES {
+            return self.sided_point(g, m, s, true);
+        }
+        let e = s.edge;
+        let el = g.edge_len[e as usize];
+        let mut best: Option<(f32, f32, f32)> = None;
+        for (de, before) in [(e * 2, s.frac), (e * 2 + 1, 1.0 - s.frac)] {
+            let w = m.weight(de);
+            if !w.is_finite() {
+                continue;
+            }
+            let d = self.get(de);
+            if d.is_finite() {
+                // dist[de] counts all of de, or only its prefix when the
+                // destination is on this edge. Subtract what isn't ridden.
+                let c = d - portion(w, before);
+                if c >= 0.0 && best.is_none_or(|b| c < b.0) {
+                    best = Some((
+                        c,
+                        (self.len(de) - portion(el, before)).max(0.0),
+                        (self.time(de) - portion(m.seconds(de), before)).max(0.0),
+                    ));
+                }
+            }
+            // A destination earlier on this direction needs a trip around
+            // the block. Its cheap seeded prefix hides that longer arrival
+            // in dist[de], so also try leaving through the far junction.
+            for &next in g.out_arcs(g.head(de)) {
+                let state = g.next_state::<VIA>(de, next);
+                if state == NONE {
+                    continue;
+                }
+                let d = self.get(state);
+                if !d.is_finite() {
+                    continue;
+                }
+                let share = 1.0 - before;
+                let c = portion(w, share) + m.turn(de, next) + d;
+                if c.is_finite() && best.is_none_or(|b| c < b.0) {
+                    best = Some((c, portion(el, share) + self.len(state), portion(m.seconds(de), share) + self.time(state)));
+                }
+            }
+        }
+        best
+    }
+}
+
+impl TreeSearch<true> {
+    /// Conservative finality proof for a forward labelled point after a work stop.
+    pub fn point_is_final(&self, g: &Graph, m: &Metric, s: &Snap) -> bool {
+        m.nonnegative_turns() && self.to_point(g, m, s).is_some_and(|v| v.0 < self.frontier)
+    }
+
+    /// Cost-ordered, time-bounded tree from many seeds. Costs and seconds must
+    /// be finite and nonnegative. An empty seed list produces an empty tree.
+    /// Targets, when supplied, pause the search once their answers are final;
+    /// `resume` continues it. The time bound includes each seed's initial time.
+    /// A seed already past the bound still reports its own initial states;
+    /// callers must filter returned states and points by their seconds.
+    /// Seeds initialize states in input order, so the first seed wins an exact
+    /// cost tie there. Later arrivals replace labels only on strict improvement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_seeds(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], seconds: f32, budget: usize, targets: Option<&[Snap]>) {
+        Self::validate(seeds);
+        let pending = targets.map(|targets| seeds.iter().flat_map(|s| self.target_states(g, m, &s.snap, targets)).collect::<HashSet<_>>());
+        let early = pending.map(|pending| Early {
+            pending,
+            open: targets.unwrap().to_vec(),
+            finality: m.nonnegative_turns(),
+            countdown: FINAL_CHECK_FIRST,
+            interval: FINAL_CHECK_FIRST,
+            start: NONE,
+        });
+        let bound = ForwardBound::Time(seconds);
+        let cap = Cap::within(budget);
+        if m.sided() {
+            self.forward_with::<false, true>(g, m, seeds, bound, None, early, cap);
+        } else if !m.p.foot && g.has_via_bans() {
+            self.forward_with::<true, false>(g, m, seeds, bound, None, early, cap);
+        } else {
+            self.forward_with::<false, false>(g, m, seeds, bound, None, early, cap);
+        }
+    }
+
+    /// Mirror of `forward_seeds`, into many destinations with accumulated costs.
+    /// The same time-filtering and initial-state tie rules apply.
+    pub fn backward_seeds(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], seconds: f32, budget: usize) {
+        Self::validate(seeds);
+        let bound = ForwardBound::Time(seconds);
+        let cap = Cap::within(budget);
+        if m.sided() {
+            self.backward_with::<false, true>(g, m, seeds, bound, cap);
+        } else if !m.p.foot && g.has_via_bans() {
+            self.backward_with::<true, false>(g, m, seeds, bound, cap);
+        } else {
+            self.backward_with::<false, false>(g, m, seeds, bound, cap);
+        }
+    }
+
+    fn validate(seeds: &[Seed]) {
+        assert!(
+            seeds
+                .iter()
+                .all(|s| s.cost.is_finite() && s.cost >= 0.0 && s.seconds.is_finite() && s.seconds >= 0.0),
+            "seed costs and seconds must be finite and nonnegative"
+        );
+    }
+
+    /// Winning label for a reached state, including tentative frontier states.
+    /// On exact cost ties this can differ from a point query's label: state
+    /// arrivals and point candidates are considered in different orders.
+    pub fn label(&self, state: u32) -> Option<u32> {
+        let data = self.seeds.as_ref()?;
+        let index = data.labels.get(state).0;
+        (index != NONE && self.get(state).is_finite()).then(|| data.seeds[index as usize].label)
+    }
+
+    /// Cost, metres, seconds and winning label at a point in a forward tree.
+    /// Filter by seconds to enforce the time bound. Exact ties retain the first
+    /// point candidate, whose label can differ from `label(state)`.
+    pub fn to_point_labelled(&self, g: &Graph, m: &Metric, s: &Snap) -> Option<((f32, f32, f32), u32)> {
+        self.labelled_point(g, m, s, false)
+    }
+
+    /// Cost, metres, seconds and winning label at a point in a backward tree.
+    /// Time filtering and exact ties behave as in `to_point_labelled`.
+    pub fn from_point_labelled(&self, g: &Graph, m: &Metric, s: &Snap) -> Option<((f32, f32, f32), u32)> {
+        self.labelled_point(g, m, s, true)
+    }
+}
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod tests;

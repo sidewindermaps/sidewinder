@@ -1,0 +1,15 @@
+[package]
+name = "sidewinder-osm"
+description = "Reading OpenStreetMap extracts: one fast PBF reader, on every core, and an index of node locations"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sidewinder_osm"
+
+[dependencies]
+anyhow.workspace = true
+rayon.workspace = true
+# Inflating the extract's blocks (zlib-rs, as the rest of the workspace has it).
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }

@@ -1,0 +1,652 @@
+use super::*;
+use crate::cost::Params;
+use crate::kinds::{N_BLOCKS_BIKE, N_BLOCKS_FOOT, N_TURN_BAN, N_VIA_BAN};
+use crate::test_support::{Network, at};
+
+#[test]
+fn batched_tree_matches_scalar_turns_bit_for_bit() {
+    let mut net = Network::new(&[[0, 0], [1000, 0], [2000, 0], [3000, 0], [1000, 1000], [2000, 1000], [2000, -1000]]);
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (1, 4), (4, 5), (5, 2), (2, 6)] {
+        net.edge(a, b);
+    }
+    net.flags[1] |= N_TURN_BAN;
+    net.flags[5] |= N_BLOCKS_BIKE;
+    net.flags[6] |= N_BLOCKS_FOOT;
+    let mut g = net.build();
+    g.turn_bans = &[[0, 6]];
+    let ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut flags = g.node_flags.to_vec();
+    for v in ex.junctions {
+        flags[v as usize] |= N_VIA_BAN;
+    }
+    g.node_flags = flags.leak();
+    g.via_states = ex.states.leak();
+    g.via_turns = ex.turns.leak();
+    g.via_back = ex.back.leak();
+    g.via_clones = ex.clones.leak();
+    for model in ["safer", "direct", "explore", "scofflaw", "gh-plain", "walk-direct", "walk-chill"] {
+        let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
+        let mut batch = Tree::new(&g);
+        let mut scalar = Tree::new(&g);
+        // All sources and partial-edge directions, repeated on reused pages.
+        // The dead ends force U-turns; foot ignores both kinds of turn bans.
+        for edge in 0..g.n_edges() as u32 {
+            let src = at(&g, edge, 0.37);
+            for mode in 0..4 {
+                let bound = || match mode {
+                    0 => ForwardBound::Trip { goal: g.coord(3), cost: 500.0 },
+                    1 => ForwardBound::Time(0.0),
+                    _ => ForwardBound::Time(180.0),
+                };
+                let pending = || (mode == 3).then(|| HashSet::from([4, 5]));
+                batch.forward_bounded(&g, &m, &src, bound(), pending(), None, Cap::NONE);
+                if m.p.foot {
+                    scalar.scalar_forward::<false>(&g, &m, &src, bound(), pending());
+                } else {
+                    scalar.scalar_forward::<true>(&g, &m, &src, bound(), pending());
+                }
+                assert_eq!(batch.result(), scalar.result());
+                assert_eq!(batch.settled, scalar.settled);
+                for state in 0..(g.n_edges() * 2 + g.via_states.len()) as u32 {
+                    let bits = |(c, l, t): (f32, f32, f32)| [c.to_bits(), l.to_bits(), t.to_bits()];
+                    assert_eq!(
+                        bits(batch.state.get(state)),
+                        bits(scalar.state.get(state)),
+                        "{model} source {edge} bound {mode} state {state}"
+                    );
+                }
+                for target in 0..g.n_edges() as u32 {
+                    let dst = at(&g, target, 0.61);
+                    let bits = |v: Option<(f32, f32, f32)>| v.map(|(c, l, t)| [c.to_bits(), l.to_bits(), t.to_bits()]);
+                    assert_eq!(bits(batch.to_point(&g, &m, &dst)), bits(scalar.to_point(&g, &m, &dst)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn page_reset_limit_is_bytes_for_both_state_sizes() {
+    fn check<T: Copy>(empty: T) {
+        let count = MAX_BYTES_KEPT / (PAGE * std::mem::size_of::<T>());
+        let mut pages = Pages::new((count + 1) * PAGE, empty);
+        pages.reset();
+        for p in 0..count {
+            pages.set((p * PAGE) as u32, empty);
+        }
+        pages.reset();
+        assert_eq!(pages.held, count);
+        pages.set((count * PAGE) as u32, empty);
+        assert!(pages.bytes() > MAX_BYTES_KEPT);
+        pages.reset();
+        assert_eq!(pages.bytes(), 0);
+        pages.set(0, empty);
+        assert_eq!(pages.held, 1);
+    }
+    check((INF, NONE));
+    check((INF, 0.0, 0.0));
+}
+
+#[test]
+fn pool_trim_counts_heap_capacity_and_keeps_small_allocations() {
+    let mut g = Network::new(&[[0, 0], [1000, 0], [2000, 0]]);
+    g.edge(0, 1);
+    g.edge(1, 2);
+    let g = g.build();
+    let m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+    let src = at(&g, 0, 0.2);
+    let dst = at(&g, 1, 0.8);
+    let mut search = Search::new(&g);
+    search.route(&g, &m, &src, &dst).unwrap();
+    let page = search.state.pages[0].as_ref().unwrap().as_ptr();
+    let heap = search.heap.capacity();
+    let turns = search.turns.as_ptr();
+    for _ in 0..10 {
+        search.trim();
+        search.route(&g, &m, &src, &dst).unwrap();
+        assert_eq!(search.state.pages[0].as_ref().unwrap().as_ptr(), page);
+        assert_eq!(search.heap.capacity(), heap);
+        assert_eq!(search.turns.as_ptr(), turns);
+    }
+    search.heap.reserve(MAX_BYTES_KEPT / std::mem::size_of::<Item>() + 1);
+    search.heap.clear();
+    assert!(search.bytes() > MAX_BYTES_KEPT); // capacity, not length
+    search.trim();
+    assert_eq!(search.bytes(), 0);
+    search.route(&g, &m, &src, &dst).unwrap();
+
+    let mut tree = Tree::new(&g);
+    tree.forward_time(&g, &m, &src, 1800.0);
+    let page = tree.state.pages[0].as_ref().unwrap().as_ptr();
+    let turns = tree.turns.as_ptr();
+    tree.trim();
+    tree.forward_time(&g, &m, &src, 1800.0);
+    assert_eq!(tree.turns.as_ptr(), turns);
+    assert_eq!(tree.state.pages[0].as_ref().unwrap().as_ptr(), page);
+    let count = MAX_BYTES_KEPT / (PAGE * std::mem::size_of::<(f32, f32, f32)>()) + 1;
+    tree.state = Pages::new(count * PAGE, (INF, 0.0, 0.0));
+    tree.state.reset();
+    for p in 0..count {
+        tree.state.set((p * PAGE) as u32, (1.0, 2.0, 3.0));
+    }
+    tree.trim();
+    assert_eq!(tree.bytes(), 0);
+    assert_eq!(tree.state.get(0).0, INF);
+    tree.forward_time(&g, &m, &src, 1800.0);
+    assert!(tree.to_point(&g, &m, &dst).is_some());
+}
+
+// Frozen pre-#67 forward loop: deliberately calls turn per arc and preserves
+// the old heap insertion order, so equal-cost alternatives are compared too.
+impl Tree {
+    fn scalar_forward<const VIA: bool>(&mut self, g: &Graph, m: &Metric, src: &Snap, bound: ForwardBound, mut pending: Option<HashSet<u32>>) {
+        let mut limit = match bound {
+            ForwardBound::Trip { cost, .. } => cost,
+            ForwardBound::Time(_) => 0.0,
+        };
+        self.state.reset();
+        self.settled = 0;
+        self.stopped = self.control.stop(0);
+        if self.stopped.is_some() {
+            return;
+        }
+        if pending.as_ref().is_some_and(HashSet::is_empty) {
+            return;
+        }
+        let mut heap = BinaryHeap::new();
+        let el = g.edge_len[src.edge as usize];
+        for (de, share) in [(src.edge * 2, 1.0 - src.frac), (src.edge * 2 + 1, src.frac)] {
+            if m.usable(de) {
+                let d = portion(m.weight(de), share);
+                let t = portion(m.seconds(de), share);
+                if let ForwardBound::Time(seconds) = bound {
+                    limit = limit.max(d * time_share(t, seconds));
+                }
+                self.state.set(de, (d, portion(el, share), t));
+                heap.push(Item { key: d, d, de });
+            }
+        }
+        while let Some(Item { key, de, .. }) = heap.pop() {
+            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+                self.stopped = Some(SearchStopped::Cancelled);
+                return;
+            }
+            if key > limit {
+                break;
+            }
+            if key > self.get(de) {
+                continue;
+            }
+            self.stopped = self.control.stop(self.settled);
+            if self.stopped.is_some() {
+                return;
+            }
+            self.settled += 1;
+            if let Some(targets) = &mut pending
+                && targets.remove(&de)
+                && targets.is_empty()
+            {
+                break;
+            }
+            let (d, l, t) = self.state.get(de);
+            let physical = g.physical::<VIA>(de);
+            for &arc in g.out_arcs(g.head(physical)) {
+                let w = m.weight(arc);
+                if !w.is_finite() {
+                    continue;
+                }
+                let before = d + m.turn(physical, arc);
+                let nd = before + w;
+                let mut travel_time = None;
+                if let ForwardBound::Time(seconds) = bound
+                    && t <= seconds
+                    && nd.is_finite()
+                {
+                    // Every in-time route has an in-time prefix. Cover all
+                    // of the next street that fits, including its turn cost.
+                    // Its far end needn't fit: to_point takes back the rest.
+                    let secs = m.seconds(arc);
+                    travel_time = Some(secs);
+                    limit = limit.max(before + w * time_share(secs, seconds - t));
+                }
+                let within = match bound {
+                    ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                    // Keep these queued: a later in-time prefix may raise
+                    // the bound. Cheaper slow paths must still win on cost.
+                    ForwardBound::Time(_) => true,
+                };
+                let next = g.next_state::<VIA>(de, arc);
+                if next != NONE && nd < self.get(next) && within {
+                    self.state.set(
+                        next,
+                        (nd, l + g.edge_len[(arc >> 1) as usize], t + travel_time.unwrap_or_else(|| m.seconds(arc))),
+                    );
+                    heap.push(Item { key: nd, d: nd, de: next });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leg_budget_shares_attempts_and_cancellation_but_resets_work() {
+    let request = super::SearchControl {
+        work: std::sync::Arc::new(super::WorkBudget::new(4)),
+        ..super::SearchControl::default()
+    };
+    for _ in 0..2 {
+        let leg = request.for_leg();
+        let retry = leg.clone();
+        for i in 0..4 {
+            assert_eq!(retry.settle(i), None);
+        }
+        assert_eq!(leg.settle(0), Some(super::SearchStopped::Exhausted));
+    }
+    assert_eq!(request.work.used(), 8);
+    let leg = request.for_leg();
+    request.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(leg.settle(0), Some(super::SearchStopped::Cancelled));
+}
+
+#[test]
+fn a_drives_legs_share_one_allowance_within_the_requests() {
+    let request = super::SearchControl::request();
+    let drive = request.shared(5);
+    let first = request.leg_of(Some(&drive));
+    for i in 0..3 {
+        assert_eq!(first.settle(i), None);
+    }
+    // The second leg starts where the first stopped, not afresh.
+    let second = request.leg_of(Some(&drive));
+    assert_eq!(second.settle(0), None);
+    assert_eq!(second.settle(1), None);
+    assert_eq!(second.settle(2), Some(super::SearchStopped::Exhausted));
+    assert_eq!((request.work.used(), request.work.legs()), (5, 2));
+    // Without a shared allowance, a leg is `for_leg`'s.
+    let ride = request.leg_of(None);
+    assert_eq!(ride.settle(0), None);
+    assert_eq!((request.work.used(), request.work.legs()), (6, 3));
+    // Each search keeps its own limit too.
+    let capped = super::SearchControl {
+        max_settled: 2,
+        ..request.shared(100)
+    };
+    assert_eq!(capped.settle(2), Some(super::SearchStopped::Exhausted));
+}
+
+#[test]
+fn annotation_correspondence_keeps_request_control() {
+    let line = [[-90.259, 38.6076], [-90.254, 38.6076]];
+    let control = super::SearchControl::request();
+    assert_eq!(crate::sketch::ordered_controlled(&line, &line, 50.0, &control), Ok(true));
+    control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        crate::sketch::ordered_controlled(&line, &line, 50.0, &control),
+        Err(super::SearchStopped::Cancelled)
+    );
+    let control = super::SearchControl {
+        work: std::sync::Arc::new(super::WorkBudget::new(0)),
+        ..super::SearchControl::default()
+    };
+    assert_eq!(
+        crate::sketch::ordered_controlled(&line, &line, 50.0, &control),
+        Err(super::SearchStopped::Exhausted)
+    );
+}
+
+fn seed_network() -> Graph {
+    let mut net = Network::new(&[[0, 0], [1000, 0], [2000, 0], [3000, 0], [1000, 1000], [2000, 1000], [2000, -1000]]);
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (1, 4), (4, 5), (5, 2), (2, 6)] {
+        net.edge(a, b).way.level = crate::kinds::BUSY;
+    }
+    let mut g = net.build();
+    let ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut flags = g.node_flags.to_vec();
+    for v in ex.junctions {
+        flags[v as usize] |= N_VIA_BAN;
+    }
+    g.node_flags = flags.leak();
+    g.via_states = ex.states.leak();
+    g.via_turns = ex.turns.leak();
+    g.via_back = ex.back.leak();
+    g.via_clones = ex.clones.leak();
+    g
+}
+
+#[test]
+fn many_seeds_choose_the_cheapest_state_and_carry_labels() {
+    let g = seed_network();
+    for model in ["safer", "walk-chill"] {
+        let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
+        assert!(m.sided() || g.has_via_bans());
+        for edge in [0, 3, 6] {
+            for cost in [0.0, 3.0, 80.0] {
+                let seeds = [
+                    Seed {
+                        snap: at(&g, 0, 0.2),
+                        cost,
+                        seconds: cost / 2.0,
+                        label: 71,
+                    },
+                    Seed {
+                        snap: at(&g, edge, 0.8),
+                        cost: 4.0,
+                        seconds: 2.0,
+                        label: 92,
+                    },
+                ];
+                for backward in [false, true] {
+                    let run = |tree: &mut SeedTree, seeds: &[Seed]| {
+                        if backward {
+                            tree.backward_seeds(&g, &m, seeds, 10_000.0, usize::MAX);
+                        } else {
+                            tree.forward_seeds(&g, &m, seeds, 10_000.0, usize::MAX, None);
+                        }
+                    };
+                    let mut singles = [SeedTree::new(&g), SeedTree::new(&g)];
+                    for i in 0..2 {
+                        run(&mut singles[i], &seeds[i..i + 1]);
+                        let mut reference = Tree::new(&g);
+                        if backward {
+                            reference.backward_within(&g, &m, &seeds[i].snap, 10_000.0 - seeds[i].seconds, usize::MAX);
+                        } else {
+                            reference.forward_within(&g, &m, &seeds[i].snap, 10_000.0 - seeds[i].seconds, usize::MAX);
+                        }
+                        for (state, (c, l, t)) in reference.reached() {
+                            let found = singles[i].state.get(state);
+                            assert!((found.0 - (c + seeds[i].cost)).abs() < 1e-4);
+                            assert_eq!(found.1, l);
+                            assert!((found.2 - (t + seeds[i].seconds)).abs() < 1e-4);
+                        }
+                    }
+                    let mut many = SeedTree::new(&g);
+                    run(&mut many, &seeds);
+                    for (state, value) in many.reached() {
+                        let a = singles[0].state.get(state);
+                        let b = singles[1].state.get(state);
+                        let expected = if a.0 <= b.0 { (a, 71) } else { (b, 92) };
+                        assert!((value.0 - expected.0.0).abs() < 1e-4, "{model} {backward} {state}");
+                        if (a.0 - b.0).abs() > 1e-4 {
+                            assert_eq!(many.label(state), Some(expected.1));
+                            assert!((value.2 - expected.0.2).abs() < 1e-4);
+                        }
+                    }
+                    for state in singles.iter().flat_map(|t| t.reached().map(|v| v.0)) {
+                        assert!(many.get(state).is_finite());
+                    }
+                    for e in 0..g.n_edges() as u32 {
+                        for frac in [0.1, 0.5, 0.9] {
+                            let point = at(&g, e, frac);
+                            let read = |t: &SeedTree| {
+                                if backward {
+                                    t.from_point_labelled(&g, &m, &point)
+                                } else {
+                                    t.to_point_labelled(&g, &m, &point)
+                                }
+                            };
+                            let expected = singles.iter().filter_map(read).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+                            let got = read(&many);
+                            assert_eq!(got.is_some(), expected.is_some());
+                            if let (Some(a), Some(b)) = (got, expected) {
+                                assert!((a.0.0 - b.0.0).abs() < 1e-4);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn labelled_points_match_single_seed_winners() {
+    let g = seed_network();
+    for model in ["safer", "walk-chill", "direct"] {
+        let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
+        for edge in [0, 3, 6] {
+            for cost in [0.0, 3.0, 80.0] {
+                let seeds = [
+                    Seed {
+                        snap: at(&g, 0, 0.2),
+                        cost,
+                        seconds: cost / 2.0,
+                        label: 71,
+                    },
+                    Seed {
+                        snap: at(&g, edge, 0.8),
+                        cost: 4.0,
+                        seconds: 2.0,
+                        label: 92,
+                    },
+                ];
+                for backward in [false, true] {
+                    let run = |seeds: &[Seed]| {
+                        let mut tree = SeedTree::new(&g);
+                        if backward {
+                            tree.backward_seeds(&g, &m, seeds, 10_000.0, usize::MAX);
+                        } else {
+                            tree.forward_seeds(&g, &m, seeds, 10_000.0, usize::MAX, None);
+                        }
+                        tree
+                    };
+                    let singles = [run(&seeds[..1]), run(&seeds[1..])];
+                    let many = run(&seeds);
+                    for e in 0..g.n_edges() as u32 {
+                        for frac in [0.0, 0.1, 0.2, 0.5, 0.8, 0.9, 1.0] {
+                            let point = at(&g, e, frac);
+                            let read = |tree: &SeedTree| {
+                                if backward {
+                                    tree.from_point_labelled(&g, &m, &point)
+                                } else {
+                                    tree.to_point_labelled(&g, &m, &point)
+                                }
+                            };
+                            let expected = singles.iter().filter_map(read).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+                            let got = read(&many);
+                            assert_eq!(got.is_some(), expected.is_some());
+                            if let (Some(got), Some(expected)) = (got, expected) {
+                                assert!((got.0.0 - expected.0.0).abs() < 1e-4);
+                                assert_eq!(
+                                    got.1, expected.1,
+                                    "{model} backward={backward} seed_edge={edge} cost={cost} edge={e} frac={frac}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn labelled_seed_ties_and_initial_states_past_the_bound() {
+    let g = seed_network();
+    for model in ["safer", "walk-chill", "direct"] {
+        let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
+        let mut seeds = [
+            Seed {
+                snap: at(&g, 0, 0.2),
+                cost: 10.0,
+                seconds: 100.0,
+                label: 92,
+            },
+            Seed {
+                snap: at(&g, 0, 0.2),
+                cost: 10.0,
+                seconds: 100.0,
+                label: 71,
+            },
+        ];
+        for _ in 0..2 {
+            for backward in [false, true] {
+                let mut tree = SeedTree::new(&g);
+                if backward {
+                    tree.backward_seeds(&g, &m, &seeds, 1.0, usize::MAX);
+                } else {
+                    tree.forward_seeds(&g, &m, &seeds, 1.0, usize::MAX, None);
+                }
+                assert!(tree.reached().count() > 0);
+                for (state, (_, _, seconds)) in tree.reached() {
+                    assert!(seconds > 1.0);
+                    assert_eq!(tree.label(state), Some(seeds[0].label));
+                }
+                let point = if backward {
+                    tree.from_point_labelled(&g, &m, &seeds[0].snap)
+                } else {
+                    tree.to_point_labelled(&g, &m, &seeds[0].snap)
+                }
+                .unwrap();
+                assert_eq!(point, ((10.0, 0.0, 100.0), seeds[0].label));
+            }
+            seeds.reverse();
+        }
+    }
+}
+
+#[test]
+fn costly_seed_cannot_reach_behind_it_on_a_one_way() {
+    let mut net = Network::new(&[[0, 0], [10000, 0]]);
+    let way = &mut net.edge(0, 1).way;
+    way.flags &= !crate::graph::W_BIKE_BWD;
+    way.foot = 0;
+    let g = net.build();
+    let m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+    let mut tree = SeedTree::new(&g);
+    let seeds = [Seed {
+        snap: at(&g, 0, 0.8),
+        cost: 1000.0,
+        seconds: 100.0,
+        label: 7,
+    }];
+    tree.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, None);
+    assert!(tree.to_point_labelled(&g, &m, &at(&g, 0, 0.2)).is_none());
+    assert_eq!(tree.to_point_labelled(&g, &m, &seeds[0].snap).unwrap(), ((1000.0, 0.0, 100.0), 7));
+    tree.backward_seeds(&g, &m, &seeds, 10000.0, usize::MAX);
+    assert!(tree.from_point_labelled(&g, &m, &at(&g, 0, 0.9)).is_none());
+    tree.forward_seeds(&g, &m, &[], 10000.0, usize::MAX, None);
+    assert_eq!(tree.reached().count(), 0);
+    assert!(tree.to_point_labelled(&g, &m, &seeds[0].snap).is_none());
+}
+
+#[test]
+fn labelled_early_stop_is_final_and_resumes() {
+    let g = seed_network();
+    for model in ["safer", "walk-chill"] {
+        let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
+        let seeds = [
+            Seed {
+                snap: at(&g, 0, 0.2),
+                cost: 30.0,
+                seconds: 10.0,
+                label: 3,
+            },
+            Seed {
+                snap: at(&g, 4, 0.7),
+                cost: 10.0,
+                seconds: 5.0,
+                label: 8,
+            },
+        ];
+        let all_targets = [at(&g, 0, 0.1), at(&g, 0, 0.9), at(&g, 2, 0.6)];
+        for targets in [&all_targets[..1], &all_targets[..]] {
+            let mut full = SeedTree::new(&g);
+            full.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, None);
+            let mut early = SeedTree::new(&g);
+            early.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, Some(targets));
+            assert!(early.settled <= full.settled);
+            assert!(!early.finished());
+            for s in targets {
+                assert_eq!(early.to_point_labelled(&g, &m, s), full.to_point_labelled(&g, &m, s));
+            }
+            early.resume(&g, &m);
+            let reached = |tree: &SeedTree| {
+                let mut states: Vec<_> = tree.reached().map(|(state, value)| (state, value, tree.label(state))).collect();
+                states.sort_by_key(|v| v.0);
+                states
+            };
+            assert_eq!(reached(&early), reached(&full), "{model}, {} targets", targets.len());
+            eprintln!(
+                "{model}, {} targets: resumed {} / full {} states",
+                targets.len(),
+                early.reached().count(),
+                full.reached().count()
+            );
+            assert_eq!(early.finished(), full.finished());
+            for s in targets {
+                assert_eq!(early.to_point_labelled(&g, &m, s), full.to_point_labelled(&g, &m, s));
+            }
+        }
+        let mut early = SeedTree::new(&g);
+        early.control.max_settled = 0;
+        early.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, None);
+        assert_eq!(early.result(), Err(SearchStopped::Exhausted));
+    }
+}
+
+#[test]
+fn exhausted_labelled_tree_only_exposes_proven_final_points() {
+    let g = seed_network();
+    let m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+    let seeds = [Seed {
+        snap: at(&g, 0, 0.2),
+        cost: 0.0,
+        seconds: 0.0,
+        label: 3,
+    }];
+    let mut full = SeedTree::new(&g);
+    full.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, None);
+    let mut proven = 0;
+    for limit in 0..full.settled {
+        let mut partial = SeedTree::new(&g);
+        partial.control.max_settled = limit;
+        partial.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, None);
+        assert_eq!(partial.result(), Err(SearchStopped::Exhausted));
+        for edge in 0..g.n_edges() as u32 {
+            let point = at(&g, edge, 0.5);
+            if partial.point_is_final(&g, &m, &point) {
+                proven += 1;
+                assert_eq!(partial.to_point_labelled(&g, &m, &point), full.to_point_labelled(&g, &m, &point));
+            }
+        }
+    }
+    assert!(proven > 0);
+}
+
+#[test]
+fn labelled_reach_pauses_before_a_targets_expensive_far_end() {
+    let mut nodes = vec![[0, 0], [1_000_000, 0]];
+    nodes.extend((1..100).map(|i| [0, i * 1000]));
+    let mut net = Network::new(&nodes);
+    net.edge(0, 1);
+    net.edge(0, 2);
+    for i in 2..100 {
+        net.edge(i, i + 1);
+    }
+    let g = net.build();
+    let m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+    let seeds = [
+        Seed {
+            snap: at(&g, 1, 0.1),
+            cost: 10.0,
+            seconds: 5.0,
+            label: 1,
+        },
+        Seed {
+            snap: at(&g, 0, 0.9),
+            cost: 5000.0,
+            seconds: 100.0,
+            label: 2,
+        },
+    ];
+    let targets = [at(&g, 0, 0.001)];
+    let mut full = SeedTree::new(&g);
+    let mut early = SeedTree::new(&g);
+    full.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, None);
+    early.forward_seeds(&g, &m, &seeds, 10000.0, usize::MAX, Some(&targets));
+    assert!(early.paused.is_some());
+    assert!(early.settled < full.settled);
+    assert_eq!(early.to_point_labelled(&g, &m, &targets[0]), full.to_point_labelled(&g, &m, &targets[0]));
+    early.resume(&g, &m);
+    assert_eq!(early.to_point_labelled(&g, &m, &targets[0]), full.to_point_labelled(&g, &m, &targets[0]));
+}

@@ -1,0 +1,1484 @@
+# API
+
+<!-- The engine's API: docs/API.md's engine sections, kept for the public engine (#208). -->
+
+What Sidewinder's server answers: one API, `/v1`, for any client. Since 1.0.0 (#138, design/one-api.md) every endpoint takes the same names: a trip's **mode** (`bike`, `walk`, `car`), its **profile** (a built-in's id, or `blank`), the profile's **preferences** and the trip's **modifiers**, and every answer has the same shape (`meta`, `attribution`, `profile`, and a route's `geometry`). The words are in design/naming.md. The release notes before 1.0.0, and the v1 and v2 contracts they describe, are in archive/API-0.x.md.
+
+**Versions.** The path is the API's version: `/v1` stays until a change would break a client that follows this page. The `version` in health and in every answer's `meta` is Sidewinder's own. It goes up whenever a change to Sidewinder alters answers on the same map (a model's costs, the rules it reads), so a cache keyed on `version` and the map's `builtAt` never serves a route Sidewinder would no longer give. Additions (a new field in an answer, a new optional field in a request, a new endpoint) don't change the path.
+
+1.1.1: **One credit shape** (#116, design/credits.md, M6). Every `attribution` item has `source` (a stable id: `osm`, `copernicus-dem`, a places source's slug such as `wikidata` or `meta`, `transit:<feed>`, `share:<system>`), `credit` and `licence`, then `url`, `licenceUrl`, `notice` and `updatedAt` where there are any, left out when not ([Every answer](#every-answer)). Places, transit, last departures, station boards and journeys gain `source`, and `licenceUrl` where the licence names one; a transit trip credits only the feeds of the options it returns (before, a feed ridden only by a journey it dropped could be credited); `/v1/places/along` with `detours` credits OpenStreetMap first, since the detours are routed on the map; a route with `passPlaces` lists a credit once when every field is equal, so OpenStreetMap's still shows once. Every other field is unchanged: routes, snaps, matrices, isochrones, loops, sketches, detours and annotations answer as in 1.1.0 byte for byte but for `meta.ms` and `meta.version`. Transit answers still carry only their feeds' credits, not OpenStreetMap's (below). No map rebuild.
+
+1.1.0: **Passing places worth seeing** (#136). A route request can carry `passPlaces`: the route goes a little out of its way to pass a few places from the places index, picked by the engine within a time budget, and the answer says which ([Passing places worth seeing](#passing-places-worth-seeing)). A pass-by point can carry a `place` id, passed at the place's outline where the index has one. Additions only: a request without `passPlaces`, and a pass-by point without `place`, answers as in 1.0.0, byte for byte but for `meta.ms` and `meta.version`. No map rebuild.
+
+1.0.0: **One API, one version** (#138). `/v2` is gone; v2's street choice is on every endpoint under `/v1`, every request is read strictly, and the answers are renamed: `engine` is `meta`, `coords` is a GeoJSON `geometry`, every span of seconds is a `duration`, a step's `sign` is its `maneuver`, reach is `/v1/matrix` and v2's profile preparing is `/v1/profiles/prepare`. Every route is the same as 0.42.0's for the same request in the new names, but where a rider prefers alleys (`alleys`, below; local benchmarks, "One API: the same routes in the new names"). No map rebuild. Every cached answer misses once, on the new `version`.
+
+## The basics
+
+- JSON in and out. POST bodies are JSON, sent as `Content-Type: application/json` (other types answer 400 `bad_request`), and at most 1 MB. Points are `[lng, lat]`; a line is a list of them.
+- Distances are metres, times seconds, elevations metres. A span of seconds is called a `duration` everywhere.
+- **Every request is read strictly.** A field an endpoint doesn't take, at the top or inside an object it takes (a heads-up, a waypoint, `preferences`, `modifiers`, a journey's `walk` or `bike`, along's `detours`), answers 400 `bad_request` naming it: "There's no field called vibe in a route request." Nothing is silently ignored. A preference or a modifier sent at the top is told where it goes.
+- Where a trip starts is `from` and where it ends `to`; a line sent is `line`.
+- **Keys:** when the server has keys, every POST and the places' GETs need one, sent as `Authorization: Bearer <key>`. `/v1/health` never needs one. The server reads its keys from `SIDEWINDER_API_KEYS` (comma-separated). Without it, anyone can ask, which is how it runs on a laptop, with a loud startup warning. Empty comma-separated entries are ignored; a configured list with no nonempty keys is refused with a clear startup error, as are keys over 1,024 bytes. Multiple Authorization headers are refused with 401, even on a keyless server. Health statistics require a valid internal key; keyless serving does not expose them.
+- **Client plans (#90):** a server can also load `--clients clients.json`. Each key belongs to a client and a plan. New keys start with `sw_`; only their SHA-256 hashes are stored. Several keys for one client share its limits. Environment keys keep working alongside the store; a matching store entry takes precedence, including a revoked entry. Unknown and revoked keys return the same 401 `unauthorized`. Rotation and revocation take effect within five seconds without a restart.
+- **Plan limits:** only authenticated POSTs are limited. A client can have a requests-per-second token bucket, a daily UTC request quota and a concurrent-request cap. Null limits are unlimited. Exceeding any one returns 429 `rate_limited` and an integer `Retry-After` header: seconds to the next token, seconds to UTC midnight, or 1 for concurrency. Authentication comes first, then client limits, any pools an admission extension adds, global admission, and upload. Global overload still returns 503 `busy`. Every 429 and 503 `busy` is metered but does not spend the daily quota. Health GETs never consume limits or usage; only internal plans receive its internal statistics.
+- **Monthly limits (#197):** a plan from an admission extension (a hosted service's tiers) can also have a calendar-month quota (UTC), counted on the same requests as the daily one and reset at 00:00 UTC on the 1st. Past it, a plan either refuses, with 429 `monthly_limit` and `Retry-After` set to the seconds until 00:00 UTC on the 1st, or keeps answering and counts on. The month is checked before the day, so a refused request gets the later reset. A refusal doesn't spend the month. Keys in the client store and the environment never meet it.
+- **Feature gates (#197):** a plan from an admission extension can leave out features: an endpoint (isochrones, matrices, loops, sketches, annotate, detours, transit, places, places along, autocomplete, geocode) or something a request asks for (pass-by points, `passPlaces`, `preferences`, `modifiers`, a route leg of 25 km or more between two stops in a straight line, `transit` or `share` in a journey's `modes`, a places search with `types`). A request using one its plan leaves out answers 403 `not_in_plan`, with the feature's stable id in `feature` beside `code` and `message`. Where a request uses two, it names the first in that order. An endpoint's gate comes after the key and before the plan's limits, so its refusal spends no rate, daily or monthly count; a request's comes once its body is read, and gives the day's and month's count back. `preferences` and `modifiers` count as sent when present and not null. Routes and snaps with a built-in profile, and health, are never gated. Keys in the client store and the environment are never gated.
+- **An unknown path** answers 404 `not_found`, "There's no such endpoint." (Every `/v2` path and the old reach path among them, since 1.0.0.)
+
+### Errors
+
+`{"code": "...", "message": "..."}` (a `not_in_plan` refusal adds `feature`). The code is for the caller, one meaning a code; the message is worded for a rider.
+
+| Status | Code | Means |
+|---|---|---|
+| 400 | `bad_request` | The request can't be planned as asked: a field missing, of the wrong type, out of range, or unknown; an unknown mode, profile, preference or modifier |
+| 400 | `too_far` | Longer than the endpoint plans: detours' ends over 90 miles apart, a loop over its cap, a sketch over 150 km, a line to annotate or places along over 300 km, a drive's leg over 100 km where its map can't search it |
+| 401 | `unauthorized` | No key, a wrong one, or two Authorization headers |
+| 403 | `not_in_plan` | The key's plan doesn't include a feature the request uses; `feature` is its id (`isochrone`, `pass_by`, ...). Retrying won't help |
+| 404 | `not_found` | No such endpoint |
+| 405 | `method_not_allowed` | Another method than the endpoint's |
+| 408 | `timeout` | The upload took more than 15 s from its headers |
+| 413 | `too_large` | Over 1 MB (1,048,576 bytes) |
+| 422 | `off_map` | A point outside the maps' coverage (see `/v1/health`) |
+| 422 | `not_near` | On the map, but nothing the trip can use within 500 m (snap: within its `maxDistance`) |
+| 422 | `no_route` | The points can't be joined |
+| 422 | `disconnected_maps` | Consecutive legs snap more than 50 m apart on different maps |
+| 422 | `search_exhausted` | A search ran out of work: a route's search reached 8 million settled directions, or a leg's searches 64 million, or a request's shared allowance ran out (matrix, detours, isochrone, sketch, annotate, a loop's legs). A route's message says why for a rider: "That's too far to plan by bike." |
+| 422 | `no_transit`, `no_share` | Nothing runs then, or no share bike for that trip |
+| 429 | `rate_limited` | A plan limit, or a pool an admission extension adds, is full; `Retry-After` is always present |
+| 429 | `monthly_limit` | The key's plan has used this month's requests; `Retry-After` is the seconds until 00:00 UTC on the 1st. Don't retry before then |
+| 503 | `busy` | The server is full: twice the worker count is already uploading, parsing or waiting, or no worker came free within 5 s |
+| 500 | `internal` | A fault in the server |
+
+A client choosing whether to fall back on another planner: `off_map` is expected outside coverage, `busy` means the server is full, and `internal` never should be.
+
+The server logs each request: the endpoint, the mode and profile it resolved to (`route bike/safer`, with `custom` for a custom profile), how many points, how it ended, and how long it took. Never where: riders' places stay out of the logs.
+
+## The street choice
+
+Every endpoint that plans on streets (route, snap, loop, sketch, detours, matrix, annotate, isochrone, transit and `profiles/prepare`; a journey per mode) takes the same four fields:
+
+| Field | Means |
+|---|---|
+| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on route and snap only. |
+| `profile` | A built-in's id or `blank`, by mode (below). Absent: `safer` by bike, `chill` on foot, `fastest` by car, `explore` for a loop. |
+| `preferences` | Optional. An object of numbers, each from 0.2 to 5 (below). Absent, `null` or `{}`: the profile exactly. Drives take none. |
+| `modifiers` | Optional. `newRider`, `cargo`, `stepFree`, each `true` or `false` (below). Drives ignore them. |
+
+Most also take `sides` (walking sides) and `avoid` (heads-ups), below.
+
+The layers: **mode → profile → modifiers.** A *profile* is a named set of routing preferences for a mode: a *built-in* (we ship it) or a *custom* one, which a rider builds from *blank* or from a built-in as its template. Its *preferences* are the dials it's made of. *Modifiers* are facts about the rider or the trip, sent with every request and never saved in a profile. A custom profile is saved by the client as `{name, mode, start, preferences}`, `start` being `blank` or a built-in's id; to route on it, send `profile: <start>` and its `preferences`. Sending preferences with a built-in is allowed: it's an unsaved custom profile from that template.
+
+```json
+{
+  "waypoints": [[-90.2555, 38.6075], [-90.2004, 38.6337]],
+  "mode": "bike",
+  "profile": "blank",
+  "preferences": {"residential": 2, "primary": 0.2, "busy": 0.3, "parks": 1.5},
+  "modifiers": {"newRider": true}
+}
+```
+
+**Profiles by mode.** The ids are what riders see, lower-cased.
+
+| Mode | `profile` | Rider sees | What it is |
+|---|---|---|---|
+| bike | `safer` | Safer | Quiet streets and bike lanes; keeps off busy streets and unlit crossings of them, within twice Direct's distance |
+| bike | `direct` | Direct | The short way, minding a bike's own sense of streets |
+| bike | `explore` | Explore | Parks, paths, vibrant blocks and sights worth a detour |
+| bike | `scofflaw` | Scofflaw | Direct, with the liberties a track bike or an alleycat race takes where they save real distance (below). Not for loops or sketches |
+| bike | `blank` | the client's words ("Start from scratch") | A reasonable route to build a custom profile from |
+| walk | `chill` | Chill | Keeps away from busy streets, through parks and vibrant blocks |
+| walk | `direct` | Direct | The quick walk |
+| walk | `explore` | Explore | Parks, vibrant blocks and sights |
+| walk | `blank` | the client's words | |
+| car | `fastest` | Fastest | |
+| car | `no-highways` | Avoid highways | Keeps off motorways and their ramps (below) |
+| car | `fewer-turns` | Fewer turns | |
+
+**Blank** is a reasonable route to build from, and every preference does something on it. By bike: the bike profile's own sense of streets (cycleways and quiet streets a little ahead, main roads behind, steps walked), Direct's detour price and 5 s a turn, crossings at half Safer's prices (an unlit busy crossing 40 s, at a light 6 s), protected lanes ridden as the cycleways they are, and Safer's detour cap (at most twice Direct's distance and 25 km more). It looks like Direct, a block out of its way for a cycleway or a light. On foot: Direct's walk without its street table (60 s for an unlit busy crossing, one side of a busy street at a time, a side without a sidewalk half again).
+
+### Preferences
+
+Each preference is a multiplier on what the profile's start already charges for one family, from **0.2 to 5**, 1 being the start exactly. **Up means more of that family in the route, down means less**, for every preference: `secondary: 0.2` keeps off secondary roads, `parks: 2` goes through more parks, `busy: 0.3` keeps off busy streets, `crossings: 2` takes more unlit crossings, `turns: 0.5` makes fewer turns, `detour: 2` wanders further. Nothing is ever banned: at 0.2 a road is dear, but still there where it's the only way.
+
+Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 10.6% a step), so a slider end to end asks for 33 values. Rounding isn't an error; the answer echoes the value used, and sending the echo back is the same profile.
+
+**By bike, 18:**
+
+| Preference | What it scales |
+|---|---|
+| `primary` | primary roads and trunks |
+| `secondary` | secondary roads |
+| `tertiary` | tertiary roads |
+| `residential` | residential and unclassified streets, living streets, `road` |
+| `service` | service roads that aren't alleys |
+| `alleys` | alleys (`service=alley`); on Scofflaw, its alley price |
+| `cycleways` | cycleways, and protected lanes ridden as cycleways |
+| `paths` | footways, paths, pedestrian streets, tracks, bridleways |
+| `steps` | steps |
+| `fastRoads` | any road posted at 64 km/h (40 mph) or more, or with four lanes or more |
+| `parks` | stretches in a park |
+| `vibrant` | vibrant blocks: streets with places worth a look (`lively` until 1.2.0, below) |
+| `sights` | passing a sight worth a detour |
+| `busy` | riding along a busy street (a moderate one at half strength) |
+| `crossings` | crossing a busy street, turning across or joining its traffic, through a busy junction, crossing a moderate one |
+| `turns` | a turn of 30° or more |
+| `detour` | how far out of the way (and the detour cap's allowance) |
+| `hills` | climbs: below 1 keeps off them, above 1 seeks them |
+
+**On foot, 16:** `primary`, `secondary`, `tertiary`, `residential`, `service`, `alleys`, `paths` (cycleways included: a cycleway is a path to a walker), `steps`, `parks`, `vibrant`, `sights`, `busy` (walking beside a busy street; one on a vibrant block at half strength), `crossings` (unlit busy and moderate crossings), `detour`, `sidewalks` (up keeps off a side of the street mapped without one: 0.2 nearly ignores it, 5 makes it cost 3.5 times), `hills`. No `turns`, `fastRoads` or `cycleways`.
+
+**`lively` (deprecated):** `vibrant`'s name until 1.2.0. A request may still send `lively`: it sets `vibrant`. Sending both is fine when they round to the same step; when they don't, the answer is a 400 that says so. Answers carry `lively` beside `vibrant`, with the same value, wherever they carry the name: the profile's `preferences` echo, health's `preferences` and `takes` lists (right after `vibrant`; health's `modes.<mode>.renamed` maps `{"lively": "vibrant"}` so an editor can skip it) and a walk's `areas`. A profile's `id` is the same under either name. `lively` goes once the clients that send it have moved to `vibrant`; that will be announced first.
+
+**`hills`:** 0.2 keeps off climbs at the bike's full strength (strength 2), 0.45 is the gentler setting walks use (strength 1), 5 seeks them, 1 is neither. **A built-in with only `hills` set stays a built-in**: it's searched exactly as the built-in with a hill setting, with the built-in's estimates and work limits; any other preference makes a custom profile. A rider-level "avoid hills" setting is the client's to send as a default `hills` with every profile that doesn't set one.
+
+**Which preferences a profile takes:** every one on `blank` and Safer; Direct takes no `crossings` and Explore no `turns` (there's nothing to scale); Scofflaw takes `hills` and `alleys` only. Health's `modes.<mode>.takes` lists them per profile; an editor should hide the others on that template. On Direct, `crossings` at 1 is fine and any other value is refused; the same for `turns` on Explore, and for the others on Scofflaw.
+
+### Modifiers
+
+| Modifier | Means |
+|---|---|
+| `newRider` | By bike: keeps off secondary roads, on Safer and on every custom profile. Built-in Direct and Explore ignore it. |
+| `cargo` | By bike: keeps off main roads, steep streets, rough surfaces, steps and narrow ways, and slows on climbs. Scofflaw ignores it. |
+| `stepFree` | On foot: keeps off steps, steep ramps, rough ground and narrow ways. |
+
+A modifier for the other mode is refused when `true` (`stepFree` by bike, `newRider` or `cargo` on foot); `false` is always fine. A journey takes all three: each applies to its own mode's legs.
+
+### Refusals
+
+400 `bad_request`, a few of the messages:
+
+| Asked | Message |
+|---|---|
+| `profile` is a mode (`bike`, `walk`, `foot`, `car`) | profile is the kind of route (safer, direct, explore, scofflaw, chill, fastest, or blank) and mode is bike, walk or car. Send mode: "bike". |
+| another mode | There's no foot mode. |
+| `mode: "car"` from a key whose plan doesn't drive: no key, or a store or environment key without driving (a plan from an admission extension that leaves driving out gets 403 `not_in_plan`) | There's no car mode. |
+| `mode: "car"` on another endpoint than route or snap | There's no car mode for loop. |
+| an unknown profile | There's no profile called calm for bikes. (or "for walks", "for drives") |
+| Scofflaw on a loop or sketch | Loops can be safer, direct, explore or blank. (Sketches ...) |
+| an unknown preference | There's no preference called park. |
+| another mode's preference | sidewalks is a walking preference. / turns is a bike preference. |
+| a value out of range, or not a number | parks is a number from 0.2 to 5. |
+| `preferences` not an object | preferences is an object of numbers, like {"parks": 2}. |
+| a preference the template doesn't price | Direct doesn't price crossings, so there's nothing to turn up or down. Start from blank to set crossings. |
+| other preferences on Scofflaw | Scofflaw takes only hills and alleys. |
+| preferences on a drive | Drives take no preferences yet. |
+| an unknown modifier | There's no modifier called wheels: newRider, cargo or stepFree. |
+| a modifier that isn't `true` or `false` | The modifier cargo is true or false. |
+| `modifiers` not an object | modifiers is an object, like {"newRider": true}. |
+| a field the endpoint doesn't take | There's no field called vibe in a route request. |
+| a preference sent at the top | hills is a preference: send it in preferences, like {"preferences": {"hills": 2}}. |
+| a modifier sent at the top | cargo is a modifier: send it in modifiers, like {"modifiers": {"cargo": true}}. |
+| `stepFree: true` by bike | stepFree is a walking modifier. |
+| `newRider` or `cargo` `true` on foot | newRider is a bike modifier. / cargo is a bike modifier. |
+
+## Every answer
+
+Every successful answer has, beside its own fields:
+
+- **`meta`**: `engine` (`"sidewinder"`), `version`, `ms` (left out where the answer is served from bytes kept ready: places tiles and categories), `work` (directions settled, every search's, where a search ran), `maps` (the road maps the answer used, each once, in the order first used: `{region, builtAt, osmAsOf}`), and on places answers and routes with `passPlaces`, `places` (the places snapshots consulted, always a list of `{region, builtAt}`; empty when none covers the trip). Transit and journeys add `transit` and `share`, diagnostic blocks. These are for logs and checks; cache by health's `version` and `maps[].builtAt` (below).
+- **`attribution`**: the credits for what the answer carries, each once. Map answers carry OSM's, and route-shaped answers (route, loop, sketch) Copernicus DEM's too, for heights:
+
+```json
+"attribution": [
+  {"source": "osm", "credit": "© OpenStreetMap contributors", "licence": "ODbL-1.0",
+   "url": "https://www.openstreetmap.org/copyright",
+   "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/"},
+  {"source": "copernicus-dem", "credit": "Elevation: Copernicus DEM", "licence": "Copernicus-DEM",
+   "url": "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM",
+   "notice": "Elevation data produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. Elevation data produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90."}
+]
+```
+
+  **One shape for every credit, in every answer (1.1.1):** required `source`, `credit` and `licence`; optional `url` (where the credit links), `licenceUrl` (the licence's own text, where the licence names one version: ODbL, CC0, CC BY 4.0, CC BY-SA 4.0, CDLA Permissive 2.0, Apache 2.0), `notice` (words to show word for word) and `updatedAt` (when the data last changed), each left out when absent. A module may add its own field: a timetable's credit carries `feed`, which is how to tell it from the rest. `source` is a stable id: `osm`, `copernicus-dem`; a places source's slug (`osm`, `wikidata`, `foursquare`, `overture`, `wikivoyage`) or, for a provider through Overture, its bit's slug (`meta`, `alltheplaces`); `transit:<feed>`; `share:<system>`. `licence` is unchanged from before: an SPDX id where there is one, else the ledger's word (`agency-terms`, `cc-by`). Each credit is listed once: two items merge only when every field is equal, so a client showing each distinct `credit` once may still get two items with the same words (Irish Rail, Luas and Dublin Bus). Which answers carry which:
+
+  | Answers | `attribution` |
+  |---|---|
+  | `route`, `loop`, `sketch` | OSM, Copernicus DEM; a route with `passPlaces` adds the credits of the places it names |
+  | `snap`, `annotate`, `detours`, `matrix`, `isochrone` | OSM |
+  | `/v1/journey` | OSM, Copernicus DEM, and the share systems of the returned options |
+  | `/v1/transit`, `last-departure`, `/v1/transit/board` | The feeds of the options returned (of the lines shown, on a board). A transit trip with share bikes adds OSM, Copernicus DEM and the systems ridden. OpenStreetMap isn't added to plain transit answers yet: a client showing every transit credit as "Timetables" would show it there (design/credits.md, M7) |
+  | Places (search, get, along, tiles) | The returned records' sources, each once; `get` per slot too; along with `detours` puts OSM first |
+  | `health`, `/v1/transit/sources`, `profiles/prepare` | None: they describe, they don't deliver map data |
+
+ Copernicus's `notice` carries each licence's set words, once for GLO-30 and once for GLO-90: show it word for word wherever you show heights, climbs or grades. Whether those licences cover the AWS buckets, and whether route heights distribute the DEM, still needs a person's review (#116). Delivering this field isn't a claim that the question is closed.
+- **`profile`**, on every answer to a request with a street choice: what it was routed on.
+
+```json
+"profile": {
+  "start": "blank",
+  "id": "p2-3e7b5aff06d9f735",
+  "estimate": "preparing",
+  "preferences": {
+    "primary": 0.2, "secondary": 1.0, "tertiary": 1.0, "residential": 2.022,
+    "service": 1.0, "alleys": 1.0, "cycleways": 1.0, "paths": 1.0, "steps": 1.0,
+    "fastRoads": 1.0, "parks": 1.495, "vibrant": 1.0, "lively": 1.0, "sights": 1.0, "busy": 0.299,
+    "crossings": 1.0, "turns": 1.0, "detour": 1.0, "hills": 1.0
+  }
+}
+```
+
+| Field | Means |
+|---|---|
+| `start` | The profile asked for: a built-in's id or `blank`. |
+| `preferences` | Every preference of the mode, as used, rounded to three decimals (an object, in no set order), with the deprecated `lively` beside `vibrant`. `{}` for a drive. |
+| `id` | `p2-` and 16 hex digits: FNV-1a over the mode, the start and each preference's step. The same profile always has the same id; a built-in with none has one too. |
+| `estimate` | How a long leg (25 km or more) was bounded on the answer's maps, the worst of them: `own`, `shared`, `preparing` or `none` ("Long trips and `estimate`", below). It never changes the route, only how fast a long one is found. |
+
+A journey's is **`profiles`**: `{"walk": {...}, "bike": {...}}`.
+
+**Caching.** Key an answer by the request (every field, `avoid`'s entries included), `meta.version` (or health's `version`), the `builtAt` of every region whose coverage holds any of the trip's points (health's `maps[].builtAt`), and for a custom profile its `profile.id`. The answer is the same for the same request on the same builds.
+
+### Driving
+
+Offered to every plan since 2026-11-16. `POST /v1/route` and `POST /v1/snap` take `mode: "car"` for a key whose plan drives: every developer plan (each lists the feature `driving`), the client store's internal plan and store plans with `driving: true`. A drive from a developer key is counted and limited like any other route or snap, and shares its plan's search capacity. Times are for empty roads, with the model's waits at lights and junctions: there's no live traffic.
+
+Where a key's plan doesn't drive: a developer plan without `driving`, while another plan has it, answers 403 `not_in_plan` with `feature: "driving"`; any other key, including a keyless local caller, gets 400 `bad_request`, "There's no car mode." (before anything else in the request is read). Every other endpoint refuses a drive, "There's no car mode for loop.", for every key.
+
+**How far:** a drive's legs have no length limit where the region's long-trip hierarchy carries the car (North America and Europe today); elsewhere a leg is at most 100 km in a straight line (below).
+
+**Where drives route:** health lists `modes.car` while driving is offered (below, "Health"). Internal health (a key on an internal plan) also adds `driving: true` to each `maps[]` entry whose map has car facts. A map without them answers drives with 422 `off_map`, "There's no driving map there yet."
+
+**Profiles:** `fastest` (the default), and two opt-in:
+
+- `no-highways` keeps off motorways and their ramps, like a map app's "avoid highways": a drive uses one only where there's no way round, or the way round takes at least three times as long as the motorway (a river crossing on a motorway bridge, say). Trunk roads are not avoided.
+- `fewer-turns` trades a little time for fewer left, right, sharp and U-turns at junctions: about a third fewer for 2-4% more time on the median drive, and at most about 19% more on our test drives (nothing caps it: a drive that saves several turns can pay more).
+
+Both report the drive's real time, waits included; the profiles' preferences never enter `duration` or a step's. Drives take no `preferences` (400) and ignore `modifiers`. `sides` is refused on a drive (400 "Sides is a walking setting." when `true`). Heads-ups work as for bikes: one with `mode: "car"` matches only drives, a bike or walk heads-up does not affect a car, and one without `mode` applies to any.
+
+A drive has the bike answer's shape. `infra` and `crossings` are empty. Steps add `ref`, `destination` and `exit` where mapped, omitting empty fields; ferry steps omit them. Integer step durations sum to the route's integer `duration`, including trips with stops. Time means empty-road travel plus the model's waits, not live traffic.
+
+A leg over 100 km in a straight line returns 400 `too_far` before snapping, unless its map's long-trip hierarchy carries the car (North America and Europe today): there a drive's legs have no length limit and run out only on the search limits, with 422 `search_exhausted`. A route point without a usable car street within 500 m returns 422 `not_near`. Snap keeps its required `maxDistance` (greater than zero, at most 50 m) and optional `kind`; it returns `not_near` when no car street meets that tighter bound. Other validation, search limits and errors follow the bike contract.
+
+### Walking sides
+
+Since 0.22.0 every walk keeps to one side of a moderate or busy street and
+pays for a crossing where it crosses (#79). The six route-search endpoints accept an
+optional `"sides"`: leave it out for the default (on for walks), send
+`false` to walk the street's centreline as before 0.22.0, or `true` to ask
+for sides explicitly. `true` with a bike profile answers 400 `bad_request`;
+`false` with a bike is harmless. A client that sends the field must include
+it in its cache key.
+
+The original points choose the side; within 2 m of the road's centreline
+either side is allowed. A walk changes sides between junctions only at a
+mapped crossing, so a point across a busy road with no crossing may take a
+longer way round, or answer `no_route` on a map with no way across. Crossings
+and corners are priced the same way through routes, loops, sketches, matrices,
+isochrones and detours. Returned geometry still follows OSM centrelines. A side whose
+sidewalk is mapped as absent costs half again (the map's `way_sides`
+section); unknown sides are neutral.
+
+
+### Private streets
+
+On a map rebuilt with private streets' facts (each region from its next
+rebuild; its `builtAt` changes, the version doesn't), a trip that starts
+or ends inside a gated community or private-street estate ends there, on
+its street, by bike and on foot, for every profile. Streets closed to riders
+only by `access=private` (or `bicycle=private`, `foot=private`) are used at
+a trip's ends only: in the area of private streets its start or its
+destination is in, and a waypoint is an end of both its legs. A gate that's
+closed only because it's private lets those trips through; a private gate
+across a through street stays closed. A bike may walk a private one-way
+the wrong way where walkers may go, as on a public one. Nothing else
+changes: a trip with neither end inside routes as before (on a leg over
+25 km, whose search is approximate, the rebuilt map's landmarks can pick
+another route of about the same cost), and `bicycle=no` or `foot=no` still
+closes a street. `/v1/route`, `/v1/snap` and (since 1.1.2) `/v1/matrix`
+place points this way, and their heads-ups (`avoid`) count private streets
+inside a gate; `/v1/detours`, `/v1/isochrone`, `/v1/loop`, `/v1/sketch` and
+`/v1/annotate` keep to public streets. Scofflaw may go through any estate
+or private gate (`liberties` kind `private`, below); in the estates its own
+trip starts or ends in it rides as any profile does, with no liberty. Steps
+name a private street as any other; its sidewalks are unknown to `sides`.
+
+
+### Heads-ups: `avoid`
+
+The six route-search endpoints accept optional `avoid`, a list of up to 64 heads-ups:
+
+```json
+{"avoid": [{"id": "spot:123", "point": [-90.25, 38.61],
+            "radius": 15, "penalty": 120, "mode": "bike"}]}
+```
+
+Each entry has only these fields:
+
+| Field | Means |
+|---|---|
+| `id` | Required string, 1–64 characters. Returned unchanged. |
+| `point` | Required pair `[lng, lat]`, on Earth. Exactly two finite numbers. |
+| `radius` | Finite metres, 1–50 inclusive; default 15. |
+| `penalty` | Finite cost, 0–3600 inclusive; default 120. Seconds on an ideal street, like turn costs. |
+| `profile` | Optional `bike` or `walk`; omitted applies to both. Other-profile entries are ignored. |
+
+Invalid entries, extra entry fields, more than 64 entries, wrong types or
+`null` answer 400 `bad_request`, with `{"code":"bad_request", "message":
+"Couldn't read that request: ..."}`. Other ordinary request fields
+retain their existing handling. An empty `avoid` list is valid.
+
+On each searched map, a heads-up matches **every usable stretch** whose
+geometry passes within its radius, in either direction. Parallel streets,
+the far carriageway and bridges at the same location can all match.
+Penalties from different entries add. Each traversal pays the stretch's
+addition once; a partial first or last stretch pays its travelled share.
+These are soft preferences: endpoints snap as before, and a route can still
+take the affected street when going round costs more. The addition changes
+route choice, never reported moving time, distance, climbing or instructions
+for the same travelled path. The client filters visibility, moderation and
+expiry before sending; Sidewinder keeps no reports and reads no note text.
+
+Requests that supply `avoid` get an additive object, including empty lists:
+
+```json
+"avoid": {"matched": ["spot:123"], "used": []}
+```
+
+`matched` lists entries that resolved on at least one searched map. `used`
+lists entries whose matched stretches the final route travels for a positive
+distance, even if their penalty was zero. Both follow request order; an entry
+appears once across all legs/maps. Repeated ids remain repeated entries.
+For `/v1/loop`, `used` means the chosen closed route, excluding discarded
+candidates. For `/v1/sketch`, it means the returned fit. For `/v1/detours`, it
+means the base trip without stops, not hypothetical trips through stops.
+`/v1/matrix` and `/v1/isochrone` return only `matched`: there is no single
+returned route to call `used`. Without `avoid`, the response has no `avoid` object.
+
+**Clients caching routes must include `avoid` in the cache key**, including
+its entries, profile, radius and penalty (or their equivalent defaults), as
+well as the existing model, version and map builds. This addition needs no
+version bump or map rebuild; requests without `avoid` keep their answers.
+
+
+## POST /v1/snap
+
+Resolves a manually placed waypoint onto a nearby street or path before the
+client adds it to a route. The client chooses a visible map target and a
+small radius; Sidewinder checks that target against the routable map.
+
+```json
+{
+  "point": [-90.2432, 38.6036],
+  "mode": "bike", "profile": "safer",
+  "maxDistance": 15,
+  "kind": "street"
+}
+```
+
+| Field | Means |
+|---|---|
+| `point` | Exactly two finite numbers, `[lng, lat]`, on Earth. |
+| `maxDistance` | Required finite radius in metres, greater than 0 and at most 50. |
+| `mode`, `profile`, `preferences`, `modifiers` | The same defaults, settings and validation as `/v1/route`. |
+| `kind` | Optional `street` or `path`. Omitted means either. `path` includes cycleways, footways, paths, pedestrian ways, steps, bridleways, platforms and corridors. `street` includes the other road classes and living streets. Tracks accept either kind: a base map can draw them as roads, while a designated-bike overlay draws them as trails. |
+
+The answer is `{"point": [lng, lat], "distance": metres}`, with `attribution`, `meta` and `profile`. `point` lies on
+the selected graph geometry and `distance` is its distance from the requested
+point, no greater than `maxDistance`. This keeps the ordinary snapping rules:
+profile access, small disconnected islands, closed gates, motorway/trunk,
+tunnel and ferry exclusions. Scofflaw still uses ordinary bike endpoint
+access, as `/v1/route` does; it does not enable placing a point on an otherwise
+forbidden endpoint.
+
+The projection is checked again with ordinary `/v1/route` snapping on the
+same map and with the same settings. If that would move it, or switch the
+requested kind, the request answers 422 `not_near`. A kind filter therefore
+cannot put a waypoint behind a closed gate that routing would snap away from.
+No matching way within the radius also answers `not_near`; no map answers
+422 `off_map`. Invalid coordinates, radius, kind or settings answer
+400 `bad_request`.
+
+This establishes an endpoint, not a route to another endpoint. Clients must
+still plan adjoining legs before accepting a waypoint: disconnected
+networks, direction rules and a different region chosen for a full trip can
+prevent a route. This endpoint takes no `sides` or `avoid`: they are refused,
+as any field it doesn't take.
+
+
+## POST /v1/route
+
+**The request:** the street choice, and:
+
+```json
+{
+  "waypoints": [[-90.3245, 38.6128], [-90.2555, 38.6075]],
+  "mode": "bike", "profile": "safer"
+}
+```
+
+| Field | Means |
+|---|---|
+| `waypoints` | 2 to 30 points, `[lng, lat]`; anything after the first two numbers is ignored. There's no limit on how far apart they are: a leg too long to search answers 422 `search_exhausted`. A waypoint can also be an object, a stop or a pass-by point ([Pass-by points](#pass-by-points)). |
+| `mode`, `profile`, `preferences`, `modifiers` | The street choice ([above](#the-street-choice)). Walks have Sidewinder's map areas built in. |
+| `sides`, `avoid` | Walking sides and heads-ups (above). |
+| `parkNames` | Optional boolean, default `false`. Adds `parks` spans for bikes and walks. Absent or false leaves the answer unchanged. |
+| `rampCrossings` | Optional boolean, default `false`. On maps whose health has `carRoads: true`, add motorway and ramp crossings to `crossings` (below). No additions on older maps. |
+| `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
+
+**Islands of the map** (1.1.1, #99). Some pieces of the map join nothing else in OpenStreetMap's data: an airport terminal's walkways, a quarry's or a campus's roads behind a gap in the mapping. A point there snaps to the piece, as any point snaps to its nearest street, and a trip within the piece is planned within it. When a leg can't be joined and one of its ends is on such a piece (under 5,000 stretches, without the leg's other end), that end is moved to the nearest street off it within 500 m of the point asked for, and the leg is searched again. The route's line then starts (or ends) at the moved point, so a client can show the gap between the point asked for and the line's first (or last) coordinate. A stop the leg before already ended at isn't moved; nor is an end with no other street within 500 m, which answers `no_route` as before. Drives are unchanged. `/v1/snap` doesn't move points: it has no other end to judge by. `/v1/matrix`, `/v1/detours`, loops and isochrones don't either.
+
+**Alleys.** The `alleys` preference counts public alleys (`service=alley`, not private) as more or less than the profile's own: on St. Louis's bench trips, Safer at 3.3 (about a quiet residential street, a little better) rides alleys for 7-8% of the way (under 1% without), Explore at 2.2 19-24%, and Scofflaw at 2 (its alley price from 1.5 to 3) 14-19%. Distance barely changes; Explore and Scofflaw make more turns. Before 1.0.0 this was the `preferAlleys` setting, at exactly those factors; the preference's nearest steps are 3.344, 2.236 and 2.021, so a few routes differ slightly (local benchmarks, "One API: the same routes in the new names").
+
+### Pass-by points
+
+Since 0.42.0 (#135). A waypoint is `[lng, lat]`, a stop, or an object:
+
+```json
+{"waypoints": [[-90.2283, 38.5935],
+               {"point": [-90.23554, 38.59841], "pass": true, "maxExtraDuration": 300, "id": "mural-17"},
+               [-90.2555, 38.6075]],
+ "mode": "bike", "profile": "safer"}
+```
+
+| Field | Means |
+|---|---|
+| `point` | Required: `[lng, lat]`, as a stop's. |
+| `pass` | Optional, default `false`. `true` makes the waypoint a pass-by point; `false` or no field is a stop, the same as `[lng, lat]`. |
+| `within` | Pass-by points only. Metres, 10 to 200, default 40 by bike and on foot: how near the route's line must come to the point. |
+| `maxExtraDuration` | Pass-by points only. Seconds, 0 to 3,600: drop the point if passing it adds more than this to the route's time. Without it, a point the route can pass is always passed. |
+| `id` | Pass-by points only. A string of at most 64 characters, the client's own name for the point, echoed in its `passes` entry. |
+| `place` | Pass-by points only (1.1.0). A places id (or an alias `/v1/places/get` resolves), 1 to 128 characters, echoed in its `passes` entry. Where the places index of the region holding the point has that place's outline (a park, a campus), the point is passed within `within` of the outline's edge, or inside it, as `passPlaces` passes it; otherwise at `point`, as without it. An unknown or closed place, or a places index that can't be read, is passed at `point`: never an error. This is how a client keeps the places `passPlaces` picked as the rider goes (below). |
+
+A pass-by point is **passed, not reached**: the route counts as passing it once its line comes within `within` metres, from whichever street is cheapest under the route's profile, and it goes on without stopping. Its heading and turn history carry across the point (it is one leg with the stops either side), and it gets no step: no "Waypoint" step and no U-turn. Pass-by points between two stops are passed in the order given, each after the one before. The route never rides back along its way to pass one: it never turns back on a street, and a way out and back round a block is searched again with the way back closed. Stops behave as they always have.
+
+**Dropped, not failed.** A point is dropped, and the leg planned as if it weren't there, when:
+
+- no street the route can ride comes within `within` (none at all, a tunnel or ferry only, or only down a dead end it couldn't ride out of without turning back): `unreachable`;
+- no route passes it after the points before it, without riding back along its way: `unreachable`;
+- passing it adds more than `maxExtraDuration` seconds: `too_costly`;
+- the searches past the leg's points run out of their work: every point left on the leg, `too_costly`, without `extraDuration`.
+
+The leg without its points is searched first, exactly as a request without them would be, with all of its work allowance: a request with pass-by points answers wherever the same request without them does, and fails only where it fails (`no_route`, `search_exhausted`). The searches past the points then share an allowance of their own, 5 million settled directions for the leg less what its search without them took, and never less than 1 million: about 2 s at most on Missouri. Points in a costly order (back and forth between a leg's ends, or shuffled along it) can use it up, and are dropped. `maxExtraDuration` is measured for each point alone, the leg's time past that point against the leg's time without any, a search per point from the same allowance.
+
+A point the route can only pass by riding a street both ways (down a street and back up it, round a block or a turning loop at its end) is dropped as `unreachable`, even where another, costlier way past it exists that the route didn't find in its second search.
+
+- The first and last waypoints must be stops.
+- At most 10 pass-by points in a request, within its 30 waypoints.
+- An object's unknown field, or a field of the wrong type, is refused (400). `within`, `maxExtraDuration` and `id` on a stop are refused too, and so is `place` ("place is for pass-by points: send it with pass: true."), or a `place` empty or over 128 characters ("A pass-by point's place is a places id of at most 128 characters.").
+- Not for drives (`profile: "car"`): 400.
+
+The answer, when the request has any pass-by point, gains `passes`, one entry per pass-by point in request order:
+
+```json
+"passes": [
+  {"waypoint": 1, "id": "mural-17", "passed": true, "at": 1117, "off": 21, "index": 3, "extraDuration": 30},
+  {"waypoint": 2, "passed": false, "reason": "too_costly", "extraDuration": 420}
+]
+```
+
+| Field | Means |
+|---|---|
+| `waypoint` | The point's index in the request's `waypoints`. |
+| `id` | The waypoint's `id`, when it had one. |
+| `place` | The waypoint's `place`, when it had one; `off` is then to the outline's edge (0 inside it), where the index has the outline. |
+| `passed` | Whether the route passes it. A dropped point is never passed, even if the line happens to come near it. |
+| `at` | Passed points: metres along the route to its closest approach, over the stretches near the point where it's passed. |
+| `off` | Passed points: metres from the point to the route's line there, at most `within`. |
+| `index` | Passed points: the index into `geometry.coordinates` nearest that approach, along the line. |
+| `reason` | Dropped points: `unreachable` or `too_costly` (above). |
+| `extraDuration` | Seconds passing the point alone adds to its leg, rounded, never below 0. Only when `maxExtraDuration` was sent and the point could be measured. |
+
+Every other field (`steps`, `classes`, `infra`, `crossings`, `meta`'s `work`, which counts every search the leg made, the one without its points included) describes the one route as usual. A leg past points searches more than one without them: about twice as much for one point, a few times for three, tens of times for ten in a city; never more than 5 million settled directions in all, or the leg's own and 1 million where that's more (MEASUREMENTS, "Pass-by points' work, bounded"). The search is the leg's own search over (direction, points passed so far), with the leg's estimate at every stage, so long legs keep the hierarchy or landmarks they have.
+
+Long legs: routes have no distance cap
+(MEASUREMENTS). Search work is limited
+to 8 million settled states per search, not per request: a Safer leg can make
+several searches. If its first search runs out it fails with 422 `search_exhausted`;
+an exhausted Direct reference or retry can instead leave the previous Safer
+route in place, without proving that it meets the detour cap.
+
+**The answer:** the line, its turn-by-turn steps, what kind of street each stretch is, its bike infrastructure and the busy streets it crosses, beside `meta`, `attribution` and `profile`:
+
+```json
+{
+  "distance": 6982, "duration": 1519, "ascent": 86, "descent": 78,
+  "geometry": {"type": "LineString", "coordinates": [[-90.32451, 38.61275, 151], [-90.32411, 38.61269, 151], ...]},
+  "steps": [
+    {"distance": 76.7, "duration": 46, "street": "", "roadClass": "footway", "traffic": "quiet",
+     "maneuver": "continue", "text": "Continue", "from": 0, "to": 6},
+    {"distance": 44.8, "duration": 9, "street": "Martini Drive", "roadClass": "service", "traffic": "quiet",
+     "maneuver": "right", "text": "Turn right onto Martini Drive", "from": 6, "to": 10},
+    ...
+  ],
+  "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
+  "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
+  "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
+  "meta": {"engine": "sidewinder", "version": "1.0.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+}
+```
+
+| Field | Means |
+|---|---|
+| `distance`, `duration`, `ascent`, `descent` | The whole trip, rounded: metres, seconds, metres. |
+| `geometry` | A GeoJSON LineString; its `coordinates` are `[lng, lat, elevation]`. Five decimals (about a metre), elevation in whole metres. Where the elevation tiles have a hole, a point takes its height from the nearest points on the line that have one; it is 0 only on a map built without elevation, or a line with none anywhere. The line is simplified as GraphHopper simplifies its own (Douglas-Peucker, 1 m), and every index in the answer counts points on it. |
+| `steps` | The turn-by-turn instructions. `distance` is metres to one decimal and `duration` is seconds. `street` is the street's name and `text` the English instruction. `from` and `to` are indexes into `geometry.coordinates`. `roadClass` and `traffic` (quiet, moderate or busy) are whatever covers most of the step. `maneuver` names the turn ([Maneuvers](#maneuvers), below). An unnamed sidewalk or sidepath takes the name of the street it runs beside, and a crosswalk gets `crosses`: the street it crosses. Sidewinder works these out when it builds the map, so no street tiles are needed per request. |
+| `classes` | `[from, to, roadClass, traffic]`, plus a fifth item where the surface is rough (cobblestone, gravel, dirt, grass and the like). They run on from each other, from the first point to the last. |
+| `infra` | `[from, to, kind, name]` where the route is on bike infrastructure. `kind` is `path`, `protected`, `paint` or `sharrow`, by Sidewinder's rules for bike infrastructure (cycling-tags). The map's LANES tiles are built from these same labels (`sidewinder_core::lanes`, #82), so a route's infra agrees with the lanes drawn under it. `protected` is a cycle track, or a lane behind something physical (`cycleway:*:separation`). |
+| `crossings` | `{index, coord, street, light, kind, class, lanes, maxspeed}`: where the route crosses a busy street, and whether a traffic light is there. `class`, `lanes` and `maxspeed` (0.26.1) say what the crossed street is, so a client can choose which unlit crossings to warn about (one client warns for primary or above, 4 or more lanes, or 56 km/h or more): `class` is the way's OSM `highway` value, with `_link` where it is one (`"primary"`, `"secondary_link"`); `lanes` is the lanes tagged, counted both ways as the first client's traffic rule counts them: a two-way street's `lanes` as tagged, a one-way street's doubled, so each carriageway of a divided street with 2 lanes reads 4; `null` when `lanes` isn't tagged. The map doesn't keep the `oneway` tag, so a one-way is a street cars may drive only one way along, where the map has car facts for it; without them it's told from the traffic level stored with the way and from bikes being allowed only one way along it, which misses a one-way street with a contraflow bike lane (it reads as two-way, with half the lanes). `maxspeed` is the posted speed in km/h, the higher of the two directions, `null` when not posted. Where several streets meet at one crossing, the busiest way gives all three (highest class, then lanes, then speed), so a divided street's two carriageways aren't added up. For a turn across traffic (`left`, `right`), they describe the street turned onto or off, the one named in `street`. `kind` is `cross` for a geometric crossing on the returned simplified `geometry.coordinates`, following the first client's crossing rules (angle, clearance, change of side, nearby hits grouped, bridges excluded, signals within 25 m); `left` or `right` for a turn onto or off one, across its traffic, lit when a signal is within 25 m of its junction, which is what Safer prices as lit (before 2026-10-16's change, only a signal at the junction or at the end of a stretch under 25 m long counted). In countries that drive on the left, a turn across traffic is a right turn, so it's `right` there and `left` everywhere else. On an unlit crossing or turn, `stop` says the busy street's traffic stops too (0.8.0): `"all"` at an all-way stop (`stop=all`) within 25 m, `"approach"` where a stop sign on the busy street, 3 to 25 m away, stops it one way only, so traffic the other way may not. `"all"` wins when both are there; there's no `stop` on a lit crossing or where nothing stops the busy traffic (a stop sign on the side street halts the rider, not the traffic). The first client's crossing rules read the same. |
+| `meta` | As every answer's ([Every answer](#every-answer)): `work` counts every search a leg made (a Safer leg past its detour cap is searched more than once), and `maps` the maps the trip used, each once in order: a trip that changes map at a stop lists both. |
+| `parks` | Only with `parkNames: true`: `[from, to, name]` spans strictly inside named OSM `leisure=park` polygons, including small parks. Indexes refer to `geometry.coordinates`, as with `infra`; endpoints are the park boundary or route endpoint. Holes and travel along a boundary are excluded. Names come only from a nonblank `name`; gardens, cemeteries and other walking-area categories do not supply park names. Overlapping parks can have overlapping spans; entries sort by start, end, then name. Spans may split at waypoints. `[]` when no named park is crossed or that leg’s map has no park-name data. |
+| `areas` | Walks only, when map areas are loaded: `{busy, park, vibrant}` (and `lively`, vibrant's old name, deprecated, the same number), metres of the walked stretches in each area, to one decimal. Areas can overlap. These use the map's stretch flags and actual walked length, including partial starts and ends, before the line is simplified. Omitted when the graph has no areas. |
+| `passes` | Only when the request has a pass-by point: what became of each ([Pass-by points](#pass-by-points)). |
+| `passPlaces` | Only when the request has `passPlaces`: the places the route passes, and what it cost ([Passing places worth seeing](#passing-places-worth-seeing)). |
+| `liberties` | Scofflaw only: `{kind, from, to, distance, street}` for each stretch the route takes that a normal bike route wouldn't. `kind` is `wrong_way`, `footway`, `alley`, `private`, `pedestrian` or `stairs`; `from` and `to` are indexes into `geometry.coordinates`; `distance` is metres; `street` is the way's name, or the street an unnamed sidewalk runs beside, or `""`. Next stretches of the same kind and street are one entry. An empty list when there are none. |
+
+With `parkNames: true`, park boundaries are intersected with the returned simplified
+line, not inferred from a step or a stretch's park flag. Boundary points are added
+to `geometry.coordinates` at seven decimal places (about a centimetre); existing coordinates
+retain their normal precision. Every existing step, class, infrastructure,
+crossing, liberty and pass-by index is remapped to the expanded line. Route choice,
+distance, time and instruction text are unchanged. The ordinary line is already
+simplified to 1 m and rounded to five decimals, so these are spans of that line,
+not a claim about survey precision. Each leg uses its own map; gaps between maps
+supply no park name.
+
+Park names arrive through the optional `parks` section of `<graph>.areas` when
+`sidewinder areas` next runs for a region. Old graphs and sidecars load unchanged
+and return `[]`; no immediate graph rebuild is required. Removing this optional
+section or rolling back the binary restores the old behavior. No engine version
+bump accompanies this opt-in addition; default answers remain unchanged.
+
+With `rampCrossings: true`, `crossings` also includes motorways and motorway links at grade: the same geometric ruler, with highway bridges excluded, plus model-priced junction mouths (including the chosen side of a walk). A shared junction at the end of a bridge still counts when the model charges it; the bridge exclusion applies to geometric intersections. Each ramp crossing is its own entry: hits are merged only when they are the same ramp way crossed within 2 m in the same direction, so two ramps a few metres apart, or an off-ramp and the next on-ramp, stay separate. `light` and `stop` follow the usual rules for each entry (a signal, or a stop, within 25 m), so two mouths closer than 25 m can share a light or an all-way stop that belongs to one of them; a model-priced mouth takes its own junction's light and stop over the ruler's. The route, its instructions and its ordinary street crossings keep their rules. A geometric hit can be listed without a model charge: the line can cross a ramp without sharing a routing junction, and lit walking crossings cost zero. Each ramp crossing carries `class` (`motorway`, or `motorway_link` for a ramp), `lanes` and `maxspeed` too, beside `road`, `ref` and `ramp`.
+
+Each additional entry keeps `index`, `coord`, `street`, `light`, `kind` and optional `stop`, and adds:
+
+| Field | Means |
+|---|---|
+| `road` | `"ramp"` for a `motorway_link`, `"motorway"` for a motorway at grade. Absent on ordinary entries. |
+| `ref` | The ramp's own number, else an unambiguous motorway number reached by following motorway links (at most 16 hops and 128 stretches). Absent when missing, conflicting or beyond that bound. A motorway's own `ref` is used directly. |
+| `ramp` | `"on"` toward a motorway, `"off"` away from one, only where retained explicit one-way facts and the connected motorway settle it. Absent otherwise. Maps built before these direction facts were retained omit it until rebuilt. |
+| `street` | The ramp's name, or `""`; its number stays in `ref`. |
+
+A ramp meter (`traffic_signals=ramp_meter`) is not a light for riders. Without the flag, route and annotate answers keep their previous fields and values, apart from elapsed time as usual. No engine version change is needed for this opt-in addition.
+
+Where traffic drives on the left (the UK, Japan, India, Australia and about 70 other countries and territories), routes keep their side of the road: a painted lane on the left of a two-way street carries traffic along it, and the right turn is the one across traffic. Steps, signs and roundabout exits read the same either side: they come from the route's geometry. Maps built before 2026-10-15 read every country as driving on the right.
+
+New maps also apply national access rules where a way's own tags don't say: in England and Wales, a public footpath is closed to bikes (pushing too) and bridleways and byways may be ridden; in Japan, a cycleway is for bikes only; in Austria, Belgium, Croatia, Denmark, France, Hungary, Slovakia and Switzerland, a trunk road is an expressway, closed to bikes and walkers. Everywhere else, and in the US, access is GraphHopper's, as before (historical notes, "Country rules").
+
+Ferry boarding says "Take the ferry <name>" (or "Take the ferry" when unnamed), maneuver `ferry`; landing says "Leave the ferry", with the next street when named, and `continue`. A continuous crossing is one step even when its mapped line bends or spans several ways; its distance, time and coordinate interval cover the crossing, and its `roadClass` (in the step and in `classes`) is `ferry`.
+
+Since 0.22.4, a run of short unnamed footways through a tagged crosswalk and its islands can read as one step: `"Cross Avenida Paseo de la Reforma"`. Its `street` and `crosses` name the road crossed, and its distance, time and coordinate interval cover all merged pieces, including short approaches and island links. Each original instruction and map stretch must be under 40 m, the whole run at most 120 m, and the crossing must identify one named road. Long footways, conflicting road names and backward legs are not combined. The instruction after the last crosswalk stays separate. The maneuver describes the net direction from the approach (`continue` straight across, otherwise the corresponding turn); no new maneuver is added. Former step boundaries remain geometry anchors, so merging steps does not change `geometry.coordinates`, crossings, route distance or time. Single crosswalks keep the existing wording unless merged.
+
+### Passing places worth seeing
+
+Since 1.1.0 (#136, design/pass-places.md). With `passPlaces`, a route goes a little out of its way to pass a few places worth seeing, chosen by the engine from the places index, and says which:
+
+```json
+{"waypoints": [[-87.7068, 41.9294], [-87.6226, 41.8826]],
+ "mode": "bike", "profile": "explore",
+ "passPlaces": {"interests": ["art", "history"]}}
+```
+
+The engine plans the route as asked first, without places: the **plain route**, exactly the answer the request would have without `passPlaces`. Then it finds the places along it, within `corridor`, that meet the floors below; a place within `within` of the plain route's line is **passed anyway** and costs nothing. It prices the best few of the others (at most 6), each alone, with a pass-by search past it under the route's own profile, and picks the set of at most `max` places, at least 180 m apart along the line, whose extra times add up to no more than the budget, with the most worth less half a point for every extra minute (a place's worth is its `detourScore` if it's a sight, else its `quality`). So a place is only bent toward if it's clearly better than one passed anyway: a 5-minute detour costs 2.5 points of worth. The route is planned past every picked place as pass-by points: no stop, no step, no turning back.
+
+Then the route is checked as the client will see it: its time over the plain route within the budget; with `busyGuard`, no more than 25 m more on busy streets (`classes` traffic `busy`) and no more unlit busy crossings (the warning rule under `crossings`, above) than the plain route; and, on every trip, no spur the plain route hasn't got (a stretch of 25 m or more ridden both ways within 6 m, which pass-by points alone don't rule out: out along a service road and back on the sidewalk beside it). A failed check lets go of one planned place (over the budget, the one with the least worth for its time; otherwise the one nearest along the line to the cause) and plans again, twice at most; then the answer is the plain route.
+
+When no place qualifies, none fits the budget, every one fails a check, or no places index covers the trip's start, the answer is the plain route, unchanged but for `passPlaces` and `meta`. A request with `passPlaces` answers wherever the same request without it does, and fails only where it fails. It works on every bike and walk profile, built-in or custom.
+
+| Field | Means | Default | Limits |
+|---|---|---|---|
+| `interests` | The places index's interest slugs (places search's; health lists them in `places[].interestBits`). A place qualifies with any of them, at `minQuality` or a sight at `minDetourScore`. Empty: only sights qualify (places with a `detourScore`), at `minDetourScore`. Unknown slugs are listed in the answer's `unknown`; only unknown slugs means no place qualifies, never an unfiltered pick. | `[]` | up to 64 slugs of 1 to 64 characters |
+| `minDetourScore` | A sight qualifies at this `detourScore` or more. | 6 | 3 to 10 |
+| `minQuality` | With interests, a place qualifies at this `quality` or more. Not used without interests. | 5 | 0 to 10 |
+| `chains` | Whether chains (`chain: true`) can qualify. | `false` | |
+| `exclude` | Place ids (and the aliases `/v1/places/get` resolves) never to pick: places already seen, or "try another". | `[]` | up to 500 ids of 1 to 128 characters |
+| `max` | The most places the answer names, **counting places the plain route passes anyway**. | 3 | a whole number, 1 to 5 |
+| `maxExtraDuration` | The time budget, seconds: how much longer than the plain route the route past places may be. | 300 | 0 to 1,800 |
+| `maxExtraShare` | The budget as a share of the plain route's `duration`. The budget is the greater of the two, never more than 1,800 s; send `0` in one to use only the other. | 0.15 | 0 to 1 |
+| `within` | How near the route's line must come to a place, metres, as a pass-by point's `within`. A place with an outline in the index (a park, a campus) is measured to its edge, as `/v1/places/along`'s `off` is, and riding through it counts. | 40 | 10 to 200 |
+| `corridor` | How far from the plain route's line a place can be to be considered, metres. | 400 by bike, 200 on foot | 50 to 1,000 |
+| `busyGuard` | Keep a place only if passing it adds no riding on busy streets (25 m at most) and no unlit busy crossing. | `true` by bike, `false` on foot | |
+
+- `passPlaces` doesn't mix with pass-by waypoints: the engine picks the pass-by points itself. Stops do: a trip with several stops gets one budget and one `max` for the whole trip, each place passed on the leg it's nearest.
+- Not for drives.
+- An unknown field in `passPlaces`, or a field of the wrong type, is refused (400), as everywhere.
+
+**The answer** is the route past the places (or the plain route), as any route answer, with `meta.places` (the places index consulted: `[{region, builtAt}]`, or `[]` when none covers the trip's start), the places' credits added to `attribution` (each credit once), and:
+
+```json
+"passPlaces": {
+  "places": [
+    {"id": "p3sj83h49729m", "name": "Kinzie Street railroad bridge", "kind": "history", "cat": "bridge",
+     "point": [-87.63909, 41.88851], "interests": ["history"], "detourScore": 9.0, "quality": 6.0, ...,
+     "planned": false, "at": 8569, "off": 27, "side": "right", "index": 140},
+    {"id": "pyzm2vgx1anyz", "name": "Chicago Theatre", "kind": "history", "cat": "theater",
+     "point": [-87.62739, 41.88536], "interests": ["bars", "history", "music"], "detourScore": 8.8, "quality": 10.0, ...,
+     "planned": true, "at": 10135, "off": 34, "side": "right", "index": 202, "extraDuration": 31}
+  ],
+  "dropped": [],
+  "extraDuration": 31,
+  "budget": 437,
+  "plain": {"distance": 10805, "duration": 2912},
+  "unknown": []
+}
+```
+
+| Field | Means |
+|---|---|
+| `places` | The places the route passes, at most `max`, in the order it passes them. Each is a `/v1/places/along` row (`id`, `name`, `kind`, `cat`, `point`, `interests`, `detourScore`, `quality`, `heritage`, `facts` and the rest), with `at`, `off` and `side` measured on the answered route, and: |
+| `places[].planned` | `true` when the route was planned past it; `false` when the plain route passed it anyway. |
+| `places[].at`, `off`, `side`, `index` | Metres along the route at its closest approach; metres from the place (its outline's edge, where the index has one; 0 inside it) to the line, at most `within`; `left` or `right` of the route there, looking along it; and the index into `geometry.coordinates` nearest that approach. |
+| `places[].extraDuration` | Planned places: seconds passing it alone adds to the plain route, rounded. Places together can cost more or less than their sum: the route past them all is checked against the budget. |
+| `dropped` | Places the engine picked and then let go, `{id, name, reason}`: `too_costly` (together with the others, over the budget), `unreachable` (no route passes it after the places before it), `busy_streets` or `unlit_crossings` (the guard), `spur` (the route past it rode a stretch out and back), `work` (the request's work ran out while planning past it). Places that simply ranked lower aren't listed. |
+| `extraDuration` | Seconds the answered route takes over `plain.duration`, rounded, never below 0; 0 when the answer is the plain route. |
+| `budget` | The budget used, seconds. |
+| `plain` | `{distance, duration}` of the plain route, so a client can say "1 min longer than Explore alone". |
+| `unknown` | Interest slugs the index doesn't have, in request order. |
+| `error` | Only when the places index couldn't be read for this request: `unavailable` (none loaded yet) or `busy` (it took over 2 s). The route is the plain one; ask again for places. |
+
+**Work.** The plain route's searches have their own allowances, as without `passPlaces`. Everything else (pricing, planning, re-planning) shares pass-by points' allowance: 5 million settled directions less what the plain route took, never under 1 million, at most half of it for pricing. Run out while pricing, and the places not yet priced aren't considered; run out while planning, and the answer is the plain route, the planned places `dropped` as `work`. `meta.work` counts every search. A request past places costs a few plain searches more: about 1 + 6 + 3 × 3 at the most.
+
+**Caching.** An answer with `passPlaces` also depends on the places index: key it by `meta.places[].builtAt` too (or health's `places[].builtAt` for the region), as places answers are. Nothing changes for requests without it.
+
+**Keeping the same places as the rider goes.** To re-plan mid-trip past the places already picked, send the ones still ahead as pass-by waypoints, each with its id in `place`, and no `passPlaces`:
+
+```json
+{"point": [-87.62739, 41.88536], "pass": true, "place": "pyzm2vgx1anyz", "id": "pyzm2vgx1anyz"}
+```
+
+That re-plan has no budget and no guard: the rider has already agreed to those places. To pick afresh instead, send `passPlaces` again from where the rider is, with the places already passed in `exclude`.
+
+**Refusals**, beside the route's own:
+
+| Status | Code | Message | When |
+|---|---|---|---|
+| 400 | `bad_request` | Passing places is for trips by bike and on foot. | `passPlaces` on a drive |
+| 400 | `bad_request` | passPlaces picks its own pass-by points: send it without pass-by waypoints. | `passPlaces` with any `pass: true` waypoint |
+| 400 | `bad_request` | passPlaces.max is a whole number from 1 to 5. | And `passPlaces.maxExtraDuration is a number of seconds from 0 to 1800.`, `passPlaces.maxExtraShare is a number from 0 to 1.`, `passPlaces.within is a number of metres from 10 to 200.`, `passPlaces.corridor is a number of metres from 50 to 1000.`, `passPlaces.minQuality is a number from 0 to 10.`, `passPlaces.minDetourScore is a number from 3 to 10.` |
+| 400 | `bad_request` | Places can exclude up to 500 ids. | More than 500 in `exclude` |
+| 400 | `bad_request` | Couldn't read that request: ... | An unknown field in `passPlaces`, a field of the wrong type, an `exclude` id or interest slug empty or too long, more than 64 interests |
+
+No places index, no qualifying place and nothing that fits are not errors.
+
+### A places file (`serve --place-list`)
+
+A server run on the engine alone has no places index. `serve --place-list FILE` gives it places of its own, for `passPlaces` and a pass-by point's `place`, from a GeoJSON FeatureCollection. It's read once at start into memory (restart to change it), and a server takes one source of places: the cloud binary's `--places` and `--place-list` together refuse to start. A bad file refuses to start too, naming the file, the feature (its place in the list, and its `id` once read) and the problem: `feature 7 (id "oak-park"): score is a number from 0 to 10`. The places endpoints (search, get, along, tiles) aren't served from a file; only routes read it.
+
+```json
+{"type": "FeatureCollection",
+ "attribution": [{"source": "my-places", "credit": "My places", "licence": "CC0-1.0"}],
+ "features": [
+   {"type": "Feature",
+    "properties": {"id": "kinzie-bridge", "name": "Kinzie Street railroad bridge", "score": 9, "quality": 6,
+                   "interests": ["history"], "category": "bridge"},
+    "geometry": {"type": "Point", "coordinates": [-87.63909, 41.88851]}},
+   {"type": "Feature",
+    "properties": {"id": "millennium-park", "name": "Millennium Park", "score": 8, "interests": ["art"]},
+    "geometry": {"type": "Polygon", "coordinates": [[[-87.6244, 41.8802], [-87.6208, 41.8802], [-87.6208, 41.8832], [-87.6244, 41.8832], [-87.6244, 41.8802]]]}}]}
+```
+
+| Where | Field | Means |
+|---|---|---|
+| top | `features` | Required. Each is a `Feature` with a `Point`, `Polygon` or `MultiPolygon` geometry (a third coordinate, an altitude, is left out). |
+| top | `attribution` | Optional: credits (`source`, `credit` and `licence`, then `url`, `licenceUrl`, `notice` as in [Every answer](#every-answer)), added to the answer once, whenever it names one of the file's places. |
+| top | `region`, `builtAt` | Optional strings for `meta.places`' `{region, builtAt}` (a client keys cached answers by `builtAt`): by default `place-list` and the file's modified time. |
+| properties | `id` | Required, unique: a string of 1 to 128 characters (a feature's own `id` also serves). It's what `exclude`, `place` and the answer's rows call the place. |
+| properties | `name` | Required: a non-empty string. |
+| properties | `score`, `quality` | Optional, 0 to 10: the place's detour score (`detourScore` in rows; a place without one isn't a sight) and its quality. They are what `minDetourScore` and `minQuality` test. |
+| properties | `interests` | Optional list of words, 1 to 64 characters each. `passPlaces.interests` matches them; one the file doesn't have anywhere is reported in `unknown`. |
+| properties | `chain`, `category` | Optional: `true` leaves it out unless `chains` is set; `category` is the row's `cat` and `kind`. |
+| properties | `point` | Optional `[lng, lat]` for a polygon: the place's point (the row's `point`). By default the middle of the outline's box. Not for a `Point`. |
+
+A polygon (or multipolygon) is the place's outline, as an index's: a route is measured to its edge, `off` is 0 inside it, a pass-by point's `place` is passed at its edge, and holes count. Candidates are chosen as `/v1/places/along` chooses them (`corridor` either side of the line, `limit` bins along it, scored places first), except that the planner's floors are applied before the bins. Without `interests`, a place is a candidate when it has a `score` or any interest.
+
+Rows are `/v1/places/along`'s, with `null` (or `[]`, or `false`) where a file has nothing: `catLabel`, `street`, `streetName`, `area`, `confidence` are null, `cats` and `facts` are `[]`, `heritage` is false, and `kind` and `cat` are the `category` (null without one). Nothing about routes or the API changes for a server without `--place-list`.
+
+### Maneuvers
+
+A step's `maneuver`, one name for each kind of step:
+
+| `maneuver` | Means |
+|---|---|
+| `continue` | Continue: the first step, where the street's name changes, and leaving a ferry |
+| `slightLeft`, `left`, `sharpLeft` | Slight left, left, sharp left |
+| `slightRight`, `right`, `sharpRight` | Slight right, right, sharp right |
+| `keepLeft`, `keepRight` | Keep left, keep right |
+| `ferry` | Take the ferry |
+| `arrive` | Arrive: the last step, with `from` and `to` both the last point |
+| `waypoint` | A stop on the way: one per stop between the first and last, in order, with `from` and `to` both the point where the route passes it. Its text is "Waypoint 1", "Waypoint 2" and so on, counting stops (pass-by points get no step) |
+| `roundabout` | A roundabout. The text always names the exit: "At roundabout, take exit 2 onto Center Cross Drive" |
+| `uTurn` | A U-turn: turning back along the same street, at a stop on a dead end for example |
+| `uTurnLeft`, `uTurnRight` | A U-turn made as two turns within 35 m onto the same street, to the left or the right |
+
+A client that wants GraphHopper's sign numbers maps them one for one: `continue` 0, `slightLeft` -1, `left` -2, `sharpLeft` -3, `slightRight` 1, `right` 2, `sharpRight` 3, `keepLeft` -7, `keepRight` 7, `arrive` 4, `waypoint` 5, `roundabout` 6, `uTurn` -98, `uTurnLeft` -8, `uTurnRight` 8, `ferry` 9.
+
+**Road classes** are GraphHopper's names: motorway, trunk, primary, secondary, tertiary, residential, unclassified, service, road, track, bridleway, steps, cycleway, path, living_street, footway, pedestrian, platform, corridor and other. A link (`primary_link`) counts as its road.
+
+Chill and Explore walks keep further from busy streets. Explore favours parks
+and curbs long detours for vibrant blocks. Both retain the fixed cost for an unlit busy crossing;
+Direct is unchanged. The local bench and its limits are in local benchmarks.
+Walking parameters cannot be supplied over HTTP. For local experiments,
+`sidewinder serve --walk-params FILE` reads fixed settings at startup and requires a
+loopback IP.
+
+Bike routes, including Scofflaw, obey supported unconditional `no_*` and `only_*` restrictions through one or more via ways in newly built graphs. A rider entering the same street from elsewhere keeps their legal exits. Walkers ignore these bans, as they ignore via-node bans; `except=bicycle` exempts bikes. Ambiguous connections, missing ways and conditional or on-red restrictions are counted and skipped at build time. Older graphs load as before and gain via-way restrictions when rebuilt. Each requested leg starts with no earlier turn history, so a waypoint placed inside a restricted sequence breaks that history.
+
+New maps also apply whole-day access conditions at their UTC build date:
+`access:conditional`, `vehicle:conditional` for bikes, and `bicycle:conditional`
+or `foot:conditional` for that traveller. Dated closures apply to Scofflaw too.
+A more specific permission takes precedence; outside an active date range the
+ordinary access tags apply. Supported forms include `2026 Oct 01-2026 Dec 15`,
+`Nov 15-Apr 30` and `Oct-Jun`. Weekdays, clock times, holidays and conditions
+the builder cannot fully read are left unevaluated. They do not close a road
+for the whole life of the map. There is no departure-time request field.
+
+These are map-build decisions, not live closures: a closure starting or ending
+after the build takes effect on the next rebuild. The graph metadata records
+`access_date`; `osmAsOf` remains the source data's age. Existing maps need a
+rebuild. `highway=construction` and `highway=proposed` stay out; a separate
+`construction=*` on an ordinary road does not itself close it, as in GraphHopper.
+
+**Notes on the answer:**
+
+- `traffic` reads each OpenStreetMap way's road class, posted speed and lanes. A turn-lane flare can therefore count.
+- Unnamed sidewalks and crosswalks are named from the map: a sidewalk or sidepath takes the name of the street it runs beside, and a crosswalk the street it crosses.
+- Elevation comes from Copernicus GLO-30 (about 30 m) in towns and cities and GLO-90 (about 90 m) in open country, lowered toward the ground and smoothed. Internal health's `maps[].elevation` says which.
+
+**Errors** (the codes are in [Errors](#errors) above):
+
+| Status | Code | Message | When |
+|---|---|---|---|
+| 400 | `bad_request` | A route needs a start and a finish. | Fewer than 2 waypoints |
+| 400 | `bad_request` | Routing works with up to 30 points at a time. | More than 30 |
+| 400 | `bad_request` | A point is off the map. | Not a `[lng, lat]` on Earth |
+| 400 | `bad_request` | A route starts and finishes at stops: the first and last waypoints can't be pass-by points. | A pass-by point first or last |
+| 400 | `bad_request` | A route can pass up to 10 points. | More than 10 pass-by points |
+| 400 | `bad_request` | within is a number of metres from 10 to 200. | Also `maxExtraDuration is a number of seconds from 0 to 3600.` and `A pass-by point's id is at most 64 characters.` |
+| 400 | `bad_request` | within, maxExtraDuration and id are for pass-by points: send them with pass: true. | One of them on a stop |
+| 400 | `bad_request` | Pass-by points are for trips by bike and on foot. | A drive with a pass-by point |
+| 400 | `bad_request` | There's no profile called scenic for bikes. | And the street choice's other refusals ([Refusals](#refusals)) |
+| 400 | `bad_request` | Couldn't read that request: ... | Not JSON, a field of the wrong type, or an interrupted upload ("the upload stopped.") |
+| 401 | `unauthorized` | That needs a key. | No key, or a wrong one, on a server with keys; multiple Authorization headers |
+| 403 | `not_in_plan` | Your plan doesn't include Isochrones. | A plan from an admission extension leaves out a feature the request uses; `feature` holds its id: `transit`, `bike_share`, `isochrone`, `matrix`, `loop`, `sketch`, `annotate`, `detours`, `pass_by`, `pass_places`, `preferences`, `modifiers`, `long_trips`, `places`, `places_along`, `blended_search`, `geocode` or `driving`. Counted as the rejection `not_in_plan` in usage, and not spent. Store and environment keys never get it |
+| 405 | `method_not_allowed` | Couldn't read that request: use POST for this request. | Another method than POST |
+| 408 | `timeout` | The request took too long to arrive. | Upload took more than 15 seconds from headers arriving |
+| 413 | `too_large` | Requests can be up to 1 MB. | The request body is over 1 MB (1,048,576 bytes) |
+| 422 | `off_map` | There's no map there yet. | A waypoint outside the map's coverage (see `/v1/health`) |
+| 422 | `not_near` | One of those points isn't near a street or path. Try moving it. | On the map, but nothing the trip can use within 500 m. Points never snap to motorways, trunk roads, tunnels or ferries, or to islands of under 200 stretches |
+| 422 | `no_route` | There's no way through between those points. | The two can't be joined, even with an end moved off an island (below) |
+| 422 | `search_exhausted` | That's too far to plan by bike. ("on foot" for walks) | A route search reached 8 million settled directions, or all searches for one leg together reached 64 million |
+| 422 | `disconnected_maps` | The route can't go on from that stop: two regions' streets are more than 50 m apart there. Try moving the stop. | Consecutive legs snap more than 50 m apart on different maps |
+| 429 | `rate_limited` | You're sending requests too quickly. Try again shortly. | Client plan limit, or a pool an admission extension adds, full; `Retry-After` is always present. Daily quota: “You've reached today's request limit. Try again after midnight UTC.” Concurrency: “You have too many requests running. Try again in a second.” |
+| 429 | `monthly_limit` | You've reached this month's request limit. It resets on the 1st at 00:00 UTC. | A plan from an admission extension with a monthly limit that refuses past it, checked before the daily quota; `Retry-After` is the seconds until 00:00 UTC on the 1st (up to 2,678,400). Counted as the rejection `monthly_limit` in usage, and not spent. Store and environment keys never get it |
+| 503 | `busy` | Routing is busy right now. Try again in a minute. | Twice the worker count is already uploading, parsing or waiting; or no worker came free within 5 s after upload (including parsing and an isochrone's slot wait; one worker per hardware thread) |
+| 500 | `internal` | Couldn't get a route. Try again in a moment. | A fault in the server |
+
+### Scofflaw
+
+`"mode": "bike", "profile": "scofflaw"` asks for a ride-anywhere route (#119), for group rides and track bikes. It rides like Direct, with these as well, each priced per metre by a parameter of Sidewinder's model, so a route takes one only when it saves real distance:
+
+| Kind | What | Sidewinder's parameter |
+|---|---|---|
+| `wrong_way` | Against a one-way, on a quiet street | `alleycat_wrong_way` |
+| `footway` | Footways, sidewalks and paths bikes aren't allowed on (`bicycle=no` included) | `alleycat_footway` |
+| `alley` | Public alleys (`service=alley`) | `alleycat_alley` |
+| `private` | `access=private` service roads, not driveways; and, on maps with private streets' facts (above), private streets and streets behind private gates, outside the estates the leg starts or ends in | `alleycat_private` |
+| `pedestrian` | Pedestrian streets | `alleycat_pedestrian` |
+| `stairs` | Short stairs, as any bike route may push up them | none: flagged only |
+
+Still refused: wrong-way on moderate or busy streets, motorways, `access=no` (other than on service roads), driveways, and anything closed to everyone. Turn restrictions are kept. The answer is a normal route plus `liberties`. The `hills` and `alleys` preferences apply (`alleys` scales its alley price); the `newRider` and `cargo` modifiers don't. Detours, matrix, isochrone and annotate take Scofflaw too; loops and sketches don't.
+
+
+## POST /v1/sketch
+
+Fits a hand-drawn line to streets and paths, from near its start to near its
+finish. Send the finger's points in order; they do not need even spacing.
+Intermediate points are hints, not stops the rider has to touch.
+Small wobbles within 50 m add no offset cost; the requested profile's usual
+street, turn and crossing preferences choose among nearby options.
+
+```json
+{
+  "line": [[-90.259, 38.6076], [-90.258, 38.6077], [-90.254, 38.6077], [-90.25, 38.6076]],
+  "mode": "bike", "profile": "safer"
+}
+```
+
+| Field | Means |
+|---|---|
+| `sketch` | 2–2000 points in `[lng, lat]` order. Extra coordinates are ignored, as for a route. Consecutive duplicates are fine. The sum of the straight distances between consecutive points must be at least 1 m and at most **150 km**, including any wobbles or bends. This caps the whole drawn line, not just the distance between its ends. |
+| `mode`, `profile`, `preferences`, `modifiers` | The street choice, by bike or on foot; Scofflaw isn't offered. A soft preference within the drawing's corridor: Safer favours quiet streets, Direct shorter connections. Access, one-way, barrier and turn restrictions still apply. |
+| `sides`, `avoid` | As for `/v1/route`. |
+
+The answer is **one `/v1/route` path**, with the same geometry, instructions,
+classes, infrastructure, crossings, walking areas when loaded, and `meta`.
+It adds this object (metres, rounded to one decimal):
+
+```json
+"sketch": {"meanOffset": 23.0, "maxOffset": 36.1}
+```
+
+`meanOffset` is the distance-weighted mean distance from the travelled route
+to the original drawn polyline. `maxOffset` is the largest sampled distance.
+Both use the unsimplified route, all geometry vertices and subdivisions no
+more than 20 m apart, before the normal 1 m answer simplification. Sampling
+can miss a maximum between samples by up to about 10 m. Dense finger points
+do not receive extra weight. These are distances **from the route to the
+drawing**, not confidence scores or differences from an unknown intended route.
+
+Start and finish use the normal nearest-street snap (500 m, with the same
+snap exclusions). A stroke with at least three points, more than 100 m of
+drawn length, and ends **within 50 m** is treated as a loop: both ends of
+the returned line are exactly the **start's snapped point**. A 60 m gap
+stays open. Shorter strokes retain ordinary endpoint snapping, so a short
+open line is not mistaken for a loop. Partial endpoint streets are not extended.
+
+The route follows the drawing loosely, as a finger draws it. Within 50 m of
+the line the profile chooses streets freely; the route usually stays within
+150 m (about 70 m on average in hand-drawn tests), and goes up to about 220 m
+where the profile's streets are a block or two away. It never strays more than
+300 m. A line across a rail yard, river or motorway with no crossing within
+300 m of it answers `no_route`. An ordered correspondence within 300 m
+is required throughout, so neither line can skip a large bend or reverse
+its progress to chase a brushed point. It may wait while the other line
+rounds a corner. No physical street portion may be ridden twice, including
+the loop's start/finish street: its two disjoint partial halves are allowed.
+A figure eight may cross a junction twice. A drawing that deliberately
+retraces the same street may be refused or fit a loop on separate nearby
+streets. Very short/noisy strokes whose snapped path
+collapses to less than half the drawn length are refused too.
+
+Like `/v1/loop`, a sketch uses one regional map, chosen by the start's region
+when possible. That map must cover all supplied points. The endpoint does
+not stitch regional maps at artificial finger points.
+
+Authentication, the 1 MB body limit, worker queue, JSON/method errors, rider
+validation, response metadata and cancellation follow `/v1/route`. The
+searches together may settle at most eight million directions. Errors use
+existing codes; there is no new status or code:
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `bad_request` | Fewer than 2 or more than 2000 points, an invalid coordinate, less than 1 m of drawn line, or an invalid street choice. |
+| 400 | `too_far` | More than 150 km of drawn line. |
+| 422 | `off_map` | No one loaded regional map covers all supplied points. |
+| 422 | `not_near` | Either endpoint has no eligible snap within 500 m. |
+| 422 | `no_route` | The bounded search found no fit meeting the offset, order and no-reuse rules. Message: “Couldn't fit that drawing to streets. Try drawing closer to a street or path.” This can include endpoints that snap 300–500 m away. It does not prove the whole network is disconnected. |
+| 422 | `search_exhausted` | The shared work budget ran out. |
+
+**How it fits.** For an open stroke, one A\* search between the two
+endpoint snaps, priced at the profile's own cost plus `0.05 + (max(0, offset -
+50) / 200)^2` a metre, where offset is the distance from the drawn line,
+sampled every 20 m along streets. The 50 m dead band lets a finger wobble
+without rewarding another turn, and the small extra lets the profile's own
+turn and crossing costs choose. Every addition is nonnegative, so the
+model's search bounds still hold, and times still come from its ordinary
+speeds. Streets more than 300 m from the drawing are closed to the search.
+The design, what was rejected, synthetic test limits and measurements are in
+local design notes and benchmarks.
+
+
+## POST /v1/annotate
+
+The bike infrastructure and busy crossings along a line already drawn on
+streets, told as a route answer tells them: for saved routes, GPX imports
+and older routes, which don't carry Sidewinder's `crossings` (#83). Send
+the line as it is. A route answer's own `geometry.coordinates`, sent back, get exactly
+that answer's `infra` and `crossings` on the same map.
+
+```json
+{
+  "line": [[-90.25549, 38.60751, 151], [-90.25512, 38.60749, 151], ...],
+  "mode": "bike", "profile": "safer"
+}
+```
+
+| Field | Means |
+|---|---|
+| `line` | 2 to 10,000 points, `[lng, lat]`, in order. Anything after the first two numbers is ignored, so a route answer's `geometry.coordinates` (with elevation) can be sent unchanged. Repeated points are fine. The sum of the straight distances between consecutive points must be at least 1 m and at most **300 km**. |
+| `rampCrossings` | As for `/v1/route`: optional, default `false`. The same additional fields and crossing sources, with indices on the input line. |
+| `mode`, `profile`, `preferences`, `modifiers` | As for `/v1/route`. They say which ways the line can be on (a bike line isn't matched onto a motorway, nor a step-free walk onto steps) and which of two ways side by side the model would take where the line can't tell. Send the route's own mode and profile; for a GPX track, its mode and the default profile. |
+
+```json
+{
+  "matched": 0.982,
+  "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
+  "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
+  "unmatched": [[88, 97]],
+  "meta": {"engine": "sidewinder", "version": "1.0.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+}
+```
+
+| Field | Means |
+|---|---|
+| `matched` | The share of the line's length matched to streets, 0 to 1, rounded down to three decimals: exactly 1 when `unmatched` is empty, and never 1 when it isn't. |
+| `infra` | `[from, to, kind, name]` where the matched line is on bike infrastructure, as in `/v1/route`. `from` and `to` count the points sent. Where the line has few points, a short span can start and end at the same one. |
+| `crossings` | `{index, coord, street, light, kind, stop, class, lanes, maxspeed}` as in `/v1/route`: busy streets crossed (`cross`), turns across busy traffic (`left`, or `right` where traffic drives on the left), lights and stops by the same rules. `coord` is where the matched streets cross, which can be a few metres from the points sent. `index` counts the points sent. For a turn (`left`, `right`) it's the point at the junction. For a `cross`, route answers give the nearer end of the segment of their simplified line the crossing is on; annotate gives the same where no point was sent between that segment's two ends (so a route's own line gets the route's index), and otherwise the point sent nearest the crossing along the line, so a dense GPS track's index is beside it. |
+| `unmatched` | `[from, to]` spans of the points sent with no confident match: stretches more than 25 m from any street or path the profile can use, or whose nearby streets don't join up along the line. A span runs from the matched point before it to the matched point after it. Spans come in order and never overlap; two can share an end point, where a matched stretch lies between two points sent. Nothing is told about the unmatched stretches. On a sparse line, though, a short matched stretch between two far-apart points can give `infra` or a crossing at a span's end point. Empty when the whole line matched. |
+| `meta` | As every answer's: the one map used, and `work`, the matcher's. |
+
+**How a line is matched.** Each point, and every 10 m between points, is
+matched to a street or path within 25 m that the profile can use, in order.
+Consecutive matches must join along the streets by a way at most half again
+as long as the line between them, plus 25 m: no shortcut across a block, no
+detour round one. A match can go against a one-way, at a price, as riders do
+and maps change. Up to 60 m of line with nothing near, or whose nearby
+streets don't join up, is bridged when the streets either side do join up
+consistently; anything longer is unmatched, and matching starts again after
+it. A matched stretch under 20 m, not the whole line, isn't trusted. A line
+turning back in the middle of a street turns there; one turning near a
+junction (within 3 m) turns at it.
+
+How closely to follow the line comes from the line itself: the distances
+from its points to the streets give its spread. A line that lies on its
+streets, such as a route answer or another engine's route, is followed as it
+is, turns and short there-and-back spurs included; the profile only chooses
+between ways about a metre apart (a cycle track drawn beside its road). A GPS
+track wanders a few metres either way, so it can't tell the cycle track from
+the road or the sidewalk: there, turns count against a match (so it doesn't
+hop from one to the other), and each matched stretch is then replaced by the
+profile's own route along the line, as long as that keeps within 25 m of the
+line, in order, and isn't more than a quarter longer. The same goes for a
+sparse line that cuts corners between its points.
+
+**The same code as routes.** Each matched stretch is put together as a route
+and told by the same code as route answers (stretches, simplification,
+crossing grids, signals, stops), then its indices are moved onto the points
+sent. Sending a route answer's `geometry.coordinates` back gives `matched` 1, no
+`unmatched`, and the same `crossings` and `infra`, with two exceptions:
+
+- A route that starts or ends exactly at a junction can begin or end with a
+  stretch it rides for 0 m. Its `infra` span of no length (`from` and `to`
+  the same point) and any turn crossing at that junction aren't reported.
+- A route with stops is matched as one line: an `infra` span runs on through
+  a stop (a route answer splits it there) unless the route turns back in the
+  middle of the street at it, and a turn at a stop is checked like any other
+  turn. Crossings near a stop can differ too: the route answer's line has a
+  point at the stop that annotate's needn't, so a crossing there can move a
+  point or two, or, rarely, be found by one and not the other (in a review
+  of 190 three-stop routes, 12 moved and 3 were found by only one).
+
+A route planned on an older map can have stretches that changed: those come
+back unmatched.
+
+**Send the line's own points.** Crossings are found on the streets matched,
+so they're only as good as the match. A route answer's `geometry.coordinates`, or a GPS
+track's own points, are fine as they are, however far apart their points
+are on a straight street. A line resampled or thinned to points far apart
+cuts its corners, and `matched` doesn't show it: a cut corner is still
+within 25 m of a street. Resampled from planned routes in Missouri and Paris,
+the share of crossings found that the route had (their precision) is 0.99–1
+with a point every 10 m, 0.91–0.98 every 25 m, 0.81–0.99 every 50 m,
+0.69–0.88 every 100 m, 0.58–0.80 every 200 m and 0.46–0.70 every 400 m,
+while `matched` stays at 0.97 or more up to 200 m and 0.92 at 400 m
+(local benchmarks). Don't simplify or thin a line before sending it; if it
+has to be resampled, keep its points within 10 m of each other.
+
+**Limits and errors.** One map answers: the one with most of the points, the
+one whose own area holds the first point among equals. Points it doesn't
+cover go unmatched. Keys, the 1 MB body limit, the worker queue, JSON and
+method errors, street-choice validation and cancellation follow `/v1/route`; the
+matching shares the eight-million work limit.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `bad_request` | Fewer than 2 or more than 10,000 points, a point not on Earth (not two finite numbers in range), less than 1 m or more than 300 km of line, or an invalid street choice. |
+| 422 | `off_map` | No loaded map covers any of the points. |
+| 422 | `search_exhausted` | Matching reached the work limit. A 137 km line settles about 35,000. |
+
+A 5 km line of 300 points takes about 4–9 ms on a warm city map, through
+the handler; a 137 km GPX line of 10,000 points 57–74 ms (local benchmarks,
+"Annotating lines"). This is an addition: no existing answer changes, so no version
+bump, and no map rebuild. Cache annotations like routes, by version and the
+map's `builtAt`.
+
+
+## POST /v1/loop
+
+A ride or walk that comes back to its start (a "loop from here").
+Give either a distance or a riding/walking duration, and change `seed` for “Try
+another”. Explore (`explore`) is the default.
+
+```json
+{
+  "from": [-90.2555, 38.6075],
+  "mode": "bike",
+  "profile": "explore",
+  "distance": 15000,
+  "seed": 0,
+  "preferences": {"hills": 0.2}
+}
+```
+
+| Field | Means |
+|---|---|
+| `from` | `[lng, lat]`, snapped like `/v1/route`, within 500 m of a usable street or path. |
+| `mode`, `profile`, `preferences`, `modifiers` | The street choice, by bike or on foot; `explore` by default. Scofflaw isn't offered for loops. |
+| `distance` | Target metres: 1,000–100,000 by bike, 500–30,000 on foot, inclusive. Give this or `duration`, not both. |
+| `duration` | Target seconds at the route's own speeds, excluding stops: 300–21,600 by bike, 360–21,600 on foot. |
+| `seed` | Signed 64-bit integer, default 0. The same request and map give the same route; increment for another choice. A constrained street network may give similar choices. |
+| `sides`, `avoid` | As for `/v1/route`. |
+
+The answer is exactly one `/v1/route` path, with `geometry.coordinates` starting and ending
+at the same snapped point, ordinary instructions, and one extra field:
+
+```json
+{"loop": {"target": {"distance": 15000.0}, "seed": 0}}
+```
+
+For a duration request, `target` is `{"duration": 3600.0}` instead. The other route
+fields, including `meta`, `areas` when available, and their units are
+unchanged. Internal waypoints are not stops and do not produce waypoint
+instructions. `meta.work` includes every candidate search, including
+discarded candidates. `meta.ms` is diagnostic and will vary between calls.
+
+A successful loop is within 15% of the requested distance or time, measured
+before whole-metre/second response rounding. At most 15% of its travelled
+length is on portions of streets used more than once, counting both uses
+and either direction. The two disjoint halves of the starting street do not
+count as reuse. These limits may leave no answer near a dead end, a small
+island, a map edge, or a place with few ways around. Loops stay on the map
+selected for the start; they do not stitch regions together.
+
+Auth, JSON, body-size, queue and street-choice validation are shared with `/v1/route`.
+Errors use the existing codes:
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `bad_request` | Missing or invalid start; neither target, both targets, nonpositive or too-small target; an invalid street choice or seed type. |
+| 400 | `too_far` | Distance above the profile's cap, or duration above six hours. |
+| 422 | `off_map` | The start is outside coverage. |
+| 422 | `not_near` | No usable street or path within 500 m of the start. |
+| 422 | `no_route` | No candidate met both the target and reuse limits. Message: “Couldn't find a loop that length here. Try another length or start.” |
+| 422 | `search_exhausted` | The bounded searches ran out of work without an acceptable loop. A suitable loop might still exist. |
+
+Search work is deterministic, not bounded by a wall-clock race: at most 12
+three-leg candidates, four acceptable candidates compared, and a shared cap
+of 0.5–8 million settled directions scaled to the target. Request cancellation
+stops candidate searches just as it stops route searches. No new error code,
+graph format, map rebuild or engine version change is needed for this addition.
+
+**How it chooses.** The seed sets a heading. Two anchors, about 60 degrees
+apart and each about a quarter of the estimated trip length from the start,
+make a triangle with it, and the ordinary search routes its three legs under
+the requested model. Later legs pay eight times for streets already used, in
+either direction. After each candidate the anchors' distance is scaled by
+requested over actual length or time, and a direction that fails is rotated.
+The anchors are then taken out of the line, a spur that turns back at one is
+cut, and the whole line is checked against turn restrictions, including
+those across an anchor. Among acceptable candidates, Explore weighs its share
+of busy roads first; length error, reuse and the model's cost per metre break
+close choices. The design and its measurements are in
+archive/LOOPS.md.
+
+
+## POST /v1/detours
+
+This says how much each stop on a list adds to a trip. It runs two searches however many stops there are (up to 200). It's for "coffee on the way": the client picks the candidates, and Sidewinder says what each one costs in distance and minutes.
+
+```json
+{
+  "from": [-90.3245, 38.6128], "to": [-90.2555, 38.6075],
+  "stops": [[-90.3103, 38.61064], [-90.2800, 38.6200], [-90.2650, 38.6110]],
+  "mode": "bike", "profile": "safer",
+  "maxExtraDuration": 360
+}
+```
+
+```json
+{
+  "distance": 6982, "duration": 1519,
+  "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
+  "meta": {"engine": "sidewinder", "version": "1.0.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+}
+```
+
+- `distance` and `duration` are for the trip without stops. `stops` come back in the order they were sent.
+- A stop's extra covers riding to where it meets the street, then on to the finish, against the trip without it. It uses the same street choice, and is never below 0.
+- A stop is `null` when it's off the map or more than 200 m from a street, or when it adds more than `maxExtraDuration` seconds. The default is 360 (six minutes); more than 1800 counts as 1800.
+- The street choice (Scofflaw included), `sides`, `avoid` and the errors are as for `/v1/route`.
+
+
+## POST /v1/matrix
+
+How long a traveller takes from one point to each of many: a chaser catching a group ride ahead of it, who's closest, what's on the way.
+
+```json
+{
+  "from": [-90.2555, 38.6075],
+  "to": [[-90.2440, 38.6150], [-90.2300, 38.6200]],
+  "mode": "bike", "profile": "safer",
+  "maxDuration": 1800
+}
+```
+
+```json
+{
+  "results": [{"duration": 412, "distance": 1580}, null],
+  "meta": {"engine": "sidewinder", "version": "1.0.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+}
+```
+
+- `to` is 1 to 200 `[lng, lat]`. The answer's `results` are in the same order: seconds and metres along the route the traveller would take under that street choice, so they agree with `/v1/route` for the same two points. Points are placed as a route places them, private streets included ([Private streets](#private-streets), since 1.1.2): a point in a gated estate other than the start's gets its route's own search, one extra search each. The exceptions, by design: a point 200-500 m from a street (null here, routed there), more than 8 points needing the distance cap's check (below), and a point a route moves off an island of the map (1.1.1), which is null here.
+- A point is `null` when it's off the map, more than 200 m from a street or path the traveller can use, or more than `maxDuration` seconds away.
+- `maxDuration` is seconds, 1800 by default and at most 3600. A larger value counts as 3600.
+- `from` must be on the map and near a street, or the answer is the usual error: 422 `off_map` or `not_near`.
+- The street choice (Scofflaw included) is as for `/v1/route`, as are keys and the other errors.
+- One call shares an outward search from `from`. It stops once every point's answer is final, or at the time bound. A point partway along a street is final once both ways onto the street are, so a point on a busy road Safer avoids doesn't wait for the far end of that road.
+- A point that even a straight line at the profile's top speed can't reach in time (a ferry's 30 km/h by bike, 15 km/h on foot) is null at once: the search doesn't look for it. A call whose points are all that far away costs no search at all.
+- Since 2026-10-23 a call whose points are all final early can answer where it used to run out of work and answer 422 `search_exhausted`; the points it answers are the same as before. Points' times and distances never changed.
+- Where Safer's distance cap could change a point's answer (its route there is more than twice the straight line, or the search didn't reach it but a straight line at 30 km/h could make it in time), and there are at most 8 such points, each gets `/v1/route`'s capped answer, one extra search each. With more (a chaser far behind), every point keeps the outward search's answer, so the call costs one search and its points answer by one rule. A point out of straight-line reach still counts towards the 8 when its route is more than twice the straight line; in the rare call where that could tip the count, the search goes on to find out. `/v1/detours` deliberately keeps its uncapped base. Design for one call per chaser every 30-60 s.
+- Outward and backward searches have the same 8-million-direction work limit as a route search. An exhausted tree returns 422 `search_exhausted`, rather than an incomplete list of null points or stops. Dropping a request cancels its search and frees the worker when the loop next checks.
+- A local release benchmark on Missouri, with a warm server and `maxDuration` 900/1800/3600, took about 83/141/160 ms by bike (Safer) and 25/26/80 ms on foot (Safer) for 200 points spread over St. Louis. For 50 points about 146 m apart on a 7.16 km Sidewinder bike route, with the chaser 1.29 km off the line, it took 61/65/66 ms by bike and 12/28/67 ms on foot. These are medians of five calls through the HTTP handler, without network latency; local timings vary with load. Run `cargo run --release -p sidewinder-server --example reach_bench -- <graph>` in `engine/` to repeat both sets. One point 30-60 km from a city centre costs nothing by bike or on foot (local benchmarks, "Reach stops at its points").
+
+
+## POST /v1/isochrone
+
+Where a traveller can get from a point within a few times: an area per band, as a GeoJSON MultiPolygon. "Where can I get in 10, 20 or 30 minutes from here".
+
+```json
+{
+  "from": [-87.6278, 41.8819],
+  "mode": "bike", "profile": "safer",
+  "bands": [600, 1200, 1800]
+}
+```
+
+```json
+{
+  "bands": [
+    {"duration": 600, "area": {"type": "MultiPolygon", "coordinates": [[[[-87.63912, 41.87764], [-87.63843, 41.87764], ...]]]}},
+    {"duration": 1200, "area": {"type": "MultiPolygon", "coordinates": [...]}},
+    {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
+  ],
+  "complete": true,
+  "meta": {"engine": "sidewinder", "version": "1.0.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+}
+```
+
+- `bands` are 1 to 3 times in seconds, each more than 0 and at most 3600; 600, 1200 and 1800 when left out. Anything else answers 400 `bad_request`. The answer's bands are in the order sent.
+- `from`, the street choice (Scofflaw included), `sides` and `avoid` are as for `/v1/matrix`, and so are keys and errors: 422 `off_map` or `not_near` for the start, 422 `search_exhausted`, 503 `busy`.
+- **What's shaded:** the streets and paths the traveller can use, as far along each as the route Sidewinder would give them gets in time (the same search and times as `/v1/matrix`; a street reached partway counts up to where the time runs out), and the ground round them. Round a street the area reaches up to 100 m by bike (50 m on foot), less near the band's edge: as far as there's time left to go at riding pace, 18 km/h (walking pace, 5 km/h), and never onto ground nearer a street nobody reaches in time. Blocks fill in; water, rail yards, parks without paths and anything else past that stay out, as holes. Holes under a hectare (a quarter on foot) are filled. A ferry's water isn't shaded; the streets past it are, when the crossing fits in time.
+- **Nothing reachable is left out:** a street point `/v1/route` or `/v1/matrix` answers within a band's time is inside that band's area. Two things take care:
+  - Finding every place's own route would mean searching a whole city (Safer prices a long busy road far above its quiet streets), so the search stops once little of what could be in time is left unsettled, or once settling more stops helping, and at 1 million directions settled wherever it stands. What it leaves unsettled gets the earliest time any route could get there: shaded generously, never less.
+  - Safer's distance cap: where Safer's own route to a place runs more than twice the straight line and twice Direct's route there, `/v1/route` (and the matrix, for a few points) gives it a more direct route instead. Those places, and places the search didn't settle under Safer, take the fastest time any route could get there when that's earlier. So does a place 25 km or more away in a straight line (only a ferry gets that far in an hour), where `/v1/route`'s search is weighted.
+- `complete` is `false` when the search stopped at its work limit, or where settling more stopped helping, with more than 3% of what could be in time unsettled and some of the area drawn from the earliest time: expect more generous shading. `true` otherwise. Added 2026-10-23; two answers in three were complete in the tests.
+- **What's shaded too much:** the edge runs a little past where time runs out along each street (a cell of the grid and the simplification), and the bounds above shade some places whose own route is later. Over random street points, for every profile, 5.7% of those inside a band were late (by a median of 7 s, nine in ten within 18 s). Safer by bike shades more where its cap applies, mostly near rivers with a busy bridge: the fastest time stands in for the more direct route `/v1/route` would give, which can be slower. Round St. Louis, 12% of Safer's points inside were late (median 21 s, nine in ten within 4 minutes), and a few Safer bands by a river grew to 2-4 times their area without the cap's places: partly places now rightly in time, partly shading, at worst half a band's street points late (local benchmarks, "Isochrones and Safer's distance cap").
+- **Walking sides:** a street's points take the earlier of its two sides' times, so the far side of a street can be shaded a crossing early. The checks above include walks with sides; none put a point outside its band.
+- **Shape:** each band's area holds the shorter bands' (they're simplified together). Rings are closed, outer rings anticlockwise and holes clockwise (RFC 7946), and no ring crosses another. Coordinates are on a lattice of 1e-5 degrees (about a metre), and outlines are checked for crossing, or coming within 3 steps of each other, on that lattice, so rounding can't break the nesting. The start (snapped to its street) is in every band, so even a band of a few seconds is a small area round it. An area that crosses the antimeridian comes in two pieces, cut at 180 degrees, each in ordinary longitudes; one at a pole stops at 90 degrees.
+- **Size:** outlines are simplified to within 20 m by bike (10 m on foot), on a 25 m grid (10 m). A band of more than 2,000 points is drawn again on bigger cells, so a band is at most about 2,000 points (roughly 45 KB). Three bands of 30 minutes by bike come to 28-57 KB in the dense cities (London's Safer the most), on foot 19-28 KB. Three bands up to an hour were 33-60 KB here; the review saw 72-74 KB.
+- **Cost** (a local release build, local benchmarks, "Isochrones and Safer's distance cap"): the search settles at most 1 million directions, and Safer by bike up to about a million more for its cap (the fastest times and Direct's routes). Three bands of 30 minutes by bike took 0.27-0.84 s here (Safer in central Chicago 1.95 million settled, 0.74 s), on foot 0.05-0.31 s; an hour on foot 0.22 s, by bike Safer 0.75-0.81 s in Missouri and 2.2 s from south London (3 million settled). Allow twice the time on the server. At most a third of the server's searches run isochrones at once (4 of 12); more wait, then answer 503 `busy` (5 s after upload, parsing, slot and search together). Dropping the request stops the search and the drawing.
+- **Calling and caching:** ask when the overlay is turned on, and again when the rider has moved well away from the last answer's point (a few hundred metres). Round `from` to about 100 m first (three decimals of latitude, and of longitude at mid-latitudes), and key the cache on the rounded point, `mode`, `profile`, `preferences`, `modifiers`, `sides`, `avoid`, `bands`, the answer's `meta.version` and the region's `builtAt` (the answer's `meta.maps[].builtAt`, or `/v1/health`). The answer is the same for the same request on the same build. Draw the longest band first and the shortest on top.
+
+
+## Long trips and `estimate`
+
+A **long leg** is one of 25 km or more in a straight line. How fast it is found depends on the estimate the search has of what's left to ride, which is what `estimate` reports (a route's `profile.estimate`, the same word on every endpoint and on `POST /v1/profiles/prepare`). The estimate never changes which route is cheapest; it changes how long finding it takes, and whether the longest legs are found at all.
+
+| `estimate` | What the search has | For a long leg |
+|---|---|---|
+| `own` | the profile's own long-trip data, loaded with the map (every built-in in the region's pool), or made on demand for this custom profile | the fastest: seconds at most, often under one |
+| `shared` | another profile's data, divided by how much cheaper this profile can make a street (3 times at most) | a few times slower than `own`, still fast |
+| `preparing` | nothing close yet; the server is making this profile's own data, a minute or two in North America | the work limit is doubled (16 M directions); it can still answer `search_exhausted`. Ask again after the data is made and the leg is fast |
+| `none` | nothing close, and nothing coming (the region's customizer is off, the key isn't internal, or the server refused for now) | the same doubled limit, and the same risk of `search_exhausted` |
+
+A short trip's answer can say `none` where a long one's says `preparing`: only a long leg, or `prepare`, asks for the data to be made. The built-in profiles in a region's long-trip pool are `own`; a built-in with settings (`modifiers`) is `shared` whatever they lower. Where a region has no long-trip data yet, a built-in's word is `own` or `shared` if its landmarks (the earlier estimate) bound it, and otherwise `none`. Scofflaw (Scofflaw), Chill walks and Explore walks have no long-trip data in any region and search under the straight line; their long legs are slower and the word is `none`.
+
+**Where.** Long-trip data is on in North America (Safer, Direct, Explore, Direct walks, drives, and a blank start by bike and on foot; since 2026-11-11, with the on-demand customizer on, two custom profiles kept) and Oceania (Safer, Direct, Explore and Direct walks; since 2026-11-12). South America, Africa and Asia are switched on and have it from their next map builds; Europe follows. A region without it answers as it did before 0.37.0: landmarks, with the 1% to 20% allowance on long legs.
+
+**What to expect,** measured through this API on the live server (Sidewinder's milliseconds for the first ask of a leg, and when known the second; MEASUREMENTS, "North America's long trips, live", "The customizer on in North America", "Oceania's long trips, live"):
+
+| Profile | North America, four legs of 396-863 km | Oceania, Sydney > Melbourne, 1,012-1,092 km |
+|---|---|---|
+| Safer | 2.3-16 s (LA > SF, 795 km: 16 s, which was `search_exhausted` before); a Safer custom profile, own data made: 4.3-6.7 s | 11.9 s, 18 M settled |
+| Direct | 0.1-0.5 s | 0.44 s |
+| Explore | 0.6-1.7 s (LA > SF, 863 km, was `search_exhausted`) | 0.9 s |
+| Direct walk | 0.5-1.4 s (all four legs were `search_exhausted` before) | 1.1 s |
+| Drive | 112 ms for 86 km, 51 ms for 94 km | not served |
+
+Safer's long legs are the slow ones. They go past its detour cap, so the search retries under a higher price for distance, and the estimate's straight-line part is loose there; a length potential, one more data file, would close that and isn't built. The slowest measured were 16 s (795 km) and 11.9 s (1,012 km), so a client's timeout under 20 s can cut a long Safer leg off. A leg that gets 16 M directions (`preparing` and `none` above, and since 0.40.0 Scofflaw, Chill and Explore walks, and cargo or hills sought, on a map with no landmarks) took 2-5 s in the 0.40.0 bench on California and SW US; Safer with hills sought, cargo and alleys took up to 22 s there. Searches stop at 8 M directions each and 64 M a leg (16 M each where the leg has no close estimate); past that a route answers 422 `search_exhausted`.
+
+A **custom profile's first long leg** can be slow once. `POST /v1/profiles/prepare` when the rider saves it makes the data ahead (56 s and 1.6 GB for a North America profile, measured live); until then the leg answers on the nearest built-in's data, and says `shared` or `preparing`. Only an internal key makes it; any other key gets the estimate as it stands.
+
+
+## POST /v1/profiles/prepare
+
+A rider saved a custom profile: make its long-trip data now, so its first long trip is fast. Send what you'd route with, `mode`, `profile`, `preferences` and `modifiers` (each combination of preferences and modifiers is its own profile here), checked as a route's are: any other field, a v1 name or a value out of range is 400 with the same messages, and `mode: "car"` is refused (There's no car mode for prepare.). Keyed, counted and admitted like a route (a 429 or 503 `busy` as a route would get). **Only a key on an internal plan makes anything**; any other key gets the estimate as it stands, and a long leg it asks for queues nothing either. It answers at once, 202:
+
+```json
+{"id": "p2-1e6a360d01227905", "estimate": "preparing"}
+```
+
+(Missouri, 2026-11-11: `{"mode": "bike", "profile": "safer", "preferences": {"parks": 5, "vibrant": 5}}`; the same request two seconds later answered `own`. North America would take a minute or two.)
+
+`id` is the profile's, as a route's `profile.id`. `estimate` is over the regions whose customizer is on, the worst of them: `own` (made already, or a built-in's own), `shared` (its long legs are bounded within 3 times already: nothing is made), `preparing` (queued or being made), or `none` (nothing coming: no region's customizer is on, the key isn't internal, or the server refused it for now: every kept profile used in the last 10 minutes, the hour's customizations made (6 by default), a full queue or too little disk; ask again in 10 minutes; a profile whose customization failed waits an hour). Nothing waits on it, and calling it again is harmless: a profile queued or made is never made twice. The server keeps a few such profiles per region and forgets the least recently used first, and every one when the region's map is rebuilt; a profile forgotten is made again when a long leg or prepare asks.
+
+
+## Transit
+
+`POST /v1/transit`, `GET /v1/transit/board` and `GET /v1/transit/sources` (#98) are keyed like the rest. TRANSIT.md, section 6, describes the request and answers in full; since 1.0.0 their names are these:
+
+- **The request:** `from` and `to` (`[lng, lat]`); the street choice for the ways to and from the rides, `mode` `walk` (the default) or `bike` (a bike carried aboard), with `profile`, `preferences` and `modifiers` as everywhere; `sides` and `avoid`; `departAt` or `arriveBy` (ISO 8601 with an offset; `arriveBy` wins); `speed`, `take` (`train`, `bus`) and `options` (1-5, default 3). Read strictly, as every request.
+- **The answer:** `options`, each with `leaveAt`, `arriveAt`, `duration`, `distance`, `rides` and `legs`. Every leg has a `geometry` (a GeoJSON LineString), a street leg (a walk or a ride) the route's steps, classes and crossings, and a ride (a train or a bus) its stops, times and line; plus `attribution`, `meta` (with its `transit` diagnostics) and `profile`.
+- `POST /v1/transit/last-departure` takes `from`, `to` and `serviceDay` (below). The board and sources answers carry `meta` too. The server loads each map's timetable (`<graph>.transit`, rebuilt daily) and checks it was linked against that map; a region without one has no transit, and its health entry has no `transit`.
+
+- **Restricted feeds:** feeds marked `clients: "internal"` in the feed ledger are excluded from trips, station departures, sources and credits for every key but internal-plan and environment keys, which keep every feed. A feed without the restriction is available to every key. Health still describes the whole loaded timetable; use `/v1/transit/sources` for the feeds your key can use.
+- **Where it answers:** health's `maps[]` entry for a region carries `transit` with `feeds`, `validUntil` and `coverage` (0.1° cells). Ask Sidewinder when one region's coverage holds both ends and `validUntil` is after the trip's date.
+- **Errors:** as for routes. An end the map can't take answers 422 `not_near`; 422 `no_transit` means nothing is in reach or nothing runs then. Inside coverage, show these as routing does; fall back to another planner only when Sidewinder errors or doesn't answer.
+- **Credit:** each answer's `attribution` (a trip's, and a station board's for the lines it shows) lists the feeds it used, in the one shape (1.1.1, [Every answer](#every-answer)): `source` (`transit:<feed>`), `feed`, `credit`, `licence`, `updatedAt`, where a feed requires one, `notice`, and, where there's one, `url` (0.26.4): link the credit to it. Since 1.1.1 a trip credits only the feeds of the options it returns. Show one line at the foot of a transit trip's details (the credits and the update date) that opens the full credits, licences and notices.
+- **Bikes:** a ride's `bikes` is `yes`, `no` or `unknown`. For `unknown` (the agency doesn't publish its rules), riders read "Bikes: not listed. Check with <agency>".
+
+
+## POST /v1/journey
+
+`POST /v1/journey` plans with share bikes: `modes: ["share"]`, or `["transit", "share"]` (either
+order). It takes `from` and `to` as `[lng, lat]`, and its street choice per mode: **`walk`** and
+**`bike`**, each `{"profile": ..., "preferences": {...}}` for that mode's legs (defaults `chill` and
+`safer`), and the trip's `modifiers` (all three may be sent: each applies to its own mode's
+legs), with `sides` (walks only) and `avoid`. The answer's `profiles` echoes both. `departAt` or `arriveBy` is ISO 8601 with an
+offset; arriveBy takes precedence, as on transit. Omit both to leave now.
+`options` is 1–5 (default 3). `speed` uses transit's walking pace rules;
+`bikeSpeed` is a positive maximum riding pace in m/s. `shareBike` is `classic`
+(default) or `electric`, at the system's planned pace (Lyft's systems: 10.5 and
+14.8 mph, from Divvy's trip history; 10 and 14 mph for a system without its own),
+never faster than `bikeSpeed`. Unlock (2 minutes) and docking (1 minute) are provisional.
+
+Systems served (2026-11-09), all docked: Divvy (Chicago), Citi Bike (New York),
+Bay Wheels (San Francisco Bay Area), Bluebikes (Boston) and Capital Bikeshare
+(Washington) for every key; Biketown (Portland) for internal keys only, until its
+data licence is read. Health's keyed `share` entry lists what a key can see.
+
+`docks: {"empty": ["station_id"], "full": ["station_id"]}` excludes pick-ups
+and drop-offs respectively. These are the system's stable GBFS station ids.
+There are no live bike counts. Only loaded systems offering the planned bike
+type and visible to the key are searched. Internal systems are invisible to
+public keys, including diagnostics. This endpoint is registered without
+`--share` too. Without loaded docks, share-only requests answer `no_share`;
+transit/share requests fall back to plain transit.
+
+The response is `{options, attribution, meta, profiles}`. Options have the transit
+fields `leaveAt`, `arriveAt`, `duration` (seconds), `distance` (metres), `rides`
+(0 for share-only), and `legs`. A share option has walk/bike/walk legs; walks and
+the bike carry street geometry, steps, classes, infrastructure, crossings when
+available, and ascent. Times are emitted in UTC. The bike leg adds:
+
+- `vehicle: {shared: true, system, name, type: "bike", planned, offers}`.
+- `from.dock` and `to.dock`: `{system, id, capacity, rental}`; `rental` is the
+  feed's platform-to-URL object. Endpoint names and coordinates describe docks.
+- `unlock` and `dockTime` in seconds, already included in the bike leg duration.
+- `alternatives: {from: [...], to: [...]}`: up to two entries per end, each
+  `{dock, name, extra}` with extra seconds, retaining the other end. Lists may
+  be empty. Pick-up backups check the next two nearest eligible docks with
+  point routes, because the labelled tree retains only one pick-up at a
+  drop-off; drop-off backups come from routed candidates. Options and backups
+  rank by walk seconds plus pace-scaled bike model cost plus unlock/docking
+  seconds. A quicker but costlier backup can have negative `extra`.
+  No extra tree is run.
+
+Walking wins if viable routed share options would take longer. Without a
+viable share option, the answer is `no_share`, regardless of walk length.
+Each of `docks.empty` and `docks.full` allows at most 500 ids (including
+duplicates); exceeding either limit returns 400. Walks to docks
+are bounded at 10 minutes; riding at 30 minutes, excluding unlocking/docking.
+Options prefer distinct pick-up and drop-off docks, never repeat a dock pair,
+and use a pick-up at most twice unless the bounded candidate pool has no other
+choice. Returned options are ordered by model cost, not duration.
+Search considers at most 64 docks per end and two systems, ordered by walking
+access. Docks are placed within 100 m under the request metrics before either
+dock or system shortlisting;
+a per-tree work stop retains only proven-final bike targets. Request budget
+and cancellation errors still propagate. Geometry is checked for at most `options + 4` tree candidate dock pairs,
+plus two pick-up alternatives per pair; these also supply variety.
+`attribution` contains OSM, Copernicus and exactly the share systems used by
+returned options (`source: "share:<system>", credit, licence, url, updatedAt`, in the
+one shape: `licence` is `unknown` where a system's licence facts have no kind).
+A walk-only answer has no share credit. `meta.share` reports visible searched
+`systems`, `pickups`, `dropoffs`, `treesMs` and `legsMs`.
+
+Errors use the existing problem shape: 400 for invalid modes or fields;
+422 `no_share`, "There's no share bike for that trip.", when no visible system
+has reachable eligible docks at both ends (including excluded docks).
+A short walk outside share coverage still gets `no_share`.
+Other map, snap, admission and search errors are as on transit. Unsupported
+modes name `/v1/route` and `/v1/transit` as the existing alternatives.
+
+For transit with share, `take` accepts `train` and/or `bus`, as on transit;
+no bike is carried aboard. Walking remains available at every stop. Share
+access and egress each allow a 10-minute endpoint walk, a 20-minute bike ride,
+and a 5-minute walk between dock and stop. At most 64 endpoint docks and two
+systems per end seed the search. At most 64 dock-to-stop walks are computed per
+end per request, split equally between shortlisted systems and ordered by
+time to reach the dock plus straight-line walking time to its nearest linked stop.
+The estimate ranks docks only; every returned chain requires a routed walk.
+The quicker chain at each stop wins; ties retain walking. The chosen chain is
+routed into walk/bike/walk legs before or after the transit rides. It may appear
+at one end, both ends, or neither. Transit options rank by time and use transit's
+local-time option timestamps. Bike alternatives are empty in this mode.
+Share credits name only systems in returned legs. If neither end has a usable
+share chain, the answer contains plain transit options, as `/v1/transit` would
+for the same request, rather than `no_share`. When share options win, the best
+transit-only option is retained as a no-bike fallback when `options >= 2` and
+the plain pass succeeds, with the same leg
+shape as other options without a share leg. It replaces the last share option
+if needed to stay within `options`. With `options: 1`, the share pass keeps
+its best option. Final options are sorted by earliest arrival for depart-at
+or latest departure for arrive-by, with transit’s tie-breaks. A failed plain
+pass does not discard successful share options.
+`no_transit` covers absent service or unroutable final journeys. An exhausted
+per-tree allowance keeps only proven-final forward bike answers; an incomplete
+backward share tree is discarded, retaining walking. Request cancellation and
+total budget exhaustion propagate unless the optional plain pass fails after
+a share answer has already completed.
+
+## GET /v1/health
+
+```json
+{
+  "ok": true, "engine": "sidewinder", "version": "1.0.0",
+  "modes": {
+    "bike": {
+      "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
+      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "cycleways", "paths", "steps", "fastRoads", "parks", "vibrant", "lively", "sights", "busy", "crossings", "turns", "detour", "hills"],
+      "takes": {"safer": ["primary", "...", "hills"], "direct": ["...every one but crossings"], "explore": ["...every one but turns"], "scofflaw": ["alleys", "hills"], "blank": ["...every one"]},
+      "renamed": {"lively": "vibrant"}
+    },
+    "walk": {
+      "profiles": ["chill", "direct", "explore", "blank"],
+      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "paths", "steps", "parks", "vibrant", "lively", "sights", "busy", "crossings", "detour", "sidewalks", "hills"],
+      "takes": {"chill": ["..."], "direct": ["..."], "explore": ["..."], "blank": ["..."]},
+      "renamed": {"lively": "vibrant"}
+    }
+  },
+  "maps": [
+    {"region": "north-america", "builtAt": "2026-10-13T17:25:00Z", "osmAsOf": "2026-10-12T20:21:35Z",
+     "coverage": {"bbox": [-95.777289, 35.9026041, -89.086565, 40.755888], "cell": 0.1, "rows": [[359, -904, -897], [360, -904, -896], ...]}},
+    ...
+  ]
+}
+```
+
+- `modes`: each mode's profiles, its preferences, and which preferences each profile takes (`takes`; an editor hides the others on that template). The lists carry old names a request may still send, deprecated, right after the new one (`lively` after `vibrant`, from 1.2.0); `renamed` maps each old name to its new one, so an editor shows one slider. `modes.car` (`{"profiles": ["fastest", "no-highways", "fewer-turns"], "preferences": []}`, with no `takes` or `renamed`) appears on a server that drives: in public health while some developer plan offers driving (every plan, since 2026-11-16), and always for internal keys.
+- `maps` lists every map the server has, one per region, each with its `region`, `builtAt`, `osmAsOf` and `coverage` (covering the region's whole map, the band over its borders included), and `transit` where it has a timetable. Maps built with car roads add `carRoads: true`: it says whether `rampCrossings` can add entries.
+
+Internal health (a valid key on an internal plan) adds, to each `maps` entry, the map's `source`, `elevation`, `junctions` and `stretches`, `resident`, `estimate` and, where the map has car facts, `driving: true`; and at the top `clientStore` (`"current"` normally, or `"last-good"` when startup used the saved store because the configured store was unreadable or invalid: revocations made since the saved copy are then not in force), `hierarchy` (each map's long-trip pool by region, `"none"` or `{"pool": [...]}`, with `cached` and `preparing` where its customizer is on: an operator's view; a client's is `profile.estimate`) and, while a customizer is on, `customizer`. Other plans, invalid keys and absent keys receive public health; duplicate Authorization headers receive 401.
+
+`estimate` (internal only, #87) says which estimate long trips search under on that map, a model at
+a time, by the operator's model labels (`calm`, `direct`, `wander`, `alleycat`; `walk-direct`,
+`walk-chill`, `walk-explore`; and `car` where the map drives):
+`"calm hierarchy own, direct hierarchy own, wander hierarchy own, alleycat straight line, ..."` where
+the map's hierarchy has each one's own weights (`<model> hierarchy <profile> / <λ>`, and `+ <w>/m`,
+where it uses another's divided and with a weight a metre added), or else its landmarks as the
+start-up log says them (`calm tiles (87)`, `direct landmarks own`), or `straight line` where it has neither.
+
+`customizer` (internal only, #87) appears only while a region's customizer is on: by
+region, `{"files": 2, "cached": 1, "preparing": 0, "made": 3, "refused": 0, "failed": 0}`, the
+files it may keep, those kept now, those queued or being made, and since the start how many it
+made, refused (a full queue or not enough disk) and failed.
+
+For monitors that need the map list without coverage rows, `?coverage=0` (or `?coverage=false`) omits `rows` from every `maps[].coverage`, keeping `bbox` and `cell`. No parameter, or any other value, keeps the full answer.
+
+- `places` (0.27.0), on a server with a places index mounted (a family built on the engine), lists each region whose places index is loaded, by region name: `{"region", "builtAt", "overtureRelease", "osmAsOf", "wikidataAsOf", "count", "interestBits", "sourceBits", "qualityVersion"}` (qualityVersion 0.34.0: the quality formula's version, null for an index built before it), and `suggest`, `{"categories", "brands"}`, the category and chain suggestions its index has, only for an index built with them (absent before). It reports the cached status, refreshed by requests and maintenance every two seconds. Absent when none is loaded.
+- A server with one map has one `maps` entry. Only a request with a valid internal key gets `resident`, for the server's own monitoring: the share of the map's search sections in memory, 0 to 1, sampled before listening and refreshed every 30 seconds (`null` when no search sections were supplied). Under 1, a city's first trip may wait on the disks; it doesn't change what Sidewinder answers.
+- `coverage` says where the map has streets: the cells of a grid `cell` degrees on a side (0.1°, about 10 km) that hold at least one junction. A cell is numbered by `floor(lng / cell)` and `floor(lat / cell)`. Each row `[y, x from, x to]` is a run of covered cells. A trip with a point in any other cell answers `off_map`, so a client can check first and skip the round trip:
+
+```python
+def covered(c, lng, lat):
+    x, y = math.floor(lng / c["cell"]), math.floor(lat / c["cell"])
+    return any(r[0] == y and r[1] <= x <= r[2] for r in c["rows"])
+```
+
+With `serve --share`, health also includes a top-level `share` array, one entry
+per configured map: `{region, builtAt, systems: [{id, name, docks, dropped,
+updatedAt}]}`. Internal-plan keys see all systems; public keys and unkeyed
+requests see public systems only.
+`docks` counts docks snapped within 100 metres for both foot and
+bike; `dropped` counts those that failed either snap. An unloaded entry has
+`{region, systems: []}`. Without `--share`, the health bytes are unchanged.
+`--share` accepts repeatable regional JSON files or a directory containing
+`<region>/current.share.json`. With several maps, a file must be named
+`<region>.share.json` or `<region>/current.share.json`. Links and files are checked
+every 60 seconds; a broken replacement keeps the last good snapshot. There is
+no dock or journey endpoint in this step.
+
+Missouri's coverage is 61 rows, 1.6 KB. Cells along the map's edge can hold land over its border: East St. Louis shares a cell with downtown St. Louis, so a trip there gets past the check and answers `not_near`, while Belleville answers `off_map`. Ask Sidewinder, and fall back on any error.
+
+### Several regions
+
+A server can load several maps, one per region (`serve --graph` once for each). Each region's map reaches 150 km over its borders, so most trips near a border fit on either side's.
+
+- **Regions:** `north-america` (with Central America), `south-america`, `europe` (with Russia), `asia`, `africa` and `oceania`. The ids don't change. A map whose build didn't name its region goes by its file's name (`lima.byway` is `lima`); every live map names its own.
+- **Which map a trip goes on:** one map for the whole trip when one has every point, the one whose region holds the start first. Otherwise each leg goes on the map whose region holds its start and that has its end, or failing that, the one whose region holds its end and that has its start; the trip changes map at that stop, and the answer reads as one trip. A leg no map has both ends of answers `off_map`.
+- **Transfers at a stop:** when consecutive maps snap to different places, the answer keeps both points and counts the gap in its distance and time (at walking pace), as part of the next leg's first step: no instruction of its own. Snaps more than 50 m apart return `disconnected_maps`. This checks their separation; it does not establish that the short transfer crosses open ground.
+- **Caching:** an answer depends on the build of every region whose `coverage` holds any of the trip's points, so a cache key from `/v1/health` should take the `builtAt` of each of them. That covers the overlap, without knowing which map a leg used.
+
+## POST /v1/transit/last-departure
+
+`POST /v1/transit/last-departure` takes only `from`, `to` (lng, lat),
+and `serviceDay` (`YYYY-MM-DD`). It is read-only, behind the existing transit
+switch, authentication, Access filtering and worker limits. It does not change
+`/v1/transit` or any existing response. It currently searches walking access at
+5 km/h, up to 45 minutes at each end including the boarding buffer, all supported
+transit modes, and at most six rides. It does not accept bike or rider settings.
+
+The response has `status`, `serviceDay`, `timezone`, `searched`, and `attribution`:
+
+- `lastDeparture`: `departure` is when to leave the origin and `arrival` is when
+  to reach the destination (ISO times with offsets). The first boarded ride
+  may belong to the next GTFS service day when a later journey departs before
+  local 06:00. `serviceDay` still names the requested night, not necessarily the
+  first ride’s GTFS date. This is scheduled service, not a realtime guarantee.
+- `throughNight`: a journey from that service day exists, and there is a usable
+  departure in every interval of at most two elapsed hours between local
+  midnight and 06:00 the next morning. There is no meaningful last departure
+  under this explicit overnight definition; this does not promise continuous
+  service or a two-hour maximum wait across interval boundaries.
+- `noService`: no journey from that service day connects the endpoints within
+  the published search limits. It does not mean no vehicles run in the city.
+- `unknown`: `reason` explains why the timetable cannot establish an answer.
+  Missing provenance, non-exact frequency service, incomplete calendars or stop
+  times, a service day beyond the horizon, and exhausted work fail closed.
+  No accessible served stops also returns unknown (without a searched interval).
+  Since 1.2.1 (#199) each check counts only what could change this answer
+  (below).
+
+The timezone is that of the quickest accessible, allowed origin stop. The
+horizon starts at GTFS's service-day origin (local noon minus twelve elapsed
+hours), permits first boarding until next-day noon, and arrivals three hours
+later. `searched.from` and `searched.to` publish that absolute interval;
+`maxJourneySeconds` is 10,800, `maxRides` is six, and `accessSeconds` is 2,700.
+Access can start before the first-boarding interval. All intervals are half-open
+for boarding. Overnight bins end at local 06:00, so clock-change nights cover
+five or seven elapsed hours. A longer day or a journey the bounded search cannot
+resolve yields unknown, not an invented last departure. When the latest
+journey found takes over three hours, the search looks again for one arriving
+within three hours of it, up to four more times; still unsettled, the answer
+is `journey_exceeds_limit`. The search uses at most 45 backward passes (nine
+searches of up to five) and inspects at most two million relevant stored trips.
+After finding a dated departure, up to four follow-up searches include the next
+service day before local 06:00. Exhausting that bound returns `unknown` with
+`later_departure_on_next_service_day`.
+
+A rider checking at 00:30 sends the previous `serviceDay` to ask about the night
+still in progress. The answer covers only what that client key can see; it must
+not be presented as the last service across feeds unavailable to that key.
+
+Only allowed feeds can participate or receive credits. **What counts** (1.2.1,
+#199): a route counts when a ride on it fits in a journey of at most three
+hours between these ends, by lower bounds on the time from the start to each
+stop and from each stop to the finish (walks, rides at their quickest and
+footpaths, without waits). Such routes running near the service day are
+searched and credited, and every such route's feed must have a calendar
+covering the night (so a feed whose calendar has run out refuses rather than
+reading as no service). Trips run on approximate headways (`exact_times` 0)
+are never ridden: their times are generated. Then, unless the answer is
+`throughNight` (more trips could only add journeys): a feed that dropped trips
+for times that go back or are missing at an end refuses if any of its stops is
+within three hours of either end (the timetable doesn't say where those trips
+run); and an approximate-headway trip on a route that counts refuses if it
+could run after the departure claimed (or in an overnight interval with none,
+or at all for `noService`), taking it to run from its first generated
+departure to its last plus the greatest gap between them; with a single
+generated departure, on its dates at all. `service_day_exceeds_horizon` now refuses two things: a `noService` when a
+trip of the service day first boards outside the searched interval, and a
+departure that would be claimed after local 06:00 the next morning (a trip of
+the service day running on into it, such as a long-distance train on its
+second day, or a feed whose operating day ends in the morning): the next
+day's service has begun, so it isn't the night's last. Next to a departure
+claimed before 06:00, a trip boarding outside the interval can't matter: it
+leaves before it, or after next-day noon. A journey over three hours doesn't
+count: the answer is the latest departure whose journey is within the limit,
+and when every connection is longer, it is `noService`. This endpoint assesses the supported feeds and modes in the
+loaded timetable, not the completeness of local transit coverage. Old
+timetables return `unknown` with `missing_service_provenance`.

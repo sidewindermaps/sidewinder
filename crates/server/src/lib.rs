@@ -1,0 +1,820 @@
+//! Sidewinder's HTTP API, version 1 (docs/API.md).
+//!
+//! One API since 1.0.0 (#138, design notes): every endpoint that
+//! plans on streets takes the street choice (mode, profile, preferences,
+//! modifiers: `street.rs`), every request is read strictly, and every answer
+//! carries `meta`, `attribution` and the `profile` it was routed on.
+//!
+//! - `POST /v1/route`: a route's GeoJSON line, its steps, the street classes
+//!   and the bike infrastructure it rides (`infra`), and the busy streets it
+//!   crosses, with or without a light (`crossings`).
+//! - `POST /v1/detours`: how much each of a list of stops adds to a trip.
+//! - `POST /v1/matrix`: travel times from one point to many.
+//! - `POST /v1/isochrone`: the area within a few times of a point, as polygons.
+//! - `POST /v1/loop`: a closed ride or walk near a distance or time target.
+//! - `POST /v1/sketch`: a hand-drawn line fitted to streets and paths.
+//! - `POST /v1/snap`: a map tap placed on a nearby usable street or path.
+//! - `POST /v1/annotate`: the bike infrastructure and busy crossings along
+//!   any line drawn on streets (a saved route, a GPX track).
+//! - `GET /v1/health`: what the server has loaded, and how fresh its map is.
+//!
+//! Errors are `{"code": ..., "message": ...}`: a code for the caller and
+//! words for a rider, one meaning a code (docs/API.md, "Errors"). When the
+//! server has keys, every POST needs one (`Authorization: Bearer <key>`);
+//! health never does.
+//!
+//! ```text
+//! curl -s localhost:8780/v1/route -H 'Content-Type: application/json' \
+//!   -d '{"waypoints": [[-90.3245, 38.6128], [-90.2555, 38.6075]], "mode": "bike", "profile": "safer"}'
+//! ```
+
+use anyhow::Result;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use sidewinder_core::cost::{Metric, Params};
+use sidewinder_core::crossings::Index as CrossingIndex;
+use sidewinder_core::graph::Graph;
+use sidewinder_core::landmarks::Landmarks;
+use sidewinder_core::search::SearchStopped;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+// Shared by every endpoint: the maps, the request pipeline, the answer's shape.
+pub mod admission;
+pub mod family;
+pub mod gates;
+mod map;
+mod shape;
+pub use admission::{Endpoint, QueueKind};
+pub use family::{Family, Mount};
+pub use map::{DEFAULT_REGION, Map, model_for_landmarks};
+pub use shape::{Leg, shape, shape_legs};
+
+// The endpoints, a family a module: each its request, checks, handler and answer.
+mod annotate;
+mod detours;
+pub mod health;
+pub mod isochrone;
+mod journey;
+mod loops;
+mod matrix;
+pub mod profiles;
+mod route;
+
+mod sketch;
+mod snap;
+pub mod transit;
+pub use annotate::AnnotateBody;
+pub use detours::DetoursBody;
+pub use isochrone::IsochroneBody;
+pub use loops::LoopBody;
+pub use matrix::{MatrixBody, top_speed};
+pub use route::RouteBody;
+pub use sketch::SketchBody;
+pub use snap::SnapBody;
+pub use transit::{Transit, TransitBody};
+
+// What the endpoints share: the street choice, avoid areas, pass-by points,
+// places passed, the route answer's extras.
+mod avoid;
+mod parks;
+mod pass_by;
+mod pass_places;
+pub mod paths;
+pub mod place_list;
+pub mod place_source;
+mod ramps;
+pub mod street;
+mod walk_tuning;
+pub use avoid::Avoid;
+pub use pass_by::{Waypoint, WaypointObject};
+pub use pass_places::PassPlaces;
+
+// Keys, plans, usage, share docks and customization: what the server holds
+// beside its maps.
+pub mod clients;
+pub mod customizer;
+pub mod share;
+pub mod usage;
+
+/// Plenty for 30 waypoints, without buffering an unbounded request.
+const MAX_BODY_BYTES: usize = 1 << 20;
+/// How long a request waits, from its arrival, for a free search before
+/// answering "busy", so a client's timeout comes well after. One deadline
+/// covers every wait a request has (an isochrone's slot, then a search).
+const QUEUE_WAIT: Duration = Duration::from_secs(5);
+
+const NOT_NEAR: &str = "One of those points isn't near a street or path. Try moving it.";
+const DISCONNECTED_MAPS: &str = "The route can't go on from that stop: two regions' streets are more than 50 m apart there. Try moving the stop.";
+const NO_WAY: &str = "There's no way through between those points.";
+/// A rider's words for a trip too long to plan.
+fn too_far(mode: &str) -> &'static str {
+    match mode {
+        "walk" => "That's too far to plan on foot.",
+        "car" => sidewinder_core::car::TOO_FAR,
+        _ => "That's too far to plan by bike.",
+    }
+}
+
+/// The mode a model is for, as `too_far` names it.
+fn mode_of(p: &Params) -> &'static str {
+    if p.is_car() {
+        "car"
+    } else if p.foot {
+        "walk"
+    } else {
+        "bike"
+    }
+}
+/// A client's words for a point that isn't a [lng, lat].
+const NOT_A_POINT: &str = "A point is off the map.";
+const NO_MAP: &str = "There's no map there yet.";
+
+/// A problem a rider can act on: the HTTP status to answer with (a client's
+/// RoutingError), a code for the caller, and words for the rider.
+#[derive(Debug, PartialEq)]
+pub struct Problem {
+    pub status: u16,
+    /// One meaning a code (docs/API.md, "Errors"): bad_request, too_far,
+    /// off_map, not_near, no_route, search_exhausted, unauthorized, internal, ...
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Problem {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Problem {
+        Problem {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn bad(message: impl Into<String>) -> Problem {
+        Problem::new(400, "bad_request", message)
+    }
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for Problem {}
+
+pub use sidewinder_core::coverage::Coverage;
+
+/// Each body's street choice, set once it's read (`street::read`).
+macro_rules! street_request {
+    ($($body:ty => $endpoint:ident),* $(,)?) => {
+        $(
+            impl $crate::street::Request for $body {
+                const ENDPOINT: $crate::street::Endpoint = $crate::street::Endpoint::$endpoint;
+                fn resolved(&mut self, street: sidewinder_core::preferences::Resolved) {
+                    self.street = Some(street);
+                }
+            }
+            impl $body {
+                /// The street choice, resolved.
+                pub fn street(&self) -> &sidewinder_core::preferences::Resolved {
+                    $crate::street::of(&self.street)
+                }
+            }
+        )*
+    };
+}
+pub(crate) use street_request;
+
+/// [lng, lat] from a point as sent, if it's on the map.
+fn point(p: &[f64]) -> Result<[f64; 2], Problem> {
+    match *p {
+        [lng, lat, ..] if (-180.0..=180.0).contains(&lng) && (-90.0..=90.0).contains(&lat) => Ok([lng, lat]),
+        _ => Err(Problem::bad(NOT_A_POINT)),
+    }
+}
+
+/// The server: its maps (one a region), and what it holds beside them: keys
+/// and plans, usage, the queues, health, transit, places, share docks and the
+/// customizer. Built with `App::of` and the `with_` builders, served by
+/// `router` or `serve`; each endpoint adds its own `impl App` in its module.
+pub struct App {
+    /// The maps, North America's first (`sidewinder serve --graph`, in order).
+    maps: Vec<Map>,
+    /// Who may ask (`admission::Keys`): `client_keys`, or keys around them
+    /// (`with_key_source`: accounts' portal keys and tiers).
+    keys: Arc<dyn admission::Keys>,
+    /// The engine's keys: the environment's and the client store. With
+    /// none, anyone may ask.
+    client_keys: Arc<clients::ClientKeys>,
+    usage: Arc<usage::Meter>,
+    /// Who waits where: every queue (routing's, places', geocode's, the
+    /// blended search's) and the search pools (searches, car, isochrones).
+    admission: admission::Admission,
+    /// Fixed walking parameters for a local bench server; never supplied over HTTP.
+    walk_params: Option<HashMap<String, Params>>,
+    /// Both health answers, prepared before the router accepts requests.
+    health: OnceLock<Arc<health::Health>>,
+    /// Transit's endpoints (`--transit`, #98): off unless asked for.
+    transit: bool,
+    /// The endpoint families mounted beside the engine's endpoints, in order
+    /// (places', geocode's), with their routes.
+    families: Vec<family::Mounted>,
+    /// Where a route's places come from (`passPlaces`, a pass-by point's
+    /// `place`): the places index, or none.
+    place_source: Option<Arc<dyn place_source::PlaceSource>>,
+    share: Option<share::Share>,
+    /// On-demand customization (#87, milestone 6): None unless a region's
+    /// customizer is on.
+    customizer: Option<Arc<customizer::Runner>>,
+}
+
+impl App {
+    pub fn new(g: &'static Graph) -> App {
+        Self::of(Map::new(g))
+    }
+
+    #[cfg(test)]
+    fn indexed(g: &'static Graph, crossings: CrossingIndex) -> App {
+        Self::of(Map::indexed(g, crossings))
+    }
+
+    /// A server for one map; add more with `with_map`.
+    pub fn of(map: Map) -> App {
+        sidewinder_core::credit::prepare();
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let client_keys = Arc::new(clients::ClientKeys::default());
+        App {
+            maps: vec![map],
+            keys: client_keys.clone(),
+            client_keys,
+            usage: usage::Meter::open(None).expect("in-memory usage"),
+            admission: admission::Admission::new(workers),
+            walk_params: None,
+            health: OnceLock::new(),
+            transit: false,
+            families: Vec::new(),
+            place_source: None,
+            share: None,
+            customizer: None,
+        }
+    }
+
+    /// Where a route's places come from (`passPlaces`, a pass-by point's `place`).
+    pub fn with_place_source(mut self, source: Arc<dyn place_source::PlaceSource>) -> App {
+        self.place_source = Some(source);
+        self
+    }
+
+    /// Writes the day's usage now, for tests that read it.
+    #[doc(hidden)]
+    pub fn usage_flush_for_test(&self) {
+        self.usage.flush().expect("usage flushed");
+    }
+
+    /// Every place in a queue, by name, until the guard is dropped: for
+    /// tests that show a full queue turns requests away before their bodies.
+    #[doc(hidden)]
+    pub async fn hold_queue_for_test(&self, name: &str) -> tokio::sync::OwnedSemaphorePermit {
+        let queue = self.admission.queue(name);
+        queue.clone().acquire_many_owned(queue.available_permits() as u32).await.expect("the permits")
+    }
+
+    /// Every routing permit, until the guard is dropped: for tests that
+    /// show what does and doesn't wait on routing.
+    #[doc(hidden)]
+    pub async fn hold_search_permits_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let n = self.admission.search.available_permits() as u32;
+        self.admission.search.clone().acquire_many_owned(n).await.expect("the permits")
+    }
+
+    /// Another region's map. A leg goes to the first map that suits it, so
+    /// North America's comes first.
+    pub fn with_map(mut self, map: Map) -> App {
+        self.maps.push(map);
+        self.health.take();
+        self
+    }
+
+    /// Serve transit (`--transit`): the endpoints, and maps' timetables in health.
+    pub fn with_transit(mut self) -> App {
+        self.transit = true;
+        self.health.take();
+        self
+    }
+
+    /// The maps, in order.
+    pub fn maps(&self) -> &[Map] {
+        &self.maps
+    }
+
+    /// At most this many searches at once; more wait, then answer "busy".
+    pub fn with_workers(mut self, n: usize) -> App {
+        self.engine_keys_only("with_workers");
+        self.admission.set_workers(n);
+        self
+    }
+
+    /// At most this many drives at once, within the general search limit.
+    /// Apply after `with_workers` to override its one-in-six default.
+    pub fn with_car_workers(mut self, n: usize) -> App {
+        self.admission.set_car_workers(n);
+        self
+    }
+
+    /// Keep no graph-sized bike weight caches on any map, including during warm-up.
+    pub fn with_lazy_weights(mut self) -> App {
+        self.maps = self.maps.into_iter().map(Map::with_lazy_weights).collect();
+        self
+    }
+
+    /// The fixed walking parameters (`with_walk_params`), if any.
+    pub fn walk_params(&self) -> Option<&HashMap<String, Params>> {
+        self.walk_params.as_ref()
+    }
+
+    /// Read a fixed set of walking changes. `serve` then requires a loopback IP.
+    pub fn with_walk_params(mut self, value: &Value) -> Result<App> {
+        self.walk_params = Some(walk_tuning::parse(value)?);
+        Ok(self)
+    }
+
+    /// The first map's landmarks.
+    pub fn with_landmarks(mut self, sets: Vec<Arc<Landmarks>>) -> App {
+        let first = self.maps.remove(0);
+        self.maps.insert(0, first.with_landmarks(sets));
+        self
+    }
+
+    /// Requests must then carry one of these keys.
+    pub fn with_keys(mut self, keys: Vec<String>) -> App {
+        self.engine_keys_only("with_keys");
+        self.client_keys = Arc::new(self.client_keys.with_env(&keys));
+        self.keys = self.client_keys.clone();
+        self
+    }
+
+    pub fn with_clients(mut self, path: std::path::PathBuf) -> Result<App> {
+        self.engine_keys_only("with_clients");
+        self.client_keys = Arc::new(self.client_keys.with_store(path)?);
+        self.keys = self.client_keys.clone();
+        Ok(self)
+    }
+
+    /// Who may ask, in place of the engine's own keys: keys around them
+    /// (external key and tier extensions). Set once the engine's
+    /// keys, workers and usage directory are, since it's built on them.
+    pub fn with_key_source(mut self, keys: Arc<dyn admission::Keys>) -> App {
+        self.keys = keys;
+        self
+    }
+
+    /// Who may ask: the engine's keys, or what `with_key_source` set.
+    pub fn keys(&self) -> &Arc<dyn admission::Keys> {
+        &self.keys
+    }
+
+    /// The engine's keys: the environment's and the client store.
+    pub fn client_keys(&self) -> &Arc<clients::ClientKeys> {
+        &self.client_keys
+    }
+
+    /// Keys around the engine's are built on its keys, workers and meter as
+    /// they are: changing those afterwards would leave them behind.
+    fn engine_keys_only(&self, what: &str) {
+        let wrapped = !std::ptr::addr_eq(Arc::as_ptr(&self.keys), Arc::as_ptr(&self.client_keys));
+        assert!(!wrapped, "{what} comes before with_key_source");
+    }
+
+    /// The client store, for tests that edit and reload it.
+    #[cfg(test)]
+    fn clients(&self) -> Option<&clients::Registry> {
+        self.client_keys.clients()
+    }
+
+    /// The usage meter.
+    pub fn usage(&self) -> &Arc<usage::Meter> {
+        &self.usage
+    }
+
+    /// Who waits where: the queues and the search pools.
+    pub fn admission(&self) -> &admission::Admission {
+        &self.admission
+    }
+
+    /// At most this many searches at once.
+    pub fn workers(&self) -> usize {
+        self.admission.workers()
+    }
+
+    pub fn with_usage_dir(mut self, path: Option<std::path::PathBuf>) -> Result<App> {
+        self.engine_keys_only("with_usage_dir");
+        self.usage = usage::Meter::open(path)?;
+        Ok(self)
+    }
+
+    /// A built-in profile's model by mode and id (`bike`, `safer`), for
+    /// the server's own uses: warming, transit's transfers, tests.
+    pub(crate) fn builtin(&self, mode: &str, profile: &str) -> Params {
+        street::resolve(mode, profile, None, Default::default(), street::Endpoint::Route, self.walk_params.as_ref())
+            .expect("a built-in profile")
+            .params
+    }
+
+    /// The first map's model for a built-in (tests).
+    #[cfg(test)]
+    fn metric(&self, mode: &str, profile: &str) -> Arc<Metric<'static>> {
+        self.maps[0].metric(&self.builtin(mode, profile))
+    }
+
+    /// Works out the bike profiles' weights on each map that keeps them, and
+    /// prepares health with its first page-residency sample.
+    pub fn warm(&self) {
+        for map in self.maps.iter().filter(|m| !m.lazy_weights) {
+            for (profile, _, _) in sidewinder_core::preferences::builtin_ids("bike").iter().filter(|(id, _, _)| *id != "blank") {
+                map.metric(&self.builtin("bike", profile));
+            }
+        }
+        self.health_cache();
+    }
+
+    /// The map each leg goes on (docs/WORLD.md, "Choosing a region for a
+    /// leg"). One map for the whole trip when one has every point, the one
+    /// whose own area holds the start first; otherwise, for each leg, the map
+    /// whose own area holds its start and that has its end, or else the one
+    /// whose own area holds its end and that has its start. Off the map when
+    /// a leg has neither.
+    fn plan(&self, points: &[[f64; 2]]) -> Result<Vec<&Map>, Problem> {
+        let all = |m: &&Map| points.iter().all(|&p| m.holds(p));
+        let whole = self.maps.iter().filter(all).find(|m| m.owns(points[0])).or_else(|| self.maps.iter().find(all));
+        if let Some(map) = whole {
+            return Ok(vec![map; points.len().saturating_sub(1).max(1)]);
+        }
+        points.windows(2).map(|w| self.map_for(w[0], w[1]).ok_or_else(off_map)).collect()
+    }
+
+    fn map_for(&self, a: [f64; 2], b: [f64; 2]) -> Option<&Map> {
+        self.maps
+            .iter()
+            .find(|m| m.owns(a) && m.holds(b))
+            .or_else(|| self.maps.iter().find(|m| m.owns(b) && m.holds(a)))
+    }
+
+    /// Every answer's `meta` (docs/API.md, "Meta"): the engine and its
+    /// version, how long the answer took, how much searching it did (`work`,
+    /// where a search ran), and the road maps it used, each once, in order.
+    pub(crate) fn meta(&self, started: Instant, work: Option<usize>, maps: &[&Map]) -> Value {
+        let mut out = json!({
+            "engine": "sidewinder",
+            "version": env!("CARGO_PKG_VERSION"),
+            "ms": (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+        });
+        if let Some(work) = work {
+            out["work"] = json!(work);
+        }
+        let mut used: Vec<&Map> = Vec::new();
+        for m in maps {
+            if !used.iter().any(|u| std::ptr::eq(*u, *m)) {
+                used.push(m);
+            }
+        }
+        if !used.is_empty() {
+            out["maps"] = json!(
+                used.iter()
+                    .map(|m| json!({"region": m.region, "builtAt": m.built_at, "osmAsOf": m.osm_as_of}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        out
+    }
+}
+
+fn stopped(reason: SearchStopped) -> Problem {
+    match reason {
+        SearchStopped::Exhausted => Problem::new(
+            422,
+            "search_exhausted",
+            "The search reached its work limit. Try fewer points or a smaller time limit.",
+        ),
+        SearchStopped::Cancelled => Problem::new(408, "cancelled", "The request was cancelled."),
+    }
+}
+
+fn off_map() -> Problem {
+    Problem::new(422, "off_map", NO_MAP)
+}
+
+#[derive(Clone)]
+struct ProblemCode(&'static str);
+
+fn answer(r: Result<Value, Problem>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(p) => {
+            let status = StatusCode::from_u16(p.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            {
+                let mut response = (status, Json(json!({"code": p.code, "message": p.message}))).into_response();
+                response.extensions_mut().insert(ProblemCode(p.code));
+                response
+            }
+        }
+    }
+}
+
+fn busy() -> Problem {
+    Problem::new(503, "busy", "Routing is busy right now. Try again in a minute.")
+}
+
+fn unreadable(e: JsonRejection) -> Response {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return answer(Err(Problem::new(413, "too_large", "Requests can be up to 1 MB.")));
+    }
+    answer(Err(Problem::bad(format!("Couldn't read that request: {}", e.body_text()))))
+}
+
+/// A request body as JSON, or the response refusing it.
+#[allow(clippy::result_large_err)]
+fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Response> {
+    body.map(|Json(v)| v).map_err(unreadable)
+}
+
+/// A request read and its street choice resolved, with the features its
+/// street choice uses (`preferences`, `modifiers`: `gates::street_uses`), or
+/// the response refusing it. The caller checks the gates with its own.
+#[allow(clippy::result_large_err)]
+fn read_body<B: street::Request>(app: &App, body: Result<Json<Value>, JsonRejection>) -> Result<(B, Vec<gates::Capability>), Response> {
+    let body = json_body(body)?;
+    let uses = gates::street_uses(&body);
+    let read = street::read_tuned(body, app.walk_params.as_ref()).map_err(|p| answer(Err(p)))?;
+    Ok((read, uses))
+}
+
+/// `read_body` with its gates checked, for a request that has no request
+/// gate of its own.
+#[allow(clippy::result_large_err)]
+fn read_gated<B: street::Request>(app: &App, grant: &gates::Grant, body: Result<Json<Value>, JsonRejection>) -> Result<B, Response> {
+    let (read, uses) = read_body(app, body)?;
+    gates::check(app, grant, &uses)?;
+    Ok(read)
+}
+
+/// The keyed routes as they're built, with each endpoint's declaration
+/// (design notes 1.5): the key check finds a request's by
+/// its matched route, and `paths::public` lists them.
+pub(crate) struct Routes {
+    router: Router<Arc<App>>,
+    endpoints: Vec<Endpoint>,
+}
+
+impl Routes {
+    pub(crate) fn new() -> Routes {
+        Routes {
+            router: Router::new(),
+            endpoints: Vec::new(),
+        }
+    }
+
+    /// The routes alone, undeclared (tests that mount a family bare).
+    #[cfg(test)]
+    pub(crate) fn into_router(self) -> Router<Arc<App>> {
+        self.router
+    }
+
+    /// Mounts `handler` at the endpoint's path, and declares it.
+    pub(crate) fn route(mut self, endpoint: Endpoint, handler: axum::routing::MethodRouter<Arc<App>>) -> Routes {
+        self.router = self.router.route(endpoint.path, handler);
+        self.endpoints.push(endpoint);
+        self
+    }
+}
+
+/// Every keyed endpoint this server mounts: the engine's, transit's with
+/// `--transit`, then each family's in the order they were mounted (places',
+/// geocode's: autocomplete with blended search).
+fn keyed_routes(app: &App) -> Routes {
+    use gates::Capability;
+    let endpoint = |path| Endpoint::new(path, admission::ROUTING);
+    let keyed = Routes::new()
+        .route(endpoint(paths::ROUTE), post(route::route_handler))
+        .route(endpoint(paths::JOURNEY), post(journey::handler))
+        .route(endpoint(paths::SNAP), post(snap::snap_handler))
+        .route(endpoint(paths::LOOP).gated(Capability::LOOP), post(loops::handler))
+        .route(endpoint(paths::SKETCH).gated(Capability::SKETCH), post(sketch::handler))
+        .route(endpoint(paths::DETOURS).gated(Capability::DETOURS), post(detours::detours_handler))
+        .route(endpoint(paths::MATRIX).gated(Capability::MATRIX), post(matrix::matrix_handler))
+        .route(endpoint(paths::ANNOTATE).gated(Capability::ANNOTATE), post(annotate::handler))
+        .route(endpoint(paths::ISOCHRONE).gated(Capability::ISOCHRONE), post(isochrone::handler))
+        .route(endpoint(paths::PREPARE), post(profiles::prepare_handler));
+    // Transit (#98): with --transit, which loads the maps' timetables.
+    let keyed = if app.transit { transit::routes(keyed) } else { keyed };
+    app.families
+        .iter()
+        .flat_map(|f| &f.routes)
+        .fold(keyed, |keyed, (endpoint, handler)| keyed.route(*endpoint, handler.clone()))
+}
+
+/// The keyed endpoints this server mounts, as declared.
+pub fn endpoints(app: &App) -> Vec<Endpoint> {
+    keyed_routes(app).endpoints
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    // Initialization may scan coverage and query page residency. It must
+    // finish before any request can enter the async health handler.
+    app.health_cache();
+    if app.keys.open() {
+        eprintln!("WARNING: NO API KEYS CONFIGURED; POST requests are open to anyone.");
+    }
+    let Routes { router: keyed, endpoints } = keyed_routes(&app);
+    // Every endpoint waits in a queue that's registered, or the server
+    // doesn't start: a request never meets an unknown queue.
+    for e in &endpoints {
+        assert!(app.admission.has_queue(e.queue), "{} waits in {}, which isn't registered", e.path, e.queue);
+    }
+    // One endpoint a path: axum would merge two on one path, and the key
+    // check would find only one's declaration.
+    let mut by_path = HashMap::new();
+    for e in endpoints {
+        assert!(by_path.insert(e.path, e).is_none(), "{} is declared twice", e.path);
+    }
+    let keyed_state = admission::Keyed {
+        app: app.clone(),
+        endpoints: Arc::new(by_path),
+    };
+    // Every route is added before the 405 fallback, which covers only the
+    // routes that exist when it's set; the key check wraps it, so a wrong
+    // method on a keyed path meets the key check first.
+    let keyed = keyed
+        .method_not_allowed_fallback(|| async {
+            answer(Err(Problem::new(
+                405,
+                "method_not_allowed",
+                "Couldn't read that request: use POST for this request.",
+            )))
+        })
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(keyed_state, admission::require_key));
+    Router::new()
+        .merge(keyed)
+        .route(paths::HEALTH, get(health::health_handler))
+        .fallback(|| async { answer(Err(Problem::new(404, "not_found", "There's no such endpoint."))) })
+        .with_state(app)
+}
+
+pub async fn serve(app: App, host: &str, port: u16) -> Result<()> {
+    if app.walk_params.is_some() {
+        walk_tuning::check_host(host)?;
+    }
+    let health = app.health_cache().clone();
+    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    let _resident_refresh = health::Refresher::start(health)?;
+    eprintln!("Sidewinder listening on {host}:{port}");
+    // Asked to stop (a restart), it answers what it has already started on,
+    // while Caddy holds new requests until the next process is listening.
+    let app = Arc::new(app);
+    if !app.usage.persistent() {
+        eprintln!("No usage directory: usage is in memory only; daily quotas count from startup.");
+    }
+    let (reload, flush) = maintenance(app.clone());
+    let looked = places_upkeep(app.clone());
+    let docks = share::upkeep(app.clone());
+    let result = axum::serve(listener, router(app.clone())).with_graceful_shutdown(asked_to_stop()).await;
+    // A customization stops at its next level; its file is deleted.
+    if let Some(runner) = &app.customizer {
+        let runner = runner.clone();
+        let _ = tokio::task::spawn_blocking(move || runner.shutdown(Duration::from_secs(5))).await;
+    }
+    reload.abort();
+    looked.abort();
+    docks.abort();
+    flush.abort();
+    let _ = tokio::join!(reload, flush, looked, docks);
+    drain_usage(&app.usage, Duration::from_secs(10)).await;
+    result?;
+    eprintln!("stopped");
+    Ok(())
+}
+
+// Disconnected searches may still be winding down on blocking threads.
+async fn drain_usage(usage: &usage::Meter, limit: Duration) {
+    let _ = tokio::time::timeout(limit, async {
+        while usage.active() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if usage.flush().is_err() {
+        eprintln!("Usage flush failed.");
+    }
+}
+
+// Separate timers keep a slow disk flush from delaying credential reloads.
+/// Each family's upkeep (places' and geocode's links), every two seconds
+/// off the async threads, one family after another, so health follows a
+/// swap with no request to open it (health itself never opens).
+fn places_upkeep(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            for family in app.families.iter().map(|f| f.family.clone()) {
+                let _ = tokio::task::spawn_blocking(move || family.upkeep()).await;
+            }
+        }
+    })
+}
+
+/// The key reload (every five seconds) and the usage flush (every minute).
+#[doc(hidden)]
+pub fn maintenance(app: Arc<App>) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let reload_app = app.clone();
+    let reload = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let app = reload_app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                app.keys.reload(&app.usage);
+            })
+            .await;
+        }
+    });
+    let flush = tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let app = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if app.usage.flush().is_err() {
+                    eprintln!("Usage flush failed.");
+                }
+            })
+            .await;
+        }
+    });
+    (reload, flush)
+}
+
+/// When systemd (SIGTERM) or a terminal (Ctrl-C) asks the server to stop.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rider_messages_are_unchanged_since_0_22_4() {
+        assert_eq!(NOT_NEAR, "One of those points isn't near a street or path. Try moving it.");
+        assert_eq!(NO_WAY, "There's no way through between those points.");
+        assert_eq!(too_far("bike"), "That's too far to plan by bike.");
+        assert_eq!(too_far("walk"), "That's too far to plan on foot.");
+        assert_eq!(
+            DISCONNECTED_MAPS,
+            "The route can't go on from that stop: two regions' streets are more than 50 m apart there. Try moving the stop."
+        );
+    }
+}
+
+// Tests that go through the router across endpoints, and the fixtures other
+// tests share (`client_tests::Temp`, `hierarchy_tests::town`, `support`). A
+// test of one subject sits beside it instead.
+#[cfg(test)]
+mod car_tests;
+#[cfg(test)]
+mod client_tests;
+#[cfg(test)]
+mod hierarchy_tests;
+#[cfg(test)]
+mod review_tests;
+#[cfg(test)]
+mod security_tests;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../core/tests/support/mod.rs"]
+mod support;
+// The town reaches core's test networks as `crate::support`.
+#[cfg(all(feature = "test-support", not(test)))]
+use sidewinder_core::test_support as support;
+/// A town for tests, with its hierarchy: this crate's, and with the
+/// `test-support` feature, those of crates built on the server.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[path = "../tests/support/town.rs"]
+pub mod town;

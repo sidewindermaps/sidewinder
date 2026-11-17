@@ -1,0 +1,326 @@
+//! Planning a trip between two points: snap both, search, put the route together.
+
+use crate::car;
+use crate::cost::{Metric, Params};
+use crate::graph::{Graph, haversine};
+use crate::route::{self, Route};
+use crate::search::{Found, Search, Snap};
+use crate::snap::Snapper;
+use anyhow::{Context, Result};
+use std::ops::Deref;
+
+mod distance;
+
+/// How far from the nearest usable street a point may be, metres.
+pub const SNAP_M: f64 = 500.0;
+
+const NOT_NEAR: &str = "One of those points isn't near a street or path. Try moving it.";
+const NO_WAY: &str = "There's no way through between those points.";
+
+/// Whether a drive's leg is longer in a straight line than a drive plans
+/// (`car::LEG_MAX_M`): 400 `too_far`, before any search.
+pub fn car_leg_too_far(a: [f64; 2], b: [f64; 2]) -> bool {
+    haversine(a, b) > car::LEG_MAX_M
+}
+
+/// The distance influences tried, in turn, when a leg runs past its detour cap.
+pub const DETOUR_STEPS: [f32; 5] = [400.0, 800.0, 1600.0, 3200.0, 6400.0];
+
+/// A route more than this many times its limit starts the ladder at
+/// FAR_STEP: on a long leg, 400 and 800 don't close tens of kilometres, and
+/// each costs a search as long as Calm's own (LA > Oceanside: 1.4 s each).
+const FAR_OVER: f64 = 1.25;
+const FAR_STEP: f32 = 1600.0;
+
+/// How long a leg's route may run against a reference distance (Direct's
+/// route, or the straight line, which Direct can't beat): `detour_cap` times
+/// it, and no more than `detour_extra_m` longer where that's set.
+pub fn detour_limit(p: &Params, reference: f64) -> f64 {
+    let ratio = f64::from(p.detour_cap) * reference;
+    if p.detour_extra_m > 0.0 {
+        ratio.min(reference + f64::from(p.detour_extra_m))
+    } else {
+        ratio
+    }
+}
+
+/// The model a capped leg's route is measured against (`capped`): Direct,
+/// on the same sides as `m` when it walks them.
+pub fn direct_params(m: &Metric) -> Option<Params> {
+    let mut direct = Params::builtin(if m.sided() { "walk-direct" } else { "direct" }, None).ok()?;
+    if m.sided() {
+        direct.sides = true;
+        direct.absent_side_factor = m.p.absent_side_factor;
+    }
+    Some(direct)
+}
+
+/// The distance influences a capped leg tries, in order: the ladder above the
+/// model's own, from FAR_STEP when the route is far over its limit.
+pub fn detour_steps(p: &Params, distance: f64, limit: f64) -> Vec<f32> {
+    let first = if distance > FAR_OVER * limit { FAR_STEP } else { 0.0 };
+    DETOUR_STEPS.into_iter().filter(|&d| d > p.distance_influence && d >= first).collect()
+}
+
+/// A leg's route under the model's detour cap (DECISIONS, 2026-10-15): when
+/// the route runs more than `detour_cap` times Direct's distance on the same
+/// leg, or more than `detour_extra_m` past it (`detour_limit`), the model is searched again with its distance influence raised in
+/// steps until the route fits, and if none does the last try stands (still
+/// the model's rules, never Direct's). Direct is only searched when the route
+/// is longer than the straight-line limit and a bounded, relaxed distance
+/// proof cannot rule out a shorter Direct route.
+/// `metric_for` gives the metric for a model; the route is returned with the
+/// metric it was found under when that's a retry's, and `settled` counts
+/// every search made.
+pub fn capped<'g, R: Deref<Target = Metric<'g>>>(
+    search: &mut Search,
+    g: &'g Graph,
+    m: &Metric<'g>,
+    a: &Snap,
+    b: &Snap,
+    metric_for: impl FnMut(Params) -> R,
+) -> Option<(Route, Option<R>)> {
+    capped_with(search, g, m, a, b, metric_for, |search, m| search.route(g, m, a, b))
+}
+
+/// `capped`, with each search (the model's, Direct's reference and every
+/// retry) made by `find`: a leg past pass-by points (#135) searches them
+/// all past the same points (`Search::route_passing`), so its route is
+/// held to Direct's past them too. The straight line and the distance
+/// proof still bound such a route, as any from `a` to `b`.
+pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
+    search: &mut Search,
+    g: &'g Graph,
+    m: &Metric<'g>,
+    a: &Snap,
+    b: &Snap,
+    mut metric_for: impl FnMut(Params) -> R,
+    mut find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
+) -> Option<(Route, Option<R>)> {
+    let found = find(search, m)?;
+    let mut route = route::assemble(g, m, &found, a, b);
+    if m.p.detour_cap <= 0.0 || route.distance <= detour_limit(&m.p, haversine(a.point, b.point)) {
+        return Some((route, None));
+    }
+    // Only the new absolute cap's extra checks need this proof. A large
+    // detour already needing Direct under the old ratio takes its original
+    // path (including LA's coast retry), with no added work.
+    if m.p.detour_extra_m > 0.0 && route.distance <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
+        let threshold = (route.distance / f64::from(m.p.detour_cap)).max(route.distance - f64::from(m.p.detour_extra_m));
+        let (fits, settled) = distance::longer_than(g, a, b, threshold, &search.control);
+        route.settled += settled;
+        if fits {
+            return Some((route, None));
+        }
+    }
+    let Some(direct) = direct_params(m) else {
+        return Some((route, None));
+    };
+    let dm = metric_for(direct);
+    let Some(df) = find(search, &dm) else {
+        return Some((route, None));
+    };
+    let mut settled = route.settled + df.settled;
+    let limit = detour_limit(&m.p, route::assemble(g, &dm, &df, a, b).distance);
+    if route.distance <= limit {
+        return Some((Route { settled, ..route }, None));
+    }
+    let steps = detour_steps(&m.p, route.distance, limit);
+    let mut best = (route, None);
+    for influence in steps {
+        let rm = metric_for(Params {
+            distance_influence: influence,
+            detour_cap: 0.0,
+            // Its tiles, worked out under a lower distance influence, bound
+            // it looser than its own would (#49): a long leg inflates the
+            // bound as one without tiles does, so a retry never searches
+            // more than on the straight line alone.
+            tile_leg_weight: m.p.tile_leg_weight.max(m.p.long_leg_weight),
+            ..m.p.clone()
+        });
+        let Some(f) = find(search, &rm) else { break };
+        settled += f.settled;
+        let r = route::assemble(g, &rm, &f, a, b);
+        let fits = r.distance <= limit;
+        best = (r, Some(rm));
+        if fits {
+            break;
+        }
+    }
+    best.0.settled = settled;
+    Some(best)
+}
+
+pub struct Planner<'a> {
+    pub g: &'a Graph,
+    pub m: &'a Metric<'a>,
+    pub snapper: &'a Snapper,
+    pub search: Search,
+    /// Private streets for riders on this map (#92): set only where the
+    /// map's landmarks allow it (`rider_ends::rule`).
+    pub rider_ends: bool,
+    /// The view the last route was found under when private streets were
+    /// open to it (its leg's); its steps are told under the same view.
+    pub leg: Option<Metric<'a>>,
+    /// The map's hierarchy (#87): the estimate for a capped leg's Direct
+    /// reference, as the server gives it. The model's own comes with `m`.
+    pub hierarchy: Option<std::sync::Arc<crate::hierarchy::Pool>>,
+}
+
+impl<'a> Planner<'a> {
+    pub fn new(g: &'a Graph, m: &'a Metric<'a>, snapper: &'a Snapper) -> Self {
+        Planner {
+            g,
+            m,
+            snapper,
+            search: Search::new(g),
+            rider_ends: false,
+            leg: None,
+            hierarchy: None,
+        }
+    }
+
+    /// With the map's hierarchy, for the Direct reference of a capped leg.
+    pub fn with_hierarchy(mut self, pool: Option<std::sync::Arc<crate::hierarchy::Pool>>) -> Self {
+        self.hierarchy = pool;
+        self
+    }
+
+    /// With private streets for riders (#92), where the map has them.
+    pub fn with_rider_ends(mut self, on: bool) -> Self {
+        self.rider_ends = on && self.g.rider_ends && !self.m.is_car();
+        self
+    }
+
+    fn snaps(&self, a: [f64; 2], b: [f64; 2]) -> Result<(Snap, Snap)> {
+        // With private streets, a point inside a gate snaps to its street.
+        let opened = self.rider_ends.then(|| self.m.with_rider_view(crate::rider_ends::View::everywhere()));
+        let m = opened.as_ref().unwrap_or(self.m);
+        let sa = self
+            .snapper
+            .snap(self.g, m, a, SNAP_M)
+            .context("One of those points isn't near a street or path. Try moving it.")?;
+        let sb = self
+            .snapper
+            .snap(self.g, m, b, SNAP_M)
+            .context("One of those points isn't near a street or path. Try moving it.")?;
+        Ok((sa, sb))
+    }
+
+    /// A leg's own view of private streets: its ends' areas (#92).
+    fn leg_view(&self, a: &Snap, b: &Snap) -> Option<Metric<'a>> {
+        if !self.rider_ends {
+            return None;
+        }
+        crate::rider_ends::View::for_leg(self.m, a.edge, b.edge).map(|view| self.m.with_rider_view(view))
+    }
+
+    /// The model's best route, uncapped (for a restricted metric, say).
+    pub fn plan(&mut self, a: [f64; 2], b: [f64; 2]) -> Result<Route> {
+        let (sa, sb) = self.snaps(a, b)?;
+        let leg = self.leg_view(&sa, &sb);
+        let m = leg.as_ref().unwrap_or(self.m);
+        let found = self.search.route(self.g, m, &sa, &sb);
+        let found = found.with_context(|| self.no_route())?;
+        let route = route::assemble(self.g, m, &found, &sa, &sb);
+        self.leg = leg;
+        Ok(route)
+    }
+
+    /// The route the server would answer: under the model's detour cap, or
+    /// for a drive, under its cap and work budget (`plan_drive`).
+    pub fn plan_capped(&mut self, a: [f64; 2], b: [f64; 2]) -> Result<Route> {
+        if self.m.is_car() {
+            return Ok(self.plan_drive(&[a, b])?.remove(0));
+        }
+        let (sa, sb) = self.snaps(a, b)?;
+        match self.plan_capped_from(sa, sb) {
+            Err(e) if !self.search.gave_up => {
+                // An end shut in a small piece of the map (#99), as the server moves it.
+                let opened = self.rider_ends.then(|| self.m.with_rider_view(crate::rider_ends::View::everywhere()));
+                let leg = self.leg_view(&sa, &sb);
+                let moved = self
+                    .snapper
+                    .off_islands(self.g, opened.as_ref().unwrap_or(self.m), leg.as_ref().unwrap_or(self.m), &sa, &sb, true);
+                match moved {
+                    Some((na, nb)) => self.plan_capped_from(na, nb).or(Err(e)),
+                    None => Err(e),
+                }
+            }
+            r => r,
+        }
+    }
+
+    fn plan_capped_from(&mut self, sa: Snap, sb: Snap) -> Result<Route> {
+        let leg = self.leg_view(&sa, &sb);
+        let (g, m) = (self.g, leg.as_ref().unwrap_or(self.m));
+        // A retry keeps the model's landmarks, continental and regional: a
+        // higher distance influence only raises costs, so their bound still
+        // holds (#49). With the map's hierarchy, each retry and Direct's
+        // reference gets the estimate the server gives its model (a retry's
+        // adds its higher distance influence a metre); without, a retry
+        // keeps the leg's.
+        let pool = self.hierarchy.clone();
+        let found = capped(&mut self.search, g, m, &sa, &sb, |p| {
+            let same = p.rules == m.p.rules;
+            let potential = match &pool {
+                Some(pool) => pool.potential_for(g, &p),
+                None if same => m.potential.clone(),
+                None => None,
+            };
+            let mut r = Metric::lazy(g, p).with_overlay_from(m);
+            if same {
+                r.alt = m.alt.clone();
+                r.tiles = m.tiles.clone();
+            }
+            Box::new(r.with_potential(potential))
+        });
+        let (route, _) = found.with_context(|| self.no_route())?;
+        self.leg = leg;
+        Ok(route)
+    }
+
+    /// A drive through `points`, a route a leg (#91, docs/DRIVING.md section
+    /// 3): no leg over `car::LEG_MAX_M` in a straight line, and every leg
+    /// drawing on one `car::REQUEST_WORK` allowance beside each search's own
+    /// limit. A stop is snapped once, for the leg it ends and the one it starts.
+    pub fn plan_drive(&mut self, points: &[[f64; 2]]) -> Result<Vec<Route>> {
+        anyhow::ensure!(self.m.is_car(), "plan_drive is for the car model");
+        anyhow::ensure!(!self.g.car_ways.is_empty(), car::NO_DRIVING);
+        anyhow::ensure!(points.len() >= 2, "A route needs a start and a finish.");
+        if points.windows(2).any(|w| car_leg_too_far(w[0], w[1])) {
+            anyhow::bail!(car::TOO_FAR);
+        }
+        let request = self.search.control.clone();
+        let shared = request.shared(car::REQUEST_WORK);
+        let mut routes = Vec::with_capacity(points.len() - 1);
+        let mut from: Option<Snap> = None;
+        let result = (|| {
+            for w in points.windows(2) {
+                let snap = |p| self.snapper.snap(self.g, self.m, p, SNAP_M).context(NOT_NEAR);
+                let a = match from {
+                    Some(s) => s,
+                    None => snap(w[0])?,
+                };
+                let b = snap(w[1])?;
+                self.search.control = request.leg_of(Some(&shared));
+                let found = self.search.route(self.g, self.m, &a, &b);
+                let found = found.with_context(|| if self.search.gave_up { car::TOO_FAR } else { NO_WAY })?;
+                routes.push(route::assemble(self.g, self.m, &found, &a, &b));
+                from = Some(b);
+            }
+            Ok(())
+        })();
+        self.search.control = request;
+        result.map(|()| routes)
+    }
+
+    /// Why the last search found nothing: no way, or too much work.
+    fn no_route(&self) -> &'static str {
+        if self.search.gave_up {
+            "The search gave up before finding a way: the trip is too far for it."
+        } else {
+            "There's no way through between those points."
+        }
+    }
+}

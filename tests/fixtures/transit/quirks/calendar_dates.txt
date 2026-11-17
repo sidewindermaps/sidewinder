@@ -1,0 +1,4 @@
+service_id,date,exception_type
+CD,20261102,1
+CD,20261103,1
+WK,20261105,2

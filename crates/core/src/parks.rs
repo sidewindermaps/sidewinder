@@ -1,0 +1,199 @@
+//! Named parks are answer context only. Clip the returned line, never search costs.
+use crate::geo::unwrap_longitude;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Park {
+    pub name: String,
+    pub outer: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+}
+
+#[derive(Default)]
+pub struct Parks {
+    parks: Vec<Park>,
+    grid: HashMap<(i32, i32), Vec<usize>>,
+}
+const CELL: f64 = 0.01;
+fn cell(x: f64) -> i32 {
+    (x / CELL).floor() as i32
+}
+fn wrap(x: i32) -> i32 {
+    (x + 18000).rem_euclid(36000) - 18000
+}
+fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn point(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+// Boundary points are outside, including collinear travel along an edge.
+fn inside(ring: &[[f64; 2]], p: [f64; 2]) -> (bool, bool) {
+    let mut odd = false;
+    for w in ring.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let d = sub(b, a);
+        if cross(d, sub(p, a)).abs() <= 1e-12 * d[0].hypot(d[1])
+            && p[0] >= a[0].min(b[0]) - 1e-12
+            && p[0] <= a[0].max(b[0]) + 1e-12
+            && p[1] >= a[1].min(b[1]) - 1e-12
+            && p[1] <= a[1].max(b[1]) + 1e-12
+        {
+            return (false, true);
+        }
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0] {
+            odd = !odd;
+        }
+    }
+    (odd, false)
+}
+impl Parks {
+    pub fn new(mut parks: Vec<Park>) -> Self {
+        parks.retain(|p| !p.name.trim().is_empty() && p.outer.len() >= 4);
+        let mut grid: HashMap<_, Vec<_>> = HashMap::new();
+        for (id, p) in parks.iter_mut().enumerate() {
+            let origin = p.outer[0][0];
+            for v in p.outer.iter_mut().chain(p.holes.iter_mut().flatten()) {
+                v[0] = unwrap_longitude(origin, v[0]);
+            }
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for v in &p.outer {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            for x in cell(lo[0])..=cell(hi[0]) {
+                for y in cell(lo[1])..=cell(hi[1]) {
+                    grid.entry((wrap(x), y)).or_default().push(id);
+                }
+            }
+        }
+        Self { parks, grid }
+    }
+
+    /// Fractional coordinate indexes on the supplied line; holes and edges excluded.
+    pub fn spans(&self, line: &[[f64; 2]]) -> Vec<(f64, f64, String)> {
+        let mut spans: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
+        if self.parks.is_empty() {
+            return Vec::new();
+        }
+        for (i, w) in line.windows(2).enumerate() {
+            let a = w[0];
+            let b = [unwrap_longitude(a[0], w[1][0]), w[1][1]];
+            let mut ids = HashSet::new();
+            for x in cell(a[0].min(b[0]))..=cell(a[0].max(b[0])) {
+                for y in cell(a[1].min(b[1]))..=cell(a[1].max(b[1])) {
+                    if let Some(found) = self.grid.get(&(wrap(x), y)) {
+                        ids.extend(found.iter().copied());
+                    }
+                }
+            }
+            for id in ids {
+                let park = &self.parks[id];
+                let a = [unwrap_longitude(park.outer[0][0], a[0]), a[1]];
+                let b = [unwrap_longitude(a[0], b[0]), b[1]];
+                let d = sub(b, a);
+                if d == [0.0, 0.0] {
+                    continue;
+                }
+                let mut cuts = vec![0.0, 1.0];
+                for ring in std::iter::once(&park.outer).chain(&park.holes) {
+                    for edge in ring.windows(2) {
+                        let e = sub(edge[1], edge[0]);
+                        let q = sub(edge[0], a);
+                        let denom = cross(d, e);
+                        if denom.abs() > 1e-20 {
+                            let t = cross(q, e) / denom;
+                            let u = cross(q, d) / denom;
+                            if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                                cuts.push(t);
+                            }
+                        } else if cross(q, d).abs() <= 1e-12 * d[0].hypot(d[1]) {
+                            let k = usize::from(d[1].abs() > d[0].abs());
+                            for v in edge {
+                                cuts.push(((v[k] - a[k]) / d[k]).clamp(0.0, 1.0));
+                            }
+                        }
+                    }
+                }
+                cuts.sort_by(f64::total_cmp);
+                cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
+                for c in cuts.windows(2) {
+                    let mid = point(a, b, (c[0] + c[1]) / 2.0);
+                    if inside(&park.outer, mid).0
+                        && !park.holes.iter().any(|h| {
+                            let (inside, edge) = inside(h, mid);
+                            inside || edge
+                        })
+                    {
+                        spans.entry(&park.name).or_default().push((i as f64 + c[0], i as f64 + c[1]));
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (name, mut intervals) in spans {
+            intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f64, f64)> = Vec::new();
+            for (a, b) in intervals {
+                if let Some(last) = merged.last_mut()
+                    && a <= last.1 + 1e-10
+                {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged.push((a, b));
+                }
+            }
+            out.extend(merged.into_iter().map(|(a, b)| (a, b, name.to_owned())));
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn square(name: &str, x: f64) -> Park {
+        Park {
+            name: name.into(),
+            outer: vec![[x, 0.0], [x + 0.01, 0.0], [x + 0.01, 0.01], [x, 0.01], [x, 0.0]],
+            holes: vec![],
+        }
+    }
+    #[test]
+    fn clips_two_parks_and_excludes_unnamed_and_edges() {
+        let parks = Parks::new(vec![square("First", 0.0), square("Second", 0.02), square("", 0.04)]);
+        let spans = parks.spans(&[[-0.01, 0.005], [0.05, 0.005]]);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].2, "First");
+        assert_eq!(spans[1].2, "Second");
+        assert!((spans[0].0 - 1.0 / 6.0).abs() < 1e-10);
+        assert!((spans[0].1 - 1.0 / 3.0).abs() < 1e-10);
+        for y in [0.0, 0.01, -0.001] {
+            assert!(parks.spans(&[[-0.01, y], [0.05, y]]).is_empty());
+        }
+        assert!(Parks::default().spans(&[[-0.01, 0.005], [0.05, 0.005]]).is_empty());
+    }
+    #[test]
+    fn holes_reverse_travel_and_antimeridian() {
+        let mut p = square("Park", 0.0);
+        p.holes
+            .push(vec![[0.003, 0.003], [0.007, 0.003], [0.007, 0.007], [0.003, 0.007], [0.003, 0.003]]);
+        let parks = Parks::new(vec![p]);
+        let spans = parks.spans(&[[0.01, 0.005], [0.0, 0.005]]);
+        assert_eq!(spans.len(), 2);
+        assert!((spans[0].1 - 0.3).abs() < 1e-10);
+        assert!((spans[1].0 - 0.7).abs() < 1e-10);
+        let parks = Parks::new(vec![square("Seam", 179.995)]);
+        assert_eq!(parks.spans(&[[179.99, 0.005], [-179.99, 0.005]]).len(), 1);
+        assert!(parks.spans(&[[-0.01, 0.005], [0.01, 0.005]]).is_empty());
+    }
+}

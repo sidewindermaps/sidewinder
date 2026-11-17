@@ -1,0 +1,393 @@
+//! A profile's weights on the junction hierarchy as stored (#87, milestone
+//! 2; long-trips.md 2.3): every arc's two weights as u16, rounded down, in
+//! a file of their own beside the map, stamped with the map, the hierarchy
+//! and the profile.
+//!
+//! The hierarchy knows no prices: a weights file is any cost function's,
+//! keyed by the hash of what it was customized for (`Profile::key`), so a
+//! built-in, a custom profile, a modifier or a mode made later each get one
+//! the same way.
+
+use super::customize::{self, direction_weights};
+use super::{Down, Hierarchy, Junctions};
+use crate::cost::{INF, Metric, Params};
+use crate::graph::Graph;
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// A weights file: `up`, `down` (u16 an arc, in the hierarchy's arc order)
+/// and a meta JSON, as named sections (`sections.rs`).
+pub const MAGIC: &[u8; 8] = b"BYWAYW01";
+/// Bump when a section changes shape or the encoding changes.
+pub const FORMAT: u32 = 1;
+
+/// The code for no way at all.
+pub const NO_WAY: u16 = 0xFFFF;
+/// The highest finite code: what a weight too great to store is kept as
+/// (still a lower bound), about 4.29 G cost units.
+pub const MAX: u16 = 0xFFFE;
+/// Codes below this are steps of 2^-10 from 0; from it on, an exponent of
+/// 1-31 in the top five bits over an 11-bit mantissa.
+const NORMAL: u16 = 2048;
+
+/// A weight as stored, rounded down; and whether it was too great to
+/// store (`MAX` then). Below 2 cost units, steps of 2^-10; from 2 to about
+/// 2^32, the next lower of 2048 steps a doubling (under 2^-11 of the value
+/// lost). Never negative or NaN.
+#[inline]
+pub fn encode(v: f64) -> (u16, bool) {
+    assert!(v >= 0.0, "a weight of {v}");
+    if v == f64::INFINITY {
+        return (NO_WAY, false);
+    }
+    if v < 2.0 {
+        // Exact in f64, and under 2048.
+        return ((v * 1024.0).floor() as u16, false);
+    }
+    let bits = v.to_bits();
+    let exponent = ((bits >> 52) & 0x7FF) as i64 - 1023;
+    if exponent > 31 {
+        return (MAX, true);
+    }
+    // The mantissa's top 11 bits: dropping the rest rounds down.
+    let code = ((exponent as u16) << 11) | ((bits >> 41) & 0x7FF) as u16;
+    if code == NO_WAY { (MAX, true) } else { (code, false) }
+}
+
+/// What a stored code stands for: exactly an f32.
+#[inline]
+pub fn decode(c: u16) -> f32 {
+    if c == NO_WAY {
+        INF
+    } else if c < NORMAL {
+        f32::from(c) * (1.0 / 1024.0)
+    } else {
+        // An f32 with the code's exponent (bits 11-15) and mantissa (0-10).
+        f32::from_bits((u32::from(c) << 12) + (127 << 23))
+    }
+}
+
+/// The most a stored code can be under what it stands for: the step from
+/// it to the next code.
+pub fn step(c: u16) -> f64 {
+    if c < NORMAL { 1.0 / 1024.0 } else { 2f64.powi(i32::from(c >> 11) - 11) }
+}
+
+/// What rounding to u16 counted, over every arc's two directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Counts {
+    /// Directions with no way at all.
+    pub none: u64,
+    /// Directions whose weight was too great to store, kept as `MAX`.
+    pub saturated: u64,
+}
+
+/// Every arc's `[up, down]` from `customize::exact`, rounded down to u16.
+pub fn encode_all(w: &[[f64; 2]]) -> (Vec<u16>, Vec<u16>, Counts) {
+    // The codes, then the counts in a second pass: no wider scratch beside
+    // the f64 weights (an eighth of North America's arcs' bytes again).
+    let one = |i: usize| {
+        let codes: Vec<u16> = w.par_iter().map(|a| encode(a[i]).0).collect();
+        let counts = Counts {
+            none: codes.par_iter().filter(|&&c| c == NO_WAY).count() as u64,
+            saturated: w.par_iter().filter(|a| encode(a[i]).1).count() as u64,
+        };
+        (codes, counts)
+    };
+    let ((up, a), (down, b)) = rayon::join(|| one(0), || one(1));
+    (
+        up,
+        down,
+        Counts {
+            none: a.none + b.none,
+            saturated: a.saturated + b.saturated,
+        },
+    )
+}
+
+/// One direction of every arc's weights.
+pub enum ArcWeights {
+    /// Rounded down to f32: tests and measurements.
+    F32(Vec<f32>),
+    /// As stored (`encode`), in memory or mapped from a weights file.
+    U16(Cow<'static, [u16]>),
+}
+
+impl ArcWeights {
+    #[inline]
+    pub fn get(&self, i: usize) -> f32 {
+        match self {
+            ArcWeights::F32(w) => w[i],
+            ArcWeights::U16(w) => decode(w[i]),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            ArcWeights::F32(w) => w.len(),
+            ArcWeights::U16(w) => w.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn bytes(&self) -> usize {
+        match self {
+            ArcWeights::F32(w) => w.len() * 4,
+            ArcWeights::U16(w) => w.len() * 2,
+        }
+    }
+}
+
+/// What a weights file is customized for: a profile's lower-bound metric
+/// (long-trips.md 2.3, step 1).
+#[derive(Clone, Debug)]
+pub struct Profile {
+    /// The built-in's name, for people; the key doesn't hold it.
+    pub name: String,
+    /// The profile's parameters with the search's own settings and walking
+    /// sides left out, which never change a stretch's or a turn's weight.
+    pub params: Params,
+    /// Each direction carries the least turn out of its far end (by bike,
+    /// with no turn priced below nothing).
+    pub least_turn: bool,
+    /// Private streets and gates open everywhere (#92): a request that
+    /// opens its own ends can't find a way the estimate calls dearer.
+    pub opened: bool,
+}
+
+impl Profile {
+    /// `p`'s lower-bound profile on `g`, called `name`.
+    pub fn of(g: &Graph, name: &str, p: &Params) -> Profile {
+        let params = Params {
+            // Search settings, not weights (as `landmarks`' key has them).
+            long_leg_m: 25_000.0,
+            long_leg_weight: 1.0,
+            tile_leg_weight: 1.0,
+            detour_cap: 0.0,
+            detour_extra_m: 0.0,
+            // The potential is unsided: sides only ever raise a walk's cost.
+            sides: false,
+            absent_side_factor: 1.0,
+            ..p.clone()
+        };
+        let car = params.is_car();
+        Profile {
+            name: name.to_string(),
+            least_turn: !params.foot && !car && params.nonnegative_turns(),
+            opened: g.rider_ends && !car,
+            params,
+        }
+    }
+
+    /// The metric customized: lazy, opened where the map has the facts.
+    pub fn metric<'g>(&self, g: &'g Graph) -> Metric<'g> {
+        let m = Metric::lazy(g, self.params.clone());
+        if self.opened {
+            m.with_rider_view(crate::rider_ends::View::everywhere())
+        } else {
+            m
+        }
+    }
+
+    /// What the weights are a function of, besides the map and hierarchy.
+    pub fn key(&self) -> Value {
+        json!({"params": self.params, "least_turn": self.least_turn, "opened": self.opened})
+    }
+
+    /// The key's FNV-1a hash, 16 hex digits: the weights file's name.
+    pub fn key_hash(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in self.key().to_string().bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+}
+
+/// Where a profile's weights go: beside the hierarchy's file, as
+/// `<hierarchy>.<key hash>` (`<graph>.hier.<key hash>` beside a graph).
+pub fn path_for(hierarchy: &Path, profile: &Profile) -> PathBuf {
+    let mut p = hierarchy.as_os_str().to_owned();
+    p.push(format!(".{}", profile.key_hash()));
+    PathBuf::from(p)
+}
+
+/// What a weights file is checked against when it's read: the map (its
+/// build, weights version, areas and facility facts, as landmarks are) and
+/// the hierarchy's id.
+pub fn stamp_of(g: &Graph, hierarchy_id: &str) -> Value {
+    json!({"map": crate::landmarks::stamp_of(g), "hierarchy": hierarchy_id})
+}
+
+/// A profile customized: its weights as stored, and what it took.
+pub struct Customized {
+    pub up: Vec<u16>,
+    pub down: Vec<u16>,
+    pub counts: Counts,
+    /// Seconds: each direction's weight, the triangles, the rounding.
+    pub seconds: [f64; 3],
+}
+
+/// Customizes `profile` on `h` (with its downward lists) in the current
+/// rayon pool, and rounds down to u16.
+pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile) -> Customized {
+    customize_until(g, h, down, profile, &|| false).expect("never stopped")
+}
+
+/// `customize`, asking `stop` before each level of the triangles: None once
+/// it says stop (the server's customizer, #87 milestone 6).
+pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    let t = Instant::now();
+    let w = direction_weights(&profile.metric(g), profile.least_turn);
+    let weights_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let exact = customize::exact_until(h, down, &Junctions::of(g), &w, customize::HEAVY_TRIANGLES, stop)?;
+    drop(w);
+    let triangles_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let (up, down, counts) = encode_all(&exact);
+    drop(exact);
+    Some(Customized {
+        up,
+        down,
+        counts,
+        seconds: [weights_s, triangles_s, t.elapsed().as_secs_f64()],
+    })
+}
+
+/// Writes a weights file; returns its size in bytes. `meta` gains the
+/// format, the profile and its key, the stamp and the counts.
+pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &Customized, meta: &Value) -> Result<u64> {
+    ensure!(c.up.len() == c.down.len(), "up and down of different lengths");
+    let mut meta = meta.clone();
+    meta["format"] = FORMAT.into();
+    meta["profile"] = profile.name.clone().into();
+    meta["key"] = profile.key();
+    meta["key_hash"] = profile.key_hash().into();
+    meta["stamp"] = stamp_of(g, hierarchy_id);
+    // The private-street rule customized under (#92), for `rider_ends::rule`.
+    meta["rider_ends"] = if profile.opened {
+        json!({"rules": crate::rider_ends::RULES})
+    } else {
+        Value::Null
+    };
+    meta["encoding"] = "u16 rounded down: steps of 2^-10 below 2, then 5-bit exponent over 11-bit mantissa; 65535 no way".into();
+    meta["arcs"] = c.up.len().into();
+    meta["counts"] = serde_json::to_value(c.counts)?;
+    let meta = serde_json::to_vec(&meta)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".partial");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let mut w = crate::sections::Writer::new(&tmp, MAGIC, 3)?;
+    w.write("up", bytemuck::cast_slice(&c.up))?;
+    w.write("down", bytemuck::cast_slice(&c.down))?;
+    w.write("meta", &meta)?;
+    let size = w.finish()?;
+    std::fs::rename(&tmp, path).with_context(|| format!("moving {} into place", path.display()))?;
+    Ok(size)
+}
+
+/// A weights file, mapped.
+pub struct Loaded {
+    pub up: ArcWeights,
+    pub down: ArcWeights,
+    pub meta: Value,
+    /// The mapping `up` and `down` borrow: keep it as long as them
+    /// (`Potentials::mapping`). Dropped last, it unmaps the file.
+    pub mapping: std::sync::Arc<memmap2::Mmap>,
+}
+
+/// Reads a weights file made for `g` and the hierarchy with id
+/// `hierarchy_id` and `arcs` arcs, mapped in place; refuses one of another
+/// format, map or hierarchy, with the reason. A file made under older
+/// weights is never used as a looser bound: a stale one can overestimate.
+pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, arcs: usize) -> Result<Loaded> {
+    let (mapping, secs) = crate::sections::read_mapped(path, MAGIC)?;
+    let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
+    if meta["format"] != FORMAT {
+        bail!("{} is weights format {}, not {FORMAT}", path.display(), meta["format"]);
+    }
+    if meta["stamp"] != stamp_of(g, hierarchy_id) {
+        bail!(
+            "{} was customized for another map or hierarchy; run `sidewinder hierarchy --customize` again",
+            path.display()
+        );
+    }
+    let get = |n: &str| -> Result<&'static [u16]> {
+        let b = secs.get(n).with_context(|| format!("{} has no {n}", path.display()))?;
+        bytemuck::try_cast_slice(b).map_err(|e| anyhow::anyhow!("{n}: {e}"))
+    };
+    let (up, down) = (get("up")?, get("down")?);
+    let a = arcs;
+    ensure!(
+        up.len() == a && down.len() == a && meta["arcs"] == a,
+        "{}: weights of the wrong sizes",
+        path.display()
+    );
+    Ok(Loaded {
+        up: ArcWeights::U16(Cow::Borrowed(up)),
+        down: ArcWeights::U16(Cow::Borrowed(down)),
+        meta,
+        mapping,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every code stands for a value no greater than what it was made from
+    /// and within its step; codes rise with values; the ends hold.
+    #[test]
+    fn u16_rounds_down_within_a_step() {
+        let mut values = vec![
+            0.0,
+            1e-9,
+            0.25,
+            1.0 / 1024.0,
+            1.999,
+            2.0,
+            2.0005,
+            3.7,
+            1000.0,
+            65_535.9,
+            1e6,
+            3.3e7,
+            4.0e9,
+            4.29e9,
+        ];
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Log-uniform from 2^-12 to 2^32.
+            values.push(2f64.powf((x >> 11) as f64 / (1u64 << 53) as f64 * 44.0 - 12.0));
+        }
+        let mut last = (0.0f64, 0u16);
+        values.sort_by(f64::total_cmp);
+        for v in values {
+            let (c, saturated) = encode(v);
+            let d = f64::from(decode(c));
+            assert!(!saturated && c != NO_WAY, "{v}");
+            assert!(d <= v && v - d < step(c), "{v}: {c} stands for {d}");
+            assert!(c >= last.1, "{v} after {}", last.0);
+            last = (v, c);
+            // The code for exactly what a code stands for is that code.
+            assert_eq!(encode(d).0, c, "{v}");
+        }
+        assert_eq!(encode(f64::INFINITY), (NO_WAY, false));
+        assert_eq!(decode(NO_WAY), INF);
+        assert_eq!(encode(1e10), (MAX, true));
+        assert_eq!(encode(f64::from(decode(MAX)) * 1.0001), (MAX, false));
+        assert_eq!(encode(f64::from(decode(MAX)) * 1.001), (MAX, true));
+        assert!(f64::from(decode(MAX)) > 4.2e9);
+        assert_eq!(decode(0), 0.0);
+        assert_eq!(decode(2048), 2.0);
+    }
+}

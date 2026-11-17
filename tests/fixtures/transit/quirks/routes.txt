@@ -1,0 +1,5 @@
+route_id,agency_id,route_short_name,route_long_name,route_type,route_color,route_text_color
+R1,Q,1,Grand,3,,
+R2,Q,,Quirk Line,2,336699,FFFFFF
+R3,INT,INT,International,3,,
+R4,Q,F,Frequent,3,,

@@ -1,0 +1,46 @@
+<osm version="0.6" generator="byway fixture">
+  <node id="1" version="1" lon="-90.002" lat="38" />
+  <node id="2" version="1" lon="-90.001" lat="38" />
+  <node id="3" version="1" lon="-90" lat="38.0006" />
+  <node id="4" version="1" lon="-89.999" lat="38.0012" />
+  <node id="5" version="1" lon="-90.001" lat="37.999" />
+  <node id="10" version="1" lon="-90.0012" lat="37.9998" />
+  <node id="11" version="1" lon="-89.9998" lat="37.9998" />
+  <node id="12" version="1" lon="-89.9998" lat="38.0008" />
+  <node id="13" version="1" lon="-90.0012" lat="38.0008" />
+  <way id="100" version="1">
+    <nd ref="1" />
+    <nd ref="2" />
+    <tag k="highway" v="cycleway" />
+    <tag k="name" v="Approach" />
+  </way>
+  <way id="101" version="1">
+    <nd ref="2" />
+    <nd ref="3" />
+    <tag k="highway" v="cycleway" />
+    <tag k="bridge" v="yes" />
+    <tag k="layer" v="1" />
+  </way>
+  <way id="102" version="1">
+    <nd ref="3" />
+    <nd ref="4" />
+    <tag k="highway" v="cycleway" />
+    <tag k="name" v="Exit" />
+  </way>
+  <way id="103" version="1">
+    <nd ref="2" />
+    <nd ref="5" />
+    <tag k="highway" v="cycleway" />
+    <tag k="name" v="Through Path" />
+  </way>
+  <way id="200" version="1">
+    <nd ref="10" />
+    <nd ref="11" />
+    <nd ref="12" />
+    <nd ref="13" />
+    <nd ref="10" />
+    <tag k="man_made" v="bridge" />
+    <tag k="name" v="Test International Bridge" />
+    <tag k="layer" v="1" />
+  </way>
+</osm>

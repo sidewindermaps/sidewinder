@@ -1,0 +1,392 @@
+//! Share bikes on the way to and from the rides (`POST /v1/journey` with
+//! transit and share): the docks a rider walks to, rides from and walks on
+//! from, merged into the transit planner's access and egress.
+
+use super::ways::{Ends, TransitSharePath};
+use super::*;
+
+fn retain_faster(paths: &mut HashMap<u32, TransitSharePath>, walking: &[(u32, u32)]) {
+    for &(stop, seconds) in walking {
+        if paths.get(&stop).is_some_and(|p| seconds <= p.seconds.round() as u32) {
+            paths.remove(&stop);
+        }
+    }
+}
+
+pub(crate) struct TransitShareEnds {
+    pub(crate) settled: usize,
+    there: HashMap<u32, TransitSharePath>,
+    back: HashMap<u32, TransitSharePath>,
+    credits: Vec<Value>,
+    systems: Vec<String>,
+    pickups: usize,
+    dropoffs: usize,
+}
+impl TransitShareEnds {
+    pub(crate) fn merge(&self, ends: &mut Ends, forward: bool, buffer: f64) {
+        for (&stop, path) in if forward { &self.there } else { &self.back } {
+            let seconds = (path.seconds + buffer).round() as u32;
+            if let Some(old) = ends.stops.iter_mut().find(|s| s.0 == stop) {
+                if old.1 <= seconds {
+                    continue;
+                }
+                old.1 = seconds;
+            } else {
+                ends.stops.push((stop, seconds));
+            }
+            ends.links.insert(stop, path.link);
+            ends.shares.insert(stop, path.clone());
+        }
+    }
+    pub(crate) fn finish(&self, options: &[Value], credits: &mut Vec<Value>, engine: &mut Value, ms: f64) {
+        let used: HashSet<_> = options
+            .iter()
+            .flat_map(|o| o["legs"].as_array().into_iter().flatten())
+            .filter_map(|l| l["vehicle"]["system"].as_str())
+            .collect();
+        for c in &self.credits {
+            if used.contains(c["source"].as_str().unwrap().strip_prefix("share:").unwrap()) {
+                credits.push(c.clone());
+            }
+        }
+        for c in sidewinder_core::credit::ELEVATION.as_array().unwrap() {
+            if !credits.iter().any(|old| old["source"] == c["source"]) {
+                credits.push(c.clone());
+            }
+        }
+        engine["share"] = json!({"systems":self.systems,"pickups":self.pickups,"dropoffs":self.dropoffs,"treesMs":ms,"legsMs":engine["transit"]["legsMs"]});
+    }
+}
+
+impl App {
+    pub(crate) fn transit_share_ends<const PUBLIC: bool>(
+        &self,
+        map: &crate::Map,
+        tr: &crate::transit::Transit,
+        body: &Body,
+        control: &SearchControl,
+    ) -> Result<TransitShareEnds, Problem> {
+        use sidewinder_transit::link;
+        if body.docks.empty.len() > 500 || body.docks.full.len() > 500 {
+            return Err(Problem::bad("Docks empty and full each allow at most 500 ids."));
+        }
+        let planned = body.share_bike.as_deref().unwrap_or("classic");
+        if !matches!(planned, "classic" | "electric") {
+            return Err(Problem::bad("ShareBike is classic or electric."));
+        }
+        if body.bike_speed.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+            return Err(Problem::bad("BikeSpeed must be positive metres per second."));
+        }
+        let walk_pace = crate::transit::pace(false, body.speed);
+        let avoid: crate::avoid::Avoid = if body.avoid.is_null() {
+            Default::default()
+        } else {
+            serde_json::from_value(body.avoid.clone()).map_err(|e| Problem::bad(e.to_string()))?
+        };
+        let mut foot = body.walk().params.clone();
+        if let Some(sides) = body.sides {
+            foot.sides = sides;
+        }
+        let fm = avoid.resolve(map, &foot).metric;
+        let bm = avoid.resolve(map, &body.bike().params).metric;
+        let snapshot = self
+            .share
+            .as_ref()
+            .and_then(|s| s.snapshot(self.maps.iter().position(|m| std::ptr::eq(m, map)).unwrap()))
+            .ok_or_else(no_share)?;
+        let systems: Vec<_> = snapshot
+            .file
+            .systems
+            .iter()
+            .filter(|s| (!PUBLIC || s.clients == Clients::Public) && s.offers.iter().any(|o| o == planned))
+            .collect();
+        if systems.is_empty() {
+            return Err(no_share());
+        }
+        let empty: HashSet<_> = body.docks.empty.iter().collect();
+        let full: HashSet<_> = body.docks.full.iter().collect();
+        let of = map.opened(&fm);
+        let ob = map.opened(&bm);
+        let mut placed = HashMap::new();
+        let mut result = TransitShareEnds {
+            settled: 0,
+            there: HashMap::new(),
+            back: HashMap::new(),
+            credits: Vec::new(),
+            systems: Vec::new(),
+            pickups: 0,
+            dropoffs: 0,
+        };
+        for forward in [true, false] {
+            let at = point(if forward { &body.from } else { &body.to })?;
+            let src = map.snap_point(&fm, at)?;
+            let mut walk = Tree::new(map.g);
+            walk.control = control.shared(LEG_WORK);
+            let bound = (600.0 * walk_pace / (5.0 / 3.6)) as f32;
+            if forward {
+                walk.forward_within(map.g, &fm, &src, bound, crate::isochrone::WIDEN_UNTIL);
+            } else {
+                walk.backward_within(map.g, &fm, &src, bound, crate::isochrone::WIDEN_UNTIL);
+            }
+            walk.result().map_err(stopped)?;
+            result.settled += walk.settled;
+            let mut candidates = Vec::new();
+            for (si, s) in systems.iter().enumerate() {
+                let mut seeds = Vec::new();
+                for (di, d) in s.docks.iter().enumerate() {
+                    if (if forward { &empty } else { &full }).contains(&d.id) {
+                        continue;
+                    }
+                    if !near_walk(d.at, src.point, 600.0, walk_pace) {
+                        continue;
+                    }
+                    let Some(f) = map.snapper.snap(map.g, of.as_ref().unwrap_or(&fm), d.at, 100.0) else {
+                        continue;
+                    };
+                    let got = if forward {
+                        walk.to_point(map.g, &fm, &f)
+                    } else {
+                        walk.from_point(map.g, &fm, &f)
+                    };
+                    if let Some((_, _, secs)) = got {
+                        let secs = f64::from(secs) * (5.0 / 3.6) / walk_pace;
+                        if secs <= 600.0 {
+                            let b = placed
+                                .entry((si, di))
+                                .or_insert_with(|| map.snapper.snap(map.g, ob.as_ref().unwrap_or(&bm), d.at, 100.0));
+                            if b.is_some() {
+                                seeds.push((di, secs));
+                            }
+                        }
+                    }
+                }
+                seeds.sort_by(|a, b| a.1.total_cmp(&b.1));
+                seeds.truncate(64);
+                if !seeds.is_empty() {
+                    candidates.push((si, seeds));
+                }
+            }
+            candidates.sort_by(|a, b| a.1[0].1.total_cmp(&b.1[0].1));
+            candidates.truncate(2);
+            // Split the per-end budget fairly between the (at most two) systems.
+            let dock_limit = 64 / candidates.len().max(1);
+            for (si, initial) in candidates {
+                let s = systems[si];
+                let bike_pace = s.bike_pace(planned, body.bike_speed);
+                let scale = bike_pace / 5.0;
+                if !result.systems.contains(&s.id) {
+                    result.systems.push(s.id.clone());
+                    result.credits.push(s.credit());
+                }
+                if forward {
+                    result.pickups += initial.len();
+                } else {
+                    result.dropoffs += initial.len();
+                }
+                let overhead = f64::from(s.unlock + s.dock_time);
+                let seeds: Vec<_> = initial
+                    .iter()
+                    .map(|&(di, secs)| Seed {
+                        snap: placed[&(si, di)].unwrap(),
+                        cost: ((secs + overhead) * scale) as f32,
+                        seconds: ((secs + overhead) * scale) as f32,
+                        label: di as u32,
+                    })
+                    .collect();
+                let mut ride = SeedTree::new(map.g);
+                ride.control = control.shared(LEG_WORK);
+                let bound = ((600.0 + overhead + 1200.0) * scale) as f32;
+                if forward {
+                    ride.forward_seeds(map.g, &bm, &seeds, bound, crate::isochrone::WIDEN_UNTIL, None);
+                } else {
+                    ride.backward_seeds(map.g, &bm, &seeds, bound, crate::isochrone::WIDEN_UNTIL);
+                }
+                result.settled += ride.settled;
+                if let Err(reason) = ride.result() {
+                    control.request_result().map_err(stopped)?;
+                    if reason != SearchStopped::Exhausted {
+                        return Err(stopped(reason));
+                    }
+                    // Reverse trees do not expose a finality frontier. Walking
+                    // remains available if this bounded share search cannot finish.
+                    if !forward {
+                        continue;
+                    }
+                }
+                let mut reached = Vec::new();
+                for (di, d) in s.docks.iter().enumerate() {
+                    if (if forward { &full } else { &empty }).contains(&d.id) {
+                        continue;
+                    }
+                    // A ride can extend beyond the endpoint's walking radius.
+                    // Use a conservative 30 km/h nominal bike bound (including ferries).
+                    if haversine(src.point, d.at) > 600.0 * walk_pace * 3.0 + 1200.0 * bike_pace * (30.0 / 18.0) + 200.0 {
+                        continue;
+                    }
+                    let Some(b) = *placed
+                        .entry((si, di))
+                        .or_insert_with(|| map.snapper.snap(map.g, ob.as_ref().unwrap_or(&bm), d.at, 100.0))
+                    else {
+                        continue;
+                    };
+                    if ride.result().is_err() && !ride.point_is_final(map.g, &bm, &b) {
+                        continue;
+                    }
+                    let got = if forward {
+                        ride.to_point_labelled(map.g, &bm, &b)
+                    } else {
+                        ride.from_point_labelled(map.g, &bm, &b)
+                    };
+                    let Some(((_, _, secs), label)) = got else {
+                        continue;
+                    };
+                    let other = label as usize;
+                    let elapsed = f64::from(secs) / scale;
+                    let start = initial.iter().find(|x| x.0 == other).unwrap().1;
+                    if other == di || elapsed - start - overhead > 1200.0 {
+                        continue;
+                    }
+                    // Estimate the final walk before spending one of the bounded
+                    // street trees. Only linked stops can supply a usable chain;
+                    // the selected docks still need an actual five-minute walk.
+                    let stop_walk = tr
+                        .near(d.at, 300.0 * walk_pace * 3.0 + 200.0)
+                        .into_iter()
+                        .filter(|(stop, _)| tr.tt.stop_links(*stop, false).next().is_some())
+                        .map(|(_, metres)| metres / walk_pace)
+                        .min_by(f64::total_cmp);
+                    if let Some(stop_walk) = stop_walk {
+                        reached.push((di, other, elapsed, elapsed + stop_walk));
+                    }
+                }
+                // Rank the whole estimated chain, with a stable dock-index tie.
+                reached.sort_by(|a, b| a.3.total_cmp(&b.3).then(a.0.cmp(&b.0)));
+                reached.truncate(dock_limit);
+                for (di, other, elapsed, _) in reached {
+                    let d = &s.docks[di];
+                    let ends = self.transit_ends(map, tr, &fm, d.at, forward, 300.0, walk_pace, 5.0 / 3.6, 0.0, &control.shared(LEG_WORK))?;
+                    result.settled += ends.settled;
+                    let paths = if forward { &mut result.there } else { &mut result.back };
+                    for (stop, seconds) in ends.stops {
+                        let Some(&l) = ends.links.get(&stop) else {
+                            continue;
+                        };
+                        let total = elapsed + f64::from(seconds);
+                        if paths.get(&stop).is_some_and(|old| old.seconds <= total) {
+                            continue;
+                        }
+                        let (f, t) = if forward { (&s.docks[other], d) } else { (d, &s.docks[other]) };
+                        let street = link::snap_of(map.g, &l).point;
+                        paths.insert(stop, TransitSharePath {
+                            points: if forward { [at, f.at, t.at, street] } else { [street, f.at, t.at, at] },
+                            names: [if forward { "Start".into() } else { tr.tt.str(tr.tt.stops[stop as usize].name).into() }, f.name.clone(), t.name.clone(), if forward { tr.tt.str(tr.tt.stops[stop as usize].name).into() } else { "Finish".into() }],
+                            ride: json!({"vehicle":{"shared":true,"system":s.id,"name":s.name,"type":"bike","planned":planned,"offers":s.offers},"from":{"dock":dock(s,f)},"to":{"dock":dock(s,t)},"unlock":s.unlock,"dockTime":s.dock_time,"alternatives":{"from":[],"to":[]}}),
+                            seconds: total, link: l, forward, bike_pace,
+                        });
+                    }
+                }
+            }
+        }
+        // The ordinary transit pass can stop at 20 minutes. Compare against
+        // walking out to the longest surviving chain, independently of that pass.
+        for forward in [true, false] {
+            let paths = if forward { &mut result.there } else { &mut result.back };
+            let longest = paths.values().map(|p| p.seconds).fold(0.0, f64::max);
+            if longest > 0.0 {
+                let at = point(if forward { &body.from } else { &body.to })?;
+                let walking = self.transit_ends(map, tr, &fm, at, forward, longest.ceil(), walk_pace, 5.0 / 3.6, 0.0, control)?;
+                result.settled += walking.settled;
+                retain_faster(paths, &walking.stops);
+            }
+        }
+        if result.systems.is_empty() {
+            return Err(no_share());
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn transit_share_way(&self, body: &crate::transit::TransitBody, path: &TransitSharePath, control: &SearchControl) -> Option<Way> {
+        let prefs = StreetPreferences {
+            sides: body.sides,
+            avoid: &body.avoid,
+        };
+        let bike_prefs = StreetPreferences { sides: None, ..prefs };
+        let walk_street = body.street();
+        let bike_street = body.bike.as_ref().unwrap_or(walk_street);
+        let mut legs = Vec::new();
+        let mut seconds = 0.0;
+        for i in 0..3 {
+            let bike = i == 1;
+            let mut way = self.transit_way(
+                if bike { &bike_prefs } else { &prefs },
+                if bike { bike_street } else { walk_street },
+                path.points[i],
+                path.points[i + 1],
+                (&path.names[i], &path.names[i + 1]),
+                if bike { "bike" } else { "walk" },
+                if bike { path.bike_pace } else { crate::transit::pace(false, body.speed) },
+                if bike { 5.0 } else { 5.0 / 3.6 },
+                control,
+            )?;
+            let bound = if bike {
+                1200.0
+            } else if (i == 2) == path.forward {
+                300.0
+            } else {
+                600.0
+            };
+            if way.seconds > bound {
+                return None;
+            }
+            if bike {
+                for field in ["vehicle", "unlock", "dockTime", "alternatives"] {
+                    way.leg[field] = path.ride[field].clone();
+                }
+                for end in ["from", "to"] {
+                    way.leg[end]["dock"] = path.ride[end]["dock"].clone();
+                }
+                way.seconds += path.ride["unlock"].as_f64()? + path.ride["dockTime"].as_f64()?;
+                way.leg["duration"] = json!(way.seconds.round());
+            }
+            seconds += way.seconds;
+            legs.push(way.leg);
+        }
+        Some(Way {
+            leg: json!(legs),
+            seconds,
+            cost: seconds,
+        })
+    }
+}
+
+#[cfg(test)]
+mod dominance_tests {
+    use super::*;
+
+    #[test]
+    fn walking_beyond_first_transit_limit_still_beats_share() {
+        for forward in [true, false] {
+            let path = TransitSharePath {
+                points: [[0.0; 2]; 4],
+                names: Default::default(),
+                ride: Value::Null,
+                seconds: 1477.0,
+                link: Default::default(),
+                forward,
+                bike_pace: 4.0,
+            };
+            let mut paths = HashMap::from([(7, path)]);
+            // The 20-minute transit pass has no entry for this stop.
+            retain_faster(&mut paths, &[]);
+            assert!(paths.contains_key(&7));
+            retain_faster(&mut paths, &[(7, 1282)]);
+            assert!(paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn geographic_walk_bound_includes_ferries_and_snap_offset() {
+        assert!(near_walk([0.0, 0.0], [0.03, 0.0], 600.0, 2.0));
+        assert!(!near_walk([0.0, 0.0], [0.04, 0.0], 600.0, 2.0));
+    }
+}
