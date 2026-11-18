@@ -60,7 +60,7 @@ impl Metric<'_> {
                 "byway-calm" => calm_streets(g, de, self.protected(de)),
                 "gh-direct" => direct_streets(g, de),
                 "gh-fun" => explore_streets(g, de),
-                "local-walk" => walk_calm_streets(g, de),
+                "local-walk" => walk_calm_streets(g, de, p.quiet_unmarked_crossings),
                 _ => 1.0,
             }),
             "settings_ns": time(dirs, |de| modifier_factors(g, de, p, self.protected(de), if p.foot { None } else { g.facility(de) })),

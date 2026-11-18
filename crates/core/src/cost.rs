@@ -51,6 +51,10 @@ pub const INF: f32 = f32::INFINITY;
 /// the date line on existing maps. Continental stretch-only sets still
 /// bound; older turn-aware tiles on seam-spanning maps must be recalculated.
 /// Rebuilt maps also store corrected bearings and elevation/area samples.
+/// Not bumped for 1.4.1's sidewalks: Chill's and Explore's lower weights sit
+/// behind new fields (`sidewalk_factor`, `quiet_unmarked_crossings`) left out
+/// of every other model's JSON, so no stored set, tile or weights file is
+/// read as theirs, and every other model's keys stay as they were.
 pub const WEIGHTS_VERSION: u32 = 11;
 
 /// Parameters whose names in the model's JSON are older than their fields'
@@ -232,6 +236,19 @@ pub struct Params {
     /// model rides apart from the road). 1 is off and left out of the JSON.
     #[serde(skip_serializing_if = "is_one")]
     pub fast_road_factor: f32,
+    /// On foot: a multiplier on a sidewalk's priority (a way tagged
+    /// `footway=sidewalk`, not its crossings), so a walk takes a sidewalk
+    /// mapped beside a street rather than the street's roadway. 1, as in
+    /// GraphHopper's models, is off and left out of the JSON, so stored
+    /// keys stay as they were.
+    #[serde(skip_serializing_if = "is_one")]
+    pub sidewalk_factor: f32,
+    /// On foot, under the first client's walking rules ("local-walk",
+    /// "explore-walk"): a crosswalk tagged unmarked over a quiet street keeps
+    /// its priority, as an unmarked crossing node there already does, rather
+    /// than the rules' 0.4. Off (GraphHopper's models) is left out of the JSON.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_unmarked_crossings: bool,
     /// A custom profile (v2's preferences, or blank), not a built-in: the
     /// server keeps its metric in a bounded cache rather than for good.
     /// Never in the model's JSON, so never in a key.
@@ -344,6 +361,8 @@ impl Default for Params {
             places_vibrant: false,
             class_dials: [1.0; CLASS_DIALS],
             fast_road_factor: 1.0,
+            sidewalk_factor: 1.0,
+            quiet_unmarked_crossings: false,
             custom: false,
         }
     }
@@ -619,10 +638,15 @@ impl Params {
             // moderate one (Metric::walk_crossing); no other turn costs.
             // A busy street on a vibrant block costs a little too (×0.8, #36):
             // fewer walks run beside one, and South Grand's still do.
+            //
+            // Chill and Explore take a sidewalk mapped beside a quiet street
+            // over its roadway: an unmarked crosswalk over a quiet street
+            // costs nothing extra, as an unmarked crossing node there
+            // doesn't, and a sidewalk counts 1.1 times its street.
             "walk-chill" => Params {
                 beside_busy_factor: 0.2,
                 vibrant_busy_factor: 0.8,
-                ..with_walk_crossing_costs(Params::builtin("gh-local-walk", None)?, 120.0)
+                ..with_sidewalks(with_walk_crossing_costs(Params::builtin("gh-local-walk", None)?, 120.0))
             },
             "walk-direct" => with_walk_crossing_costs(Params::builtin("gh-direct-walk", None)?, 60.0),
             "walk-explore" => Params {
@@ -636,7 +660,7 @@ impl Params {
                 sight_factor: 4.0,
                 places_vibrant: true,
                 distance_influence: 60.0,
-                ..with_walk_crossing_costs(Params::builtin("gh-explore-walk", None)?, 60.0)
+                ..with_sidewalks(with_walk_crossing_costs(Params::builtin("gh-explore-walk", None)?, 60.0))
             },
             // Blank by bike (#84, design notes section 2): the bike
             // profile's own sense of streets, Direct's detour and turn prices,
@@ -707,7 +731,8 @@ impl Params {
         let o: serde_json::Value = serde_json::from_str(o)?;
         for (k, x) in o.as_object().ok_or_else(|| anyhow::anyhow!("--params must be a JSON object"))? {
             let k = PARAM_ALIASES.iter().find(|(new, _)| new == k).map_or(k.as_str(), |(_, stored)| stored);
-            if v.get(k).is_none() {
+            // Fields left out of the JSON at their defaults can still be set.
+            if v.get(k).is_none() && !["sidewalk_factor", "quiet_unmarked_crossings"].contains(&k) {
                 anyhow::bail!("no parameter called {k}");
             }
             v[k] = x.clone();
@@ -742,6 +767,10 @@ impl Params {
         anyhow::ensure!(
             p.absent_side_factor.is_finite() && p.absent_side_factor >= 1.0,
             "absent_side_factor must be finite and at least 1"
+        );
+        anyhow::ensure!(
+            p.sidewalk_factor.is_finite() && p.sidewalk_factor > 0.0,
+            "sidewalk_factor must be finite and more than 0"
         );
         Ok(p)
     }
@@ -1247,8 +1276,12 @@ fn walk_direct_streets(g: &Graph, de: u32) -> f32 {
 /// end), where that street is moderate or busy. Unlike GraphHopper, the
 /// street's own stretches either side don't get it (walking along a street
 /// with a crosswalk at every corner isn't crossing it), and nor does a quiet
-/// side street's. A crosswalk way tagged unmarked counts too.
-fn walk_route_and_crossing_priority(g: &Graph, de: u32, route: f32, tunnel: f32) -> f32 {
+/// side street's. A crosswalk way tagged unmarked counts too: wherever it
+/// is in GraphHopper's models, and with `quiet_unmarked_crossings` only over
+/// a street with traffic, or one it can't tell (the way doesn't meet a
+/// street at either end), so a sidewalk round the block costs no more than
+/// walking in the quiet street beside it.
+fn walk_route_and_crossing_priority(g: &Graph, de: u32, route: f32, tunnel: f32, quiet_unmarked: bool) -> f32 {
     let wi = g.way_of(de);
     let mut p = 1.0;
     if wi.foot_net != 0 {
@@ -1269,7 +1302,17 @@ fn walk_route_and_crossing_priority(g: &Graph, de: u32, route: f32, tunnel: f32)
     };
     // A signal on this crossing way controls its approach; another arm's
     // signals do not. Keep the node flags intact for those other movements.
-    if !wi.has2(graph::W2_CROSSING_SIGNALS) && (wi.has2(graph::W2_CROSSING_UNMARKED) || (path && (across_traffic(g.tail(de)) || across_traffic(g.head(de))))) {
+    // The most traffic on a street meeting this crosswalk at either end.
+    let crossed = || {
+        [g.tail(de), g.head(de)]
+            .into_iter()
+            .flat_map(|v| g.out_arcs(v).iter().map(|&a| g.way_of(a)))
+            .filter(|w| !w.rc().is_path() && !w.has2(graph::W2_CROSSING))
+            .map(|w| w.level)
+            .max()
+    };
+    let unmarked_way = wi.has2(graph::W2_CROSSING_UNMARKED) && (!quiet_unmarked || crossed().is_none_or(|level| level >= kinds::MODERATE));
+    if !wi.has2(graph::W2_CROSSING_SIGNALS) && (unmarked_way || (path && (across_traffic(g.tail(de)) || across_traffic(g.head(de))))) {
         p *= 0.4;
     }
     p
@@ -1314,18 +1357,18 @@ pub fn sight_priority(area: u8, top: f32) -> f32 {
 }
 
 /// The first client's local_walk.
-fn walk_calm_streets(g: &Graph, de: u32) -> f32 {
+fn walk_calm_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
     let p = match g.way_of(de).rc() {
         RoadClass::Pedestrian | RoadClass::LivingStreet => 1.4,
         RoadClass::Path => 1.2,
         RoadClass::Service => 0.6,
         _ => 1.0,
     };
-    p * walk_route_and_crossing_priority(g, de, 1.3, 0.6)
+    p * walk_route_and_crossing_priority(g, de, 1.3, 0.6, quiet_unmarked)
 }
 
 /// The first client's explore_walk.
-fn walk_explore_streets(g: &Graph, de: u32) -> f32 {
+fn walk_explore_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
     let rc = g.way_of(de).rc();
     let p = match rc {
         RoadClass::Pedestrian | RoadClass::LivingStreet => 1.8,
@@ -1334,7 +1377,7 @@ fn walk_explore_streets(g: &Graph, de: u32) -> f32 {
         RoadClass::Service => 0.5,
         _ => 1.0,
     };
-    p * walk_route_and_crossing_priority(g, de, 1.6, 0.5)
+    p * walk_route_and_crossing_priority(g, de, 1.6, 0.5, quiet_unmarked)
 }
 
 /// The first client's accessible_walk: steps, steep ramps, rough ground and narrow ways.
@@ -1388,6 +1431,23 @@ fn with_walk_crossing_costs(p: Params, busy: f32) -> Params {
         ..p
     }
 }
+
+/// A walking model that prefers a mapped sidewalk to walking in its street:
+/// a sidewalk's priority times `SIDEWALK_FACTOR`, and an unmarked crosswalk
+/// over a quiet street at its own priority (`quiet_unmarked_crossings`).
+fn with_sidewalks(p: Params) -> Params {
+    Params {
+        sidewalk_factor: SIDEWALK_FACTOR,
+        quiet_unmarked_crossings: true,
+        ..p
+    }
+}
+
+/// What Chill and Explore multiply a sidewalk's priority by: enough to
+/// break a tie with walking in the street beside it, and a sidewalk that
+/// goes a few metres further round a corner, without sending a walk
+/// blocks out of its way for one.
+pub const SIDEWALK_FACTOR: f32 = 1.1;
 
 /// The rider's settings, as the first client's models write them (new_rider,
 /// cargo_bike_urban, hilliness, hill_training), and preferAlleys:
@@ -2345,10 +2405,13 @@ impl<'g> Metric<'g> {
         }
         pr *= match p.rules.as_str() {
             "direct-walk" => walk_direct_streets(g, de),
-            "local-walk" => walk_calm_streets(g, de),
-            "explore-walk" => walk_explore_streets(g, de),
+            "local-walk" => walk_calm_streets(g, de, p.quiet_unmarked_crossings),
+            "explore-walk" => walk_explore_streets(g, de, p.quiet_unmarked_crossings),
             _ => 1.0,
         };
+        if wi.has2(graph::W2_SIDEWALK) {
+            pr *= p.sidewalk_factor;
+        }
         pr *= p.class_dials[class_dial_index(wi, false)];
         pr *= walk_area_priority(g, de, p);
         if p.step_free {
@@ -2991,6 +3054,8 @@ fn comparable(p: &Params, with_turns: bool) -> Params {
         class_dials: [1.0; CLASS_DIALS],
         fast_road_factor: 1.0,
         places_vibrant: false,
+        sidewalk_factor: 1.0,
+        quiet_unmarked_crossings: false,
         ..profile_only(p)
     };
     for price in [
@@ -3099,6 +3164,13 @@ fn profile_lowering_parts(s: &Params, t: &Params, with_turns: bool) -> Option<(f
     lp *= street_rise(s, t)? * rise(s.fast_road_factor, t.fast_road_factor)?;
     if s.foot {
         lp *= rise(s.beside_busy_factor, t.beside_busy_factor)?.max(rise(s.vibrant_busy_factor, t.vibrant_busy_factor)?);
+        // A sidewalk's factor, and an unmarked crosswalk over a quiet street
+        // spared the walking rules' 0.4 (each on its own stretches).
+        lp *= rise(s.sidewalk_factor, t.sidewalk_factor)?.max(if t.quiet_unmarked_crossings && !s.quiet_unmarked_crossings {
+            1.0 / 0.4
+        } else {
+            1.0
+        });
     } else {
         // A stretch is ridden in busy, moderate or quiet traffic: one factor
         // at most (a custom profile's; a built-in's takes both, as before v2).
@@ -3347,8 +3419,12 @@ fn min_weight_per_m(p: &Params) -> f32 {
             _ => 1.0,
         };
         let fastest = (5.0_f32 * 1.05 / 3.6 * 1.2 * rules_max).max(15.0 / 3.6 * ferry_bonus);
-        let areas =
-            p.park_factor.max(1.0) * p.vibrant_factor.max(1.0) * p.beside_busy_factor.max(1.0) * p.vibrant_busy_factor.max(1.0) * p.sight_factor.max(1.0);
+        let areas = p.park_factor.max(1.0)
+            * p.vibrant_factor.max(1.0)
+            * p.beside_busy_factor.max(1.0)
+            * p.vibrant_busy_factor.max(1.0)
+            * p.sight_factor.max(1.0)
+            * p.sidewalk_factor.max(1.0);
         return 1.0 / (fastest * areas * modifier_factor_max(p) * class_dial_max(p)) + p.distance_influence / 1000.0;
     }
     let best_bike_priority = 1.5 * 1.4; // BEST, on an international or national route

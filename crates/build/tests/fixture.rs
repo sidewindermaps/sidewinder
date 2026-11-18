@@ -106,10 +106,37 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// 0xda89_bb59_ba16_e6ee, so no weight or turn changed (local benchmarks).
 /// Re-recorded for 1.0.1 (#137): Explore's unlit left across busy traffic
 /// costs 45 s, not 20 (it was 0xecb6_7a45_8916_489d).
+/// Re-recorded for 1.4.1: Chill and Explore prefer a sidewalk beside a
+/// quiet street (`sidewalk_factor`, `quiet_unmarked_crossings`); it was
+/// 0x369a_abf6_7630_cf6d. Their changes sit behind new fields left out of
+/// every other model's JSON, so no stored key or weights version moves.
 #[test]
 fn weights_match_the_recorded_version() {
     use sidewinder_core::cost::WEIGHTS_VERSION;
-    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0x369a_abf6_7630_cf6d));
+    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0x5113_e070_86c8_11b5));
+}
+
+/// On foot, a sidewalk mapped beside a quiet street is walked rather than
+/// the street's roadway (Roger Place and Hartford Street to 3974 Hartford):
+/// its two unmarked crosswalks over quiet streets used to cost Chill and
+/// Explore more than walking down the middle of Roger Place. Without the
+/// two settings Chill still walks the roadway, so this is what changed it.
+#[test]
+fn walks_take_the_sidewalk_beside_a_quiet_street() {
+    use sidewinder_core::kinds::RoadClass;
+    let g = fixture();
+    let snapper = Snapper::new(g);
+    let roadway = |model: &str, params: Option<&str>| -> f64 {
+        let m = Metric::cached(g, Params::builtin(model, params).unwrap());
+        let r = Planner::new(g, &m, &snapper).plan([-90.2541, 38.6034], [-90.252413, 38.602544]).unwrap();
+        assert!((200.0..260.0).contains(&r.distance), "{model}: {} m", r.distance);
+        r.pieces.iter().filter(|p| g.way_of(p.de).rc() == RoadClass::Residential).map(|p| p.len).sum()
+    };
+    for model in ["walk-chill", "walk-direct", "walk-explore"] {
+        assert_eq!(roadway(model, None), 0.0, "{model} walks in Roger Place");
+    }
+    let before = r#"{"sidewalk_factor": 1, "quiet_unmarked_crossings": false}"#;
+    assert!(roadway("walk-chill", Some(before)) > 40.0);
 }
 
 /// Build the same tower-grove PBF with the supplied 0.26.0 binary first.

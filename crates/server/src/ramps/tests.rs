@@ -361,8 +361,12 @@ fn annotate_keeps_the_sided_walks_ramp_crossing() {
     let mut g = n.build();
     g.car_roads = true;
     let app = App::new(Box::leak(Box::new(g)));
+    // Both ends 11 m north of the street: the walk keeps its north side and
+    // crosses the first ramp. From the street's own line either side would
+    // do, and crossing the street at the first junction ties with crossing
+    // the ramp, so which one came back was the search's tie-break.
     let route = app
-        .route(&crate::street::read(json!({"waypoints":[[-0.009,0],[0.019,0]],"mode":"walk","rampCrossings":true})).unwrap())
+        .route(&crate::street::read(json!({"waypoints":[[-0.009,0.0001],[0.019,0.0001]],"mode":"walk","rampCrossings":true})).unwrap())
         .unwrap();
     let annotation = app
         .annotate(&crate::street::read(json!({"line":route["geometry"]["coordinates"],"mode":"walk","rampCrossings":true})).unwrap())
