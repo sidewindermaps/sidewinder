@@ -1033,4 +1033,34 @@ mod tests {
         // The model's own set is still found first.
         assert_eq!(pick(&[set(explore.clone(), false)], &explore).unwrap().1, 1.0);
     }
+
+    /// #216: Chill's and Explore's sidewalk fields make some walking costs
+    /// lower, so a set worked out before them (its stored model without the
+    /// fields, read back at their defaults) must never be taken as theirs: it
+    /// could overestimate. A custom profile may still use it, divided by the
+    /// most the fields lower a stretch; other models' sets are untouched.
+    #[test]
+    fn sets_from_before_the_sidewalk_fields_never_bound_chill_or_explore() {
+        for model in ["walk-chill", "walk-explore"] {
+            let new = Params::builtin(model, None).unwrap();
+            assert!(new.sidewalk_factor > 1.0 && new.quiet_unmarked_crossings);
+            // As a 1.4.0 file stores it: no sidewalk fields in its JSON.
+            let mut json = serde_json::to_value(&new).unwrap();
+            json.as_object_mut().unwrap().remove("sidewalk_factor");
+            json.as_object_mut().unwrap().remove("quiet_unmarked_crossings");
+            let old: Params = serde_json::from_value(json).unwrap();
+            assert_eq!((old.sidewalk_factor, old.quiet_unmarked_crossings), (1.0, false));
+            for plain_areas in [false, true] {
+                assert!(pick(&[set(old.clone(), plain_areas)], &new).is_none(), "{model}");
+                assert_eq!(fit(&[set(old.clone(), plain_areas)], &new), "none");
+            }
+            let custom = Params { custom: true, ..new.clone() };
+            let (_, lambda) = crate::preferences::pick_set(&[set(old.clone(), false)], &custom).expect("bounded, divided");
+            assert!(lambda >= 2.5 - 1e-5, "{model}: {lambda}");
+            // The old model itself still takes its own set.
+            assert_eq!(pick(&[set(old.clone(), false)], &old).unwrap().1, 1.0);
+        }
+        let direct = Params::builtin("walk-direct", None).unwrap();
+        assert_eq!(pick(&[set(direct.clone(), false)], &direct).unwrap().1, 1.0);
+    }
 }
