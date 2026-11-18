@@ -572,10 +572,26 @@ impl Params {
             // Missouri's 114 bike trips: unlit busy crossings the first client warns
             // about 113 -> 74, parks 17.8% -> 17.3% of the distance, the
             // distance -0.4% (local benchmarks, "Explore's unlit turns").
+            // A turn costs 6 s, and riding in busy traffic counts 0.8 (1.5.0,
+            // #217). Free turns made every way across a street grid cost the
+            // same, so the route zigzagged a block at a time on the slightest
+            // difference in length: 29 turns where Safer makes 12 (Tower
+            // Grove South > Carondelet). Now turns a km fall 26-32% in St.
+            // Louis, Chicago, Portland and Minneapolis and zigzags 41-47%,
+            // for 0.5-2 points of parks (Chicago 3.7); at 8 s and up Chicago
+            // and Portland lose 3-6 points more. Priced turns alone made a
+            // straight busy street relatively cheap (Missouri's busy share
+            // 6.9% -> 7.9%, warned crossings 74 -> 80); the busy factor takes
+            // that back (6.0%, 77). Waiving the price for turns onto parks
+            // and paths kept the parks but turned more than free turns in
+            // Chicago (path networks zigzag too).
             "explore" => Params {
                 rules: "gh-fun".into(),
                 distance_influence: 25.0,
                 turns: true,
+                right: 6.0,
+                left: 6.0,
+                busy_factor: 0.8,
                 left_across_busy: 45.0,
                 left_across_busy_light: 7.0,
                 cross_busy: 40.0,

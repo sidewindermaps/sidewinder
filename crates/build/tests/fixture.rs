@@ -110,10 +110,12 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// quiet street (`sidewalk_factor`, `quiet_unmarked_crossings`); it was
 /// 0x369a_abf6_7630_cf6d. Their changes sit behind new fields left out of
 /// every other model's JSON, so no stored key or weights version moves.
+/// Re-recorded for 1.5.0 (#217): Explore by bike's turns cost 6 s, not
+/// nothing, and its busy riding counts 0.8 (it was 0x5113_e070_86c8_11b5).
 #[test]
 fn weights_match_the_recorded_version() {
     use sidewinder_core::cost::WEIGHTS_VERSION;
-    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0x5113_e070_86c8_11b5));
+    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0xb2f8_34e0_492b_4ec3));
 }
 
 /// On foot, a sidewalk mapped beside a quiet street is walked rather than
@@ -608,8 +610,9 @@ fn key_hash_of(g: &sidewinder_core::graph::Graph, name: &str) -> String {
 /// its files by these hashes, so a rename of a model or of a `Params` field
 /// that moved one would leave every file unfound until a rebuild.
 /// A built-in's new price moves its key on purpose: Explore's was
-/// d9854e483b883208 before 1.0.1 (#137). Until a map's weights are made
-/// again, its server bounds Explore with the old file (never dearer, so
+/// d9854e483b883208 before 1.0.1 (#137), and 40d51848f3e19549 before its
+/// turns cost 6 s and its busy riding 0.8 (1.5.0, #217). Until a map's
+/// weights are made again, its server bounds Explore with the old file (never dearer, so
 /// λ is 1) and says `estimate: shared`.
 #[test]
 fn the_pool_keys_are_the_recorded_ones() {
@@ -620,7 +623,7 @@ fn the_pool_keys_are_the_recorded_ones() {
         [
             "0adbc2d80d88814e",
             "090b35689ca91245",
-            "40d51848f3e19549",
+            "9e77b62bb0598dcd",
             "c3c7f87ed9f13dd1",
             "1c123db6c38ec038"
         ],
@@ -655,7 +658,7 @@ fn the_guard_graphs_weights_files_still_load() {
         [
             "0adbc2d80d88814e",
             "090b35689ca91245",
-            "40d51848f3e19549",
+            "9e77b62bb0598dcd",
             "c3c7f87ed9f13dd1",
             "1c123db6c38ec038"
         ],

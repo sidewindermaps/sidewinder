@@ -146,10 +146,10 @@ fn starts_and_refusals() {
         err("bike", "direct", json!({"crossings": 2})),
         "Direct doesn't price crossings, so there's nothing to turn up or down. Start from blank to set crossings."
     );
-    assert_eq!(
-        err("bike", "explore", json!({"turns": 0.5})),
-        "Explore doesn't price turns, so there's nothing to turn up or down. Start from blank to set turns."
-    );
+    // Explore has priced turns since 1.5.0 (#217), so it takes them: half as
+    // many turns is its 6 s doubled.
+    let explore = resolve("bike", Some("explore"), Some(&json!({"turns": 0.5})), Modifiers::default()).unwrap();
+    assert!((explore.params.right - 12.0).abs() < 0.2 && explore.params.right == explore.params.left);
     // At 1 they're the start's own, and fine.
     assert!(resolve("bike", Some("direct"), Some(&json!({"crossings": 1})), Modifiers::default()).is_ok());
     // Scofflaw as it is is fine.

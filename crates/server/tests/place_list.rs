@@ -148,7 +148,9 @@ async fn max_and_the_budget_and_floors_work_as_with_the_index() {
 
 #[tokio::test]
 async fn excluded_places_interests_and_chains() {
-    // The garden, 130 m from the way at its edge, is next; the route rides into it.
+    // The garden, 130 m from the way at its edge, is next; the route passes
+    // it within 40 m (26 m since 1.5.0, #217, when Explore's turns gained a
+    // price: it went into the garden before).
     let v = explore(Some(json!({"exclude": ["statue-off-the-way"]}))).await;
     assert_eq!(
         names(&v),
@@ -156,7 +158,8 @@ async fn excluded_places_interests_and_chains() {
         "{}",
         v["passPlaces"]
     );
-    assert_eq!(v["passPlaces"]["places"][1]["off"], json!(0), "{}", v["passPlaces"]["places"][1]);
+    let off = v["passPlaces"]["places"][1]["off"].as_i64().unwrap();
+    assert!(off <= 40, "{}", v["passPlaces"]["places"][1]);
     // Excluding both leaves only the one passed anyway.
     let v = explore(Some(json!({"exclude": ["statue-off-the-way", "garden"]}))).await;
     assert_eq!(names(&v), vec![("Statue On The Way", false)]);

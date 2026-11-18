@@ -27,3 +27,8 @@ Grove Park, under Metro's terms for its data (the engine's NOTICE);
 no checked-in binary encoding is required. The `map-*.osm` files, `places/`,
 `places-golden/` and `geocode/` are fixtures for the parts of Sidewinder
 beyond the engine, and aren't in the engine's export.
+
+`carondelet.osm.pbf` is an OpenStreetMap extract too (south St. Louis, from
+Tower Grove South to Carondelet, cut 2026-11-17 and thinned to streets, parks,
+land use, places and street furniture), under the same attribution and ODbL
+terms as `tower-grove.osm.pbf`. `crates/cli/tests/explore_turns.rs` routes on it.

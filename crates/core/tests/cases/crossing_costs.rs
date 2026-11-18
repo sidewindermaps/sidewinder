@@ -231,8 +231,9 @@ fn explore_prices_busy_crossings_at_half_calms() {
     for (light, across, left) in [(None, 40.0, 45.0), (Some(20.0), 6.0, 7.0)] {
         let g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], false, light);
         assert_turn(&g, p.clone(), across);
-        // A left onto the busy street costs only what it crosses.
-        assert_eq!(Metric::lazy(&g, p.clone()).turn(0, 4), left);
+        // A left onto the busy street costs what it crosses, and the turn
+        // itself (6 s since 1.5.0, #217).
+        assert_eq!(Metric::lazy(&g, p.clone()).turn(0, 4), left + p.left);
     }
 }
 

@@ -272,7 +272,7 @@ async fn health_lists_the_modes() {
     assert_eq!(takes["blank"].as_array().unwrap().len(), 19);
     assert_eq!(takes["safer"].as_array().unwrap().len(), 19);
     assert!(!takes["direct"].as_array().unwrap().contains(&json!("crossings")));
-    assert!(!takes["explore"].as_array().unwrap().contains(&json!("turns")));
+    assert_eq!(takes["explore"].as_array().unwrap().len(), 19, "Explore takes turns since 1.5.0");
     assert_eq!(takes["scofflaw"], json!(["alleys", "hills"]));
     let internal: Value = serde_json::from_slice(&app.internal_health(false)).unwrap();
     assert_eq!(internal["hierarchy"], json!({app.maps[0].region(): "none"}));
