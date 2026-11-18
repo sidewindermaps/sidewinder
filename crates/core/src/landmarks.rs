@@ -740,8 +740,8 @@ pub fn rider_ends_mark(path: &Path) -> Option<u64> {
 }
 
 /// Only stretch weights enter landmark bounds. Turn costs may change freely;
-/// lowering moderate priority or busy grade, or raising distance influence, preserves an
-/// older bound by raising weights.
+/// lowering busy or moderate priority or busy grade, or raising distance
+/// influence, preserves an older bound by raising weights.
 pub fn pick(sets: &[Arc<Landmarks>], p: &Params) -> Option<(Arc<Landmarks>, f32)> {
     if [
         p.right,
@@ -777,6 +777,11 @@ pub fn pick(sets: &[Arc<Landmarks>], p: &Params) -> Option<(Arc<Landmarks>, f32)
                 }
                 if want.moderate_factor >= 0.0 && want.moderate_factor <= l.params.moderate_factor {
                     want.moderate_factor = l.params.moderate_factor;
+                }
+                // A lower busy factor only makes busy riding dearer: 1.5.0's
+                // Explore (0.8) keeps the sets made for its 1.0 (#217).
+                if want.busy_factor >= 0.0 && want.busy_factor <= l.params.busy_factor {
+                    want.busy_factor = l.params.busy_factor;
                 }
                 if want.distance_influence >= l.params.distance_influence {
                     want.distance_influence = l.params.distance_influence;

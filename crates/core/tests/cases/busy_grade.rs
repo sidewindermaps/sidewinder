@@ -167,3 +167,64 @@ fn older_ungraded_bounds_are_accepted_but_graded_bounds_cannot_price_cheaper_mod
         assert!(bound > 0.0 && bound <= cost);
     }
 }
+
+/// Explore rides busy traffic at 0.8 since 1.5.0 (#217), where it was 1. A
+/// set worked out at 1 still bounds it, looser, so a map keeps Explore's
+/// landmarks until they're made again, and routes stay exact; a set at 0.8
+/// never bounds a model at 1, which rides busy streets cheaper.
+#[test]
+fn explore_keeps_its_older_landmarks_when_busy_riding_gets_dearer() {
+    use crate::support::{at, reference};
+    use sidewinder_core::search::Search;
+    let mut n = Network::new(&[[0, 0], [10000, 0], [20000, 0], [0, 6000], [10000, 6000], [20000, 6000]]);
+    for (a, b) in [(0, 1), (1, 2)] {
+        let w = &mut n.edge(a, b).way;
+        w.road_class = RoadClass::Primary as u8;
+        w.level = BUSY;
+        w.maxspeed_fwd = 60.0;
+        w.maxspeed_bwd = 60.0;
+    }
+    for (a, b) in [(3, 4), (4, 5), (0, 3), (1, 4), (2, 5)] {
+        n.edge(a, b);
+    }
+    let g = n.build();
+    let explore = Params::builtin("explore", None).unwrap();
+    assert_eq!(explore.busy_factor, 0.8);
+    // 1.4's Explore: busy riding at 1 and free turns (turns never enter a set).
+    let before = Params {
+        busy_factor: 1.0,
+        right: 0.0,
+        left: 0.0,
+        ..explore.clone()
+    };
+    let set = |p: &Params, name: &str| {
+        let path = std::env::temp_dir().join(format!("sidewinder-explore-busy-{name}-{}.alt", std::process::id()));
+        let mut builder = landmarks::Builder::new(&path, 1).unwrap();
+        builder.add(&g, &Metric::cached(&g, p.clone()), 2).unwrap();
+        builder.finish().unwrap();
+        let sets = landmarks::load(&path, &g).unwrap();
+        std::fs::remove_file(path).unwrap();
+        sets
+    };
+    let (old, new) = (set(&before, "old"), set(&explore, "new"));
+    assert_eq!(landmarks::fit(&old, &before), "own");
+    assert_eq!(landmarks::fit(&old, &explore), "weaker", "an older Explore's set is a looser bound");
+    assert_eq!(landmarks::fit(&new, &explore), "own");
+    assert_eq!(landmarks::fit(&new, &before), "none", "a set at 0.8 could overestimate busy riding at 1");
+    let cheaper = Params {
+        busy_factor: 1.2,
+        ..explore.clone()
+    };
+    assert!(landmarks::pick(&old, &cheaper).is_none());
+    let plain = Metric::cached(&g, explore.clone());
+    let accelerated = Metric::cached(&g, explore).with_landmarks(&old);
+    assert!(accelerated.alt.is_some());
+    for a in 0..g.n_edges() as u32 {
+        for b in 0..g.n_edges() as u32 {
+            let (src, dst) = (at(&g, a, 0.3), at(&g, b, 0.7));
+            let expected = reference(&g, &plain, &src, &dst).unwrap();
+            let got = Search::new(&g).route(&g, &accelerated, &src, &dst).unwrap();
+            close(got.weight as f64, expected, "1.4's Explore landmarks, 1.5's Explore");
+        }
+    }
+}
