@@ -12,7 +12,7 @@
 //! use a disposable 512 KiB weight memo, independent of the map's size.
 
 use crate::cost::{INF, Metric};
-use crate::geo::haversine;
+use crate::geo::{haversine, line_at_most};
 use crate::graph::{Graph, NONE};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
@@ -708,18 +708,42 @@ impl Search {
         // the last stretch (whose share the potential's seeds already carry):
         // what an estimate's weight a metre is added for (`cost::bound`).
         let last_m = f64::from(g.edge_len[et as usize]);
+        let cos_target = target[1].to_radians().cos();
         let h = |v: u32| {
-            let metres = haversine(g.coord(v), target);
-            let mut straight = metres as f32 * k;
+            let at = g.coord(v);
             // Two lower bounds' greater is one: the potential with tiles or
             // landmarks where both are given.
-            if let Some(e) = pot {
-                let mut more = if e.per_m > 0.0 { e.per_m * (metres - last_m).max(0.0) as f32 } else { 0.0 };
-                if let Some((b, share)) = blend {
-                    more += share * blend_scratch.borrow_mut().get(b, v);
+            let straight = match pot {
+                // Nothing is added a metre, so the straight line matters only
+                // where it could exceed the potential, and it rarely can: a
+                // cheap bound no shorter than the line (`geo::line_at_most`)
+                // settles it without the trigonometry. `as f32` and the
+                // product with a k of zero or more keep the order, so where
+                // the bound's cost is no more than the potential the line's
+                // isn't either, and the greater of the two is the potential
+                // to the bit. A NaN compares false and takes the long way.
+                Some(e) if !(e.per_m > 0.0) && k >= 0.0 => {
+                    let mut more = 0.0;
+                    if let Some((b, share)) = blend {
+                        more += share * blend_scratch.borrow_mut().get(b, v);
+                    }
+                    let potential = scratch.borrow_mut().get(&e.potentials, v) / e.divide + more;
+                    if line_at_most(at, target, cos_target) as f32 * k <= potential {
+                        potential
+                    } else {
+                        (haversine(at, target) as f32 * k).max(potential)
+                    }
                 }
-                straight = straight.max(scratch.borrow_mut().get(&e.potentials, v) / e.divide + more);
-            }
+                Some(e) => {
+                    let metres = haversine(at, target);
+                    let mut more = e.per_m * (metres - last_m).max(0.0) as f32;
+                    if let Some((b, share)) = blend {
+                        more += share * blend_scratch.borrow_mut().get(b, v);
+                    }
+                    (metres as f32 * k).max(scratch.borrow_mut().get(&e.potentials, v) / e.divide + more)
+                }
+                None => haversine(at, target) as f32 * k,
+            };
             if let Some((t, div)) = &tile {
                 return straight.max(t.bound(v) / div);
             }
@@ -947,8 +971,12 @@ impl Search {
                         && (!nonnegative_turns || !via_turns.is_empty() || d + w < labels.cost(arc, machine.after(stage, arc, 0.0, 1.0)))
                 });
                 let mut relax = |arc, next, t: f32| {
+                    // The turn first: a departure priced out needs no weight.
+                    if !t.is_finite() {
+                        return;
+                    }
                     let w = weight(arc);
-                    if !w.is_finite() || !t.is_finite() {
+                    if !w.is_finite() {
                         return;
                     }
                     let nd = d + t + w;

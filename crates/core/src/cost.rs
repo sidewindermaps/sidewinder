@@ -2525,7 +2525,7 @@ impl<'g> Metric<'g> {
             }));
             return;
         }
-        let b_in = g.bearing_in(de_in);
+        let b_in = g.de_bearing[de_in as usize][1];
         // The traffic we ride in, and the road's own, which a turn across it crosses.
         let lv_in = self.riding_level(de_in);
         let road_in = g.way_of(de_in).level;
@@ -2534,10 +2534,11 @@ impl<'g> Metric<'g> {
         // traffic we'd ride in on it.
         let mut info = [(0.0f32, 0u8); 16];
         for (i, &a) in arcs.iter().enumerate() {
-            info[i] = (angle_delta(b_in, g.bearing_out(a)), g.way_of(a).level);
+            info[i] = (bearing_delta(b_in, g.de_bearing[a as usize][0]), g.way_of(a).level);
         }
         let bike_crossings = t.bike_crossings && !t.foot && lv_in != kinds::BUSY && info[..arcs.len()].iter().any(|&(_, lv)| lv == kinds::BUSY);
         let din = de_in >> 1;
+        let context_in = if t.alleycat { None } else { g.street_context_id(de_in) };
         for (i, &a) in arcs.iter().enumerate() {
             if !allowed(a) {
                 out.push(INF);
@@ -2548,7 +2549,7 @@ impl<'g> Metric<'g> {
                 continue;
             }
             let signals = self.turn_signals(v, de_in, a);
-            if !t.alleycat && g.same_street_context(de_in, a) {
+            if context_in.is_some() && g.street_context_id(a) == context_in {
                 out.push(self.median_crossing(de_in, a, signals) + self.busy_junction(de_in, a, signals));
                 continue;
             }
@@ -3481,6 +3482,24 @@ pub fn across_traffic(delta: f32, left_hand: bool) -> bool {
     if left_hand { delta > 0.0 } else { delta < 0.0 }
 }
 
+/// `angle_delta` for two stored bearings (hundredths of a degree): the same
+/// value to the bit for every pair (the test below tries them all). Two
+/// bearings of 0 to 360 degrees differ by a full turn at most, and the
+/// remainder of anything less is itself, so it's left out.
+#[inline]
+pub fn bearing_delta(a: u16, b: u16) -> f32 {
+    let mut d = f64::from(b) / 100.0 - f64::from(a) / 100.0;
+    if d.abs() >= 360.0 {
+        d %= 360.0;
+    }
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d <= -180.0 {
+        d += 360.0;
+    }
+    d as f32
+}
+
 /// The signed change of heading from `a` to `b`, degrees in (-180, 180]: positive is right.
 pub fn angle_delta(a: f64, b: f64) -> f32 {
     let mut d = (b - a) % 360.0;
@@ -3494,6 +3513,21 @@ pub fn angle_delta(a: f64, b: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_bearings_turn_as_their_degrees_do() {
+        use rayon::prelude::*;
+        // Every pair of stored bearings, 0 to 360.00 degrees.
+        let differ = (0..=36000u16)
+            .into_par_iter()
+            .map(|a| {
+                (0..=36000u16)
+                    .filter(|&b| super::bearing_delta(a, b).to_bits() != super::angle_delta(f64::from(a) / 100.0, f64::from(b) / 100.0).to_bits())
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(differ, 0);
+    }
+
     use super::*;
 
     #[test]

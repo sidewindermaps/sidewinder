@@ -540,6 +540,12 @@ impl Graph {
             .map_or_else(|| self.edge_points(edge), |c| &self.context_geom[c[1] as usize..c[2] as usize])
     }
 
+    /// The street a direction's stretch was split from, if a private entrance split it.
+    #[inline]
+    pub fn street_context_id(&self, de: u32) -> Option<u32> {
+        self.context(de >> 1).map(|c| c[1])
+    }
+
     pub fn same_street_context(&self, a: u32, b: u32) -> bool {
         self.context(a >> 1).zip(self.context(b >> 1)).is_some_and(|(a, b)| a[1] == b[1])
     }
