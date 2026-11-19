@@ -81,6 +81,11 @@ pub struct Args {
     /// profile's own weights wait for the next hour.
     #[arg(long, default_value_t = serve::customizer::PER_HOUR, display_order = 28)]
     pub customize_per_hour: usize,
+    /// A custom profile's long leg that settles this many directions or
+    /// more (its detour cap's retries counted) asks for the profile's own
+    /// weights, whatever its λ, when the key may ask (#84).
+    #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 28)]
+    pub customize_after_settled: usize,
     /// Places of your own, a GeoJSON file (docs/API.md, "A places file"):
     /// `passPlaces` and a pass-by point's `place` read it. Read once at
     /// start; a bad file refuses to start. A server takes one source of
@@ -119,6 +124,7 @@ pub fn app(args: &Args) -> Result<App> {
     customizer.memory_margin = (args.customize_memory_margin_gb * 1e9) as u64;
     customizer.root = args.customize_root.clone().unwrap_or_else(|| PathBuf::from("."));
     customizer.per_hour = args.customize_per_hour;
+    customizer.after_settled = args.customize_after_settled;
     // Keys callers must send (Authorization: Bearer <key>), comma-separated.
     let keys = api_keys()?;
     let mut app = server_app_with(&args.graph, args.lazy_weights, args.transit, !args.no_hierarchy)?

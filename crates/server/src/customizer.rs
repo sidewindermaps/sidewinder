@@ -1,8 +1,11 @@
 //! On-demand customization (#87, milestone 6; design notes
-//! 2.7): a custom profile whose long legs no pool profile bounds well (λ over
-//! `profiles::POTENTIAL_LAMBDA_MAX`) gets its own hierarchy weights, made by the
-//! server in the background, so its long legs are searched exactly a minute
-//! or two later.
+//! 2.7; #84): a custom profile gets its own hierarchy weights, made by the
+//! server in the background, so its long legs are searched under an exact
+//! estimate a minute or two later. They're asked for by `prepare`, for any
+//! custom profile; by a long leg whose profile no pool profile bounds well
+//! (λ over `profiles::POTENTIAL_LAMBDA_MAX`), before it searches; and by a
+//! long leg whose search was costly whatever its λ (it settled
+//! `after_settled` or more, or ran out), after it answers.
 //!
 //! - **The runner:** one customization at a time on the whole server, on a
 //!   small rayon pool of its own whose threads run at the lowest priority
@@ -38,7 +41,7 @@ use sidewinder_core::hierarchy::weights;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Customizations waiting at once, over every region.
 pub const QUEUE: usize = 8;
@@ -53,6 +56,11 @@ pub const RETRY_FAILED: Duration = Duration::from_secs(3600);
 pub const IN_USE: Duration = Duration::from_secs(600);
 /// New customizations an hour on the whole server, by default.
 pub const PER_HOUR: usize = 6;
+/// A custom profile's long leg that settles this many directions or more,
+/// counting its detour cap's retries, asks for the profile's own weights
+/// when it's done, by default (#84: Safer with `busy` 0.2, bounded within
+/// λ 1, settled up to 64 times Safer's states on Missouri's long legs).
+pub const AFTER_SETTLED: usize = 2_000_000;
 /// 22.45 measured bytes per arc, rounded up with 20% headroom.
 const BYTES_PER_ARC: u64 = 27;
 const DEFER_FOR: Duration = Duration::from_secs(30);
@@ -76,6 +84,9 @@ pub struct Settings {
     pub root: PathBuf,
     /// Memory left beyond the estimated customization, bytes.
     pub memory_margin: u64,
+    /// A custom profile's long leg that settled this many directions asks
+    /// for its own weights, whatever its λ (`AFTER_SETTLED` by default).
+    pub after_settled: usize,
 }
 
 impl Settings {
@@ -117,6 +128,8 @@ pub struct Runner {
     pool: rayon::ThreadPool,
     keep_free: u64,
     per_hour: usize,
+    /// `Settings::after_settled`.
+    after_settled: AtomicUsize,
     probe: Mutex<Probe>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Called before each level (tests hold a customization here).
@@ -165,6 +178,7 @@ impl Runner {
             pool,
             keep_free,
             per_hour,
+            after_settled: AtomicUsize::new(AFTER_SETTLED),
             probe: Mutex::new(Arc::new(move |arcs| {
                 probe::check(&root, arcs.saturating_mul(BYTES_PER_ARC).saturating_add(margin))
             })),
@@ -627,6 +641,13 @@ impl Cache {
         self.runner.preparing(&self.region, key)
     }
 
+    /// How many directions a custom profile's long leg settles before it
+    /// asks for the profile's own weights (`Settings::after_settled`).
+    pub fn after_settled(&self) -> usize {
+        self.runner.after_settled.load(Ordering::Relaxed)
+    }
+
+    /// Whether `p`'s own weights (under `hash`) are queued or being made.
     pub fn preparing_profile(&self, hash: &str, p: &Params) -> bool {
         Runner::holds_profile(
             &self.runner.queue.lock().unwrap(),
@@ -882,6 +903,7 @@ impl App {
             settings.root.clone(),
             settings.memory_margin,
         )?;
+        runner.after_settled.store(settings.after_settled, Ordering::Relaxed);
         let mut on = false;
         for map in &mut self.maps {
             let files = settings.files.get(&map.region).copied().unwrap_or(0).min(customizer::MAX_FILES);

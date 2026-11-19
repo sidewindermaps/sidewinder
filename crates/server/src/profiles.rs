@@ -170,10 +170,20 @@ pub(super) fn preparing_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2]) -> 
     p.custom && graph::haversine(a, b) >= f64::from(p.long_leg_m) && map.bound_of(p) == "preparing"
 }
 
+/// Whether a custom profile's long leg from `a` to `b`, searched already,
+/// was costly enough to ask for its own weights (#84): it settled the
+/// region customizer's `after_settled` or more (`settled`), or ran out of
+/// work (`None`), whatever its λ. A loose estimate within λ 3 can cost far
+/// more than its λ says; the profile's own weights make it exact.
+pub(super) fn costly_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2], settled: Option<usize>) -> bool {
+    let Some(cache) = &map.cache else { return false };
+    p.custom && graph::haversine(a, b) >= f64::from(p.long_leg_m) && settled.is_none_or(|s| s >= cache.after_settled())
+}
+
 impl Map {
     /// Asks the region's customizer for `p`'s own weights (#87, milestone
-    /// 6), when it's on and `p` is a custom profile with no close estimate
-    /// here: whether they're cached, queued or being made now.
+    /// 6; #84), when it's on and `p` is a custom profile, whatever bounds it
+    /// here now: whether they're cached, queued or being made now.
     pub fn prepare(&self, p: &Params) -> bool {
         let Some(cache) = &self.cache else { return false };
         if !p.custom {
@@ -182,20 +192,30 @@ impl Map {
         match self.bound_of(p) {
             "own" => true,
             // A custom profile's metric is its own parameters (`metric`).
-            "preparing" => cache.request(&weights_key(self.g, p), p),
-            _ => false,
+            _ => cache.request(&weights_key(self.g, p), p),
+        }
+    }
+
+    /// `p`'s estimate as prepare answers it: `estimate_of`, but `preparing`
+    /// while its own weights are queued or being made, even where its long
+    /// legs are bounded within λ 3 meanwhile (which routes still say as
+    /// `shared`).
+    pub fn prepare_estimate(&self, p: &Params) -> &'static str {
+        match self.estimate_of(p) {
+            "shared" if p.custom && self.cache.as_ref().is_some_and(|c| c.preparing_profile(&weights_key(self.g, p), p)) => "preparing",
+            e => e,
         }
     }
 }
 
-/// `POST /v1/profiles/prepare` (#87, milestone 6; naming.md): a rider saved
-/// a custom profile, so its own weights are made now, where they'd help, in
-/// every region whose customizer is on. Answers 202 at once with the
-/// profile's id and its estimate over those regions, the worst of them:
-/// `own` (made already, or a built-in's), `shared` (its long legs are
-/// bounded within 3 times already: nothing to make), `preparing` (queued or
-/// being made: a minute or two), or `none` (nothing coming: no region's
-/// customizer is on, or the server refused it for now).
+/// `POST /v1/profiles/prepare` (#87, milestone 6; #84; naming.md): a rider
+/// saved a custom profile, so its own weights are made now in every region
+/// whose customizer is on, whatever bounds its long legs today. Answers 202
+/// at once with the profile's id and its estimate over those regions, the
+/// worst of them: `own` (made already, or a built-in's), `preparing`
+/// (queued or being made: a minute or two), `shared` (nothing coming, but
+/// its long legs are bounded within 3 times meanwhile), or `none` (nothing
+/// coming: no region's customizer is on, or the server refused it for now).
 ///
 /// Only an internal key queues anything; any other gets the estimate as it
 /// stands, as if the customizer were off for it. Run under the same
@@ -226,7 +246,7 @@ pub(super) async fn prepare_handler(
                 if may {
                     m.prepare(p);
                 }
-                m.estimate_of(p)
+                m.prepare_estimate(p)
             })
             .max_by_key(|e| street::estimate_rank(e))
             .unwrap_or("none");

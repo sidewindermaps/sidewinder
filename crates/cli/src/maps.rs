@@ -81,6 +81,7 @@ pub fn customizer_settings(
         keep_free: (keep_free_gb * 1e9) as u64,
         threads: threads.unwrap_or_else(|| serve::customizer::Settings::threads_for(workers)),
         per_hour: serve::customizer::PER_HOUR,
+        after_settled: serve::customizer::AFTER_SETTLED,
     })
 }
 

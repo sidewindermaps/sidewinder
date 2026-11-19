@@ -13,6 +13,7 @@ use axum::http::header;
 use customizer::{Runner, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use tower::ServiceExt;
 
@@ -48,6 +49,7 @@ fn served_with(dir: &Path, files: usize, keep_free: u64, per_hour: usize, keyed:
         per_hour,
         root: dir.to_path_buf(),
         memory_margin: 0,
+        after_settled: customizer::AFTER_SETTLED,
     };
     let mut app = App::of(map);
     if keyed {
@@ -218,9 +220,10 @@ async fn off_is_as_before() {
 }
 
 /// Prepare refuses what v2 refuses, answers `own` at once for a built-in
-/// and for a key already made, `shared` for a profile bounded within 3
-/// times, and `preparing` while a wide one is made; then its long legs are
-/// searched under its own weights, exactly, with the same routes.
+/// and for a key already made, and `preparing` while a custom one is made,
+/// wide or mild (#84); then its long legs are searched under its own
+/// weights, exactly, with the same routes. A mild profile's routes say
+/// `shared` while its weights are made.
 #[tokio::test]
 async fn prepare_checks_its_fields_and_answers_own_once_made() {
     let dir = scratch("prepare");
@@ -243,9 +246,6 @@ async fn prepare_checks_its_fields_and_answers_own_once_made() {
     let (status, out) = call(&app, paths::PREPARE, json!({"mode": "bike", "profile": "safer"})).await;
     assert_eq!((status, out["estimate"].clone()), (202, json!("own")));
     assert!(out["id"].as_str().unwrap().starts_with("p2-"));
-    let (_, out) = call(&app, paths::PREPARE, json!({"profile": "safer", "preferences": {"parks": 1.5}})).await;
-    assert_eq!(out["estimate"], "shared", "within 3 times: nothing made");
-    assert_eq!(runner(&app).preparing_count(app.maps[0].region()), 0);
     let wide_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}});
     let (go, entered) = hold(&app);
     let (status, out) = call(&app, paths::PREPARE, wide_body.clone()).await;
@@ -286,6 +286,84 @@ async fn prepare_checks_its_fields_and_answers_own_once_made() {
         assert_eq!(r1["geometry"]["coordinates"], r2["geometry"]["coordinates"]);
         assert_eq!(r1["distance"], r2["distance"]);
     }
+    // A mild profile, bounded within 3 times: made too, where it once
+    // answered `shared` and made nothing; its routes say `shared` meanwhile.
+    let mild_body = json!({"profile": "safer", "preferences": {"parks": 1.5}});
+    let mild = custom(json!({"parks": 1.5}));
+    let (go, entered) = hold(&app);
+    let (status, out) = call(&app, paths::PREPARE, mild_body.clone()).await;
+    assert_eq!((status, out["estimate"].clone()), (202, json!("preparing")), "{out}");
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(app.maps[0].estimate_of(&mild), "shared");
+    let mut route = mild_body.clone();
+    route["waypoints"] = json!([g0, b0]);
+    let (status, routed) = call(&app, paths::ROUTE, route.clone()).await;
+    assert_eq!((status, routed["profile"]["estimate"].clone()), (200, json!("shared")), "{routed}");
+    release(&app);
+    drop(go);
+    settle(&app);
+    let (_, out) = call(&app, paths::PREPARE, mild_body).await;
+    assert_eq!(out["estimate"], "own");
+    let (_, after) = call(&app, paths::ROUTE, route).await;
+    assert_eq!(after["profile"]["estimate"], "own", "{after}");
+    assert_eq!(after["geometry"], routed["geometry"], "the same route under its own weights");
+    assert_eq!(after["distance"], routed["distance"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A long leg bounded within λ 3 asks for its profile's own weights after
+/// it answers, once it settled `after_settled` or more (#84); below that,
+/// short, or for a built-in, it asks nothing.
+#[test]
+fn a_costly_long_leg_asks_for_its_own_weights() {
+    let dir = scratch("costly");
+    let app = served(&dir, customizer::MAX_FILES, 0);
+    let region = app.maps[0].region().to_string();
+    let mut mild = custom(json!({"busy": 0.2}));
+    mild.long_leg_m = 100.0;
+    assert_eq!(app.maps[0].estimate_of(&mild), "shared");
+    let g = town();
+    let mut body: RouteBody = crate::street::read(json!({"waypoints": [at(g, 3, 0.4).point, at(g, 200, 0.6).point], "mode": "bike"})).unwrap();
+    body.street.as_mut().unwrap().params = mild.clone();
+    body.customize = true;
+    let before = app.route(&body).unwrap();
+    let settled = before["meta"]["work"].as_u64().map_or(1, |w| w as usize).max(1);
+    assert_eq!(runner(&app).preparing_count(&region), 0, "under the default threshold");
+    // Past the threshold: asked once it answers.
+    runner(&app).after_settled.store(settled, Ordering::Relaxed);
+    let (go, entered) = hold(&app);
+    let during = app.route(&body).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(cache(&app).preparing(&key(&app, &mild)));
+    assert_eq!(app.maps[0].estimate_of(&mild), "shared", "routes say shared while it's made");
+    assert_eq!(app.maps[0].prepare_estimate(&mild), "preparing", "prepare says it's coming");
+    assert_eq!(during["geometry"], before["geometry"]);
+    // Neither a built-in, nor a short leg, nor a key that may not ask.
+    let mut safer = Params::builtin("safer", None).unwrap();
+    safer.long_leg_m = 100.0;
+    let mut short = custom(json!({"busy": 0.25}));
+    short.long_leg_m = 1e9;
+    let mut other = custom(json!({"busy": 0.3}));
+    other.long_leg_m = 100.0;
+    for (p, may) in [(safer, true), (short.clone(), true), (other.clone(), false)] {
+        body.street.as_mut().unwrap().params = p;
+        body.customize = may;
+        app.route(&body).unwrap();
+    }
+    assert_eq!(runner(&app).preparing_count(&region), 1);
+    release(&app);
+    drop(go);
+    settle(&app);
+    assert!(cache(&app).has(&key(&app, &mild)));
+    assert!(!cache(&app).has(&key(&app, &short)) && !cache(&app).has(&key(&app, &other)));
+    body.street.as_mut().unwrap().params = mild.clone();
+    body.customize = true;
+    let after = app.route(&body).unwrap();
+    assert_eq!(app.maps[0].estimate_of(&mild), "own");
+    assert_eq!(after["geometry"], before["geometry"], "the same route under its own weights");
+    // Ran out of work: asked too (`None`); a leg that found no route isn't.
+    assert!(profiles::costly_leg(&app.maps[0], &other, [0.0, 0.0], [0.0, 1.0], None));
+    assert!(!profiles::costly_leg(&app.maps[0], &other, [0.0, 0.0], [0.0, 1.0], Some(0)));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

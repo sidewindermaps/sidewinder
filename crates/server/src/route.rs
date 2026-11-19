@@ -187,6 +187,19 @@ impl App {
                     }
                 }
             }
+            // A costly leg asks for its profile's own weights afterwards
+            // (#84), so the next one like it is searched exactly; this one
+            // has its answer already.
+            if body.customize {
+                let settled = match &found {
+                    Ok((r, _, _)) => Some(r.settled),
+                    Err(e) if e.code == "search_exhausted" => None,
+                    Err(_) => Some(0),
+                };
+                if profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, settled) {
+                    map.prepare(&m.p);
+                }
+            }
             searched.push(found?);
             leg_controls.push(leg);
             leg_metrics.push(leg_metric);
