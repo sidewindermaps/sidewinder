@@ -276,6 +276,13 @@ pub(crate) async fn matrix_handler(
         Ok(b) => b,
         Err(r) => return r,
     };
+    // A plan's own most points, before any search; the engine's own limit
+    // (`MAX_STOPS`) is checked with the rest of the request.
+    if let Err(r) = crate::gates::size(&app, &grant, crate::gates::Size::MATRIX_POINTS, body.to.len(), |most| {
+        format!("Your plan's matrix takes up to {most} points at a time.")
+    }) {
+        return r;
+    }
     let street = body.street().clone();
     let what = street::log_line("matrix", &street, body.to.len());
     run(app, what, move |app, control| {

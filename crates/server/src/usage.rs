@@ -813,8 +813,9 @@ impl Ticket {
         }
         let mut state = self.meter.state_for(&self.client).lock().unwrap_or_else(PoisonError::into_inner);
         let c = self.counts(&mut state);
-        // A request gate's refusal gives the count back as a 429 does.
-        if self.admitted && (status == 429 || (status == 503 && code == Some("busy")) || (status == 403 && code == Some("not_in_plan"))) {
+        // A request gate's or a size gate's refusal gives the count back as a 429 does.
+        let gated = status == 403 && matches!(code, Some("not_in_plan" | "plan_limit"));
+        if self.admitted && (status == 429 || (status == 503 && code == Some("busy")) || gated) {
             c.admitted = c.admitted.saturating_sub(1);
             state.admitted_changed(&self.day, &self.client, false);
         }
@@ -845,7 +846,7 @@ impl Ticket {
         };
         let n = c.answers.entry(key).or_default();
         *n = n.saturating_add(1);
-        if let Some(reason @ ("rate_limited" | "monthly_limit" | "not_in_plan" | "busy" | "portal_busy" | "auth" | "unauthorized")) = code {
+        if let Some(reason @ ("rate_limited" | "monthly_limit" | "not_in_plan" | "plan_limit" | "busy" | "portal_busy" | "auth" | "unauthorized")) = code {
             // The ledger keeps its own name for a refused key (1.0.0 renamed the code).
             let reason = if reason == "unauthorized" { "auth" } else { reason };
             let n = c.rejections.entry(reason.into()).or_default();

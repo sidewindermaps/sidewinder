@@ -3,7 +3,7 @@
 //! a search thread within the server's limits. Every keyed endpoint passes
 //! through here.
 
-use crate::gates::Capability;
+use crate::gates::{Capability, Size};
 use crate::{App, MAX_BODY_BYTES, Problem, ProblemCode, QUEUE_WAIT, answer, busy, clients, gates, isochrone, usage};
 use axum::body::{Body, to_bytes};
 use axum::extract::{MatchedPath, Request, State};
@@ -356,6 +356,11 @@ pub trait Keys: std::any::Any + Send + Sync {
     fn open(&self) -> bool;
     /// Of the capabilities a request uses, the first its plan leaves out.
     fn refuse(&self, _who: &clients::Identity, _uses: &[Capability]) -> Option<Refusal> {
+        None
+    }
+    /// The most of a size (`gates::Size`) a key's plan allows, when its plan
+    /// caps it below the engine's own limit. None: the engine's own.
+    fn most(&self, _who: &clients::Identity, _size: Size) -> Option<usize> {
         None
     }
     /// Whether any plan on this server can include a capability (driving).

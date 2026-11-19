@@ -43,6 +43,17 @@ impl Capability {
     pub const DRIVING: Capability = Capability("driving");
 }
 
+/// A size a request asks for that a plan may cap below the engine's own
+/// limit, by its stable id: a refusal names it. The engine's own limit still
+/// holds for every key; a plan's can only be lower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Size(pub &'static str);
+
+impl Size {
+    /// Points in one `/v1/matrix` request (`to`).
+    pub const MATRIX_POINTS: Size = Size("matrix_points");
+}
+
 /// What a request's key may use, fixed once its identity is resolved: the
 /// request extension the key check inserts.
 #[derive(Clone)]
@@ -85,6 +96,29 @@ pub(crate) fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(),
         Some(r) => Err(refusal(r)),
         None => Ok(()),
     }
+}
+
+/// A size gate: refused when the key's plan caps `size` below `asked`.
+/// Keys whose plan sets no cap (every key but a plan's that sets one) meet
+/// only the engine's own limit, as before.
+#[allow(clippy::result_large_err)]
+pub(crate) fn size(app: &App, grant: &Grant, size: Size, asked: usize, message: impl FnOnce(usize) -> String) -> Result<(), Response> {
+    match grant.identity.as_ref().and_then(|who| app.keys.most(who, size)) {
+        Some(most) if asked > most => Err(size_refusal(size, most, message(most))),
+        _ => Ok(()),
+    }
+}
+
+/// The refusal: 403 `plan_limit`, naming the size by its id for code, with
+/// the plan's most, and saying both for a person.
+pub(crate) fn size_refusal(size: Size, most: usize, message: String) -> Response {
+    let mut response = (
+        StatusCode::FORBIDDEN,
+        Json(json!({"code": "plan_limit", "message": message, "limit": size.0, "max": most})),
+    )
+        .into_response();
+    response.extensions_mut().insert(ProblemCode("plan_limit"));
+    response
 }
 
 /// A car request (route, snap): `driving`, to check with its other uses, or
@@ -131,6 +165,19 @@ pub(crate) fn long_leg(stops: &[[f64; 2]], params: &Params) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_size_refusal_names_the_size_and_the_plans_most() {
+        let r = size_refusal(Size::MATRIX_POINTS, 25, "Your plan's matrix takes up to 25 points at a time.".into());
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.extensions().get::<ProblemCode>().map(|c| c.0), Some("plan_limit"));
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v,
+            json!({"code": "plan_limit", "message": "Your plan's matrix takes up to 25 points at a time.", "limit": "matrix_points", "max": 25})
+        );
+    }
 
     #[test]
     fn street_uses_are_what_is_sent() {

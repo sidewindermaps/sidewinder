@@ -48,7 +48,7 @@ pub fn unreadable(e: JsonRejection) -> Response {
 
 // Admission: what a request's key may use, and the queues.
 pub use crate::admission::{Endpoint, QueueKind, take_admitted};
-pub use crate::gates::{Capability, Grant, street_uses};
+pub use crate::gates::{Capability, Grant, Size, street_uses};
 
 /// Whether `grant` may use `uses`: the first closed one's 403.
 #[allow(clippy::result_large_err)]
