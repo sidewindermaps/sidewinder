@@ -388,7 +388,11 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, pa
         }
         let mut ins = instructions::instructions(g, m, r);
         // A leg that sets off back the way the last one came turns around at the stop.
-        let back = li > 0 && std::ptr::eq(legs[li - 1].g, g) && legs[li - 1].route.pieces.last().zip(r.pieces.first()).is_some_and(|(p, q)| p.de ^ 1 == q.de);
+        let back = li > 0
+            && std::ptr::eq(legs[li - 1].g, g)
+            && route::told_ends(legs[li - 1].route)
+                .zip(route::told_ends(r))
+                .is_some_and(|((_, p), (q, _))| p.de ^ 1 == q.de);
         if back && ins[0].sign == CONTINUE_ON_STREET {
             ins[0].sign = U_TURN_UNKNOWN;
         }

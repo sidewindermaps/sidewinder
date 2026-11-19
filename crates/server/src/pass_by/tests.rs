@@ -107,6 +107,36 @@ fn a_point_beside_the_route_is_passed_without_a_stop() {
     }
 }
 
+/// From a junction, the route's first stretch is the snap's own, of no
+/// length: a point on the street the trip sets off along is still passed,
+/// and located on the route.
+#[test]
+fn a_point_on_the_first_street_from_a_junction_is_passed() {
+    let app = app();
+    let g = town();
+    let map = &app.maps[0];
+    let m = map.metric(&app.builtin("bike", "safer"));
+    let b = trips()[0].1;
+    let sb = map.snap_point(&m, b).unwrap();
+    let mut tried = 0;
+    for v in (0..g.n_nodes() as u32).filter(|&v| g.out_arcs(v).len() >= 3).step_by(7).take(40) {
+        let a = g.coord(v);
+        let sa = map.snap_point(&m, a).unwrap();
+        let (r, _) = map.search_capped_controlled(&m, &sa, &sb, &SearchControl::request()).unwrap();
+        // The first street the trip rides along.
+        let Some(first) = r.pieces.iter().find(|p| p.len >= 0.01) else { continue };
+        if r.pieces.len() < 3 || first.len < 40.0 || sa.frac > 0.0 && sa.frac < 1.0 {
+            continue;
+        }
+        tried += 1;
+        let q = at(g, first.de >> 1, 0.5).point;
+        let pass = route(app, json!({"waypoints": [a, {"point": q, "pass": true, "within": 15}, b]})).unwrap();
+        let (_, off) = passed(&pass, 0, 15.0);
+        assert!(off <= 1.0, "{off}");
+    }
+    assert!(tried >= 5, "{tried} trips from a junction");
+}
+
 #[test]
 fn a_point_on_the_route_changes_nothing() {
     let app = app();

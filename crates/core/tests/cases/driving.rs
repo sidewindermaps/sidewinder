@@ -524,3 +524,25 @@ fn fewer_turns_takes_fewer_turns_for_a_little_more_time() {
     let time = sidewinder_core::route::assemble(&g, &style, &fewer, &a, &b).time;
     assert!(time > f64::from(quick.weight), "for a little more time");
 }
+
+/// A drive from a junction keeps the junction's turn and its light's wait in
+/// its time, as its search priced them, and its steps tell the same time
+/// from the street it sets off on.
+#[test]
+fn a_drive_from_a_junction_keeps_its_start_junctions_time() {
+    let mut g = tee();
+    flag(&mut g, 1, kinds::N_SIGNALS);
+    let m = Metric::cached(&g, car());
+    // The end of e0, at the junction, to halfway up the north arm.
+    let (a, b) = (at(&g, 0, 1.0), at(&g, 2, 0.5));
+    let found = Search::new(&g).route(&g, &m, &a, &b).unwrap();
+    let r = sidewinder_core::route::assemble(&g, &m, &found, &a, &b);
+    assert!(r.pieces[0].len < 0.01, "the snap's own stretch, of no length, comes first");
+    close(r.time, f64::from(found.weight), "time is the weight, the light's wait included");
+    // 36 km/h is 10 m/s; the light at the start junction waits 8 s.
+    let riding = r.distance / 10.0;
+    assert!(r.time >= riding + 8.0, "{} s for {riding} s of driving", r.time);
+    let ins = sidewinder_core::instructions::instructions(&g, &m, &r);
+    close(ins.iter().map(|i| i.time).sum::<f64>(), r.time, "the steps' time");
+    assert_eq!(ins[0].from, 0);
+}

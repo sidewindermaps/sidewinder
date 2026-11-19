@@ -178,3 +178,34 @@ fn sided_loop_keeps_sides_and_prices_the_joined_line() {
     let last = r.pieces.last().unwrap().de;
     assert_eq!(r.sides[0] ^ (first & 1) as u8, *r.sides.last().unwrap() ^ (last & 1) as u8);
 }
+
+/// From a junction the route's first and last stretches are the snap's own,
+/// of no length: an out and back from there still counts as reused.
+#[test]
+fn reuse_from_a_junction_counts_the_way_back() {
+    let mut n = support::Network::new(&[
+        [-900000000, 380000000],
+        [-899980000, 380000000],
+        [-899980000, 380020000],
+        [-900000000, 380020000],
+    ]);
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        n.edge(a, b);
+    }
+    let g = n.build();
+    let m = Metric::cached(&g, support::plain());
+    // Node 0, the start of stretch 0.
+    let start = support::at(&g, 0, 0.0);
+    let found = Found {
+        sides: Vec::new(),
+        // In on stretch 0's no-length end, out along stretch 3 and back,
+        // and away on stretch 0's.
+        des: vec![1, 7, 6, 0],
+        weight: 0.0,
+        same_edge: false,
+        settled: 0,
+    };
+    let r = route::assemble(&g, &m, &found, &start, &start);
+    let reuse = loops::reuse(&g, &r, &start);
+    assert!((reuse - 1.0).abs() < 1e-5, "{reuse}");
+}

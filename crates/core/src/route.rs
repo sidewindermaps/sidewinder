@@ -124,22 +124,7 @@ pub fn climbing(ele: &[f32]) -> (f64, f64) {
     (up, down)
 }
 
-/// A first or last piece shorter than this is the snapped junction itself.
-const EMPTY_M: f64 = 0.01;
-
-/// The found route, put together, without a no-length piece at a junction
-/// start or finish (below).
 pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> Route {
-    assemble_with(g, m, found, src, dst, true)
-}
-
-/// `assemble`, with a piece for every direction found, in order: for a
-/// caller that indexes the pieces by the directions it searched (matching).
-pub fn assemble_whole(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> Route {
-    assemble_with(g, m, found, src, dst, false)
-}
-
-fn assemble_with(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap, trim: bool) -> Route {
     let n = found.des.len();
     let mut pieces = Vec::with_capacity(n);
     for (i, &de) in found.des.iter().enumerate() {
@@ -159,27 +144,6 @@ fn assemble_with(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap, t
             head_real: !last,
         });
     }
-    // A trip that starts or ends on a junction is seeded with the snapped
-    // stretch's direction into (or out of) that junction, at no share: a
-    // piece of no length (a nanometre or so, from snapping's rounding). It isn't ridden, and a first one would
-    // give the trip a made-up heading, first street and turn. Drop it
-    // (and its side) while another piece is left; the search's weight stands.
-    let mut sides = found.sides.clone();
-    let mut des = found.des.clone();
-    let empty = |p: &Piece| p.len < EMPTY_M;
-    if trim && pieces.len() > 1 && empty(&pieces[0]) {
-        pieces.remove(0);
-        des.remove(0);
-        if !sides.is_empty() {
-            sides.remove(0);
-        }
-    }
-    if trim && pieces.len() > 1 && pieces.last().is_some_and(empty) {
-        pieces.pop();
-        des.pop();
-        sides.pop();
-    }
-    let n = pieces.len();
     let mut coords: Vec<[f64; 2]> = Vec::new();
     let mut ele: Vec<f32> = Vec::new();
     let mut piece_first = Vec::with_capacity(n);
@@ -199,14 +163,14 @@ fn assemble_with(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap, t
     if m.is_car() {
         // A drive's time includes its turns and its waits at lights and
         // signs: time a driver spends, not a preference.
-        time += des.windows(2).map(|w| f64::from(m.car_turn_seconds(w[0], w[1]))).sum::<f64>();
-        for (i, w) in des.windows(2).enumerate() {
+        time += found.des.windows(2).map(|w| f64::from(m.car_turn_seconds(w[0], w[1]))).sum::<f64>();
+        for (i, w) in found.des.windows(2).enumerate() {
             pieces[i + 1].secs += f64::from(m.car_turn_seconds(w[0], w[1]));
         }
     }
     let (ascent, descent) = climbing(&ele);
     Route {
-        sides,
+        sides: found.sides.clone(),
         pieces,
         piece_first,
         coords,
@@ -219,6 +183,49 @@ fn assemble_with(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap, t
         settled: found.settled,
         cap_skipped: false,
     }
+}
+
+/// A first or last piece shorter than this is the snapped junction itself.
+const EMPTY_M: f64 = 0.01;
+
+/// Whether the route's first and last pieces are a junction's no-length
+/// ones: never every piece.
+fn empty_ends(r: &Route) -> (bool, bool) {
+    let n = r.pieces.len();
+    let head = n > 1 && r.pieces[0].len < EMPTY_M;
+    (head, n > 1 + usize::from(head) && r.pieces[n - 1].len < EMPTY_M)
+}
+
+/// The route as its steps are told, where it starts or ends on a junction:
+/// without the piece of no length (a nanometre or so, from snapping) that
+/// the search seeds there, on the snapped stretch's far side of the
+/// junction. That piece isn't ridden, and told it gives the trip a made-up
+/// heading, first street and turn. The route itself keeps it: its stretches
+/// begin and end on the snaps' own, as pass-by points, loops, sketches,
+/// drive times and sides read them. `coords` is kept whole, so the view's
+/// indices are the route's; `None` where there's nothing to drop.
+pub fn steps_view(r: &Route) -> Option<Route> {
+    let (head, tail) = empty_ends(r);
+    let n = r.pieces.len();
+    if !head && !tail {
+        return None;
+    }
+    let keep = usize::from(head)..n - usize::from(tail);
+    let mut v = r.clone();
+    v.pieces = r.pieces[keep.clone()].to_vec();
+    v.piece_first = r.piece_first[keep.clone()].to_vec();
+    if !r.sides.is_empty() {
+        v.sides = r.sides[keep].to_vec();
+    }
+    Some(v)
+}
+
+/// The first and last pieces as told (`steps_view`).
+pub fn told_ends(r: &Route) -> Option<(&Piece, &Piece)> {
+    let (head, tail) = empty_ends(r);
+    let n = r.pieces.len();
+    let told = &r.pieces[usize::from(head)..n - usize::from(tail)];
+    Some((told.first()?, told.last()?))
 }
 
 /// GraphHopper-style details: [from, to, value] over coordinate indices,

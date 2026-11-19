@@ -657,7 +657,27 @@ fn merge_crossings(g: &Graph, r: &Route, raw: Vec<Instr>) -> Vec<Instr> {
     out
 }
 
+/// The route's steps, told without a no-length piece where it starts or
+/// ends on a junction (`route::steps_view`). The first step still starts at
+/// the line's first point and the last ends at its last, and a drive's wait
+/// at a finishing junction stays in the steps' time.
 pub fn instructions(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
+    let Some(v) = crate::route::steps_view(r) else {
+        return steps(g, m, r);
+    };
+    let mut out = steps(g, m, &v);
+    let dropped = r.pieces.iter().map(|p| p.secs).sum::<f64>() - v.pieces.iter().map(|p| p.secs).sum::<f64>();
+    if let Some(first) = out.first_mut() {
+        first.from = 0;
+    }
+    if let [.., last, _] = &mut out[..] {
+        last.to = r.coords.len() - 1;
+        last.time += dropped;
+    }
+    out
+}
+
+fn steps(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
     let mut out: Vec<Instr> = Vec::new();
     let mut prev_name = String::new();
     let mut prev_instr_name = String::new();

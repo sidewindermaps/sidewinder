@@ -392,15 +392,16 @@ fn routes_a_calm_trip_with_turns() {
 #[test]
 fn a_trip_from_a_junction_sets_off_on_the_street_it_takes() {
     // Fairview & Bent to Connecticut Street. The start snaps to the end of
-    // a stretch of Fairview; the trip used to begin with a piece of it no
-    // longer than nothing: "Continue onto Fairview Avenue" (0 m), then
+    // a stretch of Fairview; the route's first piece is that stretch, of no
+    // length. Told, it gave "Continue onto Fairview Avenue" (0 m), then
     // "Turn right onto Bent Avenue", a turn judged against a made-up heading.
+    // The route keeps the piece; its steps leave it out.
     let g = fixture();
     let m = Metric::new(g, Params::builtin("safer", None).unwrap());
     let snapper = Snapper::new(g);
     let mut p = Planner::new(g, &m, &snapper);
     let r = p.plan_capped([-90.259093, 38.5960969], [-90.2583864, 38.6013487]).unwrap();
-    assert!(r.pieces.first().unwrap().len > 1.0 && r.pieces.last().unwrap().len > 1.0);
+    assert!(r.pieces.first().unwrap().len < 0.01, "the snap's own stretch comes first");
     let ins = instructions::instructions(g, &m, &r);
     assert_eq!(ins[0].text(), "Continue onto Bent Avenue");
     assert!(ins[0].distance > 0.0);
@@ -409,7 +410,11 @@ fn a_trip_from_a_junction_sets_off_on_the_street_it_takes() {
         "{:?}",
         ins.iter().map(|i| i.text()).collect::<Vec<_>>()
     );
-    assert_eq!(r.distance, r.pieces.iter().map(|pc| pc.len).sum::<f64>());
+    // The steps still cover the whole line, its length and its time.
+    assert_eq!(ins[0].from, 0);
+    assert_eq!(ins[ins.len() - 2].to, r.coords.len() - 1);
+    assert!((ins.iter().map(|i| i.distance).sum::<f64>() - r.distance).abs() < 1e-6);
+    assert!((ins.iter().map(|i| i.time).sum::<f64>() - r.time).abs() < 1e-6);
 }
 
 #[test]
