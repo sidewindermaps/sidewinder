@@ -1071,6 +1071,8 @@ pub struct TreeSearch<const LABELS: bool> {
     state: Pages<(f32, f32, f32)>,
     turns: Vec<f32>,
     rings: sides::Rings,
+    /// Each street's weight and seconds, worked out once a search.
+    pairs: weights::Pairs,
     pub settled: usize,
     pub control: SearchControl,
     stopped: Option<SearchStopped>,
@@ -1179,6 +1181,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             state: Pages::new(g.n_edges() * 2 + g.via_states.len(), (INF, 0.0, 0.0)),
             turns: Vec::new(),
             rings: sides::Rings::default(),
+            pairs: weights::Pairs::default(),
             settled: 0,
             control: SearchControl::default(),
             stopped: None,
@@ -1227,6 +1230,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             0
         }) + self.rings.bytes()
             + self.state.bytes()
+            + self.pairs.bytes()
             + self.turns.capacity() * std::mem::size_of::<f32>()
     }
 
@@ -1240,6 +1244,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 self.seeds = None;
             }
             self.rings = sides::Rings::default();
+            self.pairs.release();
             self.turns.clear();
             self.turns.shrink_to_fit();
         }
@@ -1533,6 +1538,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         if pending.as_ref().is_some_and(HashSet::is_empty) {
             return;
         }
+        self.pairs.begin();
         let mut heap = BinaryHeap::new();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let src = &seed.snap;
@@ -1691,13 +1697,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     } else {
                         self.turns[j]
                     };
-                    let w = m.weight(arc) * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
+                    let (w, secs) = self.pairs.get(m, arc);
+                    let w = w * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
                     if !w.is_finite() {
                         continue;
                     }
                     let before = d + turn;
                     let nd = before + w;
-                    let mut travel_time = None;
                     if let ForwardBound::Time(seconds) = bound
                         && t <= seconds
                         && nd.is_finite()
@@ -1705,8 +1711,6 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         // Every in-time route has an in-time prefix. Cover all
                         // of the next street that fits, including its turn cost.
                         // Its far end needn't fit: to_point takes back the rest.
-                        let secs = m.seconds(arc);
-                        travel_time = Some(secs);
                         limit = limit.max(before + w * time_share(secs, seconds - t));
                     }
                     let within = match bound {
@@ -1718,10 +1722,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     let next = if SIDES { sides::id(g, arc, os) } else { g.next_state::<VIA>(de, arc) };
                     if next != NONE && nd < self.state.get(next).0 && within {
                         Self::copy_label(&mut self.seeds, de, next);
-                        self.state.set(
-                            next,
-                            (nd, l + g.edge_len[(arc >> 1) as usize], t + travel_time.unwrap_or_else(|| m.seconds(arc))),
-                        );
+                        self.state.set(next, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
                         heap.push(Item { key: nd, d: nd, de: next });
                     }
                 }
@@ -1780,6 +1781,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         if self.stopped.is_some() {
             return;
         }
+        self.pairs.begin();
         let mut heap = BinaryHeap::new();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let dst = &seed.snap;
@@ -1870,7 +1872,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 let i = if SIDES { arcs.iter().position(|&a| a == arc ^ 1).unwrap() } else { 0 };
                 for &os in if SIDES { sides::choices(g, arc) } else { &[sides::UNSIDED] } {
                     let state = if SIDES { sides::id(g, arc, os) } else { state };
-                    let w = m.weight(arc) * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
+                    let (w, secs) = self.pairs.get(m, arc);
+                    let w = w * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
                     if !w.is_finite() {
                         continue;
                     }
@@ -1887,14 +1890,14 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             // in-time part next to the finish; cover all of
                             // the next street that fits.
                             if t <= seconds && nd.is_finite() {
-                                limit = limit.max(d + turn + w * time_share(m.seconds(arc), seconds - t));
+                                limit = limit.max(d + turn + w * time_share(secs, seconds - t));
                             }
                             true
                         }
                     };
                     if nd < self.state.get(state).0 && within {
                         Self::copy_label(&mut self.seeds, de, state);
-                        self.state.set(state, (nd, l + g.edge_len[(arc >> 1) as usize], t + m.seconds(arc)));
+                        self.state.set(state, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
                         heap.push(Item { key: nd, d: nd, de: state });
                     }
                 }

@@ -2202,6 +2202,40 @@ impl<'g> Metric<'g> {
         }
     }
 
+    /// `weight` and `seconds` together, each to the bit, from one working
+    /// out of the direction: what a tree asks of every street it reaches.
+    pub fn weight_and_seconds(&self, de: u32) -> (f32, f32) {
+        let (computed, secs) = self.compute(de);
+        let base = match &self.cache {
+            Some(c) => c[de as usize],
+            None => computed,
+        };
+        let opened = if (base == INF || secs == INF) && self.ends.is_some() {
+            Some(self.opened(de))
+        } else {
+            None
+        };
+        let gated = if self.alleycat_view && (base != INF || secs != INF) {
+            self.behind_gates(de)
+        } else {
+            None
+        };
+        let base = if base == INF {
+            opened.map_or(base, |c| c.0)
+        } else {
+            gated.map_or(base, |c| c.0)
+        };
+        let secs = if secs == INF {
+            opened.map_or(secs, |c| c.1)
+        } else {
+            gated.map_or(secs, |c| c.1)
+        };
+        match &self.overlay {
+            Some(o) => (base + o.penalty(de >> 1), secs),
+            None => (base, secs),
+        }
+    }
+
     #[inline]
     pub fn usable(&self, de: u32) -> bool {
         self.weight(de).is_finite()

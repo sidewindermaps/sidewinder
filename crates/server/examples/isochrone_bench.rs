@@ -31,6 +31,9 @@ async fn main() -> anyhow::Result<()> {
         let loaded = landmarks::load_all(&landmarks::path_for(path), g)?;
         map = map.with_landmarks(loaded.sets).with_tiles(loaded.tiles);
     }
+    if std::env::var_os("LAZY").is_some() {
+        map = map.with_lazy_weights();
+    }
     let app = Arc::new(App::of(map).with_workers(1));
     app.warm();
     println!("case,ms,settled,kb,complete,bands");
