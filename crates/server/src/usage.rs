@@ -237,9 +237,10 @@ impl Daily {
         }
     }
     pub fn summary(&self) -> String {
-        let mut out = String::from("CLIENT\tREQUESTS\t200\t4XX\t5XX\tLEGS\tSETTLED\tENGINE_MS\tRATE_LIMITED\tBUSY\tAUTH\tMONTHLY_LIMIT\tNOT_IN_PLAN\n");
+        let mut out =
+            String::from("CLIENT\tREQUESTS\t200\t4XX\t5XX\tLEGS\tSETTLED\tENGINE_MS\tRATE_LIMITED\tBUSY\tAUTH\tMONTHLY_LIMIT\tNOT_IN_PLAN\tPLAN_LIMIT\n");
         for (client, endpoints) in &self.clients {
-            let mut totals = [0u64; 12];
+            let mut totals = [0u64; 13];
             for c in endpoints.values() {
                 let numbers = [
                     c.requests,
@@ -258,6 +259,7 @@ impl Daily {
                     *c.rejections.get("auth").unwrap_or(&0),
                     *c.rejections.get("monthly_limit").unwrap_or(&0),
                     *c.rejections.get("not_in_plan").unwrap_or(&0),
+                    *c.rejections.get("plan_limit").unwrap_or(&0),
                 ];
                 for (total, n) in totals.iter_mut().zip(numbers) {
                     *total = total.saturating_add(n);

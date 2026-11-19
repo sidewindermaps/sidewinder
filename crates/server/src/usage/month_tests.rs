@@ -459,7 +459,7 @@ fn refusals_do_not_spend_the_month_and_are_counted_as_monthly_limit() {
     assert_eq!(c.answers["4xx:monthly_limit"], 3);
     let summary = daily.summary();
     assert!(
-        summary.lines().next().unwrap().ends_with("\tAUTH\tMONTHLY_LIMIT\tNOT_IN_PLAN") && summary.ends_with("\t0\t3\t0\n"),
+        summary.lines().next().unwrap().ends_with("\tAUTH\tMONTHLY_LIMIT\tNOT_IN_PLAN\tPLAN_LIMIT") && summary.ends_with("\t0\t3\t0\t0\n"),
         "{summary}"
     );
     // The month is still two: a limit raised to three admits one more.

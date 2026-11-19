@@ -802,6 +802,8 @@ mod client_tests;
 #[cfg(test)]
 mod hierarchy_tests;
 #[cfg(test)]
+mod plan_size_tests;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod security_tests;
