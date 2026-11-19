@@ -233,6 +233,10 @@ fn rides_back(des: &[u32]) -> Option<(std::ops::RangeInclusive<usize>, Vec<u32>)
 /// None where the route passes it, or why it was dropped.
 pub(crate) type Passing = (Option<(Route, Arc<Metric<'static>>)>, Vec<Option<&'static str>>);
 
+/// A leg past its pass-by points: its route, the metric it was found under,
+/// and what became of each point.
+pub(crate) type Passed = Result<(Route, Arc<Metric<'static>>, Vec<Outcome>), Problem>;
+
 impl Map {
     /// The leg past as many of `points` as it can, in order
     /// (`search_capped_with`), never riding back along its way to pass one.
@@ -307,7 +311,14 @@ impl Map {
     /// without them: the leg fails only where it would fail without its
     /// points, and that route is the one a leg that drops them all answers.
     /// The searches past the points share what's left of `work` (`Work`).
-    pub(crate) fn search_passing(
+    #[cfg(test)]
+    pub(crate) fn search_passing(&self, m: &Arc<Metric<'static>>, a: &Snap, b: &Snap, control: &SearchControl, points: &[&PassBy], work: Work) -> Passed {
+        self.search_passing_counted(m, a, b, control, points, work).0
+    }
+
+    /// `search_passing`, and what the leg's first search settled
+    /// (`Ladder::first`), for the customizer's ask (#84).
+    pub(crate) fn search_passing_counted(
         &self,
         m: &Arc<Metric<'static>>,
         a: &Snap,
@@ -315,8 +326,23 @@ impl Map {
         control: &SearchControl,
         points: &[&PassBy],
         work: Work,
+    ) -> (Passed, usize) {
+        let (plain, ladder) = self.search_capped_with(m, a, b, control, None, usize::MAX);
+        (plain.and_then(|plain| self.passing_after(m, a, b, control, points, work, plain)), ladder.first)
+    }
+
+    /// `search_passing` past its points, after the leg's plain search.
+    #[allow(clippy::too_many_arguments)]
+    fn passing_after(
+        &self,
+        m: &Arc<Metric<'static>>,
+        a: &Snap,
+        b: &Snap,
+        control: &SearchControl,
+        points: &[&PassBy],
+        work: Work,
+        plain: (Route, Arc<Metric<'static>>),
     ) -> Result<(Route, Arc<Metric<'static>>, Vec<Outcome>), Problem> {
-        let plain = self.search_capped_controlled(m, a, b, control)?;
         let base = plain.0.time;
         let passing = control.beside(work.total.saturating_sub(control.work.used()).max(work.floor));
         let mut out: Vec<Outcome> = points.iter().map(|_| Outcome::default()).collect();

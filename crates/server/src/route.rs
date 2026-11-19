@@ -163,14 +163,15 @@ impl App {
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
             let search = |a: &Snap, b: &Snap| {
                 let leg_metric = map.leg_metric(m, a, b);
-                let found = if passing.is_empty() {
-                    map.search_capped_controlled(&leg_metric, a, b, &leg).map(|(r, m)| (r, m, Vec::new()))
+                let (found, first) = if passing.is_empty() {
+                    let (found, ladder) = map.search_capped_with(&leg_metric, a, b, &leg, None, usize::MAX);
+                    (found.map(|(r, m)| (r, m, Vec::new())), ladder.first)
                 } else {
-                    map.search_passing(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK)
+                    map.search_passing_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK)
                 };
-                (found, leg_metric)
+                (found, leg_metric, first)
             };
-            let (mut found, mut leg_metric) = search(&a, &b);
+            let (mut found, mut leg_metric, mut first) = search(&a, &b);
             // An end shut in a small piece of the map (#99): moved to the
             // nearest street off it, within 500 m, and searched again. A
             // stop the leg before ended at stays where it ended.
@@ -178,9 +179,10 @@ impl App {
                 let move_a = i == 0 || !std::ptr::eq(plan[i - 1], map);
                 let opened = map.opened(m);
                 if let Some((na, nb)) = map.snapper.off_islands(map.g, opened.as_ref().unwrap_or(m), &leg_metric, &a, &b, move_a)
-                    && let (again @ Ok(_), again_metric) = search(&na, &nb)
+                    && let (again @ Ok(_), again_metric, again_first) = search(&na, &nb)
                 {
                     (found, leg_metric) = (again, again_metric);
+                    first = first.max(again_first);
                     ends[i] = (na, nb);
                     if i + 1 < plan.len() && std::ptr::eq(plan[i + 1], map) {
                         ends[i + 1].0 = nb;
@@ -189,17 +191,12 @@ impl App {
             }
             // A costly leg asks for its profile's own weights afterwards
             // (#84), so the next one like it is searched exactly; this one
-            // has its answer already.
-            if body.customize {
-                let settled = match &found {
-                    Ok((r, _, _)) => Some(r.settled),
-                    Err(e) if e.code == "search_exhausted" => None,
-                    Err(_) => Some(0),
-                };
-                if profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, settled) {
-                    map.prepare(&m.p);
-                }
+            // has its answer already, or ran out, or its client went away.
+            // Costly by its first search, the one its own weights speed up.
+            if body.customize && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
+                map.prepare(&m.p);
             }
+            profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
             searched.push(found?);
             leg_controls.push(leg);
             leg_metrics.push(leg_metric);

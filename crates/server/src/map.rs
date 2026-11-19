@@ -487,18 +487,25 @@ impl Map {
             Arc::new(r.with_potential(potential).with_overlay_from(m))
         };
         let biggest = std::cell::Cell::new(0);
-        let found = match passes {
-            None => plan::capped(&mut search, self.g, m, a, b, metric_for),
-            Some(passes) => plan::capped_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
-                let found = s.route_passing(self.g, m, a, b, passes);
-                biggest.set(biggest.get().max(s.settled));
-                found
-            }),
-        };
+        // The model's own first search's work, whether it found a way, ran
+        // out or was cancelled (`Ladder::first`).
+        let first = std::cell::Cell::new(None);
+        let found = plan::capped_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
+            let found = match passes {
+                None => s.route(self.g, m, a, b),
+                Some(passes) => s.route_passing(self.g, m, a, b, passes),
+            };
+            biggest.set(biggest.get().max(s.settled));
+            if first.get().is_none() {
+                first.set(Some(s.settled));
+            }
+            found
+        });
         let gave_up = search.gave_up;
         let ladder = Ladder {
             reached: search.stages_reached,
             biggest: biggest.get(),
+            first: first.get().unwrap_or(0),
         };
         self.return_search(search);
         let result = (|| {
@@ -526,4 +533,8 @@ pub(crate) struct Ladder {
     pub(crate) reached: usize,
     /// The most any one search of the detour cap's ladder settled.
     pub(crate) biggest: usize,
+    /// What the model's own first search settled, before Direct's
+    /// reference and any retry, as far as it got (it may have run out or
+    /// been cancelled): the work its own long-trip weights would spare.
+    pub(crate) first: usize,
 }

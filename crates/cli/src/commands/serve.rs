@@ -81,9 +81,11 @@ pub struct Args {
     /// profile's own weights wait for the next hour.
     #[arg(long, default_value_t = serve::customizer::PER_HOUR, display_order = 28)]
     pub customize_per_hour: usize,
-    /// A custom profile's long leg that settles this many directions or
-    /// more (its detour cap's retries counted) asks for the profile's own
-    /// weights, whatever its λ, when the key may ask (#84).
+    /// A custom profile's long leg whose first search settles this many
+    /// directions or more (cut off or not; the detour cap's retries aren't
+    /// counted) asks for the profile's own weights, whatever its λ, when
+    /// the key may ask (#84). The log's `custom long leg` lines say what
+    /// each leg's first search settled.
     #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 28)]
     pub customize_after_settled: usize,
     /// Places of your own, a GeoJSON file (docs/API.md, "A places file"):

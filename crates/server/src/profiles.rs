@@ -171,13 +171,32 @@ pub(super) fn preparing_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2]) -> 
 }
 
 /// Whether a custom profile's long leg from `a` to `b`, searched already,
-/// was costly enough to ask for its own weights (#84): it settled the
-/// region customizer's `after_settled` or more (`settled`), or ran out of
-/// work (`None`), whatever its λ. A loose estimate within λ 3 can cost far
-/// more than its λ says; the profile's own weights make it exact.
-pub(super) fn costly_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2], settled: Option<usize>) -> bool {
+/// was costly enough to ask for its own weights (#84): its first search
+/// (`Ladder::first`: the profile's own, before Direct's reference and the
+/// detour cap's retries, which its own weights don't speed up) settled the
+/// region customizer's `after_settled` or more, whatever its λ, whether it
+/// answered, ran out or was cancelled. A loose estimate within λ 3 can
+/// cost far more than its λ says; the profile's own weights make it exact.
+pub(super) fn costly_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2], first: usize) -> bool {
     let Some(cache) = &map.cache else { return false };
-    p.custom && graph::haversine(a, b) >= f64::from(p.long_leg_m) && settled.is_none_or(|s| s >= cache.after_settled())
+    p.custom && graph::haversine(a, b) >= f64::from(p.long_leg_m) && first >= cache.after_settled()
+}
+
+/// One line a custom profile's long leg where the region's customizer is
+/// on: its first search's work against the threshold, so the threshold can
+/// be set from the server's log (`--customize-after-settled`).
+pub(super) fn log_long_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2], first: usize) {
+    if let Some(cache) = &map.cache
+        && p.custom
+        && graph::haversine(a, b) >= f64::from(p.long_leg_m)
+    {
+        eprintln!(
+            "customizer {}: custom long leg of {:.0} km, first search settled {first} (asks at {})",
+            map.region(),
+            graph::haversine(a, b) / 1000.0,
+            cache.after_settled()
+        );
+    }
 }
 
 impl Map {
@@ -192,7 +211,10 @@ impl Map {
         match self.bound_of(p) {
             "own" => true,
             // A custom profile's metric is its own parameters (`metric`).
-            _ => cache.request(&weights_key(self.g, p), p),
+            // Wide: nothing bounds it within λ 3, and it comes first.
+            "preparing" => cache.request(&weights_key(self.g, p), p),
+            // Mild: bounded within λ 3 meanwhile; it yields to wide ones.
+            _ => cache.request_as(&weights_key(self.g, p), p, true),
         }
     }
 

@@ -5,7 +5,12 @@
 //! custom profile; by a long leg whose profile no pool profile bounds well
 //! (λ over `profiles::POTENTIAL_LAMBDA_MAX`), before it searches; and by a
 //! long leg whose search was costly whatever its λ (it settled
-//! `after_settled` or more, or ran out), after it answers.
+//! `after_settled` or more in its first search), after it answers.
+//! - **Wide before mild:** a *wide* profile (no pool profile bounds it
+//!   within λ 3: its legs get the 16 M limit and can run out) comes first.
+//!   A *mild* one (bounded within λ 3 meanwhile) may take at most half the
+//!   hour's customizations (`mild_per_hour`), and its file only ever evicts
+//!   another mild one's: files found at start-up count as wide.
 //!
 //! - **The runner:** one customization at a time on the whole server, on a
 //!   small rayon pool of its own whose threads run at the lowest priority
@@ -56,11 +61,19 @@ pub const RETRY_FAILED: Duration = Duration::from_secs(3600);
 pub const IN_USE: Duration = Duration::from_secs(600);
 /// New customizations an hour on the whole server, by default.
 pub const PER_HOUR: usize = 6;
-/// A custom profile's long leg that settles this many directions or more,
-/// counting its detour cap's retries, asks for the profile's own weights
-/// when it's done, by default (#84: Safer with `busy` 0.2, bounded within
-/// λ 1, settled up to 64 times Safer's states on Missouri's long legs).
-pub const AFTER_SETTLED: usize = 2_000_000;
+/// A custom profile's long leg whose first search (its own, before Direct's
+/// reference and the detour cap's retries, which its own weights don't
+/// speed up) settles this many directions or more asks for the profile's
+/// own weights when it's done, by default (#84). On Missouri, Safer with
+/// `busy` 0.2's first searches settled 0.3-1.5 M under Safer's bound, and
+/// its own weights cut them by about nine tenths: past 1 M, a leg wastes a
+/// quarter of a second or more each time it's asked.
+pub const AFTER_SETTLED: usize = 1_000_000;
+/// How many of the hour's `per_hour` customizations mild profiles may
+/// take: half, rounded down, so wide ones always have the other half.
+pub fn mild_per_hour(per_hour: usize) -> usize {
+    per_hour / 2
+}
 /// 22.45 measured bytes per arc, rounded up with 20% headroom.
 const BYTES_PER_ARC: u64 = 27;
 const DEFER_FOR: Duration = Duration::from_secs(30);
@@ -84,8 +97,9 @@ pub struct Settings {
     pub root: PathBuf,
     /// Memory left beyond the estimated customization, bytes.
     pub memory_margin: u64,
-    /// A custom profile's long leg that settled this many directions asks
-    /// for its own weights, whatever its λ (`AFTER_SETTLED` by default).
+    /// A custom profile's long leg whose first search settled this many
+    /// directions asks for its own weights, whatever its λ
+    /// (`AFTER_SETTLED` by default).
     pub after_settled: usize,
 }
 
@@ -105,6 +119,8 @@ impl Settings {
 /// One customization asked for.
 struct Job {
     cache: Arc<Cache>,
+    /// A mild profile's (bounded within λ 3 meanwhile): it yields to wide ones.
+    mild: bool,
     key: String,
     params: Params,
     queued: Instant,
@@ -116,8 +132,9 @@ struct Queue {
     jobs: VecDeque<Job>,
     /// The region, hash and complete normalized key being made now.
     running: Option<(String, String, Value)>,
-    /// When each customization of the last hour was queued.
-    accepted: VecDeque<Instant>,
+    /// When each customization of the last hour was queued, and whether
+    /// it was a mild profile's.
+    accepted: VecDeque<(Instant, bool)>,
 }
 
 /// The server's one customizer.
@@ -242,7 +259,7 @@ impl Runner {
                     }
                     let probe = self.probe.lock().unwrap().clone();
                     match probe(job.cache.pool.topology().n_arcs() as u64) {
-                        Ok(()) => job.cache.make(&job.key, &job.params, self.keep_free, &stop),
+                        Ok(()) => job.cache.make(&job.key, &job.params, job.mild, self.keep_free, &stop),
                         Err(why) => Made::Deferred(why),
                     }
                 })
@@ -274,7 +291,7 @@ impl Runner {
     /// Queues `key` for `cache`, or why not: stopped, a full queue, or the
     /// hour's customizations all made. A key queued or running already
     /// counts as queued.
-    fn enqueue(&self, cache: &Arc<Cache>, key: &str, params: &Params) -> Result<(), &'static str> {
+    fn enqueue(&self, cache: &Arc<Cache>, key: &str, params: &Params, mild: bool) -> Result<(), &'static str> {
         if self.stop.load(Ordering::Relaxed) {
             return Err("stopping");
         }
@@ -290,15 +307,19 @@ impl Runner {
             return Err("the queue is full");
         }
         let hour = Duration::from_secs(3600);
-        while q.accepted.front().is_some_and(|t| t.elapsed() >= hour) {
+        while q.accepted.front().is_some_and(|t| t.0.elapsed() >= hour) {
             q.accepted.pop_front();
         }
         if q.accepted.len() >= self.per_hour {
             return Err("this hour's customizations are made");
         }
-        q.accepted.push_back(Instant::now());
+        if mild && q.accepted.iter().filter(|a| a.1).count() >= mild_per_hour(self.per_hour) {
+            return Err("this hour's customizations for mild profiles are made; the rest are kept for wide ones");
+        }
+        q.accepted.push_back((Instant::now(), mild));
         q.jobs.push_back(Job {
             cache: cache.clone(),
+            mild,
             key: key.to_string(),
             params: params.clone(),
             queued: Instant::now(),
@@ -375,6 +396,9 @@ struct Entry {
     /// start-up and not used since.
     last: Option<Instant>,
     bytes: u64,
+    /// A mild profile's file, which a mild one may evict; a wide one's (or
+    /// one found at start-up) only a wide one may.
+    mild: bool,
 }
 
 #[derive(Default)]
@@ -524,6 +548,7 @@ impl Cache {
                 used: entries.tick,
                 last: None,
                 bytes,
+                mild: false,
             });
         }
         let cache = Arc::new(Cache {
@@ -600,14 +625,18 @@ impl Cache {
 
     /// The file a new one would evict: the least recently used, if the
     /// cache is full (its key and bytes); Err if that one was used within
-    /// `IN_USE`.
-    fn room(&self) -> Result<Option<(String, u64)>, String> {
+    /// `IN_USE`. A mild profile's new file evicts only a mild one's.
+    fn room(&self, mild: bool) -> Result<Option<(String, u64)>, String> {
         let e = self.entries.lock().unwrap();
         if e.list.len() < self.files {
             return Ok(None);
         }
-        let Some(x) = e.list.iter().min_by_key(|x| x.used) else {
-            return Ok(None);
+        let Some(x) = e.list.iter().filter(|x| !mild || x.mild).min_by_key(|x| x.used) else {
+            return if mild {
+                Err(format!("all {} files are wide profiles', kept from a mild one", self.files))
+            } else {
+                Ok(None)
+            };
         };
         let in_use = Duration::from_millis(self.in_use_ms.load(Ordering::Relaxed));
         if x.last.is_some_and(|t| t.elapsed() < in_use) {
@@ -641,8 +670,9 @@ impl Cache {
         self.runner.preparing(&self.region, key)
     }
 
-    /// How many directions a custom profile's long leg settles before it
-    /// asks for the profile's own weights (`Settings::after_settled`).
+    /// How many directions a custom profile's long leg settles in its first
+    /// search before it asks for the profile's own weights
+    /// (`Settings::after_settled`).
     pub fn after_settled(&self) -> usize {
         self.runner.after_settled.load(Ordering::Relaxed)
     }
@@ -662,6 +692,13 @@ impl Cache {
     /// in use, or the key refused or failed lately). Only for internal keys
     /// (v2.rs).
     pub fn request(self: &Arc<Self>, key: &str, p: &Params) -> bool {
+        self.request_as(key, p, false)
+    }
+
+    /// `request`, for a mild profile (`mild`: bounded within λ 3 meanwhile)
+    /// or a wide one: a mild one yields to wide ones, in the hour's
+    /// customizations and in the files kept.
+    pub fn request_as(self: &Arc<Self>, key: &str, p: &Params, mild: bool) -> bool {
         if self.has_profile(key, p) {
             return true;
         }
@@ -678,12 +715,12 @@ impl Cache {
         if self.runner.preparing(&self.region, key) {
             return self.preparing_profile(key, p);
         }
-        if let Err(why) = self.room() {
+        if let Err(why) = self.room(mild) {
             eprintln!("customizer {}: refused {key}: {why}", self.region);
             self.refuse(key, RETRY_AFTER, false);
             return false;
         }
-        match self.runner.enqueue(self, key, p) {
+        match self.runner.enqueue(self, key, p, mild) {
             Ok(()) => true,
             Err(why) => {
                 eprintln!("customizer {}: refused {key}: {why}", self.region);
@@ -694,7 +731,7 @@ impl Cache {
     }
 
     /// Makes `key`'s file (on the runner's pool): Done, or why not.
-    fn make(&self, key: &str, params: &Params, keep_free: u64, stop: &(dyn Fn() -> bool + Sync)) -> Made {
+    fn make(&self, key: &str, params: &Params, mild: bool, keep_free: u64, stop: &(dyn Fn() -> bool + Sync)) -> Made {
         if self.has_profile(key, params) {
             return Made::Nothing;
         }
@@ -710,7 +747,7 @@ impl Cache {
         let need = 4 * topology.n_arcs() as u64 + (1 << 20);
         // Room first: the least recently used file goes if the cache is
         // full, and its bytes count as free; none used lately goes.
-        let evict = match self.room() {
+        let evict = match self.room(mild) {
             Ok(e) => e,
             Err(why) => return Made::Refused(why),
         };
@@ -781,6 +818,7 @@ impl Cache {
             used,
             last: Some(Instant::now()),
             bytes,
+            mild,
         });
         drop(e);
         self.changed();
@@ -1073,6 +1111,7 @@ mod review_tests {
             used: 1,
             last: None,
             bytes: 0,
+            mild: false,
         });
         assert!(!cache.has_profile(&hash, &p));
         assert!(!cache.request(&hash, &p), "must not claim this profile is cached or overwrite its collision");
@@ -1087,7 +1126,7 @@ mod review_tests {
         let hash = Profile::of(cache.g, "", &p).key_hash();
         assert!(cache.request(&hash, &p));
         wait_for(|| !cache.preparing(&hash));
-        let (candidate, _) = cache.room().unwrap().unwrap();
+        let (candidate, _) = cache.room(false).unwrap().unwrap();
         let handles = cache.profiles();
         let potentials = handles[0].potentials.clone();
         let mapping = Arc::downgrade(potentials.mapping.as_ref().unwrap());

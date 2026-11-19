@@ -11,6 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use axum::http::header;
 use customizer::{Runner, Settings};
+use sidewinder_core::search::SearchControl;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -312,31 +313,44 @@ async fn prepare_checks_its_fields_and_answers_own_once_made() {
 }
 
 /// A long leg bounded within λ 3 asks for its profile's own weights after
-/// it answers, once it settled `after_settled` or more (#84); below that,
-/// short, or for a built-in, it asks nothing.
+/// it answers, once its first search settled `after_settled` or more (#84);
+/// just under it, short, or for a built-in, it asks nothing.
 #[test]
 fn a_costly_long_leg_asks_for_its_own_weights() {
     let dir = scratch("costly");
     let app = served(&dir, customizer::MAX_FILES, 0);
     let region = app.maps[0].region().to_string();
+    let map = &app.maps[0];
     let mut mild = custom(json!({"busy": 0.2}));
     mild.long_leg_m = 100.0;
-    assert_eq!(app.maps[0].estimate_of(&mild), "shared");
+    assert_eq!(map.estimate_of(&mild), "shared");
     let g = town();
-    let mut body: RouteBody = crate::street::read(json!({"waypoints": [at(g, 3, 0.4).point, at(g, 200, 0.6).point], "mode": "bike"})).unwrap();
+    let (pa, pb) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    // The leg's first search, as the route will make it.
+    let m = map.metric(&mild);
+    let (sa, sb) = (map.snap_point(&m, pa).unwrap(), map.snap_point(&m, pb).unwrap());
+    let lm = map.leg_metric(&m, &sa, &sb);
+    let (_, ladder) = map.search_capped_with(&lm, &sa, &sb, &SearchControl::request(), None, usize::MAX);
+    let first = ladder.first;
+    assert!(first > 0);
+    let mut body: RouteBody = crate::street::read(json!({"waypoints": [pa, pb], "mode": "bike"})).unwrap();
     body.street.as_mut().unwrap().params = mild.clone();
     body.customize = true;
     let before = app.route(&body).unwrap();
-    let settled = before["meta"]["work"].as_u64().map_or(1, |w| w as usize).max(1);
     assert_eq!(runner(&app).preparing_count(&region), 0, "under the default threshold");
-    // Past the threshold: asked once it answers.
-    runner(&app).after_settled.store(settled, Ordering::Relaxed);
+    // Just under the threshold: quiet.
+    runner(&app).after_settled.store(first + 1, Ordering::Relaxed);
+    app.route(&body).unwrap();
+    assert_eq!(runner(&app).preparing_count(&region), 0, "one direction short of the threshold");
+    assert!(!cache(&app).has(&key(&app, &mild)));
+    // At it: asked once it answers.
+    runner(&app).after_settled.store(first, Ordering::Relaxed);
     let (go, entered) = hold(&app);
     let during = app.route(&body).unwrap();
     entered.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(cache(&app).preparing(&key(&app, &mild)));
-    assert_eq!(app.maps[0].estimate_of(&mild), "shared", "routes say shared while it's made");
-    assert_eq!(app.maps[0].prepare_estimate(&mild), "preparing", "prepare says it's coming");
+    assert_eq!(map.estimate_of(&mild), "shared", "routes say shared while it's made");
+    assert_eq!(map.prepare_estimate(&mild), "preparing", "prepare says it's coming");
     assert_eq!(during["geometry"], before["geometry"]);
     // Neither a built-in, nor a short leg, nor a key that may not ask.
     let mut safer = Params::builtin("safer", None).unwrap();
@@ -359,11 +373,92 @@ fn a_costly_long_leg_asks_for_its_own_weights() {
     body.street.as_mut().unwrap().params = mild.clone();
     body.customize = true;
     let after = app.route(&body).unwrap();
-    assert_eq!(app.maps[0].estimate_of(&mild), "own");
+    assert_eq!(map.estimate_of(&mild), "own");
     assert_eq!(after["geometry"], before["geometry"], "the same route under its own weights");
-    // Ran out of work: asked too (`None`); a leg that found no route isn't.
-    assert!(profiles::costly_leg(&app.maps[0], &other, [0.0, 0.0], [0.0, 1.0], None));
-    assert!(!profiles::costly_leg(&app.maps[0], &other, [0.0, 0.0], [0.0, 1.0], Some(0)));
+    // A leg cancelled, or run out, after enough work in its first search
+    // asks too: the work is what counts, not how it ended.
+    assert!(profiles::costly_leg(map, &other, [0.0, 0.0], [0.0, 1.0], first));
+    assert!(!profiles::costly_leg(map, &other, [0.0, 0.0], [0.0, 1.0], first - 1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A leg that stops short, cut off by its work limit or by its client going
+/// away, counts what its first search did before it stopped (both stop in
+/// the search's same settle check), and a cancelled leg still reaches the
+/// ask.
+#[test]
+fn a_leg_stopped_short_counts_its_work() {
+    let dir = scratch("stopped");
+    let app = served(&dir, customizer::MAX_FILES, 0);
+    let region = app.maps[0].region().to_string();
+    let map = &app.maps[0];
+    let mut mild = custom(json!({"busy": 0.2}));
+    mild.long_leg_m = 100.0;
+    let g = town();
+    let (pa, pb) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    let m = map.metric(&mild);
+    let (sa, sb) = (map.snap_point(&m, pa).unwrap(), map.snap_point(&m, pb).unwrap());
+    let lm = map.leg_metric(&m, &sa, &sb);
+    // Cut off halfway: its first search counts what it did.
+    let (_, whole) = map.search_capped_with(&lm, &sa, &sb, &SearchControl::request(), None, usize::MAX);
+    let half = whole.first / 2;
+    assert!(half > 1, "{}", whole.first);
+    let mut cut = SearchControl::request();
+    cut.max_settled = half;
+    let (found, ladder) = map.search_capped_with(&lm, &sa, &sb, &cut, None, usize::MAX);
+    assert_eq!(found.err().map(|e| e.code), Some("search_exhausted"));
+    assert!((half - 1..=half).contains(&ladder.first), "{} of {half}", ladder.first);
+    // A route its client cancelled still reaches the ask (the threshold at
+    // 0 here); before, a cancelled leg counted as no work at all.
+    runner(&app).after_settled.store(0, Ordering::Relaxed);
+    let mut body: RouteBody = crate::street::read(json!({"waypoints": [pa, pb], "mode": "bike"})).unwrap();
+    body.street.as_mut().unwrap().params = mild.clone();
+    body.customize = true;
+    let control = SearchControl::request();
+    control.cancelled.store(true, Ordering::Relaxed);
+    let (go, entered) = hold(&app);
+    assert!(app.route_controlled(&body, &control).is_err(), "its client went away");
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(cache(&app).preparing(&key(&app, &mild)), "a cancelled leg asks");
+    release(&app);
+    drop(go);
+    settle(&app);
+    assert_eq!(runner(&app).preparing_count(&region), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Mild profiles yield to wide ones (#84): they take at most half the
+/// hour's customizations, and a mild one's file never evicts a wide one's,
+/// while a wide one may evict a mild one's.
+#[test]
+fn mild_profiles_leave_room_for_wide_ones() {
+    let dir = scratch("mild-wide");
+    let app = served_with(&dir, 1, 0, 4, false);
+    let c = cache(&app);
+    let mild = |busy: f64| custom(json!({"busy": busy}));
+    // Half the hour (2 of 4) for mild profiles, then refused.
+    let (m1, m2, m3) = (mild(0.2), mild(0.25), mild(0.3));
+    assert!(c.request_as(&key(&app, &m1), &m1, true));
+    settle(&app);
+    assert!(c.has(&key(&app, &m1)));
+    assert!(c.request_as(&key(&app, &m2), &m2, true), "a mild file evicts a mild one");
+    settle(&app);
+    assert!(c.has(&key(&app, &m2)) && !c.has(&key(&app, &m1)));
+    assert!(!c.request_as(&key(&app, &m3), &m3, true), "mild profiles' half of the hour is spent");
+    // A wide one still gets in, and evicts the mild file.
+    let w = wide();
+    assert!(c.request(&key(&app, &w), &w), "the rest of the hour is wide profiles'");
+    settle(&app);
+    assert!(c.has(&key(&app, &w)) && !c.has(&key(&app, &m2)));
+    // A mild one never evicts it, even unused.
+    let (m4, m5) = (mild(0.35), mild(0.4));
+    runner(&app).queue.lock().unwrap().accepted.clear();
+    assert!(!c.request_as(&key(&app, &m4), &m4, true), "the only file is a wide profile's");
+    assert!(c.has(&key(&app, &w)));
+    // Map::prepare sorts them: a mild profile asks as mild.
+    runner(&app).queue.lock().unwrap().accepted.clear();
+    assert!(!app.maps[0].prepare(&m5), "mild, and the only file is wide");
+    assert!(c.has(&key(&app, &w)));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
