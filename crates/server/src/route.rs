@@ -230,6 +230,7 @@ impl App {
                     metrics: &leg_metrics,
                     controls: &leg_controls,
                     ends: &ends,
+                    stops: &points,
                     ramp_crossings: body.ramp_crossings,
                     work: pass_by::PASS_WORK,
                 };

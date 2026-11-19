@@ -27,6 +27,11 @@ pub struct AlongAsk<'a> {
     pub interests: &'a [String],
     /// Place ids left out.
     pub exclude: &'a [String],
+    /// When set, return only places whose id is in this list (still subject
+    /// to the corridor, interests, exclude, chains and `qualifies`). A source
+    /// should return every matching id in the corridor whatever its usual
+    /// cap (`limit`).
+    pub only: Option<&'a [String]>,
     /// Whether chains may be passed.
     pub chains: bool,
     /// Every place in the corridor, whatever its interests or score (a

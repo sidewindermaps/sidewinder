@@ -10,7 +10,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use sidewinder_core::graph::Graph;
+use sidewinder_core::outline::Polygons;
 use sidewinder_server::place_list::PlaceList;
+use sidewinder_server::place_source::{Along, AlongAsk, PlaceSource};
 use sidewinder_server::{App, router};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -44,15 +46,19 @@ fn app() -> Arc<App> {
     .clone()
 }
 
-async fn post(body: Value) -> (StatusCode, Value) {
+async fn post_to(app: Arc<App>, body: Value) -> (StatusCode, Value) {
     let req = Request::post("/v1/route")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let res = router(app()).oneshot(req).await.unwrap();
+    let res = router(app).oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = to_bytes(res.into_body(), 64 << 20).await.unwrap();
     (status, serde_json::from_slice(&bytes).expect("a JSON answer"))
+}
+
+async fn post(body: Value) -> (StatusCode, Value) {
+    post_to(app(), body).await
 }
 
 async fn explore(pass_places: Option<Value>) -> Value {
@@ -191,6 +197,105 @@ async fn on_foot_too() {
     assert!(names(&v).contains(&("Statue On The Way", false)), "{}", v["passPlaces"]);
 }
 
+/// A `PlaceSource` wrapper that strips `ask.only` before forwarding, to prove
+/// the engine itself still filters by `only`.
+struct IgnoresOnly(PlaceList);
+
+impl PlaceSource for IgnoresOnly {
+    fn along(&self, line: &[[f64; 2]], ask: &AlongAsk) -> Result<Option<Along>, &'static str> {
+        let stripped = AlongAsk { only: None, ..*ask };
+        self.0.along(line, &stripped)
+    }
+    fn outline(&self, near: [f64; 2], id: &str) -> Option<([f64; 2], Polygons)> {
+        self.0.outline(near, id)
+    }
+}
+
+#[tokio::test]
+async fn only_restricts_a_route_to_those_ids_even_if_the_source_ignores_it() {
+    // Only the garden: leaves out both higher-convenience statues, still passes the garden.
+    let v = explore(Some(json!({"only": ["garden"]}))).await;
+    assert_eq!(names(&v), vec![("Garden With An Edge", true)], "{}", v["passPlaces"]);
+    // `only` still obeys `exclude` and floors.
+    let v = explore(Some(json!({"only": ["garden"], "exclude": ["garden"]}))).await;
+    assert_eq!(names(&v), vec![]);
+    let v = explore(Some(json!({"only": ["garden"], "interests": ["art"]}))).await;
+    assert_eq!(names(&v), vec![]);
+    // Even if a source ignores `AlongAsk::only`, the engine filters the rows it gets.
+    let list = PlaceList::load(&list_file()).unwrap();
+    let ignoring = Arc::new(App::new(graph()).with_place_source(Arc::new(IgnoresOnly(list))));
+    let (s, v) = post_to(
+        ignoring,
+        json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": {"only": ["garden"]}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(names(&v), vec![("Garden With An Edge", true)], "{}", v["passPlaces"]);
+    // Refusals: empty list and > 100 ids.
+    for (pp, msg) in [
+        (json!({"only": []}), "passPlaces.only needs at least one id."),
+        (
+            json!({"only": (0..101).map(|i| format!("p{i}")).collect::<Vec<_>>()}),
+            "passPlaces.only takes up to 100 ids.",
+        ),
+    ] {
+        let (s, v) = post(json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": pp})).await;
+        assert_eq!((s, v["message"].as_str()), (StatusCode::BAD_REQUEST, Some(msg)), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn places_at_start_stops_and_end_do_not_use_max() {
+    // Three high-scoring places right at FROM (an outline containing it), MID and TO,
+    // plus the two en-route statues. With max: 2, none of the stop places are named
+    // and both slots go to the en-route statues.
+    let mid = [-90.2512, 38.6048];
+    let fc = json!({
+        "type": "FeatureCollection",
+        "region": "stops",
+        "builtAt": "2026-11-19T00:00:00Z",
+        "features": [
+            {"type": "Feature",
+             "properties": {"id": "at-start", "name": "Start Park", "score": 10},
+             "geometry": {"type": "Polygon", "coordinates": [[
+                 [FROM[0] - 0.0005, FROM[1] - 0.0005],
+                 [FROM[0] + 0.0005, FROM[1] - 0.0005],
+                 [FROM[0] + 0.0005, FROM[1] + 0.0005],
+                 [FROM[0] - 0.0005, FROM[1] + 0.0005],
+                 [FROM[0] - 0.0005, FROM[1] - 0.0005]
+             ]]}},
+            {"type": "Feature",
+             "properties": {"id": "at-mid", "name": "Mid Stop", "score": 10},
+             "geometry": {"type": "Point", "coordinates": mid}},
+            {"type": "Feature",
+             "properties": {"id": "at-end", "name": "End Point", "score": 10},
+             "geometry": {"type": "Point", "coordinates": TO}},
+            {"type": "Feature",
+             "properties": {"id": "statue-on-the-way", "name": "Statue On The Way", "score": 9},
+             "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
+            {"type": "Feature",
+             "properties": {"id": "statue-off-the-way", "name": "Statue Off The Way", "score": 9},
+             "geometry": {"type": "Point", "coordinates": OFF_THE_WAY}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let custom = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
+    let (s, v) = post_to(
+        custom,
+        json!({"waypoints": [FROM, mid, TO], "mode": "bike", "profile": "explore", "passPlaces": {"max": 2}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let got: Vec<&str> = v["passPlaces"]["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, vec!["statue-on-the-way", "statue-off-the-way"], "{}", v["passPlaces"]);
+    assert_eq!(v["passPlaces"]["dropped"], json!([]));
+}
+
 #[tokio::test]
 async fn a_pass_by_point_with_a_place_is_passed_at_its_outline() {
     let body = |place: Option<&str>| {
@@ -281,6 +386,7 @@ fn a_list_with_no_builtat_is_stamped_with_the_files_time() {
         limit: 5,
         interests: &[],
         exclude: &[],
+        only: None,
         chains: false,
         every: false,
         qualifies: &|_, _| true,

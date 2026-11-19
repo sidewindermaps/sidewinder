@@ -4,11 +4,18 @@
 //! `tests/fixtures/place-list.geojson`, a few made-up sights in and beside
 //! the park.
 
+#[allow(dead_code)]
+#[path = "../../core/tests/support/mod.rs"]
+mod support;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use sidewinder_core::graph::Graph;
+use sidewinder_core::kinds::{BUSY, N_SIGNALS, QUIET, RoadClass};
+use sidewinder_core::outline::Polygons;
 use sidewinder_server::place_list::PlaceList;
+use sidewinder_server::place_source::{Along, AlongAsk, PlaceSource};
 use sidewinder_server::{App, router};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -254,10 +261,318 @@ async fn refusals() {
         ),
         (json!({"max": 6}), "passPlaces.max is a whole number from 1 to 5."),
         (json!({"within": 5}), "passPlaces.within is a number of metres from 10 to 200."),
+        (json!({"only": []}), "passPlaces.only needs at least one id."),
+        (
+            json!({"only": (0..101).map(|i| format!("p{i}")).collect::<Vec<_>>()}),
+            "passPlaces.only takes up to 100 ids.",
+        ),
     ] {
         let (s, v) = post_to(app(), request("bike", 3000, 0, Some(pp))).await;
         assert_eq!((s, v["message"].as_str()), (StatusCode::BAD_REQUEST, Some(message)), "{v}");
     }
     let (s, v) = post_to(app(), request("bike", 3000, 0, Some(json!({"nearby": true})))).await;
     assert_eq!((s, v["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{v}");
+}
+
+/// A `PlaceSource` wrapper that strips `ask.only` before forwarding, to prove
+/// the engine itself still filters rows by `only`.
+struct IgnoresOnly(PlaceList);
+
+impl PlaceSource for IgnoresOnly {
+    fn along(&self, line: &[[f64; 2]], ask: &AlongAsk) -> Result<Option<Along>, &'static str> {
+        let stripped = AlongAsk { only: None, ..*ask };
+        self.0.along(line, &stripped)
+    }
+    fn outline(&self, near: [f64; 2], id: &str) -> Option<([f64; 2], Polygons)> {
+        self.0.outline(near, id)
+    }
+}
+
+#[tokio::test]
+async fn only_restricts_loops_past_source_cap_and_when_source_ignores_it() {
+    // Only the garden: never names the statues.
+    for seed in 0..3 {
+        let v = a_loop(request("bike", 3000, seed, Some(json!({"only": ["garden"]})))).await;
+        let ids: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
+        assert_eq!(ids, vec!["garden"], "seed {seed}: {}", v["passPlaces"]);
+    }
+    // Even if a source ignores `AlongAsk::only`, the engine filters to those ids.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/place-list.geojson");
+    let list = PlaceList::load(&path).unwrap();
+    let ignoring = Arc::new(App::new(graph()).with_place_source(Arc::new(IgnoresOnly(list))));
+    let v = a_loop_on(ignoring, request("bike", 3000, 0, Some(json!({"only": ["garden"]})))).await;
+    let ids: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
+    assert_eq!(ids, vec!["garden"], "{}", v["passPlaces"]);
+    // `only` finds a lower-scoring place even when > LOOP_LIMIT (60) higher-scoring
+    // distractors crowd the area.
+    let mut features: Vec<Value> = (0..80)
+        .map(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / 80.0;
+            let p = [START[0] + 0.004 * angle.cos(), START[1] + 0.003 * angle.sin()];
+            json!({"type": "Feature", "properties": {"id": format!("crowd-{i}"), "name": format!("Crowd {i}"), "score": 10},
+                   "geometry": {"type": "Point", "coordinates": p}})
+        })
+        .collect();
+    features.push(json!({"type": "Feature",
+        "properties": {"id": "chosen", "name": "Chosen Statue", "score": 6.5},
+        "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}}));
+    let crowded = PlaceList::parse(&json!({"type": "FeatureCollection", "features": features}).to_string(), "t").unwrap();
+    let crowded_app = Arc::new(App::new(graph()).with_place_source(Arc::new(crowded)));
+    let v = a_loop_on(crowded_app, request("bike", 3000, 0, Some(json!({"only": ["chosen"]})))).await;
+    assert_eq!(named(&v), vec![("chosen".into(), true)], "{}", v["passPlaces"]);
+}
+
+/// A synthetic 11x11 residential grid (200 m blocks, 2000 m square, >200
+/// stretches so it is not an island, start at the centre `(5, 5)`), with:
+/// - one 200 m busy block `(7, 5)--(7, 6)` (lit at both ends): within the
+///   per-place busy-approach allowance (`<= 300 m`);
+/// - one 800 m busy arterial `(3, 7)--(7, 7)` with no cross streets along it
+///   (lit at both ends): well past the per-place cap so the busy guard drops
+///   any loop through it.
+fn busy_grid() -> (&'static Graph, [f64; 2], impl Fn(f64, f64) -> [f64; 2]) {
+    let to_deg_x = |m: f64| m / 111_320.0;
+    let to_deg_y = |m: f64| m / 110_540.0;
+    let coord = move |gx: f64, gy: f64| [to_deg_x(gx * 200.0), to_deg_y(gy * 200.0)];
+    let mut nodes = Vec::new();
+    for y in 0..11 {
+        for x in 0..11 {
+            let p = coord(x as f64, y as f64);
+            nodes.push([(p[0] * 1e7).round() as i32, (p[1] * 1e7).round() as i32]);
+        }
+    }
+    let idx = |x: u32, y: u32| y * 11 + x;
+    let mut n = support::Network::new(&nodes);
+    // Horizontal quiet edges, leaving a gap on y=7 from x=3..7 for the 800 m busy arterial.
+    for y in 0..11u32 {
+        for x in 0..10u32 {
+            if y == 7 && (3..7).contains(&x) {
+                continue;
+            }
+            let s = n.edge(idx(x, y), idx(x + 1, y));
+            s.way.level = QUIET;
+            s.way.road_class = RoadClass::Residential as u8;
+        }
+    }
+    // Vertical quiet edges, leaving out cross streets into the middle of the 800 m busy arterial
+    // and marking (7, 5)--(7, 6) as the 200 m busy block.
+    for y in 0..10u32 {
+        for x in 0..11u32 {
+            if (y == 6 || y == 7) && (4..=6).contains(&x) {
+                continue;
+            }
+            let s = n.edge(idx(x, y), idx(x, y + 1));
+            if x == 7 && y == 5 {
+                s.way.level = BUSY;
+                s.way.road_class = RoadClass::Primary as u8;
+            } else {
+                s.way.level = QUIET;
+                s.way.road_class = RoadClass::Residential as u8;
+            }
+        }
+    }
+    // The 800 m busy arterial directly joining (3, 7) and (7, 7).
+    let long = n.edge(idx(3, 7), idx(7, 7));
+    long.way.level = BUSY;
+    long.way.road_class = RoadClass::Primary as u8;
+    // Traffic lights at the busy stretches' junctions so only busy riding (not unlit crossings) is tested.
+    for (x, y) in [(3, 7), (7, 7), (7, 5), (7, 6)] {
+        n.flags[idx(x, y) as usize] = N_SIGNALS;
+    }
+    let g: &'static Graph = Box::leak(Box::new(n.build()));
+    (g, coord(5.0, 5.0), coord)
+}
+
+#[tokio::test]
+async fn dropped_first_set_retries_a_disjoint_set_and_passes_its_places() {
+    let (g, start, coord) = busy_grid();
+    // Set 1 (scores 10, 9.5): two places on the 800 m busy arterial -> dropped by busy_streets.
+    // Set 2 (scores 8, 7.5): two quiet places on the south side -> tried on retry and passed.
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "busy-a", "name": "Busy A", "score": 10.0},
+             "geometry": {"type": "Point", "coordinates": coord(4.5, 7.0)}},
+            {"type": "Feature", "properties": {"id": "busy-b", "name": "Busy B", "score": 9.5},
+             "geometry": {"type": "Point", "coordinates": coord(5.8, 7.0)}},
+            {"type": "Feature", "properties": {"id": "quiet-a", "name": "Quiet A", "score": 8.0},
+             "geometry": {"type": "Point", "coordinates": coord(4.0, 3.0)}},
+            {"type": "Feature", "properties": {"id": "quiet-b", "name": "Quiet B", "score": 7.5},
+             "geometry": {"type": "Point", "coordinates": coord(6.0, 3.0)}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let grid_app = Arc::new(App::new(g).with_place_source(Arc::new(list)));
+    // With default busyGuard: Set 1 is dropped as busy_streets, retry passes Set 2.
+    let v = a_loop_on(
+        grid_app.clone(),
+        json!({"from": start, "mode": "bike", "distance": 2400, "seed": 0, "passPlaces": {"max": 2}}),
+    )
+    .await;
+    let passed_ids: Vec<String> = named(&v).into_iter().filter(|n| n.1).map(|n| n.0).collect();
+    assert!(
+        !passed_ids.is_empty() && passed_ids.iter().all(|id| id == "quiet-a" || id == "quiet-b"),
+        "expected quiet fallback places, got {}",
+        v["passPlaces"]
+    );
+    let dropped = v["passPlaces"]["dropped"].as_array().unwrap();
+    assert!(
+        dropped
+            .iter()
+            .any(|d| (d["id"] == "busy-a" || d["id"] == "busy-b") && d["reason"] == "busy_streets"),
+        "expected Set 1 dropped as busy_streets, got {}",
+        v["passPlaces"]
+    );
+    // With busyGuard: false, Set 1 IS passed (proving it was reachable and dropped only by the guard).
+    let unguarded = a_loop_on(
+        grid_app,
+        json!({"from": start, "mode": "bike", "distance": 2400, "seed": 0, "passPlaces": {"max": 2, "busyGuard": false}}),
+    )
+    .await;
+    let unguarded_ids: Vec<String> = named(&unguarded).into_iter().map(|n| n.0).collect();
+    assert!(
+        unguarded_ids.iter().any(|id| id == "busy-a" || id == "busy-b"),
+        "expected Set 1 passed when busyGuard is false, got {}",
+        unguarded["passPlaces"]
+    );
+    // Same-side cluster: two quiet places right beside the busy arterial (every north heading sees both).
+    let same_side = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "busy-a", "name": "Busy A", "score": 10.0},
+             "geometry": {"type": "Point", "coordinates": coord(4.5, 7.0)}},
+            {"type": "Feature", "properties": {"id": "busy-b", "name": "Busy B", "score": 9.5},
+             "geometry": {"type": "Point", "coordinates": coord(5.8, 7.0)}},
+            {"type": "Feature", "properties": {"id": "near-a", "name": "Near A", "score": 8.0},
+             "geometry": {"type": "Point", "coordinates": coord(3.0, 6.5)}},
+            {"type": "Feature", "properties": {"id": "near-b", "name": "Near B", "score": 7.5},
+             "geometry": {"type": "Point", "coordinates": coord(7.0, 6.5)}}
+        ]
+    });
+    let same_app = Arc::new(App::new(g).with_place_source(Arc::new(PlaceList::parse(&same_side.to_string(), "t").unwrap())));
+    let v = a_loop_on(
+        same_app,
+        json!({"from": start, "mode": "bike", "distance": 2400, "seed": 0, "passPlaces": {"max": 2}}),
+    )
+    .await;
+    let ids: Vec<String> = named(&v).into_iter().filter(|n| n.1).map(|n| n.0).collect();
+    assert!(
+        !ids.is_empty() && ids.iter().all(|id| id == "near-a" || id == "near-b"),
+        "expected same-side quiet places on retry, got {}",
+        v["passPlaces"]
+    );
+}
+
+#[tokio::test]
+async fn guard_allows_a_places_unavoidable_short_busy_approach_but_caps_long_roads() {
+    let (g, start, coord) = busy_grid();
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "short-busy", "name": "Short Busy", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": coord(7.0, 5.5)}},
+            {"type": "Feature", "properties": {"id": "long-busy", "name": "Long Busy", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": coord(5.0, 7.0)}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let grid_app = Arc::new(App::new(g).with_place_source(Arc::new(list)));
+    // Short 200 m busy block: > 49 m (25 m + 1% of 2400 m) but within its ~200 m unavoidable approach -> passed.
+    let v = a_loop_on(
+        grid_app.clone(),
+        json!({"from": start, "mode": "bike", "distance": 2400, "seed": 0, "passPlaces": {"only": ["short-busy"]}}),
+    )
+    .await;
+    assert_eq!(named(&v), vec![("short-busy".into(), true)], "{}", v["passPlaces"]);
+    // Long 800 m busy arterial: exceeds the 300 m per-place approach cap -> still dropped as busy_streets.
+    let v = a_loop_on(
+        grid_app.clone(),
+        json!({"from": start, "mode": "bike", "distance": 2400, "seed": 0, "passPlaces": {"only": ["long-busy"]}}),
+    )
+    .await;
+    assert_eq!(named(&v), vec![], "{}", v["passPlaces"]);
+    assert_eq!(
+        v["passPlaces"]["dropped"],
+        json!([{"id": "long-busy", "name": "Long Busy", "reason": "busy_streets"}])
+    );
+    // Switching busyGuard off still lets it through.
+    let v = a_loop_on(
+        grid_app,
+        json!({"from": start, "mode": "bike", "distance": 2400, "seed": 0, "passPlaces": {"only": ["long-busy"], "busyGuard": false}}),
+    )
+    .await;
+    assert_eq!(named(&v), vec![("long-busy".into(), true)], "{}", v["passPlaces"]);
+}
+
+#[tokio::test]
+async fn small_cluster_varies_subsets_across_seeds() {
+    // Five art places clustered east of START on the Tower Grove fixture, max: 2.
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "m1", "name": "Mural 1", "score": 10.0, "interests": ["art"]},
+             "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
+            {"type": "Feature", "properties": {"id": "m2", "name": "Mural 2", "score": 9.5, "interests": ["art"]},
+             "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
+            {"type": "Feature", "properties": {"id": "m3", "name": "Mural 3", "score": 9.0, "interests": ["art"]},
+             "geometry": {"type": "Point", "coordinates": [-90.2525, 38.6030]}},
+            {"type": "Feature", "properties": {"id": "m4", "name": "Mural 4", "score": 8.5, "interests": ["art"]},
+             "geometry": {"type": "Point", "coordinates": [-90.2465, 38.6062]}},
+            {"type": "Feature", "properties": {"id": "m5", "name": "Mural 5", "score": 8.0, "interests": ["art"]},
+             "geometry": {"type": "Point", "coordinates": [-90.2498, 38.6075]}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let cluster_app = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
+    let mut sets: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut lines: BTreeSet<String> = BTreeSet::new();
+    for seed in 0..5 {
+        let v = a_loop_on(
+            cluster_app.clone(),
+            request("bike", 3000, seed, Some(json!({"only": ["m1", "m2", "m3", "m4", "m5"], "max": 2}))),
+        )
+        .await;
+        let mut ids: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
+        ids.sort();
+        assert!(!ids.is_empty() && ids.len() <= 2, "seed {seed}: {}", v["passPlaces"]);
+        sets.insert(ids);
+        lines.insert(v["geometry"].to_string());
+    }
+    assert!(sets.len() >= 3, "expected varied subsets across seeds, got {sets:?}");
+    assert!(lines.len() >= 3, "expected varied loops across seeds, got {}", lines.len());
+}
+
+#[tokio::test]
+async fn places_at_the_loops_start_do_not_use_max() {
+    // Two high-scoring places at START (one point right at START, one polygon
+    // containing START) plus two away-from-start places, with max: 2.
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "start-point", "name": "Start Point", "score": 10.0},
+             "geometry": {"type": "Point", "coordinates": START}},
+            {"type": "Feature", "properties": {"id": "start-park", "name": "Start Park", "score": 10.0},
+             "geometry": {"type": "Polygon", "coordinates": [[
+                 [START[0] - 0.0005, START[1] - 0.0005],
+                 [START[0] + 0.0005, START[1] - 0.0005],
+                 [START[0] + 0.0005, START[1] + 0.0005],
+                 [START[0] - 0.0005, START[1] + 0.0005],
+                 [START[0] - 0.0005, START[1] - 0.0005]
+             ]]}},
+            {"type": "Feature", "properties": {"id": "statue-off", "name": "Statue Off", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
+            {"type": "Feature", "properties": {"id": "statue-on", "name": "Statue On", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let start_app = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
+    let v = a_loop_on(start_app, request("bike", 3000, 0, Some(json!({"max": 2})))).await;
+    let got: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
+    assert!(!got.is_empty(), "expected away-from-start places: {}", v["passPlaces"]);
+    assert!(
+        got.iter().all(|id| id != "start-point" && id != "start-park"),
+        "places at start must not be named: {}",
+        v["passPlaces"]
+    );
+    assert_eq!(v["passPlaces"]["dropped"], json!([]));
 }

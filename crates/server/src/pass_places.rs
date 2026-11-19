@@ -79,6 +79,7 @@ pub struct PassPlaces {
     pub chains: bool,
     #[serde(default)]
     pub exclude: Vec<String>,
+    pub only: Option<Vec<String>>,
     pub max: Option<f64>,
     pub max_extra_duration: Option<f64>,
     pub max_extra_share: Option<f64>,
@@ -95,6 +96,7 @@ pub(crate) struct Ask {
     min_quality: f64,
     chains: bool,
     exclude: Vec<String>,
+    only: Option<Vec<String>>,
     max: usize,
     max_extra: f64,
     share: f64,
@@ -143,6 +145,17 @@ impl PassPlaces {
         if self.exclude.len() > 500 {
             return Err(Problem::bad("Places can exclude up to 500 ids."));
         }
+        if let Some(only) = &self.only {
+            if only.is_empty() {
+                return Err(Problem::bad("passPlaces.only needs at least one id."));
+            }
+            if only.iter().any(|s| s.is_empty() || s.chars().count() > 128) {
+                return Err(Problem::bad("Couldn't read that request: only is a list of ids of 1 to 128 characters."));
+            }
+            if only.len() > 100 {
+                return Err(Problem::bad("passPlaces.only takes up to 100 ids."));
+            }
+        }
         let max = match self.max {
             None => 3,
             Some(x) if x.fract() == 0.0 && (1.0..=5.0).contains(&x) => x as usize,
@@ -154,6 +167,7 @@ impl PassPlaces {
             min_quality: ranged(self.min_quality, 5.0, 0.0..=10.0, "minQuality is a number from 0 to 10.")?,
             chains: self.chains,
             exclude: self.exclude.clone(),
+            only: self.only.clone(),
             max,
             max_extra: ranged(
                 self.max_extra_duration,
@@ -584,6 +598,9 @@ pub(crate) struct Trip<'a> {
     pub metrics: &'a [Arc<Metric<'static>>],
     pub controls: &'a [SearchControl],
     pub ends: &'a [(Snap, Snap)],
+    /// The trip's requested stops (start, waypoints, end): places within
+    /// `within` of any stop (requested or snapped) aren't counted or named.
+    pub stops: &'a [[f64; 2]],
     pub ramp_crossings: bool,
     /// What everything past the plain route may settle (`pass_by::PASS_WORK`).
     pub work: pass_by::Work,
@@ -786,6 +803,7 @@ impl App {
             limit: ALONG_LIMIT,
             interests: &ask.interests,
             exclude: &ask.exclude,
+            only: ask.only.as_deref(),
             chains: ask.chains,
             every: false,
             qualifies: &qualifies,
@@ -808,13 +826,29 @@ impl App {
         };
         out.unknown = found.unknown;
         let credits = found.credits;
+        let mut stops: Vec<[f64; 2]> = trip.stops.to_vec();
+        for (a, b) in trip.ends {
+            stops.push(a.point);
+            stops.push(b.point);
+        }
         let mut cands: Vec<Cand> = found
             .places
             .into_iter()
-            .map(|p| {
+            .filter_map(|p| {
+                // Keep `only` even if a source ignores the field.
+                if let Some(only) = &ask.only
+                    && !only.iter().any(|id| id == &p.id)
+                {
+                    return None;
+                }
                 let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
-                let (at, off, _) = Fitter::new(p.point, outline.as_deref()).on_line(&line, &cum);
-                Cand {
+                let fitter = Fitter::new(p.point, outline.as_deref());
+                // A place at the start, a stop or the end doesn't use up `max`.
+                if stops.iter().any(|&q| fitter.to(q) <= ask.within) {
+                    return None;
+                }
+                let (at, off, _) = fitter.on_line(&line, &cum);
+                Some(Cand {
                     id: p.id,
                     name: p.name,
                     src: p.sources,
@@ -828,7 +862,7 @@ impl App {
                     planned: false,
                     route: None,
                     row: p.row,
-                }
+                })
             })
             .collect();
         // Best first: worth, then nearer, then id.
@@ -1244,12 +1278,14 @@ mod tests {
         let plain = vec![map.search_capped_controlled(&lm, &sa, &sb, &leg).unwrap()];
         let plan = [map];
         let ends = [(sa, sb)];
+        let stops = [t.a, t.b];
         let trip = Trip {
             p: &t.p,
             plan: &plan,
             metrics: std::slice::from_ref(&lm),
             controls: std::slice::from_ref(&leg),
             ends: &ends,
+            stops: &stops,
             ramp_crossings: false,
             work: pass_by::PASS_WORK,
         };
@@ -1286,6 +1322,32 @@ mod tests {
         let e = refuse(true, &[]).unwrap_err();
         assert_eq!((e.status, e.message.as_str()), (400, "Passing places is for trips by bike and on foot."));
         assert!(refuse(false, &[]).is_ok());
+    }
+
+    #[test]
+    fn only_checks_bounds_and_id_shapes() {
+        let check = |only: Option<Vec<String>>| {
+            PassPlaces { only, ..Default::default() }
+                .check(false)
+                .map(|a| a.only)
+                .map_err(|e| (e.status, e.message))
+        };
+        assert_eq!(check(None), Ok(None));
+        assert_eq!(check(Some(vec!["a".into()])), Ok(Some(vec!["a".into()])));
+        assert!(check(Some((0..100).map(|i| format!("p{i}")).collect())).is_ok());
+        assert_eq!(check(Some(vec![])), Err((400, "passPlaces.only needs at least one id.".into())));
+        assert_eq!(
+            check(Some((0..101).map(|i| format!("p{i}")).collect())),
+            Err((400, "passPlaces.only takes up to 100 ids.".into()))
+        );
+        assert_eq!(
+            check(Some(vec!["".into()])),
+            Err((400, "Couldn't read that request: only is a list of ids of 1 to 128 characters.".into()))
+        );
+        assert_eq!(
+            check(Some(vec!["x".repeat(129)])),
+            Err((400, "Couldn't read that request: only is a list of ids of 1 to 128 characters.".into()))
+        );
     }
 
     #[test]

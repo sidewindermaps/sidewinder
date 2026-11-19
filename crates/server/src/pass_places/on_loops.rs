@@ -3,26 +3,34 @@
 //!
 //! The loop is planned as asked first (the plain loop: exactly the answer
 //! without `passPlaces`). Then the places within the loop's reach come from
-//! the place source, around the start, and meet the floors as a route's
-//! do. For each of `HEADINGS` headings, the places near the triangle a
-//! loop on that heading starts from are a set: the best at most `max`, by
-//! worth less a price for how far each is off it, `APART_M` apart. The
-//! seed picks a set, fresh places first, then fresh directions, so "try
-//! another" gives other places. The loop is planned again on that set's
-//! heading, its places as pass-by points (`loops::plan_past`): the same
+//! the place source, around the start, meet the floors (and `only`, if set),
+//! and leave out places within `within` of the start. For each of `HEADINGS`
+//! headings, the places near the triangle a loop on that heading starts from
+//! form that heading's pool, valued at worth less a price for how far each is
+//! off it. The seed order builds one set per heading, preferring unseen places
+//! and fresh subsets (when a cluster has more than `max` places or places
+//! closer than `APART_M`) and then fresh directions, so "try another" gives a
+//! different loop where the pool allows. The loop is planned again on that
+//! set's heading, its places as pass-by points (`loops::plan_past`): the same
 //! length, reuse and turn rules as any loop, so the places fit inside the
 //! rider's length. Each loop the search makes within the target is checked
 //! against the plain loop as the rider would see it (by bike, no more busy
-//! riding or unlit busy crossings; on every trip, no more spurs; and more
-//! worth named than the plain loop passes anyway), and one that fails
-//! sways to another direction. With none, one more set, `SETS_TRIED` in
-//! all, then the plain loop. Nothing here fails a request that the plain
-//! loop answers.
+//! riding than the plain loop's plus `BUSY_SLACK_M`, `LOOP_BUSY_SHARE` of its
+//! length, and each passed place's unavoidable busy approach up to
+//! `MAX_PLACE_BUSY_M` / `MAX_SET_BUSY_M`, and no more unlit busy crossings; on
+//! every trip, no more spurs; and more worth named than the plain loop passes
+//! anyway), and one that fails sways to another direction. When every place of
+//! a set is dropped, one more set is tried (`SETS_TRIED` in all) that shares
+//! no place with the ones already dropped, then the plain loop. Nothing here
+//! fails a request that the plain loop answers.
 
 use super::*;
-use crate::shape::shape;
+use crate::shape::{shape, traffic_level};
+use sidewinder_core::kinds::BUSY;
 use sidewinder_core::loops::{self, Target};
 use sidewinder_core::search::{Search, SearchStopped};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Places asked of the source around a loop's start: its bins spread them
 /// by bearing.
@@ -39,12 +47,26 @@ const PULL_M: std::ops::RangeInclusive<f64> = 150.0..=1500.0;
 /// loop planner's own guesses (`Target::estimated_metres`).
 const BIKE_MS: f64 = 4.0;
 const WALK_MS: f64 = 1.25;
+/// Busy metres a loop past places may add for a place that can only be
+/// reached on busy streets: at most this much per passed place, and at most
+/// `MAX_SET_BUSY_M` across all passed places in the loop.
+const MAX_PLACE_BUSY_M: f64 = 300.0;
+const MAX_SET_BUSY_M: f64 = 600.0;
+/// Straight-line distance from a place at which a non-busy stretch counts as
+/// having reached the wider non-busy street network.
+const APPROACH_ESCAPE_M: f64 = 400.0;
+/// Travelled-distance and settled-state caps for one direction of the
+/// unavoidable-busy-approach search.
+const APPROACH_MAX_DIST_M: f64 = 2000.0;
+const APPROACH_MAX_SETTLED: usize = 4000;
 
 /// A loop as `/v1/loop` asked for it, and its plain answer.
 pub(crate) struct LoopTrip<'a> {
     pub p: &'a Params,
     pub map: &'a Map,
     pub m: &'a Arc<Metric<'static>>,
+    /// The requested start point, before snapping.
+    pub from: [f64; 2],
     pub start: &'a Snap,
     pub target: Target,
     pub seed: i64,
@@ -61,6 +83,13 @@ struct Spot {
     outline: Option<Arc<Outline>>,
     point: [f64; 2],
     fitter: Fitter,
+}
+
+/// One heading's candidate pool: `(value, spot index)`, best first.
+#[derive(Clone, Debug)]
+struct Heading {
+    heading: f64,
+    pool: Vec<(f64, usize)>,
 }
 
 /// One heading's set: indexes into the spots, best first.
@@ -90,11 +119,10 @@ fn around(start: [f64; 2], reach: f64) -> (Vec<[f64; 2]>, f64) {
     (line, reach * 0.54)
 }
 
-/// The best set for a heading: spots within `pull` of the triangle's line,
-/// valued at their worth less `PER_MINUTE` a minute of the way out to them
-/// and back (beyond `within`) at `speed`, the best first, `APART_M` apart,
-/// at most `max`, and only those worth more than their way.
-fn set_for(spots: &[Spot], triangle: &[[f64; 2]], ask: &Ask, pull: f64, speed: f64) -> (Vec<usize>, f64) {
+/// Spots within `pull` of a triangle's line, valued at their worth less
+/// `PER_MINUTE` a minute of the way out to them and back (beyond `within`)
+/// at `speed`, keeping only those worth more than their way, best first.
+fn pool_for(spots: &[Spot], triangle: &[[f64; 2]], ask: &Ask, pull: f64, speed: f64) -> Vec<(f64, usize)> {
     let mut valued: Vec<(f64, usize)> = spots
         .iter()
         .enumerate()
@@ -105,11 +133,23 @@ fn set_for(spots: &[Spot], triangle: &[[f64; 2]], ask: &Ask, pull: f64, speed: f
         })
         .collect();
     valued.sort_by(|a, b| b.0.total_cmp(&a.0).then(spots[a.1].id.cmp(&spots[b.1].id)));
+    valued
+}
+
+/// Greedily picks up to `max` spots from `ordered` (starting cyclically at
+/// `start`, optionally skipping `skip`), keeping every pair at least
+/// `APART_M` apart.
+fn greedy_pick(spots: &[Spot], ordered: &[(f64, usize)], max: usize, start: usize, skip: Option<usize>) -> (Vec<usize>, f64) {
+    let n = ordered.len();
     let mut chosen: Vec<usize> = Vec::new();
     let mut score = 0.0;
-    for (value, i) in valued {
-        if chosen.len() == ask.max {
+    for k in 0..n {
+        if chosen.len() == max {
             break;
+        }
+        let (value, i) = ordered[(start + k) % n];
+        if skip == Some(i) {
+            continue;
         }
         if chosen.iter().any(|&j| haversine(spots[i].point, spots[j].point) < APART_M) {
             continue;
@@ -120,35 +160,268 @@ fn set_for(spots: &[Spot], triangle: &[[f64; 2]], ask: &Ask, pull: f64, speed: f
     (chosen, score)
 }
 
-/// The sets in the order seeds take them: the best first, then each time
-/// the one sharing the fewest places with those before it, then the one
-/// farthest round from their headings, then the best.
-fn seed_order(mut sets: Vec<Set>) -> Vec<Set> {
+/// Canonical sorted spot list, for checking whether a set repeats an earlier one.
+fn canonical(chosen: &[usize]) -> Vec<usize> {
+    let mut c = chosen.to_vec();
+    c.sort_unstable();
+    c
+}
+
+/// Picks a set from one heading's `pool`, preferring less-shown spots first
+/// and varying the subset when the primary pick already appeared in `used`
+/// (as happens in a small cluster with more than `max` places or places closer
+/// than `APART_M`). Returns `(chosen, score, shown_sum, is_repeat)`.
+fn pick_from_pool(spots: &[Spot], pool: &[(f64, usize)], max: usize, shown: &[usize], used: &[Vec<usize>]) -> (Vec<usize>, f64, usize, bool) {
+    let mut ordered: Vec<(f64, usize)> = pool.to_vec();
+    ordered.sort_by(|a, b| shown[a.1].cmp(&shown[b.1]).then(b.0.total_cmp(&a.0)).then(spots[a.1].id.cmp(&spots[b.1].id)));
+    let (primary, primary_score) = greedy_pick(spots, &ordered, max, 0, None);
+    let primary_shown: usize = primary.iter().map(|&i| shown[i]).sum();
+    let primary_canon = canonical(&primary);
+    if !used.contains(&primary_canon) {
+        return (primary, primary_score, primary_shown, false);
+    }
+    // Primary set already appeared: look for a fresh subset of at least the
+    // same size by rotating the start or leaving out one place of `primary`.
+    let mut best_alt: Option<(usize, f64, Vec<usize>)> = None;
+    let mut consider = |cand: Vec<usize>, score: f64| {
+        if cand.len() < primary.len() {
+            return;
+        }
+        let canon = canonical(&cand);
+        if used.contains(&canon) {
+            return;
+        }
+        let s_sum: usize = cand.iter().map(|&i| shown[i]).sum();
+        let better = match &best_alt {
+            None => true,
+            Some((b_sum, b_score, _)) => s_sum < *b_sum || (s_sum == *b_sum && score > *b_score + 1e-9),
+        };
+        if better {
+            best_alt = Some((s_sum, score, cand));
+        }
+    };
+    let rot_cap = ordered.len().min(max * 3);
+    for start in 1..rot_cap {
+        let (cand, score) = greedy_pick(spots, &ordered, max, start, None);
+        consider(cand, score);
+    }
+    if ordered.len() > primary.len() {
+        let sub_starts = if ordered.len() <= 12 { ordered.len() } else { 1 };
+        for &drop_i in &primary {
+            for start in 0..sub_starts {
+                let (cand, score) = greedy_pick(spots, &ordered, max, start, Some(drop_i));
+                consider(cand, score);
+            }
+        }
+    }
+    match best_alt {
+        Some((s_sum, score, cand)) => (cand, score, s_sum, false),
+        None => (primary, primary_score, primary_shown, true),
+    }
+}
+
+/// The sets in the order seeds take them: the best first, then each time a
+/// heading with a fresh set (varying which places and subset when a cluster
+/// has more than `max` or spaced-apart alternatives), sharing the fewest
+/// previously shown places, then the heading farthest round from those before
+/// it, then the best score.
+fn seed_order(spots: &[Spot], mut headings: Vec<Heading>, max: usize) -> Vec<Set> {
     let mut order: Vec<Set> = Vec::new();
-    while !sets.is_empty() {
-        let shown: Vec<usize> = order.iter().flat_map(|s| s.spots.iter().copied()).collect();
-        let gap = |s: &Set| {
+    let mut shown = vec![0usize; spots.len()];
+    let mut used: Vec<Vec<usize>> = Vec::new();
+    while !headings.is_empty() {
+        let gap = |heading: f64| {
             order
                 .iter()
                 .map(|o| {
-                    let d = (s.heading - o.heading).rem_euclid(std::f64::consts::TAU);
+                    let d = (heading - o.heading).rem_euclid(std::f64::consts::TAU);
                     d.min(std::f64::consts::TAU - d)
                 })
                 .fold(std::f64::consts::PI, f64::min)
         };
-        // Headings in steps of 15 degrees, so near-equal gaps fall to the score.
-        let key = |s: &Set| {
-            (
-                s.spots.iter().filter(|i| shown.contains(i)).count(),
-                -(gap(s).to_degrees() / 15.0).round() as i64,
-            )
-        };
-        let next = (0..sets.len())
-            .min_by(|&a, &b| key(&sets[a]).cmp(&key(&sets[b])).then(sets[b].score.total_cmp(&sets[a].score)).then(a.cmp(&b)))
-            .expect("a set");
-        order.push(sets.remove(next));
+        struct Choice {
+            idx: usize,
+            key: (bool, usize, i64),
+            score: f64,
+            chosen: Vec<usize>,
+        }
+        let mut best: Option<Choice> = None;
+        for (idx, h) in headings.iter().enumerate() {
+            let (chosen, score, shown_sum, repeat) = pick_from_pool(spots, &h.pool, max, &shown, &used);
+            if chosen.is_empty() {
+                continue;
+            }
+            // Headings in steps of 15 degrees, so near-equal gaps fall to the score.
+            let key = (repeat, shown_sum, -(gap(h.heading).to_degrees() / 15.0).round() as i64);
+            let better = match &best {
+                None => true,
+                Some(b) => key.cmp(&b.key).then(b.score.total_cmp(&score)).then(idx.cmp(&b.idx)).is_lt(),
+            };
+            if better {
+                best = Some(Choice { idx, key, score, chosen });
+            }
+        }
+        let Some(Choice { idx, score, chosen, .. }) = best else { break };
+        let heading = headings.remove(idx).heading;
+        for &i in &chosen {
+            shown[i] += 1;
+        }
+        let canon = canonical(&chosen);
+        if !used.contains(&canon) {
+            used.push(canon);
+        }
+        order.push(Set { heading, spots: chosen, score });
     }
     order
+}
+
+/// Picks a retry set that shares no place with `failed`: first scans `order`
+/// starting half the order on from `first` (so the next seed doesn't get the
+/// same loop when several disjoint sets exist); if every set in `order` shares
+/// a failed place, rebuilds sets from `headings` without `failed`.
+fn next_disjoint_set(spots: &[Spot], order: &[Set], headings: &[Heading], first: usize, seed: i64, max: usize, failed: &[usize]) -> Option<Set> {
+    let n = order.len();
+    let stride = (n / 2).max(1);
+    for k in 0..n {
+        let idx = (first + stride + k) % n;
+        if idx == first {
+            continue;
+        }
+        let set = &order[idx];
+        if !set.spots.iter().any(|i| failed.contains(i)) {
+            return Some(set.clone());
+        }
+    }
+    let remaining: Vec<Heading> = headings
+        .iter()
+        .filter_map(|h| {
+            let pool: Vec<(f64, usize)> = h.pool.iter().copied().filter(|(_, i)| !failed.contains(i)).collect();
+            (!pool.is_empty()).then_some(Heading { heading: h.heading, pool })
+        })
+        .collect();
+    let fresh = seed_order(spots, remaining, max);
+    if fresh.is_empty() {
+        return None;
+    }
+    Some(fresh[seed.rem_euclid(fresh.len() as i64) as usize].clone())
+}
+
+/// Whether `de` counts as busy riding in the answer.
+fn is_busy(g: &Graph, m: &Metric, de: u32) -> bool {
+    traffic_level(g, m, de) == BUSY
+}
+
+/// Minimum busy metres to escape from `origin_de` in one direction (`forward`:
+/// leaving `head(origin_de)`; backward: entering `tail(origin_de)`) without a
+/// U-turn, until reaching `start_edge` or a non-busy stretch at least
+/// `APPROACH_ESCAPE_M` from `place_point`, capped at `limit`.
+fn escape_busy(g: &Graph, m: &Metric, origin_de: u32, place_point: [f64; 2], start_edge: u32, forward: bool, limit: f64) -> f64 {
+    if limit <= 0.0 {
+        return 0.0;
+    }
+    if (origin_de >> 1) == start_edge {
+        return 0.0;
+    }
+    let origin_far = if forward { g.head(origin_de) } else { g.tail(origin_de) };
+    if !is_busy(g, m, origin_de) && haversine(place_point, g.coord(origin_far)) >= APPROACH_ESCAPE_M {
+        return 0.0;
+    }
+    let mut heap: BinaryHeap<Reverse<(u64, u64, u32)>> = BinaryHeap::new();
+    let mut best: HashMap<u32, (f64, f64)> = HashMap::new();
+    best.insert(origin_de, (0.0, 0.0));
+    heap.push(Reverse((0.0f64.to_bits(), 0.0f64.to_bits(), origin_de)));
+    let mut settled = 0usize;
+    while let Some(Reverse((b_bits, d_bits, cur))) = heap.pop() {
+        let busy = f64::from_bits(b_bits);
+        let dist = f64::from_bits(d_bits);
+        if busy >= limit {
+            return limit;
+        }
+        if best.get(&cur).is_some_and(|&(bb, bd)| (bb, bd) < (busy, dist)) {
+            continue;
+        }
+        settled += 1;
+        if cur != origin_de {
+            if (cur >> 1) == start_edge {
+                return busy;
+            }
+            if !is_busy(g, m, cur) {
+                let far = if forward { g.head(cur) } else { g.tail(cur) };
+                if haversine(place_point, g.coord(far)) >= APPROACH_ESCAPE_M {
+                    return busy;
+                }
+            }
+        }
+        if settled >= APPROACH_MAX_SETTLED {
+            return busy;
+        }
+        let v = if forward { g.head(cur) } else { g.tail(cur) };
+        for &arc in g.out_arcs(v) {
+            let next = if forward { arc } else { arc ^ 1 };
+            if next == cur ^ 1 || !m.usable(next) {
+                continue;
+            }
+            let legal_turn = if forward { m.turn(cur, next) } else { m.turn(next, cur) };
+            if !legal_turn.is_finite() {
+                continue;
+            }
+            let len = f64::from(g.edge_len[(next >> 1) as usize]);
+            let ndist = dist + len;
+            if ndist > APPROACH_MAX_DIST_M {
+                continue;
+            }
+            let nbusy = busy + if (next >> 1) != start_edge && is_busy(g, m, next) { len } else { 0.0 };
+            if nbusy >= limit {
+                continue;
+            }
+            if best.get(&next).is_none_or(|&(bb, bd)| (nbusy, ndist) < (bb, bd)) {
+                best.insert(next, (nbusy, ndist));
+                heap.push(Reverse((nbusy.to_bits(), ndist.to_bits(), next)));
+            }
+        }
+    }
+    limit
+}
+
+/// Minimum busy metres a through-route needs to pass `pass` without turning
+/// back and escape to the non-busy network (or `start_edge`), capped at `cap`.
+/// Returns 0 whenever a non-busy stretch passing the place connects to the
+/// non-busy network.
+fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64) -> f64 {
+    let mut dirs: Vec<(bool, u32)> = Vec::new();
+    for &e in pass.edges() {
+        for de in [e * 2, e * 2 + 1] {
+            if m.usable(de) {
+                dirs.push((is_busy(g, m, de), de));
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return 0.0;
+    }
+    // Check non-busy directions first so quiet places exit immediately at 0.
+    dirs.sort_by_key(|&(busy, _)| busy);
+    let mut best = cap;
+    for (busy, de) in dirs {
+        let self_busy = if busy && (de >> 1) != start_edge {
+            f64::from(g.edge_len[(de >> 1) as usize])
+        } else {
+            0.0
+        };
+        if self_busy >= best {
+            continue;
+        }
+        let in_busy = escape_busy(g, m, de, pass.point, start_edge, false, best - self_busy);
+        if self_busy + in_busy >= best {
+            continue;
+        }
+        let out_busy = escape_busy(g, m, de, pass.point, start_edge, true, best - self_busy - in_busy);
+        best = best.min(self_busy + in_busy + out_busy);
+        if best <= 0.0 {
+            return 0.0;
+        }
+    }
+    best
 }
 
 /// Spots within `within` of a loop's line: (index, metres along).
@@ -227,6 +500,7 @@ impl App {
             limit: LOOP_LIMIT,
             interests: &ask.interests,
             exclude: &ask.exclude,
+            only: ask.only.as_deref(),
             chains: ask.chains,
             every: false,
             qualifies: &qualifies,
@@ -249,13 +523,24 @@ impl App {
         };
         out.unknown = found.unknown;
         let credits = found.credits;
+        let stops = [trip.from, trip.start.point];
         let mut spots: Vec<Spot> = found
             .places
             .into_iter()
-            .map(|p| {
+            .filter_map(|p| {
+                // Keep `only` even if a source ignores the field.
+                if let Some(only) = &ask.only
+                    && !only.iter().any(|id| id == &p.id)
+                {
+                    return None;
+                }
                 let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
                 let fitter = Fitter::new(p.point, outline.as_deref());
-                Spot {
+                // A place at the loop's start doesn't use up `max`.
+                if stops.iter().any(|&q| fitter.to(q) <= ask.within) {
+                    return None;
+                }
+                Some(Spot {
                     worth: p.score.or(p.quality).unwrap_or(0.0),
                     id: p.id,
                     name: p.name,
@@ -264,7 +549,7 @@ impl App {
                     point: p.point,
                     fitter,
                     row: p.row,
-                }
+                })
             })
             .collect();
         spots.sort_by(|a, b| b.worth.total_cmp(&a.worth).then(a.id.cmp(&b.id)));
@@ -303,31 +588,30 @@ impl App {
             return done(out);
         }
 
-        // A set for each heading, in the order seeds take them.
+        // A pool for each heading, ordered so seeds vary places, subsets and directions.
         let speed = if foot { WALK_MS } else { BIKE_MS };
-        let mut sets: Vec<Set> = Vec::new();
+        let mut headings: Vec<Heading> = Vec::new();
         for k in 0..HEADINGS {
             let heading = k as f64 * std::f64::consts::TAU / HEADINGS as f64;
             let [a, b] = loops::first_anchors(trip.start.point, trip.target, foot, heading);
             let triangle = [trip.start.point, a, b, trip.start.point];
-            let (chosen, score) = set_for(&spots, &triangle, ask, pull, speed);
-            if !chosen.is_empty() {
-                sets.push(Set { heading, spots: chosen, score });
+            let pool = pool_for(&spots, &triangle, ask, pull, speed);
+            if !pool.is_empty() {
+                headings.push(Heading { heading, pool });
             }
         }
-        let order = seed_order(sets);
+        let order = seed_order(&spots, headings.clone(), ask.max);
         if order.is_empty() {
             finish(&mut out, &plain_named, &[]);
             return done(out);
         }
 
         let mut dropped: Vec<(usize, &'static str)> = Vec::new();
-        // The seed's set, then one half the order on, so the seed after
-        // this one (whose set is the next) doesn't answer the same loop.
-        let n = order.len() as i64;
-        let stride = (n / 2).max(1);
-        for t in 0..SETS_TRIED.min(order.len()) {
-            let set = &order[(trip.seed.rem_euclid(n) + t as i64 * stride).rem_euclid(n) as usize];
+        let mut failed: Vec<usize> = Vec::new();
+        let first_idx = trip.seed.rem_euclid(order.len() as i64) as usize;
+        let mut next_set: Option<Set> = Some(order[first_idx].clone());
+        let mut searched = 0;
+        while let Some(set) = next_set.take() {
             // Each place as a pass-by point, at its outline's edge where it has one.
             let within = ask.within - PLANNED_MARGIN_M;
             let mut planned: Vec<usize> = Vec::new();
@@ -347,19 +631,35 @@ impl App {
                 }
             }
             if points.is_empty() {
+                failed.extend_from_slice(&set.spots);
+                next_set = next_disjoint_set(&spots, &order, &headings, first_idx, trip.seed, ask.max, &failed);
                 continue;
             }
+            searched += 1;
+            let approaches: Vec<f64> = if ask.guard {
+                points.iter().map(|p| approach_busy(map.g, m, p, trip.start.edge, MAX_PLACE_BUSY_M)).collect()
+            } else {
+                vec![0.0; points.len()]
+            };
             // A loop is judged as the rider will see it: the guard against
-            // the plain loop, then what it names against the plain loop's.
+            // the plain loop (allowing each passed place's unavoidable busy
+            // approach, capped), then what it names against the plain loop's.
             let judge = |route: &Route| -> Result<Naming, Option<&'static str>> {
                 let measures = measure(&shape(map.g, m, std::slice::from_ref(route), &map.crossings));
-                if let Some(why) = guard(ask, &plain_measures, &measures, plain.distance) {
-                    return Err(Some(why));
-                }
                 let on_line = passed_on(&spots, &measures.line, &measures.cum, ask.within);
                 let kept: Vec<usize> = planned.iter().copied().filter(|i| on_line.iter().any(|o| o.0 == *i)).collect();
                 if kept.is_empty() {
                     return Err(None);
+                }
+                let approach_m: f64 = planned
+                    .iter()
+                    .zip(&approaches)
+                    .filter(|(i, _)| kept.contains(i))
+                    .map(|(_, &a)| a)
+                    .sum::<f64>()
+                    .min(MAX_SET_BUSY_M);
+                if let Some(why) = guard(ask, &plain_measures, &measures, plain.distance, approach_m) {
+                    return Err(Some(why));
                 }
                 let (named, worth) = named_on(&spots, &kept, &on_line, ask.max);
                 if worth <= plain_worth { Err(None) } else { Ok((named, worth)) }
@@ -388,6 +688,10 @@ impl App {
                 Ok(None) => {
                     // No loop of the length asked passes them, or none passed the guard.
                     dropped.extend(planned.iter().map(|&i| (i, last_why.unwrap_or(pass_by::TOO_COSTLY))));
+                    failed.extend_from_slice(&set.spots);
+                    if searched < SETS_TRIED {
+                        next_set = next_disjoint_set(&spots, &order, &headings, first_idx, trip.seed, ask.max, &failed);
+                    }
                     continue;
                 }
                 Ok(Some(past)) => past,
@@ -411,10 +715,11 @@ impl App {
 
 /// Why a loop past places fails against the plain loop, if it does: by
 /// bike (`busyGuard`), more busy riding than the plain loop's plus
-/// `BUSY_SLACK_M` and `LOOP_BUSY_SHARE` of its length, or more unlit busy
-/// crossings; on every trip, more spurs.
-fn guard(ask: &Ask, plain: &Measures, route: &Measures, plain_distance: f64) -> Option<&'static str> {
-    if ask.guard && route.busy_m > plain.busy_m + BUSY_SLACK_M + LOOP_BUSY_SHARE * plain_distance {
+/// `BUSY_SLACK_M`, `LOOP_BUSY_SHARE` of its length and the passed places'
+/// unavoidable busy approach (`approach_m`), or more unlit busy crossings; on
+/// every trip, more spurs.
+fn guard(ask: &Ask, plain: &Measures, route: &Measures, plain_distance: f64, approach_m: f64) -> Option<&'static str> {
+    if ask.guard && route.busy_m > plain.busy_m + BUSY_SLACK_M + LOOP_BUSY_SHARE * plain_distance + approach_m {
         return Some(BUSY_STREETS);
     }
     if ask.guard && route.unlit.len() > plain.unlit.len() {
@@ -434,6 +739,7 @@ const LOOP_BUSY_SHARE: f64 = 0.01;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sidewinder_core::kinds::{QUIET, RoadClass};
 
     fn spot(id: &str, point: [f64; 2], worth: f64) -> Spot {
         Spot {
@@ -448,15 +754,30 @@ mod tests {
         }
     }
 
+    fn at_m(x: f64, y: f64) -> [f64; 2] {
+        let k = 1.0 / (111_320.0 * 38.6f64.to_radians().cos());
+        [-90.0 + x * k, 38.6 + y / 110_540.0]
+    }
+
     #[test]
     fn seeds_take_fresh_places_first_then_fresh_directions() {
-        let set = |heading: f64, spots: Vec<usize>, score: f64| Set { heading, spots, score };
-        let order = seed_order(vec![
-            set(0.0, vec![0, 1], 15.0),
-            set(0.3, vec![0, 1], 14.0),
-            set(3.0, vec![2], 7.0),
-            set(1.5, vec![1, 3], 13.0),
-        ]);
+        let spots = vec![
+            spot("a", at_m(0.0, 0.0), 8.0),
+            spot("b", at_m(500.0, 0.0), 7.0),
+            spot("c", at_m(1000.0, 0.0), 7.0),
+            spot("d", at_m(1500.0, 0.0), 6.0),
+        ];
+        let h = |heading: f64, pool: Vec<(f64, usize)>| Heading { heading, pool };
+        let order = seed_order(
+            &spots,
+            vec![
+                h(0.0, vec![(8.0, 0), (7.0, 1)]),
+                h(0.3, vec![(7.5, 0), (6.5, 1)]),
+                h(3.0, vec![(7.0, 2)]),
+                h(1.5, vec![(7.0, 1), (6.0, 3)]),
+            ],
+            3,
+        );
         let headings: Vec<f64> = order.iter().map(|s| s.heading).collect();
         // The best; then the one with no place shown; then one place shown;
         // then the same places, the farthest round first.
@@ -464,20 +785,162 @@ mod tests {
     }
 
     #[test]
-    fn a_set_keeps_to_the_triangle_worth_and_spacing() {
-        let k = 1.0 / (111_320.0 * 38.6f64.to_radians().cos());
-        let at = |x: f64, y: f64| [-90.0 + x * k, 38.6 + y / 110_540.0];
-        // A triangle east and north-east of the start, 1 km sides.
-        let triangle = [at(0.0, 0.0), at(1000.0, 0.0), at(500.0, 866.0), at(0.0, 0.0)];
+    fn seeds_vary_subsets_and_directions_in_a_small_cluster() {
+        // Five spaced places in one cluster, visible from 6 headings, max 3:
+        // every seed gets a different subset (not the same top 3) and spreads headings.
+        let spots: Vec<Spot> = (0..5)
+            .map(|i| spot(&format!("p{i}"), at_m(i as f64 * 300.0, 0.0), 10.0 - i as f64 * 0.5))
+            .collect();
+        let pool: Vec<(f64, usize)> = (0..5).map(|i| (10.0 - i as f64 * 0.5, i)).collect();
+        let headings: Vec<Heading> = (0..6)
+            .map(|k| Heading {
+                heading: k as f64 * 15f64.to_radians(),
+                pool: pool.clone(),
+            })
+            .collect();
+        let order = seed_order(&spots, headings, 3);
+        let sets: std::collections::BTreeSet<Vec<usize>> = order.iter().map(|s| canonical(&s.spots)).collect();
+        assert_eq!(sets.len(), 6, "all 6 seeds pick distinct subsets: {order:?}");
+        // Consecutive headings aren't adjacent 15-degree neighbours on the first jump.
+        let first_gap = (order[1].heading - order[0].heading).abs().to_degrees();
+        assert!(first_gap >= 45.0, "spreads directions too: {first_gap}");
+        // When a cluster has places closer than APART_M (max 5), alternate spaced picks appear too.
+        let tight = vec![
+            spot("a1", at_m(0.0, 0.0), 9.0),
+            spot("a2", at_m(50.0, 0.0), 8.5),
+            spot("b1", at_m(300.0, 0.0), 8.0),
+            spot("b2", at_m(350.0, 0.0), 7.5),
+        ];
+        let tight_pool = vec![(9.0, 0), (8.5, 1), (8.0, 2), (7.5, 3)];
+        let headings: Vec<Heading> = (0..4)
+            .map(|k| Heading {
+                heading: k as f64 * 15f64.to_radians(),
+                pool: tight_pool.clone(),
+            })
+            .collect();
+        let order = seed_order(&tight, headings, 5);
+        let sets: std::collections::BTreeSet<Vec<usize>> = order.iter().map(|s| canonical(&s.spots)).collect();
+        assert_eq!(sets.len(), 4, "all 4 spaced combinations covered: {order:?}");
+    }
+
+    #[test]
+    fn retry_skips_sets_sharing_failed_places_and_rebuilds_when_needed() {
         let spots = vec![
-            spot("on", at(500.0, 10.0), 7.0),
-            spot("near-on", at(560.0, 20.0), 9.0),
-            spot("off", at(500.0, -400.0), 9.0),
-            spot("far", at(300.0, -100.0), 6.0),
-            spot("corner", at(1000.0, 30.0), 6.0),
+            spot("h1", at_m(0.0, 0.0), 9.0),
+            spot("h2", at_m(300.0, 0.0), 8.5),
+            spot("c1", at_m(600.0, 0.0), 8.0),
+            spot("c2", at_m(900.0, 0.0), 7.5),
+        ];
+        let set = |heading: f64, s: Vec<usize>, score: f64| Set { heading, spots: s, score };
+        // In order, half-way on (`idx = 2`) repeats {h1, h2}, while `idx = 1` has {c1, c2}.
+        let order = vec![
+            set(0.0, vec![0, 1], 17.5),
+            set(1.0, vec![2, 3], 15.5),
+            set(0.3, vec![0, 1], 17.0),
+            set(0.6, vec![0, 2], 16.5),
+        ];
+        let picked = next_disjoint_set(&spots, &order, &[], 0, 0, 2, &[0, 1]).unwrap();
+        assert_eq!(picked.spots, vec![2, 3]);
+        // Even when every set in `order` includes a failed spot, rebuild from remaining pool.
+        let all_overlap = vec![set(0.0, vec![0, 1], 17.5), set(0.3, vec![0, 2], 16.5)];
+        let headings = vec![Heading {
+            heading: 0.0,
+            pool: vec![(9.0, 0), (8.5, 1), (8.0, 2), (7.5, 3)],
+        }];
+        let rebuilt = next_disjoint_set(&spots, &all_overlap, &headings, 0, 0, 2, &[0, 1]).unwrap();
+        assert_eq!(canonical(&rebuilt.spots), vec![2, 3]);
+        // When every spot has failed, there's nothing left to try.
+        assert!(next_disjoint_set(&spots, &all_overlap, &headings, 0, 0, 2, &[0, 1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn approach_busy_measures_unavoidable_busy_metres_and_caps_long_roads() {
+        // Horizontal line: node 0 (0 m) --[quiet 500 m]-- 1 (500 m) --[busy 180 m]-- 2 (680 m)
+        // --[quiet 500 m]-- 3 (1180 m) --[busy 600 m]-- 4 (1780 m) --[quiet 500 m]-- 5 (2280 m).
+        // Coordinates in 1e-7 deg along equator (~11.132 m per 1000 units).
+        let x = |m: f64| (m / 111_320.0 * 1e7).round() as i32;
+        let nodes = vec![[x(0.0), 0], [x(500.0), 0], [x(680.0), 0], [x(1180.0), 0], [x(1780.0), 0], [x(2280.0), 0]];
+        let mut n = crate::support::Network::new(&nodes);
+        for (a, b, level, rc) in [
+            (0, 1, QUIET, RoadClass::Residential),
+            (1, 2, BUSY, RoadClass::Primary),
+            (2, 3, QUIET, RoadClass::Residential),
+            (3, 4, BUSY, RoadClass::Primary),
+            (4, 5, QUIET, RoadClass::Residential),
+        ] {
+            let s = n.edge(a, b);
+            s.way.level = level;
+            s.way.road_class = rc as u8;
+        }
+        let g: &'static Graph = Box::leak(Box::new(n.build()));
+        let map = Map::new(g);
+        let p = Params::builtin("explore", None).unwrap();
+        let m = map.metric(&p);
+        let start_edge = 0; // quiet 0..500 m
+        // Quiet place on edge 0 (at 250 m): 0 m busy approach.
+        let quiet_pass = Pass::from_stretches([250.0 / 111_320.0, 0.0], 40.0, vec![(0, vec![(0.4, 0.6)])]);
+        assert_eq!(approach_busy(g, &m, &quiet_pass, start_edge, MAX_PLACE_BUSY_M), 0.0);
+        // Place in the middle of the 180 m busy block (edge 1, at 590 m): ~180 m busy approach.
+        let short_busy = Pass::from_stretches([590.0 / 111_320.0, 0.0], 40.0, vec![(1, vec![(0.4, 0.6)])]);
+        let got = approach_busy(g, &m, &short_busy, start_edge, MAX_PLACE_BUSY_M);
+        assert!((got - 180.0).abs() < 5.0, "expected ~180 m, got {got}");
+        // Place in the middle of the 600 m busy block (edge 3, at 1480 m): capped at MAX_PLACE_BUSY_M (300 m).
+        let long_busy = Pass::from_stretches([1480.0 / 111_320.0, 0.0], 40.0, vec![(3, vec![(0.4, 0.6)])]);
+        assert_eq!(approach_busy(g, &m, &long_busy, start_edge, MAX_PLACE_BUSY_M), MAX_PLACE_BUSY_M);
+    }
+
+    #[test]
+    fn approach_busy_sees_a_quiet_pocket_ringed_by_busy_streets_and_ignores_dead_ends() {
+        // 0 --[quiet 500m]-- 1 --[busy 100m]-- 2 --[quiet 80m]-- 3 --[busy 110m]-- 4 --[quiet 500m]-- 5
+        // Plus a quiet dead-end stub off node 2 (so node 2..6 is a dead end, not an escape).
+        let x = |m: f64| (m / 111_320.0 * 1e7).round() as i32;
+        let y = |m: f64| (m / 110_540.0 * 1e7).round() as i32;
+        let nodes = vec![
+            [x(0.0), 0],
+            [x(500.0), 0],
+            [x(600.0), 0],
+            [x(680.0), 0],
+            [x(790.0), 0],
+            [x(1290.0), 0],
+            [x(600.0), y(60.0)],
+        ];
+        let mut n = crate::support::Network::new(&nodes);
+        for (a, b, level, rc) in [
+            (0, 1, QUIET, RoadClass::Residential),
+            (1, 2, BUSY, RoadClass::Primary),
+            (2, 3, QUIET, RoadClass::Residential),
+            (3, 4, BUSY, RoadClass::Primary),
+            (4, 5, QUIET, RoadClass::Residential),
+            (2, 6, QUIET, RoadClass::Residential),
+        ] {
+            let s = n.edge(a, b);
+            s.way.level = level;
+            s.way.road_class = rc as u8;
+        }
+        let g: &'static Graph = Box::leak(Box::new(n.build()));
+        let map = Map::new(g);
+        let p = Params::builtin("explore", None).unwrap();
+        let m = map.metric(&p);
+        // Place in the middle of the 80 m quiet pocket (edge 2, at 640 m): must ride 100 m busy in and 110 m busy out.
+        let pocket = Pass::from_stretches([640.0 / 111_320.0, 0.0], 30.0, vec![(2, vec![(0.4, 0.6)])]);
+        let got = approach_busy(g, &m, &pocket, 0, MAX_PLACE_BUSY_M);
+        assert!((got - 210.0).abs() < 5.0, "expected ~210 m, got {got}");
+    }
+
+    #[test]
+    fn a_set_keeps_to_the_triangle_worth_and_spacing() {
+        // A triangle east and north-east of the start, 1 km sides.
+        let triangle = [at_m(0.0, 0.0), at_m(1000.0, 0.0), at_m(500.0, 866.0), at_m(0.0, 0.0)];
+        let spots = vec![
+            spot("on", at_m(500.0, 10.0), 7.0),
+            spot("near-on", at_m(560.0, 20.0), 9.0),
+            spot("off", at_m(500.0, -400.0), 9.0),
+            spot("far", at_m(300.0, -100.0), 6.0),
+            spot("corner", at_m(1000.0, 30.0), 6.0),
         ];
         let ask = PassPlaces::default().check(false).unwrap();
-        let (chosen, score) = set_for(&spots, &triangle, &ask, 250.0, BIKE_MS);
+        let pool = pool_for(&spots, &triangle, &ask, 250.0, BIKE_MS);
+        let (chosen, score) = greedy_pick(&spots, &pool, ask.max, 0, None);
         let ids: Vec<&str> = chosen.iter().map(|&i| spots[i].id.as_str()).collect();
         // "off" is beyond the pull; "on" is under 180 m from "near-on", which is worth more.
         // Best first: "far", 60 m beyond `within`, is worth a little less than its 6.

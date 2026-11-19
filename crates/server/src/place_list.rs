@@ -198,6 +198,7 @@ impl PlaceSource for PlaceList {
             }
         }
         let excluded: HashSet<&str> = ask.exclude.iter().map(String::as_str).collect();
+        let only: Option<HashSet<&str>> = ask.only.map(|ids| ids.iter().map(String::as_str).collect());
         let eligible = |p: &Place| {
             let interested = if ask.every {
                 true
@@ -206,7 +207,11 @@ impl PlaceSource for PlaceList {
             } else {
                 p.interests.iter().any(|i| wanted.contains(i.as_str()))
             };
-            interested && (ask.chains || !p.chain) && !excluded.contains(p.id.as_str()) && (ask.qualifies)(p.score, p.quality)
+            interested
+                && (ask.chains || !p.chain)
+                && !excluded.contains(p.id.as_str())
+                && only.as_ref().is_none_or(|o| o.contains(p.id.as_str()))
+                && (ask.qualifies)(p.score, p.quality)
         };
         let found = |places: Vec<Passable>| {
             let credits = self.credits.clone();
@@ -222,7 +227,7 @@ impl PlaceSource for PlaceList {
                 found: Ok(found(Vec::new())),
             }))
         };
-        if line.len() < 2 || ask.limit == 0 || (!ask.every && !ask.interests.is_empty() && wanted.is_empty()) {
+        if line.len() < 2 || (ask.only.is_none() && ask.limit == 0) || (!ask.every && !ask.interests.is_empty() && wanted.is_empty()) {
             return none();
         }
 
@@ -270,12 +275,26 @@ impl PlaceSource for PlaceList {
             let b = self.places[n].bbox;
             b[0] <= seg[2] + margin[0] && b[2] >= seg[0] - margin[0] && b[1] <= seg[3] + margin[1] && b[3] >= seg[1] - margin[1]
         };
-        for i in 0..line.len() - 1 {
-            let (a, b) = (line[i], line[i + 1]);
-            let seg = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
-            for n in self.near(seg, margin).into_iter().chain(self.wide.iter().copied()) {
-                if near(n, seg) && eligible(&self.places[n]) {
-                    measure(n, i);
+        if let Some(ids) = &only {
+            let mut indices: Vec<usize> = ids.iter().filter_map(|id| self.by_id.get(*id).copied()).collect();
+            indices.sort_unstable();
+            for i in 0..line.len() - 1 {
+                let (a, b) = (line[i], line[i + 1]);
+                let seg = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+                for &n in &indices {
+                    if near(n, seg) && eligible(&self.places[n]) {
+                        measure(n, i);
+                    }
+                }
+            }
+        } else {
+            for i in 0..line.len() - 1 {
+                let (a, b) = (line[i], line[i + 1]);
+                let seg = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+                for n in self.near(seg, margin).into_iter().chain(self.wide.iter().copied()) {
+                    if near(n, seg) && eligible(&self.places[n]) {
+                        measure(n, i);
+                    }
                 }
             }
         }
@@ -286,33 +305,39 @@ impl PlaceSource for PlaceList {
             .collect();
         cands.sort_by_key(|c| c.n);
 
-        // The bins: `limit` equal lengths of line, the best of each in route order, round after round.
-        let bin_len = total / ask.limit as f64;
-        let mut bins: Vec<Vec<Cand>> = (0..ask.limit).map(|_| Vec::new()).collect();
-        for c in cands {
-            let b = if bin_len > 0.0 {
-                ((c.fit.at / bin_len).floor().max(0.0) as usize).min(ask.limit - 1)
-            } else {
-                0
-            };
-            bins[b].push(c);
-        }
-        let rank = |a: &Cand, b: &Cand| rank_order(&self.rank_of(a), &self.rank_of(b));
-        for b in &mut bins {
-            // Worst first, so the best is popped.
-            b.sort_by(|x, y| rank(y, x));
-        }
-        let mut chosen: Vec<Cand> = Vec::new();
-        while chosen.len() < ask.limit && bins.iter().any(|b| !b.is_empty()) {
+        // When `only` is set, return every matching id in the corridor whatever
+        // the usual `limit`; otherwise spread them across `limit` equal bins.
+        let mut chosen: Vec<Cand> = if ask.only.is_some() {
+            cands
+        } else {
+            let bin_len = total / ask.limit as f64;
+            let mut bins: Vec<Vec<Cand>> = (0..ask.limit).map(|_| Vec::new()).collect();
+            for c in cands {
+                let b = if bin_len > 0.0 {
+                    ((c.fit.at / bin_len).floor().max(0.0) as usize).min(ask.limit - 1)
+                } else {
+                    0
+                };
+                bins[b].push(c);
+            }
+            let rank = |a: &Cand, b: &Cand| rank_order(&self.rank_of(a), &self.rank_of(b));
             for b in &mut bins {
-                if chosen.len() >= ask.limit {
-                    break;
-                }
-                if let Some(c) = b.pop() {
-                    chosen.push(c);
+                // Worst first, so the best is popped.
+                b.sort_by(|x, y| rank(y, x));
+            }
+            let mut chosen: Vec<Cand> = Vec::new();
+            while chosen.len() < ask.limit && bins.iter().any(|b| !b.is_empty()) {
+                for b in &mut bins {
+                    if chosen.len() >= ask.limit {
+                        break;
+                    }
+                    if let Some(c) = b.pop() {
+                        chosen.push(c);
+                    }
                 }
             }
-        }
+            chosen
+        };
         chosen.sort_by(|a, b| {
             (a.fit.at.round() as i64)
                 .cmp(&(b.fit.at.round() as i64))
@@ -570,10 +595,43 @@ mod tests {
             limit: 10,
             interests,
             exclude,
+            only: None,
             chains: false,
             every: false,
             qualifies,
         }
+    }
+
+    #[test]
+    fn only_keeps_those_ids_past_the_limit_and_keeps_other_filters() {
+        let mut features: Vec<Value> = (0..15)
+            .map(|i| point(&format!("p{i}"), &format!("P{i}"), [0.0001 * (i as f64 + 1.0), 0.0], json!({"score": 8})))
+            .collect();
+        features.push(point("far", "Far", [0.001, 0.01], json!({"score": 9})));
+        features.push(point("low", "Low", [0.0005, 0.0], json!({"score": 4})));
+        let list = parse(json!(features)).unwrap();
+        let line = [[0.0, 0.0], [0.003, 0.0]];
+        let floor = |score: Option<f64>, _: Option<f64>| score.is_some_and(|s| s >= 6.0);
+        // More ids in `only` than `limit`, plus one out of corridor, one excluded and one below floor.
+        let mut wanted: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        wanted.extend(["far".into(), "low".into(), "missing".into()]);
+        let excluded = vec!["p3".to_string()];
+        let ask = AlongAsk {
+            corridor: 200.0,
+            limit: 5,
+            interests: &[],
+            exclude: &excluded,
+            only: Some(&wanted),
+            chains: false,
+            every: false,
+            qualifies: &floor,
+        };
+        let found = list.along(&line, &ask).unwrap().unwrap().found.unwrap();
+        let mut got: Vec<String> = found.places.into_iter().map(|p| p.id).collect();
+        got.sort();
+        let mut expected: Vec<String> = (0..12).filter(|&i| i != 3).map(|i| format!("p{i}")).collect();
+        expected.sort();
+        assert_eq!(got, expected);
     }
 
     #[test]

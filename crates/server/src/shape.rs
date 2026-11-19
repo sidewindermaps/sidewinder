@@ -249,7 +249,7 @@ fn path_street(g: &Graph, r: &Route, from: usize, to: usize, length: f64) -> (u3
 /// half its length) is as busy as the street; crosswalks keep their own,
 /// as crossings are said separately. A bike on a sidepath really is off the
 /// road, so bikes read the way's own level.
-fn traffic_level(g: &Graph, m: &Metric, de: u32) -> u8 {
+pub(crate) fn traffic_level(g: &Graph, m: &Metric, de: u32) -> u8 {
     let w = g.way_of(de);
     let beside =
         m.p.foot && (w.rc().is_path() || w.has2(graph::W2_SIDEWALK)) && !w.has2(graph::W2_CROSSING) && g.area((de >> 1) as usize) & graph::AREA_BUSY != 0;

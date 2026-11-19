@@ -68,7 +68,7 @@ impl App {
 
     pub(super) fn loop_controlled(&self, body: &LoopBody, control: &SearchControl) -> Result<Value, Problem> {
         let started = Instant::now();
-        let start = point(&body.from)?;
+        let from = point(&body.from)?;
         let mut p = body.street().params.clone();
         if body.sides == Some(true) && !p.foot {
             return Err(Problem::bad("Sides is a walking setting."));
@@ -81,11 +81,11 @@ impl App {
         crate::cues::refuse(p.is_car(), cues)?;
         // Places worth seeing (#209): checked before anything is searched.
         let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
-        let maps = self.plan(&[start, start])?;
+        let maps = self.plan(&[from, from])?;
         let map = maps[0];
         let resolved = body.avoid.resolve(map, &p);
         let m = resolved.metric.clone();
-        let start = map.snap(&m, start)?;
+        let start = map.snap(&m, from)?;
         let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(map.g));
         search.control = control.clone();
         let result = loops::plan(map.g, &m, &map.snapper, &mut search, &start, target, body.seed);
@@ -106,6 +106,7 @@ impl App {
                     p: &p,
                     map,
                     m: &m,
+                    from,
                     start: &start,
                     target,
                     seed: body.seed,
