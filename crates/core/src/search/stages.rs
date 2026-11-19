@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 
 /// A search state's stage, and the queue entry that carries it.
 pub(crate) trait Stage: Copy + PartialEq + Default {
-    type Entry: Ord + Copy;
+    type Entry: Ord + Copy + super::heap::Keyed;
     fn entry(key: f32, d: f32, de: u32, stage: Self) -> Self::Entry;
     /// (key, cost so far, state, stage).
     fn parts(entry: Self::Entry) -> (f32, f32, u32, Self);
@@ -56,6 +56,13 @@ impl PartialOrd for StagedItem {
         Some(self.cmp(o))
     }
 }
+impl super::heap::Keyed for StagedItem {
+    #[inline]
+    fn key(&self) -> f32 {
+        self.key
+    }
+}
+
 impl Ord for StagedItem {
     fn cmp(&self, o: &Self) -> Ordering {
         // A min-heap on key, as `Item`.

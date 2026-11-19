@@ -14,14 +14,16 @@
 use crate::cost::{INF, Metric};
 use crate::geo::{haversine, line_at_most};
 use crate::graph::{Graph, NONE};
+use heap::Quad as BinaryHeap;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
 };
 
 pub mod bidirectional;
+mod heap;
 mod isochrone;
 pub mod potential;
 pub use isochrone::{CapCheck, Fastest, Sampled, Sampling, Timed};
@@ -338,6 +340,13 @@ impl Ord for Item {
     fn cmp(&self, o: &Self) -> Ordering {
         // A min-heap on key.
         o.key.partial_cmp(&self.key).unwrap_or(Ordering::Equal)
+    }
+}
+
+impl heap::Keyed for Item {
+    #[inline]
+    fn key(&self) -> f32 {
+        self.key
     }
 }
 
