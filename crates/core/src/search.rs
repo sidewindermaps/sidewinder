@@ -723,6 +723,14 @@ impl Search {
             // Two lower bounds' greater is one: the potential with tiles or
             // landmarks where both are given.
             let straight = match pot {
+                Some(e) if e.per_m > 0.0 => {
+                    let metres = haversine(at, target);
+                    let mut more = e.per_m * (metres - last_m).max(0.0) as f32;
+                    if let Some((b, share)) = blend {
+                        more += share * blend_scratch.borrow_mut().get(b, v);
+                    }
+                    (metres as f32 * k).max(scratch.borrow_mut().get(&e.potentials, v) / e.divide + more)
+                }
                 // Nothing is added a metre, so the straight line matters only
                 // where it could exceed the potential, and it rarely can: a
                 // cheap bound no shorter than the line (`geo::line_at_most`)
@@ -731,25 +739,17 @@ impl Search {
                 // the bound's cost is no more than the potential the line's
                 // isn't either, and the greater of the two is the potential
                 // to the bit. A NaN compares false and takes the long way.
-                Some(e) if !(e.per_m > 0.0) && k >= 0.0 => {
+                Some(e) => {
                     let mut more = 0.0;
                     if let Some((b, share)) = blend {
                         more += share * blend_scratch.borrow_mut().get(b, v);
                     }
                     let potential = scratch.borrow_mut().get(&e.potentials, v) / e.divide + more;
-                    if line_at_most(at, target, cos_target) as f32 * k <= potential {
+                    if k >= 0.0 && line_at_most(at, target, cos_target) as f32 * k <= potential {
                         potential
                     } else {
                         (haversine(at, target) as f32 * k).max(potential)
                     }
-                }
-                Some(e) => {
-                    let metres = haversine(at, target);
-                    let mut more = e.per_m * (metres - last_m).max(0.0) as f32;
-                    if let Some((b, share)) = blend {
-                        more += share * blend_scratch.borrow_mut().get(b, v);
-                    }
-                    (metres as f32 * k).max(scratch.borrow_mut().get(&e.potentials, v) / e.divide + more)
                 }
                 None => haversine(at, target) as f32 * k,
             };

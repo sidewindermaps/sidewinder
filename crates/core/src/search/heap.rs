@@ -28,6 +28,10 @@ impl<T: Keyed> Quad<T> {
     pub(crate) fn capacity(&self) -> usize {
         self.items.capacity()
     }
+    #[cfg(test)]
+    pub(crate) fn reserve(&mut self, more: usize) {
+        self.items.reserve(more);
+    }
     pub(crate) fn shrink_to_fit(&mut self) {
         self.items.shrink_to_fit();
     }
@@ -66,10 +70,10 @@ impl<T: Keyed> Quad<T> {
             }
             let mut least = first;
             let mut least_key = self.items[first].key();
-            for child in first + 1..(first + 4).min(n) {
-                let k = self.items[child].key();
+            for (i, child) in self.items[first + 1..(first + 4).min(n)].iter().enumerate() {
+                let k = child.key();
                 if k < least_key {
-                    least = child;
+                    least = first + 1 + i;
                     least_key = k;
                 }
             }
