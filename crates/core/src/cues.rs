@@ -306,7 +306,15 @@ fn turn(g: &Graph, m: &Metric, r: &Route, before: &Instr, s: &Instr) -> Option<T
         return None;
     }
     let (k, k0) = (piece_at(r, s.from)?, piece_at(r, before.from)?);
-    if k == 0 || !r.pieces[k].tail_real {
+    // A junction start's empty piece isn't told (`route::steps_view`): the
+    // count starts after the junction the trip starts on, not at it.
+    let k0 = k0.max(usize::from(crate::route::empty_ends(r).0));
+    if k <= k0 || !r.pieces[k].tail_real {
+        return None;
+    }
+    // Out of a roundabout the step before covers the ring and its exit: its
+    // nodes aren't openings a rider counts, so no count (the distance stands).
+    if r.pieces[k0..k].iter().any(|q| g.way_of(q.de).has(graph::W_ROUNDABOUT)) {
         return None;
     }
     let (p, prev) = (&r.pieces[k], &r.pieces[k - 1]);
@@ -756,6 +764,10 @@ mod tests {
     /// North along an unnamed street past a left at 100 m and Elm Street
     /// (both sides) at 200 m, then left at 300 m: from the map's own facts.
     fn grid(one_way_in: bool, sidewalk: bool) -> (&'static Graph, Route) {
+        grid_with(one_way_in, sidewalk, false)
+    }
+
+    fn grid_with(one_way_in: bool, sidewalk: bool, ring: bool) -> (&'static Graph, Route) {
         use crate::test_support::{Network, at};
         let m100 = 9000;
         let mut net = Network::new(&[
@@ -769,7 +781,10 @@ mod tests {
             [0, 4 * m100],
             [m100, 2 * m100],
         ]);
-        net.edge(0, 1);
+        let first = net.edge(0, 1);
+        if ring {
+            first.way.flags |= graph::W_ROUNDABOUT;
+        }
         net.edge(1, 2).way.flags2 = if sidewalk { graph::W2_SIDEWALK } else { 0 };
         net.edge(2, 3);
         net.edge(3, 7);
@@ -823,5 +838,18 @@ mod tests {
         // Along a mapped sidewalk: none.
         let (g, r) = grid(false, true);
         assert_eq!(n(&the_turn(g, &r)), None);
+    }
+
+    #[test]
+    fn no_count_out_of_a_roundabout() {
+        // The trip leaves a ring on its way to the left: the step before the
+        // left covers the ring, whose nodes aren't openings, so no count.
+        let (g, r) = grid_with(false, false, true);
+        let m = Metric::new(g, crate::cost::Params::builtin("safer", None).unwrap());
+        let ins = crate::instructions::instructions(g, &m, &r);
+        let signs: Vec<i32> = ins.iter().map(|s| s.sign).collect();
+        let left = signs.iter().position(|&s| s == -2).expect("still a left");
+        let all = turns(g, &m, &r, &ins);
+        assert!(all[left].is_none(), "signs {signs:?}");
     }
 }

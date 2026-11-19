@@ -190,7 +190,7 @@ const EMPTY_M: f64 = 0.01;
 
 /// Whether the route's first and last pieces are a junction's no-length
 /// ones: never every piece.
-fn empty_ends(r: &Route) -> (bool, bool) {
+pub(crate) fn empty_ends(r: &Route) -> (bool, bool) {
     let n = r.pieces.len();
     let head = n > 1 && r.pieces[0].len < EMPTY_M;
     (head, n > 1 + usize::from(head) && r.pieces[n - 1].len < EMPTY_M)
