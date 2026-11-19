@@ -1,6 +1,22 @@
 {
   "about": "The guard's recorded answers (crates/cli/tests/guard.rs); rewrite with SIDEWINDER_GUARD_UPDATE=1.",
   "answers": {
+    "short bike/blank": {
+      "ascent": 0.0,
+      "distance": 1815.0,
+      "duration": 397.0,
+      "line": "62b52eef0177985b",
+      "points": 73,
+      "steps": 10
+    },
+    "short bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 1832.0,
+      "duration": 407.0,
+      "line": "ee56f8d28dc211aa",
+      "points": 72,
+      "steps": 8
+    },
     "short bike/direct": {
       "ascent": 0.0,
       "distance": 1815.0,
@@ -17,6 +33,14 @@
       "points": 72,
       "steps": 8
     },
+    "short bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 1832.0,
+      "duration": 407.0,
+      "line": "ee56f8d28dc211aa",
+      "points": 72,
+      "steps": 8
+    },
     "short bike/safer": {
       "ascent": 0.0,
       "distance": 1883.0,
@@ -25,6 +49,14 @@
       "points": 55,
       "steps": 11
     },
+    "short bike/safer {\"parks\":5,\"primary\":0.2}": {
+      "ascent": 0.0,
+      "distance": 1751.0,
+      "duration": 477.0,
+      "line": "15793516935cb343",
+      "points": 49,
+      "steps": 8
+    },
     "short bike/scofflaw": {
       "ascent": 0.0,
       "distance": 1832.0,
@@ -32,6 +64,22 @@
       "line": "ee56f8d28dc211aa",
       "points": 72,
       "steps": 8
+    },
+    "short walk/blank": {
+      "ascent": 0.0,
+      "distance": 1684.0,
+      "duration": 1212.0,
+      "line": "ade107c7b421fcbb",
+      "points": 53,
+      "steps": 19
+    },
+    "short walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 1743.0,
+      "duration": 1255.0,
+      "line": "5c2155c07ba23981",
+      "points": 68,
+      "steps": 23
     },
     "short walk/chill": {
       "ascent": 0.0,
@@ -57,6 +105,22 @@
       "points": 75,
       "steps": 15
     },
+    "stop bike/blank": {
+      "ascent": 0.0,
+      "distance": 5619.0,
+      "duration": 1159.0,
+      "line": "a69e1a51353de829",
+      "points": 102,
+      "steps": 21
+    },
+    "stop bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 5572.0,
+      "duration": 1208.0,
+      "line": "3e55135e0d2ff987",
+      "points": 98,
+      "steps": 22
+    },
     "stop bike/direct": {
       "ascent": 0.0,
       "distance": 5585.0,
@@ -73,6 +137,14 @@
       "points": 96,
       "steps": 22
     },
+    "stop bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 5656.0,
+      "duration": 1367.0,
+      "line": "db2c072df96d1eac",
+      "points": 87,
+      "steps": 20
+    },
     "stop bike/safer": {
       "ascent": 0.0,
       "distance": 5619.0,
@@ -81,6 +153,14 @@
       "points": 102,
       "steps": 21
     },
+    "stop bike/safer {\"parks\":5,\"primary\":0.2}": {
+      "ascent": 0.0,
+      "distance": 5486.0,
+      "duration": 1199.0,
+      "line": "13a08448f137888f",
+      "points": 81,
+      "steps": 24
+    },
     "stop bike/scofflaw": {
       "ascent": 0.0,
       "distance": 5559.0,
@@ -88,6 +168,22 @@
       "line": "75f71e59327ed41a",
       "points": 21,
       "steps": 11
+    },
+    "stop walk/blank": {
+      "ascent": 0.0,
+      "distance": 5289.0,
+      "duration": 3808.0,
+      "line": "ec6840aba8f8a79a",
+      "points": 114,
+      "steps": 40
+    },
+    "stop walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 5332.0,
+      "duration": 3839.0,
+      "line": "a9f1c5bd904c134a",
+      "points": 115,
+      "steps": 47
     },
     "stop walk/chill": {
       "ascent": 0.0,
@@ -113,6 +209,22 @@
       "points": 131,
       "steps": 42
     },
+    "t01 bike/blank": {
+      "ascent": 0.0,
+      "distance": 3062.0,
+      "duration": 641.0,
+      "line": "c470b42f7c4be08c",
+      "points": 14,
+      "steps": 6
+    },
+    "t01 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3062.0,
+      "duration": 641.0,
+      "line": "c470b42f7c4be08c",
+      "points": 14,
+      "steps": 6
+    },
     "t01 bike/direct": {
       "ascent": 0.0,
       "distance": 3220.0,
@@ -129,7 +241,23 @@
       "points": 14,
       "steps": 6
     },
+    "t01 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 3062.0,
+      "duration": 641.0,
+      "line": "c470b42f7c4be08c",
+      "points": 14,
+      "steps": 6
+    },
     "t01 bike/safer": {
+      "ascent": 0.0,
+      "distance": 3062.0,
+      "duration": 641.0,
+      "line": "c470b42f7c4be08c",
+      "points": 14,
+      "steps": 6
+    },
+    "t01 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 3062.0,
       "duration": 641.0,
@@ -144,6 +272,22 @@
       "line": "0455c88dea24324b",
       "points": 14,
       "steps": 5
+    },
+    "t01 walk/blank": {
+      "ascent": 0.0,
+      "distance": 3030.0,
+      "duration": 2182.0,
+      "line": "4f97602d8ec9ab86",
+      "points": 24,
+      "steps": 23
+    },
+    "t01 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 3057.0,
+      "duration": 2201.0,
+      "line": "10f55221337c5692",
+      "points": 26,
+      "steps": 18
     },
     "t01 walk/chill": {
       "ascent": 0.0,
@@ -169,6 +313,22 @@
       "points": 100,
       "steps": 20
     },
+    "t02 bike/blank": {
+      "ascent": 0.0,
+      "distance": 2473.0,
+      "duration": 551.0,
+      "line": "bb2777b8f252aadb",
+      "points": 16,
+      "steps": 10
+    },
+    "t02 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 2433.0,
+      "duration": 773.0,
+      "line": "1c307d39326a587f",
+      "points": 20,
+      "steps": 11
+    },
     "t02 bike/direct": {
       "ascent": 0.0,
       "distance": 2463.0,
@@ -185,7 +345,23 @@
       "points": 20,
       "steps": 11
     },
+    "t02 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 2792.0,
+      "duration": 1100.0,
+      "line": "88910df7efa1db2b",
+      "points": 22,
+      "steps": 13
+    },
     "t02 bike/safer": {
+      "ascent": 0.0,
+      "distance": 2433.0,
+      "duration": 773.0,
+      "line": "1c307d39326a587f",
+      "points": 20,
+      "steps": 11
+    },
+    "t02 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 2433.0,
       "duration": 773.0,
@@ -200,6 +376,22 @@
       "line": "d3b67c6b58898d1e",
       "points": 27,
       "steps": 10
+    },
+    "t02 walk/blank": {
+      "ascent": 0.0,
+      "distance": 2370.0,
+      "duration": 1707.0,
+      "line": "ad16995ab824f8e1",
+      "points": 53,
+      "steps": 14
+    },
+    "t02 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 3112.0,
+      "duration": 2240.0,
+      "line": "64f734ba0aa7f9f9",
+      "points": 64,
+      "steps": 26
     },
     "t02 walk/chill": {
       "ascent": 0.0,
@@ -225,6 +417,22 @@
       "points": 67,
       "steps": 23
     },
+    "t03 bike/blank": {
+      "ascent": 0.0,
+      "distance": 3131.0,
+      "duration": 680.0,
+      "line": "b80b0b05dd3252fb",
+      "points": 15,
+      "steps": 5
+    },
+    "t03 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3394.0,
+      "duration": 748.0,
+      "line": "a9c7ecf7a57b89a7",
+      "points": 18,
+      "steps": 8
+    },
     "t03 bike/direct": {
       "ascent": 0.0,
       "distance": 3133.0,
@@ -241,6 +449,14 @@
       "points": 101,
       "steps": 14
     },
+    "t03 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 3557.0,
+      "duration": 873.0,
+      "line": "7ccc4224b616589a",
+      "points": 101,
+      "steps": 14
+    },
     "t03 bike/safer": {
       "ascent": 0.0,
       "distance": 3135.0,
@@ -249,6 +465,14 @@
       "points": 11,
       "steps": 6
     },
+    "t03 bike/safer {\"parks\":5,\"primary\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3319.0,
+      "duration": 846.0,
+      "line": "7123a16ba5053ce3",
+      "points": 95,
+      "steps": 12
+    },
     "t03 bike/scofflaw": {
       "ascent": 0.0,
       "distance": 3133.0,
@@ -256,6 +480,22 @@
       "line": "b8aaac628e927c01",
       "points": 8,
       "steps": 5
+    },
+    "t03 walk/blank": {
+      "ascent": 0.0,
+      "distance": 3168.0,
+      "duration": 2281.0,
+      "line": "0e9c1c34e6994fd6",
+      "points": 29,
+      "steps": 18
+    },
+    "t03 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 3586.0,
+      "duration": 2582.0,
+      "line": "ae72885746bd70dc",
+      "points": 28,
+      "steps": 18
     },
     "t03 walk/chill": {
       "ascent": 0.0,
@@ -281,6 +521,22 @@
       "points": 113,
       "steps": 29
     },
+    "t04 bike/blank": {
+      "ascent": 0.0,
+      "distance": 2240.0,
+      "duration": 464.0,
+      "line": "7698058546978604",
+      "points": 5,
+      "steps": 5
+    },
+    "t04 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 2240.0,
+      "duration": 464.0,
+      "line": "7698058546978604",
+      "points": 5,
+      "steps": 5
+    },
     "t04 bike/direct": {
       "ascent": 0.0,
       "distance": 2112.0,
@@ -297,7 +553,23 @@
       "points": 6,
       "steps": 5
     },
+    "t04 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 2240.0,
+      "duration": 463.0,
+      "line": "df1d8c20afb6af25",
+      "points": 6,
+      "steps": 5
+    },
     "t04 bike/safer": {
+      "ascent": 0.0,
+      "distance": 2240.0,
+      "duration": 464.0,
+      "line": "7698058546978604",
+      "points": 5,
+      "steps": 5
+    },
+    "t04 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 2240.0,
       "duration": 464.0,
@@ -312,6 +584,22 @@
       "line": "b273d5423c2a1b37",
       "points": 13,
       "steps": 5
+    },
+    "t04 walk/blank": {
+      "ascent": 0.0,
+      "distance": 2142.0,
+      "duration": 1542.0,
+      "line": "520b1bbe8cdacfb7",
+      "points": 28,
+      "steps": 16
+    },
+    "t04 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 2247.0,
+      "duration": 1618.0,
+      "line": "8d6214911f5ac54c",
+      "points": 18,
+      "steps": 13
     },
     "t04 walk/chill": {
       "ascent": 0.0,
@@ -337,6 +625,22 @@
       "points": 20,
       "steps": 13
     },
+    "t05 bike/blank": {
+      "ascent": 0.0,
+      "distance": 1248.0,
+      "duration": 250.0,
+      "line": "4a9d5ef2ff813128",
+      "points": 3,
+      "steps": 3
+    },
+    "t05 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 1248.0,
+      "duration": 250.0,
+      "line": "4a9d5ef2ff813128",
+      "points": 3,
+      "steps": 3
+    },
     "t05 bike/direct": {
       "ascent": 0.0,
       "distance": 1248.0,
@@ -353,7 +657,23 @@
       "points": 3,
       "steps": 3
     },
+    "t05 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 1248.0,
+      "duration": 250.0,
+      "line": "4a9d5ef2ff813128",
+      "points": 3,
+      "steps": 3
+    },
     "t05 bike/safer": {
+      "ascent": 0.0,
+      "distance": 1248.0,
+      "duration": 250.0,
+      "line": "4a9d5ef2ff813128",
+      "points": 3,
+      "steps": 3
+    },
+    "t05 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 1248.0,
       "duration": 250.0,
@@ -368,6 +688,22 @@
       "line": "4a9d5ef2ff813128",
       "points": 3,
       "steps": 3
+    },
+    "t05 walk/blank": {
+      "ascent": 0.0,
+      "distance": 1248.0,
+      "duration": 898.0,
+      "line": "65631bff3f18e4ea",
+      "points": 5,
+      "steps": 5
+    },
+    "t05 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 1253.0,
+      "duration": 902.0,
+      "line": "cf840b1c324ca522",
+      "points": 13,
+      "steps": 12
     },
     "t05 walk/chill": {
       "ascent": 0.0,
@@ -393,16 +729,34 @@
       "points": 17,
       "steps": 16
     },
+    "t06 bike/blank": {
+      "code": "not_near"
+    },
+    "t06 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "code": "not_near"
+    },
     "t06 bike/direct": {
       "code": "not_near"
     },
     "t06 bike/explore": {
       "code": "not_near"
     },
+    "t06 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "code": "not_near"
+    },
     "t06 bike/safer": {
       "code": "not_near"
     },
+    "t06 bike/safer {\"parks\":5,\"primary\":0.2}": {
+      "code": "not_near"
+    },
     "t06 bike/scofflaw": {
+      "code": "not_near"
+    },
+    "t06 walk/blank": {
+      "code": "not_near"
+    },
+    "t06 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
       "code": "not_near"
     },
     "t06 walk/chill": {
@@ -413,6 +767,22 @@
     },
     "t06 walk/explore": {
       "code": "not_near"
+    },
+    "t07 bike/blank": {
+      "ascent": 0.0,
+      "distance": 4821.0,
+      "duration": 971.0,
+      "line": "ed3c5d1894fd2f08",
+      "points": 35,
+      "steps": 12
+    },
+    "t07 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 4739.0,
+      "duration": 1014.0,
+      "line": "16f281a50d9cb3af",
+      "points": 27,
+      "steps": 10
     },
     "t07 bike/direct": {
       "ascent": 0.0,
@@ -430,7 +800,23 @@
       "points": 29,
       "steps": 14
     },
+    "t07 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 4774.0,
+      "duration": 991.0,
+      "line": "a3f5a771b406d26a",
+      "points": 29,
+      "steps": 14
+    },
     "t07 bike/safer": {
+      "ascent": 0.0,
+      "distance": 4774.0,
+      "duration": 990.0,
+      "line": "bb7e607305d58975",
+      "points": 29,
+      "steps": 14
+    },
+    "t07 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 4774.0,
       "duration": 990.0,
@@ -445,6 +831,22 @@
       "line": "9c9a7f20776296a2",
       "points": 25,
       "steps": 12
+    },
+    "t07 walk/blank": {
+      "ascent": 0.0,
+      "distance": 4706.0,
+      "duration": 3389.0,
+      "line": "8654145f4c60f145",
+      "points": 39,
+      "steps": 20
+    },
+    "t07 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 4821.0,
+      "duration": 3471.0,
+      "line": "26987181a7fbc1e4",
+      "points": 48,
+      "steps": 24
     },
     "t07 walk/chill": {
       "ascent": 0.0,
@@ -470,16 +872,34 @@
       "points": 152,
       "steps": 26
     },
+    "t08 bike/blank": {
+      "code": "not_near"
+    },
+    "t08 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "code": "not_near"
+    },
     "t08 bike/direct": {
       "code": "not_near"
     },
     "t08 bike/explore": {
       "code": "not_near"
     },
+    "t08 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "code": "not_near"
+    },
     "t08 bike/safer": {
       "code": "not_near"
     },
+    "t08 bike/safer {\"parks\":5,\"primary\":0.2}": {
+      "code": "not_near"
+    },
     "t08 bike/scofflaw": {
+      "code": "not_near"
+    },
+    "t08 walk/blank": {
+      "code": "not_near"
+    },
+    "t08 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
       "code": "not_near"
     },
     "t08 walk/chill": {
@@ -490,6 +910,22 @@
     },
     "t08 walk/explore": {
       "code": "not_near"
+    },
+    "t09 bike/blank": {
+      "ascent": 0.0,
+      "distance": 2706.0,
+      "duration": 628.0,
+      "line": "e04e24424d6e3df1",
+      "points": 22,
+      "steps": 9
+    },
+    "t09 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3076.0,
+      "duration": 831.0,
+      "line": "95bac818fa64f122",
+      "points": 23,
+      "steps": 12
     },
     "t09 bike/direct": {
       "ascent": 0.0,
@@ -507,7 +943,23 @@
       "points": 21,
       "steps": 10
     },
+    "t09 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 3080.0,
+      "duration": 1026.0,
+      "line": "003b25f364768274",
+      "points": 24,
+      "steps": 12
+    },
     "t09 bike/safer": {
+      "ascent": 0.0,
+      "distance": 3067.0,
+      "duration": 763.0,
+      "line": "80805262496e0a2a",
+      "points": 21,
+      "steps": 10
+    },
+    "t09 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 3067.0,
       "duration": 763.0,
@@ -522,6 +974,22 @@
       "line": "e04e24424d6e3df1",
       "points": 22,
       "steps": 9
+    },
+    "t09 walk/blank": {
+      "ascent": 0.0,
+      "distance": 2686.0,
+      "duration": 1934.0,
+      "line": "6520ec5f26dde7ae",
+      "points": 47,
+      "steps": 18
+    },
+    "t09 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 2952.0,
+      "duration": 2126.0,
+      "line": "3e047e1a9f610345",
+      "points": 61,
+      "steps": 32
     },
     "t09 walk/chill": {
       "ascent": 0.0,
@@ -547,6 +1015,22 @@
       "points": 88,
       "steps": 33
     },
+    "t10 bike/blank": {
+      "ascent": 0.0,
+      "distance": 3639.0,
+      "duration": 728.0,
+      "line": "d4750b7691fc5642",
+      "points": 37,
+      "steps": 17
+    },
+    "t10 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3743.0,
+      "duration": 861.0,
+      "line": "2da79a587588d9b0",
+      "points": 34,
+      "steps": 18
+    },
     "t10 bike/direct": {
       "ascent": 0.0,
       "distance": 3648.0,
@@ -563,6 +1047,14 @@
       "points": 74,
       "steps": 24
     },
+    "t10 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 3762.0,
+      "duration": 980.0,
+      "line": "de56f75911308779",
+      "points": 74,
+      "steps": 24
+    },
     "t10 bike/safer": {
       "ascent": 0.0,
       "distance": 3681.0,
@@ -571,6 +1063,14 @@
       "points": 38,
       "steps": 18
     },
+    "t10 bike/safer {\"parks\":5,\"primary\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3571.0,
+      "duration": 946.0,
+      "line": "2019594ef9b01447",
+      "points": 58,
+      "steps": 20
+    },
     "t10 bike/scofflaw": {
       "ascent": 0.0,
       "distance": 3551.0,
@@ -578,6 +1078,22 @@
       "line": "a3d1358cdb4cb22c",
       "points": 37,
       "steps": 14
+    },
+    "t10 walk/blank": {
+      "ascent": 0.0,
+      "distance": 3401.0,
+      "duration": 2448.0,
+      "line": "6dc6310c624b4a20",
+      "points": 62,
+      "steps": 32
+    },
+    "t10 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 3603.0,
+      "duration": 2594.0,
+      "line": "844d9b685e44ad89",
+      "points": 63,
+      "steps": 26
     },
     "t10 walk/chill": {
       "ascent": 0.0,
@@ -603,6 +1119,22 @@
       "points": 126,
       "steps": 25
     },
+    "t11 bike/blank": {
+      "ascent": 0.0,
+      "distance": 3143.0,
+      "duration": 666.0,
+      "line": "6d77968d24d2f355",
+      "points": 19,
+      "steps": 6
+    },
+    "t11 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 3143.0,
+      "duration": 666.0,
+      "line": "6d77968d24d2f355",
+      "points": 19,
+      "steps": 6
+    },
     "t11 bike/direct": {
       "ascent": 0.0,
       "distance": 3143.0,
@@ -619,7 +1151,23 @@
       "points": 19,
       "steps": 6
     },
+    "t11 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 3143.0,
+      "duration": 666.0,
+      "line": "6d77968d24d2f355",
+      "points": 19,
+      "steps": 6
+    },
     "t11 bike/safer": {
+      "ascent": 0.0,
+      "distance": 3143.0,
+      "duration": 666.0,
+      "line": "6d77968d24d2f355",
+      "points": 19,
+      "steps": 6
+    },
+    "t11 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 3143.0,
       "duration": 666.0,
@@ -634,6 +1182,22 @@
       "line": "83ea4dbfba180d50",
       "points": 20,
       "steps": 8
+    },
+    "t11 walk/blank": {
+      "ascent": 0.0,
+      "distance": 3091.0,
+      "duration": 2226.0,
+      "line": "39bdf033f71b84b9",
+      "points": 27,
+      "steps": 18
+    },
+    "t11 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 3185.0,
+      "duration": 2293.0,
+      "line": "a484d4696c3017ce",
+      "points": 31,
+      "steps": 15
     },
     "t11 walk/chill": {
       "ascent": 0.0,
@@ -659,6 +1223,22 @@
       "points": 40,
       "steps": 21
     },
+    "t12 bike/blank": {
+      "ascent": 0.0,
+      "distance": 1757.0,
+      "duration": 361.0,
+      "line": "331d45f5723c469a",
+      "points": 13,
+      "steps": 12
+    },
+    "t12 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 1782.0,
+      "duration": 465.0,
+      "line": "f680a3994b4befb2",
+      "points": 15,
+      "steps": 11
+    },
     "t12 bike/direct": {
       "ascent": 0.0,
       "distance": 1817.0,
@@ -675,7 +1255,23 @@
       "points": 17,
       "steps": 13
     },
+    "t12 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 1779.0,
+      "duration": 424.0,
+      "line": "d7246fa73a4d5afc",
+      "points": 17,
+      "steps": 13
+    },
     "t12 bike/safer": {
+      "ascent": 0.0,
+      "distance": 1998.0,
+      "duration": 450.0,
+      "line": "6894f0b6a1a0163c",
+      "points": 12,
+      "steps": 9
+    },
+    "t12 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 1998.0,
       "duration": 450.0,
@@ -690,6 +1286,22 @@
       "line": "85daedc3bdd52e13",
       "points": 13,
       "steps": 10
+    },
+    "t12 walk/blank": {
+      "ascent": 0.0,
+      "distance": 1764.0,
+      "duration": 1270.0,
+      "line": "6ab67f049642d0ec",
+      "points": 21,
+      "steps": 18
+    },
+    "t12 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 1837.0,
+      "duration": 1322.0,
+      "line": "087299061113ffe2",
+      "points": 20,
+      "steps": 17
     },
     "t12 walk/chill": {
       "ascent": 0.0,
@@ -715,6 +1327,22 @@
       "points": 19,
       "steps": 13
     },
+    "t13 bike/blank": {
+      "ascent": 0.0,
+      "distance": 1701.0,
+      "duration": 393.0,
+      "line": "e34f6cd5e0c8af9f",
+      "points": 13,
+      "steps": 8
+    },
+    "t13 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 2135.0,
+      "duration": 550.0,
+      "line": "4c0cf67308893938",
+      "points": 27,
+      "steps": 13
+    },
     "t13 bike/direct": {
       "ascent": 0.0,
       "distance": 1701.0,
@@ -731,7 +1359,23 @@
       "points": 29,
       "steps": 14
     },
+    "t13 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 2079.0,
+      "duration": 574.0,
+      "line": "493905916b7ac371",
+      "points": 31,
+      "steps": 14
+    },
     "t13 bike/safer": {
+      "ascent": 0.0,
+      "distance": 2129.0,
+      "duration": 488.0,
+      "line": "f223a677d0fb7f86",
+      "points": 25,
+      "steps": 12
+    },
+    "t13 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 2129.0,
       "duration": 488.0,
@@ -746,6 +1390,22 @@
       "line": "e34f6cd5e0c8af9f",
       "points": 13,
       "steps": 8
+    },
+    "t13 walk/blank": {
+      "ascent": 0.0,
+      "distance": 1687.0,
+      "duration": 1215.0,
+      "line": "b38c84465e7698a3",
+      "points": 39,
+      "steps": 4
+    },
+    "t13 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 2412.0,
+      "duration": 1737.0,
+      "line": "03d1d7d8de28551a",
+      "points": 56,
+      "steps": 26
     },
     "t13 walk/chill": {
       "ascent": 0.0,
@@ -771,6 +1431,22 @@
       "points": 44,
       "steps": 20
     },
+    "t14 bike/blank": {
+      "ascent": 0.0,
+      "distance": 2622.0,
+      "duration": 555.0,
+      "line": "1d69fe7ee038dba5",
+      "points": 13,
+      "steps": 8
+    },
+    "t14 bike/blank {\"busy\":0.2,\"crossings\":0.2,\"detour\":0.5,\"turns\":0.2}": {
+      "ascent": 0.0,
+      "distance": 2623.0,
+      "duration": 592.0,
+      "line": "cde4ae52a376728b",
+      "points": 17,
+      "steps": 10
+    },
     "t14 bike/direct": {
       "ascent": 0.0,
       "distance": 2622.0,
@@ -787,7 +1463,23 @@
       "points": 17,
       "steps": 10
     },
+    "t14 bike/explore {\"detour\":5,\"sights\":5,\"vibrant\":5}": {
+      "ascent": 0.0,
+      "distance": 2622.0,
+      "duration": 635.0,
+      "line": "f580d74ae0d942a7",
+      "points": 11,
+      "steps": 10
+    },
     "t14 bike/safer": {
+      "ascent": 0.0,
+      "distance": 2643.0,
+      "duration": 559.0,
+      "line": "3530c4d496e84a4b",
+      "points": 14,
+      "steps": 7
+    },
+    "t14 bike/safer {\"parks\":5,\"primary\":0.2}": {
       "ascent": 0.0,
       "distance": 2643.0,
       "duration": 559.0,
@@ -802,6 +1494,22 @@
       "line": "d0814a62de5c5140",
       "points": 13,
       "steps": 9
+    },
+    "t14 walk/blank": {
+      "ascent": 0.0,
+      "distance": 2595.0,
+      "duration": 1868.0,
+      "line": "0019733081517940",
+      "points": 18,
+      "steps": 14
+    },
+    "t14 walk/blank {\"busy\":0.2,\"paths\":5,\"sidewalks\":5}": {
+      "ascent": 0.0,
+      "distance": 2619.0,
+      "duration": 1886.0,
+      "line": "977ada01ff04f37a",
+      "points": 24,
+      "steps": 15
     },
     "t14 walk/chill": {
       "ascent": 0.0,

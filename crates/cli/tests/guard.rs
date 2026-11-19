@@ -1,7 +1,7 @@
 //! The routing guard (#208): every trip in `guard/trips.json`, on the Tower
-//! Grove fixture, in every built-in bike and walk profile, as `sidewinder
-//! serve` answers it, compared with the answers recorded in
-//! `guard/baseline.json`. The map is made as a server's is: `build`, `areas`,
+//! Grove fixture, in every built-in bike and walk profile and in six custom
+//! ones (`CUSTOM`), as `sidewinder serve` answers it, compared with the
+//! answers recorded in `guard/baseline.json`. The map is made as a server's is: `build`, `areas`,
 //! `landmarks`.
 //!
 //! Any change to a route fails it: its length, time, climb, steps or line.
@@ -22,6 +22,19 @@ const PROFILES: [(&str, &str); 7] = [
     ("walk", "chill"),
     ("walk", "direct"),
     ("walk", "explore"),
+];
+
+/// Custom profiles, pinned as exactly as the built-ins (#84): the blanks every
+/// blank-started profile follows, and four that between them reach every
+/// preference's path: a class and an area both ways; prices and the detour
+/// cap a blank gains; lowering past λ 3; and a walk's own families.
+const CUSTOM: [(&str, &str, &str); 6] = [
+    ("bike", "blank", "{}"),
+    ("walk", "blank", "{}"),
+    ("bike", "safer", r#"{"primary": 0.2, "parks": 5}"#),
+    ("bike", "blank", r#"{"busy": 0.2, "crossings": 0.2, "turns": 0.2, "detour": 0.5}"#),
+    ("bike", "explore", r#"{"sights": 5, "vibrant": 5, "detour": 5}"#),
+    ("walk", "blank", r#"{"sidewalks": 5, "busy": 0.2, "paths": 5}"#),
 ];
 
 fn root() -> PathBuf {
@@ -93,6 +106,17 @@ fn fixture_routes_match_the_baseline() {
         for (mode, profile) in PROFILES {
             let body: RouteBody = sidewinder_server::street::read(json!({"waypoints": trip["waypoints"], "mode": mode, "profile": profile})).unwrap();
             answers.insert(format!("{} {mode}/{profile}", trip["name"].as_str().unwrap()), summary(app.route(&body)));
+        }
+        for (mode, profile, prefs) in CUSTOM {
+            let prefs: Value = serde_json::from_str(prefs).unwrap();
+            let mut ask = json!({"waypoints": trip["waypoints"], "mode": mode, "profile": profile});
+            let mut key = format!("{} {mode}/{profile}", trip["name"].as_str().unwrap());
+            if prefs.as_object().is_some_and(|o| !o.is_empty()) {
+                key += &format!(" {prefs}");
+                ask["preferences"] = prefs;
+            }
+            let body: RouteBody = sidewinder_server::street::read(ask).unwrap();
+            answers.insert(key, summary(app.route(&body)));
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
