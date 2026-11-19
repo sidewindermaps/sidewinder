@@ -381,14 +381,16 @@ fn plan_inner(
         found.settled = settled;
         let mut r = route::assemble(g, m, &found, start, start);
         // Joining can remove spurs; price the continuous route again without
-        // the reuse penalties, including its two partial start/end pieces.
+        // the reuse penalties, including its two partial start/end pieces
+        // (and the turns from a no-length one at a junction start, as searched).
         if !m.sided() {
-            r.weight = r
+            let whole = route::assemble_whole(g, m, &found, start, start);
+            r.weight = whole
                 .pieces
                 .iter()
                 .map(|p| m.weight(p.de) * (p.len / (g.edge_len[(p.de >> 1) as usize] as f64).max(1e-9)) as f32)
                 .sum::<f32>()
-                + r.pieces.windows(2).map(|p| m.turn(p[0].de, p[1].de)).sum::<f32>();
+                + whole.pieces.windows(2).map(|p| m.turn(p[0].de, p[1].de)).sum::<f32>();
         }
         let ratio = target.measure(&r) / target.value();
         let reuse = reuse(g, &r, start);

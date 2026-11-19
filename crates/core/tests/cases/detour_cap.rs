@@ -63,6 +63,57 @@ fn a_retry_that_finds_nothing_keeps_calms_own_route() {
     assert_eq!(route.distance, own.distance);
 }
 
+/// A ladder search that runs out of work leaves the route over the cap, and
+/// the route says so; one that finds no way through doesn't.
+#[test]
+fn a_cap_skipped_for_want_of_work_is_marked() {
+    let g = shortcut_or_round(2000.0);
+    let m = Metric::lazy(
+        &g,
+        Params {
+            detour_cap: 2.0,
+            ..Params::builtin("safer", None).unwrap()
+        },
+    );
+    let (src, dst) = (at(&g, 0, 0.5), at(&g, 2, 0.5));
+    let capped = |starve: bool| {
+        let mut own = true;
+        let mut search = Search::new(&g);
+        let whole = search.control.max_settled;
+        plan::capped_with(
+            &mut search,
+            &g,
+            &m,
+            &src,
+            &dst,
+            |p| Box::new(Metric::lazy(&g, p)),
+            |s, sm| {
+                let first = std::mem::take(&mut own);
+                if first {
+                    return s.route(&g, sm, &src, &dst);
+                }
+                if !starve {
+                    // No way through: not for want of work.
+                    return None;
+                }
+                s.control.max_settled = 1;
+                let found = s.route(&g, sm, &src, &dst);
+                s.control.max_settled = whole;
+                found
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let starved = capped(true);
+    assert!(starved.cap_skipped, "Direct's reference gave up");
+    assert!(!capped(false).cap_skipped);
+    // With the work it needs, the cap holds: a shorter route, unmarked.
+    let (whole, _) = plan::capped(&mut Search::new(&g), &g, &m, &src, &dst, |p| Box::new(Metric::lazy(&g, p))).unwrap();
+    assert!(!whole.cap_skipped);
+    assert!(whole.distance < starved.distance, "{} m against {} m", whole.distance, starved.distance);
+}
+
 #[test]
 fn calm_goes_round_a_busy_kilometre_but_not_four_times_as_far() {
     // 1.6 km round a 1 km primary, within twice Direct's: the cap leaves

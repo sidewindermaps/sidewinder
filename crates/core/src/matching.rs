@@ -715,7 +715,7 @@ fn refine(ways: &mut Ways, search: &mut Search, line: &[[f64; 2]], run: &Run, sp
     if found.des.iter().eq(run.route.pieces.iter().map(|p| &p.de)) {
         return Ok(None);
     }
-    let route = route::assemble(g, m, &found, &src, &dst);
+    let route = route::assemble_whole(g, m, &found, &src, &dst);
     if route.distance > CORRIDOR_LONGER * along + ROUTE_SLACK_M || !crate::sketch::ordered_controlled(&piece, &route.coords, RADIUS_M + STEP_M, ways.control)? {
         return Ok(None);
     }
@@ -1018,7 +1018,7 @@ impl Part {
             settled: 0,
         };
         let end = cols[self.end.0].snap(g, self.end.1);
-        let route = route::assemble(g, m, &found, &self.start, &end);
+        let route = route::assemble_whole(g, m, &found, &self.start, &end);
         let mut cum = vec![0.0];
         for w in route.coords.windows(2) {
             cum.push(cum.last().unwrap() + haversine(w[0], w[1]));

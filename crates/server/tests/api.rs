@@ -863,15 +863,18 @@ async fn waypoint_counts_and_coordinates_are_checked() {
                 body[field] = if field == "waypoints" { json!([point, PARK_WEST]) } else { point.clone() };
                 problem(post(path, &body.to_string()).await, 400, "bad_request", "A point is off the map.");
             }
-            if path != "/v1/route" {
+            if path == "/v1/matrix" {
+                // A point that can't be read is refused, as a route's is.
+                let mut body = valid_body(path);
+                body["to"] = json!([PARK_MIDDLE, point]);
+                problem(post(path, &body.to_string()).await, 400, "bad_request", "A point is off the map.");
+            } else if path == "/v1/detours" {
                 // A stop that can't be placed has no detour; the others still answer.
                 let mut body = valid_body(path);
-                let field = if path == "/v1/matrix" { "to" } else { "stops" };
-                body[field] = json!([point, PARK_MIDDLE]);
+                body["stops"] = json!([point, PARK_MIDDLE]);
                 let (status, r) = post(path, &body.to_string()).await;
                 assert_eq!(status, StatusCode::OK, "{r}");
-                let out = if path == "/v1/matrix" { "results" } else { "stops" };
-                assert!(r[out][0].is_null() && !r[out][1].is_null(), "{r}");
+                assert!(r["stops"][0].is_null() && !r["stops"][1].is_null(), "{r}");
             }
         }
         // Only detours keep the 90-mile cap (routes lost theirs in 0.25.0).

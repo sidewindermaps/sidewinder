@@ -36,6 +36,9 @@ pub struct Route {
     pub ascent: f64,
     pub descent: f64,
     pub settled: usize,
+    /// The model's detour cap wasn't held: its searches (Direct's reference,
+    /// or a retry) ran out of work first, so the route may run past it.
+    pub cap_skipped: bool,
 }
 
 fn edge_pts(g: &Graph, e: u32) -> Vec<[f64; 3]> {
@@ -121,7 +124,22 @@ pub fn climbing(ele: &[f32]) -> (f64, f64) {
     (up, down)
 }
 
+/// A first or last piece shorter than this is the snapped junction itself.
+const EMPTY_M: f64 = 0.01;
+
+/// The found route, put together, without a no-length piece at a junction
+/// start or finish (below).
 pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> Route {
+    assemble_with(g, m, found, src, dst, true)
+}
+
+/// `assemble`, with a piece for every direction found, in order: for a
+/// caller that indexes the pieces by the directions it searched (matching).
+pub fn assemble_whole(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> Route {
+    assemble_with(g, m, found, src, dst, false)
+}
+
+fn assemble_with(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap, trim: bool) -> Route {
     let n = found.des.len();
     let mut pieces = Vec::with_capacity(n);
     for (i, &de) in found.des.iter().enumerate() {
@@ -141,6 +159,27 @@ pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) ->
             head_real: !last,
         });
     }
+    // A trip that starts or ends on a junction is seeded with the snapped
+    // stretch's direction into (or out of) that junction, at no share: a
+    // piece of no length (a nanometre or so, from snapping's rounding). It isn't ridden, and a first one would
+    // give the trip a made-up heading, first street and turn. Drop it
+    // (and its side) while another piece is left; the search's weight stands.
+    let mut sides = found.sides.clone();
+    let mut des = found.des.clone();
+    let empty = |p: &Piece| p.len < EMPTY_M;
+    if trim && pieces.len() > 1 && empty(&pieces[0]) {
+        pieces.remove(0);
+        des.remove(0);
+        if !sides.is_empty() {
+            sides.remove(0);
+        }
+    }
+    if trim && pieces.len() > 1 && pieces.last().is_some_and(empty) {
+        pieces.pop();
+        des.pop();
+        sides.pop();
+    }
+    let n = pieces.len();
     let mut coords: Vec<[f64; 2]> = Vec::new();
     let mut ele: Vec<f32> = Vec::new();
     let mut piece_first = Vec::with_capacity(n);
@@ -160,14 +199,14 @@ pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) ->
     if m.is_car() {
         // A drive's time includes its turns and its waits at lights and
         // signs: time a driver spends, not a preference.
-        time += found.des.windows(2).map(|w| f64::from(m.car_turn_seconds(w[0], w[1]))).sum::<f64>();
-        for (i, w) in found.des.windows(2).enumerate() {
+        time += des.windows(2).map(|w| f64::from(m.car_turn_seconds(w[0], w[1]))).sum::<f64>();
+        for (i, w) in des.windows(2).enumerate() {
             pieces[i + 1].secs += f64::from(m.car_turn_seconds(w[0], w[1]));
         }
     }
     let (ascent, descent) = climbing(&ele);
     Route {
-        sides: found.sides.clone(),
+        sides,
         pieces,
         piece_first,
         coords,
@@ -178,6 +217,7 @@ pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) ->
         ascent,
         descent,
         settled: found.settled,
+        cap_skipped: false,
     }
 }
 

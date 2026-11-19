@@ -544,7 +544,9 @@ impl Meter {
             b.updated = at;
         }
         if let Some(rate) = p.requests_per_second {
-            b.tokens = (b.tokens + at.saturating_duration_since(b.updated).as_secs_f64() * f64::from(rate)).min(f64::from(p.burst.unwrap()));
+            // Both loaders refuse a rate without a burst; were one let
+            // through, a second's worth would be its burst.
+            b.tokens = (b.tokens + at.saturating_duration_since(b.updated).as_secs_f64() * f64::from(rate)).min(f64::from(p.burst.unwrap_or(rate)));
         }
         b.updated = at;
         // The month before the day: its reset is the later one (2.3).

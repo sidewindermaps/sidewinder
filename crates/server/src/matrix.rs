@@ -57,6 +57,9 @@ impl App {
         if !(body.max_duration >= 0.0 && body.max_duration.is_finite()) {
             return Err(Problem::bad("maxDuration is a number of seconds, 0 or more."));
         }
+        // A point that can't be read is the request's fault, as on
+        // `/v1/route`; one that's readable but off every map is null.
+        let to = body.to.iter().map(|p| point(p)).collect::<Result<Vec<_>, _>>()?;
         let max_time = body.max_duration.min(MAX_TIME_S);
         let mut p = body.street().params.clone();
         if body.sides == Some(true) && !p.foot {
@@ -79,11 +82,9 @@ impl App {
         let m = resolved.metric.clone();
         let src = map.snap_point(&m, from)?;
         let opened = map.opened(&m);
-        let snaps: Vec<Option<Snap>> = body
-            .to
+        let snaps: Vec<Option<Snap>> = to
             .iter()
-            .map(|p| {
-                let p = point(p).ok()?;
+            .map(|&p| {
                 if !map.holds(p) {
                     return None;
                 }

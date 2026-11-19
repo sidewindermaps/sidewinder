@@ -66,9 +66,10 @@ pub fn detour_steps(p: &Params, distance: f64, limit: f64) -> Vec<f32> {
 /// the route runs more than `detour_cap` times Direct's distance on the same
 /// leg, or more than `detour_extra_m` past it (`detour_limit`), the model is searched again with its distance influence raised in
 /// steps until the route fits, and if none does the last try stands (still
-/// the model's rules, never Direct's). Direct is only searched when the route
-/// is longer than the straight-line limit and a bounded, relaxed distance
-/// proof cannot rule out a shorter Direct route.
+/// the model's rules, never Direct's). If Direct's reference or a retry runs
+/// out of work, the route so far stands, marked `cap_skipped`. Direct is only
+/// searched when the route is longer than the straight-line limit and a
+/// bounded, relaxed distance proof cannot rule out a shorter Direct route.
 /// `metric_for` gives the metric for a model; the route is returned with the
 /// metric it was found under when that's a retry's, and `settled` counts
 /// every search made.
@@ -118,6 +119,7 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
     };
     let dm = metric_for(direct);
     let Some(df) = find(search, &dm) else {
+        route.cap_skipped = search.gave_up;
         return Some((route, None));
     };
     let mut settled = route.settled + df.settled;
@@ -138,7 +140,11 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
             tile_leg_weight: m.p.tile_leg_weight.max(m.p.long_leg_weight),
             ..m.p.clone()
         });
-        let Some(f) = find(search, &rm) else { break };
+        let Some(f) = find(search, &rm) else {
+            // Out of work before a retry fit: the cap isn't held.
+            best.0.cap_skipped = search.gave_up;
+            break;
+        };
         settled += f.settled;
         let r = route::assemble(g, &rm, &f, a, b);
         let fits = r.distance <= limit;

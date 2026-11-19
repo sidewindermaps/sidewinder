@@ -249,6 +249,10 @@ impl App {
         });
         out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
         out["meta"] = self.meta(started, Some(settled), &plan);
+        if routes.iter().any(|r| r.cap_skipped) {
+            // A leg's detour cap went unchecked or unmet for want of work.
+            out["meta"]["detourCapSkipped"] = json!(true);
+        }
         if let Some((_, outcome)) = &passed_places {
             // The places index consulted, as places answers say it, and the
             // credits of the places named, each credit once (OpenStreetMap's,
