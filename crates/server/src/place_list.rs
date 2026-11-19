@@ -200,7 +200,7 @@ impl PlaceSource for PlaceList {
         let excluded: HashSet<&str> = ask.exclude.iter().map(String::as_str).collect();
         let only: Option<HashSet<&str>> = ask.only.map(|ids| ids.iter().map(String::as_str).collect());
         let eligible = |p: &Place| {
-            let interested = if ask.every {
+            let interested = if ask.every || (ask.only.is_some() && ask.interests.is_empty()) {
                 true
             } else if ask.interests.is_empty() {
                 p.score.is_some() || !p.interests.is_empty()

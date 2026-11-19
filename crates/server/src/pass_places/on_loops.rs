@@ -3,26 +3,29 @@
 //!
 //! The loop is planned as asked first (the plain loop: exactly the answer
 //! without `passPlaces`). Then the places within the loop's reach come from
-//! the place source, around the start, meet the floors (and `only`, if set),
-//! and leave out places within `within` of the start. For each of `HEADINGS`
-//! headings, the places near the triangle a loop on that heading starts from
-//! form that heading's pool, valued at worth less a price for how far each is
-//! off it. The seed order builds one set per heading, preferring unseen places
-//! and fresh subsets (when a cluster has more than `max` places or places
-//! closer than `APART_M`) and then fresh directions, so "try another" gives a
-//! different loop where the pool allows. The loop is planned again on that
-//! set's heading, its places as pass-by points (`loops::plan_past`): the same
-//! length, reuse and turn rules as any loop, so the places fit inside the
+//! the place source, around the start, and meet the floors (and `only`, if
+//! set). Places within `within` of the start (measured to an outline's edge,
+//! not merely inside it) are not planned past and don't count toward `max` or
+//! the plain loop's worth, though they are still named when passed. For each
+//! of `HEADINGS` headings, the places near the triangle a loop on that heading
+//! starts from form that heading's pool, valued at worth less a price for how
+//! far each is off it. The seed order builds one set per heading, preferring
+//! unseen places and fresh subsets (when a cluster has more than `max` places
+//! or places closer than `APART_M`) and then fresh directions, so "try another"
+//! gives a different loop where the pool allows. The loop is planned again on
+//! that set's heading, its places as pass-by points (`loops::plan_past`): the
+//! same length, reuse and turn rules as any loop, so the places fit inside the
 //! rider's length. Each loop the search makes within the target is checked
 //! against the plain loop as the rider would see it (by bike, no more busy
 //! riding than the plain loop's plus `BUSY_SLACK_M`, `LOOP_BUSY_SHARE` of its
-//! length, and each passed place's unavoidable busy approach up to
-//! `MAX_PLACE_BUSY_M` / `MAX_SET_BUSY_M`, and no more unlit busy crossings; on
-//! every trip, no more spurs; and more worth named than the plain loop passes
-//! anyway), and one that fails sways to another direction. When every place of
-//! a set is dropped, one more set is tried (`SETS_TRIED` in all) that shares
-//! no place with the ones already dropped, then the plain loop. Nothing here
-//! fails a request that the plain loop answers.
+//! length, and the union of the passed places' unavoidable busy approaches up
+//! to `MAX_PLACE_BUSY_M` per place and `MAX_SET_BUSY_M` per loop, and no more
+//! unlit busy crossings; on every trip, no more spurs; and more worth named
+//! than the plain loop passes anyway), and one that fails sways to another
+//! direction. When every place of a set is dropped, one more set is tried
+//! (`SETS_TRIED` in all, including sets whose places are all unreachable) that
+//! shares no place with the ones already dropped, then the plain loop. Nothing
+//! here fails a request that the plain loop answers.
 
 use super::*;
 use crate::shape::{shape, traffic_level};
@@ -311,49 +314,136 @@ fn is_busy(g: &Graph, m: &Metric, de: u32) -> bool {
     traffic_level(g, m, de) == BUSY
 }
 
-/// Minimum busy metres to escape from `origin_de` in one direction (`forward`:
-/// leaving `head(origin_de)`; backward: entering `tail(origin_de)`) without a
-/// U-turn, until reaching `start_edge` or a non-busy stretch at least
-/// `APPROACH_ESCAPE_M` from `place_point`, capped at `limit`.
-fn escape_busy(g: &Graph, m: &Metric, origin_de: u32, place_point: [f64; 2], start_edge: u32, forward: bool, limit: f64) -> f64 {
-    if limit <= 0.0 {
-        return 0.0;
+/// A place's least-busy approach: the busy stretches (undirected edge ids) it
+/// uses, and its own capped allowance (`<= MAX_PLACE_BUSY_M`).
+#[derive(Clone, Debug, Default)]
+struct Approach {
+    edges: Vec<u32>,
+    capped_m: f64,
+}
+
+impl Approach {
+    fn none() -> Self {
+        Self::default()
     }
-    if (origin_de >> 1) == start_edge {
-        return 0.0;
+}
+
+/// Combined busy-approach allowance for a set of passed places: each busy
+/// stretch in the union of their approaches is counted once (capped at
+/// `MAX_PLACE_BUSY_M`), and the total is capped by both the sum of the places'
+/// own caps (`MAX_PLACE_BUSY_M` each) and `MAX_SET_BUSY_M`.
+fn approach_allowance(g: &Graph, approaches: &[&Approach]) -> f64 {
+    let mut edges: Vec<u32> = Vec::new();
+    let mut cap_sum = 0.0;
+    for a in approaches {
+        if a.capped_m <= 0.0 {
+            continue;
+        }
+        edges.extend_from_slice(&a.edges);
+        cap_sum += a.capped_m;
     }
-    let origin_far = if forward { g.head(origin_de) } else { g.tail(origin_de) };
-    if !is_busy(g, m, origin_de) && haversine(place_point, g.coord(origin_far)) >= APPROACH_ESCAPE_M {
-        return 0.0;
+    edges.sort_unstable();
+    edges.dedup();
+    let union_m: f64 = edges.iter().map(|&e| f64::from(g.edge_len[e as usize]).min(MAX_PLACE_BUSY_M)).sum();
+    union_m.min(cap_sum).min(MAX_SET_BUSY_M)
+}
+
+enum Escape {
+    /// Escaped to `start_edge` or a non-busy stretch `APPROACH_ESCAPE_M` away.
+    Found { origin: u32, busy: f64, edges: Vec<u32> },
+    /// Every path reached `limit` busy metres without escaping; carries the
+    /// busy stretches on the cheapest path that crossed `limit`.
+    Capped(Vec<u32>),
+    /// No path reached an escape or `limit` (dead end or distance cap).
+    None,
+}
+
+/// Multi-source Dijkstra from `seeds` (`(directed_edge, initial_busy_m)`) in
+/// one direction (`forward`: leaving `head`; backward: entering `tail`)
+/// without U-turns, until reaching `start_edge` or a non-busy stretch at least
+/// `APPROACH_ESCAPE_M` from `place_point`, capped at `limit` busy metres and
+/// `APPROACH_MAX_SETTLED` settled states. Charges every settled state to
+/// `control`.
+#[allow(clippy::too_many_arguments)]
+fn escape_busy(
+    g: &Graph,
+    m: &Metric,
+    seeds: &[(u32, f64)],
+    place_point: [f64; 2],
+    start_edge: u32,
+    forward: bool,
+    limit: f64,
+    control: &SearchControl,
+) -> Result<Escape, SearchStopped> {
+    if limit <= 0.0 || seeds.is_empty() {
+        return Ok(Escape::None);
     }
     let mut heap: BinaryHeap<Reverse<(u64, u64, u32)>> = BinaryHeap::new();
     let mut best: HashMap<u32, (f64, f64)> = HashMap::new();
-    best.insert(origin_de, (0.0, 0.0));
-    heap.push(Reverse((0.0f64.to_bits(), 0.0f64.to_bits(), origin_de)));
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    let mut capped_at: Option<(f64, u32, Option<u32>)> = None;
+    let mut note_cap = |nbusy: f64, next: u32, prev: Option<u32>| {
+        let better = match capped_at {
+            None => true,
+            Some((b, e, _)) => nbusy.total_cmp(&b).then(next.cmp(&e)).is_lt(),
+        };
+        if better {
+            capped_at = Some((nbusy, next, prev));
+        }
+    };
+    for &(de, init_busy) in seeds {
+        if init_busy >= limit {
+            note_cap(init_busy, de, None);
+            continue;
+        }
+        if best.get(&de).is_none_or(|&(bb, bd)| (init_busy, 0.0) < (bb, bd)) {
+            best.insert(de, (init_busy, 0.0));
+            heap.push(Reverse((init_busy.to_bits(), 0.0f64.to_bits(), de)));
+        }
+    }
+    let trace = |end_de: u32, extra_de: Option<u32>, parent: &HashMap<u32, u32>| -> (u32, Vec<u32>) {
+        let mut edges = Vec::new();
+        if let Some(de) = extra_de
+            && (de >> 1) != start_edge
+            && is_busy(g, m, de)
+        {
+            edges.push(de >> 1);
+        }
+        let mut cur = end_de;
+        loop {
+            if (cur >> 1) != start_edge && is_busy(g, m, cur) {
+                edges.push(cur >> 1);
+            }
+            match parent.get(&cur) {
+                Some(&prev) => cur = prev,
+                None => return (cur, edges),
+            }
+        }
+    };
     let mut settled = 0usize;
     while let Some(Reverse((b_bits, d_bits, cur))) = heap.pop() {
         let busy = f64::from_bits(b_bits);
         let dist = f64::from_bits(d_bits);
-        if busy >= limit {
-            return limit;
-        }
         if best.get(&cur).is_some_and(|&(bb, bd)| (bb, bd) < (busy, dist)) {
             continue;
         }
+        if let Some(reason) = control.settle(settled) {
+            return Err(reason);
+        }
         settled += 1;
-        if cur != origin_de {
-            if (cur >> 1) == start_edge {
-                return busy;
-            }
-            if !is_busy(g, m, cur) {
-                let far = if forward { g.head(cur) } else { g.tail(cur) };
-                if haversine(place_point, g.coord(far)) >= APPROACH_ESCAPE_M {
-                    return busy;
-                }
+        if (cur >> 1) == start_edge {
+            let (origin, edges) = trace(cur, None, &parent);
+            return Ok(Escape::Found { origin, busy, edges });
+        }
+        if !is_busy(g, m, cur) {
+            let far = if forward { g.head(cur) } else { g.tail(cur) };
+            if haversine(place_point, g.coord(far)) >= APPROACH_ESCAPE_M {
+                let (origin, edges) = trace(cur, None, &parent);
+                return Ok(Escape::Found { origin, busy, edges });
             }
         }
         if settled >= APPROACH_MAX_SETTLED {
-            return busy;
+            return Err(SearchStopped::Exhausted);
         }
         let v = if forward { g.head(cur) } else { g.tail(cur) };
         for &arc in g.out_arcs(v) {
@@ -372,22 +462,35 @@ fn escape_busy(g: &Graph, m: &Metric, origin_de: u32, place_point: [f64; 2], sta
             }
             let nbusy = busy + if (next >> 1) != start_edge && is_busy(g, m, next) { len } else { 0.0 };
             if nbusy >= limit {
+                note_cap(nbusy, next, Some(cur));
                 continue;
             }
             if best.get(&next).is_none_or(|&(bb, bd)| (nbusy, ndist) < (bb, bd)) {
                 best.insert(next, (nbusy, ndist));
+                parent.insert(next, cur);
                 heap.push(Reverse((nbusy.to_bits(), ndist.to_bits(), next)));
             }
         }
     }
-    limit
+    Ok(match capped_at {
+        Some((_, next, Some(prev))) => Escape::Capped(trace(prev, Some(next), &parent).1),
+        Some((_, de, None)) => {
+            let mut edges = Vec::new();
+            if (de >> 1) != start_edge && is_busy(g, m, de) {
+                edges.push(de >> 1);
+            }
+            Escape::Capped(edges)
+        }
+        None => Escape::None,
+    })
 }
 
-/// Minimum busy metres a through-route needs to pass `pass` without turning
-/// back and escape to the non-busy network (or `start_edge`), capped at `cap`.
-/// Returns 0 whenever a non-busy stretch passing the place connects to the
-/// non-busy network.
-fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64) -> f64 {
+/// Least-busy through-approach into and out of `pass` (one multi-source search
+/// backward and one forward from all passing stretches at once), capped at
+/// `cap` and charged to `control`. Returns empty (`0 m`) whenever a non-busy
+/// stretch passing the place connects to the non-busy network.
+fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64, control: &SearchControl) -> Result<Approach, SearchStopped> {
+    control.request_result()?;
     let mut dirs: Vec<(bool, u32)> = Vec::new();
     for &e in pass.edges() {
         for de in [e * 2, e * 2 + 1] {
@@ -397,31 +500,57 @@ fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64) 
         }
     }
     if dirs.is_empty() {
-        return 0.0;
+        return Ok(Approach::none());
     }
-    // Check non-busy directions first so quiet places exit immediately at 0.
-    dirs.sort_by_key(|&(busy, _)| busy);
-    let mut best = cap;
-    for (busy, de) in dirs {
-        let self_busy = if busy && (de >> 1) != start_edge {
+    let self_busy = |de: u32, busy: bool| -> f64 {
+        if busy && (de >> 1) != start_edge {
             f64::from(g.edge_len[(de >> 1) as usize])
         } else {
             0.0
-        };
-        if self_busy >= best {
-            continue;
         }
-        let in_busy = escape_busy(g, m, de, pass.point, start_edge, false, best - self_busy);
-        if self_busy + in_busy >= best {
-            continue;
+    };
+    let in_seeds: Vec<(u32, f64)> = dirs.iter().map(|&(busy, de)| (de, self_busy(de, busy))).collect();
+    let (origin_in, in_busy, mut edges) = match escape_busy(g, m, &in_seeds, pass.point, start_edge, false, cap, control)? {
+        Escape::Found { origin, busy, edges } => (origin, busy, edges),
+        Escape::Capped(mut edges) => {
+            edges.sort_unstable();
+            edges.dedup();
+            return Ok(Approach { edges, capped_m: cap });
         }
-        let out_busy = escape_busy(g, m, de, pass.point, start_edge, true, best - self_busy - in_busy);
-        best = best.min(self_busy + in_busy + out_busy);
-        if best <= 0.0 {
-            return 0.0;
+        Escape::None => return Ok(Approach::none()),
+    };
+    let rem = cap - in_busy;
+    let out_seeds: Vec<(u32, f64)> = dirs
+        .iter()
+        .filter(|&&(_, de)| de != origin_in ^ 1)
+        .map(|&(busy, de)| {
+            let init = if de == origin_in || edges.contains(&(de >> 1)) {
+                0.0
+            } else {
+                self_busy(de, busy)
+            };
+            (de, init)
+        })
+        .collect();
+    match escape_busy(g, m, &out_seeds, pass.point, start_edge, true, rem, control)? {
+        Escape::Found { edges: out_edges, .. } => {
+            edges.extend(out_edges);
+            edges.sort_unstable();
+            edges.dedup();
+            let sum_m: f64 = edges.iter().map(|&e| f64::from(g.edge_len[e as usize])).sum();
+            Ok(Approach {
+                edges,
+                capped_m: sum_m.min(cap),
+            })
         }
+        Escape::Capped(out_edges) => {
+            edges.extend(out_edges);
+            edges.sort_unstable();
+            edges.dedup();
+            Ok(Approach { edges, capped_m: cap })
+        }
+        Escape::None => Ok(Approach::none()),
     }
-    best
 }
 
 /// Spots within `within` of a loop's line: (index, metres along).
@@ -487,14 +616,7 @@ impl App {
         let first = loops::first_radius(trip.target, foot);
         let pull = (first * PULL_SHARE).clamp(*PULL_M.start(), *PULL_M.end());
         let (line, corridor) = around(trip.start.point, first + pull);
-        let qualifies = |score: Option<f64>, quality: Option<f64>| {
-            let sight = score.is_some_and(|s| s >= ask.min_detour_score);
-            if ask.interests.is_empty() {
-                sight
-            } else {
-                sight || quality.is_some_and(|x| x >= ask.min_quality)
-            }
-        };
+        let qualifies = |score: Option<f64>, quality: Option<f64>| ask.qualifies(score, quality);
         let along = AlongAsk {
             corridor,
             limit: LOOP_LIMIT,
@@ -502,7 +624,7 @@ impl App {
             exclude: &ask.exclude,
             only: ask.only.as_deref(),
             chains: ask.chains,
-            every: false,
+            every: ask.only.is_some() && ask.interests.is_empty(),
             qualifies: &qualifies,
         };
         let along = match source.along(&line, &along) {
@@ -524,34 +646,37 @@ impl App {
         out.unknown = found.unknown;
         let credits = found.credits;
         let stops = [trip.from, trip.start.point];
-        let mut spots: Vec<Spot> = found
-            .places
-            .into_iter()
-            .filter_map(|p| {
-                // Keep `only` even if a source ignores the field.
-                if let Some(only) = &ask.only
-                    && !only.iter().any(|id| id == &p.id)
-                {
-                    return None;
-                }
-                let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
-                let fitter = Fitter::new(p.point, outline.as_deref());
-                // A place at the loop's start doesn't use up `max`.
-                if stops.iter().any(|&q| fitter.to(q) <= ask.within) {
-                    return None;
-                }
-                Some(Spot {
-                    worth: p.score.or(p.quality).unwrap_or(0.0),
-                    id: p.id,
-                    name: p.name,
-                    src: p.sources,
-                    outline,
-                    point: p.point,
-                    fitter,
-                    row: p.row,
-                })
-            })
-            .collect();
+        let mut stop_spots: Vec<Spot> = Vec::new();
+        let mut spots: Vec<Spot> = Vec::new();
+        for p in found.places {
+            // Keep `only` even if a source ignores the field.
+            if let Some(only) = &ask.only
+                && !only.iter().any(|id| id == &p.id)
+            {
+                continue;
+            }
+            let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
+            let fitter = Fitter::new(p.point, outline.as_deref());
+            let spot = Spot {
+                worth: ask.worth(p.score, p.quality),
+                id: p.id,
+                name: p.name,
+                src: p.sources,
+                outline,
+                point: p.point,
+                fitter,
+                row: p.row,
+            };
+            // A place within `within` of the loop's start (measured to an
+            // outline's edge, not merely inside it) is not planned past and
+            // doesn't count toward `max` or `plain_worth`, but is still named
+            // when passed.
+            if stops.iter().any(|&q| spot.fitter.to_edge(q, ask.within) <= ask.within) {
+                stop_spots.push(spot);
+            } else {
+                spots.push(spot);
+            }
+        }
         spots.sort_by(|a, b| b.worth.total_cmp(&a.worth).then(a.id.cmp(&b.id)));
 
         // What the plain loop passes anyway.
@@ -559,7 +684,7 @@ impl App {
         let plain_measures = measure(&plain_shaped);
         let anyway = passed_on(&spots, &plain_measures.line, &plain_measures.cum, ask.within);
         let (plain_named, plain_worth) = named_on(&spots, &[], &anyway, ask.max);
-        let finish = |out: &mut Outcome, named: &[(usize, bool)], dropped: &[(usize, &'static str)]| {
+        let finish = |out: &mut Outcome, named: &[(usize, bool)], dropped: &[(usize, &'static str)], ans: &Measures| {
             out.named = named
                 .iter()
                 .map(|&(i, planned)| Named {
@@ -570,6 +695,17 @@ impl App {
                     extra: 0.0,
                 })
                 .collect();
+            let mut src = named.iter().fold(0u64, |s, &(i, _)| s | spots[i].src);
+            for (i, _) in passed_on(&stop_spots, &ans.line, &ans.cum, ask.within) {
+                out.named.push(Named {
+                    row: stop_spots[i].row.clone(),
+                    outline: stop_spots[i].outline.clone(),
+                    point: stop_spots[i].point,
+                    planned: false,
+                    extra: 0.0,
+                });
+                src |= stop_spots[i].src;
+            }
             // Each place let go once, for the first reason, and none named.
             let mut seen: Vec<usize> = named.iter().map(|n| n.0).collect();
             out.dropped = dropped
@@ -581,10 +717,10 @@ impl App {
                 })
                 .map(|&(i, why)| json!({"id": spots[i].id, "name": spots[i].name, "reason": why}))
                 .collect();
-            out.credits = credits(named.iter().fold(0u64, |s, &(i, _)| s | spots[i].src));
+            out.credits = credits(src);
         };
         if plain_named.len() >= ask.max {
-            finish(&mut out, &plain_named, &[]);
+            finish(&mut out, &plain_named, &[], &plain_measures);
             return done(out);
         }
 
@@ -602,7 +738,7 @@ impl App {
         }
         let order = seed_order(&spots, headings.clone(), ask.max);
         if order.is_empty() {
-            finish(&mut out, &plain_named, &[]);
+            finish(&mut out, &plain_named, &[], &plain_measures);
             return done(out);
         }
 
@@ -610,8 +746,9 @@ impl App {
         let mut failed: Vec<usize> = Vec::new();
         let first_idx = trip.seed.rem_euclid(order.len() as i64) as usize;
         let mut next_set: Option<Set> = Some(order[first_idx].clone());
-        let mut searched = 0;
+        let mut tried = 0;
         while let Some(set) = next_set.take() {
+            tried += 1;
             // Each place as a pass-by point, at its outline's edge where it has one.
             let within = ask.within - PLANNED_MARGIN_M;
             let mut planned: Vec<usize> = Vec::new();
@@ -632,37 +769,47 @@ impl App {
             }
             if points.is_empty() {
                 failed.extend_from_slice(&set.spots);
-                next_set = next_disjoint_set(&spots, &order, &headings, first_idx, trip.seed, ask.max, &failed);
+                if tried < SETS_TRIED {
+                    next_set = next_disjoint_set(&spots, &order, &headings, first_idx, trip.seed, ask.max, &failed);
+                }
                 continue;
             }
-            searched += 1;
-            let approaches: Vec<f64> = if ask.guard {
-                points.iter().map(|p| approach_busy(map.g, m, p, trip.start.edge, MAX_PLACE_BUSY_M)).collect()
+            let before_approach = trip.control.work.used();
+            let approaches: Vec<Approach> = if ask.guard {
+                let mut found_approaches = Vec::with_capacity(points.len());
+                for p in &points {
+                    match approach_busy(map.g, m, p, trip.start.edge, MAX_PLACE_BUSY_M, trip.control) {
+                        Ok(a) => found_approaches.push(a),
+                        Err(SearchStopped::Cancelled) => {
+                            out.work += trip.control.work.used().saturating_sub(before_approach);
+                            return Err(crate::stopped(SearchStopped::Cancelled));
+                        }
+                        Err(SearchStopped::Exhausted) => found_approaches.push(Approach::none()),
+                    }
+                }
+                found_approaches
             } else {
-                vec![0.0; points.len()]
+                vec![Approach::none(); points.len()]
             };
+            out.work += trip.control.work.used().saturating_sub(before_approach);
             // A loop is judged as the rider will see it: the guard against
-            // the plain loop (allowing each passed place's unavoidable busy
-            // approach, capped), then what it names against the plain loop's.
-            let judge = |route: &Route| -> Result<Naming, Option<&'static str>> {
+            // the plain loop (allowing the union of the passed places'
+            // unavoidable busy approaches, capped), then what it names against
+            // the plain loop's.
+            let judge = |route: &Route| -> Result<(Naming, Measures), Option<&'static str>> {
                 let measures = measure(&shape(map.g, m, std::slice::from_ref(route), &map.crossings));
                 let on_line = passed_on(&spots, &measures.line, &measures.cum, ask.within);
                 let kept: Vec<usize> = planned.iter().copied().filter(|i| on_line.iter().any(|o| o.0 == *i)).collect();
                 if kept.is_empty() {
                     return Err(None);
                 }
-                let approach_m: f64 = planned
-                    .iter()
-                    .zip(&approaches)
-                    .filter(|(i, _)| kept.contains(i))
-                    .map(|(_, &a)| a)
-                    .sum::<f64>()
-                    .min(MAX_SET_BUSY_M);
+                let kept_approaches: Vec<&Approach> = planned.iter().zip(&approaches).filter(|(i, _)| kept.contains(i)).map(|(_, a)| a).collect();
+                let approach_m = approach_allowance(map.g, &kept_approaches);
                 if let Some(why) = guard(ask, &plain_measures, &measures, plain.distance, approach_m) {
                     return Err(Some(why));
                 }
-                let (named, worth) = named_on(&spots, &kept, &on_line, ask.max);
-                if worth <= plain_worth { Err(None) } else { Ok((named, worth)) }
+                let naming = named_on(&spots, &kept, &on_line, ask.max);
+                if naming.1 <= plain_worth { Err(None) } else { Ok((naming, measures)) }
             };
             // Why the last loop that kept to the length was turned down.
             let mut last_why: Option<&'static str> = None;
@@ -689,26 +836,26 @@ impl App {
                     // No loop of the length asked passes them, or none passed the guard.
                     dropped.extend(planned.iter().map(|&i| (i, last_why.unwrap_or(pass_by::TOO_COSTLY))));
                     failed.extend_from_slice(&set.spots);
-                    if searched < SETS_TRIED {
+                    if tried < SETS_TRIED {
                         next_set = next_disjoint_set(&spots, &order, &headings, first_idx, trip.seed, ask.max, &failed);
                     }
                     continue;
                 }
                 Ok(Some(past)) => past,
             };
-            let Ok((named, _)) = judge(&past.route) else {
+            let Ok(((named, _), measures)) = judge(&past.route) else {
                 // `accept` said yes to it.
                 continue;
             };
             dropped.extend(planned.iter().filter(|i| !named.iter().any(|n| n.0 == **i)).map(|&i| (i, pass_by::UNREACHABLE)));
-            finish(&mut out, &named, &dropped);
+            finish(&mut out, &named, &dropped, &measures);
             out.duration = past.route.time;
             return Ok(LoopOutcome {
                 route: Some(past.route),
                 outcome: out,
             });
         }
-        finish(&mut out, &plain_named, &dropped);
+        finish(&mut out, &plain_named, &dropped, &plain_measures);
         done(out)
     }
 }
@@ -877,16 +1024,24 @@ mod tests {
         let p = Params::builtin("explore", None).unwrap();
         let m = map.metric(&p);
         let start_edge = 0; // quiet 0..500 m
+        let ctl = SearchControl::request();
         // Quiet place on edge 0 (at 250 m): 0 m busy approach.
         let quiet_pass = Pass::from_stretches([250.0 / 111_320.0, 0.0], 40.0, vec![(0, vec![(0.4, 0.6)])]);
-        assert_eq!(approach_busy(g, &m, &quiet_pass, start_edge, MAX_PLACE_BUSY_M), 0.0);
+        let quiet = approach_busy(g, &m, &quiet_pass, start_edge, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        assert_eq!(approach_allowance(g, &[&quiet]), 0.0);
         // Place in the middle of the 180 m busy block (edge 1, at 590 m): ~180 m busy approach.
         let short_busy = Pass::from_stretches([590.0 / 111_320.0, 0.0], 40.0, vec![(1, vec![(0.4, 0.6)])]);
-        let got = approach_busy(g, &m, &short_busy, start_edge, MAX_PLACE_BUSY_M);
+        let before = ctl.work.used();
+        let short = approach_busy(g, &m, &short_busy, start_edge, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let got = approach_allowance(g, &[&short]);
         assert!((got - 180.0).abs() < 5.0, "expected ~180 m, got {got}");
+        assert!(ctl.work.used() > before, "settled states must be charged to control.work");
         // Place in the middle of the 600 m busy block (edge 3, at 1480 m): capped at MAX_PLACE_BUSY_M (300 m).
         let long_busy = Pass::from_stretches([1480.0 / 111_320.0, 0.0], 40.0, vec![(3, vec![(0.4, 0.6)])]);
-        assert_eq!(approach_busy(g, &m, &long_busy, start_edge, MAX_PLACE_BUSY_M), MAX_PLACE_BUSY_M);
+        let long = approach_busy(g, &m, &long_busy, start_edge, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        assert_eq!(approach_allowance(g, &[&long]), MAX_PLACE_BUSY_M);
+        // Two places on the same 600 m busy stretch still cap at 300 m together (stretch counted once).
+        assert_eq!(approach_allowance(g, &[&long, &long]), MAX_PLACE_BUSY_M);
     }
 
     #[test]
@@ -921,10 +1076,160 @@ mod tests {
         let map = Map::new(g);
         let p = Params::builtin("explore", None).unwrap();
         let m = map.metric(&p);
+        let ctl = SearchControl::request();
         // Place in the middle of the 80 m quiet pocket (edge 2, at 640 m): must ride 100 m busy in and 110 m busy out.
         let pocket = Pass::from_stretches([640.0 / 111_320.0, 0.0], 30.0, vec![(2, vec![(0.4, 0.6)])]);
-        let got = approach_busy(g, &m, &pocket, 0, MAX_PLACE_BUSY_M);
+        let a = approach_busy(g, &m, &pocket, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let got = approach_allowance(g, &[&a]);
         assert!((got - 210.0).abs() < 5.0, "expected ~210 m, got {got}");
+    }
+
+    #[test]
+    fn shared_busy_approach_is_counted_once_across_the_set() {
+        // Two murals 100 m apart on a 300 m busy block (split into two 150 m stretches 1 and 2),
+        // plus two separate 250 m busy blocks (stretches 4 and 6) and a third (stretch 8).
+        // 0 --[q 500]-- 1 --[b 150]-- 2 --[b 150]-- 3 --[q 500]-- 4 --[b 250]-- 5 --[q 500]-- 6 --[b 250]-- 7 --[q 500]-- 8 --[b 250]-- 9 --[q 500]-- 10
+        let x = |m: f64| (m / 111_320.0 * 1e7).round() as i32;
+        let xs = [0.0, 500.0, 650.0, 800.0, 1300.0, 1550.0, 2050.0, 2300.0, 2800.0, 3050.0, 3550.0];
+        let nodes: Vec<[i32; 2]> = xs.iter().map(|&m| [x(m), 0]).collect();
+        let mut n = crate::support::Network::new(&nodes);
+        for (a, b, level, rc) in [
+            (0, 1, QUIET, RoadClass::Residential),
+            (1, 2, BUSY, RoadClass::Primary),
+            (2, 3, BUSY, RoadClass::Primary),
+            (3, 4, QUIET, RoadClass::Residential),
+            (4, 5, BUSY, RoadClass::Primary),
+            (5, 6, QUIET, RoadClass::Residential),
+            (6, 7, BUSY, RoadClass::Primary),
+            (7, 8, QUIET, RoadClass::Residential),
+            (8, 9, BUSY, RoadClass::Primary),
+            (9, 10, QUIET, RoadClass::Residential),
+        ] {
+            let s = n.edge(a, b);
+            s.way.level = level;
+            s.way.road_class = rc as u8;
+        }
+        let g: &'static Graph = Box::leak(Box::new(n.build()));
+        let map = Map::new(g);
+        let p = Params::builtin("explore", None).unwrap();
+        let m = map.metric(&p);
+        let ctl = SearchControl::request();
+        // Two murals 100 m apart (at 600 m on edge 1, and 700 m on edge 2) on one 300 m busy block:
+        let m1 = Pass::from_stretches([600.0 / 111_320.0, 0.0], 30.0, vec![(1, vec![(0.6, 0.8)])]);
+        let m2 = Pass::from_stretches([700.0 / 111_320.0, 0.0], 30.0, vec![(2, vec![(0.2, 0.4)])]);
+        let a1 = approach_busy(g, &m, &m1, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let a2 = approach_busy(g, &m, &m2, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let one = approach_allowance(g, &[&a1]);
+        let both = approach_allowance(g, &[&a1, &a2]);
+        assert!((one - 300.0).abs() < 5.0, "one mural on 300 m block: {one}");
+        assert!((both - 300.0).abs() < 5.0, "two murals sharing 300 m block must get 300 m, not 600 m: {both}");
+        // Two places on two separate 250 m busy blocks get ~500 m; three cap at 600 m.
+        let s1 = Pass::from_stretches([1425.0 / 111_320.0, 0.0], 30.0, vec![(4, vec![(0.4, 0.6)])]);
+        let s2 = Pass::from_stretches([2175.0 / 111_320.0, 0.0], 30.0, vec![(6, vec![(0.4, 0.6)])]);
+        let s3 = Pass::from_stretches([2925.0 / 111_320.0, 0.0], 30.0, vec![(8, vec![(0.4, 0.6)])]);
+        let b1 = approach_busy(g, &m, &s1, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let b2 = approach_busy(g, &m, &s2, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let b3 = approach_busy(g, &m, &s3, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        let two_sep = approach_allowance(g, &[&b1, &b2]);
+        assert!((two_sep - 500.0).abs() < 5.0, "two separate 250 m blocks: {two_sep}");
+        assert_eq!(approach_allowance(g, &[&b1, &b2, &b3]), MAX_SET_BUSY_M);
+    }
+
+    #[test]
+    fn approach_busy_honours_cancellation_budget_and_runs_multi_source() {
+        // 0 --[q 500]-- 1 --[b 50]-- 2 --[b 50]-- ... -- 11 (500 m of 10 busy segments) --[q 500]-- 12
+        let x = |m: f64| (m / 111_320.0 * 1e7).round() as i32;
+        let mut xs = vec![0.0, 500.0];
+        for i in 1..=10 {
+            xs.push(500.0 + i as f64 * 50.0);
+        }
+        xs.push(1500.0);
+        let nodes: Vec<[i32; 2]> = xs.iter().map(|&m| [x(m), 0]).collect();
+        let mut n = crate::support::Network::new(&nodes);
+        for i in 0..nodes.len() as u32 - 1 {
+            let s = n.edge(i, i + 1);
+            if i == 0 || i == nodes.len() as u32 - 2 {
+                s.way.level = QUIET;
+                s.way.road_class = RoadClass::Residential as u8;
+            } else {
+                s.way.level = BUSY;
+                s.way.road_class = RoadClass::Primary as u8;
+            }
+        }
+        let g: &'static Graph = Box::leak(Box::new(n.build()));
+        let map = Map::new(g);
+        let p = Params::builtin("explore", None).unwrap();
+        let m = map.metric(&p);
+        // A place whose Pass spans all 10 busy stretches (20 directions): multi-source settles far
+        // fewer states than running 2 * 20 independent searches.
+        let many = Pass::from_stretches([750.0 / 111_320.0, 0.0], 250.0, (1..=10u32).map(|e| (e, vec![(0.0, 1.0)])).collect());
+        let ctl = SearchControl::request();
+        let _ = approach_busy(g, &m, &many, 0, MAX_PLACE_BUSY_M, &ctl).unwrap();
+        assert!(ctl.work.used() > 0 && ctl.work.used() <= 40, "multi-source settled {}", ctl.work.used());
+        // Cancelled control stops immediately without settling.
+        let cancelled = SearchControl::request();
+        cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            approach_busy(g, &m, &many, 0, MAX_PLACE_BUSY_M, &cancelled).unwrap_err(),
+            SearchStopped::Cancelled
+        );
+        assert_eq!(cancelled.work.used(), 0);
+        // Exhausted work budget stops with Exhausted (caller gives 0 m allowance, the safe side).
+        let tiny = SearchControl::request().shared(1);
+        assert_eq!(approach_busy(g, &m, &many, 0, MAX_PLACE_BUSY_M, &tiny).unwrap_err(), SearchStopped::Exhausted);
+        assert_eq!(tiny.work.used(), 1);
+    }
+
+    #[test]
+    fn loop_past_places_charges_approach_work_and_still_answers_when_budget_exhausts() {
+        let g = crate::hierarchy_tests::town();
+        let start_pt = crate::support::at(g, 3, 0.4).point;
+        let spot_pt = crate::support::at(g, 50, 0.5).point;
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "properties": {"id": "s1", "name": "Spot 1", "score": 9.0},
+                 "geometry": {"type": "Point", "coordinates": spot_pt}}
+            ]
+        });
+        let list = crate::place_list::PlaceList::parse(&fc.to_string(), "t").unwrap();
+        let app = App::of(Map::new(g)).with_place_source(Arc::new(list));
+        let map = &app.maps[0];
+        let p = app.builtin("bike", "explore");
+        let m = map.metric(&p);
+        let start = map.snap_point(&m, start_pt).unwrap();
+        let target = Target::Distance(1500.0);
+        let mut search = Search::new(g);
+        let plain = loops::plan(g, &m, &map.snapper, &mut search, &start, target, 0).unwrap().unwrap();
+        let ask = PassPlaces::default().check_loop(false).unwrap();
+        // With a tiny budget of 1 settled state, approach search exhausts on the safe side,
+        // charges its work, and `loop_past_places` still answers `Ok` with the plain loop.
+        let tiny = SearchControl::request().shared(1);
+        let trip = LoopTrip {
+            p: &p,
+            map,
+            m: &m,
+            from: start_pt,
+            start: &start,
+            target,
+            seed: 0,
+            control: &tiny,
+        };
+        let res = app.loop_past_places(&ask, &trip, &plain).expect("exhausted budget still answers");
+        assert!(res.route.is_none());
+        assert!(
+            res.outcome.work >= 1 && res.outcome.work == tiny.work.used(),
+            "work={} used={}",
+            res.outcome.work,
+            tiny.work.used()
+        );
+        // Cancelled request propagates cancellation immediately during the approach search.
+        let cancelled = SearchControl::request();
+        cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let trip_cancel = LoopTrip { control: &cancelled, ..trip };
+        let err = app.loop_past_places(&ask, &trip_cancel, &plain).err().expect("cancelled stops");
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(cancelled.work.used(), 0);
     }
 
     #[test]

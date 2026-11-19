@@ -92,8 +92,8 @@ pub struct PassPlaces {
 #[derive(Clone, Debug)]
 pub(crate) struct Ask {
     interests: Vec<String>,
-    min_detour_score: f64,
-    min_quality: f64,
+    min_detour_score: Option<f64>,
+    min_quality: Option<f64>,
     chains: bool,
     exclude: Vec<String>,
     only: Option<Vec<String>>,
@@ -153,7 +153,7 @@ impl PassPlaces {
                 return Err(Problem::bad("Couldn't read that request: only is a list of ids of 1 to 128 characters."));
             }
             if only.len() > 100 {
-                return Err(Problem::bad("passPlaces.only takes up to 100 ids."));
+                return Err(Problem::bad("passPlaces can list up to 100 ids in only."));
             }
         }
         let max = match self.max {
@@ -161,10 +161,25 @@ impl PassPlaces {
             Some(x) if x.fract() == 0.0 && (1.0..=5.0).contains(&x) => x as usize,
             Some(_) => return Err(Problem::bad("passPlaces.max is a whole number from 1 to 5.")),
         };
+        let (min_detour_score, min_quality) = if self.only.is_some() {
+            (
+                self.min_detour_score
+                    .map(|x| ranged(Some(x), 6.0, 3.0..=10.0, "minDetourScore is a number from 3 to 10."))
+                    .transpose()?,
+                self.min_quality
+                    .map(|x| ranged(Some(x), 5.0, 0.0..=10.0, "minQuality is a number from 0 to 10."))
+                    .transpose()?,
+            )
+        } else {
+            (
+                Some(ranged(self.min_detour_score, 6.0, 3.0..=10.0, "minDetourScore is a number from 3 to 10.")?),
+                Some(ranged(self.min_quality, 5.0, 0.0..=10.0, "minQuality is a number from 0 to 10.")?),
+            )
+        };
         Ok(Ask {
             interests: self.interests.clone(),
-            min_detour_score: ranged(self.min_detour_score, 6.0, 3.0..=10.0, "minDetourScore is a number from 3 to 10.")?,
-            min_quality: ranged(self.min_quality, 5.0, 0.0..=10.0, "minQuality is a number from 0 to 10.")?,
+            min_detour_score,
+            min_quality,
             chains: self.chains,
             exclude: self.exclude.clone(),
             only: self.only.clone(),
@@ -207,6 +222,31 @@ pub(crate) fn refuse(car: bool, pass_bys: &[pass_by::PassBy]) -> Result<(), Prob
 impl Ask {
     pub(crate) fn within(&self) -> f64 {
         self.within
+    }
+
+    /// Whether a place with `score` and `quality` passes the request's floors.
+    /// When `only` is given, the default floors don't apply; any explicitly
+    /// sent floor still does.
+    fn qualifies(&self, score: Option<f64>, quality: Option<f64>) -> bool {
+        match (self.min_detour_score, self.min_quality) {
+            (None, None) => true,
+            (Some(ds), None) => score.is_some_and(|s| s >= ds),
+            (None, Some(mq)) => quality.is_some_and(|q| q >= mq),
+            (Some(ds), Some(mq)) => {
+                let sight = score.is_some_and(|s| s >= ds);
+                if self.interests.is_empty() {
+                    sight
+                } else {
+                    sight || quality.is_some_and(|q| q >= mq)
+                }
+            }
+        }
+    }
+
+    /// Worth of a qualifying place; an unscored place chosen explicitly in
+    /// `only` still gets a positive worth so it can be picked and passed.
+    fn worth(&self, score: Option<f64>, quality: Option<f64>) -> f64 {
+        score.or(quality).unwrap_or(if self.only.is_some() { 5.0 } else { 0.0 })
     }
 
     /// The budget for a plain route of `time` seconds.
@@ -291,6 +331,12 @@ impl Fitter {
     /// Metres from `q` to the point, or to the outline's edge (0 inside it).
     pub(crate) fn to(&self, q: [f64; 2]) -> f64 {
         self.fit(q, q, f64::INFINITY).1
+    }
+
+    /// Metres from `q` to the point, or to the outline's edge (never 0 merely
+    /// for being inside), looking at nothing farther than `cap`.
+    pub(crate) fn to_edge(&self, q: [f64; 2], cap: f64) -> f64 {
+        self.prepared.to_edge(self.xy(q), self.point, cap)
     }
 
     /// Along the segment `a`-`b`, how far (0 to 1), metres off, and the
@@ -599,7 +645,9 @@ pub(crate) struct Trip<'a> {
     pub controls: &'a [SearchControl],
     pub ends: &'a [(Snap, Snap)],
     /// The trip's requested stops (start, waypoints, end): places within
-    /// `within` of any stop (requested or snapped) aren't counted or named.
+    /// `within` of any stop (requested or snapped; to an outline's edge) are
+    /// not planned past and don't count toward `max`, though they are still
+    /// named as passed when the answered line passes within `within` of them.
     pub stops: &'a [[f64; 2]],
     pub ramp_crossings: bool,
     /// What everything past the plain route may settle (`pass_by::PASS_WORK`).
@@ -790,14 +838,7 @@ impl App {
 
         // Candidates, from the places of the region holding the start.
         let Some(source) = &self.place_source else { return Ok(out) };
-        let qualifies = |score: Option<f64>, quality: Option<f64>| {
-            let sight = score.is_some_and(|s| s >= ask.min_detour_score);
-            if ask.interests.is_empty() {
-                sight
-            } else {
-                sight || quality.is_some_and(|x| x >= ask.min_quality)
-            }
-        };
+        let qualifies = |score: Option<f64>, quality: Option<f64>| ask.qualifies(score, quality);
         let along = AlongAsk {
             corridor: ask.corridor,
             limit: ALONG_LIMIT,
@@ -805,7 +846,7 @@ impl App {
             exclude: &ask.exclude,
             only: ask.only.as_deref(),
             chains: ask.chains,
-            every: false,
+            every: ask.only.is_some() && ask.interests.is_empty(),
             qualifies: &qualifies,
         };
         let along = match source.along(&line, &along) {
@@ -831,40 +872,54 @@ impl App {
             stops.push(a.point);
             stops.push(b.point);
         }
-        let mut cands: Vec<Cand> = found
-            .places
-            .into_iter()
-            .filter_map(|p| {
-                // Keep `only` even if a source ignores the field.
-                if let Some(only) = &ask.only
-                    && !only.iter().any(|id| id == &p.id)
-                {
-                    return None;
-                }
-                let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
-                let fitter = Fitter::new(p.point, outline.as_deref());
-                // A place at the start, a stop or the end doesn't use up `max`.
-                if stops.iter().any(|&q| fitter.to(q) <= ask.within) {
-                    return None;
-                }
-                let (at, off, _) = fitter.on_line(&line, &cum);
-                Some(Cand {
-                    id: p.id,
-                    name: p.name,
+        struct StopPlace {
+            row: Value,
+            src: u64,
+            outline: Option<Arc<Outline>>,
+            point: [f64; 2],
+            fitter: Fitter,
+        }
+        let mut stop_places: Vec<StopPlace> = Vec::new();
+        let mut cands: Vec<Cand> = Vec::new();
+        for p in found.places {
+            // Keep `only` even if a source ignores the field.
+            if let Some(only) = &ask.only
+                && !only.iter().any(|id| id == &p.id)
+            {
+                continue;
+            }
+            let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
+            let fitter = Fitter::new(p.point, outline.as_deref());
+            // A place within `within` of the start, a stop or the end (to its
+            // outline's edge, not merely inside it) is not planned past and
+            // doesn't count toward `max`, but is still named when passed.
+            if stops.iter().any(|&q| fitter.to_edge(q, ask.within) <= ask.within) {
+                stop_places.push(StopPlace {
+                    row: p.row,
                     src: p.sources,
-                    worth: p.score.or(p.quality).unwrap_or(0.0),
                     outline,
                     point: p.point,
-                    at,
-                    off,
-                    leg: leg_at(at),
-                    extra: 0.0,
-                    planned: false,
-                    route: None,
-                    row: p.row,
-                })
-            })
-            .collect();
+                    fitter,
+                });
+                continue;
+            }
+            let (at, off, _) = fitter.on_line(&line, &cum);
+            cands.push(Cand {
+                id: p.id,
+                name: p.name,
+                src: p.sources,
+                worth: ask.worth(p.score, p.quality),
+                outline,
+                point: p.point,
+                at,
+                off,
+                leg: leg_at(at),
+                extra: 0.0,
+                planned: false,
+                route: None,
+                row: p.row,
+            });
+        }
         // Best first: worth, then nearer, then id.
         cands.sort_by(|a, b| b.worth.total_cmp(&a.worth).then(a.off.total_cmp(&b.off)).then(a.id.cmp(&b.id)));
         let mut anyway: Vec<Cand> = Vec::new();
@@ -935,13 +990,30 @@ impl App {
                 })
                 .collect()
         };
+        let add_stop_places = |out: &mut Outcome, ans_line: &[[f64; 2]], ans_cum: &[f64]| -> u64 {
+            let mut src = 0u64;
+            for s in &stop_places {
+                if s.fitter.on_line(ans_line, ans_cum).1 <= ask.within {
+                    out.named.push(Named {
+                        row: s.row.clone(),
+                        outline: s.outline.clone(),
+                        point: s.point,
+                        planned: false,
+                        extra: 0.0,
+                    });
+                    src |= s.src;
+                }
+            }
+            src
+        };
         let finish_plain = |out: &mut Outcome, keep: &[usize], dropped: &[(usize, &'static str)], cands: &[Cand]| {
-            out.named = named(&keep.iter().copied().filter(|&i| !cands[i].planned).collect::<Vec<_>>(), cands);
+            let kept: Vec<usize> = keep.iter().copied().filter(|&i| !cands[i].planned).collect();
+            out.named = named(&kept, cands);
             out.dropped = dropped
                 .iter()
                 .map(|&(i, why)| json!({"id": cands[i].id, "name": cands[i].name, "reason": why}))
                 .collect();
-            let src = out.named.iter().fold(0u64, |s, n| s | n.row_src(cands));
+            let src = kept.iter().fold(0u64, |s, &i| s | cands[i].src) | add_stop_places(out, &line, &cum);
             out.credits = credits(src);
         };
         if !picked.iter().any(|&i| cands[i].planned) {
@@ -961,7 +1033,9 @@ impl App {
                     .iter()
                     .map(|&(i, why)| json!({"id": cands[i].id, "name": cands[i].name, "reason": why}))
                     .collect();
-                let src = keep.iter().fold(0u64, |s, &i| s | cands[i].src);
+                let (ans_line, _) = joined(&legs);
+                let ans_cum = cumulative(&ans_line);
+                let src = keep.iter().fold(0u64, |s, &i| s | cands[i].src) | add_stop_places(&mut out, &ans_line, &ans_cum);
                 out.credits = credits(src);
                 out.duration = time(&legs);
                 out.legs = Some(legs);
@@ -1087,12 +1161,6 @@ fn plan_past(
         }
     };
     Ok((result, keep, dropped))
-}
-
-impl Named {
-    fn row_src(&self, cands: &[Cand]) -> u64 {
-        cands.iter().find(|c| c.row["id"] == self.row["id"]).map_or(0, |c| c.src)
-    }
 }
 
 /// A place as a pass-by point on a leg from `a` to `b`: at its outline's
@@ -1338,7 +1406,7 @@ mod tests {
         assert_eq!(check(Some(vec![])), Err((400, "passPlaces.only needs at least one id.".into())));
         assert_eq!(
             check(Some((0..101).map(|i| format!("p{i}")).collect())),
-            Err((400, "passPlaces.only takes up to 100 ids.".into()))
+            Err((400, "passPlaces can list up to 100 ids in only.".into()))
         );
         assert_eq!(
             check(Some(vec!["".into()])),
@@ -1348,6 +1416,34 @@ mod tests {
             check(Some(vec!["x".repeat(129)])),
             Err((400, "Couldn't read that request: only is a list of ids of 1 to 128 characters.".into()))
         );
+        // When `only` is set, default floors don't apply; explicit floors still do.
+        let only_default = PassPlaces {
+            only: Some(vec!["a".into()]),
+            ..Default::default()
+        }
+        .check(false)
+        .unwrap();
+        assert!(only_default.qualifies(Some(4.0), None));
+        assert!(only_default.qualifies(None, Some(2.0)));
+        assert!(only_default.qualifies(None, None));
+        let only_score = PassPlaces {
+            only: Some(vec!["a".into()]),
+            min_detour_score: Some(5.0),
+            ..Default::default()
+        }
+        .check(false)
+        .unwrap();
+        assert!(!only_score.qualifies(Some(4.0), Some(9.0)));
+        assert!(only_score.qualifies(Some(5.0), None));
+        let only_quality = PassPlaces {
+            only: Some(vec!["a".into()]),
+            min_quality: Some(6.0),
+            ..Default::default()
+        }
+        .check(false)
+        .unwrap();
+        assert!(!only_quality.qualifies(Some(9.0), Some(5.0)));
+        assert!(only_quality.qualifies(None, Some(6.0)));
     }
 
     #[test]
@@ -1428,6 +1524,8 @@ mod tests {
         assert!((f.fit(outside, outside, f64::INFINITY).1 - 30.0).abs() < 0.5);
         let inside = sq(50.0, 50.0);
         assert_eq!(f.fit(inside, inside, f64::INFINITY).1, 0.0);
+        assert!((f.to_edge(inside, f64::INFINITY) - 50.0).abs() < 0.5);
+        assert!((f.to_edge(outside, f64::INFINITY) - 30.0).abs() < 0.5);
         assert!((o.radius - 141.4).abs() < 1.0, "{}", o.radius);
     }
 }

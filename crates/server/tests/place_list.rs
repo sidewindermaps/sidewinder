@@ -236,7 +236,7 @@ async fn only_restricts_a_route_to_those_ids_even_if_the_source_ignores_it() {
         (json!({"only": []}), "passPlaces.only needs at least one id."),
         (
             json!({"only": (0..101).map(|i| format!("p{i}")).collect::<Vec<_>>()}),
-            "passPlaces.only takes up to 100 ids.",
+            "passPlaces can list up to 100 ids in only.",
         ),
     ] {
         let (s, v) = post(json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": pp})).await;
@@ -245,10 +245,47 @@ async fn only_restricts_a_route_to_those_ids_even_if_the_source_ignores_it() {
 }
 
 #[tokio::test]
-async fn places_at_start_stops_and_end_do_not_use_max() {
-    // Three high-scoring places right at FROM (an outline containing it), MID and TO,
-    // plus the two en-route statues. With max: 2, none of the stop places are named
-    // and both slots go to the en-route statues.
+async fn only_lifts_default_floors_on_routes_but_keeps_explicit_ones() {
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "low-mural", "name": "Low Mural", "score": 4.0},
+             "geometry": {"type": "Point", "coordinates": OFF_THE_WAY}},
+            {"type": "Feature", "properties": {"id": "unscored-mural", "name": "Unscored Mural"},
+             "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let custom = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
+    let ask = |pp: Value| {
+        post_to(
+            custom.clone(),
+            json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": pp}),
+        )
+    };
+    // Without `only`, default minDetourScore (6) filters both out.
+    let (s, v) = ask(json!({})).await;
+    assert_eq!((s, v["passPlaces"]["places"].clone()), (StatusCode::OK, json!([])));
+    // With `only`, lower-scored and unscored places are picked and passed.
+    let (s, v) = ask(json!({"only": ["low-mural"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["passPlaces"]["places"][0]["id"], json!("low-mural"), "{}", v["passPlaces"]);
+    assert_eq!(v["passPlaces"]["places"][0]["planned"], json!(true), "{}", v["passPlaces"]);
+    let (s, v) = ask(json!({"only": ["unscored-mural"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["passPlaces"]["places"][0]["id"], json!("unscored-mural"), "{}", v["passPlaces"]);
+    // An explicitly sent floor still filters.
+    let (s, v) = ask(json!({"only": ["low-mural"], "minDetourScore": 5})).await;
+    assert_eq!((s, v["passPlaces"]["places"].clone()), (StatusCode::OK, json!([])));
+}
+
+#[tokio::test]
+async fn places_at_start_stops_and_end_do_not_use_max_but_stay_named() {
+    // Three high-scoring places right at FROM (a small building outline ~15 m
+    // from edge), MID and TO, plus the two en-route statues. With max: 2, the
+    // stop places don't take `max` slots (so both en-route statues are still
+    // picked, including the off-the-way one), and the stop places are still
+    // named as passed (`planned: false`).
     let mid = [-90.2512, 38.6048];
     let fc = json!({
         "type": "FeatureCollection",
@@ -256,13 +293,13 @@ async fn places_at_start_stops_and_end_do_not_use_max() {
         "builtAt": "2026-11-19T00:00:00Z",
         "features": [
             {"type": "Feature",
-             "properties": {"id": "at-start", "name": "Start Park", "score": 10},
+             "properties": {"id": "at-start", "name": "Start Cafe", "score": 10},
              "geometry": {"type": "Polygon", "coordinates": [[
-                 [FROM[0] - 0.0005, FROM[1] - 0.0005],
-                 [FROM[0] + 0.0005, FROM[1] - 0.0005],
-                 [FROM[0] + 0.0005, FROM[1] + 0.0005],
-                 [FROM[0] - 0.0005, FROM[1] + 0.0005],
-                 [FROM[0] - 0.0005, FROM[1] - 0.0005]
+                 [FROM[0] - 0.00015, FROM[1] - 0.00015],
+                 [FROM[0] + 0.00015, FROM[1] - 0.00015],
+                 [FROM[0] + 0.00015, FROM[1] + 0.00015],
+                 [FROM[0] - 0.00015, FROM[1] + 0.00015],
+                 [FROM[0] - 0.00015, FROM[1] - 0.00015]
              ]]}},
             {"type": "Feature",
              "properties": {"id": "at-mid", "name": "Mid Stop", "score": 10},
@@ -286,14 +323,51 @@ async fn places_at_start_stops_and_end_do_not_use_max() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    let got: Vec<&str> = v["passPlaces"]["places"]
+    let got: Vec<(&str, bool)> = v["passPlaces"]["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["planned"].as_bool().unwrap()))
+        .collect();
+    // Both en-route statues got the 2 `max` slots (off-the-way planned past),
+    // and the start, stop and end places are still named as passed.
+    assert!(got.contains(&("statue-on-the-way", false)), "{}", v["passPlaces"]);
+    assert!(got.contains(&("statue-off-the-way", true)), "{}", v["passPlaces"]);
+    assert!(got.contains(&("at-start", false)), "{}", v["passPlaces"]);
+    assert!(got.contains(&("at-mid", false)), "{}", v["passPlaces"]);
+    assert!(got.contains(&("at-end", false)), "{}", v["passPlaces"]);
+    assert_eq!(v["passPlaces"]["dropped"], json!([]));
+
+    // A big park outline containing FROM (FROM ~200 m from its edge) passed
+    // along for its length is named too.
+    let big_park = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature",
+             "properties": {"id": "big-park", "name": "Big Park", "score": 10},
+             "geometry": {"type": "Polygon", "coordinates": [[
+                 [FROM[0] - 0.0025, FROM[1] - 0.002],
+                 [FROM[0] + 0.006, FROM[1] - 0.002],
+                 [FROM[0] + 0.006, FROM[1] + 0.002],
+                 [FROM[0] - 0.0025, FROM[1] + 0.002],
+                 [FROM[0] - 0.0025, FROM[1] - 0.002]
+             ]]}}
+        ]
+    });
+    let big_app = Arc::new(App::new(graph()).with_place_source(Arc::new(PlaceList::parse(&big_park.to_string(), "t").unwrap())));
+    let (s, v) = post_to(
+        big_app,
+        json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": {}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["passPlaces"]["places"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert_eq!(got, vec!["statue-on-the-way", "statue-off-the-way"], "{}", v["passPlaces"]);
-    assert_eq!(v["passPlaces"]["dropped"], json!([]));
+    assert_eq!(ids, vec!["big-park"], "{}", v["passPlaces"]);
 }
 
 #[tokio::test]

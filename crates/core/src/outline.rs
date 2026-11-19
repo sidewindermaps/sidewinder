@@ -131,6 +131,34 @@ impl Prepared {
         }
         best
     }
+    /// Metres from `q` to `point` (when empty) or to the nearest edge of any
+    /// polygon ring (never 0 merely for being inside), looking at nothing
+    /// farther than `within`.
+    pub fn to_edge(&self, q: [f64; 2], point: [f64; 2], within: f64) -> f64 {
+        if self.0.is_empty() {
+            return (point[0] - q[0]).hypot(point[1] - q[1]);
+        }
+        let mut best = f64::INFINITY;
+        let pbox = Bbox::new(&[q]);
+        for polygon in &self.0 {
+            for ring in polygon {
+                for (run, bbox) in ring.runs.iter().enumerate() {
+                    if bbox.distance(pbox) > best.min(within) + 1e-7 {
+                        continue;
+                    }
+                    for i in run * 64..((run + 1) * 64).min(ring.points.len()) {
+                        let c = ring.points[i];
+                        let e = ring.points[(i + 1) % ring.points.len()];
+                        let (_, off, _) = project(q, c, e);
+                        if off < best {
+                            best = off;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
 }
 /// Even-odd: inside when a ray from `p` crosses the ring an odd number of times.
 pub fn ring_contains(pts: &[[f64; 2]], p: [f64; 2]) -> bool {
@@ -213,6 +241,13 @@ mod tests {
         assert_eq!(fit([20.5, 20.5], [20.6, 20.5], [5.0, 5.0], &p).1, 0.0);
         assert_eq!(fit([1.0, -1.0], [1.0, -1.0], [5.0, 5.0], &p).1, 1.0);
         assert_eq!(fit([-5.0, 0.0], [15.0, 0.0], [5.0, 5.0], &p).1, 0.0);
+        // `to_edge` measures to the nearest ring edge even inside the polygon.
+        let prep = Prepared::new(p);
+        assert_eq!(prep.to_edge([1.0, 1.0], [5.0, 5.0], f64::INFINITY), 1.0);
+        assert_eq!(prep.to_edge([5.0, 5.0], [5.0, 5.0], f64::INFINITY), 2.0);
+        assert_eq!(prep.to_edge([1.0, -2.0], [5.0, 5.0], f64::INFINITY), 2.0);
+        assert!(prep.to_edge([5.0, 5.0], [5.0, 5.0], 1.5) > 1.5);
+        assert_eq!(Prepared::new(Vec::new()).to_edge([2.0, 6.0], [5.0, 2.0], f64::INFINITY), 5.0);
     }
     #[test]
     fn prepared_matches_brute_force_random_lines() {

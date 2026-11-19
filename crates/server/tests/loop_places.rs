@@ -264,7 +264,7 @@ async fn refusals() {
         (json!({"only": []}), "passPlaces.only needs at least one id."),
         (
             json!({"only": (0..101).map(|i| format!("p{i}")).collect::<Vec<_>>()}),
-            "passPlaces.only takes up to 100 ids.",
+            "passPlaces can list up to 100 ids in only.",
         ),
     ] {
         let (s, v) = post_to(app(), request("bike", 3000, 0, Some(pp))).await;
@@ -542,21 +542,24 @@ async fn small_cluster_varies_subsets_across_seeds() {
 }
 
 #[tokio::test]
-async fn places_at_the_loops_start_do_not_use_max() {
-    // Two high-scoring places at START (one point right at START, one polygon
-    // containing START) plus two away-from-start places, with max: 2.
+async fn places_at_the_loops_start_do_not_use_max_and_big_outlines_are_named() {
+    // A small point right at START, a tiny building outline around START (~15 m
+    // from edge, within 40 m), plus two away-from-start places, with max: 2.
+    // The small start places don't take a `max` slot or count toward plain worth,
+    // so both away-from-start places are still picked; and the start places are
+    // still named as passed (`planned: false`).
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
             {"type": "Feature", "properties": {"id": "start-point", "name": "Start Point", "score": 10.0},
              "geometry": {"type": "Point", "coordinates": START}},
-            {"type": "Feature", "properties": {"id": "start-park", "name": "Start Park", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "start-cafe", "name": "Start Cafe", "score": 10.0},
              "geometry": {"type": "Polygon", "coordinates": [[
-                 [START[0] - 0.0005, START[1] - 0.0005],
-                 [START[0] + 0.0005, START[1] - 0.0005],
-                 [START[0] + 0.0005, START[1] + 0.0005],
-                 [START[0] - 0.0005, START[1] + 0.0005],
-                 [START[0] - 0.0005, START[1] - 0.0005]
+                 [START[0] - 0.00015, START[1] - 0.00015],
+                 [START[0] + 0.00015, START[1] - 0.00015],
+                 [START[0] + 0.00015, START[1] + 0.00015],
+                 [START[0] - 0.00015, START[1] + 0.00015],
+                 [START[0] - 0.00015, START[1] - 0.00015]
              ]]}},
             {"type": "Feature", "properties": {"id": "statue-off", "name": "Statue Off", "score": 9.0},
              "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
@@ -566,13 +569,219 @@ async fn places_at_the_loops_start_do_not_use_max() {
     });
     let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
     let start_app = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
-    let v = a_loop_on(start_app, request("bike", 3000, 0, Some(json!({"max": 2})))).await;
-    let got: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
-    assert!(!got.is_empty(), "expected away-from-start places: {}", v["passPlaces"]);
+    let v = a_loop_on(start_app.clone(), request("bike", 3000, 0, Some(json!({"max": 2})))).await;
+    let got = named(&v);
+    let away: Vec<&str> = got.iter().filter(|n| n.0.starts_with("statue-")).map(|n| n.0.as_str()).collect();
+    assert_eq!(away.len(), 2, "small start places must not take max slots: {}", v["passPlaces"]);
     assert!(
-        got.iter().all(|id| id != "start-point" && id != "start-park"),
-        "places at start must not be named: {}",
+        got.iter().any(|n| n.0 == "start-point" && !n.1),
+        "start place is still named as passed: {}",
+        v["passPlaces"]
+    );
+    assert!(
+        got.iter().any(|n| n.0 == "start-cafe" && !n.1),
+        "small outline at start is still named as passed: {}",
         v["passPlaces"]
     );
     assert_eq!(v["passPlaces"]["dropped"], json!([]));
+
+    // With `only: ["start-point"]` and start right at it, it is still named (not `places: []`).
+    let only_start = a_loop_on(start_app, request("bike", 3000, 0, Some(json!({"only": ["start-point"]})))).await;
+    assert_eq!(named(&only_start), vec![("start-point".into(), false)], "{}", only_start["passPlaces"]);
+
+    // A big park outline containing START (~500 m wide, START ~250 m from its edge)
+    // passed along for its length is named.
+    let big_park = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "big-park", "name": "Big Park", "score": 10.0},
+             "geometry": {"type": "Polygon", "coordinates": [[
+                 [START[0] - 0.003, START[1] - 0.002],
+                 [START[0] + 0.006, START[1] - 0.002],
+                 [START[0] + 0.006, START[1] + 0.002],
+                 [START[0] - 0.003, START[1] + 0.002],
+                 [START[0] - 0.003, START[1] - 0.002]
+             ]]}}
+        ]
+    });
+    let big_app = Arc::new(App::new(graph()).with_place_source(Arc::new(PlaceList::parse(&big_park.to_string(), "t").unwrap())));
+    let v = a_loop_on(big_app, request("bike", 3000, 0, Some(json!({})))).await;
+    let ids: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
+    assert_eq!(ids, vec!["big-park"], "big outline containing start must be named: {}", v["passPlaces"]);
+}
+
+#[tokio::test]
+async fn shared_busy_approach_is_not_allowed_twice_on_a_loop() {
+    // 11x11 grid with custom column x-positions:
+    // x = 0..4 (200 m steps), x = 5..6 is a 120 m busy barrier (lit at both ends),
+    // x = 6..10 (200 m steps, so x = 8 is 400 m quiet from x = 6 and 400 m from x = 10).
+    // On column x = 8, y = 4..6 is ONE 300 m busy block (150 m + 150 m, no cross street at y = 5,
+    // lit at (8, 4) and (8, 6)) holding two murals ~210 m apart.
+    // Start at (4, 5): any loop passing both murals crosses the 120 m busy barrier twice (+240 m)
+    // plus the 300 m mural block = 540 m busy. Each mural's least-busy approach is that 300 m block
+    // (escaping east/west on 400 m quiet streets). Counting the shared block once gives 300 m
+    // allowance (355 m total < 540 m -> dropped as busy_streets); counting it twice would give
+    // 600 m and let 540 m through.
+    let xs_m = [0.0, 200.0, 400.0, 600.0, 800.0, 1000.0, 1120.0, 1320.0, 1520.0, 1720.0, 1920.0];
+    let ys_m = [0.0, 200.0, 400.0, 600.0, 800.0, 950.0, 1100.0, 1300.0, 1500.0, 1700.0, 1900.0];
+    let coord = |xm: f64, ym: f64| [xm / 111_320.0, ym / 110_540.0];
+    let mut nodes = Vec::new();
+    for &ym in &ys_m {
+        for &xm in &xs_m {
+            let p = coord(xm, ym);
+            nodes.push([(p[0] * 1e7).round() as i32, (p[1] * 1e7).round() as i32]);
+        }
+    }
+    let idx = |x: u32, y: u32| y * 11 + x;
+    let mut n = support::Network::new(&nodes);
+    for y in 0..11u32 {
+        for x in 0..10u32 {
+            // No cross street at (8, 5) so (8, 4)--(8, 5)--(8, 6) is one 300 m busy block.
+            if y == 5 && (x == 7 || x == 8) {
+                continue;
+            }
+            let s = n.edge(idx(x, y), idx(x + 1, y));
+            if x == 5 {
+                s.way.level = BUSY;
+                s.way.road_class = RoadClass::Primary as u8;
+            } else {
+                s.way.level = QUIET;
+                s.way.road_class = RoadClass::Residential as u8;
+            }
+        }
+    }
+    for y in 0..10u32 {
+        for x in 0..11u32 {
+            let s = n.edge(idx(x, y), idx(x, y + 1));
+            if x == 8 && (y == 4 || y == 5) {
+                s.way.level = BUSY;
+                s.way.road_class = RoadClass::Primary as u8;
+            } else {
+                s.way.level = QUIET;
+                s.way.road_class = RoadClass::Residential as u8;
+            }
+        }
+    }
+    for y in 0..11u32 {
+        n.flags[idx(5, y) as usize] = N_SIGNALS;
+        n.flags[idx(6, y) as usize] = N_SIGNALS;
+    }
+    n.flags[idx(8, 4) as usize] = N_SIGNALS;
+    n.flags[idx(8, 6) as usize] = N_SIGNALS;
+    let g: &'static Graph = Box::leak(Box::new(n.build()));
+    let start = coord(xs_m[4], ys_m[5]);
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "mural-a", "name": "Mural A", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": coord(xs_m[8], 845.0)}},
+            {"type": "Feature", "properties": {"id": "mural-b", "name": "Mural B", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": coord(xs_m[8], 1055.0)}}
+        ]
+    });
+    let grid_app = Arc::new(App::new(g).with_place_source(Arc::new(PlaceList::parse(&fc.to_string(), "t").unwrap())));
+    // Guarded: 540 m busy exceeds plain (0) + slack (~55 m) + union approach (300 m) -> dropped.
+    let guarded = a_loop_on(
+        grid_app.clone(),
+        json!({"from": start, "mode": "bike", "distance": 2600, "seed": 0, "passPlaces": {"only": ["mural-a", "mural-b"], "max": 2}}),
+    )
+    .await;
+    assert_eq!(
+        named(&guarded),
+        vec![],
+        "shared busy block must not be counted twice: {}",
+        guarded["passPlaces"]
+    );
+    assert!(
+        guarded["passPlaces"]["dropped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["reason"] == "busy_streets"),
+        "{}",
+        guarded["passPlaces"]
+    );
+    // Unguarded: both murals are reachable and passed on the same request.
+    let unguarded = a_loop_on(
+        grid_app,
+        json!({"from": start, "mode": "bike", "distance": 2600, "seed": 0,
+               "passPlaces": {"only": ["mural-a", "mural-b"], "max": 2, "busyGuard": false}}),
+    )
+    .await;
+    let mut ids: Vec<String> = named(&unguarded).into_iter().map(|n| n.0).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["mural-a", "mural-b"], "{}", unguarded["passPlaces"]);
+}
+
+#[tokio::test]
+async fn only_lifts_default_floors_but_keeps_explicit_ones() {
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "low-mural", "name": "Low Mural", "score": 4.0},
+             "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
+            {"type": "Feature", "properties": {"id": "unscored-mural", "name": "Unscored Mural"},
+             "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
+            {"type": "Feature", "properties": {"id": "low-quality", "name": "Low Quality", "quality": 3.5},
+             "geometry": {"type": "Point", "coordinates": [-90.2525, 38.6030]}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let custom = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
+    // Without `only`, default minDetourScore (6) filters out all three.
+    let plain = a_loop_on(custom.clone(), request("bike", 3000, 0, Some(json!({})))).await;
+    assert_eq!(named(&plain), vec![], "{}", plain["passPlaces"]);
+    // With `only`, default floors don't apply: lower-scored and unscored murals are passed.
+    let low = a_loop_on(custom.clone(), request("bike", 3000, 0, Some(json!({"only": ["low-mural"]})))).await;
+    assert_eq!(named(&low), vec![("low-mural".into(), true)], "{}", low["passPlaces"]);
+    let unscored = a_loop_on(custom.clone(), request("bike", 3000, 0, Some(json!({"only": ["unscored-mural"]})))).await;
+    assert!(
+        !named(&unscored).is_empty() && named(&unscored)[0].0 == "unscored-mural",
+        "{}",
+        unscored["passPlaces"]
+    );
+    // Explicit floors still apply when sent alongside `only`.
+    let explicit_score = a_loop_on(
+        custom.clone(),
+        request("bike", 3000, 0, Some(json!({"only": ["low-mural"], "minDetourScore": 5}))),
+    )
+    .await;
+    assert_eq!(named(&explicit_score), vec![], "{}", explicit_score["passPlaces"]);
+    let explicit_quality = a_loop_on(custom, request("bike", 3000, 0, Some(json!({"only": ["low-quality"], "minQuality": 6})))).await;
+    assert_eq!(named(&explicit_quality), vec![], "{}", explicit_quality["passPlaces"]);
+}
+
+#[tokio::test]
+async fn unreachable_sets_count_toward_sets_tried() {
+    let (g, start, coord) = busy_grid();
+    // Six places 200 m outside the 11x11 grid's edges: within the loop's reach and
+    // heading pools, but no road comes within `within` of them (`points.is_empty()`).
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "u1", "name": "U1", "score": 10.0},
+             "geometry": {"type": "Point", "coordinates": coord(5.0, 11.0)}},
+            {"type": "Feature", "properties": {"id": "u2", "name": "U2", "score": 9.5},
+             "geometry": {"type": "Point", "coordinates": coord(11.0, 5.0)}},
+            {"type": "Feature", "properties": {"id": "u3", "name": "U3", "score": 9.0},
+             "geometry": {"type": "Point", "coordinates": coord(5.0, -1.0)}},
+            {"type": "Feature", "properties": {"id": "u4", "name": "U4", "score": 8.5},
+             "geometry": {"type": "Point", "coordinates": coord(-1.0, 5.0)}},
+            {"type": "Feature", "properties": {"id": "u5", "name": "U5", "score": 8.0},
+             "geometry": {"type": "Point", "coordinates": coord(8.0, 11.0)}},
+            {"type": "Feature", "properties": {"id": "u6", "name": "U6", "score": 7.5},
+             "geometry": {"type": "Point", "coordinates": coord(2.0, -1.0)}}
+        ]
+    });
+    let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
+    let grid_app = Arc::new(App::new(g).with_place_source(Arc::new(list)));
+    let v = a_loop_on(
+        grid_app,
+        json!({"from": start, "mode": "bike", "distance": 5000, "seed": 0, "passPlaces": {"max": 1}}),
+    )
+    .await;
+    assert_eq!(named(&v), vec![], "{}", v["passPlaces"]);
+    let dropped = v["passPlaces"]["dropped"].as_array().unwrap();
+    assert_eq!(dropped.len(), 2, "at most SETS_TRIED (2) unreachable sets tried: {}", v["passPlaces"]);
+    assert!(dropped.iter().all(|d| d["reason"] == "unreachable"), "{}", v["passPlaces"]);
 }
