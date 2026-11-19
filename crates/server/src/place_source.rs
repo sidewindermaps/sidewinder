@@ -29,6 +29,10 @@ pub struct AlongAsk<'a> {
     pub exclude: &'a [String],
     /// Whether chains may be passed.
     pub chains: bool,
+    /// Every place in the corridor, whatever its interests or score (a
+    /// turn's corner landmark), rather than those `interests` ask for (with
+    /// no interests: the sights and the places with any interest).
+    pub every: bool,
     /// The planner's floors on a place's detour score and quality, applied
     /// before outlines are read.
     pub qualifies: &'a dyn Fn(Option<f64>, Option<f64>) -> bool,

@@ -1,0 +1,649 @@
+//! Cues on a trip's turn steps (#41; docs/API.md, "Cues"). Asked for with
+//! `cues`, a left or right can say which opening it is on its side
+//! (`ordinal`: `sidewinder_core::cues`), and the place standing at its
+//! corner (`landmark`), from the places along the route: one read of the
+//! server's places source a request, and none without one.
+//!
+//! A landmark is given only where it's sure, since a wrong corner is worse
+//! than none: within `NEAR_M` of the junction (to the place's outline
+//! where it has one); no other corner within `CLEAR_M` of it (the previous
+//! step's junction, the corners passed since, and those straight on); not
+//! the same sign as a place passed earlier in the step (two FamilyMarts a
+//! block apart); and seen from the street as best the data can say: a kind
+//! known by its sign or its building (`SIGNS`), or a chain of a known kind, never clutter
+//! (`CLUTTER`), open, and of some quality. Of several, the one with a sign
+//! first, then on the turn's side of the street, then before the junction,
+//! then the most prominent, then the nearest.
+
+use crate::pass_places::{Fitter, Outline};
+use crate::place_source::{AlongAsk, Passable, PlaceSource};
+use crate::{App, Problem};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sidewinder_core::cues::{self, Ordinal};
+use sidewinder_core::geo::{haversine, longitude_delta};
+
+/// What a request asks its turn steps to say.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Cue {
+    /// Which opening on its side: "the 2nd left".
+    Ordinal,
+    /// The place at its corner: "at the FamilyMart".
+    Landmark,
+}
+
+/// The cues asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cues {
+    pub ordinal: bool,
+    pub landmark: bool,
+}
+
+impl Cues {
+    pub const NONE: Cues = Cues {
+        ordinal: false,
+        landmark: false,
+    };
+
+    pub fn of(asked: &[Cue]) -> Cues {
+        Cues {
+            ordinal: asked.contains(&Cue::Ordinal),
+            landmark: asked.contains(&Cue::Landmark),
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.ordinal || self.landmark
+    }
+}
+
+/// Refused before any search: cues on a drive.
+pub(crate) fn refuse(car: bool, cues: Cues) -> Result<(), Problem> {
+    if car && cues.any() {
+        return Err(Problem::bad("Cues are for trips by bike and on foot."));
+    }
+    Ok(())
+}
+
+/// A landmark stands within this of its junction (metres), measured to the
+/// place's outline where the source has one.
+pub const NEAR_M: f64 = 25.0;
+/// No other corner within this of a landmark (metres): in a grid of short
+/// blocks, a shop near two corners marks neither.
+pub const CLEAR_M: f64 = 40.0;
+/// A landmark's quality floor, where the source has quality: a chain,
+/// capped at 2, still qualifies.
+const MIN_QUALITY: f64 = 2.0;
+/// Places read along a route: about one every this many metres of line, at
+/// least `MIN_READ` and at most `MAX_READ` (the read's bins spread a
+/// longer list along the line).
+const READ_EVERY_M: f64 = 5.0;
+const MIN_READ: usize = 100;
+const MAX_READ: usize = 20_000;
+/// Two chains' names sharing their first this many characters are one sign
+/// ("FamilyMart Shibuya" and "FamilyMart Dogenzaka").
+const SAME_SIGN_CHARS: usize = 4;
+
+/// Kinds known by their sign or their building, by the places index's
+/// category ids (with Overture's and OpenStreetMap's own where they differ,
+/// for a places file): convenience stores, police, banks, post offices,
+/// pharmacies, petrol stations, supermarkets, stations, schools, places of
+/// worship, hospitals, hotels, museums, town halls, libraries, fire
+/// stations, department stores, malls, cinemas and theatres.
+const SIGNS: [&str; 48] = [
+    "convenience",
+    "convenience_store",
+    "police",
+    "police_station",
+    "bank",
+    "bank_or_credit_union",
+    "credit_union",
+    "post_office",
+    "pharmacy",
+    "pharmacy_and_drug_store",
+    "drugstore",
+    "chemist",
+    "gas_station",
+    "fueling_station",
+    "fuel",
+    "supermarket",
+    "grocery_store",
+    "train_station",
+    "transit_station",
+    "rail_facility_or_service",
+    "station",
+    "school",
+    "elementary_school",
+    "middle_school",
+    "high_school",
+    "university",
+    "college_university",
+    "place_of_learning",
+    "place_of_worship",
+    "buddhist_temple",
+    "shinto_shrine",
+    "church_cathedral",
+    "mosque",
+    "hospital",
+    "hotel",
+    "motel",
+    "museum",
+    "town_hall",
+    "townhall",
+    "library",
+    "fire_station",
+    "department_store",
+    "shopping_mall",
+    "mall",
+    "cinema",
+    "movie_theater",
+    "theater",
+    "theatre",
+];
+
+/// Never a landmark, chain or not: a car park, an ATM, a share dock, a
+/// charger, a kiosk, a road or an area.
+const CLUTTER: [&str; 14] = [
+    "parking",
+    "atm",
+    "bike_rental",
+    "bicycle_rental",
+    "ev_charging",
+    "charging_station",
+    "kiosk",
+    "storage",
+    "utility",
+    "road",
+    "residential",
+    "locality",
+    "neighborhood",
+    "unknown",
+];
+
+/// A turn step a landmark can be picked for (`shape`'s, with `cues.landmark`).
+pub(crate) struct Corner {
+    /// The step's index in the answer's steps.
+    pub step: usize,
+    pub sign: i32,
+    /// Its words with no cue ("Turn sharp left").
+    pub plain: String,
+    /// Its way has no name: only then do its words change.
+    pub unnamed: bool,
+    /// Its ordinal, with the name `after` names.
+    pub ordinal: Option<(Ordinal, String)>,
+    pub at: [f64; 2],
+    /// The direction ridden in on: radians, east 0, counterclockwise.
+    pub heading: f64,
+    pub left: bool,
+    /// Other corners a landmark mustn't be near.
+    pub corners: Vec<[f64; 2]>,
+}
+
+impl Corner {
+    pub(crate) fn of(step: usize, sign: i32, plain: String, unnamed: bool, ordinal: Option<(Ordinal, String)>, turn: &cues::Turn) -> Corner {
+        Corner {
+            step,
+            sign,
+            plain,
+            unnamed,
+            ordinal,
+            at: turn.at,
+            heading: turn.heading,
+            left: turn.left,
+            corners: turn.corners.clone(),
+        }
+    }
+}
+
+/// A place read along the route, as a landmark's candidate.
+struct Cand<'a> {
+    p: &'a Passable,
+    fitter: Fitter,
+    /// A circle round it (its point, or its outline's bounding circle), for
+    /// passing over it quickly at a corner far away.
+    center: [f64; 2],
+    radius: f64,
+    /// 1: a kind with a sign; 2: a chain; None: never a landmark (still a
+    /// sign a rider passes).
+    tier: Option<u8>,
+    chain: bool,
+    prominence: Option<f64>,
+    /// Metres along the line read, at its closest approach.
+    at: f64,
+    /// Its name, folded: what its sign says.
+    sign: String,
+}
+
+/// A name as a sign reads, for comparing: lower case, letters and digits only.
+fn fold(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn tier(row: &Value) -> Option<u8> {
+    let cat = row["cat"].as_str();
+    if cat.is_some_and(|c| CLUTTER.contains(&c)) {
+        return None;
+    }
+    let cats = cat.into_iter().chain(row["cats"].as_array().into_iter().flatten().filter_map(Value::as_str));
+    if cats.into_iter().any(|c| SIGNS.contains(&c)) {
+        Some(1)
+    } else if row["chain"].as_bool() == Some(true) && cat.is_some() {
+        // A chain of a kind the source knows: one of no known kind could be an office upstairs.
+        Some(2)
+    } else {
+        None
+    }
+}
+
+impl<'a> Cand<'a> {
+    fn new(p: &'a Passable) -> Cand<'a> {
+        let outline = p.outline.clone().and_then(|o| Outline::new(p.point, o));
+        Cand {
+            fitter: Fitter::new(p.point, outline.as_ref()),
+            center: outline.as_ref().map_or(p.point, |o| o.center),
+            radius: outline.as_ref().map_or(0.0, |o| o.radius),
+            tier: tier(&p.row),
+            chain: p.row["chain"].as_bool() == Some(true),
+            prominence: p.row["prominence"].as_f64(),
+            at: p.row["at"].as_f64().unwrap_or(0.0),
+            sign: fold(&p.name),
+            p,
+        }
+    }
+
+    /// Whether a rider would take the two for one sign.
+    fn same_sign(&self, o: &Cand) -> bool {
+        let (a, b) = (&self.sign, &o.sign);
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+        a.starts_with(b.as_str()) || b.starts_with(a.as_str()) || (self.chain && o.chain && shared >= SAME_SIGN_CHARS)
+    }
+}
+
+/// A landmark picked: the candidate, metres from the junction, on the left
+/// of the street ridden in on, before the junction.
+struct Picked {
+    i: usize,
+    distance: f64,
+    left: bool,
+    before: bool,
+}
+
+/// Where `p` stands from a junction at `at`, riding in on `heading`: (left, before).
+fn placed(at: [f64; 2], heading: f64, p: [f64; 2]) -> (bool, bool) {
+    let k = at[1].to_radians().cos();
+    let (dx, dy) = (longitude_delta(at[0], p[0]) * k, p[1] - at[1]);
+    let (hx, hy) = (heading.cos(), heading.sin());
+    (hx * dy - hy * dx > 0.0, hx * dx + hy * dy < 0.0)
+}
+
+/// The landmark at a corner, if one is sure. `junction_at` and `start_at`
+/// are metres along the line read at the turn's junction and at the step's
+/// start (the previous step's junction).
+fn pick(c: &Corner, cands: &[Cand], junction_at: f64, start_at: f64) -> Option<Picked> {
+    let mut best: Option<(Picked, (u8, u8, f64, f64))> = None;
+    for (i, cand) in cands.iter().enumerate() {
+        let Some(tier) = cand.tier else { continue };
+        if haversine(cand.center, c.at) - cand.radius > NEAR_M + 1.0 {
+            continue;
+        }
+        let distance = cand.fitter.to(c.at);
+        // Too far, or a park or campus the junction is inside: on every side.
+        if distance > NEAR_M || (distance == 0.0 && cand.p.outline.is_some()) {
+            continue;
+        }
+        if c.corners.iter().any(|&q| cand.fitter.to(q) < CLEAR_M) {
+            continue;
+        }
+        // The same sign passed earlier in the step stops a rider a block early.
+        let repeated = cands
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && o.at >= start_at - NEAR_M && o.at < junction_at - NEAR_M && cand.same_sign(o));
+        if repeated {
+            continue;
+        }
+        let (left, before) = placed(c.at, c.heading, cand.p.point);
+        let place = u8::from(left != c.left) * 2 + u8::from(!before);
+        // Lower is better: the most prominent first, places without prominence after.
+        let key = (tier, place, cand.prominence.map_or(f64::INFINITY, |p| -p), distance);
+        let better = best.as_ref().is_none_or(|(b, k)| {
+            (key.0, key.1)
+                .cmp(&(k.0, k.1))
+                .then(key.2.total_cmp(&k.2))
+                .then(key.3.total_cmp(&k.3))
+                .then(cand.p.id.cmp(&cands[b.i].p.id))
+                .is_lt()
+        });
+        if better {
+            best = Some((Picked { i, distance, left, before }, key));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+/// Metres along a line at each of its points.
+fn cumulative(line: &[[f64; 2]]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(line.len());
+    out.push(0.0);
+    for w in line.windows(2) {
+        out.push(out[out.len() - 1] + haversine(w[0], w[1]));
+    }
+    out
+}
+
+/// What the landmarks' read came to.
+#[derive(Default)]
+pub(crate) struct Landmarks {
+    /// `meta.places`' entry for the snapshot read, if any was.
+    pub snapshot: Option<Value>,
+    /// The credits of the places named.
+    pub credits: Vec<Value>,
+    /// The places couldn't be read: "busy" or "unavailable".
+    pub error: Option<&'static str>,
+}
+
+impl Landmarks {
+    /// Into an answer: `meta.places` (the snapshot read, beside any other),
+    /// the credits, and `meta.placesError` when the read failed. Call once
+    /// `meta` is set.
+    pub(crate) fn answer(self, out: &mut Value) {
+        let mut places: Vec<Value> = out["meta"]["places"].as_array().cloned().unwrap_or_default();
+        if let Some(s) = self.snapshot
+            && !places.contains(&s)
+        {
+            places.push(s);
+        }
+        out["meta"]["places"] = json!(places);
+        if let Some(e) = self.error {
+            out["meta"]["placesError"] = json!(e);
+        }
+        if let Some(credits) = out["attribution"].as_array_mut() {
+            sidewinder_core::credit::merge(credits, &self.credits);
+        }
+    }
+}
+
+impl App {
+    /// Adds a landmark to each of the answer's turn steps at `corners` that
+    /// has a sure one, from one read of the server's places along its line.
+    /// Nothing is read without corners or a places source.
+    pub(crate) fn landmarks(&self, out: &mut Value, corners: &[Corner]) -> Landmarks {
+        match &self.place_source {
+            Some(source) => landmarks(source.as_ref(), out, corners),
+            None => Landmarks::default(),
+        }
+    }
+}
+
+/// `App::landmarks` from any places source.
+pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Corner]) -> Landmarks {
+    let mut done = Landmarks::default();
+    if corners.is_empty() {
+        return done;
+    }
+    let line: Vec<[f64; 2]> = out["geometry"]["coordinates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| [c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0)])
+        .collect();
+    if line.len() < 2 {
+        return done;
+    }
+    let cum = cumulative(&line);
+    let length = cum[cum.len() - 1];
+    let qualifies = |_: Option<f64>, quality: Option<f64>| quality.is_none_or(|q| q >= MIN_QUALITY);
+    let ask = AlongAsk {
+        corridor: NEAR_M,
+        limit: ((length / READ_EVERY_M) as usize).clamp(MIN_READ, MAX_READ),
+        interests: &[],
+        exclude: &[],
+        chains: true,
+        every: true,
+        qualifies: &qualifies,
+    };
+    let along = match source.along(&line, &ask) {
+        Ok(Some(a)) => a,
+        Ok(None) => return done,
+        Err(code) => {
+            done.error = Some(code);
+            return done;
+        }
+    };
+    done.snapshot = Some(along.stamp);
+    let found = match along.found {
+        Ok(found) => found,
+        Err(code) => {
+            done.error = Some(code);
+            return done;
+        }
+    };
+    let cands: Vec<Cand> = found.places.iter().map(Cand::new).collect();
+    let at_step = |out: &Value, i: usize| {
+        let from = out["steps"][i]["from"].as_u64().unwrap_or(0) as usize;
+        cum[from.min(cum.len() - 1)]
+    };
+    let mut sources = 0u64;
+    for c in corners {
+        let start_at = if c.step > 0 { at_step(out, c.step - 1) } else { 0.0 };
+        let Some(p) = pick(c, &cands, at_step(out, c.step), start_at) else { continue };
+        let cand = &cands[p.i];
+        let row = &cand.p.row;
+        let step = &mut out["steps"][c.step];
+        step["landmark"] = json!({
+            "id": cand.p.id, "name": cand.p.name, "cat": row["cat"], "catLabel": row["catLabel"],
+            "chain": cand.chain, "point": [cand.p.point[0], cand.p.point[1]],
+            "distance": p.distance.round() as i64,
+            "side": if p.left { "left" } else { "right" },
+            "corner": if p.before { "before" } else { "after" },
+        });
+        if c.unnamed {
+            let ordinal = c.ordinal.as_ref();
+            let after = ordinal.map_or("", |o| o.1.as_str());
+            if let Some(text) = cues::text(c.sign, &c.plain, ordinal.map(|o| &o.0), after, Some(&cand.p.name)) {
+                step["text"] = json!(text);
+            }
+        }
+        sources |= cand.p.sources;
+    }
+    if sources != 0 {
+        done.credits = (found.credits)(sources);
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::place_list::PlaceList;
+    use crate::place_source::PlaceSource;
+
+    // A grid at 38.6 N: metres east and north of (-90.25, 38.6).
+    const KX: f64 = 1.0 / (111_320.0 * 0.78152);
+    const KY: f64 = 1.0 / 110_540.0;
+    fn pt(x: f64, y: f64) -> [f64; 2] {
+        [-90.25 + x * KX, 38.6 + y * KY]
+    }
+
+    fn feature(id: &str, name: &str, at: [f64; 2], props: Value) -> Value {
+        let mut p = json!({"id": id, "name": name});
+        for (k, v) in props.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        json!({"type": "Feature", "properties": p, "geometry": {"type": "Point", "coordinates": at}})
+    }
+
+    /// The places of a fixture file, read along a line north from (0, -200) to (0, 0), then west.
+    fn read(features: Vec<Value>) -> (Vec<Passable>, Vec<[f64; 2]>) {
+        let dir = std::env::temp_dir().join(format!("sidewinder-cues-{}-{}", std::process::id(), features.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("places-{}.geojson", rand_suffix(&features)));
+        std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        let list = PlaceList::load(&path).unwrap();
+        let line = vec![pt(0.0, -200.0), pt(0.0, 0.0), pt(-200.0, 0.0)];
+        let ask = AlongAsk {
+            corridor: NEAR_M,
+            limit: 1000,
+            interests: &[],
+            exclude: &[],
+            chains: true,
+            every: true,
+            qualifies: &|_, q| q.is_none_or(|q| q >= MIN_QUALITY),
+        };
+        let found = list.along(&line, &ask).unwrap().unwrap().found.ok().unwrap();
+        (found.places, line)
+    }
+
+    fn rand_suffix(v: &[Value]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        json!(v).to_string().hash(&mut h);
+        h.finish()
+    }
+
+    /// A left turn at (0, 0), ridden in northward, after a step from (0, -200).
+    fn corner(corners: Vec<[f64; 2]>) -> Corner {
+        Corner {
+            step: 1,
+            sign: -2,
+            plain: "Turn left".into(),
+            unnamed: true,
+            ordinal: None,
+            at: pt(0.0, 0.0),
+            heading: std::f64::consts::FRAC_PI_2,
+            left: true,
+            corners,
+        }
+    }
+
+    /// The landmark picked at `corner`, by name, with its side and corner.
+    fn landmark(c: &Corner, features: Vec<Value>) -> Option<(String, bool, bool)> {
+        let (places, _) = read(features);
+        let cands: Vec<Cand> = places.iter().map(Cand::new).collect();
+        pick(c, &cands, 200.0, 0.0).map(|p| (cands[p.i].p.name.clone(), p.left, p.before))
+    }
+
+    fn shop(id: &str, name: &str, x: f64, y: f64) -> Value {
+        feature(id, name, pt(x, y), json!({"category": "convenience", "chain": true, "quality": 2}))
+    }
+
+    #[test]
+    fn a_sign_within_25_m() {
+        let c = corner(vec![]);
+        // A convenience store at the corner, before it on the left.
+        assert_eq!(
+            landmark(&c, vec![shop("a", "FamilyMart", -10.0, -10.0)]),
+            Some(("FamilyMart".into(), true, true))
+        );
+        // 30 m off: none.
+        assert_eq!(landmark(&c, vec![shop("a", "FamilyMart", -10.0, -28.5)]), None);
+        // A named place with no sign and no chain: none.
+        let cafe = feature("b", "Blue Door", pt(-8.0, -8.0), json!({"category": "cafe", "quality": 6}));
+        assert_eq!(landmark(&c, vec![cafe]), None);
+        // Any chain does, whatever its kind.
+        let chain = feature("b", "Doutor", pt(-8.0, -8.0), json!({"category": "cafe", "chain": true, "quality": 2}));
+        assert_eq!(landmark(&c, vec![chain]), Some(("Doutor".into(), true, true)));
+        // A chain of no known kind doesn't.
+        let unknown = feature("b", "Axis", pt(-8.0, -8.0), json!({"chain": true, "quality": 2}));
+        assert_eq!(landmark(&c, vec![unknown]), None);
+        // Clutter never does, chain or not.
+        let atm = feature("b", "Seven Bank", pt(-8.0, -8.0), json!({"category": "atm", "chain": true, "quality": 2}));
+        assert_eq!(landmark(&c, vec![atm]), None);
+        // Below the quality floor: none.
+        let poor = feature("b", "Lawson", pt(-8.0, -8.0), json!({"category": "convenience", "quality": 1}));
+        assert_eq!(landmark(&c, vec![poor]), None);
+    }
+
+    #[test]
+    fn never_near_a_different_corner() {
+        // A corner 50 m on: a shop 10 m past ours is 40 m from it, and fine...
+        let ok = corner(vec![pt(0.0, 50.0)]);
+        assert_eq!(
+            landmark(&ok, vec![shop("a", "FamilyMart", 8.0, 10.0)]),
+            Some(("FamilyMart".into(), false, false))
+        );
+        // ...but one 15 m past ours is 35 m from it: which corner? None.
+        assert_eq!(landmark(&ok, vec![shop("a", "FamilyMart", 8.0, 15.0)]), None);
+        // The previous step's junction counts too.
+        let short = corner(vec![pt(0.0, -45.0)]);
+        assert_eq!(landmark(&short, vec![shop("a", "FamilyMart", -8.0, -10.0)]), None);
+    }
+
+    #[test]
+    fn not_a_sign_passed_earlier_in_the_step() {
+        let c = corner(vec![]);
+        let here = shop("a", "FamilyMart Dogenzaka", -10.0, -10.0);
+        // The same chain 120 m back along the step: the rider would stop there.
+        let back = shop("b", "FamilyMart Shibuya", 10.0, -120.0);
+        assert_eq!(landmark(&c, vec![here.clone(), back]), None);
+        // Another chain back there is fine.
+        let other = shop("b", "Lawson", 10.0, -120.0);
+        assert_eq!(landmark(&c, vec![here, other]).map(|l| l.0), Some("FamilyMart Dogenzaka".into()));
+    }
+
+    #[test]
+    fn a_sign_before_a_chain_and_the_turns_side_first() {
+        let c = corner(vec![]);
+        // A chain cafe nearer, a bank further: the bank, by its sign.
+        let cafe = feature("a", "Doutor", pt(-5.0, -5.0), json!({"category": "cafe", "chain": true, "quality": 2}));
+        let bank = feature("b", "Mizuho", pt(12.0, 12.0), json!({"category": "bank", "quality": 7}));
+        assert_eq!(landmark(&c, vec![cafe, bank]), Some(("Mizuho".into(), false, false)));
+        // Two signs: the one on the turn's side, before the junction.
+        let right = shop("a", "Lawson", 6.0, -6.0);
+        let left_after = shop("b", "Ministop", -12.0, 12.0);
+        let left_before = shop("c", "FamilyMart", -14.0, -14.0);
+        assert_eq!(
+            landmark(&c, vec![right.clone(), left_after.clone(), left_before]).map(|l| l.0),
+            Some("FamilyMart".into())
+        );
+        assert_eq!(landmark(&c, vec![right, left_after]).map(|l| l.0), Some("Ministop".into()));
+    }
+
+    #[test]
+    fn a_turn_inside_a_campus_has_no_landmark() {
+        let c = corner(vec![]);
+        let campus = json!({"type": "Feature", "properties": {"id": "u", "name": "State University", "category": "university", "quality": 8},
+            "geometry": {"type": "Polygon", "coordinates": [[pt(-100.0, -100.0), pt(100.0, -100.0), pt(100.0, 100.0), pt(-100.0, 100.0), pt(-100.0, -100.0)]]}});
+        assert_eq!(landmark(&c, vec![campus]), None);
+        // Its edge 21 m off the junction is a landmark, measured to the edge.
+        let beside = json!({"type": "Feature", "properties": {"id": "u", "name": "State University", "category": "university", "quality": 8},
+            "geometry": {"type": "Polygon", "coordinates": [[pt(-215.0, 15.0), pt(-15.0, 15.0), pt(-15.0, 215.0), pt(-215.0, 215.0), pt(-215.0, 15.0)]]}});
+        assert_eq!(landmark(&c, vec![beside]).map(|l| l.0), Some("State University".into()));
+    }
+
+    #[test]
+    fn signs_compared_as_a_rider_reads_them() {
+        let (places, _) = read(vec![
+            shop("a", "FamilyMart 渋谷店", 0.0, -10.0),
+            shop("b", "ファミリーマート 道玄坂店", 0.0, -20.0),
+            shop("c", "ファミリーマート 渋谷店", 0.0, -30.0),
+            feature("d", "Bank of Tokyo", pt(0.0, -40.0), json!({"category": "bank"})),
+            feature("e", "Bank of Kyoto", pt(0.0, -50.0), json!({"category": "bank"})),
+        ]);
+        let c: Vec<Cand> = places.iter().map(Cand::new).collect();
+        let by = |id: &str| c.iter().find(|x| x.p.id == id).unwrap();
+        assert!(by("b").same_sign(by("c")), "one chain, two branches");
+        assert!(!by("a").same_sign(by("b")), "another script is another sign");
+        assert!(!by("d").same_sign(by("e")), "names, not chains, must match");
+    }
+
+    #[test]
+    fn cues_are_read_strictly() {
+        let read = |v: Value| serde_json::from_value::<Vec<Cue>>(v);
+        assert_eq!(
+            Cues::of(&read(json!(["ordinal"])).unwrap()),
+            Cues {
+                ordinal: true,
+                landmark: false
+            }
+        );
+        assert_eq!(Cues::of(&read(json!(["landmark", "ordinal"])).unwrap()), Cues { ordinal: true, landmark: true });
+        assert!(read(json!(["junction"])).is_err());
+        assert!(refuse(true, Cues::of(&[Cue::Ordinal])).is_err());
+        assert!(refuse(true, Cues::NONE).is_ok() && refuse(false, Cues::of(&[Cue::Landmark])).is_ok());
+    }
+}

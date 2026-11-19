@@ -282,6 +282,7 @@ fn a_list_with_no_builtat_is_stamped_with_the_files_time() {
         interests: &[],
         exclude: &[],
         chains: false,
+        every: false,
         qualifies: &|_, _| true,
     };
     use sidewinder_server::place_source::PlaceSource;

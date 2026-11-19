@@ -2,9 +2,12 @@
 //! the places worth seeing it asks for, on each leg's map.
 
 use crate::admission::{queue_started, run_within_limits};
+use crate::cues::{Cue, Cues};
 use crate::gates::Capability;
-use crate::shape::{Leg, shape_legs_kept};
-use crate::{App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, clients, gates, pass_by, pass_places, profiles, read_body, street};
+use crate::shape::{Leg, shape_legs_cued};
+use crate::{
+    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, clients, cues, gates, pass_by, pass_places, profiles, read_body, street,
+};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -41,6 +44,9 @@ pub struct RouteBody {
     /// Places worth seeing, passed on the way (#136, `pass_places`).
     #[serde(default)]
     pub pass_places: Option<PassPlaces>,
+    /// What the turn steps say beside a direction (#41, `cues`).
+    #[serde(default)]
+    pub cues: Vec<Cue>,
     /// The street choice, resolved (`street::read`).
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
@@ -87,6 +93,8 @@ impl App {
             None => None,
         };
         pass_by::refuse_drive(&pass_bys, p.is_car())?;
+        let cues = Cues::of(&body.cues);
+        cues::refuse(p.is_car(), cues)?;
         // A pass-by point sent with a place (#136) is passed at its outline's
         // edge, where the places index has one.
         if let Some(source) = &self.place_source {
@@ -249,7 +257,7 @@ impl App {
                 route,
             })
             .collect();
-        let (mut out, _) = shape_legs_kept(&p, &legs, body.ramp_crossings, body.park_names, |out, kept| {
+        let (mut out, _, corners) = shape_legs_cued(&p, &legs, body.ramp_crossings, body.park_names, cues, |out, kept| {
             if !pass_bys.is_empty() {
                 out["passes"] = pass_by::answer(&pass_bys, &outcomes, &routes, kept);
             }
@@ -257,6 +265,8 @@ impl App {
                 out["passPlaces"] = outcome.answer(out, ask.within());
             }
         });
+        // Landmarks at the turns' corners (#41): one read of the places along the line.
+        let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
         out["meta"] = self.meta(started, Some(settled), &plan);
         if routes.iter().any(|r| r.cap_skipped) {
@@ -269,6 +279,9 @@ impl App {
             // in the one shape, is the map's already).
             out["meta"]["places"] = json!(outcome.snapshot.iter().collect::<Vec<_>>());
             sidewinder_core::credit::merge(out["attribution"].as_array_mut().expect("credits"), &outcome.credits);
+        }
+        if let Some(landmarks) = landmarks {
+            landmarks.answer(&mut out);
         }
         body.avoid.respond(
             &mut out,

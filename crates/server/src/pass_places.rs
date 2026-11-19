@@ -274,6 +274,11 @@ impl Fitter {
         ]
     }
 
+    /// Metres from `q` to the point, or to the outline's edge (0 inside it).
+    pub(crate) fn to(&self, q: [f64; 2]) -> f64 {
+        self.fit(q, q, f64::INFINITY).1
+    }
+
     /// Along the segment `a`-`b`, how far (0 to 1), metres off, and the
     /// side (positive: left), looking at nothing farther than `cap`.
     fn fit(&self, a: [f64; 2], b: [f64; 2], cap: f64) -> (f64, f64, f64) {
@@ -782,6 +787,7 @@ impl App {
             interests: &ask.interests,
             exclude: &ask.exclude,
             chains: ask.chains,
+            every: false,
             qualifies: &qualifies,
         };
         let along = match source.along(&line, &along) {

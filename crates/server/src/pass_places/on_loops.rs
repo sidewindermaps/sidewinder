@@ -228,6 +228,7 @@ impl App {
             interests: &ask.interests,
             exclude: &ask.exclude,
             chains: ask.chains,
+            every: false,
             qualifies: &qualifies,
         };
         let along = match source.along(&line, &along) {

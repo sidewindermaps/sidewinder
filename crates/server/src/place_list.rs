@@ -199,7 +199,9 @@ impl PlaceSource for PlaceList {
         }
         let excluded: HashSet<&str> = ask.exclude.iter().map(String::as_str).collect();
         let eligible = |p: &Place| {
-            let interested = if ask.interests.is_empty() {
+            let interested = if ask.every {
+                true
+            } else if ask.interests.is_empty() {
                 p.score.is_some() || !p.interests.is_empty()
             } else {
                 p.interests.iter().any(|i| wanted.contains(i.as_str()))
@@ -220,7 +222,7 @@ impl PlaceSource for PlaceList {
                 found: Ok(found(Vec::new())),
             }))
         };
-        if line.len() < 2 || ask.limit == 0 || (!ask.interests.is_empty() && wanted.is_empty()) {
+        if line.len() < 2 || ask.limit == 0 || (!ask.every && !ask.interests.is_empty() && wanted.is_empty()) {
             return none();
         }
 
@@ -569,6 +571,7 @@ mod tests {
             interests,
             exclude,
             chains: false,
+            every: false,
             qualifies,
         }
     }

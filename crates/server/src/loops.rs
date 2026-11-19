@@ -22,6 +22,9 @@ pub struct LoopBody {
     /// Places worth seeing, passed on the loop (#209, `pass_places::on_loops`).
     #[serde(default, rename = "passPlaces")]
     pub pass_places: Option<crate::PassPlaces>,
+    /// What the turn steps say beside a direction (#41, `cues`).
+    #[serde(default)]
+    pub cues: Vec<crate::Cue>,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -74,6 +77,8 @@ impl App {
             p.sides = sides;
         }
         let target = body.target()?;
+        let cues = crate::Cues::of(&body.cues);
+        crate::cues::refuse(p.is_car(), cues)?;
         // Places worth seeing (#209): checked before anything is searched.
         let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
         let maps = self.plan(&[start, start])?;
@@ -114,7 +119,9 @@ impl App {
                 Some((ask, found.outcome))
             }
         };
-        let mut out = shape(map.g, &m, std::slice::from_ref(&route), &map.crossings);
+        let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&route), &map.crossings, cues);
+        // Landmarks at the turns' corners (#41): one read of the places along the loop.
+        let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
         out["meta"] = self.meta(started, Some(settled), &maps);
         if let Some((ask, outcome)) = &passed_places {
@@ -122,6 +129,9 @@ impl App {
             // The places index consulted, and the credits of the places named.
             out["meta"]["places"] = json!(outcome.snapshot.iter().collect::<Vec<_>>());
             sidewinder_core::credit::merge(out["attribution"].as_array_mut().expect("credits"), &outcome.credits);
+        }
+        if let Some(landmarks) = landmarks {
+            landmarks.answer(&mut out);
         }
         body.avoid.respond(&mut out, &[(&resolved, Some(&route))], true);
         out["loop"] =

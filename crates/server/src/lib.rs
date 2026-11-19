@@ -55,7 +55,7 @@ mod shape;
 pub use admission::{Endpoint, QueueKind};
 pub use family::{Family, Mount};
 pub use map::{DEFAULT_REGION, Map, model_for_landmarks};
-pub use shape::{Leg, shape, shape_legs};
+pub use shape::{Leg, shape, shape_legs, shape_with_cues};
 
 // The endpoints, a family a module: each its request, checks, handler and answer.
 mod annotate;
@@ -82,8 +82,9 @@ pub use snap::SnapBody;
 pub use transit::{Transit, TransitBody};
 
 // What the endpoints share: the street choice, avoid areas, pass-by points,
-// places passed, the route answer's extras.
+// places passed, turn steps' cues, the route answer's extras.
 mod avoid;
+pub mod cues;
 mod parks;
 mod pass_by;
 mod pass_places;
@@ -94,6 +95,7 @@ mod ramps;
 pub mod street;
 mod walk_tuning;
 pub use avoid::Avoid;
+pub use cues::{Cue, Cues};
 pub use pass_by::{Waypoint, WaypointObject};
 pub use pass_places::PassPlaces;
 

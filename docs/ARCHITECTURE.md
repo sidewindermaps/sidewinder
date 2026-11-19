@@ -105,6 +105,7 @@ A search that starts at one end and fans out in every direction would visit most
 - **Snapping:** a point goes to the nearest stretch the rider can use, within 500 m: never a motorway, a trunk road or a tunnel, and never an island of under 200 usable stretches.
 - **Regions:** a server with several maps picks one per leg: the region whose own area holds the start and whose map has the end, or else the one holding the end with the start in its map (`build --region` and `--area` name a map's region and its own area).
 - **Turn instructions** follow GraphHopper's rules, ported (`instructions.rs`): its signs, when a junction needs an instruction, roundabouts with exits, U-turns. Unnamed sidewalks and crosswalks take the names of their streets, and crossing a divided road is one step.
+- **Turn cues**, asked for with `cues`: which opening a turn is on its side, counted from the junctions' arms where the count is sure (`core/src/cues.rs`), and the place at its corner, from one read of the place source along the route (`server/src/cues.rs`).
 - **What comes with a route:** the line with heights, steps, road classes and how busy each stretch is, bike facilities along it, and each busy crossing (with or without a light, and the crossed street's class, lanes and speed).
 
 ## Transit and bike share

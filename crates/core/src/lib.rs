@@ -7,6 +7,7 @@ pub mod cost;
 pub mod coverage;
 pub mod credit;
 pub mod crossings;
+pub mod cues;
 pub mod elevation_holes;
 pub mod env;
 pub mod geo;

@@ -6,6 +6,8 @@ What Sidewinder's server answers: one API, `/v1`, for any client. Since 1.0.0 (#
 
 **Versions.** The path is the API's version: `/v1` stays until a change would break a client that follows this page. The `version` in health and in every answer's `meta` is Sidewinder's own. It goes up whenever a change to Sidewinder alters answers on the same map (a model's costs, the rules it reads), so a cache keyed on `version` and the map's `builtAt` never serves a route Sidewinder would no longer give. Additions (a new field in an answer, a new optional field in a request, a new endpoint) don't change the path.
 
+1.6.0: **Turns onto ways with no name say which, and what's at the corner** (#41, design/unnamed-turns.md). A route, loop or sketch can ask for `cues`: a turn step then says which opening it is on its side (`ordinal`: "Take the 2nd left", "Take the 1st left after Wayne Avenue", "Take the next path on the right") and the place standing at its corner (`landmark`: "Turn left at FamilyMart"), each only where the engine is sure of it ([Cues](#cues-which-opening-and-whats-at-the-corner)). On random trips in Tokyo, Osaka, Seoul and Chicago, 53-58% of the bike turns onto unnamed ways get a count (30-60% of the walking ones), 6-16% a landmark by OpenStreetMap's places, 61-65% one or the other. Additions only: a request without `cues` answers as in 1.5.2, byte for byte but for `meta.ms` and `meta.version`. A place source of a binary built on the engine (`PlaceSource`) is asked for every place in its corridor with `AlongAsk::every`. No map rebuild.
+
 1.5.0: **Explore by bike stops zigzagging across street grids** (#217). Its turns were free, so every way across a grid cost the same and the route turned left and right a block at a time on the slightest difference in length. A turn now costs Explore 6 s (Direct's cost 5 s), and riding in busy traffic counts a little against it (0.8), since priced turns alone made a straight busy street the easy way; it still turns for a park, a path or a quiet street worth it. On bike trips in St. Louis, Kansas City, Chicago, Portland and Minneapolis, Explore makes 26-32% fewer turns and 41-47% fewer back-and-forth jogs, with as much or less of the way on busy streets, for 0.5-2 points less of it in parks (Chicago 3.7). Loops by bike, which default to Explore, turn a third less (45 loops in St. Louis and Kansas City: 4.3 turns a km to 2.9, parks 19% of the way to 17%). Explore now takes the `turns` preference (health's `takes` lists it). Answers change on the same map; no map rebuild: a map's Explore landmarks and hierarchy weights from before still bound the new model (a lower busy factor only makes busy riding dearer), so routes are the same as with its own, and long Explore trips search somewhat more until they're made again (the start-up line says `wander weaker`; its `estimate` is `shared`).
 
 1.1.1: **One credit shape** (#116, design/credits.md, M6). Every `attribution` item has `source` (a stable id: `osm`, `copernicus-dem`, a places source's slug such as `wikidata` or `meta`, `transit:<feed>`, `share:<system>`), `credit` and `licence`, then `url`, `licenceUrl`, `notice` and `updatedAt` where there are any, left out when not ([Every answer](#every-answer)). Places, transit, last departures, station boards and journeys gain `source`, and `licenceUrl` where the licence names one; a transit trip credits only the feeds of the options it returns (before, a feed ridden only by a journey it dropped could be credited); `/v1/places/along` with `detours` credits OpenStreetMap first, since the detours are routed on the map; a route with `passPlaces` lists a credit once when every field is equal, so OpenStreetMap's still shows once. Every other field is unchanged: routes, snaps, matrices, isochrones, loops, sketches, detours and annotations answer as in 1.1.0 byte for byte but for `meta.ms` and `meta.version`. Transit answers still carry only their feeds' credits, not OpenStreetMap's (below). No map rebuild.
@@ -181,7 +183,7 @@ A modifier for the other mode is refused when `true` (`stepFree` by bike, `newRi
 
 Every successful answer has, beside its own fields:
 
-- **`meta`**: `engine` (`"sidewinder"`), `version`, `ms` (left out where the answer is served from bytes kept ready: places tiles and categories), `work` (directions settled, every search's, where a search ran), `maps` (the road maps the answer used, each once, in the order first used: `{region, builtAt, osmAsOf}`), and on places answers and routes with `passPlaces`, `places` (the places snapshots consulted, always a list of `{region, builtAt}`; empty when none covers the trip). Transit and journeys add `transit` and `share`, diagnostic blocks. These are for logs and checks; cache by health's `version` and `maps[].builtAt` (below).
+- **`meta`**: `engine` (`"sidewinder"`), `version`, `ms` (left out where the answer is served from bytes kept ready: places tiles and categories), `work` (directions settled, every search's, where a search ran), `maps` (the road maps the answer used, each once, in the order first used: `{region, builtAt, osmAsOf}`), and on places answers, routes and loops with `passPlaces`, and route-shaped answers with `landmark` cues, `places` (the places snapshots consulted, always a list of `{region, builtAt}`; empty when none covers the trip), with `placesError` where a landmark's places couldn't be read ([Cues](#cues-which-opening-and-whats-at-the-corner)). Transit and journeys add `transit` and `share`, diagnostic blocks. These are for logs and checks; cache by health's `version` and `maps[].builtAt` (below).
 - **`attribution`**: the credits for what the answer carries, each once. Map answers carry OSM's, and route-shaped answers (route, loop, sketch) Copernicus DEM's too, for heights:
 
 ```json
@@ -199,7 +201,7 @@ Every successful answer has, beside its own fields:
 
   | Answers | `attribution` |
   |---|---|
-  | `route`, `loop`, `sketch` | OSM, Copernicus DEM; a route with `passPlaces` adds the credits of the places it names |
+  | `route`, `loop`, `sketch` | OSM, Copernicus DEM; a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
   | `snap`, `annotate`, `detours`, `matrix`, `isochrone` | OSM |
   | `/v1/journey` | OSM, Copernicus DEM, and the share systems of the returned options |
   | `/v1/transit`, `last-departure`, `/v1/transit/board` | The feeds of the options returned (of the lines shown, on a board). A transit trip with share bikes adds OSM, Copernicus DEM and the systems ridden. OpenStreetMap isn't added to plain transit answers yet: a client showing every transit credit as "Timetables" would show it there (design/credits.md, M7) |
@@ -420,6 +422,7 @@ as any field it doesn't take.
 | `parkNames` | Optional boolean, default `false`. Adds `parks` spans for bikes and walks. Absent or false leaves the answer unchanged. |
 | `rampCrossings` | Optional boolean, default `false`. On maps whose health has `carRoads: true`, add motorway and ramp crossings to `crossings` (below). No additions on older maps. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
+| `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. |
 
 **Islands of the map** (1.1.1, #99). Some pieces of the map join nothing else in OpenStreetMap's data: an airport terminal's walkways, a quarry's or a campus's roads behind a gap in the mapping. A point there snaps to the piece, as any point snaps to its nearest street, and a trip within the piece is planned within it. When a leg can't be joined and one of its ends is on such a piece (under 5,000 stretches, without the leg's other end), that end is moved to the nearest street off it within 500 m of the point asked for, and the leg is searched again. The route's line then starts (or ends) at the moved point, so a client can show the gap between the point asked for and the line's first (or last) coordinate. A stop the leg before already ended at isn't moved; nor is an end with no other street within 500 m, which answers `no_route` as before. Drives are unchanged. `/v1/snap` doesn't move points: it has no other end to judge by. `/v1/matrix`, `/v1/detours`, loops and isochrones don't either.
 
@@ -527,6 +530,8 @@ route in place, without proving that it meets the detour cap.
 | `passes` | Only when the request has a pass-by point: what became of each ([Pass-by points](#pass-by-points)). |
 | `passPlaces` | Only when the request has `passPlaces`: the places the route passes, and what it cost ([Passing places worth seeing](#passing-places-worth-seeing)). |
 | `liberties` | Scofflaw only: `{kind, from, to, distance, street}` for each stretch the route takes that a normal bike route wouldn't. `kind` is `wrong_way`, `footway`, `alley`, `private`, `pedestrian` or `stairs`; `from` and `to` are indexes into `geometry.coordinates`; `distance` is metres; `street` is the way's name, or the street an unnamed sidewalk runs beside, or `""`. Next stretches of the same kind and street are one entry. An empty list when there are none. |
+
+With `cues`, a turn step can carry `ordinal` and `landmark`, and its `text` says them where its way has no name ([Cues](#cues-which-opening-and-whats-at-the-corner)).
 
 With `parkNames: true`, park boundaries are intersected with the returned simplified
 line, not inferred from a step or a stretch's park flag. Boundary points are added
@@ -689,6 +694,77 @@ A polygon (or multipolygon) is the place's outline, as an index's: a route is me
 
 Rows are `/v1/places/along`'s, with `null` (or `[]`, or `false`) where a file has nothing: `catLabel`, `street`, `streetName`, `area`, `confidence` are null, `cats` and `facts` are `[]`, `heritage` is false, and `kind` and `cat` are the `category` (null without one). Nothing about routes or the API changes for a server without `--place-list`.
 
+A file serves `cues`' landmarks too: every place in it can be one, read by its `category` (the places index's ids: `convenience`, `police`, `bank`, `post_office`, `pharmacy`, `gas_station`, `supermarket`, `train_station`, `transit_station`, `school`, `university`, `place_of_worship`, `hospital`, `hotel`, `museum`, `town_hall`, `library`, `fire_station`, `department_store`, `shopping_mall`, `cinema`, `theater`; OpenStreetMap's own values for these, such as `fuel` and `townhall`, serve too), `chain` and `quality` ([Cues](#cues-which-opening-and-whats-at-the-corner)).
+
+### Cues: which opening, and what's at the corner
+
+Since 1.6.0 (#41). A turn onto a way with no name reads as a direction and a distance: the step is `{"maneuver": "left", "street": "", "text": "Turn left"}`, and a client says "Left in 200 m". Where corners come every 30 to 60 m, as in Tokyo's lanes or a North American alley grid, that isn't much to go on. With `cues`, a turn step can also say which opening it is on its side, and what stands at the corner:
+
+```json
+{"waypoints": [[139.7671, 35.6812], [139.7966, 35.6731]],
+ "mode": "bike", "profile": "safer",
+ "cues": ["ordinal", "landmark"]}
+```
+
+| Field | Means |
+|---|---|
+| `cues` | Optional list, default `[]`: `"ordinal"`, `"landmark"`, or both. Routes, loops and sketches take it, by bike and on foot; not drives. An unknown value is refused (400), as everywhere. |
+
+A left or a right (slight, plain or sharp) gains a field for each cue asked, only where the engine is sure of it:
+
+```json
+{"distance": 182.4, "duration": 41, "street": "", "roadClass": "residential", "traffic": "quiet",
+ "maneuver": "left", "text": "Take the 2nd left, at FamilyMart", "from": 40, "to": 47,
+ "ordinal": {"n": 2, "counts": "streets"},
+ "landmark": {"id": "0abcdefghjkm", "name": "FamilyMart", "cat": "convenience", "catLabel": "Convenience store",
+              "chain": true, "point": [139.70321, 35.66172], "distance": 9, "side": "left", "corner": "before"}}
+```
+
+| Field | Means |
+|---|---|
+| `ordinal.n` | The turn is the `n`th opening on its side, 1 to 3, counted from the previous step (or from `after`). |
+| `ordinal.counts` | What was counted: `streets` (streets, public alleys and service roads the traveller may go into), or `paths`, for a turn onto a path. |
+| `ordinal.after` | Only when the count starts at a named street crossed in the step rather than at the previous step: that street's name. `n` is then 1 or 2. |
+| `landmark.id`, `name`, `cat`, `catLabel`, `chain` | The place, as the places' rows give them (`null` where the source has nothing); the places index's `get` has the rest. |
+| `landmark.point` | The place's point. |
+| `landmark.distance` | Metres from the junction to the place (to its outline where the source has one), rounded. |
+| `landmark.side` | `left` or `right` of the street ridden in on. |
+| `landmark.corner` | `before` or `after` the junction, along the street ridden in on. |
+
+Where the way turned onto has no name (`street` is `""` and there's no `crosses`), `text` says the cue: "Take the next left", "Take the 2nd right", "Take the 1st left after Wayne Avenue", "Take the 2nd path on the right", "Turn left at FamilyMart", "Take the 2nd left, at FamilyMart". A turn onto a named street can carry them too (a client may want "the 3rd left, Elm Street"); its `text` keeps the name and doesn't change. `maneuver` still says how sharp the turn is: the count is of every opening on that side, slight or sharp. How a client words the cues is its own: the fields are the cue, `text` one English wording of it.
+
+**How the count is made.** Counted are the openings on the turn's side at the junctions passed since the previous step, plus the one turned into. An opening counts when it looks like a street from the saddle (a road of any class, a public alley or a service road; not a path, sidewalk, crosswalk, driveway or private road), the traveller may go into it (by bike, ride into it that way: a one-way against the rider isn't one to take, though a bike may be pushed there; on foot, any way a walker may use), and it's more than 17° off straight ahead (nearer is a fork, said by a keep). Two arms of one name within 20 m along the route are one street: a divided street's carriageways. A turn onto a path counts paths instead ("the 2nd path on the right"), by the same rules. The profile's dislikes don't matter: a rider sees the busy street they're kept off as plainly as a quiet one. The count is given only when it's sure:
+
+- at most the 3rd: past that, riders lose count;
+- no second opening of the counted kind on that side at the turn's own junction (a slight and a sharp left together);
+- the same number counting every opening seen, one-ways against the rider included: where a no-entry street sits between, a rider might count it or not;
+- not along a mapped sidewalk, crosswalk or path beside a street, anywhere in the step: there the side streets meet the street, not the route, and a count of the route's junctions can say "1st" for the 4th street.
+
+Where the count from the previous step fails, it starts at the last named street crossed in the step instead, at most the 2nd, by the same rules (`after`). Otherwise there's no `ordinal`.
+
+**How a landmark is picked.** From one read of the places along the route, within 25 m of its line: the places index, or a places file ([A places file](#a-places-file-serve---place-list)). A place is a corner's landmark when it's:
+
+- within 25 m of the junction, measured to its outline where it has one; never one the junction is inside (a park, a campus: it's on every side);
+- clear of the other corners: none within 40 m of it, among the previous step's junction, the corners passed since, and those straight on past the turn within 70 m (a corner is a junction of three or more streets, alleys, service roads or paths). In a grid of short blocks a shop near two corners marks neither;
+- not the sign of a place passed earlier in the step (the same name, or two branches of one chain: "at the 7-Eleven" would stop a rider a block early);
+- seen from the street, as best the data can say: a kind known by its sign or its building (a convenience store, the police, a bank, a post office, a pharmacy, a petrol station, a supermarket, a station, a school or university, a place of worship, a hospital, a hotel, a museum, a town hall, a library, a fire station, a department store or mall, a cinema or theatre), or any chain of a kind the source knows, whose sign is the same everywhere (the opposite of `passPlaces`, which leaves chains out by default; a chain of no known kind could be an office upstairs); never a car park, an ATM, a share dock or a charger; open; and of `quality` 2 or more where the source has quality.
+
+Of several, a kind with a sign before a chain, then the turn's side of the street before the other, then before the junction before after it, then the more prominent (where the source has `prominence`), then the nearer. When unsure there's none: a wrong corner is worse than no landmark. What the data can't say: whether a shop is on the ground floor, whether its sign faces the street, and whether it's still there; a landmark is as fresh as the places it came from.
+
+**The answer**, with `landmark` asked, has `meta.places` (the places snapshot read, `[{region, builtAt}]`; `[]` when the server has no places, none cover the trip's start, or the trip has no turn to look at) and the credits of the places named in `attribution`, each once. Where the places couldn't be read, `meta.placesError` says why (`busy`, past the places' deadline; `unavailable`, none loaded yet), and no step has a landmark: ask again for them. A server without places gives ordinals only; that's not an error.
+
+**Cost.** An ordinal reads the arms at the junctions the route passes, as the instructions already do: tens of microseconds a route. A landmark costs one read of the places along the route a request, and waits for the places like any along read: from a places file of a city's OpenStreetMap places, 0.3 to 1.2 ms a 1 to 10 km trip at the median, up to 9 ms in central Tokyo (local benchmarks, "Turn cues, built").
+
+**Caching.** A request without `cues` answers as before, byte for byte but for `meta.ms` and `meta.version`. An answer with `landmark` also depends on the places: key it by `meta.places[].builtAt` too, as for `passPlaces`.
+
+**Refusals**, beside the endpoint's own:
+
+| Status | Code | Message | When |
+|---|---|---|---|
+| 400 | `bad_request` | Cues are for trips by bike and on foot. | `cues` on a drive, unless it's empty |
+| 400 | `bad_request` | Couldn't read that request: ... | A cue other than `ordinal` and `landmark`, or `cues` not a list |
+
+
 ### Maneuvers
 
 A step's `maneuver`, one name for each kind of step:
@@ -805,6 +881,7 @@ street, turn and crossing preferences choose among nearby options.
 | `sketch` | 2–2000 points in `[lng, lat]` order. Extra coordinates are ignored, as for a route. Consecutive duplicates are fine. The sum of the straight distances between consecutive points must be at least 1 m and at most **150 km**, including any wobbles or bends. This caps the whole drawn line, not just the distance between its ends. |
 | `mode`, `profile`, `preferences`, `modifiers` | The street choice, by bike or on foot; Scofflaw isn't offered. A soft preference within the drawing's corridor: Safer favours quiet streets, Direct shorter connections. Access, one-way, barrier and turn restrictions still apply. |
 | `sides`, `avoid` | As for `/v1/route`. |
+| `cues` | Optional, as for `/v1/route` (1.6.0; [Cues](#cues-which-opening-and-whats-at-the-corner)). |
 
 The answer is **one `/v1/route` path**, with the same geometry, instructions,
 classes, infrastructure, crossings, walking areas when loaded, and `meta`.
@@ -1015,6 +1092,7 @@ another”. Explore (`explore`) is the default.
 | `seed` | Signed 64-bit integer, default 0. The same request and map give the same route; increment for another choice. A constrained street network may give similar choices. |
 | `sides`, `avoid` | As for `/v1/route`. |
 | `passPlaces` | Optional: pass a few places worth seeing, inside the loop's length (since 1.3.0; [Places on a loop](#places-on-a-loop), below). |
+| `cues` | Optional, as for `/v1/route` (1.6.0; [Cues](#cues-which-opening-and-whats-at-the-corner)). |
 
 The answer is exactly one `/v1/route` path, with `geometry.coordinates` starting and ending
 at the same snapped point, ordinary instructions, and one extra field:

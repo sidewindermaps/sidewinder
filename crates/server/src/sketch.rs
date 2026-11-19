@@ -16,6 +16,9 @@ pub struct SketchBody {
     pub sides: Option<bool>,
     #[serde(default)]
     pub avoid: Avoid,
+    /// What the turn steps say beside a direction (#41, `cues`).
+    #[serde(default)]
+    pub cues: Vec<crate::Cue>,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -40,6 +43,8 @@ impl App {
         if let Some(sides) = body.sides {
             p.sides = sides;
         }
+        let cues = crate::Cues::of(&body.cues);
+        crate::cues::refuse(p.is_car(), cues)?;
         let length: f64 = points.windows(2).map(|w| graph::haversine(w[0], w[1])).sum();
         if length > 150_000.0 {
             return Err(Problem::new(400, "too_far", "A sketch can be up to 150 km long."));
@@ -73,9 +78,14 @@ impl App {
         let fit = result
             .map_err(stopped)?
             .ok_or_else(|| Problem::new(422, "no_route", "Couldn't fit that drawing to streets. Try drawing closer to a street or path."))?;
-        let mut out = shape(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings);
+        let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings, cues);
+        // Landmarks at the turns' corners (#41): one read of the places along the line.
+        let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
         out["meta"] = self.meta(started, Some(fit.route.settled), &[map]);
+        if let Some(landmarks) = landmarks {
+            landmarks.answer(&mut out);
+        }
         body.avoid.respond(&mut out, &[(&resolved, Some(&fit.route))], true);
         out["sketch"] = json!({"meanOffset": (fit.offsets.mean * 10.0).round() / 10.0, "maxOffset": (fit.offsets.max * 10.0).round() / 10.0});
         Ok(out)

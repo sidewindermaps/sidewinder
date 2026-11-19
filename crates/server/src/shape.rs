@@ -3,9 +3,11 @@
 //! infrastructure, crossings and liberties told along it. `/v1/route` and
 //! every endpoint that answers with a route shape theirs here.
 
+use crate::cues::{Corner, Cues};
 use crate::{CrossingIndex, parks, ramps};
 use serde_json::{Value, json};
 use sidewinder_core::cost::{Metric, Params};
+use sidewinder_core::cues as turn_cues;
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::instructions::{self, CONTINUE_ON_STREET, FINISH, U_TURN_UNKNOWN};
 use sidewinder_core::kinds as tags;
@@ -195,6 +197,9 @@ struct Step {
     /// For a crosswalk: the street it crosses (a client's `crosses`).
     crosses: Option<String>,
     car: Option<instructions::CarStep>,
+    /// With `cues.ordinal`: which opening the turn is on its side, and the
+    /// name of the street it's counted from, if any.
+    ordinal: Option<(turn_cues::Ordinal, String)>,
 }
 
 /// A client's paths: steps on these get a street when they're a sidewalk.
@@ -260,8 +265,35 @@ fn class_name(w: &graph::WayInfo) -> &'static str {
 /// simplified as GraphHopper simplifies its own. Every index in the answer
 /// counts points on the simplified line.
 pub fn shape(g: &Graph, m: &Metric, legs: &[Route], crossings: &CrossingIndex) -> Value {
+    shape_cued(g, m, legs, crossings, Cues::NONE).0
+}
+
+/// A one-leg route's answer with its turn steps' `cues`, as `/v1/route`
+/// gives it, its landmarks read from `places` (none without): for tools
+/// and benches.
+pub fn shape_with_cues(
+    g: &Graph,
+    m: &Metric,
+    route: &Route,
+    crossings: &CrossingIndex,
+    cues: Cues,
+    places: Option<&dyn crate::place_source::PlaceSource>,
+) -> Value {
+    let (mut out, corners) = shape_cued(g, m, std::slice::from_ref(route), crossings, cues);
+    if cues.landmark
+        && let Some(source) = places
+    {
+        crate::cues::landmarks(source, &mut out, &corners).answer(&mut out);
+    }
+    out
+}
+
+/// As `shape`, with the turn steps' `cues`, and the corners a landmark can
+/// be picked for (`App::landmarks`).
+pub(crate) fn shape_cued(g: &Graph, m: &Metric, legs: &[Route], crossings: &CrossingIndex, cues: Cues) -> (Value, Vec<Corner>) {
     let legs: Vec<Leg> = legs.iter().map(|route| Leg { g, m, crossings, route }).collect();
-    shape_legs(&m.p, &legs)
+    let (out, _, corners) = shape_legs_cued(&m.p, &legs, false, false, cues, |_, _| {});
+    (out, corners)
 }
 
 /// The answer for a trip's legs under the parameters `p`, each leg routed on
@@ -275,6 +307,22 @@ pub fn shape_legs(p: &Params, legs: &[Leg]) -> Value {
 /// adds to the answer before park names insert their points, given the same
 /// points, so its indexes into `coords` are moved with every other's.
 pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, park_names: bool, add: impl FnOnce(&mut Value, &[usize])) -> (Value, Vec<usize>) {
+    let (out, kept, _) = shape_legs_cued(p, legs, ramp_crossings, park_names, Cues::NONE, add);
+    (out, kept)
+}
+
+/// As `shape_legs_kept`, with the turn steps' `cues`: an `ordinal` where
+/// one is sure (and the words for it where the street has no name), and,
+/// with `cues.landmark`, the corners a landmark can be picked for.
+pub(crate) fn shape_legs_cued(
+    p: &Params,
+    legs: &[Leg],
+    ramp_crossings: bool,
+    park_names: bool,
+    cues: Cues,
+    add: impl FnOnce(&mut Value, &[usize]),
+) -> (Value, Vec<usize>, Vec<Corner>) {
+    let mut corners: Vec<Corner> = Vec::new();
     let mut pts: Vec<[f64; 3]> = Vec::new();
     let mut steps: Vec<Step> = Vec::new();
     let mut instruction_points = Vec::new();
@@ -396,7 +444,8 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, pa
         if back && ins[0].sign == CONTINUE_ON_STREET {
             ins[0].sign = U_TURN_UNKNOWN;
         }
-        for ins in ins {
+        let turns = if cues.any() { turn_cues::turns(g, m, r, &ins) } else { Vec::new() };
+        for (i, ins) in ins.into_iter().enumerate() {
             instruction_points.extend(ins.via.iter().map(|&i| i + offset));
             if ins.sign == FINISH && li + 1 < legs.len() {
                 // A stop on the way, as GraphHopper marks it.
@@ -412,6 +461,7 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, pa
                     to: ins.from + offset,
                     crosses: None,
                     car: None,
+                    ordinal: None,
                 });
                 continue;
             }
@@ -430,18 +480,37 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, pa
                 Some((metres, seconds)) => (metres, seconds, offset - 1),
                 None => (0.0, 0.0, ins.from + offset),
             };
+            // Cues (#41): a turn's ordinal, and its words where its way has no name.
+            let mut text = ins.text();
+            let mut ordinal = None;
+            if let Some(turn) = turns.get(i).and_then(Option::as_ref) {
+                let unnamed = ins.name.is_empty() && crosses.is_none();
+                ordinal = cues
+                    .ordinal
+                    .then(|| turn_cues::ordinal(turn))
+                    .flatten()
+                    .map(|o| (o, o.after.map_or(String::new(), |n| g.name(n).to_string())));
+                let plain = text.clone();
+                if unnamed && let Some((o, after)) = &ordinal {
+                    text = turn_cues::text(ins.sign, &plain, Some(o), after, None).unwrap_or(text);
+                }
+                if cues.landmark {
+                    corners.push(Corner::of(steps.len(), ins.sign, plain, unnamed, ordinal.clone(), turn));
+                }
+            }
             steps.push(Step {
                 distance: ins.distance + extra_m,
                 time: ins.time + extra_s,
                 road_class,
                 traffic: dominant(&lv, &cum, ins.from, ins.to).unwrap_or_else(|| "quiet".into()),
                 sign: ins.sign,
-                text: ins.text(),
+                text,
                 from,
                 to: ins.to + offset,
                 street: ins.name.clone(),
                 crosses,
                 car: ins.car.clone(),
+                ordinal,
             });
         }
         distance += r.distance;
@@ -609,6 +678,12 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, pa
             if let Some(c) = &s.crosses {
                 v["crosses"] = json!(c);
             }
+            if let Some((o, after)) = &s.ordinal {
+                v["ordinal"] = json!({"n": o.n, "counts": o.counts.name()});
+                if o.after.is_some() {
+                    v["ordinal"]["after"] = json!(after);
+                }
+            }
             v
         }).collect::<Vec<_>>(),
         "classes": classes.iter().map(|(a, b, (rc, lv, rough))| {
@@ -676,7 +751,7 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, pa
             .collect();
         parks::annotate(&mut out, &maps);
     }
-    (out, kept)
+    (out, kept, corners)
 }
 
 #[cfg(test)]
