@@ -1231,6 +1231,66 @@ fn liberty_ranges_merge_across_stops_and_keep_simplified_indexes() {
 }
 
 #[test]
+fn junction_start_on_crosswalk_meeting_path_does_not_cross_the_street() {
+    use sidewinder_core::{
+        cost::{Metric, Params},
+        graph,
+        kinds::RoadClass,
+        route,
+        search::Search,
+    };
+    // Crosswalk (edge 0, ~11 m) meets a short unnamed path (edge 1, ~33 m < 60 m)
+    // at junction 1. Starting (or ending) at junction 1 snapped onto edge 0 leaves
+    // edge 0 as a zero-length head (or tail) piece that isn't told in the steps.
+    let mut n = support::Network::new(&[[0, 0], [1000, 0], [1000, 3000]]);
+    {
+        let s = n.edge(0, 1);
+        s.way.road_class = RoadClass::Footway as u8;
+        s.way.flags2 = graph::W2_CROSSING;
+        s.way.flags3 = graph::W3_FOOTWAY;
+    }
+    {
+        let s = n.edge(1, 2);
+        s.way.road_class = RoadClass::Footway as u8;
+        s.way.flags3 = graph::W3_FOOTWAY;
+    }
+    let mut g = n.build();
+    g.str_offsets = &[0, 0, 5];
+    g.str_bytes = b"Grand";
+    g.path_names = Box::leak(Box::new([graph::PathName {
+        edge: 0,
+        beside: 0,
+        beside_dm: 0,
+        crosses: 1,
+    }]));
+    let m = Metric::lazy(&g, Params::builtin("gh-foot", None).unwrap());
+    let crossings = sidewinder_core::crossings::Index::new(&g);
+
+    // Start at junction 1 on the crosswalk's end, walk north along the short path.
+    let (src, dst) = (support::at(&g, 0, 1.0), support::at(&g, 1, 1.0));
+    let f = Search::new(&g).route(&g, &m, &src, &dst).unwrap();
+    let r = route::assemble(&g, &m, &f, &src, &dst);
+    assert!(r.pieces.len() == 2 && r.pieces[0].len < 0.01, "expected empty head piece at junction start");
+    let answer = sidewinder_server::shape(&g, &m, &[r], &crossings);
+    let first = &answer["steps"][0];
+    assert!(
+        first.get("crosses").is_none(),
+        "junction start onto path must not inherit crosswalk's crosses: {first}"
+    );
+
+    // Reverse: walk south along the short path and end at junction 1 on the crosswalk's end.
+    let f = Search::new(&g).route(&g, &m, &dst, &src).unwrap();
+    let r = route::assemble(&g, &m, &f, &dst, &src);
+    assert!(r.pieces.len() == 2 && r.pieces[1].len < 0.01, "expected empty tail piece at junction end");
+    let answer = sidewinder_server::shape(&g, &m, &[r], &crossings);
+    let first = &answer["steps"][0];
+    assert!(
+        first.get("crosses").is_none(),
+        "junction end meeting crosswalk must not inherit crosswalk's crosses: {first}"
+    );
+}
+
+#[test]
 #[ignore = "needs SIDEWINDER_OLD_GRAPH and SIDEWINDER_NEW_GRAPH, including their areas files"]
 fn missouri_rebuild_preserves_ordinary_api_answers() {
     let load = |key| {

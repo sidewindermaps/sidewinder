@@ -21,7 +21,8 @@ use crate::{App, Problem};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sidewinder_core::cues::{self, Ordinal};
-use sidewinder_core::geo::{haversine, longitude_delta};
+use sidewinder_core::geo::{haversine, longitude_delta, wrap_longitude};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What a request asks its turn steps to say.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,12 +255,36 @@ impl<'a> Cand<'a> {
 
     /// Whether a rider would take the two for one sign.
     fn same_sign(&self, o: &Cand) -> bool {
-        let (a, b) = (&self.sign, &o.sign);
-        if a.is_empty() || b.is_empty() {
-            return false;
+        same_sign(&self.sign, self.chain, &o.sign, o.chain)
+    }
+}
+
+/// Whether a rider would take two folded names for one sign.
+fn same_sign(a: &str, a_chain: bool, b: &str, b_chain: bool) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    a.starts_with(b) || b.starts_with(a) || (a_chain && b_chain && shared >= SAME_SIGN_CHARS)
+}
+
+/// A place along a step, as a sign a rider passes (used when the route read's
+/// per-5 m cap could have dropped a same-sign place earlier in the step).
+struct Passed<'a> {
+    id: &'a str,
+    at: f64,
+    chain: bool,
+    sign: String,
+}
+
+impl<'a> Passed<'a> {
+    fn of(p: &'a Passable, offset: f64) -> Passed<'a> {
+        Passed {
+            id: &p.id,
+            at: offset + p.row["at"].as_f64().unwrap_or(0.0),
+            chain: p.row["chain"].as_bool() == Some(true),
+            sign: fold(&p.name),
         }
-        let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-        a.starts_with(b.as_str()) || b.starts_with(a.as_str()) || (self.chain && o.chain && shared >= SAME_SIGN_CHARS)
     }
 }
 
@@ -282,8 +307,9 @@ fn placed(at: [f64; 2], heading: f64, p: [f64; 2]) -> (bool, bool) {
 
 /// The landmark at a corner, if one is sure. `junction_at` and `start_at`
 /// are metres along the line read at the turn's junction and at the step's
-/// start (the previous step's junction).
-fn pick(c: &Corner, cands: &[Cand], junction_at: f64, start_at: f64) -> Option<Picked> {
+/// start (the previous step's junction). `extra`, when given, holds every
+/// sign along the step without the per-5 m route read cap.
+fn pick(c: &Corner, cands: &[Cand], extra: Option<&[Passed]>, junction_at: f64, start_at: f64) -> Option<Picked> {
     let mut best: Option<(Picked, (u8, u8, f64, f64))> = None;
     for (i, cand) in cands.iter().enumerate() {
         let Some(tier) = cand.tier else { continue };
@@ -302,7 +328,12 @@ fn pick(c: &Corner, cands: &[Cand], junction_at: f64, start_at: f64) -> Option<P
         let repeated = cands
             .iter()
             .enumerate()
-            .any(|(j, o)| j != i && o.at >= start_at - NEAR_M && o.at < junction_at - NEAR_M && cand.same_sign(o));
+            .any(|(j, o)| j != i && o.at >= start_at - NEAR_M && o.at < junction_at - NEAR_M && cand.same_sign(o))
+            || extra.is_some_and(|passed| {
+                passed.iter().any(|o| {
+                    o.id != cand.p.id && o.at >= start_at - NEAR_M && o.at < junction_at - NEAR_M && same_sign(&cand.sign, cand.chain, &o.sign, o.chain)
+                })
+            });
         if repeated {
             continue;
         }
@@ -379,6 +410,36 @@ impl App {
     }
 }
 
+/// The route's line along the step ending at `cur` (starting at `prev`),
+/// extending `NEAR_M + 1` m behind `prev` so places within `NEAR_M` before
+/// the step's start still project onto it, with the route distance at its
+/// first point.
+fn step_slice(line: &[[f64; 2]], cum: &[f64], prev: usize, cur: usize) -> Option<(Vec<[f64; 2]>, f64)> {
+    if cur <= prev || cur >= line.len() {
+        return None;
+    }
+    let want = (cum[prev] - (NEAR_M + 1.0)).max(0.0);
+    let mut lo = prev;
+    while lo > 0 && cum[lo] > want {
+        lo -= 1;
+    }
+    let mut out = Vec::with_capacity(cur - lo + 1);
+    let base = if cum[lo] < want {
+        let seg = cum[lo + 1] - cum[lo];
+        let t = if seg > 0.0 { ((want - cum[lo]) / seg).clamp(0.0, 1.0) } else { 0.0 };
+        let (a, b) = (line[lo], line[lo + 1]);
+        let start = [wrap_longitude(a[0] + longitude_delta(a[0], b[0]) * t), a[1] + (b[1] - a[1]) * t];
+        let d = haversine(start, b);
+        out.push(start);
+        out.extend_from_slice(&line[lo + 1..=cur]);
+        cum[lo + 1] - d
+    } else {
+        out.extend_from_slice(&line[lo..=cur]);
+        cum[lo]
+    };
+    Some((out, base))
+}
+
 /// `App::landmarks` from any places source.
 pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Corner]) -> Landmarks {
     let mut done = Landmarks::default();
@@ -396,10 +457,15 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
     }
     let cum = cumulative(&line);
     let length = cum[cum.len() - 1];
-    let qualifies = |_: Option<f64>, quality: Option<f64>| quality.is_none_or(|q| q >= MIN_QUALITY);
+    let seen = AtomicUsize::new(0);
+    let qualifies = |_: Option<f64>, quality: Option<f64>| {
+        seen.fetch_add(1, Ordering::Relaxed);
+        quality.is_none_or(|q| q >= MIN_QUALITY)
+    };
+    let limit = ((length / READ_EVERY_M) as usize).clamp(MIN_READ, MAX_READ);
     let ask = AlongAsk {
         corridor: NEAR_M,
-        limit: ((length / READ_EVERY_M) as usize).clamp(MIN_READ, MAX_READ),
+        limit,
         interests: &[],
         exclude: &[],
         only: None,
@@ -423,15 +489,45 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
             return done;
         }
     };
+    let capped = found.places.len() >= limit || seen.load(Ordering::Relaxed) >= limit;
     let cands: Vec<Cand> = found.places.iter().map(Cand::new).collect();
-    let at_step = |out: &Value, i: usize| {
-        let from = out["steps"][i]["from"].as_u64().unwrap_or(0) as usize;
-        cum[from.min(cum.len() - 1)]
-    };
+    let step_idx = |out: &Value, i: usize| (out["steps"][i]["from"].as_u64().unwrap_or(0) as usize).min(cum.len() - 1);
+    let step_qualifies = |_: Option<f64>, quality: Option<f64>| quality.is_none_or(|q| q >= MIN_QUALITY);
     let mut sources = 0u64;
     for c in corners {
-        let start_at = if c.step > 0 { at_step(out, c.step - 1) } else { 0.0 };
-        let Some(p) = pick(c, &cands, at_step(out, c.step), start_at) else { continue };
+        let prev_idx = if c.step > 0 { step_idx(out, c.step - 1) } else { 0 };
+        let cur_idx = step_idx(out, c.step);
+        let (start_at, junction_at) = (if c.step > 0 { cum[prev_idx] } else { 0.0 }, cum[cur_idx]);
+        let Some(mut p) = pick(c, &cands, None, junction_at, start_at) else {
+            continue;
+        };
+        if capped && let Some((step_line, base)) = step_slice(&line, &cum, prev_idx, cur_idx) {
+            let step_ask = AlongAsk {
+                limit: MAX_READ,
+                qualifies: &step_qualifies,
+                ..ask
+            };
+            match source.along(&step_line, &step_ask) {
+                Ok(Some(a)) => match a.found {
+                    Ok(step_found) => {
+                        let passed: Vec<Passed> = step_found.places.iter().map(|pl| Passed::of(pl, base)).collect();
+                        let Some(verified) = pick(c, &cands, Some(&passed), junction_at, start_at) else {
+                            continue;
+                        };
+                        p = verified;
+                    }
+                    Err(code) => {
+                        done.error = Some(code);
+                        continue;
+                    }
+                },
+                Ok(None) => {}
+                Err(code) => {
+                    done.error = Some(code);
+                    continue;
+                }
+            }
+        }
         let cand = &cands[p.i];
         let row = &cand.p.row;
         let step = &mut out["steps"][c.step];
@@ -526,7 +622,7 @@ mod tests {
     fn landmark(c: &Corner, features: Vec<Value>) -> Option<(String, bool, bool)> {
         let (places, _) = read(features);
         let cands: Vec<Cand> = places.iter().map(Cand::new).collect();
-        pick(c, &cands, 200.0, 0.0).map(|p| (cands[p.i].p.name.clone(), p.left, p.before))
+        pick(c, &cands, None, 200.0, 0.0).map(|p| (cands[p.i].p.name.clone(), p.left, p.before))
     }
 
     fn shop(id: &str, name: &str, x: f64, y: f64) -> Value {
@@ -585,6 +681,86 @@ mod tests {
         // Another chain back there is fine.
         let other = shop("b", "Lawson", 10.0, -120.0);
         assert_eq!(landmark(&c, vec![here, other]).map(|l| l.0), Some("FamilyMart Dogenzaka".into()));
+    }
+
+    #[test]
+    fn repeated_sign_still_refuses_landmark_when_read_cap_is_hit() {
+        // 800 m route: 600 m north step to (0, 0), then 200 m west.
+        // At 1 place per 5 m, the route read cap is 160 places (160 five-metre bins).
+        let line = [pt(0.0, -600.0), pt(0.0, 0.0), pt(-200.0, 0.0)];
+        let run = |features: Vec<Value>| -> Value {
+            let fc = json!({"type": "FeatureCollection", "features": features});
+            let list = PlaceList::parse(&fc.to_string(), "2026-11-19T00:00:00Z").unwrap();
+            let mut out = json!({
+                "geometry": {"type": "LineString", "coordinates": line.map(|p| [p[0], p[1], 0.0])},
+                "steps": [
+                    {"from": 0, "to": 1, "text": "Continue"},
+                    {"from": 1, "to": 2, "text": "Turn left"},
+                ],
+                "meta": {},
+                "attribution": [],
+            });
+            landmarks(&list, &mut out, &[corner(vec![])]);
+            out
+        };
+        // Fill 159 of the 160 five-metre bins with higher-quality cafes (not landmarks),
+        // leaving bin 118 (at in [590, 595), y in [-10, -5)) open for the corner shop so the
+        // first read keeps it while dropping the lower-quality shop sharing bin 96 (y = -117.5).
+        let mut crowd: Vec<Value> = Vec::new();
+        for b in 0..120 {
+            if b == 118 {
+                continue;
+            }
+            let y = -600.0 + (b as f64 + 0.5) * 5.0;
+            // East side near the junction stays closer to the north leg than to the west leg.
+            let x = if y > -20.0 { 10.0 } else { -10.0 };
+            crowd.push(feature(
+                &format!("c-{b}"),
+                &format!("Cafe {b}"),
+                pt(x, y),
+                json!({"category": "cafe", "quality": 8}),
+            ));
+        }
+        for b in 0..40 {
+            let x = -(b as f64 + 0.5) * 5.0;
+            crowd.push(feature(
+                &format!("w-{b}"),
+                &format!("West Cafe {b}"),
+                pt(x, 10.0),
+                json!({"category": "cafe", "quality": 8}),
+            ));
+        }
+        // Closer to the north leg (7.5 m) than to the west leg (8.5 m), so it lands in bin 118.
+        let here = shop("here", "FamilyMart Dogenzaka", -7.5, -8.5);
+        // Same-sign shop earlier in the step on the same side, sharing bin 96 with Cafe 96:
+        // dropped by the per-5 m route cap, yet must still refuse the corner landmark.
+        let mut repeated = crowd.clone();
+        repeated.push(here.clone());
+        repeated.push(shop("earlier", "FamilyMart Shibuya", -10.0, -117.5));
+        let out = run(repeated);
+        assert!(
+            out["steps"][1].get("landmark").is_none(),
+            "earlier same-sign shop dropped by cap must refuse landmark: {}",
+            out["steps"][1]
+        );
+
+        // Another sign in that same crowded bin does not refuse the corner landmark.
+        let mut distinct = crowd.clone();
+        distinct.push(here);
+        distinct.push(shop("earlier", "Lawson", -10.0, -117.5));
+        let out = run(distinct);
+        assert_eq!(out["steps"][1]["landmark"]["name"], json!("FamilyMart Dogenzaka"));
+
+        // A corner shop dropped by the per-5 m route cap is not newly named by the refusal check.
+        let mut dropped_corner = crowd;
+        dropped_corner.push(feature("c-118", "Cafe 118", pt(-7.5, -8.5), json!({"category": "cafe", "quality": 8})));
+        dropped_corner.push(shop("corner-dropped", "Lawson", -7.5, -8.5));
+        let out = run(dropped_corner);
+        assert!(
+            out["steps"][1].get("landmark").is_none(),
+            "dropped corner shop must not be newly named: {}",
+            out["steps"][1]
+        );
     }
 
     #[test]

@@ -215,9 +215,15 @@ const SIDEWALK_SHARE: f64 = 0.6;
 /// An unnamed path step's street, or the street it crosses, by a client's
 /// sidewalks.py rules, from the stretches under it (Graph::path_name).
 fn path_street(g: &Graph, r: &Route, from: usize, to: usize, length: f64) -> (u32, u32) {
+    let Some((first, last)) = route::told_ends(r) else {
+        return (0, 0);
+    };
+    let head = usize::from(!std::ptr::eq(first, &r.pieces[0]));
+    let tail = usize::from(!std::ptr::eq(last, &r.pieces[r.pieces.len() - 1]));
     let mut by_name: HashMap<u32, f64> = HashMap::new();
     let mut crosses = 0;
-    for (k, p) in r.pieces.iter().enumerate() {
+    for k in head..r.pieces.len() - tail {
+        let p = &r.pieces[k];
         let (a, b) = (r.piece_first[k], r.piece_first[k] + p.pts.len().saturating_sub(1));
         if b <= from || a >= to {
             continue;
