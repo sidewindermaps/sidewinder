@@ -305,9 +305,9 @@ impl PlaceSource for PlaceList {
             .collect();
         cands.sort_by_key(|c| c.n);
 
-        // When `only` is set, or every candidate fits within `limit`, return
-        // them all; otherwise spread them across `limit` equal bins.
-        let mut chosen: Vec<Cand> = if ask.only.is_some() || cands.len() <= ask.limit {
+        // When `only` is set, return every matching id in the corridor whatever
+        // the usual `limit`; otherwise spread them across `limit` equal bins.
+        let mut chosen: Vec<Cand> = if ask.only.is_some() {
             cands
         } else {
             let bin_len = total / ask.limit as f64;
