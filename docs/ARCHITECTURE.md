@@ -138,6 +138,7 @@ A search that starts at one end and fans out in every direction would visit most
 | `route.rs` | `POST /v1/route`, with `pass_by.rs` (pass-by points), `pass_places.rs` (places passed), `ramps.rs` and `parks.rs` (the answer's extras) |
 | `snap.rs`, `loops.rs`, `sketch.rs`, `detours.rs`, `matrix.rs`, `annotate.rs`, `isochrone.rs`, `health.rs` | One endpoint each: its request, checks, handler and answer |
 | `family.rs`, `place_source.rs`, `place_list.rs` | Endpoint families; `PlaceSource`, what a route reads of places; `PlaceList`, the engine's own place source, a GeoJSON file |
+| `trip_end.rs` | Where a trip in a mode ends near a point (`App::trip_end`): the point a route would stop at, with a street preferred within its reach (a geocoder's address on its own street, not the alley behind); on the family surface |
 | `transit/`, `journey/` | The transit endpoints (trips, boards, sources, last departure) and journeys (share alone, or with transit) |
 | `share.rs`, `clients.rs`, `usage.rs`, `customizer.rs` | What the server holds beside its maps: share docks, client keys and plans, usage counts, the customizer |
 

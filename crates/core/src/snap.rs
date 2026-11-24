@@ -430,6 +430,23 @@ impl Snapper {
         Some(snapped)
     }
 
+    /// Where a trip to `p` ends when some stretches are preferred: the
+    /// nearest stretch `prefer` keeps within `prefer_m` metres (a street by
+    /// its name, say), under the ordinary endpoint rules, when routing's own
+    /// snap (`snap` within `SNAP_M`) keeps that point where it is; else the
+    /// ordinary snap within `max_m`. The flag says whether the preferred
+    /// stretch was taken. A route sent to the point ends there, unmoved.
+    pub fn snap_preferring(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, prefer_m: f64, prefer: &dyn Fn(u32) -> bool) -> Option<(Snap, bool)> {
+        if let Some(s) = self.snap_filtered(g, m, p, prefer_m.min(max_m), prefer)
+            && self
+                .snap(g, m, s.point, crate::plan::SNAP_M)
+                .is_some_and(|routed| haversine(routed.point, s.point) <= 0.01)
+        {
+            return Some((s, true));
+        }
+        self.snap(g, m, p, max_m).map(|s| (s, false))
+    }
+
     /// A leg's ends moved off the islands they're shut in (#99), when its
     /// search found no way through: an end whose piece of the map (the
     /// stretches `search` can use, either way, joined at junctions it can

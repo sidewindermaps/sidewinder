@@ -71,6 +71,7 @@ mod route;
 mod sketch;
 mod snap;
 pub mod transit;
+pub mod trip_end;
 pub use annotate::AnnotateBody;
 pub use detours::DetoursBody;
 pub use isochrone::IsochroneBody;
@@ -488,11 +489,7 @@ impl App {
             }
         }
         if !used.is_empty() {
-            out["maps"] = json!(
-                used.iter()
-                    .map(|m| json!({"region": m.region, "builtAt": m.built_at, "osmAsOf": m.osm_as_of}))
-                    .collect::<Vec<_>>()
-            );
+            out["maps"] = json!(used.iter().map(|m| m.stamp()).collect::<Vec<_>>());
         }
         out
     }

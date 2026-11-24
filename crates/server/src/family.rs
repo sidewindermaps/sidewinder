@@ -102,6 +102,26 @@ pub fn log_line(endpoint: &str, street: &sidewinder_core::preferences::Resolved,
 pub use crate::health::{Blocks, Place};
 pub use crate::usage::Label;
 
+// Where a trip ends: a mode's snap with a street preferred.
+pub use crate::trip_end::{PREFERRED_STREET_M, Prefer, TripEnd};
+
+/// A mode's built-in street choice, as a route takes it when the request
+/// names only the mode (`walk`, `bike` or `car`), with the server's walking
+/// tuning: what `App::trip_end` is asked with for a mode alone.
+pub fn mode_choice(app: &App, mode: &str) -> Result<sidewinder_core::preferences::Resolved, Problem> {
+    let mut v = serde_json::Map::new();
+    v.insert("mode".into(), Value::String(mode.into()));
+    crate::street::choice(&mut v, crate::street::Endpoint::Route, app.walk_params())
+}
+
+/// Whether `grant` may drive: the capability a car request uses, or the
+/// response refusing it (`There's no car mode.`), as the engine's own
+/// endpoints say it.
+#[allow(clippy::result_large_err)]
+pub fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Response> {
+    crate::gates::driving(app, grant)
+}
+
 // What a route reads of places.
 pub use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource};
 

@@ -261,3 +261,34 @@ fn map_kinds_select_parallel_ways_and_accept_tracks_as_either_kind() {
         assert_eq!(g.way_of(snapped.edge * 2).rc(), RoadClass::Track);
     }
 }
+
+#[test]
+fn a_preferred_stretch_wins_within_its_reach_and_stays_put_for_routing() {
+    // A street and, nearer the point, a path beside it: a trip to an
+    // address on the street ends on the street when it's preferred.
+    let count = MIN_NETWORK_EDGES;
+    let mut nodes: Vec<_> = (0..=count as i32).map(|x| [x * 1000, 0]).collect();
+    nodes.extend((0..=count as i32).map(|x| [x * 1000, 800]));
+    let mut n = Network::new(&nodes);
+    for i in 0..count {
+        n.edge(i, i + 1);
+        n.edge(count + 1 + i, count + 2 + i).way.road_class = RoadClass::Cycleway as u8;
+    }
+    n.edge(0, count + 1);
+    let g = n.build();
+    let snapper = Snapper::new(&g);
+    let m = Metric::lazy(&g, plain());
+    let point = [0.00505, 0.0001];
+    let street = |e: u32| g.way_of(e * 2).rc() != RoadClass::Cycleway;
+    let (s, preferred) = snapper.snap_preferring(&g, &m, point, 500.0, 150.0, &street).unwrap();
+    assert!(preferred && street(s.edge));
+    let routed = snapper.snap(&g, &m, s.point, sidewinder_core::plan::SNAP_M).unwrap();
+    assert!(graph::haversine(routed.point, s.point) < 0.001);
+    // Out of the preference's reach: the ordinary snap, the nearer path.
+    let (s, preferred) = snapper.snap_preferring(&g, &m, point, 500.0, 5.0, &street).unwrap();
+    assert!(!preferred && !street(s.edge));
+    // Nothing preferred anywhere: the ordinary snap.
+    let (s, preferred) = snapper.snap_preferring(&g, &m, point, 500.0, 150.0, &|_| false).unwrap();
+    assert!(!preferred && !street(s.edge));
+    assert!(snapper.snap_preferring(&g, &m, [1.0, 1.0], 500.0, 150.0, &street).is_none());
+}

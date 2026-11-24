@@ -328,6 +328,12 @@ impl Map {
         self
     }
 
+    /// The map as an answer's `meta.maps` lists it: its region, when it was
+    /// built and when its OpenStreetMap data is from.
+    pub fn stamp(&self) -> Value {
+        serde_json::json!({"region": self.region, "builtAt": self.built_at, "osmAsOf": self.osm_as_of})
+    }
+
     pub fn region(&self) -> &str {
         &self.region
     }
