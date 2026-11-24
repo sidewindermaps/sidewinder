@@ -503,6 +503,86 @@ async fn cancelled_requests_keep_the_client_slot_until_blocking_work_exits() {
     assert!(!c.answers.contains_key("200"), "a disconnected request has no answer");
 }
 
+/// A route's stops being looked up hold its queue place and its key's lease
+/// when its client goes away, and give both back when the lookup ends; a
+/// request that stays gets its place back for its search.
+#[tokio::test]
+async fn a_cancelled_lookup_keeps_its_queue_place_and_client_slot_until_it_exits() {
+    use crate::refs::{LookedUp, Lookup, RefSource};
+    use std::sync::mpsc::{Receiver, Sender};
+    struct Slow {
+        started: std::sync::Mutex<Sender<()>>,
+        release: std::sync::Mutex<Receiver<()>>,
+    }
+    impl RefSource for Slow {
+        fn uses(&self, _id: &str) -> Option<crate::gates::Capability> {
+            None
+        }
+        fn look_up(&self, ids: &[&str]) -> Result<LookedUp, Problem> {
+            self.started.lock().unwrap().send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(LookedUp {
+                found: ids.iter().map(|_| Lookup::Unknown).collect(),
+                meta: Default::default(),
+                credits: Vec::new(),
+            })
+        }
+    }
+    let t = Temp::new();
+    let mut s = store();
+    let p = s.plans.get_mut("standard").unwrap();
+    (p.concurrent, p.requests_per_second, p.burst) = (Some(1), None, None);
+    let (started, has_started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let app = Arc::into_inner(app(&t, &s)).unwrap().with_ref_source(Arc::new(Slow {
+        started: started.into(),
+        release: released.into(),
+    }));
+    let app = Arc::new(app);
+    let router = router(app.clone());
+    let queue = app.admission.queue(crate::admission::ROUTING).clone();
+    let whole = queue.available_permits();
+    let body = r#"{"waypoints":[[-90.2432,38.6036],{"ref":"x"}]}"#;
+    let wait = |rx: std::sync::mpsc::Receiver<()>| async move {
+        tokio::task::spawn_blocking(move || {
+            rx.recv().unwrap();
+            rx
+        })
+        .await
+        .unwrap()
+    };
+    let asking = {
+        let router = router.clone();
+        tokio::spawn(async move { request(&router, "route", "second-secret", body).await })
+    };
+    let has_started = wait(has_started).await;
+    asking.abort();
+    let _ = asking.await;
+    // The client has gone; the lookup runs on, its place and its slot held.
+    assert_eq!(queue.available_permits(), whole - 1);
+    assert_eq!(request(&router, "route", "second-secret", "{}").await.status(), 429);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.usage.active() != 0 || queue.available_permits() != whole {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // One that stays: answered, and its place given back.
+    let asking = {
+        let router = router.clone();
+        tokio::spawn(async move { request(&router, "route", "second-secret", body).await })
+    };
+    let _ = wait(has_started).await;
+    assert_eq!(queue.available_permits(), whole - 1);
+    release.send(()).unwrap();
+    let response = asking.await.unwrap();
+    assert_eq!(response.status(), 422);
+    assert_eq!(value(response).await["code"], "unknown_ref");
+    assert_eq!((app.usage.active(), queue.available_permits()), (0, whole));
+}
+
 #[test]
 fn late_work_is_charged_to_arrival_day_and_failed_flush_retries() {
     let t = Temp::new();

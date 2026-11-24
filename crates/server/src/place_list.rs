@@ -6,6 +6,7 @@
 //! measure (`sidewinder_core::outline`), null where the file has nothing.
 
 use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource};
+use crate::refs::{LookedUp, Lookup, Named, RefSource};
 use serde_json::{Map, Value, json};
 use sidewinder_core::credit;
 use sidewinder_core::geo::haversine;
@@ -353,6 +354,41 @@ impl PlaceSource for PlaceList {
     fn outline(&self, _near: [f64; 2], id: &str) -> Option<([f64; 2], Polygons)> {
         let p = &self.places[*self.by_id.get(id)?];
         Some((p.point, p.outline.clone()?))
+    }
+}
+
+/// A stop's `ref` as a place's id in the file: a trip to it ends at the
+/// nearest way the trip can use (the file names no street), and the answer
+/// says which file it read and credits it.
+impl RefSource for PlaceList {
+    fn uses(&self, _id: &str) -> Option<crate::gates::Capability> {
+        None
+    }
+
+    fn look_up(&self, ids: &[&str]) -> Result<LookedUp, crate::Problem> {
+        let found: Vec<Lookup> = ids
+            .iter()
+            .map(|id| match self.by_id.get(*id) {
+                None => Lookup::Unknown,
+                Some(&n) => {
+                    let p = &self.places[n];
+                    Lookup::Found(Named {
+                        kind: "place".into(),
+                        name: p.name.clone(),
+                        label: p.name.clone(),
+                        point: p.point,
+                        street: None,
+                    })
+                }
+            })
+            .collect();
+        let mut meta = Map::new();
+        meta.insert("places".into(), json!([self.stamp]));
+        Ok(LookedUp {
+            found,
+            meta,
+            credits: self.credits.clone(),
+        })
     }
 }
 

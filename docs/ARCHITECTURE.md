@@ -84,6 +84,8 @@ Every OpenStreetMap tag read, with its default and its limits, is in TAGS.md. Wa
 
 **Passing places worth seeing:** `passPlaces` on a route plans it as asked, takes the places along it from the server's place source, prices the best few each with a pass-by search past it, picks the set worth most for its time within a budget, and plans past them as pass-by points (`crates/server/src/pass_places.rs`). On a loop, the places come from around its start, a heading's set is the best few near the triangle a loop on that heading starts from, the seed picks the set, and the loop is planned on its heading with the places as pass-by points on its legs, keeping the loop's own length (`pass_places/on_loops.rs`, `core::loops::plan_past`). The place source is an interface (`PlaceSource`); the engine's own is a GeoJSON file (`serve --place-list`, [API.md](API.md), "A places file").
 
+**Stops given by ref:** a route's stop may be `{"ref": id}`. The handler asks the server's ref source (`RefSource`, `crates/server/src/refs.rs`) what the id names (its point, its street, a label), checks the source's gate with the request's others, and makes the stop the point where a trip to it ends under the route's own model, on the leg's map (`Map::trip_end`, its street preferred); the route then plans points as ever, and the answer's `refs` says where each resolved. The engine reads no ids itself: its own source is the places file, and a geocoder built on the engine adds its own.
+
 ### Long trips: the hierarchy and landmarks
 
 A search that starts at one end and fans out in every direction would visit most of a continent before it reached a city 500 km away. What keeps it narrow is an estimate of the cost still to go from each junction: the more truthful the estimate, the straighter the search runs down the route. The straight line is a weak estimate in a big metro (it doesn't know where the rivers and the motorways are), so two better ones are built from the map. The **hierarchy** is the one long trips use; **landmarks** are the earlier one and the fallback.
@@ -123,7 +125,7 @@ A search that starts at one end and fans out in every direction would visit most
 - **Privacy:** the log has a line a request with the mode and profile, the point count, how it ended and the time, never a point.
 - **The version** in every answer goes up whenever a change alters answers on the same map, so a client can cache by it and each map's `builtAt`.
 
-**Extending it.** A binary built on the engine adds to the server rather than forking it: more endpoint families mount through `family.rs` and share admission, errors and health; another admission (tiers, monthly limits, feature gates) implements the `Keys` trait; another place source implements `PlaceSource`; and the command's subcommands are a library to flatten beside its own.
+**Extending it.** A binary built on the engine adds to the server rather than forking it: more endpoint families mount through `family.rs` and share admission, errors and health; another admission (tiers, monthly limits, feature gates) implements the `Keys` trait; another place source implements `PlaceSource`, and a source of stops' refs `RefSource`; and the command's subcommands are a library to flatten beside its own.
 
 ### Server crate layout
 
@@ -138,7 +140,8 @@ A search that starts at one end and fans out in every direction would visit most
 | `route.rs` | `POST /v1/route`, with `pass_by.rs` (pass-by points), `pass_places.rs` (places passed), `ramps.rs` and `parks.rs` (the answer's extras) |
 | `snap.rs`, `loops.rs`, `sketch.rs`, `detours.rs`, `matrix.rs`, `annotate.rs`, `isochrone.rs`, `health.rs` | One endpoint each: its request, checks, handler and answer |
 | `family.rs`, `place_source.rs`, `place_list.rs` | Endpoint families; `PlaceSource`, what a route reads of places; `PlaceList`, the engine's own place source, a GeoJSON file |
-| `trip_end.rs` | Where a trip in a mode ends near a point (`App::trip_end`): the point a route would stop at, with a street preferred within its reach (a geocoder's address on its own street, not the alley behind); on the family surface |
+| `trip_end.rs` | Where a trip in a mode ends near a point (`App::trip_end`): the point a route would stop at, with a street preferred within its reach (a geocoder's address on its own street, not the alley behind); on the family surface. `Map::trip_end` takes a leg's map |
+| `refs.rs` | Stops given by `ref` on a route: `RefSource`, where an id is looked up (on the family surface; `PlaceList` is one), and the handler's step that makes each the point its trip ends at |
 | `transit/`, `journey/` | The transit endpoints (trips, boards, sources, last departure) and journeys (share alone, or with transit) |
 | `share.rs`, `clients.rs`, `usage.rs`, `customizer.rs` | What the server holds beside its maps: share docks, client keys and plans, usage counts, the customizer |
 

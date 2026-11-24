@@ -322,6 +322,66 @@ fn seam_app(gap: i32, reverse: bool) -> (App, Vec<[f64; 2]>) {
         vec![[-90.015, 38.001], [-90.0, 38.001], [-89.985, 38.001 + gap as f64 * 1e-7]],
     )
 }
+/// A stop given by ref ends on the map of the leg that arrives at it (the
+/// first stop, of the leg that leaves it), not on the map that owns it.
+#[test]
+fn a_ref_near_a_seam_ends_on_its_leg_s_map() {
+    use crate::refs::{LookedUp, Lookup, Named, RefSource};
+    struct Corner;
+    impl RefSource for Corner {
+        fn uses(&self, _id: &str) -> Option<crate::gates::Capability> {
+            None
+        }
+        fn look_up(&self, ids: &[&str]) -> Result<LookedUp, Problem> {
+            let found = ids
+                .iter()
+                .map(|_| {
+                    Lookup::Found(Named {
+                        kind: "address".into(),
+                        name: "Corner".into(),
+                        label: "Corner".into(),
+                        // Nearer east's street, 16.7 m north of west's.
+                        point: [-90.0, 38.0011],
+                        street: None,
+                    })
+                })
+                .collect();
+            Ok(LookedUp {
+                found,
+                meta: Default::default(),
+                credits: Vec::new(),
+            })
+        }
+    }
+    let (app, points) = seam_app(1500, false);
+    let app = app.with_ref_source(Arc::new(Corner));
+    let at = |p: [f64; 2]| crate::Waypoint::Point(p.to_vec());
+    let corner = || crate::Waypoint::Ref("corner".into());
+    let (west, east) = (38.001, 38.00115);
+    for (mut waypoints, i, want) in [
+        (vec![at(points[0]), corner()], 1, west),
+        (vec![corner(), at(points[2])], 0, east),
+        (vec![at(points[0]), corner(), at(points[2])], 1, west),
+        (vec![at(points[2]), corner()], 1, east),
+    ] {
+        let p = Params::builtin("safer", None).unwrap();
+        app.resolve_refs(&mut waypoints, &p).unwrap();
+        let end = waypoints[i].coords();
+        assert!((end[1] - want).abs() < 1e-6, "{end:?}, not {want}");
+        // And a route through it goes, ending there.
+        let body = json!({"waypoints": waypoints.iter().map(|w| w.coords().to_vec()).collect::<Vec<_>>(), "profile": "safer"});
+        let r = app.route(&crate::street::read(body).unwrap()).unwrap();
+        assert!(
+            r["geometry"]["coordinates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| (c[1].as_f64().unwrap() - want).abs() < 1.1e-5),
+            "{r}"
+        );
+    }
+}
+
 #[test]
 fn distinct_maps_keep_transfer_geometry_distance_and_local_edge_identity() {
     for reverse in [false, true] {

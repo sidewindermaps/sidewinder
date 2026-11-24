@@ -148,7 +148,9 @@ pub fn app(args: &Args) -> Result<App> {
     app = app.with_share(args.share.clone())?;
     app = app.with_customizer(&customizer)?;
     if let Some(list) = places {
-        app = app.with_place_source(Arc::new(list));
+        // Its places are passed (`passPlaces`, `place`) and routed to (`ref`).
+        let list = Arc::new(list);
+        app = app.with_place_source(list.clone()).with_ref_source(list);
     }
     Ok(app)
 }

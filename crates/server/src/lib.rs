@@ -93,6 +93,7 @@ pub mod paths;
 pub mod place_list;
 pub mod place_source;
 mod ramps;
+pub mod refs;
 pub mod street;
 mod walk_tuning;
 pub use avoid::Avoid;
@@ -233,6 +234,9 @@ pub struct App {
     /// Where a route's places come from (`passPlaces`, a pass-by point's
     /// `place`): the places index, or none.
     place_source: Option<Arc<dyn place_source::PlaceSource>>,
+    /// Where a stop's `ref` is looked up (a geocoder, a places file), or
+    /// none: a ref is then refused.
+    ref_source: Option<Arc<dyn refs::RefSource>>,
     share: Option<share::Share>,
     /// On-demand customization (#87, milestone 6): None unless a region's
     /// customizer is on.
@@ -265,6 +269,7 @@ impl App {
             transit: false,
             families: Vec::new(),
             place_source: None,
+            ref_source: None,
             share: None,
             customizer: None,
         }

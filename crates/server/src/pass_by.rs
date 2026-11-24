@@ -13,7 +13,7 @@
 use crate::{Map, Problem, point};
 use serde::Deserialize;
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
-use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use sidewinder_core::cost::Metric;
 use sidewinder_core::pass::{Pass, Passes};
@@ -67,10 +67,14 @@ pub(crate) struct Work {
 pub(crate) const UNREACHABLE: &str = "unreachable";
 pub(crate) const TOO_COSTLY: &str = "too_costly";
 
-/// A waypoint as sent: `[lng, lat]`, or an object.
+/// A waypoint as sent: `[lng, lat]`, or an object: a stop or a pass-by
+/// point at a point, or a stop given by its `ref` (`crate::refs`).
 pub enum Waypoint {
     Point(Vec<f64>),
     Object(WaypointObject),
+    /// `{"ref": id}`: a stop where a trip to what the id names ends, until
+    /// the handler resolves it to that point (`App::resolve_refs`).
+    Ref(String),
 }
 
 /// A waypoint object: a stop (`pass` false or missing) or a pass-by point.
@@ -95,6 +99,7 @@ impl Waypoint {
         match self {
             Waypoint::Point(p) => p,
             Waypoint::Object(o) => &o.point,
+            Waypoint::Ref(_) => &[],
         }
     }
 }
@@ -112,7 +117,13 @@ impl<'de> Deserialize<'de> for Waypoint {
                 Vec::<f64>::deserialize(SeqAccessDeserializer::new(seq)).map(Waypoint::Point)
             }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Waypoint, A::Error> {
-                WaypointObject::deserialize(MapAccessDeserializer::new(map)).map(Waypoint::Object)
+                // An object without `ref` is read as it always was, errors
+                // and all; one with it is a stop given by its ref alone.
+                let o = serde_json::Map::<String, Value>::deserialize(MapAccessDeserializer::new(map))?;
+                if o.contains_key("ref") {
+                    return crate::refs::read(&o).map(Waypoint::Ref).map_err(A::Error::custom);
+                }
+                WaypointObject::deserialize(Value::Object(o)).map(Waypoint::Object).map_err(A::Error::custom)
             }
         }
         d.deserialize_any(Either)
@@ -136,17 +147,27 @@ pub(crate) struct PassBy {
     pub outline: Option<Arc<crate::pass_places::Outline>>,
 }
 
+/// Whether a request has a route's number of points.
+pub(crate) fn sized(points: usize, max_points: usize) -> Result<(), Problem> {
+    if points < 2 {
+        return Err(Problem::bad("A route needs a start and a finish."));
+    }
+    if points > max_points {
+        return Err(Problem::bad(format!("Routing works with up to {max_points} points at a time.")));
+    }
+    Ok(())
+}
+
 /// A request's waypoints read: its stops' points, which make the legs, and
 /// its pass-by points. Every point is read before anything else is checked,
 /// and a request of stops alone is checked as it always was.
 pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<(Vec<[f64; 2]>, Vec<PassBy>), Problem> {
+    // A stop given by ref is a point by now, wherever refs are looked up.
+    if waypoints.iter().any(|w| matches!(w, Waypoint::Ref(_))) {
+        return Err(crate::refs::no_source());
+    }
     let points = waypoints.iter().map(|w| point(w.coords())).collect::<Result<Vec<_>, _>>()?;
-    if points.len() < 2 {
-        return Err(Problem::bad("A route needs a start and a finish."));
-    }
-    if points.len() > max_points {
-        return Err(Problem::bad(format!("Routing works with up to {max_points} points at a time.")));
-    }
+    sized(points.len(), max_points)?;
     let mut stops = Vec::with_capacity(points.len());
     let mut passes = Vec::new();
     for (i, (w, &p)) in waypoints.iter().zip(&points).enumerate() {

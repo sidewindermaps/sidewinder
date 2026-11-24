@@ -430,6 +430,24 @@ pub fn take_admitted() -> Option<OwnedSemaphorePermit> {
     ADMITTED.try_with(|a| a.permit.lock().unwrap_or_else(|e| e.into_inner()).take()).ok().flatten()
 }
 
+/// A handler's work before its search (a route's stops looked up), off the
+/// async threads: it holds the request's place in its queue and its lease
+/// on its key's limits until it exits, whether or not the client has gone,
+/// as a search holds its permit. The place is then the request's again, for
+/// its search to give back. None when the work panicked.
+pub(crate) async fn before_search<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let place = take_admitted();
+    let metered = METERED.try_with(Clone::clone).ok();
+    let (place, out) = tokio::task::spawn_blocking(move || {
+        let _metered = metered;
+        (place, f())
+    })
+    .await
+    .ok()?;
+    let _ = ADMITTED.try_with(|a| *a.permit.lock().unwrap_or_else(|e| e.into_inner()) = place);
+    Some(out)
+}
+
 /// A metered request's ticket, its lease on its key's limits, and what it
 /// holds beside the server's pools, until its blocking work exits.
 #[doc(hidden)]

@@ -125,6 +125,9 @@ pub fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Response>
 // What a route reads of places.
 pub use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource};
 
+// Where a stop given by `ref` is looked up.
+pub use crate::refs::{LookedUp, Lookup, MAX_REF_CHARS, Named, RefSource, StreetTest};
+
 /// A set of endpoints with their own state.
 pub trait Family: Any + Send + Sync {
     /// Its queues and endpoints, registered once, before the router is built.

@@ -1,12 +1,13 @@
 //! `POST /v1/route`: a trip through its stops, past its pass-by points and
 //! the places worth seeing it asks for, on each leg's map.
 
-use crate::admission::{queue_started, run_within_limits};
+use crate::admission::{before_search, queue_started, run_within_limits};
 use crate::cues::{Cue, Cues};
 use crate::gates::Capability;
 use crate::shape::{Leg, shape_legs_cued};
 use crate::{
-    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, clients, cues, gates, pass_by, pass_places, profiles, read_body, street,
+    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, clients, cues, gates, pass_by, pass_places, profiles, read_body, refs,
+    street,
 };
 use axum::Json;
 use axum::extract::State;
@@ -320,6 +321,45 @@ pub(crate) async fn route_handler(
     if body.pass_places.is_some() {
         uses.push(Capability::PASS_PLACES);
     }
+    // Stops given by ref (`refs`): what the ids need of the plan checked
+    // first, so a key that can't look them up never does; then each made
+    // the point its trip ends at, under the route's own model, before the
+    // long-leg gate measures the legs.
+    let refs = if refs::asked(&body.waypoints).next().is_some() {
+        let what = street::log_line("route", &street, body.waypoints.len());
+        let more = match app.ref_uses(&body.waypoints) {
+            Ok(more) => more,
+            Err(p) => return refs::refused(&what, p),
+        };
+        for c in more {
+            if !uses.contains(&c) {
+                uses.push(c);
+            }
+        }
+        if let Err(r) = gates::check(&app, &grant, &uses) {
+            return r;
+        }
+        let mut p = street.params.clone();
+        if let Some(sides) = body.sides {
+            p.sides = sides;
+        }
+        let looking = app.clone();
+        let resolved = before_search(move || {
+            let refs = looking.resolve_refs(&mut body.waypoints, &p);
+            (body, refs)
+        })
+        .await;
+        match resolved {
+            Some((read, Ok(refs))) => {
+                body = read;
+                Some(refs)
+            }
+            Some((_, Err(p))) => return refs::refused(&what, p),
+            None => return refs::refused(&what, refs::fault()),
+        }
+    } else {
+        None
+    };
     let stops: Vec<[f64; 2]> = body
         .waypoints
         .iter()
@@ -335,7 +375,12 @@ pub(crate) async fn route_handler(
     body.customize = access == clients::Access::Internal;
     let what = street::log_line("route", &street, body.waypoints.len());
     run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
-        app.route_for_client(&body, control, car).map(|out| street::with_profile(app, out, &street))
+        app.route_for_client(&body, control, car).map(|mut out| {
+            if let Some(refs) = &refs {
+                refs.answer(&mut out);
+            }
+            street::with_profile(app, out, &street)
+        })
     })
     .await
 }

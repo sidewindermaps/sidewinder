@@ -55,6 +55,8 @@ What Sidewinder's server answers: one API, `/v1`, for any client. Since 1.0.0 (#
 | 422 | `disconnected_maps` | Consecutive legs snap more than 50 m apart on different maps |
 | 422 | `search_exhausted` | A search ran out of work: a route's search reached 8 million settled directions, or a leg's searches 64 million, or a request's shared allowance ran out (matrix, detours, isochrone, sketch, annotate, a loop's legs). A route's message says why for a rider: "That's too far to plan by bike." |
 | 422 | `no_transit`, `no_share` | Nothing runs then, or no share bike for that trip |
+| 422 | `unknown_ref` | A route's stop given by `ref` names nothing the server knows, or something that has gone ([Stops given by ref](#stops-given-by-ref)) |
+| 422 | `no_trip_end` | A route's stop given by `ref` names an area or a postcode, not somewhere a trip ends |
 | 429 | `rate_limited` | A plan limit, or a pool an admission extension adds, is full; `Retry-After` is always present |
 | 429 | `monthly_limit` | The key's plan has used this month's requests; `Retry-After` is the seconds until 00:00 UTC on the 1st. Don't retry before then |
 | 503 | `busy` | The server is full: twice the worker count is already uploading, parsing or waiting, or no worker came free within 5 s |
@@ -420,7 +422,7 @@ as any field it doesn't take.
 
 | Field | Means |
 |---|---|
-| `waypoints` | 2 to 30 points, `[lng, lat]`; anything after the first two numbers is ignored. There's no limit on how far apart they are: a leg too long to search answers 422 `search_exhausted`. A waypoint can also be an object, a stop or a pass-by point ([Pass-by points](#pass-by-points)). |
+| `waypoints` | 2 to 30 points, `[lng, lat]`; anything after the first two numbers is ignored. There's no limit on how far apart they are: a leg too long to search answers 422 `search_exhausted`. A waypoint can also be an object, a stop or a pass-by point ([Pass-by points](#pass-by-points)), or a stop given by an id, `{"ref": id}` ([Stops given by ref](#stops-given-by-ref)). |
 | `mode`, `profile`, `preferences`, `modifiers` | The street choice ([above](#the-street-choice)). Walks have Sidewinder's map areas built in. |
 | `sides`, `avoid` | Walking sides and heads-ups (above). |
 | `parkNames` | Optional boolean, default `false`. Adds `parks` spans for bikes and walks. Absent or false leaves the answer unchanged. |
@@ -574,6 +576,54 @@ Ferry boarding says "Take the ferry <name>" (or "Take the ferry" when unnamed), 
 
 Since 0.22.4, a run of short unnamed footways through a tagged crosswalk and its islands can read as one step: `"Cross Avenida Paseo de la Reforma"`. Its `street` and `crosses` name the road crossed, and its distance, time and coordinate interval cover all merged pieces, including short approaches and island links. Each original instruction and map stretch must be under 40 m, the whole run at most 120 m, and the crossing must identify one named road. Long footways, conflicting road names and backward legs are not combined. The instruction after the last crosswalk stays separate. The maneuver describes the net direction from the approach (`continue` straight across, otherwise the corresponding turn); no new maneuver is added. Former step boundaries remain geometry anchors, so merging steps does not change `geometry.coordinates`, crossings, route distance or time. Single crosswalks keep the existing wording unless merged.
 
+### Stops given by ref
+
+Since 2026-11-23 (#237). A stop (the start, the end or one between) can be given by an id instead of a point: `{"ref": id}`. The route then starts or stops where a trip to what the id names ends, in the route's own mode and profile (custom preferences, modifiers and `sides` included): on its own street where the server knows it, so a route to a house ends in front of it, not in the alley behind, on the cross street at a corner lot or on its driveway, though any of those may be nearer. A client that let someone pick a result can route to it without carrying its point.
+
+```json
+{"waypoints": [[-90.2432, 38.6036], {"ref": "statue-off-the-way"}], "mode": "walk"}
+```
+
+What an id can name depends on the server: its **ref source**. On a server run on the engine alone it's the places file, if there is one (`serve --place-list`: a feature's `id`; [A places file](#a-places-file-serve---place-list)). A binary built on the engine can add its own (`RefSource`): a geocoder's addresses, streets and places, say. A server with no ref source refuses a ref: 400, "This server can't look up a stop's ref: send the stop's point."
+
+| Field | Means |
+|---|---|
+| `ref` | An id of 1 to 128 characters, as the server's ref source gave it. |
+| `pass` | Optional, and only `false`: a ref is a stop, never a pass-by point (those take `place`, [Pass-by points](#pass-by-points)). |
+
+**Where it ends.** The nearest stretch of its street within 150 m that the mode can start or end on (as `/v1/route` places its points: never a motorway; by bike or on foot never a trunk road or a tunnel; never a small island), its street told as the source reads names (an unnamed path counts as the street it runs beside, so on foot it's often the sidewalk); with no street named, or none of it within 150 m, the nearest way the mode can use, as a point there would. The point is one the route's own snap keeps, on the map of the leg that arrives at it (the first stop's, of the leg that leaves it), so the route ends exactly there (unless its end is moved off an island of the map, as any point's is: then the line shows where it went). A request's refs are looked up together, before anything is planned, and not at all when it has too few or too many points.
+
+**The answer** gains `refs`, one entry per stop given by ref, in waypoint order:
+
+```json
+"refs": [{"waypoint": 1, "ref": "statue-off-the-way", "type": "place", "name": "Statue Off The Way", "label": "Statue Off The Way",
+          "point": [-90.25291, 38.60585],
+          "access": {"point": [-90.25291024391134, 38.605848431138874], "street": null, "distance": 0.2}}]
+```
+
+| Field | Means |
+|---|---|
+| `waypoint`, `ref` | The stop's index in the request's `waypoints`, and its ref. |
+| `type`, `name`, `label` | What it is (`address`, `street`, `place`, as the source says), its own line ("4100 Manchester Ave"), and one line to show ("4100 Manchester Ave, St. Louis, MO 63110"): a client can say "to 4100 Manchester Ave". |
+| `point` | Where it is, `[lng, lat]`. |
+| `access` | Where the route starts or stops for it: `point`, on the road map; `street`, the street that's on as the map names it (null when unnamed); `distance`, metres from `point`, to a tenth. |
+
+`meta` lists what the source read beside the maps (a places file's `meta.places`; another source's snapshots and versions under their own names, each once), and `attribution` adds the source's credits, each once. A cache key for such a route takes every `builtAt` and version in `meta`, not only the maps': a new index can resolve an id differently. Steps, `passes`, `passPlaces` and the rest describe the route as for a point: a stop given by ref still gets its "Waypoint" step. `meta.ms` counts the lookups.
+
+**Refused**, each before any search:
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `bad_request` | A ref that isn't 1 to 128 characters ("ref is an id of 1 to 128 characters."), one sent with a `point` or any other field ("a stop given by ref takes nothing else: send its point or its ref, not both."), with `pass: true`, a server with no ref source, or an id the source can't read (its words) |
+| 403 | `not_in_plan` | The source says the id needs a feature the key's plan leaves out, checked with the request's other gates before anything is looked up |
+| 422 | `unknown_ref` | Nothing has that id ("There's nothing with waypoint 1's ref: look it up again."), or what it named has gone ("What waypoint 1's ref named has gone: look it up again.") |
+| 422 | `no_trip_end` | It names an area or a postcode, whose point is a centre: "Waypoint 1's ref is a postcode, not somewhere a trip ends: send a point in it." |
+| 422 | `not_near` | Nothing the trip can use within 500 m of it: "What waypoint 1's ref names isn't near a street or path this trip can use." |
+| 422 | `off_map` | Off every map, or a drive on a map without driving, as for a point there |
+| 503 | `busy`, `unavailable` | The source couldn't answer in time, or has nothing loaded |
+
+A drive's refs are checked like its points: a key that can't drive is refused before any lookup. Without `ref`, a request answers byte for byte as it did, errors included. Not yet on `/v1/loop`, `/v1/matrix`, `/v1/isochrone` or `/v1/journey`: their points are points.
+
 ### Passing places worth seeing
 
 Since 1.1.0 (#136, design/pass-places.md). With `passPlaces`, a route goes a little out of its way to pass a few places worth seeing, chosen by the engine from the places index, and says which:
@@ -669,7 +719,7 @@ No places index, no qualifying place and nothing that fits are not errors.
 
 ### A places file (`serve --place-list`)
 
-A server run on the engine alone has no places index. `serve --place-list FILE` gives it places of its own, for `passPlaces` and a pass-by point's `place`, from a GeoJSON FeatureCollection. It's read once at start into memory (restart to change it), and a server takes one source of places: the cloud binary's `--places` and `--place-list` together refuse to start. A bad file refuses to start too, naming the file, the feature (its place in the list, and its `id` once read) and the problem: `feature 7 (id "oak-park"): score is a number from 0 to 10`. The places endpoints (search, get, along, tiles) aren't served from a file; only routes read it.
+A server run on the engine alone has no places index. `serve --place-list FILE` gives it places of its own, for `passPlaces` and a pass-by point's `place`, from a GeoJSON FeatureCollection. It's read once at start into memory (restart to change it), and a server takes one source of places: the cloud binary's `--places` and `--place-list` together refuse to start. A bad file refuses to start too, naming the file, the feature (its place in the list, and its `id` once read) and the problem: `feature 7 (id "oak-park"): score is a number from 0 to 10`. The places endpoints (search, get, along, tiles) aren't served from a file; only routes read it. A route can stop at a file's place by its id, `{"ref": id}` ([Stops given by ref](#stops-given-by-ref)): at the nearest way the trip can use (the file names no street), with `meta.places` and the file's credits.
 
 ```json
 {"type": "FeatureCollection",

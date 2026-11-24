@@ -59,7 +59,16 @@ impl App {
     /// (within `SNAP_M`). None off every map, with nothing usable near, or
     /// by car on a map without driving.
     pub fn trip_end(&self, params: &Params, p: [f64; 2], prefer: Option<&Prefer>) -> Option<TripEnd<'_>> {
-        let map = self.plan(&[p]).ok()?.into_iter().next()?;
+        self.plan(&[p]).ok()?.into_iter().next()?.trip_end(params, p, prefer)
+    }
+}
+
+impl Map {
+    /// `App::trip_end` on this map: the one a route's leg to or from `p`
+    /// is planned on, which near a seam between regions may not be the one
+    /// that owns `p`.
+    pub fn trip_end(&self, params: &Params, p: [f64; 2], prefer: Option<&Prefer>) -> Option<TripEnd<'_>> {
+        let map = self;
         if params.is_car() && map.g.car_ways.is_empty() {
             return None;
         }
