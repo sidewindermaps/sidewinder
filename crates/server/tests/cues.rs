@@ -192,7 +192,7 @@ fn landmarks_from_a_places_file() {
         .enumerate()
         .map(|(i, (name, at))| {
             json!({"type": "Feature", "geometry": {"type": "Point", "coordinates": at},
-                   "properties": {"id": format!("shop-{i}"), "name": name, "category": "convenience", "chain": true, "quality": 2}})
+                   "properties": {"id": format!("shop-{i}"), "name": name, "category": "convenience", "tags": ["chain"], "quality": 2}})
         })
         .collect();
     let dir = std::env::temp_dir().join(format!("sidewinder-cues-test-{}", std::process::id()));
@@ -219,7 +219,7 @@ fn landmarks_from_a_places_file() {
         let left = s["maneuver"].as_str().unwrap().to_lowercase().contains("left");
         assert_eq!(l["side"], if left { "left" } else { "right" }, "{l}");
         assert_eq!(
-            (l["corner"].as_str(), l["chain"].as_bool(), l["cat"].as_str()),
+            (l["corner"].as_str(), l["chain"].as_bool(), l["category"].as_str()),
             (Some("before"), Some(true), Some("convenience"))
         );
         if s["street"] == "" && s.get("crosses").is_none() {

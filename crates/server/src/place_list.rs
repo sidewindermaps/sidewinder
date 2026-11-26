@@ -5,7 +5,7 @@
 //! `place` read it as they read the places index: the same rows, the same
 //! measure (`sidewinder_core::outline`), null where the file has nothing.
 
-use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource};
+use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource, Scores};
 use crate::refs::{LookedUp, Lookup, Named, RefSource};
 use serde_json::{Map, Value, json};
 use sidewinder_core::credit;
@@ -20,9 +20,9 @@ const CELL: f64 = 0.01;
 /// An outline over more cells than this isn't gridded: it's looked at by
 /// every query.
 const MAX_CELLS: i64 = 4096;
-/// The longest id and interest slug, as the places index and `exclude` take.
+/// The longest id and tag, as the places index and `exclude` take.
 const MAX_ID_CHARS: usize = 128;
-const MAX_SLUG_CHARS: usize = 64;
+const MAX_TAG_CHARS: usize = crate::place_source::MAX_TAG_CHARS;
 /// `region` in `meta.places` when the file doesn't name one.
 const DEFAULT_REGION: &str = "place-list";
 
@@ -30,10 +30,9 @@ struct Place {
     id: String,
     name: String,
     point: [f64; 2],
-    score: Option<f64>,
-    quality: Option<f64>,
-    interests: Vec<String>,
-    chain: bool,
+    scores: Scores,
+    /// Its tags, sorted, its category among them.
+    tags: Vec<String>,
     category: Option<String>,
     outline: Option<Polygons>,
     /// Lng/lat box of the point or the outline: `[min lng, min lat, max lng, max lat]`.
@@ -47,7 +46,7 @@ pub struct PlaceList {
     cells: HashMap<(i32, i32), Vec<usize>>,
     /// Places with an outline too wide to grid.
     wide: Vec<usize>,
-    /// Every interest any place has.
+    /// Every tag any place has.
     vocab: HashSet<String>,
     credits: Vec<Value>,
     stamp: Value,
@@ -105,7 +104,8 @@ impl PlaceList {
             by_id: HashMap::new(),
             cells: HashMap::new(),
             wide: Vec::new(),
-            vocab: HashSet::new(),
+            // The signal tags mean the same in every source: never unknown.
+            vocab: crate::place_source::SIGNALS.iter().map(|s| s.to_string()).collect(),
             credits,
             stamp,
         };
@@ -117,7 +117,7 @@ impl PlaceList {
             if list.by_id.insert(place.id.clone(), list.places.len()).is_some() {
                 return Err(format!("feature {} (id {:?}): the id is used by an earlier feature", i + 1, place.id));
             }
-            list.vocab.extend(place.interests.iter().cloned());
+            list.vocab.extend(place.tags.iter().cloned());
             list.places.push(place);
         }
         for n in 0..list.places.len() {
@@ -184,35 +184,24 @@ struct Cand {
 
 impl PlaceSource for PlaceList {
     /// The places within `corridor` of the line, by the index's rule: the
-    /// line in `limit` equal bins, each ranked (scored first, then
-    /// detourScore, quality, nearer, id), the best of each bin in route
-    /// order, round after round. The planner's floors are applied before
-    /// the bins, which the file can afford.
+    /// line in `limit` equal bins, each ranked (sightseeing or offbeat
+    /// first, the higher the better, then quality, nearer, id), the best of
+    /// each bin in route order, round after round. The filter is applied
+    /// before the bins, which the file can afford.
     fn along(&self, line: &[[f64; 2]], ask: &AlongAsk) -> Result<Option<Along>, &'static str> {
         let mut unknown = Vec::new();
-        let mut wanted: HashSet<&str> = HashSet::new();
-        for s in ask.interests {
-            if self.vocab.contains(s) {
-                wanted.insert(s);
-            } else if !unknown.contains(s) {
-                unknown.push(s.clone());
+        for t in ask.filter.tags.iter().chain(&ask.filter.exclude_tags) {
+            if !self.vocab.contains(t) && !unknown.contains(t) {
+                unknown.push(t.clone());
             }
         }
         let excluded: HashSet<&str> = ask.exclude.iter().map(String::as_str).collect();
         let only: Option<HashSet<&str>> = ask.only.map(|ids| ids.iter().map(String::as_str).collect());
         let eligible = |p: &Place| {
-            let interested = if ask.every || (ask.only.is_some() && ask.interests.is_empty()) {
-                true
-            } else if ask.interests.is_empty() {
-                p.score.is_some() || !p.interests.is_empty()
-            } else {
-                p.interests.iter().any(|i| wanted.contains(i.as_str()))
-            };
-            interested
-                && (ask.chains || !p.chain)
+            ask.filter.tags_pass(|t| p.tags.binary_search_by(|x| x.as_str().cmp(t)).is_ok())
+                && ask.filter.scores_pass(&p.scores)
                 && !excluded.contains(p.id.as_str())
                 && only.as_ref().is_none_or(|o| o.contains(p.id.as_str()))
-                && (ask.qualifies)(p.score, p.quality)
         };
         let found = |places: Vec<Passable>| {
             let credits = self.credits.clone();
@@ -228,7 +217,8 @@ impl PlaceSource for PlaceList {
                 found: Ok(found(Vec::new())),
             }))
         };
-        if line.len() < 2 || (ask.only.is_none() && ask.limit == 0) || (!ask.every && !ask.interests.is_empty() && wanted.is_empty()) {
+        let knows_none = !ask.filter.tags.is_empty() && ask.filter.tags.iter().all(|t| !self.vocab.contains(t));
+        if line.len() < 2 || (ask.only.is_none() && ask.limit == 0) || knows_none {
             return none();
         }
 
@@ -392,7 +382,8 @@ impl RefSource for PlaceList {
     }
 }
 
-/// What ranks a candidate: its score, quality, and metres off the line.
+/// What ranks a candidate: the higher of its sightseeing and offbeat, its
+/// quality, and metres off the line.
 struct Rank<'a> {
     score: Option<f64>,
     quality: Option<f64>,
@@ -400,8 +391,8 @@ struct Rank<'a> {
     id: &'a str,
 }
 
-/// Scored places first, then higher detourScore, higher quality (none is
-/// 0), nearer, then id.
+/// Places with sightseeing or offbeat first, the higher the better, then
+/// higher quality (none is 0), nearer, then id.
 fn rank_order(a: &Rank, b: &Rank) -> Ordering {
     let score = match (a.score, b.score) {
         (Some(x), Some(y)) => y.total_cmp(&x),
@@ -419,8 +410,8 @@ impl PlaceList {
     fn rank_of(&self, c: &Cand) -> Rank<'_> {
         let p = &self.places[c.n];
         Rank {
-            score: p.score,
-            quality: p.quality,
+            score: [p.scores.sightseeing, p.scores.offbeat].into_iter().flatten().reduce(f64::max),
+            quality: p.scores.quality,
             off: c.fit.off,
             id: &p.id,
         }
@@ -429,12 +420,13 @@ impl PlaceList {
     /// The place as `/v1/places/along` answers it, null (or empty, or
     /// false) where the file has nothing.
     fn passable(&self, p: &Place, fit: Fit) -> Passable {
+        let has = |t: &str| p.tags.iter().any(|x| x == t);
         let row = json!({
-            "id": p.id, "name": p.name, "kind": p.category, "cat": p.category, "catLabel": null,
+            "id": p.id, "name": p.name, "category": p.category, "categoryLabel": null, "tags": p.tags,
             "point": p.point, "street": null, "streetName": null, "area": null,
-            "detourScore": p.score, "interests": p.interests, "cats": [],
-            "quality": p.quality, "chain": p.chain,
-            "confidence": null, "heritage": false, "facts": [],
+            "quality": p.scores.quality, "prominence": p.scores.prominence,
+            "sightseeing": p.scores.sightseeing, "offbeat": p.scores.offbeat,
+            "chain": has("chain"), "heritage": has("heritage"), "confidence": null, "facts": [],
             "at": fit.at.max(0.0).round() as i64, "off": fit.off.max(0.0).round() as i64,
             "side": if fit.cross > 0.0 { "left" } else { "right" },
         });
@@ -443,8 +435,7 @@ impl PlaceList {
             id: p.id.clone(),
             name: p.name.clone(),
             point: p.point,
-            score: p.score,
-            quality: p.quality,
+            scores: p.scores,
             outline: p.outline.clone(),
             sources: 1,
         }
@@ -482,44 +473,43 @@ fn place_of(feature: &Value) -> Result<Place, Fault> {
         None | Some(Value::Null) => return Err(bad(&id, "name is missing")),
         Some(_) => return Err(bad(&id, "name is a non-empty string")),
     };
-    let number = |key: &str| -> Result<Option<f64>, Fault> {
+    let number = |key: &str, top: f64| -> Result<Option<f64>, Fault> {
         match props.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => match v.as_f64() {
-                Some(x) if x.is_finite() && (0.0..=10.0).contains(&x) => Ok(Some(x)),
+                Some(x) if x.is_finite() && (0.0..=top).contains(&x) => Ok(Some(x)),
+                _ if top == f64::MAX => Err(bad(&id, &format!("{key} is a number of 0 or more"))),
                 _ => Err(bad(&id, &format!("{key} is a number from 0 to 10"))),
             },
         }
     };
-    let (score, quality) = (number("score")?, number("quality")?);
-    let interests = match props.get("interests") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(a)) => {
-            let mut out: Vec<String> = Vec::new();
-            for v in a {
-                match v.as_str() {
-                    Some(s) if !s.is_empty() && s.chars().count() <= MAX_SLUG_CHARS => {
-                        if !out.iter().any(|x| x == s) {
-                            out.push(s.to_string());
-                        }
-                    }
-                    _ => return Err(bad(&id, "interests is a list of words of 1 to 64 characters")),
-                }
-            }
-            out
-        }
-        Some(_) => return Err(bad(&id, "interests is a list of words of 1 to 64 characters")),
-    };
-    let chain = match props.get("chain") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(bad(&id, "chain is true or false")),
+    let scores = Scores {
+        quality: number("quality", 10.0)?,
+        prominence: number("prominence", f64::MAX)?,
+        sightseeing: number("sightseeing", 10.0)?,
+        offbeat: number("offbeat", 10.0)?,
     };
     let category = match props.get("category") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 100 => Some(s.clone()),
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= MAX_TAG_CHARS => Some(s.clone()),
         Some(_) => return Err(bad(&id, "category is a string of 1 to 100 characters")),
     };
+    const TAGS: &str = "tags is a list of words of 1 to 100 characters";
+    let mut tags: Vec<String> = match props.get("tags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| match v.as_str() {
+                Some(s) if !s.is_empty() && s.chars().count() <= MAX_TAG_CHARS => Ok(s.to_string()),
+                _ => Err(bad(&id, TAGS)),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(bad(&id, TAGS)),
+    };
+    // Its category is one of its tags, as in the places index.
+    tags.extend(category.iter().cloned());
+    tags.sort();
+    tags.dedup();
     let geometry = f.get("geometry").and_then(Value::as_object).ok_or_else(|| bad(&id, "geometry is missing"))?;
     let coordinates = geometry.get("coordinates").ok_or_else(|| bad(&id, "geometry has no coordinates"))?;
     let given = match props.get("point") {
@@ -580,10 +570,8 @@ fn place_of(feature: &Value) -> Result<Place, Fault> {
         id: key,
         name,
         point,
-        score,
-        quality,
-        interests,
-        chain,
+        scores,
+        tags,
         category,
         outline,
         bbox,
@@ -612,6 +600,7 @@ fn bbox_of<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> [f64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::place_source::PlaceFilter;
 
     fn parse(features: Value) -> Result<PlaceList, String> {
         PlaceList::parse(&json!({"type": "FeatureCollection", "features": features}).to_string(), "2026-11-17T00:00:00Z")
@@ -625,29 +614,36 @@ mod tests {
         json!({"type": "Feature", "properties": props, "geometry": {"type": "Point", "coordinates": at}})
     }
 
-    fn ask<'a>(interests: &'a [String], exclude: &'a [String], qualifies: &'a dyn Fn(Option<f64>, Option<f64>) -> bool) -> AlongAsk<'a> {
+    fn ask<'a>(filter: &'a PlaceFilter, exclude: &'a [String]) -> AlongAsk<'a> {
         AlongAsk {
             corridor: 200.0,
             limit: 10,
-            interests,
+            filter,
             exclude,
             only: None,
-            chains: false,
-            every: false,
-            qualifies,
+        }
+    }
+
+    fn tags(list: &[&str]) -> PlaceFilter {
+        PlaceFilter {
+            tags: list.iter().map(|s| s.to_string()).collect(),
+            ..PlaceFilter::default()
         }
     }
 
     #[test]
     fn only_keeps_those_ids_past_the_limit_and_keeps_other_filters() {
         let mut features: Vec<Value> = (0..15)
-            .map(|i| point(&format!("p{i}"), &format!("P{i}"), [0.0001 * (i as f64 + 1.0), 0.0], json!({"score": 8})))
+            .map(|i| point(&format!("p{i}"), &format!("P{i}"), [0.0001 * (i as f64 + 1.0), 0.0], json!({"sightseeing": 8})))
             .collect();
-        features.push(point("far", "Far", [0.001, 0.01], json!({"score": 9})));
-        features.push(point("low", "Low", [0.0005, 0.0], json!({"score": 4})));
+        features.push(point("far", "Far", [0.001, 0.01], json!({"sightseeing": 9})));
+        features.push(point("low", "Low", [0.0005, 0.0], json!({"sightseeing": 4})));
         let list = parse(json!(features)).unwrap();
         let line = [[0.0, 0.0], [0.003, 0.0]];
-        let floor = |score: Option<f64>, _: Option<f64>| score.is_some_and(|s| s >= 6.0);
+        let floor = PlaceFilter {
+            min_sightseeing: Some(6.0),
+            ..PlaceFilter::default()
+        };
         // More ids in `only` than `limit`, plus one out of corridor, one excluded and one below floor.
         let mut wanted: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
         wanted.extend(["far".into(), "low".into(), "missing".into()]);
@@ -655,12 +651,9 @@ mod tests {
         let ask = AlongAsk {
             corridor: 200.0,
             limit: 5,
-            interests: &[],
+            filter: &floor,
             exclude: &excluded,
             only: Some(&wanted),
-            chains: false,
-            every: false,
-            qualifies: &floor,
         };
         let found = list.along(&line, &ask).unwrap().unwrap().found.unwrap();
         let mut got: Vec<String> = found.places.into_iter().map(|p| p.id).collect();
@@ -687,48 +680,67 @@ mod tests {
             "a",
             "A",
             [0.0005, 0.0003],
-            json!({"score": 8, "interests": ["art"], "category": "museum"})
+            json!({"sightseeing": 8, "tags": ["sight", "arts_and_culture"], "category": "museum"})
         )]))
         .unwrap();
         let line = [[0.0, 0.0], [0.002, 0.0]];
-        let yes = |_: Option<f64>, _: Option<f64>| true;
-        let found = list.along(&line, &ask(&[], &[], &yes)).unwrap().unwrap().found.unwrap();
+        let every = PlaceFilter::default();
+        let found = list.along(&line, &ask(&every, &[])).unwrap().unwrap().found.unwrap();
         let row = &found.places[0].row;
         assert_eq!(
             row,
-            &json!({"id": "a", "name": "A", "kind": "museum", "cat": "museum", "catLabel": null, "point": [0.0005, 0.0003],
-                "street": null, "streetName": null, "area": null, "detourScore": 8.0, "interests": ["art"], "cats": [],
-                "quality": null, "chain": false, "confidence": null, "heritage": false, "facts": [],
+            &json!({"id": "a", "name": "A", "category": "museum", "categoryLabel": null, "tags": ["arts_and_culture", "museum", "sight"],
+                "point": [0.0005, 0.0003], "street": null, "streetName": null, "area": null,
+                "quality": null, "prominence": null, "sightseeing": 8.0, "offbeat": null,
+                "chain": false, "heritage": false, "confidence": null, "facts": [],
                 "at": 56, "off": 33, "side": "left"})
         );
     }
 
     #[test]
-    fn eligibility_follows_the_index() {
+    fn the_filter_picks() {
         let list = parse(json!([
-            point("scored", "Scored", [0.0005, 0.0], json!({"score": 9})),
-            point("art", "Art", [0.0006, 0.0], json!({"interests": ["art"], "quality": 7})),
+            point("scored", "Scored", [0.0005, 0.0], json!({"sightseeing": 9, "tags": ["sight"]})),
+            point(
+                "art",
+                "Art",
+                [0.0006, 0.0],
+                json!({"category": "mural", "tags": ["artwork", "arts_and_culture"], "quality": 7})
+            ),
             point("plain", "Plain", [0.0007, 0.0], json!({})),
-            point("chain", "Chain", [0.0008, 0.0], json!({"score": 9, "chain": true})),
+            point("chain", "Chain", [0.0008, 0.0], json!({"sightseeing": 9, "tags": ["sight", "chain"]})),
         ]))
         .unwrap();
         let line = [[0.0, 0.0], [0.002, 0.0]];
-        let yes = |_: Option<f64>, _: Option<f64>| true;
-        let ids = |interests: &[String], exclude: &[String]| {
-            let a = list.along(&line, &ask(interests, exclude, &yes)).unwrap().unwrap().found.unwrap();
+        let ids = |filter: &PlaceFilter, exclude: &[String]| {
+            let a = list.along(&line, &ask(filter, exclude)).unwrap().unwrap().found.unwrap();
             (a.places.iter().map(|p| p.id.clone()).collect::<Vec<_>>(), a.unknown)
         };
-        // Scored places, and places in any interest; no chains, no unscored plain ones.
-        assert_eq!(ids(&[], &[]).0, ["scored", "art"]);
-        assert_eq!(ids(&["art".into()], &[]).0, ["art"]);
-        // Only unknown interests: nothing, and they're said.
-        assert_eq!(ids(&["jazz".into()], &[]), (vec![], vec!["jazz".to_string()]));
-        assert_eq!(ids(&["art".into(), "jazz".into()], &[]), (vec!["art".to_string()], vec!["jazz".to_string()]));
-        assert_eq!(ids(&[], &["scored".into()]).0, ["art"]);
-        // The planner's floors apply.
-        let floor = |score: Option<f64>, _: Option<f64>| score.is_some_and(|s| s >= 9.0);
-        let a = list.along(&line, &ask(&[], &[], &floor)).unwrap().unwrap().found.unwrap();
-        assert_eq!(a.places.len(), 1);
+        // An empty filter: every place; a tag, those with it, whatever it's under.
+        assert_eq!(ids(&PlaceFilter::default(), &[]).0, ["scored", "art", "plain", "chain"]);
+        assert_eq!(ids(&tags(&["sight"]), &[]).0, ["scored", "chain"]);
+        assert_eq!(ids(&tags(&["arts_and_culture"]), &[]).0, ["art"]);
+        assert_eq!(ids(&tags(&["mural"]), &[]).0, ["art"], "its category is a tag");
+        let no_chains = PlaceFilter {
+            tags: vec!["sight".into()],
+            exclude_tags: vec!["chain".into()],
+            ..PlaceFilter::default()
+        };
+        assert_eq!(ids(&no_chains, &[]).0, ["scored"]);
+        // Only unknown tags: nothing, and they're said.
+        assert_eq!(ids(&tags(&["jazz"]), &[]), (vec![], vec!["jazz".to_string()]));
+        assert_eq!(
+            ids(&tags(&["sight", "jazz"]), &[]),
+            (vec!["scored".to_string(), "chain".to_string()], vec!["jazz".to_string()])
+        );
+        assert_eq!(ids(&tags(&["sight"]), &["scored".into()]).0, ["chain"]);
+        // A minimum fails a place without the score.
+        let floor = PlaceFilter {
+            min_quality: Some(5.0),
+            ..PlaceFilter::default()
+        };
+        assert_eq!(ids(&floor, &[]).0, ["art"]);
+        let every = PlaceFilter::default();
         // Credits only for places named.
         let list = PlaceList::parse(
             &json!({"type": "FeatureCollection", "features": [point("a", "A", [0.0, 0.0], json!({}))],
@@ -737,7 +749,7 @@ mod tests {
             "t",
         )
         .unwrap();
-        let a = list.along(&line, &ask(&[], &[], &yes)).unwrap().unwrap().found.unwrap();
+        let a = list.along(&line, &ask(&every, &[])).unwrap().unwrap().found.unwrap();
         assert_eq!((a.credits)(0), Vec::<Value>::new());
         assert_eq!((a.credits)(1)[0]["licenceUrl"], json!("https://creativecommons.org/publicdomain/zero/1.0/"));
     }
@@ -759,20 +771,20 @@ mod tests {
                 "feature 1 (id \"a\"): name is missing",
             ),
             (
-                json!([point("a", "A", [0.0, 0.0], json!({})), point("b", "B", [0.0, 0.0], json!({"score": 11}))]),
-                "feature 2 (id \"b\"): score is a number from 0 to 10",
+                json!([point("a", "A", [0.0, 0.0], json!({})), point("b", "B", [0.0, 0.0], json!({"sightseeing": 11}))]),
+                "feature 2 (id \"b\"): sightseeing is a number from 0 to 10",
             ),
             (
                 json!([point("a", "A", [0.0, 0.0], json!({"quality": "high"}))]),
                 "feature 1 (id \"a\"): quality is a number from 0 to 10",
             ),
             (
-                json!([point("a", "A", [0.0, 0.0], json!({"interests": "art"}))]),
-                "feature 1 (id \"a\"): interests is a list of words of 1 to 64 characters",
+                json!([point("a", "A", [0.0, 0.0], json!({"tags": "art"}))]),
+                "feature 1 (id \"a\"): tags is a list of words of 1 to 100 characters",
             ),
             (
-                json!([point("a", "A", [0.0, 0.0], json!({"chain": "yes"}))]),
-                "feature 1 (id \"a\"): chain is true or false",
+                json!([point("a", "A", [0.0, 0.0], json!({"prominence": -1}))]),
+                "feature 1 (id \"a\"): prominence is a number of 0 or more",
             ),
             (
                 json!([point("a", "A", [181.0, 0.0], json!({}))]),
@@ -823,12 +835,12 @@ mod tests {
         // Eight places crowded at the start and one at the end, a limit of 2:
         // the end isn't crowded out.
         let mut features: Vec<Value> = (0..8)
-            .map(|i| point(&format!("c{i}"), "Crowd", [0.0001 * f64::from(i), 0.0001], json!({"score": 9})))
+            .map(|i| point(&format!("c{i}"), "Crowd", [0.0001 * f64::from(i), 0.0001], json!({"sightseeing": 9})))
             .collect();
-        features.push(point("end", "End", [0.0199, 0.0001], json!({"score": 7})));
+        features.push(point("end", "End", [0.0199, 0.0001], json!({"sightseeing": 7})));
         let list = parse(json!(features)).unwrap();
-        let yes = |_: Option<f64>, _: Option<f64>| true;
-        let mut a = ask(&[], &[], &yes);
+        let every = PlaceFilter::default();
+        let mut a = ask(&every, &[]);
         a.limit = 2;
         let found = list.along(&[[0.0, 0.0], [0.02, 0.0]], &a).unwrap().unwrap().found.unwrap();
         let ids: Vec<_> = found.places.iter().map(|p| p.id.as_str()).collect();

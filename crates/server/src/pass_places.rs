@@ -24,7 +24,7 @@
 //! edge (`outline_pass`); the same serves a pass-by waypoint's `place`.
 
 use crate::pass_by;
-use crate::place_source::AlongAsk;
+use crate::place_source::{AlongAsk, PlaceFilter, Scores};
 use crate::shape::shape_legs_kept;
 use crate::{App, Leg, Map, Problem};
 use serde::Deserialize;
@@ -71,12 +71,9 @@ const WORK: &str = "work";
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PassPlaces {
-    #[serde(default)]
-    pub interests: Vec<String>,
-    pub min_detour_score: Option<f64>,
-    pub min_quality: Option<f64>,
-    #[serde(default)]
-    pub chains: bool,
+    /// Which places may be passed (`PlaceFilter::worth_seeing` when none
+    /// is sent, or every place among `only` when that's sent).
+    pub filter: Option<PlaceFilter>,
     #[serde(default)]
     pub exclude: Vec<String>,
     pub only: Option<Vec<String>>,
@@ -91,10 +88,7 @@ pub struct PassPlaces {
 /// `passPlaces`, checked, with its defaults.
 #[derive(Clone, Debug)]
 pub(crate) struct Ask {
-    interests: Vec<String>,
-    min_detour_score: Option<f64>,
-    min_quality: Option<f64>,
-    chains: bool,
+    filter: PlaceFilter,
     exclude: Vec<String>,
     only: Option<Vec<String>>,
     max: usize,
@@ -135,9 +129,13 @@ impl PassPlaces {
 
     /// Checked before any search, with the mode's defaults (`foot`).
     pub(crate) fn check(&self, foot: bool) -> Result<Ask, Problem> {
-        const INTERESTS: &str = "Couldn't read that request: interests are up to 64 slugs of 1 to 64 characters.";
-        if self.interests.len() > 64 || self.interests.iter().any(|s| s.is_empty() || s.chars().count() > 64) {
-            return Err(Problem::bad(INTERESTS));
+        let filter = match &self.filter {
+            Some(f) => f.clone(),
+            None if self.only.is_some() => PlaceFilter::default(),
+            None => PlaceFilter::worth_seeing(),
+        };
+        if let Some(why) = filter.problem("passPlaces.filter") {
+            return Err(Problem::bad(why));
         }
         if self.exclude.iter().any(|s| s.is_empty() || s.chars().count() > 128) {
             return Err(Problem::bad("Couldn't read that request: exclude is a list of ids of 1 to 128 characters."));
@@ -161,26 +159,8 @@ impl PassPlaces {
             Some(x) if x.fract() == 0.0 && (1.0..=5.0).contains(&x) => x as usize,
             Some(_) => return Err(Problem::bad("passPlaces.max is a whole number from 1 to 5.")),
         };
-        let (min_detour_score, min_quality) = if self.only.is_some() {
-            (
-                self.min_detour_score
-                    .map(|x| ranged(Some(x), 6.0, 3.0..=10.0, "minDetourScore is a number from 3 to 10."))
-                    .transpose()?,
-                self.min_quality
-                    .map(|x| ranged(Some(x), 5.0, 0.0..=10.0, "minQuality is a number from 0 to 10."))
-                    .transpose()?,
-            )
-        } else {
-            (
-                Some(ranged(self.min_detour_score, 6.0, 3.0..=10.0, "minDetourScore is a number from 3 to 10.")?),
-                Some(ranged(self.min_quality, 5.0, 0.0..=10.0, "minQuality is a number from 0 to 10.")?),
-            )
-        };
         Ok(Ask {
-            interests: self.interests.clone(),
-            min_detour_score,
-            min_quality,
-            chains: self.chains,
+            filter,
             exclude: self.exclude.clone(),
             only: self.only.clone(),
             max,
@@ -224,29 +204,11 @@ impl Ask {
         self.within
     }
 
-    /// Whether a place with `score` and `quality` passes the request's floors.
-    /// When `only` is given, the default floors don't apply; any explicitly
-    /// sent floor still does.
-    fn qualifies(&self, score: Option<f64>, quality: Option<f64>) -> bool {
-        match (self.min_detour_score, self.min_quality) {
-            (None, None) => true,
-            (Some(ds), None) => score.is_some_and(|s| s >= ds),
-            (None, Some(mq)) => quality.is_some_and(|q| q >= mq),
-            (Some(ds), Some(mq)) => {
-                let sight = score.is_some_and(|s| s >= ds);
-                if self.interests.is_empty() {
-                    sight
-                } else {
-                    sight || quality.is_some_and(|q| q >= mq)
-                }
-            }
-        }
-    }
-
-    /// Worth of a qualifying place; an unscored place chosen explicitly in
-    /// `only` still gets a positive worth so it can be picked and passed.
-    fn worth(&self, score: Option<f64>, quality: Option<f64>) -> f64 {
-        score.or(quality).unwrap_or(if self.only.is_some() { 5.0 } else { 0.0 })
+    /// Worth of a place: the highest of its sightseeing, offbeat and
+    /// quality. One chosen in `only` with none of them still gets a
+    /// positive worth, so it can be picked and passed.
+    fn worth(&self, scores: &Scores) -> f64 {
+        scores.worth().unwrap_or(if self.only.is_some() { 5.0 } else { 0.0 })
     }
 
     /// The budget for a plain route of `time` seconds.
@@ -838,16 +800,12 @@ impl App {
 
         // Candidates, from the places of the region holding the start.
         let Some(source) = &self.place_source else { return Ok(out) };
-        let qualifies = |score: Option<f64>, quality: Option<f64>| ask.qualifies(score, quality);
         let along = AlongAsk {
             corridor: ask.corridor,
             limit: ALONG_LIMIT,
-            interests: &ask.interests,
+            filter: &ask.filter,
             exclude: &ask.exclude,
             only: ask.only.as_deref(),
-            chains: ask.chains,
-            every: ask.only.is_some() && ask.interests.is_empty(),
-            qualifies: &qualifies,
         };
         let along = match source.along(&line, &along) {
             Ok(Some(a)) => a,
@@ -908,7 +866,7 @@ impl App {
                 id: p.id,
                 name: p.name,
                 src: p.sources,
-                worth: ask.worth(p.score, p.quality),
+                worth: ask.worth(&p.scores),
                 outline,
                 point: p.point,
                 at,
@@ -1416,34 +1374,52 @@ mod tests {
             check(Some(vec!["x".repeat(129)])),
             Err((400, "Couldn't read that request: only is a list of ids of 1 to 128 characters.".into()))
         );
-        // When `only` is set, default floors don't apply; explicit floors still do.
-        let only_default = PassPlaces {
-            only: Some(vec!["a".into()]),
-            ..Default::default()
-        }
-        .check(false)
-        .unwrap();
-        assert!(only_default.qualifies(Some(4.0), None));
-        assert!(only_default.qualifies(None, Some(2.0)));
-        assert!(only_default.qualifies(None, None));
-        let only_score = PassPlaces {
-            only: Some(vec!["a".into()]),
-            min_detour_score: Some(5.0),
-            ..Default::default()
-        }
-        .check(false)
-        .unwrap();
-        assert!(!only_score.qualifies(Some(4.0), Some(9.0)));
-        assert!(only_score.qualifies(Some(5.0), None));
-        let only_quality = PassPlaces {
-            only: Some(vec!["a".into()]),
+        // With no filter: sights and offbeat places; with `only`, every
+        // place among them; a filter sent is taken as it is.
+        let filter_of = |p: PassPlaces| p.check(false).unwrap().filter;
+        assert_eq!(filter_of(PassPlaces::default()), PlaceFilter::worth_seeing());
+        let only = Some(vec!["a".to_string()]);
+        assert!(
+            filter_of(PassPlaces {
+                only: only.clone(),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        let sent = PlaceFilter {
+            tags: vec!["cafe".into()],
             min_quality: Some(6.0),
+            ..PlaceFilter::default()
+        };
+        assert_eq!(
+            filter_of(PassPlaces {
+                only,
+                filter: Some(sent.clone()),
+                ..Default::default()
+            }),
+            sent
+        );
+        let bad = PassPlaces {
+            filter: Some(PlaceFilter {
+                min_quality: Some(12.0),
+                ..PlaceFilter::default()
+            }),
             ..Default::default()
-        }
-        .check(false)
-        .unwrap();
-        assert!(!only_quality.qualifies(Some(9.0), Some(5.0)));
-        assert!(only_quality.qualifies(None, Some(6.0)));
+        };
+        assert_eq!(
+            bad.check(false).map(|_| ()).map_err(|e| e.message),
+            Err("passPlaces.filter.minQuality is a number from 0 to 10.".to_string())
+        );
+        // Worth: the highest of sightseeing, offbeat and quality.
+        let ask = PassPlaces::default().check(false).unwrap();
+        let scores = Scores {
+            quality: Some(7.0),
+            sightseeing: Some(5.0),
+            offbeat: None,
+            prominence: Some(60.0),
+        };
+        assert_eq!(ask.worth(&scores), 7.0);
+        assert_eq!(ask.worth(&Scores::default()), 0.0);
     }
 
     #[test]

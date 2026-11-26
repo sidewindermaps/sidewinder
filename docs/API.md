@@ -6,6 +6,8 @@ What Sidewinder's server answers: one API, `/v1`, for any client. Since 1.0.0 (#
 
 **Versions.** The path is the API's version: `/v1` stays until a change would break a client that follows this page. The `version` in health and in every answer's `meta` is Sidewinder's own. It goes up whenever a change to Sidewinder alters answers on the same map (a model's costs, the rules it reads), so a cache keyed on `version` and the map's `builtAt` never serves a route Sidewinder would no longer give. Additions (a new field in an answer, a new optional field in a request, a new endpoint) don't change the path.
 
+2.0.0: **Places by tags.** One vocabulary for places (design/place-tags.md): every place carries a flat `tags` list (its category and everything it sits under, its own-kind secondary categories, and the signals `sight`, `offbeat`, `heritage` and `chain`) and four scores (`quality`, `prominence`, `sightseeing`, `offbeat`). Interests are gone. `passPlaces` on routes and loops takes one `filter` ([Which places: the filter](#which-places-the-filter)) in place of `interests`, `minDetourScore`, `minQuality` and `chains`: by default `{"tags": ["sight", "offbeat"]}` (every place among `only` when that's sent), and chains are no longer left out unless the filter excludes the `chain` tag. A place's worth is the highest of its `sightseeing`, `offbeat` and `quality`. Rows (`passPlaces.places`, a places file's) carry `category`, `categoryLabel`, `tags`, `sightseeing` and `offbeat` in place of `kind`, `cat`, `catLabel`, `cats`, `interests` and `detourScore`; a turn's `landmark` carries `category` and `categoryLabel` in place of `cat` and `catLabel`. A places file's features take `tags`, `quality`, `prominence`, `sightseeing` and `offbeat` in place of `score`, `interests` and `chain` ([A places file](#a-places-file-serve---place-list)). places' categories endpoint is `GET /v1/places/tags`, and health's `places[].interestBits` is `indexSchema`. Breaks clients of `passPlaces`, places files and landmarks; routes, loops and steps are otherwise unchanged. No map rebuild.
+
 1.7.1: **Cleaner crosswalk ends and dense-street landmark cues.** Two step fixes: a walk or ride that starts or ends where a crosswalk meets a short path is no longer told as crossing that street; and with `cues: ["landmark"]`, a turn's landmark is no longer named when a same-sign place was already passed in a dense street (verified with one extra uncapped read of the route when the read cap is hit). Routes, distances and times are unchanged. No map or places rebuild.
 
 1.7.0: **Sharper `passPlaces` on routes and loops.** Five changes to passing places ([Passing places worth seeing](#passing-places-worth-seeing), [Places on a loop](#places-on-a-loop)): `passPlaces.only` takes up to 100 place ids (empty list or more than 100 answers 400) and passes only those places, without applying the default `minDetourScore` or `minQuality` floors (explicit floors, `interests`, `chains`, `exclude`, `max`, `within`, spacing and the guard still apply), with `AlongAsk::only` asking a `PlaceSource` for every matching id in the corridor whatever its usual cap (and the engine filtering rows itself too); a place within `within` of a trip's start, a stop or its end (for an outline, within `within` of its edge, not merely inside it) is not planned past, doesn't count toward `max`, and doesn't count toward a plain loop's worth, while still named as passed when the answered line comes within `within` of it; on a loop, when the guard, target or reachability drops every place of a set, the retry moves to a set sharing no place with the ones already dropped (rebuilding from the remaining places when every initial heading's set overlaps them) within the same two-set try cap; a loop's busy-streets guard allows the union of the busy stretches on the passed places' least-busy through-approaches (each busy stretch counted once across the set, capped at 300 m per place and 600 m for the loop, charged to the request's work and giving 0 m if the budget runs out) on top of 25 m and 1% of the plain loop's length, so places on or ringed by busy streets can be visited without excusing long busy roads (`busyGuard: false` still turns the guard off); and when a small pool or cluster would repeat the same set across headings, seeds vary which places and subsets (when more than `max` or closer than 180 m) and which direction. Requests without `passPlaces`, and loops where nothing is dropped, keep their answers except where places sat at an end/stop, where a small cluster's later seeds now vary subsets, or where a previously dropped set now passes or retries. No map rebuild.
@@ -189,7 +191,7 @@ A modifier for the other mode is refused when `true` (`stepFree` by bike, `newRi
 
 Every successful answer has, beside its own fields:
 
-- **`meta`**: `engine` (`"sidewinder"`), `version`, `ms` (left out where the answer is served from bytes kept ready: places tiles and categories), `work` (directions settled, every search's, where a search ran), `maps` (the road maps the answer used, each once, in the order first used: `{region, builtAt, osmAsOf}`), and on places answers, routes and loops with `passPlaces`, and route-shaped answers with `landmark` cues, `places` (the places snapshots consulted, always a list of `{region, builtAt}`; empty when none covers the trip), with `placesError` where a landmark's places couldn't be read ([Cues](#cues-which-opening-and-whats-at-the-corner)). Transit and journeys add `transit` and `share`, diagnostic blocks. These are for logs and checks; cache by health's `version` and `maps[].builtAt` (below).
+- **`meta`**: `engine` (`"sidewinder"`), `version`, `ms` (left out where the answer is served from bytes kept ready: places tiles and tags), `work` (directions settled, every search's, where a search ran), `maps` (the road maps the answer used, each once, in the order first used: `{region, builtAt, osmAsOf}`), and on places answers, routes and loops with `passPlaces`, and route-shaped answers with `landmark` cues, `places` (the places snapshots consulted, always a list of `{region, builtAt}`; empty when none covers the trip), with `placesError` where a landmark's places couldn't be read ([Cues](#cues-which-opening-and-whats-at-the-corner)). Transit and journeys add `transit` and `share`, diagnostic blocks. These are for logs and checks; cache by health's `version` and `maps[].builtAt` (below).
 - **`attribution`**: the credits for what the answer carries, each once. Map answers carry OSM's, and route-shaped answers (route, loop, sketch) Copernicus DEM's too, for heights:
 
 ```json
@@ -631,10 +633,10 @@ Since 1.1.0 (#136, design/pass-places.md). With `passPlaces`, a route goes a lit
 ```json
 {"waypoints": [[-87.7068, 41.9294], [-87.6226, 41.8826]],
  "mode": "bike", "profile": "explore",
- "passPlaces": {"interests": ["art", "history"]}}
+ "passPlaces": {"filter": {"tags": ["sight", "history_and_landmarks"], "excludeTags": ["chain"]}}}
 ```
 
-The engine plans the route as asked first, without places: the **plain route**, exactly the answer the request would have without `passPlaces`. Then it finds the places along it, within `corridor`, that meet the floors below (and `only`, if sent). A place within `within` of the trip's start, any stop or its end (for an outline, within `within` of its edge, not merely inside it) is not planned past and doesn't count toward `max`, though it is still named as passed when the answered line comes within `within` of it; any other place within `within` of the plain route's line is **passed anyway** and costs nothing. It prices the best few of the others (at most 6), each alone, with a pass-by search past it under the route's own profile, and picks the set of at most `max` places, at least 180 m apart along the line, whose extra times add up to no more than the budget, with the most worth less half a point for every extra minute (a place's worth is its `detourScore` if it's a sight, else its `quality`). So a place is only bent toward if it's clearly better than one passed anyway: a 5-minute detour costs 2.5 points of worth. The route is planned past every picked place as pass-by points: no stop, no step, no turning back.
+The engine plans the route as asked first, without places: the **plain route**, exactly the answer the request would have without `passPlaces`. Then it finds the places along it, within `corridor`, that pass the `filter` below (and `only`, if sent). A place within `within` of the trip's start, any stop or its end (for an outline, within `within` of its edge, not merely inside it) is not planned past and doesn't count toward `max`, though it is still named as passed when the answered line comes within `within` of it; any other place within `within` of the plain route's line is **passed anyway** and costs nothing. It prices the best few of the others (at most 6), each alone, with a pass-by search past it under the route's own profile, and picks the set of at most `max` places, at least 180 m apart along the line, whose extra times add up to no more than the budget, with the most worth less half a point for every extra minute (a place's worth is the highest of its `sightseeing`, `offbeat` and `quality`). So a place is only bent toward if it's clearly better than one passed anyway: a 5-minute detour costs 2.5 points of worth. The route is planned past every picked place as pass-by points: no stop, no step, no turning back.
 
 Then the route is checked as the client will see it: its time over the plain route within the budget; with `busyGuard`, no more than 25 m more on busy streets (`classes` traffic `busy`) and no more unlit busy crossings (the warning rule under `crossings`, above) than the plain route; and, on every trip, no spur the plain route hasn't got (a stretch of 25 m or more ridden both ways within 6 m, which pass-by points alone don't rule out: out along a service road and back on the sidewalk beside it). A failed check lets go of one planned place (over the budget, the one with the least worth for its time; otherwise the one nearest along the line to the cause) and plans again, twice at most; then the answer is the plain route.
 
@@ -642,12 +644,9 @@ When no place qualifies, none fits the budget, every one fails a check, or no pl
 
 | Field | Means | Default | Limits |
 |---|---|---|---|
-| `interests` | The places index's interest slugs (places search's; health lists them in `places[].interestBits`). A place qualifies with any of them, at `minQuality` or a sight at `minDetourScore`. Empty: only sights qualify (places with a `detourScore`), at `minDetourScore`. Unknown slugs are listed in the answer's `unknown`; only unknown slugs means no place qualifies, never an unfiltered pick. | `[]` | up to 64 slugs of 1 to 64 characters |
-| `minDetourScore` | A sight qualifies at this `detourScore` or more. | 6 (none when `only` is set) | 3 to 10 |
-| `minQuality` | With interests, a place qualifies at this `quality` or more. Not used without interests (unless sent explicitly with `only`). | 5 (none when `only` is set) | 0 to 10 |
-| `chains` | Whether chains (`chain: true`) can qualify. | `false` | |
+| `filter` | Which places qualify ([below](#which-places-the-filter)). Tags the source doesn't know are listed in the answer's `unknown`; only unknown tags means no place qualifies, never an unfiltered pick. | `{"tags": ["sight", "offbeat"]}`; `{}` (every place) when `only` is set | |
 | `exclude` | Place ids (and the aliases `/v1/places/get` resolves) never to pick: places already seen, or "try another". | `[]` | up to 500 ids of 1 to 128 characters |
-| `only` | Optional list of place ids (1.7.0): pass only these places and no others. Default `minDetourScore` and `minQuality` floors don't apply when `only` is given (explicitly sent floors, `interests`, `chains`, `exclude`, `max`, `within`, spacing and the guard still apply). Useful for keeping a trip inside a chosen cluster whatever the place source's usual corridor cap. | absent | 1 to 100 ids of 1 to 128 characters (empty list is 400) |
+| `only` | Optional list of place ids (1.7.0): pass only these places and no others. The default filter doesn't apply when `only` is given (a `filter` sent, `exclude`, `max`, `within`, spacing and the guard still do). Useful for keeping a trip inside a chosen cluster whatever the place source's usual corridor cap. | absent | 1 to 100 ids of 1 to 128 characters (empty list is 400) |
 | `max` | The most places the answer picks, **counting places the plain route passes anyway**, and **not counting places within `within` of the start, a stop or the end** (1.7.0; for an outline, within `within` of its edge — those aren't planned past and don't take a `max` slot, though they are still named as passed when the line passes within `within` of them). | 3 | a whole number, 1 to 5 |
 | `maxExtraDuration` | The time budget, seconds: how much longer than the plain route the route past places may be. | 300 | 0 to 1,800 |
 | `maxExtraShare` | The budget as a share of the plain route's `duration`. The budget is the greater of the two, never more than 1,800 s; send `0` in one to use only the other. | 0.15 | 0 to 1 |
@@ -659,16 +658,35 @@ When no place qualifies, none fits the budget, every one fails a check, or no pl
 - Not for drives.
 - An unknown field in `passPlaces`, or a field of the wrong type, is refused (400), as everywhere.
 
+#### Which places: the filter
+
+Since 2.0.0. One object picks places wherever an endpoint picks them (`passPlaces` here; the places endpoints of a server with a places index take the same, docs/API.md there):
+
+```json
+{"tags": ["cafe", "bakery", "sight"], "excludeTags": ["chain"], "minQuality": 5}
+```
+
+| Field | Means | Default | Limits |
+|---|---|---|---|
+| `tags` | A place qualifies with **any** of them. A category takes in everything under it: `food_and_drink` takes cafes, bakeries and fast food. Empty: any place. | `[]` | up to 64 tags of 1 to 100 characters |
+| `excludeTags` | A place with **any** of them never qualifies: `["chain"]` leaves chains out. | `[]` | as `tags` |
+| `minQuality`, `minSightseeing`, `minOffbeat` | A place qualifies at this score or more. A place without the score fails it. | none | 0 to 10 |
+| `minProminence` | As the others, on `prominence` (uncapped). | none | 0 or more |
+
+Every part must hold: any of `tags`, none of `excludeTags`, and every minimum. The tags are a place's `tags` (rows carry them): its category and every group above it, its own-kind secondary categories and theirs, and four signals, which every source knows: `sight` (a `sightseeing` score at or above the source's threshold), `offbeat` (an `offbeat` score at or above its threshold), `heritage` (a listed or protected place) and `chain`. A server with a places index lists the whole vocabulary at `GET /v1/places/tags`; a places file's vocabulary is the tags its features carry.
+
 **The answer** is the route past the places (or the plain route), as any route answer, with `meta.places` (the places index consulted: `[{region, builtAt}]`, or `[]` when none covers the trip's start), the places' credits added to `attribution` (each credit once), and:
 
 ```json
 "passPlaces": {
   "places": [
-    {"id": "p3sj83h49729m", "name": "Kinzie Street railroad bridge", "kind": "history", "cat": "bridge",
-     "point": [-87.63909, 41.88851], "interests": ["history"], "detourScore": 9.0, "quality": 6.0, ...,
+    {"id": "p3sj83h49729m", "name": "Kinzie Street railroad bridge", "category": "bridge",
+     "tags": ["bridge", "heritage", "history_and_landmarks", "sight"],
+     "point": [-87.63909, 41.88851], "sightseeing": 9.0, "offbeat": null, "quality": 6.0, ...,
      "planned": false, "at": 8569, "off": 27, "side": "right", "index": 140},
-    {"id": "pyzm2vgx1anyz", "name": "Chicago Theatre", "kind": "history", "cat": "theater",
-     "point": [-87.62739, 41.88536], "interests": ["bars", "history", "music"], "detourScore": 8.8, "quality": 10.0, ...,
+    {"id": "pyzm2vgx1anyz", "name": "Chicago Theatre", "category": "theater",
+     "tags": ["arts_and_culture", "heritage", "sight", "theater"],
+     "point": [-87.62739, 41.88536], "sightseeing": 8.8, "offbeat": null, "quality": 10.0, ...,
      "planned": true, "at": 10135, "off": 34, "side": "right", "index": 202, "extraDuration": 31}
   ],
   "dropped": [],
@@ -681,7 +699,7 @@ When no place qualifies, none fits the budget, every one fails a check, or no pl
 
 | Field | Means |
 |---|---|
-| `places` | The places the route passes, at most `max` (plus any within `within` of the start, a stop or the end that the answered line passes), in the order it passes them. Each is a `/v1/places/along` row (`id`, `name`, `kind`, `cat`, `point`, `interests`, `detourScore`, `quality`, `heritage`, `facts` and the rest), with `at`, `off` and `side` measured on the answered route, and: |
+| `places` | The places the route passes, at most `max` (plus any within `within` of the start, a stop or the end that the answered line passes), in the order it passes them. Each is a `/v1/places/along` row (`id`, `name`, `category`, `tags`, `point`, `quality`, `prominence`, `sightseeing`, `offbeat`, `heritage`, `facts` and the rest), with `at`, `off` and `side` measured on the answered route, and: |
 | `places[].planned` | `true` when the route was planned past it; `false` when the plain route passed it anyway. |
 | `places[].at`, `off`, `side`, `index` | Metres along the route at its closest approach; metres from the place (its outline's edge, where the index has one; 0 inside it) to the line, at most `within`; `left` or `right` of the route there, looking along it; and the index into `geometry.coordinates` nearest that approach. |
 | `places[].extraDuration` | Planned places: seconds passing it alone adds to the plain route, rounded. Places together can cost more or less than their sum: the route past them all is checked against the budget. |
@@ -689,7 +707,7 @@ When no place qualifies, none fits the budget, every one fails a check, or no pl
 | `extraDuration` | Seconds the answered route takes over `plain.duration`, rounded, never below 0; 0 when the answer is the plain route. |
 | `budget` | The budget used, seconds. |
 | `plain` | `{distance, duration}` of the plain route, so a client can say "1 min longer than Explore alone". |
-| `unknown` | Interest slugs the index doesn't have, in request order. |
+| `unknown` | The filter's tags the source doesn't know, in request order. |
 | `error` | Only when the places index couldn't be read for this request: `unavailable` (none loaded yet) or `busy` (it took over 2 s). The route is the plain one; ask again for places. |
 
 **Work.** The plain route's searches have their own allowances, as without `passPlaces`. Everything else (pricing, planning, re-planning) shares pass-by points' allowance: 5 million settled directions less what the plain route took, never under 1 million, at most half of it for pricing. Run out while pricing, and the places not yet priced aren't considered; run out while planning, and the answer is the plain route, the planned places `dropped` as `work`. `meta.work` counts every search. A request past places costs a few plain searches more: about 1 + 6 + 3 × 3 at the most.
@@ -710,27 +728,27 @@ That re-plan has no budget and no guard: the rider has already agreed to those p
 |---|---|---|---|
 | 400 | `bad_request` | Passing places is for trips by bike and on foot. | `passPlaces` on a drive |
 | 400 | `bad_request` | passPlaces picks its own pass-by points: send it without pass-by waypoints. | `passPlaces` with any `pass: true` waypoint |
-| 400 | `bad_request` | passPlaces.max is a whole number from 1 to 5. | And `passPlaces.maxExtraDuration is a number of seconds from 0 to 1800.`, `passPlaces.maxExtraShare is a number from 0 to 1.`, `passPlaces.within is a number of metres from 10 to 200.`, `passPlaces.corridor is a number of metres from 50 to 1000.`, `passPlaces.minQuality is a number from 0 to 10.`, `passPlaces.minDetourScore is a number from 3 to 10.` |
+| 400 | `bad_request` | passPlaces.max is a whole number from 1 to 5. | And `passPlaces.maxExtraDuration is a number of seconds from 0 to 1800.`, `passPlaces.maxExtraShare is a number from 0 to 1.`, `passPlaces.within is a number of metres from 10 to 200.`, `passPlaces.corridor is a number of metres from 50 to 1000.`, `passPlaces.filter.minQuality is a number from 0 to 10.` (and `minSightseeing`, `minOffbeat`), `passPlaces.filter.minProminence is a number of 0 or more.`, `passPlaces.filter.tags is up to 64 tags of 1 to 100 characters.` (and `excludeTags`) |
 | 400 | `bad_request` | Places can exclude up to 500 ids. | More than 500 in `exclude` |
 | 400 | `bad_request` | passPlaces.only needs at least one id. | Empty `only` list (`passPlaces can list up to 100 ids in only.` past 100) |
-| 400 | `bad_request` | Couldn't read that request: ... | An unknown field in `passPlaces`, a field of the wrong type, an `exclude` or `only` id or interest slug empty or too long, more than 64 interests |
+| 400 | `bad_request` | Couldn't read that request: ... | An unknown field in `passPlaces` or its `filter`, a field of the wrong type, an `exclude` or `only` id empty or too long |
 
 No places index, no qualifying place and nothing that fits are not errors.
 
 ### A places file (`serve --place-list`)
 
-A server run on the engine alone has no places index. `serve --place-list FILE` gives it places of its own, for `passPlaces` and a pass-by point's `place`, from a GeoJSON FeatureCollection. It's read once at start into memory (restart to change it), and a server takes one source of places: the cloud binary's `--places` and `--place-list` together refuse to start. A bad file refuses to start too, naming the file, the feature (its place in the list, and its `id` once read) and the problem: `feature 7 (id "oak-park"): score is a number from 0 to 10`. The places endpoints (search, get, along, tiles) aren't served from a file; only routes read it. A route can stop at a file's place by its id, `{"ref": id}` ([Stops given by ref](#stops-given-by-ref)): at the nearest way the trip can use (the file names no street), with `meta.places` and the file's credits.
+A server run on the engine alone has no places index. `serve --place-list FILE` gives it places of its own, for `passPlaces` and a pass-by point's `place`, from a GeoJSON FeatureCollection. It's read once at start into memory (restart to change it), and a server takes one source of places: the cloud binary's `--places` and `--place-list` together refuse to start. A bad file refuses to start too, naming the file, the feature (its place in the list, and its `id` once read) and the problem: `feature 7 (id "oak-park"): sightseeing is a number from 0 to 10`. The places endpoints (search, get, along, tiles) aren't served from a file; only routes read it. A route can stop at a file's place by its id, `{"ref": id}` ([Stops given by ref](#stops-given-by-ref)): at the nearest way the trip can use (the file names no street), with `meta.places` and the file's credits.
 
 ```json
 {"type": "FeatureCollection",
  "attribution": [{"source": "my-places", "credit": "My places", "licence": "CC0-1.0"}],
  "features": [
    {"type": "Feature",
-    "properties": {"id": "kinzie-bridge", "name": "Kinzie Street railroad bridge", "score": 9, "quality": 6,
-                   "interests": ["history"], "category": "bridge"},
+    "properties": {"id": "kinzie-bridge", "name": "Kinzie Street railroad bridge", "sightseeing": 9, "quality": 6,
+                   "tags": ["history_and_landmarks", "sight"], "category": "bridge"},
     "geometry": {"type": "Point", "coordinates": [-87.63909, 41.88851]}},
    {"type": "Feature",
-    "properties": {"id": "millennium-park", "name": "Millennium Park", "score": 8, "interests": ["art"]},
+    "properties": {"id": "millennium-park", "name": "Millennium Park", "sightseeing": 8, "tags": ["park", "sight"]},
     "geometry": {"type": "Polygon", "coordinates": [[[-87.6244, 41.8802], [-87.6208, 41.8802], [-87.6208, 41.8832], [-87.6244, 41.8832], [-87.6244, 41.8802]]]}}]}
 ```
 
@@ -741,16 +759,17 @@ A server run on the engine alone has no places index. `serve --place-list FILE` 
 | top | `region`, `builtAt` | Optional strings for `meta.places`' `{region, builtAt}` (a client keys cached answers by `builtAt`): by default `place-list` and the file's modified time. |
 | properties | `id` | Required, unique: a string of 1 to 128 characters (a feature's own `id` also serves). It's what `exclude`, `only`, `place` and the answer's rows call the place. |
 | properties | `name` | Required: a non-empty string. |
-| properties | `score`, `quality` | Optional, 0 to 10: the place's detour score (`detourScore` in rows; a place without one isn't a sight) and its quality. They are what `minDetourScore` and `minQuality` test. |
-| properties | `interests` | Optional list of words, 1 to 64 characters each. `passPlaces.interests` matches them; one the file doesn't have anywhere is reported in `unknown`. |
-| properties | `chain`, `category` | Optional: `true` leaves it out unless `chains` is set; `category` is the row's `cat` and `kind`. |
+| properties | `quality`, `sightseeing`, `offbeat` | Optional, 0 to 10: the place's scores, as rows carry them and the filter's minimums test them. |
+| properties | `prominence` | Optional, 0 or more: how well known it is. |
+| properties | `tags` | Optional list of words, 1 to 100 characters each: the place's tags, as the filter tests them, with its `category` added. The file says them all: a place under a group (`arts_and_culture`) carries the group too, and a sight carries `sight` (the default `passPlaces` filter asks for `sight` or `offbeat`), a chain `chain`. A tag no place in the file has, and none of the four signals, is reported in `unknown`. |
+| properties | `category` | Optional, 1 to 100 characters: the row's `category`, and one of its tags. |
 | properties | `point` | Optional `[lng, lat]` for a polygon: the place's point (the row's `point`). By default the middle of the outline's box. Not for a `Point`. |
 
-A polygon (or multipolygon) is the place's outline, as an index's: a route is measured to its edge, `off` is 0 inside it, a pass-by point's `place` is passed at its edge, and holes count. Candidates are chosen as `/v1/places/along` chooses them (`corridor` either side of the line, `limit` bins along it, scored places first), except that the planner's floors are applied before the bins. Without `interests`, a place is a candidate when it has a `score` or any interest.
+A polygon (or multipolygon) is the place's outline, as an index's: a route is measured to its edge, `off` is 0 inside it, a pass-by point's `place` is passed at its edge, and holes count. Candidates are chosen as `/v1/places/along` chooses them (`corridor` either side of the line, `limit` bins along it, places with a `sightseeing` or `offbeat` score first), except that the filter is applied before the bins.
 
-Rows are `/v1/places/along`'s, with `null` (or `[]`, or `false`) where a file has nothing: `catLabel`, `street`, `streetName`, `area`, `confidence` are null, `cats` and `facts` are `[]`, `heritage` is false, and `kind` and `cat` are the `category` (null without one). Nothing about routes or the API changes for a server without `--place-list`.
+Rows are `/v1/places/along`'s, with `null` (or `[]`, or `false`) where a file has nothing: `categoryLabel`, `street`, `streetName`, `area`, `confidence` and any score the file leaves out are null, `facts` is `[]`, `chain` and `heritage` say whether the tags hold them, and `category` is the file's (null without one). Nothing about routes or the API changes for a server without `--place-list`.
 
-A file serves `cues`' landmarks too: every place in it can be one, read by its `category` (the places index's ids: `convenience`, `police`, `bank`, `post_office`, `pharmacy`, `gas_station`, `supermarket`, `train_station`, `transit_station`, `school`, `university`, `place_of_worship`, `hospital`, `hotel`, `museum`, `town_hall`, `library`, `fire_station`, `department_store`, `shopping_mall`, `cinema`, `theater`; OpenStreetMap's own values for these, such as `fuel` and `townhall`, serve too), `chain` and `quality` ([Cues](#cues-which-opening-and-whats-at-the-corner)).
+A file serves `cues`' landmarks too: every place in it can be one, read by its `category` and `tags` (the places index's ids: `convenience`, `police`, `bank`, `post_office`, `pharmacy`, `gas_station`, `supermarket`, `train_station`, `transit_station`, `school`, `university`, `place_of_worship`, `hospital`, `hotel`, `museum`, `town_hall`, `library`, `fire_station`, `department_store`, `shopping_mall`, `cinema`, `theater`; OpenStreetMap's own values for these, such as `fuel` and `townhall`, serve too), a `chain` tag and `quality` ([Cues](#cues-which-opening-and-whats-at-the-corner)).
 
 ### Cues: which opening, and what's at the corner
 
@@ -772,7 +791,7 @@ A left or a right (slight, plain or sharp) gains a field for each cue asked, onl
 {"distance": 182.4, "duration": 41, "street": "", "roadClass": "residential", "traffic": "quiet",
  "maneuver": "left", "text": "Take the 2nd left, at FamilyMart", "from": 40, "to": 47,
  "ordinal": {"n": 2, "counts": "streets"},
- "landmark": {"id": "0abcdefghjkm", "name": "FamilyMart", "cat": "convenience", "catLabel": "Convenience store",
+ "landmark": {"id": "0abcdefghjkm", "name": "FamilyMart", "category": "convenience", "categoryLabel": "Convenience store",
               "chain": true, "point": [139.70321, 35.66172], "distance": 9, "side": "left", "corner": "before"}}
 ```
 
@@ -781,7 +800,7 @@ A left or a right (slight, plain or sharp) gains a field for each cue asked, onl
 | `ordinal.n` | The turn is the `n`th opening on its side, 1 to 3, counted from the previous step (or from `after`). |
 | `ordinal.counts` | What was counted: `streets` (streets, public alleys and service roads the traveller may go into), or `paths`, for a turn onto a path. |
 | `ordinal.after` | Only when the count starts at a named street crossed in the step rather than at the previous step: that street's name. `n` is then 1 or 2. |
-| `landmark.id`, `name`, `cat`, `catLabel`, `chain` | The place, as the places' rows give them (`null` where the source has nothing); the places index's `get` has the rest. |
+| `landmark.id`, `name`, `category`, `categoryLabel`, `chain` | The place, as the places' rows give them (`null` where the source has nothing); the places index's `get` has the rest. |
 | `landmark.point` | The place's point. |
 | `landmark.distance` | Metres from the junction to the place (to its outline where the source has one), rounded. |
 | `landmark.side` | `left` or `right` of the street ridden in on. |
@@ -803,7 +822,7 @@ Where the count from the previous step fails, it starts at the last named street
 - within 25 m of the junction, measured to its outline where it has one; never one the junction is inside (a park, a campus: it's on every side);
 - clear of the other corners: none within 40 m of it, among the previous step's junction, the corners passed since, and those straight on past the turn within 70 m (a corner is a junction of three or more streets, alleys, service roads or paths). In a grid of short blocks a shop near two corners marks neither;
 - not the sign of a place passed earlier in the step (the same name, or two branches of one chain: "at the 7-Eleven" would stop a rider a block early);
-- seen from the street, as best the data can say: a kind known by its sign or its building (a convenience store, the police, a bank, a post office, a pharmacy, a petrol station, a supermarket, a station, a school or university, a place of worship, a hospital, a hotel, a museum, a town hall, a library, a fire station, a department store or mall, a cinema or theatre), or any chain of a kind the source knows, whose sign is the same everywhere (the opposite of `passPlaces`, which leaves chains out by default; a chain of no known kind could be an office upstairs); never a car park, an ATM, a share dock or a charger; open; and of `quality` 2 or more where the source has quality.
+- seen from the street, as best the data can say: a kind known by its sign or its building (a convenience store, the police, a bank, a post office, a pharmacy, a petrol station, a supermarket, a station, a school or university, a place of worship, a hospital, a hotel, a museum, a town hall, a library, a fire station, a department store or mall, a cinema or theatre), or any chain of a kind the source knows, whose sign is the same everywhere (a chain of no known kind could be an office upstairs); never a car park, an ATM, a share dock or a charger; open; and of `quality` 2 or more where the source has quality.
 
 Of several, a kind with a sign before a chain, then the turn's side of the street before the other, then before the junction before after it, then the more prominent (where the source has `prominence`), then the nearer. When unsure there's none: a wrong corner is worse than no landmark. What the data can't say: whether a shop is on the ground floor, whether its sign faces the street, and whether it's still there; a landmark is as fresh as the places it came from.
 
@@ -1205,16 +1224,16 @@ archive/LOOPS.md.
 
 ### Places on a loop
 
-Since 1.3.0 (#209). With `passPlaces`, a loop passes a few places worth seeing, chosen by the engine from the places index (or a places file, `serve --place-list`), and says which. It's the same option as a route's, with the same floors, and the same section in the answer:
+Since 1.3.0 (#209). With `passPlaces`, a loop passes a few places worth seeing, chosen by the engine from the places index (or a places file, `serve --place-list`), and says which. It's the same option as a route's, with the same filter, and the same section in the answer:
 
 ```json
 {"from": [-90.2555, 38.6075], "mode": "bike", "distance": 15000, "seed": 2,
- "passPlaces": {"interests": ["art", "history"]}}
+ "passPlaces": {"filter": {"tags": ["sight", "offbeat", "nature_and_parks"]}}}
 ```
 
-The engine plans the loop as asked first, without places: the **plain loop**, exactly the answer the request would have without `passPlaces`. Then it takes the places within the loop's reach of its start that meet the floors (as a route's: `interests`, `minDetourScore`, `minQuality`, `chains`, `exclude`, `only`). Places within `within` of the start (for an outline, within `within` of its edge, not merely inside it) are not planned past and don't count toward `max` or the plain loop's worth, though they are still named as passed when the answered loop passes within `within` of them. For each of 24 headings round the start, the places near the triangle a loop on that heading starts from (within a quarter of its side, at least 150 m and at most 1.5 km) form that heading's pool, valued at worth less half a point for each minute of the way out to the place and back. The seed order picks one set per heading (at most `max` places, at least 180 m apart), and the loop is planned again on the seed's heading with its places as pass-by points on its legs: the same target (within 15%), reuse limit, spur cutting and turn rules as any loop. **The places fit inside the loop's length**; they never add to it.
+The engine plans the loop as asked first, without places: the **plain loop**, exactly the answer the request would have without `passPlaces`. Then it takes the places within the loop's reach of its start that pass the filter (as a route's: `filter`, `exclude`, `only`). Places within `within` of the start (for an outline, within `within` of its edge, not merely inside it) are not planned past and don't count toward `max` or the plain loop's worth, though they are still named as passed when the answered loop passes within `within` of them. For each of 24 headings round the start, the places near the triangle a loop on that heading starts from (within a quarter of its side, at least 150 m and at most 1.5 km) form that heading's pool, valued at worth less half a point for each minute of the way out to the place and back. The seed order picks one set per heading (at most `max` places, at least 180 m apart), and the loop is planned again on the seed's heading with its places as pass-by points on its legs: the same target (within 15%), reuse limit, spur cutting and turn rules as any loop. **The places fit inside the loop's length**; they never add to it.
 
-Each loop the search makes within the target is checked as the rider would see it, against the plain loop: with `busyGuard` (by bike), no more riding on busy streets than the plain loop's plus 25 m, 1% of its length, and the union of the passed places' unavoidable busy approaches (1.7.0: found by one multi-source search into and one out of each place's passing stretches to the wider non-busy street network 400 m away or the start, charged to the request's work and giving 0 m if the budget runs out, with each busy stretch counted once across the set, capped at 300 m per passed place and 600 m for the loop — 0 m for any place reachable on quiet streets, so a loop can visit a place on or ringed by busy streets without taking a long busy road on that excuse), and no more unlit busy crossings; on every trip, no more spurs; and the places it names worth more (by `detourScore`, else `quality`) than those the plain loop passes anyway. A loop that fails sways a little round the start and tries again; the first that passes is the answer. When none does (every place of the set dropped, including sets whose places are all unreachable), the engine tries one more set (two in all) that shares no place with the ones already dropped — starting half the seed order on and wrapping round, or rebuilding from the remaining places if every heading's initial set shared a dropped place — and then answers the plain loop.
+Each loop the search makes within the target is checked as the rider would see it, against the plain loop: with `busyGuard` (by bike), no more riding on busy streets than the plain loop's plus 25 m, 1% of its length, and the union of the passed places' unavoidable busy approaches (1.7.0: found by one multi-source search into and one out of each place's passing stretches to the wider non-busy street network 400 m away or the start, charged to the request's work and giving 0 m if the budget runs out, with each busy stretch counted once across the set, capped at 300 m per passed place and 600 m for the loop — 0 m for any place reachable on quiet streets, so a loop can visit a place on or ringed by busy streets without taking a long busy road on that excuse), and no more unlit busy crossings; on every trip, no more spurs; and the places it names worth more (the highest of `sightseeing`, `offbeat` and `quality`) than those the plain loop passes anyway. A loop that fails sways a little round the start and tries again; the first that passes is the answer. When none does (every place of the set dropped, including sets whose places are all unreachable), the engine tries one more set (two in all) that shares no place with the ones already dropped — starting half the seed order on and wrapping round, or rebuilding from the remaining places if every heading's initial set shared a dropped place — and then answers the plain loop.
 
 - **The seed** picks the set: seed 0 the best; each seed after it takes a fresh set (varying which places and which subset when a small pool or cluster has more than `max` places or places closer than 180 m), sharing the fewest previously shown places, then the heading farthest round from those before it. So "try another" gives other places or subsets first, and another direction when sets repeat. Where there are fewer sets than seeds, they come round again. The same request, map and places give the same answer.
 - **Fields:** a route's `passPlaces` fields, but not `maxExtraDuration`, `maxExtraShare` or `corridor` (400): a loop's budget is its length, and its places are found round its start, not along a line. `within` (40 m), `max` (3) and `busyGuard` (by bike, not on foot) are as for a route.
@@ -1226,11 +1245,11 @@ Each loop the search makes within the target is checked as the rider would see i
 ```json
 "passPlaces": {
   "places": [
-    {"id": "p0c43qa6wze8c", "name": "Compton Hill Water Tower", "detourScore": 8.5, "quality": 9.1, ...,
+    {"id": "p0c43qa6wze8c", "name": "Compton Hill Water Tower", "sightseeing": 8.5, "quality": 9.1, ...,
      "planned": true, "at": 2330, "off": 36, "side": "right", "index": 31},
-    {"id": "pbv6jqczm5y9z", "name": "Anheuser-Busch Brewery", "detourScore": 6.2, "quality": 9.7, ...,
+    {"id": "pbv6jqczm5y9z", "name": "Anheuser-Busch Brewery", "sightseeing": 6.2, "quality": 9.7, ...,
      "planned": true, "at": 8116, "off": 36, "side": "left", "index": 74},
-    {"id": "p5xj8zv8kr5mk", "name": "Lemp Mansion", "detourScore": 7.0, "quality": 8.5, ...,
+    {"id": "p5xj8zv8kr5mk", "name": "Lemp Mansion", "sightseeing": 7.0, "quality": 8.5, ...,
      "planned": true, "at": 9238, "off": 20, "side": "left", "index": 78}
   ],
   "dropped": [],
@@ -1567,7 +1586,7 @@ made, refused (a full queue or not enough disk) and failed.
 
 For monitors that need the map list without coverage rows, `?coverage=0` (or `?coverage=false`) omits `rows` from every `maps[].coverage`, keeping `bbox` and `cell`. No parameter, or any other value, keeps the full answer.
 
-- `places` (0.27.0), on a server with a places index mounted (a family built on the engine), lists each region whose places index is loaded, by region name: `{"region", "builtAt", "overtureRelease", "osmAsOf", "wikidataAsOf", "count", "interestBits", "sourceBits", "qualityVersion", "prominenceVersion"}` (qualityVersion 0.34.0: the quality formula's version, null for an index built before it; prominenceVersion 1.4.0: the prominence formula's version, null for an index built before it), and `suggest`, `{"categories", "brands"}`, the category and chain suggestions its index has, only for an index built with them (absent before). It reports the cached status, refreshed by requests and maintenance every two seconds. Absent when none is loaded.
+- `places` (0.27.0), on a server with a places index mounted (a family built on the engine), lists each region whose places index is loaded, by region name: `{"region", "builtAt", "overtureRelease", "osmAsOf", "wikidataAsOf", "count", "indexSchema", "sourceBits", "qualityVersion", "prominenceVersion"}` (indexSchema 2.0.0: the index's schema, 5 since place tags and 4 before them; qualityVersion 0.34.0: the quality formula's version, null for an index built before it; prominenceVersion 1.4.0: the prominence formula's version, null for an index built before it), and `suggest`, `{"categories", "brands"}`, the category and chain suggestions its index has, only for an index built with them (absent before). It reports the cached status, refreshed by requests and maintenance every two seconds. Absent when none is loaded.
 - A server with one map has one `maps` entry. Only a request with a valid internal key gets `resident`, for the server's own monitoring: the share of the map's search sections in memory, 0 to 1, sampled before listening and refreshed every 30 seconds (`null` when no search sections were supplied). Under 1, a city's first trip may wait on the disks; it doesn't change what Sidewinder answers.
 - `coverage` says where the map has streets: the cells of a grid `cell` degrees on a side (0.1°, about 10 km) that hold at least one junction. A cell is numbered by `floor(lng / cell)` and `floor(lat / cell)`. Each row `[y, x from, x to]` is a run of covered cells. A trip with a point in any other cell answers `off_map`, so a client can check first and skip the round trip:
 

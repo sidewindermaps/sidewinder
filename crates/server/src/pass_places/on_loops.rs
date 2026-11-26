@@ -616,16 +616,12 @@ impl App {
         let first = loops::first_radius(trip.target, foot);
         let pull = (first * PULL_SHARE).clamp(*PULL_M.start(), *PULL_M.end());
         let (line, corridor) = around(trip.start.point, first + pull);
-        let qualifies = |score: Option<f64>, quality: Option<f64>| ask.qualifies(score, quality);
         let along = AlongAsk {
             corridor,
             limit: LOOP_LIMIT,
-            interests: &ask.interests,
+            filter: &ask.filter,
             exclude: &ask.exclude,
             only: ask.only.as_deref(),
-            chains: ask.chains,
-            every: ask.only.is_some() && ask.interests.is_empty(),
-            qualifies: &qualifies,
         };
         let along = match source.along(&line, &along) {
             Ok(Some(a)) => a,
@@ -658,7 +654,7 @@ impl App {
             let outline = p.outline.and_then(|o| Outline::new(p.point, o)).map(Arc::new);
             let fitter = Fitter::new(p.point, outline.as_deref());
             let spot = Spot {
-                worth: ask.worth(p.score, p.quality),
+                worth: ask.worth(&p.scores),
                 id: p.id,
                 name: p.name,
                 src: p.sources,
@@ -1188,7 +1184,7 @@ mod tests {
         let fc = json!({
             "type": "FeatureCollection",
             "features": [
-                {"type": "Feature", "properties": {"id": "s1", "name": "Spot 1", "score": 9.0},
+                {"type": "Feature", "properties": {"id": "s1", "name": "Spot 1", "sightseeing": 9.0, "tags": ["sight"]},
                  "geometry": {"type": "Point", "coordinates": spot_pt}}
             ]
         });

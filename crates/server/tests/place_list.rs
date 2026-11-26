@@ -109,23 +109,25 @@ async fn places_worth_seeing_are_passed_and_named() {
     let row = &pp["places"][1];
     for (k, expected) in [
         ("id", json!("statue-off-the-way")),
-        ("kind", json!("statue")),
-        ("cat", json!("statue")),
-        ("detourScore", json!(10.0)),
+        ("category", json!("statue")),
+        ("sightseeing", json!(10.0)),
+        ("offbeat", Value::Null),
         ("quality", json!(6.0)),
-        ("interests", json!(["art"])),
+        ("tags", json!(["arts_and_culture", "artwork", "sight", "statue"])),
         ("point", json!(OFF_THE_WAY)),
         ("chain", json!(false)),
-        ("catLabel", Value::Null),
+        ("categoryLabel", Value::Null),
         ("street", Value::Null),
         ("area", Value::Null),
         ("confidence", Value::Null),
         ("heritage", json!(false)),
         ("facts", json!([])),
-        ("cats", json!([])),
         ("planned", json!(true)),
     ] {
         assert_eq!(row[k], expected, "{k} in {row}");
+    }
+    for k in ["kind", "cat", "cats", "interests", "detourScore"] {
+        assert!(row.get(k).is_none(), "{k} in {row}");
     }
     for k in ["at", "off", "side", "index", "extraDuration"] {
         assert!(row.get(k).is_some(), "{k} in {row}");
@@ -148,12 +150,12 @@ async fn max_and_the_budget_and_floors_work_as_with_the_index() {
     assert_eq!(names(&v), vec![("Statue On The Way", false)]);
     assert_eq!(route_only(&v), route_only(&plain));
     // A floor nothing meets: no place qualifies, the route is the plain one.
-    let v = explore(Some(json!({"minDetourScore": 10, "corridor": 50, "within": 10}))).await;
+    let v = explore(Some(json!({"filter": {"minSightseeing": 10}, "corridor": 50, "within": 10}))).await;
     assert_eq!(route_only(&v), route_only(&plain));
 }
 
 #[tokio::test]
-async fn excluded_places_interests_and_chains() {
+async fn excluded_places_and_the_filter() {
     // The garden, 130 m from the way at its edge, is next; the route passes
     // it within 40 m (26 m since 1.5.0, #217, when Explore's turns gained a
     // price: it went into the garden before).
@@ -169,17 +171,18 @@ async fn excluded_places_interests_and_chains() {
     // Excluding both leaves only the one passed anyway.
     let v = explore(Some(json!({"exclude": ["statue-off-the-way", "garden"]}))).await;
     assert_eq!(names(&v), vec![("Statue On The Way", false)]);
-    // An interest: only places with it (below the floor of 6 quality, a scored place always qualifies).
-    let v = explore(Some(json!({"interests": ["nature"]}))).await;
+    // A tag: only places with it.
+    let v = explore(Some(json!({"filter": {"tags": ["nature_and_parks"]}}))).await;
     assert_eq!(names(&v), vec![("Garden With An Edge", true)], "{}", v["passPlaces"]);
-    // Unknown interests are told, and nothing qualifies.
+    // Unknown tags are told, and nothing qualifies.
     let plain = explore(None).await;
-    let v = explore(Some(json!({"interests": ["no-such-interest"]}))).await;
-    assert_eq!(v["passPlaces"]["unknown"], json!(["no-such-interest"]));
+    let v = explore(Some(json!({"filter": {"tags": ["no-such-tag"]}}))).await;
+    assert_eq!(v["passPlaces"]["unknown"], json!(["no-such-tag"]));
     assert_eq!(v["passPlaces"]["places"], json!([]));
     assert_eq!(route_only(&v), route_only(&plain));
-    // The chain's café, a few metres from the statue on the way, only when chains are asked for.
-    let v = explore(Some(json!({"chains": true}))).await;
+    // The chain's café, a few metres from the statue on the way, isn't a
+    // sight: it's passed when the filter asks for it.
+    let v = explore(Some(json!({"filter": {"tags": ["food_and_drink"]}}))).await;
     assert!(names(&v).contains(&("A Chain Café", false)), "{}", v["passPlaces"]);
     let cafe = v["passPlaces"]["places"]
         .as_array()
@@ -188,6 +191,8 @@ async fn excluded_places_interests_and_chains() {
         .find(|p| p["name"] == "A Chain Café")
         .unwrap();
     assert_eq!((cafe["chain"].clone(), cafe["id"].clone()), (json!(true), json!("a-chain-café")));
+    let v = explore(Some(json!({"filter": {"tags": ["food_and_drink"], "excludeTags": ["chain"]}}))).await;
+    assert_eq!(names(&v), vec![], "{}", v["passPlaces"]);
 }
 
 #[tokio::test]
@@ -219,7 +224,7 @@ async fn only_restricts_a_route_to_those_ids_even_if_the_source_ignores_it() {
     // `only` still obeys `exclude` and floors.
     let v = explore(Some(json!({"only": ["garden"], "exclude": ["garden"]}))).await;
     assert_eq!(names(&v), vec![]);
-    let v = explore(Some(json!({"only": ["garden"], "interests": ["art"]}))).await;
+    let v = explore(Some(json!({"only": ["garden"], "filter": {"tags": ["artwork"]}}))).await;
     assert_eq!(names(&v), vec![]);
     // Even if a source ignores `AlongAsk::only`, the engine filters the rows it gets.
     let list = PlaceList::load(&list_file()).unwrap();
@@ -245,11 +250,11 @@ async fn only_restricts_a_route_to_those_ids_even_if_the_source_ignores_it() {
 }
 
 #[tokio::test]
-async fn only_lifts_default_floors_on_routes_but_keeps_explicit_ones() {
+async fn only_lifts_the_default_filter_on_routes_but_keeps_one_sent() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "low-mural", "name": "Low Mural", "score": 4.0},
+            {"type": "Feature", "properties": {"id": "low-mural", "name": "Low Mural", "sightseeing": 4.0},
              "geometry": {"type": "Point", "coordinates": OFF_THE_WAY}},
             {"type": "Feature", "properties": {"id": "unscored-mural", "name": "Unscored Mural"},
              "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}}
@@ -263,7 +268,7 @@ async fn only_lifts_default_floors_on_routes_but_keeps_explicit_ones() {
             json!({"waypoints": [FROM, TO], "mode": "bike", "profile": "explore", "passPlaces": pp}),
         )
     };
-    // Without `only`, default minDetourScore (6) filters both out.
+    // Without `only`, the default filter (sights and offbeat places) leaves both out.
     let (s, v) = ask(json!({})).await;
     assert_eq!((s, v["passPlaces"]["places"].clone()), (StatusCode::OK, json!([])));
     // With `only`, lower-scored and unscored places are picked and passed.
@@ -275,7 +280,7 @@ async fn only_lifts_default_floors_on_routes_but_keeps_explicit_ones() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["passPlaces"]["places"][0]["id"], json!("unscored-mural"), "{}", v["passPlaces"]);
     // An explicitly sent floor still filters.
-    let (s, v) = ask(json!({"only": ["low-mural"], "minDetourScore": 5})).await;
+    let (s, v) = ask(json!({"only": ["low-mural"], "filter": {"minSightseeing": 5}})).await;
     assert_eq!((s, v["passPlaces"]["places"].clone()), (StatusCode::OK, json!([])));
 }
 
@@ -293,7 +298,7 @@ async fn places_at_start_stops_and_end_do_not_use_max_but_stay_named() {
         "builtAt": "2026-11-19T00:00:00Z",
         "features": [
             {"type": "Feature",
-             "properties": {"id": "at-start", "name": "Start Cafe", "score": 10},
+             "properties": {"id": "at-start", "name": "Start Cafe", "sightseeing": 10, "tags": ["sight"]},
              "geometry": {"type": "Polygon", "coordinates": [[
                  [FROM[0] - 0.00015, FROM[1] - 0.00015],
                  [FROM[0] + 0.00015, FROM[1] - 0.00015],
@@ -302,16 +307,16 @@ async fn places_at_start_stops_and_end_do_not_use_max_but_stay_named() {
                  [FROM[0] - 0.00015, FROM[1] - 0.00015]
              ]]}},
             {"type": "Feature",
-             "properties": {"id": "at-mid", "name": "Mid Stop", "score": 10},
+             "properties": {"id": "at-mid", "name": "Mid Stop", "sightseeing": 10, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": mid}},
             {"type": "Feature",
-             "properties": {"id": "at-end", "name": "End Point", "score": 10},
+             "properties": {"id": "at-end", "name": "End Point", "sightseeing": 10, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": TO}},
             {"type": "Feature",
-             "properties": {"id": "statue-on-the-way", "name": "Statue On The Way", "score": 9},
+             "properties": {"id": "statue-on-the-way", "name": "Statue On The Way", "sightseeing": 9, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
             {"type": "Feature",
-             "properties": {"id": "statue-off-the-way", "name": "Statue Off The Way", "score": 9},
+             "properties": {"id": "statue-off-the-way", "name": "Statue Off The Way", "sightseeing": 9, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": OFF_THE_WAY}}
         ]
     });
@@ -344,7 +349,7 @@ async fn places_at_start_stops_and_end_do_not_use_max_but_stay_named() {
         "type": "FeatureCollection",
         "features": [
             {"type": "Feature",
-             "properties": {"id": "big-park", "name": "Big Park", "score": 10},
+             "properties": {"id": "big-park", "name": "Big Park", "sightseeing": 10, "tags": ["sight"]},
              "geometry": {"type": "Polygon", "coordinates": [[
                  [FROM[0] - 0.0025, FROM[1] - 0.002],
                  [FROM[0] + 0.006, FROM[1] - 0.002],
@@ -433,7 +438,7 @@ fn a_bad_file_is_refused_naming_the_feature_and_the_problem() {
     let no_name = r#"{"type": "FeatureCollection", "features": [
         {"type": "Feature", "properties": {"id": "a"}, "geometry": {"type": "Point", "coordinates": [0, 0]}}]}"#;
     let bad_score = r#"{"type": "FeatureCollection", "features": [
-        {"type": "Feature", "properties": {"id": "a", "name": "A", "score": 12}, "geometry": {"type": "Point", "coordinates": [0, 0]}}]}"#;
+        {"type": "Feature", "properties": {"id": "a", "name": "A", "sightseeing": 12, "tags": ["sight"]}, "geometry": {"type": "Point", "coordinates": [0, 0]}}]}"#;
     let path = temp("two-alike.geojson", two_alike);
     let e = refused(&path);
     assert!(e.starts_with("the place list "), "{e}");
@@ -442,7 +447,7 @@ fn a_bad_file_is_refused_naming_the_feature_and_the_problem() {
         "{e}"
     );
     assert!(refused(&temp("no-name.geojson", no_name)).ends_with("feature 1 (id \"a\"): name is missing"));
-    assert!(refused(&temp("bad-score.geojson", bad_score)).ends_with("feature 1 (id \"a\"): score is a number from 0 to 10"));
+    assert!(refused(&temp("bad-score.geojson", bad_score)).ends_with("feature 1 (id \"a\"): sightseeing is a number from 0 to 10"));
     assert!(refused(&temp("not-json.geojson", "places")).contains("not JSON"));
     assert!(refused(&temp("missing.geojson", "{}")).ends_with("expected a GeoJSON FeatureCollection (\"type\": \"FeatureCollection\")"));
     let missing = std::env::temp_dir().join("sidewinder-place-list-no-such-file.geojson");
@@ -458,12 +463,9 @@ fn a_list_with_no_builtat_is_stamped_with_the_files_time() {
     let ask = sidewinder_server::place_source::AlongAsk {
         corridor: 100.0,
         limit: 5,
-        interests: &[],
+        filter: &sidewinder_server::place_source::PlaceFilter::default(),
         exclude: &[],
         only: None,
-        chains: false,
-        every: false,
-        qualifies: &|_, _| true,
     };
     use sidewinder_server::place_source::PlaceSource;
     let along = list.along(&line, &ask).unwrap().unwrap();

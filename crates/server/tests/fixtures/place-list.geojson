@@ -7,16 +7,16 @@
   ],
   "features": [
     {"type": "Feature",
-     "properties": {"id": "statue-on-the-way", "name": "Statue On The Way", "score": 10, "quality": 6, "interests": ["art"], "category": "statue"},
+     "properties": {"id": "statue-on-the-way", "name": "Statue On The Way", "sightseeing": 10, "quality": 6, "tags": ["arts_and_culture", "artwork", "sight"], "category": "statue"},
      "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
     {"type": "Feature",
-     "properties": {"id": "statue-off-the-way", "name": "Statue Off The Way", "score": 10, "quality": 6, "interests": ["art"], "category": "statue"},
+     "properties": {"id": "statue-off-the-way", "name": "Statue Off The Way", "sightseeing": 10, "quality": 6, "tags": ["arts_and_culture", "artwork", "sight"], "category": "statue"},
      "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
     {"type": "Feature",
-     "properties": {"id": "garden", "name": "Garden With An Edge", "score": 10, "quality": 6, "interests": ["nature"], "category": "garden"},
+     "properties": {"id": "garden", "name": "Garden With An Edge", "sightseeing": 10, "quality": 6, "tags": ["nature_and_parks", "parks", "sight"], "category": "garden"},
      "geometry": {"type": "Polygon", "coordinates": [[[-90.25319, 38.602457], [-90.25181, 38.602457], [-90.25181, 38.603543], [-90.25319, 38.603543], [-90.25319, 38.602457]]]}},
     {"type": "Feature",
-     "properties": {"id": "a-chain-café", "name": "A Chain Café", "chain": true, "score": 10, "interests": ["food"]},
+     "properties": {"id": "a-chain-café", "name": "A Chain Café", "quality": 8, "tags": ["chain", "food_and_drink"], "category": "cafe"},
      "geometry": {"type": "Point", "coordinates": [-90.2493, 38.6047]}}
   ]
 }

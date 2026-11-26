@@ -28,7 +28,7 @@ public_paths! {
     TRANSIT_BOARD = "/v1/transit/board",
     TRANSIT_LAST_DEPARTURE = "/v1/transit/last-departure",
     TRANSIT_SOURCES = "/v1/transit/sources",
-    PLACES_CATEGORIES = "/v1/places/categories",
+    PLACES_TAGS = "/v1/places/tags",
     PLACES_SEARCH = "/v1/places/search",
     // Routed only with `serve --blended-search` (a mounted geocode family answers it).
     PLACES_AUTOCOMPLETE = "/v1/places/autocomplete",

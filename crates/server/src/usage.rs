@@ -928,8 +928,8 @@ mod tests {
         let (_, search) = meter.begin(&key, "/v1/places/search", crate::admission::QueueKind::Search, now(), at);
         let search = search.ok().expect("a search doesn't wait on the route's rate or concurrency");
         drop(search);
-        // Categories share the search bucket, including its rate and concurrency.
-        let (_, again) = meter.begin(&key, "/v1/places/categories", crate::admission::QueueKind::Search, now(), at);
+        // Tags share the search bucket, including its rate and concurrency.
+        let (_, again) = meter.begin(&key, "/v1/places/tags", crate::admission::QueueKind::Search, now(), at);
         assert_eq!(again.err().map(|l| l.message), Some("You're sending requests too quickly. Try again shortly."));
         drop(route);
         // The daily count is one: two admitted so far, the third the last.

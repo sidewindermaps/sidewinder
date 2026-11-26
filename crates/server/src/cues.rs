@@ -17,13 +17,12 @@
 //! then the most prominent, then the nearest.
 
 use crate::pass_places::{Fitter, Outline};
-use crate::place_source::{AlongAsk, Passable, PlaceSource};
+use crate::place_source::{AlongAsk, Passable, PlaceFilter, PlaceSource};
 use crate::{App, Problem};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sidewinder_core::cues::{self, Ordinal};
 use sidewinder_core::geo::{haversine, longitude_delta};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What a request asks its turn steps to say.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,15 +221,33 @@ fn fold(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+/// Whether a row's `tags` hold `tag`.
+fn tagged(row: &Value, tag: &str) -> bool {
+    row["tags"].as_array().is_some_and(|t| t.iter().any(|x| x.as_str() == Some(tag)))
+}
+
+/// Whether a place is good enough to name: of the landmarks' least quality,
+/// where the source has quality.
+fn good_enough(p: &Passable) -> bool {
+    p.scores.quality.is_none_or(|q| q >= MIN_QUALITY)
+}
+
 fn tier(row: &Value) -> Option<u8> {
-    let cat = row["cat"].as_str();
+    let cat = row["category"].as_str();
     if cat.is_some_and(|c| CLUTTER.contains(&c)) {
         return None;
     }
-    let cats = cat.into_iter().chain(row["cats"].as_array().into_iter().flatten().filter_map(Value::as_str));
-    if cats.into_iter().any(|c| SIGNS.contains(&c)) {
+    // Its categories, and everything they sit under, are among its tags.
+    if cat.is_some_and(|c| SIGNS.contains(&c))
+        || row["tags"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|t| SIGNS.contains(&t))
+    {
         Some(1)
-    } else if row["chain"].as_bool() == Some(true) && cat.is_some() {
+    } else if tagged(row, "chain") && cat.is_some() {
         // A chain of a kind the source knows: one of no known kind could be an office upstairs.
         Some(2)
     } else {
@@ -246,7 +263,7 @@ impl<'a> Cand<'a> {
             center: outline.as_ref().map_or(p.point, |o| o.center),
             radius: outline.as_ref().map_or(0.0, |o| o.radius),
             tier: tier(&p.row),
-            chain: p.row["chain"].as_bool() == Some(true),
+            chain: tagged(&p.row, "chain"),
             prominence: p.row["prominence"].as_f64(),
             at: p.row["at"].as_f64().unwrap_or(0.0),
             sign: fold(&p.name),
@@ -283,7 +300,7 @@ impl Passed {
         Passed {
             id: p.id.clone(),
             at: p.row["at"].as_f64().unwrap_or(0.0),
-            chain: p.row["chain"].as_bool() == Some(true),
+            chain: tagged(&p.row, "chain"),
             sign: fold(&p.name),
         }
     }
@@ -429,21 +446,14 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
     }
     let cum = cumulative(&line);
     let length = cum[cum.len() - 1];
-    let seen = AtomicUsize::new(0);
-    let qualifies = |_: Option<f64>, quality: Option<f64>| {
-        seen.fetch_add(1, Ordering::Relaxed);
-        quality.is_none_or(|q| q >= MIN_QUALITY)
-    };
+    let every = PlaceFilter::default();
     let limit = ((length / READ_EVERY_M) as usize).clamp(MIN_READ, MAX_READ);
     let ask = AlongAsk {
         corridor: NEAR_M,
         limit,
-        interests: &[],
+        filter: &every,
         exclude: &[],
         only: None,
-        chains: true,
-        every: true,
-        qualifies: &qualifies,
     };
     let along = match source.along(&line, &ask) {
         Ok(Some(a)) => a,
@@ -461,10 +471,11 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
             return done;
         }
     };
-    let capped = limit < MAX_READ && (found.places.len() >= limit || seen.load(Ordering::Relaxed) >= limit);
-    let cands: Vec<Cand> = found.places.iter().map(Cand::new).collect();
+    // Every place in the corridor is read (a sign is a sign whatever its
+    // scores); the quality floor is the landmarks' own, where there's quality.
+    let capped = limit < MAX_READ && found.places.len() >= limit;
+    let cands: Vec<Cand> = found.places.iter().filter(|p| good_enough(p)).map(Cand::new).collect();
     let step_at = |out: &Value, i: usize| cum[(out["steps"][i]["from"].as_u64().unwrap_or(0) as usize).min(cum.len() - 1)];
-    let step_qualifies = |_: Option<f64>, quality: Option<f64>| quality.is_none_or(|q| q >= MIN_QUALITY);
     enum Uncapped {
         Unread,
         Places(Vec<Passed>),
@@ -480,14 +491,10 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
         };
         if capped {
             if matches!(uncapped, Uncapped::Unread) {
-                let full_ask = AlongAsk {
-                    limit: MAX_READ,
-                    qualifies: &step_qualifies,
-                    ..ask
-                };
+                let full_ask = AlongAsk { limit: MAX_READ, ..ask };
                 uncapped = match source.along(&line, &full_ask) {
                     Ok(Some(a)) => match a.found {
-                        Ok(full_found) => Uncapped::Places(full_found.places.iter().map(Passed::of).collect()),
+                        Ok(full_found) => Uncapped::Places(full_found.places.iter().filter(|p| good_enough(p)).map(Passed::of).collect()),
                         Err(code) => {
                             done.error = Some(code);
                             Uncapped::Failed
@@ -515,7 +522,7 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
         let row = &cand.p.row;
         let step = &mut out["steps"][c.step];
         step["landmark"] = json!({
-            "id": cand.p.id, "name": cand.p.name, "cat": row["cat"], "catLabel": row["catLabel"],
+            "id": cand.p.id, "name": cand.p.name, "category": row["category"], "categoryLabel": row["categoryLabel"],
             "chain": cand.chain, "point": [cand.p.point[0], cand.p.point[1]],
             "distance": p.distance.round() as i64,
             "side": if p.left { "left" } else { "right" },
@@ -541,6 +548,7 @@ mod tests {
     use super::*;
     use crate::place_list::PlaceList;
     use crate::place_source::PlaceSource;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // A grid at 38.6 N: metres east and north of (-90.25, 38.6).
     const KX: f64 = 1.0 / (111_320.0 * 0.78152);
@@ -568,12 +576,9 @@ mod tests {
         let ask = AlongAsk {
             corridor: NEAR_M,
             limit: 1000,
-            interests: &[],
+            filter: &PlaceFilter::default(),
             exclude: &[],
             only: None,
-            chains: true,
-            every: true,
-            qualifies: &|_, q| q.is_none_or(|q| q >= MIN_QUALITY),
         };
         let found = list.along(&line, &ask).unwrap().unwrap().found.ok().unwrap();
         (found.places, line)
@@ -604,12 +609,12 @@ mod tests {
     /// The landmark picked at `corner`, by name, with its side and corner.
     fn landmark(c: &Corner, features: Vec<Value>) -> Option<(String, bool, bool)> {
         let (places, _) = read(features);
-        let cands: Vec<Cand> = places.iter().map(Cand::new).collect();
+        let cands: Vec<Cand> = places.iter().filter(|p| good_enough(p)).map(Cand::new).collect();
         pick(c, &cands, None, 200.0, 0.0).map(|p| (cands[p.i].p.name.clone(), p.left, p.before))
     }
 
     fn shop(id: &str, name: &str, x: f64, y: f64) -> Value {
-        feature(id, name, pt(x, y), json!({"category": "convenience", "chain": true, "quality": 2}))
+        feature(id, name, pt(x, y), json!({"category": "convenience", "tags": ["chain"], "quality": 2}))
     }
 
     #[test]
@@ -626,13 +631,13 @@ mod tests {
         let cafe = feature("b", "Blue Door", pt(-8.0, -8.0), json!({"category": "cafe", "quality": 6}));
         assert_eq!(landmark(&c, vec![cafe]), None);
         // Any chain does, whatever its kind.
-        let chain = feature("b", "Doutor", pt(-8.0, -8.0), json!({"category": "cafe", "chain": true, "quality": 2}));
+        let chain = feature("b", "Doutor", pt(-8.0, -8.0), json!({"category": "cafe", "tags": ["chain"], "quality": 2}));
         assert_eq!(landmark(&c, vec![chain]), Some(("Doutor".into(), true, true)));
         // A chain of no known kind doesn't.
-        let unknown = feature("b", "Axis", pt(-8.0, -8.0), json!({"chain": true, "quality": 2}));
+        let unknown = feature("b", "Axis", pt(-8.0, -8.0), json!({"tags": ["chain"], "quality": 2}));
         assert_eq!(landmark(&c, vec![unknown]), None);
         // Clutter never does, chain or not.
-        let atm = feature("b", "Seven Bank", pt(-8.0, -8.0), json!({"category": "atm", "chain": true, "quality": 2}));
+        let atm = feature("b", "Seven Bank", pt(-8.0, -8.0), json!({"category": "atm", "tags": ["chain"], "quality": 2}));
         assert_eq!(landmark(&c, vec![atm]), None);
         // Below the quality floor: none.
         let poor = feature("b", "Lawson", pt(-8.0, -8.0), json!({"category": "convenience", "quality": 1}));
@@ -916,7 +921,7 @@ mod tests {
     fn a_sign_before_a_chain_and_the_turns_side_first() {
         let c = corner(vec![]);
         // A chain cafe nearer, a bank further: the bank, by its sign.
-        let cafe = feature("a", "Doutor", pt(-5.0, -5.0), json!({"category": "cafe", "chain": true, "quality": 2}));
+        let cafe = feature("a", "Doutor", pt(-5.0, -5.0), json!({"category": "cafe", "tags": ["chain"], "quality": 2}));
         let bank = feature("b", "Mizuho", pt(12.0, 12.0), json!({"category": "bank", "quality": 7}));
         assert_eq!(landmark(&c, vec![cafe, bank]), Some(("Mizuho".into(), false, false)));
         // Two signs: the one on the turn's side, before the junction.

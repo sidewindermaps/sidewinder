@@ -107,7 +107,7 @@ async fn places_are_picked_passed_and_named() {
             for p in places {
                 // Every place named is passed, within 40 m of the loop's line, at its edge for the garden.
                 assert!((0..=40).contains(&p["off"].as_i64().unwrap()), "{p}");
-                for k in ["at", "side", "index", "planned", "point", "detourScore"] {
+                for k in ["at", "side", "index", "planned", "point", "sightseeing", "tags"] {
                     assert!(p.get(k).is_some(), "{k} in {p}");
                 }
                 // A loop prices no place alone.
@@ -175,10 +175,10 @@ async fn another_seed_gives_other_places() {
 }
 
 #[tokio::test]
-async fn interests_floors_exclude_and_max() {
-    // Only the garden has "nature".
+async fn the_filter_exclude_and_max() {
+    // Only the garden is under nature and parks.
     for seed in 0..3 {
-        let v = a_loop(request("bike", 3000, seed, Some(json!({"interests": ["nature"]})))).await;
+        let v = a_loop(request("bike", 3000, seed, Some(json!({"filter": {"tags": ["nature_and_parks"]}})))).await;
         let ids: Vec<String> = named(&v).into_iter().map(|n| n.0).collect();
         assert!(ids.iter().all(|id| id == "garden"), "{ids:?}");
     }
@@ -196,20 +196,20 @@ async fn interests_floors_exclude_and_max() {
 
 #[tokio::test]
 async fn with_no_places_near_the_loop_is_the_plain_one() {
-    // Unknown interests: nothing qualifies, and they're said.
+    // Unknown tags: nothing qualifies, and they're said.
     let plain = a_loop(request("bike", 3000, 1, None)).await;
     assert!(plain.get("passPlaces").is_none() && plain["meta"].get("places").is_none(), "{}", plain["meta"]);
-    let v = a_loop(request("bike", 3000, 1, Some(json!({"interests": ["no-such-interest"]})))).await;
+    let v = a_loop(request("bike", 3000, 1, Some(json!({"filter": {"tags": ["no-such-tag"]}})))).await;
     assert_eq!(
         (v["passPlaces"]["places"].clone(), v["passPlaces"]["unknown"].clone()),
-        (json!([]), json!(["no-such-interest"]))
+        (json!([]), json!(["no-such-tag"]))
     );
     assert_eq!(v["passPlaces"]["extraDuration"], json!(0));
     assert_eq!(loop_only(&v), loop_only(&plain));
     // A places file with nothing nearby: an honest empty list, not a failure.
     let far = PlaceList::parse(
         &json!({"type": "FeatureCollection", "region": "far", "builtAt": "2026-11-17T00:00:00Z", "features": [
-            {"type": "Feature", "properties": {"id": "far", "name": "Far Away", "score": 10},
+            {"type": "Feature", "properties": {"id": "far", "name": "Far Away", "sightseeing": 10, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": [-90.40, 38.70]}}]})
         .to_string(),
         "t",
@@ -309,12 +309,12 @@ async fn only_restricts_loops_past_source_cap_and_when_source_ignores_it() {
         .map(|i| {
             let angle = i as f64 * std::f64::consts::TAU / 80.0;
             let p = [START[0] + 0.004 * angle.cos(), START[1] + 0.003 * angle.sin()];
-            json!({"type": "Feature", "properties": {"id": format!("crowd-{i}"), "name": format!("Crowd {i}"), "score": 10},
+            json!({"type": "Feature", "properties": {"id": format!("crowd-{i}"), "name": format!("Crowd {i}"), "sightseeing": 10, "tags": ["sight"]},
                    "geometry": {"type": "Point", "coordinates": p}})
         })
         .collect();
     features.push(json!({"type": "Feature",
-        "properties": {"id": "chosen", "name": "Chosen Statue", "score": 6.5},
+        "properties": {"id": "chosen", "name": "Chosen Statue", "sightseeing": 6.5, "tags": ["sight"]},
         "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}}));
     let crowded = PlaceList::parse(&json!({"type": "FeatureCollection", "features": features}).to_string(), "t").unwrap();
     let crowded_app = Arc::new(App::new(graph()).with_place_source(Arc::new(crowded)));
@@ -390,13 +390,13 @@ async fn dropped_first_set_retries_a_disjoint_set_and_passes_its_places() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "busy-a", "name": "Busy A", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "busy-a", "name": "Busy A", "sightseeing": 10.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(4.5, 7.0)}},
-            {"type": "Feature", "properties": {"id": "busy-b", "name": "Busy B", "score": 9.5},
+            {"type": "Feature", "properties": {"id": "busy-b", "name": "Busy B", "sightseeing": 9.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(5.8, 7.0)}},
-            {"type": "Feature", "properties": {"id": "quiet-a", "name": "Quiet A", "score": 8.0},
+            {"type": "Feature", "properties": {"id": "quiet-a", "name": "Quiet A", "sightseeing": 8.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(4.0, 3.0)}},
-            {"type": "Feature", "properties": {"id": "quiet-b", "name": "Quiet B", "score": 7.5},
+            {"type": "Feature", "properties": {"id": "quiet-b", "name": "Quiet B", "sightseeing": 7.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(6.0, 3.0)}}
         ]
     });
@@ -438,13 +438,13 @@ async fn dropped_first_set_retries_a_disjoint_set_and_passes_its_places() {
     let same_side = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "busy-a", "name": "Busy A", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "busy-a", "name": "Busy A", "sightseeing": 10.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(4.5, 7.0)}},
-            {"type": "Feature", "properties": {"id": "busy-b", "name": "Busy B", "score": 9.5},
+            {"type": "Feature", "properties": {"id": "busy-b", "name": "Busy B", "sightseeing": 9.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(5.8, 7.0)}},
-            {"type": "Feature", "properties": {"id": "near-a", "name": "Near A", "score": 8.0},
+            {"type": "Feature", "properties": {"id": "near-a", "name": "Near A", "sightseeing": 8.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(3.0, 6.5)}},
-            {"type": "Feature", "properties": {"id": "near-b", "name": "Near B", "score": 7.5},
+            {"type": "Feature", "properties": {"id": "near-b", "name": "Near B", "sightseeing": 7.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(7.0, 6.5)}}
         ]
     });
@@ -468,9 +468,9 @@ async fn guard_allows_a_places_unavoidable_short_busy_approach_but_caps_long_roa
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "short-busy", "name": "Short Busy", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "short-busy", "name": "Short Busy", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(7.0, 5.5)}},
-            {"type": "Feature", "properties": {"id": "long-busy", "name": "Long Busy", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "long-busy", "name": "Long Busy", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(5.0, 7.0)}}
         ]
     });
@@ -509,15 +509,15 @@ async fn small_cluster_varies_subsets_across_seeds() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "m1", "name": "Mural 1", "score": 10.0, "interests": ["art"]},
+            {"type": "Feature", "properties": {"id": "m1", "name": "Mural 1", "sightseeing": 10.0, "tags": ["sight"], "tags": ["sight", "artwork"]},
              "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
-            {"type": "Feature", "properties": {"id": "m2", "name": "Mural 2", "score": 9.5, "interests": ["art"]},
+            {"type": "Feature", "properties": {"id": "m2", "name": "Mural 2", "sightseeing": 9.5, "tags": ["sight"], "tags": ["sight", "artwork"]},
              "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
-            {"type": "Feature", "properties": {"id": "m3", "name": "Mural 3", "score": 9.0, "interests": ["art"]},
+            {"type": "Feature", "properties": {"id": "m3", "name": "Mural 3", "sightseeing": 9.0, "tags": ["sight"], "tags": ["sight", "artwork"]},
              "geometry": {"type": "Point", "coordinates": [-90.2525, 38.6030]}},
-            {"type": "Feature", "properties": {"id": "m4", "name": "Mural 4", "score": 8.5, "interests": ["art"]},
+            {"type": "Feature", "properties": {"id": "m4", "name": "Mural 4", "sightseeing": 8.5, "tags": ["sight"], "tags": ["sight", "artwork"]},
              "geometry": {"type": "Point", "coordinates": [-90.2465, 38.6062]}},
-            {"type": "Feature", "properties": {"id": "m5", "name": "Mural 5", "score": 8.0, "interests": ["art"]},
+            {"type": "Feature", "properties": {"id": "m5", "name": "Mural 5", "sightseeing": 8.0, "tags": ["sight"], "tags": ["sight", "artwork"]},
              "geometry": {"type": "Point", "coordinates": [-90.2498, 38.6075]}}
         ]
     });
@@ -551,9 +551,9 @@ async fn places_at_the_loops_start_do_not_use_max_and_big_outlines_are_named() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "start-point", "name": "Start Point", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "start-point", "name": "Start Point", "sightseeing": 10.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": START}},
-            {"type": "Feature", "properties": {"id": "start-cafe", "name": "Start Cafe", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "start-cafe", "name": "Start Cafe", "sightseeing": 10.0, "tags": ["sight"]},
              "geometry": {"type": "Polygon", "coordinates": [[
                  [START[0] - 0.00015, START[1] - 0.00015],
                  [START[0] + 0.00015, START[1] - 0.00015],
@@ -561,9 +561,9 @@ async fn places_at_the_loops_start_do_not_use_max_and_big_outlines_are_named() {
                  [START[0] - 0.00015, START[1] + 0.00015],
                  [START[0] - 0.00015, START[1] - 0.00015]
              ]]}},
-            {"type": "Feature", "properties": {"id": "statue-off", "name": "Statue Off", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "statue-off", "name": "Statue Off", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
-            {"type": "Feature", "properties": {"id": "statue-on", "name": "Statue On", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "statue-on", "name": "Statue On", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}}
         ]
     });
@@ -594,7 +594,7 @@ async fn places_at_the_loops_start_do_not_use_max_and_big_outlines_are_named() {
     let big_park = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "big-park", "name": "Big Park", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "big-park", "name": "Big Park", "sightseeing": 10.0, "tags": ["sight"]},
              "geometry": {"type": "Polygon", "coordinates": [[
                  [START[0] - 0.003, START[1] - 0.002],
                  [START[0] + 0.006, START[1] - 0.002],
@@ -673,9 +673,9 @@ async fn shared_busy_approach_is_not_allowed_twice_on_a_loop() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "mural-a", "name": "Mural A", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "mural-a", "name": "Mural A", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(xs_m[8], 845.0)}},
-            {"type": "Feature", "properties": {"id": "mural-b", "name": "Mural B", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "mural-b", "name": "Mural B", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(xs_m[8], 1055.0)}}
         ]
     });
@@ -714,11 +714,11 @@ async fn shared_busy_approach_is_not_allowed_twice_on_a_loop() {
 }
 
 #[tokio::test]
-async fn only_lifts_default_floors_but_keeps_explicit_ones() {
+async fn only_lifts_the_default_filter_but_keeps_one_sent() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "low-mural", "name": "Low Mural", "score": 4.0},
+            {"type": "Feature", "properties": {"id": "low-mural", "name": "Low Mural", "sightseeing": 4.0},
              "geometry": {"type": "Point", "coordinates": [-90.25291, 38.60585]}},
             {"type": "Feature", "properties": {"id": "unscored-mural", "name": "Unscored Mural"},
              "geometry": {"type": "Point", "coordinates": [-90.24946, 38.60474]}},
@@ -728,10 +728,10 @@ async fn only_lifts_default_floors_but_keeps_explicit_ones() {
     });
     let list = PlaceList::parse(&fc.to_string(), "t").unwrap();
     let custom = Arc::new(App::new(graph()).with_place_source(Arc::new(list)));
-    // Without `only`, default minDetourScore (6) filters out all three.
+    // Without `only`, the default filter (sights and offbeat places) leaves out all three.
     let plain = a_loop_on(custom.clone(), request("bike", 3000, 0, Some(json!({})))).await;
     assert_eq!(named(&plain), vec![], "{}", plain["passPlaces"]);
-    // With `only`, default floors don't apply: lower-scored and unscored murals are passed.
+    // With `only`, the default filter doesn't apply: lower-scored and unscored murals are passed.
     let low = a_loop_on(custom.clone(), request("bike", 3000, 0, Some(json!({"only": ["low-mural"]})))).await;
     assert_eq!(named(&low), vec![("low-mural".into(), true)], "{}", low["passPlaces"]);
     let unscored = a_loop_on(custom.clone(), request("bike", 3000, 0, Some(json!({"only": ["unscored-mural"]})))).await;
@@ -740,14 +740,18 @@ async fn only_lifts_default_floors_but_keeps_explicit_ones() {
         "{}",
         unscored["passPlaces"]
     );
-    // Explicit floors still apply when sent alongside `only`.
+    // A filter sent alongside `only` still applies.
     let explicit_score = a_loop_on(
         custom.clone(),
-        request("bike", 3000, 0, Some(json!({"only": ["low-mural"], "minDetourScore": 5}))),
+        request("bike", 3000, 0, Some(json!({"only": ["low-mural"], "filter": {"minSightseeing": 5}}))),
     )
     .await;
     assert_eq!(named(&explicit_score), vec![], "{}", explicit_score["passPlaces"]);
-    let explicit_quality = a_loop_on(custom, request("bike", 3000, 0, Some(json!({"only": ["low-quality"], "minQuality": 6})))).await;
+    let explicit_quality = a_loop_on(
+        custom,
+        request("bike", 3000, 0, Some(json!({"only": ["low-quality"], "filter": {"minQuality": 6}}))),
+    )
+    .await;
     assert_eq!(named(&explicit_quality), vec![], "{}", explicit_quality["passPlaces"]);
 }
 
@@ -759,17 +763,17 @@ async fn unreachable_sets_count_toward_sets_tried() {
     let fc = json!({
         "type": "FeatureCollection",
         "features": [
-            {"type": "Feature", "properties": {"id": "u1", "name": "U1", "score": 10.0},
+            {"type": "Feature", "properties": {"id": "u1", "name": "U1", "sightseeing": 10.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(5.0, 11.0)}},
-            {"type": "Feature", "properties": {"id": "u2", "name": "U2", "score": 9.5},
+            {"type": "Feature", "properties": {"id": "u2", "name": "U2", "sightseeing": 9.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(11.0, 5.0)}},
-            {"type": "Feature", "properties": {"id": "u3", "name": "U3", "score": 9.0},
+            {"type": "Feature", "properties": {"id": "u3", "name": "U3", "sightseeing": 9.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(5.0, -1.0)}},
-            {"type": "Feature", "properties": {"id": "u4", "name": "U4", "score": 8.5},
+            {"type": "Feature", "properties": {"id": "u4", "name": "U4", "sightseeing": 8.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(-1.0, 5.0)}},
-            {"type": "Feature", "properties": {"id": "u5", "name": "U5", "score": 8.0},
+            {"type": "Feature", "properties": {"id": "u5", "name": "U5", "sightseeing": 8.0, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(8.0, 11.0)}},
-            {"type": "Feature", "properties": {"id": "u6", "name": "U6", "score": 7.5},
+            {"type": "Feature", "properties": {"id": "u6", "name": "U6", "sightseeing": 7.5, "tags": ["sight"]},
              "geometry": {"type": "Point", "coordinates": coord(2.0, -1.0)}}
         ]
     });

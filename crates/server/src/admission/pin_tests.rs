@@ -188,12 +188,7 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
 async fn an_engine_only_server_has_no_places_or_geocode() {
     let app = security_tests::app();
     let r = router(app.clone());
-    for path in [
-        paths::PLACES_SEARCH,
-        paths::PLACES_CATEGORIES,
-        paths::GEOCODE_REVERSE,
-        paths::PLACES_AUTOCOMPLETE,
-    ] {
+    for path in [paths::PLACES_SEARCH, paths::PLACES_TAGS, paths::GEOCODE_REVERSE, paths::PLACES_AUTOCOMPLETE] {
         let (s, _, v) = send(&r, post(path, Some("fixture-secret"), Body::from("{}"))).await;
         assert_eq!((s, &v["code"]), (404, &json!("not_found")), "{path}");
     }
