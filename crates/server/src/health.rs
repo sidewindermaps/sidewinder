@@ -339,16 +339,35 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
         app.usage.unauthenticated();
         return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
     }
+    let req_origin = crate::origins::request_origin(&headers);
+    let client = identity(&app, &headers);
+    let (internal, cors_origin) = match &client {
+        Some(who) => match app.keys.check_origin(who, req_origin) {
+            crate::origins::OriginDecision::Allowed(origin) => (who.plan.internal, Some(origin.to_owned())),
+            crate::origins::OriginDecision::ServerKey => (who.plan.internal, None),
+            crate::origins::OriginDecision::Denied => (false, None),
+        },
+        None => (false, None),
+    };
     let coverage = !matches!(query.get("coverage").map(String::as_str), Some("0" | "false"));
     let health = app.health.get().expect("health prepared by router");
-    let bytes = if identity(&app, &headers).is_some_and(|i| i.plan.internal) {
+    let bytes = if internal {
         app.internal_health(coverage)
     } else {
         // Car is listed while some plan offers driving to developer keys.
         let drives = app.keys.offers(crate::gates::Capability::DRIVING);
         app.health_blocks(false).render(health.public_body(coverage, drives))
     };
-    ([(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+    if let Some(origin) = &cors_origin {
+        crate::origins::attach_cors(&mut response, origin);
+    } else if !headers.contains_key(header::AUTHORIZATION) && matches!(req_origin, crate::origins::RequestOrigin::Valid(_)) {
+        // Public unauthenticated /v1/health is readable from browsers too.
+        response
+            .headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
+    }
+    response
 }
 
 #[cfg(test)]

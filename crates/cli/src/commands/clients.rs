@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use sidewinder_server::{
     clients::{Plan, Store, StoreLock, hash, new_key},
-    usage,
+    origins, usage,
 };
 use std::path::{Path, PathBuf};
 
@@ -35,9 +35,21 @@ pub enum Command {
         plan: String,
     },
     /// Print one new key on stdout, only after saving its hash.
+    /// Pass repeatable --origin to make a browser key limited to those origins.
     AddKey {
         #[arg(long)]
         client: String,
+        #[arg(long = "origin")]
+        origins: Vec<String>,
+    },
+    /// Replace a key's allowed browser origins (omit --origin to make it a server key).
+    SetOrigins {
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long = "origin")]
+        origins: Vec<String>,
     },
     Revoke {
         #[arg(long)]
@@ -102,10 +114,21 @@ fn edit(path: &Path, command: Command) -> Result<()> {
     match command {
         Command::ImportEnv { client, plan, env } => store.import_env(&client, &plan, &env)?,
         Command::Add { client, name, plan } => store.add(client, name, plan)?,
-        Command::AddKey { client } => {
+        Command::AddKey { client, origins } => {
+            let normalized: Vec<String> = origins
+                .iter()
+                .map(|o| origins::normalize_allowed(o).map_err(|e| anyhow::anyhow!("{e}")))
+                .collect::<Result<_>>()?;
             let key = new_key()?;
-            store.add_hash(&client, hash(&key))?;
+            store.add_hash_with_origins(&client, hash(&key), normalized)?;
             issued = Some(key);
+        }
+        Command::SetOrigins { client, key, origins } => {
+            let normalized: Vec<String> = origins
+                .iter()
+                .map(|o| origins::normalize_allowed(o).map_err(|e| anyhow::anyhow!("{e}")))
+                .collect::<Result<_>>()?;
+            store.set_origins(&client, &key, normalized)?;
         }
         Command::SetPlan {
             plan,

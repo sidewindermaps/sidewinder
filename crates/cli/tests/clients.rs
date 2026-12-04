@@ -330,3 +330,38 @@ fn set_plan_cannot_demote_internal_aliases_or_change_driving_and_exports_fix_mod
     assert!(plans.get("internal").is_none());
     assert_eq!(std::fs::metadata(&export).unwrap().mode() & 0o777, 0o644);
 }
+
+#[test]
+fn browser_key_cli_adds_lists_and_updates_origins() {
+    let t = Temp::new();
+    t.ok(&["init"]);
+    t.ok(&["add", "--client", "webapp", "--name", "Web App", "--plan", "standard"]);
+    let key = t.ok(&[
+        "add-key",
+        "--client",
+        "webapp",
+        "--origin",
+        "HTTPS://App.Example.com",
+        "--origin",
+        "http://localhost:*",
+    ]);
+    assert!(key.starts_with("sw_"));
+    let store = sidewinder_server::clients::Store::read(&t.0.join("clients.json")).unwrap();
+    assert_eq!(store.clients[0].keys[0].allowed_origins, vec!["https://app.example.com", "http://localhost:*"]);
+    let list = t.ok(&["list"]);
+    assert!(list.contains("https://app.example.com,http://localhost:*"));
+
+    // Invalid origin fails without printing a key or touching the store.
+    let bad = t.run(&["add-key", "--client", "webapp", "--origin", "*"]);
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty());
+
+    // set-origins updates origins and omitting --origin clears them.
+    t.ok(&["set-origins", "--client", "webapp", "--key", "k1", "--origin", "https://new.example.com"]);
+    let store = sidewinder_server::clients::Store::read(&t.0.join("clients.json")).unwrap();
+    assert_eq!(store.clients[0].keys[0].allowed_origins, vec!["https://new.example.com"]);
+
+    t.ok(&["set-origins", "--client", "webapp", "--key", "k1"]);
+    let store = sidewinder_server::clients::Store::read(&t.0.join("clients.json")).unwrap();
+    assert!(store.clients[0].keys[0].allowed_origins.is_empty());
+}

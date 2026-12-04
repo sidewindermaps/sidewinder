@@ -643,3 +643,352 @@ fn cancelling_during_isochrone_sampling_discards_partial_samples() {
     assert_eq!(result.unwrap_err(), SearchStopped::Cancelled);
     assert_eq!(visits, 1);
 }
+
+#[tokio::test]
+async fn browser_keys_cors_preflight_origin_enforcement_and_quota_isolation() {
+    let t = crate::client_tests::Temp::new();
+    let mut store = clients::Store::defaults();
+    // Tight plan: 1 request a day, so any quota burn from a refused origin would block a legitimate request.
+    let tight = clients::Plan {
+        requests_per_second: Some(10),
+        burst: Some(10),
+        daily_requests: Some(1),
+        monthly_requests: None,
+        concurrent: Some(2),
+        internal: false,
+        driving: false,
+        over_monthly: None,
+    };
+    store.plans.insert("one_day".into(), tight);
+    store.add("server-client".into(), "Server".into(), "internal".into()).unwrap();
+    store.add_hash("server-client", clients::hash("server-secret")).unwrap();
+    store.add("web-client".into(), "Web".into(), "one_day".into()).unwrap();
+    store
+        .add_hash_with_origins(
+            "web-client",
+            clients::hash("browser-secret"),
+            vec![
+                "https://app.example.com".into(),
+                "http://localhost:*".into(),
+                "http://private:*".into(),
+                "capacitor://localhost".into(),
+            ],
+        )
+        .unwrap();
+    store.write(&t.store()).unwrap();
+
+    // Server keys serialize without allowed_origins; browser keys carry it.
+    let raw: Value = serde_json::from_slice(&std::fs::read(t.store()).unwrap()).unwrap();
+    assert!(raw["clients"][0]["keys"][0].get("allowed_origins").is_none());
+    assert_eq!(raw["clients"][1]["keys"][0]["allowed_origins"][0], "https://app.example.com");
+
+    let base = app();
+    let test_app = Arc::new(
+        App::new(base.maps[0].g)
+            .with_workers(1)
+            .with_clients(t.store())
+            .unwrap()
+            .with_usage_dir(Some(t.0.join("usage")))
+            .unwrap(),
+    );
+    let r = router(test_app.clone());
+
+    // 1. OPTIONS preflight on known routes: 204 without auth, body never read, no credentials header.
+    for path in ["/v1/route", "/v1/snap", "/v1/health"] {
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri(path)
+            .header(header::ORIGIN, "https://app.example.com")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization, content-type")
+            .body(Body::new(UnreadBody))
+            .unwrap();
+        let res = r.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{path}");
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.com");
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, POST, OPTIONS");
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS], "Authorization, Content-Type");
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_MAX_AGE], "86400");
+        assert_eq!(res.headers()[header::VARY], "Origin");
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+    }
+
+    // 2. OPTIONS on unknown path -> 404 without ACAO; malformed/duplicate Origin -> 403 without ACAO;
+    //    non-preflight OPTIONS (no Access-Control-Request-Method) -> 401 on keyed route, 405 on health.
+    let unknown_opt = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/nope")
+                .header(header::ORIGIN, "https://app.example.com")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::new(UnreadBody))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_opt.status(), StatusCode::NOT_FOUND);
+    assert!(unknown_opt.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    let bad_opt = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/route")
+                .header(header::ORIGIN, "null")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::new(UnreadBody))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_opt.status(), StatusCode::FORBIDDEN);
+    assert!(bad_opt.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    let dup_opt = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/v1/route")
+                .header(header::ORIGIN, "https://app.example.com")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::new(UnreadBody))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_opt.status(), StatusCode::FORBIDDEN);
+    assert!(dup_opt.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    let bare_opt = r
+        .clone()
+        .oneshot(Request::builder().method("OPTIONS").uri("/v1/route").body(Body::new(UnreadBody)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bare_opt.status(), StatusCode::UNAUTHORIZED);
+    let health_bare_opt = r
+        .clone()
+        .oneshot(Request::builder().method("OPTIONS").uri("/v1/health").body(Body::new(UnreadBody)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_bare_opt.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // 3. Server key works with or without Origin and NEVER gets Access-Control-Allow-Origin.
+    let (a, b) = ([-90.259, 38.6076], [-90.25, 38.6076]);
+    let route_body = json!({"waypoints": [a, b]}).to_string();
+    for origin in [None, Some("https://app.example.com")] {
+        let mut req = Request::post("/v1/route")
+            .header(header::AUTHORIZATION, "Bearer server-secret")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(o) = origin {
+            req = req.header(header::ORIGIN, o);
+        }
+        let res = r.clone().oneshot(req.body(Body::from(route_body.clone())).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+    }
+
+    // 4. Browser key rejects missing, mismatched, null and duplicate Origin BEFORE reading body or spending quota.
+    for origins in [
+        vec![],
+        vec!["https://evil.example"],
+        vec!["https://app.example.com.evil.example"],
+        vec!["http://app.example.com"],
+        vec!["https://localhost:5173"],
+        vec!["http://8.8.8.8:80"],
+        vec!["null"],
+        vec!["https://app.example.com", "https://evil.example"],
+    ] {
+        let mut req = Request::post("/v1/route")
+            .header(header::AUTHORIZATION, "Bearer browser-secret")
+            .header(header::CONTENT_TYPE, "application/json");
+        for o in &origins {
+            req = req.header(header::ORIGIN, *o);
+        }
+        let res = r.clone().oneshot(req.body(Body::new(UnreadBody)).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "origins={origins:?}");
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+        let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["code"], "origin_not_allowed");
+    }
+
+    // 5. Matched browser key still has its full daily quota of 1, gets CORS on 200 and on 429/405!
+    let ok_res = r
+        .clone()
+        .oneshot(
+            Request::post("/v1/route")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "http://localhost:5173")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(route_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert_eq!(ok_res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://localhost:5173");
+    assert_eq!(ok_res.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS], "Retry-After");
+    assert_eq!(ok_res.headers()[header::VARY], "Origin");
+    assert!(ok_res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+
+    // Second request hits the 1/day quota: 429 MUST carry CORS headers so browser JS can read Retry-After and JSON.
+    let limited = r
+        .clone()
+        .oneshot(
+            Request::post("/v1/route")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "http://192.168.1.20:5180")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(route_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://192.168.1.20:5180");
+    assert_eq!(limited.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS], "Retry-After");
+    assert!(limited.headers().get(header::RETRY_AFTER).is_some());
+    assert_eq!(limited.headers()[header::VARY], "Origin");
+
+    // 405 on matched browser key carries CORS too.
+    let wrong_method = r
+        .clone()
+        .oneshot(
+            Request::get("/v1/route")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "capacitor://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong_method.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "capacitor://localhost");
+
+    // 6. Health: public unauthenticated with Origin gets *, server key gets NO ACAO,
+    //    matched browser key gets echoed Origin, mismatched browser key gets NO ACAO.
+    let h_anon = r
+        .clone()
+        .oneshot(
+            Request::get("/v1/health?coverage=0")
+                .header(header::ORIGIN, "https://any.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_anon.status(), StatusCode::OK);
+    assert_eq!(h_anon.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+
+    let h_server = r
+        .clone()
+        .oneshot(
+            Request::get("/v1/health?coverage=0")
+                .header(header::AUTHORIZATION, "Bearer server-secret")
+                .header(header::ORIGIN, "https://app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_server.status(), StatusCode::OK);
+    assert!(h_server.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    let h_browser_ok = r
+        .clone()
+        .oneshot(
+            Request::get("/v1/health?coverage=0")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "https://app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_browser_ok.status(), StatusCode::OK);
+    assert_eq!(h_browser_ok.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.com");
+
+    let h_browser_bad = r
+        .clone()
+        .oneshot(
+            Request::get("/v1/health?coverage=0")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_browser_bad.status(), StatusCode::OK);
+    assert!(h_browser_bad.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+    // 7. Usage counted the 8 origin_not_allowed refusals without spending admitted quota.
+    test_app.usage.flush().unwrap();
+    let daily = usage::Daily::read(&t.0.join("usage"), &usage::today()).unwrap();
+    let c = &daily.clients["web-client"]["/v1/route"];
+    assert_eq!(c.admitted, 1);
+    assert_eq!(c.rejections["origin_not_allowed"], 8);
+    assert_eq!(c.answers["4xx:origin_not_allowed"], 8);
+
+    // 8. Hot reload updates a browser key's allowed origins without restart.
+    store.set_origins("web-client", "k1", vec!["https://new.example.com".into()]).unwrap();
+    store.write(&t.store()).unwrap();
+    assert!(test_app.clients().unwrap().reload().unwrap());
+    let old_origin = r
+        .clone()
+        .oneshot(
+            Request::post("/v1/route")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "https://app.example.com")
+                .body(Body::new(UnreadBody))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_origin.status(), StatusCode::FORBIDDEN);
+    let new_origin = r
+        .clone()
+        .oneshot(
+            Request::get("/v1/route")
+                .header(header::AUTHORIZATION, "Bearer browser-secret")
+                .header(header::ORIGIN, "https://new.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_origin.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(new_origin.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://new.example.com");
+}
+
+#[test]
+fn store_rejects_invalid_and_duplicate_allowed_origins_without_leaking() {
+    let t = crate::client_tests::Temp::new();
+    let mut base = clients::Store::defaults();
+    base.add("web".into(), "Web".into(), "standard".into()).unwrap();
+    base.add_hash("web", clients::hash("k")).unwrap();
+    let good = serde_json::to_value(&base).unwrap();
+    let too_many: Vec<String> = (0..=crate::origins::MAX_ORIGINS).map(|i| format!("https://s{i}.example.com")).collect();
+    for bad in [
+        json!(["*"]),
+        json!(["https://*.example.com"]),
+        json!(["http://example.com"]),
+        json!(["https://App.Example.com"]),
+        json!(["https://example.com/sensitive-test-marker"]),
+        json!(["https://a.example.com", "https://a.example.com"]),
+        json!(too_many),
+    ] {
+        let mut v = good.clone();
+        v["clients"][0]["keys"][0]["allowed_origins"] = bad;
+        std::fs::write(t.store(), serde_json::to_vec(&v).unwrap()).unwrap();
+        let err = clients::Store::read(&t.store()).err().expect("invalid origins accepted").to_string();
+        assert!(!err.contains("sensitive-test-marker"), "{err}");
+    }
+}

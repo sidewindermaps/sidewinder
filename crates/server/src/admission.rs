@@ -374,6 +374,10 @@ pub trait Keys: std::any::Any + Send + Sync {
     fn hold(&self, _who: &clients::Identity, _endpoint: &Endpoint, _kind: QueueKind) -> Result<Hold, usage::Limited> {
         Ok(Hold::none())
     }
+    /// Whether `who` may be used from the request's `Origin`.
+    fn check_origin<'a>(&self, who: &clients::Identity, origin: crate::origins::RequestOrigin<'a>) -> crate::origins::OriginDecision<'a> {
+        crate::origins::authorize(&who.allowed_origins, origin)
+    }
     /// Its blocks for health, each at its place in health's order.
     fn health(&self, _internal: bool, _blocks: &mut crate::health::Blocks) {}
 }
@@ -460,6 +464,14 @@ pub struct Metered {
 tokio::task_local! { #[doc(hidden)] pub static METERED: Metered; }
 
 pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, next: Next) -> Response {
+    // CORS preflight on any mounted /v1/* route: browsers never send
+    // Authorization on OPTIONS preflight, so handle valid preflight before
+    // authentication without reading a body or spending quota.
+    if req.method() == Method::OPTIONS
+        && let Some(response) = crate::origins::preflight(req.headers())
+    {
+        return response;
+    }
     let app = keyed.app.clone();
     let arrived = Instant::now();
     let arrival_day = usage::now();
@@ -468,12 +480,42 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
         app.usage.unauthenticated();
         return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
     }
-    req.extensions_mut().insert(gates::Grant::of(client.as_ref()));
     // The endpoint, as it was declared when the router was built: only
     // declared routes reach this layer.
     let Some(endpoint) = req.extensions().get::<MatchedPath>().and_then(|m| keyed.endpoints.get(m.as_str())).copied() else {
         return answer(Err(Problem::new(500, "internal", "That endpoint isn't declared.")));
     };
+    // Browser key origin check, before endpoint gates, metering, pools and body read.
+    let cors_origin = if let Some(client) = &client {
+        match app.keys.check_origin(client, crate::origins::request_origin(req.headers())) {
+            crate::origins::OriginDecision::ServerKey => None,
+            crate::origins::OriginDecision::Allowed(origin) => Some(origin.to_owned()),
+            crate::origins::OriginDecision::Denied => {
+                app.usage
+                    .refused(client, endpoint.label, app.admission.kind(endpoint.queue), arrival_day, "origin_not_allowed");
+                return crate::origins::origin_not_allowed();
+            }
+        }
+    } else {
+        None
+    };
+    req.extensions_mut().insert(gates::Grant::of(client.as_ref()));
+    let mut response = run_keyed(app, endpoint, client, req, next, arrived, arrival_day).await;
+    if let Some(origin) = &cors_origin {
+        crate::origins::attach_cors(&mut response, origin);
+    }
+    response
+}
+
+async fn run_keyed(
+    app: Arc<App>,
+    endpoint: Endpoint,
+    client: Option<clients::Identity>,
+    req: Request,
+    next: Next,
+    arrived: Instant,
+    arrival_day: u64,
+) -> Response {
     // The endpoint gate, before any metering (no rate token, quota or pool
     // slot) and before unmetered GETs leave (transit's board and sources).
     // Only a tier's key is ever refused, so there's a client to count it on.

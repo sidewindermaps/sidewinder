@@ -1,0 +1,516 @@
+//! Browser keys: allowed-origin validation, matching and CORS headers (#234).
+//!
+//! A key with no allowed origins is a **server key**: it works with or without
+//! an `Origin` header and never receives `Access-Control-Allow-Origin`, so a
+//! browser page cannot read responses made with it.
+//!
+//! A key with one or more allowed origins is a **browser key**: every request
+//! on a keyed endpoint must carry a single valid `Origin` header matching one
+//! of its entries (missing, duplicate, malformed or mismatched `Origin` is
+//! refused with 403 `origin_not_allowed` before metering or reading the body).
+//! `Origin` is authoritative rather than `Referer` because browsers always send
+//! `Origin` on cross-origin fetches and cannot suppress it via
+//! `Referrer-Policy`.
+//!
+//! Matching follows exact-origin rules plus two local-development patterns:
+//! - exact origin: `scheme://host[:port]` (lowercased, no path/query/fragment);
+//! - `scheme://host:*`: that scheme and host on any port (or none);
+//! - `scheme://private:*`: that scheme and any private IPv4 address
+//!   (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) on any port (or none).
+//!
+//! No wildcard origins (`*`), no subdomain wildcards (`*.example.com`) and no
+//! regexes. Plain `http://` is allowed only for `localhost`, `127.0.0.1` and
+//! private IPv4 addresses; `capacitor://localhost` and `ionic://localhost` are
+//! allowed for hybrid mobile WebViews.
+
+use crate::{Problem, answer};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use std::net::Ipv4Addr;
+
+/// At most this many allowed origins on one key.
+pub const MAX_ORIGINS: usize = 10;
+/// Maximum byte length of one origin or pattern string.
+pub const MAX_ORIGIN_BYTES: usize = 255;
+
+const ALLOWED_METHODS: &str = "GET, POST, OPTIONS";
+const ALLOWED_HEADERS: &str = "Authorization, Content-Type";
+const EXPOSED_HEADERS: &str = "Retry-After";
+const PREFLIGHT_MAX_AGE: &str = "86400";
+
+/// The `Origin` header parsed from an HTTP request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestOrigin<'a> {
+    /// No `Origin` header was present.
+    Absent,
+    /// Exactly one syntactically valid `Origin` header was present.
+    Valid(&'a str),
+    /// Multiple `Origin` headers or a malformed value (such as `null` or a path).
+    Invalid,
+}
+
+/// Outcome of checking a key's allowed origins against a request's `Origin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginDecision<'a> {
+    /// Server key (no allowed origins): allowed without CORS headers.
+    ServerKey,
+    /// Browser key whose allowed origins matched this request `Origin`.
+    Allowed(&'a str),
+    /// Browser key whose allowed origins did not match (or `Origin` missing/invalid).
+    Denied,
+}
+
+fn is_valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if !host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') {
+        return false;
+    }
+    // An all-digit/dot host must be a strict dotted-quad IPv4 address (no
+    // leading zeros, no octets past 255, exactly four parts).
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<Ipv4Addr>().is_ok();
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_scheme(scheme: &str) -> bool {
+    let bytes = scheme.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+/// Parses an HTTP `Origin` value `scheme://host[:port]` into lowercased
+/// `(scheme, host, port)`. Rejects paths, trailing slashes, IPv6 brackets,
+/// empty or out-of-range ports, leading-zero ports, whitespace and control
+/// characters.
+pub fn parse_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    if raw.is_empty() || raw.len() > MAX_ORIGIN_BYTES || !raw.is_ascii() {
+        return None;
+    }
+    if raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (scheme, rest) = lower.split_once("://")?;
+    if !is_valid_scheme(scheme) {
+        return None;
+    }
+    let (host, port) = match rest.split_once(':') {
+        None => (rest, None),
+        Some((h, p)) => {
+            if p.is_empty() || p.len() > 5 || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = p.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, Some(port))
+        }
+    };
+    if !is_valid_host(host) {
+        return None;
+    }
+    Some((scheme.to_string(), host.to_string(), port))
+}
+
+/// Is `host` an IPv4 address in `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`?
+pub fn is_private_ipv4(host: &str) -> bool {
+    host.parse::<Ipv4Addr>().is_ok_and(|ip| {
+        let [a, b, ..] = ip.octets();
+        a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+    })
+}
+
+fn is_local_http_host(host: &str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || is_private_ipv4(host)
+}
+
+fn is_https_host(host: &str) -> bool {
+    host == "localhost" || host.parse::<Ipv4Addr>().is_ok() || host.contains('.')
+}
+
+/// Validates and normalizes one allowed-origin entry (trims and lowercases).
+pub fn normalize_allowed(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ORIGIN_BYTES || !trimmed.is_ascii() {
+        return Err("Invalid allowed origin");
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("Invalid allowed origin");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix(":*") {
+        let Some((scheme, host)) = prefix.split_once("://") else {
+            return Err("Invalid allowed origin pattern");
+        };
+        if !is_valid_host(host) {
+            return Err("Invalid allowed origin pattern");
+        }
+        let ok = match scheme {
+            "https" => host == "private" || is_https_host(host),
+            "http" => host == "private" || is_local_http_host(host),
+            _ => false,
+        };
+        return if ok { Ok(lower) } else { Err("Invalid allowed origin pattern") };
+    }
+    let Some((scheme, host, port)) = parse_origin(&lower) else {
+        return Err("Invalid allowed origin");
+    };
+    let ok = match scheme.as_str() {
+        "https" => is_https_host(&host),
+        "http" => is_local_http_host(&host),
+        "capacitor" | "ionic" => host == "localhost" && port.is_none(),
+        _ => false,
+    };
+    if ok { Ok(lower) } else { Err("Origin scheme or host is not allowed") }
+}
+
+/// True when `s` is already a canonical, valid allowed-origin entry (lowercase,
+/// no surrounding whitespace). Used when validating stored key files.
+pub fn is_valid_allowed(s: &str) -> bool {
+    normalize_allowed(s).is_ok_and(|normalized| normalized == s)
+}
+
+/// Does one allowed-origin entry (`scheme://host[:port]`, `scheme://host:*` or
+/// `scheme://private:*`) match the request's `Origin`?
+pub fn matches_entry(entry: &str, origin: &str) -> bool {
+    let Some((o_scheme, o_host, o_port)) = parse_origin(origin) else {
+        return false;
+    };
+    if let Some(prefix) = entry.strip_suffix(":*") {
+        let Some((p_scheme, p_host)) = prefix.split_once("://") else {
+            return false;
+        };
+        let p_host_lower = p_host.to_ascii_lowercase();
+        if !is_valid_host(&p_host_lower) || !p_scheme.eq_ignore_ascii_case(&o_scheme) {
+            return false;
+        }
+        return if p_host_lower == "private" {
+            is_private_ipv4(&o_host)
+        } else {
+            p_host_lower == o_host
+        };
+    }
+    parse_origin(entry).is_some_and(|e| e == (o_scheme, o_host, o_port))
+}
+
+/// Does any entry in `allowed` match `origin`?
+pub fn is_allowed(allowed: &[String], origin: &str) -> bool {
+    allowed.iter().any(|entry| matches_entry(entry, origin))
+}
+
+/// Authorizes `origin` against a key's `allowed` origins.
+pub fn authorize<'a>(allowed: &[String], origin: RequestOrigin<'a>) -> OriginDecision<'a> {
+    if allowed.is_empty() {
+        return OriginDecision::ServerKey;
+    }
+    match origin {
+        RequestOrigin::Valid(o) if is_allowed(allowed, o) => OriginDecision::Allowed(o),
+        _ => OriginDecision::Denied,
+    }
+}
+
+/// Reads and validates the request's `Origin` header. Multiple `Origin` headers
+/// are rejected as `RequestOrigin::Invalid`.
+pub fn request_origin(headers: &HeaderMap) -> RequestOrigin<'_> {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        return RequestOrigin::Absent;
+    };
+    if iter.next().is_some() {
+        return RequestOrigin::Invalid;
+    }
+    match first.to_str().ok().filter(|s| parse_origin(s).is_some()) {
+        Some(origin) => RequestOrigin::Valid(origin),
+        None => RequestOrigin::Invalid,
+    }
+}
+
+/// 403 `origin_not_allowed`, without `Access-Control-Allow-Origin`.
+pub fn origin_not_allowed() -> Response {
+    answer(Err(Problem::new(403, "origin_not_allowed", "This key isn't allowed from this origin.")))
+}
+
+fn add_vary_origin(headers: &mut HeaderMap) {
+    let has_origin = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("origin"));
+    if !has_origin {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+/// Attaches CORS headers for a verified browser key's matched `origin`. Never
+/// sets `Access-Control-Allow-Credentials`.
+pub fn attach_cors(response: &mut Response, origin: &str) {
+    let Ok(value) = HeaderValue::from_str(origin) else {
+        return;
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(EXPOSED_HEADERS));
+    add_vary_origin(headers);
+}
+
+/// Answers a CORS preflight (`OPTIONS` with `Origin` and
+/// `Access-Control-Request-Method`), or returns `None` if the request is not a
+/// CORS preflight. Never reads a body and never sets
+/// `Access-Control-Allow-Credentials`.
+pub fn preflight(headers: &HeaderMap) -> Option<Response> {
+    let has_method = headers
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_method {
+        return None;
+    }
+    match request_origin(headers) {
+        RequestOrigin::Absent => None,
+        RequestOrigin::Invalid => Some(origin_not_allowed()),
+        RequestOrigin::Valid(origin) => {
+            let Ok(origin_val) = HeaderValue::from_str(origin) else {
+                return Some(origin_not_allowed());
+            };
+            let mut response = StatusCode::NO_CONTENT.into_response();
+            let h = response.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+            h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(ALLOWED_METHODS));
+            h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(ALLOWED_HEADERS));
+            h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static(PREFLIGHT_MAX_AGE));
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            Some(response)
+        }
+    }
+}
+
+/// `OPTIONS /v1/health`: answers CORS preflight, or 405 for non-preflight OPTIONS.
+pub(crate) async fn health_preflight(headers: HeaderMap) -> Response {
+    preflight(&headers).unwrap_or_else(|| answer(Err(Problem::new(405, "method_not_allowed", "Use GET for /v1/health."))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_allowed_origins_and_patterns() {
+        for ok in [
+            "https://example.com",
+            "https://app.example.com",
+            "https://app.example.com:8443",
+            "https://localhost",
+            "https://localhost:5443",
+            "https://localhost:*",
+            "https://dev-box.local:*",
+            "https://private:*",
+            "https://192.168.1.20:5443",
+            "http://localhost",
+            "http://localhost:5173",
+            "http://localhost:*",
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:*",
+            "http://private:*",
+            "http://192.168.1.20:5180",
+            "http://10.0.0.5:3000",
+            "http://172.16.0.1:3000",
+            "http://172.31.255.254",
+            "capacitor://localhost",
+            "ionic://localhost",
+        ] {
+            assert!(is_valid_allowed(ok), "should accept {ok}");
+        }
+        assert_eq!(normalize_allowed("  HTTPS://App.Example.COM:8443  ").unwrap(), "https://app.example.com:8443");
+        assert!(!is_valid_allowed("HTTPS://App.Example.COM"));
+        assert!(!is_valid_allowed(" https://example.com "));
+    }
+
+    #[test]
+    fn rejected_allowed_origins() {
+        for bad in [
+            "",
+            "*",
+            "null",
+            "https://*",
+            "https://*.example.com",
+            "https://*.example.com:*",
+            "http://*:*",
+            "*://localhost:*",
+            "http://local*:*",
+            "http://localhost:5*",
+            "http://localhost:*:*",
+            "http://localhost:**",
+            "http://:*",
+            ":*",
+            "https://example.com/",
+            "https://example.com/path",
+            "https://example.com?q=1",
+            "https://example.com#frag",
+            "https://user@example.com",
+            "http://example.com",
+            "http://example.com:8080",
+            "http://example.com:*",
+            "http://8.8.8.8",
+            "http://8.8.8.8:8080",
+            "http://172.15.0.1",
+            "http://172.32.0.1",
+            "http://192.169.1.1",
+            "http://11.0.0.1",
+            "http://private",
+            "https://private",
+            "https://singlelabel",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:080",
+            "http://localhost:65536",
+            "http://localhost:80a",
+            "http://localhost:80:80",
+            "http://[::1]:5173",
+            "http://192.168.1:5180",
+            "http://192.168.1.256",
+            "http://192.168.01.1",
+            "ftp://example.com",
+            "file:///index.html",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "capacitor://example.com",
+            "capacitor://localhost:8080",
+            "capacitor://localhost:*",
+            "https://.example.com",
+            "https://example.com.",
+            "https://example..com",
+            "https://-example.com",
+            "https://example-.com",
+            "https://example.com\r\nX-Injected: 1",
+        ] {
+            assert!(normalize_allowed(bad).is_err(), "should reject {bad:?}");
+            assert!(!is_valid_allowed(bad), "is_valid_allowed should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn exact_and_port_pattern_matching() {
+        let allowed = vec![
+            "https://app.example.com".into(),
+            "http://localhost:*".into(),
+            "http://127.0.0.1:*".into(),
+            "https://dev-box.local:*".into(),
+            "capacitor://localhost".into(),
+        ];
+        for ok in [
+            "https://app.example.com",
+            "HTTPS://App.Example.com",
+            "http://localhost",
+            "http://localhost:5173",
+            "http://localhost:80",
+            "http://localhost:65535",
+            "http://127.0.0.1:5180",
+            "https://dev-box.local:5443",
+            "https://Dev-Box.local",
+            "capacitor://localhost",
+        ] {
+            assert!(is_allowed(&allowed, ok), "should match {ok}");
+        }
+        for bad in [
+            "https://app.example.com.evil.com",
+            "https://sub.app.example.com",
+            "https://app.example.com:8443",
+            "https://app.example.com/",
+            "http://app.example.com",
+            "https://localhost:5173",
+            "http://dev-box.local:5180",
+            "http://localhost.evil.com:5173",
+            "http://evil.localhost:5173",
+            "http://notlocalhost",
+            "http://localhost:",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://localhost:80a",
+            "http://localhost:80:80",
+            "http://[::1]:5173",
+            "http://localhost/",
+            "http://localhost:5173/x",
+            "localhost:5173",
+            "null",
+        ] {
+            assert!(!is_allowed(&allowed, bad), "should not match {bad}");
+        }
+    }
+
+    #[test]
+    fn private_ipv4_pattern_matching() {
+        let allowed = vec!["http://private:*".into(), "https://private:*".into()];
+        for ok in [
+            "http://192.168.1.20:5180",
+            "https://192.168.1.20:5443",
+            "http://192.168.0.1",
+            "http://10.0.0.5:8080",
+            "http://10.255.255.255",
+            "http://172.16.0.1:3000",
+            "http://172.31.255.254:3000",
+            "https://10.1.2.3",
+        ] {
+            assert!(is_allowed(&allowed, ok), "should match {ok}");
+        }
+        for bad in [
+            "capacitor://192.168.1.20",
+            "http://8.8.8.8:5180",
+            "http://172.15.0.1",
+            "http://172.32.0.1",
+            "http://192.169.1.1",
+            "http://11.0.0.1",
+            "http://192.168.1.1.evil.com",
+            "http://192.168.1.1.evil.com:80",
+            "http://10.0.0.1.nip.io:5180",
+            "http://192.168.1:5180",
+            "http://192.168.1.256",
+            "http://192.168.01.1",
+            "http://private",
+            "http://192.168.1.20:",
+            "http://[::ffff:192.168.1.20]:80",
+            "http://[fd00::1]:80",
+            "http://192.168.1.20/",
+        ] {
+            assert!(!is_allowed(&allowed, bad), "should not match {bad}");
+        }
+        assert!(!is_allowed(&["https://private:*".into()], "http://10.0.0.1:5180"));
+    }
+
+    #[test]
+    fn duplicate_origin_headers_are_invalid() {
+        let mut h = HeaderMap::new();
+        assert_eq!(request_origin(&h), RequestOrigin::Absent);
+        h.append(header::ORIGIN, HeaderValue::from_static("https://a.example"));
+        assert_eq!(request_origin(&h), RequestOrigin::Valid("https://a.example"));
+        h.append(header::ORIGIN, HeaderValue::from_static("https://b.example"));
+        assert_eq!(request_origin(&h), RequestOrigin::Invalid);
+    }
+
+    #[test]
+    fn authorize_distinguishes_server_and_browser_keys() {
+        assert_eq!(authorize(&[], RequestOrigin::Absent), OriginDecision::ServerKey);
+        assert_eq!(authorize(&[], RequestOrigin::Valid("https://any.example")), OriginDecision::ServerKey);
+        let browser = vec!["https://app.example.com".into()];
+        assert_eq!(authorize(&browser, RequestOrigin::Absent), OriginDecision::Denied);
+        assert_eq!(authorize(&browser, RequestOrigin::Invalid), OriginDecision::Denied);
+        assert_eq!(authorize(&browser, RequestOrigin::Valid("https://evil.example")), OriginDecision::Denied);
+        assert_eq!(
+            authorize(&browser, RequestOrigin::Valid("https://app.example.com")),
+            OriginDecision::Allowed("https://app.example.com")
+        );
+    }
+}

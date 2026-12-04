@@ -105,6 +105,7 @@ pub use pass_places::PassPlaces;
 // beside its maps.
 pub mod clients;
 pub mod customizer;
+pub mod origins;
 pub mod share;
 pub mod usage;
 
@@ -667,7 +668,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route_layer(middleware::from_fn_with_state(keyed_state, admission::require_key));
     Router::new()
         .merge(keyed)
-        .route(paths::HEALTH, get(health::health_handler))
+        .route(paths::HEALTH, get(health::health_handler).options(origins::health_preflight))
         .fallback(|| async { answer(Err(Problem::new(404, "not_found", "There's no such endpoint."))) })
         .with_state(app)
 }

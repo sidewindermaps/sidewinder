@@ -850,7 +850,11 @@ impl Ticket {
         };
         let n = c.answers.entry(key).or_default();
         *n = n.saturating_add(1);
-        if let Some(reason @ ("rate_limited" | "monthly_limit" | "not_in_plan" | "plan_limit" | "busy" | "portal_busy" | "auth" | "unauthorized")) = code {
+        if let Some(
+            reason
+            @ ("rate_limited" | "monthly_limit" | "not_in_plan" | "plan_limit" | "origin_not_allowed" | "busy" | "portal_busy" | "auth" | "unauthorized"),
+        ) = code
+        {
             // The ledger keeps its own name for a refused key (1.0.0 renamed the code).
             let reason = if reason == "unauthorized" { "auth" } else { reason };
             let n = c.rejections.entry(reason.into()).or_default();

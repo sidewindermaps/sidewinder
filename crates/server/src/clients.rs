@@ -79,6 +79,9 @@ pub struct Key {
     pub created: String,
     #[serde(deserialize_with = "required_option")]
     pub revoked: Option<String>,
+    /// Allowed browser origins for this key; empty/omitted means a server key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_origins: Vec<String>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +109,8 @@ pub struct Identity {
     pub access: Access,
     /// Internal, a store plan with `driving`, or a tier that lists it.
     pub drives: bool,
+    /// Allowed browser origins for this key (empty = server key).
+    pub allowed_origins: Arc<[String]>,
     pub ext: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 impl Identity {
@@ -122,7 +127,19 @@ impl Identity {
             Access::Internal
         };
         let drives = plan.internal || plan.driving;
-        Identity { id, plan, access, drives, ext }
+        Identity {
+            id,
+            plan,
+            access,
+            drives,
+            allowed_origins: Arc::from([]),
+            ext,
+        }
+    }
+    /// Sets the allowed browser origins for this identity (empty = server key).
+    pub fn with_origins(mut self, allowed_origins: Arc<[String]>) -> Identity {
+        self.allowed_origins = allowed_origins;
+        self
     }
 }
 /// Source entitlement, fixed by authentication for every keyed request.
@@ -207,6 +224,11 @@ impl Store {
                     crate::usage::valid_day(&k.created) && k.revoked.as_ref().is_none_or(|s| crate::usage::valid_day(s)),
                     "Invalid key date"
                 );
+                ensure!(k.allowed_origins.len() <= crate::origins::MAX_ORIGINS, "Too many allowed origins");
+                let mut origins = HashSet::new();
+                for o in &k.allowed_origins {
+                    ensure!(crate::origins::is_valid_allowed(o) && origins.insert(o), "Invalid or duplicate allowed origin");
+                }
             }
         }
         Ok(())
@@ -216,6 +238,9 @@ impl Store {
         self.validate()
     }
     pub fn add_hash(&mut self, client: &str, sha256: String) -> Result<String> {
+        self.add_hash_with_origins(client, sha256, Vec::new())
+    }
+    pub fn add_hash_with_origins(&mut self, client: &str, sha256: String, allowed_origins: Vec<String>) -> Result<String> {
         let c = self.clients.iter_mut().find(|c| c.id == client).context("Unknown client")?;
         let mut n = 1;
         while c.keys.iter().any(|k| k.id == format!("k{n}")) {
@@ -227,9 +252,16 @@ impl Store {
             sha256,
             created: crate::usage::today(),
             revoked: None,
+            allowed_origins,
         });
         self.validate()?;
         Ok(id)
+    }
+    pub fn set_origins(&mut self, client: &str, key: &str, allowed_origins: Vec<String>) -> Result<()> {
+        let c = self.clients.iter_mut().find(|c| c.id == client).context("Unknown client")?;
+        let k = c.keys.iter_mut().find(|k| k.id == key).context("Unknown key id")?;
+        k.allowed_origins = allowed_origins;
+        self.validate()
     }
     pub fn revoke(&mut self, client: &str, key: &str) -> Result<()> {
         let c = self.clients.iter_mut().find(|c| c.id == client).context("Unknown client")?;
@@ -262,19 +294,25 @@ impl Store {
         self.validate()
     }
     pub fn listing(&self) -> String {
-        let mut out = String::from("CLIENT\tNAME\tPLAN\tKEY\tHASH\tCREATED\tREVOKED\n");
+        let mut out = String::from("CLIENT\tNAME\tPLAN\tKEY\tHASH\tCREATED\tREVOKED\tORIGINS\n");
         for c in &self.clients {
-            out.push_str(&format!("{}\t{}\t{}\t-\t-\t-\t-\n", c.id, c.name, c.plan));
+            out.push_str(&format!("{}\t{}\t{}\t-\t-\t-\t-\t-\n", c.id, c.name, c.plan));
             for k in &c.keys {
+                let origins = if k.allowed_origins.is_empty() {
+                    "-".to_string()
+                } else {
+                    k.allowed_origins.join(",")
+                };
                 out.push_str(&format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     c.id,
                     c.name,
                     c.plan,
                     k.id,
                     &k.sha256[..8],
                     k.created,
-                    k.revoked.as_deref().unwrap_or("-")
+                    k.revoked.as_deref().unwrap_or("-"),
+                    origins
                 ));
             }
         }
@@ -400,7 +438,13 @@ impl Loaded {
         let mut keys = HashMap::new();
         for c in store.clients {
             for k in c.keys {
-                keys.insert(k.sha256, k.revoked.is_none().then(|| Identity::new(c.id.clone(), store.plans[&c.plan].clone())));
+                let origins: Arc<[String]> = Arc::from(k.allowed_origins);
+                keys.insert(
+                    k.sha256,
+                    k.revoked
+                        .is_none()
+                        .then(|| Identity::new(c.id.clone(), store.plans[&c.plan].clone()).with_origins(origins)),
+                );
             }
         }
         Self {
