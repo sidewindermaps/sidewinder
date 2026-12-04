@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::Instant,
 };
 
@@ -28,9 +28,13 @@ pub struct File {
 pub struct System {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub url: String,
+    #[serde(default = "default_clients")]
     pub clients: Clients,
+    #[serde(default)]
     pub credit: String,
+    #[serde(default = "default_licence")]
     pub licence: Value,
     pub fetched_at: String,
     pub offers: Vec<String>,
@@ -41,6 +45,14 @@ pub struct System {
     pub docks: Vec<Dock>,
     #[serde(skip)]
     pub dropped: usize,
+}
+
+fn default_clients() -> Clients {
+    Clients::Public
+}
+
+fn default_licence() -> Value {
+    json!({})
 }
 
 /// Per-system metres per second; old dock snapshots retain the original guesses.
@@ -66,7 +78,8 @@ impl System {
     /// `url` and `updatedAt`, when it fetched the docks.
     pub(crate) fn credit(&self) -> Value {
         let licence = self.licence["kind"].as_str().filter(|k| !k.is_empty()).unwrap_or("unknown");
-        let v = json!({"source": format!("share:{}", self.id), "credit": self.credit, "licence": licence, "url": self.url, "updatedAt": self.fetched_at});
+        let credit = if self.credit.is_empty() { self.name.as_str() } else { self.credit.as_str() };
+        let v = json!({"source": format!("share:{}", self.id), "credit": credit, "licence": licence, "url": self.url, "updatedAt": self.fetched_at});
         sidewinder_core::credit::item(&v).unwrap_or(v)
     }
 
@@ -119,13 +132,7 @@ impl Snapshot {
                 [s.paces.classic, s.paces.electric].iter().all(|p| p.is_finite() && *p > 0.0 && *p <= 20.0),
                 "invalid share paces"
             );
-            ensure!(s.licence.is_object(), "missing licence facts");
-            if s.clients == Clients::Public {
-                ensure!(
-                    s.licence["checked"].as_str().is_some_and(|v| !v.is_empty()) && s.licence["by"].as_str().is_some_and(|v| !v.is_empty()),
-                    "public system without licence review"
-                );
-            }
+            ensure!(s.licence.is_null() || s.licence.is_object(), "invalid licence field");
             ensure!(
                 !s.offers.is_empty() && s.offers.iter().all(|v| matches!(v.as_str(), "classic" | "electric")),
                 "invalid offers"
@@ -199,11 +206,11 @@ impl Slot {
                     s.load_ms,
                     s.snap_ms
                 );
-                let old = self.current.write().unwrap().replace(Arc::new(s));
+                let old = self.current.write().unwrap_or_else(PoisonError::into_inner).replace(Arc::new(s));
                 drop(old); // Free a retired generation after releasing the publication lock.
             }
             Err(e) => {
-                let state = if self.current.read().unwrap().is_some() {
+                let state = if self.current.read().unwrap_or_else(PoisonError::into_inner).is_some() {
                     "keeping last good snapshot"
                 } else {
                     "no snapshot yet"
@@ -220,7 +227,13 @@ pub struct Share {
 }
 impl Share {
     pub(crate) fn snapshot(&self, map: usize) -> Option<Arc<Snapshot>> {
-        self.slots.iter().find(|s| s.map == map)?.current.read().unwrap().clone()
+        self.slots
+            .iter()
+            .find(|s| s.map == map)?
+            .current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
     fn open(paths: Vec<PathBuf>, maps: &[Map]) -> Result<Self> {
         let mut slots = Vec::new();
@@ -281,7 +294,7 @@ pub(crate) fn health(app: &App, internal: bool, blocks: &mut crate::health::Bloc
         .slots
         .iter()
         .map(|slot| {
-            let snapshot = slot.current.read().unwrap().clone();
+            let snapshot = slot.current.read().unwrap_or_else(PoisonError::into_inner).clone();
             match snapshot {
                 Some(s) => s.health(&app.maps[slot.map].region, internal),
                 None => json!({"region":app.maps[slot.map].region,"systems":[]}),
@@ -565,15 +578,134 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Plain self-hosted share JSON works without commercial-review fields
+    /// (`clients`, `url`, `credit`, `licence`), while explicit `"clients": "internal"`
+    /// stays restricted, and journey attribution omits Copernicus DEM on
+    /// elevation-free maps.
+    #[tokio::test]
+    async fn self_hosted_plain_share_file_loads_and_gates_elevation_credit() {
+        let dir = temp();
+        let path = dir.join("plain.share.json");
+        let plain = json!({
+            "builtAt": "2026-11-09T00:00:00Z",
+            "systems": [
+                {
+                    "id": "city-bikes",
+                    "name": "City Bikes",
+                    "fetchedAt": "2026-11-09T00:00:00Z",
+                    "offers": ["classic"],
+                    "unlock": 120,
+                    "dockTime": 60,
+                    "docks": [
+                        {"id": "from", "name": "From", "at": [0.002, 0], "capacity": 10, "rental": {}},
+                        {"id": "to", "name": "To", "at": [0.020, 0], "capacity": 10, "rental": {}}
+                    ]
+                },
+                {
+                    "id": "internal-fleet",
+                    "name": "Internal Fleet",
+                    "clients": "internal",
+                    "fetchedAt": "2026-11-09T00:00:00Z",
+                    "offers": ["classic"],
+                    "unlock": 120,
+                    "dockTime": 60,
+                    "docks": [
+                        {"id": "i1", "name": "I1", "at": [0.002, 0], "capacity": 10, "rental": {}},
+                        {"id": "i2", "name": "I2", "at": [0.020, 0], "capacity": 10, "rental": {}}
+                    ]
+                }
+            ]
+        });
+        std::fs::write(&path, plain.to_string()).unwrap();
+
+        let mut store = crate::clients::Store::defaults();
+        store.add("public".into(), "Public".into(), "standard".into()).unwrap();
+        store.add_hash("public", crate::clients::hash("public-key")).unwrap();
+        let store_path = dir.join("clients.json");
+        store.write(&store_path).unwrap();
+
+        let flat_map = map();
+        let flat_app = Arc::new(
+            App::of(flat_map)
+                .with_share(vec![path.clone()])
+                .unwrap()
+                .with_clients(store_path.clone())
+                .unwrap(),
+        );
+        // Public health shows plain self-hosted system and hides explicit internal one.
+        let health_bytes = request(flat_app.clone()).await;
+        let health: Value = serde_json::from_slice(&health_bytes).unwrap();
+        let systems = health["share"][0]["systems"].as_array().unwrap();
+        assert_eq!(systems.len(), 1);
+        assert_eq!(systems[0]["id"], "city-bikes");
+
+        // Public journey succeeds using plain self-hosted system, credits name as fallback,
+        // and omits copernicus-dem on an elevation-free map.
+        let journey_body = json!({"from": [0.001, 0], "to": [0.021, 0], "modes": ["share"], "sides": false}).to_string();
+        let res = crate::router(flat_app)
+            .oneshot(
+                Request::post("/v1/journey")
+                    .header("authorization", "Bearer public-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(journey_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let flat_answer: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let flat_sources: Vec<_> = flat_answer["attribution"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(flat_sources, ["osm", "share:city-bikes"], "{flat_answer}");
+        assert_eq!(flat_answer["attribution"][1]["credit"], "City Bikes");
+
+        // On a DEM-equipped map, share journey emits copernicus-dem alongside osm and share.
+        let base_g = map().g;
+        let mut dem_meta = base_g.meta();
+        dem_meta["elevation"] = json!("Copernicus GLO-30");
+        let dem_g: &'static sidewinder_core::graph::Graph = Box::leak(Box::new(sidewinder_core::graph::Graph {
+            meta: Box::leak(serde_json::to_vec(&dem_meta).unwrap().into_boxed_slice()),
+            car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
+            rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
+            ..*base_g
+        }));
+        let dem_app = Arc::new(App::of(Map::new(dem_g)).with_share(vec![path]).unwrap().with_clients(store_path).unwrap());
+        let res = crate::router(dem_app)
+            .oneshot(
+                Request::post("/v1/journey")
+                    .header("authorization", "Bearer public-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(journey_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let dem_answer: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let dem_sources: Vec<_> = dem_answer["attribution"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(dem_sources, ["osm", "copernicus-dem", "share:city-bikes"], "{dem_answer}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Offline release measurement, explicitly invoked; no shared data is written.
     #[tokio::test]
-    #[ignore]
-    async fn chicago_measurement() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let g = sidewinder_core::graph::load(&root.join("data/graphs/illinois.byway")).unwrap();
+    #[ignore = "set SHARE_BENCH_GRAPH and SHARE_BENCH_DIR"]
+    async fn reload_measurement() {
+        let graph_path = PathBuf::from(std::env::var("SHARE_BENCH_GRAPH").expect("SHARE_BENCH_GRAPH"));
+        let bench_dir = PathBuf::from(std::env::var("SHARE_BENCH_DIR").expect("SHARE_BENCH_DIR"));
+        let g = sidewinder_core::graph::load(&graph_path).unwrap();
         let map = Map::new(Box::leak(Box::new(g)));
-        for name in ["chicago.share.json", "50k.share.json"] {
-            let s = Snapshot::load(&root.join("target").join(name), &map).unwrap();
+        for name in ["small.share.json", "large.share.json"] {
+            let s = Snapshot::load(&bench_dir.join(name), &map).unwrap();
             eprintln!(
                 "MEASURE {name}: load {:.3} ms snap {:.3} ms kept {} dropped {}",
                 s.load_ms,
@@ -584,10 +716,10 @@ mod tests {
         }
         let dir = temp();
         let path = dir.join("current.share.json");
-        std::fs::copy(root.join("target/chicago.share.json"), &path).unwrap();
+        std::fs::copy(bench_dir.join("small.share.json"), &path).unwrap();
         let app = Arc::new(App::of(map).with_share(vec![path.clone()]).unwrap());
         let _ = request(app.clone()).await;
-        std::fs::copy(root.join("target/50k.share.json"), &path).unwrap();
+        std::fs::copy(bench_dir.join("large.share.json"), &path).unwrap();
         let reload_app = app.clone();
         let start = Instant::now();
         let task = tokio::task::spawn_blocking(move || reload_app.share.as_ref().unwrap().refresh(&reload_app.maps));

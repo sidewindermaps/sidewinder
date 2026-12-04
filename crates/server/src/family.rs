@@ -1,16 +1,11 @@
-//! Endpoint families (design notes, section 2): a set of
-//! endpoints with their own state, mounted on the server. A family shares
-//! the server's admission (its keys, limits and queues), its errors, its
-//! health and its upkeep. Places' and geocode's endpoints are families
-//! (mounted places and geocode
-//! `GeocodeFamily`).
+//! Endpoint families: sets of extension endpoints with their own state,
+//! mounted on the server. A family shares the server's admission (its keys,
+//! limits and queues), its errors, its health and its upkeep.
 //!
 //! A family's handlers take `State<Arc<App>>` for the server, and their own
 //! state from an `Extension` layered on the family's routes.
 //!
-//! What a family may use of the server is this module (design 2.1): it's
-//! the server's extension surface, and what a reviewer checks when a family
-//! asks for more.
+//! This module defines the server's extension surface for mounted families.
 
 use crate::admission::Admission;
 use crate::{App, Map};
@@ -36,8 +31,7 @@ pub fn answer(r: Result<Value, Problem>) -> Response {
 }
 
 /// A request body as JSON, or the response refusing it.
-#[allow(clippy::result_large_err)]
-pub fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Response> {
+pub fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Box<Response>> {
     crate::json_body(body)
 }
 
@@ -47,12 +41,11 @@ pub fn unreadable(e: JsonRejection) -> Response {
 }
 
 // Admission: what a request's key may use, and the queues.
-pub use crate::admission::{Endpoint, QueueKind, take_admitted};
-pub use crate::gates::{Capability, Grant, Size, street_uses};
+pub use crate::admission::{AllowedMethod, Endpoint, QueueKind, take_admitted};
+pub use crate::gates::{Capability, Grant, Size, street_uses, street_uses_in};
 
 /// Whether `grant` may use `uses`: the first closed one's 403.
-#[allow(clippy::result_large_err)]
-pub fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(), Response> {
+pub fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(), Box<Response>> {
     crate::gates::check(app, grant, uses)
 }
 
@@ -117,8 +110,7 @@ pub fn mode_choice(app: &App, mode: &str) -> Result<sidewinder_core::preferences
 /// Whether `grant` may drive: the capability a car request uses, or the
 /// response refusing it (`There's no car mode.`), as the engine's own
 /// endpoints say it.
-#[allow(clippy::result_large_err)]
-pub fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Response> {
+pub fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Box<Response>> {
     crate::gates::driving(app, grant)
 }
 

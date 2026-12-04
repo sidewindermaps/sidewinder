@@ -1,5 +1,4 @@
-//! The street choice (#138, design notes 1.2): every endpoint that
-//! plans on streets takes `mode`, `profile`, `preferences` and `modifiers`,
+//! The street choice: every endpoint that plans on streets takes `mode`, `profile`, `preferences` and `modifiers`,
 //! checked and resolved here into the model it routes on. Each request is
 //! read strictly: an unknown field is refused, naming it.
 

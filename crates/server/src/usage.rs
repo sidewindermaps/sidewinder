@@ -5,14 +5,17 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// The account half's bound: at most this many account ids a day, twice
-/// the accounts a portal list may hold (external key providers check it).
-pub const MAX_PORTAL_DAILY_IDS: usize = 40_000;
+/// Default daily cap on distinct managed-key identities tracked per UTC day.
+/// Configurable per meter via `Meter::set_max_tracked_daily_ids` or
+/// `Meter::with_max_tracked_daily_ids`.
+pub const DEFAULT_MAX_TRACKED_DAILY_IDS: usize = 40_000;
+
+type ManagedPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub fn now() -> u64 {
     #[cfg(any(test, feature = "test-support"))]
@@ -27,13 +30,23 @@ thread_local! {
     /// serves its requests here too), so it never depends on the real date.
     pub static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
+/// Proleptic Gregorian `(year, month, day)` from days since 1970-01-01
+/// (Howard Hinnant's `civil_from_days`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + i64::from(m <= 2), m, d)
+}
 pub fn day(seconds: u64) -> String {
-    let time = seconds as libc::time_t;
-    let mut out: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::gmtime_r(&time, &mut out);
-    }
-    format!("{:04}-{:02}-{:02}", out.tm_year + 1900, out.tm_mon + 1, out.tm_mday)
+    let (y, m, d) = civil_from_days((seconds / 86_400) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 pub fn today() -> String {
     day(now())
@@ -50,9 +63,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// Seconds from `unix` to 00:00 UTC on the 1st of the next month: a monthly
 /// refusal's `Retry-After`.
 pub(crate) fn to_next_month(unix: u64) -> u64 {
-    let today = day(unix);
-    let (y, m): (i64, i64) = (today[..4].parse().unwrap(), today[5..7].parse().unwrap());
-    let (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let (y, m, _) = civil_from_days((unix / 86_400) as i64);
+    let (y, m) = if m == 12 { (y + 1, 1) } else { (y, i64::from(m) + 1) };
     (days_from_civil(y, m, 1) as u64 * 86400).saturating_sub(unix)
 }
 /// The month's days before `day` (all of them through it with `through`).
@@ -288,8 +300,8 @@ impl Bucket {
         }
     }
 }
-/// The month the monthly limit counts (design notes 2.2): closed
-/// days' admitted totals per client, beside `current`'s in `days`.
+/// The month the monthly limit counts: closed days' admitted totals per
+/// client, beside `current`'s in `days`.
 #[derive(Default)]
 struct Month {
     /// The newest UTC day begun or flushed; `closed` is its month's days before it.
@@ -299,19 +311,19 @@ struct Month {
     dirty: bool,
 }
 struct State {
-    portal: bool,
-    portal_ids: Option<HashSet<String>>,
+    managed: bool,
+    retained_ids: Option<HashSet<String>>,
     dirty: HashSet<String>,
     days: BTreeMap<String, Daily>,
     month: Month,
     buckets: HashMap<String, Bucket>,
-    /// Places' own buckets (#109), at the same plans' numbers: typing and
-    /// map pans don't spend a key's routing rate. The daily count is shared.
-    place_buckets: HashMap<String, Bucket>,
+    /// Search endpoints' own buckets, at the same plans' numbers: interactive
+    /// searches don't spend a key's routing rate. The daily count is shared.
+    search_buckets: HashMap<String, Bucket>,
 }
 impl State {
-    fn buckets_for(&mut self, places: bool) -> &mut HashMap<String, Bucket> {
-        if places { &mut self.place_buckets } else { &mut self.buckets }
+    fn buckets_for(&mut self, search: bool) -> &mut HashMap<String, Bucket> {
+        if search { &mut self.search_buckets } else { &mut self.buckets }
     }
     /// One admitted request more or less on `day`: a closed day of the month
     /// (a request begun before midnight, refunded after) moves its total too.
@@ -324,17 +336,19 @@ impl State {
         }
     }
 }
-/// The endpoint a response says it answered, when its body decided it (a
-/// places search with `types`: `geocode::SEARCH_TYPES_LABEL`): usage counts
-/// the request there instead of under its path (`Ticket::relabel`).
+/// The endpoint a response says it answered, when its body decided it: usage
+/// counts the request under this label instead of its route path (`Ticket::relabel`).
 #[derive(Clone, Copy, Debug)]
 pub struct Label(pub &'static str);
 pub struct Meter {
     flushing: Mutex<()>,
     active: Arc<AtomicU64>,
     dir: Option<PathBuf>,
+    max_tracked_daily_ids: AtomicUsize,
+    managed_predicate: RwLock<Option<ManagedPredicate>>,
+    known_managed: Mutex<HashSet<String>>,
     state: Mutex<State>,
-    portal: Mutex<State>,
+    managed: Mutex<State>,
     /// Requests whose month was looked up: only plans with a monthly rule.
     #[cfg(test)]
     pub(crate) month_lookups: AtomicU64,
@@ -348,8 +362,9 @@ pub struct Ticket {
     admitted: bool,
     rate_charge: Option<(u32, u32)>,
     tracked: bool,
-    /// A places endpoint's: its bucket is the key's places bucket.
-    places: bool,
+    managed: bool,
+    /// A search endpoint's: its bucket is the key's search bucket.
+    search: bool,
 }
 pub struct Lease {
     active: Arc<AtomicU32>,
@@ -363,7 +378,10 @@ impl Drop for Lease {
 }
 pub struct Limited {
     pub seconds: u64,
-    pub portal_busy: bool,
+    /// True when the refusal came from a shared-pool cap rather than the key's
+    /// own rate/daily/monthly/concurrency limit; refunds the key's rate token
+    /// and daily count.
+    pub pool_busy: bool,
     /// The error's code: `rate_limited`, or `monthly_limit`.
     pub code: &'static str,
     pub message: &'static str,
@@ -384,46 +402,154 @@ impl Meter {
         } else {
             Daily::empty(today.clone())
         };
-        let mut ordinary = daily.clone();
-        ordinary.clients.retain(|id, _| !id.starts_with("p_"));
-        let mut portal = daily;
-        portal.clients.retain(|id, _| id.starts_with("p_"));
         let (closed, dirty) = dir.as_ref().map_or_else(Default::default, |dir| MonthFile::load(dir, &today));
-        let month = |portal: bool| Month {
+        let ordinary_month = Month {
             current: today.clone(),
-            closed: closed
-                .iter()
-                .filter(|(id, _)| id.starts_with("p_") == portal)
-                .map(|(id, n)| (id.clone(), *n))
-                .collect(),
+            closed,
             dirty,
         };
-        let (ordinary_month, portal_month) = (month(false), month(true));
+        let managed_month = Month {
+            current: today.clone(),
+            closed: HashMap::new(),
+            dirty,
+        };
         Ok(Arc::new(Self {
             flushing: Mutex::new(()),
             active: Arc::new(AtomicU64::new(0)),
             dir,
+            max_tracked_daily_ids: AtomicUsize::new(DEFAULT_MAX_TRACKED_DAILY_IDS),
+            managed_predicate: RwLock::new(None),
+            known_managed: Mutex::new(HashSet::new()),
             state: Mutex::new(State {
-                portal: false,
-                portal_ids: None,
+                managed: false,
+                retained_ids: None,
                 dirty: HashSet::new(),
-                days: BTreeMap::from([(today.clone(), ordinary)]),
+                days: BTreeMap::from([(today.clone(), daily)]),
                 month: ordinary_month,
                 buckets: HashMap::new(),
-                place_buckets: HashMap::new(),
+                search_buckets: HashMap::new(),
             }),
-            portal: Mutex::new(State {
-                portal: true,
-                portal_ids: None,
+            managed: Mutex::new(State {
+                managed: true,
+                retained_ids: None,
                 dirty: HashSet::new(),
-                days: BTreeMap::from([(today, portal)]),
-                month: portal_month,
+                days: BTreeMap::from([(today.clone(), Daily::empty(today))]),
+                month: managed_month,
                 buckets: HashMap::new(),
-                place_buckets: HashMap::new(),
+                search_buckets: HashMap::new(),
             }),
             #[cfg(test)]
             month_lookups: AtomicU64::new(0),
         }))
+    }
+    /// Sets the maximum number of distinct managed-key identities tracked per UTC day.
+    pub fn set_max_tracked_daily_ids(&self, max: usize) {
+        self.max_tracked_daily_ids.store(max, Ordering::Relaxed);
+    }
+    /// Builder variant of `set_max_tracked_daily_ids`.
+    pub fn with_max_tracked_daily_ids(self: Arc<Self>, max: usize) -> Arc<Self> {
+        self.set_max_tracked_daily_ids(max);
+        self
+    }
+    /// The maximum number of distinct managed-key identities tracked per UTC day.
+    pub fn max_tracked_daily_ids(&self) -> usize {
+        self.max_tracked_daily_ids.load(Ordering::Relaxed)
+    }
+    /// Installs a classifier identifying persisted client IDs that belong to the
+    /// managed-key shard on startup and day-file reloads, and migrates any
+    /// already-loaded matching entries from the primary shard to the managed shard.
+    pub fn set_managed_predicate(&self, predicate: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let pred: ManagedPredicate = Arc::new(predicate);
+        *self.managed_predicate.write().unwrap_or_else(PoisonError::into_inner) = Some(pred.clone());
+        let (moved_days, moved_closed) = {
+            let mut primary = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut days = Vec::new();
+            for (d, daily) in &mut primary.days {
+                let mut extracted = BTreeMap::new();
+                daily.clients.retain(|id, counts| {
+                    if pred(id) {
+                        extracted.insert(id.clone(), counts.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !extracted.is_empty() {
+                    days.push((d.clone(), extracted));
+                }
+            }
+            let mut closed = Vec::new();
+            primary.month.closed.retain(|id, n| {
+                if pred(id) {
+                    closed.push((id.clone(), *n));
+                    false
+                } else {
+                    true
+                }
+            });
+            (days, closed)
+        };
+        if !moved_days.is_empty() || !moved_closed.is_empty() {
+            let mut managed = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
+            for (d, extracted) in moved_days {
+                let target = managed.days.entry(d.clone()).or_insert_with(|| Daily::empty(d));
+                for (id, counts) in extracted {
+                    merge_endpoints(target.clients.entry(id).or_default(), counts);
+                }
+            }
+            for (id, n) in moved_closed {
+                let total = managed.month.closed.entry(id).or_default();
+                *total = total.saturating_add(n);
+            }
+        }
+    }
+    /// Builder variant of `set_managed_predicate`.
+    pub fn with_managed_predicate(self: Arc<Self>, predicate: impl Fn(&str) -> bool + Send + Sync + 'static) -> Arc<Self> {
+        self.set_managed_predicate(predicate);
+        self
+    }
+    fn belongs_to_managed(&self, id: &str) -> bool {
+        if let Some(pred) = self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return pred(id);
+        }
+        self.known_managed.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
+    }
+    /// When no managed predicate is configured, remember an identity seen with
+    /// `managed = true` and migrate any pre-restart persisted totals for it
+    /// from the primary shard once.
+    fn register_managed_id(&self, id: &str) {
+        if self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return;
+        }
+        let inserted = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string());
+        if !inserted || self.dir.is_none() {
+            return;
+        }
+        let (moved_days, moved_closed) = {
+            let mut primary = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut days = Vec::new();
+            for (d, daily) in &mut primary.days {
+                if let Some(endpoints) = daily.clients.remove(id) {
+                    days.push((d.clone(), endpoints));
+                }
+            }
+            let closed = primary.month.closed.remove(id);
+            (days, closed)
+        };
+        if !moved_days.is_empty() || moved_closed.is_some() {
+            let mut managed = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
+            for (d, endpoints) in moved_days {
+                let target = managed.days.entry(d.clone()).or_insert_with(|| Daily::empty(d));
+                merge_endpoints(target.clients.entry(id.to_string()).or_default(), endpoints);
+            }
+            if let Some(n) = moved_closed {
+                let total = managed.month.closed.entry(id.to_string()).or_default();
+                *total = total.saturating_add(n);
+            }
+        }
+    }
+    fn shard(&self, managed: bool) -> &Mutex<State> {
+        if managed { &self.managed } else { &self.state }
     }
     fn read_day(dir: &Path, day: &str) -> Daily {
         Daily::read(dir, day).unwrap_or_else(|_| {
@@ -434,33 +560,90 @@ impl Meter {
             Daily::empty(day.into())
         })
     }
-    fn load_day(&self, state: &mut State, day: &str) {
-        if !state.days.contains_key(day) {
-            let daily = if let Some(dir) = &self.dir {
-                Self::read_day(dir, day)
-            } else {
-                Daily::empty(day.into())
+    /// Whether `day` is already loaded in memory for the given shard.
+    pub(crate) fn has_day(&self, managed: bool, day: &str) -> bool {
+        let state = self.shard(managed).lock().unwrap_or_else(PoisonError::into_inner);
+        state.days.contains_key(day)
+            && !(day > state.month.current.as_str() && same_month(&state.month.current, day) && !state.days.contains_key(&state.month.current))
+    }
+    /// Loads `day` (when `load_target` is true) and any closing day in the same
+    /// month that needs rolling from disk outside any shard mutex so blocking
+    /// I/O never stalls other requests.
+    pub(crate) fn ensure_day(&self, managed: bool, day: &str) {
+        self.ensure_days(managed, day, true);
+    }
+    fn ensure_days(&self, managed: bool, day: &str, load_target: bool) {
+        let (need_day, closing) = {
+            let state = self.shard(managed).lock().unwrap_or_else(PoisonError::into_inner);
+            let need_day = load_target && !state.days.contains_key(day);
+            let closing = (day > state.month.current.as_str() && same_month(&state.month.current, day) && !state.days.contains_key(&state.month.current))
+                .then(|| state.month.current.clone());
+            (need_day, closing)
+        };
+        if !need_day && closing.is_none() {
+            return;
+        }
+        let load = |d: &str| {
+            let mut daily = match &self.dir {
+                Some(dir) => Self::read_day(dir, d),
+                None => Daily::empty(d.into()),
             };
-            let mut daily = daily;
-            daily.clients.retain(|id, _| id.starts_with("p_") == state.portal);
-            state.days.insert(day.into(), daily);
+            daily.clients.retain(|id, _| self.belongs_to_managed(id) == managed);
+            daily
+        };
+        let loaded_day = need_day.then(|| load(day));
+        let loaded_closing = closing.as_deref().map(load);
+        let mut state = self.shard(managed).lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(daily) = loaded_day {
+            state.days.entry(day.into()).or_insert(daily);
+        }
+        if let (Some(c_day), Some(daily)) = (closing, loaded_closing) {
+            state.days.entry(c_day).or_insert(daily);
+        }
+    }
+    /// Locks `shard(managed)` after ensuring `day` (and any closing day) is loaded
+    /// outside the mutex.
+    fn lock_with_day(&self, managed: bool, day: &str) -> std::sync::MutexGuard<'_, State> {
+        loop {
+            self.ensure_days(managed, day, true);
+            let state = self.shard(managed).lock().unwrap_or_else(PoisonError::into_inner);
+            let has_day = state.days.contains_key(day);
+            let has_closing = !(day > state.month.current.as_str() && same_month(&state.month.current, day) && !state.days.contains_key(&state.month.current));
+            if has_day && has_closing {
+                return state;
+            }
+        }
+    }
+    /// Locks `shard(managed)` after ensuring any closing day needed by `roll`
+    /// is loaded outside the mutex, without inserting an empty entry for `day`.
+    fn lock_for_roll(&self, managed: bool, day: &str) -> std::sync::MutexGuard<'_, State> {
+        loop {
+            self.ensure_days(managed, day, false);
+            let state = self.shard(managed).lock().unwrap_or_else(PoisonError::into_inner);
+            let has_closing = !(day > state.month.current.as_str() && same_month(&state.month.current, day) && !state.days.contains_key(&state.month.current));
+            if has_closing {
+                return state;
+            }
         }
     }
     /// Moves the month on to `day`, closing the day it held: its admitted
     /// totals join the month's, or, in a new month, the month starts at zero.
+    /// Caller must ensure `state.month.current` is loaded in `state.days` when
+    /// `same_month(&closing, day)` holds (`lock_with_day`).
     fn roll(&self, state: &mut State, day: &str) {
         if day <= state.month.current.as_str() {
             return;
         }
         let closing = std::mem::replace(&mut state.month.current, day.into());
         if same_month(&closing, day) {
-            self.load_day(state, &closing);
             let State { days, month, .. } = state;
-            for (id, endpoints) in &days[&closing].clients {
-                let n = admitted(endpoints);
-                if n > 0 {
-                    let total = month.closed.entry(id.clone()).or_default();
-                    *total = total.saturating_add(n);
+            if let Some(closed_day) = days.get(&closing) {
+                for (id, endpoints) in &closed_day.clients {
+                    let n = admitted(endpoints);
+                    if n > 0 {
+                        let total = month.closed.entry(id.clone()).or_default();
+                        *total = total.saturating_add(n);
+                    }
                 }
             }
         } else {
@@ -468,27 +651,26 @@ impl Meter {
         }
         state.month.dirty = true;
     }
-    fn state_for(&self, id: &str) -> &Mutex<State> {
-        if id.starts_with("p_") { &self.portal } else { &self.state }
-    }
-    pub fn retain_portal_ids(&self, ids: HashSet<String>) {
-        let mut state = self.portal.lock().unwrap_or_else(PoisonError::into_inner);
+    pub fn retain_managed_ids(&self, ids: HashSet<String>) {
+        let mut state = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
         state.buckets.retain(|id, bucket| ids.contains(id) || bucket.active.load(Ordering::Relaxed) > 0);
         state
-            .place_buckets
+            .search_buckets
             .retain(|id, bucket| ids.contains(id) || bucket.active.load(Ordering::Relaxed) > 0);
         // Also prevents an identity resolved just before a reload from recreating
         // a removed bucket after that reload. Keep busy buckets so a restored
         // account shares the count until all its in-flight leases finish.
-        state.portal_ids = Some(ids);
+        state.retained_ids = Some(ids);
     }
     #[doc(hidden)]
     pub fn begin(self: &Arc<Self>, identity: &Identity, endpoint: &str, kind: QueueKind, unix: u64, at: Instant) -> (Ticket, Result<Arc<Lease>, Limited>) {
         let day = day(unix);
-        let mut state = self.state_for(&identity.id).lock().unwrap_or_else(PoisonError::into_inner);
-        self.load_day(&mut state, &day);
+        if identity.managed {
+            self.register_managed_id(&identity.id);
+        }
+        let mut state = self.lock_with_day(identity.managed, &day);
         self.roll(&mut state, &day);
-        if Self::past_bound(&state, &day, &identity.id) {
+        if self.past_bound(&state, &day, &identity.id) {
             // No bucket, counter or tracked ticket for identities past the bound.
             return (
                 Ticket {
@@ -499,20 +681,21 @@ impl Meter {
                     admitted: false,
                     rate_charge: None,
                     tracked: false,
-                    places: kind == QueueKind::Search,
+                    managed: identity.managed,
+                    search: kind == QueueKind::Search,
                 },
                 Err(Limited {
                     seconds: 1,
-                    portal_busy: true,
+                    pool_busy: true,
                     code: "rate_limited",
-                    message: "Free keys are busy right now. Try again in a second.",
+                    message: "Shared keys are busy right now. Try again in a second.",
                 }),
             );
         }
         let daily_requests = state.days[&day].clients.get(&identity.id).map_or(0, admitted);
         let p = &identity.plan;
-        // Only a tier that refuses past its monthly limit looks at the month:
-        // closed days plus the current one's (2.2).
+        // Only a plan that refuses past its monthly limit looks at the month:
+        // closed days plus the current one's.
         let monthly = match p.over_monthly {
             Some(OverMonthly::Refuse) => p.monthly_requests.map(|cap| {
                 #[cfg(test)]
@@ -530,8 +713,8 @@ impl Meter {
             }),
             _ => None,
         };
-        let places = kind == QueueKind::Search;
-        let b = state.buckets_for(places).entry(identity.id.clone()).or_insert_with(|| Bucket::new(p, at));
+        let search = kind == QueueKind::Search;
+        let b = state.buckets_for(search).entry(identity.id.clone()).or_insert_with(|| Bucket::new(p, at));
         // Concurrent requests may reach this lock out of arrival order. Never
         // move the refill clock backwards and credit the same interval twice.
         let at = at.max(b.updated);
@@ -549,24 +732,24 @@ impl Meter {
             b.tokens = (b.tokens + at.saturating_duration_since(b.updated).as_secs_f64() * f64::from(rate)).min(f64::from(p.burst.unwrap_or(rate)));
         }
         b.updated = at;
-        // The month before the day: its reset is the later one (2.3).
+        // The month before the day: its reset is the later one.
         let limit = if monthly.is_some_and(|(used, cap)| used >= cap) {
             Some(Limited {
-                portal_busy: false,
+                pool_busy: false,
                 seconds: to_next_month(unix),
                 code: "monthly_limit",
                 message: "You've reached this month's request limit. It resets on the 1st at 00:00 UTC.",
             })
         } else if p.daily_requests.is_some_and(|cap| daily_requests >= cap) {
             Some(Limited {
-                portal_busy: false,
+                pool_busy: false,
                 seconds: 86400 - unix % 86400,
                 code: "rate_limited",
                 message: "You've reached today's request limit. Try again after midnight UTC.",
             })
         } else if p.concurrent.is_some_and(|cap| b.active.load(Ordering::Relaxed) >= cap) {
             Some(Limited {
-                portal_busy: false,
+                pool_busy: false,
                 seconds: 1,
                 code: "rate_limited",
                 message: "You have too many requests running. Try again in a second.",
@@ -575,7 +758,7 @@ impl Meter {
             && b.tokens < 1.0
         {
             Some(Limited {
-                portal_busy: false,
+                pool_busy: false,
                 seconds: ((1.0 - b.tokens) / f64::from(rate)).ceil().max(1.0) as u64,
                 code: "rate_limited",
                 message: "You're sending requests too quickly. Try again shortly.",
@@ -604,7 +787,8 @@ impl Meter {
             admitted: permit.is_ok(),
             rate_charge: p.requests_per_second.zip(p.burst),
             tracked: true,
-            places,
+            managed: identity.managed,
+            search,
         };
         let count = ticket.counts(&mut state);
         count.requests = count.requests.saturating_add(1);
@@ -614,12 +798,13 @@ impl Meter {
         }
         (ticket, permit)
     }
-    /// A portal identity this meter keeps no count for: past the day's
-    /// bound on portal ids, or no longer on the portal's list.
-    fn past_bound(state: &State, day: &str, id: &str) -> bool {
-        state.portal
-            && ((!state.days[day].clients.contains_key(id) && state.days[day].clients.len() >= MAX_PORTAL_DAILY_IDS)
-                || state.portal_ids.as_ref().is_some_and(|ids| !ids.contains(id)))
+    /// A managed identity this meter keeps no count for: past the day's
+    /// bound on tracked ids, or no longer on the retained id list.
+    fn past_bound(&self, state: &State, day: &str, id: &str) -> bool {
+        let cap = self.max_tracked_daily_ids();
+        state.managed
+            && ((!state.days[day].clients.contains_key(id) && state.days[day].clients.len() >= cap)
+                || state.retained_ids.as_ref().is_some_and(|ids| !ids.contains(id)))
     }
     /// A request refused before `begin` (an endpoint gate, `code`
     /// `not_in_plan`): counted as a request, its 403 answer and the
@@ -627,10 +812,12 @@ impl Meter {
     /// no rate token and no concurrency.
     pub(crate) fn refused(self: &Arc<Self>, identity: &Identity, endpoint: &str, kind: QueueKind, unix: u64, code: &'static str) {
         let day = day(unix);
-        let mut state = self.state_for(&identity.id).lock().unwrap_or_else(PoisonError::into_inner);
-        self.load_day(&mut state, &day);
+        if identity.managed {
+            self.register_managed_id(&identity.id);
+        }
+        let mut state = self.lock_with_day(identity.managed, &day);
         self.roll(&mut state, &day);
-        if Self::past_bound(&state, &day, &identity.id) {
+        if self.past_bound(&state, &day, &identity.id) {
             return;
         }
         let ticket = Ticket {
@@ -641,7 +828,8 @@ impl Meter {
             admitted: false,
             rate_charge: None,
             tracked: true,
-            places: kind == QueueKind::Search,
+            managed: identity.managed,
+            search: kind == QueueKind::Search,
         };
         let c = ticket.counts(&mut state);
         c.requests = c.requests.saturating_add(1);
@@ -657,10 +845,10 @@ impl Meter {
             admitted: false,
             rate_charge: None,
             tracked: true,
-            places: false,
+            managed: false,
+            search: false,
         };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.load_day(&mut state, &ticket.day);
+        let mut state = self.lock_with_day(false, &ticket.day);
         let c = ticket.counts(&mut state);
         c.requests = c.requests.saturating_add(1);
         drop(state);
@@ -673,12 +861,13 @@ impl Meter {
         self.flush_with(unix, |_| {})
     }
     fn flush_with(&self, unix: u64, snapshotting: impl Fn(bool)) -> Result<()> {
+        let today = day(unix);
         let Some(dir) = &self.dir else {
             let yesterday = day(unix.saturating_sub(86400));
-            for lock in [&self.state, &self.portal] {
-                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            for managed in [false, true] {
+                let mut state = self.lock_for_roll(managed, &today);
                 // The month's current day is never older than yesterday, so never evicted.
-                self.roll(&mut state, &day(unix));
+                self.roll(&mut state, &today);
                 state.days.retain(|day, _| day >= &yesterday);
                 state.dirty.retain(|day| day >= &yesterday);
             }
@@ -686,14 +875,14 @@ impl Meter {
         };
         // Serialize flushes; snapshot each counter map separately before writing.
         let _flushing = self.flushing.lock().unwrap_or_else(PoisonError::into_inner);
-        // Portal cloning never takes the lock used by ordinary clients.
+        // Managed shard cloning never takes the lock used by primary clients.
         // A day closes at the first flush after midnight, whether or not a
         // request has come since.
         let mut dirty = HashSet::new();
         let mut month_dirty = false;
-        for lock in [&self.state, &self.portal] {
-            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            self.roll(&mut state, &day(unix));
+        for managed in [false, true] {
+            let mut state = self.lock_for_roll(managed, &today);
+            self.roll(&mut state, &today);
             // A closed day's file rewritten (late work or a late answer)
             // rewrites the month file too, so their stamps still match.
             let current = &state.month.current;
@@ -705,18 +894,18 @@ impl Meter {
         // Unlike admission recovery, a flush read error must not quarantine its
         // destination and turn a failed write into an apparently successful one.
         let mut recovered = Vec::new();
-        for lock in [&self.state, &self.portal] {
-            let (portal, missing) = {
+        for lock in [&self.state, &self.managed] {
+            let (managed, missing) = {
                 let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 (
-                    state.portal,
+                    state.managed,
                     dirty.iter().filter(|day| !state.days.contains_key(*day)).cloned().collect::<Vec<_>>(),
                 )
             };
             let mut days = BTreeMap::new();
             for day in missing {
                 let mut daily = Daily::read(dir, &day)?;
-                daily.clients.retain(|id, _| id.starts_with("p_") == portal);
+                daily.clients.retain(|id, _| self.belongs_to_managed(id) == managed);
                 days.insert(day, daily);
             }
             recovered.push(days);
@@ -724,12 +913,12 @@ impl Meter {
         let mut snapshots = BTreeMap::<String, Daily>::new();
         // Each half's month, taken with its days so the two agree.
         let mut months = Vec::new();
-        for (lock, recovered) in [&self.state, &self.portal].into_iter().zip(recovered) {
+        for (lock, recovered) in [&self.state, &self.managed].into_iter().zip(recovered) {
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             for (day, daily) in recovered {
                 state.days.entry(day).or_insert(daily);
             }
-            snapshotting(state.portal);
+            snapshotting(state.managed);
             if month_dirty {
                 months.push((state.month.current.clone(), state.month.closed.clone()));
                 state.month.dirty = false;
@@ -751,7 +940,7 @@ impl Meter {
             if let Err(error) = result {
                 // Retry both halves, including a partial write, without losing
                 // updates made since the snapshots were taken.
-                for lock in [&self.state, &self.portal] {
+                for lock in [&self.state, &self.managed] {
                     let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     state.dirty.extend(dirty.iter().cloned());
                     state.month.dirty |= month_dirty;
@@ -760,22 +949,22 @@ impl Meter {
             }
         }
         // After the day files: it records them as they now are.
-        if let [(current, ordinary), (portal_current, portal)] = &months[..] {
-            let result = if current == portal_current {
-                MonthFile::write(dir, current, ordinary.iter().chain(portal).map(|(id, n)| (id.clone(), *n)).collect())
+        if let [(current, ordinary), (managed_current, managed)] = &months[..] {
+            let result = if current == managed_current {
+                MonthFile::write(dir, current, ordinary.iter().chain(managed).map(|(id, n)| (id.clone(), *n)).collect())
             } else {
                 // A request rolled one half past midnight between the snapshots: next time.
                 Ok(())
             };
-            if current != portal_current || result.is_err() {
-                for lock in [&self.state, &self.portal] {
+            if current != managed_current || result.is_err() {
+                for lock in [&self.state, &self.managed] {
                     lock.lock().unwrap_or_else(PoisonError::into_inner).month.dirty = true;
                 }
             }
             result?;
         }
         let yesterday = day(unix.saturating_sub(86400));
-        for lock in [&self.state, &self.portal] {
+        for lock in [&self.state, &self.managed] {
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             let State { days, dirty, .. } = &mut *state;
             days.retain(|day, _| day >= &yesterday || dirty.contains(day));
@@ -787,19 +976,34 @@ impl Meter {
     }
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn bucket_ids(&self, portal: bool) -> HashSet<String> {
-        let lock = if portal { &self.portal } else { &self.state };
+    pub fn bucket_ids(&self, managed: bool) -> HashSet<String> {
+        let lock = self.shard(managed);
         lock.lock().unwrap_or_else(PoisonError::into_inner).buckets.keys().cloned().collect()
     }
     pub fn persistent(&self) -> bool {
         self.dir.is_some()
     }
 }
+fn merge_endpoints(into: &mut BTreeMap<String, Counts>, from: BTreeMap<String, Counts>) {
+    for (ep, c) in from {
+        let t = into.entry(ep).or_default();
+        t.requests = t.requests.saturating_add(c.requests);
+        t.admitted = t.admitted.saturating_add(c.admitted);
+        t.legs = t.legs.saturating_add(c.legs);
+        t.settled = t.settled.saturating_add(c.settled);
+        t.engine_ms = t.engine_ms.saturating_add(c.engine_ms);
+        for (k, v) in c.answers {
+            let n = t.answers.entry(k).or_default();
+            *n = n.saturating_add(v);
+        }
+        for (k, v) in c.rejections {
+            let n = t.rejections.entry(k).or_default();
+            *n = n.saturating_add(v);
+        }
+    }
+}
 impl Ticket {
     fn counts<'a>(&self, state: &'a mut State) -> &'a mut Counts {
-        // An old in-flight request can finish after its clean day was evicted.
-        // Reload its persisted totals before recording the late work/answer.
-        self.meter.load_day(state, &self.day);
         state.dirty.insert(self.day.clone());
         state
             .days
@@ -815,7 +1019,7 @@ impl Ticket {
         if !self.tracked {
             return;
         }
-        let mut state = self.meter.state_for(&self.client).lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.meter.lock_with_day(self.managed, &self.day);
         let c = self.counts(&mut state);
         // A request gate's or a size gate's refusal gives the count back as a 429 does.
         let gated = status == 403 && matches!(code, Some("not_in_plan" | "plan_limit"));
@@ -825,9 +1029,9 @@ impl Ticket {
         }
         if self.admitted
             && status == 429
-            && code == Some("portal_busy")
+            && code == Some("pool_busy")
             && let Some((rate, burst)) = self.rate_charge
-            && let Some(bucket) = state.buckets_for(self.places).get_mut(&self.client)
+            && let Some(bucket) = state.buckets_for(self.search).get_mut(&self.client)
             && bucket.rate == Some(rate)
             && bucket.burst == Some(burst)
         {
@@ -839,7 +1043,7 @@ impl Ticket {
         } else if status >= 400 {
             format!(
                 "4xx:{}",
-                if code == Some("portal_busy") {
+                if code == Some("pool_busy") {
                     "rate_limited"
                 } else {
                     code.unwrap_or("bad_request")
@@ -851,11 +1055,10 @@ impl Ticket {
         let n = c.answers.entry(key).or_default();
         *n = n.saturating_add(1);
         if let Some(
-            reason
-            @ ("rate_limited" | "monthly_limit" | "not_in_plan" | "plan_limit" | "origin_not_allowed" | "busy" | "portal_busy" | "auth" | "unauthorized"),
+            reason @ ("rate_limited" | "monthly_limit" | "not_in_plan" | "plan_limit" | "origin_not_allowed" | "busy" | "pool_busy" | "auth" | "unauthorized"),
         ) = code
         {
-            // The ledger keeps its own name for a refused key (1.0.0 renamed the code).
+            // The ledger keeps its own name for a refused key.
             let reason = if reason == "unauthorized" { "auth" } else { reason };
             let n = c.rejections.entry(reason.into()).or_default();
             *n = n.saturating_add(1);
@@ -870,7 +1073,7 @@ impl Ticket {
             self.endpoint = endpoint.into();
             return;
         }
-        let mut state = self.meter.state_for(&self.client).lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.meter.lock_with_day(self.managed, &self.day);
         let c = self.counts(&mut state);
         c.requests = c.requests.saturating_sub(1);
         if self.admitted {
@@ -891,7 +1094,7 @@ impl Ticket {
         if !self.tracked {
             return;
         }
-        let mut state = self.meter.state_for(&self.client).lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.meter.lock_with_day(self.managed, &self.day);
         let c = self.counts(&mut state);
         c.legs = c.legs.saturating_add(legs);
         c.settled = c.settled.saturating_add(settled);
@@ -902,8 +1105,10 @@ impl Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_tests::Temp;
+    use crate::test_util::Temp;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Duration;
 
     fn client() -> Identity {
         Identity::new("test", Plan::internal())
@@ -954,25 +1159,25 @@ mod tests {
     }
 
     #[test]
-    fn portal_lock_and_flush_do_not_block_ordinary_accounting() {
+    fn managed_lock_and_flush_do_not_block_ordinary_accounting() {
         use std::sync::mpsc::channel;
         use std::time::Duration;
         let t = Temp::new();
         let meter = Meter::open(Some(t.0.clone())).unwrap();
         let ordinary = client();
-        let portal = Identity::new("p_0123456789abcdef", Plan::internal());
-        let (ticket, lease) = meter.begin(&portal, "route", crate::admission::QueueKind::Routing, now(), Instant::now());
+        let managed = Identity::new("ext_0123456789abcdef", Plan::internal()).with_managed(true);
+        let (ticket, lease) = meter.begin(&managed, "route", crate::admission::QueueKind::Routing, now(), Instant::now());
         drop(lease);
         ticket.work(1, 2, 3);
         std::thread::scope(|scope| {
-            // Pause the real flush while it holds the portal snapshot lock.
+            // Pause the real flush while it holds the managed snapshot lock.
             let (started_tx, started_rx) = channel();
             let (release_tx, release_rx) = channel();
             let meter_ref = &meter;
             let flushing = scope.spawn(move || {
                 meter_ref
-                    .flush_with(now(), |portal| {
-                        if portal {
+                    .flush_with(now(), |is_managed| {
+                        if is_managed {
                             started_tx.send(()).unwrap();
                             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                         }
@@ -990,31 +1195,64 @@ mod tests {
             });
             let result = done_rx.recv_timeout(Duration::from_secs(2));
             release_tx.send(()).unwrap();
-            result.expect("portal accounting or flush blocked a client");
+            result.expect("managed accounting or flush blocked a client");
             flushing.join().unwrap();
         });
         meter.flush().unwrap();
         let daily = Daily::read(&t.0, &today()).unwrap();
         assert_eq!(daily.clients["test"]["route"].settled, 5);
-        assert_eq!(daily.clients[&portal.id]["route"].settled, 2);
+        assert_eq!(daily.clients[&managed.id]["route"].settled, 2);
         // Recovery and a late update must preserve both halves of an evicted day.
         let tomorrow = now() + 3 * 86400;
         meter.flush_at(tomorrow).unwrap();
         assert!(meter.state.lock().unwrap().days.is_empty());
-        assert!(meter.portal.lock().unwrap().days.is_empty());
+        assert!(meter.managed.lock().unwrap().days.is_empty());
         ticket.work(1, 11, 13);
         meter.flush_at(tomorrow).unwrap();
         let recovered = Meter::open(Some(t.0.clone())).unwrap();
         let daily = Daily::read(&t.0, &today()).unwrap();
         assert_eq!(daily.clients["test"]["route"].settled, 5);
-        assert_eq!(daily.clients[&portal.id]["route"].settled, 13);
-        let (ticket, lease) = recovered.begin(&portal, "route", crate::admission::QueueKind::Routing, now(), Instant::now());
+        assert_eq!(daily.clients[&managed.id]["route"].settled, 13);
+        let (ticket, lease) = recovered.begin(&managed, "route", crate::admission::QueueKind::Routing, now(), Instant::now());
         drop(lease);
         ticket.answer(200, None);
         recovered.flush().unwrap();
         let daily = Daily::read(&t.0, &today()).unwrap();
         assert_eq!(daily.clients["test"]["route"].settled, 5);
-        assert_eq!(daily.clients[&portal.id]["route"].requests, 2);
+        assert_eq!(daily.clients[&managed.id]["route"].requests, 2);
+    }
+
+    #[test]
+    fn day_matches_chrono_across_leap_years_and_boundaries() {
+        for unix in [
+            0u64,
+            86_399,
+            86_400,
+            951_782_400,   // 2000-02-29
+            951_868_800,   // 2000-03-01
+            1_709_164_800, // 2024-02-29
+            1_794_787_200, // 2026-11-16
+            4_107_456_000, // 2100-02-28 (non-leap century)
+            4_107_542_400, // 2100-03-01
+        ] {
+            let expected = chrono::DateTime::from_timestamp(unix as i64, 0).unwrap().format("%Y-%m-%d").to_string();
+            assert_eq!(day(unix), expected, "unix={unix}");
+        }
+    }
+
+    #[test]
+    fn max_tracked_daily_ids_is_configurable() {
+        let meter = Meter::open(None).unwrap().with_max_tracked_daily_ids(2);
+        assert_eq!(meter.max_tracked_daily_ids(), 2);
+        let plan = Plan::internal();
+        for i in 0..2 {
+            let who = Identity::new(format!("ext_{i}"), plan.clone()).with_managed(true);
+            let (_, lease) = meter.begin(&who, "/v1/route", crate::admission::QueueKind::Routing, now(), Instant::now());
+            assert!(lease.is_ok());
+        }
+        let third = Identity::new("ext_2", plan).with_managed(true);
+        let (_, lease) = meter.begin(&third, "/v1/route", crate::admission::QueueKind::Routing, now(), Instant::now());
+        assert!(lease.err().is_some_and(|l| l.pool_busy));
     }
 
     #[test]
@@ -1055,10 +1293,10 @@ mod tests {
     fn flush_without_persistence_evicts_old_days_in_both_maps() {
         let unix = 1_700_006_400;
         let meter = Meter::open_at(None, unix).unwrap();
-        let portal = Identity::new("p_0123456789abcdef", Plan::internal());
+        let managed = Identity::new("ext_0123456789abcdef", Plan::internal()).with_managed(true);
         let mut old = Vec::new();
         for offset in 0..4 {
-            for identity in [&client(), &portal] {
+            for identity in [&client(), &managed] {
                 let (ticket, lease) = meter.begin(identity, "route", crate::admission::QueueKind::Routing, unix + offset * 86400, Instant::now());
                 drop(lease);
                 ticket.answer(200, None);
@@ -1070,7 +1308,7 @@ mod tests {
         let flush_time = unix + 3 * 86400;
         meter.flush_at(flush_time).unwrap();
         let retained = [day(unix + 2 * 86400), day(flush_time)];
-        for lock in [&meter.state, &meter.portal] {
+        for lock in [&meter.state, &meter.managed] {
             let state = lock.lock().unwrap();
             assert_eq!(state.days.keys().cloned().collect::<Vec<_>>(), retained);
             assert_eq!(state.dirty, HashSet::from(retained.clone()));
@@ -1086,7 +1324,7 @@ mod tests {
             ticket.work(1, 2, 3);
         }
         meter.flush_at(flush_time).unwrap();
-        for lock in [&meter.state, &meter.portal] {
+        for lock in [&meter.state, &meter.managed] {
             let state = lock.lock().unwrap();
             assert_eq!(state.days.keys().cloned().collect::<Vec<_>>(), retained);
             assert_eq!(state.dirty, HashSet::from(retained.clone()));
@@ -1123,6 +1361,251 @@ mod tests {
         meter.flush_at(unix + 172800).unwrap();
         assert!(!meter.state.lock().unwrap_or_else(PoisonError::into_inner).days.contains_key(&day(unix)));
         assert_eq!(Daily::read(&t.0, &day(unix)).unwrap().clients["test"]["route"].settled, 7);
+    }
+
+    fn identity_for(plan: Plan) -> Identity {
+        Identity::new("second", plan)
+    }
+
+    #[test]
+    fn token_bucket_clock_refill_and_plan_updates() {
+        let meter = Meter::open(None).unwrap();
+        let at = Instant::now();
+        let mut client = identity_for(Plan {
+            requests_per_second: Some(2),
+            burst: Some(2),
+            ..Plan::internal()
+        });
+        for _ in 0..2 {
+            assert!(meter.begin(&client, "route", crate::admission::QueueKind::Routing, 0, at).1.is_ok());
+        }
+        let limited = meter.begin(&client, "route", crate::admission::QueueKind::Routing, 0, at).1.err().unwrap();
+        assert_eq!(limited.seconds, 1);
+        assert!(
+            meter
+                .begin(&client, "route", crate::admission::QueueKind::Routing, 0, at + Duration::from_millis(499))
+                .1
+                .is_err()
+        );
+        assert!(
+            meter
+                .begin(&client, "route", crate::admission::QueueKind::Routing, 0, at + Duration::from_millis(500))
+                .1
+                .is_ok()
+        );
+        assert!(meter.begin(&client, "route", crate::admission::QueueKind::Routing, 0, at).1.is_err());
+        assert!(
+            meter
+                .begin(&client, "route", crate::admission::QueueKind::Routing, 0, at + Duration::from_millis(600))
+                .1
+                .is_err(),
+            "out-of-order arrivals must not refill twice"
+        );
+        client.plan.requests_per_second = None;
+        client.plan.burst = None;
+        assert!(meter.begin(&client, "route", crate::admission::QueueKind::Routing, 0, at).1.is_ok());
+    }
+
+    #[test]
+    fn daily_quota_persists_and_rolls_over_at_utc_midnight() {
+        let t = Temp::new();
+        let unix = 1_700_006_399;
+        let midnight = unix / 86400 * 86400 + 86400;
+        let client = identity_for(Plan {
+            daily_requests: Some(1),
+            ..Plan::internal()
+        });
+        let at = Instant::now();
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+        let (ticket, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, unix, at);
+        assert!(lease.is_ok());
+        drop(lease);
+        ticket.answer(200, None);
+        ticket.work(2, 1234, 10);
+        meter.flush().unwrap();
+        drop(meter);
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+        let (reject, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, unix, at);
+        assert_eq!(lease.err().unwrap().seconds, midnight - unix);
+        reject.answer(429, Some("rate_limited"));
+        assert!(meter.begin(&client, "route", crate::admission::QueueKind::Routing, midnight, at).1.is_ok());
+        meter.flush().unwrap();
+        let old = Daily::read(&t.0, &day(unix)).unwrap();
+        let new = Daily::read(&t.0, &day(midnight)).unwrap();
+        assert_eq!(old.clients["second"]["route"].requests, 2);
+        assert_eq!(new.clients["second"]["route"].requests, 1);
+        assert_eq!(old.clients["second"]["route"].settled, 1234);
+        assert_eq!(std::fs::metadata(t.0.join(format!("{}.json", day(unix)))).unwrap().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn late_work_is_charged_to_arrival_day_and_failed_flush_retries() {
+        let t = Temp::new();
+        let client = identity_for(Plan::internal());
+        let midnight = 1_700_006_400 / 86400 * 86400;
+        let at = Instant::now();
+        let meter = Meter::open_at(Some(t.0.clone()), midnight - 1).unwrap();
+        let (old, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, midnight - 1, at);
+        drop(lease);
+        let (new, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, midnight, at);
+        drop(lease);
+        old.work(2, 100, 2);
+        old.answer(200, None);
+        new.work(1, 10, 1);
+        new.answer(500, Some("fault"));
+        let old_path = t.0.join(format!("{}.json", day(midnight - 1)));
+        std::fs::create_dir(&old_path).unwrap();
+        assert!(meter.flush().is_err());
+        std::fs::remove_dir(old_path).unwrap();
+        meter.flush().unwrap();
+        assert_eq!(Daily::read(&t.0, &day(midnight - 1)).unwrap().clients["second"]["route"].settled, 100);
+        assert_eq!(Daily::read(&t.0, &day(midnight)).unwrap().clients["second"]["route"].settled, 10);
+        let bad = t.0.join(format!("{}.json", day(midnight)));
+        std::fs::write(bad, b"{bad").unwrap();
+        assert!(Meter::open_at(Some(t.0.clone()), midnight).is_ok());
+    }
+
+    #[test]
+    fn unreadable_usage_days_fail_open_at_startup_and_midnight() {
+        let unix = 1_700_006_399;
+        let midnight = unix / 86400 * 86400 + 86400;
+        for startup in [true, false] {
+            for bad in ["json", "version", "day", "directory", "permissions"] {
+                let t = Temp::new();
+                let when = if startup { unix } else { midnight };
+                let d = day(when);
+                let path = t.0.join(format!("{d}.json"));
+                let meter = (!startup).then(|| Meter::open_at(Some(t.0.clone()), unix).unwrap());
+                match bad {
+                    "json" => std::fs::write(&path, b"{bad").unwrap(),
+                    "version" => std::fs::write(&path, serde_json::json!({"version":2,"day":d,"clients":{}}).to_string()).unwrap(),
+                    "day" => std::fs::write(&path, r#"{"version":1,"day":"1970-01-01","clients":{}}"#).unwrap(),
+                    "directory" => std::fs::create_dir(&path).unwrap(),
+                    _ => {
+                        // SAFETY: geteuid has no preconditions and always succeeds.
+                        if unsafe { libc::geteuid() } == 0 {
+                            continue;
+                        }
+                        std::fs::write(&path, serde_json::json!({"version":1,"day":d,"clients":{}}).to_string()).unwrap();
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
+                    }
+                }
+                let meter = meter.unwrap_or_else(|| Meter::open_at(Some(t.0.clone()), when).unwrap());
+                let (ticket, lease) = meter.begin(
+                    &identity_for(Plan::internal()),
+                    "route",
+                    crate::admission::QueueKind::Routing,
+                    when,
+                    Instant::now(),
+                );
+                assert!(lease.is_ok());
+                ticket.answer(200, None);
+                assert!(!path.exists(), "{bad}, startup={startup}");
+                let quarantined = std::fs::read_dir(&t.0)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{d}.json.bad-")))
+                    .count();
+                assert_eq!(quarantined, 1);
+                meter.flush().unwrap();
+                let c = Daily::read(&t.0, &d).unwrap();
+                assert_eq!(c.clients["second"]["route"].requests, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_attempts_leave_daily_quota_and_legacy_daily_files_load() {
+        let t = Temp::new();
+        let unix = now();
+        let at = Instant::now();
+        let meter = Meter::open(Some(t.0.clone())).unwrap();
+        let client = identity_for(Plan {
+            daily_requests: Some(3),
+            requests_per_second: Some(1),
+            burst: Some(1),
+            ..Plan::internal()
+        });
+        let (ticket, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, unix, at);
+        assert!(lease.is_ok());
+        drop(lease);
+        ticket.answer(200, None);
+        for _ in 0..1000 {
+            let (ticket, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, unix, at);
+            assert!(lease.is_err());
+            ticket.answer(429, Some("rate_limited"));
+        }
+        for seconds in 1..=2 {
+            let (ticket, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, unix, at + Duration::from_secs(seconds));
+            assert!(lease.is_ok(), "rate hammer must leave remaining daily quota");
+            drop(lease);
+            ticket.answer(200, None);
+        }
+        assert!(
+            meter
+                .begin(&client, "route", crate::admission::QueueKind::Routing, unix, at + Duration::from_secs(3))
+                .1
+                .is_err()
+        );
+        meter.flush().unwrap();
+        let file = t.0.join(format!("{}.json", day(unix)));
+        let mut d: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(d["version"], 1);
+        assert_eq!(d["clients"]["second"]["route"]["requests"], 1004);
+        assert_eq!(d["clients"]["second"]["route"]["admitted"], 3);
+        d["clients"]["second"]["route"].as_object_mut().unwrap().remove("admitted");
+        std::fs::write(file, d.to_string()).unwrap();
+        let old = Daily::read(&t.0, &day(unix)).unwrap();
+        assert_eq!(old.clients["second"]["route"].admitted, 0);
+    }
+
+    #[test]
+    fn all_rejected_admissions_refund_daily_quota() {
+        let meter = Meter::open(None).unwrap();
+        let client = identity_for(Plan {
+            daily_requests: Some(1),
+            ..Plan::internal()
+        });
+        for (status, code) in [(429, None), (429, Some("anything")), (503, Some("busy"))] {
+            let (ticket, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, 0, Instant::now());
+            assert!(lease.is_ok());
+            drop(lease);
+            ticket.answer(status, code);
+        }
+        let (ticket, lease) = meter.begin(&client, "route", crate::admission::QueueKind::Routing, 0, Instant::now());
+        assert!(lease.is_ok());
+        drop(lease);
+        ticket.answer(503, Some("fault"));
+        assert!(
+            meter
+                .begin(&client, "route", crate::admission::QueueKind::Routing, 0, Instant::now())
+                .1
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_has_a_deadline_and_still_flushes() {
+        let t = Temp::new();
+        let meter = Meter::open(Some(t.0.clone())).unwrap();
+        let (ticket, lease) = meter.begin(
+            &identity_for(Plan::internal()),
+            "route",
+            crate::admission::QueueKind::Routing,
+            now(),
+            Instant::now(),
+        );
+        ticket.work(1, 3, 2);
+        assert_eq!(meter.active(), 1);
+        tokio::time::timeout(Duration::from_secs(1), crate::drain_usage(&meter, Duration::from_millis(40)))
+            .await
+            .unwrap();
+        assert_eq!(meter.active(), 1, "deadline must not require the worker to finish");
+        assert_eq!(Daily::read(&t.0, &today()).unwrap().clients["second"]["route"].settled, 3);
+        drop(lease);
+        tokio::time::timeout(Duration::from_millis(100), crate::drain_usage(&meter, Duration::from_secs(10)))
+            .await
+            .unwrap();
     }
 }
 

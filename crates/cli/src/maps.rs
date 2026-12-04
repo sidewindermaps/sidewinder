@@ -75,7 +75,7 @@ pub fn customizer_settings(
                 .unwrap_or_default()
                 .join("potentials")
         }),
-        root: PathBuf::from("."),
+        lock_file: None,
         memory_margin: 6_000_000_000,
         files: by_region,
         keep_free: (keep_free_gb * 1e9) as u64,

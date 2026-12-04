@@ -86,7 +86,12 @@ impl App {
         let resolved = body.avoid.resolve(map, &p);
         let m = resolved.metric.clone();
         let start = map.snap(&m, from)?;
-        let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(map.g));
+        let mut search = map
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(map.g));
         search.control = control.clone();
         let result = loops::plan(map.g, &m, &map.snapper, &mut search, &start, target, body.seed);
         map.return_search(search);
@@ -123,7 +128,7 @@ impl App {
         let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&route), &map.crossings, cues);
         // Landmarks at the turns' corners (#41): one read of the places along the loop.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
-        out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
+        out["attribution"] = crate::elevation_attribution(&maps);
         out["meta"] = self.meta(started, Some(settled), &maps);
         if let Some((ask, outcome)) = &passed_places {
             out["passPlaces"] = outcome.answer(&out, ask.within());
@@ -148,14 +153,14 @@ pub(super) async fn handler(
 ) -> Response {
     let (body, mut uses): (LoopBody, _) = match crate::read_body(&app, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     // Places passed is a request gate, as on a route.
     if body.pass_places.is_some() {
         uses.push(crate::gates::Capability::PASS_PLACES);
     }
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
-        return r;
+        return *r;
     }
     let street = body.street().clone();
     let what = street::log_line("loop", &street, 1);

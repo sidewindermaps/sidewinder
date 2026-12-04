@@ -1,10 +1,6 @@
-//! What admission does today, pinned before the server split moves it
-//! (design notes, section 1.6): the items its table marks
-//! **none**, through the production router. Each test names its item.
-//! Places' and geocode's own pins (items 9, 17 and 18 for their pools) are
-//! beside their pools, in places.rs and geocode.rs; those with portal keys
-//! and tiers are in external key providers.
-use crate::admission::{ADMITTED, Admitted, QueueKind, ROUTING, search_within_limits};
+//! Admission invariants checked through the production router.
+use crate::admission::{ADMITTED, Admitted, QueueKind, ROUTING, run, run_within, same, search_within_limits};
+use crate::test_util::{UnreadBody, fixture_app, fixture_graph};
 use crate::*;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
@@ -41,7 +37,7 @@ fn post(path: &str, key: Option<&str>, body: Body) -> Request {
 
 #[tokio::test]
 async fn the_routing_queue_place_is_given_back_once_the_search_has_a_worker() {
-    let app = security_tests::app(); // one worker, a queue of two
+    let app = fixture_app(); // one worker, a queue of two
     let place = app.admission.queue(crate::admission::ROUTING).clone().try_acquire_owned().unwrap();
     let held = app.admission.search.clone().acquire_owned().await.unwrap();
     let worker = app.clone();
@@ -91,7 +87,7 @@ impl http_body::Body for Delayed {
 async fn the_search_wait_starts_once_the_body_is_in() {
     // The body takes a second; the worker is free 5.5 s after arrival:
     // within 5 s of the body, past 5 s of the arrival.
-    let app = security_tests::app();
+    let app = fixture_app();
     let held = app.admission.search.clone().acquire_owned().await.unwrap();
     let body = Body::new(Delayed {
         wait: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
@@ -109,11 +105,7 @@ async fn the_search_wait_starts_once_the_body_is_in() {
 async fn waits_for_a_worker_are_first_come_first_served() {
     // Two workers, so a queue of four; one is held throughout, so the
     // waiting requests take the other one at a time.
-    let app = Arc::new(
-        App::new(security_tests::app().maps[0].g)
-            .with_workers(2)
-            .with_keys(vec!["fixture-secret".into()]),
-    );
+    let app = Arc::new(App::new(fixture_graph()).with_workers(2).with_keys(vec!["fixture-secret".into()]));
     let _other = app.admission.search.clone().acquire_owned().await.unwrap();
     let held = app.admission.search.clone().acquire_owned().await.unwrap();
     let r = router(app.clone());
@@ -142,34 +134,33 @@ async fn waits_for_a_worker_are_first_come_first_served() {
 // ---------------------------------------------------------------- items 6, 16 and 28
 
 /// The engine's endpoints' declarations, with transit on: each in the
-/// routing queue, with its endpoint gate, counted under its path, only its
-/// POSTs counted. An engine-only server mounts nothing else: places' and
-/// geocode's endpoints are families the cloud mounts (downstream
-/// tests list every endpoint with them).
+/// routing queue, with its endpoint gate, method, label, and GET metering.
 #[test]
 fn every_endpoint_declares_its_queue_gate_label_and_counting() {
     use crate::gates::Capability as C;
-    let app = App::new(security_tests::app().maps[0].g).with_transit();
+    let app = App::new(fixture_graph()).with_transit();
     let got: Vec<_> = endpoints(&app)
         .into_iter()
-        .map(|e| (e.path, e.queue, e.capability.map(|c| c.0), e.label, e.counted_gets))
+        .map(|e| (e.path, e.queue, e.capability.map(|c| c.0), e.label, e.counted_gets, e.method))
         .collect();
-    let routing = |path, cap: Option<C>| (path, "routing", cap.map(|c| c.0), path, false);
+    let post = |path, cap: Option<C>| (path, "routing", cap.map(|c| c.0), path, false, AllowedMethod::Post);
+    let get_counted = |path, cap: Option<C>| (path, "routing", cap.map(|c| c.0), path, true, AllowedMethod::Get);
+    let get_plain = |path, cap: Option<C>| (path, "routing", cap.map(|c| c.0), path, false, AllowedMethod::Get);
     let want = vec![
-        routing(paths::ROUTE, None),
-        routing(paths::JOURNEY, None),
-        routing(paths::SNAP, None),
-        routing(paths::LOOP, Some(C::LOOP)),
-        routing(paths::SKETCH, Some(C::SKETCH)),
-        routing(paths::DETOURS, Some(C::DETOURS)),
-        routing(paths::MATRIX, Some(C::MATRIX)),
-        routing(paths::ANNOTATE, Some(C::ANNOTATE)),
-        routing(paths::ISOCHRONE, Some(C::ISOCHRONE)),
-        routing(paths::PREPARE, None),
-        routing(paths::TRANSIT, Some(C::TRANSIT)),
-        routing(paths::TRANSIT_BOARD, Some(C::TRANSIT)),
-        routing(paths::TRANSIT_LAST_DEPARTURE, Some(C::TRANSIT)),
-        routing(paths::TRANSIT_SOURCES, Some(C::TRANSIT)),
+        post(paths::ROUTE, None),
+        post(paths::JOURNEY, None),
+        post(paths::SNAP, None),
+        post(paths::LOOP, Some(C::LOOP)),
+        post(paths::SKETCH, Some(C::SKETCH)),
+        post(paths::DETOURS, Some(C::DETOURS)),
+        post(paths::MATRIX, Some(C::MATRIX)),
+        post(paths::ANNOTATE, Some(C::ANNOTATE)),
+        post(paths::ISOCHRONE, Some(C::ISOCHRONE)),
+        post(paths::PREPARE, None),
+        post(paths::TRANSIT, Some(C::TRANSIT)),
+        get_counted(paths::TRANSIT_BOARD, Some(C::TRANSIT)),
+        post(paths::TRANSIT_LAST_DEPARTURE, Some(C::TRANSIT)),
+        get_plain(paths::TRANSIT_SOURCES, Some(C::TRANSIT)),
     ];
     assert_eq!(got, want);
     for e in endpoints(&app) {
@@ -177,24 +168,200 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
         assert_eq!(e.queue, ROUTING);
     }
     // Without the switch, transit isn't mounted.
-    let plain: Vec<_> = endpoints(&App::new(security_tests::app().maps[0].g)).into_iter().map(|e| e.path).collect();
+    let plain: Vec<_> = endpoints(&App::new(fixture_graph())).into_iter().map(|e| e.path).collect();
     assert!(!plain.iter().any(|p| p.starts_with(paths::TRANSIT)));
     assert_eq!(plain.len(), want.len() - 4);
 }
 
-/// An engine-only server answers 404 on places' and geocode's paths, and
-/// its health has no `places` or `geocode` block.
+/// An engine-only server answers 404 on unmounted extension paths, and its
+/// health carries no unmounted extension blocks.
 #[tokio::test]
-async fn an_engine_only_server_has_no_places_or_geocode() {
-    let app = security_tests::app();
+async fn an_engine_only_server_has_no_unmounted_extensions() {
+    let app = fixture_app();
     let r = router(app.clone());
-    for path in [paths::PLACES_SEARCH, paths::PLACES_TAGS, paths::GEOCODE_REVERSE, paths::PLACES_AUTOCOMPLETE] {
+    for path in ["/v1/places/search", "/v1/places/tags", "/v1/geocode/reverse", "/v1/places/autocomplete"] {
         let (s, _, v) = send(&r, post(path, Some("fixture-secret"), Body::from("{}"))).await;
         assert_eq!((s, &v["code"]), (404, &json!("not_found")), "{path}");
     }
-    let mut req = Request::get("/v1/health?coverage=0").body(Body::empty()).unwrap();
+    let mut req = Request::get("/v1/health").body(Body::empty()).unwrap();
     req.headers_mut().insert(header::AUTHORIZATION, bearer("fixture-secret").parse().unwrap());
     let (s, _, v) = send(&r, req).await;
     assert_eq!(s, 200);
     assert!(v.get("places").is_none() && v.get("geocode").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
+    let app = fixture_app();
+    let router = router(app.clone());
+    let _worker = app.admission.search.clone().acquire_owned().await.unwrap();
+    for endpoint in ["route", "snap", "loop", "sketch", "annotate", "matrix", "detours", "isochrone"] {
+        for auth in [None, Some(""), Some("Bearer "), Some("Bearer wrong"), Some("Basic fixture-secret")] {
+            let mut request = Request::post(format!("/v1/{endpoint}"));
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            let response = tokio::time::timeout(Duration::from_secs(1), router.clone().oneshot(request.body(Body::new(UnreadBody)).unwrap()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+    for (path, method, auth, status) in [
+        ("/v1/unknown", "POST", None, 404),
+        ("/v1/route/", "POST", None, 404),
+        ("/v1/route", "GET", None, 401),
+        ("/v1/route", "GET", Some("Bearer fixture-secret"), 405),
+        ("/v1/health", "GET", None, 200),
+        ("/v1/health", "HEAD", None, 200),
+    ] {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(auth) = auth {
+            request = request.header(header::AUTHORIZATION, auth);
+        }
+        let response = router.clone().oneshot(request.body(Body::new(UnreadBody)).unwrap()).await.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+    }
+    assert!(app.maps[0].metrics.lock().unwrap().is_empty());
+}
+
+#[test]
+fn key_comparison_rejects_each_changed_byte_and_length() {
+    let key = b"fixture-secret";
+    assert!(same(key, key));
+    for i in 0..key.len() {
+        let mut wrong = key.to_vec();
+        wrong[i] ^= 1;
+        assert!(!same(key, &wrong));
+        assert!(!same(key, &key[..i]));
+    }
+    assert!(!same(key, b"fixture-secret-extra"));
+}
+
+#[tokio::test]
+async fn panic_outside_shared_locks_returns_generic_fault_and_does_not_poison_app() {
+    let app = fixture_app();
+    let response = run(app.clone(), "injected panic".into(), |app, _| {
+        app.maps[0].metric(&Params::builtin("safer", None).unwrap());
+        panic!("test-only internal path /private/not-for-clients")
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"code":"internal","message":"Couldn't get a route. Try again in a moment."})
+    );
+    assert!(!app.maps[0].metrics.is_poisoned());
+    assert!(!app.maps[0].searches.is_poisoned());
+    assert!(!app.maps[0].trees.is_poisoned());
+    assert_eq!(app.admission.search.available_permits(), 1);
+    let r = router(app);
+    let (status, _, _) = send(
+        &r,
+        post(paths::ROUTE, Some("fixture-secret"), Body::from(json!({"waypoints":[A,B]}).to_string())),
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn admission_precedes_body_and_releases_on_cancel() {
+    let app = fixture_app();
+    let router = router(app.clone());
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let body = Body::new(Delayed {
+            wait: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+            bytes: Some("{}".into()),
+        });
+        tasks.push(tokio::spawn(router.clone().oneshot(post(paths::ROUTE, Some("fixture-secret"), body))));
+    }
+    for _ in 0..100 {
+        if app.admission.queue(ROUTING).available_permits() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.admission.queue(ROUTING).available_permits(), 0);
+    let request = Request::post(paths::ROUTE)
+        .header(header::AUTHORIZATION, "Bearer fixture-secret")
+        .body(Body::new(UnreadBody))
+        .unwrap();
+    assert_eq!(router.oneshot(request).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    for task in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+    assert_eq!(app.admission.queue(ROUTING).available_permits(), 2);
+    assert_eq!(app.admission.search.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn slow_upload_times_out_but_a_slow_annotation_succeeds() {
+    let mut app = fixture_app();
+    Arc::get_mut(&mut app).unwrap().admission.upload_wait = Duration::from_millis(500);
+    let router = router(app.clone());
+    let slow = tokio::spawn(router.clone().oneshot(post(
+        paths::ROUTE,
+        Some("fixture-secret"),
+        Body::new(Delayed {
+            wait: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+            bytes: Some("{}".into()),
+        }),
+    )));
+    let coords: Vec<_> = (0..10000).map(|i| [-90.259 + 0.009 * i as f64 / 9999.0, 38.6076]).collect();
+    let mut payload = json!({"line":coords}).to_string();
+    payload.extend(std::iter::repeat_n(' ', 1_000_000 - payload.len()));
+    let response = router
+        .clone()
+        .oneshot(post(
+            paths::ANNOTATE,
+            Some("fixture-secret"),
+            Body::new(Delayed {
+                wait: Box::pin(tokio::time::sleep(Duration::from_millis(150))),
+                bytes: Some(payload.into()),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = tokio::time::timeout(Duration::from_secs(10), slow).await.unwrap().unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let value: Value = serde_json::from_slice(&to_bytes(response.into_body(), MAX_BODY_BYTES).await.unwrap()).unwrap();
+    assert_eq!(value["message"], "The request took too long to arrive.");
+    assert_eq!(value["code"], "timeout");
+    assert_eq!(app.admission.queue(ROUTING).available_permits(), 2);
+}
+
+#[tokio::test]
+async fn expired_absolute_queue_deadline_never_starts_a_free_worker() {
+    let app = fixture_app();
+    let response = run_within(app.clone(), "deadline-test".into(), Instant::now() - QUEUE_WAIT, QUEUE_WAIT, |_, _| {
+        panic!("expired work must not run even if a worker is already free")
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(app.admission.search.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn transit_handlers_without_grant_extension_fail_closed() {
+    let dev = Arc::new(App::new(fixture_graph()));
+    let bare = transit::routes(crate::Routes::new()).into_router().with_state(dev);
+    for uri in ["/v1/transit/sources", "/v1/transit/board?at=0,0"] {
+        let response = bare.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let response = bare
+        .oneshot(
+            Request::post("/v1/transit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }

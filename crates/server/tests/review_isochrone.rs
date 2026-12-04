@@ -1,13 +1,8 @@
-//! Adversarial isochrone regressions from the isochrone review of c8fd28f
-//! (reach review), brought over
-//! and passing: an area across the antimeridian keeps its start, an area at a
-//! pole stays on Earth, a shorter band stays inside a longer one, and hostile
-//! bands are refused. Its two reach reproducers stay with their own tracking.
-//! Then the second isochrone review: the capped
-//! search's times against a finished tree's, with ferries and every rider
-//! setting; bands still nested once rounded (fixed, no longer ignored); awkward
-//! starts. And the second review's Calm finding: places Calm's distance cap
-//! reroutes in time are inside their band.
+//! Adversarial isochrone regressions: antimeridian and polar areas stay valid,
+//! shorter bands stay nested inside longer ones (including after 1e-5 degree
+//! coordinate rounding), hostile bands are refused, capped searches agree with
+//! full trees across ferries and rider settings, and Safer's distance-cap
+//! reroutes remain inside their band.
 #[allow(dead_code)]
 #[path = "../../core/tests/support/mod.rs"]
 mod support;
@@ -235,9 +230,9 @@ fn capped_times_bound_completed_routes_with_ferries_and_rider_settings() {
     eprintln!("{compared} comparisons, {bounded} lower bounds");
 }
 
-/// Second review: rounding to 1e-5 degrees after the outlines were
-/// checked let one band's edge cross another's by 0.0024 m². The check is now
-/// made on the rounded points, as served.
+/// Rounding to 1e-5 degrees after outlines were checked could previously let
+/// one band's edge cross another's. The nesting check now runs on the rounded
+/// coordinates as served.
 #[test]
 fn rounded_walking_bands_remain_nested() {
     let points = [

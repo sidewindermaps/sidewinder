@@ -1,10 +1,9 @@
-//! On-demand customization (#87, milestone 6; design notes
-//! 2.7; #84): a custom profile gets its own hierarchy weights, made by the
-//! server in the background, so its long legs are searched under an exact
-//! estimate a minute or two later. They're asked for by `prepare`, for any
-//! custom profile; by a long leg whose profile no pool profile bounds well
-//! (λ over `profiles::POTENTIAL_LAMBDA_MAX`), before it searches; and by a
-//! long leg whose search was costly whatever its λ (it settled
+//! On-demand customization: a custom profile gets its own hierarchy weights,
+//! made by the server in the background, so its long legs are searched under
+//! an exact estimate a minute or two later. They're asked for by `prepare`,
+//! for any custom profile; by a long leg whose profile no pool profile bounds
+//! well (λ over `profiles::POTENTIAL_LAMBDA_MAX`), before it searches; and by
+//! a long leg whose search was costly whatever its λ (it settled
 //! `after_settled` or more in its first search), after it answers.
 //! - **Wide before mild:** a *wide* profile (no pool profile bounds it
 //!   within λ 3: its legs get the 16 M limit and can run out) comes first.
@@ -17,7 +16,7 @@
 //!   (`SCHED_IDLE` and nice 19 on Linux, background on macOS). A bounded
 //!   queue (`QUEUE`), one entry per region and weights key: a key already
 //!   queued or running isn't queued again. At most `per_hour` new ones an
-//!   hour on the whole server. Only internal keys ask for them (v2.rs).
+//!   hour on the whole server. Only internal keys ask for them.
 //! - **Cancellation:** a shutdown (a map swap is a restart) stops what's
 //!   running at its next level of the elimination tree; a panic marks its
 //!   key failed.
@@ -31,15 +30,14 @@
 //!   a temporary name and renamed when complete; a cancelled or failed one
 //!   is deleted and never served.
 //! - **Disk:** a file is made only when the disk keeps `keep_free` bytes
-//!   free after it (what the next map's pull needs, worked out by
-//!   the launcher script).
+//!   free after it.
 //!
 //! With no region's `files` above 0 (the default), there is no runner and no
 //! cache: the server answers exactly as without this module.
 
 use super::*;
 use sidewinder_core::hierarchy::Pool;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 mod probe;
 use sidewinder_core::hierarchy::pool::Pooled;
 use sidewinder_core::hierarchy::weights;
@@ -93,8 +91,10 @@ pub struct Settings {
     pub threads: usize,
     /// New customizations an hour, over every region.
     pub per_hour: usize,
-    /// Root containing rebuild.lock (opened read-only).
-    pub root: PathBuf,
+    /// Optional external lock file checked read-only before starting a
+    /// customization: if another process holds an exclusive flock on it,
+    /// customization defers until released.
+    pub lock_file: Option<PathBuf>,
     /// Memory left beyond the estimated customization, bytes.
     pub memory_margin: u64,
     /// A custom profile's long leg whose first search settled this many
@@ -179,10 +179,10 @@ fn lower_priority() {
 impl Runner {
     /// The runner and its thread, idle until a job comes.
     pub fn start(threads: usize, keep_free: u64, per_hour: usize) -> Result<Arc<Runner>> {
-        Self::start_with(threads, keep_free, per_hour, PathBuf::from("."), 6_000_000_000)
+        Self::start_with(threads, keep_free, per_hour, None, 6_000_000_000)
     }
 
-    pub(crate) fn start_with(threads: usize, keep_free: u64, per_hour: usize, root: PathBuf, margin: u64) -> Result<Arc<Runner>> {
+    pub(crate) fn start_with(threads: usize, keep_free: u64, per_hour: usize, lock_file: Option<PathBuf>, margin: u64) -> Result<Arc<Runner>> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
             .thread_name(|i| format!("customizer-{i}"))
@@ -197,7 +197,7 @@ impl Runner {
             per_hour,
             after_settled: AtomicUsize::new(AFTER_SETTLED),
             probe: Mutex::new(Arc::new(move |arcs| {
-                probe::check(&root, arcs.saturating_mul(BYTES_PER_ARC).saturating_add(margin))
+                probe::check(lock_file.as_deref(), arcs.saturating_mul(BYTES_PER_ARC).saturating_add(margin))
             })),
             thread: Mutex::new(None),
             #[cfg(test)]
@@ -207,14 +207,14 @@ impl Runner {
         });
         let worker = runner.clone();
         let handle = std::thread::Builder::new().name("customizer".into()).spawn(move || worker.work())?;
-        *runner.thread.lock().unwrap() = Some(handle);
+        *runner.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
         Ok(runner)
     }
 
     fn work(self: Arc<Self>) {
         loop {
             let job = {
-                let mut q = self.queue.lock().unwrap();
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
                     if self.stop.load(Ordering::Relaxed) {
                         return;
@@ -234,14 +234,14 @@ impl Runner {
                         .map(|j| j.ready.saturating_duration_since(Instant::now()))
                         .min()
                         .unwrap_or(DEFER_FOR);
-                    q = self.wake.wait_timeout(q, wait).unwrap().0;
+                    q = self.wake.wait_timeout(q, wait).unwrap_or_else(PoisonError::into_inner).0;
                 }
             };
             let stop = || {
                 #[cfg(test)]
                 {
                     // Not held while the hook runs: a test releases it.
-                    let hook = self.at_level.lock().unwrap().clone();
+                    let hook = self.at_level.lock().unwrap_or_else(PoisonError::into_inner).clone();
                     if let Some(hook) = hook {
                         hook();
                     }
@@ -257,7 +257,7 @@ impl Runner {
                     if job.queued.elapsed() >= MAX_DEFER {
                         return Made::Refused("deferral expired before start".into());
                     }
-                    let probe = self.probe.lock().unwrap().clone();
+                    let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner).clone();
                     match probe(job.cache.pool.topology().n_arcs() as u64) {
                         Ok(()) => job.cache.make(&job.key, &job.params, job.mild, self.keep_free, &stop),
                         Err(why) => Made::Deferred(why),
@@ -273,16 +273,16 @@ impl Runner {
                 if job.queued.elapsed() < MAX_DEFER && !self.stop.load(Ordering::Relaxed) {
                     let mut job = job;
                     job.ready = (Instant::now() + DEFER_FOR).min(job.queued + MAX_DEFER);
-                    let mut q = self.queue.lock().unwrap();
+                    let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
                     q.running = None;
                     q.jobs.push_back(job);
                 } else {
                     job.cache.finished(&job.key, Made::Refused(format!("deferral expired: {why}")));
-                    self.queue.lock().unwrap().running = None;
+                    self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
                 }
             } else {
                 job.cache.finished(&job.key, made);
-                self.queue.lock().unwrap().running = None;
+                self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
             }
             self.wake.notify_all();
         }
@@ -295,7 +295,7 @@ impl Runner {
         if self.stop.load(Ordering::Relaxed) {
             return Err("stopping");
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if Self::holds(&q, &cache.region, key) {
             return if Self::holds_profile(&q, &cache.region, key, &weights::Profile::of(cache.g, "", params).key()) {
                 Ok(())
@@ -342,12 +342,12 @@ impl Runner {
 
     /// Whether `key` is queued or being made for `region`.
     pub fn preparing(&self, region: &str, key: &str) -> bool {
-        Self::holds(&self.queue.lock().unwrap(), region, key)
+        Self::holds(&self.queue.lock().unwrap_or_else(PoisonError::into_inner), region, key)
     }
 
     /// Keys queued or being made for `region`.
     pub fn preparing_count(&self, region: &str) -> usize {
-        let q = self.queue.lock().unwrap();
+        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.jobs.iter().filter(|j| j.cache.region == region).count() + usize::from(q.running.as_ref().is_some_and(|(r, _, _)| r == region))
     }
 
@@ -356,7 +356,7 @@ impl Runner {
     pub fn shutdown(&self, wait: Duration) {
         self.stop.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + wait;
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.jobs.clear();
         self.wake.notify_all();
         while q.running.is_some() {
@@ -364,10 +364,10 @@ impl Runner {
             if left.is_zero() {
                 return;
             }
-            q = self.wake.wait_timeout(q, left).unwrap().0;
+            q = self.wake.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         drop(q);
-        if let Some(h) = self.thread.lock().unwrap().take() {
+        if let Some(h) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = h.join();
         }
     }
@@ -585,11 +585,17 @@ impl Cache {
 
     /// The cached profiles.
     pub fn profiles(&self) -> Vec<Arc<Pooled>> {
-        self.entries.lock().unwrap().list.iter().map(|e| e.pooled.clone()).collect()
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .list
+            .iter()
+            .map(|e| e.pooled.clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().list.len()
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner).list.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -598,14 +604,19 @@ impl Cache {
 
     /// Whether this hash is occupied. Exact hits must use `has_profile`.
     pub fn has(&self, key: &str) -> bool {
-        self.entries.lock().unwrap().list.iter().any(|e| e.pooled.key_hash == key)
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .list
+            .iter()
+            .any(|e| e.pooled.key_hash == key)
     }
 
     pub fn has_profile(&self, hash: &str, p: &Params) -> bool {
         let key = weights::Profile::of(self.g, "", p).key();
         self.entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .list
             .iter()
             .any(|e| e.pooled.key_hash == hash && e.pooled.key == key)
@@ -614,7 +625,7 @@ impl Cache {
     /// A cached profile was searched under, as its own estimate or another's
     /// bound: it's evicted last, and not within `IN_USE`.
     pub fn touch(&self, potentials: &Arc<sidewinder_core::hierarchy::customize::Potentials>) {
-        let mut e = self.entries.lock().unwrap();
+        let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         e.tick += 1;
         let tick = e.tick;
         if let Some(x) = e.list.iter_mut().find(|x| Arc::ptr_eq(&x.pooled.potentials, potentials)) {
@@ -627,7 +638,7 @@ impl Cache {
     /// cache is full (its key and bytes); Err if that one was used within
     /// `IN_USE`. A mild profile's new file evicts only a mild one's.
     fn room(&self, mild: bool) -> Result<Option<(String, u64)>, String> {
-        let e = self.entries.lock().unwrap();
+        let e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if e.list.len() < self.files {
             return Ok(None);
         }
@@ -647,7 +658,7 @@ impl Cache {
 
     /// Forgets a refused or failed key for `wait`.
     fn refuse(&self, key: &str, wait: Duration, failed: bool) {
-        let mut s = self.status.lock().unwrap();
+        let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         if failed {
             s.failed += 1;
         } else {
@@ -680,7 +691,7 @@ impl Cache {
     /// Whether `p`'s own weights (under `hash`) are queued or being made.
     pub fn preparing_profile(&self, hash: &str, p: &Params) -> bool {
         Runner::holds_profile(
-            &self.runner.queue.lock().unwrap(),
+            &self.runner.queue.lock().unwrap_or_else(PoisonError::into_inner),
             &self.region,
             hash,
             &weights::Profile::of(self.g, "", p).key(),
@@ -689,8 +700,7 @@ impl Cache {
 
     /// Asks for `p`'s weights: true when they're cached, queued or being
     /// made; false when refused (a full queue, the hour's cap, every file
-    /// in use, or the key refused or failed lately). Only for internal keys
-    /// (v2.rs).
+    /// in use, or the key refused or failed lately). Only for internal keys.
     pub fn request(self: &Arc<Self>, key: &str, p: &Params) -> bool {
         self.request_as(key, p, false)
     }
@@ -706,7 +716,7 @@ impl Cache {
             return false; // A different complete key occupies this hash.
         }
         {
-            let mut s = self.status.lock().unwrap();
+            let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
             s.tried.retain(|_, (at, wait)| at.elapsed() < *wait);
             if s.tried.contains_key(key) {
                 return false;
@@ -810,7 +820,7 @@ impl Cache {
                 return Made::Failed(format!("reading {} back: {e:#}", path.display()));
             }
         };
-        let mut e = self.entries.lock().unwrap();
+        let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         e.tick += 1;
         let used = e.tick;
         e.list.push(Entry {
@@ -836,7 +846,7 @@ impl Cache {
     }
 
     fn clear_metrics(&self) {
-        let retired = self.custom.lock().unwrap().take();
+        let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
         // Runs only on the worker; no shared mutex is held during munmap.
         drop(retired);
     }
@@ -846,7 +856,7 @@ impl Cache {
     fn evict(&self, key: &str) -> Result<(), String> {
         self.clear_metrics();
         let gone = {
-            let mut e = self.entries.lock().unwrap();
+            let mut e = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(i) = e.list.iter().position(|x| x.pooled.key_hash == key) else {
                 return Err("eviction candidate disappeared".into());
             };
@@ -864,7 +874,7 @@ impl Cache {
         if let Err(e) = std::fs::remove_file(&gone.pooled.path) {
             // No new cache entry can be inserted by another worker. Keep
             // the file tracked if unlink failed; it reclaimed no disk.
-            self.entries.lock().unwrap().list.push(gone);
+            self.entries.lock().unwrap_or_else(PoisonError::into_inner).list.push(gone);
             return Err(format!("unlink: {e}"));
         }
         drop(gone);
@@ -874,18 +884,17 @@ impl Cache {
     }
 
     fn deferred(&self, why: &str) {
-        let mut s = self.status.lock().unwrap();
+        let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         s.deferred += 1;
         s.last_deferred = Some(why.to_string());
         eprintln!("customizer {}: deferred: {why}", self.region);
     }
 
-    /// Records and logs how a customization ended. deploy/landmarks.py reads
-    /// `customizer R: failed` lines.
+    /// Records and logs how a customization ended.
     fn finished(&self, key: &str, made: Made) {
         match made {
             Made::Done { seconds, bytes } => {
-                self.status.lock().unwrap().made += 1;
+                self.status.lock().unwrap_or_else(PoisonError::into_inner).made += 1;
                 eprintln!(
                     "customizer {}: made {key} in {seconds:.1} s ({:.1} MB); {} of {} files",
                     self.region,
@@ -909,7 +918,7 @@ impl Cache {
 
     /// What health says of the region's cache.
     pub fn health(&self) -> Value {
-        let s = self.status.lock().unwrap();
+        let s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         json!({
             "files": self.files,
             "cached": self.len(),
@@ -926,10 +935,9 @@ impl Cache {
 use anyhow::Context;
 
 impl App {
-    /// Custom profiles' own weights, made on demand in the regions
-    /// `settings` turns on (#87, milestone 6; `customizer`). A region
-    /// without a hierarchy, or whose cache can't be opened, serves without
-    /// it, and the log says why. With no region on, nothing changes.
+    /// Custom profiles' own weights, made on demand in the regions `settings`
+    /// turns on. A region without a hierarchy, or whose cache can't be opened,
+    /// serves without it, and the log says why. With no region on, nothing changes.
     pub fn with_customizer(mut self, settings: &customizer::Settings) -> Result<App> {
         if !settings.any() {
             return Ok(self);
@@ -938,7 +946,7 @@ impl App {
             settings.threads,
             settings.keep_free,
             settings.per_hour,
-            settings.root.clone(),
+            settings.lock_file.clone(),
             settings.memory_margin,
         )?;
         runner.after_settled.store(settings.after_settled, Ordering::Relaxed);
@@ -966,7 +974,7 @@ impl App {
                         settings.keep_free as f64 / 1e9
                     );
                     map.cache = Some(cache);
-                    let retired = map.custom.lock().unwrap().take();
+                    let retired = map.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
                     drop(retired);
                     on = true;
                 }
@@ -987,7 +995,7 @@ mod tests;
 #[cfg(test)]
 mod review_tests {
     use super::*;
-    use crate::hierarchy_tests::{town, write_pool};
+    use crate::town::{town, write_pool};
     use sidewinder_core::hierarchy::weights::Profile;
 
     fn fixture(name: &str) -> (Arc<Cache>, PathBuf) {
@@ -996,7 +1004,7 @@ mod review_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let g = town();
         let pool = write_pool(g, &dir.join("map"), &["safer", "direct"]);
-        let runner = Runner::start_with(1, 0, usize::MAX, dir.clone(), 0).unwrap();
+        let runner = Runner::start_with(1, 0, usize::MAX, None, 0).unwrap();
         *runner.probe.lock().unwrap() = Arc::new(|_| Ok(()));
         let (cache, _) = Cache::open("review", &dir.join("cache"), 1, g, pool, runner, Default::default()).unwrap();
         cache.set_in_use(Duration::ZERO);

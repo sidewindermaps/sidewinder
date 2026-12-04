@@ -68,11 +68,10 @@ pub struct Args {
     /// Memory reserved beyond customization's estimate, decimal GB.
     #[arg(long, default_value_t = 6.0, display_order = 25)]
     pub customize_memory_margin_gb: f64,
-    /// A directory that may hold `rebuild.lock`, opened read-only: a customization
-    /// waits while a rebuild holds it. Defaults to the working directory, where a
-    /// missing lock means no rebuild to wait for.
+    /// Optional lock file checked read-only before starting a customization:
+    /// while another process holds an exclusive flock on it, customization defers.
     #[arg(long, display_order = 26)]
-    pub customize_root: Option<PathBuf>,
+    pub customize_lock_file: Option<PathBuf>,
     /// The customizer's threads, at the lowest priority; defaults to a
     /// third of the search workers, at least two.
     #[arg(long, display_order = 27)]
@@ -124,7 +123,7 @@ pub fn app(args: &Args) -> Result<App> {
         "--customize-memory-margin-gb is a size in GB"
     );
     customizer.memory_margin = (args.customize_memory_margin_gb * 1e9) as u64;
-    customizer.root = args.customize_root.clone().unwrap_or_else(|| PathBuf::from("."));
+    customizer.lock_file = args.customize_lock_file.clone();
     customizer.per_hour = args.customize_per_hour;
     customizer.after_settled = args.customize_after_settled;
     // Keys callers must send (Authorization: Bearer <key>), comma-separated.

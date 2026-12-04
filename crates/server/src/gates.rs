@@ -1,13 +1,12 @@
-//! Feature gates (design notes section 3): what a portal key's tier
-//! lets it use. The engine names what it does as capabilities (stable ids,
-//! the 403's `feature`); the tier catalogue decides which a plan includes
-//! (`Keys::refuse`; accounts' `tiers::Feature` is the table of ids to bits).
-//! `require_key` puts the request's `Grant` in its extensions and checks the endpoint gates
-//! (each `Endpoint`'s) before any metering; each handler checks its request
-//! gates here, once its body is read and before any search.
+//! Feature gates: what a key's plan lets it use. The engine names what it does
+//! as capabilities (stable ids, the 403's `feature`); a custom `Keys` source
+//! decides which capabilities a plan includes (`Keys::refuse`).
+//! `require_key` puts the request's `Grant` in its extensions and checks the
+//! endpoint gates (each `Endpoint`'s) before any metering; each handler checks
+//! its request gates here, once its body is read and before any search.
 //!
-//! Only a tier's plan carries a feature set. Store and environment keys,
-//! a client's among them, carry none and are never gated.
+//! Store and environment keys carry no feature restrictions by default and are
+//! never gated unless wrapped by a custom `Keys` implementation.
 
 use crate::admission::Refusal;
 use crate::clients::{Access, Identity};
@@ -19,8 +18,8 @@ use serde_json::{Value, json};
 use sidewinder_core::cost::Params;
 use sidewinder_core::graph::haversine;
 
-/// Something a request can use that a plan may leave out, by its stable id
-/// (design notes 1.4). The ids are public: a refusal names one.
+/// Something a request can use that a plan may leave out, by its stable id.
+/// The ids are public: a refusal names one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Capability(pub &'static str);
 
@@ -61,8 +60,8 @@ pub struct Grant {
     /// Who the key is; None on a server with no keys.
     pub(crate) identity: Option<Identity>,
     pub(crate) access: Access,
-    /// Whether the key's plan drives. From the identity, never from access:
-    /// a keyless server is Internal but doesn't drive.
+    /// Whether this request may use car mode. Keyless servers are `Access::Internal`
+    /// and allow driving; keyed requests follow their identity's plan.
     pub(crate) drives: bool,
 }
 
@@ -71,8 +70,13 @@ impl Grant {
         Self {
             identity: identity.cloned(),
             access: Access::new(identity),
-            drives: identity.is_some_and(|i| i.drives),
+            drives: identity.is_none_or(|i| i.drives),
         }
+    }
+
+    /// Whether this request's key has internal or public access.
+    pub fn access(&self) -> Access {
+        self.access
     }
 }
 
@@ -90,10 +94,9 @@ pub(crate) fn refusal(refusal: Refusal) -> Response {
 
 /// The request gates: refused when `uses` names a capability the key's plan
 /// leaves out, the first in the plans' order.
-#[allow(clippy::result_large_err)]
-pub(crate) fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(), Response> {
+pub(crate) fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(), Box<Response>> {
     match grant.identity.as_ref().and_then(|who| app.keys.refuse(who, uses)) {
-        Some(r) => Err(refusal(r)),
+        Some(r) => Err(Box::new(refusal(r))),
         None => Ok(()),
     }
 }
@@ -101,10 +104,9 @@ pub(crate) fn check(app: &App, grant: &Grant, uses: &[Capability]) -> Result<(),
 /// A size gate: refused when the key's plan caps `size` below `asked`.
 /// Keys whose plan sets no cap (every key but a plan's that sets one) meet
 /// only the engine's own limit, as before.
-#[allow(clippy::result_large_err)]
-pub(crate) fn size(app: &App, grant: &Grant, size: Size, asked: usize, message: impl FnOnce(usize) -> String) -> Result<(), Response> {
+pub(crate) fn size(app: &App, grant: &Grant, size: Size, asked: usize, message: impl FnOnce(usize) -> String) -> Result<(), Box<Response>> {
     match grant.identity.as_ref().and_then(|who| app.keys.most(who, size)) {
-        Some(most) if asked > most => Err(size_refusal(size, most, message(most))),
+        Some(most) if asked > most => Err(Box::new(size_refusal(size, most, message(most)))),
         _ => Ok(()),
     }
 }
@@ -122,13 +124,12 @@ pub(crate) fn size_refusal(size: Size, most: usize, message: String) -> Response
 }
 
 /// A car request (route, snap): `driving`, to check with its other uses, or
-/// the 400. A key whose plan drives (internal, a store plan with `driving`,
-/// or a tier listing it) needs nothing. Otherwise, while no plan offers
-/// `driving`, a car request is "There's no car mode.", as before tiers; once
-/// one does, a key whose plan leaves it out is refused `not_in_plan`. Store
-/// and environment keys whose plan doesn't drive keep the 400.
-#[allow(clippy::result_large_err)]
-pub(crate) fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Response> {
+/// the 400. A keyless server, internal key, store plan with `driving`, or
+/// custom key plan allowing driving needs nothing. Otherwise, while no plan
+/// offers `driving`, a car request is "There's no car mode."; once one does,
+/// a key whose plan leaves it out is refused `not_in_plan`. Store and
+/// environment keys whose plan doesn't drive keep the 400.
+pub(crate) fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Box<Response>> {
     if grant.drives {
         return Ok(None);
     }
@@ -136,16 +137,23 @@ pub(crate) fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Re
     if app.keys.offers(Capability::DRIVING) && refused() {
         return Ok(Some(Capability::DRIVING));
     }
-    Err(crate::answer(Err(Problem::bad("There's no car mode."))))
+    Err(Box::new(crate::answer(Err(Problem::bad("There's no car mode.")))))
 }
 
 /// `preferences` and `modifiers` as a request sends them, before it's read:
-/// at its top, in a journey's `walk` and `bike`, and in places along's
-/// `detours`. Sent means present and not null, whatever it holds.
+/// at its top, and in a journey's `walk` and `bike`. Sent means present and
+/// not null, whatever it holds.
 pub fn street_uses(body: &Value) -> Vec<Capability> {
+    street_uses_in(body, &["walk", "bike"])
+}
+
+/// `preferences` and `modifiers` at `body`'s top level and inside any
+/// caller-specified nested object keys (for extension endpoints that embed a
+/// street choice under their own field names).
+pub fn street_uses_in(body: &Value, nested: &[&str]) -> Vec<Capability> {
     let sent = |o: &Value, key: &str| o.get(key).is_some_and(|v| !v.is_null());
     let mut uses = Vec::new();
-    for o in [Some(body), body.get("walk"), body.get("bike"), body.get("detours")].into_iter().flatten() {
+    for o in std::iter::once(body).chain(nested.iter().filter_map(|k| body.get(*k))) {
         for (key, capability) in [("preferences", Capability::PREFERENCES), ("modifiers", Capability::MODIFIERS)] {
             if sent(o, key) && !uses.contains(&capability) {
                 uses.push(capability);
@@ -189,7 +197,8 @@ mod tests {
         assert_eq!(street_uses(&json!({"modifiers": {"cargo": false}})), [m]);
         assert_eq!(street_uses(&json!({"walk": {"preferences": {}}})), [p]);
         assert_eq!(street_uses(&json!({"bike": {"profile": "safer"}})), []);
-        assert_eq!(street_uses(&json!({"detours": {"modifiers": {}, "preferences": {}}})), [p, m]);
+        assert_eq!(street_uses(&json!({"detours": {"modifiers": {}, "preferences": {}}})), []);
+        assert_eq!(street_uses_in(&json!({"detours": {"modifiers": {}, "preferences": {}}}), &["detours"]), [p, m]);
         assert_eq!(street_uses(&json!({"preferences": {}, "walk": {"preferences": {}}})), [p]);
         assert_eq!(street_uses(&json!([1, 2])), []);
     }

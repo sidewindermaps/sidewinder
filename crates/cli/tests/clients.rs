@@ -268,11 +268,7 @@ fn set_plan_exports_only_non_internal_limits_and_every_save_refreshes_export() {
         assert_eq!(std::fs::read(t.0.join("clients.json")).unwrap(), before);
         assert_eq!(std::fs::read(&export).unwrap(), export_before);
     }
-    assert!(
-        !t.run(&["add", "--client", "p_reserved", "--name", "Reserved", "--plan", "trial"])
-            .status
-            .success()
-    );
+    assert!(!t.run(&["add", "--client", "env", "--name", "Reserved", "--plan", "trial"]).status.success());
     // Every mutating command's helper checks the export, including init/import/
     // restore/revoke/add-key in the other tests in this module.
     std::fs::remove_file(&export).unwrap();

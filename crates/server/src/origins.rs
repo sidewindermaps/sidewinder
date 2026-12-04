@@ -299,7 +299,11 @@ pub fn preflight(headers: &HeaderMap) -> Option<Response> {
 
 /// `OPTIONS /v1/health`: answers CORS preflight, or 405 for non-preflight OPTIONS.
 pub(crate) async fn health_preflight(headers: HeaderMap) -> Response {
-    preflight(&headers).unwrap_or_else(|| answer(Err(Problem::new(405, "method_not_allowed", "Use GET for /v1/health."))))
+    preflight(&headers).unwrap_or_else(|| {
+        let mut response = answer(Err(Problem::new(405, "method_not_allowed", "Use GET for /v1/health.")));
+        response.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET"));
+        response
+    })
 }
 
 #[cfg(test)]

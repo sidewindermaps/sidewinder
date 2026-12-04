@@ -1,12 +1,16 @@
 //! A plan's size caps (`Keys::most`, `gates::Size`) through the production
 //! HTTP router: where a matrix's points are refused, and what the refusal
 //! spends.
-use super::*;
-use crate::admission::{Keys, Presented, Who};
-use crate::client_tests::Temp;
-use crate::gates::Size;
+mod support;
+
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
+use serde_json::{Value, json};
+use sidewinder_server::admission::{Keys, Presented, Who};
+use sidewinder_server::gates::Size;
+use sidewinder_server::{App, clients, router, usage};
+use std::sync::Arc;
+use support::{Temp, tower_grove};
 use tower::ServiceExt;
 
 const A: [f64; 2] = [-90.2432, 38.6036];
@@ -33,7 +37,7 @@ fn app(temp: &Temp) -> Arc<App> {
         store.add_hash(plan, clients::hash(plan)).unwrap();
     }
     store.write(&temp.store()).unwrap();
-    let app = App::new(security_tests::app().maps[0].g)
+    let app = App::new(tower_grove())
         .with_clients(temp.store())
         .unwrap()
         .with_usage_dir(Some(temp.0.join("usage")))
@@ -61,7 +65,7 @@ async fn matrix(app: &Arc<App>, key: &str, points: usize) -> (u16, Value) {
 
 #[tokio::test]
 async fn a_matrix_past_its_plans_points_is_refused_before_any_search_and_not_spent() {
-    let temp = Temp::new();
+    let temp = Temp::new("plan-sizes");
     let app = app(&temp);
     let (status, answer) = matrix(&app, "trial", 2).await;
     assert_eq!(status, 200, "{answer}");
@@ -84,7 +88,7 @@ async fn a_matrix_past_its_plans_points_is_refused_before_any_search_and_not_spe
     assert_eq!((status, &answer["code"]), (400, &json!("bad_request")));
     // Three asked, one admitted: each refusal gave its count back, for the
     // day and so for the month, and is counted as `plan_limit`.
-    app.usage.flush().unwrap();
+    app.usage().flush().unwrap();
     let dir = temp.0.join("usage");
     let day = usage::Daily::read(&dir, &usage::today()).unwrap();
     let trial: Vec<_> = day.clients["trial"].values().collect();

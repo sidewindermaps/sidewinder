@@ -131,7 +131,12 @@ impl App {
                 .collect()
         };
         let (near, beyond) = (pick(false), pick(true));
-        let (mut fwd, bwd) = map.trees.lock().unwrap().pop().unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
+        let (mut fwd, bwd) = map
+            .trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
         let mut paused = fwd.forward_time_reach(g, &tree_m, &src, max_time as f32, &near, &beyond);
         let answers = |fwd: &Tree, paused: bool| -> ReachRows {
@@ -275,14 +280,14 @@ pub(crate) async fn matrix_handler(
 ) -> Response {
     let body: MatrixBody = match crate::read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     // A plan's own most points, before any search; the engine's own limit
     // (`MAX_STOPS`) is checked with the rest of the request.
     if let Err(r) = crate::gates::size(&app, &grant, crate::gates::Size::MATRIX_POINTS, body.to.len(), |most| {
         format!("Your plan's matrix takes up to {most} points at a time.")
     }) {
-        return r;
+        return *r;
     }
     let street = body.street().clone();
     let what = street::log_line("matrix", &street, body.to.len());
@@ -290,4 +295,99 @@ pub(crate) async fn matrix_handler(
         app.matrix_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cap_app() -> App {
+        let mut n = crate::support::shortcut_network(2000.0);
+        let mut previous = 0;
+        for k in 0..200 {
+            let mut point = n.nodes[0];
+            point[0] -= (k + 1) * 100;
+            let next = n.nodes.len() as u32;
+            n.nodes.push(point);
+            n.flags.push(0);
+            n.edge(previous, next);
+            previous = next;
+        }
+        App::new(Box::leak(Box::new(n.build())))
+    }
+
+    fn ends(app: &App) -> ([f64; 2], [f64; 2]) {
+        let g = app.maps[0].g;
+        (crate::support::at(g, 0, 0.5).point, crate::support::at(g, 2, 0.5).point)
+    }
+
+    #[test]
+    fn reach_searches_only_points_a_capped_route_could_change() {
+        let calm = Params::builtin("safer", None).unwrap();
+        assert_eq!(calm.detour_cap, 2.0);
+        assert!(!reach_needs_capped_search(&calm, Some(1900.0), 1000.0, 600.0), "under the cap");
+        assert!(reach_needs_capped_search(&calm, Some(2100.0), 1000.0, 600.0), "over it");
+        assert!(reach_needs_capped_search(&calm, None, 4900.0, 600.0), "30 km/h could make it");
+        assert!(!reach_needs_capped_search(&calm, None, 5100.0, 600.0), "nothing could");
+        let walk = Params { foot: true, ..calm.clone() };
+        assert!(reach_needs_capped_search(&walk, None, 2400.0, 600.0));
+        assert!(!reach_needs_capped_search(&walk, None, 2600.0, 600.0));
+        let uncapped = Params { detour_cap: 0.0, ..calm };
+        assert!(!reach_needs_capped_search(&uncapped, None, 10.0, 600.0));
+    }
+
+    #[test]
+    fn many_capped_reach_points_keep_the_trees_answers() {
+        let app = cap_app();
+        let (a, b) = ends(&app);
+        let reach = |n: usize| {
+            let points: Vec<_> = (0..n).map(|_| b).collect();
+            app.matrix(&crate::street::read(json!({"from": a, "to": points, "maxDuration": 3600.0})).unwrap())
+                .unwrap()
+        };
+        let r = app.route(&crate::street::read(json!({"waypoints": [a, b]})).unwrap()).unwrap();
+        let few = reach(REACH_CAP_CHECKS);
+        let many = reach(REACH_CAP_CHECKS + 1);
+        for p in few["results"].as_array().unwrap() {
+            assert_eq!(
+                (p["duration"].as_f64(), p["distance"].as_f64()),
+                (r["duration"].as_f64(), r["distance"].as_f64()),
+                "{few}"
+            );
+        }
+        let first = &many["results"][0];
+        assert!(first["distance"].as_f64() > r["distance"].as_f64(), "the tree's own, uncapped route: {many}");
+        assert!(many["results"].as_array().unwrap().iter().all(|p| p == first), "{many}");
+        let tree = app
+            .matrix(&crate::street::read(json!({"from": a, "to": [b], "maxDuration": 3600.0, "profile": "safer"})).unwrap())
+            .unwrap();
+        assert!(
+            many["meta"]["work"].as_u64() < tree["meta"]["work"].as_u64(),
+            "no per-point searches: {many} {tree}"
+        );
+    }
+
+    #[test]
+    fn exhausted_trees_are_errors_instead_of_null_points_or_stops() {
+        let app = cap_app();
+        let (a, b) = ends(&app);
+        let control = SearchControl {
+            max_settled: 3,
+            ..SearchControl::default()
+        };
+        let err = app
+            .matrix_controlled(
+                &crate::street::read(json!({"from": a, "to": [b], "profile": "direct", "maxDuration": 10000})).unwrap(),
+                &control,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "search_exhausted");
+        let err = app
+            .detours_controlled(
+                &crate::street::read(json!({"from": a, "to": a, "stops": [b], "maxExtraDuration": 10000})).unwrap(),
+                &control,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "search_exhausted");
+    }
 }

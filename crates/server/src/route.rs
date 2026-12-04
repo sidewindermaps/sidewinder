@@ -269,7 +269,7 @@ impl App {
         });
         // Landmarks at the turns' corners (#41): one read of the places along the line.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
-        out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
+        out["attribution"] = crate::elevation_attribution(&plan);
         out["meta"] = self.meta(started, Some(settled), &plan);
         if routes.iter().any(|r| r.cap_skipped) {
             // A leg's detour cap went unchecked or unmet for want of work.
@@ -302,14 +302,14 @@ pub(crate) async fn route_handler(
     let access = grant.access;
     let (mut body, mut uses): (RouteBody, Vec<Capability>) = match read_body(&app, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let street = body.street().clone();
     let car = street.mode == "car";
     if car {
         match gates::driving(&app, &grant) {
             Ok(driving) => uses.extend(driving),
-            Err(r) => return r,
+            Err(r) => return *r,
         }
     }
     // The request gates (design 3.1): pass-by points, places passed, and a
@@ -337,7 +337,7 @@ pub(crate) async fn route_handler(
             }
         }
         if let Err(r) = gates::check(&app, &grant, &uses) {
-            return r;
+            return *r;
         }
         let mut p = street.params.clone();
         if let Some(sides) = body.sides {
@@ -370,7 +370,7 @@ pub(crate) async fn route_handler(
         uses.push(Capability::LONG_TRIPS);
     }
     if let Err(r) = gates::check(&app, &grant, &uses) {
-        return r;
+        return *r;
     }
     body.customize = access == clients::Access::Internal;
     let what = street::log_line("route", &street, body.waypoints.len());
@@ -389,3 +389,286 @@ pub(crate) async fn route_handler(
 mod island_tests;
 #[cfg(test)]
 mod private_street_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::fixture_app;
+    use sidewinder_core::cost::{Metric, Params};
+    use sidewinder_core::search::{Fastest, Sampling, Search, SearchControl, SearchStopped, Tree, WorkBudget};
+    use std::sync::Barrier;
+
+    fn cap_app() -> App {
+        let mut n = crate::support::shortcut_network(2000.0);
+        let mut previous = 0;
+        for k in 0..200 {
+            let mut point = n.nodes[0];
+            point[0] -= (k + 1) * 100;
+            let next = n.nodes.len() as u32;
+            n.nodes.push(point);
+            n.flags.push(0);
+            n.edge(previous, next);
+            previous = next;
+        }
+        App::new(Box::leak(Box::new(n.build())))
+    }
+
+    fn cap_ends(app: &App) -> ([f64; 2], [f64; 2]) {
+        let g = app.maps[0].g;
+        (crate::support::at(g, 0, 0.5).point, crate::support::at(g, 2, 0.5).point)
+    }
+
+    #[test]
+    fn route_work_budget_is_per_leg() {
+        let app = fixture_app();
+        let (a, b) = ([-90.259, 38.6076], [-90.254, 38.6076]);
+        let leg = |points: Value| {
+            app.route(&crate::street::read(json!({"waypoints":points,"profile":"direct"})).unwrap())
+                .unwrap()
+        };
+        let counts: Vec<_> = [leg(json!([a, b])), leg(json!([b, a]))]
+            .iter()
+            .map(|r| r["meta"]["work"].as_u64().unwrap() as usize)
+            .collect();
+        let limit = *counts.iter().max().unwrap() + 1;
+        assert!(counts.iter().all(|&n| n > limit / 2), "counts: {counts:?}");
+        let control = SearchControl {
+            work: Arc::new(WorkBudget::new(limit)),
+            ..SearchControl::default()
+        };
+        let body = crate::street::read(json!({"waypoints":[a,b,a], "profile":"direct"})).unwrap();
+        app.route_controlled(&body, &control).unwrap();
+        assert_eq!(control.work.used(), counts.iter().sum::<usize>());
+        assert!(control.work.used() > limit);
+    }
+
+    #[test]
+    fn map_returns_routes_found_on_last_budget_unit() {
+        let app = fixture_app();
+        let map = &app.maps[0];
+        let m = map.metric(&Params::builtin("direct", None).unwrap());
+        let a = map.snap(&m, [-90.259, 38.6076]).unwrap();
+        let b = map.snap(&m, [-90.25, 38.6076]).unwrap();
+        for capped in [false, true] {
+            let run = |control: &SearchControl| {
+                if capped {
+                    map.search_capped_controlled(&m, &a, &b, control).map(|r| r.0)
+                } else {
+                    map.search(&m, &a, &b, control)
+                }
+            };
+            let control = SearchControl::request();
+            run(&control).unwrap();
+            let exact = SearchControl {
+                work: Arc::new(WorkBudget::new(control.work.used())),
+                ..SearchControl::default()
+            };
+            run(&exact).unwrap();
+            assert!(exact.work.exhausted());
+        }
+    }
+
+    #[test]
+    fn all_search_endpoints_honor_the_request_budget() {
+        let app = fixture_app();
+        let (a, b) = ([-90.259, 38.6076], [-90.25, 38.6076]);
+        for (endpoint, body) in [
+            ("route", json!({"waypoints":[a,b]})),
+            ("loop", json!({"from":a,"distance":2000})),
+            ("sketch", json!({"line":[a,b]})),
+            ("annotate", json!({"line":[a,b]})),
+            ("matrix", json!({"from":a,"to":[b]})),
+            ("detours", json!({"from":a,"to":b,"stops":[b]})),
+            ("isochrone", json!({"from":a,"bands":[60]})),
+        ] {
+            let control = SearchControl {
+                work: Arc::new(WorkBudget::new(1)),
+                ..SearchControl::default()
+            };
+            let result = match endpoint {
+                "route" => app.route_controlled(&crate::street::read(body).unwrap(), &control),
+                "matrix" => app.matrix_controlled(&crate::street::read(body).unwrap(), &control),
+                "detours" => app.detours_controlled(&crate::street::read(body).unwrap(), &control),
+                "isochrone" => app.isochrone_controlled(&crate::street::read(body).unwrap(), &control),
+                "loop" => app.loop_controlled(&crate::street::read(body).unwrap(), &control),
+                "sketch" => app.sketch_controlled(&crate::street::read(body).unwrap(), &control),
+                "annotate" => app.annotate_controlled(&crate::street::read(body).unwrap(), &control),
+                _ => unreachable!(),
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.status, 422, "{endpoint}");
+            assert_eq!(error.code, "search_exhausted", "{endpoint}");
+            if endpoint == "loop" {
+                assert!(control.work.used() >= 1);
+            } else {
+                assert_eq!(control.work.used(), 1, "{endpoint}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_searches_and_isochrone_auxiliaries_charge_actual_work() {
+        let app = fixture_app();
+        let map = &app.maps[0];
+        let m = map.metric(&Params::builtin("direct", None).unwrap());
+        let src = map.snap(&m, [-90.259, 38.6076]).unwrap();
+        let dst = map.snap(&m, [-90.25, 38.6076]).unwrap();
+        let control = SearchControl {
+            max_settled: 2,
+            work: Arc::new(WorkBudget::new(5)),
+            ..SearchControl::default()
+        };
+        let mut search = Search::new(map.g);
+        search.control = control.clone();
+        for expected in [2, 4, 5] {
+            assert!(search.route(map.g, &m, &src, &dst).is_none());
+            assert_eq!(control.work.used(), expected);
+        }
+        let control = SearchControl {
+            work: Arc::new(WorkBudget::new(3)),
+            ..SearchControl::default()
+        };
+        let fastest = Fastest::new(map.g, &m, &src, 3600.0, &control);
+        assert_eq!(fastest.stopped, Some(SearchStopped::Exhausted));
+        assert_eq!(fastest.settled, 3);
+        assert_eq!(control.work.used(), 3);
+        let mut tree = Tree::new(map.g);
+        tree.forward_time_capped(map.g, &m, &src, 3600.0, 1.0, 1);
+        tree.control = SearchControl {
+            work: Arc::new(WorkBudget::new(3)),
+            ..SearchControl::default()
+        };
+        assert_eq!(tree.unsettled_share(map.g, &m, &src, 3600.0), Err(SearchStopped::Exhausted));
+        assert_eq!(tree.control.work.used(), 3);
+        tree.control = SearchControl::default();
+        tree.control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(tree.unsettled_share(map.g, &m, &src, 3600.0), Err(SearchStopped::Cancelled));
+        assert_eq!(Fastest::new(map.g, &m, &src, 3600.0, &tree.control).stopped, Some(SearchStopped::Cancelled));
+    }
+
+    #[test]
+    fn cancelling_during_isochrone_sampling_discards_partial_samples() {
+        let app = fixture_app();
+        let map = &app.maps[0];
+        let m = map.metric(&Params::builtin("direct", None).unwrap());
+        let src = map.snap(&m, [-90.259, 38.6076]).unwrap();
+        let mut tree = Tree::new(map.g);
+        tree.forward_time_capped(map.g, &m, &src, 60.0, 1.5, 1000);
+        let mut visits = 0;
+        let result = tree.timed_streets(
+            map.g,
+            &m,
+            &src,
+            Sampling {
+                seconds: 60.0,
+                step: 10.0,
+                top_speed: 10.0,
+                margin: 100.0,
+            },
+            None,
+            |_, _| {
+                visits += 1;
+                tree.control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+            |_| {},
+        );
+        assert_eq!(result.unwrap_err(), SearchStopped::Cancelled);
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
+    fn cap_retries_do_not_add_cached_weight_arrays() {
+        let app = cap_app();
+        let map = &app.maps[0];
+        let calm = map.metric(&Params::builtin("safer", None).unwrap());
+        map.metric(&Params::builtin("direct", None).unwrap());
+        let count = || map.metrics.lock().unwrap().values().filter_map(|m| m.get()).filter(|m| m.is_cached()).count();
+        let before = count();
+        let (a, b) = cap_ends(&app);
+        let (route, retry) = map
+            .search_capped_controlled(&calm, &map.snap(&calm, a).unwrap(), &map.snap(&calm, b).unwrap(), &SearchControl::default())
+            .unwrap();
+        assert!(route.distance < 2200.0);
+        assert!(retry.p.distance_influence > calm.p.distance_influence);
+        assert_eq!(count(), before, "request retries must stay lazy");
+    }
+
+    #[test]
+    fn calm_cap_retries_keep_request_costs_and_reach_agrees() {
+        let app = cap_app();
+        let map = &app.maps[0];
+        let p = Params::builtin("safer", None).unwrap();
+        let a = crate::support::at(map.g, 0, 0.5);
+        let b = crate::support::at(map.g, 2, 0.5);
+        let avoid: Avoid = serde_json::from_value(json!([{"id":"start","point":a.point,"radius":1,"penalty":120}])).unwrap();
+        let resolved = avoid.resolve(map, &p);
+        let (route, retry) = map.search_capped_controlled(&resolved.metric, &a, &b, &SearchControl::default()).unwrap();
+        assert!(retry.p.distance_influence > p.distance_influence);
+        let retry_base = Metric::lazy(map.g, retry.p.clone());
+        crate::support::close(f64::from(retry.weight(a.edge * 2) - retry_base.weight(a.edge * 2)), 120.0, "cap keeps overlay");
+        let found = Search::new(map.g).route(map.g, &retry, &a, &b).unwrap();
+        crate::support::close(f64::from(route.weight), f64::from(found.weight), "cap retry weight");
+        let body = json!({"waypoints":[a.point,b.point],"avoid":[{"id":"start","point":a.point,"radius":1}]});
+        let answer = app.route(&crate::street::read(body.clone()).unwrap()).unwrap();
+        assert_eq!(answer["avoid"], json!({"matched":["start"],"used":["start"]}));
+        let reach = app
+            .matrix(&crate::street::read(json!({"from":a.point,"to":[b.point],"maxDuration":3600,"avoid":body["avoid"]})).unwrap())
+            .unwrap();
+        assert_eq!(reach["results"][0]["distance"].as_f64(), answer["distance"].as_f64());
+        assert_eq!(reach["results"][0]["duration"].as_f64(), answer["duration"].as_f64());
+        assert_eq!(reach["avoid"], json!({"matched":["start"]}));
+    }
+
+    #[test]
+    fn concurrent_metric_initialization_builds_once_per_key() {
+        let map = Map::new(crate::test_util::fixture_graph());
+        let barrier = Barrier::new(8);
+        let metrics = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        map.metric(&Params::builtin("safer", None).unwrap())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(
+            metrics.iter().all(|m| Arc::ptr_eq(m, &metrics[0])),
+            "every caller receives the single initialized metric"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires SECURITY_GRAPH, runs long loop/sketch requests"]
+    fn long_loop_and_sketch_return_only_trimmed_workspaces() {
+        let path = std::env::var("SECURITY_GRAPH").expect("SECURITY_GRAPH");
+        let g = Box::leak(Box::new(graph::load(std::path::Path::new(&path)).unwrap()));
+        let app = App::new(g).with_lazy_weights();
+        let map = &app.maps[0];
+        let metric = map.metric(&Params::builtin("direct", None).unwrap());
+        let start = map.snap(&metric, [-122.4194, 37.7749]).unwrap();
+        let end = map.snap(&metric, [-119.6982, 34.4208]).unwrap();
+        let mut search = Search::new(g);
+        search.route(g, &metric, &start, &end);
+        let before = search.bytes();
+        assert!(before > 32 * 1024 * 1024, "the retention test must cross the threshold");
+        map.return_search(search);
+        let after = map.searches.lock().unwrap()[0].bytes();
+        assert!(after <= 32 * 1024 * 1024);
+        let loop_body: crate::LoopBody = crate::street::read(json!({"from":[-122.4194,37.7749],"distance":100000,"seed":5})).unwrap();
+        let sketch_body: crate::SketchBody =
+            crate::street::read(json!({"line":[[-122.4194,37.7749],[-122.2727,37.8715],[-122.04,37.37]],"profile":"safer"})).unwrap();
+        for endpoint in ["loop", "sketch"] {
+            let _ = if endpoint == "loop" {
+                app.loop_route(&loop_body)
+            } else {
+                app.sketch(&sketch_body)
+            };
+            let bytes: Vec<_> = app.maps[0].searches.lock().unwrap().iter().map(Search::bytes).collect();
+            assert!(!bytes.is_empty());
+            assert!(bytes.iter().all(|&n| n <= 32 * 1024 * 1024));
+        }
+    }
+}

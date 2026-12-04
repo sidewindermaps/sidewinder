@@ -1,4 +1,4 @@
-//! Pass-by points on `/v1/route` (#135, design notes):
+//! Pass-by points on `/v1/route`:
 //! a waypoint the route goes past, within `within` metres, instead of to.
 //!
 //! A waypoint is `[lng, lat]` (a stop, as ever) or an object; an object
@@ -47,11 +47,8 @@ const CLOSED_FLOOR: usize = 200_000;
 /// own beside it (`SearchControl::beside`), whatever the first left of
 /// `total`, and never less than `floor`. Spent, the points left are
 /// dropped (`too_costly`) and the leg is the one without them. About 2 s of
-/// searching on Missouri at the most (the review's back-and-forth cases);
-/// ordinary requests there, points in order along the route, took at most
-/// 4.3 M (ten on a Chill walk, with `maxExtra`), but for one 184 km Safer
-/// leg past ten, which drops some (MEASUREMENTS, "Pass-by points' work,
-/// bounded").
+/// searching on a state-sized map at the most (back-and-forth cases); ordinary
+/// requests with points in order along the route stay well within this cap.
 pub(crate) const PASS_WORK: Work = Work {
     total: 5_000_000,
     floor: 1_000_000,

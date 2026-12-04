@@ -1,7 +1,6 @@
-//! What a route reads of places (design notes, section 3):
-//! the places along its line, for `passPlaces`, and a place's outline, for
-//! a pass-by point's `place`. Routing stays the engine's; where the places
-//! come from is a source's. The places index is one (`places::Places`).
+//! What a route reads of places: the places along its line, for `passPlaces`,
+//! and a place's outline, for a pass-by point's `place`. Routing stays the
+//! engine's; where the places come from is a `PlaceSource`'s.
 
 use serde_json::Value;
 use sidewinder_core::outline::Polygons;
@@ -18,8 +17,7 @@ pub trait PlaceSource: Send + Sync + 'static {
     fn outline(&self, near: [f64; 2], id: &str) -> Option<([f64; 2], Polygons)>;
 }
 
-/// Which places an endpoint picks (design notes): any of
-/// `tags` (a category takes in everything under it), none of
+/// Which places an endpoint picks: any of `tags` (a category takes in everything under it), none of
 /// `exclude_tags`, and every minimum given, a place without that score
 /// failing it. The same object on every endpoint that picks places.
 #[derive(serde::Deserialize, Default, Clone, Debug, PartialEq)]
@@ -37,8 +35,8 @@ pub struct PlaceFilter {
     pub min_offbeat: Option<f64>,
 }
 
-/// The signal tags (design notes): what a place is like, beside
-/// what it is. Every source knows them, whether or not a place has one.
+/// The signal tags: what a place is like, beside what it is. Every source
+/// knows them, whether or not a place has one.
 pub const SIGNALS: [&str; 4] = ["chain", "heritage", "offbeat", "sight"];
 
 /// A filter's lists: at most this many tags each.

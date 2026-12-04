@@ -96,7 +96,12 @@ impl App {
             .search(&m, &sa, &sb, control)
             .map_err(|e| if control.work.exhausted() { stopped(SearchStopped::Exhausted) } else { e })?;
         let limit = base.weight + DETOUR_COST_PER_S * max_extra as f32 + DETOUR_COST_TURNS;
-        let (mut fwd, mut bwd) = map.trees.lock().unwrap().pop().unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
+        let (mut fwd, mut bwd) = map
+            .trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
         bwd.control = control.clone();
         fwd.forward(g, &m, &sa, sb.point, limit);
@@ -150,7 +155,7 @@ pub(crate) async fn detours_handler(
 ) -> Response {
     let body: DetoursBody = match crate::read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let street = body.street().clone();
     let what = street::log_line("detours", &street, body.stops.len());

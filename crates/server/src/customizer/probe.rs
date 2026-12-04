@@ -1,8 +1,9 @@
-//! The customizer's start-time probes: memory and the rebuild lock. Linux errors defer work; other hosts skip /proc.
+//! The customizer's start-time probes: memory and an optional external lock
+//! file. Linux errors defer work; other hosts skip `/proc`.
 use std::path::Path;
 
-pub(super) fn check(root: &Path, need: u64) -> Result<(), String> {
-    check_at(root, need, Path::new("/proc"), Path::new("/sys/fs/cgroup"), cfg!(target_os = "linux"))
+pub(super) fn check(lock_file: Option<&Path>, need: u64) -> Result<(), String> {
+    check_at(lock_file, need, Path::new("/proc"), Path::new("/sys/fs/cgroup"), cfg!(target_os = "linux"))
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -18,7 +19,7 @@ fn field(text: &str, name: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("missing or invalid {name}"))
 }
 
-fn check_at(root: &Path, need: u64, proc: &Path, cgroups: &Path, linux: bool) -> Result<(), String> {
+fn check_at(lock_file: Option<&Path>, need: u64, proc: &Path, cgroups: &Path, linux: bool) -> Result<(), String> {
     if linux {
         let host = field(&read(&proc.join("meminfo"))?, "MemAvailable:")?.saturating_mul(1024);
         if host < need {
@@ -47,17 +48,25 @@ fn check_at(root: &Path, need: u64, proc: &Path, cgroups: &Path, linux: bool) ->
             }
         }
     }
-    let path = root.join("rebuild.lock");
-    let file = match std::fs::File::open(&path) {
+    let Some(path) = lock_file else {
+        return Ok(());
+    };
+    let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("opening {} read-only: {e}", path.display())),
     };
     use std::os::fd::AsRawFd;
-    // SAFETY: flock uses the open descriptor only. Dropping file releases
-    // the shared probe immediately; it is never held during customization.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-        return Err(format!("rebuild lock unavailable: {}", std::io::Error::last_os_error()));
+    loop {
+        // SAFETY: flock uses the open descriptor only. Dropping file releases
+        // the shared probe immediately; it is never held during customization.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("lock file unavailable: {err}"));
+        }
     }
     drop(file);
     Ok(())
@@ -73,6 +82,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let proc = root.join("proc");
         let groups = root.join("cgroups");
+        let lock_path = root.join("customizer.lock");
         std::fs::create_dir_all(proc.join("self")).unwrap();
         std::fs::create_dir_all(groups.join("service")).unwrap();
         let mem = proc.join("meminfo");
@@ -82,7 +92,7 @@ mod tests {
         std::fs::write(proc.join("self/cgroup"), "0::/service\n").unwrap();
         std::fs::write(&max, "4096\n").unwrap();
         std::fs::write(&stat, "file 100000\nanon 2048\n").unwrap();
-        let probe = |need| check_at(&root, need, &proc, &groups, true);
+        let probe = |need| check_at(Some(&lock_path), need, &proc, &groups, true);
         assert!(probe(1025).unwrap_err().contains("MemAvailable"));
         std::fs::write(&mem, "MemAvailable: 100 kB\n").unwrap();
         assert!(probe(2049).unwrap_err().contains("minus anon"));
@@ -91,15 +101,21 @@ mod tests {
         assert!(probe(5000).is_ok());
         std::fs::write(&max, "invalid").unwrap();
         assert!(probe(1).unwrap_err().contains("memory.max"));
-        assert!(check_at(&root, u64::MAX, &proc, &groups, false).is_ok(), "Mac skips Linux probes");
+        assert!(
+            check_at(Some(&lock_path), u64::MAX, &proc, &groups, false).is_ok(),
+            "non-Linux skips /proc probes"
+        );
         std::fs::write(&max, "4096").unwrap();
-        let lock = std::fs::File::create(root.join("rebuild.lock")).unwrap();
+        let lock = std::fs::File::create(&lock_path).unwrap();
         use std::os::fd::AsRawFd;
+        // SAFETY: `lock` is a valid open file descriptor owned by this test.
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        assert!(probe(1).unwrap_err().contains("rebuild lock"));
+        assert!(probe(1).unwrap_err().contains("lock file"));
+        assert!(check_at(None, 1, &proc, &groups, true).is_ok(), "None skips lock probe");
         drop(lock);
         assert!(probe(1).is_ok());
-        let lock = std::fs::File::open(root.join("rebuild.lock")).unwrap();
+        let lock = std::fs::File::open(&lock_path).unwrap();
+        // SAFETY: `lock` is a valid open file descriptor owned by this test.
         assert_eq!(
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0,

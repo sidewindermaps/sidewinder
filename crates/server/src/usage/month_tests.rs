@@ -1,6 +1,6 @@
-//! Monthly limits (#197 T4): the month's count, its file, and the refusal.
+//! Monthly limits: the month's count, its file, and the refusal.
 use super::*;
-use crate::client_tests::Temp;
+use crate::test_util::Temp;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -24,15 +24,17 @@ fn limited(daily: Option<u64>) -> Plan {
 
 /// A day and a half of traffic on plans with no monthly limit, across a
 /// midnight and a month's end: internal, a store plan at its daily limit, a
-/// portal key with a refund, and late work. Returns each day file's name,
+/// managed key with a refund, and late work. Returns each day file's name,
 /// length and sha256, in name order.
 fn day_files_after_null_traffic(dir: &Path) -> Vec<(String, usize, String)> {
     // The id is in the day files whose hashes are pinned below, so it keeps its bytes.
     let internal = who("internal", Plan::internal());
     let partner = who("partner", limited(Some(2)));
-    let portal = who("p_0123456789abcdef", limited(Some(1000)));
+    let managed = who("p_0123456789abcdef", limited(Some(1000))).with_managed(true);
     let mut unix = NOV_16 + 14 * 86400 - 30; // 2026-11-29 23:59:30
-    let meter = Meter::open_at(Some(dir.into()), unix).unwrap();
+    let meter = Meter::open_at(Some(dir.into()), unix)
+        .unwrap()
+        .with_managed_predicate(|id| id.starts_with("p_"));
     let mut late = Vec::new();
     for step in 0..3 {
         for _ in 0..3 {
@@ -46,10 +48,10 @@ fn day_files_after_null_traffic(dir: &Path) -> Vec<(String, usize, String)> {
                 Err(_) => ticket.answer(429, Some("rate_limited")),
             }
         }
-        let (ticket, lease) = meter.begin(&portal, "/v1/places/search", crate::admission::QueueKind::Search, unix, Instant::now());
+        let (ticket, lease) = meter.begin(&managed, "/v1/places/search", crate::admission::QueueKind::Search, unix, Instant::now());
         assert!(lease.is_ok());
         ticket.answer(503, Some("busy"));
-        let (ticket, lease) = meter.begin(&portal, "/v1/route", crate::admission::QueueKind::Routing, unix, Instant::now());
+        let (ticket, lease) = meter.begin(&managed, "/v1/route", crate::admission::QueueKind::Routing, unix, Instant::now());
         assert!(lease.is_ok());
         late.push(ticket);
         meter.flush_at(unix).unwrap();
@@ -73,10 +75,8 @@ fn day_files_after_null_traffic(dir: &Path) -> Vec<(String, usize, String)> {
     out
 }
 
-/// What main's binary (before T4) wrote for the same traffic, captured by
-/// running `day_files_after_null_traffic` on main. Recomputed once, for
-/// #208, when the internal client's id changed to `internal` (the same
-/// length): the files' sizes stayed as captured, only those bytes moved.
+/// Pinned golden hashes for day files written by null-limit traffic, proving
+/// monthly tracking leaves day-file formatting unchanged.
 #[test]
 fn null_limits_leave_every_day_file_as_on_main() {
     let t = Temp::new();
@@ -100,7 +100,7 @@ fn null_limits_leave_every_day_file_as_on_main() {
     );
 }
 
-/// A portal key on a tier: `monthly` a month, nothing else limited.
+/// A managed key on a plan with a monthly limit and nothing else limited.
 fn tier(monthly: Option<u64>, over: OverMonthly) -> Identity {
     who(
         KEY,
@@ -110,6 +110,7 @@ fn tier(monthly: Option<u64>, over: OverMonthly) -> Identity {
             ..limited(None)
         },
     )
+    .with_managed(true)
 }
 /// One request at `unix`, answered as the server would: its code and
 /// `Retry-After` if refused.
@@ -245,8 +246,8 @@ fn a_missing_changed_or_bad_month_file_is_rebuilt_from_the_day_files() {
     drop(meter);
     let path = t.0.join("2026-11.month.json");
     let used = |at: u64| {
-        let meter = Meter::open_at(Some(t.0.clone()), at).unwrap();
-        let state = meter.portal.lock().unwrap();
+        let meter = Meter::open_at(Some(t.0.clone()), at).unwrap().with_managed_predicate(|id| id.starts_with("p_"));
+        let state = meter.managed.lock().unwrap();
         state.month.closed.get(KEY).copied().unwrap_or(0)
     };
     assert_eq!(
@@ -356,8 +357,10 @@ fn a_corrupt_day_file_is_left_out_of_a_rebuild_and_left_in_place() {
     drop(meter);
     std::fs::remove_file(t.0.join("2026-11.month.json")).unwrap();
     std::fs::write(t.0.join("2026-11-14.json"), b"{secret-marker").unwrap();
-    let meter = Meter::open_at(Some(t.0.clone()), NOV_16 + 20).unwrap();
-    assert_eq!(meter.portal.lock().unwrap().month.closed.get(KEY), Some(&1));
+    let meter = Meter::open_at(Some(t.0.clone()), NOV_16 + 20)
+        .unwrap()
+        .with_managed_predicate(|id| id.starts_with("p_"));
+    assert_eq!(meter.managed.lock().unwrap().month.closed.get(KEY), Some(&1));
     assert_eq!(std::fs::read(t.0.join("2026-11-14.json")).unwrap(), b"{secret-marker");
     // `sidewinder usage`'s month names the day, never its contents.
     let error = format!("{:#}", month_totals(&t.0, "2026-11-16").unwrap_err());
@@ -374,24 +377,24 @@ fn the_halves_on_different_days_skip_the_month_write_and_keep_it_dirty() {
     let meter = Meter::open_at(Some(t.0.clone()), NOV_16 - 10).unwrap();
     go(&meter, &ordinary, NOV_16 - 10).unwrap();
     go(&meter, &key, NOV_16 - 10).unwrap();
-    // The flush closes the 15th into both halves; while it holds the ordinary
-    // half, a portal request a day later rolls the portal half on again.
+    // The flush closes the 15th into both halves; while it holds the primary
+    // half, a managed request a day later rolls the managed half on again.
     meter
-        .flush_with(NOV_16 + 5, |portal| {
-            if !portal {
+        .flush_with(NOV_16 + 5, |managed| {
+            if !managed {
                 go(&meter, &key, NOV_16 + 86400).unwrap();
             }
         })
         .unwrap();
     assert!(!t.0.join("2026-11.month.json").exists());
-    assert!(meter.state.lock().unwrap().month.dirty && meter.portal.lock().unwrap().month.dirty);
+    assert!(meter.state.lock().unwrap().month.dirty && meter.managed.lock().unwrap().month.dirty);
     // The next flush, on the 17th, writes it (the 17th is today, not closed).
     meter.flush_at(NOV_16 + 86400 + 5).unwrap();
     assert_eq!(
         month_file(&t.0, "2026-11"),
         json!({"version": 1, "month": "2026-11", "before": "2026-11-17", "clients": {KEY: 1, "partner": 1}})
     );
-    assert!(!meter.state.lock().unwrap().month.dirty && !meter.portal.lock().unwrap().month.dirty);
+    assert!(!meter.state.lock().unwrap().month.dirty && !meter.managed.lock().unwrap().month.dirty);
 }
 
 #[test]
@@ -403,13 +406,13 @@ fn a_failed_month_write_keeps_it_dirty_and_the_next_flush_writes_it() {
     let path = t.0.join("2026-11.month.json");
     std::fs::create_dir(&path).unwrap();
     assert!(meter.flush_at(NOV_16 + 5).is_err());
-    assert!(meter.portal.lock().unwrap().month.dirty);
+    assert!(meter.managed.lock().unwrap().month.dirty);
     // The day files were written first, and stay written.
     assert_eq!(Daily::read(&t.0, "2026-11-15").unwrap().clients[KEY]["/v1/route"].admitted, 1);
     std::fs::remove_dir(&path).unwrap();
     meter.flush_at(NOV_16 + 65).unwrap();
     assert_eq!(month_file(&t.0, "2026-11")["clients"][KEY], 1);
-    assert!(!meter.portal.lock().unwrap().month.dirty);
+    assert!(!meter.managed.lock().unwrap().month.dirty);
     assert!(trusted(&t.0, "2026-11-16"));
 }
 

@@ -255,10 +255,10 @@ async fn problems_have_the_wire_words_and_statuses() {
             "There's no map there yet.",
         ),
         (
-            json!({"waypoints": [GRAND_ARSENAL, PARK_WEST], "mode": "car"}),
+            json!({"waypoints": [GRAND_ARSENAL, PARK_WEST], "mode": "boat"}),
             400,
             "bad_request",
-            "There's no car mode.",
+            "There's no boat mode.",
         ),
         (
             // No distance cap on routes (0.25.0): a far point is checked against the map.
@@ -622,7 +622,11 @@ async fn health_says_what_map_it_has() {
     );
     assert!(h.get("map").is_none() && h.get("profiles").is_none());
     assert!(h["maps"][0].get("stretches").is_none());
+    assert_eq!(h["maps"][0]["coverage"]["cell"], 0.1);
+    assert!(h["maps"][0]["coverage"].get("rows").is_none(), "coverage rows are opt-in");
     // Grand & Arsenal's cell is covered; Kansas City's isn't.
+    let (status, h) = call(Request::get("/v1/health?coverage=1").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
     let cov = &h["maps"][0]["coverage"];
     assert_eq!(cov["cell"], 0.1);
     let covered = |p: [f64; 2]| {
@@ -900,17 +904,7 @@ async fn waypoint_counts_and_coordinates_are_checked() {
 async fn unknown_settings_are_rejected() {
     for path in PATHS {
         for (field, value, message) in [
-            (
-                "mode",
-                json!("car"),
-                if path == "/v1/route" {
-                    "There's no car mode."
-                } else if path == "/v1/matrix" {
-                    "There's no car mode for matrix."
-                } else {
-                    "There's no car mode for detours."
-                },
-            ),
+            ("mode", json!("boat"), "There's no boat mode."),
             ("profile", json!("scenic"), "There's no profile called scenic for bikes."),
             ("preferences", json!({"hills": "flat"}), "hills is a number from 0.2 to 5."),
             ("preferences", json!({"hills": 1, "flat": 2}), "There's no preference called flat."),
@@ -918,6 +912,16 @@ async fn unknown_settings_are_rejected() {
             let mut body = valid_body(path);
             body[field] = value;
             problem(post(path, &body.to_string()).await, 400, "bad_request", message);
+        }
+        if path != "/v1/route" {
+            let mut body = valid_body(path);
+            body["mode"] = json!("car");
+            let msg = if path == "/v1/matrix" {
+                "There's no car mode for matrix."
+            } else {
+                "There's no car mode for detours."
+            };
+            problem(post(path, &body.to_string()).await, 400, "bad_request", msg);
         }
     }
 }
@@ -1460,7 +1464,12 @@ async fn detours_and_reach_use_one_map() {
 
 #[tokio::test]
 async fn health_lists_every_map() {
-    let (_, h) = call_on(two_maps(), Request::get("/v1/health").body(Body::empty()).unwrap()).await;
+    let (_, compact) = call_on(two_maps(), Request::get("/v1/health").body(Body::empty()).unwrap()).await;
+    for m in compact["maps"].as_array().unwrap() {
+        assert_eq!(m["coverage"]["cell"], CELL);
+        assert!(m["coverage"].get("rows").is_none());
+    }
+    let (_, h) = call_on(two_maps(), Request::get("/v1/health?coverage=1").body(Body::empty()).unwrap()).await;
     let maps = h["maps"].as_array().unwrap();
     assert_eq!(maps.iter().map(|m| m["region"].as_str().unwrap()).collect::<Vec<_>>(), ["west", "east"]);
     for m in maps {
@@ -1621,10 +1630,10 @@ async fn cached_health_matches_the_old_builder_with_and_without_rows() {
             .unwrap();
         let (status, mut actual) = call_on(app.clone(), request).await;
         assert_eq!(status, StatusCode::OK, "{query}");
-        let mut wanted = if matches!(query, "?coverage=0" | "?coverage=false") {
-            compact.clone()
-        } else {
+        let mut wanted = if matches!(query, "?coverage=1" | "?coverage=true") {
             expected.clone()
+        } else {
+            compact.clone()
         };
         for i in 0..oracle_maps.len() {
             let observed = actual["maps"][i]["resident"].take();
@@ -1668,6 +1677,7 @@ fn maps_without_startup_sections_still_serve_identical_answers() {
 
 /// Pin the complete public items independently of the prepared constants:
 /// exact array equality checks optional-field omission, order and duplicates.
+/// Elevation attribution is emitted only when the map carries elevation data.
 #[tokio::test]
 async fn map_endpoint_attribution_contract() {
     let osm = json!({
@@ -1680,7 +1690,19 @@ async fn map_endpoint_attribution_contract() {
         "url": "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM",
         "notice": "Elevation data produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. Elevation data produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90."
     });
-    for (endpoint, body, elevation) in [
+    let dem_meta = {
+        let mut m = graph().meta();
+        m["elevation"] = json!("Copernicus GLO-30");
+        Box::leak(serde_json::to_vec(&m).unwrap().into_boxed_slice())
+    };
+    let dem_graph: &'static Graph = Box::leak(Box::new(Graph {
+        meta: dem_meta,
+        car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
+        rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
+        ..*graph()
+    }));
+    let dem_app = Arc::new(App::new(dem_graph));
+    for (endpoint, body, uses_elevation) in [
         ("route", valid_body("/v1/route"), true),
         ("loop", json!({"from":[-90.2555,38.6075],"distance":2000}), true),
         (
@@ -1694,13 +1716,22 @@ async fn map_endpoint_attribution_contract() {
         ("matrix", valid_body("/v1/matrix"), false),
         ("isochrone", json!({"from": GRAND_ARSENAL, "bands": [300]}), false),
     ] {
-        let expected = if elevation { json!([osm, copernicus]) } else { json!([osm]) };
         for mode in ["bike", "walk"] {
             let mut body = body.clone();
             body["mode"] = json!(mode);
+            // Elevation-free fixture never claims Copernicus DEM attribution.
             let (status, answer) = post(&format!("/v1/{endpoint}"), &body.to_string()).await;
-            assert_eq!(status, StatusCode::OK, "{endpoint}/{mode}: {answer}");
-            assert_eq!(answer["attribution"], expected, "{endpoint}/{mode}");
+            assert_eq!(status, StatusCode::OK, "flat {endpoint}/{mode}: {answer}");
+            assert_eq!(answer["attribution"], json!([osm]), "flat {endpoint}/{mode}");
+            // Map built with elevation emits Copernicus DEM on elevation-bearing endpoints only.
+            let req = Request::post(format!("/v1/{endpoint}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, answer) = call_on(dem_app.clone(), req).await;
+            assert_eq!(status, StatusCode::OK, "dem {endpoint}/{mode}: {answer}");
+            let expected = if uses_elevation { json!([osm, copernicus]) } else { json!([osm]) };
+            assert_eq!(answer["attribution"], expected, "dem {endpoint}/{mode}");
         }
     }
 }

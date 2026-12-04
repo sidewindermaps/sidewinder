@@ -1,11 +1,10 @@
-//! On-demand customization (#87, milestone 6): the queue keeps one entry a
-//! key; a shutdown stops a customization and its file is never served; a
-//! new map drops the old one's files; the cache evicts the least recently
-//! used; the disk is never taken below what's kept free; prepare checks
-//! its fields and answers `own` for a key already made; and with every
-//! region off, nothing changes.
-use crate::hierarchy_tests::{town, write_pool};
+//! On-demand customization: the queue keeps one entry per key; a shutdown
+//! stops a customization and its file is never served; a new map drops the
+//! old one's files; the cache evicts the least recently used; the disk is
+//! never taken below what's kept free; prepare checks its fields and answers
+//! `own` for a key already made; and with every region off, nothing changes.
 use crate::support::at;
+use crate::town::{town, write_pool};
 use crate::*;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
@@ -48,7 +47,7 @@ fn served_with(dir: &Path, files: usize, keep_free: u64, per_hour: usize, keyed:
         keep_free,
         threads: 2,
         per_hour,
-        root: dir.to_path_buf(),
+        lock_file: None,
         memory_margin: 0,
         after_settled: customizer::AFTER_SETTLED,
     };
@@ -788,8 +787,7 @@ fn a_bound_counts_as_use() {
 
 /// A profile whose dials don't come back from JSON text bit for bit
 /// (primary at 5^(-1/16): 0.9043038487434387 reads back as ...388) is
-/// still its own file once made, not refused when read back (review
-/// second review of milestone 6).
+/// still its own file once made, not refused when read back.
 #[test]
 fn a_float_json_rounds_still_matches_its_file() {
     let dir = scratch("roundtrip");

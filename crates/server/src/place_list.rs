@@ -1,6 +1,5 @@
-//! A plain places file as a `PlaceSource` (docs/API.md, "A places file";
-//! design notes, section 3): a GeoJSON FeatureCollection of
-//! points, polygons and multipolygons that `serve --place-list` reads once,
+//! A plain places file as a `PlaceSource` (docs/API.md, "A places file"):
+//! a GeoJSON FeatureCollection of points, polygons and multipolygons that `serve --place-list` reads once,
 //! at start, into memory behind a grid. `passPlaces` and a pass-by point's
 //! `place` read it as they read the places index: the same rows, the same
 //! measure (`sidewinder_core::outline`), null where the file has nothing.

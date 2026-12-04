@@ -10,7 +10,7 @@ impl App {
         self.transit_board_for::<false>(at, time, radius)
     }
 
-    pub(super) fn transit_board_for<const PORTAL: bool>(&self, at: [f64; 2], time: Option<&str>, radius: f64) -> Result<Value, Problem> {
+    pub(super) fn transit_board_for<const PUBLIC: bool>(&self, at: [f64; 2], time: Option<&str>, radius: f64) -> Result<Value, Problem> {
         let map = self
             .maps
             .iter()
@@ -30,10 +30,10 @@ impl App {
         let ids: Vec<u32> = stops
             .iter()
             .map(|s| s.0)
-            .filter(|&s| !PORTAL || tt.stop_routes(s).iter().any(|&[r, _]| tr.portal_routes[r as usize]))
+            .filter(|&s| !PUBLIC || tt.stop_routes(s).iter().any(|&[r, _]| tr.public_routes[r as usize]))
             .collect();
-        let lines = if PORTAL {
-            plan::board_filtered(tt, &ids, when - tt.t0, 2, |r| tr.portal_routes[r as usize])
+        let lines = if PUBLIC {
+            plan::board_filtered(tt, &ids, when - tt.t0, 2, |r| tr.public_routes[r as usize])
         } else {
             plan::board(tt, &ids, when - tt.t0, 2)
         };
@@ -41,13 +41,13 @@ impl App {
         let is_train = |s: u32| {
             tt.stop_routes(s)
                 .iter()
-                .any(|&[r, _]| (!PORTAL || tr.portal_routes[r as usize]) && bikes::shown(tt.line_of(r).mode) == "train")
+                .any(|&[r, _]| (!PUBLIC || tr.public_routes[r as usize]) && bikes::shown(tt.line_of(r).mode) == "train")
         };
         let named = ids.iter().copied().find(|&s| is_train(s)).or(ids.first().copied());
         let name = named.map_or(String::new(), |s| {
             let stop = &tt.stops[s as usize];
             // A shared station's label may itself have come from a held feed.
-            let name = if PORTAL { stop.name } else { tt.stations[stop.station as usize].name };
+            let name = if PUBLIC { stop.name } else { tt.stations[stop.station as usize].name };
             tt.str(name).to_string()
         });
         let tz = named.map_or(chrono_tz::UTC, |s| tr.zone(s));
@@ -102,9 +102,9 @@ impl App {
         self.transit_sources_for::<false>()
     }
 
-    pub(super) fn transit_sources_for<const PORTAL: bool>(&self) -> Value {
+    pub(super) fn transit_sources_for<const PUBLIC: bool>(&self) -> Value {
         json!({"regions": self.maps.iter().filter_map(|m| m.transit.as_ref().map(|t| {
-            let mut v = t.sources::<PORTAL>();
+            let mut v = t.sources::<PUBLIC>();
             v["region"] = json!(m.region());
             v
         })).collect::<Vec<_>>()})
@@ -121,7 +121,7 @@ pub struct LastDepartureBody {
 }
 
 impl App {
-    pub(super) fn last_departure<const PORTAL: bool>(&self, body: &LastDepartureBody, control: &SearchControl) -> Result<Value, Problem> {
+    pub(super) fn last_departure<const PUBLIC: bool>(&self, body: &LastDepartureBody, control: &SearchControl) -> Result<Value, Problem> {
         let started = Instant::now();
         let a = point(&body.from)?;
         let b = point(&body.to)?;
@@ -135,7 +135,7 @@ impl App {
             .find(|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds(a) || t.holds(b)))
             .ok_or_else(no_transit)?;
         let tr = map.transit.as_ref().unwrap();
-        let allowed = |route: u32| !PORTAL || tr.portal_routes[route as usize];
+        let allowed = |route: u32| !PUBLIC || tr.public_routes[route as usize];
         let p = self.builtin("walk", "direct");
         let m = crate::avoid::Avoid::default().resolve(map, &p).metric;
         let mut access = self.transit_ends(map, tr, &m, a, true, ACCESS_WIDE_S, 5.0 / 3.6, 5.0 / 3.6, BUFFER_FOOT_S, control)?;
@@ -149,11 +149,16 @@ impl App {
                 json!({"status":"unknown", "reason":"no_accessible_served_stops", "serviceDay":body.service_day, "attribution":[], "meta": self.meta(started, None, &[map])}),
             );
         };
-        let mut r = tr.raptors.lock().unwrap().pop().unwrap_or_else(|| Raptor::new(&tr.tt, plan::MAX_RIDES + 1));
+        let mut r = tr
+            .raptors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Raptor::new(&tr.tt, plan::MAX_RIDES + 1));
         let mut answer = sidewinder_transit::last::assess(&tr.tt, &mut r, &access.stops, &egress.stops, date, zone, allowed, || {
             control.request_result().is_err()
         });
-        tr.raptors.lock().unwrap().push(r);
+        tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).push(r);
         answer.value["attribution"] = json!(attribution(&tr.tt, &answer.feeds));
         answer.value["meta"] = self.meta(started, None, &[map]);
         Ok(answer.value)

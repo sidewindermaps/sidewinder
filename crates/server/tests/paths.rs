@@ -1,10 +1,7 @@
 //! The engine's public paths are the endpoints its server mounts, as each
 //! declares itself (`sidewinder_server::paths::public`), here with transit
-//! on. These tests check that the router answers each one and that the
-//! engine's API doc (engine/docs/API.md, the export's docs/API.md) names
-//! each one. The cloud's server mounts places' and
-//! geocode's beside them: downstream path tests check the
-//! whole list against Caddy's `@api` line and API.md.
+//! on. These tests check that the router answers each one and that `docs/API.md`
+//! names each one.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

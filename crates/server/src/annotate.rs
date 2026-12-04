@@ -67,7 +67,12 @@ impl App {
             return Err(off_map());
         }
         let m = map.metric(&p);
-        let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(map.g));
+        let mut search = map
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(map.g));
         let matched = matching::match_line(map.g, &m, &map.snapper, &points, control, Some(&mut search));
         map.return_search(search);
         control.request_result().map_err(stopped)?;
@@ -291,7 +296,7 @@ pub(super) async fn handler(
 ) -> Response {
     let body: AnnotateBody = match crate::read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let street = body.street().clone();
     let what = street::log_line("annotate", &street, body.line.len());

@@ -1,8 +1,8 @@
-//! The street choice (#138, design notes): mode, profile,
+//! The street choice: mode, profile, preferences and modifiers across endpoints.
 //! preferences and modifiers on every endpoint that plans on streets; every
 //! request read strictly; every answer with its `meta` and its `profile`.
-use crate::hierarchy_tests::{town, write_pool};
 use crate::support::at;
+use crate::town::{town, write_pool};
 use crate::*;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
@@ -155,7 +155,6 @@ async fn refusals_speak_a_riders_words() {
         ),
         ("route", json!({"waypoints": [A, B], "profile": "foot"}), "Send mode: \"walk\"."),
         ("route", json!({"waypoints": [A, B], "mode": "foot"}), "There's no foot mode."),
-        ("route", json!({"waypoints": [A, B], "mode": "car"}), "There's no car mode."),
         ("loop", json!({"from": A, "distance": 2000, "mode": "car"}), "There's no car mode for loop."),
         (
             "route",
@@ -244,6 +243,8 @@ async fn refusals_speak_a_riders_words() {
         assert_eq!(status, 400, "{body}: {a}");
         assert!(a["message"].as_str().unwrap().contains(message), "{body}: {a}");
     }
+    // Keyless local servers allow car routing out of the box.
+    assert_eq!(call(&app, "/v1/route", json!({"waypoints": [A, B], "mode": "car"})).await.0, 200);
     // A modifier for the other mode is fine when false.
     let walk = json!({"waypoints": [A, B], "mode": "walk", "modifiers": {"newRider": false, "cargo": false, "stepFree": true}});
     assert_eq!(call(&app, "/v1/route", walk).await.0, 200);
@@ -267,7 +268,13 @@ async fn health_lists_the_modes() {
         [json!("parks"), json!("vibrant"), json!("lively")]
     );
     assert_eq!(h["modes"]["bike"]["renamed"], json!({"lively": "vibrant"}));
-    assert!(h["modes"].get("car").is_none(), "no tier offers driving here, so health lists no car");
+    assert!(h["modes"].get("car").is_some(), "keyless local server drives on a map with car ways");
+    let keyed = Arc::new(App::new(tower_grove()).with_keys(vec!["k".into()]));
+    let (_, kh) = get(&keyed, "/v1/health").await;
+    assert!(
+        kh["modes"].get("car").is_none(),
+        "keyed server without a driving plan omits car from public health"
+    );
     let takes = &h["modes"]["bike"]["takes"];
     assert_eq!(takes["blank"].as_array().unwrap().len(), 19);
     assert_eq!(takes["safer"].as_array().unwrap().len(), 19);
