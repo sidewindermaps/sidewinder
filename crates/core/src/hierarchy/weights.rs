@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A weights file: `up`, `down` (u16 an arc, in the hierarchy's arc order)
-/// and a meta JSON, as named sections (`sections.rs`).
-pub const MAGIC: &[u8; 8] = b"BYWAYW01";
+/// A weights file: `up`, `down` (u16 an arc, in the hierarchy's arc order),
+/// `graph_id` (16 bytes), and a meta JSON, as named sections (`sections.rs`).
+pub const MAGIC: &[u8; 8] = b"SWWGHT04";
 /// Bump when a section changes shape or the encoding changes.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 4;
 
 /// The code for no way at all.
 pub const NO_WAY: u16 = 0xFFFF;
@@ -168,9 +168,9 @@ pub struct Profile {
 
 impl Profile {
     /// `p`'s lower-bound profile on `g`, called `name`.
-    pub fn of(g: &Graph, name: &str, p: &Params) -> Profile {
+    pub fn of(_g: &Graph, name: &str, p: &Params) -> Profile {
         let params = Params {
-            // Search settings, not weights (as `landmarks`' key has them).
+            // Search settings, not weights.
             long_leg_m: 25_000.0,
             long_leg_weight: 1.0,
             tile_leg_weight: 1.0,
@@ -185,7 +185,7 @@ impl Profile {
         Profile {
             name: name.to_string(),
             least_turn: !params.foot && !car && params.nonnegative_turns(),
-            opened: g.rider_ends && !car,
+            opened: !car,
             params,
         }
     }
@@ -222,11 +222,16 @@ pub fn path_for(hierarchy: &Path, profile: &Profile) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// What a weights file is checked against when it's read: the map (its
-/// build, weights version, areas and facility facts, as landmarks are) and
-/// the hierarchy's id.
+/// What a weights file is checked against when it's read: the map's
+/// canonical `graph_id`, weights version, areas digest, and the hierarchy id.
 pub fn stamp_of(g: &Graph, hierarchy_id: &str) -> Value {
-    json!({"map": crate::landmarks::stamp_of(g), "hierarchy": hierarchy_id})
+    let area_hash = crate::sha256::hex(&crate::sha256::digest(g.edge_area)[..16]);
+    json!({
+        "graph_id": g.graph_id_hex(),
+        "weights_version": crate::cost::WEIGHTS_VERSION,
+        "areas_hash": area_hash,
+        "hierarchy": hierarchy_id,
+    })
 }
 
 /// A profile customized: its weights as stored, and what it took.
@@ -289,7 +294,8 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
     tmp.push(".partial");
     let tmp = PathBuf::from(tmp);
     let _ = std::fs::remove_file(&tmp);
-    let mut w = crate::sections::Writer::new(&tmp, MAGIC, 3)?;
+    let mut w = crate::sections::Writer::new(&tmp, MAGIC, 4)?;
+    w.write("graph_id", &g.graph_id)?;
     w.write("up", bytemuck::cast_slice(&c.up))?;
     w.write("down", bytemuck::cast_slice(&c.down))?;
     w.write("meta", &meta)?;
@@ -311,6 +317,12 @@ pub struct Loaded {
 /// weights is never used as a looser bound: a stale one can overestimate.
 pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, arcs: usize) -> Result<Loaded> {
     let secs = MappedSections::open(path, MAGIC)?;
+    let graph_id = secs.get("graph_id").context("no graph_id")?;
+    ensure!(
+        graph_id == g.graph_id,
+        "{} was customized for another map or hierarchy (graph_id mismatch); run `sidewinder hierarchy --customize` again",
+        path.display()
+    );
     let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
     if meta["format"] != FORMAT {
         bail!("{} is weights format {}, not {FORMAT}", path.display(), meta["format"]);

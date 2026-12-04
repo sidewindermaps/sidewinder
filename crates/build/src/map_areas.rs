@@ -465,14 +465,11 @@ pub struct Areas {
 }
 
 // ---------------------------------------------------------------- places
-/// The "areas places" file: what the map's areas need from the region's
-/// places (#128), made on the server from each places snapshot
-/// (`sidewinder areas-places`) and fetched by the builder.
-pub const PLACES_AREAS_MAGIC: &[u8; 8] = b"SWAREAP1";
-pub const PLACES_AREAS_FORMAT: u64 = 1;
-/// The vibrant places' section, and their count in the meta: the name they
-/// were stored under before #150, kept so older readers read the file.
-pub const PLACES_AREAS_VIBRANT: &str = "lively";
+/// The "areas places" file: what the map's areas need from a places snapshot.
+pub const PLACES_AREAS_MAGIC: &[u8; 8] = b"SWPLAC04";
+pub const PLACES_AREAS_FORMAT: u64 = 4;
+/// The vibrant places section and meta count key.
+pub const PLACES_AREAS_VIBRANT: &str = "vibrant";
 
 /// Sights worth a detour, and the independent places worth a look of the
 /// vibrant kinds, with what they came from.
@@ -492,10 +489,6 @@ impl PlacesAreas {
         }
         meta["format"] = PLACES_AREAS_FORMAT.into();
         meta["sights"] = self.sights.len().into();
-        // The vibrant places' section and count keep their stored name,
-        // `lively` (#150), as `cost::Params`' keys do: 1.1.2 reads only that
-        // name and drops a file without it, sights and all, so a rollback
-        // would lose them from every map built until the next places build.
         meta[PLACES_AREAS_VIBRANT] = self.vibrant.len().into();
         let meta = serde_json::to_vec(&meta)?;
         sidewinder_core::sections::write(
@@ -511,22 +504,28 @@ impl PlacesAreas {
 
     /// The file, checked: its format, its counts, and every point on Earth.
     pub fn read(path: &Path) -> Result<PlacesAreas> {
-        let secs = sidewinder_core::sections::read(path, PLACES_AREAS_MAGIC)?;
+        let secs = sidewinder_core::sections::MappedSections::open(path, PLACES_AREAS_MAGIC)?;
         let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta")?).context("its meta")?;
         if meta["format"].as_u64() != Some(PLACES_AREAS_FORMAT) {
             bail!("{}: format {} (this build reads {PLACES_AREAS_FORMAT})", path.display(), meta["format"]);
         }
-        // Written as `lively` (PLACES_AREAS_VIBRANT); `vibrant` read too, for
-        // the files a 1.2.0 build before the review wrote.
-        let vibrant = secs.get("lively").or_else(|| secs.get("vibrant")).context("no vibrant places")?;
+        let vibrant = secs.get(PLACES_AREAS_VIBRANT).context("no vibrant places")?;
         let sights = secs.get("sights").context("no sights")?;
         if sights.len() % std::mem::size_of::<Sight>() != 0 || vibrant.len() % std::mem::size_of::<[i32; 2]>() != 0 {
             bail!("{}: truncated sections", path.display());
         }
         let misaligned = |e| anyhow::anyhow!("{}: misaligned section ({e:?})", path.display());
-        let sights: Vec<Sight> = bytemuck::try_cast_slice(sights).map_err(misaligned)?.to_vec();
-        let vibrant: Vec<[i32; 2]> = bytemuck::try_cast_slice(vibrant).map_err(misaligned)?.to_vec();
-        let vibrant_n = meta.get("lively").or_else(|| meta.get("vibrant")).and_then(Value::as_u64);
+        let sights: Vec<Sight> = if sights.is_empty() {
+            Vec::new()
+        } else {
+            bytemuck::try_cast_slice(sights).map_err(misaligned)?.to_vec()
+        };
+        let vibrant: Vec<[i32; 2]> = if vibrant.is_empty() {
+            Vec::new()
+        } else {
+            bytemuck::try_cast_slice(vibrant).map_err(misaligned)?.to_vec()
+        };
+        let vibrant_n = meta.get(PLACES_AREAS_VIBRANT).and_then(Value::as_u64);
         if meta["sights"].as_u64() != Some(sights.len() as u64) || vibrant_n != Some(vibrant.len() as u64) {
             bail!("{}: counts differ from its meta", path.display());
         }
@@ -1420,7 +1419,7 @@ mod tests {
 
     /// Eight OSM cafés on one block (vibrant by the extract), and the places
     /// file's five independent places on another.
-    fn osm_and_places(dir: &Path) -> (PathBuf, PlacesAreas) {
+    fn osm_and_places(dir: &Path) -> (std::path::PathBuf, PlacesAreas) {
         let path = dir.join("areas.geojsonseq");
         let lines: String = (0..8)
             .map(|k| {
@@ -1598,17 +1597,15 @@ mod tests {
         places.write(&path).unwrap();
         let back = PlacesAreas::read(&path).unwrap();
         assert_eq!((back.sights, back.vibrant.clone()), (places.sights.clone(), places.vibrant.clone()));
-        // What 1.1.2's reader looks for (#150): format 1, sections `sights`
-        // and `lively`, and the meta's `sights` and `lively` counting them.
-        let secs = sidewinder_core::sections::read(&path, PLACES_AREAS_MAGIC).unwrap();
-        let meta: serde_json::Value = serde_json::from_slice(secs["meta"]).unwrap();
-        assert_eq!(secs["lively"].len(), places.vibrant.len() * 8);
-        assert_eq!(secs["sights"].len(), places.sights.len() * std::mem::size_of::<Sight>());
+        let secs = sidewinder_core::sections::MappedSections::open(&path, PLACES_AREAS_MAGIC).unwrap();
+        let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").unwrap()).unwrap();
+        assert_eq!(secs.get("vibrant").unwrap().len(), places.vibrant.len() * 8);
+        assert_eq!(secs.get("sights").unwrap().len(), places.sights.len() * std::mem::size_of::<Sight>());
         assert_eq!(
-            (meta["format"].as_u64(), meta["sights"].as_u64(), meta["lively"].as_u64()),
-            (Some(1), Some(places.sights.len() as u64), Some(places.vibrant.len() as u64))
+            (meta["format"].as_u64(), meta["sights"].as_u64(), meta["vibrant"].as_u64()),
+            (Some(PLACES_AREAS_FORMAT), Some(places.sights.len() as u64), Some(places.vibrant.len() as u64))
         );
-        assert!(!secs.contains_key("vibrant") && meta.get("vibrant").is_none());
+        assert!(secs.get("lively").is_none() && meta.get("lively").is_none());
         assert_eq!(
             (back.meta["region"].as_str(), back.meta["format"].as_u64()),
             (Some("test"), Some(PLACES_AREAS_FORMAT))
@@ -1621,7 +1618,7 @@ mod tests {
         };
         refused("truncated", &bytes[..bytes.len() - 5]);
         refused("empty", b"");
-        refused("other magic", &[b"BYWAYA01".as_slice(), &bytes[8..]].concat());
+        refused("other magic", &[b"SWAREA04".as_slice(), &bytes[8..]].concat());
         refused("garbage", &[7u8; 300]);
         // Another format, or counts that disagree with the sections.
         let rewrite = |name: &str, meta: serde_json::Value| {
@@ -1640,21 +1637,10 @@ mod tests {
             assert!(PlacesAreas::read(&p).is_err(), "{name}");
         };
         rewrite("format 2", serde_json::json!({"format": 2, "sights": 3, "vibrant": places.vibrant.len()}));
-        rewrite("counts", serde_json::json!({"format": 1, "sights": 2, "vibrant": places.vibrant.len()}));
-        // A file named `vibrant` (an unreleased 1.2.0 build wrote them) reads too.
-        let old = dir.join("old.areas-places");
-        let m = serde_json::to_vec(&serde_json::json!({"format": 1, "sights": 3, "vibrant": places.vibrant.len()})).unwrap();
-        sidewinder_core::sections::write(
-            &old,
-            PLACES_AREAS_MAGIC,
-            &[
-                ("meta", &m),
-                ("sights", bytemuck::cast_slice(&places.sights)),
-                ("vibrant", bytemuck::cast_slice(&places.vibrant)),
-            ],
-        )
-        .unwrap();
-        assert_eq!(PlacesAreas::read(&old).unwrap().vibrant, places.vibrant);
+        rewrite(
+            "counts",
+            serde_json::json!({"format": PLACES_AREAS_FORMAT, "sights": 2, "vibrant": places.vibrant.len()}),
+        );
         assert!(PlacesAreas::read(&dir.join("missing")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

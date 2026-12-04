@@ -1,7 +1,7 @@
 use crate::support::{Network, at, close, plain};
 use sidewinder_core::cost::Metric;
 use sidewinder_core::graph::Graph;
-use sidewinder_core::landmarks;
+use sidewinder_core::hierarchy::Pool;
 use sidewinder_core::search::{Search, Snap};
 use std::collections::{HashMap, HashSet};
 
@@ -9,7 +9,7 @@ fn install(g: &mut Graph, bans: &[Vec<u32>]) {
     let ex = sidewinder_core::via_bans::expand(bans, g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
     let mut flags = g.node_flags.to_vec();
     for v in ex.junctions {
-        flags[v as usize] |= sidewinder_core::kinds::N_VIA_BAN;
+        flags[v as usize] |= u32::from(sidewinder_core::kinds::N_VIA_BAN);
     }
     g.node_flags = flags.leak();
     g.via_states = ex.states.leak();
@@ -83,20 +83,21 @@ fn overlapping_sequences_match_a_literal_history_search() {
     let mut g = n.build();
     let bans = vec![vec![0, 2, 4, 6], vec![2, 4, 8], vec![9, 5, 3], vec![6, 12, 10, 2]];
     install(&mut g, &bans);
-    let path = std::env::temp_dir().join(format!("sidewinder-via-oracle-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new(&path, 1).unwrap();
-    builder.add(&g, &Metric::cached(&g, plain()), 4).unwrap();
-    builder.finish().unwrap();
-    let landmarks = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
+    let dir = std::env::temp_dir().join(format!("sidewinder-via-oracle-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool_params(&g, &dir, &[("plain", &plain())]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     for mode in 0..4 {
         let m = if mode % 2 == 0 {
             Metric::cached(&g, plain())
         } else {
             Metric::lazy(&g, plain())
         };
-        let m = if mode >= 2 { m.with_landmarks(&landmarks) } else { m };
-        assert_eq!(m.alt.is_some(), mode >= 2);
+        let m = if mode >= 2 {
+            m.with_potential(pool.potential_for(&g, &plain()))
+        } else {
+            m
+        };
+        assert_eq!(m.potential.is_some(), mode >= 2);
         let mut search = Search::new(&g);
         for source in 0..g.n_edges() as u32 {
             for target in 0..g.n_edges() as u32 {
@@ -121,10 +122,8 @@ fn overlapping_sequences_match_a_literal_history_search() {
 }
 
 #[test]
-fn clipped_turn_bounds_include_via_history_and_allow_walks_to_ignore_it() {
+fn hierarchy_bounds_include_via_history_and_allow_walks_to_ignore_it() {
     use sidewinder_core::cost::Params;
-    use sidewinder_core::landmark_tiles::{Catalog, Table};
-    use std::sync::Arc;
     let mut n = Network::new(&[[0, 0], [1000, 0], [2000, 0], [3000, 0], [4000, 0], [2000, 2000]]);
     for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 4), (3, 5), (5, 1), (4, 5)] {
         n.edge(a, b);
@@ -132,30 +131,28 @@ fn clipped_turn_bounds_include_via_history_and_allow_walks_to_ignore_it() {
     let mut g = n.build();
     let bans = vec![vec![0, 2, 4, 6], vec![2, 4, 8], vec![9, 5, 3]];
     install(&mut g, &bans);
-    for (ceiling, boxed) in [(20.0, false), (200.0, false), (20.0, true), (200.0, true)] {
-        let members: Vec<u32> = if boxed { vec![0, 1, 3, 4] } else { (0..g.n_nodes() as u32).collect() };
-        let build = |metric: &Metric| {
-            let table = Table::with_landmarks(&g, metric, ceiling, vec![0, 3, 5], &members);
-            Some((Arc::new(Catalog::single(metric.p.clone(), table)), 1.0))
-        };
-        let mut m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
-        m.tiles = build(&m);
-        for source in 0..g.n_edges() as u32 {
-            for target in 0..g.n_edges() as u32 {
-                let (src, dst) = (at(&g, source, 0.2), at(&g, target, 0.8));
-                let expected = reference(&g, &m, &bans, &src, &dst);
-                let f = Search::new(&g).route(&g, &m, &src, &dst);
-                assert_eq!(f.is_some(), expected.is_finite());
-                if let Some(f) = f {
-                    close(f64::from(f.weight), expected, "turn potential with via history");
-                }
+    let dir = std::env::temp_dir().join(format!("sidewinder-via-potentials-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &["safer", "walk-chill"]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let safer = Params::builtin("safer", None).unwrap();
+    let m = Metric::cached(&g, safer.clone()).with_potential(pool.potential_for(&g, &safer));
+    assert!(m.potential.is_some());
+    for source in 0..g.n_edges() as u32 {
+        for target in 0..g.n_edges() as u32 {
+            let (src, dst) = (at(&g, source, 0.2), at(&g, target, 0.8));
+            let expected = reference(&g, &m, &bans, &src, &dst);
+            let f = Search::new(&g).route(&g, &m, &src, &dst);
+            assert_eq!(f.is_some(), expected.is_finite());
+            if let Some(f) = f {
+                close(f64::from(f.weight), expected, "potential with via history");
             }
         }
-        let mut walking = Metric::cached(&g, Params::builtin("walk-chill", None).unwrap());
-        walking.tiles = build(&walking);
-        let (src, dst) = (at(&g, 0, 0.2), at(&g, 3, 0.8));
-        crate::compare(&g, &walking, &src, &dst, &mut Search::new(&g));
     }
+    let walk = Params::builtin("walk-chill", None).unwrap();
+    let walking = Metric::cached(&g, walk.clone()).with_potential(pool.potential_for(&g, &walk));
+    assert!(walking.potential.is_some());
+    let (src, dst) = (at(&g, 0, 0.2), at(&g, 3, 0.8));
+    crate::compare(&g, &walking, &src, &dst, &mut Search::new(&g));
 }
 
 /// A reach search with banned sequences pauses with final answers, every

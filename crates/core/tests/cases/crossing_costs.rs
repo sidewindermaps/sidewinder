@@ -4,15 +4,15 @@ use sidewinder_core::graph::Graph;
 use sidewinder_core::kinds::{BUSY, MODERATE, N_SIGNALS, RoadClass};
 
 #[test]
-fn landmarks_keep_old_weights_after_crossing_tuning() {
+fn weights_keep_old_bounds_after_crossing_tuning() {
     use crate::support::{at, close, reference};
-    use sidewinder_core::{landmarks, search::Search};
+    use sidewinder_core::{cost, hierarchy::Pool, search::Search};
     let mut g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], false, None);
     let mut ways = g.ways.to_vec();
     ways[0].level = MODERATE;
     g.ways = Box::leak(ways.into_boxed_slice());
     let p = Params::builtin("safer", None).unwrap();
-    let old = Params {
+    let old_no_crossings = Params {
         moderate_factor: 1.0,
         bike_crossings: false,
         crossing_signal_radius: 0.0,
@@ -23,37 +23,32 @@ fn landmarks_keep_old_weights_after_crossing_tuning() {
         distance_influence: 120.0,
         ..p.clone()
     };
-    let path = std::env::temp_dir().join(format!("sidewinder-crossing-costs-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new(&path, 1).unwrap();
-    builder.add(&g, &Metric::cached(&g, old.clone()), 4).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
-    assert!(landmarks::pick(&sets, &p).is_some());
-    assert_eq!(landmarks::fit(&sets, &p), "weaker", "an older model's set is a looser bound");
-    assert_eq!(landmarks::fit(&sets, &old), "own");
-    for change in [
-        Params {
-            moderate_factor: 1.1,
-            ..p.clone()
-        },
-        Params { busy_factor: 0.5, ..p.clone() },
-        Params {
-            distance_influence: 100.0,
-            ..p.clone()
-        },
-        Params { cross_busy: -1.0, ..p.clone() },
-    ] {
-        assert!(landmarks::pick(&sets, &change).is_none(), "a bound cannot survive a lower cost");
-    }
+    assert_eq!(cost::lowering(&old_no_crossings, &p, false), Some(1.0));
+    let old = Params {
+        moderate_factor: 1.0,
+        right: 15.0,
+        left: 15.0,
+        enter_busy: 0.0,
+        cross_busy: 40.0,
+        distance_influence: 120.0,
+        ..p.clone()
+    };
+    let dir = std::env::temp_dir().join(format!("sidewinder-crossing-costs-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool_params(&g, &dir, &[("old", &old)]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(cost::lowering(&old, &p, true), Some(1.0));
+    assert_eq!(cost::lowering(&old, &old, true), Some(1.0));
+    assert!(pool.potential_for(&g, &p).is_some());
+    assert!(pool.potential_for(&g, &Params { cross_busy: -1.0, ..p.clone() }).is_none());
     let plain = Metric::cached(&g, p.clone());
-    let accelerated = Metric::cached(&g, p).with_landmarks(&sets);
+    let accelerated = Metric::cached(&g, p.clone()).with_potential(pool.potential_for(&g, &p));
+    assert!(accelerated.potential.is_some());
     for a in 0..g.n_edges() as u32 {
         for b in 0..g.n_edges() as u32 {
             let (src, dst) = (at(&g, a, 0.3), at(&g, b, 0.7));
             let expected = reference(&g, &plain, &src, &dst).unwrap();
             let got = Search::new(&g).route(&g, &accelerated, &src, &dst).unwrap();
-            close(got.weight as f64, expected, "old landmarks, new crossings");
+            close(got.weight as f64, expected, "old weights, new crossings");
         }
     }
 }
@@ -293,9 +288,9 @@ fn walking_way_signals_apply_only_to_the_traversed_movement() {
         for source in ["none", "node", "in", "out", "arm", "near"] {
             let mut g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], true, (source == "near").then_some(20.0));
             let mut flags = g.node_flags.to_vec();
-            flags[1] |= N_CROSSING;
+            flags[1] |= u32::from(N_CROSSING);
             if source == "node" {
-                flags[1] |= N_SIGNALS;
+                flags[1] |= u32::from(N_SIGNALS);
             }
             g.node_flags = Box::leak(flags.into_boxed_slice());
             let mut ways = g.ways.to_vec();
@@ -350,28 +345,23 @@ fn walking_way_signals_apply_only_to_the_traversed_movement() {
 }
 
 #[test]
-fn continental_walking_landmarks_omit_crossing_costs() {
+fn walking_potentials_bound_signalled_crossings() {
     use crate::support::{at, close, reference};
-    use sidewinder_core::{graph::W2_CROSSING_SIGNALS, kinds::N_CROSSING, landmarks};
+    use sidewinder_core::{graph::W2_CROSSING_SIGNALS, hierarchy::Pool, kinds::N_CROSSING};
     for model in ["walk-chill", "walk-direct", "walk-explore"] {
         let mut g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], true, None);
         let mut flags = g.node_flags.to_vec();
-        flags[1] |= N_CROSSING;
+        flags[1] |= u32::from(N_CROSSING);
         g.node_flags = Box::leak(flags.into_boxed_slice());
-        let p = Params::builtin(model, None).unwrap();
-        let path = std::env::temp_dir().join(format!("sidewinder-walk-landmarks-{}-{model}.alt", std::process::id()));
-        let mut builder = landmarks::Builder::new_l03(&path, 1, landmarks::stamp_of(&g)).unwrap();
-        builder.add(&g, &Metric::cached(&g, p.clone()), 4).unwrap();
-        builder.finish().unwrap();
-        // Same stretch weights, cheaper crossing: continental tables are
-        // still bounds because their builder never included that turn.
         let mut ways = g.ways.to_vec();
         ways[1].flags2 |= W2_CROSSING_SIGNALS;
         g.ways = Box::leak(ways.into_boxed_slice());
-        let sets = landmarks::load(&path, &g).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let m = Metric::cached(&g, p).with_landmarks(&sets);
-        assert!(m.alt.is_some());
+        let p = Params::builtin(model, None).unwrap();
+        let dir = std::env::temp_dir().join(format!("sidewinder-walk-potentials-{}-{model}", std::process::id()));
+        let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &[model]), &g).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let m = Metric::cached(&g, p.clone()).with_potential(pool.potential_for(&g, &p));
+        assert!(m.potential.is_some());
         assert_eq!(m.turn(0, 2), 0.0);
         let (src, dst) = (at(&g, 0, 0.3), at(&g, 1, 0.7));
         let got = sidewinder_core::search::Search::new(&g).route(&g, &m, &src, &dst).unwrap();

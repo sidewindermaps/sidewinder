@@ -9,7 +9,6 @@ use axum::extract::State;
 use serde::Deserialize;
 use sidewinder_core::graph;
 use sidewinder_core::hierarchy::Pool;
-use sidewinder_core::landmarks;
 use sidewinder_core::preferences::{self, Preferences};
 
 /// Custom profiles' metrics kept per map. A lazy metric is its parameters
@@ -74,7 +73,7 @@ impl Map {
         let key = serde_json::to_string(p).unwrap_or_default();
         let mut lru = self.custom.lock().unwrap();
         let m = lru.get_or_make(key, || {
-            let mut m = self.bounded_by_any(Metric::lazy(self.g, p.clone())).with_potential(self.potential_for(p));
+            let mut m = Metric::lazy(self.g, p.clone()).with_potential(self.potential_for(p));
             m.side_source = self.side_source.clone();
             Arc::new(m)
         });
@@ -84,14 +83,6 @@ impl Map {
         if let (Some(cache), Some(e)) = (&self.cache, &m.potential) {
             cache.touch(&e.potentials);
         }
-        m
-    }
-
-    /// The landmarks and tiles that bound a custom profile best, divided by
-    /// its λ against each (`preferences::pick_set`, `pick_tiles`).
-    pub(super) fn bounded_by_any(&self, mut m: Metric<'static>) -> Metric<'static> {
-        m.tiles = preferences::pick_tiles(&self.tiles, &m.p);
-        m.alt = preferences::pick_set(&self.landmarks, &m.p);
         m
     }
 
@@ -136,18 +127,7 @@ impl Map {
                 "preparing"
             };
         }
-        if !p.custom {
-            if m.tiles.is_some() {
-                return "own";
-            }
-            return match landmarks::fit(&self.landmarks, &m.p) {
-                "own" => "own",
-                "weaker" => "shared",
-                _ => "none",
-            };
-        }
-        let best = m.tiles.iter().map(|t| t.1).chain(m.alt.iter().map(|a| a.1)).fold(f32::INFINITY, f32::min);
-        if best <= POTENTIAL_LAMBDA_MAX { "shared" } else { "preparing" }
+        if !p.custom { "none" } else { "preparing" }
     }
 }
 

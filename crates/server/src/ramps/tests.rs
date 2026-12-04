@@ -4,7 +4,6 @@ use crate::*;
 use sidewinder_core::graph;
 use sidewinder_core::kinds as tags;
 use sidewinder_core::kinds::{BUSY, N_CROSSING, RoadClass};
-use sidewinder_core::landmarks;
 use sidewinder_core::search::SearchControl;
 
 fn network(marked: bool, direction: u8, own_ref: bool) -> Graph {
@@ -157,10 +156,7 @@ fn ramp_crossings_audit() {
     index.ramp_crossings(g, &[[-90.3, 38.6], [-90.29, 38.6]], &[]);
     let ramp_build_ms = t.elapsed().as_secs_f64() * 1000.0;
     let ramp_stats = index.ramp_grid_stats();
-    let mut map = Map::indexed(g, index).with_region(path.file_stem().unwrap().to_str().unwrap());
-    if let Ok(loaded) = landmarks::load_all(&landmarks::path_for(&path), g) {
-        map = map.with_landmarks(loaded.sets).with_tiles(loaded.tiles);
-    }
+    let map = Map::indexed(g, index).with_region(path.file_stem().unwrap().to_str().unwrap());
     let app = App::of(map);
     let map = &app.maps[0];
     // Independent price audit: quiet every motorway arm without removing
@@ -171,7 +167,10 @@ fn ramp_crossings_audit() {
             w.level = tags::QUIET;
         }
     }
-    let muted = Graph { ways: ways.leak(), ..*g };
+    let muted = Graph {
+        ways: ways.leak(),
+        ..g.clone()
+    };
     let mut rows = Vec::new();
     for request in requests {
         let mut body: RouteBody = crate::street::read(request["body"].clone()).unwrap();

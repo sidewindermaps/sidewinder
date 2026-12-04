@@ -25,7 +25,7 @@ impl Graph {
 
     #[inline]
     pub fn via_turns_at(&self, state: u32, node: u32) -> &[[u32; 3]] {
-        if self.node_flags[node as usize] & N_VIA_BAN == 0 {
+        if self.node_flags[node as usize] & u32::from(N_VIA_BAN) == 0 {
             return &[];
         }
         let first = self.via_turns.partition_point(|r| r[0] < state);
@@ -34,7 +34,7 @@ impl Graph {
     }
 
     pub fn states<const VIA: bool>(&self, de: u32) -> impl Iterator<Item = u32> + '_ {
-        let extra = if VIA && self.node_flags[self.head(de) as usize] & N_VIA_BAN != 0 {
+        let extra = if VIA && self.node_flags[self.head(de) as usize] & u32::from(N_VIA_BAN) != 0 {
             let first = self.via_clones.partition_point(|r| r[0] < de);
             &self.via_clones[first..]
         } else {
@@ -73,14 +73,14 @@ impl Graph {
                 g: self,
                 states: self.car_via_states,
                 turns: self.car_via_turns,
-                flag: N_CAR_BAN,
+                flag: u32::from(N_CAR_BAN),
             }
         } else {
             ViaTables {
                 g: self,
                 states: self.via_states,
                 turns: self.via_turns,
-                flag: N_VIA_BAN,
+                flag: u32::from(N_VIA_BAN),
             }
         }
     }
@@ -93,7 +93,7 @@ pub struct ViaTables<'g> {
     g: &'g Graph,
     states: &'g [u32],
     turns: &'g [[u32; 3]],
-    flag: u16,
+    flag: u32,
 }
 
 impl ViaTables<'_> {

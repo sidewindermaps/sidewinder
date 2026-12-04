@@ -1,11 +1,11 @@
 //! Socket-free HTTP acceptance harness. Input: {endpoint, body?, internal?} JSONL.
-//! The optional second path selects landmarks without changing a shared sidecar.
+//! The optional second path selects a hierarchy file without changing a shared sidecar.
 use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
 use serde_json::{Value, json};
-use sidewinder_core::{graph, landmarks};
+use sidewinder_core::{graph, hierarchy};
 use sidewinder_server::{App, Map, router};
 use std::{
     io::{self, BufRead, Write},
@@ -17,10 +17,10 @@ use tower::ServiceExt;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let path = PathBuf::from(std::env::args().nth(1).expect("graph path"));
-    let alt = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| landmarks::path_for(&path));
+    let hier = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| hierarchy::path_for(&path));
     let g = Box::leak(Box::new(graph::load(&path)?));
-    let loaded = landmarks::load_all(&alt, g)?;
-    let pinned: Vec<_> = graph::pinned_set(&path)?.0.into_iter().map(|(_, s)| s).collect();
+    let pool = hier.exists().then(|| hierarchy::Pool::load(&hier, g).map(Arc::new)).transpose()?;
+    let pinned = g.pinned_sections();
     // Stabilize the live residency sample for raw health-byte comparisons.
     // These are the exact mapped slices health samples, including map areas.
     for section in &pinned {
@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
             std::hint::black_box(*byte);
         }
     }
-    let mut map = Map::new(g).with_landmarks(loaded.sets).with_tiles(loaded.tiles).with_pinned_set(pinned);
+    let mut map = Map::new(g).with_hierarchy(pool).with_pinned_set(pinned);
     if g.meta()["region"].is_null() {
         map = map.with_region(path.file_stem().unwrap().to_str().unwrap());
     }

@@ -44,7 +44,7 @@ fn install(g: &mut Graph, bans: &[Vec<u32>], car: bool) {
     let ex = sidewinder_core::via_bans::expand(bans, g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
     let mut flags = g.node_flags.to_vec();
     for v in ex.junctions {
-        flags[v as usize] |= if car { N_CAR_BAN } else { N_VIA_BAN };
+        flags[v as usize] |= u32::from(if car { N_CAR_BAN } else { N_VIA_BAN });
     }
     g.node_flags = leak(flags);
     if car {
@@ -404,7 +404,7 @@ fn collapsing_drops_two_states_per_through_junction() {
                     && a[0] / 2 != a[1] / 2
                     && a.iter()
                         .all(|&d| u.edge_from[d as usize / 2] != u.edge_to[d as usize / 2] && !cloned.contains(&(d / 2)))
-                    && g.node_flags[v as usize] & (N_VIA_BAN | N_CAR_BAN) == 0
+                    && g.node_flags[v as usize] & u32::from(N_VIA_BAN | N_CAR_BAN) == 0
             })
             .collect();
         let through = is_through.iter().filter(|&&t| t).count();

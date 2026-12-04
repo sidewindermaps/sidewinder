@@ -221,24 +221,24 @@ pub fn data(g: &Graph, bbox: [f64; 4]) -> Value {
         }
     }
     for v in 0..g.n_nodes() {
-        if g.node_flags[v] & N_SIGNALS != 0 {
+        if g.node_flags[v] & u32::from(N_SIGNALS) != 0 {
             let p = rounded(g.node_coord[v]);
             if inside(p) {
                 lights.push(p);
             }
         }
     }
-    // Stop signs that stop a busy street's traffic (#37): an all-way stop,
+    // Stop signs that stop a busy street's traffic: an all-way stop,
     // [lon, lat, 1], or a stop sign on the busy street itself, a node whose
     // every stretch is busy, [lon, lat, 0]. A bare stop on a junction with
     // a quieter street doesn't say whose traffic stops, so it's left out.
     let mut stops = Vec::new();
     for v in 0..g.n_nodes() {
         let f = g.node_flags[v];
-        if f & N_STOP == 0 {
+        if f & u32::from(N_STOP) == 0 {
             continue;
         }
-        let all = f & N_STOP_ALL != 0;
+        let all = f & u32::from(N_STOP_ALL) != 0;
         let arcs = g.out_arcs(v as u32);
         let on_busy = !arcs.is_empty() && arcs.iter().all(|&a| street(g, (a >> 1) as usize) && g.way_of(a).level == BUSY);
         let p = rounded(g.node_coord[v]);
@@ -393,10 +393,10 @@ fn stop_grid(g: &Graph) -> Grid {
         .into_par_iter()
         .filter_map(|v| {
             let f = g.node_flags[v];
-            if f & N_STOP == 0 {
+            if f & u32::from(N_STOP) == 0 {
                 return None;
             }
-            let all = f & N_STOP_ALL != 0;
+            let all = f & u32::from(N_STOP_ALL) != 0;
             let arcs = g.out_arcs(v as u32);
             let on_busy = !arcs.is_empty() && arcs.iter().all(|&a| street(g, (a >> 1) as usize) && g.way_of(a).level == BUSY);
             (all || on_busy).then(|| {
@@ -420,7 +420,7 @@ impl Index {
         let bridges = Grid::new(g, |e| bridge(g, e));
         let mut list = Vec::new();
         for (v, &flags) in g.node_flags.iter().enumerate() {
-            if flags & N_SIGNALS != 0 {
+            if flags & u32::from(N_SIGNALS) != 0 {
                 let p = rounded(g.node_coord[v]);
                 list.push(Piece {
                     key: key(longitude_cell(cell(p[0])), cell(p[1])),
@@ -450,10 +450,7 @@ impl Index {
     /// stops scanned.
     pub fn from_graph(g: &Graph) -> Self {
         let version = g.meta()["crossing_grids"].as_u64().unwrap_or(0);
-        // Rules 3 change bridges only on marked maps. Unmarked maps still
-        // use rules 1/2 exactly, so their stored grids remain valid.
-        let minimum = if g.car_roads { GRIDS_MIN } else { 1 };
-        if !g.has_crossings || !(u64::from(minimum)..=u64::from(GRIDS)).contains(&version) {
+        if !(u64::from(GRIDS_MIN)..=u64::from(GRIDS)).contains(&version) {
             return Self::new(g);
         }
         Self {
@@ -484,10 +481,10 @@ impl Index {
         for &p in points {
             for s in self.stops.near(g, plane, p, p, STOP_M, true) {
                 let d = (s.a[0] - p[0]).hypot(s.a[1] - p[1]);
-                if d <= STOP_M && g.node_flags[s.owner as usize] & N_STOP_ALL != 0 {
+                if d <= STOP_M && g.node_flags[s.owner as usize] & u32::from(N_STOP_ALL) != 0 {
                     return Some("all");
                 }
-                if (STOP_OWN_M..=STOP_M).contains(&d) && g.node_flags[s.owner as usize] & N_STOP_ALL == 0 {
+                if (STOP_OWN_M..=STOP_M).contains(&d) && g.node_flags[s.owner as usize] & u32::from(N_STOP_ALL) == 0 {
                     found = Some("approach");
                 }
             }

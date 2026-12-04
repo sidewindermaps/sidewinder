@@ -51,7 +51,6 @@ fn estate() -> (&'static Graph, u32) {
     bits[words + e as usize / 32] |= 1 << (e % 32);
     g.rider_end_bits = bits.leak();
     g.rider_islands = vec![0; words * 2].leak();
-    g.rider_ends = true;
     (Box::leak(Box::new(g)), e)
 }
 

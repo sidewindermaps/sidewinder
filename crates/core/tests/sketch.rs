@@ -191,7 +191,7 @@ fn restrictions_are_continuous_over_the_stroke_and_ordinary_routes_stay_the_same
     let ex = sidewinder_core::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
     let mut flags = g.node_flags.to_vec();
     for node in ex.junctions {
-        flags[node as usize] |= kinds::N_VIA_BAN;
+        flags[node as usize] |= u32::from(kinds::N_VIA_BAN);
     }
     g.node_flags = flags.leak();
     g.via_states = ex.states.leak();
@@ -244,7 +244,7 @@ fn roundabout_one_way_and_blocked_junction_are_not_soft_preferences() {
         );
     }
     let mut flags = g.node_flags.to_vec();
-    flags[1] |= kinds::N_BLOCKS_BIKE;
+    flags[1] |= u32::from(kinds::N_BLOCKS_BIKE);
     g.node_flags = flags.leak();
     let m = Metric::cached(&g, support::plain());
     assert!(
@@ -403,7 +403,7 @@ fn figure_eight_may_cross_a_junction_but_cannot_retrace_a_street() {
     let ex = sidewinder_core::via_bans::expand(&[vec![98, 100, 102]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
     let mut flags = g.node_flags.to_vec();
     for node in ex.junctions {
-        flags[node as usize] |= sidewinder_core::kinds::N_VIA_BAN;
+        flags[node as usize] |= u32::from(sidewinder_core::kinds::N_VIA_BAN);
     }
     g.node_flags = flags.leak();
     g.via_states = ex.states.leak();

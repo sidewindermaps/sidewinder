@@ -93,14 +93,14 @@ fn python_parity_for_bridges_lights_clearance_groups_and_cell_boundaries() {
             // Grids built under other rules (or unversioned) are scanned, not trusted.
             for other in [json!({"crossing_grids": crossings::GRIDS + 1}), json!({})] {
                 let meta: &'static [u8] = serde_json::to_vec(&other).unwrap().leak();
-                let stale = Graph { meta, ..mapped };
+                let stale = Graph { meta, ..mapped.clone() };
                 let rescanned = Index::from_graph(&stale);
                 // Scanned grids are owned: heap bytes whenever there's anything in them.
                 assert_eq!(rescanned.bytes() == 0, index.entries().iter().sum::<usize>() == 0);
                 assert_eq!(rescanned.lists(), index.lists());
             }
             // Construction must not inspect edge facts, even for three empty grids.
-            let no_facts = Graph { edge_way: &[], ..mapped };
+            let no_facts = Graph { edge_way: &[], ..mapped.clone() };
             assert_eq!(Index::from_graph(&no_facts).entries(), index.entries());
             let straight = vec![point(-100.0, 0.0), point(100.0, 0.0)];
             let cross = index.crossings(&g, &straight);
@@ -177,7 +177,6 @@ fn a_car_only_viaduct_does_not_hide_a_street_level_crossing() {
     g.cross_streets = Box::leak(old.lists()[0].to_vec().into_boxed_slice());
     g.cross_bridges = Box::leak(old.lists()[1].to_vec().into_boxed_slice());
     g.cross_lights = Box::leak(old.lists()[2].to_vec().into_boxed_slice());
-    g.has_crossings = true;
     g.meta = br#"{"crossing_grids":2,"car_roads":true}"#;
     g.car_roads = true;
     assert_eq!(Index::from_graph(&g).crossings(&g, &line).len(), 1);

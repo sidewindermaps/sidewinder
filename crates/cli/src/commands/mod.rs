@@ -8,7 +8,6 @@ pub mod clients;
 pub mod hierarchy;
 pub mod holes;
 pub mod info;
-pub mod landmarks;
 pub mod pin;
 pub mod route;
 pub mod route_trips;
@@ -74,9 +73,6 @@ pub enum Command {
     /// customization's times, and peak memory.
     #[command(display_order = 21)]
     Hierarchy(hierarchy::Args),
-    /// Work out landmarks for long trips (`<graph>.alt`), a set per model.
-    #[command(display_order = 22)]
-    Landmarks(landmarks::Args),
     /// Route a set of trips in the bench route format.
     #[command(name = "route-trips", alias = "bench", display_order = 23)]
     Bench(route_trips::Args),
@@ -97,7 +93,6 @@ pub fn run(cmd: Command) -> anyhow::Result<()> {
         Command::Holes(args) => holes::run(args),
         Command::Pin(args) => pin::run(args),
         Command::Hierarchy(args) => hierarchy::run(args),
-        Command::Landmarks(args) => landmarks::run(args),
         Command::Bench(args) => route_trips::run(args),
     }
 }

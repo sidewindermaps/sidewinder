@@ -267,13 +267,13 @@ fn entry_survives_shared_street_context_and_respects_bans_and_barriers() {
     );
     agree(&g, p.clone());
     let mut flags = g.node_flags.to_vec();
-    flags[1] = sidewinder_core::kinds::N_TURN_BAN;
+    flags[1] = u32::from(sidewinder_core::kinds::N_TURN_BAN);
     g.node_flags = Box::leak(flags.into_boxed_slice());
     g.turn_bans = &[[0, 2]];
     assert!(Metric::lazy(&g, p.clone()).turn(0, 2).is_infinite());
     agree(&g, p.clone());
     let mut flags = g.node_flags.to_vec();
-    flags[1] = sidewinder_core::kinds::N_BLOCKS_BIKE;
+    flags[1] = u32::from(sidewinder_core::kinds::N_BLOCKS_BIKE);
     g.node_flags = Box::leak(flags.into_boxed_slice());
     agree(&g, p);
 }

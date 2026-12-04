@@ -157,7 +157,7 @@ impl View {
     /// A leg's view when it has anything to open: an end in an area, or
     /// Alleycat. None leaves the leg on today's network, exactly as before.
     pub fn for_leg(m: &Metric, from: u32, to: u32) -> Option<View> {
-        if m.is_car() || !m.g.rider_ends {
+        if m.is_car() {
             return None;
         }
         let view = View::leg(m, from, to);
@@ -178,48 +178,20 @@ impl View {
     }
 }
 
-/// The private-street rule each estimate a map serves was worked out under
-/// (#92, #87): its landmarks' (`landmarks::Loaded::rider_ends`; `Some(None)`
-/// for a file without the mark), and its hierarchy's weights'
-/// (`hierarchy::Pool::rider_ends`). Each None when the map serves without it.
+/// The private-street rule the map's hierarchy weights were worked out under
+/// (`hierarchy::Pool::rider_ends`). None when the map serves without a hierarchy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Marks {
-    pub landmarks: Option<Option<u64>>,
     pub hierarchy: Option<u64>,
 }
 
-impl Marks {
-    /// A landmark file served alone, without a hierarchy: its mark, None for
-    /// a file without one. A map with no landmark file is `Marks::default()`
-    /// with the hierarchy's mark, never this: an unmarked file served beside
-    /// a marked hierarchy still keeps private streets closed.
-    pub fn landmarks(mark: Option<u64>) -> Marks {
-        Marks {
-            landmarks: Some(mark),
-            hierarchy: None,
-        }
-    }
-}
-
 /// What a map's rider rule is, given the marks of the estimates it serves
-/// (`Marks`): on (`Ok(true)`) only on a map with the facts where every
-/// estimate it serves, its landmarks, its hierarchy's weights or both, was
-/// worked out on the opened network, the hierarchy's alone being enough;
-/// off on an older map (`Ok(false)`); and off, with the reason to log, on a
-/// map with the facts and an estimate that could overestimate under the
-/// rule, or none that says (`Err`). A stale estimate is never served under
-/// it: the map keeps today's rules.
-pub fn rule(g: &Graph, marks: Marks) -> Result<bool, &'static str> {
-    if !g.rider_ends {
-        return Ok(false);
-    }
-    const UNMARKED: &str = "its landmarks weren't worked out with private streets open; private streets stay closed until `sidewinder landmarks` runs again";
-    match (marks.landmarks, marks.hierarchy) {
-        (Some(Some(m)), _) if m != RULES => {
-            Err("its landmarks were worked out under another private-street rule; private streets stay closed until `sidewinder landmarks` runs again")
-        }
-        (Some(None), _) | (None, None) => Err(UNMARKED),
-        (_, Some(m)) if m != RULES => Err(
+/// (`Marks`): on (`Ok(true)`) whenever no hierarchy is served or the hierarchy's
+/// weights were worked out on the opened network; off with the reason to log
+/// (`Err`) when a hierarchy's weights were customized under another rule.
+pub fn rule(_g: &Graph, marks: Marks) -> Result<bool, &'static str> {
+    match marks.hierarchy {
+        Some(m) if m != RULES => Err(
             "its hierarchy's weights were customized under another private-street rule; private streets stay closed until `sidewinder hierarchy --customize` runs again",
         ),
         _ => Ok(true),

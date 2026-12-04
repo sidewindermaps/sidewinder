@@ -5,7 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sidewinder_core::{cost, graph, landmark_tiles, landmarks};
+use sidewinder_core::{
+    cost, graph,
+    hierarchy::{self, weights::ArcWeights},
+};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -21,38 +24,34 @@ impl Fixture {
         let pbf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower-grove.osm.pbf");
         let extract = sidewinder_build::osm::Extract::read(&pbf, &dir).unwrap();
         let (g, _) = sidewinder_build::build(extract, None).unwrap();
-        let path = dir.join("map.byway");
+        let path = dir.join("map.swmap");
         graph::save(&g, &path).unwrap();
         Self { dir, path }
     }
 
-    fn landmarks(&self, tiled: bool) -> usize {
+    fn hierarchy(&self) -> usize {
         let output = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
-            .args(["landmarks", "--graph"])
+            .args(["hierarchy", "--graph"])
             .arg(&self.path)
-            .args([
-                "--models",
-                "calm,direct",
-                "--tiles",
-                if tiled { "calm" } else { "" },
-                "--count",
-                "2",
-                "--workers",
-                "1",
-            ])
+            .args(["--customize", "safer,direct", "--threads", "1"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let g = graph::load(&self.path).unwrap();
-        let loaded = landmarks::load_all(&landmarks::path_for(&self.path), &g).unwrap();
-        let calm = cost::Params::builtin("safer", None).unwrap();
-        if tiled {
-            // Direct's continental set is in the file too, and stays cold.
-            assert_eq!(loaded.sets.len(), 1, "a continental set beside Calm's tiles");
-            landmark_tiles::pick(&loaded.tiles, &calm).unwrap().0.bytes()
-        } else {
-            landmarks::pick(&loaded.sets, &calm).unwrap().0.bytes()
+        let pool = hierarchy::Pool::load(&hierarchy::path_for(&self.path), &g).unwrap();
+        let topo = pool.topology();
+        let mut bytes = topo.rank.as_bytes().len()
+            + topo.up_first.as_bytes().len()
+            + topo.up_head.as_bytes().len()
+            + topo.parent.as_bytes().len();
+        let safer = cost::Params::builtin("safer", None).unwrap();
+        let picked = pool.potential_for(&g, &safer).unwrap().potentials;
+        for w in [&picked.up, &picked.down] {
+            if let ArcWeights::U16(s) = w {
+                bytes += s.as_bytes().len();
+            }
         }
+        bytes
     }
 
     fn pin(&self) -> String {
@@ -70,8 +69,8 @@ impl Fixture {
     }
 
     fn mismatched(&self) {
-        self.landmarks(true);
-        // Change only the map areas after the L03 stamp was written.
+        self.hierarchy();
+        // Change map areas after weights were stamped so weights are refused.
         let g = graph::load(&self.path).unwrap();
         graph::save_areas(&self.path, &vec![1; g.n_edges()], &[], &serde_json::json!({})).unwrap();
     }
@@ -84,36 +83,26 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn pin_warms_calms_continental_set() {
+fn pin_warms_hierarchy_and_safer_weights() {
     let f = Fixture::new();
-    let bytes = f.landmarks(false);
+    let bytes = f.hierarchy();
     assert!(bytes > 0);
     let log = f.pin();
-    assert!(log.contains(&format!("{bytes} bytes (L03)")), "{log}");
+    assert!(log.contains(&format!("{bytes} bytes (SWHIER04)")), "{log}");
     assert!(!log.contains("warning"), "{log}");
 }
 
 #[test]
-fn pin_warms_l03_calms_tiles_only() {
-    let f = Fixture::new();
-    let bytes = f.landmarks(true);
-    assert!(bytes > 0);
-    let log = f.pin();
-    assert!(log.contains(&format!("{bytes} bytes (L03)")), "{log}");
-    assert!(!log.contains("warning"), "{log}");
-}
-
-#[test]
-fn pin_keeps_graphs_when_l03_stamp_is_rejected() {
+fn pin_keeps_graphs_when_weights_stamp_is_rejected() {
     let f = Fixture::new();
     f.mismatched();
     let log = f.pin();
-    assert!(log.contains("another graph or other map areas"), "{log}");
+    assert!(log.contains("no profile weights to warm"), "{log}");
     assert_eq!(log.lines().filter(|s| s.contains("warning")).count(), 1, "{log}");
 }
 
 #[test]
-fn pin_keeps_graphs_without_landmarks() {
+fn pin_keeps_graphs_without_hierarchy() {
     let f = Fixture::new();
     let log = f.pin();
     assert!(log.contains("opening"), "{log}");
@@ -121,18 +110,18 @@ fn pin_keeps_graphs_without_landmarks() {
 }
 
 #[test]
-fn pin_keeps_graphs_with_unknown_landmark_format() {
+fn pin_keeps_graphs_with_unknown_hierarchy_format() {
     let f = Fixture::new();
-    std::fs::write(landmarks::path_for(&f.path), b"BYWAYL99unknown format").unwrap();
+    std::fs::write(hierarchy::path_for(&f.path), b"SWHIER99unknown format").unwrap();
     let log = f.pin();
     assert_eq!(log.lines().filter(|s| s.contains("warning")).count(), 1, "{log}");
 }
 
 #[test]
-fn pin_keeps_graphs_with_unreadable_landmarks() {
+fn pin_keeps_graphs_with_unreadable_hierarchy() {
     let f = Fixture::new();
-    // A directory is unconditionally unreadable as a landmark mapping, even as root.
-    std::fs::create_dir(landmarks::path_for(&f.path)).unwrap();
+    // A directory is unconditionally unreadable as a mapping, even as root.
+    std::fs::create_dir(hierarchy::path_for(&f.path)).unwrap();
     let log = f.pin();
     assert_eq!(log.lines().filter(|s| s.contains("warning")).count(), 1, "{log}");
 }
@@ -151,7 +140,7 @@ fn rejected_warming_keeps_the_process_holding_all_maps_and_warms_the_next() {
     let rejected = Fixture::new();
     rejected.mismatched();
     let valid = Fixture::new();
-    let bytes = valid.landmarks(false);
+    let bytes = valid.hierarchy();
     let log_path = rejected.dir.join("holding.log");
     let mut pin = HoldingPin(
         Command::new(env!("CARGO_BIN_EXE_sidewinder"))
@@ -172,7 +161,7 @@ fn rejected_warming_keeps_the_process_holding_all_maps_and_warms_the_next() {
         if log.contains("GiB of 2 maps") {
             assert_eq!(log.lines().filter(|s| s.contains("GiB locked")).count(), 2, "{log}");
             assert_eq!(log.lines().filter(|s| s.contains("warning")).count(), 1, "{log}");
-            assert!(log.contains(&format!("{bytes} bytes (L03)")), "{log}");
+            assert!(log.contains(&format!("{bytes} bytes (SWHIER04)")), "{log}");
             // Check the real holding path, beyond the final startup log.
             std::thread::sleep(Duration::from_millis(50));
             assert!(pin.0.try_wait().unwrap().is_none(), "{log}");

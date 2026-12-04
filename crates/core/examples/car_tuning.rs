@@ -183,12 +183,13 @@ fn main() -> anyhow::Result<()> {
             if let Some(before) = previous {
                 let flags = g.node_flags[g.head(before) as usize];
                 let k = car::knobs();
-                let (kind, wait) = if flags & kinds::N_SIGNALS != 0 {
-                    let duplicate = g.edge_len[(before >> 1) as usize] < k.signal_cluster_m && g.node_flags[g.tail(before) as usize] & kinds::N_SIGNALS != 0;
+                let (kind, wait) = if flags & u32::from(kinds::N_SIGNALS) != 0 {
+                    let duplicate =
+                        g.edge_len[(before >> 1) as usize] < k.signal_cluster_m && g.node_flags[g.tail(before) as usize] & u32::from(kinds::N_SIGNALS) != 0;
                     ("signal", if duplicate { 0.0 } else { k.signal })
-                } else if flags & (kinds::N_STOP | kinds::N_STOP_ALL) != 0 {
+                } else if flags & u32::from(kinds::N_STOP | kinds::N_STOP_ALL) != 0 {
                     ("stop", k.stop)
-                } else if flags & kinds::N_GIVE_WAY != 0 {
+                } else if flags & u32::from(kinds::N_GIVE_WAY) != 0 {
                     ("give_way", k.give_way)
                 } else {
                     ("none", 0.0)

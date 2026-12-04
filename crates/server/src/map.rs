@@ -8,7 +8,6 @@ use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::coverage::Coverage;
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::hierarchy::Pool;
-use sidewinder_core::landmarks::{self, Landmarks};
 use sidewinder_core::plan::{self, SNAP_M};
 use sidewinder_core::route::{self, Route};
 use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree};
@@ -16,20 +15,6 @@ use sidewinder_core::snap::Snapper;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-
-/// Choose the same per-map model for serving and warming its landmarks.
-/// Compatible weaker continental bounds still keep an old map on old Calm.
-pub fn model_for_landmarks(p: &Params, sets: &[Arc<Landmarks>], tiles: &[Arc<sidewinder_core::landmark_tiles::Catalog>]) -> Params {
-    if !p.protected_as_cycleway || (sets.is_empty() && tiles.is_empty()) {
-        return p.clone();
-    }
-    let fits = |q: &Params| sidewinder_core::landmark_tiles::pick(tiles, q).is_some() || landmarks::pick(sets, q).is_some();
-    let older = Params {
-        protected_as_cycleway: false,
-        ..p.clone()
-    };
-    if !fits(p) && fits(&older) { older } else { p.clone() }
-}
 
 /// What a map is called when its build didn't name it and nothing else does
 /// (`Map::new` alone, as in tests). `sidewinder serve` names such a map by its
@@ -60,12 +45,8 @@ pub struct Map {
     /// The region's own area, without the band: a leg that starts here (or
     /// failing that, ends here) is routed on this map first. None: the whole map.
     pub(crate) area: Option<Coverage>,
-    /// Landmarks for long trips, a set per profile (`sidewinder landmarks`).
-    pub(crate) landmarks: Vec<Arc<Landmarks>>,
-    /// Regional landmarks (L03), for the models they were worked out for.
-    pub(crate) tiles: Vec<Arc<sidewinder_core::landmark_tiles::Catalog>>,
-    /// The hierarchy and its profiles' weights (#87): the estimate for a
-    /// model they bound, in place of landmarks (`potential_for`).
+    /// The hierarchy and its profiles' weights: the estimate for a model they
+    /// bound (`potential_for`).
     pub(crate) hierarchy: Option<Arc<Pool>>,
     /// Custom profiles' own weights, made on demand (#87, milestone 6):
     /// None unless the region's customizer is on.
@@ -121,8 +102,6 @@ impl Map {
             built_at: meta["built_at_unix"].as_i64().map(graph::iso8601),
             coverage: Coverage::from_graph(g),
             area: (!g.area.is_empty()).then(|| Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, g.area)),
-            landmarks: Vec::new(),
-            tiles: Vec::new(),
             hierarchy: None,
             cache: None,
             lazy_weights: false,
@@ -143,10 +122,9 @@ impl Map {
         self.transit.is_some()
     }
 
-    /// Private streets for riders on this map (#92), when `on` and the map
-    /// has their facts. Only where its landmarks were worked out for them.
+    /// Private streets for riders on this map, when enabled.
     pub fn with_rider_ends(mut self, on: bool) -> Map {
-        self.rider_ends = on && self.g.rider_ends;
+        self.rider_ends = on;
         self
     }
 
@@ -183,22 +161,9 @@ impl Map {
         self
     }
 
-    /// Long trips use these, for the profiles they were worked out for.
-    pub fn with_landmarks(mut self, sets: Vec<Arc<Landmarks>>) -> Map {
-        self.landmarks = sets;
-        self
-    }
-
-    /// Regional landmarks (L03), for the models they were worked out for.
-    pub fn with_tiles(mut self, catalogs: Vec<Arc<sidewinder_core::landmark_tiles::Catalog>>) -> Map {
-        self.tiles = catalogs;
-        self
-    }
-
-    /// The map's hierarchy and its profiles' weights (#87,
-    /// `hierarchy::Pool::load`): a model they bound searches under their
-    /// potential, exactly, instead of landmarks. A pool without profiles is
-    /// no hierarchy.
+    /// The map's hierarchy and its profiles' weights (`hierarchy::Pool::load`):
+    /// a model they bound searches under their potential, exactly. A pool
+    /// without profiles is no hierarchy.
     pub fn with_hierarchy(mut self, pool: Option<Arc<Pool>>) -> Map {
         self.hierarchy = pool.filter(|p| !p.profiles.is_empty());
         self.metrics.get_mut().unwrap().clear();
@@ -278,23 +243,18 @@ impl Map {
             .map(|(v, asked)| {
                 let p = self.model(asked);
                 // As `metric` makes it, without working out its weights.
-                let m = Metric::lazy(self.g, p.clone())
-                    .with_landmarks(&self.landmarks)
-                    .with_tiles(&self.tiles)
-                    .with_potential(self.potential_for(&p));
+                let m = Metric::lazy(self.g, p.clone()).with_potential(self.potential_for(&p));
                 let name = |e: &sidewinder_core::hierarchy::Estimate| {
                     self.hierarchy
                         .as_ref()
                         .and_then(|h| h.profiles.iter().find(|x| Arc::ptr_eq(&x.potentials, &e.potentials)))
                         .map_or("?", |x| x.name.as_str())
                 };
-                match (&m.potential, &m.tiles, &m.alt) {
-                    (Some(e), _, _) if e.divide == 1.0 && e.per_m == 0.0 => format!("{v} hierarchy own"),
-                    (Some(e), _, _) if e.per_m == 0.0 => format!("{v} hierarchy {} / {:.3}", name(e), e.divide),
-                    (Some(e), _, _) => format!("{v} hierarchy {} / {:.3} + {:.4}/m", name(e), e.divide, e.per_m),
-                    (None, Some((c, _)), _) => format!("{v} tiles ({})", c.tables().len()),
-                    (None, None, Some(_)) => format!("{v} landmarks {}", landmarks::fit(&self.landmarks, &p)),
-                    (None, None, None) => format!("{v} straight line"),
+                match &m.potential {
+                    Some(e) if e.divide == 1.0 && e.per_m == 0.0 => format!("{v} hierarchy own"),
+                    Some(e) if e.per_m == 0.0 => format!("{v} hierarchy {} / {:.3}", name(e), e.divide),
+                    Some(e) => format!("{v} hierarchy {} / {:.3} + {:.4}/m", name(e), e.divide, e.per_m),
+                    None => format!("{v} straight line"),
                 }
             })
             .collect::<Vec<_>>()
@@ -352,21 +312,9 @@ impl Map {
         self.area.as_ref().unwrap_or(&self.coverage).contains(p)
     }
 
-    /// The model a request gets on this map: Calm follows its landmarks. A map
-    /// whose landmarks were worked out for the Calm from before protected
-    /// lanes were priced apart from traffic (#45: built by an older binary,
-    /// stamped weights 3) answers with that Calm until it's rebuilt, so Calm's
-    /// long trips never run without landmarks while regions are rebuilt one by
-    /// one. The newer binary's weights for that Calm on such a map are its old
-    /// ones or dearer, so the old bound still holds (`landmarks::load_all`).
-    /// With a hierarchy whose weights bound the model, the model is served
-    /// as it is (#87): only landmarks keep an older Calm.
+    /// The model a request gets on this map.
     pub fn model(&self, p: &Params) -> Params {
-        let m = model_for_landmarks(p, &self.landmarks, &self.tiles);
-        if m.protected_as_cycleway != p.protected_as_cycleway && self.potential_for(p).is_some() {
-            return p.clone();
-        }
-        m
+        p.clone()
     }
 
     /// The model for these parameters on this map, worked out once and kept.
@@ -385,7 +333,7 @@ impl Map {
             } else {
                 Metric::lazy(self.g, p.clone())
             };
-            let mut m = m.with_landmarks(&self.landmarks).with_tiles(&self.tiles).with_potential(self.potential_for(p));
+            let mut m = m.with_potential(self.potential_for(p));
             m.side_source = self.side_source.clone();
             Arc::new(m)
         })
@@ -409,18 +357,11 @@ impl Map {
         self.trees.lock().unwrap().push((fwd, bwd));
     }
 
-    /// On a map without landmarks (#87, 7b: a region's `landmarks` off), a
-    /// long leg with no close estimate (none from the hierarchy, or one
-    /// divided by more than `profiles::POTENTIAL_LAMBDA_MAX`, as v2 counts close)
-    /// may settle `PREPARING_SETTLED`, as a custom profile's does: Alleycat,
-    /// Explore and Chill walks, and rider settings such as cargo or hills
-    /// sought, which a map with landmarks searched under them and their
-    /// weighting, or not at all. Drives keep their own budget. A map with
-    /// landmarks, or with no hierarchy, keeps today's.
+    /// On a map with a hierarchy, a long leg with no close estimate (none from
+    /// the hierarchy, or one divided by more than `profiles::POTENTIAL_LAMBDA_MAX`)
+    /// may settle `PREPARING_SETTLED`. Drives keep their own budget.
     pub(crate) fn loose_leg_budget(&self, control: &mut SearchControl, m: &Metric, a: &Snap, b: &Snap) {
         if self.hierarchy.is_some()
-            && self.landmarks.is_empty()
-            && self.tiles.is_empty()
             && !m.is_car()
             && m.potential.as_ref().is_none_or(|e| e.looseness() > profiles::POTENTIAL_LAMBDA_MAX)
             && graph::haversine(a.point, b.point) >= f64::from(m.p.long_leg_m)
@@ -479,18 +420,10 @@ impl Map {
         self.loose_leg_budget(&mut search.control, m, a, b);
         search.control.max_settled = search.control.max_settled.min(most);
         // Each retry, and Direct's reference, gets the estimate its own
-        // model has on this map: the hierarchy's where it bounds it (a
-        // retry's higher distance influence keeps the leg's own λ), or
-        // landmarks.
+        // model has on this map: the hierarchy's where it bounds it.
         let metric_for = |p| {
             let potential = self.potential_for(&p);
-            let r = Metric::lazy(self.g, p);
-            let r = if r.p.custom {
-                self.bounded_by_any(r)
-            } else {
-                r.with_landmarks(&self.landmarks).with_tiles(&self.tiles)
-            };
-            Arc::new(r.with_potential(potential).with_overlay_from(m))
+            Arc::new(Metric::lazy(self.g, p).with_potential(potential).with_overlay_from(m))
         };
         let biggest = std::cell::Cell::new(0);
         // The model's own first search's work, whether it found a way, ran

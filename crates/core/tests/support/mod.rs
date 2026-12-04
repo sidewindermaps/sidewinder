@@ -101,77 +101,67 @@ impl Network {
             }
             first_out.push(arcs.len() as u32);
         }
-        Graph {
-            car_roads: true,
-            car_ways: &[],
-            car_signs: &[],
-            car_exits: &[],
-            car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
-            car_turn_bans: &[],
-            car_via_states: &[],
-            car_via_turns: &[],
-            car_via_back: &[],
-            car_via_clones: &[],
-            car_ends: &[],
-            car_islands: &[],
-            rider_ways: &[],
-            bike_ends: &[],
-            foot_ends: &[],
-            rider_end_bits: &[],
-            rider_islands: &[],
-            rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-            rider_ends: false,
-
-            coverage: &[],
-            coverage_bbox: &[],
-            area: &[],
-            cross_streets: &[],
-            cross_bridges: &[],
-            cross_lights: &[],
-            cross_stops: &[],
-            near_signals: &[],
-            has_crossings: false,
-            node_osm: keep((0..self.nodes.len() as i64).collect()),
-            node_coord: keep(self.nodes),
-            node_flags: keep(self.flags),
-            edge_from: keep(self.streets.iter().map(|s| s.from).collect()),
-            edge_to: keep(self.streets.iter().map(|s| s.to).collect()),
-            edge_way: keep((0..self.streets.len() as u32).collect()),
-            edge_len: keep(length),
-            edge_geom: keep(offsets),
-            geom_ele: keep(vec![100; geom.len()]),
-            geom: keep(geom),
-            first_out: keep(first_out),
-            arc_de: keep(arcs),
-            turn_bans: &[],
-            via_states: &[],
-            via_turns: &[],
-            via_back: &[],
-            via_clones: &[],
-            de_bearing: keep(bearings),
-            ways: keep(self.streets.iter().map(|s| s.way).collect()),
-            edge_climb: keep(self.streets.iter().map(|s| s.climb).collect()),
-            edge_area: keep(self.streets.iter().map(|s| s.area).collect()),
-            str_offsets: &[0, 0],
-            str_bytes: &[],
-            meta: b"{}",
-            snap: &[],
-            path_names: &[],
-            parks: None,
-            sights: &[],
-            explore_vibrant: graph::AREA_VIBRANT,
-            street_context: &[],
-            context_geom: &[],
-            facility_facts: &[],
-            way_sides: &[],
-            riding_speeds: keep(
-                self.streets
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| s.riding_speed.map(|(fwd, bwd)| graph::RidingSpeed { way: i as u32, fwd, bwd }))
-                    .collect(),
-            ),
+        let mut ways: Vec<WayInfo> = Vec::with_capacity(self.streets.len());
+        let mut ferries: Vec<graph::FerryInfo> = Vec::new();
+        for (i, s) in self.streets.iter().enumerate() {
+            let mut w = s.way;
+            if w.has(graph::W_FERRY) {
+                let length_m = if w.bike_speed_bwd < 0.0 { -w.bike_speed_bwd } else { 0.0 };
+                ferries.push(graph::FerryInfo {
+                    way: i as u32,
+                    duration_s: w.bike_speed_fwd,
+                    length_m,
+                    flags: 0,
+                });
+                w.bike_speed_fwd = 0.0;
+                w.bike_speed_bwd = 0.0;
+            }
+            ways.push(w);
         }
+        let has_explore_vibrant = self.streets.iter().any(|s| s.area & graph::AREA_VIBRANT_EXPLORE != 0);
+        let edge_area: Vec<u8> = self
+            .streets
+            .iter()
+            .map(|s| {
+                if !has_explore_vibrant && s.area & graph::AREA_VIBRANT != 0 {
+                    s.area | graph::AREA_VIBRANT_EXPLORE
+                } else {
+                    s.area
+                }
+            })
+            .collect();
+        let way_flags = keep(vec![0u32; ways.len()]);
+        let mut g = Graph::empty();
+        g.car_roads = true;
+        g.node_osm = keep((0..self.nodes.len() as i64).collect());
+        g.node_coord = keep(self.nodes);
+        g.node_flags = keep(self.flags.into_iter().map(u32::from).collect());
+        g.edge_from = keep(self.streets.iter().map(|s| s.from).collect());
+        g.edge_to = keep(self.streets.iter().map(|s| s.to).collect());
+        g.edge_way = keep((0..self.streets.len() as u32).collect());
+        g.edge_len = keep(length);
+        g.edge_geom = keep(offsets);
+        g.geom_ele = keep(vec![100; geom.len()]);
+        g.geom = keep(geom);
+        g.first_out = keep(first_out);
+        g.arc_de = keep(arcs);
+        g.de_bearing = keep(bearings);
+        g.ways = keep(ways);
+        g.way_flags = way_flags;
+        g.ferries = keep(ferries);
+        g.edge_climb = keep(self.streets.iter().map(|s| s.climb).collect());
+        g.edge_area = keep(edge_area);
+        g.str_offsets = &[0, 0];
+        g.meta = b"{}";
+        g.riding_speeds = keep(
+            self.streets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.riding_speed.map(|(fwd, bwd)| graph::RidingSpeed { way: i as u32, fwd, bwd }))
+                .collect(),
+        );
+        g.graph_id = graph::compute_graph_id(&g);
+        g
     }
 }
 

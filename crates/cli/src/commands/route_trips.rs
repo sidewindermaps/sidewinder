@@ -2,11 +2,10 @@
 use crate::answers::{WalkSides, explain_route, explain_sides, gh_shape};
 use crate::maps::rider_rule;
 use crate::peak_rss_mb;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sidewinder_core::cost;
 use sidewinder_core::graph;
-use sidewinder_core::landmarks;
 use sidewinder_core::plan::Planner;
 use sidewinder_core::route;
 use sidewinder_core::snap;
@@ -38,32 +37,17 @@ pub struct Args {
     /// Weights kept for every stretch ("cached") or worked out as the search goes ("lazy").
     #[arg(long, default_value = "auto")]
     weights: String,
-    /// Use the graph's landmarks (`sidewinder landmarks`) where it has them for this model.
-    #[arg(long = "landmarks", alias = "alt")]
-    alt: bool,
-    /// A custom profile's preferences on the model, as JSON
-    /// (design notes, section 3): '{"parks": 1.5}'. With --alt, the
-    /// landmarks that bound it best, divided by the most it lowers any cost.
+    /// A custom profile's preferences on the model, as JSON: '{"parks": 1.5}'.
     #[arg(long, alias = "tune")]
     preferences: Option<String>,
-    /// With --alt: read landmarks from this file, not the graph's own.
-    #[arg(long)]
-    alt_file: Option<PathBuf>,
-    /// With --alt and --preferences: divide the landmark bound by this instead
-    /// (experiments: 1 uses a lowering profile's base bound undivided, which
-    /// can overestimate).
-    #[arg(long)]
-    bound_divisor: Option<f32>,
     /// With --preferences: search long legs exactly (weight 1), Direct's
-    /// reference under a detour cap too, to compare landmarks on and off.
+    /// reference under a detour cap too.
     #[arg(long)]
     exact: bool,
-    /// Use the graph's hierarchy (`<graph>.hier` and its weights, #87)
-    /// as the server would: the profile that bounds the model (divided
-    /// by λ), in place of landmarks; long legs exact. Without --alt, as
-    /// a map without landmarks (#87, 7b): a model none bounds goes on the
-    /// straight line, and a long leg with no estimate or one divided by
-    /// more than 3 may settle 16 M.
+    /// Use the graph's hierarchy (`<graph>.hier` and its weights) as the
+    /// server would: the profile that bounds the model (divided by λ), long
+    /// legs exact. A model none bounds goes on the straight line, and a long
+    /// leg with no estimate or one divided by more than 3 may settle 16 M.
     #[arg(long)]
     hierarchy: bool,
     /// Add each answer's `crossings`, as the server lists them (busy
@@ -83,10 +67,7 @@ pub fn run(args: Args) -> Result<()> {
         out,
         repeat,
         weights,
-        alt: use_alt,
         preferences,
-        alt_file,
-        bound_divisor,
         exact,
         hierarchy,
         crossings: list_crossings,
@@ -115,47 +96,8 @@ pub fn run(args: Args) -> Result<()> {
         "lazy" => cost::Metric::lazy(&g, p),
         _ => cost::Metric::new(&g, p),
     };
-    // The file's sets and tiles, for a custom profile's Direct search under its cap.
-    let mut others = (Vec::new(), Vec::new());
-    let rider_alt = alt_file.clone().unwrap_or_else(|| landmarks::path_for(&graph));
-    if use_alt {
-        let file = alt_file.unwrap_or_else(|| landmarks::path_for(&graph));
-        let loaded = landmarks::load_all(&file, &g)?;
-        let sets = loaded.sets;
-        others = (sets.clone(), loaded.tiles.clone());
-        if preferred.is_some() {
-            // A custom profile: the set that lowers least, tiles first as in search.
-            m.tiles = sidewinder_core::preferences::pick_tiles(&loaded.tiles, &m.p);
-            m.alt = sidewinder_core::preferences::pick_set(&sets, &m.p);
-            if let Some(d) = bound_divisor {
-                // Experiments: with a divisor given, another model's
-                // set (the file's first) when none matches.
-                m.tiles = m.tiles.map(|(c, _)| (c, d));
-                m.alt = m.alt.map(|(s, _)| (s, d));
-                if m.alt.is_none() && m.tiles.is_none() {
-                    m.alt = sets.first().map(|s| (s.clone(), d));
-                }
-            }
-            let said = |d: Option<f32>| d.map_or("none".to_string(), |d| format!("bound divided by {d:.3}"));
-            eprintln!(
-                "preferences landmarks: tiles {}; continental {}",
-                said(m.tiles.as_ref().map(|t| t.1)),
-                said(m.alt.as_ref().map(|a| a.1))
-            );
-        } else {
-            m = m.with_tiles(&loaded.tiles);
-            m = m.with_landmarks(&sets);
-        }
-        if let Some((c, _)) = &m.tiles {
-            eprintln!("tiles: {} for this model, {:.1} MB", c.tables().len(), c.bytes() as f64 / 1e6);
-        }
-        // With the hierarchy too, it may still bound the model (below).
-        if m.alt.is_none() && m.tiles.is_none() && !hierarchy {
-            bail!("no landmarks for this model in {}", file.display());
-        }
-    }
     let facts = experiment.load(&g, &graph, &mut m, explain)?;
-    // The hierarchy (#87), as `serve` loads it: refused files are logged.
+    // The hierarchy, as `serve` loads it: refused files are logged.
     let pool = if hierarchy {
         let hier = sidewinder_core::hierarchy::path_for(&graph);
         anyhow::ensure!(hier.exists(), "no hierarchy at {}: `sidewinder hierarchy --customize` makes it", hier.display());
@@ -166,29 +108,14 @@ pub fn run(args: Args) -> Result<()> {
         let which = pool.which(&g, &m.p);
         match which {
             Some((name, lambda, per_m)) => eprintln!("hierarchy: {name}'s weights divided by {lambda:.3}, plus {per_m:.4} a metre"),
-            // A map without landmarks still serves it (#87, 7b).
             None => eprintln!("hierarchy: no profile here bounds this model"),
         }
         let potential = pool.potential_for(&g, &m.p);
         if let Some((_, share)) = potential.as_ref().and_then(|e| e.blend.as_ref()) {
-            // #17: a blend of two profiles' weights.
             eprintln!("hierarchy: blended with another profile's weights times {share:.4}");
         }
         m = m.with_potential(potential);
-        if m.potential.is_none() && (m.alt.is_some() || m.tiles.is_some()) && which.is_some_and(|w| w.1 > cost::KEEP_LANDMARKS_ABOVE_LAMBDA) {
-            eprintln!(
-                "hierarchy: landmarks kept, the divisor over {} (cost::KEEP_LANDMARKS_ABOVE_LAMBDA)",
-                cost::KEEP_LANDMARKS_ABOVE_LAMBDA
-            );
-        }
-        // With --alt, as before: landmarks or the hierarchy. Without,
-        // a map without landmarks, which serves such a model on the
-        // straight line.
-        anyhow::ensure!(
-            !use_alt || m.potential.is_some() || m.alt.is_some() || m.tiles.is_some(),
-            "neither the landmarks nor the hierarchy bound this model"
-        );
-        if m.potential.is_none() && m.alt.is_none() && m.tiles.is_none() {
+        if m.potential.is_none() {
             eprintln!("estimate: the straight line");
         }
         Some(pool)
@@ -202,10 +129,7 @@ pub fn run(args: Args) -> Result<()> {
         sidewinder_core::crossings::Index::default()
     };
     let snapper = snap::Snapper::new(&g);
-    // Private streets (#92) as a server with this map, its landmarks
-    // and its hierarchy would have them.
     let marks = sidewinder_core::rider_ends::Marks {
-        landmarks: rider_alt.exists().then(|| landmarks::rider_ends_mark(&rider_alt)),
         hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
     };
     let rider_ends = rider_rule(&g, &graph, marks);
@@ -215,10 +139,9 @@ pub fn run(args: Args) -> Result<()> {
     for (name, pts) in &trips {
         let pts: Vec<[f64; 2]> = serde_json::from_value(pts.clone())?;
         let mut p = Planner::new(&g, &m, &snapper).with_rider_ends(rider_ends).with_hierarchy(pool.clone());
-        // As `serve` budgets a map without landmarks (#87, 7b): a
-        // long leg with no close estimate may settle 16 M.
+        // As `serve` budgets a map with a hierarchy: a long leg with no close
+        // estimate may settle 16 M.
         if hierarchy
-            && !use_alt
             && !m.is_car()
             && m.potential.as_ref().is_none_or(|e| e.looseness() > serve::profiles::POTENTIAL_LAMBDA_MAX)
             && graph::haversine(pts[0], pts[pts.len() - 1]) >= f64::from(m.p.long_leg_m)
@@ -230,7 +153,7 @@ pub fn run(args: Args) -> Result<()> {
         for _ in 0..repeat.max(1) {
             let t = Instant::now();
             let result = if preferred.is_some() {
-                plan_tuned(&mut p, &others.0, &others.1, pts[0], pts[pts.len() - 1], exact)
+                plan_tuned(&mut p, pts[0], pts[pts.len() - 1], exact)
             } else {
                 p.plan_capped(pts[0], pts[pts.len() - 1])
             };
@@ -297,41 +220,22 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// A custom profile's leg under its detour cap, as the server would plan it
-/// (historical notes): retries under the same rules keep the tuned
-/// landmarks, or the hierarchy's potential, and their divisor (they only
-/// raise the distance influence), and Direct's reference search gets
-/// Direct's own (the planner's hierarchy's, where it has one).
-fn plan_tuned(
-    p: &mut Planner,
-    sets: &[std::sync::Arc<landmarks::Landmarks>],
-    catalogs: &[std::sync::Arc<sidewinder_core::landmark_tiles::Catalog>],
-    a: [f64; 2],
-    b: [f64; 2],
-    exact: bool,
-) -> Result<route::Route> {
+/// A custom profile's leg under its detour cap, as the server would plan it:
+/// retries under the same rules keep the hierarchy's potential, and Direct's
+/// reference search gets Direct's own from the planner's hierarchy.
+fn plan_tuned(p: &mut Planner, a: [f64; 2], b: [f64; 2], exact: bool) -> Result<route::Route> {
     let (g, m) = (p.g, p.m);
     let pool = p.hierarchy.clone();
     let not_near = "One of those points isn't near a street or path. Try moving it.";
     let sa = p.snapper.snap(g, m, a, sidewinder_core::plan::SNAP_M).context(not_near)?;
     let sb = p.snapper.snap(g, m, b, sidewinder_core::plan::SNAP_M).context(not_near)?;
-    // `--exact` searches Direct's reference exactly too, so landmarks on and
-    // off can be compared.
     let found = sidewinder_core::plan::capped(&mut p.search, g, m, &sa, &sb, |mut q| {
         let same = q.rules == m.p.rules;
         if exact && !same {
             q.long_leg_weight = 1.0;
             q.tile_leg_weight = 1.0;
         }
-        let mut r = cost::Metric::lazy(g, q).with_overlay_from(m);
-        if same {
-            r.alt = m.alt.clone();
-            r.tiles = m.tiles.clone();
-        } else {
-            r.tiles = sidewinder_core::landmark_tiles::pick(catalogs, &r.p);
-            r.alt = landmarks::pick(sets, &r.p);
-        }
-        // The hierarchy's estimate for each retry's model, as the server's.
+        let r = cost::Metric::lazy(g, q).with_overlay_from(m);
         let potential = match &pool {
             Some(pool) => pool.potential_for(g, &r.p),
             None if same => m.potential.clone(),

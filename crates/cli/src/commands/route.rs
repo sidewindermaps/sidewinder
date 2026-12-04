@@ -5,7 +5,6 @@ use anyhow::Result;
 use sidewinder_core::cost;
 use sidewinder_core::graph;
 use sidewinder_core::instructions;
-use sidewinder_core::landmarks;
 use sidewinder_core::plan::Planner;
 use sidewinder_core::snap;
 use std::path::PathBuf;
@@ -81,13 +80,10 @@ pub fn run(args: Args) -> Result<()> {
     let t_metric = t0.elapsed();
     let snapper = snap::Snapper::new(&g);
     let t_snap = t0.elapsed() - t_metric;
-    // Private streets (#92) as `serve` has them on this map: the
-    // landmark file's mark where there's a file, and the hierarchy's
-    // weights' where they load (only their mark is used here).
-    let alt = landmarks::path_for(&graph);
-    let pool = if g.rider_ends { load_hierarchy(&g, &graph) } else { None };
+    // Private streets as `serve` has them on this map: checked against
+    // the hierarchy's weights when a `.hier` is present.
+    let pool = load_hierarchy(&g, &graph);
     let marks = sidewinder_core::rider_ends::Marks {
-        landmarks: alt.exists().then(|| landmarks::rider_ends_mark(&alt)),
         hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
     };
     drop(pool);

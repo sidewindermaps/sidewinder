@@ -9,9 +9,6 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Write an experimental .sides sidecar after the ordinary build.
-    #[arg(long)]
-    sidewalks: bool,
     #[arg(long)]
     pbf: PathBuf,
     #[arg(long)]
@@ -33,7 +30,6 @@ pub struct Args {
 
 pub fn run(args: Args) -> Result<()> {
     let Args {
-        sidewalks,
         pbf,
         dem,
         region,
@@ -115,9 +111,6 @@ pub fn run(args: Args) -> Result<()> {
         meta["region"] = json!(region);
     }
     let (g, stats) = sidewinder_build::build::build_file_with_area(ex, dem.as_ref(), meta, &area, &within, &out)?;
-    if sidewalks {
-        sidewinder_build::sides::write(&g, &pbf, &PathBuf::from(format!("{}.sides", out.display())))?;
-    }
     let t_build = t2.elapsed();
     let bytes = std::fs::metadata(&out)?.len();
     eprintln!(

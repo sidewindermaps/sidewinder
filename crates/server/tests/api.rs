@@ -68,7 +68,7 @@ async fn local_walk_tuning_preserves_bikes_and_reports_walk_areas() {
     let flags = vec![sidewinder_core::graph::AREA_BUSY | sidewinder_core::graph::AREA_PARK; graph().n_edges()];
     let g = Box::leak(Box::new(Graph {
         edge_area: Box::leak(flags.into_boxed_slice()),
-        ..*graph()
+        ..graph().clone()
     }));
     let ordinary = App::new(g);
     let tuned = App::new(g)
@@ -667,7 +667,7 @@ async fn walks_answer_with_named_sidewalks() {
             let names = sidewinder_build::map_areas::path_names(g);
             let g = Box::leak(Box::new(Graph {
                 path_names: Box::leak(names.into_boxed_slice()),
-                ..*g
+                ..g.clone()
             }));
             Arc::new(App::new(g))
         })
@@ -1083,7 +1083,7 @@ async fn a_handler_panic_is_a_fault_and_releases_its_worker() {
     }
     let damaged = Box::leak(Box::new(Graph {
         ways: Box::leak(ways.into_boxed_slice()),
-        ..*graph()
+        ..graph().clone()
     }));
     let app = Arc::new(App::new(damaged).with_workers(1));
     for _ in 0..2 {
@@ -1539,7 +1539,6 @@ async fn cached_health_matches_the_old_builder_with_and_without_rows() {
             car_ways: &[],
             car_signs: &[],
             car_exits: &[],
-            car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
             car_turn_bans: &[],
             car_via_states: &[],
             car_via_turns: &[],
@@ -1552,10 +1551,7 @@ async fn cached_health_matches_the_old_builder_with_and_without_rows() {
             foot_ends: &[],
             rider_end_bits: &[],
             rider_islands: &[],
-            rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-            rider_ends: false,
-
-            ..*g
+            ..g.clone()
         }))
     };
     let west = with_meta(
@@ -1642,16 +1638,19 @@ fn maps_without_startup_sections_still_serve_identical_answers() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("with.byway");
     sidewinder_core::graph::save(g, &path).unwrap();
-    let sections = sidewinder_core::sections::read(&path, b"BYWAYG03").unwrap();
+    let sections = sidewinder_core::sections::read(&path, sidewinder_core::graph::MAGIC).unwrap();
+    let mut meta: Value = serde_json::from_slice(sections["meta"]).unwrap();
+    meta.as_object_mut().unwrap().remove("crossing_grids");
+    let meta_bytes = serde_json::to_vec(&meta).unwrap();
     let old: Vec<_> = sections
         .iter()
         .filter(|(n, _)| !["coverage", "coverage_bbox", "area", "cross_streets", "cross_bridges", "cross_lights"].contains(&n.as_str()))
-        .map(|(n, b)| (n.as_str(), *b))
+        .map(|(n, b)| (n.as_str(), if n == "meta" { &meta_bytes[..] } else { *b }))
         .collect();
-    let path = dir.join("old.byway");
-    sidewinder_core::sections::write(&path, b"BYWAYG03", &old).unwrap();
+    let path = dir.join("old.swmap");
+    sidewinder_core::sections::write(&path, sidewinder_core::graph::MAGIC, &old).unwrap();
     let old = Box::leak(Box::new(sidewinder_core::graph::load(&path).unwrap()));
-    assert!(!old.has_crossings && old.coverage.is_empty());
+    assert!(old.cross_streets.is_empty() && old.coverage.is_empty());
     let old = App::new(old).with_lazy_weights();
     let new = App::new(g).with_lazy_weights();
     assert_eq!(old.health(), new.health());
@@ -1708,14 +1707,14 @@ async fn map_endpoint_attribution_contract() {
 #[test]
 fn park_names_opt_in_preserves_default_bytes_on_bikes_and_walks() {
     use sidewinder_core::parks::{Park, Parks};
-    let parks = Box::leak(Box::new(Parks::new(vec![Park {
+    let parks = Arc::new(Parks::new(vec![Park {
         name: "Tower Grove Park".into(),
         outer: vec![[-90.258, 38.604], [-90.25, 38.604], [-90.25, 38.61], [-90.258, 38.61], [-90.258, 38.604]],
         holes: vec![],
-    }])));
+    }]));
     let named = App::new(Box::leak(Box::new(Graph {
         parks: Some(parks),
-        ..*graph()
+        ..graph().clone()
     })));
     let old = App::new(graph());
     let bytes = |mut v: Value| {
@@ -1750,15 +1749,15 @@ fn park_names_opt_in_preserves_default_bytes_on_bikes_and_walks() {
 }
 
 #[test]
-fn old_and_new_area_sidecars_load_without_rebuilding_graph() {
-    use sidewinder_core::{graph, parks::Park, sections};
+fn area_sidecars_with_and_without_parks_load_without_rebuilding_graph() {
+    use sidewinder_core::{graph, parks::Park};
     let dir = std::env::temp_dir().join(format!("park-sidecars-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("test.byway");
+    let path = dir.join("test.swmap");
     graph::save(graph(), &path).unwrap();
     assert!(graph::load(&path).unwrap().parks.is_none());
     let flags = vec![0; graph().n_edges()];
-    sections::write(&graph::areas_path(&path), graph::AREAS_MAGIC, &[("edge_area", &flags)]).unwrap();
+    graph::save_areas(&path, &flags, &[], &json!({})).unwrap();
     assert!(graph::load(&path).unwrap().parks.is_none());
     let park = Park {
         name: "Park".into(),
@@ -1767,28 +1766,24 @@ fn old_and_new_area_sidecars_load_without_rebuilding_graph() {
     };
     graph::save_areas_with_parks(&path, &flags, &[], &json!({}), &[park]).unwrap();
     let loaded = graph::load(&path).unwrap();
-    assert_eq!(loaded.parks.unwrap().spans(&[[0.001, 0.001], [0.009, 0.009]]).len(), 1);
+    assert_eq!(loaded.parks.as_ref().unwrap().spans(&[[0.001, 0.001], [0.009, 0.009]]).len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// #128: format 2 adds sight grades to the flags and the sights themselves;
-/// a format 1 file still loads and routes as before, with no sights.
+/// v4 area sidecars carry sights and reject damaged sections cleanly.
 #[test]
 fn areas_files_with_and_without_sights_load() {
     use sidewinder_core::{graph, sections};
     let dir = std::env::temp_dir().join(format!("sight-sidecars-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("test.byway");
+    let path = dir.join("test.swmap");
     graph::save(graph(), &path).unwrap();
     let n = graph().n_edges();
-    // Format 1, as every map has today.
-    let old = vec![graph::AREA_PARK; n];
-    let meta = serde_json::to_vec(&json!({"parks": 1})).unwrap();
-    sections::write(&graph::areas_path(&path), graph::AREAS_MAGIC, &[("edge_area", &old), ("meta", &meta)]).unwrap();
+    let without_sights = vec![graph::AREA_PARK; n];
+    graph::save_areas(&path, &without_sights, &[], &json!({"parks": 1})).unwrap();
     let g = graph::load(&path).unwrap();
     assert!(g.sights.is_empty());
     assert!((0..n).all(|e| g.area(e) == graph::AREA_PARK && graph::sight_grade(g.area(e)) == 0));
-    // Format 2.
     let grade = graph::grade_of_score(8.0);
     let flags = vec![graph::AREA_VIBRANT | grade << graph::AREA_SIGHT_SHIFT; n];
     let sights = [graph::Sight::new(-90.25, 38.6, 8.0, "art"), graph::Sight::new(-90.24, 38.61, 4.5, "odd")];
@@ -1800,10 +1795,16 @@ fn areas_files_with_and_without_sights_load() {
     let secs = sections::read(&graph::areas_path(&path), graph::AREAS_MAGIC).unwrap();
     let meta: serde_json::Value = serde_json::from_slice(secs["meta"]).unwrap();
     assert_eq!(meta["format"], graph::AREAS_FORMAT);
-    // A damaged sights section leaves the sights out, not the areas.
-    sections::write(&graph::areas_path(&path), graph::AREAS_MAGIC, &[("edge_area", &flags), ("sights", &[1u8; 13])]).unwrap();
-    let g = graph::load(&path).unwrap();
-    assert!(g.sights.is_empty() && g.area(0) == flags[0]);
+    // A damaged sights section is rejected without panicking.
+    let meta_bytes = serde_json::to_vec(&json!({"format": graph::AREAS_FORMAT})).unwrap();
+    sections::write(
+        &graph::areas_path(&path),
+        graph::AREAS_MAGIC,
+        &[("graph_id", &g.graph_id), ("meta", &meta_bytes), ("edge_area", &flags), ("sights", &[1u8; 13])],
+    )
+    .unwrap();
+    let mut g2 = graph::load(&path).unwrap();
+    assert!(g2.try_load_areas(&graph::areas_path(&path)).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

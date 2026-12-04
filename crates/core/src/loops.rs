@@ -500,7 +500,7 @@ mod tests {
         let ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
         let mut flags = g.node_flags.to_vec();
         for node in ex.junctions {
-            flags[node as usize] |= crate::kinds::N_VIA_BAN;
+            flags[node as usize] |= u32::from(crate::kinds::N_VIA_BAN);
         }
         g.node_flags = flags.leak();
         g.via_states = ex.states.leak();

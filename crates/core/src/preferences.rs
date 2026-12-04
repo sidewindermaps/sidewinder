@@ -13,7 +13,7 @@
 //! does (`cost::lowering`): preferences that only raise costs keep the
 //! start's estimate at full strength.
 
-use crate::cost::{self, ALLEY, CLASS_DIALS, Params};
+use crate::cost::{ALLEY, CLASS_DIALS, Params};
 use crate::kinds::RoadClass;
 use serde_json::{Map, Value, json};
 
@@ -513,51 +513,6 @@ pub fn resolve(mode: &str, profile: Option<&str>, preferences: Option<&Value>, m
         None => Preferences::none(mode == "walk"),
     };
     finish(mode, start, &base, prefs, modifiers)
-}
-
-/// The landmark set that bounds a model with preferences best: the least λ
-/// among the sets it can use (`cost::lowering`, the start's own set first,
-/// at λ 1 for preferences that only raise costs). The divisor includes the
-/// modifiers, as `landmarks::pick`'s.
-pub fn pick_set(sets: &[std::sync::Arc<crate::landmarks::Landmarks>], p: &Params) -> Option<(std::sync::Arc<crate::landmarks::Landmarks>, f32)> {
-    let mut best: Option<(std::sync::Arc<crate::landmarks::Landmarks>, f32)> = None;
-    for set in sets {
-        // A set on a map whose areas predate #128 bounds any sight factor
-        // and either vibrant count exactly (`Landmarks::plain_areas`).
-        let own;
-        let params = if set.plain_areas && (set.params.sight_factor != p.sight_factor || set.params.places_vibrant != p.places_vibrant) {
-            own = Params {
-                sight_factor: p.sight_factor,
-                places_vibrant: p.places_vibrant,
-                ..set.params.clone()
-            };
-            &own
-        } else {
-            &set.params
-        };
-        if let Some(l) = cost::lowering(params, p, false)
-            && best.as_ref().is_none_or(|(_, b)| l < *b)
-        {
-            best = Some((set.clone(), l));
-        }
-    }
-    best
-}
-
-/// The same for regional tiles, whose bound includes turns and crossings.
-pub fn pick_tiles(catalogs: &[std::sync::Arc<crate::landmark_tiles::Catalog>], p: &Params) -> Option<(std::sync::Arc<crate::landmark_tiles::Catalog>, f32)> {
-    if p.foot && p.sides {
-        return None;
-    }
-    let mut best: Option<(std::sync::Arc<crate::landmark_tiles::Catalog>, f32)> = None;
-    for c in catalogs {
-        if let Some(l) = cost::lowering(&c.params, p, true)
-            && best.as_ref().is_none_or(|(_, b)| l < *b)
-        {
-            best = Some((c.clone(), l));
-        }
-    }
-    best
 }
 
 #[cfg(test)]

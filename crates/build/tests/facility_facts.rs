@@ -318,29 +318,15 @@ fn cargo_reads_width_and_roughness_independently_of_speed() {
 }
 
 #[test]
-fn landmarks_must_have_priced_the_facility_section() {
-    use sidewinder_core::{landmarks, sections};
+fn graph_id_covers_the_facility_section() {
+    use sidewinder_core::graph;
     let mut g = line(&[("surface", "cobblestone"), ("cycleway", "track"), ("cycleway:surface", "asphalt")], false);
     let facts = g.facility_facts;
-    let own = landmarks::stamp_of(&g);
+    let own = graph::compute_graph_id(&g);
     g.facility_facts = &[];
-    let old = landmarks::stamp_of(&g);
-    assert!(old.get("facility_facts").is_none());
-    g.facility_facts = facts;
-    let path = std::env::temp_dir().join(format!("sidewinder-facility-stamp-{}.alt", std::process::id()));
-    for (stamp, fits) in [(old, false), (own.clone(), true)] {
-        let index = serde_json::json!({"format":3,"stamp":stamp,"sets":[],"tiles":[]});
-        sections::write(&path, landmarks::MAGIC3, &[("index", &serde_json::to_vec(&index).unwrap())]).unwrap();
-        assert_eq!(landmarks::load_all(&path, &g).is_ok(), fits);
-    }
+    assert_ne!(graph::compute_graph_id(&g), own, "omitting facility_facts must change graph_id");
     let mut changed = facts.to_vec();
     changed[0].speed = 2.0;
     g.facility_facts = Box::leak(changed.into_boxed_slice());
-    assert_ne!(landmarks::stamp_of(&g), own);
-    assert!(landmarks::load_all(&path, &g).is_err());
-    sections::write(&path, landmarks::MAGIC, &[("index", b"[]")]).unwrap();
-    assert!(landmarks::load_all(&path, &g).is_err(), "unstamped legacy landmarks");
-    g.facility_facts = &[];
-    assert!(landmarks::load_all(&path, &g).is_ok(), "legacy map is unchanged");
-    std::fs::remove_file(path).unwrap();
+    assert_ne!(graph::compute_graph_id(&g), own, "modifying facility_facts must change graph_id");
 }

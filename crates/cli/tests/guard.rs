@@ -1,8 +1,8 @@
-//! The routing guard (#208): every trip in `guard/trips.json`, on the Tower
+//! The routing guard: every trip in `guard/trips.json`, on the Tower
 //! Grove fixture, in every built-in bike and walk profile and in six custom
 //! ones (`CUSTOM`), as `sidewinder serve` answers it, compared with the
-//! answers recorded in `guard/baseline.json`. The map is made as a server's is: `build`, `areas`,
-//! `landmarks`.
+//! answers recorded in `guard/baseline.json`. The map is made as a server's
+//! is: `build` and `areas`.
 //!
 //! Any change to a route fails it: its length, time, climb, steps or line.
 //! When a change is meant, record the new answers and bump the version:
@@ -46,10 +46,10 @@ fn sidewinder(args: &[&str], graph: &Path) {
     assert!(out.status.success(), "sidewinder {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// The fixture's map, with its areas and landmarks, in a directory of its own.
+/// The fixture's map, with its areas, in a directory of its own.
 fn map(dir: &Path) -> PathBuf {
     let pbf = root().join("tests/fixtures/tower-grove.osm.pbf");
-    let graph = dir.join("guard.byway");
+    let graph = dir.join("guard.swmap");
     let pbf = pbf.to_str().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
         .args(["build", "--pbf", pbf, "--out"])
@@ -59,7 +59,6 @@ fn map(dir: &Path) -> PathBuf {
         .unwrap();
     assert!(out.status.success(), "sidewinder build: {}", String::from_utf8_lossy(&out.stderr));
     sidewinder(&["areas", "--pbf", pbf, "--graph"], &graph);
-    sidewinder(&["landmarks", "--graph"], &graph);
     graph
 }
 

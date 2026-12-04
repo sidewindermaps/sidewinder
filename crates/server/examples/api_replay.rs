@@ -5,7 +5,7 @@ use axum::{
     http::Request,
 };
 use serde_json::{Value, json};
-use sidewinder_core::{graph, landmarks};
+use sidewinder_core::{graph, hierarchy};
 use sidewinder_server::{App, Map, router};
 use std::{
     io::{self, BufRead},
@@ -19,8 +19,12 @@ async fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).expect("graph path");
     let path = Path::new(&path);
     let g = Box::leak(Box::new(graph::load(path)?));
-    let loaded = landmarks::load_all(&landmarks::path_for(path), g)?;
-    let app = Arc::new(App::of(Map::new(g).with_landmarks(loaded.sets).with_tiles(loaded.tiles)));
+    let mut map = Map::new(g);
+    let hier = hierarchy::path_for(path);
+    if hier.exists() {
+        map = map.with_hierarchy(Some(Arc::new(hierarchy::Pool::load(&hier, g)?)));
+    }
+    let app = Arc::new(App::of(map));
     for line in io::stdin().lock().lines() {
         let case: Value = serde_json::from_str(&line?)?;
         let request = Request::post(format!("/v1/{}", case["endpoint"].as_str().unwrap()))

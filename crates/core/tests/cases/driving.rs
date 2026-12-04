@@ -4,8 +4,8 @@ use sidewinder_core::car::{self, CAR_ENDS_FWD, CAR_ENDS_ONLY, CarWay};
 use sidewinder_core::cost::{INF, Metric, Params};
 use sidewinder_core::geo::haversine;
 use sidewinder_core::graph::Graph;
+use sidewinder_core::hierarchy::Pool;
 use sidewinder_core::kinds::{self, RoadClass};
-use sidewinder_core::landmarks;
 use sidewinder_core::plan::Planner;
 use sidewinder_core::search::Search;
 use sidewinder_core::snap::Snapper;
@@ -35,7 +35,7 @@ fn about(actual: f32, expected: f32, context: &str) {
 
 fn flag(g: &mut Graph, v: u32, f: u16) {
     let mut flags = g.node_flags.to_vec();
-    flags[v as usize] |= f;
+    flags[v as usize] |= u32::from(f);
     g.node_flags = flags.leak();
 }
 
@@ -183,33 +183,30 @@ fn a_drive_matches_the_slow_reference_with_its_turns_and_lights() {
 #[test]
 fn the_car_set_bounds_drives_and_no_rider_picks_it() {
     let mut g = grid();
-    // A private street the landmarks count as usable and a drive may not.
+    // A private street the hierarchy counts as usable and a drive may not.
     way(&mut g, 10, |c| CarWay { flags: CAR_ENDS_ONLY, ..c });
     g.car_ends = vec![[10, 1]].leak();
-    let path = std::env::temp_dir().join(format!("sidewinder-car-set-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new_l03(&path, 2, landmarks::stamp_of(&g)).unwrap();
-    builder.add(&g, &Metric::cached(&g, Params::builtin("direct", None).unwrap()), 4).unwrap();
-    builder.add(&g, &Metric::cached(&g, car()), landmarks::CAR_COUNT).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(sets.len(), 2);
-    let (picked, divisor) = landmarks::pick(&sets, &car()).unwrap();
-    assert!(picked.params.is_car() && divisor == 1.0);
+    let dir = std::env::temp_dir().join(format!("sidewinder-car-set-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &["direct", "car"]), &g).unwrap();
+    let car_only = Pool::load(&crate::potentials::write_pool(&g, &dir.join("car-only"), &["car"]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(pool.profiles.len(), 2);
+    let picked = pool.potential_for(&g, &car()).unwrap();
+    assert_eq!(picked.divide, 1.0);
     for name in ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore"] {
         let p = Params::builtin(name, None).unwrap();
-        assert!(landmarks::pick(&sets, &p).is_none_or(|(l, _)| !l.params.is_car()), "{name} took the car's set");
+        assert!(car_only.potential_for(&g, &p).is_none(), "{name} took the car's weights");
     }
     let plain = Metric::cached(&g, car());
-    let bounded = Metric::cached(&g, car()).with_landmarks(&sets);
-    assert!(bounded.alt.is_some());
+    let bounded = Metric::cached(&g, car()).with_potential(Some(picked));
+    assert!(bounded.potential.is_some());
     for (s, t) in GRID_TRIPS {
         let (a, b) = (at(&g, s, 0.3), at(&g, t, 0.6));
         let without = Search::new(&g).route(&g, &plain, &a, &b).unwrap();
         let with = Search::new(&g).route(&g, &bounded, &a, &b).unwrap();
         assert_eq!(with.des, without.des);
         assert!(!with.des.contains(&20) && !with.des.contains(&21), "through the private street");
-        close(f64::from(with.weight), f64::from(without.weight), "landmarks only speed a drive");
+        close(f64::from(with.weight), f64::from(without.weight), "hierarchy only speeds a drive");
     }
 }
 
@@ -412,7 +409,7 @@ fn drives_are_capped_at_100_km_a_leg_and_need_car_facts() {
 }
 
 #[test]
-fn car_styles_only_add_cost_and_keep_the_fastest_landmarks() {
+fn car_styles_only_add_cost_and_keep_the_fastest_weights() {
     let mut g = grid();
     let mut ways = g.ways.to_vec();
     // Include both motorway mainline and ramps, and an unpenalized trunk.
@@ -422,15 +419,13 @@ fn car_styles_only_add_cost_and_keep_the_fastest_landmarks() {
     ways[2].road_class = RoadClass::Trunk as u8;
     g.ways = ways.leak();
     let fastest = Metric::cached(&g, car());
-    let path = std::env::temp_dir().join(format!("sidewinder-car-styles-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new_l03(&path, 1, landmarks::stamp_of(&g)).unwrap();
-    builder.add(&g, &fastest, landmarks::CAR_COUNT).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
+    let dir = std::env::temp_dir().join(format!("sidewinder-car-styles-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &["car"]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     for name in ["car-no-highways", "car-fewer-turns"] {
-        let styled = Metric::cached(&g, Params::builtin(name, None).unwrap()).with_landmarks(&sets);
-        assert!(styled.alt.is_some(), "{name} must use the existing car set");
+        let p = Params::builtin(name, None).unwrap();
+        let styled = Metric::cached(&g, p.clone()).with_potential(pool.potential_for(&g, &p));
+        assert!(styled.potential.is_some(), "{name} must use the existing car weights");
         for (s, t) in GRID_TRIPS {
             let (a, b) = (at(&g, s, 0.3), at(&g, t, 0.6));
             // fewer-turns prices a turn by the leg: the search's own model.

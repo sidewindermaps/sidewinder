@@ -5,10 +5,9 @@
 use super::potentials::write_pool;
 use super::{Random, varied_grid};
 use crate::support::{Network, at, close, degrees, unsided, validate};
-use sidewinder_core::cost::{self, Metric, Params};
+use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::graph::Graph;
 use sidewinder_core::hierarchy::Pool;
-use sidewinder_core::landmarks;
 use sidewinder_core::pass::{Pass, Passes};
 use sidewinder_core::search::{Search, Snap};
 use sidewinder_core::snap::Snapper;
@@ -163,27 +162,19 @@ fn passing_points_matches_the_reference_under_every_estimate() {
         let g = varied_grid(seed);
         let dir = std::env::temp_dir().join(format!("sidewinder-pass-by-{}-{seed}", std::process::id()));
         let pool = Pool::load(&write_pool(&g, &dir, &["safer", "direct", "explore", "walk-direct", "walk-chill"]), &g).unwrap();
-        let path = dir.join("g.alt");
-        let mut builder = landmarks::Builder::new_l03(&path, 5, landmarks::stamp_of(&g)).unwrap();
         let models: Vec<Params> = ["safer", "direct", "explore", "walk-direct", "walk-chill"]
             .iter()
             .map(|name| unsided(Params::builtin(name, None).unwrap()))
             .collect();
-        for p in &models {
-            builder.add(&g, &Metric::cached(&g, cost::profile_only(p)), 8).unwrap();
-        }
-        builder.finish().unwrap();
-        let sets = landmarks::load(&path, &g).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let mut search = Search::new(&g);
         let mut rng = Random(seed * 7919);
         for p in &models {
             let estimates = [
                 ("none", Metric::cached(&g, p.clone())),
-                ("landmarks", Metric::cached(&g, p.clone()).with_landmarks(&sets)),
                 ("hierarchy", Metric::cached(&g, p.clone()).with_potential(pool.potential_for(&g, p))),
             ];
-            potentials += usize::from(estimates[2].1.potential.is_some());
+            potentials += usize::from(estimates[1].1.potential.is_some());
             for trial in 0..32 {
                 // Two ends with a way between: most pairs on these grids have none.
                 let Some((src, dst)) = (0..50)

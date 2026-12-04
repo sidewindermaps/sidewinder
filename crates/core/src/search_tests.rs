@@ -17,7 +17,7 @@ fn batched_tree_matches_scalar_turns_bit_for_bit() {
     let ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
     let mut flags = g.node_flags.to_vec();
     for v in ex.junctions {
-        flags[v as usize] |= N_VIA_BAN;
+        flags[v as usize] |= u32::from(N_VIA_BAN);
     }
     g.node_flags = flags.leak();
     g.via_states = ex.states.leak();
@@ -303,7 +303,7 @@ fn seed_network() -> Graph {
     let ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
     let mut flags = g.node_flags.to_vec();
     for v in ex.junctions {
-        flags[v as usize] |= N_VIA_BAN;
+        flags[v as usize] |= u32::from(N_VIA_BAN);
     }
     g.node_flags = flags.leak();
     g.via_states = ex.states.leak();

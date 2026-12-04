@@ -40,7 +40,6 @@ use serde_json::{Value, json};
 use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::crossings::Index as CrossingIndex;
 use sidewinder_core::graph::Graph;
-use sidewinder_core::landmarks::Landmarks;
 use sidewinder_core::search::SearchStopped;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -54,7 +53,7 @@ mod map;
 mod shape;
 pub use admission::{Endpoint, QueueKind};
 pub use family::{Family, Mount};
-pub use map::{DEFAULT_REGION, Map, model_for_landmarks};
+pub use map::{DEFAULT_REGION, Map};
 pub use shape::{Leg, shape, shape_legs, shape_with_cues};
 
 // The endpoints, a family a module: each its request, checks, handler and answer.
@@ -353,13 +352,6 @@ impl App {
     pub fn with_walk_params(mut self, value: &Value) -> Result<App> {
         self.walk_params = Some(walk_tuning::parse(value)?);
         Ok(self)
-    }
-
-    /// The first map's landmarks.
-    pub fn with_landmarks(mut self, sets: Vec<Arc<Landmarks>>) -> App {
-        let first = self.maps.remove(0);
-        self.maps.insert(0, first.with_landmarks(sets));
-        self
     }
 
     /// Requests must then carry one of these keys.

@@ -150,34 +150,26 @@ fn other_models_walks_disabled_costs_and_large_junctions() {
 }
 
 #[test]
-fn old_landmarks_bound_new_junctions_and_turn_prices() {
+fn old_weights_bound_new_junctions_and_turn_prices() {
     use crate::support::{at, close, reference};
-    use sidewinder_core::{landmark_tiles, landmarks, search::Search};
-    use std::sync::Arc;
+    use sidewinder_core::{hierarchy::Pool, search::Search};
     let g = cross(BUSY).build();
     let old = Params::builtin(
         "safer",
         Some(r#"{"through_busy":0,"through_busy_light":0,"right":16,"left":16,"moderate_factor":0.85}"#),
     )
     .unwrap();
-    let old_metric = Metric::cached(&g, old.clone());
-    let members = (0..g.n_nodes() as u32).collect::<Vec<_>>();
-    let table = landmark_tiles::Table::with_landmarks(&g, &old_metric, 10000.0, vec![0, 2, 3, 4], &members);
-    let catalogs = vec![Arc::new(landmark_tiles::Catalog::single(old, table))];
-    let path = std::env::temp_dir().join(format!("sidewinder-busy-junctions-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new(&path, 1).unwrap();
-    builder.add(&g, &old_metric, 4).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
+    let dir = std::env::temp_dir().join(format!("sidewinder-busy-junctions-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool_params(&g, &dir, &[("old", &old)]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     let p = Params {
         right: 30.0,
         left: 30.0,
         moderate_factor: 0.65,
         ..params()
     };
-    let m = Metric::lazy(&g, p).with_tiles(&catalogs).with_landmarks(&sets);
-    assert!(m.tiles.is_some() && m.alt.is_some());
+    let m = Metric::lazy(&g, p.clone()).with_potential(pool.potential_for(&g, &p));
+    assert!(m.potential.is_some());
     for from in 0..g.n_edges() as u32 {
         for to in 0..g.n_edges() as u32 {
             let (src, dst) = (at(&g, from, 0.3), at(&g, to, 0.7));
@@ -195,7 +187,7 @@ fn contexts_bans_and_bearing_boundaries_still_agree() {
     assert_eq!(added(&g, &p, 0, 2), 40.0);
     agree(&g, p.clone());
     let mut flags = g.node_flags.to_vec();
-    flags[1] = sidewinder_core::kinds::N_TURN_BAN;
+    flags[1] = u32::from(sidewinder_core::kinds::N_TURN_BAN);
     g.node_flags = Box::leak(flags.into_boxed_slice());
     g.turn_bans = &[[0, 2]];
     assert!(Metric::lazy(&g, p.clone()).turn(0, 2).is_infinite());

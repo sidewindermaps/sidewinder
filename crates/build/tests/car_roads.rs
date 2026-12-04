@@ -84,7 +84,7 @@ fn busways_require_each_travellers_explicit_permission() {
 fn ramp_meters_never_become_rider_lights() {
     let (g, _) = build(&junction(&[("highway", "motorway_link")], None, true));
     let node = g.node_osm.iter().position(|&id| id == 2).unwrap();
-    assert_eq!(g.node_flags[node] & N_SIGNALS, 0);
+    assert_eq!(g.node_flags[node] & u32::from(N_SIGNALS), 0);
     assert!(g.near_signals.iter().all(|&v| v == 0));
     assert!(g.cross_lights.is_empty());
     let ramps = sidewinder_core::crossings::Index::from_graph(&g).ramp_crossings(&g, &[[-90.001, 38.0], [-89.999, 38.0]], &[]);
@@ -226,27 +226,25 @@ fn unmarked_english_map_keeps_the_old_median_crossing_price() {
     let outgoing = direction(&g, 20);
     let params = Params::builtin("safer", None).unwrap();
     assert_eq!(Metric::lazy(&g, params.clone()).turn(incoming, outgoing), 125.0);
-    let marked_stamp = sidewinder_core::landmarks::stamp_of(&g);
-    // An old importer keeps exactly these ways, but writes no capability marker.
-    g.car_roads = false;
-    g.meta = b"{}";
-    let path = std::env::temp_dir().join(format!("sidewinder-old-car-roads-{}.byway", std::process::id()));
+    let path = std::env::temp_dir().join(format!("sidewinder-v4-car-roads-{}.swmap", std::process::id()));
     graph::save(&g, &path).unwrap();
-    let old = graph::load(&path).unwrap();
+    let loaded = graph::load(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert!(!old.car_roads);
-    assert_eq!(sidewinder_core::coverage::elevation_cells(&old).values().sum::<u64>(), 215);
-    let squares = sidewinder_core::elevation_holes::squares(&old);
+    assert!(loaded.car_roads);
+    assert_eq!(loaded.graph_id, g.graph_id);
+    // With car_roads toggled off in memory, car-only roads are no longer skipped.
+    g.car_roads = false;
+    assert_eq!(sidewinder_core::coverage::elevation_cells(&g).values().sum::<u64>(), 215);
+    let squares = sidewinder_core::elevation_holes::squares(&g);
     assert!(squares.iter().any(|s| s.fails(2.2)));
     assert!(squares.iter().all(|s| s.car_km == 0.0));
-    let m = Metric::lazy(&old, params);
+    let m = Metric::lazy(&g, params);
     assert_eq!(m.turn(incoming, outgoing), 45.0);
-    let snapper = sidewinder_core::snap::Snapper::new(&old);
-    let src = snapper.snap(&old, &m, [-0.101, 51.5], 200.0).unwrap();
-    let dst = snapper.snap(&old, &m, [-0.099, 51.5], 200.0).unwrap();
-    let route = sidewinder_core::search::Search::new(&old).route(&old, &m, &src, &dst).unwrap();
+    let snapper = sidewinder_core::snap::Snapper::new(&g);
+    let src = snapper.snap(&g, &m, [-0.101, 51.5], 200.0).unwrap();
+    let dst = snapper.snap(&g, &m, [-0.099, 51.5], 200.0).unwrap();
+    let route = sidewinder_core::search::Search::new(&g).route(&g, &m, &src, &dst).unwrap();
     assert!((route.weight - 401.5319).abs() < 0.001, "{}", route.weight);
-    assert_eq!(sidewinder_core::landmarks::stamp_of(&old), marked_stamp);
 }
 
 #[test]

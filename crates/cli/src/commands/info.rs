@@ -19,6 +19,7 @@ pub fn run(args: Args) -> Result<()> {
         g.geom.len(),
         g.ways.len()
     );
+    println!("graph_id: {}", g.graph_id_hex());
     println!("built from: {}", g.meta());
     for (name, size) in graph::section_sizes(&g) {
         println!("  {name:12} {:8.1} MB", size as f64 / 1e6);

@@ -27,7 +27,7 @@ fn gates_obey_their_own_car_access_hierarchy() {
     ] {
         let g = build(&roads(&tags));
         let v = g.node_osm.iter().position(|&n| n == 2).unwrap();
-        assert_ne!(g.node_flags[v] & N_BLOCKS_CAR, 0, "{tags:?}");
+        assert_ne!(g.node_flags[v] & u32::from(N_BLOCKS_CAR), 0, "{tags:?}");
     }
 }
 #[test]
@@ -89,7 +89,7 @@ fn geometry_exit_has_a_route_location_without_a_new_junction() {
     assert_eq!(std::mem::size_of_val(e), 24);
     assert_eq!(e.point, 1);
     assert_eq!(g.edge_points(e.location as usize)[e.point as usize], [-899980000, 380000000]);
-    let out = std::env::temp_dir().join(format!("car-exit-points-{}.byway", std::process::id()));
+    let out = std::env::temp_dir().join(format!("car-exit-points-{}.swmap", std::process::id()));
     sidewinder_core::graph::save(&g, &out).unwrap();
     let loaded = sidewinder_core::graph::load(&out).unwrap();
     assert_eq!(bytemuck::cast_slice::<_, u8>(g.car_exits), bytemuck::cast_slice::<_, u8>(loaded.car_exits));

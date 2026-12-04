@@ -1,12 +1,11 @@
 //! A stretch's part up to a snapped point, as the matrix's tree counts it
 //! (the stretch's length times the snap's share, `Snap::frac`) and as a
 //! route counts it (`route::assemble`: the length of the line up to the
-//! point) (#86). On a real map's short segments the two should agree to well
-//! under a metre; the synthetic case was a single 180-degree segment
-//! near the pole. Prints the differences over random points on stretches a
-//! bike can use.
+//! point). On a real map's short segments the two should agree to well under
+//! a metre; a synthetic 180-degree segment near the pole is the extreme case.
+//! Prints the differences over random points on stretches a bike can use.
 //!
-//!     cargo run --release -p sidewinder-core --example partial_edges -- data/graphs/missouri.byway
+//!     cargo run --release -p sidewinder-core --example partial_edges -- data/graphs/missouri.swmap
 
 use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::graph;

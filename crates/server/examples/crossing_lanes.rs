@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     let g = Box::leak(Box::new(graph::load(Path::new(&path))?));
     anyhow::ensure!(!g.car_ways.is_empty(), "this map has no car facts");
     // The same map without them: one-way is inferred.
-    let bare = Box::leak(Box::new(graph::Graph { car_ways: &[], ..*g }));
+    let bare = Box::leak(Box::new(graph::Graph { car_ways: &[], ..g.clone() }));
     let (with, without) = (App::new(g).with_workers(1), App::new(bare).with_workers(1));
     let mut total = [[0usize; 3]; 3];
     for (i, (file, mode)) in [("bike_trips.json", "bike"), ("bike_trips_holdout.json", "bike"), ("walk_trips.json", "walk")]

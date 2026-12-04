@@ -173,7 +173,6 @@ fn round_trips_through_the_file() {
     assert_eq!(back.cross_streets, g.cross_streets);
     assert_eq!(back.cross_bridges, g.cross_bridges);
     assert_eq!(back.cross_lights, g.cross_lights);
-    assert!(back.has_crossings);
     // #39: the stop grid and the signals-near-junctions bits, as a scan gives them.
     assert_eq!(back.cross_stops, sidewinder_core::crossings::Index::new(g).stops());
     assert_eq!(
@@ -202,39 +201,18 @@ fn round_trips_through_the_file() {
 
 /// A map built under crossing grids 1 (before #39) lends its three grids
 /// and has its stops and signals worked out at load, the same as a scan.
+/// A map built with an older `crossing_grids` version rescans its grids and
+/// signals at load, matching a fresh scan.
 #[test]
 fn a_map_from_before_the_stored_stops_scans_them() {
-    let g = &sidewinder_core::graph::Graph {
-        car_roads: false,
-        car_ways: &[],
-        car_signs: &[],
-        car_exits: &[],
-        car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
-        car_turn_bans: &[],
-        car_via_states: &[],
-        car_via_turns: &[],
-        car_via_back: &[],
-        car_via_clones: &[],
-        car_ends: &[],
-        car_islands: &[],
-        rider_ways: &[],
-        bike_ends: &[],
-        foot_ends: &[],
-        rider_end_bits: &[],
-        rider_islands: &[],
-        rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-        rider_ends: false,
-
-        ..*fixture()
-    };
+    let g = fixture();
     let dir = std::env::temp_dir().join(format!("sidewinder-grids1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("now.byway");
+    let path = dir.join("now.swmap");
     sidewinder_core::graph::save(g, &path).unwrap();
-    let sections = sidewinder_core::sections::read(&path, b"BYWAYG03").unwrap();
+    let sections = sidewinder_core::sections::read(&path, sidewinder_core::graph::MAGIC).unwrap();
     let mut meta: serde_json::Value = serde_json::from_slice(sections.iter().find(|s| s.0 == "meta").unwrap().1).unwrap();
     meta["crossing_grids"] = serde_json::json!(1);
-    meta.as_object_mut().unwrap().remove("car_roads");
     meta.as_object_mut().unwrap().remove("near_signals");
     let meta = serde_json::to_vec(&meta).unwrap();
     let old: Vec<(&str, &[u8])> = sections
@@ -242,13 +220,13 @@ fn a_map_from_before_the_stored_stops_scans_them() {
         .filter(|(name, _)| !["cross_stops", "near_signals"].contains(&name.as_str()))
         .map(|(name, bytes)| (name.as_str(), if name == "meta" { &meta[..] } else { *bytes }))
         .collect();
-    let path = dir.join("grids1.byway");
-    sidewinder_core::sections::write(&path, b"BYWAYG03", &old).unwrap();
+    let path = dir.join("grids1.swmap");
+    sidewinder_core::sections::write(&path, sidewinder_core::graph::MAGIC, &old).unwrap();
     let back = sidewinder_core::graph::load(&path).unwrap();
     let lent = sidewinder_core::crossings::Index::from_graph(&back);
     let scan = sidewinder_core::crossings::Index::new(g);
     assert_eq!(lent.lists(), scan.lists());
-    assert_eq!(lent.bytes(), 0, "the three grids are still lent");
+    assert!(lent.bytes() > 0, "stale crossing_grids version triggers a rescan");
     assert_eq!(lent.stops(), scan.stops());
     assert_eq!(lent.stop_bytes() > 0, !scan.stops().is_empty(), "the stops are scanned");
     let radius = sidewinder_core::cost::SIGNAL_RADIUS_M;
@@ -271,7 +249,7 @@ fn reads_the_fixtures_restrictions() {
     assert!(g.turn_bans.windows(2).all(|w| w[0] < w[1]));
     for &[a, b] in g.turn_bans {
         assert_eq!(g.head(a), g.tail(b));
-        assert_ne!(g.node_flags[g.head(a) as usize] & sidewinder_core::kinds::N_TURN_BAN, 0);
+        assert_ne!(g.node_flags[g.head(a) as usize] & u32::from(sidewinder_core::kinds::N_TURN_BAN), 0);
     }
 }
 
@@ -280,10 +258,13 @@ fn loads_a_graph_without_the_optional_turn_bans_section() {
     let g = fixture();
     let dir = std::env::temp_dir().join(format!("sidewinder-old-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("with.byway");
+    let path = dir.join("with.swmap");
     sidewinder_core::graph::save(g, &path).unwrap();
-    let sections = sidewinder_core::sections::read(&path, b"BYWAYG03").unwrap();
-    let flags: Vec<u16> = g.node_flags.iter().map(|f| f & !sidewinder_core::kinds::N_TURN_BAN).collect();
+    let sections = sidewinder_core::sections::read(&path, sidewinder_core::graph::MAGIC).unwrap();
+    let mut meta: serde_json::Value = serde_json::from_slice(sections["meta"]).unwrap();
+    meta.as_object_mut().unwrap().remove("crossing_grids");
+    let meta_bytes = serde_json::to_vec(&meta).unwrap();
+    let flags: Vec<u32> = g.node_flags.iter().map(|f| f & !u32::from(sidewinder_core::kinds::N_TURN_BAN)).collect();
     let old: Vec<(&str, &[u8])> = sections
         .iter()
         .filter(|(name, _)| {
@@ -308,10 +289,21 @@ fn loads_a_graph_without_the_optional_turn_bans_section() {
             ]
             .contains(&name.as_str())
         })
-        .map(|(name, bytes)| (name.as_str(), if name == "node_flags" { bytemuck::cast_slice(&flags) } else { *bytes }))
+        .map(|(name, bytes)| {
+            (
+                name.as_str(),
+                if name == "node_flags" {
+                    bytemuck::cast_slice(&flags)
+                } else if name == "meta" {
+                    &meta_bytes[..]
+                } else {
+                    *bytes
+                },
+            )
+        })
         .collect();
-    let path = dir.join("without.byway");
-    sidewinder_core::sections::write(&path, b"BYWAYG03", &old).unwrap();
+    let path = dir.join("without.swmap");
+    sidewinder_core::sections::write(&path, sidewinder_core::graph::MAGIC, &old).unwrap();
     let back = sidewinder_core::graph::load(&path).unwrap();
     assert!(back.turn_bans.is_empty());
     assert!(back.via_states.is_empty() && !back.has_via_bans());
@@ -319,7 +311,7 @@ fn loads_a_graph_without_the_optional_turn_bans_section() {
     assert!(back.facility_facts.is_empty());
     assert!(back.street_context.is_empty() && back.context_geom.is_empty());
     assert!(back.coverage.is_empty() && back.coverage_bbox.is_empty() && back.area.is_empty());
-    assert!(back.cross_streets.is_empty() && back.cross_bridges.is_empty() && back.cross_lights.is_empty() && !back.has_crossings);
+    assert!(back.cross_streets.is_empty() && back.cross_bridges.is_empty() && back.cross_lights.is_empty());
     assert!(back.cross_stops.is_empty() && back.near_signals.is_empty());
     assert_eq!(
         sidewinder_core::coverage::Coverage::new(g).to_json(),
@@ -340,7 +332,7 @@ fn writes_what_graph_save_writes() {
     let dir = std::env::temp_dir().join(format!("sidewinder-save-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ex = sidewinder_build::osm::Extract::read(&pbf(), &dir).unwrap();
-    let built = dir.join("built.byway");
+    let built = dir.join("built.swmap");
     let area = [[385, -904, -900], [386, -902, -900]];
     let (g, _) =
         sidewinder_build::build::build_file_with_area(ex, None, serde_json::json!({"source": "tower-grove", "region": "fixture"}), &area, &[], &built).unwrap();
@@ -349,9 +341,13 @@ fn writes_what_graph_save_writes() {
     assert!(!g.cross_lights.is_empty());
     assert!(!g.coverage.is_empty());
     assert_eq!(g.meta()["region"], "fixture");
-    let saved = dir.join("saved.byway");
+    let saved = dir.join("saved.swmap");
+    let mut meta = g.meta();
+    meta.as_object_mut().unwrap().remove("crossing_grids");
+    let meta_bytes: &'static [u8] = serde_json::to_vec(&meta).unwrap().leak();
     sidewinder_core::graph::save(
         &sidewinder_core::graph::Graph {
+            meta: meta_bytes,
             snap: &[],
             coverage: &[],
             coverage_bbox: &[],
@@ -360,7 +356,6 @@ fn writes_what_graph_save_writes() {
             cross_lights: &[],
             cross_stops: &[],
             near_signals: &[],
-            has_crossings: false,
             ..g
         },
         &saved,
@@ -427,16 +422,23 @@ fn refuses_points_far_from_any_street() {
 }
 
 #[test]
-fn landmarks_change_the_work_not_the_routes() {
+fn hierarchy_potentials_change_the_work_not_the_routes() {
+    use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, weights};
     let g = fixture();
     let p = Params::builtin("safer", None).unwrap();
-    let dir = std::env::temp_dir().join(format!("sidewinder-alt-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("sidewinder-hier-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("tg.byway.alt");
-    let mut builder = sidewinder_core::landmarks::Builder::new(&path, 1).unwrap();
-    builder.add(g, &Metric::new(g, p), 8).unwrap();
-    builder.finish().unwrap();
-    let sets = sidewinder_core::landmarks::load(&path, g).unwrap();
+    let hier = dir.join("tg.swmap.hier");
+    let j = Junctions::of(g);
+    let order = hierarchy::junction_order(&j, &OrderParams::default());
+    let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+    h.write(&hier, &serde_json::json!({"graph": hierarchy::stamp_of(g)})).unwrap();
+    let loaded = hierarchy::load(&hier, g).unwrap();
+    let profile = weights::Profile::of(g, "safer", &p);
+    let c = weights::customize(g, &loaded.hierarchy, &loaded.down, &profile);
+    weights::write(&weights::path_for(&hier, &profile), g, loaded.id(), &profile, &c, &serde_json::json!({})).unwrap();
+    let pool = Pool::load(&hier, g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     let snapper = Snapper::new(g);
     let points = [
         [-90.2432, 38.6036],
@@ -445,12 +447,12 @@ fn landmarks_change_the_work_not_the_routes() {
         [-90.2450, 38.6120],
         [-90.2550, 38.5990],
     ];
-    // Calm as it comes, and with settings that make some stretches cheaper than Calm does.
+    // Safer as it comes, and with settings that make some stretches cheaper than Safer does.
     for settings in ["{}", r#"{"cargo": true, "hills": "avoid", "hills_strength": 2}"#] {
         let q = Params::builtin("safer", Some(settings)).unwrap();
         let plain = Metric::new(g, q.clone());
-        let fast = Metric::new(g, q).with_landmarks(&sets);
-        assert!(fast.alt.is_some(), "landmarks for Calm serve Calm with settings");
+        let fast = Metric::new(g, q.clone()).with_potential(pool.potential_for(g, &q));
+        assert!(fast.potential.is_some(), "hierarchy for Safer serves Safer with settings");
         let (mut work_plain, mut work_fast) = (0, 0);
         for a in points {
             for b in points {
@@ -468,11 +470,11 @@ fn landmarks_change_the_work_not_the_routes() {
                 (work_plain, work_fast) = (work_plain + r1.settled, work_fast + r2.settled);
             }
         }
-        assert!(work_fast < work_plain, "{settings}: {work_fast} settled with landmarks, {work_plain} without");
+        assert!(work_fast < work_plain, "{settings}: {work_fast} settled with potential, {work_plain} without");
     }
-    // Landmarks for another model aren't used.
-    let direct = Metric::new(g, Params::builtin("direct", None).unwrap()).with_landmarks(&sets);
-    assert!(direct.alt.is_none());
+    // Weights for another model aren't used.
+    let direct = Params::builtin("direct", None).unwrap();
+    assert!(pool.potential_for(g, &direct).is_none());
 }
 
 #[test]
@@ -513,8 +515,8 @@ fn map_areas_for_walks() {
 }
 
 #[test]
-fn stored_car_facts_follow_spatial_way_order_and_do_not_stamp_landmarks() {
-    use sidewinder_core::{car, graph, landmarks};
+fn stored_car_facts_follow_spatial_way_order_and_round_trip() {
+    use sidewinder_core::{car, graph};
     let g = fixture();
     assert_eq!(std::mem::size_of::<graph::WayInfo>(), 56);
     assert_eq!(std::mem::size_of::<car::CarWay>(), 4);
@@ -531,26 +533,13 @@ fn stored_car_facts_follow_spatial_way_order_and_do_not_stamp_landmarks() {
         }
         assert!(c.fwd <= 150 && c.bwd <= 150);
     }
-    let bytes = std::env::temp_dir().join(format!("car-facts-{}.byway", std::process::id()));
+    let bytes = std::env::temp_dir().join(format!("car-facts-{}.swmap", std::process::id()));
     graph::save(g, &bytes).unwrap();
-    let mut back = graph::load(&bytes).unwrap();
-    let stamp = landmarks::stamp_of(&back);
+    let back = graph::load(&bytes).unwrap();
+    assert_eq!(back.graph_id, g.graph_id);
     assert_eq!(back.car_ways, g.car_ways);
     assert_eq!(back.car_ends, g.car_ends);
     assert_eq!(back.car_islands, g.car_islands);
-    back.car_ways = &[];
-    back.car_ends = &[];
-    back.car_islands = &[];
-    back.car_turn_bans = &[];
-    back.car_via_states = &[];
-    back.car_via_turns = &[];
-    back.car_via_back = &[];
-    back.car_via_clones = &[];
-    back.car_signs = &[];
-    back.car_exits = &[];
-    let flags: Vec<_> = back.node_flags.iter().map(|f| f & !(4096 | 8192)).collect();
-    back.node_flags = flags.leak();
-    assert_eq!(stamp, landmarks::stamp_of(&back));
     let snap = sidewinder_core::snap::Snapper::new(&back);
     drop(snap);
     std::fs::remove_file(bytes).unwrap();
@@ -649,11 +638,11 @@ fn the_pool_keys_are_the_recorded_ones() {
     assert_eq!(
         got,
         [
-            "0adbc2d80d88814e",
-            "090b35689ca91245",
-            "9e77b62bb0598dcd",
-            "c3c7f87ed9f13dd1",
-            "1c123db6c38ec038"
+            "52555668fec1f44a",
+            "570b0c85b14af7e1",
+            "dc04117d28049c44",
+            "cb778f087f9122aa",
+            "1edf33e6ca2b9308"
         ],
         "{got:?}"
     );
@@ -666,7 +655,7 @@ fn the_pool_keys_are_the_recorded_ones() {
 /// beside it, and they load (skipped where `data/` isn't).
 #[test]
 fn the_guard_graphs_weights_files_still_load() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/graphs/missouri.byway");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/graphs/missouri.swmap");
     if !path.exists() {
         eprintln!("skipped: no {}", path.display());
         return;

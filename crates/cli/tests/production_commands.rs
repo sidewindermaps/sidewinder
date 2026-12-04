@@ -8,17 +8,16 @@ use std::process::Command;
 /// Each command (with its aliases' first name, as deploy/ calls it) and the
 /// flags deploy/, the guards or docs/SERVER.md pass it.
 const PRODUCTION: &[(&[&str], &[&str])] = &[
-    (&["build"], &["--pbf", "--dem", "--region", "--area", "--within", "--out", "--sidewalks"]),
+    (&["build"], &["--pbf", "--dem", "--region", "--area", "--within", "--out"]),
     (&["info"], &["--graph"]),
     (&["areas"], &["--graph", "--pbf", "--places"]),
     (&["hierarchy"], &["--graph", "--customize", "--order-file", "--threads"]),
-    (&["landmarks"], &["--graph", "--workers", "--tile-memory-mib", "--car", "--models", "--tiles"]),
     (&["cells"], &["--graph"]),
     (&["holes"], &["--graph", "--out", "--min-km"]),
-    (&["bench"], &["--graph", "--alt", "--hierarchy", "--model", "--trips", "--out", "--repeat"]),
+    (&["bench"], &["--graph", "--hierarchy", "--model", "--trips", "--out", "--repeat"]),
     (
         &["route-trips"],
-        &["--graph", "--landmarks", "--model", "--params", "--trips", "--out", "--repeat"],
+        &["--graph", "--hierarchy", "--model", "--params", "--trips", "--out", "--repeat"],
     ),
     (&["busy-streets"], &["--graph", "--bbox", "--out"]),
     (&["crossing-data"], &["--graph", "--bbox", "--out"]),
@@ -74,7 +73,6 @@ const LISTED: &[&str] = &[
     "elevation-holes",
     "pin",
     "hierarchy",
-    "landmarks",
     "route-trips",
 ];
 
@@ -134,7 +132,6 @@ fn tools_answer_their_help() {
             "potentials",
             "price-line",
             "score-lines",
-            "sidewalks",
             "tags"
         ]
     );

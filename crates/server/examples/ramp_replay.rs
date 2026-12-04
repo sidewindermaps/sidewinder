@@ -2,15 +2,18 @@
 //! Input JSONL: {"endpoint":"annotate", "body":{...}} (or "route").
 //! Run with the graph path as the first argument; no sockets or side files.
 use serde_json::{Value, json};
-use sidewinder_core::{graph, landmarks};
+use sidewinder_core::{graph, hierarchy};
 use sidewinder_server::{App, Map};
 use std::io::{BufRead, Write};
 fn main() {
     let path = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
     let g = Box::leak(Box::new(graph::load(&path).unwrap()));
     let mut map = Map::new(g).with_region(path.file_stem().unwrap().to_str().unwrap());
-    if let Ok(loaded) = landmarks::load_all(&landmarks::path_for(&path), g) {
-        map = map.with_landmarks(loaded.sets).with_tiles(loaded.tiles);
+    let hier = hierarchy::path_for(&path);
+    if hier.exists() {
+        if let Ok(pool) = hierarchy::Pool::load(&hier, g) {
+            map = map.with_hierarchy(Some(std::sync::Arc::new(pool)));
+        }
     }
     let app = App::of(map);
     app.warm();

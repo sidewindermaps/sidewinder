@@ -108,8 +108,8 @@ fn a_closed_gate_cuts_off_an_island() {
         n.edge(v, v + 1);
     }
     let mut g = n.build();
-    let mut flags = vec![0u16; g.n_nodes()];
-    flags[MIN_NETWORK_EDGES as usize] = sidewinder_core::kinds::N_BLOCKS_FOOT;
+    let mut flags = vec![0u32; g.n_nodes()];
+    flags[MIN_NETWORK_EDGES as usize] = u32::from(sidewinder_core::kinds::N_BLOCKS_FOOT);
     g.node_flags = Box::leak(flags.into_boxed_slice());
     let snapper = Snapper::new(&g);
     let beyond = MIN_NETWORK_EDGES;

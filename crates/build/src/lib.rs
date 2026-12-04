@@ -13,7 +13,6 @@ pub mod osm;
 pub mod region_area;
 mod restrictions;
 mod section_writer;
-pub mod sides;
 pub mod tags;
 mod via_ways;
 

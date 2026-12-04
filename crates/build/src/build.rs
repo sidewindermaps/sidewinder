@@ -126,7 +126,7 @@ fn junctions(start: &[u32], nodes: &[u32], flags: &[u16], keep: impl Fn(u32) -> 
 /// is mapped back and let go.
 pub fn build(ex: Extract, dem: Option<&Dem>) -> Result<(Graph, BuildStats)> {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!("sidewinder-{}-{}.byway", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = std::env::temp_dir().join(format!("sidewinder-{}-{}.swmap", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let built = build_file(ex, dem, serde_json::json!({}), &path);
     let _ = std::fs::remove_file(&path);
     built
@@ -264,9 +264,13 @@ pub fn build_file_with_area(
     // Private roads create connections for Alleycat, but must not change
     // the whole-street measurements that decide ordinary bike and walk routes.
     let mut ordinary = vec![false; ways.len()];
+    let mut n_ferries = 0usize;
     ways.each(|first, ws| {
         for (i, w) in ws.iter().enumerate() {
             ordinary[first + i] = w.has(graph::W_BIKE | graph::W_FOOT) || w.has3(graph::W3_CLOSED);
+            if w.has(graph::W_FERRY) {
+                n_ferries += 1;
+            }
         }
         Ok(())
     })?;
@@ -312,24 +316,21 @@ pub fn build_file_with_area(
     }
     let meta = {
         let mut m = meta;
-        m["car_roads"] = serde_json::json!(true);
-        // Private streets' rider facts (#92): every rider section is written below.
-        m["rider_ends"] = serde_json::json!(true);
         m["format"] = serde_json::json!(FORMAT);
-        m["byway"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
+        m["sidewinder"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
         m["osm_as_of"] = serde_json::json!(as_of);
         m["junctions"] = serde_json::json!(nt);
         m["stretches"] = serde_json::json!(ne);
         // The rules the stored crossing grids are built under (section 7).
         m["crossing_grids"] = serde_json::json!(sidewinder_core::crossings::GRIDS);
-        // The signals-near-junctions bits stored with it (section 7, #39).
+        // The signals-near-junctions bits stored with it (section 7).
         m["near_signals"] = serde_json::json!({"radius": sidewinder_core::cost::SIGNAL_RADIUS_M, "rules": sidewinder_core::cost::SIGNAL_RULES});
         serde_json::to_vec(&m).unwrap_or_default()
     };
     let mut out = GraphFile::create(path)?;
     for (name, bytes) in [
         ("node_coord", nt * size_of::<[i32; 2]>()),
-        ("node_flags", nt * size_of::<u16>()),
+        ("node_flags", nt * size_of::<u32>()),
         ("node_osm", nt * size_of::<i64>()),
         ("edge_from", ne * size_of::<u32>()),
         ("edge_to", ne * size_of::<u32>()),
@@ -343,6 +344,8 @@ pub fn build_file_with_area(
         ("arc_de", ne * 2 * size_of::<u32>()),
         ("de_bearing", ne * 2 * size_of::<[u16; 2]>()),
         ("ways", ways.len() * size_of::<WayInfo>()),
+        ("way_flags", ways.len() * size_of::<u32>()),
+        ("ferries", n_ferries * size_of::<graph::FerryInfo>()),
         ("way_sides", ways.len()),
         ("car_ways", car_ways.len() * 4),
         ("car_signs", car_signs.len() * 16),
@@ -411,7 +414,7 @@ pub fn build_file_with_area(
     for k0 in (0..nt).step_by(RUN) {
         let ks = k0..(k0 + RUN).min(nt);
         out.write("node_coord", k0, &ks.clone().map(|k| xy[towers[place(k)] as usize]).collect::<Vec<_>>())?;
-        out.write("node_flags", k0, &ks.clone().map(|k| flags[place(k)]).collect::<Vec<_>>())?;
+        out.write("node_flags", k0, &ks.clone().map(|k| u32::from(flags[place(k)])).collect::<Vec<_>>())?;
         out.write("node_osm", k0, &ks.map(|k| osm[place(k)]).collect::<Vec<_>>())?;
     }
     drop((flags, osm));
@@ -624,7 +627,7 @@ pub fn build_file_with_area(
     drop((street_context, context_geom));
     drop(riding_speeds);
     for (v, flags) in flags {
-        out.write("node_flags", v as usize, &[flags])?;
+        out.write("node_flags", v as usize, &[u32::from(flags)])?;
     }
     out.size("via_states", expanded.states.len() * size_of::<u32>())?;
     out.size("via_turns", expanded.turns.len() * size_of::<[u32; 3]>())?;
@@ -636,7 +639,7 @@ pub fn build_file_with_area(
     out.write("via_clones", 0, &expanded.clones)?;
     for &v in &expanded.junctions {
         // Preserve ordinary node and pair-ban flags already written.
-        let flag = out.read_flag(v)? | sidewinder_core::kinds::N_VIA_BAN;
+        let flag = out.read_flag(v)? | u32::from(sidewinder_core::kinds::N_VIA_BAN);
         out.write("node_flags", v as usize, &[flag])?;
     }
     drop(expanded);
@@ -662,7 +665,7 @@ pub fn build_file_with_area(
     );
     drop(rider_ways);
     for v in car_flags.iter().map(|r| r.0).chain(car_expanded.junctions.iter().copied()) {
-        let flag = out.read_flag(v)? | sidewinder_core::kinds::N_CAR_BAN;
+        let flag = out.read_flag(v)? | u32::from(sidewinder_core::kinds::N_CAR_BAN);
         out.write("node_flags", v as usize, &[flag])?;
     }
     eprintln!("car signs: {}", car_signs.len());
@@ -756,9 +759,35 @@ pub fn build_file_with_area(
     }
 
     mark("geometry");
-    // 5. The ways, their strings, and where it all came from.
-    ways.in_order(&way_order, |first, w| out.write("ways", first, w))?;
+    // 5. The ways, ferry metadata, spare way flags, strings, and build meta.
+    let n_ways = ways.len();
+    let mut ferries = Vec::with_capacity(n_ferries);
+    ways.in_order(&way_order, |first, ws| {
+        let mut clean = ws.to_vec();
+        for (i, w) in clean.iter_mut().enumerate() {
+            if w.has(graph::W_FERRY) {
+                let length_m = if w.bike_speed_bwd < 0.0 { -w.bike_speed_bwd } else { 0.0 };
+                ferries.push(graph::FerryInfo {
+                    way: (first + i) as u32,
+                    duration_s: w.bike_speed_fwd,
+                    length_m,
+                    flags: 0,
+                });
+                w.bike_speed_fwd = 0.0;
+                w.bike_speed_bwd = 0.0;
+            }
+        }
+        out.write("ways", first, &clean)
+    })?;
     drop((ways, way_order));
+    out.write("ferries", 0, &ferries)?;
+    drop(ferries);
+    let zero_flags = vec![0u32; RUN];
+    for first in (0..n_ways).step_by(RUN) {
+        let len = (n_ways - first).min(RUN);
+        out.write("way_flags", first, &zero_flags[..len])?;
+    }
+    drop(zero_flags);
     out.write("str_offsets", 0, &str_offsets)?;
     out.write("str_bytes", 0, &str_bytes)?;
     out.write("meta", 0, &meta)?;
@@ -783,70 +812,77 @@ pub fn build_file_with_area(
         "foot_ends",
         "rider_end_bits",
         "rider_islands",
+        "graph_id",
     ] {
         out.size(name, 0)?;
     }
     out.write_table()?;
     out.reach("snap")?;
     // SAFETY: the pass returns owned words; no reference to its mapping escapes.
-    let index = unsafe { out.with_graph(|g, _| Ok(snap::build_index(g))) }?;
+    let index = unsafe { out.with_graph(|g| Ok(snap::build_index(g))) }?;
     out.size("snap", index.len() * size_of::<u32>())?;
     out.write("snap", 0, &index)?;
     out.write_table()?;
     drop(index);
     mark("snap");
-    // 7. Startup indexes from the mapped graph, after the large build arrays
-    // and snapping workspace have been released. Never retain heap copies.
+    // 7. Startup indexes from the mapped graph, computed in read-only passes
+    // whose mappings are dropped before writing each section to disk.
     out.reach("coverage")?;
-    // SAFETY: only file writes escape this pass. Its mapping and all owned
-    // index workspace are released before the completed map is loaded.
-    unsafe {
-        out.with_graph(|g, out| {
+    // SAFETY: returns owned coverage rows and bbox; mapping drops before write.
+    let (bbox, rows) = unsafe {
+        out.with_graph(|g| {
             let (mut bbox, mut rows) = sidewinder_core::coverage::rider_cells(g);
             if !within.is_empty() {
                 rows = sidewinder_core::coverage::clip(&rows, within);
                 bbox = sidewinder_core::coverage::clip_bbox(bbox, &rows);
             }
-            out.size("coverage", std::mem::size_of_val(rows.as_slice()))?;
-            out.write("coverage", 0, &rows)?;
-            out.size("coverage_bbox", size_of::<[i32; 4]>())?;
-            out.write("coverage_bbox", 0, &[bbox])?;
-            out.size("area", std::mem::size_of_val(area))?;
-            out.write("area", 0, area)?;
-            drop(rows);
-            mark("coverage");
-            let crossings = sidewinder_core::crossings::Index::new(g);
-            for (name, list) in ["cross_streets", "cross_bridges", "cross_lights"].into_iter().zip(crossings.lists()) {
-                out.size(name, std::mem::size_of_val(list))?;
-                out.write(name, 0, list)?;
-            }
-            out.size("cross_stops", std::mem::size_of_val(crossings.stops()))?;
-            out.write("cross_stops", 0, crossings.stops())?;
-            drop(crossings);
-            // Signals near each junction (#39): Calm's crossing pricing reads
-            // them at its first metric, from the whole map otherwise.
-            let signals = sidewinder_core::cost::signals_within(g, sidewinder_core::cost::SIGNAL_RADIUS_M);
-            out.size("near_signals", std::mem::size_of_val(signals.as_slice()))?;
-            out.write("near_signals", 0, &signals)?;
-            Ok(())
+            Ok((bbox, rows))
         })
     }?;
+    out.size("coverage", std::mem::size_of_val(rows.as_slice()))?;
+    out.write("coverage", 0, &rows)?;
+    out.size("coverage_bbox", size_of::<[i32; 4]>())?;
+    out.write("coverage_bbox", 0, &[bbox])?;
+    out.size("area", std::mem::size_of_val(area))?;
+    out.write("area", 0, area)?;
+    drop(rows);
+    mark("coverage");
+    out.reach_end()?;
+    out.write_table()?;
+    // SAFETY: returns owned crossing grids; mapping drops before write.
+    let crossings = unsafe { out.with_graph(|g| Ok(sidewinder_core::crossings::Index::new(g))) }?;
+    for (name, list) in ["cross_streets", "cross_bridges", "cross_lights"].into_iter().zip(crossings.lists()) {
+        out.size(name, std::mem::size_of_val(list))?;
+        out.write(name, 0, list)?;
+    }
+    out.size("cross_stops", std::mem::size_of_val(crossings.stops()))?;
+    out.write("cross_stops", 0, crossings.stops())?;
+    drop(crossings);
+    out.reach_end()?;
+    out.write_table()?;
+    // SAFETY: returns owned signal bitset; mapping drops before write.
+    let signals = unsafe { out.with_graph(|g| Ok(sidewinder_core::cost::signals_within(g, sidewinder_core::cost::SIGNAL_RADIUS_M))) }?;
+    out.size("near_signals", std::mem::size_of_val(signals.as_slice()))?;
+    out.write("near_signals", 0, &signals)?;
+    drop(signals);
     out.reach_end()?;
     out.write_table()?;
     mark("rider crossings");
     // Append connectivity only after the large importer and rider workspaces go.
-    let (ends, areas, pieces) = unsafe { out.with_graph(|g, _| Ok(crate::car_network::ends(g))) }?;
+    // SAFETY: returns owned car_ends rows; mapping drops before write.
+    let (ends, areas, pieces) = unsafe { out.with_graph(|g| Ok(crate::car_network::ends(g))) }?;
     out.size("car_ends", ends.len() * 8)?;
     out.write("car_ends", 0, &ends)?;
     eprintln!("car ends: {areas} areas, {pieces} enclosed public pieces, {} stretches", ends.len());
     drop(ends);
     out.reach_end()?;
     out.write_table()?;
+    // SAFETY: returns owned car_islands bitset; mapping drops before write.
     let (islands, components, count) = unsafe {
-        out.with_graph(|g, _| {
+        out.with_graph(|g| {
             eprintln!(
                 "car barriers: {}",
-                g.node_flags.iter().filter(|&&f| f & sidewinder_core::kinds::N_BLOCKS_CAR != 0).count()
+                g.node_flags.iter().filter(|&&f| f & u32::from(sidewinder_core::kinds::N_BLOCKS_CAR) != 0).count()
             );
             Ok(crate::car_network::islands(g))
         })
@@ -856,13 +892,14 @@ pub fn build_file_with_area(
     eprintln!("car islands: {components} small SCCs, {count} island stretches");
     drop(islands);
     mark("car connectivity");
-    // Private streets for riders (#92), a mode at a time, after the car's.
+    // Private streets for riders, a mode at a time, after the car's.
     let mut end_bits = Vec::new();
     let mut opened_islands = Vec::new();
     for (foot, name) in [(false, "bike_ends"), (true, "foot_ends")] {
         out.reach_end()?;
         out.write_table()?;
-        let facts = unsafe { out.with_graph(|g, _| Ok(crate::rider_network::mode(g, foot))) }?;
+        // SAFETY: returns owned rider connectivity facts; mapping drops before write.
+        let facts = unsafe { out.with_graph(|g| Ok(crate::rider_network::mode(g, foot))) }?;
         out.size(name, facts.ends.len() * 8)?;
         out.write(name, 0, &facts.ends)?;
         eprintln!(
@@ -884,7 +921,13 @@ pub fn build_file_with_area(
     out.write("rider_islands", 0, &opened_islands)?;
     drop((end_bits, opened_islands));
     mark("rider connectivity");
-    // Empty final sections still have aligned offsets within the file.
+    out.reach_end()?;
+    out.write_table()?;
+    // 8. Canonical 16-byte content digest (`graph_id`), validated by every sidecar.
+    // SAFETY: returns owned 16-byte digest; mapping drops before write.
+    let graph_id = unsafe { out.with_graph(|g| Ok(graph::compute_graph_id(g))) }?;
+    out.size("graph_id", graph_id.len())?;
+    out.write("graph_id", 0, &graph_id)?;
     out.reach_end()?;
     out.write_table()?;
     let g = graph::load(path)?;
@@ -965,7 +1008,7 @@ mod tests {
                     str_bytes: Vec::new(),
                 };
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-                let path = dir.join(format!("{missing}-{threads}.byway"));
+                let path = dir.join(format!("{missing}-{threads}.swmap"));
                 let (g, _) = pool.install(|| build_file(ex, Some(&dem), serde_json::json!({}), &path)).unwrap();
                 assert_eq!(g.street_context.len(), count - 1);
                 assert_eq!(g.context_geom, street_points);
@@ -1118,7 +1161,7 @@ mod tests {
             let (src, dst) = (snap(&g, 10, 0.5), snap(&g, 20, 0.5));
             let [a, b] = g.turn_bans[0];
             assert_eq!(g.node_osm[g.head(a) as usize], 101);
-            assert_ne!(g.node_flags[g.head(a) as usize] & N_TURN_BAN, 0);
+            assert_ne!(g.node_flags[g.head(a) as usize] & u32::from(N_TURN_BAN), 0);
             for foot in [false, true] {
                 for turns in [false, true] {
                     let m = metric(&g, foot, turns);
@@ -1159,7 +1202,7 @@ mod tests {
                 }
             }
             let mut flags = g.node_flags.to_vec();
-            flags[g.head(a) as usize] &= !N_TURN_BAN;
+            flags[g.head(a) as usize] &= !u32::from(N_TURN_BAN);
             g.node_flags = flags.leak();
             let m = metric(&g, false, true);
             let mut costs = Vec::new();

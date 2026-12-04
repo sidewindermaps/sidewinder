@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sidewinder_core::{
     cost::{self, Metric, Params},
     graph::{self, Graph},
-    landmarks,
+    hierarchy,
     search::{Found, LOWER_BOUND_SCALE, Search, Snap},
     snap::Snapper,
 };
@@ -37,8 +37,8 @@ fn requests() -> Vec<(String, Params)> {
     out
 }
 
-fn edges(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str) {
-    // Full edge scans for the shipped base profiles and every existing table;
+fn edges(g: &Graph, region: &str) {
+    // Full edge scans for the shipped base profiles;
     // evenly spaced 50k directed edges for every unique rider combination.
     for (label, p) in requests() {
         let m = Metric::lazy(g, p.clone());
@@ -67,30 +67,6 @@ fn edges(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str)
         println!(
             "{}",
             json!({"kind":"edges","region":region,"model":label,"stride":stride,"finite":finite,"lower_bound":m.min_per_m,"failures":failures,"max_excess":maximum,"settings_failures":settings_failures,"settings_max_excess":settings_maximum})
-        );
-    }
-    for (i, lm) in sets.iter().enumerate() {
-        let m = Metric::cached(g, lm.params.clone());
-        let all: Vec<_> = (0..lm.nodes.len()).collect();
-        let (mut finite, mut failures, mut maximum, mut worst) = (0, 0, 0.0f32, 0);
-        for de in 0..g.n_edges() as u32 * 2 {
-            let w = m.weight(de);
-            if !w.is_finite() {
-                continue;
-            }
-            finite += 1;
-            let b = lm.bound(g.tail(de), g.head(de), &all);
-            if b > w + 1e-5 {
-                failures += 1;
-                if b - w > maximum {
-                    maximum = b - w;
-                    worst = de;
-                }
-            }
-        }
-        println!(
-            "{}",
-            json!({"kind":"alt_edges","region":region,"set":i,"params":lm.params,"finite":finite,"failures":failures,"max_excess":maximum,"worst_direction":worst,"worst_way":g.way_of(worst).osm_id,"worst_weight":m.weight(worst),"worst_bound":lm.bound(g.tail(worst),g.head(worst),&all),"worst_area":g.area(worst as usize/2)})
         );
     }
 }
@@ -196,7 +172,7 @@ fn path_cost(g: &Graph, m: &Metric, f: &Found, a: &Snap, b: &Snap) -> f64 {
     cost
 }
 
-fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str, area_order: bool, extra_trips: Option<&str>) -> Result<()> {
+fn routes(g: &Graph, pool: Option<&hierarchy::Pool>, region: &str, extra_trips: Option<&str>) -> Result<()> {
     let snapper = Snapper::new(g);
     let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
     for &[x, y] in g.node_coord {
@@ -242,19 +218,16 @@ fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str
         ));
     }
     for (label, p) in requests() {
-        if area_order && (p.foot || p.rules != "gh-fun") {
-            continue;
-        }
         let plain = !p.new_rider && !p.cargo && !p.prefer_alleys && !p.step_free && p.hills == "any";
         let lazy_k = Metric::lazy(g, p.clone()).min_per_m;
-        let mut m = Metric::cached(g, p.clone()).with_landmarks(sets);
+        let mut m = Metric::cached(g, p.clone()).with_potential(pool.and_then(|pool| pool.potential_for(g, &p)));
         // Cached weights speed the oracle, but keep the production heuristic:
         // requests with settings and every walk use the rule-derived bound.
         if p.foot || !plain {
             m.min_per_m = lazy_k;
         }
         let k = m.min_per_m;
-        let landmarks = m.alt.clone();
+        let pot = m.potential.clone();
         let mut chosen: Vec<_> = all_trips.iter().map(|(n, p)| (n.clone(), p.clone())).collect();
         if !plain {
             // All combinations: four city bench trips and two long bench trips.
@@ -271,13 +244,13 @@ fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str
                     continue;
                 };
                 let t = Instant::now();
-                m.alt = None;
+                m.potential = None;
                 m.min_per_m = 0.0;
                 m.p.long_leg_weight = 1.0;
                 let exact = search.route(g, &m, &a, &b);
                 let gave_up = search.gave_up;
                 let exact_ms = t.elapsed().as_secs_f64() * 1000.0;
-                m.alt = landmarks.clone();
+                m.potential = pot.clone();
                 m.min_per_m = k;
                 let astar = search.route(g, &m, &a, &b);
                 m.p.long_leg_weight = p.long_leg_weight;
@@ -287,11 +260,7 @@ fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str
                     None
                 };
                 let mut max_h_excess = 0.0f64;
-                let mut max_alt_excess = 0.0f64;
                 if let Some(f) = &exact {
-                    let active = landmarks
-                        .as_ref()
-                        .map(|(lm, _)| lm.active(g.edge_from[a.edge as usize], g.edge_from[b.edge as usize]));
                     let mut remaining = 0.0f64;
                     if !f.same_edge {
                         for i in (1..f.des.len()).rev() {
@@ -304,25 +273,9 @@ fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str
                             remaining += f64::from(m.weight(de)) * share + f64::from(m.turn(f.des[i - 1], de));
                             let v = g.head(f.des[i - 1]);
                             let straight = graph::haversine(g.coord(v), b.point) as f32 * k;
-                            let alt = landmarks.as_ref().map_or(0.0, |(lm, div)| {
-                                lm.bound(v, g.edge_from[b.edge as usize], active.as_ref().unwrap()).min(lm.bound(
-                                    v,
-                                    g.edge_to[b.edge as usize],
-                                    active.as_ref().unwrap(),
-                                )) / div
-                            });
-                            max_h_excess = max_h_excess.max(f64::from(straight.max(alt) * LOWER_BOUND_SCALE) - remaining);
-                            max_alt_excess = max_alt_excess.max(f64::from(alt * LOWER_BOUND_SCALE) - remaining);
+                            max_h_excess = max_h_excess.max(f64::from(straight * LOWER_BOUND_SCALE) - remaining);
                         }
                     }
-                }
-                let mut straight_only = None;
-                if let (Some(e), Some(a_star)) = (&exact, &astar)
-                    && a_star.weight > e.weight + 0.01
-                {
-                    m.alt = None;
-                    m.p.long_leg_weight = 1.0;
-                    straight_only = search.route(g, &m, &a, &b);
                 }
                 let entry = |f: &Option<Found>| {
                     f.as_ref()
@@ -330,9 +283,9 @@ fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str
                 };
                 println!(
                     "{}",
-                    json!({"kind":"route","region":region,"model":label,"trip":name,"leg":leg,"points":pair,"exact":entry(&exact),"exact_ms":exact_ms,"exact_gave_up":gave_up,"astar":entry(&astar),"weighted":entry(&weighted),"straight_only":entry(&straight_only),"heuristic_excess_on_exact_path":max_h_excess,"alt_excess_on_exact_path":max_alt_excess,"alt_fit":landmarks::fit(sets,&p),"k":k})
+                    json!({"kind":"route","region":region,"model":label,"trip":name,"leg":leg,"points":pair,"exact":entry(&exact),"exact_ms":exact_ms,"exact_gave_up":gave_up,"astar":entry(&astar),"weighted":entry(&weighted),"heuristic_excess_on_exact_path":max_h_excess,"k":k})
                 );
-                m.alt = landmarks.clone();
+                m.potential = pot.clone();
                 m.p.long_leg_weight = p.long_leg_weight;
             }
         }
@@ -344,34 +297,21 @@ fn routes(g: &Graph, sets: &[std::sync::Arc<landmarks::Landmarks>], region: &str
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let region = args.get(1).map(String::as_str).unwrap_or("missouri");
-    let path = format!("data/graphs/{region}.byway");
-    let mut g = graph::load(Path::new(&path))?;
-    let area_order = args.get(2).is_some_and(|x| x == "area-order");
-    let sets = if area_order {
-        let area = g.edge_area;
-        g.edge_area = &[];
-        let path = format!("target/bounds-audit/{region}-before-areas.alt");
-        let mut builder = landmarks::Builder::new(Path::new(&path), 1)?;
-        builder.add(&g, &Metric::cached(&g, Params::builtin("explore", None)?), landmarks::EXPLORE_COUNT)?;
-        builder.finish()?;
-        g.edge_area = area;
-        landmarks::load(Path::new(&path), &g)?
-    } else {
-        landmarks::load(&landmarks::path_for(Path::new(&path)), &g)?
-    };
+    let path = format!("data/graphs/{region}.swmap");
+    let g = graph::load(Path::new(&path))?;
+    let pool = hierarchy::Pool::load(&hierarchy::path_for(Path::new(&path)), &g).ok();
     println!(
         "{}",
-        json!({"kind":"graph","region":region,"nodes":g.n_nodes(),"edges":g.n_edges(),"areas":g.edge_area.len(),"meta":g.meta(),"sets":sets.iter().map(|l|&l.params).collect::<Vec<_>>()})
+        json!({"kind":"graph","region":region,"nodes":g.n_nodes(),"edges":g.n_edges(),"areas":g.edge_area.len(),"meta":g.meta()})
     );
     match args.get(2).map(String::as_str) {
-        Some("edges") => edges(&g, &sets, region),
+        Some("edges") => edges(&g, region),
         Some("numeric") => numeric(&g),
         Some("snaps") => snaps(&g, args.get(3).expect("snaps needs a route JSONL file"))?,
         _ => routes(
             &g,
-            &sets,
+            pool.as_ref(),
             region,
-            area_order,
             if args.get(2).is_some_and(|x| x == "extra") {
                 args.get(3).map(String::as_str)
             } else {

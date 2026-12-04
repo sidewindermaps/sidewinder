@@ -55,9 +55,9 @@ use std::time::Instant;
 
 /// The saved order's file: the junctions' OSM ids in rank order, each
 /// rank's parent in the elimination tree, and a meta.
-pub const MAGIC: &[u8; 8] = b"BYWAYO01";
+pub const MAGIC: &[u8; 8] = b"SWORD004";
 /// Bump when a section changes shape or meaning; a reader refuses another.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 4;
 /// The ordering code's own version: bump it by hand whenever `order.rs` or
 /// this module change which order they make (a cut, a leaf's rule, how new
 /// junctions are placed). A saved order made by another is never reused:

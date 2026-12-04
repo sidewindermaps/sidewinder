@@ -16,6 +16,8 @@ use crate::geo::{haversine, interpolate, to_deg};
 use crate::graph::{self, Graph};
 use crate::kinds::RoadClass;
 use crate::search::Snap;
+use crate::sections::MappedSlice;
+use anyhow::{Context, Result, ensure};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 
@@ -48,10 +50,10 @@ type BoxI = [i32; 4];
 
 pub struct Snapper {
     /// levels[0] has a box per run of LEAF stretches; the last level is the root.
-    levels: Vec<&'static [BoxI]>,
+    levels: Vec<MappedSlice<BoxI>>,
     /// A bit per stretch: on an island too small to route from, by bike and on foot.
-    island_bike: &'static [u32],
-    island_foot: &'static [u32],
+    island_bike: MappedSlice<u32>,
+    island_foot: MappedSlice<u32>,
     n_edges: usize,
 }
 
@@ -109,7 +111,7 @@ fn islands(g: &Graph, can: fn(&Graph, u32) -> bool, blocks: u16) -> Vec<u32> {
         x
     }
     let usable = |e: usize| can(g, (e * 2) as u32) || can(g, (e * 2 + 1) as u32);
-    let open = |v: u32| g.node_flags[v as usize] & blocks == 0;
+    let open = |v: u32| g.node_flags[v as usize] & u32::from(blocks) == 0;
     for e in 0..g.n_edges() {
         let (a, b) = (g.edge_from[e], g.edge_to[e]);
         if usable(e) && open(a) && open(b) {
@@ -175,43 +177,108 @@ impl Ord for Item {
 }
 
 impl Snapper {
-    /// The graph's own index when its file has one; otherwise worked out now.
-    pub fn new(g: &Graph) -> Snapper {
-        let words: &'static [u32] = if g.snap.is_empty() {
-            build_index(g).leak()
-        } else {
-            bytemuck::cast_slice(g.snap)
-        };
-        Snapper::from_words(words).expect("a snapping index matching its graph")
+    /// Validates raw `snap` section bytes against `expected_edges` without
+    /// panicking on truncated, misaligned, or overflowing inputs.
+    pub fn validate_bytes(bytes: &[u8], expected_edges: usize) -> Result<()> {
+        let words: &[u32] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("snap alignment/length: {e:?}"))?;
+        Self::validate_words(words, expected_edges).map(|_| ())
     }
 
-    fn from_words(w: &'static [u32]) -> Option<Snapper> {
-        if w.len() < 3 || w[0] != MAGIC {
-            return None;
-        }
+    fn validate_words(w: &[u32], expected_edges: usize) -> Result<(usize, Vec<usize>, usize)> {
+        ensure!(w.len() >= 3 && w[0] == MAGIC, "invalid snap index header");
         let n_edges = w[1] as usize;
+        ensure!(
+            n_edges == expected_edges,
+            "snap index edge count {n_edges} != graph edges {expected_edges}"
+        );
         let n_levels = w[2] as usize;
-        let lens: Vec<usize> = w.get(3..3 + n_levels)?.iter().map(|&l| l as usize).collect();
-        let mut at = 3 + n_levels;
-        let mut levels = Vec::with_capacity(n_levels);
-        for len in lens {
-            let words = w.get(at..at + len * 4)?;
-            levels.push(bytemuck::cast_slice::<u32, BoxI>(words));
-            at += len * 4;
+        ensure!((1..=64).contains(&n_levels), "invalid snap level count {n_levels}");
+        let header_end = 3usize.checked_add(n_levels).context("snap header overflows")?;
+        ensure!(header_end <= w.len(), "truncated snap level header");
+        let lens: Vec<usize> = w[3..header_end].iter().map(|&l| l as usize).collect();
+        let mut expected_len = n_edges.div_ceil(LEAF);
+        for (lvl, &len) in lens.iter().enumerate() {
+            ensure!(len == expected_len, "snap level {lvl} length {len} != expected {expected_len}");
+            if lvl + 1 < n_levels {
+                ensure!(len > 1, "snap has excess levels after root");
+                expected_len = len.div_ceil(FANOUT);
+            } else {
+                ensure!(len <= 1, "snap root level has {len} entries (expected <= 1)");
+            }
+        }
+        let mut at = header_end;
+        for &len in &lens {
+            let box_words = len.checked_mul(4).context("snap box count overflows")?;
+            at = at.checked_add(box_words).context("snap offset overflows")?;
+            ensure!(at <= w.len(), "truncated snap level data");
         }
         let bits = n_edges.div_ceil(32);
-        let island_bike = w.get(at..at + bits)?;
-        let island_foot = w.get(at + bits..at + 2 * bits)?;
-        Some(Snapper {
+        let island_words = bits.checked_mul(2).context("snap island word count overflows")?;
+        let end = at.checked_add(island_words).context("snap end offset overflows")?;
+        ensure!(end == w.len(), "snap index length {} != expected {end}", w.len());
+        Ok((header_end, lens, at))
+    }
+
+    /// Parses and validates raw `snap` section bytes into a `Snapper`, copying
+    /// into owned slices when not `'static`.
+    pub fn try_from_bytes(bytes: &[u8], expected_edges: usize) -> Result<Snapper> {
+        let words: &[u32] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("snap alignment/length: {e:?}"))?;
+        let (header_end, lens, islands_at) = Self::validate_words(words, expected_edges)?;
+        let mut at = header_end;
+        let mut levels = Vec::with_capacity(lens.len());
+        for len in lens {
+            let slice: &[BoxI] = bytemuck::try_cast_slice(&words[at..at + len * 4])
+                .map_err(|e| anyhow::anyhow!("snap level cast: {e:?}"))?;
+            levels.push(MappedSlice::from_vec(slice.to_vec()));
+            at += len * 4;
+        }
+        let bits = expected_edges.div_ceil(32);
+        Ok(Snapper {
             levels,
-            island_bike,
-            island_foot,
-            n_edges,
+            island_bike: MappedSlice::from_vec(words[islands_at..islands_at + bits].to_vec()),
+            island_foot: MappedSlice::from_vec(words[islands_at + bits..islands_at + 2 * bits].to_vec()),
+            n_edges: expected_edges,
         })
     }
 
+    fn try_from_static_words(w: &'static [u32], expected_edges: usize) -> Result<Snapper> {
+        let (header_end, lens, islands_at) = Self::validate_words(w, expected_edges)?;
+        let mut at = header_end;
+        let mut levels = Vec::with_capacity(lens.len());
+        for len in lens {
+            let slice: &'static [BoxI] = bytemuck::try_cast_slice(&w[at..at + len * 4])
+                .map_err(|e| anyhow::anyhow!("snap level cast: {e:?}"))?;
+            levels.push(MappedSlice::from_static(slice));
+            at += len * 4;
+        }
+        let bits = expected_edges.div_ceil(32);
+        Ok(Snapper {
+            levels,
+            island_bike: MappedSlice::from_static(&w[islands_at..islands_at + bits]),
+            island_foot: MappedSlice::from_static(&w[islands_at + bits..islands_at + 2 * bits]),
+            n_edges: expected_edges,
+        })
+    }
+
+    /// The graph's own validated index when present; otherwise builds one in
+    /// owned memory (without leaking).
+    pub fn try_new(g: &Graph) -> Result<Snapper> {
+        if g.snap.is_empty() {
+            let words = build_index(g);
+            Self::try_from_bytes(bytemuck::cast_slice(&words), g.n_edges())
+        } else {
+            let words: &'static [u32] = bytemuck::try_cast_slice(g.snap).map_err(|e| anyhow::anyhow!("snap alignment/length: {e:?}"))?;
+            Self::try_from_static_words(words, g.n_edges())
+        }
+    }
+
+    /// The graph's own index when its file has one; otherwise worked out now.
+    pub fn new(g: &Graph) -> Snapper {
+        Self::try_new(g).expect("a snapping index matching its graph")
+    }
+
     pub fn on_island(&self, e: u32, foot: bool) -> bool {
-        let bits = if foot { self.island_foot } else { self.island_bike };
+        let bits: &[u32] = if foot { &self.island_foot } else { &self.island_bike };
         bits[e as usize / 32] & (1 << (e % 32)) != 0
     }
 

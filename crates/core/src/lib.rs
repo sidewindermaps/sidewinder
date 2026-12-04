@@ -16,8 +16,6 @@ pub mod hierarchy;
 pub mod instructions;
 pub mod isochrone;
 pub mod kinds;
-pub mod landmark_tiles;
-pub mod landmarks;
 pub mod lanes;
 pub mod loops;
 pub mod matching;

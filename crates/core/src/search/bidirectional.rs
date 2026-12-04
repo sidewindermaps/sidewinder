@@ -53,20 +53,10 @@ impl Bidirectional {
             s.state.reset();
             s.heap.clear();
         }
+        let _ = active;
         let (sf, sb, tf, tb) = (src.edge * 2, src.edge * 2 + 1, dst.edge * 2, dst.edge * 2 + 1);
-        let lm = m.alt.as_ref().map(|(lm, div)| (lm, *div, lm.active_count(g.tail(sf), g.tail(tf), active)));
-        let hf = |v| {
-            let straight = haversine(g.coord(v), dst.point) as f32 * m.min_per_m;
-            lm.as_ref().map_or(straight, |(l, div, ls)| {
-                straight.max(l.bound(v, g.tail(tf), ls).min(l.bound(v, g.tail(tb), ls)) / div)
-            }) * LOWER_BOUND_SCALE
-        };
-        let hb = |v| {
-            let straight = haversine(src.point, g.coord(v)) as f32 * m.min_per_m;
-            lm.as_ref().map_or(straight, |(l, div, ls)| {
-                straight.max(l.bound(g.head(sf), v, ls).min(l.bound(g.head(sb), v, ls)) / div)
-            }) * LOWER_BOUND_SCALE
-        };
+        let hf = |v| haversine(g.coord(v), dst.point) as f32 * m.min_per_m * LOWER_BOUND_SCALE;
+        let hb = |v| haversine(src.point, g.coord(v)) as f32 * m.min_per_m * LOWER_BOUND_SCALE;
         let mut best = INF;
         let mut direct = None;
         if src.edge == dst.edge {

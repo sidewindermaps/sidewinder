@@ -36,7 +36,7 @@ pub fn ends(g: &Graph) -> (Vec<[u32; 2]>, usize, usize) {
         *p = i as u32;
     }
     for v in 0..g.n_nodes() {
-        if g.node_flags[v] & N_BLOCKS_CAR != 0 {
+        if g.node_flags[v] & u32::from(N_BLOCKS_CAR) != 0 {
             continue;
         }
         let mut first = None;
@@ -62,7 +62,7 @@ pub fn ends(g: &Graph) -> (Vec<[u32; 2]>, usize, usize) {
     // island cannot be enclosed by private roads on another landmass.
     let mut land = Big::copy_of(&parent);
     for v in 0..g.n_nodes() {
-        if g.node_flags[v] & N_BLOCKS_CAR != 0 {
+        if g.node_flags[v] & u32::from(N_BLOCKS_CAR) != 0 {
             continue;
         }
         let mut first = None;
@@ -90,7 +90,7 @@ pub fn ends(g: &Graph) -> (Vec<[u32; 2]>, usize, usize) {
     }
     let mut enclosed: Big<u8> = Big::zeroed(n);
     for v in 0..g.n_nodes() {
-        if g.node_flags[v] & N_BLOCKS_CAR != 0 {
+        if g.node_flags[v] & u32::from(N_BLOCKS_CAR) != 0 {
             continue;
         }
         let arcs = g.out_arcs(v as u32);
@@ -116,7 +116,7 @@ pub fn ends(g: &Graph) -> (Vec<[u32; 2]>, usize, usize) {
     }
     drop(enclosed);
     for v in 0..g.n_nodes() {
-        if g.node_flags[v] & N_BLOCKS_CAR != 0 {
+        if g.node_flags[v] & u32::from(N_BLOCKS_CAR) != 0 {
             continue;
         }
         let mut first = None;
@@ -158,7 +158,7 @@ fn next(g: &Graph, state: u32, de: u32, v: usize) -> u32 {
     if !usable(g, de) {
         return NONE;
     }
-    if g.node_flags[v] & N_CAR_BAN == 0 {
+    if g.node_flags[v] & u32::from(N_CAR_BAN) == 0 {
         return de;
     }
     if g.car_turn_bans.binary_search(&[physical(g, state), de]).is_ok() {
@@ -203,7 +203,7 @@ pub fn islands(g: &Graph) -> (Vec<u32>, usize, usize) {
             let arcs = g.out_arcs(v as u32);
             if (*at as usize) < arcs.len() {
                 let out = arcs[*at as usize];
-                let to = if g.node_flags[v] & N_BLOCKS_CAR != 0 && out != de ^ 1 {
+                let to = if g.node_flags[v] & u32::from(N_BLOCKS_CAR) != 0 && out != de ^ 1 {
                     NONE
                 } else {
                     next(g, state, out, v)
@@ -311,7 +311,7 @@ mod tests {
         cars[7].flags = CAR_ENDS_ONLY;
         // Disconnect the final public edge at a barrier: its own landmass.
         let mut flags = g.node_flags.to_vec();
-        flags[10] |= N_BLOCKS_CAR;
+        flags[10] |= u32::from(N_BLOCKS_CAR);
         g.node_flags = flags.leak();
         g.car_ways = cars.leak();
         let (rows, areas, pieces) = ends(&g);
@@ -322,12 +322,12 @@ mod tests {
     fn blocked_dead_end_allows_only_turning_back() {
         let mut g = network(200, false);
         let mut flags = g.node_flags.to_vec();
-        flags[200] |= N_BLOCKS_CAR;
+        flags[200] |= u32::from(N_BLOCKS_CAR);
         g.node_flags = flags.leak();
         assert_eq!(islands(&g).2, 0);
         // A barrier in the middle still separates two small components.
         let mut flags = g.node_flags.to_vec();
-        flags[100] |= N_BLOCKS_CAR;
+        flags[100] |= u32::from(N_BLOCKS_CAR);
         g.node_flags = flags.leak();
         assert_eq!(islands(&g).2, 200);
     }
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(islands(&g).2, 0);
         g.car_turn_bans = vec![[0, 2]].leak();
         let mut flags = g.node_flags.to_vec();
-        flags[1] |= N_CAR_BAN;
+        flags[1] |= u32::from(N_CAR_BAN);
         g.node_flags = flags.leak();
         assert_eq!(islands(&g).2, 200, "one banned turn breaks the directed ring");
     }
@@ -378,7 +378,7 @@ mod tests {
         let expanded = sidewinder_core::via_bans::expand(&[vec![0, 2, 4]], 400, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
         let mut flags = g.node_flags.to_vec();
         for v in expanded.junctions {
-            flags[v as usize] |= N_CAR_BAN;
+            flags[v as usize] |= u32::from(N_CAR_BAN);
         }
         g.node_flags = flags.leak();
         g.car_via_states = expanded.states.leak();
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(islands(&g).2, 200);
         let mut g = network(200, false);
         let mut flags = g.node_flags.to_vec();
-        flags[100] |= N_BLOCKS_CAR;
+        flags[100] |= u32::from(N_BLOCKS_CAR);
         g.node_flags = flags.leak();
         assert_eq!(islands(&g).2, 200);
     }
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!((areas, pieces), (1, 2));
         assert_eq!(rows, vec![[8, 1], [9, 1], [10, 1], [11, 1]]);
         let mut flags = g.node_flags.to_vec();
-        flags[10] |= N_BLOCKS_CAR;
+        flags[10] |= u32::from(N_BLOCKS_CAR);
         g.node_flags = flags.leak();
         let (_, areas, pieces) = ends(&g);
         assert_eq!((areas, pieces), (2, 1));

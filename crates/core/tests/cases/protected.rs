@@ -229,20 +229,20 @@ fn walking_up_a_one_way_cycleway_is_dearer_than_the_footway_beside_it() {
 }
 
 #[test]
-fn an_older_calm_landmark_set_is_not_used() {
-    use sidewinder_core::landmarks;
+fn an_older_calm_weight_set_is_not_used() {
+    use sidewinder_core::hierarchy::Pool;
     let g = stretch(Some(TRACK_ALONG));
     let calm = Params::builtin("safer", None).unwrap();
     let old = Params {
         protected_as_cycleway: false,
         ..calm.clone()
     };
-    let path = std::env::temp_dir().join(format!("sidewinder-protected-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new(&path, 1).unwrap();
-    builder.add(&g, &Metric::cached(&g, old.clone()), 1).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(landmarks::fit(&sets, &old), "own");
-    assert_eq!(landmarks::fit(&sets, &calm), "none", "its bound could overestimate the cheaper track");
+    let dir = std::env::temp_dir().join(format!("sidewinder-protected-{}", std::process::id()));
+    let pool = Pool::load(&crate::potentials::write_pool_params(&g, &dir, &[("old", &old)]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(pool.potential_for(&g, &old).is_some());
+    assert!(
+        pool.potential_for(&g, &calm).is_none(),
+        "its bound could overestimate the cheaper track"
+    );
 }

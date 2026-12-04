@@ -141,7 +141,7 @@ async fn car_errors_and_unsupported_endpoints() {
     }
     let no_car = Box::leak(Box::new(Graph {
         car_ways: &[],
-        ..*app.maps[0].g
+        ..app.maps[0].g.clone()
     }));
     let old = Arc::new(App::new(no_car).with_keys(vec!["internal".into()]));
     for (endpoint, body) in [
@@ -155,7 +155,7 @@ async fn car_errors_and_unsupported_endpoints() {
     // Retain car facts but close every car street: inside coverage, no snap within 500 m.
     let closed = Box::leak(Box::new(Graph {
         car_ways: vec![sidewinder_core::car::CarWay::default(); app.maps[0].g.ways.len()].leak(),
-        ..*app.maps[0].g
+        ..app.maps[0].g.clone()
     }));
     let closed = Arc::new(App::new(closed).with_keys(vec!["internal".into()]));
     let (status, answer) = post(&closed, "route", "internal", json!({"mode":"car","waypoints":[A,B]})).await;
@@ -222,7 +222,7 @@ fn only_internal_health_says_where_drives_route_and_public_lists_car_when_offere
     let app = app(&temp);
     let no_car = Box::leak(Box::new(Graph {
         car_ways: &[],
-        ..*app.maps[0].g
+        ..app.maps[0].g.clone()
     }));
     let old = App::new(no_car);
     for (app, drives) in [(&*app, true), (&old, false)] {

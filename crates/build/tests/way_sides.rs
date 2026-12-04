@@ -4,10 +4,10 @@
 mod pbf;
 use graph::Side::{Absent, Attached, Unknown};
 use sidewinder_build::{conditional::Date, osm::Extract};
-use sidewinder_core::{graph, landmarks, sections};
+use sidewinder_core::{graph, sections};
 
 #[test]
-fn tags_country_network_and_both_way_orders_match_the_sidecar() {
+fn tags_country_network_and_both_way_orders_store_dense_sides() {
     let cases: &[(&[(&str, &str)], u8)] = &[
         (&[], 0),
         (&[("sidewalk", "unknown")], 0),
@@ -61,11 +61,6 @@ fn tags_country_network_and_both_way_orders_match_the_sidecar() {
                 assert_eq!(w.bike_net > 0, network);
                 assert_eq!(g.way_sides[i], cases[(w.osm_id - 100) as usize].1, "way {}", w.osm_id);
             }
-            let path = source.0.with_extension("sides");
-            sidewinder_build::sides::write(&g, &source.0, &path).unwrap();
-            let sidecar = sidewinder_core::search::sides::Facts::load(&g, &path).unwrap();
-            assert_eq!(sidecar.ways, g.way_sides);
-            std::fs::remove_file(path).unwrap();
         }
     }
 }
@@ -86,10 +81,6 @@ fn country_reread_clears_sides_when_walking_becomes_forbidden() {
         assert_eq!(g.ways.len(), 1);
         assert_eq!(g.ways[0].foot, 0);
         assert_eq!(g.way_sides, &[0]);
-        let path = source.0.with_extension("sides");
-        sidewinder_build::sides::write(&g, &source.0, &path).unwrap();
-        assert_eq!(sidewinder_core::search::sides::Facts::load(&g, &path).unwrap().ways, g.way_sides);
-        std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -102,16 +93,15 @@ fn saves_dense_unknowns_and_loads_missing_malformed_and_future_facts() {
     let source = pbf::File::new(&p.blocks());
     let ex = Extract::read(&source.0, &std::env::temp_dir()).unwrap();
     let (mut g, _) = sidewinder_build::build(ex, None).unwrap();
-    let path = source.0.with_extension("byway");
+    let path = source.0.with_extension("swmap");
     assert_eq!(g.way_sides, &[0], "streaming build always writes even all-unknown facts");
     assert_eq!(g.way_sides(0), (Unknown, Unknown));
     graph::save(&g, &path).unwrap();
-    let baseline = source.0.with_extension("baseline.byway");
+    let baseline = source.0.with_extension("baseline.swmap");
     std::fs::rename(&path, &baseline).unwrap();
     let sections = sections::read(&baseline, graph::MAGIC).unwrap();
     assert_eq!(sections["way_sides"], &[0]);
     assert!(!graph::SEARCH_SECTIONS.contains(&"way_sides"));
-    let stamp = landmarks::stamp_of(&g);
     for (byte, expected) in [
         (1, (Attached, Unknown)),
         (6, (Absent, Attached)),
@@ -128,16 +118,15 @@ fn saves_dense_unknowns_and_loads_missing_malformed_and_future_facts() {
         graph::save(&g, &path).unwrap();
         let back = graph::load(&path).unwrap();
         assert_eq!(back.way_sides(0), expected, "{byte:#04x}");
-        assert_eq!(landmarks::stamp_of(&back), stamp, "unused facts must not change landmark stamps");
     }
-    // Older maps have no section. Short, empty and overlong sections are
-    // ignored wholesale; the way count and the rest of the map stay usable.
-    for bytes in [None, Some(&[][..]), Some(&[5, 9][..])] {
-        let mut secs: Vec<_> = sections
-            .iter()
-            .filter(|(n, _)| n.as_str() != "way_sides")
-            .map(|(n, b)| (n.as_str(), *b))
-            .collect();
+    // Missing or empty way_sides defaults to empty; mismatched non-empty lengths are rejected in v4.
+    let secs_missing: Vec<_> = sections
+        .iter()
+        .filter(|(n, _)| n.as_str() != "way_sides")
+        .map(|(n, b)| (n.as_str(), *b))
+        .collect();
+    for bytes in [None, Some(&[][..])] {
+        let mut secs = secs_missing.clone();
         if let Some(bytes) = bytes {
             secs.push(("way_sides", bytes));
         }
@@ -146,12 +135,16 @@ fn saves_dense_unknowns_and_loads_missing_malformed_and_future_facts() {
         assert_eq!(old.ways.len(), 1);
         assert!(old.way_sides.is_empty());
         assert_eq!(old.way_sides(0), (Unknown, Unknown));
-        let resaved = source.0.with_extension("resaved.byway");
+        let resaved = source.0.with_extension("resaved.swmap");
         graph::save(&old, &resaved).unwrap();
         old = graph::load(&resaved).unwrap();
         std::fs::remove_file(resaved).unwrap();
-        assert_eq!(old.way_sides, &[0], "core save also writes dense unknowns for old maps");
+        assert_eq!(old.way_sides, &[0], "core save also writes dense unknowns");
     }
+    let mut bad_secs = secs_missing;
+    bad_secs.push(("way_sides", &[5, 9][..]));
+    sections::write(&path, graph::MAGIC, &bad_secs).unwrap();
+    assert!(graph::load(&path).is_err(), "mismatched way_sides length must fail");
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(baseline).unwrap();
 }

@@ -73,6 +73,7 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
             UNUSABLE
         };
     }
+    let (blocks, private) = (u32::from(blocks), u32::from(private));
     let hard = |v: usize| g.node_flags[v] & blocks != 0 && g.node_flags[v] & private == 0;
     let gate = |v: usize| g.node_flags[v] & blocks != 0 && g.node_flags[v] & private != 0;
     let fresh = || {
@@ -357,7 +358,7 @@ mod tests {
         // A gate that's closed for another reason too joins nothing.
         let mut g = gated(false);
         let mut flags = g.node_flags.to_vec();
-        flags[1] &= !N_PRIVATE_BIKE;
+        flags[1] &= !u32::from(N_PRIVATE_BIKE);
         g.node_flags = flags.leak();
         assert!(mode(&g, false).ends.is_empty());
         assert_eq!(mode(&g, true).ends.len(), 2);

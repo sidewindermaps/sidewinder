@@ -209,6 +209,9 @@ impl MappedSections {
 
     pub fn get_pod<T: Pod>(&self, name: &str) -> Result<&[T]> {
         let bytes = self.get(name).with_context(|| format!("missing section {name}"))?;
+        if bytes.is_empty() {
+            return Ok(&[]);
+        }
         bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("section {name}: {e:?}"))
     }
 
@@ -284,6 +287,12 @@ impl<T: Pod> MappedSlice<T> {
         }
     }
 
+    /// Raw bytes of this slice, tied to `&self`.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(self.as_slice())
+    }
+
     pub fn from_static(slice: &'static [T]) -> Self {
         if slice.is_empty() {
             return Self::empty();
@@ -311,10 +320,10 @@ impl<T: Pod> MappedSlice<T> {
 
     pub fn from_mmap(map: Arc<memmap2::Mmap>, range: Range<usize>) -> Result<Self> {
         let bytes = map.get(range).context("mapped slice range out of bounds")?;
-        let typed: &[T] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("misaligned or truncated slice: {e:?}"))?;
-        if typed.is_empty() {
+        if bytes.is_empty() {
             return Ok(Self::empty());
         }
+        let typed: &[T] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("misaligned or truncated slice: {e:?}"))?;
         let ptr = NonNull::new(typed.as_ptr().cast_mut()).expect("non-empty mmap slice is non-null");
         let len = typed.len();
         Ok(Self {

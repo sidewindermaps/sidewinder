@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use sidewinder_core::{
     cost::{Metric, Overlay, Params},
-    geo, graph, landmarks,
+    geo, graph, hierarchy,
     plan::Planner,
     snap::Snapper,
 };
@@ -19,11 +19,11 @@ fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).expect("graph path");
     let path = Path::new(&path);
     let g = Box::leak(Box::new(graph::load(path)?));
-    let loaded = landmarks::load_all(&landmarks::path_for(path), g)?;
-    let m = Metric::cached(g, Params::builtin("safer", None)?)
-        .with_landmarks(&loaded.sets)
-        .with_tiles(&loaded.tiles);
-    anyhow::ensure!(m.alt.is_some() || m.tiles.is_some(), "Calm needs accepted landmarks");
+    let hier = hierarchy::path_for(path);
+    let pool = hier.exists().then(|| hierarchy::Pool::load(&hier, g)).transpose()?;
+    let safer = Params::builtin("safer", None)?;
+    let potential = pool.as_ref().and_then(|p| p.potential_for(g, &safer));
+    let m = Metric::cached(g, safer).with_potential(potential);
     let snapper = Snapper::new(g);
     let (a, b) = ([-90.3245, 38.6128], [-90.2555, 38.6075]);
     let base = Planner::new(g, &m, &snapper).plan_capped(a, b)?;
@@ -107,7 +107,7 @@ fn main() -> anyhow::Result<()> {
         }
         searches.push(json!({"name":name,"ms":median(times),"settled":settled}));
     }
-    let app = App::of(Map::new(g).with_landmarks(loaded.sets).with_tiles(loaded.tiles));
+    let app = App::of(Map::new(g).with_hierarchy(pool.map(Arc::new)));
     let request = json!({"waypoints":[a,b]});
     let before = app
         .route(&sidewinder_server::street::read(request.clone())?)

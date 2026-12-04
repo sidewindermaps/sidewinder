@@ -27,7 +27,7 @@ fn components(g: &Graph, can: fn(&Graph, u32) -> bool, blocks: u16) -> Vec<u32> 
         x
     }
     let usable = |e: usize| can(g, (e * 2) as u32) || can(g, (e * 2 + 1) as u32);
-    let open = |v: u32| g.node_flags[v as usize] & blocks == 0;
+    let open = |v: u32| g.node_flags[v as usize] & u32::from(blocks) == 0;
     for e in 0..g.n_edges() {
         let (a, b) = (g.edge_from[e], g.edge_to[e]);
         if usable(e) && open(a) && open(b) {

@@ -1,11 +1,10 @@
 //! Busy severity changes price, never the map's three traffic labels.
 use crate::support::{Network, close};
 use sidewinder_core::{
-    cost::{Metric, Params},
+    cost::{self, Metric, Params},
+    hierarchy::Pool,
     kinds::{BUSY, INFRA_BY_DIRECTION, INFRA_PAINT, INFRA_PROTECTED, MODERATE, QUIET, RoadClass, traffic_points},
-    landmark_tiles, landmarks,
 };
-use std::sync::Arc;
 
 #[test]
 fn severity_uses_class_raw_lanes_and_posted_speed() {
@@ -132,48 +131,27 @@ fn older_ungraded_bounds_are_accepted_but_graded_bounds_cannot_price_cheaper_mod
         busy_grade: 0.8,
         ..off.clone()
     };
-    let path = std::env::temp_dir().join(format!("sidewinder-busy-grade-{}.alt", std::process::id()));
-    let mut builder = landmarks::Builder::new(&path, 2).unwrap();
-    builder.add(&g, &Metric::cached(&g, off.clone()), 2).unwrap();
-    builder.add(&g, &Metric::cached(&g, on.clone()), 2).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load(&path, &g).unwrap();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(landmarks::fit(&sets[..1], &on), "weaker");
-    assert_eq!(landmarks::fit(&sets, &on), "own");
-    assert_eq!(landmarks::fit(&sets[1..], &off), "none");
-    let catalogs: Vec<_> = [off.clone(), on.clone()]
-        .into_iter()
-        .map(|p| {
-            let table = landmark_tiles::Table::with_landmarks(&g, &Metric::lazy(&g, p.clone()), 100.0, vec![0, 2], &[0, 1, 2]);
-            Arc::new(landmark_tiles::Catalog::single(p, table))
-        })
-        .collect();
-    assert!(landmark_tiles::pick(&catalogs[..1], &on).is_some());
-    assert_eq!(landmark_tiles::pick(&catalogs, &on).unwrap().0.params.busy_grade, 0.8);
-    assert!(landmark_tiles::pick(&catalogs[1..], &off).is_none());
-    let stronger = Params { busy_grade: 0.6, ..on };
-    assert!(landmarks::pick(&sets[1..], &stronger).is_some());
-    assert!(landmark_tiles::pick(&catalogs[1..], &stronger).is_some());
-    let metric = Metric::lazy(&g, stronger);
-    let cost = metric.weight(0) + metric.weight(2);
-    for set in &sets {
-        let bound = set.bound(0, 2, &set.active(0, 2));
-        assert!(bound > 0.0 && bound <= cost);
-    }
-    for catalog in &catalogs {
-        let table = &catalog.tables()[0];
-        let bound = table.bound(0, 2, &table.active(0, 2));
-        assert!(bound > 0.0 && bound <= cost);
-    }
+    let stronger = Params {
+        busy_grade: 0.6,
+        ..on.clone()
+    };
+    assert_eq!(cost::lowering(&off, &on, true), Some(1.0));
+    assert_eq!(cost::lowering(&on, &off, true), None);
+    assert_eq!(cost::lowering(&on, &stronger, true), Some(1.0));
+    let dir = std::env::temp_dir().join(format!("sidewinder-busy-grade-{}", std::process::id()));
+    let pool_off = Pool::load(&crate::potentials::write_pool_params(&g, &dir.join("off"), &[("off", &off)]), &g).unwrap();
+    let pool_on = Pool::load(&crate::potentials::write_pool_params(&g, &dir.join("on"), &[("on", &on)]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(pool_off.potential_for(&g, &on).is_some());
+    assert!(pool_on.potential_for(&g, &off).is_none());
+    assert!(pool_on.potential_for(&g, &stronger).is_some());
 }
 
-/// Explore rides busy traffic at 0.8 since 1.5.0 (#217), where it was 1. A
-/// set worked out at 1 still bounds it, looser, so a map keeps Explore's
-/// landmarks until they're made again, and routes stay exact; a set at 0.8
-/// never bounds a model at 1, which rides busy streets cheaper.
+/// Explore rides busy traffic at 0.8 since 1.5.0 (#217), where it was 1.
+/// Weights worked out at 1 still bound it, looser, and routes stay exact;
+/// weights at 0.8 divide to bound a model at 1.
 #[test]
-fn explore_keeps_its_older_landmarks_when_busy_riding_gets_dearer() {
+fn explore_keeps_its_older_weights_when_busy_riding_gets_dearer() {
     use crate::support::{at, reference};
     use sidewinder_core::search::Search;
     let mut n = Network::new(&[[0, 0], [10000, 0], [20000, 0], [0, 6000], [10000, 6000], [20000, 6000]]);
@@ -190,41 +168,28 @@ fn explore_keeps_its_older_landmarks_when_busy_riding_gets_dearer() {
     let g = n.build();
     let explore = Params::builtin("explore", None).unwrap();
     assert_eq!(explore.busy_factor, 0.8);
-    // 1.4's Explore: busy riding at 1 and free turns (turns never enter a set).
+    // 1.4's Explore: busy riding at 1 and free turns.
     let before = Params {
         busy_factor: 1.0,
         right: 0.0,
         left: 0.0,
         ..explore.clone()
     };
-    let set = |p: &Params, name: &str| {
-        let path = std::env::temp_dir().join(format!("sidewinder-explore-busy-{name}-{}.alt", std::process::id()));
-        let mut builder = landmarks::Builder::new(&path, 1).unwrap();
-        builder.add(&g, &Metric::cached(&g, p.clone()), 2).unwrap();
-        builder.finish().unwrap();
-        let sets = landmarks::load(&path, &g).unwrap();
-        std::fs::remove_file(path).unwrap();
-        sets
-    };
-    let (old, new) = (set(&before, "old"), set(&explore, "new"));
-    assert_eq!(landmarks::fit(&old, &before), "own");
-    assert_eq!(landmarks::fit(&old, &explore), "weaker", "an older Explore's set is a looser bound");
-    assert_eq!(landmarks::fit(&new, &explore), "own");
-    assert_eq!(landmarks::fit(&new, &before), "none", "a set at 0.8 could overestimate busy riding at 1");
-    let cheaper = Params {
-        busy_factor: 1.2,
-        ..explore.clone()
-    };
-    assert!(landmarks::pick(&old, &cheaper).is_none());
+    assert_eq!(cost::lowering(&before, &explore, true), Some(1.0));
+    assert!(cost::lowering(&explore, &before, false).is_some_and(|l| l > 1.0));
+    assert_eq!(cost::lowering(&explore, &before, true), None);
+    let dir = std::env::temp_dir().join(format!("sidewinder-explore-busy-{}", std::process::id()));
+    let old = Pool::load(&crate::potentials::write_pool_params(&g, &dir, &[("old", &before)]), &g).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     let plain = Metric::cached(&g, explore.clone());
-    let accelerated = Metric::cached(&g, explore).with_landmarks(&old);
-    assert!(accelerated.alt.is_some());
+    let accelerated = Metric::cached(&g, explore.clone()).with_potential(old.potential_for(&g, &explore));
+    assert!(accelerated.potential.is_some());
     for a in 0..g.n_edges() as u32 {
         for b in 0..g.n_edges() as u32 {
             let (src, dst) = (at(&g, a, 0.3), at(&g, b, 0.7));
             let expected = reference(&g, &plain, &src, &dst).unwrap();
             let got = Search::new(&g).route(&g, &accelerated, &src, &dst).unwrap();
-            close(got.weight as f64, expected, "1.4's Explore landmarks, 1.5's Explore");
+            close(got.weight as f64, expected, "1.4's Explore weights, 1.5's Explore");
         }
     }
 }

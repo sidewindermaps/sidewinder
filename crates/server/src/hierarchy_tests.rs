@@ -33,7 +33,6 @@ fn a_map_with_its_hierarchy_answers_the_same_routes_and_says_so() {
         let m = with.maps[0].metric(&p);
         let lambda = m.potential.as_ref().map(|e| e.divide);
         assert_eq!(lambda.map(|l| l == 1.0), own, "{mode} {profile}: λ {lambda:?}");
-        assert!(m.alt.is_none() && m.tiles.is_none());
         assert!(without.maps[0].metric(&p).potential.is_none());
     }
     // The same routes, every profile and a rider's settings, short and across
@@ -115,7 +114,6 @@ async fn a_map_with_its_hierarchy_and_no_landmarks_serves_every_model() {
     let g = town();
     let dir = std::env::temp_dir().join(format!("sidewinder-no-alt-{}", std::process::id()));
     let pool = write_pool(g, &dir, &["safer", "direct", "explore", "walk-direct"]);
-    assert!(!dir.join("town.byway.alt").exists());
     let app = Arc::new(App::of(Map::new(g).with_hierarchy(Some(pool))));
     let map = &app.maps[0];
     let (a, b) = (at(g, 3, 0.4), at(g, 200, 0.6));
@@ -132,7 +130,6 @@ async fn a_map_with_its_hierarchy_and_no_landmarks_serves_every_model() {
         let p = app.builtin(mode, profile);
         let m = map.metric(&p);
         assert_eq!(m.potential.as_ref().map(|e| e.divide == 1.0), own, "{mode} {profile}");
-        assert!(m.alt.is_none() && m.tiles.is_none());
         // A long leg with no close estimate (none, or divided by more than
         // 3) may settle 16 M here; one on its own weights keeps the usual
         // budget. A short one keeps it either way.
@@ -239,35 +236,28 @@ async fn a_map_with_its_hierarchy_and_no_landmarks_serves_every_model() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The limit that keeps today's riders' answers: on a map with its
-/// landmarks (and its hierarchy) a long leg with no close estimate keeps its
-/// limit; only a map without them raises it to 16 M (#87, 7b). Searched for
-/// real, through the server's own leg searches, with a limit of a few states
-/// that a town-wide leg can't finish in, and a long leg made 100 m long.
+/// On a map with a hierarchy, a long leg with no close estimate raises its
+/// work limit to `PREPARING_SETTLED` (16 M), while short legs keep their
+/// normal limit. Searched through the server's own leg searches.
 #[test]
-fn only_a_map_without_landmarks_lifts_a_long_legs_limit() {
+fn hierarchy_map_lifts_loose_long_legs_limit() {
     let g = town();
     let dir = std::env::temp_dir().join(format!("sidewinder-loose-budget-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("town.byway.alt");
-    let mut built = sidewinder_core::landmarks::Builder::new(&file, 1).unwrap();
-    built.add(g, &Metric::cached(g, Params::builtin("safer", None).unwrap()), 4).unwrap();
-    built.finish().unwrap();
-    let sets = sidewinder_core::landmarks::load(&file, g).unwrap();
     let pool = write_pool(g, &dir.join("pool"), &["safer", "direct", "explore", "walk-direct"]);
-    let bare = App::of(Map::new(g).with_hierarchy(Some(pool.clone())));
-    let both = App::of(Map::new(g).with_landmarks(sets).with_hierarchy(Some(pool)));
+    let bare = App::of(Map::new(g).with_hierarchy(Some(pool)));
+    let no_hier = App::of(Map::new(g));
     let (a, b) = (at(g, 3, 0.4), at(g, 200, 0.6));
     let tight = SearchControl {
         max_settled: 5,
         ..SearchControl::default()
     };
-    // Alleycat (no estimate) and Safer with cargo (Safer's ÷ 4.18).
+    // Scofflaw (no estimate) and Safer with cargo (Safer's ÷ 4.18).
     for (profile, modifiers) in [("scofflaw", json!({})), ("safer", json!({"cargo": true}))] {
-        for (_app, lifted) in [(&bare, true), (&both, false)] {
+        for (app, lifted) in [(&bare, true), (&no_hier, false)] {
             let mut p = crate::street::model("bike", profile, json!({}), modifiers.clone());
             p.long_leg_m = 100.0;
-            let map = &_app.maps[0];
+            let map = &app.maps[0];
             let m = map.metric(&p);
             assert!(m.potential.as_ref().is_none_or(|e| e.divide > profiles::POTENTIAL_LAMBDA_MAX), "{profile}");
             let plain = map.search(&m, &a, &b, &tight);
@@ -278,7 +268,7 @@ fn only_a_map_without_landmarks_lifts_a_long_legs_limit() {
                 assert_eq!(e.code, "search_exhausted");
             }
         }
-        // A leg under the long-leg length keeps the limit, landmarks or not.
+        // A leg under the long-leg length keeps the limit.
         let p = bare.builtin("bike", profile);
         let m = bare.maps[0].metric(&p);
         assert!(bare.maps[0].search(&m, &a, &b, &tight).is_err(), "{profile}, short");

@@ -1,7 +1,9 @@
 use crate::support::{Network, at, close, plain, reference, unsided, validate};
 use sidewinder_core::{
     cost::{Metric, Overlay, Params},
-    graph, landmarks, route,
+    graph,
+    hierarchy::Pool,
+    route,
     search::{Search, Snap, Tree},
     snap::Snapper,
 };
@@ -148,21 +150,17 @@ fn dijkstra(g: &graph::Graph, m: &Metric, a: &Snap, b: &Snap) -> Option<f64> {
 }
 
 #[test]
-fn overlay_routes_with_landmarks_equal_independent_dijkstra() {
+fn overlay_routes_with_potentials_equal_independent_dijkstra() {
     for seed in 1..=3 {
         let g = crate::varied_grid(seed);
-        let path = std::env::temp_dir().join(format!("sidewinder-avoid-{}-{seed}.alt", std::process::id()));
-        let profiles = ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore"];
-        let mut builder = landmarks::Builder::new_l03(&path, profiles.len(), landmarks::stamp_of(&g)).unwrap();
-        for name in profiles {
-            builder.add(&g, &Metric::cached(&g, unsided(Params::builtin(name, None).unwrap())), 4).unwrap();
-        }
-        builder.finish().unwrap();
-        let sets = landmarks::load(&path, &g).unwrap();
-        std::fs::remove_file(path).unwrap();
-        for name in profiles {
-            let base = Metric::cached(&g, unsided(Params::builtin(name, None).unwrap())).with_landmarks(&sets);
-            assert!(base.alt.is_some());
+        let dir = std::env::temp_dir().join(format!("sidewinder-avoid-{}-{seed}", std::process::id()));
+        let profiles = ["safer", "direct", "explore", "walk-chill", "walk-direct", "walk-explore"];
+        let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &profiles), &g).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for name in ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore"] {
+            let p = unsided(Params::builtin(name, None).unwrap());
+            let base = Metric::cached(&g, p.clone()).with_potential(pool.potential_for(&g, &p));
+            assert_eq!(base.potential.is_some(), name != "scofflaw");
             let m = base.with_overlay(Arc::new(Overlay::new((0..g.n_edges() as u32).step_by(3).map(|e| (e, 120.0)).collect())));
             for src in [0, 4, 12, 23] {
                 for dst in 0..g.n_edges() as u32 {
@@ -171,7 +169,7 @@ fn overlay_routes_with_landmarks_equal_independent_dijkstra() {
                     let actual = Search::new(&g).route(&g, &m, &a, &b);
                     assert_eq!(actual.is_some(), expected.is_some());
                     if let (Some(actual), Some(expected)) = (actual, expected) {
-                        close(f64::from(actual.weight), expected, "overlay Dijkstra with ALT");
+                        close(f64::from(actual.weight), expected, "overlay Dijkstra with potential");
                         validate(&g, &m, &a, &b, &actual);
                     }
                 }

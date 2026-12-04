@@ -1,10 +1,7 @@
-//! sidewinder-tools: Sidewinder's diagnostics and measurements. Nothing in
-//! production runs these (#113): the server and the daily build call only
-//! `sidewinder`, and the server has only that binary. Places' and geocode's
-//! are the cloud's (extended tools).
+//! sidewinder-tools: Sidewinder's diagnostics and measurements.
 //!
-//!     sidewinder-tools score-lines --graph data/graphs/missouri.byway --answers gh.json --out scored.json
-//!     sidewinder-tools price-line --graph data/graphs/missouri.byway --model safer --line line.json
+//!     sidewinder-tools score-lines --graph data/graphs/missouri.swmap --answers gh.json --out scored.json
+//!     sidewinder-tools price-line --graph data/graphs/missouri.swmap --model safer --line line.json
 
 mod api_replay;
 mod ban_diff;
@@ -12,7 +9,6 @@ mod lanes;
 mod potentials;
 mod price_line;
 mod score_lines;
-mod sidewalks;
 mod tags;
 
 use anyhow::Result;
@@ -32,8 +28,6 @@ struct Cli {
 enum Cmd {
     /// Compare bike turn bans by OSM identifiers.
     BanDiff(ban_diff::Args),
-    /// Write experimental sidewalk facts for an existing graph, without changing it.
-    Sidewalks(sidewalks::Args),
     /// Lay another engine's line onto the graph and price it under a model (debugging).
     #[command(name = "price-line", alias = "trace")]
     Trace(price_line::Args),
@@ -60,7 +54,6 @@ enum Cmd {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::BanDiff(args) => ban_diff::run(args),
-        Cmd::Sidewalks(args) => sidewalks::run(args),
         Cmd::Trace(args) => price_line::run(args),
         Cmd::Lanes(args) => lanes::run(args),
         Cmd::Rescore(args) => score_lines::run(args),

@@ -1,18 +1,18 @@
-//! The timetable file (docs/TRANSIT.md, "The timetable"): flat arrays of plain
-//! numbers in the graph's sections format, magic `BYWAYT01`, memory-mapped
-//! and read in place. `Tables` owns them while they're built; `Timetable`
-//! reads them, from a file or from `Tables`.
+//! The timetable file: flat arrays of plain numbers in the graph's sections
+//! format, magic `SWTRNS04`, memory-mapped and read in place. `Tables` owns
+//! them while they're built; `Timetable` and `MappedTimetable` read them.
 //!
 //! Times are seconds. A trip's times are seconds after the UTC midnight of a
 //! day it runs, and the days are a bit set from day 0 (the UTC day before the
 //! build) for `DAYS` days.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
+use sidewinder_core::sections::MappedSections;
 use std::path::Path;
 
-pub const MAGIC: &[u8; 8] = b"BYWAYT01";
+pub const MAGIC: &[u8; 8] = b"SWTRNS04";
 pub const FORMAT: u32 = 4;
 pub const DAYS: usize = 128;
 pub type Days = [u64; DAYS / 64];
@@ -343,7 +343,11 @@ impl Tables {
     /// atomically (written beside it, then renamed).
     pub fn write(&self, path: &Path) -> Result<u64> {
         let meta = serde_json::to_vec(&self.meta)?;
+        let graph_id = self.meta["map"]["graph_id"].as_str().and_then(sidewinder_core::graph::parse_graph_id_hex);
         let mut secs: Vec<(&str, &[u8])> = vec![("meta", &meta)];
+        if let Some(id) = &graph_id {
+            secs.push(("graph_id", id));
+        }
         macro_rules! push {
             ($name:ident, $t:ty) => {
                 if stringify!($name) != "provenance" || !self.$name.is_empty() {
@@ -359,19 +363,87 @@ impl Tables {
     }
 }
 
-fn cast<T: Pod>(found: &std::collections::HashMap<String, &'static [u8]>, name: &str) -> Result<&'static [T]> {
-    let bytes = found.get(name).copied().with_context(|| format!("no {name} section"))?;
+fn cast_from_mapped<'a, T: Pod>(secs: &'a MappedSections, name: &str) -> Result<&'a [T]> {
+    let bytes = secs.get(name).with_context(|| format!("no {name} section"))?;
+    if bytes.is_empty() {
+        return Ok(&[]);
+    }
     bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("section {name}: {e:?}"))
 }
 
-impl Timetable<'static> {
-    /// Maps a timetable file. A format this binary doesn't know is refused.
-    pub fn load(path: &Path) -> Result<Timetable<'static>> {
-        let found = sidewinder_core::sections::read(path, MAGIC)?;
-        let meta: &'static Value = Box::leak(Box::new(serde_json::from_slice(found.get("meta").context("no meta section")?)?));
+fn cast_from_map<T: Pod>(found: &std::collections::HashMap<String, &'static [u8]>, name: &str) -> Result<&'static [T]> {
+    let bytes = found.get(name).copied().with_context(|| format!("no {name} section"))?;
+    if bytes.is_empty() {
+        return Ok(&[]);
+    }
+    bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("section {name}: {e:?}"))
+}
+
+fn view_from_mapped<'a>(secs: &'a MappedSections, meta: &'a Value) -> Result<Timetable<'a>> {
+    let mut tt = Timetable::empty(meta);
+    tt.t0 = meta["t0"].as_i64().context("no t0")?;
+    macro_rules! get {
+        ($name:ident, $t:ty) => {
+            tt.$name = if matches!(stringify!($name), "local_foot" | "local_bike" | "provenance") && secs.get(stringify!($name)).is_none() {
+                &[]
+            } else {
+                cast_from_mapped::<$t>(secs, stringify!($name))?
+            };
+        };
+    }
+    sections!(get);
+    Ok(tt)
+}
+
+/// An owned, memory-mapped timetable backed by `Arc<Mmap>` (no leaked mapping).
+pub struct MappedTimetable {
+    secs: MappedSections,
+    meta: Value,
+}
+
+impl MappedTimetable {
+    /// Opens, validates, and maps a timetable file without leaking its mapping.
+    pub fn load(path: &Path) -> Result<MappedTimetable> {
+        let secs = MappedSections::open(path, MAGIC)?;
+        let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta section")?)?;
         if meta["format"].as_u64() != Some(u64::from(FORMAT)) {
             bail!("{}: timetable format {} isn't {FORMAT}", path.display(), meta["format"]);
         }
+        if let Some(id_bytes) = secs.get("graph_id") {
+            ensure!(id_bytes.len() == 16, "{}: invalid graph_id length ({})", path.display(), id_bytes.len());
+            if let Some(hex) = meta["map"]["graph_id"].as_str() {
+                let expected = sidewinder_core::graph::parse_graph_id_hex(hex).context("invalid meta map.graph_id")?;
+                ensure!(id_bytes == expected, "{}: graph_id section disagrees with meta", path.display());
+            }
+        }
+        let tt = view_from_mapped(&secs, &meta)?;
+        tt.check()?;
+        Ok(MappedTimetable { secs, meta })
+    }
+
+    /// Borrows a `Timetable` view tied to this mapping's lifetime.
+    pub fn view(&self) -> Timetable<'_> {
+        view_from_mapped(&self.secs, &self.meta).expect("already validated on load")
+    }
+
+    /// Validates that this timetable was linked against `g`.
+    pub fn check_graph(&self, g: &sidewinder_core::graph::Graph) -> Result<()> {
+        if let Some(id_bytes) = self.secs.get("graph_id") {
+            ensure!(id_bytes == g.graph_id, "timetable graph_id does not match graph");
+        }
+        self.view().check_graph(g)
+    }
+}
+
+impl Timetable<'static> {
+    /// Maps a timetable file for long-lived server state. Validates every
+    /// section and invariant before retaining the mapping so failed loads
+    /// never leak.
+    pub fn load(path: &Path) -> Result<Timetable<'static>> {
+        let mapped = MappedTimetable::load(path)?;
+        let MappedTimetable { secs, meta } = mapped;
+        let found = secs.into_leaked();
+        let meta: &'static Value = Box::leak(Box::new(meta));
         let mut tt = Timetable::empty(meta);
         tt.t0 = meta["t0"].as_i64().context("no t0")?;
         macro_rules! get {
@@ -379,12 +451,11 @@ impl Timetable<'static> {
                 tt.$name = if matches!(stringify!($name), "local_foot" | "local_bike" | "provenance") && !found.contains_key(stringify!($name)) {
                     &[]
                 } else {
-                    cast::<$t>(&found, stringify!($name))?
+                    cast_from_map::<$t>(&found, stringify!($name))?
                 };
             };
         }
         sections!(get);
-        tt.check()?;
         Ok(tt)
     }
 }
@@ -439,6 +510,14 @@ impl<'a> Timetable<'a> {
             (self.link_foot, self.local_foot)
         };
         std::iter::once(main[s as usize]).chain(local.get(s as usize).copied()).filter(|l| l.linked())
+    }
+
+    /// Validates that this timetable was linked against `g` (exact `graph_id` match).
+    pub fn check_graph(&self, g: &sidewinder_core::graph::Graph) -> Result<()> {
+        let got = self.meta["map"]["graph_id"].as_str().context("timetable meta missing map.graph_id")?;
+        let want = g.graph_id_hex();
+        ensure!(got == want, "timetable graph_id ({got}) does not match graph ({want})");
+        Ok(())
     }
 
     /// The lengths agree with each other, so reading never goes out of bounds.

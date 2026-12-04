@@ -50,13 +50,12 @@ pub use customize::{Estimate, Potentials};
 pub use order::{Lift, OrderParams, junction_order, order};
 pub use pool::Pool;
 
-/// The `.hier` file: rank, the upward and downward arcs, the elimination
-/// tree and a meta JSON, as named sections (`sections.rs`).
-pub const MAGIC: &[u8; 8] = b"BYWAYH01";
+/// The `.hier` file: `graph_id`, rank, the upward and downward arcs, the
+/// elimination tree and a meta JSON, as named sections (`sections.rs`).
+pub const MAGIC: &[u8; 8] = b"SWHIER04";
 /// Bump when a section changes shape or meaning; a reader refuses another
-/// format. 2: the hierarchy is over junctions (milestone 2); 1 was over
-/// states (milestone 1's measurement, never read).
-pub const FORMAT: u32 = 2;
+/// format.
+pub const FORMAT: u32 = 4;
 
 /// The file beside a graph that holds its hierarchy.
 pub fn path_for(graph: &Path) -> PathBuf {
@@ -175,7 +174,7 @@ impl Union {
             clone_of,
             bike_clones: nb,
             via_junctions: (0..g.n_nodes() as u32)
-                .filter(|&v| g.node_flags[v as usize] & (N_VIA_BAN | N_CAR_BAN) != 0)
+                .filter(|&v| g.node_flags[v as usize] & u32::from(N_VIA_BAN | N_CAR_BAN) != 0)
                 .collect(),
             clones,
             first_succ,
@@ -698,6 +697,10 @@ impl Hierarchy {
     /// counts added; returns its size in bytes.
     pub fn write(&self, path: &Path, meta: &serde_json::Value) -> Result<u64> {
         let (down_first, down_head, down_arc) = self.down_lists();
+        let graph_id = meta["graph"]["graph_id"]
+            .as_str()
+            .and_then(crate::graph::parse_graph_id_hex)
+            .context("hierarchy meta missing valid graph.graph_id")?;
         let mut meta = meta.clone();
         meta["format"] = FORMAT.into();
         meta["over"] = "junctions".into();
@@ -708,7 +711,8 @@ impl Hierarchy {
         fn cast(v: &[u32]) -> &[u8] {
             bytemuck::cast_slice(v)
         }
-        let secs: [(&str, &[u8]); 8] = [
+        let secs: [(&str, &[u8]); 9] = [
+            ("graph_id", &graph_id),
             ("rank", cast(&self.rank)),
             ("up_first", cast(&self.up_first)),
             ("up_head", cast(&self.up_head)),
@@ -749,6 +753,12 @@ impl Loaded {
 /// refuses one of another format, made for another map, or failing invariant checks.
 pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
     let secs = MappedSections::open(path, MAGIC)?;
+    let graph_id = secs.get("graph_id").context("no graph_id")?;
+    ensure!(
+        graph_id == g.graph_id,
+        "{} was made for another map (graph_id mismatch); run `sidewinder hierarchy` again",
+        path.display()
+    );
     let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
     if meta["format"] != FORMAT || meta["over"] != "junctions" {
         bail!(
@@ -790,6 +800,7 @@ pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
 /// file's (`weights`).
 pub fn stamp_of(g: &Graph) -> serde_json::Value {
     serde_json::json!({
+        "graph_id": g.graph_id_hex(),
         "built_at": g.meta()["built_at_unix"],
         "nodes": g.n_nodes(),
         "edges": g.n_edges(),

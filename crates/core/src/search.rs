@@ -682,29 +682,16 @@ impl Search {
         let k = m.min_per_m;
         let (es, et) = (src.edge, dst.edge);
         let (enter_f, enter_b) = (g.edge_from[et as usize], g.edge_to[et as usize]);
-        // The straight line, or the landmarks' bound to either end of the
-        // last stretch when that's higher.
-        let (from, to) = (g.edge_from[es as usize], enter_f);
-        let alt = m.alt.as_ref().map(|(lm, div)| (lm, *div, lm.active_count(from, to, active)));
-        // Regional landmarks (L03), when the leg's midpoint tile has a table:
-        // ahead of the continental set.
-        let tile = if SIDES {
-            None
-        } else {
-            m.tiles.as_ref().and_then(|(c, div)| {
-                c.table_for(src.point, target)
-                    .map(|t| (t.prepare_bound(enter_f, enter_b, &t.active(from, to)), *div))
-            })
-        };
+        let _ = active;
         let partial = |de, share| if m.usable(de) { portion(weight(de), share) } else { INF };
-        // A customized junction hierarchy (#87): the way on over stretches
-        // alone, from either end of the last stretch with its share of it.
-        // Turns and crossings are left out, or only their least, so it's
-        // used only where none costs less than nothing.
+        // A customized junction hierarchy: the way on over stretches alone,
+        // from either end of the last stretch with its share of it. Turns and
+        // crossings are left out, or only their least, so it's used only where
+        // none costs less than nothing.
         let pot = if TIGHT || !m.bounded_by_potential() { None } else { m.potential.as_ref() };
-        // A blend of two profiles' potentials (#17, `hierarchy::Pool`'s
-        // `blend`): the second seeded as the first, so the two parts'
-        // shares of the last stretch add up to its weight.
+        // A blend of two profiles' potentials (`hierarchy::Pool`'s `blend`):
+        // the second seeded as the first, so the two parts' shares of the last
+        // stretch add up to its weight.
         let blend = pot.and_then(|e| e.blend.as_ref());
         if let Some(e) = pot {
             let seeds = [(enter_f, partial(et * 2, dst.frac)), (enter_b, partial(et * 2 + 1, 1.0 - dst.frac))];
@@ -720,9 +707,7 @@ impl Search {
         let cos_target = target[1].to_radians().cos();
         let h = |v: u32| {
             let at = g.coord(v);
-            // Two lower bounds' greater is one: the potential with tiles or
-            // landmarks where both are given.
-            let straight = match pot {
+            match pot {
                 Some(e) if e.per_m > 0.0 => {
                     let metres = haversine(at, target);
                     let mut more = e.per_m * (metres - last_m).max(0.0) as f32;
@@ -752,27 +737,13 @@ impl Search {
                     }
                 }
                 None => haversine(at, target) as f32 * k,
-            };
-            if let Some((t, div)) = &tile {
-                return straight.max(t.bound(v) / div);
-            }
-            match &alt {
-                Some((lm, div, act)) if TIGHT => {
-                    let f = lm.bound(v, enter_f, act) / div + partial(et * 2, dst.frac);
-                    let b = lm.bound(v, enter_b, act) / div + partial(et * 2 + 1, 1.0 - dst.frac);
-                    straight.max(f.min(b))
-                }
-                Some((lm, div, act)) => straight.max(lm.bound(v, enter_f, act).min(lm.bound(v, enter_b, act)) / div),
-                None => straight,
             }
         };
-        // On a long leg the bound is inflated (weighted A*, #13): search
-        // usually settles far fewer junctions. A city trip stays exact. The
-        // inflation-factor guarantee needs reopening for inconsistent bounds.
+        // On a long leg without a hierarchy potential, the straight-line bound
+        // is inflated (weighted A*): search settles far fewer junctions. A city
+        // trip or hierarchy-guided leg stays exact.
         let hw = if pot.is_some() || haversine(src.point, target) < f64::from(m.p.long_leg_m) {
             1.0
-        } else if tile.is_some() {
-            m.p.tile_leg_weight
         } else {
             m.p.long_leg_weight
         };

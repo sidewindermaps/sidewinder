@@ -9,7 +9,7 @@ use axum::{
     http::Request,
 };
 use serde_json::{Value, json};
-use sidewinder_core::{graph, landmarks};
+use sidewinder_core::{graph, hierarchy};
 use sidewinder_server::{App, Map, router};
 use std::{
     io::{self, BufRead},
@@ -27,9 +27,9 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(out)?;
     let g = Box::leak(Box::new(graph::load(path)?));
     let mut map = Map::new(g);
-    if landmarks::path_for(path).exists() {
-        let loaded = landmarks::load_all(&landmarks::path_for(path), g)?;
-        map = map.with_landmarks(loaded.sets).with_tiles(loaded.tiles);
+    let hier = hierarchy::path_for(path);
+    if hier.exists() {
+        map = map.with_hierarchy(Some(Arc::new(hierarchy::Pool::load(&hier, g)?)));
     }
     if std::env::var_os("LAZY").is_some() {
         map = map.with_lazy_weights();

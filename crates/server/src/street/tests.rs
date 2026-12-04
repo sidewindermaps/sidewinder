@@ -362,21 +362,14 @@ fn custom_profiles_under_the_pool() {
             );
         }
     }
-    // Past λ 16, a custom profile keeps the landmarks it has, as a built-in's settings do.
-    let file = dir.join("town.byway.alt");
-    let mut b = sidewinder_core::landmarks::Builder::new(&file, 1).unwrap();
-    b.add(g, &Metric::cached(g, Params::builtin("safer", None).unwrap()), 4).unwrap();
-    b.finish().unwrap();
-    let sets = sidewinder_core::landmarks::load(&file, g).unwrap();
+    // Custom profiles use the hierarchy potential regardless of divisor.
     let pool = write_pool(g, &dir.join("again"), &["safer"]);
-    let both = App::of(Map::new(g).with_landmarks(sets).with_hierarchy(Some(pool)));
+    let with_hier = App::of(Map::new(g).with_hierarchy(Some(pool)));
     let wide = resolve("bike", "safer", json!({"parks": 5, "vibrant": 5, "sights": 5}));
-    let m = both.maps[0].metric(&wide);
-    let lambda = sidewinder_core::cost::lowering(&Params::builtin("safer", None).unwrap(), &wide, false).unwrap();
-    assert!(lambda > sidewinder_core::cost::KEEP_LANDMARKS_ABOVE_LAMBDA, "{lambda}");
-    assert!(m.potential.is_none() && m.alt.is_some(), "landmarks kept past λ 16");
+    let m = with_hier.maps[0].metric(&wide);
+    assert!(m.potential.is_some());
     let mild = resolve("bike", "safer", json!({"parks": 2}));
-    let m = both.maps[0].metric(&mild);
-    assert!(m.potential.is_some() && m.alt.is_none(), "the potential under λ 16");
+    let m = with_hier.maps[0].metric(&mild);
+    assert!(m.potential.is_some());
     std::fs::remove_dir_all(&dir).unwrap();
 }

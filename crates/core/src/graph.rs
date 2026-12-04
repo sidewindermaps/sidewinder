@@ -1,20 +1,23 @@
 //! The routing graph: junctions, the stretches of way between them, and what
 //! each stretch is.
 //!
-//! Everything is a flat array of plain numbers, written to one file and read
-//! back by memory-mapping it: loading is instant, and a server holds only the
-//! pages its routes touch. A stretch ("edge") runs between two junctions
-//! ("nodes") and can be travelled both ways: direction `de = edge * 2` goes
-//! from `edge_from` to `edge_to`, `edge * 2 + 1` back. Whether a bike may go
-//! that way is the cost model's business, not the graph's.
+//! Everything is a flat array of plain numbers, written to one file (`.swmap`,
+//! magic `SWMAP004`) and read back by memory-mapping it: loading is instant,
+//! and a server holds only the pages its routes touch. A stretch ("edge") runs
+//! between two junctions ("nodes") and can be travelled both ways: direction
+//! `de = edge * 2` goes from `edge_from` to `edge_to`, `edge * 2 + 1` back.
+//! Whether a bike may go that way is the cost model's business, not the graph's.
 
 pub use crate::geo::{bearing, haversine, point_along, to_deg};
 use crate::kinds::{Climb, RoadClass};
-use anyhow::{Context, Result, bail};
+use crate::sections::{self, MappedSections};
+use crate::sha256;
+use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -38,7 +41,7 @@ pub const W2_CROSSING_MARKED: u8 = 32;
 pub const W2_CROSSING_UNMARKED: u8 = 64;
 pub const W2_CROSSING_SIGNALS: u8 = 128;
 
-/// Alleycat facts, kept in the byte that older graphs left spare.
+/// Alleycat / Scofflaw and regional way facts.
 pub const W3_ALLEY: u8 = 1;
 pub const W3_PRIVATE: u8 = 2;
 pub const W3_FOOTWAY: u8 = 4;
@@ -49,11 +52,27 @@ pub const W3_WRONG_FWD: u8 = 16;
 pub const W3_WRONG_BWD: u8 = 32;
 pub const W3_PEDESTRIAN: u8 = 64;
 /// The way is in a country that drives on the left, so a right turn is the
-/// one across traffic. Graphs built before 2026-10-15 have none: right-hand.
+/// one across traffic.
 pub const W3_LEFT_HAND: u8 = 128;
 
+/// Explicit ferry metadata in v4 graphs (replaces overloading ferry duration and
+/// negative length into `WayInfo::bike_speed_fwd/bwd`). Sorted by `way`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default, Debug, PartialEq)]
+pub struct FerryInfo {
+    /// Way index in `Graph::ways`.
+    pub way: u32,
+    /// Tagged ferry duration in seconds (`f32::NAN` when untagged).
+    pub duration_s: f32,
+    /// Whole ferry way length in metres (even when junctions split the way;
+    /// 0.0 falls back to the stretch length).
+    pub length_m: f32,
+    /// Reserved for future ferry attributes (0 in v4).
+    pub flags: u32,
+}
+
 /// Riding speeds only where opening a way changes its ordinary bike speed.
-/// An optional, sorted section: old graphs and other profiles do not need it.
+/// Sorted by `way`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default, Debug)]
 pub struct RidingSpeed {
@@ -98,6 +117,10 @@ impl Side {
 }
 
 /// What a way is, once, shared by all its stretches.
+///
+/// In v4 graphs, spare per-way flags live in the parallel `way_flags: [u32]`
+/// section (32 spare bits per way) and ferry duration/length live in the sparse
+/// `ferries: [FerryInfo]` section rather than overloading `bike_speed_fwd/bwd`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default, Debug)]
 pub struct WayInfo {
@@ -110,11 +133,7 @@ pub struct WayInfo {
     pub maxspeed_bwd: f32,
     /// GraphHopper's bike_priority (1.0 neutral).
     pub bike_priority: f32,
-    /// GraphHopper's bike_average_speed each way (km/h, before hills).
-    /// For a ferry, `bike_speed_fwd` is its tagged duration in seconds (NaN
-    /// without one), and `bike_speed_bwd`, when negative, is minus the whole
-    /// ferry way's length in metres, so each piece of a split ferry takes the
-    /// whole way's speed (maps built before 0.13.0 hold the duration here too).
+    /// GraphHopper's bike_average_speed each way (km/h, before hills; 0 on ferries in v4).
     pub bike_speed_fwd: f32,
     pub bike_speed_bwd: f32,
     pub road_class: u8,
@@ -126,23 +145,22 @@ pub struct WayInfo {
     pub foot_net: u8,
     pub flags: u8,
     pub flags2: u8,
-    /// Bike infrastructure (tags::INFRA_*).
+    /// Bike infrastructure (`kinds::INFRA_*`).
     pub infra: u8,
-    /// How busy it is: tags::QUIET, MODERATE, BUSY.
+    /// How busy it is: `kinds::QUIET`, `MODERATE`, `BUSY`.
     pub level: u8,
     /// mtb:scale + 1, sac_scale rank (0 when missing).
     pub mtb: u8,
     pub sac: u8,
     pub smoothness: u8,
-    /// Which ways along the way someone on foot may go: FOOT_FWD, FOOT_BWD
-    /// (GraphHopper's foot access).
+    /// Which ways along the way someone on foot may go: `FOOT_FWD`, `FOOT_BWD`.
     pub foot: u8,
     /// GraphHopper's foot_priority, as its code (10 neutral), for the way off
     /// any walking route; on one, it counts as 10.
     pub foot_priority: u8,
-    /// Width in decimetres (maxwidth, maxwidth:physical or width), NO_WIDTH when not tagged.
+    /// Width in decimetres (maxwidth, maxwidth:physical or width), `NO_WIDTH` when not tagged.
     pub max_width: u8,
-    /// Alleycat permissions; zero in older graphs.
+    /// Alleycat/Scofflaw permissions and left-hand traffic flag.
     pub flags3: u8,
 }
 
@@ -177,8 +195,6 @@ impl WayInfo {
         self.flags2 & flag != 0
     }
     /// Car-only arms ignored by median chains and merged crossing names.
-    /// Closed trunks keep their role on maps already in service; other arms
-    /// unavailable to a particular model (including private roads) still count.
     pub fn is_car_only_non_trunk(&self) -> bool {
         self.rc() != RoadClass::Trunk && !self.has(W_BIKE | W_FOOT) && self.has3(W3_CLOSED)
     }
@@ -190,11 +206,15 @@ impl WayInfo {
 }
 
 pub struct Graph {
+    /// Canonical 16-byte SHA-256 content digest identifying this graph across
+    /// all v4 sidecars (`.areas`, `.hier`, `.hier.<hash>`, `.transit`).
+    pub graph_id: [u8; 16],
+
     pub car_ways: &'static [crate::car::CarWay],
     pub car_signs: &'static [crate::car::CarSign],
     pub car_exits: &'static [crate::car::CarExit],
     /// Geometry exits indexed by stretch, initialized on the first departure.
-    pub car_exit_index: &'static std::sync::OnceLock<Vec<usize>>,
+    pub car_exit_index: OnceLock<Vec<usize>>,
     pub car_turn_bans: &'static [[u32; 2]],
     pub car_via_states: &'static [u32],
     pub car_via_turns: &'static [[u32; 3]],
@@ -203,42 +223,33 @@ pub struct Graph {
     pub car_ends: &'static [[u32; 2]],
     pub car_islands: &'static [u32],
 
-    /// Private streets for riders (#92, `rider_ends`): each street's opened
-    /// rider facts, sorted by way; the bike's and the walker's ends-only
-    /// areas, sparse [stretch, area] sorted by stretch; a bit per stretch
-    /// that is ends-only (bikes', then walkers'); and a bit per stretch on an
-    /// island of the opened network (bikes', then walkers'). Empty on older maps.
+    /// Private streets for riders: each street's opened rider facts, sorted by
+    /// way; the bike's and the walker's ends-only areas, sparse [stretch, area]
+    /// sorted by stretch; a bit per stretch that is ends-only (bikes', then
+    /// walkers'); and a bit per stretch on an island of the opened network.
     pub rider_ways: &'static [crate::rider_ends::RiderWay],
     pub bike_ends: &'static [[u32; 2]],
     pub foot_ends: &'static [[u32; 2]],
     pub rider_end_bits: &'static [u32],
     pub rider_islands: &'static [u32],
-    /// A bit per stretch in a bike area (`bike_ends`), worked out on first
-    /// use: Alleycat's legs price the public streets behind private gates.
-    pub rider_area_bits: &'static std::sync::OnceLock<Vec<u32>>,
-    /// The map carries the facts above (meta `rider_ends`): every read-time
-    /// change for private streets is gated by it. Never an API or landmark field.
-    pub rider_ends: bool,
+    /// A bit per stretch in a bike area (`bike_ends`), worked out on first use.
+    pub rider_area_bits: OnceLock<Vec<u32>>,
 
-    /// Build capability; absent on maps made before car roads. Never an API or landmark field.
+    /// Always true for v4 graphs (retained for health compatibility).
     pub car_roads: bool,
-    /// Optional startup indexes, after snap in the file. Coverage bounds are
-    /// exact junction bounds in OSM units, one record even for an empty map.
+    /// Startup indexes. Coverage bounds are exact junction bounds in OSM units.
     pub coverage: &'static [[i32; 3]],
     pub coverage_bbox: &'static [[i32; 4]],
     pub area: &'static [[i32; 3]],
     pub cross_streets: &'static [crate::crossings::Piece],
     pub cross_bridges: &'static [crate::crossings::Piece],
     pub cross_lights: &'static [crate::crossings::Piece],
-    /// The stop grid (#37), stored since `crossing_grids` 2 (#39).
     pub cross_stops: &'static [crate::crossings::Piece],
-    /// A bit per junction: a signal within the radius in the meta's
-    /// `near_signals` (#39), as `cost::signals_within` works it out.
+    /// A bit per junction: a signal within `cost::SIGNAL_RADIUS_M`.
     pub near_signals: &'static [u32],
-    /// All three grids are present, including legitimately empty grids.
-    pub has_crossings: bool,
     pub node_coord: &'static [[i32; 2]],
-    pub node_flags: &'static [u16],
+    /// Per-junction flags (low 16 bits = `kinds::N_*`, high 16 bits spare in v4).
+    pub node_flags: &'static [u32],
     pub node_osm: &'static [i64],
     pub edge_from: &'static [u32],
     pub edge_to: &'static [u32],
@@ -247,7 +258,7 @@ pub struct Graph {
     pub edge_geom: &'static [u32],
     pub geom: &'static [[i32; 2]],
     pub edge_climb: &'static [Climb],
-    /// Elevation at each line point, decimetres (i16::MIN where unknown).
+    /// Elevation at each line point, decimetres (`i16::MIN` where unknown).
     pub geom_ele: &'static [i16],
     pub first_out: &'static [u32],
     pub arc_de: &'static [u32],
@@ -263,11 +274,14 @@ pub struct Graph {
     /// in hundredths of a degree (0 north, 9000 east), judged over 10 m.
     pub de_bearing: &'static [[u16; 2]],
     pub ways: &'static [WayInfo],
+    /// Dense extended way flags (32 spare bits per way in v4; all zero for now).
+    pub way_flags: &'static [u32],
+    /// Explicit ferry durations and whole-way lengths, sorted by `way`.
+    pub ferries: &'static [FerryInfo],
     /// Dense way_sides section, one u8 per way in final graph order.
     /// Bits 0-1: left, 2-3: right, relative to the way as drawn in OSM.
     /// Each side: 0 unknown, 1 attached, 2 absent/separate, 3 reserved.
     /// Bits 4-7 are zero; any set makes the whole byte unknown to this reader.
-    /// Ways walkers cannot use store 0. Empty on old or wrong-length maps.
     pub way_sides: &'static [u8],
     pub facility_facts: &'static [FacilityFacts],
     pub riding_speeds: &'static [RidingSpeed],
@@ -281,25 +295,104 @@ pub struct Graph {
     /// The snapping index (`snap::build_index`), as the file keeps it; empty
     /// for a graph built in memory, which works it out when asked.
     pub snap: &'static [u8],
-    /// Each stretch's map areas (AREA_BUSY, AREA_PARK, AREA_VIBRANT,
-    /// AREA_VIBRANT_EXPLORE and the sight grade, AREA_SIGHT), from the
-    /// file beside the graph (`sidewinder areas`); empty when there's none.
+    /// Each stretch's map areas (`AREA_BUSY`, `AREA_PARK`, `AREA_VIBRANT`,
+    /// `AREA_VIBRANT_EXPLORE`, and the sight grade `AREA_SIGHT`), from the
+    /// `.areas` file beside the graph; empty when there's none.
     pub edge_area: &'static [u8],
     /// Unnamed paths' streets, by stretch (sorted), from the same file.
     pub path_names: &'static [PathName],
-    pub parks: Option<&'static crate::parks::Parks>,
+    pub parks: Option<Arc<crate::parks::Parks>>,
     /// The sights worth a detour (detourScore 4 or more) the areas file was
-    /// made with, from the region's places (#128); empty without them.
+    /// made with; empty without them.
     pub sights: &'static [Sight],
-    /// The flag Explore and wander read for a vibrant block:
-    /// AREA_VIBRANT_EXPLORE in a format 2 areas file, AREA_VIBRANT in an
-    /// older one (whose bit 6 is never set).
-    pub explore_vibrant: u8,
+
+    /// Per-graph caches for `cost::nearby_signals` and `cost::nearby_stops`
+    /// (eliminates process-global raw-pointer caches and cross-region stalls).
+    #[doc(hidden)]
+    pub default_nearby_signals: OnceLock<Arc<Vec<u32>>>,
+    #[doc(hidden)]
+    pub custom_nearby_signals: Mutex<Vec<(u32, Arc<Vec<u32>>)>>,
+    #[doc(hidden)]
+    pub default_nearby_stops: OnceLock<Arc<(Vec<u32>, Vec<u32>)>>,
+    #[doc(hidden)]
+    pub custom_nearby_stops: Mutex<Vec<(u32, Arc<(Vec<u32>, Vec<u32>)>)>>,
 }
 
-/// What an unnamed path is to the streets around it (a client's
-/// sidewalks.py): the street it runs beside and for how far, and the street
-/// it crosses. Name ids are 0 for none.
+impl Clone for Graph {
+    fn clone(&self) -> Self {
+        Self {
+            graph_id: self.graph_id,
+            car_ways: self.car_ways,
+            car_signs: self.car_signs,
+            car_exits: self.car_exits,
+            car_exit_index: OnceLock::new(),
+            car_turn_bans: self.car_turn_bans,
+            car_via_states: self.car_via_states,
+            car_via_turns: self.car_via_turns,
+            car_via_back: self.car_via_back,
+            car_via_clones: self.car_via_clones,
+            car_ends: self.car_ends,
+            car_islands: self.car_islands,
+            rider_ways: self.rider_ways,
+            bike_ends: self.bike_ends,
+            foot_ends: self.foot_ends,
+            rider_end_bits: self.rider_end_bits,
+            rider_islands: self.rider_islands,
+            rider_area_bits: OnceLock::new(),
+            car_roads: self.car_roads,
+            coverage: self.coverage,
+            coverage_bbox: self.coverage_bbox,
+            area: self.area,
+            cross_streets: self.cross_streets,
+            cross_bridges: self.cross_bridges,
+            cross_lights: self.cross_lights,
+            cross_stops: self.cross_stops,
+            near_signals: self.near_signals,
+            node_coord: self.node_coord,
+            node_flags: self.node_flags,
+            node_osm: self.node_osm,
+            edge_from: self.edge_from,
+            edge_to: self.edge_to,
+            edge_way: self.edge_way,
+            edge_len: self.edge_len,
+            edge_geom: self.edge_geom,
+            geom: self.geom,
+            edge_climb: self.edge_climb,
+            geom_ele: self.geom_ele,
+            first_out: self.first_out,
+            arc_de: self.arc_de,
+            turn_bans: self.turn_bans,
+            via_states: self.via_states,
+            via_turns: self.via_turns,
+            via_back: self.via_back,
+            via_clones: self.via_clones,
+            de_bearing: self.de_bearing,
+            ways: self.ways,
+            way_flags: self.way_flags,
+            ferries: self.ferries,
+            way_sides: self.way_sides,
+            facility_facts: self.facility_facts,
+            riding_speeds: self.riding_speeds,
+            street_context: self.street_context,
+            context_geom: self.context_geom,
+            str_offsets: self.str_offsets,
+            str_bytes: self.str_bytes,
+            meta: self.meta,
+            snap: self.snap,
+            edge_area: self.edge_area,
+            path_names: self.path_names,
+            parks: self.parks.clone(),
+            sights: self.sights,
+            default_nearby_signals: OnceLock::new(),
+            custom_nearby_signals: Mutex::new(Vec::new()),
+            default_nearby_stops: OnceLock::new(),
+            custom_nearby_stops: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// What an unnamed path is to the streets around it: the street it runs beside
+/// and for how far, and the street it crosses. Name ids are 0 for none.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default, Debug)]
 pub struct PathName {
@@ -316,14 +409,11 @@ pub const AREA_BUSY: u8 = 1;
 pub const AREA_PARK: u8 = 2;
 /// On a vibrant block: shops, cafés, restaurants and the like.
 pub const AREA_VIBRANT: u8 = 4;
-/// Bit 6: on a vibrant block as Explore and wander count them (#128): from
-/// the region's independent places when the areas were made with them,
-/// else the same as AREA_VIBRANT. Format 2 only; other models read
-/// AREA_VIBRANT, the extract's count, as before.
+/// Bit 6: on a vibrant block as Explore counts them (from independent places
+/// when supplied, otherwise the extract's count).
 pub const AREA_VIBRANT_EXPLORE: u8 = 64;
-/// Bits 3-5: the best sight within SIGHT_REACH_M of the stretch, graded
-/// 1 (detourScore 4) to 7 (10); 0 for none (#128). Old areas files leave
-/// them 0, and older servers read only the three bits above.
+/// Bits 3-5: the best sight within `SIGHT_REACH_M` of the stretch, graded
+/// 1 (detourScore 4) to 7 (10); 0 for none.
 pub const AREA_SIGHT_SHIFT: u8 = 3;
 pub const AREA_SIGHT: u8 = 0b0011_1000;
 /// The highest sight grade.
@@ -332,15 +422,10 @@ pub const SIGHT_GRADES: u8 = 7;
 pub const SIGHT_REACH_M: f64 = 40.0;
 /// The least detourScore a sight needs to be in the areas file.
 pub const SIGHT_MIN_SCORE: f32 = 4.0;
-/// The same magic since the first areas file: sections a reader doesn't
-/// know are skipped, so an older server still reads a newer file. The
-/// format is in its meta (`format`).
-pub const AREAS_MAGIC: &[u8; 8] = b"BYWAYA01";
-/// 1: flags, path names, parks. 2: sight grades and Explore's vibrant bit in
-/// the flags, and the sights themselves (#128). 3: each stretch's vibrance
-/// count (`vibrance`, #151), which the router doesn't read (older servers
-/// skip it) and the map's `streets` layer grades.
-pub const AREAS_FORMAT: u32 = 3;
+/// v4 areas sidecar magic (`.swmap.areas`).
+pub const AREAS_MAGIC: &[u8; 8] = b"SWAREA04";
+/// v4 areas sidecar format version.
+pub const AREAS_FORMAT: u32 = 4;
 
 /// The vibrance count's code in the areas file, a byte a stretch:
 /// `round(VIBRANCE_CODE_SCALE * log2(1 + count))`, 0 for none, saturating
@@ -369,7 +454,6 @@ pub fn sight_grade(area: u8) -> u8 {
 
 /// The grade a detourScore gets: 4 is 1, each point more one more, 10 is 7.
 pub fn grade_of_score(score: f32) -> u8 {
-    // NaN too: no grade.
     if score.is_nan() || score < SIGHT_MIN_SCORE {
         return 0;
     }
@@ -413,14 +497,25 @@ impl Sight {
     }
 }
 
-/// The file beside a graph that holds its stretches' map areas.
+/// The file beside a graph that holds its stretches' map areas (`.swmap.areas`).
 pub fn areas_path(graph: &Path) -> std::path::PathBuf {
     let mut p = graph.as_os_str().to_owned();
     p.push(".areas");
     std::path::PathBuf::from(p)
 }
 
-/// Writes a graph's map areas and its paths' streets beside it, with what they came from.
+/// Reads the 16-byte `graph_id` content digest from a v4 `.swmap` file without
+/// keeping the mapping alive.
+pub fn read_graph_id(graph: &Path) -> Result<[u8; 16]> {
+    let secs = MappedSections::open(graph, MAGIC)?;
+    let bytes = secs.get("graph_id").with_context(|| format!("{} has no graph_id", graph.display()))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{}: invalid graph_id length ({})", graph.display(), bytes.len()))
+}
+
+/// Writes a graph's map areas and its paths' streets beside it, stamped with the
+/// graph's `graph_id`.
 pub fn save_areas(graph: &Path, flags: &[u8], names: &[PathName], meta: &serde_json::Value) -> Result<u64> {
     save_areas_with_parks(graph, flags, names, meta, &[])
 }
@@ -441,8 +536,8 @@ pub fn save_areas_with_sights(
     save_areas_with_vibrance(graph, flags, names, meta, parks, sights, &[])
 }
 
-/// The whole file (format 3): flags with sight grades, path names, parks,
-/// sights, and each stretch's vibrance byte (`vibrance_code`; empty for none).
+/// The whole v4 areas file: flags with sight grades, path names, parks, sights,
+/// optional vibrance bytes, and the graph's 16-byte `graph_id`.
 pub fn save_areas_with_vibrance(
     graph: &Path,
     flags: &[u8],
@@ -452,13 +547,34 @@ pub fn save_areas_with_vibrance(
     sights: &[Sight],
     vibrance: &[u8],
 ) -> Result<u64> {
+    let graph_id = read_graph_id(graph)?;
+    save_areas_for(&areas_path(graph), graph_id, flags, names, meta, parks, sights, vibrance)
+}
+
+/// Writes an areas file at `out` stamped with an explicit `graph_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_areas_for(
+    out: &Path,
+    graph_id: [u8; 16],
+    flags: &[u8],
+    names: &[PathName],
+    meta: &serde_json::Value,
+    parks: &[crate::parks::Park],
+    sights: &[Sight],
+    vibrance: &[u8],
+) -> Result<u64> {
     let parks = serde_json::to_vec(parks)?;
     let mut meta = meta.clone();
+    if !meta.is_object() {
+        meta = serde_json::json!({});
+    }
     if let Some(m) = meta.as_object_mut() {
         m.insert("format".into(), AREAS_FORMAT.into());
+        m.insert("graph_id".into(), sha256::hex(&graph_id).into());
     }
     let meta = serde_json::to_vec(&meta)?;
-    let secs: [(&str, &[u8]); 6] = [
+    let secs: [(&str, &[u8]); 7] = [
+        ("graph_id", &graph_id),
         ("edge_area", flags),
         ("path_names", bytemuck::cast_slice(names)),
         ("meta", &meta),
@@ -466,14 +582,101 @@ pub fn save_areas_with_vibrance(
         ("sights", bytemuck::cast_slice(sights)),
         ("vibrance", vibrance),
     ];
-    crate::sections::write(&areas_path(graph), AREAS_MAGIC, &secs)
+    sections::write(out, AREAS_MAGIC, &secs)
 }
 
 impl Graph {
+    /// An empty in-memory graph, for tests and constructors.
+    pub fn empty() -> Graph {
+        Graph {
+            graph_id: [0; 16],
+            car_ways: &[],
+            car_signs: &[],
+            car_exits: &[],
+            car_exit_index: OnceLock::new(),
+            car_turn_bans: &[],
+            car_via_states: &[],
+            car_via_turns: &[],
+            car_via_back: &[],
+            car_via_clones: &[],
+            car_ends: &[],
+            car_islands: &[],
+            rider_ways: &[],
+            bike_ends: &[],
+            foot_ends: &[],
+            rider_end_bits: &[],
+            rider_islands: &[],
+            rider_area_bits: OnceLock::new(),
+            car_roads: true,
+            coverage: &[],
+            coverage_bbox: &[],
+            area: &[],
+            cross_streets: &[],
+            cross_bridges: &[],
+            cross_lights: &[],
+            cross_stops: &[],
+            near_signals: &[],
+            node_coord: &[],
+            node_flags: &[],
+            node_osm: &[],
+            edge_from: &[],
+            edge_to: &[],
+            edge_way: &[],
+            edge_len: &[],
+            edge_geom: &[],
+            geom: &[],
+            edge_climb: &[],
+            geom_ele: &[],
+            first_out: &[],
+            arc_de: &[],
+            turn_bans: &[],
+            via_states: &[],
+            via_turns: &[],
+            via_back: &[],
+            via_clones: &[],
+            de_bearing: &[],
+            ways: &[],
+            way_flags: &[],
+            ferries: &[],
+            way_sides: &[],
+            facility_facts: &[],
+            riding_speeds: &[],
+            street_context: &[],
+            context_geom: &[],
+            str_offsets: &[],
+            str_bytes: &[],
+            meta: &[],
+            snap: &[],
+            edge_area: &[],
+            path_names: &[],
+            parks: None,
+            sights: &[],
+            default_nearby_signals: OnceLock::new(),
+            custom_nearby_signals: Mutex::new(Vec::new()),
+            default_nearby_stops: OnceLock::new(),
+            custom_nearby_stops: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The canonical 32-character lowercase hex string for this graph's `graph_id`.
+    pub fn graph_id_hex(&self) -> String {
+        sha256::hex(&self.graph_id)
+    }
+
+    /// Explicit ferry metadata for a way, when present.
+    #[inline]
+    pub fn ferry(&self, way: u32) -> Option<&'static FerryInfo> {
+        self.ferries.binary_search_by_key(&way, |f| f.way).ok().map(|i| &self.ferries[i])
+    }
+
+    /// Extended 32-bit way flags for a way (0 when `way_flags` is empty in synthetic graphs).
+    #[inline]
+    pub fn way_flag_bits(&self, way: u32) -> u32 {
+        self.way_flags.get(way as usize).copied().unwrap_or(0)
+    }
+
     /// Raw longitude extent, in degrees. Above 180, local geometry may cross
-    /// the date line; old sidecars using raw longitude distances need care.
-    /// The stored coverage box answers at once: a scan would read every line
-    /// in the map. It spans the junctions the map serves.
+    /// the date line.
     pub fn longitude_span(&self) -> f64 {
         if let Some(b) = self.coverage_bbox.first() {
             return (i64::from(b[2]) - i64::from(b[0])) as f64 * 1e-7;
@@ -486,43 +689,133 @@ impl Graph {
         if lo > hi { 0.0 } else { (i64::from(hi) - i64::from(lo)) as f64 * 1e-7 }
     }
 
+    /// Validates and attaches an `.areas` sidecar to this graph, checking exact
+    /// `graph_id` match and every section invariant before keeping the mapping.
+    pub fn try_load_areas(&mut self, side: &Path) -> Result<()> {
+        let secs = MappedSections::open(side, AREAS_MAGIC)?;
+        let id_bytes = secs.get("graph_id").with_context(|| format!("{} has no graph_id", side.display()))?;
+        let areas_id: [u8; 16] = id_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("{}: invalid graph_id length ({})", side.display(), id_bytes.len()))?;
+        ensure!(
+            areas_id == self.graph_id,
+            "{}: areas graph_id ({}) does not match graph ({}); run `sidewinder areas` again",
+            side.display(),
+            sha256::hex(&areas_id),
+            self.graph_id_hex()
+        );
+        let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("areas has no meta")?).context("reading areas meta")?;
+        ensure!(
+            meta["format"].as_u64() == Some(u64::from(AREAS_FORMAT)),
+            "{}: areas format {} isn't {AREAS_FORMAT}",
+            side.display(),
+            meta["format"]
+        );
+        if let Some(hex_id) = meta["graph_id"].as_str() {
+            ensure!(hex_id == self.graph_id_hex(), "{}: meta graph_id disagrees with graph", side.display());
+        }
+        let flags = secs.get("edge_area").context("areas has no edge_area")?;
+        ensure!(
+            flags.len() == self.n_edges(),
+            "{}: edge_area length {} does not match {} stretches",
+            side.display(),
+            flags.len(),
+            self.n_edges()
+        );
+        if let Some(bytes) = secs.get("path_names")
+            && !bytes.is_empty()
+        {
+            let names: &[PathName] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("path_names: {e:?}"))?;
+            let n = self.n_edges() as u32;
+            let n_str = self.str_offsets.len().saturating_sub(1) as u32;
+            for (i, p) in names.iter().enumerate() {
+                ensure!(p.edge < n, "path_names[{i}].edge {} out of range ({n})", p.edge);
+                ensure!(
+                    p.beside < n_str && p.crosses < n_str,
+                    "path_names[{i}] string id out of range ({n_str})"
+                );
+                if i > 0 {
+                    ensure!(names[i - 1].edge < p.edge, "path_names not strictly sorted at {i}");
+                }
+            }
+        }
+        if let Some(bytes) = secs.get("sights")
+            && !bytes.is_empty()
+        {
+            let _: &[Sight] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("sights: {e:?}"))?;
+        }
+        let parks = match secs.get("parks") {
+            Some(bytes) if !bytes.is_empty() => {
+                let parsed: Vec<crate::parks::Park> = serde_json::from_slice(bytes).context("reading areas parks")?;
+                (!parsed.is_empty()).then(|| Arc::new(crate::parks::Parks::new(parsed)))
+            }
+            _ => None,
+        };
+        // Every check passed; promote the areas mapping once.
+        let leaked = secs.into_leaked();
+        self.edge_area = leaked["edge_area"];
+        self.path_names = leaked.get("path_names").filter(|b| !b.is_empty()).map_or(&[][..], |b| bytemuck::cast_slice(b));
+        self.sights = leaked.get("sights").filter(|b| !b.is_empty()).map_or(&[][..], |b| bytemuck::cast_slice(b));
+        self.parks = parks;
+        Ok(())
+    }
+
     /// The map areas in the file beside the graph, when there's one made for it.
     fn with_areas(mut self, path: &Path) -> Graph {
         let side = areas_path(path);
-        if side.exists() {
-            match crate::sections::read(&side, AREAS_MAGIC) {
-                Ok(secs) => match secs.get("edge_area") {
-                    Some(flags) if flags.len() == self.n_edges() => {
-                        self.edge_area = flags;
-                        if let Some(bytes) = secs.get("parks") {
-                            match serde_json::from_slice::<Vec<crate::parks::Park>>(bytes) {
-                                Ok(parks) => self.parks = Some(Box::leak(Box::new(crate::parks::Parks::new(parks)))),
-                                Err(e) => eprintln!("{}: park names unavailable: {e}", side.display()),
-                            }
-                        }
-                        self.path_names = secs.get("path_names").map_or(&[][..], |b| bytemuck::cast_slice(b));
-                        let format = secs
-                            .get("meta")
-                            .and_then(|m| serde_json::from_slice::<serde_json::Value>(m).ok())
-                            .and_then(|m| m["format"].as_u64())
-                            .unwrap_or(1);
-                        self.explore_vibrant = if format >= 2 { AREA_VIBRANT_EXPLORE } else { AREA_VIBRANT };
-                        // Format 2's sights; an older file has none.
-                        self.sights = match secs.get("sights").map(|b| bytemuck::try_cast_slice(b)) {
-                            Some(Ok(sights)) => sights,
-                            Some(Err(_)) => {
-                                eprintln!("{}: sights unreadable, left out", side.display());
-                                &[]
-                            }
-                            None => &[],
-                        };
-                    }
-                    _ => eprintln!("{} doesn't match its graph; run `sidewinder areas` again", side.display()),
-                },
-                Err(e) => eprintln!("{}: {e}", side.display()),
-            }
+        if side.exists()
+            && let Err(e) = self.try_load_areas(&side)
+        {
+            eprintln!("{}: {e:#}", side.display());
         }
         self
+    }
+
+    /// The already-mapped search, answer, and areas sections on this graph, for
+    /// residency reporting without re-opening or double-mapping the files.
+    pub fn pinned_sections(&self) -> Vec<&'static [u8]> {
+        let mut out: Vec<&'static [u8]> = vec![
+            bytemuck::cast_slice(self.node_coord),
+            bytemuck::cast_slice(self.node_flags),
+            bytemuck::cast_slice(self.first_out),
+            bytemuck::cast_slice(self.arc_de),
+            bytemuck::cast_slice(self.edge_from),
+            bytemuck::cast_slice(self.edge_to),
+            bytemuck::cast_slice(self.edge_way),
+            bytemuck::cast_slice(self.edge_len),
+            bytemuck::cast_slice(self.edge_climb),
+            bytemuck::cast_slice(self.de_bearing),
+            bytemuck::cast_slice(self.ways),
+            bytemuck::cast_slice(self.ferries),
+            bytemuck::cast_slice(self.turn_bans),
+            bytemuck::cast_slice(self.via_states),
+            bytemuck::cast_slice(self.via_turns),
+            bytemuck::cast_slice(self.via_back),
+            bytemuck::cast_slice(self.via_clones),
+            bytemuck::cast_slice(self.near_signals),
+            bytemuck::cast_slice(self.cross_stops),
+            bytemuck::cast_slice(self.riding_speeds),
+            bytemuck::cast_slice(self.facility_facts),
+            self.snap,
+            bytemuck::cast_slice(self.cross_streets),
+            bytemuck::cast_slice(self.str_offsets),
+            self.str_bytes,
+            bytemuck::cast_slice(self.street_context),
+            bytemuck::cast_slice(self.context_geom),
+            bytemuck::cast_slice(self.cross_bridges),
+            bytemuck::cast_slice(self.cross_lights),
+        ];
+        if !self.edge_area.is_empty() {
+            out.push(self.edge_area);
+        }
+        if !self.path_names.is_empty() {
+            out.push(bytemuck::cast_slice(self.path_names));
+        }
+        if !self.sights.is_empty() {
+            out.push(bytemuck::cast_slice(self.sights));
+        }
+        out.retain(|s| !s.is_empty());
+        out
     }
 
     /// An unnamed path's streets, if it has any.
@@ -667,16 +960,72 @@ impl Graph {
 }
 
 // ---------------------------------------------------------------- the file
-/// The file format. Bump it when a section changes shape; old files are refused.
-pub const FORMAT: u32 = 3;
-pub const MAGIC: &[u8; 8] = b"BYWAYG03";
+/// The v4 graph file format. Bump it when a section changes shape; old files are refused.
+pub const FORMAT: u32 = 4;
+pub const MAGIC: &[u8; 8] = b"SWMAP004";
+
+/// Every section in a v4 `.swmap` file, in on-disk order.
+pub const SECTION_NAMES: &[&str] = &[
+    "node_coord",
+    "node_flags",
+    "node_osm",
+    "edge_from",
+    "edge_to",
+    "edge_way",
+    "edge_len",
+    "edge_geom",
+    "geom",
+    "edge_climb",
+    "geom_ele",
+    "first_out",
+    "arc_de",
+    "de_bearing",
+    "ways",
+    "way_flags",
+    "ferries",
+    "way_sides",
+    "str_offsets",
+    "str_bytes",
+    "meta",
+    "turn_bans",
+    "facility_facts",
+    "riding_speeds",
+    "street_context",
+    "context_geom",
+    "via_states",
+    "via_turns",
+    "via_back",
+    "via_clones",
+    "car_ways",
+    "car_signs",
+    "car_exit_points",
+    "car_turn_bans",
+    "car_via_states",
+    "car_via_turns",
+    "car_via_back",
+    "car_via_clones",
+    "rider_ways",
+    "snap",
+    "coverage",
+    "coverage_bbox",
+    "area",
+    "cross_streets",
+    "cross_bridges",
+    "cross_lights",
+    "cross_stops",
+    "near_signals",
+    "car_ends",
+    "car_islands",
+    "bike_ends",
+    "foot_ends",
+    "rider_end_bits",
+    "rider_islands",
+    "graph_id",
+];
 
 /// The sections every search step reads. `sidewinder pin` keeps them in memory,
 /// with the answer's and the map areas, so the first trip in a city doesn't
-/// wait on the disks (docs/SERVER.md, "Memory"). Add a section here when a
-/// search starts reading it.
-/// way_sides stays out until a walking price reads it during search; move it
-/// here then so pinning covers those reads too.
+/// wait on the disks.
 pub const SEARCH_SECTIONS: &[&str] = &[
     "node_coord",
     "node_flags",
@@ -689,6 +1038,7 @@ pub const SEARCH_SECTIONS: &[&str] = &[
     "edge_climb",
     "de_bearing",
     "ways",
+    "ferries",
     "turn_bans",
     "via_states",
     "via_turns",
@@ -700,11 +1050,9 @@ pub const SEARCH_SECTIONS: &[&str] = &[
     "facility_facts",
 ];
 
-/// The sections snapping and every answer read: a cold trip read these in
-/// about 90 places, more than the search's own (crossings and their streets'
-/// names most). `sidewinder pin` keeps them in memory too. The route's line and
-/// heights (`geom`, `edge_geom`, `geom_ele`) are read a trip at a time, in a
-/// few places, so they page in.
+/// The sections snapping and every answer read. `sidewinder pin` keeps them in
+/// memory too. The route's line and heights (`geom`, `edge_geom`, `geom_ele`)
+/// are read a trip at a time so they page in on demand.
 pub const ANSWER_SECTIONS: &[&str] = &[
     "snap",
     "cross_streets",
@@ -717,11 +1065,10 @@ pub const ANSWER_SECTIONS: &[&str] = &[
 ];
 
 /// What `sidewinder pin` keeps in memory: a map's search and answer sections and
-/// its map areas, mapped, with the names of any the file lacks (an older map
-/// works them out at start-up).
+/// its map areas, mapped, with the names of any the file lacks.
 #[allow(clippy::type_complexity)]
 pub fn pinned_set(path: &Path) -> Result<(Vec<(String, &'static [u8])>, Vec<&'static str>)> {
-    let secs = crate::sections::read(path, MAGIC)?;
+    let secs = sections::read(path, MAGIC)?;
     let mut set = Vec::new();
     let mut missing = Vec::new();
     for name in SEARCH_SECTIONS.iter().chain(ANSWER_SECTIONS) {
@@ -732,10 +1079,84 @@ pub fn pinned_set(path: &Path) -> Result<(Vec<(String, &'static [u8])>, Vec<&'st
     }
     let areas = areas_path(path);
     if areas.exists() {
-        // Not the vibrance bytes: only the map's layers read them (#151).
-        set.extend(crate::sections::read(&areas, AREAS_MAGIC)?.into_iter().filter(|(name, _)| name != "vibrance"));
+        set.extend(
+            sections::read(&areas, AREAS_MAGIC)?
+                .into_iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "vibrance" | "graph_id")),
+        );
     }
     Ok((set, missing))
+}
+
+/// Computes the canonical 16-byte SHA-256 content digest for a graph's core
+/// topology and routing facts.
+pub fn compute_graph_id(g: &Graph) -> [u8; 16] {
+    compute_graph_id_from_parts(&core_digest_parts(g))
+}
+
+/// Parses a 32-character hexadecimal `graph_id` into 16 raw bytes.
+pub fn parse_graph_id_hex(s: &str) -> Option<[u8; 16]> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = (hex(bytes[i * 2])? << 4) | hex(bytes[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
+fn compute_graph_id_from_parts(parts: &[(&str, &[u8])]) -> [u8; 16] {
+    let full = sha256::chunked_digest(b"sidewinder:graph_id:v4\0", parts);
+    full[..16].try_into().unwrap()
+}
+
+fn core_digest_parts(g: &Graph) -> Vec<(&'static str, &[u8])> {
+    vec![
+        ("node_coord", bytemuck::cast_slice(g.node_coord)),
+        ("node_flags", bytemuck::cast_slice(g.node_flags)),
+        ("node_osm", bytemuck::cast_slice(g.node_osm)),
+        ("edge_from", bytemuck::cast_slice(g.edge_from)),
+        ("edge_to", bytemuck::cast_slice(g.edge_to)),
+        ("edge_way", bytemuck::cast_slice(g.edge_way)),
+        ("edge_len", bytemuck::cast_slice(g.edge_len)),
+        ("edge_climb", bytemuck::cast_slice(g.edge_climb)),
+        ("de_bearing", bytemuck::cast_slice(g.de_bearing)),
+        ("first_out", bytemuck::cast_slice(g.first_out)),
+        ("arc_de", bytemuck::cast_slice(g.arc_de)),
+        ("ways", bytemuck::cast_slice(g.ways)),
+        ("way_flags", bytemuck::cast_slice(g.way_flags)),
+        ("ferries", bytemuck::cast_slice(g.ferries)),
+        ("way_sides", g.way_sides),
+        ("facility_facts", bytemuck::cast_slice(g.facility_facts)),
+        ("riding_speeds", bytemuck::cast_slice(g.riding_speeds)),
+        ("turn_bans", bytemuck::cast_slice(g.turn_bans)),
+        ("street_context", bytemuck::cast_slice(g.street_context)),
+        ("context_geom", bytemuck::cast_slice(g.context_geom)),
+        ("via_states", bytemuck::cast_slice(g.via_states)),
+        ("via_turns", bytemuck::cast_slice(g.via_turns)),
+        ("via_back", bytemuck::cast_slice(g.via_back)),
+        ("via_clones", bytemuck::cast_slice(g.via_clones)),
+        ("car_ways", bytemuck::cast_slice(g.car_ways)),
+        ("car_signs", bytemuck::cast_slice(g.car_signs)),
+        ("car_exit_points", bytemuck::cast_slice(g.car_exits)),
+        ("car_turn_bans", bytemuck::cast_slice(g.car_turn_bans)),
+        ("car_via_states", bytemuck::cast_slice(g.car_via_states)),
+        ("car_via_turns", bytemuck::cast_slice(g.car_via_turns)),
+        ("car_via_back", bytemuck::cast_slice(g.car_via_back)),
+        ("car_via_clones", bytemuck::cast_slice(g.car_via_clones)),
+        ("rider_ways", bytemuck::cast_slice(g.rider_ways)),
+        ("str_offsets", bytemuck::cast_slice(g.str_offsets)),
+        ("str_bytes", g.str_bytes),
+        ("meta", g.meta),
+    ]
 }
 
 fn sections(g: &Graph) -> Vec<(&'static str, &'static [u8])> {
@@ -755,6 +1176,8 @@ fn sections(g: &Graph) -> Vec<(&'static str, &'static [u8])> {
         ("arc_de", bytemuck::cast_slice(g.arc_de)),
         ("de_bearing", bytemuck::cast_slice(g.de_bearing)),
         ("ways", bytemuck::cast_slice(g.ways)),
+        ("way_flags", bytemuck::cast_slice(g.way_flags)),
+        ("ferries", bytemuck::cast_slice(g.ferries)),
         ("way_sides", g.way_sides),
         ("str_offsets", bytemuck::cast_slice(g.str_offsets)),
         ("str_bytes", g.str_bytes),
@@ -785,6 +1208,7 @@ pub fn section_sizes(g: &Graph) -> Vec<(&'static str, usize)> {
     let mut out: Vec<(&'static str, usize)> = sections(g).into_iter().map(|(n, b)| (n, b.len())).collect();
     out.push(("snap", g.snap.len()));
     out.extend(startup_sections(g).into_iter().map(|(n, b)| (n, b.len())));
+    out.push(("graph_id", g.graph_id.len()));
     out
 }
 
@@ -809,36 +1233,80 @@ fn startup_sections(g: &Graph) -> Vec<(&'static str, &'static [u8])> {
 
 pub fn save(g: &Graph, path: &Path) -> Result<u64> {
     let mut secs: Vec<(&str, &[u8])> = sections(g).into_iter().map(|(n, b)| (n, b as &[u8])).collect();
-    // Saving an old or in-memory graph still writes a dense unknown section.
-    let unknown = if g.way_sides.len() != g.ways.len() {
-        vec![0; g.ways.len()]
+    let zero_way_flags = if g.way_flags.len() != g.ways.len() {
+        vec![0u32; g.ways.len()]
+    } else {
+        Vec::new()
+    };
+    if g.way_flags.len() != g.ways.len() {
+        secs.iter_mut().find(|s| s.0 == "way_flags").unwrap().1 = bytemuck::cast_slice(&zero_way_flags);
+    }
+    let unknown_sides = if g.way_sides.len() != g.ways.len() {
+        vec![0u8; g.ways.len()]
     } else {
         Vec::new()
     };
     if g.way_sides.len() != g.ways.len() {
-        secs.iter_mut().find(|s| s.0 == "way_sides").unwrap().1 = &unknown;
+        secs.iter_mut().find(|s| s.0 == "way_sides").unwrap().1 = &unknown_sides;
     }
-    // The crossing grids written below follow this build's rules: say so.
     let mut meta = g.meta();
     if !meta.is_object() {
         meta = serde_json::json!({});
     }
-    if g.car_roads {
-        meta["car_roads"] = serde_json::json!(true);
-    }
-    if g.rider_ends {
-        meta["rider_ends"] = serde_json::json!(true);
-    }
+    meta["format"] = serde_json::json!(FORMAT);
     meta["crossing_grids"] = serde_json::json!(crate::crossings::GRIDS);
     meta["near_signals"] = serde_json::json!({"radius": crate::cost::SIGNAL_RADIUS_M, "rules": crate::cost::SIGNAL_RULES});
     let meta = serde_json::to_vec(&meta)?;
     if let Some(s) = secs.iter_mut().find(|s| s.0 == "meta") {
         s.1 = &meta;
     }
+    // Compute canonical graph_id over the exact sections being written.
+    let digest_parts: Vec<(&str, &[u8])> = [
+        "node_coord",
+        "node_flags",
+        "node_osm",
+        "edge_from",
+        "edge_to",
+        "edge_way",
+        "edge_len",
+        "edge_climb",
+        "de_bearing",
+        "first_out",
+        "arc_de",
+        "ways",
+        "way_flags",
+        "ferries",
+        "way_sides",
+        "facility_facts",
+        "riding_speeds",
+        "turn_bans",
+        "street_context",
+        "context_geom",
+        "via_states",
+        "via_turns",
+        "via_back",
+        "via_clones",
+        "car_ways",
+        "car_signs",
+        "car_exit_points",
+        "car_turn_bans",
+        "car_via_states",
+        "car_via_turns",
+        "car_via_back",
+        "car_via_clones",
+        "rider_ways",
+        "str_offsets",
+        "str_bytes",
+        "meta",
+    ]
+    .into_iter()
+    .map(|name| (name, secs.iter().find(|s| s.0 == name).unwrap().1))
+    .collect();
+    let graph_id = compute_graph_id_from_parts(&digest_parts);
+
     // The snapping index, worked out now when the graph doesn't carry one.
     let index: Vec<u32> = if g.snap.is_empty() { crate::snap::build_index(g) } else { Vec::new() };
     secs.push(("snap", if g.snap.is_empty() { bytemuck::cast_slice(&index) } else { g.snap }));
-    // Work out missing indexes with the same core code the streaming build uses.
     let (bbox, rows) = if g.coverage_bbox.is_empty() {
         crate::coverage::cells(g.node_coord)
     } else {
@@ -859,11 +1327,30 @@ pub fn save(g: &Graph, path: &Path) -> Result<u64> {
     secs.push(("near_signals", bytemuck::cast_slice(&signals)));
     secs.push(("car_ends", bytemuck::cast_slice(g.car_ends)));
     secs.push(("car_islands", bytemuck::cast_slice(g.car_islands)));
-    // Older readers skip these; only a map marked `rider_ends` is read with them.
     secs.push(("bike_ends", bytemuck::cast_slice(g.bike_ends)));
     secs.push(("foot_ends", bytemuck::cast_slice(g.foot_ends)));
-    secs.push(("rider_end_bits", bytemuck::cast_slice(g.rider_end_bits)));
-    secs.push(("rider_islands", bytemuck::cast_slice(g.rider_islands)));
+    let rider_words = g.n_edges().div_ceil(32) * 2;
+    let empty_bits = if g.rider_end_bits.len() != rider_words { vec![0u32; rider_words] } else { Vec::new() };
+    let empty_islands = if g.rider_islands.len() != rider_words { vec![0u32; rider_words] } else { Vec::new() };
+    secs.push((
+        "rider_end_bits",
+        if g.rider_end_bits.len() == rider_words {
+            bytemuck::cast_slice(g.rider_end_bits)
+        } else {
+            bytemuck::cast_slice(&empty_bits)
+        },
+    ));
+    secs.push((
+        "rider_islands",
+        if g.rider_islands.len() == rider_words {
+            bytemuck::cast_slice(g.rider_islands)
+        } else {
+            bytemuck::cast_slice(&empty_islands)
+        },
+    ));
+    secs.push(("graph_id", &graph_id));
+    debug_assert_eq!(secs.iter().map(|s| s.0).collect::<Vec<_>>(), SECTION_NAMES);
+
     let header_len = 16 + secs.len() * 32;
     let align = |x: usize| (x + 63) & !63;
     let mut offset = align(header_len);
@@ -892,125 +1379,325 @@ pub fn save(g: &Graph, path: &Path) -> Result<u64> {
     Ok(at as u64)
 }
 
+/// Opens, memory-maps, validates, and loads a v4 `.swmap` graph and its
+/// optional `.areas` sidecar. Failed loads never leak `Mmap`.
 pub fn load(path: &Path) -> Result<Graph> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let map: &'static memmap2::Mmap = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file)? }));
-    from_bytes(&map[..])
-        .with_context(|| format!("reading {}", path.display()))
-        .map(|g| g.with_areas(path))
+    let secs = MappedSections::open(path, MAGIC)?;
+    validate_mapped_sections(&secs, true).with_context(|| format!("reading {}", path.display()))?;
+    let found = secs.into_leaked();
+    let g = build_from_map(&found, true).with_context(|| format!("reading {}", path.display()))?;
+    Ok(g.with_areas(path))
 }
 
-/// Read sections from a permanent mapping (as load does), without sidecars.
+/// Read sections from a permanent mapping (as `load` does), without sidecars.
 pub fn from_bytes(bytes: &'static [u8]) -> Result<Graph> {
-    if bytes.len() < 16 || &bytes[..5] != b"BYWAY" {
-        bail!("not a Sidewinder graph");
+    from_bytes_inner(bytes, true)
+}
+
+/// Read sections from a partially-built graph mapping during streaming build
+/// passes (before startup sections and `graph_id` are finalized).
+#[doc(hidden)]
+pub fn from_bytes_partial(bytes: &'static [u8]) -> Result<Graph> {
+    from_bytes_inner(bytes, false)
+}
+
+fn from_bytes_inner(bytes: &'static [u8], require_complete: bool) -> Result<Graph> {
+    if bytes.len() < 8 {
+        bail!("not a Sidewinder v4 graph");
     }
     if &bytes[..8] != MAGIC {
         bail!(
-            "an older Sidewinder graph ({}); rebuild it with this version",
-            String::from_utf8_lossy(&bytes[..8])
+            "unsupported Sidewinder graph header ({}); rebuild it with this version (expected {})",
+            String::from_utf8_lossy(&bytes[..8]),
+            String::from_utf8_lossy(MAGIC)
         );
     }
-    let count = u64::from_le_bytes(bytes[8..16].try_into()?) as usize;
-    let mut found: HashMap<String, &'static [u8]> = HashMap::new();
-    for i in 0..count {
-        let row = &bytes[16 + i * 32..16 + (i + 1) * 32];
-        let name = std::str::from_utf8(&row[..16])?.trim_end_matches('\0').to_string();
-        let off = u64::from_le_bytes(row[16..24].try_into()?) as usize;
-        let len = u64::from_le_bytes(row[24..32].try_into()?) as usize;
-        found.insert(name, &bytes[off..off + len]);
-    }
-    let get = |n: &str| -> Result<&'static [u8]> { found.get(n).copied().with_context(|| format!("graph has no {n}")) };
-    let ways = bytemuck::cast_slice::<u8, WayInfo>(get("ways")?);
-    let way_sides = match found.get("way_sides").copied() {
-        Some(bytes) if bytes.len() == ways.len() => bytes,
-        Some(bytes) => {
-            eprintln!("way_sides: {} bytes for {} ways; ignoring section", bytes.len(), ways.len());
-            &[]
-        }
-        None => &[],
-    };
-    Ok(Graph {
-        car_ways: found.get("car_ways").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_signs: found.get("car_signs").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
-        car_exits: found.get("car_exit_points").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_turn_bans: found.get("car_turn_bans").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_via_states: found.get("car_via_states").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_via_turns: found.get("car_via_turns").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_via_back: found.get("car_via_back").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_via_clones: found.get("car_via_clones").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_ends: found.get("car_ends").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        car_islands: found.get("car_islands").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        rider_ways: found.get("rider_ways").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        bike_ends: found.get("bike_ends").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        foot_ends: found.get("foot_ends").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        rider_end_bits: found.get("rider_end_bits").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        rider_islands: found.get("rider_islands").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-        rider_ends: rider_ends_marked(&found, get("meta")?, bytemuck::cast_slice::<u8, u32>(get("edge_from")?).len()),
+    let table = sections::parse_table(bytes, MAGIC)?;
+    let found: HashMap<String, &'static [u8]> = table.into_iter().map(|(n, r)| (n, &bytes[r])).collect();
+    validate_found(&found, require_complete)?;
+    build_from_map(&found, require_complete)
+}
 
-        car_roads: serde_json::from_slice::<serde_json::Value>(get("meta")?)
-            .ok()
-            .is_some_and(|m| m["car_roads"] == true),
-        coverage: found.get("coverage").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        coverage_bbox: found.get("coverage_bbox").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        area: found.get("area").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        cross_streets: found.get("cross_streets").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        cross_bridges: found.get("cross_bridges").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        cross_lights: found.get("cross_lights").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        cross_stops: found.get("cross_stops").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        near_signals: found.get("near_signals").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        has_crossings: ["cross_streets", "cross_bridges", "cross_lights"].iter().all(|n| found.contains_key(*n)),
-        node_coord: bytemuck::cast_slice(get("node_coord")?),
-        node_flags: bytemuck::cast_slice(get("node_flags")?),
-        node_osm: bytemuck::cast_slice(get("node_osm")?),
-        edge_from: bytemuck::cast_slice(get("edge_from")?),
-        edge_to: bytemuck::cast_slice(get("edge_to")?),
-        edge_way: bytemuck::cast_slice(get("edge_way")?),
-        edge_len: bytemuck::cast_slice(get("edge_len")?),
-        edge_geom: bytemuck::cast_slice(get("edge_geom")?),
-        geom: bytemuck::cast_slice(get("geom")?),
-        edge_climb: bytemuck::cast_slice(get("edge_climb")?),
-        geom_ele: bytemuck::cast_slice(get("geom_ele")?),
-        first_out: bytemuck::cast_slice(get("first_out")?),
-        arc_de: bytemuck::cast_slice(get("arc_de")?),
-        turn_bans: found.get("turn_bans").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        via_states: found.get("via_states").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        via_turns: found.get("via_turns").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        via_back: found.get("via_back").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        via_clones: found.get("via_clones").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        de_bearing: bytemuck::cast_slice(get("de_bearing")?),
+fn try_cast<'a, T: Pod>(bytes: &'a [u8], name: &str) -> Result<&'a [T]> {
+    if bytes.is_empty() {
+        return Ok(&[]);
+    }
+    bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("section {name}: {e:?}"))
+}
+
+fn req<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, name: &str) -> Result<&'a [u8]> {
+    get(name).with_context(|| format!("graph has no {name}"))
+}
+
+fn opt_cast<'a, T: Pod>(get: &impl Fn(&str) -> Option<&'a [u8]>, name: &str) -> Result<&'a [T]> {
+    match get(name) {
+        Some(b) => try_cast(b, name),
+        None => Ok(&[]),
+    }
+}
+
+fn validate_mapped_sections(secs: &MappedSections, require_complete: bool) -> Result<()> {
+    validate_sections(&|name| secs.get(name), require_complete)
+}
+
+fn validate_found<'a>(found: &HashMap<String, &'a [u8]>, require_complete: bool) -> Result<()> {
+    validate_sections(&|name| found.get(name).copied(), require_complete)
+}
+
+/// Thorough cross-section invariant validation on borrowed bytes (runs before
+/// any mapping is leaked, so corrupt files return `Err` cleanly with zero leak).
+fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_complete: bool) -> Result<()> {
+    let node_coord: &[[i32; 2]] = try_cast(req(get, "node_coord")?, "node_coord")?;
+    let node_flags: &[u32] = try_cast(req(get, "node_flags")?, "node_flags")?;
+    let node_osm: &[i64] = try_cast(req(get, "node_osm")?, "node_osm")?;
+    let edge_from: &[u32] = try_cast(req(get, "edge_from")?, "edge_from")?;
+    let edge_to: &[u32] = try_cast(req(get, "edge_to")?, "edge_to")?;
+    let edge_way: &[u32] = try_cast(req(get, "edge_way")?, "edge_way")?;
+    let edge_len: &[f32] = try_cast(req(get, "edge_len")?, "edge_len")?;
+    let edge_geom: &[u32] = try_cast(req(get, "edge_geom")?, "edge_geom")?;
+    let geom: &[[i32; 2]] = try_cast(req(get, "geom")?, "geom")?;
+    let edge_climb: &[Climb] = try_cast(req(get, "edge_climb")?, "edge_climb")?;
+    let geom_ele: &[i16] = try_cast(req(get, "geom_ele")?, "geom_ele")?;
+    let first_out: &[u32] = try_cast(req(get, "first_out")?, "first_out")?;
+    let arc_de: &[u32] = try_cast(req(get, "arc_de")?, "arc_de")?;
+    let de_bearing: &[[u16; 2]] = try_cast(req(get, "de_bearing")?, "de_bearing")?;
+    let ways: &[WayInfo] = try_cast(req(get, "ways")?, "ways")?;
+    let way_flags: &[u32] = opt_cast(get, "way_flags")?;
+    let ferries: &[FerryInfo] = opt_cast(get, "ferries")?;
+    let way_sides: &[u8] = get("way_sides").unwrap_or(&[]);
+    let str_offsets: &[u32] = try_cast(req(get, "str_offsets")?, "str_offsets")?;
+    let str_bytes: &[u8] = req(get, "str_bytes")?;
+    let _meta: &[u8] = req(get, "meta")?;
+
+    let turn_bans: &[[u32; 2]] = opt_cast(get, "turn_bans")?;
+    let facility_facts: &[FacilityFacts] = opt_cast(get, "facility_facts")?;
+    let riding_speeds: &[RidingSpeed] = opt_cast(get, "riding_speeds")?;
+    let street_context: &[[u32; 3]] = opt_cast(get, "street_context")?;
+    let context_geom: &[[i32; 2]] = opt_cast(get, "context_geom")?;
+    let via_states: &[u32] = opt_cast(get, "via_states")?;
+    let via_turns: &[[u32; 3]] = opt_cast(get, "via_turns")?;
+    let via_back: &[[u32; 2]] = opt_cast(get, "via_back")?;
+    let via_clones: &[[u32; 2]] = opt_cast(get, "via_clones")?;
+    let car_ways: &[crate::car::CarWay] = opt_cast(get, "car_ways")?;
+    let car_signs: &[crate::car::CarSign] = opt_cast(get, "car_signs")?;
+    let car_exits: &[crate::car::CarExit] = opt_cast(get, "car_exit_points")?;
+    let car_turn_bans: &[[u32; 2]] = opt_cast(get, "car_turn_bans")?;
+    let car_via_states: &[u32] = opt_cast(get, "car_via_states")?;
+    let car_via_turns: &[[u32; 3]] = opt_cast(get, "car_via_turns")?;
+    let car_via_back: &[[u32; 2]] = opt_cast(get, "car_via_back")?;
+    let car_via_clones: &[[u32; 2]] = opt_cast(get, "car_via_clones")?;
+    let rider_ways: &[crate::rider_ends::RiderWay] = opt_cast(get, "rider_ways")?;
+    let _coverage: &[[i32; 3]] = opt_cast(get, "coverage")?;
+    let _coverage_bbox: &[[i32; 4]] = opt_cast(get, "coverage_bbox")?;
+    let _area: &[[i32; 3]] = opt_cast(get, "area")?;
+    let _cross_streets: &[crate::crossings::Piece] = opt_cast(get, "cross_streets")?;
+    let _cross_bridges: &[crate::crossings::Piece] = opt_cast(get, "cross_bridges")?;
+    let _cross_lights: &[crate::crossings::Piece] = opt_cast(get, "cross_lights")?;
+    let _cross_stops: &[crate::crossings::Piece] = opt_cast(get, "cross_stops")?;
+    let _near_signals: &[u32] = opt_cast(get, "near_signals")?;
+    let car_ends: &[[u32; 2]] = opt_cast(get, "car_ends")?;
+    let _car_islands: &[u32] = opt_cast(get, "car_islands")?;
+    let bike_ends: &[[u32; 2]] = opt_cast(get, "bike_ends")?;
+    let foot_ends: &[[u32; 2]] = opt_cast(get, "foot_ends")?;
+    let rider_end_bits: &[u32] = opt_cast(get, "rider_end_bits")?;
+    let rider_islands: &[u32] = opt_cast(get, "rider_islands")?;
+
+    let n_nodes = node_coord.len();
+    let n_edges = edge_from.len();
+    let n_dirs = n_edges.checked_mul(2).context("edge count overflows direction space")?;
+    let n_ways = ways.len();
+
+    ensure!(node_flags.len() == n_nodes, "node_flags length {} != {n_nodes}", node_flags.len());
+    ensure!(node_osm.len() == n_nodes, "node_osm length {} != {n_nodes}", node_osm.len());
+    ensure!(first_out.len() == n_nodes + 1, "first_out length {} != {}", first_out.len(), n_nodes + 1);
+    ensure!(edge_to.len() == n_edges, "edge_to length {} != {n_edges}", edge_to.len());
+    ensure!(edge_way.len() == n_edges, "edge_way length {} != {n_edges}", edge_way.len());
+    ensure!(edge_len.len() == n_edges, "edge_len length {} != {n_edges}", edge_len.len());
+    ensure!(edge_climb.len() == n_edges, "edge_climb length {} != {n_edges}", edge_climb.len());
+    ensure!(edge_geom.len() == n_edges + 1, "edge_geom length {} != {}", edge_geom.len(), n_edges + 1);
+    ensure!(geom_ele.len() == geom.len(), "geom_ele length {} != {}", geom_ele.len(), geom.len());
+    ensure!(arc_de.len() == n_dirs, "arc_de length {} != {n_dirs}", arc_de.len());
+    ensure!(de_bearing.len() == n_dirs, "de_bearing length {} != {n_dirs}", de_bearing.len());
+    ensure!(
+        way_flags.is_empty() || way_flags.len() == n_ways,
+        "way_flags length {} != {n_ways}",
+        way_flags.len()
+    );
+    ensure!(
+        way_sides.is_empty() || way_sides.len() == n_ways,
+        "way_sides length {} != {n_ways}",
+        way_sides.len()
+    );
+    ensure!(
+        car_ways.is_empty() || car_ways.len() == n_ways,
+        "car_ways length {} != {n_ways}",
+        car_ways.len()
+    );
+
+    // CSR monotonicity and bounds.
+    ensure!(first_out[0] == 0 && first_out[n_nodes] as usize == n_dirs, "invalid first_out bounds");
+    ensure!(first_out.windows(2).all(|w| w[0] <= w[1]), "first_out is not monotone");
+    ensure!(
+        edge_geom[0] == 0 && edge_geom[n_edges] as usize == geom.len(),
+        "invalid edge_geom bounds"
+    );
+    ensure!(edge_geom.windows(2).all(|w| w[0] <= w[1]), "edge_geom is not monotone");
+    if !str_offsets.is_empty() {
+        ensure!(
+            str_offsets[0] == 0 && *str_offsets.last().unwrap() as usize == str_bytes.len(),
+            "invalid str_offsets bounds"
+        );
+        ensure!(str_offsets.windows(2).all(|w| w[0] <= w[1]), "str_offsets is not monotone");
+    } else {
+        ensure!(str_bytes.is_empty(), "str_bytes non-empty with empty str_offsets");
+    }
+    let n_strings = str_offsets.len().saturating_sub(1);
+
+    // Edge endpoints, ways, and arcs.
+    ensure!(edge_from.iter().all(|&v| (v as usize) < n_nodes), "edge_from out of range");
+    ensure!(edge_to.iter().all(|&v| (v as usize) < n_nodes), "edge_to out of range");
+    ensure!(edge_way.iter().all(|&w| (w as usize) < n_ways), "edge_way out of range");
+    ensure!(arc_de.iter().all(|&d| (d as usize) < n_dirs), "arc_de out of range");
+    if n_strings > 0 {
+        ensure!(
+            ways.iter()
+                .all(|w| (w.name as usize) < n_strings && (w.ref_ as usize) < n_strings && (w.surface as usize) < n_strings),
+            "way string id out of range"
+        );
+    }
+
+    // Auxiliary way-keyed and edge-keyed tables.
+    ensure!(ferries.iter().all(|f| (f.way as usize) < n_ways), "ferries way index out of range");
+    ensure!(ferries.windows(2).all(|w| w[0].way < w[1].way), "ferries not strictly sorted");
+    ensure!(
+        facility_facts.iter().all(|f| (f.way as usize) < n_ways && (n_strings == 0 || (f.surface as usize) < n_strings)),
+        "facility_facts index out of range"
+    );
+    ensure!(riding_speeds.iter().all(|r| (r.way as usize) < n_ways), "riding_speeds way out of range");
+    ensure!(rider_ways.iter().all(|r| (r.way as usize) < n_ways), "rider_ways way out of range");
+    ensure!(car_signs.iter().all(|s| (s.way as usize) < n_ways), "car_signs way out of range");
+    let _ = (car_exits, turn_bans, car_turn_bans, via_turns, via_back, via_clones, car_via_turns, car_via_back, car_via_clones);
+    ensure!(via_states.iter().all(|&d| (d as usize) < n_dirs), "via_states direction out of range");
+    ensure!(car_via_states.iter().all(|&d| (d as usize) < n_dirs), "car_via_states direction out of range");
+    ensure!(
+        street_context
+            .iter()
+            .all(|c| (c[0] as usize) < n_edges && c[1] <= c[2] && (c[2] as usize) <= context_geom.len()),
+        "street_context out of range"
+    );
+    ensure!(car_ends.iter().all(|r| (r[0] as usize) < n_edges), "car_ends edge out of range");
+    ensure!(bike_ends.iter().all(|r| (r[0] as usize) < n_edges), "bike_ends edge out of range");
+    ensure!(foot_ends.iter().all(|r| (r[0] as usize) < n_edges), "foot_ends edge out of range");
+
+    if let Some(snap) = get("snap")
+        && !snap.is_empty()
+    {
+        crate::snap::Snapper::validate_bytes(snap, n_edges).context("invalid snap section")?;
+    }
+
+    if require_complete {
+        let id = req(get, "graph_id")?;
+        ensure!(id.len() == 16, "graph_id length {} != 16", id.len());
+        let rider_words = n_edges.div_ceil(32) * 2;
+        ensure!(
+            rider_end_bits.is_empty() || rider_end_bits.len() == rider_words,
+            "rider_end_bits length {} != {rider_words}",
+            rider_end_bits.len()
+        );
+        ensure!(
+            rider_islands.is_empty() || rider_islands.len() == rider_words,
+            "rider_islands length {} != {rider_words}",
+            rider_islands.len()
+        );
+    }
+
+    Ok(())
+}
+
+fn build_from_map(found: &HashMap<String, &'static [u8]>, require_complete: bool) -> Result<Graph> {
+    let get = |n: &str| -> Result<&'static [u8]> { found.get(n).copied().with_context(|| format!("graph has no {n}")) };
+    let opt = |n: &str| -> &'static [u8] { found.get(n).copied().unwrap_or(&[]) };
+    fn cast<T: Pod>(b: &'static [u8], n: &str) -> Result<&'static [T]> {
+        if b.is_empty() {
+            return Ok(&[]);
+        }
+        bytemuck::try_cast_slice(b).map_err(|e| anyhow::anyhow!("section {n}: {e:?}"))
+    }
+    let graph_id: [u8; 16] = if require_complete {
+        get("graph_id")?.try_into().context("graph_id must be 16 bytes")?
+    } else {
+        found.get("graph_id").and_then(|b| (*b).try_into().ok()).unwrap_or([0; 16])
+    };
+    let ways: &'static [WayInfo] = cast(get("ways")?, "ways")?;
+    let way_sides = opt("way_sides");
+    Ok(Graph {
+        graph_id,
+        car_ways: cast(opt("car_ways"), "car_ways")?,
+        car_signs: cast(opt("car_signs"), "car_signs")?,
+        car_exit_index: OnceLock::new(),
+        car_exits: cast(opt("car_exit_points"), "car_exit_points")?,
+        car_turn_bans: cast(opt("car_turn_bans"), "car_turn_bans")?,
+        car_via_states: cast(opt("car_via_states"), "car_via_states")?,
+        car_via_turns: cast(opt("car_via_turns"), "car_via_turns")?,
+        car_via_back: cast(opt("car_via_back"), "car_via_back")?,
+        car_via_clones: cast(opt("car_via_clones"), "car_via_clones")?,
+        car_ends: cast(opt("car_ends"), "car_ends")?,
+        car_islands: cast(opt("car_islands"), "car_islands")?,
+        rider_ways: cast(opt("rider_ways"), "rider_ways")?,
+        bike_ends: cast(opt("bike_ends"), "bike_ends")?,
+        foot_ends: cast(opt("foot_ends"), "foot_ends")?,
+        rider_end_bits: cast(opt("rider_end_bits"), "rider_end_bits")?,
+        rider_islands: cast(opt("rider_islands"), "rider_islands")?,
+        rider_area_bits: OnceLock::new(),
+        car_roads: true,
+        coverage: cast(opt("coverage"), "coverage")?,
+        coverage_bbox: cast(opt("coverage_bbox"), "coverage_bbox")?,
+        area: cast(opt("area"), "area")?,
+        cross_streets: cast(opt("cross_streets"), "cross_streets")?,
+        cross_bridges: cast(opt("cross_bridges"), "cross_bridges")?,
+        cross_lights: cast(opt("cross_lights"), "cross_lights")?,
+        cross_stops: cast(opt("cross_stops"), "cross_stops")?,
+        near_signals: cast(opt("near_signals"), "near_signals")?,
+        node_coord: cast(get("node_coord")?, "node_coord")?,
+        node_flags: cast(get("node_flags")?, "node_flags")?,
+        node_osm: cast(get("node_osm")?, "node_osm")?,
+        edge_from: cast(get("edge_from")?, "edge_from")?,
+        edge_to: cast(get("edge_to")?, "edge_to")?,
+        edge_way: cast(get("edge_way")?, "edge_way")?,
+        edge_len: cast(get("edge_len")?, "edge_len")?,
+        edge_geom: cast(get("edge_geom")?, "edge_geom")?,
+        geom: cast(get("geom")?, "geom")?,
+        edge_climb: cast(get("edge_climb")?, "edge_climb")?,
+        geom_ele: cast(get("geom_ele")?, "geom_ele")?,
+        first_out: cast(get("first_out")?, "first_out")?,
+        arc_de: cast(get("arc_de")?, "arc_de")?,
+        turn_bans: cast(opt("turn_bans"), "turn_bans")?,
+        via_states: cast(opt("via_states"), "via_states")?,
+        via_turns: cast(opt("via_turns"), "via_turns")?,
+        via_back: cast(opt("via_back"), "via_back")?,
+        via_clones: cast(opt("via_clones"), "via_clones")?,
+        de_bearing: cast(get("de_bearing")?, "de_bearing")?,
         ways,
+        way_flags: cast(opt("way_flags"), "way_flags")?,
+        ferries: cast(opt("ferries"), "ferries")?,
         way_sides,
-        facility_facts: found.get("facility_facts").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        riding_speeds: found.get("riding_speeds").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        street_context: found.get("street_context").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        context_geom: found.get("context_geom").map_or(&[][..], |b| bytemuck::cast_slice(b)),
-        str_offsets: bytemuck::cast_slice(get("str_offsets")?),
+        facility_facts: cast(opt("facility_facts"), "facility_facts")?,
+        riding_speeds: cast(opt("riding_speeds"), "riding_speeds")?,
+        street_context: cast(opt("street_context"), "street_context")?,
+        context_geom: cast(opt("context_geom"), "context_geom")?,
+        str_offsets: cast(get("str_offsets")?, "str_offsets")?,
         str_bytes: get("str_bytes")?,
         meta: get("meta")?,
-        snap: found.get("snap").copied().unwrap_or(&[]),
+        snap: opt("snap"),
         edge_area: &[],
         path_names: &[],
         parks: None,
         sights: &[],
-        explore_vibrant: AREA_VIBRANT,
+        default_nearby_signals: OnceLock::new(),
+        custom_nearby_signals: Mutex::new(Vec::new()),
+        default_nearby_stops: OnceLock::new(),
+        custom_nearby_stops: Mutex::new(Vec::new()),
     })
-}
-
-/// Whether a map carries complete rider facts (#92): marked in its meta,
-/// with every section present and sized for its stretches. A marked map
-/// missing one is read as an older map, with today's rules.
-fn rider_ends_marked(found: &HashMap<String, &'static [u8]>, meta: &[u8], edges: usize) -> bool {
-    let marked = serde_json::from_slice::<serde_json::Value>(meta).ok().is_some_and(|m| m["rider_ends"] == true);
-    if !marked {
-        return false;
-    }
-    let words = edges.div_ceil(32) * 2 * 4;
-    ["rider_ways", "bike_ends", "foot_ends"].iter().all(|n| found.contains_key(*n))
-        && found.get("rider_end_bits").is_some_and(|b| b.len() == words)
-        && found.get("rider_islands").is_some_and(|b| b.len() == words)
 }
 
 /// Seconds since 1970 as "2026-10-12T20:21:02Z".

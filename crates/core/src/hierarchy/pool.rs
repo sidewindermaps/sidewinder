@@ -111,10 +111,10 @@ impl Pool {
         let params: Params = serde_json::from_value(key["params"].clone()).context("its key has no parameters")?;
         let least_turn = key["least_turn"].as_bool().context("its key has no least_turn")?;
         let opened = key["opened"].as_bool().context("its key has no opened")?;
-        if g.rider_ends && !params.is_car() {
+        if !params.is_car() {
             anyhow::ensure!(
                 opened,
-                "customized with private streets closed on a map with their facts; run `sidewinder hierarchy --customize` again"
+                "customized with private streets closed; run `sidewinder hierarchy --customize` again"
             );
             anyhow::ensure!(
                 w.meta["rider_ends"]["rules"].as_u64() == Some(crate::rider_ends::RULES),

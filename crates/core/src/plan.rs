@@ -192,9 +192,9 @@ impl<'a> Planner<'a> {
         self
     }
 
-    /// With private streets for riders (#92), where the map has them.
+    /// With private streets for riders.
     pub fn with_rider_ends(mut self, on: bool) -> Self {
-        self.rider_ends = on && self.g.rider_ends && !self.m.is_car();
+        self.rider_ends = on && !self.m.is_car();
         self
     }
 
@@ -260,12 +260,9 @@ impl<'a> Planner<'a> {
     fn plan_capped_from(&mut self, sa: Snap, sb: Snap) -> Result<Route> {
         let leg = self.leg_view(&sa, &sb);
         let (g, m) = (self.g, leg.as_ref().unwrap_or(self.m));
-        // A retry keeps the model's landmarks, continental and regional: a
-        // higher distance influence only raises costs, so their bound still
-        // holds (#49). With the map's hierarchy, each retry and Direct's
-        // reference gets the estimate the server gives its model (a retry's
-        // adds its higher distance influence a metre); without, a retry
-        // keeps the leg's.
+        // With the map's hierarchy, each retry and Direct's reference gets
+        // the estimate the server gives its model (a retry's adds its higher
+        // distance influence a metre); without, a retry keeps the leg's.
         let pool = self.hierarchy.clone();
         let found = capped(&mut self.search, g, m, &sa, &sb, |p| {
             let same = p.rules == m.p.rules;
@@ -274,11 +271,7 @@ impl<'a> Planner<'a> {
                 None if same => m.potential.clone(),
                 None => None,
             };
-            let mut r = Metric::lazy(g, p).with_overlay_from(m);
-            if same {
-                r.alt = m.alt.clone();
-                r.tiles = m.tiles.clone();
-            }
+            let r = Metric::lazy(g, p).with_overlay_from(m);
             Box::new(r.with_potential(potential))
         });
         let (route, _) = found.with_context(|| self.no_route())?;

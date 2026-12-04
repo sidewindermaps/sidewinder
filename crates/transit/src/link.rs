@@ -36,22 +36,18 @@ struct Entrance {
     at: [f64; 2],
 }
 
-/// The map stamp a timetable's links are made against: its build time and a
-/// hash of its header. A timetable is served only on the map it was linked to.
+/// The map stamp a timetable's links are made against: its canonical `graph_id`,
+/// build time and counts. A timetable is served only on the map it was linked to.
 pub fn stamp(g: &Graph) -> Value {
     let meta = g.meta();
-    let text = meta.to_string();
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
-    }
+    let id = g.graph_id_hex();
     json!({
+        "graph_id": id,
         "builtAtUnix": meta["built_at_unix"],
         "source": meta["source"],
         "junctions": g.n_nodes(),
         "stretches": g.n_edges(),
-        "hash": format!("{h:016x}"),
+        "hash": id,
     })
 }
 

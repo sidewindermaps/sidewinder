@@ -91,7 +91,7 @@ fn left_crossings(g: &Graph, r: &Route, index: &CrossingIndex) -> Vec<Crossing> 
         }
         if let Some((street, kind, busy)) = crossed {
             let near = near.get_or_insert_with(|| sidewinder_core::cost::nearby_signals(g, TURN_SIGNAL_RADIUS_M));
-            let lit = g.node_flags[v as usize] & osm::N_SIGNALS != 0
+            let lit = g.node_flags[v as usize] & u32::from(osm::N_SIGNALS) != 0
                 || near.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
                 || (r.pieces[k - 1].len > 0.0 && g.way_of(a).has2(graph::W2_CROSSING_SIGNALS))
                 || (r.pieces[k].len > 0.0 && g.way_of(b).has2(graph::W2_CROSSING_SIGNALS));
@@ -753,7 +753,7 @@ pub(crate) fn shape_legs_cued(
         let maps: Vec<_> = legs
             .iter()
             .zip(&spans)
-            .filter_map(|(leg, &(a, b))| leg.g.parks.map(|parks| (parks, at[a], at[b])))
+            .filter_map(|(leg, &(a, b))| leg.g.parks.as_deref().map(|parks| (parks, at[a], at[b])))
             .collect();
         parks::annotate(&mut out, &maps);
     }

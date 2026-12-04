@@ -1,10 +1,10 @@
 //! `sidewinder pin`: keep maps' search and answer sections in memory.
 use crate::{gib, peak_rss_mb};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use sidewinder_core::cost;
 use sidewinder_core::graph;
-use sidewinder_core::landmarks;
-use sidewinder_server as serve;
+use sidewinder_core::hierarchy;
+use sidewinder_core::hierarchy::weights::ArcWeights;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -12,8 +12,8 @@ use std::time::Instant;
 pub struct Args {
     #[arg(long, required = true)]
     graph: Vec<PathBuf>,
-    /// Then read in, once, Calm's landmarks: kept if memory allows, not
-    /// locked (long trips read them most).
+    /// Then read in, once, the hierarchy and Safer's weights: kept if memory
+    /// allows, not locked (long trips read them most).
     #[arg(long)]
     warm: bool,
     /// Exit after locking and warming (for measuring), instead of holding.
@@ -55,7 +55,7 @@ pub fn run(args: Args) -> Result<()> {
     if warm {
         for path in &graphs {
             let t = Instant::now();
-            match warm_landmarks(path) {
+            match warm_hierarchy(path) {
                 Ok((bytes, format)) => {
                     eprintln!(
                         "warm {}: {bytes} bytes ({format}), {:.2} GiB read in {:.1?}",
@@ -89,6 +89,8 @@ pub fn run(args: Args) -> Result<()> {
 
 /// Keeps a mapped section in memory until the process ends, reading it in first.
 fn lock(s: &[u8], name: &str) -> Result<()> {
+    // SAFETY: `s` is a valid live slice of `s.len()` bytes; `mlock` does not
+    // mutate memory or retain the pointer past process exit.
     if !s.is_empty() && unsafe { libc::mlock(s.as_ptr().cast(), s.len()) } != 0 {
         bail!(
             "can't lock {name} ({:.2} GiB): {}; the unit needs LimitMEMLOCK=infinity",
@@ -103,32 +105,50 @@ fn lock(s: &[u8], name: &str) -> Result<()> {
 /// kernel reads ahead), without locking it; returns its size.
 fn read_in(s: &[u8]) -> usize {
     let mut sum = 0u8;
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and returns the OS page size.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = usize::try_from(page).ok().filter(|&p| p > 0).unwrap_or(4096);
     for i in (0..s.len()).step_by(page) {
+        // SAFETY: `i < s.len()`, so `&s[i]` is a valid aligned readable `u8`.
         sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&s[i]) });
     }
     // Sections are cache-line aligned, not page aligned. The final page can
     // start after the last page-sized step from the section's first byte.
     if let Some(last) = s.last() {
+        // SAFETY: `last` is a valid reference to the final byte of `s`.
         sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(last) });
     }
     std::hint::black_box(sum);
     s.len()
 }
 
-/// Warm Calm's landmarks, the ones most trips use, from validated loader
-/// slices: its tiles (L03), or else its continental set (or the first set).
-/// With the rebuild's full sets, Direct, Explore and car stay cold. The caller
-/// must treat errors as best effort, keeping all graph pins alive.
-fn warm_landmarks(path: &std::path::Path) -> Result<(usize, &'static str)> {
+/// Warm the map's hierarchy topology and Safer's weights (the ones most trips
+/// use) into the page cache. The caller treats errors as best effort so graph
+/// locks stay alive.
+fn warm_hierarchy(path: &std::path::Path) -> Result<(usize, &'static str)> {
     let g = graph::load(path)?;
-    let loaded = landmarks::load_all(&landmarks::path_for(path), &g)?;
-    let calm = serve::model_for_landmarks(&cost::Params::builtin("safer", None)?, &loaded.sets, &loaded.tiles);
-    let mut sections: Vec<&'static [u8]> = Vec::new();
-    if let Some((catalog, _)) = sidewinder_core::landmark_tiles::pick(&loaded.tiles, &calm) {
-        sections.extend(catalog.tables().iter().flat_map(|t| t.mapped_sections()));
-    } else if let Some(set) = landmarks::pick(&loaded.sets, &calm).map(|(s, _)| s).or_else(|| loaded.sets.first().cloned()) {
-        sections.extend(set.mapped_sections());
+    let hier = hierarchy::path_for(path);
+    let pool = hierarchy::Pool::load(&hier, &g)?;
+    let topo = pool.topology();
+    let mut bytes = 0usize;
+    for slice in [
+        topo.rank.as_bytes(),
+        topo.up_first.as_bytes(),
+        topo.up_head.as_bytes(),
+        topo.parent.as_bytes(),
+    ] {
+        bytes += read_in(slice);
     }
-    Ok((sections.into_iter().map(read_in).sum(), loaded.format))
+    let safer = cost::Params::builtin("safer", None)?;
+    let picked = pool
+        .potential_for(&g, &safer)
+        .map(|e| e.potentials)
+        .or_else(|| pool.profiles.first().map(|p| p.potentials.clone()))
+        .with_context(|| format!("{}: no profile weights to warm", hier.display()))?;
+    for w in [&picked.up, &picked.down] {
+        if let ArcWeights::U16(slice) = w {
+            bytes += read_in(slice.as_bytes());
+        }
+    }
+    Ok((bytes, "SWHIER04"))
 }

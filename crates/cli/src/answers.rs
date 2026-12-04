@@ -9,23 +9,19 @@ use sidewinder_core::instructions;
 use sidewinder_core::route;
 use sidewinder_core::search::sides;
 use sidewinder_server as serve;
-use std::path::PathBuf;
 
 /// Opt-in switches for the main walking search and exposure diagnostics.
 #[derive(clap::Args)]
 pub struct WalkSides {
     #[arg(long)]
     sides: bool,
-    /// Override the map facts with a sidecar (old maps fall back to <graph>.sides).
-    #[arg(long)]
-    sidewalk_facts: Option<PathBuf>,
     /// Extra edge cost on explicit absent/separate sides; unknown is unchanged.
     #[arg(long = "absent-sidewalk-cost", alias = "absent-factor", default_value_t = 1.0)]
     absent_factor: f32,
 }
 
 impl WalkSides {
-    pub fn load(&self, g: &graph::Graph, path: &std::path::Path, m: &mut cost::Metric, explain: bool) -> Result<Option<std::sync::Arc<dyn sides::Source>>> {
+    pub fn load(&self, g: &graph::Graph, _path: &std::path::Path, m: &mut cost::Metric, explain: bool) -> Result<Option<std::sync::Arc<dyn sides::Source>>> {
         if self.sides {
             m.p.sides = true;
         }
@@ -35,30 +31,13 @@ impl WalkSides {
         anyhow::ensure!(m.p.sides || m.p.absent_side_factor == 1.0, "absent side factor requires sides");
         anyhow::ensure!(!m.p.sides || m.p.foot, "sides requires a walking model");
         anyhow::ensure!(m.p.absent_side_factor.is_finite() && m.p.absent_side_factor >= 1.0, "invalid absent factor");
-        if m.sided() {
-            m.tiles = None;
+        if !m.sided() && !(explain && m.p.foot) {
+            return Ok(None);
         }
-        if self.sidewalk_facts.is_none() {
-            if !m.sided() && !(explain && m.p.foot) {
-                return Ok(None);
-            }
-            if !g.way_sides.is_empty() {
-                // Diagnostics read the same embedded facts as the main search.
-                // Leave side_source unset so routing exercises MapFacts itself.
-                return Ok(Some(std::sync::Arc::new(sides::MapFacts)));
-            }
-            if !m.sided() {
-                return Ok(None);
-            }
-        }
-        let default = PathBuf::from(format!("{}.sides", path.display()));
-        // Old graphs without a sidecar use unknown sidewalk facts, as the server does.
-        if self.sidewalk_facts.is_none() && !default.exists() {
+        if !g.way_sides.is_empty() || m.sided() {
             return Ok(Some(std::sync::Arc::new(sides::MapFacts)));
         }
-        let facts = std::sync::Arc::new(sides::Facts::load(g, self.sidewalk_facts.as_deref().unwrap_or(&default))?);
-        m.side_source = Some(facts.clone());
-        Ok(Some(facts))
+        Ok(None)
     }
 }
 
@@ -154,7 +133,7 @@ pub fn explain_sides(
             } else {
                 sides::crossed_arms(g, m, r.pieces[i - 1].de, chosen[i - 1], de, side)
             };
-            let signals = g.node_flags[g.tail(de) as usize] & sidewinder_core::kinds::N_SIGNALS != 0
+            let signals = g.node_flags[g.tail(de) as usize] & u32::from(sidewinder_core::kinds::N_SIGNALS) != 0
                 || g.way_of(de).has2(graph::W2_CROSSING_SIGNALS)
                 || (i > 0 && g.way_of(r.pieces[i - 1].de).has2(graph::W2_CROSSING_SIGNALS));
             row["corner_crossings"] = json!(

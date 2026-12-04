@@ -109,7 +109,7 @@ fn alleycat_bounds_cover_large_factors_and_hills() {
     n.edge(1, 2);
     let mut g = n.build();
     g.turn_bans = &[[0, 2]];
-    g.node_flags = Box::leak(vec![0, N_TURN_BAN, 0].into_boxed_slice());
+    g.node_flags = Box::leak(vec![0, u32::from(N_TURN_BAN), 0].into_boxed_slice());
     for hills in ["any", "avoid", "seek"] {
         let p = Params::builtin(
             "scofflaw",

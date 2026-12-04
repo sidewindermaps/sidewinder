@@ -5,19 +5,21 @@
 //! when there's no motorway-free way at all, or when the way round the
 //! motorway takes at least three times its time (the price guarantees that).
 //!
-//! `cargo run --release --example car_styles -- GRAPH ALT TRIPS OUT`
+//! `cargo run --release --example car_styles -- GRAPH TRIPS OUT`
 use serde_json::{Value, json};
-use sidewinder_core::{cost, graph, kinds::RoadClass, landmarks, route, search::Search, snap};
+use sidewinder_core::{cost, graph, hierarchy, kinds::RoadClass, route, search::Search, snap};
 use std::{collections::BTreeMap, path::Path};
 
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    anyhow::ensure!(a.len() == 5, "GRAPH ALT TRIPS OUT");
-    let mut g = graph::load(Path::new(&a[1]))?;
-    let sets = landmarks::load_all(Path::new(&a[2]), &g)?.sets;
-    let trips: BTreeMap<String, Vec<[f64; 2]>> = serde_json::from_slice(&std::fs::read(&a[3])?)?;
-    let style = cost::Metric::lazy(&g, cost::Params::builtin("car-no-highways", None)?).with_landmarks(&sets);
-    anyhow::ensure!(style.alt.is_some(), "no car landmarks in {}", a[2]);
+    anyhow::ensure!(a.len() == 4, "GRAPH TRIPS OUT");
+    let path = Path::new(&a[1]);
+    let mut g = graph::load(path)?;
+    let pool = hierarchy::Pool::load(&hierarchy::path_for(path), &g).ok();
+    let trips: BTreeMap<String, Vec<[f64; 2]>> = serde_json::from_slice(&std::fs::read(&a[2])?)?;
+    let p = cost::Params::builtin("car-no-highways", None)?;
+    let pot = pool.as_ref().and_then(|pool| pool.potential_for(&g, &p));
+    let style = cost::Metric::lazy(&g, p).with_potential(pot);
     let snapper = snap::Snapper::new(&g);
     let mut search = Search::new(&g);
     let mut kept = Vec::new();
@@ -77,6 +79,6 @@ fn main() -> anyhow::Result<()> {
         row["cause"] = Value::from(cause);
         out.insert(name, row);
     }
-    std::fs::write(&a[4], serde_json::to_vec_pretty(&out)?)?;
+    std::fs::write(&a[3], serde_json::to_vec_pretty(&out)?)?;
     Ok(())
 }

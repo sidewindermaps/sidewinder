@@ -9,7 +9,6 @@ use crate::support::{at, close, reference, unsided, validate};
 use sidewinder_core::cost::{self, Metric, Overlay, Params};
 use sidewinder_core::graph::Graph;
 use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, customize, weights};
-use sidewinder_core::landmarks;
 use sidewinder_core::preferences;
 use sidewinder_core::rider_ends::{RIDER_BIKE, RIDER_FOOT, View};
 use sidewinder_core::search::{Search, Snap, potential::Query};
@@ -26,6 +25,28 @@ const POOL_RUNG: [&str; 6] = ["safer", "direct", "explore", "walk-direct", "walk
 /// Writes `g`'s hierarchy and each profile's weights into `dir`, as
 /// `sidewinder hierarchy --customize` does; returns the `.hier`.
 pub(crate) fn write_pool(g: &Graph, dir: &Path, names: &[&str]) -> PathBuf {
+    let entries: Vec<(&str, Params)> = names
+        .iter()
+        .map(|&name| {
+            // `safer-at-1600` is Safer at a retry's distance influence (#17),
+            // as the command has it.
+            let p = if let Some((base, influence)) = name.split_once("-at-") {
+                Params {
+                    distance_influence: influence.parse().unwrap(),
+                    ..Params::builtin(base, None).unwrap()
+                }
+            } else {
+                Params::builtin(name, None).unwrap()
+            };
+            (name, p)
+        })
+        .collect();
+    let refs: Vec<(&str, &Params)> = entries.iter().map(|(n, p)| (*n, p)).collect();
+    write_pool_params(g, dir, &refs)
+}
+
+/// Writes `g`'s hierarchy and arbitrary `(label, Params)` weights into `dir`.
+pub(crate) fn write_pool_params(g: &Graph, dir: &Path, entries: &[(&str, &Params)]) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let j = Junctions::of(g);
     let order = hierarchy::junction_order(
@@ -36,21 +57,11 @@ pub(crate) fn write_pool(g: &Graph, dir: &Path, names: &[&str]) -> PathBuf {
         },
     );
     let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
-    let hier = dir.join("g.byway.hier");
+    let hier = dir.join("g.swmap.hier");
     h.write(&hier, &serde_json::json!({"graph": hierarchy::stamp_of(g)})).unwrap();
     let (down, id) = (h.down(), h.id());
-    for name in names {
-        // `safer-at-1600` is Safer at a retry's distance influence (#17),
-        // as the command has it.
-        let profile = if let Some((base, influence)) = name.split_once("-at-") {
-            let p = Params {
-                distance_influence: influence.parse().unwrap(),
-                ..Params::builtin(base, None).unwrap()
-            };
-            weights::Profile::of(g, name, &p)
-        } else {
-            weights::Profile::of(g, name, &Params::builtin(name, None).unwrap())
-        };
+    for &(name, p) in entries {
+        let profile = weights::Profile::of(g, name, p);
         let c = weights::customize(g, &h, &down, &profile);
         weights::write(&weights::path_for(&hier, &profile), g, &id, &profile, &c, &serde_json::json!({})).unwrap();
     }
@@ -459,30 +470,19 @@ fn lambda_bounds_every_weight_and_turn_of_every_request() {
 }
 
 #[test]
-fn a_loose_divisor_keeps_the_landmarks_where_the_model_has_them() {
-    // Hills sought divide Safer's weights by 24.6: over the threshold, a
-    // model with landmarks keeps them (and today's weighting); without, the
-    // potential is still better than the straight line. Cargo (4.2) takes
-    // the potential.
+fn a_loose_divisor_still_uses_the_potential() {
+    // Hills sought divide Safer's weights by 24.6; cargo divides by 4.2.
+    // Both use the hierarchy potential rather than falling back to straight line.
     let g = varied_grid(3);
     let dir = scratch("loose");
     let pool = Pool::load(&write_pool(&g, &dir, &["safer"]), &g).unwrap();
-    let alt = dir.join("g.byway.alt");
-    let mut builder = landmarks::Builder::new_l03(&alt, 1, landmarks::stamp_of(&g)).unwrap();
-    builder.add(&g, &Metric::cached(&g, Params::builtin("safer", None).unwrap()), 5).unwrap();
-    builder.finish().unwrap();
-    let sets = landmarks::load_all(&alt, &g).unwrap().sets;
     std::fs::remove_dir_all(&dir).unwrap();
     for (settings, loose) in [(r#"{"hills": "seek"}"#, true), (r#"{"cargo": true}"#, false)] {
         let p = Params::builtin("safer", Some(settings)).unwrap();
         let e = pool.potential_for(&g, &p).unwrap();
-        assert_eq!(e.divide > cost::KEEP_LANDMARKS_ABOVE_LAMBDA, loose, "{settings}: divided by {}", e.divide);
-        let with = Metric::cached(&g, p.clone()).with_landmarks(&sets);
-        assert!(with.alt.is_some(), "{settings}: the landmarks fit");
-        let m = with.with_potential(Some(e.clone()));
-        assert_eq!((m.potential.is_some(), m.alt.is_some()), (!loose, loose), "{settings}");
-        let bare = Metric::cached(&g, p).with_potential(Some(e));
-        assert!(bare.potential.is_some(), "{settings}: no landmarks, so the potential");
+        assert_eq!(e.divide > 8.0, loose, "{settings}: divided by {}", e.divide);
+        let m = Metric::cached(&g, p).with_potential(Some(e));
+        assert!(m.potential.is_some(), "{settings}: potential is always used");
     }
 }
 

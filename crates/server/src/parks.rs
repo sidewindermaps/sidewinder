@@ -114,7 +114,7 @@ mod tests {
 #[test]
 #[ignore = "offline measurement; set PARK_GRAPH and PARK_GEOJSON"]
 fn long_route_cost() {
-    use sidewinder_core::{graph, landmarks};
+    use sidewinder_core::graph;
     use std::{hint::black_box, time::Instant};
     let path = std::path::PathBuf::from(std::env::var("PARK_GRAPH").unwrap());
     let areas = sidewinder_build::map_areas::Areas::read(std::path::Path::new(&std::env::var("PARK_GEOJSON").unwrap())).unwrap();
@@ -124,10 +124,7 @@ fn long_route_cost() {
     let parks = Parks::new(areas.named_parks);
     let load_ms = start.elapsed().as_secs_f64() * 1000.0;
     let g = Box::leak(Box::new(graph::load(&path).unwrap()));
-    let mut map = crate::Map::new(g);
-    if let Ok(loaded) = landmarks::load_all(&landmarks::path_for(&path), g) {
-        map = map.with_landmarks(loaded.sets).with_tiles(loaded.tiles);
-    }
+    let map = crate::Map::new(g);
     let app = crate::App::of(map);
     let body = serde_json::from_value(json!({"waypoints":[[-90.19,38.627],[-91.4368,38.7042]],"profile":"bike","vibe":"direct"})).unwrap();
     let answer = app.route(&body).unwrap();

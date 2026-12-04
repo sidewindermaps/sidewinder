@@ -10,8 +10,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// What `graph::save` starts a file with.
-const MAGIC: &[u8; 8] = b"BYWAYG03";
-const _: () = assert!(FORMAT == 3, "a new graph format: check MAGIC and this layout against graph::save");
+const MAGIC: &[u8; 8] = graph::MAGIC;
+const _: () = assert!(FORMAT == 4, "a new graph format: check MAGIC and this layout against graph::save");
 
 pub struct GraphFile {
     file: File,
@@ -26,73 +26,7 @@ fn align(x: u64) -> u64 {
 
 impl GraphFile {
     pub fn create(path: &Path) -> Result<GraphFile> {
-        // Core says which sections there are, and in what order.
-        let none = Graph {
-            car_roads: false,
-            car_ways: &[],
-            car_signs: &[],
-            car_exits: &[],
-            car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
-            car_turn_bans: &[],
-            car_via_states: &[],
-            car_via_turns: &[],
-            car_via_back: &[],
-            car_via_clones: &[],
-            car_ends: &[],
-            car_islands: &[],
-            rider_ways: &[],
-            bike_ends: &[],
-            foot_ends: &[],
-            rider_end_bits: &[],
-            rider_islands: &[],
-            rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-            rider_ends: false,
-
-            coverage: &[],
-            coverage_bbox: &[],
-            area: &[],
-            cross_streets: &[],
-            cross_bridges: &[],
-            cross_lights: &[],
-            cross_stops: &[],
-            near_signals: &[],
-            has_crossings: false,
-            node_coord: &[],
-            node_flags: &[],
-            node_osm: &[],
-            edge_from: &[],
-            edge_to: &[],
-            edge_way: &[],
-            edge_len: &[],
-            edge_geom: &[],
-            geom: &[],
-            edge_climb: &[],
-            geom_ele: &[],
-            first_out: &[],
-            arc_de: &[],
-            turn_bans: &[],
-            via_states: &[],
-            via_turns: &[],
-            via_back: &[],
-            via_clones: &[],
-            de_bearing: &[],
-            ways: &[],
-            str_offsets: &[],
-            str_bytes: &[],
-            meta: &[],
-            snap: &[],
-            edge_area: &[],
-            path_names: &[],
-            parks: None,
-            sights: &[],
-            explore_vibrant: graph::AREA_VIBRANT,
-            street_context: &[],
-            context_geom: &[],
-            facility_facts: &[],
-            way_sides: &[],
-            riding_speeds: &[],
-        };
-        let sections = graph::section_sizes(&none).into_iter().map(|(name, _)| (name, None)).collect();
+        let sections = graph::SECTION_NAMES.iter().map(|&name| (name, None)).collect();
         let file = File::options()
             .read(true)
             .write(true)
@@ -140,10 +74,10 @@ impl GraphFile {
         Ok(())
     }
 
-    pub fn read_flag(&self, node: u32) -> Result<u16> {
-        let mut bytes = [0; 2];
-        self.file.read_exact_at(&mut bytes, self.offset("node_flags")? + node as u64 * 2)?;
-        Ok(u16::from_ne_bytes(bytes))
+    pub fn read_flag(&self, node: u32) -> Result<u32> {
+        let mut bytes = [0; 4];
+        self.file.read_exact_at(&mut bytes, self.offset("node_flags")? + node as u64 * 4)?;
+        Ok(u32::from_le_bytes(bytes))
     }
 
     /// The table at the top of the file: each section's name, where it starts
@@ -163,19 +97,27 @@ impl GraphFile {
         Ok(())
     }
 
-    /// A short-lived read mapping for a build pass, released before the next.
+    /// A short-lived read-only mapping for a build pass, released before any
+    /// subsequent file writes. Taking `&self` (and never handing out `&mut Self`)
+    /// prevents mutating the backing file while mapped.
     ///
     /// # Safety
-    /// Neither the result nor any other state may retain graph references.
-    /// The pass must not overwrite or truncate the mapped sections; appending
-    /// sections beyond the mapping is allowed.
-    /// Graph's permanent slice type is extended only for this closure; the
-    /// mapping is dropped on return, including when the pass fails.
-    pub unsafe fn with_graph<T>(&mut self, pass: impl FnOnce(&Graph, &mut Self) -> Result<T>) -> Result<T> {
+    /// Neither the return value nor any side-channel state may retain references
+    /// borrowed from the temporary `&Graph`. No concurrent process may modify or
+    /// truncate the temporary build file while mapped.
+    pub unsafe fn with_graph<T>(&self, pass: impl FnOnce(&Graph) -> Result<T>) -> Result<T> {
+        // SAFETY: `self.file` is an exclusive build output file not mutated during
+        // this read-only pass; the mapping is dropped before `with_graph` returns.
         let map = unsafe { memmap2::Mmap::map(&self.file)? };
-        let bytes: &'static [u8] = unsafe { std::mem::transmute(&map[..]) };
-        let g = graph::from_bytes(bytes)?;
-        pass(&g, self)
+        // SAFETY: `Graph` stores `&'static [T]` fields; this temporary view is
+        // passed only as `&Graph` into `pass` and dropped before `map` unmaps.
+        // Callers guarantee no reference escapes `pass`.
+        let bytes: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&map[..]) };
+        let g = graph::from_bytes_partial(bytes)?;
+        let result = pass(&g);
+        drop(g);
+        drop(map);
+        result
     }
 
     /// Finish at the last section's end, including alignment before an empty one.

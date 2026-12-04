@@ -8,8 +8,6 @@ use crate::{
     graph::{self, Graph},
     kinds,
 };
-use anyhow::{Result, ensure};
-use std::path::Path;
 
 pub const LEFT: u8 = 0;
 pub const RIGHT: u8 = 1;
@@ -24,43 +22,7 @@ pub const ABSENT: u8 = 2;
 pub struct Facts {
     pub ways: Vec<u8>,
 }
-fn fingerprint(g: &Graph) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for bytes in [
-        bytemuck::cast_slice::<_, u8>(g.ways),
-        bytemuck::cast_slice::<_, u8>(g.edge_way),
-        bytemuck::cast_slice::<_, u8>(g.edge_from),
-        bytemuck::cast_slice::<_, u8>(g.edge_to),
-        bytemuck::cast_slice::<_, u8>(g.geom),
-    ] {
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    h
-}
 impl Facts {
-    pub fn write(&self, g: &Graph, path: &Path) -> Result<()> {
-        ensure!(self.ways.len() == g.ways.len(), "sidewalk count differs from graph");
-        let mut bytes = b"BWSIDES1".to_vec();
-        bytes.extend(fingerprint(g).to_le_bytes());
-        bytes.extend(&self.ways);
-        std::fs::write(path, bytes)?;
-        Ok(())
-    }
-    pub fn load(g: &Graph, path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)?;
-        ensure!(bytes.len() == 16 + g.ways.len() && &bytes[..8] == b"BWSIDES1", "invalid sidewalk sidecar");
-        ensure!(
-            u64::from_le_bytes(bytes[8..16].try_into()?) == fingerprint(g),
-            "sidewalk sidecar belongs to another graph"
-        );
-        ensure!(
-            bytes[16..].iter().all(|b| b & !15 == 0 && b & 3 <= 2 && (b >> 2) & 3 <= 2),
-            "invalid sidewalk facts"
-        );
-        Ok(Self { ways: bytes[16..].to_vec() })
-    }
     pub fn side(&self, g: &Graph, de: u32, side: u8) -> u8 {
         if side == UNSIDED {
             return UNKNOWN;
@@ -117,7 +79,7 @@ pub fn crossed_arms(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoin
 #[allow(clippy::too_many_arguments)]
 fn movement(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, to_side: u8, trace: Option<&mut Vec<u32>>) -> f32 {
     let v = g.head(incoming);
-    if g.node_flags[v as usize] & kinds::N_BLOCKS_FOOT != 0 && !m.gate_opens(v, incoming, outgoing) {
+    if g.node_flags[v as usize] & u32::from(kinds::N_BLOCKS_FOOT) != 0 && !m.gate_opens(v, incoming, outgoing) {
         return INF;
     }
     if !sided(g, incoming) && !sided(g, outgoing) {
@@ -145,7 +107,7 @@ fn movement(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, 
         RIGHT => vec![j],
         _ => vec![j, after],
     };
-    let midblock = n == 2 && arms.iter().all(|&a| sided(g, a)) && g.node_flags[v as usize] & kinds::N_CROSSING == 0;
+    let midblock = n == 2 && arms.iter().all(|&a| sided(g, a)) && g.node_flags[v as usize] & u32::from(kinds::N_CROSSING) == 0;
     let signals = m.turn_signals(v, incoming, outgoing);
     let costs: Vec<_> = arms
         .iter()
@@ -301,8 +263,8 @@ impl Ring {
         Self {
             positions,
             prefix,
-            midblock: arcs.len() == 2 && arcs.iter().all(|&a| sided(g, a)) && g.node_flags[v as usize] & kinds::N_CROSSING == 0,
-            blocked: g.node_flags[v as usize] & kinds::N_BLOCKS_FOOT != 0,
+            midblock: arcs.len() == 2 && arcs.iter().all(|&a| sided(g, a)) && g.node_flags[v as usize] & u32::from(kinds::N_CROSSING) == 0,
+            blocked: g.node_flags[v as usize] & u32::from(kinds::N_BLOCKS_FOOT) != 0,
         }
     }
     pub(super) fn bytes(&self) -> usize {
@@ -380,6 +342,7 @@ impl Rings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::{Result, ensure};
     use crate::search::{Found, Search, SearchStopped};
     use crate::{
         cost::Params,
@@ -587,23 +550,12 @@ mod tests {
         assert_eq!(r.sides, vec![LEFT]);
     }
     #[test]
-    fn sidecar_roundtrip_identity_and_reverse_facts() {
+    fn reverse_side_facts() {
         let g = cross(0);
         let mut f = facts(&g);
         f.ways[0] = ATTACHED | (ABSENT << 2);
         assert_eq!(f.side(&g, 0, LEFT), ATTACHED);
         assert_eq!(f.side(&g, 1, LEFT), ABSENT);
-        let p = std::env::temp_dir().join(format!("sidewinder-sides-{}.bin", std::process::id()));
-        f.write(&g, &p).unwrap();
-        assert_eq!(Facts::load(&g, &p).unwrap().ways, f.ways);
-        let mut other = cross(0);
-        let mut ways = other.ways.to_vec();
-        ways[0].osm_id += 1;
-        other.ways = ways.leak();
-        assert!(Facts::load(&other, &p).is_err());
-        std::fs::write(&p, b"bad").unwrap();
-        assert!(Facts::load(&g, &p).is_err());
-        std::fs::remove_file(p).unwrap();
     }
     /// Bellman-Ford with explicit virtual endpoints, f64 accumulation, and no
     /// production heap, A*, state ids, pages or predecessor reconstruction.

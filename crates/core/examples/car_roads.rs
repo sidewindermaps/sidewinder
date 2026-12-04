@@ -7,7 +7,7 @@ fn components(g: &graph::Graph, foot: bool) -> Value {
     let can = if foot { cost::foot_usable } else { cost::bike_usable };
     let blocks = if foot { kinds::N_BLOCKS_FOOT } else { kinds::N_BLOCKS_BIKE };
     let usable = |e: usize| can(g, e as u32 * 2) || can(g, e as u32 * 2 + 1);
-    let open = |v: u32| g.node_flags[v as usize] & blocks == 0;
+    let open = |v: u32| g.node_flags[v as usize] & u32::from(blocks) == 0;
     let mut parent: Vec<u32> = (0..g.n_nodes() as u32).collect();
     fn find(p: &mut [u32], mut v: u32) -> u32 {
         while p[v as usize] != v {

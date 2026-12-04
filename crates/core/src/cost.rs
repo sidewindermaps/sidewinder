@@ -18,16 +18,15 @@ use crate::geo::haversine;
 use crate::graph::{self, Graph};
 use crate::kinds::{self, RoadClass};
 use rayon::prelude::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const INF: f32 = f32::INFINITY;
 
 /// Bump whenever a change alters any model's stretch weights or turn and
-/// crossing costs. Landmark tables depend on these: continental ones on the
-/// stretch weights, regional ones (L03) on turns and crossings too, and an
-/// L03 file is stamped with this version. Keep the fixture's fingerprint in
-/// sync. 3: 0.13.0's ferries take their whole way's length (a new map's weights
-/// differ from what an older binary would compute on it). 4: Calm rides a
+/// crossing costs. Hierarchy weight files depend on these and are stamped
+/// with this version. Keep the fixture's fingerprint in sync. 3: 0.13.0's
+/// ferries take their whole way's length (a new map's weights differ from
+/// what an older binary would compute on it). 4: Calm rides a
 /// protected lane apart from the road's traffic (`protected_as_cycleway`); an
 /// older binary must not read a newer map's regional landmarks as its own.
 /// 5: restore a held track's priority in Alleycat too (#45 review); version
@@ -753,16 +752,10 @@ pub struct Metric<'g> {
     bike_stops: Arc<(Vec<u32>, Vec<u32>)>,
     /// The least weight a metre can have, for A*'s estimate.
     pub min_per_m: f32,
-    /// Landmarks for a better estimate on long trips, and what to divide their bound by.
-    pub alt: Option<(std::sync::Arc<crate::landmarks::Landmarks>, f32)>,
-    /// Regional landmarks (L03): the model's tiles, and what to divide their bound by.
-    pub tiles: Option<(std::sync::Arc<crate::landmark_tiles::Catalog>, f32)>,
-    /// A customized junction hierarchy's estimate (#87): its potential,
+    /// A customized junction hierarchy's estimate: its potential,
     /// what to divide it by and what to add a metre still to go
     /// (`cost::bound`; measurements may divide by under 1 for weighted A*
-    /// on it). The search takes the greater of it and any tiles or
-    /// landmarks, turns its own long-leg weight off, and leaves it out for
-    /// a model with a negative turn price. Served through `with_potential`.
+    /// on it). Served through `with_potential`.
     pub potential: Option<crate::hierarchy::Estimate>,
     /// The car model (`Params::is_car`), decided once.
     car: bool,
@@ -803,20 +796,6 @@ impl Overlay {
 /// Graphs up to this many stretches get cached metrics by default (Missouri has 2.4 M, the US about 80 M).
 pub const CACHE_MAX_EDGES: usize = 30_000_000;
 
-/// The hierarchy's estimate divided by more than this (a rider's settings
-/// that can make a stretch this much cheaper than the profile it was
-/// customized for: hills sought, 24.6, and anything with them) gives way to
-/// the model's landmarks or tiles and their weighting, where it has any
-/// (`Metric::with_potential`). Searched exactly under so weak a bound,
-/// Direct's long legs with hills sought settled 1-3% more than with the
-/// landmarks weighted 1.05, and LA > Fresno ran out of work on SW US where
-/// today's answered; at 13.8 and below, the potential settled fewer on
-/// every long leg (local benchmarks, #87, "long legs under a loose λ").
-/// Under it: Safer with cargo and alleys (13.8), and walks that don't seek
-/// hills (5.6 at most); over it: hills sought, by bike or on foot, and hills
-/// avoided with both cargo and alleys (Explore 22.4, Safer 33.6).
-pub const KEEP_LANDMARKS_ABOVE_LAMBDA: f32 = 16.0;
-
 /// Normal bike access, also used for snapping Alleycat to ordinary bike ways.
 pub fn bike_usable(g: &Graph, de: u32) -> bool {
     bike_priority(g, de).0 > 0.0
@@ -842,18 +821,14 @@ pub fn foot_usable(g: &Graph, de: u32) -> bool {
 /// GraphHopper's bike speed after its hills rules (bike_elevation.json), km/h.
 /// A ferry's speed, km/h, as GraphHopper works it out (FerrySpeedCalculator):
 /// its length over its tagged duration, slowed by 1.4 for the wait; 6 km/h
-/// without a duration (1 under 500 m); within the profile's range. The
-/// duration is kept in bike_speed_fwd; newer maps keep the whole way's length
-/// as a negative bike_speed_bwd, so splitting at junctions preserves its speed.
-/// Older maps stored duration twice and retain their original interpretation.
+/// without a duration (1 under 500 m); within the profile's range. Duration
+/// and whole-way length live in `Graph::ferries`.
 fn ferry_speed(g: &Graph, de: u32, lo: f32, hi: f32) -> f32 {
-    let wi = g.way_of(de);
-    let len = if wi.bike_speed_bwd < 0.0 {
-        -wi.bike_speed_bwd
-    } else {
-        g.edge_len[(de >> 1) as usize]
+    let e = (de >> 1) as usize;
+    let (secs, len) = match g.ferry(g.edge_way[e]) {
+        Some(f) => (f.duration_s, if f.length_m.is_finite() && f.length_m > 0.0 { f.length_m } else { g.edge_len[e] }),
+        None => (0.0, g.edge_len[e]),
     };
-    let secs = wi.bike_speed_fwd;
     let from_duration = (secs.is_finite() && secs > 0.0).then(|| len / 1000.0 / (secs / 3600.0)).filter(|&v| v >= 0.1);
     let v = match from_duration {
         Some(v) => (v / 1.4).round(),
@@ -1249,7 +1224,7 @@ fn walk_route_and_crossing_priority(g: &Graph, de: u32, route: f32, tunnel: f32,
     // Across a street with traffic: an unmarked crossing of a quiet side
     // street is how a sidewalk goes round the block.
     let across_traffic = |v: u32| {
-        g.node_flags[v as usize] & kinds::N_CROSSING_UNMARKED != 0
+        g.node_flags[v as usize] & u32::from(kinds::N_CROSSING_UNMARKED) != 0
             && g.out_arcs(v).iter().any(|&a| {
                 let w = g.way_of(a);
                 !w.rc().is_path() && w.level >= kinds::MODERATE
@@ -1295,8 +1270,8 @@ fn walk_area_priority(g: &Graph, de: u32, p: &Params) -> f32 {
 
 /// The area flag a model reads for a vibrant block (`Params::places_vibrant`).
 #[inline]
-pub fn vibrant_flag(g: &Graph, p: &Params) -> u8 {
-    if p.places_vibrant { g.explore_vibrant } else { graph::AREA_VIBRANT }
+pub fn vibrant_flag(_g: &Graph, p: &Params) -> u8 {
+    if p.places_vibrant { graph::AREA_VIBRANT_EXPLORE } else { graph::AREA_VIBRANT }
 }
 
 /// A stretch's sight factor: `top` at the highest grade, its share of the
@@ -1542,25 +1517,33 @@ fn calm_streets(g: &Graph, de: u32, protected: bool) -> f32 {
     p
 }
 
-/// A bit per junction: a signal within `radius` metres. Worked out once per
-/// graph and radius, and shared by every model on it, so a rider's settings
-/// don't scan the whole map again. A graph's arrays are 'static, so their
-/// address names the graph for the life of the process.
+/// A bit per junction: a signal within `radius` metres. Cached per graph
+/// and radius so every model on the same graph shares the scan.
 pub fn nearby_signals(g: &Graph, radius: f32) -> Arc<Vec<u32>> {
-    type Shared = Vec<((usize, usize, u32), Arc<Vec<u32>>)>;
-    static SHARED: Mutex<Shared> = Mutex::new(Vec::new());
-    let key = (g.node_coord.as_ptr() as usize, g.node_coord.len(), radius.to_bits());
-    let mut shared = SHARED.lock().unwrap();
-    if let Some((_, bits)) = shared.iter().find(|e| e.0 == key) {
+    let key = radius.to_bits();
+    if key == SIGNAL_RADIUS_M.to_bits() {
+        return g
+            .default_nearby_signals
+            .get_or_init(|| Arc::new(stored_signals(g, radius).unwrap_or_else(|| signals_within(g, radius))))
+            .clone();
+    }
+    {
+        let cache = g.custom_nearby_signals.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
+            return bits.clone();
+        }
+    }
+    let computed = Arc::new(stored_signals(g, radius).unwrap_or_else(|| signals_within(g, radius)));
+    let mut cache = g.custom_nearby_signals.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
         return bits.clone();
     }
-    let bits = Arc::new(stored_signals(g, radius).unwrap_or_else(|| signals_within(g, radius)));
-    shared.push((key, bits.clone()));
-    bits
+    cache.push((key, computed.clone()));
+    computed
 }
 
-/// The map's own signals-near-junctions bits (#39), when they were worked
-/// out for this radius under these rules: no pass over every junction's
+/// The map's own signals-near-junctions bits, when they were worked out
+/// for this radius under these rules: no pass over every junction's
 /// stretches at the first metric.
 fn stored_signals(g: &Graph, radius: f32) -> Option<Vec<u32>> {
     let meta = g.meta();
@@ -1571,19 +1554,29 @@ fn stored_signals(g: &Graph, radius: f32) -> Option<Vec<u32>> {
     fits.then(|| g.near_signals.to_vec())
 }
 
-/// Junctions near a stop that halts a busy street's traffic (#37), one bit
-/// each, worked out once per graph as nearby_signals is.
+/// Junctions near a stop that halts a busy street's traffic, one bit each,
+/// cached per graph like `nearby_signals`.
 fn nearby_stops(g: &Graph, radius: f32) -> Arc<(Vec<u32>, Vec<u32>)> {
-    type Shared = Vec<((usize, usize, u32), Arc<(Vec<u32>, Vec<u32>)>)>;
-    static SHARED: Mutex<Shared> = Mutex::new(Vec::new());
-    let key = (g.node_coord.as_ptr() as usize, g.node_coord.len(), radius.to_bits());
-    let mut shared = SHARED.lock().unwrap();
-    if let Some((_, bits)) = shared.iter().find(|e| e.0 == key) {
+    let key = radius.to_bits();
+    if key == SIGNAL_RADIUS_M.to_bits() {
+        return g
+            .default_nearby_stops
+            .get_or_init(|| Arc::new((stops_within(g, radius, true), stops_within(g, radius, false))))
+            .clone();
+    }
+    {
+        let cache = g.custom_nearby_stops.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
+            return bits.clone();
+        }
+    }
+    let computed = Arc::new((stops_within(g, radius, true), stops_within(g, radius, false)));
+    let mut cache = g.custom_nearby_stops.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
         return bits.clone();
     }
-    let bits = Arc::new((stops_within(g, radius, true), stops_within(g, radius, false)));
-    shared.push((key, bits.clone()));
-    bits
+    cache.push((key, computed.clone()));
+    computed
 }
 
 fn bit(bits: &[u32], v: u32) -> bool {
@@ -1612,10 +1605,10 @@ fn stops_within(g: &Graph, radius: f32, all_way: bool) -> Vec<u32> {
     let mut stops: Vec<(i32, i32, bool)> = (0..g.n_nodes() as u32)
         .filter_map(|v| {
             let f = g.node_flags[v as usize];
-            if f & kinds::N_STOP == 0 {
+            if f & u32::from(kinds::N_STOP) == 0 {
                 return None;
             }
-            let all = f & kinds::N_STOP_ALL != 0;
+            let all = f & u32::from(kinds::N_STOP_ALL) != 0;
             let arcs = g.out_arcs(v);
             let on_busy = !arcs.is_empty() && arcs.iter().all(|&a| g.way_of(a).level == kinds::BUSY);
             (if all_way { all } else { on_busy && !all }).then(|| {
@@ -1672,7 +1665,7 @@ pub const SIGNAL_RULES: u32 = 1;
 pub fn signals_within(g: &Graph, radius: f32) -> Vec<u32> {
     let rounded = |v: u32| g.node_coord[v as usize].map(|x| (x as f64 / 100.0).round() as i32);
     let mut lights: Vec<_> = (0..g.n_nodes() as u32)
-        .filter(|&v| g.node_flags[v as usize] & kinds::N_SIGNALS != 0)
+        .filter(|&v| g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0)
         .map(|v| {
             let p = rounded(v);
             (p[1], p[0])
@@ -1715,7 +1708,7 @@ fn crosses_busy_line(incoming: f32, turn: f32) -> bool {
 
 /// A junction as a drive arriving by one direction meets it (`Metric::car_junction`).
 struct CarJunction {
-    flags: u16,
+    flags: u32,
     /// The wait at a light (once per junction), a stop sign or a give way.
     wait: f32,
     /// Three or more car roads meet here.
@@ -1741,10 +1734,10 @@ impl CarJunction {
     fn turn<const PREFER: bool>(&self, m: &Metric, de_in: u32, de_out: u32) -> f32 {
         let g = m.g;
         let back = de_out == de_in ^ 1;
-        if self.flags & kinds::N_BLOCKS_CAR != 0 && !back {
+        if self.flags & u32::from(kinds::N_BLOCKS_CAR) != 0 && !back {
             return INF;
         }
-        if self.flags & kinds::N_CAR_BAN != 0 && g.car_turn_bans.binary_search(&[de_in, de_out]).is_ok() {
+        if self.flags & u32::from(kinds::N_CAR_BAN) != 0 && g.car_turn_bans.binary_search(&[de_in, de_out]).is_ok() {
             return INF;
         }
         if back {
@@ -1807,8 +1800,6 @@ impl<'g> Metric<'g> {
             bike_signals,
             bike_stops,
             min_per_m,
-            alt: None,
-            tiles: None,
             potential: None,
             ends: None,
             opened_min_per_m: f32::INFINITY,
@@ -1844,26 +1835,11 @@ impl<'g> Metric<'g> {
         leg
     }
 
-    /// Uses the landmarks worked out for this model's profile, if there are any.
-    pub fn with_landmarks(mut self, sets: &[std::sync::Arc<crate::landmarks::Landmarks>]) -> Self {
-        self.alt = crate::landmarks::pick(sets, &self.p);
-        self
-    }
-
-    /// The model's tiles, if a catalog was worked out under exactly its weights and turn costs.
-    pub fn with_tiles(mut self, catalogs: &[std::sync::Arc<crate::landmark_tiles::Catalog>]) -> Self {
-        self.tiles = crate::landmark_tiles::pick(catalogs, &self.p);
-        self
-    }
-
-    /// The hierarchy's estimate for this model (#87, `hierarchy::Pool::potential_for`):
-    /// its potential, divisor and weight a metre. In place of any landmarks
-    /// or tiles, which would only add reads to a bound at least as good;
-    /// long legs are then searched exactly (long-trips.md, call 4). None, a divisor
-    /// under 1 or not finite, a weight a metre below nothing, or a model the
-    /// potential can't bound (`bounded_by_potential`), leaves the model as
-    /// it was. So does a divisor over `KEEP_LANDMARKS_ABOVE_LAMBDA` where the
-    /// model has landmarks or tiles: they stay, with today's weighting.
+    /// The hierarchy's estimate for this model (`hierarchy::Pool::potential_for`):
+    /// its potential, divisor and weight a metre. Long legs are searched exactly.
+    /// None, a divisor under 1 or not finite, a weight a metre below nothing, or
+    /// a model the potential can't bound (`bounded_by_potential`), leaves the
+    /// model as it was.
     pub fn with_potential(mut self, potential: Option<crate::hierarchy::Estimate>) -> Self {
         if let Some(e) = potential
             && e.divide.is_finite()
@@ -1872,11 +1848,8 @@ impl<'g> Metric<'g> {
             && e.per_m >= 0.0
             && e.blend.as_ref().is_none_or(|b| b.1.is_finite() && b.1 > 0.0 && b.1 < 1.0)
             && self.bounded_by_potential()
-            && (e.looseness() <= KEEP_LANDMARKS_ABOVE_LAMBDA || (self.alt.is_none() && self.tiles.is_none()))
         {
             self.potential = Some(e);
-            self.alt = None;
-            self.tiles = None;
         }
         self
     }
@@ -1910,21 +1883,23 @@ impl<'g> Metric<'g> {
         m.cache = Some(w.into());
         // A view that opens private streets needs their least weight a metre
         // too: the least of every way a view can price a stretch in an area.
-        if g.rider_ends && !m.car {
+        if !m.car {
             let rows = if m.p.foot { g.foot_ends } else { g.bike_ends };
-            m.opened_min_per_m = rows
-                .par_iter()
-                .filter(|r| g.edge_len[r[0] as usize] > 0.0)
-                .flat_map_iter(|r| [r[0] * 2, r[0] * 2 + 1])
-                .map(|de| {
-                    let len = g.edge_len[(de >> 1) as usize];
-                    m.view_variants(de)
-                        .into_iter()
-                        .map(|wi| m.compute_on(de, &wi, true).0)
-                        .filter(|w| w.is_finite())
-                        .fold(f32::INFINITY, |least, w| least.min(w / len))
-                })
-                .reduce(|| f32::INFINITY, f32::min);
+            if !rows.is_empty() {
+                m.opened_min_per_m = rows
+                    .par_iter()
+                    .filter(|r| g.edge_len[r[0] as usize] > 0.0)
+                    .flat_map_iter(|r| [r[0] * 2, r[0] * 2 + 1])
+                    .map(|de| {
+                        let len = g.edge_len[(de >> 1) as usize];
+                        m.view_variants(de)
+                            .into_iter()
+                            .map(|wi| m.compute_on(de, &wi, true).0)
+                            .filter(|w| w.is_finite())
+                            .fold(f32::INFINITY, |least, w| least.min(w / len))
+                    })
+                    .reduce(|| f32::INFINITY, f32::min);
+            }
         }
         m
     }
@@ -1950,11 +1925,11 @@ impl<'g> Metric<'g> {
         }
     }
 
-    /// This model with private streets open as `view` says (#92): a cheap
-    /// request view, as `with_overlay`'s. Only on a map marked `rider_ends`,
-    /// and never for the car, whose ends-only rule is its own (`car::Ends`).
+    /// This model with private streets open as `view` says: a cheap
+    /// request view, as `with_overlay`'s. Never for the car, whose
+    /// ends-only rule is its own (`car::Ends`).
     pub fn with_rider_view(&self, view: crate::rider_ends::View) -> Self {
-        if !self.g.rider_ends || self.car {
+        if self.car {
             return self.clone();
         }
         Self {
@@ -2054,7 +2029,7 @@ impl<'g> Metric<'g> {
             return false;
         }
         let (g, foot) = (self.g, self.p.foot);
-        let private = if foot { kinds::N_PRIVATE_FOOT } else { kinds::N_PRIVATE_BIKE };
+        let private = u32::from(if foot { kinds::N_PRIVATE_FOOT } else { kinds::N_PRIVATE_BIKE });
         g.node_flags[v as usize] & private != 0
             && [de_in >> 1, de_out >> 1]
                 .iter()
@@ -2089,7 +2064,6 @@ impl<'g> Metric<'g> {
         self.overlay = base.overlay.clone();
         self.side_source = base.side_source.clone();
         if let Some(view) = &base.ends
-            && self.g.rider_ends
             && !self.car
         {
             self.ends = Some(view.clone());
@@ -2346,16 +2320,16 @@ impl<'g> Metric<'g> {
         let v = g.head(de_in);
         let flags = g.node_flags[v as usize];
         let k = crate::car::knobs();
-        let wait = if flags & kinds::N_SIGNALS != 0 {
+        let wait = if flags & u32::from(kinds::N_SIGNALS) != 0 {
             let short = g.edge_len[(de_in >> 1) as usize] < k.signal_cluster_m;
-            if short && g.node_flags[g.tail(de_in) as usize] & kinds::N_SIGNALS != 0 {
+            if short && g.node_flags[g.tail(de_in) as usize] & u32::from(kinds::N_SIGNALS) != 0 {
                 0.0
             } else {
                 k.signal
             }
-        } else if flags & (kinds::N_STOP | kinds::N_STOP_ALL) != 0 {
+        } else if flags & u32::from(kinds::N_STOP | kinds::N_STOP_ALL) != 0 {
             k.stop
-        } else if flags & kinds::N_GIVE_WAY != 0 {
+        } else if flags & u32::from(kinds::N_GIVE_WAY) != 0 {
             k.give_way
         } else {
             0.0
@@ -2430,14 +2404,14 @@ impl<'g> Metric<'g> {
     }
 
     /// The barrier flag that closes a junction to this model's traveller.
-    pub(crate) fn blocks(&self) -> u16 {
-        if self.car {
+    pub(crate) fn blocks(&self) -> u32 {
+        u32::from(if self.car {
             kinds::N_BLOCKS_CAR
         } else if self.p.foot {
             kinds::N_BLOCKS_FOOT
         } else {
             kinds::N_BLOCKS_BIKE
-        }
+        })
     }
 
     /// Whether dropping a nonnegative turn cost is a valid relaxation.
@@ -2470,8 +2444,8 @@ impl<'g> Metric<'g> {
             return;
         }
         if g.node_flags[v as usize] & self.blocks() != 0 {
-            // A private gate this view may open (#92): price each movement on its own.
-            if self.ends.is_some() && g.node_flags[v as usize] & (kinds::N_PRIVATE_BIKE | kinds::N_PRIVATE_FOOT) != 0 {
+            // A private gate this view may open: price each movement on its own.
+            if self.ends.is_some() && g.node_flags[v as usize] & u32::from(kinds::N_PRIVATE_BIKE | kinds::N_PRIVATE_FOOT) != 0 {
                 out.extend(arcs.iter().map(|&a| if allowed(a) { self.turn(de_in, a) } else { INF }));
             } else {
                 out.resize(arcs.len(), INF);
@@ -2484,7 +2458,7 @@ impl<'g> Metric<'g> {
         }
         let t = &self.p;
         if !t.turns || arcs.len() > 16 {
-            let bans = !t.foot && g.node_flags[v as usize] & kinds::N_TURN_BAN != 0;
+            let bans = !t.foot && g.node_flags[v as usize] & u32::from(kinds::N_TURN_BAN) != 0;
             out.extend(arcs.iter().map(|&a| {
                 if !allowed(a) {
                     INF
@@ -2577,7 +2551,7 @@ impl<'g> Metric<'g> {
             }
             out.push(cost + self.median_crossing(de_in, a, signals) + self.busy_junction(de_in, a, signals));
         }
-        if !t.foot && g.node_flags[v as usize] & kinds::N_TURN_BAN != 0 {
+        if !t.foot && g.node_flags[v as usize] & u32::from(kinds::N_TURN_BAN) != 0 {
             for (&a, cost) in arcs.iter().zip(out) {
                 if g.turn_bans.binary_search(&[de_in, a]).is_ok() {
                     *cost = INF;
@@ -2603,7 +2577,7 @@ impl<'g> Metric<'g> {
             w.rc().is_path() || w.has2(graph::W2_CROSSING)
         };
         let crossed = if path(de_in) && path(de_out) {
-            if flags & kinds::N_CROSSING == 0 {
+            if flags & u32::from(kinds::N_CROSSING) == 0 {
                 return 0.0;
             }
             g.out_arcs(v)
@@ -2645,7 +2619,7 @@ impl<'g> Metric<'g> {
         self.g.way_of(de_in).has2(graph::W2_CROSSING_SIGNALS)
             || self.g.way_of(de_out).has2(graph::W2_CROSSING_SIGNALS)
             || if self.p.foot {
-                self.g.node_flags[v as usize] & kinds::N_SIGNALS != 0
+                self.g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0
             } else {
                 self.crossing_signals(v)
             }
@@ -2653,7 +2627,7 @@ impl<'g> Metric<'g> {
 
     /// The bike rule uses the same 25 m signal radius as the crossing ruler.
     fn crossing_signals(&self, v: u32) -> bool {
-        self.g.node_flags[v as usize] & kinds::N_SIGNALS != 0 || self.bike_signals.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
+        self.g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0 || self.bike_signals.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
     }
 
     /// Crossing a divided road through its median link (#43): a busy
@@ -2824,7 +2798,7 @@ impl<'g> Metric<'g> {
             return INF;
         }
         let t = &self.p;
-        if !t.foot && g.node_flags[v as usize] & kinds::N_TURN_BAN != 0 && g.turn_bans.binary_search(&[de_in, de_out]).is_ok() {
+        if !t.foot && g.node_flags[v as usize] & u32::from(kinds::N_TURN_BAN) != 0 && g.turn_bans.binary_search(&[de_in, de_out]).is_ok() {
             return INF;
         }
         if de_out == de_in ^ 1 {

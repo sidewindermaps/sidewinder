@@ -8,7 +8,8 @@ use sidewinder_core::kinds::{N_BARRIER, N_BLOCKS_BIKE, N_BLOCKS_FOOT, N_PRIVATE_
 use sidewinder_core::plan::Planner;
 use sidewinder_core::rider_ends::{self, RIDER_BIKE, RIDER_FOOT, RiderWay, View};
 use sidewinder_core::snap::{MIN_NETWORK_EDGES, Snapper};
-use sidewinder_core::{landmarks, search::Search};
+use sidewinder_core::hierarchy::Pool;
+use sidewinder_core::search::Search;
 
 const BUILTINS: [&str; 7] = ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore"];
 
@@ -59,7 +60,6 @@ pub(crate) fn private(g: &mut Graph, streets: &[u32], areas: &[[u32; 2]], modes:
     g.foot_ends = rows.leak();
     g.rider_end_bits = bits.leak();
     g.rider_islands = vec![0; words * 2].leak();
-    g.rider_ends = true;
 }
 
 /// Public detours A-U-B (e0, e1) and B-V-T (e2, e3); private streets A-B
@@ -424,26 +424,24 @@ fn a_point_inside_a_gate_snaps_to_its_street_and_a_waypoint_there_ends_both_legs
 }
 
 #[test]
-fn landmarks_on_the_opened_network_bound_the_rule_alleycat_and_todays_network() {
+fn hierarchy_weights_on_the_opened_network_bound_the_rule_and_closed_network() {
     let old = estate(false);
+    let dir = std::env::temp_dir().join(format!("sidewinder-private-hier-{}", std::process::id()));
+    let pool = Pool::load(
+        &crate::potentials::write_pool(&old, &dir, &["safer", "direct", "explore", "walk-chill", "walk-direct", "walk-explore"]),
+        &old,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(pool.rider_ends(), Some(rider_ends::RULES));
+    assert_eq!(rider_ends::rule(&old, rider_ends::Marks { hierarchy: pool.rider_ends() }), Ok(true));
     for name in BUILTINS {
         let p = builtin(name);
-        let path = std::env::temp_dir().join(format!("sidewinder-private-{name}-{}.alt", std::process::id()));
         let m = Metric::cached(&old, p.clone());
-        let opened = m.with_rider_view(View::everywhere());
-        let mut builder = landmarks::Builder::new_l03(&path, 1, landmarks::stamp_of(&old)).unwrap();
-        builder.add(&old, &opened, 5).unwrap();
-        builder.mark_rider_ends();
-        builder.finish().unwrap();
-        let loaded = landmarks::load_all(&path, &old).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(loaded.rider_ends, Some(rider_ends::RULES));
-        assert_eq!(rider_ends::rule(&old, rider_ends::Marks::landmarks(loaded.rider_ends)), Ok(true));
-        let bounded = Metric::cached(&old, p).with_landmarks(&loaded.sets);
-        assert!(bounded.alt.is_some(), "{name}: the set is picked as any is");
+        let bounded = Metric::cached(&old, p.clone()).with_potential(pool.potential_for(&old, &p));
+        assert_eq!(bounded.potential.is_some(), name != "scofflaw", "{name}");
         for (a, b) in [(4, 5), (4, 3), (0, 3), (3, 4), (0, 5)] {
             let (src, dst) = (at(&old, a, 0.5), at(&old, b, 0.6));
-            // Under the rule (Alleycat: anywhere), and today's network (an older binary).
             for (exact, fast) in [
                 (m.with_rider_view(View::leg(&m, a, b)), bounded.with_rider_view(View::leg(&bounded, a, b))),
                 (m.clone(), bounded.clone()),
@@ -460,78 +458,12 @@ fn landmarks_on_the_opened_network_bound_the_rule_alleycat_and_todays_network() 
 }
 
 #[test]
-fn an_unmarked_map_or_landmark_file_keeps_todays_rules() {
-    // An older map: no facts, no rule, whatever its landmarks say.
-    let open = estate(true);
-    assert_eq!(rider_ends::rule(&open, rider_ends::Marks::landmarks(Some(rider_ends::RULES))), Ok(false));
-    let m = Metric::cached(&open, builtin("safer"));
-    assert!(m.with_rider_view(View::everywhere()).rider_view().is_none());
-    let snapper = Snapper::new(&open);
-    assert!(!Planner::new(&open, &m, &snapper).with_rider_ends(true).rider_ends);
-    // A map with the facts but landmarks without the mark: off, with a reason.
-    let g = estate(false);
-    assert!(rider_ends::rule(&g, rider_ends::Marks::landmarks(None)).is_err());
-    assert!(rider_ends::rule(&g, rider_ends::Marks::landmarks(Some(rider_ends::RULES + 1))).is_err());
-    let path = std::env::temp_dir().join(format!("sidewinder-private-unmarked-{}.alt", std::process::id()));
-    let calm = Metric::cached(&g, builtin("safer"));
-    let mut builder = landmarks::Builder::new_l03(&path, 1, landmarks::stamp_of(&g)).unwrap();
-    builder.add(&g, &calm, 5).unwrap();
-    builder.finish().unwrap();
-    let loaded = landmarks::load_all(&path, &g).unwrap();
-    assert_eq!(loaded.rider_ends, None);
-    assert_eq!(landmarks::rider_ends_mark(&path), None);
-    std::fs::remove_file(&path).unwrap();
-    assert!(rider_ends::rule(&g, rider_ends::Marks::landmarks(loaded.rider_ends)).is_err());
-}
-
-#[test]
-fn the_rule_reads_the_hierarchys_mark_and_every_landmark_file_served() {
+fn the_rule_reads_the_hierarchys_mark() {
     use rider_ends::{Marks, RULES};
     let g = estate(false);
-    let marks = |landmarks, hierarchy| rider_ends::rule(&g, Marks { landmarks, hierarchy });
-    // The hierarchy's mark alone is enough, with no landmark file at all.
-    assert_eq!(marks(None, Some(RULES)), Ok(true));
-    assert_eq!(marks(Some(Some(RULES)), Some(RULES)), Ok(true));
-    assert_eq!(marks(Some(Some(RULES)), None), Ok(true));
-    // A landmark file served without the mark, or under another rule, keeps
-    // them closed even beside a marked hierarchy: a model the hierarchy
-    // doesn't bound would take that file's estimate.
-    assert!(marks(Some(None), Some(RULES)).is_err());
-    assert!(marks(Some(Some(RULES + 1)), Some(RULES)).is_err());
-    // Weights under another rule, or nothing that says: closed.
-    assert!(marks(None, Some(RULES + 1)).is_err());
-    assert!(marks(Some(Some(RULES)), Some(RULES + 1)).is_err());
-    assert!(marks(None, None).is_err());
-    // `Marks::landmarks` is a served file: an unmarked one is `Some(None)`.
-    assert_eq!(
-        Marks::landmarks(None),
-        Marks {
-            landmarks: Some(None),
-            hierarchy: None
-        }
-    );
-}
-
-#[test]
-fn an_ends_only_estate_can_invalidate_todays_rider_landmarks() {
-    // Why sets are worked out on the opened network: today's tables bound
-    // today's network, and an opened estate shortcuts their detours.
-    let old = estate(false);
-    for name in BUILTINS {
-        let p = builtin(name);
-        let path = std::env::temp_dir().join(format!("sidewinder-private-control-{name}-{}.alt", std::process::id()));
-        let mut builder = landmarks::Builder::new_l03(&path, 1, landmarks::stamp_of(&old)).unwrap();
-        builder.add(&old, &Metric::cached(&old, p.clone()), 5).unwrap();
-        builder.finish().unwrap();
-        let stale = landmarks::load(&path, &old).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let m = Metric::cached(&old, p);
-        let (src, dst) = (at(&old, 4, 0.0), at(&old, 5, 0.5));
-        let leg = m.with_rider_view(View::leg(&m, src.edge, dst.edge));
-        let exact = Search::new(&old).route(&old, &leg, &src, &dst).unwrap();
-        let lm = &stale[0];
-        let active = lm.active_count(0, 2, 5);
-        let bound = lm.bound(0, 2, &active).min(lm.bound(0, 3, &active));
-        assert!(bound > exact.weight * 2.0, "{name}: stale bound {bound}, allowed route {}", exact.weight);
-    }
+    let marks = |hierarchy| rider_ends::rule(&g, Marks { hierarchy });
+    assert_eq!(marks(None), Ok(true));
+    assert_eq!(marks(Some(RULES)), Ok(true));
+    assert!(marks(Some(RULES + 1)).is_err());
+    assert!(marks(Some(0)).is_err());
 }

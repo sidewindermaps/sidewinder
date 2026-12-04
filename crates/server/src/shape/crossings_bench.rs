@@ -15,9 +15,6 @@ async fn crossings_timings() {
     let entries = crossings.entries();
     let bytes = crossings.bytes();
     let mut app = App::indexed(g, crossings);
-    if let Ok(sets) = sidewinder_core::landmarks::load(&sidewinder_core::landmarks::path_for(&path), g) {
-        app = app.with_landmarks(sets);
-    }
     let repeats = sidewinder_core::env::var("CROSSINGS_REPEATS").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
     let mut rows = Vec::new();
     for request in &requests {
