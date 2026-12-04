@@ -1,4 +1,9 @@
-//! Stored car facts. Optional on older maps; no rider model reads them.
+// Car turn duration sigmoid (`osrm_turn`):
+// Ported from OSRM `profiles/car.lua` (`process_turn`, https://github.com/Project-OSRM/osrm-backend),
+// Copyright (c) Project OSRM contributors, under the BSD-2-Clause License.
+// Modified for Sidewinder: Rust types, configurable delay knobs, and left-hand support.
+
+//! Stored car facts. No rider model reads them.
 use bytemuck::{Pod, Zeroable};
 
 /// What a car may do on a way: its free-flow speed each way (km/h, 0 where a
@@ -233,12 +238,20 @@ impl Default for Knobs {
 /// The car's delays: the defaults, or `SIDEWINDER_CAR_KNOBS` (bench only).
 pub fn knobs() -> &'static Knobs {
     static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
-    K.get_or_init(|| {
-        crate::env::var("CAR_KNOBS")
-            .ok()
-            .map(|v| serde_json::from_str(&v).expect("SIDEWINDER_CAR_KNOBS: a JSON object of car knobs"))
-            .unwrap_or_default()
-    })
+    K.get_or_init(|| parse_knobs(crate::env::var("CAR_KNOBS").ok().as_deref()))
+}
+
+pub(crate) fn parse_knobs(raw: Option<&str>) -> Knobs {
+    let Some(v) = raw else {
+        return Knobs::default();
+    };
+    match serde_json::from_str(v) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("warning: ignoring malformed SIDEWINDER_CAR_KNOBS ({e}); using defaults");
+            Knobs::default()
+        }
+    }
 }
 
 /// OSRM's turn duration (car.lua, `process_turn`): a sigmoid that saturates

@@ -16,14 +16,7 @@ pub fn parse_point(s: &str) -> Result<[f64; 2]> {
 }
 
 pub fn peak_rss_mb() -> f64 {
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    // macOS reports bytes; Linux reports kilobytes.
-    if cfg!(target_os = "macos") {
-        ru.ru_maxrss as f64 / 1048576.0
-    } else {
-        ru.ru_maxrss as f64 / 1024.0
-    }
+    sidewinder_core::memory::peak_rss_bytes() as f64 / 1_048_576.0
 }
 
 pub fn gib(bytes: usize) -> f64 {

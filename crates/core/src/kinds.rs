@@ -86,11 +86,29 @@ impl RoadClass {
         ROAD_CLASS_NAMES[self as usize]
     }
     pub fn from_u8(v: u8) -> RoadClass {
-        if (v as usize) < ROAD_CLASS_NAMES.len() {
-            unsafe { std::mem::transmute::<u8, RoadClass>(v) }
-        } else {
-            RoadClass::Other
-        }
+        const TABLE: [RoadClass; 20] = [
+            RoadClass::Other,
+            RoadClass::Motorway,
+            RoadClass::Trunk,
+            RoadClass::Primary,
+            RoadClass::Secondary,
+            RoadClass::Tertiary,
+            RoadClass::Residential,
+            RoadClass::Unclassified,
+            RoadClass::Service,
+            RoadClass::Road,
+            RoadClass::Track,
+            RoadClass::Bridleway,
+            RoadClass::Steps,
+            RoadClass::Cycleway,
+            RoadClass::Path,
+            RoadClass::LivingStreet,
+            RoadClass::Footway,
+            RoadClass::Pedestrian,
+            RoadClass::Platform,
+            RoadClass::Corridor,
+        ];
+        TABLE.get(v as usize).copied().unwrap_or(RoadClass::Other)
     }
     /// Paths of their own: cycleways, footways and the like.
     pub fn is_path(self) -> bool {
@@ -114,7 +132,7 @@ pub const QUIET: u8 = 0;
 pub const MODERATE: u8 = 1;
 pub const BUSY: u8 = 2;
 
-/// quiet / moderate / busy for a stretch.
+/// Traffic stress tier (quiet / moderate / busy) for a stretch.
 pub fn traffic_level(rc: RoadClass, link: bool, maxspeed_kmh: Option<f32>, lanes: Option<u8>) -> u8 {
     let points = traffic_points(rc, maxspeed_kmh, lanes);
     let _ = link; // links count as their road
@@ -179,7 +197,7 @@ pub const INFRA_TRACK_HELD: u8 = 0x40;
 /// GraphHopper's priority for a way with a track (VERY_NICE).
 pub const TRACK_PRIORITY: f32 = 1.3;
 
-/// Rough surfaces worth a word to a rider.
+/// Rough surfaces worth noting to a rider.
 pub fn is_rough(surface: &str) -> bool {
     matches!(
         surface,

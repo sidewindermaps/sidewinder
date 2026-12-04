@@ -1,8 +1,8 @@
-//! Environment compatibility for existing installations. An empty new value wins.
+//! Environment variables prefixed with `SIDEWINDER_`.
 use std::ffi::OsString;
 
 pub fn var_os(name: &str) -> Option<OsString> {
-    std::env::var_os(format!("SIDEWINDER_{name}")).or_else(|| std::env::var_os(format!("BYWAY_{name}")))
+    std::env::var_os(format!("SIDEWINDER_{name}"))
 }
 
 pub fn var(name: &str) -> Result<String, std::env::VarError> {

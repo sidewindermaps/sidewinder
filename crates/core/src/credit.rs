@@ -1,10 +1,9 @@
-//! Prepared map-answer credits. Whether these licences cover the AWS copies is
-//! still a person's question (licensing notes, #116).
+//! Prepared map and elevation attribution entries.
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const OSM_CREDIT: &str = "© OpenStreetMap contributors";
-// Each licence's own set words, GLO-30's then GLO-90's: licensing notes, section 2.
+// Standard attribution notices for Copernicus GLO-30 and GLO-90 elevation data.
 pub const COPERNICUS_NOTICE: &str = "Elevation data produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. Elevation data produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.";
 
 pub static MAP: LazyLock<Value> = LazyLock::new(|| {

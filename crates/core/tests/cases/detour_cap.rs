@@ -51,7 +51,7 @@ fn a_retry_that_finds_nothing_keeps_calms_own_route() {
     let mut retries = 0;
     let (route, retry) = plan::capped(&mut Search::new(&g), &g, &m, &src, &dst, |p| {
         let mut r = Metric::cached(&g, p.clone());
-        if p.rules == "byway-calm" {
+        if p.rules == "safer" {
             retries += 1;
             r.restrict(|_| false);
         }

@@ -19,9 +19,7 @@ fn main() -> Result<()> {
     let b: Vec<f64> = a[3].split(',').map(|v| v.parse().unwrap()).collect();
     let bbox = [b[0], b[1], b[2], b[3]];
     let thresholds: Vec<u32> = a[4..].iter().map(|v| v.parse().unwrap()).collect();
-    let dir = std::env::temp_dir().join(format!("vibrant-share-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let lines = map_areas::extract(Path::new(&a[1]), &dir)?;
+    let (features, _) = map_areas::read_extract(Path::new(&a[1]))?;
     let inside: Vec<usize> = (0..g.n_edges())
         .filter(|&e| {
             let p = g.edge_points(e)[0];
@@ -54,10 +52,9 @@ fn main() -> Result<()> {
             }
         }
     };
-    report("osm (8)".into(), &Areas::read(&lines)?);
+    report("osm (8)".into(), &Areas::from_features(&features, None, map_areas::VIBRANT_MIN_PLACES));
     for t in thresholds {
-        report(format!("places ({t})"), &Areas::read_tuned(&lines, places.as_ref(), t)?);
+        report(format!("places ({t})"), &Areas::from_features(&features, places.as_ref(), t));
     }
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

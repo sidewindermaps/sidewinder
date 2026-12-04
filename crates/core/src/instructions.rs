@@ -6,10 +6,8 @@
 
 //! Turn instructions: where a rider has a decision to make.
 //!
-//! A port of GraphHopper's rules (InstructionsFromEdges, 11.1), so turns can
-//! be counted the same way for both engines on a client's bench, and a client's
-//! own turn text reads them
-//! the same way. The signs are GraphHopper's.
+//! A port of GraphHopper's rules (InstructionsFromEdges, 11.1), so turns follow
+//! GraphHopper's sign vocabulary and decision rules consistently across clients.
 
 use crate::cost::Metric;
 use crate::graph::{self, Graph};

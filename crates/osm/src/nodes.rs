@@ -8,8 +8,14 @@
 //! every core, and [`Nodes::get`]. Memory is a bit per possible id plus 8
 //! bytes per wanted node; pages are only taken as they're written.
 
+use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sanity ceiling on node ids accepted by [`Nodes::new`] / [`Nodes::try_new`]:
+/// 2^36 (~68.7 billion, over 5x current OpenStreetMap node ids, capping the
+/// zero-mapped bitset at 8 GiB virtual memory against malformed PBF inputs).
+pub const MAX_NODE_ID: i64 = 1i64 << 36;
 
 pub struct Nodes {
     bits: Vec<AtomicU64>,
@@ -19,10 +25,16 @@ pub struct Nodes {
 
 /// Zeroed atomics, from calloc: pages are only taken as they're written.
 fn zeroed_atomics(n: usize) -> Vec<AtomicU64> {
-    let v = std::mem::ManuallyDrop::new(vec![0u64; n]);
-    // SAFETY: AtomicU64 has the size, alignment and bit validity of u64;
-    // the allocation is handed over whole, with its length and capacity.
-    unsafe { Vec::from_raw_parts(v.as_ptr() as *mut AtomicU64, v.len(), v.capacity()) }
+    const {
+        assert!(size_of::<u64>() == size_of::<AtomicU64>());
+        assert!(align_of::<u64>() == align_of::<AtomicU64>());
+    }
+    let mut v = std::mem::ManuallyDrop::new(vec![0u64; n]);
+    // SAFETY: `AtomicU64` has the exact same size, alignment (checked at compile
+    // time above), and bit validity as `u64`. `v` is wrapped in `ManuallyDrop`
+    // and we obtain a mutable pointer via `as_mut_ptr()` so write/drop provenance
+    // is preserved; ownership of the entire allocation transfers to the new `Vec`.
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<AtomicU64>(), v.len(), v.capacity()) }
 }
 
 fn pack(lon: i32, lat: i32) -> u64 {
@@ -34,12 +46,20 @@ fn unpack(v: u64) -> [i32; 2] {
 }
 
 impl Nodes {
-    pub fn new(max_id: i64) -> Nodes {
-        Nodes {
-            bits: zeroed_atomics((max_id.max(0) as usize >> 6) + 1),
+    /// Allocates a node index covering ids `0..=max_id`, rejecting ids above
+    /// [`MAX_NODE_ID`] so malformed inputs cannot trigger unbounded allocation.
+    pub fn try_new(max_id: i64) -> Result<Nodes> {
+        ensure!(max_id <= MAX_NODE_ID, "max node id {max_id} exceeds limit {MAX_NODE_ID}");
+        let words = ((max_id.max(0) as u64 >> 6) + 1) as usize;
+        Ok(Nodes {
+            bits: zeroed_atomics(words),
             rank: Vec::new(),
             locs: Vec::new(),
-        }
+        })
+    }
+
+    pub fn new(max_id: i64) -> Nodes {
+        Self::try_new(max_id).expect("max node id exceeds MAX_NODE_ID")
     }
 
     /// Marks a node as wanted; ids past `new`'s and below 0 are ignored.

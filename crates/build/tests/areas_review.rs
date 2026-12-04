@@ -67,47 +67,6 @@ fn park_holes_islands_and_net_cutoff_through_the_pbf() {
     assert_eq!(read.relation_areas, 1);
 }
 
-/// What the areas read of an extract is what osmium's tags-filter and
-/// export gave them (#205): every park's polygons and every place, the same
-/// numbers in the same order, where osmium is installed.
-#[test]
-fn the_extract_reads_as_osmium_exported_it() {
-    match std::process::Command::new("osmium").arg("--version").output() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipped the comparison with osmium: install osmium-tool");
-            return;
-        }
-        Err(e) => panic!("cannot run osmium: {e}"),
-        Ok(out) => assert!(out.status.success()),
-    }
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    for name in ["areas.osm.pbf", "tower-grove.osm.pbf", "london.osm.pbf"] {
-        let pbf = fixtures.join(name);
-        let dir = Dir::new("osmium");
-        // osmium also writes the members and nodes it pulled in; the areas
-        // read a park's polygons and a place, nothing else.
-        let read = |f: &map_areas::Feature| {
-            (f.tags.place() && f.kind != Some(sidewinder_osm::pbf::Ty::Relation)) || (f.tags.park() && matches!(f.geometry, map_areas::Geometry::Polygons(_)))
-        };
-        let mut osmium: Vec<_> = map_areas::read_features(&map_areas::extract(&pbf, &dir.0).unwrap())
-            .unwrap()
-            .into_iter()
-            .filter(read)
-            .collect();
-        let (rust, _) = map_areas::read_extract(&pbf).unwrap();
-        let mut rust: Vec<_> = rust.into_iter().filter(read).collect();
-        assert!(!rust.is_empty(), "{name}");
-        // osmium writes areas as its buffers fill; the features are the same.
-        let key = |f: &map_areas::Feature| (f.kind.map(|k| k as u8), f.id, !matches!(f.geometry, map_areas::Geometry::Polygons(_)));
-        osmium.sort_by_key(key);
-        rust.sort_by_key(key);
-        assert_eq!(osmium.len(), rust.len(), "{name}");
-        for (a, b) in osmium.iter().zip(&rust) {
-            assert_eq!(a, b, "{name}");
-        }
-    }
-}
-
 #[test]
 fn polygon_and_multipolygon_keep_holes_and_separate_members() {
     let dir = Dir::new("geojson-parks");

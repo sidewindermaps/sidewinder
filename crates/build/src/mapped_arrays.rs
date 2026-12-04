@@ -3,6 +3,7 @@
 use bytemuck::Pod;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 /// An array that gives its memory straight back to the system when it's
 /// dropped or shrunk. macOS's allocator can take seconds to reclaim what's
@@ -18,22 +19,39 @@ pub struct Big<T: Pod> {
     mapped: usize,
 }
 
-// It owns plain data, as a Vec does.
-unsafe impl<T: Pod> Send for Big<T> {}
-unsafe impl<T: Pod> Sync for Big<T> {}
+// SAFETY: `Big<T>` uniquely owns its anonymous mapping of `T` values, mirroring
+// `Vec<T>`'s `Send`/`Sync` semantics.
+unsafe impl<T: Pod + Send> Send for Big<T> {}
+// SAFETY: Shared references to `Big<T>` only expose `&[T]`, which is `Sync`
+// whenever `T: Sync`.
+unsafe impl<T: Pod + Sync> Sync for Big<T> {}
 
 fn page() -> usize {
-    // SAFETY: sysconf only reads a setting.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    static PAGE: OnceLock<usize> = OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-constant OS parameter.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(p > 0, "sysconf(_SC_PAGESIZE) returned non-positive {p}");
+        p as usize
+    })
 }
 
 fn whole_pages(bytes: usize) -> usize {
-    bytes.div_ceil(page()) * page()
+    let p = page();
+    bytes.checked_add(p - 1).map(|n| (n / p) * p).expect("array mapping size overflows usize")
 }
 
 impl<T: Pod> Big<T> {
+    const CHECK_LAYOUT: () = {
+        assert!(size_of::<T>() > 0, "Big<T> does not support zero-sized types");
+        assert!(align_of::<T>() <= 4096, "Big<T> requires align_of::<T>() <= 4096");
+    };
+
     /// Room for `cap` items, none there yet.
     pub fn with_capacity(cap: usize) -> Big<T> {
+        let () = Self::CHECK_LAYOUT;
+        let p = page();
+        assert!(align_of::<T>() <= p, "Big<T> alignment {} exceeds page size {p}", align_of::<T>());
         let bytes = whole_pages(cap.checked_mul(size_of::<T>()).expect("an array too big to map"));
         if bytes == 0 {
             return Big {
@@ -43,8 +61,9 @@ impl<T: Pod> Big<T> {
             };
         }
         // SAFETY: a fresh private, anonymous mapping, owned by this Big alone
-        // and unmapped when it's dropped. Its pages read as zeros, which is a
-        // valid T (Pod).
+        // and unmapped when it's dropped. `mmap` returns page-aligned memory,
+        // which satisfies `align_of::<T>() <= page()`, and zero-filled pages
+        // are valid bit patterns for any `T: Pod`.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -86,19 +105,24 @@ impl<T: Pod> Big<T> {
     }
 
     pub fn capacity(&self) -> usize {
+        let () = Self::CHECK_LAYOUT;
         self.mapped / size_of::<T>()
     }
 
     pub fn extend_from_slice(&mut self, items: &[T]) {
-        if self.len + items.len() > self.capacity() {
+        let needed = self.len.checked_add(items.len()).expect("Big length overflows usize");
+        if needed > self.capacity() {
             // Twice the room, in a new mapping; the old one goes back at once.
-            let mut b = Big::with_capacity((self.len + items.len()).max(self.capacity() * 2));
+            let doubled = self.capacity().saturating_mul(2);
+            let mut b = Big::with_capacity(needed.max(doubled));
             b.extend_from_slice(self);
             *self = b;
         }
-        // SAFETY: there's room for them past `len`, and they're plain data.
+        // SAFETY: `self.len + items.len() <= self.capacity()`, `self.ptr` points
+        // into an exclusively owned mapping of `self.mapped` bytes, `items` is a
+        // separate non-overlapping slice, and `T: Pod` is `Copy`.
         unsafe { std::ptr::copy_nonoverlapping(items.as_ptr(), self.ptr.as_ptr().add(self.len), items.len()) };
-        self.len += items.len();
+        self.len = needed;
     }
 
     pub fn push(&mut self, v: T) {
@@ -108,14 +132,19 @@ impl<T: Pod> Big<T> {
     /// Keeps the first `len` items and gives back the pages past them.
     pub fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
-        let keep = whole_pages(self.len * size_of::<T>());
+        let keep = whole_pages(self.len.checked_mul(size_of::<T>()).expect("Big byte length overflows usize"));
         if keep < self.mapped {
-            // SAFETY: whole pages at the end of this Big's own mapping, past
-            // every item it still holds.
-            unsafe { libc::munmap((self.ptr.as_ptr() as *mut u8).add(keep) as *mut libc::c_void, self.mapped - keep) };
-            self.mapped = keep;
-            if keep == 0 {
-                self.ptr = NonNull::dangling();
+            // SAFETY: `keep` and `self.mapped` are page-aligned offsets within
+            // this `Big`'s own mapping, strictly past every live item `0..self.len`.
+            let rc = unsafe { libc::munmap((self.ptr.as_ptr() as *mut u8).add(keep) as *mut libc::c_void, self.mapped - keep) };
+            if rc == 0 {
+                self.mapped = keep;
+                if keep == 0 {
+                    self.ptr = NonNull::dangling();
+                }
+            } else {
+                // Keep `self.mapped` accurate so `Drop` still releases the tail.
+                debug_assert_eq!(rc, 0, "munmap failed in Big::truncate: {}", std::io::Error::last_os_error());
             }
         }
     }
@@ -124,8 +153,9 @@ impl<T: Pod> Big<T> {
 impl<T: Pod> Drop for Big<T> {
     fn drop(&mut self) {
         if self.mapped > 0 {
-            // SAFETY: this Big's own mapping, not used again.
-            unsafe { libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.mapped) };
+            // SAFETY: this `Big`'s own mapping of `self.mapped` bytes, never used again.
+            let rc = unsafe { libc::munmap(self.ptr.as_ptr() as *mut libc::c_void, self.mapped) };
+            debug_assert_eq!(rc, 0, "munmap failed in Big::drop: {}", std::io::Error::last_os_error());
         }
     }
 }
@@ -133,14 +163,15 @@ impl<T: Pod> Drop for Big<T> {
 impl<T: Pod> Deref for Big<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        // SAFETY: the first `len` items are in the mapping and set.
+        // SAFETY: `0..self.len` are initialized `Pod` values within `self.mapped`
+        // bytes of `self.ptr` (or `self.len == 0` with a dangling aligned pointer).
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl<T: Pod> DerefMut for Big<T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        // SAFETY: as for deref, and the Big is borrowed mutably.
+        // SAFETY: as for `deref`, and `&mut self` guarantees exclusive access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }

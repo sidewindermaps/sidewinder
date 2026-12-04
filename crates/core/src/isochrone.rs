@@ -101,9 +101,12 @@ pub fn areas_until(
     shape: &Shape,
     stop: &dyn Fn() -> bool,
 ) -> Vec<Vec<Polygon>> {
-    let mut times: Vec<f32> = bands.to_vec();
+    let mut times: Vec<f32> = bands.iter().copied().filter(|b| b.is_finite()).collect();
     times.sort_by(f32::total_cmp);
     times.dedup();
+    if times.is_empty() {
+        return vec![Vec::new(); bands.len()];
+    }
     let longest = times.last().copied().unwrap_or(0.0);
     let mut found: Vec<Vec<Polygon>> = vec![Vec::new(); times.len()];
     for scale in [1.0, 1.5, 2.25, 3.375, 5.0625] {
@@ -130,7 +133,10 @@ pub fn areas_until(
     for polygons in &mut found {
         polygons.sort_by(|a, b| ring_area(&b[0]).total_cmp(&ring_area(&a[0])));
     }
-    bands.iter().map(|b| found[times.iter().position(|t| t == b).unwrap()].clone()).collect()
+    bands
+        .iter()
+        .map(|b| times.iter().position(|t| t == b).map_or_else(Vec::new, |i| found[i].clone()))
+        .collect()
 }
 
 fn ring_area(ring: &Ring) -> f64 {
@@ -992,7 +998,7 @@ mod tests {
 
     #[test]
     fn two_points_25_m_apart_nest() {
-        // Synthetic case: two timed points, each its own run.
+        // Edge case: two timed points 25 m apart, each in its own run.
         let points = [([-90.2, 38.6], 0.0), ([-90.2, 38.60022483025316], 100.0)];
         let a = areas(&points, &[0..1, 1..2], &[], &[60.0, 120.0], &SHAPE);
         check(&a[0]);

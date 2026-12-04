@@ -706,8 +706,10 @@ impl Plane {
         [lon * self.0 * 111320.0, p[1] * 110540.0]
     }
     fn back(self, p: Point) -> Point {
-        // Decimal rounding (ties to even), like Python round(x, 5).
-        [crate::geo::wrap_longitude(p[0] / (self.0 * 111320.0)), p[1] / 110540.0].map(|x| format!("{x:.5}").parse().unwrap())
+        [crate::geo::wrap_longitude(p[0] / (self.0 * 111320.0)), p[1] / 110540.0].map(|x| {
+            let r = (x * 1e5).round() / 1e5;
+            if r == 0.0 { 0.0 } else { r }
+        })
     }
 }
 

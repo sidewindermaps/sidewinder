@@ -99,11 +99,15 @@ impl<'a> Pb<'a> {
             0 => {
                 self.varint()?;
             }
-            1 => self.i += 8,
+            1 => {
+                self.i = self.i.checked_add(8).context("a field past the end of a message")?;
+            }
             2 => {
                 self.bytes()?;
             }
-            5 => self.i += 4,
+            5 => {
+                self.i = self.i.checked_add(4).context("a field past the end of a message")?;
+            }
             _ => bail!("protobuf wire type {wire} isn't supported"),
         }
         if self.i > self.b.len() {
@@ -282,7 +286,13 @@ impl Relation<'_> {
                     return Some(Err(anyhow::anyhow!("a relation's member lists differ in length")));
                 }
             };
-            id += d;
+            id = match id.checked_add(d) {
+                Some(v) => v,
+                None => {
+                    done = true;
+                    return Some(Err(anyhow::anyhow!("a relation member id overflows i64")));
+                }
+            };
             let kind = match t {
                 0 => Ty::Node,
                 1 => Ty::Way,
@@ -371,12 +381,18 @@ impl<'a> Block<'a> {
     /// osmium's (and osmpbf's) decimicrodegrees: (offset + granularity *
     /// value) / 100, truncated.
     #[inline]
-    fn lon(&self, raw: i64) -> i32 {
-        ((self.lon_offset + self.granularity * raw) / 100) as i32
+    fn coord(offset: i64, granularity: i64, raw: i64) -> Result<i32> {
+        let scaled = granularity.checked_mul(raw).context("node coordinate overflows i64")?;
+        let nano = offset.checked_add(scaled).context("node coordinate overflows i64")?;
+        i32::try_from(nano / 100).context("node coordinate overflows i32")
     }
     #[inline]
-    fn lat(&self, raw: i64) -> i32 {
-        ((self.lat_offset + self.granularity * raw) / 100) as i32
+    fn lon(&self, raw: i64) -> Result<i32> {
+        Self::coord(self.lon_offset, self.granularity, raw)
+    }
+    #[inline]
+    fn lat(&self, raw: i64) -> Result<i32> {
+        Self::coord(self.lat_offset, self.granularity, raw)
     }
 
     /// Each node: id, lon, lat (1e-7 degrees) and its tags.
@@ -399,7 +415,7 @@ impl<'a> Block<'a> {
                                 _ => n.skip(w2)?,
                             }
                         }
-                        f(id, self.lon(lon), self.lat(lat), NodeTags::Plain(TagIdx { keys, vals }))?;
+                        f(id, self.lon(lon)?, self.lat(lat)?, NodeTags::Plain(TagIdx { keys, vals }))?;
                     }
                     (2, 2) => {
                         let mut d = Pb::new(p.bytes()?);
@@ -419,10 +435,10 @@ impl<'a> Block<'a> {
                             let (Some(dlat), Some(dlon)) = (lats.next_sint()?, lons.next_sint()?) else {
                                 bail!("dense nodes' lists differ in length");
                             };
-                            id += di;
-                            lat += dlat;
-                            lon += dlon;
-                            f(id, self.lon(lon), self.lat(lat), NodeTags::Dense(DenseTags { kv }))?;
+                            id = id.checked_add(di).context("dense node id overflows i64")?;
+                            lat = lat.checked_add(dlat).context("dense node lat overflows i64")?;
+                            lon = lon.checked_add(dlon).context("dense node lon overflows i64")?;
+                            f(id, self.lon(lon)?, self.lat(lat)?, NodeTags::Dense(DenseTags { kv }))?;
                             if has_tags {
                                 // Past this node's tags, whether or not f read
                                 // them: each node's ends with its 0.
@@ -523,7 +539,7 @@ pub fn refs(mut p: Packed<'_>) -> Result<Vec<i64>> {
     let mut out = Vec::new();
     let mut id = 0i64;
     while let Some(d) = p.next_sint()? {
-        id += d;
+        id = id.checked_add(d).context("way node ref overflows i64")?;
         out.push(id);
     }
     Ok(out)

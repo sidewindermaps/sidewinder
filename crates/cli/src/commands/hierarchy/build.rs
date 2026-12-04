@@ -50,12 +50,7 @@ pub struct Args {
 /// The most this process has held in memory, bytes (the graph's pages
 /// touched included: it is mapped).
 pub fn peak_rss() -> u64 {
-    // SAFETY: getrusage fills the struct it's given and keeps no pointer.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    let peak = usage.ru_maxrss as u64;
-    // Bytes on macOS, kilobytes on Linux.
-    if cfg!(target_os = "macos") { peak } else { peak * 1024 }
+    sidewinder_core::memory::peak_rss_bytes()
 }
 
 /// Lower triangles: the work a customization does, a pair of upward

@@ -57,12 +57,11 @@ pub const INF: f32 = f32::INFINITY;
 /// read as theirs, and every other model's keys stay as they were.
 pub const WEIGHTS_VERSION: u32 = 11;
 
-/// Parameters whose names in the model's JSON are older than their fields'
-/// (#150): (the name a change may use, the stored name).
+/// Legacy parameter aliases accepted by `--params`: `(legacy, canonical)`.
 pub const PARAM_ALIASES: [(&str, &str); 3] = [
-    ("vibrant_factor", "lively_factor"),
-    ("vibrant_busy_factor", "lively_busy_factor"),
-    ("places_vibrant", "places_lively"),
+    ("lively_factor", "vibrant_factor"),
+    ("lively_busy_factor", "vibrant_busy_factor"),
+    ("places_lively", "places_vibrant"),
 ];
 
 /// A model: everything that decides what a route costs. The built-in profiles are
@@ -72,9 +71,9 @@ pub const PARAM_ALIASES: [(&str, &str); 3] = [
 #[serde(default)]
 pub struct Params {
     /// Street preferences on top of GraphHopper's bike profile: "gh-calm"
-    /// (the first client's Calm as written for GraphHopper), "byway-calm" (the rules of Sidewinder's Calm: the same,
-    /// with missing tags read as unknown; the name is stored in landmark files, so it stays), "gh-direct" and "gh-fun"
-    /// (the first client's Direct and Explore models), or "plain" (the profile alone).
+    /// (reference Calm as written for GraphHopper), "safer" (Sidewinder's Safer rules:
+    /// the same, with missing tags read as unknown), "gh-direct" and "gh-fun"
+    /// (Direct and Explore models), or "plain" (the profile alone).
     pub rules: String,
     /// Car styles (#95): preference costs on top of the fastest drive, never
     /// below it, so the fastest's landmarks still bound them. None of them
@@ -94,9 +93,9 @@ pub struct Params {
     pub car_turn_max: f32,
     /// Preference seconds for a slight bend (0.2 to 0.8 radians) at a junction.
     pub car_bend_extra: f32,
-    /// The rider's settings, stacked on the profile's rules the way the first client's
-    /// custom_model() does: a new rider (Calm only), a cargo bike, and hills
-    /// avoided ("avoid"), sought ("seek") or neither ("any").
+    /// The rider's settings, stacked on the profile's rules: a new rider
+    /// (Safer only), a cargo bike, and hills avoided ("avoid"), sought ("seek")
+    /// or neither ("any").
     pub new_rider: bool,
     /// Ride selected shortcuts at riding speed, with a cost for each metre.
     pub alleycat: bool,
@@ -105,28 +104,27 @@ pub struct Params {
     pub alleycat_alley: f32,
     pub alleycat_private: f32,
     pub alleycat_pedestrian: f32,
-    /// What a new rider's rule multiplies a secondary road's priority by
-    /// (the first client's new_rider: 0.1).
+    /// Priority multiplier on secondary roads for the new-rider modifier (0.1).
     pub new_rider_secondary: f32,
     pub cargo: bool,
-    /// The rider's preferAlleys (#31): a public alley's priority times
-    /// `alley_factor`, the profile's own, so it counts about 1.2 quiet streets.
+    /// Prefer alleys: a public alley's priority times `alley_factor`, the
+    /// profile's own, so it counts about 1.2 quiet streets.
     /// Alleycat raises its own alley factor instead.
     pub prefer_alleys: bool,
     pub alley_factor: f32,
     pub hills: String,
     /// How hard the hills rules pull: each of their factors raised to this
-    /// power (1 is the first client's models as written).
+    /// power (1 uses the base hill weights as written).
     pub hills_strength: f32,
     /// On foot rather than by bike: GraphHopper's foot profile, with `rules`
-    /// one of the first client's walking models ("direct-walk", "local-walk",
+    /// one of the walking models ("direct-walk", "local-walk",
     /// "explore-walk") or "gh-foot" for the profile alone.
     pub foot: bool,
     /// Opt-in side-of-street walking. Bikes always use direction-only states.
     pub sides: bool,
     /// Extra stretch cost on an explicitly absent sidewalk side; unknown stays neutral.
     pub absent_side_factor: f32,
-    /// Walking: keep off steps, steep ramps and rough ground (the first client's accessible_walk).
+    /// Walking: keep off steps, steep ramps and rough ground (step-free walk).
     pub step_free: bool,
     /// Walking: slower up slopes and a little faster down (GraphHopper's foot_elevation.json).
     pub walk_slopes: bool,
@@ -187,7 +185,7 @@ pub struct Params {
     /// Multiplier on the priority of moderate streets.
     pub moderate_factor: f32,
     /// By bike: a direction with a protected lane (a track, or paint behind
-    /// something physical, read by the first client's cycling-tags rules into
+    /// something physical, mapped by the cycling-tags rules into
     /// `WayInfo::infra_for`) rides beside the road, not in its traffic
     /// (#45). It's priced as a cycleway, without the road's busy, moderate or
     /// class penalties; joining it isn't joining the traffic; and crossing a
@@ -200,54 +198,41 @@ pub struct Params {
     /// By bike: multipliers on stretches in parks and on vibrant blocks (the
     /// graph's map areas, `sidewinder areas`): what makes Explore interesting.
     pub park_factor: f32,
-    /// The model's JSON keeps the three vibrant fields' names from before
-    /// #150 (`lively_factor`, `lively_busy_factor`, `places_lively`): it keys
-    /// every stored landmark set, weights file and cached metric, so new
-    /// names would orphan them. `--params` takes either (`PARAM_ALIASES`).
-    #[serde(rename = "lively_factor")]
+    /// Multiplier on stretches on vibrant blocks.
+    #[serde(alias = "lively_factor")]
     pub vibrant_factor: f32,
     /// On foot: multiplier on stretches beside a busy street that isn't vibrant,
     pub beside_busy_factor: f32,
-    /// and on those beside one that is (#36).
-    #[serde(rename = "lively_busy_factor")]
+    /// and on those beside one that is.
+    #[serde(alias = "lively_busy_factor")]
     pub vibrant_busy_factor: f32,
-    /// Explore and wander: multiplier on a stretch passing a sight worth a
+    /// Explore: multiplier on a stretch passing a sight worth a
     /// detour (within 40 m, `graph::sight_grade`), at the top grade
-    /// (detourScore 10); a lower grade gets its share of the rise (#128).
+    /// (detourScore 10); a lower grade gets its share of the rise.
     pub sight_factor: f32,
-    /// Explore and wander: vibrant blocks as the region's independent places
+    /// Explore: vibrant blocks as the region's independent places
     /// make them (`graph::AREA_VIBRANT_EXPLORE`, where the map's areas have
-    /// them), not the extract's count of shops and eateries (#128). Other
+    /// them), not the extract's count of shops and eateries. Other
     /// models keep the extract's.
-    #[serde(rename = "places_lively")]
+    #[serde(alias = "places_lively")]
     pub places_vibrant: bool,
-    /// A custom profile's road-type preferences (#84, design notes
-    /// section 3): a multiplier on each road class's priority, by
-    /// `RoadClass`, with `ALLEY` for a service road that's an alley; a
-    /// protected lane counts as a cycleway where the model rides it as one.
-    /// All 1, the built-ins', is left out of the model's JSON, so the keys of
-    /// every stored weights file, landmark set and cached metric stay as
-    /// they were.
-    #[serde(skip_serializing_if = "all_ones")]
+    /// A custom profile's road-type preferences: a multiplier on each road
+    /// class's priority, by `RoadClass`, with `ALLEY` for a service road
+    /// that's an alley; a protected lane counts as a cycleway where the model
+    /// rides it as one.
     pub class_dials: [f32; CLASS_DIALS],
     /// A custom profile's `fastRoads`: a multiplier on the priority of a road
     /// posted at 64 km/h or more in the ridden direction, or with four lanes
     /// or more, whatever its class (not a cycleway, nor a protected lane the
-    /// model rides apart from the road). 1 is off and left out of the JSON.
-    #[serde(skip_serializing_if = "is_one")]
+    /// model rides apart from the road).
     pub fast_road_factor: f32,
     /// On foot: a multiplier on a sidewalk's priority (a way tagged
     /// `footway=sidewalk`, not its crossings), so a walk takes a sidewalk
-    /// mapped beside a street rather than the street's roadway. 1, as in
-    /// GraphHopper's models, is off and left out of the JSON, so stored
-    /// keys stay as they were.
-    #[serde(skip_serializing_if = "is_one")]
+    /// mapped beside a street rather than the street's roadway.
     pub sidewalk_factor: f32,
-    /// On foot, under the first client's walking rules ("local-walk",
-    /// "explore-walk"): a crosswalk tagged unmarked over a quiet street keeps
-    /// its priority, as an unmarked crossing node there already does, rather
-    /// than the rules' 0.4. Off (GraphHopper's models) is left out of the JSON.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// On foot, under the walking rules ("local-walk", "explore-walk"): a
+    /// crosswalk tagged unmarked over a quiet street keeps its priority, as an
+    /// unmarked crossing node there already does, rather than the rules' 0.4.
     pub quiet_unmarked_crossings: bool,
     /// A custom profile (v2's preferences, or blank), not a built-in: the
     /// server keeps its metric in a bounded cache rather than for good.
@@ -260,14 +245,6 @@ pub struct Params {
 pub const CLASS_DIALS: usize = 21;
 /// The alley's entry in `Params::class_dials` (a service road with `service=alley`).
 pub const ALLEY: usize = 20;
-
-fn all_ones(dials: &[f32; CLASS_DIALS]) -> bool {
-    dials.iter().all(|&d| d == 1.0)
-}
-
-fn is_one(v: &f32) -> bool {
-    *v == 1.0
-}
 
 /// A stretch's entry in `class_dials`: its class's, the alley's for a service
 /// road that's an alley, or the cycleway's for a protected lane ridden as one.
@@ -413,14 +390,14 @@ impl Params {
         .all(|price| price >= 0.0)
     }
 
-    /// The model for one of the first client's requests: its mode, profile and rider's settings.
+    /// The model for a request: its mode, profile and rider's settings.
     pub fn for_request(mode: &str, profile: &str, new_rider: bool, cargo: bool, hills: &str, step_free: bool, prefer_alleys: bool) -> anyhow::Result<Params> {
         let foot = match mode {
             "bike" => false,
             "foot" => true,
             other => anyhow::bail!("There's no {other} profile."),
         };
-        // On foot: the first client's Local, Direct and Explore walks.
+        // On foot: Chill, Direct and Explore walks.
         let mut p = match (foot, profile) {
             (false, "calm") => Params::builtin("safer", None)?,
             (false, "direct") => Params::builtin("direct", None)?,
@@ -431,8 +408,8 @@ impl Params {
             (true, "wander" | "explore") => Params::builtin("walk-explore", None)?,
             (_, other) => anyhow::bail!("There's no {other} kind of route."),
         };
-        // A new rider's setting only shapes Calm by bike, and cargo is a bike's;
-        // step-free is a walker's. Hills count for both, as in the first client.
+        // A new rider's setting only shapes Safer by bike, and cargo is a bike's;
+        // step-free is a walker's. Hills count for both.
         p.new_rider = !foot && new_rider && profile == "calm";
         p.cargo = !foot && !p.alleycat && cargo;
         p.step_free = foot && step_free;
@@ -446,9 +423,8 @@ impl Params {
             "avoid" | "seek" => hills.to_string(),
             _ => "any".to_string(),
         };
-        // The first client's hilliness rules, squared by bike: on the bench they cut
-        // steep climbing by 21% where as written they cut 7%, for 0.7% more
-        // distance (local benchmarks). Seeking hills, and walks, stay as written.
+        // Hilliness rules squared by bike: cuts steep climbing strongly for
+        // minimal detour; seeking hills and walks stay at strength 1.
         if p.hills == "avoid" && !foot {
             p.hills_strength = 2.0;
         }
@@ -457,7 +433,7 @@ impl Params {
 
     /// A built-in profile's model by name, with any overrides (a JSON object)
     /// applied. The old names still work: calm is safer, alleycat scofflaw,
-    /// walk-local walk-chill and car-no-motorways car-no-highways (design notes).
+    /// walk-local walk-chill and car-no-motorways car-no-highways.
     pub fn builtin(name: &str, overrides: Option<&str>) -> anyhow::Result<Params> {
         let base = match canonical_model(name) {
             "gh-calm" => Params::default(),
@@ -466,16 +442,10 @@ impl Params {
                 distance_influence: 0.0,
                 ..Params::default()
             },
-            // Tuned on the first client's 14 St. Louis bench trips and checked on 24
-            // hold-out trips (local benchmarks, crossing costs, 2026-10-14);
-            // the unlit crossing and distance influence are Safer's option F
-            // (historical notes, the pick of 2026-10-15).
-            // #50/#53 (MEASUREMENTS, "Calm tuning"): riding a busy road through
-            // a busy junction or round a roundabout's busy arm costs a crossing,
-            // and moderate traffic 0.75. Dearer turns were tried and rejected:
-            // fewer turns, but busier routes and more unlit crossings.
+            // Safer bike profile: balances calm streets, protected bike lanes,
+            // and busy-crossing / busy-junction avoidance.
             "safer" => Params {
-                rules: "byway-calm".into(),
+                rules: "safer".into(),
                 turns: true,
                 right: 16.0,
                 left: 16.0,
@@ -517,8 +487,7 @@ impl Params {
                 detour_extra_m: 25_000.0,
                 ..Params::default()
             },
-            // The first client's Direct and Explore by bike, as written for GraphHopper.
-            // Sidewinder's own versions start from these and are tuned on the bench (M1.4).
+            // Reference Direct and Explore by bike, as written for GraphHopper.
             "gh-direct" => Params {
                 rules: "gh-direct".into(),
                 distance_influence: 100.0,
@@ -558,33 +527,8 @@ impl Params {
                 distance_influence: 25.0,
                 ..Params::default()
             },
-            // Explore: the first client's fun model, drawn to parks (x2) and vibrant
-            // blocks (x1.4). On the 24 hold-out trips: 23% in parks and 19.5%
-            // on vibrant blocks against GraphHopper's 15% and 16%, with fewer
-            // turns and busy crossings, for 2% more distance (local benchmarks).
-            // Busy streets cost half Calm's to cross (40 s, 6 s at a light;
-            // left across 20 s, 7 s at a light), and turns nothing: unlit busy
-            // crossings 39 -> 17 on the hold-out and 99 -> 49 in 24 cities,
-            // for the same parks and distance and 2-4% more turns (0.10.0).
-            // An unlit turn across busy traffic costs Safer's 45 s (#137):
-            // at 20 s Explore turned left across four lanes at 72 km/h to
-            // skip 400 m of a quieter street (Ballwin, Manchester Road). On
-            // Missouri's 114 bike trips: unlit busy crossings the first client warns
-            // about 113 -> 74, parks 17.8% -> 17.3% of the distance, the
-            // distance -0.4% (local benchmarks, "Explore's unlit turns").
-            // A turn costs 6 s, and riding in busy traffic counts 0.8 (1.5.0,
-            // #217). Free turns made every way across a street grid cost the
-            // same, so the route zigzagged a block at a time on the slightest
-            // difference in length: 29 turns where Safer makes 12 (Tower
-            // Grove South > Carondelet). Now turns a km fall 26-32% in St.
-            // Louis, Chicago, Portland and Minneapolis and zigzags 41-47%,
-            // for 0.5-2 points of parks (Chicago 3.7); at 8 s and up Chicago
-            // and Portland lose 3-6 points more. Priced turns alone made a
-            // straight busy street relatively cheap (Missouri's busy share
-            // 6.9% -> 7.9%, warned crossings 74 -> 80); the busy factor takes
-            // that back (6.0%, 77). Waiving the price for turns onto parks
-            // and paths kept the parks but turned more than free turns in
-            // Chicago (path networks zigzag too).
+            // Explore: drawn to parks (x2), vibrant blocks (x1.4), and sights,
+            // while pricing turns and unlit crossings of busy traffic.
             "explore" => Params {
                 rules: "gh-fun".into(),
                 distance_influence: 25.0,
@@ -611,7 +555,7 @@ impl Params {
                 ..Params::default()
             },
             // On foot: GraphHopper's foot profile (its distance influence by
-            // default is 70), alone or with the first client's walking models.
+            // default is 70), alone or with the walking models.
             "gh-foot" => Params {
                 rules: "gh-foot".into(),
                 foot: true,
@@ -624,7 +568,7 @@ impl Params {
                 distance_influence: 100.0,
                 ..Params::default()
             },
-            // The first client's map-area rules for Local and Explore: parks, vibrant
+            // Map-area rules for Chill and Explore walks: parks, vibrant
             // blocks, and busy streets that aren't vibrant.
             "gh-local-walk" => Params {
                 rules: "local-walk".into(),
@@ -746,9 +690,8 @@ impl Params {
         let mut v = serde_json::to_value(&base)?;
         let o: serde_json::Value = serde_json::from_str(o)?;
         for (k, x) in o.as_object().ok_or_else(|| anyhow::anyhow!("--params must be a JSON object"))? {
-            let k = PARAM_ALIASES.iter().find(|(new, _)| new == k).map_or(k.as_str(), |(_, stored)| stored);
-            // Fields left out of the JSON at their defaults can still be set.
-            if v.get(k).is_none() && !["sidewalk_factor", "quiet_unmarked_crossings"].contains(&k) {
+            let k = PARAM_ALIASES.iter().find(|(old, _)| old == k).map_or(k.as_str(), |(_, canon)| canon);
+            if v.get(k).is_none() {
                 anyhow::bail!("no parameter called {k}");
             }
             v[k] = x.clone();
@@ -1123,9 +1066,8 @@ fn courier_own_priority_of(w: &graph::WayInfo, de: u32, p: &Params) -> (f32, boo
     (priority, false)
 }
 
-/// The first client's Calm model, exactly as written
-/// for GraphHopper, including its reading of missing tags: no posted speed is
-/// infinitely fast, no lanes tag is one lane.
+/// Reference Calm model as written for GraphHopper, including its reading of
+/// missing tags: no posted speed is infinitely fast, no lanes tag is one lane.
 fn reference_calm_streets(g: &Graph, de: u32) -> f32 {
     let wi = g.way_of(de);
     let rc = wi.rc();
@@ -1151,8 +1093,8 @@ fn reference_calm_streets(g: &Graph, de: u32) -> f32 {
     p
 }
 
-/// The first client's Direct by bike: what a roadie
-/// wouldn't mind. GraphHopper's reading of missing tags.
+/// Reference Direct bike model: prefers faster direct arterials and secondary
+/// streets using GraphHopper's reading of missing tags.
 fn direct_streets(g: &Graph, de: u32) -> f32 {
     let wi = g.way_of(de);
     let ms = wi.maxspeed(de & 1 == 1).unwrap_or(f32::INFINITY);
@@ -1171,8 +1113,7 @@ fn direct_streets(g: &Graph, de: u32) -> f32 {
     p
 }
 
-/// The first client's Explore by bike (the fun profile, which the legacy router
-/// uses for a bike's wander): paths, side streets and walking routes.
+/// Explore bike street rules: favours paths, side streets and walking routes.
 fn explore_streets(g: &Graph, de: u32) -> f32 {
     let wi = g.way_of(de);
     let rc = wi.rc();
@@ -1272,9 +1213,7 @@ fn curvature(g: &Graph, de: u32) -> f32 {
     (haversine(g.coord(g.edge_from[e]), g.coord(g.edge_to[e])) as f32 / len).min(1.0)
 }
 
-/// The first client's direct_walk. Its main-road rules apply outside rural areas
-/// (GraphHopper's urban_density); Sidewinder doesn't tell the two apart yet, so
-/// they apply everywhere.
+/// Direct walking street rules.
 fn walk_direct_streets(g: &Graph, de: u32) -> f32 {
     match g.way_of(de).rc() {
         RoadClass::Service => 0.6,
@@ -1334,9 +1273,8 @@ fn walk_route_and_crossing_priority(g: &Graph, de: u32, route: f32, tunnel: f32,
     p
 }
 
-/// The first client's map-area rules: in a park, on a vibrant block, and beside a busy
-/// street, which counts for less on a vibrant block (South Grand and the Loop
-/// are busy, and worth it).
+/// Map-area rules for walking: in a park, on a vibrant block, and beside a busy
+/// street, which counts for less on a vibrant block.
 fn walk_area_priority(g: &Graph, de: u32, p: &Params) -> f32 {
     let (park, vibrant, busy) = (p.park_factor, p.vibrant_factor, p.beside_busy_factor);
     let a = g.area((de >> 1) as usize);
@@ -1372,7 +1310,7 @@ pub fn sight_priority(area: u8, top: f32) -> f32 {
     1.0 + (top - 1.0) * f32::from(grade) / f32::from(graph::SIGHT_GRADES)
 }
 
-/// The first client's local_walk.
+/// Chill walking street rules.
 fn walk_calm_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
     let p = match g.way_of(de).rc() {
         RoadClass::Pedestrian | RoadClass::LivingStreet => 1.4,
@@ -1383,7 +1321,7 @@ fn walk_calm_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
     p * walk_route_and_crossing_priority(g, de, 1.3, 0.6, quiet_unmarked)
 }
 
-/// The first client's explore_walk.
+/// Explore walking street rules.
 fn walk_explore_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
     let rc = g.way_of(de).rc();
     let p = match rc {
@@ -1396,7 +1334,7 @@ fn walk_explore_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
     p * walk_route_and_crossing_priority(g, de, 1.6, 0.5, quiet_unmarked)
 }
 
-/// The first client's accessible_walk: steps, steep ramps, rough ground and narrow ways.
+/// Step-free walking rules: penalize steps, steep slopes, rough ground, and narrow ways.
 fn step_free_priority(g: &Graph, de: u32) -> f32 {
     let wi = g.way_of(de);
     let (_, _, slope, _) = g.climb(de);
@@ -1465,8 +1403,7 @@ fn with_sidewalks(p: Params) -> Params {
 /// blocks out of its way for one.
 pub const SIDEWALK_FACTOR: f32 = 1.1;
 
-/// The rider's settings, as the first client's models write them (new_rider,
-/// cargo_bike_urban, hilliness, hill_training), and preferAlleys:
+/// Rider settings (new rider, cargo bike, hill preference) and preferAlleys:
 /// (priority factor, speed factor). A protected lane (`protected`) counts
 /// as the cycleway it's priced as: a new rider's secondary and a cargo
 /// bike's main road are about riding in their traffic.
@@ -1570,7 +1507,7 @@ fn modifier_factors(g: &Graph, de: u32, p: &Params, protected: bool, facility: O
     (pr, speed)
 }
 
-/// Sidewinder's Calm: the first client's Calm, read the way a rider would. A street with
+/// Sidewinder's Safer bike rules: missing speed or lane tags stay unknown. A street with
 /// no posted speed is judged by its class, not as infinitely fast; a missing
 /// lanes tag is unknown, not one lane. A protected lane (`protected`) is a
 /// cycleway beside the road, whatever the road, as the same track drawn as
@@ -2304,7 +2241,7 @@ impl<'g> Metric<'g> {
         let mut pr = gp
             * match p.rules.as_str() {
                 "gh-calm" => reference_calm_streets(g, de),
-                "byway-calm" => calm_streets(g, de, protected),
+                "safer" => calm_streets(g, de, protected),
                 "gh-direct" => direct_streets(g, de),
                 "gh-fun" => explore_streets(g, de),
                 _ => 1.0,
@@ -3284,7 +3221,7 @@ fn street_range(p: &Params, index: usize, protected: bool) -> Option<(f32, f32)>
     let any = |c: &[RoadClass]| c.iter().any(|&c| is(c));
     let r = match p.rules.as_str() {
         // A protected lane is priced as a cycleway, the same as one.
-        "byway-calm" => {
+        "safer" => {
             if is(RoadClass::Cycleway) {
                 return Some((1.4, 1.4 * 1.6));
             }
@@ -3480,9 +3417,9 @@ fn min_weight_per_m(p: &Params) -> f32 {
     }
     let best_bike_priority = 1.5 * 1.4; // BEST, on an international or national route
     let rules_max = match p.rules.as_str() {
-        "gh-calm" | "byway-calm" => 1.4 * 1.6, // a cycleway, on a bike route
-        "gh-direct" => 1.4,                    // a secondary
-        "gh-fun" => 2.2 * 1.5,                 // a path, on a walking route
+        "gh-calm" | "safer" => 1.4 * 1.6, // a cycleway, on a bike route
+        "gh-direct" => 1.4,               // a secondary
+        "gh-fun" => 2.2 * 1.5,            // a path, on a walking route
         _ => 1.0,
     };
     let factors = p.busy_factor.max(1.0)
@@ -3698,7 +3635,7 @@ mod tests {
     #[test]
     fn requests_map_to_models() {
         let avoid = Params::for_request("bike", "calm", false, false, "avoid", false, false).unwrap();
-        assert_eq!((avoid.rules.as_str(), avoid.hills.as_str(), avoid.hills_strength), ("byway-calm", "avoid", 2.0));
+        assert_eq!((avoid.rules.as_str(), avoid.hills.as_str(), avoid.hills_strength), ("safer", "avoid", 2.0));
         let seek = Params::for_request("bike", "wander", false, false, "seek", false, false).unwrap();
         assert_eq!((seek.rules.as_str(), seek.hills_strength), ("gh-fun", 1.0));
         let direct = Params::for_request("bike", "direct", true, true, "any", true, false).unwrap();
@@ -3708,7 +3645,7 @@ mod tests {
         );
         let walk = Params::for_request("foot", "calm", true, true, "avoid", true, false).unwrap();
         assert!(walk.foot && walk.rules == "local-walk" && walk.step_free && !walk.cargo && !walk.new_rider);
-        assert_eq!(walk.hills_strength, 1.0, "walks avoid hills as the first client's rules are written");
+        assert_eq!(walk.hills_strength, 1.0, "walks avoid hills at strength 1");
         assert!(Params::for_request("car", "calm", false, false, "any", false, false).is_err());
         assert!(Params::for_request("bike", "scenic", false, false, "any", false, false).is_err());
     }

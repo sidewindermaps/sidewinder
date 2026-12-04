@@ -57,7 +57,7 @@ impl Metric<'_> {
             "compute_ns": time(dirs, |de| self.compute(de)),
             "access_ns": time(dirs, |de| if p.foot { (foot_priority(g, de), false) } else { bike_priority_at_least(g, de, if self.protected(de) { kinds::TRACK_PRIORITY } else { 0.0 }) }),
             "rules_ns": time(dirs, |de| match p.rules.as_str() {
-                "byway-calm" => calm_streets(g, de, self.protected(de)),
+                "safer" => calm_streets(g, de, self.protected(de)),
                 "gh-direct" => direct_streets(g, de),
                 "gh-fun" => explore_streets(g, de),
                 "local-walk" => walk_calm_streets(g, de, p.quiet_unmarked_crossings),

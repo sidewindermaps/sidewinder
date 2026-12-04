@@ -214,12 +214,6 @@ impl Preferences {
         for (name, &k) in self.names().iter().zip(&self.steps) {
             m.insert((*name).into(), json!((step_value(k) * 1000.0).round() / 1000.0));
         }
-        // Each old name beside its new one, deprecated (#150).
-        for (old, now) in OLD_NAMES {
-            if let Some(v) = m.get(now).cloned() {
-                m.insert(old.into(), v);
-            }
-        }
         Value::Object(m)
     }
 

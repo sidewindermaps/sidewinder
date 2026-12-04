@@ -1,6 +1,4 @@
-//! Map areas for walks, worked out once for the whole graph: what a client
-//! builds for each walk from Overpass tiles, with its
-//! rules:
+//! Map areas for walks, worked out once for the whole graph:
 //! - **parks:** parks, gardens, nature reserves, commons, recreation grounds
 //!   (`leisure=` or `landuse=recreation_ground`), dog parks, cemeteries,
 //!   village greens and grave yards, 2,000 m² and up;
@@ -8,20 +6,16 @@
 //!   and drink, libraries, theatres, cinemas, museums, galleries...): a
 //!   100 m cell with places of its own whose 3x3 neighbourhood has 8 or more;
 //! - **busy:** busy streets, and the ways that run beside one, within 13 m of
-//!   its line for at least half their length. A client cuts junctions out of
-//!   its busy areas so that a side street's sidewalk ending at a busy street
-//!   doesn't count; asking for half the length does the same, and crossings
-//!   never count.
+//!   its line for at least half their length; asking for half the length keeps
+//!   a side street's sidewalk ending at a busy street out, and crossings never
+//!   count.
+//! - **sights:** a stretch within 40 m of a sight worth a detour (detourScore
+//!   4 or more) is graded by the best one's score.
 //!
-//! - **sights** (#128): a stretch within 40 m of a sight worth a detour
-//!   (detourScore 4 or more) is graded by the best one's score.
-//!
-//! Parks and places come from the extract (`read_extract`), read through
-//! `sidewinder_osm` with its multipolygons assembled as osmium's export
-//! assembles them (`sidewinder_osm::area`), so the same features come out as
-//! osmium tags-filter and export gave before #205 (`extract`, kept to compare
-//! against). Each stretch gets a byte of flags (graph::AREA_*), kept beside
-//! the graph (`<graph>.areas`).
+//! Parks and places are read directly from the OSM extract (`read_extract`)
+//! via `sidewinder_osm` and its multipolygon assembler (`sidewinder_osm::area`).
+//! Each stretch gets a byte of flags (`graph::AREA_*`), kept beside the graph
+//! (`<graph>.areas`).
 //!
 //! With the region's places (`PlacesAreas`, the "areas places" file the
 //! places build publishes), Explore's and wander's vibrant blocks
@@ -40,8 +34,7 @@ use sidewinder_core::graph::{self, AREA_BUSY, AREA_PARK, AREA_SIGHT_SHIFT, AREA_
 use sidewinder_core::kinds::{BUSY, RoadClass};
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use sidewinder_osm::area::{self, Location};
 use sidewinder_osm::pbf::{Pbf, Ty};
@@ -82,50 +75,6 @@ const SAMPLE_M: f64 = 10.0;
 const PARK_CELL: f64 = 0.01;
 /// Busy streets are found through a grid of cells this many degrees across (about 50 m).
 const BUSY_CELL: f64 = 0.0005;
-
-/// Parks and places from an extract, through osmium, as GeoJSON lines in `dir`.
-pub fn extract(pbf: &Path, dir: &Path) -> Result<PathBuf> {
-    let filtered = dir.join("areas.osm.pbf");
-    let out = dir.join("areas.geojsonseq");
-    let mut filter = Command::new("osmium");
-    filter.args(["tags-filter", "--overwrite", "-o"]).arg(&filtered).arg(pbf).args([
-        format!("wr/leisure={}", PARK_LEISURE.join(",")),
-        "wr/landuse=cemetery,village_green,recreation_ground".to_string(),
-        "w/amenity=grave_yard".to_string(),
-        "nw/shop".to_string(),
-        format!("nw/amenity={}", PLACE_AMENITIES.join(",")),
-        "nw/tourism=museum,gallery".to_string(),
-    ]);
-    let status = filter
-        .status()
-        .context("running osmium (osmium-tool) to pick parks and places out of the extract")?;
-    if !status.success() {
-        bail!("osmium tags-filter failed");
-    }
-    let status = Command::new("osmium")
-        // With each object's type and id: osmium writes a closed way both as
-        // a line and as an area, and a place must count once.
-        .args([
-            "export",
-            "--overwrite",
-            "-a",
-            "type,id",
-            "-f",
-            "geojsonseq",
-            "-x",
-            "print_record_separator=false",
-            "-o",
-        ])
-        .arg(&out)
-        .arg(&filtered)
-        .status()
-        .context("running osmium export")?;
-    if !status.success() {
-        bail!("osmium export failed");
-    }
-    let _ = std::fs::remove_file(&filtered);
-    Ok(out)
-}
 
 /// What the areas read of an OSM object's tags.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -698,7 +647,7 @@ fn places_enough(osm_cells: usize, places_cells: usize) -> bool {
 }
 
 /// A cell with places of its own is vibrant when its 3x3 neighbourhood has
-/// at least `min` (areas.py's lively_cells): an empty cell beside a busy
+/// at least `min`: an empty cell beside a busy
 /// block isn't vibrant itself.
 fn vibrant_cells(counts: &HashMap<(i64, i64), u32>, min: u32) -> HashSet<(i64, i64)> {
     counts

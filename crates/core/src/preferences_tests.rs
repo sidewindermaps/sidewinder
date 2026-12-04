@@ -95,10 +95,10 @@ fn preferences_are_checked_in_a_riders_words() {
     assert_eq!(p.echo()["vibrant"], json!(1.495));
     assert_eq!(p.echo()["parks"], json!(0.2));
     assert_eq!(p.echo()["busy"], json!(5.0));
-    // Every preference, and `lively` (vibrant's old name) beside `vibrant`.
-    assert_eq!(p.echo()["lively"], json!(1.495));
-    assert_eq!(p.echo().as_object().unwrap().len(), 19);
-    assert_eq!(Preferences::none(true).echo().as_object().unwrap().len(), 17);
+    // Only canonical preference names are echoed (no deprecated `lively` duplicate).
+    assert!(p.echo().get("lively").is_none());
+    assert_eq!(p.echo().as_object().unwrap().len(), 18);
+    assert_eq!(Preferences::none(true).echo().as_object().unwrap().len(), 16);
     // The echo, sent back, is the same profile.
     assert_eq!(Preferences::from_value(false, &p.echo()).unwrap(), p);
     // An id over the mode, the start and the rounded values.
