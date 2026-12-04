@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Hand-made regression for the Taveuni seam reported in REVIEW-PRO #10.
-     The two seam coordinates and node/way ids reproduce that report;
+<!-- Hand-made regression for an antimeridian road seam.
+     The two seam coordinates and node/way ids reproduce the seam geometry;
      approach nodes and tags are synthetic, not an Oceania extract. -->
-<osm version="0.6" generator="byway-test">
+<osm version="0.6" generator="sidewinder-test">
   <node id="1" lat="-16.793516" lon="179.999" version="1"/>
   <node id="2" lat="-16.793516" lon="-179.999" version="1"/>
   <node id="1988843413" lat="-16.793516" lon="-180" version="1"/>

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Synthetic streets for the graph's bike layer (sidewinder lanes, #82). No OSM data.
-     PBF: osmium cat engine/tests/fixtures/lanes.osm -o engine/tests/fixtures/lanes.osm.pbf -->
-<osm version="0.6" generator="byway-test">
+<!-- Synthetic streets for the graph's bike layer (`sidewinder lanes`). No OSM data.
+     PBF: osmium cat tests/fixtures/lanes.osm -o tests/fixtures/lanes.osm.pbf -->
+<osm version="0.6" generator="sidewinder-test">
   <node id="1" lat="38.0000000" lon="-90.0000000" version="1"/>
   <node id="2" lat="38.0000000" lon="-89.9990000" version="1"/>
   <node id="3" lat="38.0000000" lon="-89.9980000" version="1"/>

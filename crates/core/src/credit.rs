@@ -1,10 +1,11 @@
-//! Prepared map-answer credits. Whether these licences cover the AWS copies is
-//! still a person's question (licensing notes, #116).
+//! Prepared map-answer attribution items for OpenStreetMap (ODbL-1.0) and
+//! Copernicus DEM (GLO-30 and GLO-90, distributed under the official ESA
+//! Copernicus DEM licence).
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const OSM_CREDIT: &str = "© OpenStreetMap contributors";
-// Each licence's own set words, GLO-30's then GLO-90's: licensing notes, section 2.
+// Required attribution text under the ESA Copernicus DEM licence (GLO-30 then GLO-90).
 pub const COPERNICUS_NOTICE: &str = "Elevation data produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. Elevation data produced using Copernicus WorldDEM™-90 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM™-90.";
 
 pub static MAP: LazyLock<Value> = LazyLock::new(|| {
@@ -74,7 +75,7 @@ pub fn item(v: &Value) -> Option<Value> {
 }
 
 /// Adds credits to a list, each once: an item merges only with one equal
-/// in every field, so no words or dates are lost (`places`' rule too).
+/// in every field, so no words or dates are lost.
 pub fn merge<'a>(into: &mut Vec<Value>, items: impl IntoIterator<Item = &'a Value>) {
     for c in items {
         if !into.contains(c) {
