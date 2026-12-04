@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sidewinder Local Routing Viewer</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #161d26;
+      --border: #283342;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #3fb950;
+      --warn: #d29922;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      padding: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    header h1 {
+      margin: 0 0 4px;
+      font-size: 16px;
+      letter-spacing: 0.01em;
+    }
+    header p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .controls {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: grid;
+      gap: 10px;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    input, select, button {
+      font: inherit;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+    }
+    button {
+      cursor: pointer;
+      background: #1f2a37;
+      font-weight: 500;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: #238636;
+      border-color: #2ea043;
+      color: #fff;
+    }
+    .stats {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .stat {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+    }
+    .stat .val { font-size: 16px; font-weight: 600; }
+    .stat .lbl { font-size: 11px; color: var(--muted); }
+    .chips {
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .chip {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      border: 1px solid var(--border);
+    }
+    .chip.warn { border-color: var(--warn); color: #f0c05a; }
+    .chip.good { border-color: var(--accent); color: #6fdd8b; }
+    .steps {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 16px 20px;
+    }
+    .step {
+      padding: 8px 0;
+      border-bottom: 1px solid #1f2937;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .step .dist { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .error {
+      margin: 10px 16px;
+      padding: 10px;
+      border-radius: 6px;
+      background: rgba(248, 81, 73, 0.12);
+      border: 1px solid var(--danger);
+      color: #ff9a95;
+      font-size: 12px;
+      display: none;
+    }
+    #map { width: 100%; height: 100%; }
+    @media (max-width: 800px) {
+      body { grid-template-columns: 1fr; grid-template-rows: 50vh 50vh; }
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <header>
+      <h1>Sidewinder Local Viewer</h1>
+      <p>Click the map to place Start &amp; End, or drag markers.</p>
+    </header>
+    <div class="controls">
+      <label>
+        Server URL
+        <input id="server" value="http://127.0.0.1:8780" />
+      </label>
+      <div class="row">
+        <label>
+          Mode
+          <select id="mode">
+            <option value="bike" selected>bike</option>
+            <option value="walk">walk</option>
+            <option value="car">car</option>
+          </select>
+        </label>
+        <label>
+          Profile
+          <select id="profile"></select>
+        </label>
+      </div>
+      <div class="row">
+        <button id="demo" class="primary" type="button">Tower Grove demo</button>
+        <button id="swap" type="button">Swap A / B</button>
+      </div>
+    </div>
+    <div id="error" class="error"></div>
+    <div class="stats">
+      <div class="stat"><div id="st-dist" class="val">—</div><div class="lbl">Distance</div></div>
+      <div class="stat"><div id="st-dur" class="val">—</div><div class="lbl">Duration</div></div>
+      <div class="stat"><div id="st-climb" class="val">—</div><div class="lbl">Ascent</div></div>
+    </div>
+    <div id="chips" class="chips"></div>
+    <div id="steps" class="steps"></div>
+  </aside>
+  <div id="map"></div>
+
+  <script>
+    const PROFILES = {
+      bike: ["safer", "direct", "explore", "scofflaw"],
+      walk: ["chill", "direct", "explore"],
+      car: ["fastest", "no-highways", "fewer-turns"],
+    };
+
+    const serverEl = document.getElementById("server");
+    const modeEl = document.getElementById("mode");
+    const profileEl = document.getElementById("profile");
+    const errorEl = document.getElementById("error");
+    const chipsEl = document.getElementById("chips");
+    const stepsEl = document.getElementById("steps");
+
+    function syncProfiles() {
+      const list = PROFILES[modeEl.value];
+      profileEl.innerHTML = list.map((p) => `<option value="${p}">${p}</option>`).join("");
+    }
+    syncProfiles();
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: {
+        version: 8,
+        sources: {
+          osm: {
+            type: "raster",
+            tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+            tileSize: 256,
+            attribution: "© OpenStreetMap contributors",
+          },
+        },
+        layers: [{ id: "osm", type: "raster", source: "osm" }],
+      },
+      center: [-90.252, 38.606],
+      zoom: 14,
+    });
+
+    let start = null;
+    let end = null;
+    let startMarker = null;
+    let endMarker = null;
+
+    map.on("load", () => {
+      map.addSource("route", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      map.addLayer({
+        id: "route-casing",
+        type: "line",
+        source: "route",
+        paint: { "line-color": "#0b1220", "line-width": 8, "line-opacity": 0.75 },
+        layout: { "line-cap": "round", "line-join": "round" },
+      });
+      map.addLayer({
+        id: "route-line",
+        type: "line",
+        source: "route",
+        paint: { "line-color": "#3fb950", "line-width": 4.5 },
+        layout: { "line-cap": "round", "line-join": "round" },
+      });
+
+      map.addSource("crossings", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      map.addLayer({
+        id: "crossings-dot",
+        type: "circle",
+        source: "crossings",
+        paint: {
+          "circle-radius": 6,
+          "circle-stroke-width": 2,
+          "circle-stroke-color": "#0f1419",
+          "circle-color": ["case", ["get", "signal"], "#3fb950", "#f85149"],
+        },
+      });
+    });
+
+    function setMarker(which, lngLat) {
+      const color = which === "start" ? "#2ea043" : "#f85149";
+      const existing = which === "start" ? startMarker : endMarker;
+      if (existing) {
+        existing.setLngLat(lngLat);
+      } else {
+        const m = new maplibregl.Marker({ color, draggable: true }).setLngLat(lngLat).addTo(map);
+        m.on("dragend", () => {
+          const p = m.getLngLat();
+          if (which === "start") start = [p.lng, p.lat];
+          else end = [p.lng, p.lat];
+          fetchRoute();
+        });
+        if (which === "start") startMarker = m;
+        else endMarker = m;
+      }
+      if (which === "start") start = lngLat;
+      else end = lngLat;
+    }
+
+    map.on("click", (e) => {
+      const pt = [Number(e.lngLat.lng.toFixed(6)), Number(e.lngLat.lat.toFixed(6))];
+      if (!start) {
+        setMarker("start", pt);
+      } else if (!end) {
+        setMarker("end", pt);
+        fetchRoute();
+      } else {
+        setMarker("start", end);
+        setMarker("end", pt);
+        fetchRoute();
+      }
+    });
+
+    function showError(msg) {
+      errorEl.textContent = msg || "";
+      errorEl.style.display = msg ? "block" : "none";
+    }
+
+    function fmtDist(m) {
+      return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
+    }
+
+    async function fetchRoute() {
+      if (!start || !end) return;
+      showError("");
+      const base = serverEl.value.replace(/\/+$/, "");
+      const body = {
+        waypoints: [start, end],
+        mode: modeEl.value,
+        profile: profileEl.value,
+      };
+      if (modeEl.value !== "car") {
+        body.cues = ["ordinal", "landmark"];
+      }
+      try {
+        const res = await fetch(`${base}/v1/route`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showError(`${data.code || res.status}: ${data.message || "request failed"}`);
+          return;
+        }
+        renderRoute(data);
+      } catch (err) {
+        showError(`Could not reach ${base}/v1/route (${err.message}). Start sidewinder serve locally.`);
+      }
+    }
+
+    function renderRoute(data) {
+      document.getElementById("st-dist").textContent = fmtDist(data.distance || 0);
+      document.getElementById("st-dur").textContent = `${Math.max(1, Math.round((data.duration || 0) / 60))} min`;
+      document.getElementById("st-climb").textContent = `+${Math.round(data.ascent || 0)} m`;
+
+      const routeSrc = map.getSource("route");
+      if (routeSrc && data.geometry) {
+        routeSrc.setData({ type: "Feature", geometry: data.geometry, properties: {} });
+      }
+      const crossings = data.crossings || [];
+      const crossSrc = map.getSource("crossings");
+      if (crossSrc) {
+        crossSrc.setData({
+          type: "FeatureCollection",
+          features: crossings
+            .filter((c) => Array.isArray(c.point))
+            .map((c) => ({
+              type: "Feature",
+              geometry: { type: "Point", coordinates: c.point },
+              properties: { signal: Boolean(c.signal), street: c.street || "" },
+            })),
+        });
+      }
+
+      const unsignaled = crossings.filter((c) => !c.signal).length;
+      const signaled = crossings.length - unsignaled;
+      const ms = data.meta && typeof data.meta.ms === "number" ? `${data.meta.ms.toFixed(1)} ms` : "";
+      chipsEl.innerHTML = [
+        ms ? `<span class="chip good">${ms}</span>` : "",
+        `<span class="chip">${signaled} lit crossing${signaled === 1 ? "" : "s"}</span>`,
+        `<span class="chip ${unsignaled ? "warn" : ""}">${unsignaled} unlit crossing${unsignaled === 1 ? "" : "s"}</span>`,
+        data.meta && data.meta.work ? `<span class="chip">${data.meta.work.toLocaleString()} settled</span>` : "",
+      ].join("");
+
+      const steps = data.steps || [];
+      stepsEl.innerHTML = steps
+        .map((s) => {
+          const text = s.text || s.street || s.maneuver || "Continue";
+          return `<div class="step"><span>${text}</span><span class="dist">${fmtDist(s.distance || 0)}</span></div>`;
+        })
+        .join("");
+
+      const coords = (data.geometry && data.geometry.coordinates) || [];
+      if (coords.length >= 2) {
+        const bounds = coords.reduce(
+          (b, c) => b.extend([c[0], c[1]]),
+          new maplibregl.LngLatBounds([coords[0][0], coords[0][1]], [coords[0][0], coords[0][1]])
+        );
+        map.fitBounds(bounds, { padding: 60, maxZoom: 16 });
+      }
+    }
+
+    modeEl.addEventListener("change", () => {
+      syncProfiles();
+      fetchRoute();
+    });
+    profileEl.addEventListener("change", fetchRoute);
+    document.getElementById("swap").addEventListener("click", () => {
+      if (!start || !end) return;
+      const a = start, b = end;
+      setMarker("start", b);
+      setMarker("end", a);
+      fetchRoute();
+    });
+    document.getElementById("demo").addEventListener("click", () => {
+      setMarker("start", [-90.2432, 38.6036]);
+      setMarker("end", [-90.2600, 38.6080]);
+      fetchRoute();
+    });
+  </script>
+</body>
+</html>
