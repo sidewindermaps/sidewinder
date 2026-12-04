@@ -27,6 +27,9 @@ pub struct Args {
     /// with a junction counts.
     #[arg(long)]
     within: Vec<PathBuf>,
+    /// Optional TSV file (CODE\tKIND\tSPEED) overriding built-in statutory national default speeds.
+    #[arg(long)]
+    default_speeds: Option<PathBuf>,
     #[arg(long)]
     out: PathBuf,
 }
@@ -39,8 +42,13 @@ pub fn run(args: Args) -> Result<()> {
         region,
         area,
         within,
+        default_speeds,
         out,
     } = args;
+    if let Some(path) = &default_speeds {
+        let n = sidewinder_build::tags::load_default_speeds(path)?;
+        eprintln!("default speeds: loaded {n} entries from {}", path.display());
+    }
     let t0 = Instant::now();
     let area = area.as_deref().map(sidewinder_build::region_area::read).transpose()?.unwrap_or_default();
     let mut kept = Vec::new();
