@@ -1,12 +1,11 @@
 //! Sidewalk facts survive the PBF reader and Hilbert way reordering, without
 //! changing the ordinary graph. Includes malformed and mismatched sources.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use sidewinder_build::{conditional::Date, osm::Extract};
 use sidewinder_core::{
     graph,
     search::sides::{ABSENT, ATTACHED, Facts, LEFT, RIGHT, UNKNOWN},
 };
+use sidewinder_osm::test_support as pbf;
 
 #[test]
 fn sidewalks_from_pbf_keep_original_sides_and_default_graph_bytes() {

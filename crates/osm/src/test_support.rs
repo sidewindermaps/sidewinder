@@ -73,7 +73,6 @@ impl Pbf {
         bytes(&mut b, 8, &refs);
         bytes(&mut self.ways, 3, &b);
     }
-    #[allow(dead_code)]
     pub fn bike_relation(&mut self, id: i64, way: i64) {
         let mut b = Vec::new();
         uint(&mut b, 1, id as u64);
@@ -83,7 +82,6 @@ impl Pbf {
         bytes(&mut b, 10, &[1]);
         bytes(&mut self.relations, 4, &b);
     }
-    #[allow(dead_code)]
     pub fn relation(&mut self, id: i64, members: &[(u64, i64, &str)], tags: &[(&str, &str)]) {
         let mut b = Vec::new();
         uint(&mut b, 1, id as u64);

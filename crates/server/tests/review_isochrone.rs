@@ -8,9 +8,7 @@
 //! setting; bands still nested once rounded (fixed, no longer ignored); awkward
 //! starts. And the second review's Calm finding: places Calm's distance cap
 //! reroutes in time are inside their band.
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 use serde_json::json;
 use sidewinder_core::isochrone::{Polygon, Shape, areas};

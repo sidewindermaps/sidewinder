@@ -1,8 +1,14 @@
 [package]
 name = "sidewinder-osm"
-description = "Reading OpenStreetMap extracts: one fast PBF reader, on every core, and an index of node locations"
+description = "Parallel OpenStreetMap PBF reader, node location index, and multipolygon area assembler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 
 [lib]
@@ -11,5 +17,9 @@ name = "sidewinder_osm"
 [dependencies]
 anyhow.workspace = true
 rayon.workspace = true
-# Inflating the extract's blocks (zlib-rs, as the rest of the workspace has it).
+# Inflating the extract's blocks (zlib-rs, matching the rest of the workspace).
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+
+[features]
+# Tiny uncompressed OSM PBF builder for integration tests (`sidewinder_osm::test_support`).
+test-support = []

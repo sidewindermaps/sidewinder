@@ -7,15 +7,15 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to compute areas for.
     #[arg(long)]
     graph: PathBuf,
-    /// The extract the graph was built from.
+    /// OpenStreetMap `.osm.pbf` extract the map was built from.
     #[arg(long)]
     pbf: PathBuf,
-    /// The region's "areas places" file (`sidewinder areas-places`):
-    /// sights, and vibrant blocks from independent places (#128). One
-    /// that can't be read is logged and left out: the areas are then
-    /// the extract's alone, as without it.
+    /// Optional binary "areas places" file (`SWAREAP1`, docs/FILES.md) supplying
+    /// sights and independent vibrant places. Unreadable files are logged and
+    /// skipped so areas fall back to the OSM extract alone.
     #[arg(long)]
     places: Option<PathBuf>,
 }
@@ -69,7 +69,7 @@ pub fn run(args: Args) -> Result<()> {
         "explore_vibrant_cells": areas.vibrant_explore_cells(),
         "sights": areas.sights.len(),
         "areas_places": places_meta,
-        // What the vibrance bytes count (#151): the layers grade them by `min`.
+        // Vibrance counts per stretch; layers grade them by `min`.
         "vibrance": {
             "from": areas.vibrant_from,
             "min": areas.vibrance_min,

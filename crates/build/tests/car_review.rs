@@ -1,8 +1,7 @@
 //! #91 round-two regressions through real encoded PBF input.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use sidewinder_build::osm::Extract;
 use sidewinder_core::{graph::Graph, kinds::N_BLOCKS_CAR};
+use sidewinder_osm::test_support as pbf;
 fn build(p: &pbf::Pbf) -> Graph {
     let file = pbf::File::new(&p.blocks());
     let ex = Extract::read(&file.0, &std::env::temp_dir()).unwrap();

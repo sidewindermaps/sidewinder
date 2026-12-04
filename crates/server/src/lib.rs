@@ -812,12 +812,7 @@ mod plan_size_tests;
 mod review_tests;
 #[cfg(test)]
 mod security_tests;
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
-// The town reaches core's test networks as `crate::support`.
-#[cfg(all(feature = "test-support", not(test)))]
+#[cfg(any(test, feature = "test-support"))]
 use sidewinder_core::test_support as support;
 /// A town for tests, with its hierarchy: this crate's, and with the
 /// `test-support` feature, those of crates built on the server.

@@ -42,6 +42,4 @@ extern crate self as sidewinder_core;
 /// crate's, and with the `test-support` feature, those of crates built on it.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-#[allow(dead_code)]
-#[path = "../tests/support/mod.rs"]
 pub mod test_support;

@@ -1,3 +1,4 @@
+use sidewinder_core::test_support as support;
 use sidewinder_core::{
     cost::{Metric, Params},
     graph,
@@ -6,8 +7,6 @@ use sidewinder_core::{
     search::{Found, Search, SearchStopped},
     snap::Snapper,
 };
-#[allow(dead_code)]
-mod support;
 
 fn grid() -> graph::Graph {
     let nodes: Vec<_> = (0..21)

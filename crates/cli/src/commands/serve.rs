@@ -9,23 +9,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// `serve`'s flags: the engine's. A binary that adds its own (the cloud's)
-/// flattens these beside them. Each flag's `display_order` keeps `--help`
-/// in one order across both.
+/// `serve`'s flags. A downstream binary adding its own endpoints flattens these
+/// alongside its own flags. Each flag's `display_order` keeps `--help` ordered.
 #[derive(clap::Args)]
 pub struct Args {
-    /// Hashed client keys and plans, reloaded every five seconds.
+    /// Hashed client keys and plans (`clients.json`), reloaded every five seconds.
     #[arg(long, display_order = 1)]
     pub clients: Option<PathBuf>,
-    /// Daily counts; defaults to $STATE_DIRECTORY/usage when set.
+    /// Daily usage counts directory; defaults to `$STATE_DIRECTORY/usage` when set.
     #[arg(long, display_order = 6)]
     pub usage_dir: Option<PathBuf>,
-    /// A map to serve; repeat it for each region's, North America's first.
+    /// Map file to serve; repeat for multiple regions.
     #[arg(long, required = true, display_order = 7)]
     pub graph: Vec<PathBuf>,
     /// The address to listen on: this machine only by default; 0.0.0.0 for every interface.
     #[arg(long, default_value = "127.0.0.1", display_order = 8)]
     pub host: String,
+    /// TCP port to listen on.
     #[arg(long, default_value_t = 8780, display_order = 9)]
     pub port: u16,
     /// Searches at once (one per hardware thread if not given); more wait, then answer "busy".
@@ -41,57 +41,49 @@ pub struct Args {
     /// skip the graph-wide profile warm-up.
     #[arg(long, display_order = 13)]
     pub lazy_weights: bool,
-    /// Serve transit (#98, phase 1): each map's `<graph>.transit`, and
-    /// the /v1/transit endpoints. Off by default until signed off.
+    /// Enable public transit routing from each map's `<graph>.transit` timetable
+    /// and mount the `/v1/transit*` endpoints.
     #[arg(long, display_order = 14)]
     pub transit: bool,
-    /// Regional docks JSON file, or DIR/<region>/current.share.json; repeatable.
+    /// Regional bike-share docks JSON file, or DIR/<region>/current.share.json; repeatable.
     #[arg(long, display_order = 19)]
     pub share: Vec<PathBuf>,
-    /// Leave each map's hierarchy (`<graph>.hier` and its weights, #87)
-    /// unread: long trips search under landmarks, as before 0.37.0.
+    /// Leave each map's long-trip hierarchy (`<graph>.hier` and weights) unread.
     #[arg(long, display_order = 21)]
     pub no_hierarchy: bool,
-    /// Custom profiles' own long-trip weights, made on demand (#87,
-    /// milestone 6): REGION=N keeps up to N files for the region (at
-    /// most 16); repeatable. A region not named, or 0, has none.
+    /// Custom profiles' own long-trip weights, customized on demand:
+    /// `REGION=N` keeps up to N cached weight files for that region (at most 16);
+    /// repeatable. Unlisted regions or 0 disable on-demand customization.
     #[arg(long, value_name = "REGION=N", display_order = 22)]
     pub customize: Vec<String>,
-    /// Where the customized files live, a directory a region; defaults
-    /// to $STATE_DIRECTORY/potentials, else `potentials` in the working directory.
+    /// Directory for on-demand customized weights (one subdirectory per region);
+    /// defaults to `$STATE_DIRECTORY/potentials`, else `./potentials`.
     #[arg(long, display_order = 23)]
     pub customize_dir: Option<PathBuf>,
-    /// The free disk, in GB, a customization never takes the server
-    /// below (the launcher script passes what the next pull needs).
+    /// Minimum free disk space in GB that on-demand customization must preserve.
     #[arg(long, default_value_t = 50.0, display_order = 24)]
     pub customize_keep_free_gb: f64,
-    /// Memory reserved beyond customization's estimate, decimal GB.
+    /// Memory headroom reserved beyond customization's estimate, in decimal GB.
     #[arg(long, default_value_t = 6.0, display_order = 25)]
     pub customize_memory_margin_gb: f64,
-    /// A directory that may hold `rebuild.lock`, opened read-only: a customization
-    /// waits while a rebuild holds it. Defaults to the working directory, where a
-    /// missing lock means no rebuild to wait for.
+    /// Directory that may hold a `rebuild.lock` file (opened read-only): on-demand
+    /// customization pauses while a map build holds the lock. Defaults to `.`.
     #[arg(long, display_order = 26)]
     pub customize_root: Option<PathBuf>,
-    /// The customizer's threads, at the lowest priority; defaults to a
-    /// third of the search workers, at least two.
+    /// Low-priority worker threads for on-demand customization; defaults to a
+    /// third of search workers, at least two.
     #[arg(long, display_order = 27)]
     pub customize_threads: Option<usize>,
-    /// New customizations an hour on the whole server; past it a
-    /// profile's own weights wait for the next hour.
+    /// Maximum new on-demand customizations per hour across the server.
     #[arg(long, default_value_t = serve::customizer::PER_HOUR, display_order = 28)]
     pub customize_per_hour: usize,
-    /// A custom profile's long leg whose first search settles this many
-    /// directions or more (cut off or not; the detour cap's retries aren't
-    /// counted) asks for the profile's own weights, whatever its λ, when
-    /// the key may ask (#84). The log's `custom long leg` lines say what
-    /// each leg's first search settled.
+    /// Settled-directions threshold above which a custom profile's long leg
+    /// triggers on-demand customization when permitted.
     #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 28)]
     pub customize_after_settled: usize,
-    /// Places of your own, a GeoJSON file (docs/API.md, "A places file"):
-    /// `passPlaces` and a pass-by point's `place` read it. Read once at
-    /// start; a bad file refuses to start. A server takes one source of
-    /// places: not with the cloud binary's `--places`.
+    /// GeoJSON FeatureCollection of places (docs/API.md, "A places file"):
+    /// powers `passPlaces`, corner `cues`, and `ref` stops. Validated once at
+    /// startup; a malformed file prevents the server from starting.
     #[arg(long, value_name = "FILE", display_order = 29)]
     pub place_list: Option<PathBuf>,
 }
@@ -157,9 +149,6 @@ pub fn app(args: &Args) -> Result<App> {
 
 /// Warms `app` and serves it until asked to stop.
 pub fn run(app: App, args: &Args) -> Result<()> {
-    if app.keys().open() {
-        eprintln!("no SIDEWINDER_API_KEYS: open to anyone");
-    }
     app.warm();
     let started = STARTED.get_or_init(Instant::now);
     eprintln!("ready in {:.1?}; peak memory {:.0} MB", started.elapsed(), peak_rss_mb());
@@ -195,7 +184,7 @@ mod environment_tests {
 
     #[test]
     fn serve_keys_read_only_the_sidewinder_name() {
-        // BYWAY_API_KEYS is the deployment's to map (the launcher script).
+        // Legacy env vars are ignored; only SIDEWINDER_API_KEYS is read.
         for (new, old, expected) in [
             (Some(" new-one, new-two "), Some("old"), "new-one,new-two"),
             (None, Some("old"), ""),

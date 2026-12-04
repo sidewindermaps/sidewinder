@@ -4,13 +4,11 @@ use axum::{
     http::Request,
 };
 use serde_json::{Value, json};
+use sidewinder_core::test_support as support;
 use sidewinder_core::{graph, kinds::RoadClass};
 use sidewinder_server::{App, SnapBody, router};
 use std::sync::{Arc, OnceLock};
 use tower::ServiceExt;
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
 
 fn graph() -> &'static graph::Graph {
     static GRAPH: OnceLock<&'static graph::Graph> = OnceLock::new();

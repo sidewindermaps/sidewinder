@@ -1,10 +1,8 @@
-//! sidewinder-tools: Sidewinder's diagnostics and measurements. Nothing in
-//! production runs these (#113): the server and the daily build call only
-//! `sidewinder`, and the server has only that binary. Places' and geocode's
-//! are the cloud's (extended tools).
+//! `sidewinder-tools`: offline diagnostics and measurement utilities (built
+//! with `--features tools`).
 //!
-//!     sidewinder-tools score-lines --graph data/graphs/missouri.byway --answers gh.json --out scored.json
-//!     sidewinder-tools price-line --graph data/graphs/missouri.byway --model safer --line line.json
+//!     sidewinder-tools score-lines --graph region.swmap --answers other.json --out scored.json
+//!     sidewinder-tools price-line --graph region.swmap --model safer --line line.json
 
 mod api_replay;
 mod ban_diff;
@@ -19,10 +17,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(
-    name = "sidewinder-tools",
-    about = "Sidewinder's diagnostics and measurements (nothing in production runs these)"
-)]
+#[command(name = "sidewinder-tools", version, about = "Offline diagnostics and measurement tools for Sidewinder maps")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -50,10 +45,8 @@ enum Cmd {
     /// Benchmark the server's routing handler over JSON lines, without a socket.
     #[command(name = "api-replay", alias = "api-bench")]
     ApiBench(api_replay::Args),
-    /// Measure node-based potentials from the junction hierarchy on long
-    /// legs (#87, milestone 2): each profile customized, its weights rounded
-    /// down to f32 and to u16, and each leg searched with each and by
-    /// Dijkstra. Writes nothing beside the graph.
+    /// Measure node-based potentials from the junction hierarchy on long legs
+    /// without writing files beside the map.
     Potentials(potentials::Args),
 }
 

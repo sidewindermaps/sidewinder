@@ -1,7 +1,5 @@
 //! Per-map landmark selection during the #45 rollout.
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_core::{
     cost::{Metric, Params},

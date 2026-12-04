@@ -3,8 +3,7 @@
 //! keeps the junctions it knows in their order and puts new ones below
 //! their neighbours; the rules fall back to a fresh order; and a missing or
 //! damaged saved order means a fresh one.
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_core::graph::{Graph, NONE};
 use sidewinder_core::hierarchy::reuse::{self, Rules};

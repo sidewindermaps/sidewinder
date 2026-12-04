@@ -1,11 +1,10 @@
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use sidewinder_build::osm::Extract;
 use sidewinder_core::{
     cost::{Metric, Params},
     graph::Graph,
     search::{Search, Snap},
 };
+use sidewinder_osm::test_support as pbf;
 
 fn build(p: &pbf::Pbf) -> Graph {
     let f = pbf::File::new(&p.blocks());

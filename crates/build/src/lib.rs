@@ -24,6 +24,4 @@ mod car_network;
 mod rider_network;
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod test_support;
+use sidewinder_core::test_support;

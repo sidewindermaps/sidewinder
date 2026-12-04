@@ -10,17 +10,16 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to pin or warm; repeatable.
     #[arg(long, required = true)]
     graph: Vec<PathBuf>,
-    /// Then read in, once, Calm's landmarks: kept if memory allows, not
-    /// locked (long trips read them most).
+    /// Also fault Safer landmarks into the page cache (not locked).
     #[arg(long)]
     warm: bool,
-    /// Exit after locking and warming (for measuring), instead of holding.
+    /// Exit after locking and warming (for measurement) instead of holding open.
     #[arg(long)]
     once: bool,
-    /// Read the sections in rather than lock them: the server starts warm,
-    /// and the pages stay free to give way (NVMe, `pin=no`).
+    /// Fault sections into the OS page cache without calling mlock.
     #[arg(long)]
     no_lock: bool,
 }
@@ -89,9 +88,11 @@ pub fn run(args: Args) -> Result<()> {
 
 /// Keeps a mapped section in memory until the process ends, reading it in first.
 fn lock(s: &[u8], name: &str) -> Result<()> {
+    // SAFETY: `s` is a valid readable slice backed by an mmap whose lifetime
+    // spans this process; `mlock` only locks the address range in RAM.
     if !s.is_empty() && unsafe { libc::mlock(s.as_ptr().cast(), s.len()) } != 0 {
         bail!(
-            "can't lock {name} ({:.2} GiB): {}; the unit needs LimitMEMLOCK=infinity",
+            "can't lock {name} ({:.2} GiB): {}; raise RLIMIT_MEMLOCK (e.g. LimitMEMLOCK=infinity)",
             gib(s.len()),
             std::io::Error::last_os_error()
         );
@@ -103,13 +104,17 @@ fn lock(s: &[u8], name: &str) -> Result<()> {
 /// kernel reads ahead), without locking it; returns its size.
 fn read_in(s: &[u8]) -> usize {
     let mut sum = 0u8;
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
+    let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = usize::try_from(raw_page).ok().filter(|&p| p > 0).unwrap_or(4096);
     for i in (0..s.len()).step_by(page) {
+        // SAFETY: `i < s.len()`, so `&s[i]` is valid and aligned for `u8`.
         sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&s[i]) });
     }
     // Sections are cache-line aligned, not page aligned. The final page can
     // start after the last page-sized step from the section's first byte.
     if let Some(last) = s.last() {
+        // SAFETY: `last` is a valid reference to the final byte of `s`.
         sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(last) });
     }
     std::hint::black_box(sum);

@@ -1,6 +1,5 @@
-//! `sidewinder transit`: timetables (#98): build one for a region's map,
-//! re-link one to a new map, or plan trips through the server's handler
-//! (the transit guard's).
+//! `sidewinder transit`: build a region's timetable, re-link one to a newer map,
+//! or plan transit trips through the server's handler.
 use crate::maps::server_app_with;
 use crate::peak_rss_mb;
 use anyhow::{Context, Result};
@@ -21,43 +20,49 @@ pub struct Args {
 pub enum TransitCmd {
     /// Re-link a timetable to a new map, preserving its feed rules and entrances.
     Link {
+        /// Existing timetable file to re-link.
         #[arg(long)]
         timetable: PathBuf,
+        /// Target built map file.
         #[arg(long)]
         graph: PathBuf,
+        /// Output path for the re-linked timetable.
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build a region's timetable from the ledger's feeds, linked to its map.
+    /// Build a region's timetable from GTFS feeds, linked to its map.
     Build {
-        /// The feed ledger (`feeds.json`).
+        /// Feed ledger JSON describing feeds and bike/licence rules (see tests/fixtures/transit/feeds.json).
         #[arg(long)]
         feeds: PathBuf,
-        /// Where the feeds are: <dir>/<id>/gtfs.zip.
+        /// Directory containing `<feed_id>/gtfs.zip` archives.
         #[arg(long, default_value = "data/transit/feeds")]
         feed_dir: PathBuf,
+        /// Region name to select feeds from the ledger.
         #[arg(long)]
         region: String,
+        /// Built map file to link stops against (optional if `--out` is set).
         #[arg(long)]
         graph: Option<PathBuf>,
-        /// Defaults to <graph>.transit.
+        /// Output timetable path (defaults to `<graph>.transit`).
         #[arg(long, required_unless_present = "graph")]
         out: Option<PathBuf>,
-        /// The build's day (YYYY-MM-DD): the timetable starts the day before.
-        /// Today (UTC) by default.
+        /// Build reference date (`YYYY-MM-DD`); timetable window starts the day before. Defaults to today (UTC).
         #[arg(long)]
         date: Option<String>,
-        /// Include feeds whose licence isn't recorded as allowing a client's use.
+        /// Include feeds regardless of recorded licence flags.
         #[arg(long)]
         all_licences: bool,
     },
-    /// Plan one trip through the server's own handler: a /v1/transit body as JSON.
+    /// Plan one or more transit trips through the server handler using `/v1/transit` JSON bodies.
     Plan {
+        /// Built map file(s) with adjacent `.transit` timetables; repeatable.
         #[arg(long, required = true)]
         graph: Vec<PathBuf>,
+        /// Single `/v1/transit` JSON request body.
         #[arg(long)]
         body: Option<String>,
-        /// Many trips: a file of bodies, one a line; one answer a line.
+        /// File of `/v1/transit` JSON request bodies, one per line; prints one JSON response per line.
         #[arg(long)]
         bodies: Option<PathBuf>,
     },

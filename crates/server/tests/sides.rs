@@ -4,13 +4,11 @@ use axum::{
     http::Request,
 };
 use serde_json::{Value, json};
+use sidewinder_core::test_support as support;
 use sidewinder_core::{graph::Graph, kinds};
 use sidewinder_server::{App, router};
 use std::sync::Arc;
 use tower::ServiceExt;
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
 
 fn road(crossing: bool) -> &'static Graph {
     let points: Vec<_> = (0..221).map(|x| [x * 1000, 500000]).collect();

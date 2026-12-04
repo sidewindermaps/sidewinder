@@ -1,6 +1,6 @@
 //! `sidewinder route` takes a model by name or a request's own words (mode,
-//! profile, preferences, modifiers; design notes): the same words
-//! give the same route as the model they stand for, and the old names work.
+//! profile, preferences, modifiers): the same words give the same route as
+//! the model they stand for, and legacy names still work.
 use std::{path::PathBuf, process::Command};
 
 fn route(graph: &std::path::Path, words: &[&str]) -> Result<String, String> {
@@ -8,7 +8,7 @@ fn route(graph: &std::path::Path, words: &[&str]) -> Result<String, String> {
         .args(["route", "--graph"])
         .arg(graph)
         .args(words)
-        .args(["--from=-90.2540,38.6075", "--to=-90.2460,38.6075"])
+        .args(["--from", "-90.2540,38.6075", "--to", "-90.2460,38.6075"])
         .output()
         .unwrap();
     if !out.status.success() {

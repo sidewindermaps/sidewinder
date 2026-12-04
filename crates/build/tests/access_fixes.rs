@@ -1,6 +1,5 @@
 //! Pro review regressions (#55, #56, #57, #62), through the PBF importer.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
+use sidewinder_osm::test_support as pbf;
 
 use sidewinder_build::{conditional::Date, osm::Extract};
 use sidewinder_core::{

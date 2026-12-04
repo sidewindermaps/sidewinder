@@ -14,6 +14,7 @@ use std::path::PathBuf;
 /// Opt-in switches for the main walking search and exposure diagnostics.
 #[derive(clap::Args)]
 pub struct WalkSides {
+    /// Enable walking-side modeling for sidewalk presence and mid-block crossings.
     #[arg(long)]
     sides: bool,
     /// Override the map facts with a sidecar (old maps fall back to <graph>.sides).

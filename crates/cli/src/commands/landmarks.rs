@@ -11,33 +11,28 @@ mod rss;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to compute landmarks for.
     #[arg(long)]
     graph: PathBuf,
-    /// The built-in profiles to give landmarks (their models), comma-separated;
-    /// Safer, Direct and Explore by default. The old names still work.
+    /// Built-in profiles to build landmarks for, comma-separated (`safer,direct,explore` by default).
     #[arg(long, default_value = "safer,direct,explore")]
     models: String,
-    /// Of those, the ones given regional tiles (L03, historical notes)
-    /// instead of a continental set; empty for an L02 file of continental sets.
+    /// Subset of `--models` built as regional tiles instead of continental sets; empty for continental sets only.
     #[arg(long, default_value = "safer")]
     tiles: String,
-    /// Tiles worked out at once; limited further by --tile-memory-mib.
+    /// Tiles computed concurrently; limited further by `--tile-memory-mib`.
     #[arg(long, default_value_t = 4)]
     workers: usize,
-    /// Admission budget for estimated tile workspaces, MiB; limits --workers.
-    /// Excludes shared graph/weights, allocator retention and file cache.
-    /// Includes a 1 GiB per-worker heap allowance, not a hard RSS bound.
+    /// Memory budget for estimated tile workspaces in MiB; limits `--workers`.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     tile_memory_mib: Option<u64>,
-    /// Landmarks per model (default: 16 for Calm, 8 for Direct beside tiled Calm, else 16, 12 for Explore, 8 for car).
+    /// Landmarks per model (defaults: 16 Safer, 8 Direct beside tiled Safer else 16, 12 Explore, 8 car).
     #[arg(long)]
     count: Option<usize>,
-    /// Changes to every model listed, as JSON (experiments: a custom
-    /// profile's floor set, historical notes). The rebuild never uses it.
+    /// JSON parameter overrides applied to each listed model (for experiments).
     #[arg(long)]
     params: Option<String>,
-    /// Add the car's continental set of 8 (#91; on request only: the
-    /// rebuild enables it by region). Same as listing `car` in --models.
+    /// Also build a continental landmark set of 8 for driving (same as adding `car` to `--models`).
     #[arg(long)]
     car: bool,
 }

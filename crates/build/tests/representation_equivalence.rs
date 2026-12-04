@@ -3,8 +3,7 @@
 //! Known differences remain assertions of the desired equality, ignored with
 //! the reason. Run them with `cargo test -p sidewinder-build --release --test
 //! representation_equivalence -- --ignored --nocapture` when fixing a finding.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
+use sidewinder_osm::test_support as pbf;
 
 use sidewinder_build::{conditional::Date, map_areas, osm::Extract};
 use sidewinder_core::{

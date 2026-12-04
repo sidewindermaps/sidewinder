@@ -18,5 +18,10 @@ pub mod area;
 pub mod nodes;
 pub mod pbf;
 
+/// Tiny uncompressed OSM PBF builder for integration tests.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+
 pub use nodes::Nodes;
 pub use pbf::{Block, Pbf, Ty};

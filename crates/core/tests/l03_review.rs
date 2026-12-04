@@ -3,8 +3,7 @@
 //! The two `#[ignore]`d tests below are counterexamples: known landmark-exactness
 //! failures, kept as a record of them. They go away with #87 7e, the deletion of
 //! the landmark code.
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 use sidewinder_core::{
     cost::{Metric, Params},
     graph, landmark_tiles, landmarks,

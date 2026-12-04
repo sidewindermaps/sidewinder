@@ -1,6 +1,4 @@
 //! Bridge outlines through the real PBF importer, graph and instructions.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use sidewinder_build::{conditional::Date, osm::Extract};
 use sidewinder_core::{
     cost::{Metric, Params},
@@ -8,6 +6,7 @@ use sidewinder_core::{
     instructions,
     search::{Search, Snap},
 };
+use sidewinder_osm::test_support as pbf;
 use std::path::Path;
 
 fn build(path: &Path) -> Graph {

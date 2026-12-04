@@ -1,6 +1,5 @@
 //! Squares whose streets have no elevation (`sidewinder holes`).
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_core::elevation_holes;
 use support::Network;

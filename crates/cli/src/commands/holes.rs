@@ -6,12 +6,13 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to check for missing elevation data.
     #[arg(long)]
     graph: PathBuf,
-    /// Every square with any streets without elevation, as JSON.
+    /// Write every square with missing elevation as JSON to this path.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Streets in a square, km, for a square without elevation to fail.
+    /// Minimum street kilometres in a square with no elevation to fail the check.
     #[arg(long, default_value_t = 10.0)]
     min_km: f64,
 }

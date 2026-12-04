@@ -12,8 +12,10 @@ pub struct Args {
     /// Write an experimental .sides sidecar after the ordinary build.
     #[arg(long)]
     sidewalks: bool,
+    /// Input OpenStreetMap `.osm.pbf` extract.
     #[arg(long)]
     pbf: PathBuf,
+    /// Directory of Copernicus DEM `.tif` elevation tiles (optional).
     #[arg(long)]
     dem: Option<PathBuf>,
     /// Region ID recorded in map metadata.
@@ -27,6 +29,7 @@ pub struct Args {
     /// with a junction counts.
     #[arg(long)]
     within: Vec<PathBuf>,
+    /// Output map file path.
     #[arg(long)]
     out: PathBuf,
 }
@@ -42,6 +45,26 @@ pub fn run(args: Args) -> Result<()> {
         out,
     } = args;
     let t0 = Instant::now();
+    // Validate the DEM directory up front before spending time reading the PBF.
+    let dem = match dem {
+        Some(d) => {
+            anyhow::ensure!(d.exists(), "--dem directory does not exist: {}", d.display());
+            anyhow::ensure!(d.is_dir(), "--dem path is not a directory: {}", d.display());
+            let loaded = dem::Dem::load_dir(&d)
+                .with_context(|| format!("reading --dem directory {}", d.display()))?
+                .cleaned();
+            if loaded.tile_count() == 0 {
+                eprintln!(
+                    "elevation: warning: no Copernicus .tif tiles found in {}; building without elevation",
+                    d.display()
+                );
+                None
+            } else {
+                Some(loaded)
+            }
+        }
+        None => None,
+    };
     let area = area.as_deref().map(sidewinder_build::region_area::read).transpose()?.unwrap_or_default();
     let mut kept = Vec::new();
     for file in &within {
@@ -92,10 +115,6 @@ pub fn run(args: Args) -> Result<()> {
         c.blobs,
         c.secs
     );
-    let dem = match dem {
-        Some(d) => Some(dem::Dem::load_dir(&d)?.cleaned()),
-        None => None,
-    };
     if let Some(d) = &dem {
         eprintln!("elevation: {} tiles, read as they're needed", d.tile_count());
     }
@@ -107,6 +126,7 @@ pub fn run(args: Args) -> Result<()> {
         "countries": sidewinder_build::countries::SOURCE,
         "elevation": match &dem {
             None => "none",
+            Some(d) if d.tile_count() == 0 => "none",
             Some(d) if d.has_glo90() => "Copernicus GLO-30 in towns and cities, GLO-90 elsewhere, lowered toward the ground (3x3 minimum, then mean)",
             Some(_) => "Copernicus GLO-30, lowered toward the ground (3x3 minimum, then mean)",
         },

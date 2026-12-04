@@ -1,14 +1,15 @@
-//! The engine's commands stay in `sidewinder`, with the flags production
-//! passes (#113, item I). The servers run the cloud's binary, which has
-//! these and the cloud's (downstream command tests
-//! lists them all); everything else is `sidewinder-tools`'. A command added,
-//! moved or removed changes this list on purpose.
+//! Engine subcommands kept in `sidewinder` and their documented flags.
+//! Adding, moving, or removing a subcommand updates this list intentionally.
 use std::process::Command;
 
-/// Each command (with its aliases' first name, as deploy/ calls it) and the
-/// flags deploy/, the guards or docs/SERVER.md pass it.
+/// Each command (with its primary name and aliases) and the core flags it exposes.
 const PRODUCTION: &[(&[&str], &[&str])] = &[
     (&["build"], &["--pbf", "--dem", "--region", "--area", "--within", "--out", "--sidewalks"]),
+    (
+        &["fetch-dem"],
+        &["--bbox", "--pbf", "--graph", "--cells", "--out", "--resolution", "--jobs", "--dry-run"],
+    ),
+    (&["extract-places"], &["--pbf", "--out", "--region", "--bbox", "--min-quality"]),
     (&["info"], &["--graph"]),
     (&["areas"], &["--graph", "--pbf", "--places"]),
     (&["hierarchy"], &["--graph", "--customize", "--order-file", "--threads"]),
@@ -38,6 +39,7 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
             "--host",
             "--port",
             "--workers",
+            "--place-list",
         ],
     ),
     (&["pin"], &["--graph", "--warm", "--once", "--no-lock"]),
@@ -59,23 +61,25 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
     (&["usage"], &["--dir", "--day"]),
 ];
 
-/// The commands `sidewinder --help` lists: production's, and nothing else.
+/// The commands `sidewinder --help` lists.
 const LISTED: &[&str] = &[
-    "clients",
-    "usage",
     "build",
-    "info",
+    "fetch-dem",
+    "extract-places",
+    "areas",
+    "hierarchy",
     "route",
-    "busy-streets",
     "serve",
     "transit",
-    "areas",
+    "info",
     "elevation-cells",
     "elevation-holes",
     "pin",
-    "hierarchy",
-    "landmarks",
+    "busy-streets",
     "route-trips",
+    "landmarks",
+    "clients",
+    "usage",
 ];
 
 fn help(bin: &str, args: &[&str]) -> String {
@@ -120,6 +124,35 @@ fn sidewinder_lists_only_production_commands() {
     assert_eq!(transit, ["build", "link", "plan"]);
 }
 
+#[test]
+fn cli_version_and_missing_dem_fail_cleanly() {
+    let bin = env!("CARGO_BIN_EXE_sidewinder");
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success(), "--version failed: {}", String::from_utf8_lossy(&ver.stderr));
+    let stdout = String::from_utf8_lossy(&ver.stdout);
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "unexpected --version output: {stdout}");
+
+    let missing_dem = Command::new(bin)
+        .args([
+            "build",
+            "--pbf",
+            "nonexistent.osm.pbf",
+            "--dem",
+            "/nonexistent-sidewinder-dem-dir",
+            "--out",
+            "/tmp/sidewinder-should-not-write.swmap",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_dem.status.success());
+    let stderr = String::from_utf8_lossy(&missing_dem.stderr);
+    assert!(
+        stderr.contains("--dem") && stderr.contains("nonexistent-sidewinder-dem-dir"),
+        "expected upfront --dem validation error, got: {stderr}"
+    );
+}
+
+#[cfg(feature = "tools")]
 #[test]
 fn tools_answer_their_help() {
     let bin = env!("CARGO_BIN_EXE_sidewinder-tools");
