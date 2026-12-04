@@ -1,0 +1,49 @@
+# Example systemd service unit for self-hosting `sidewinder serve`.
+#
+# Install:
+#   sudo install -m 0755 target/release/sidewinder /usr/local/bin/sidewinder
+#   sudo useradd --system --home /var/lib/sidewinder --shell /usr/sbin/nologin sidewinder
+#   sudo mkdir -p /var/lib/sidewinder/maps /etc/sidewinder
+#   sudo cp contrib/sidewinder.service /etc/systemd/system/sidewinder.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sidewinder
+
+[Unit]
+Description=Sidewinder Routing and Transit HTTP API
+Documentation=https://github.com/sidewindermaps/sidewinder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sidewinder
+Group=sidewinder
+StateDirectory=sidewinder
+WorkingDirectory=/var/lib/sidewinder
+EnvironmentFile=-/etc/sidewinder/sidewinder.env
+
+# Adjust --graph, --place-list, --clients, and --transit for your deployment.
+ExecStart=/usr/local/bin/sidewinder serve \
+    --graph /var/lib/sidewinder/maps/region.swmap \
+    --host 127.0.0.1 \
+    --port 8780
+
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadOnlyPaths=/var/lib/sidewinder/maps
+
+[Install]
+WantedBy=multi-user.target

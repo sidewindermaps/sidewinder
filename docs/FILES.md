@@ -1,59 +1,63 @@
 # Files
 
-What the engine reads and writes. The binary files are versioned: one built by another version is refused with a reason ("rebuild it with this version"), never misread. Their byte layouts are the code's (named below), not a promise: rebuild them with the binary that serves them.
+What the Sidewinder engine reads and writes. Binary map and sidecar files are versioned and linked by a 16-byte content `graph_id`: a file built for an older format or a different map is refused with a clear reason ("rebuild it with this version"), never silently misread. Binary byte layouts belong to the engine code named below and are not a wire-stability promise across major format cuts.
 
-## What it reads
+## Inputs
 
-| File | Read by | What it is |
+| File | Read by | Description |
 |---|---|---|
-| `*.osm.pbf` | `build`, `areas` | An OpenStreetMap extract: a region, a country, a city. [Geofabrik](https://download.geofabrik.de/) and others publish them daily; `osmium extract` cuts your own |
-| A directory of `*.tif` | `build --dem` | Copernicus DEM elevation tiles, one per 1° square: `Copernicus_DSM_COG_10_<N\|S><lat>_00_<E\|W><lon>_00_DEM.tif` (GLO-30) or `COG_30` (GLO-90), named for the square's south-west corner (`sidewinder elevation-cells` lists the ones a map needs). Read as they're needed; a square without one reads as flat |
-| GeoJSON polygons | `build --area`, `build --within` | A region's own area (which map a trip in it goes on, with several maps), and the polygons its coverage is kept to |
-| A feed ledger (JSON) and `<feed dir>/<id>/gtfs.zip` | `transit build` | The GTFS feeds for a region, each with its licence, credit, bike rules and fixes. The format, with two feeds, is [`tests/fixtures/transit/feeds.json`](../tests/fixtures/transit/feeds.json) |
-| An "areas places" file | `areas --places` | Places to count for Explore's vibrant blocks and sights worth a detour, from a places source of your own (below) |
-| A places file (GeoJSON) | `serve --place-list` | Places a route can pass with `passPlaces`, and a pass-by point's `place` ([API.md](API.md), "A places file") |
-| Share docks (JSON) | `serve --share` | A region's bike-share docks, from GBFS `station_information` |
-| `clients.json` | `serve --clients` | Hashed client keys and their plans, made and changed by `sidewinder clients` (`init`, `add`, `add-key`, `revoke`, `set-plan`) and reloaded every five seconds |
-| Walking parameters (JSON) | `serve --walk-params` | Fixed walking parameters by model, for experiments; loopback servers only |
+| `*.osm.pbf` | `build`, `areas`, `fetch-dem`, `extract-places` | OpenStreetMap extract (city, state, country, or continent). [Geofabrik](https://download.geofabrik.de/) publishes daily extracts; `osmium extract` cuts custom regions |
+| Directory of `*.tif` | `build --dem` | Copernicus DEM elevation GeoTIFFs, one per 1° square: `Copernicus_DSM_COG_10_<N\|S><lat>_00_<E\|W><lon>_00_DEM.tif` (GLO-30) or `COG_30` (GLO-90), named by south-west corner. `sidewinder fetch-dem` downloads missing tiles automatically; `sidewinder elevation-cells` lists required squares. Squares without tiles read as flat |
+| GeoJSON polygons | `build --area`, `build --within` | Region ownership polygon (controls which map serves a trip when multiple regions overlap) and coverage clip polygons |
+| GTFS `.zip` archive or feed ledger JSON | `transit build` | Single local GTFS archive (`--gtfs feed.zip`) or multi-feed ledger (`--feeds feeds.json`, `<feed_dir>/<id>/gtfs.zip`; see [`tests/fixtures/transit/feeds.json`](../tests/fixtures/transit/feeds.json)) |
+| Areas places file (`SWAREAP1`) | `areas --places` | Optional binary file supplying curated sights and independent vibrant places for `Explore` (format below) |
+| GeoJSON places file | `serve --place-list` | Places used by `passPlaces`, corner `cues`, and `ref` stops ([API.md](API.md#a-places-file-serve---place-list)). Generated from OSM via `sidewinder extract-places` or authored by hand |
+| Bike-share docks (JSON) | `serve --share` | Regional bike-share dock snapshot (from GBFS `station_information`) |
+| `clients.json` | `serve --clients` | Hashed API keys, allowed browser origins, and rate-limit plans managed by `sidewinder clients` and hot-reloaded every 5 s |
+| Walking parameters (JSON) | `serve --walk-params` | Experimental fixed walking parameter overrides (loopback servers only) |
 
-## What it writes
+## Outputs
 
-A map is `<name>.byway`; everything built for it sits beside it, named after it.
+A built map is `<name>.swmap`; every sidecar built for it sits alongside it with a matching prefix and verifies the map's 16-byte `graph_id` on load.
 
-| File | Written by | What it is |
+| File | Written by | Description |
 |---|---|---|
-| `<map>.byway` | `build` | The map: junctions, stretches, ways and their facts, the snapping index, crossings, turn restrictions, coverage, and a JSON `meta` (the build's time, source and settings; `sidewinder info` prints it) |
-| `<map>.byway.areas` | `areas` | Walks' map areas: busy corridors, parks, vibrant blocks, sights, names for unnamed paths |
-| `<map>.byway.alt` | `landmarks` | Landmark sets for long trips, a set a model, stamped with the map and its areas |
-| `<map>.byway.hier` | `hierarchy` | The junctions' order and the shortcuts over it, shared by every profile |
-| `<map>.byway.hier.<16 hex>` | `hierarchy --customize` | One profile's weights on the hierarchy, named by a hash of the profile's parameters |
-| `<map>.byway.transit` | `transit build`, `transit link` | A timetable, linked to the map (`transit link` re-links it to a newer build of the map) |
+| `<map>.swmap` | `build` | The map: junctions, stretches, way attributes, Hilbert-ordered geometry, elevation, snapping index, crossings, turn restrictions, coverage grid, and JSON `meta` (`sidewinder info` inspects it) |
+| `<map>.swmap.areas` | `areas` | Walk and Explore map areas: busy corridors, parks, vibrant blocks, sights, and inferred names for unnamed paths/crosswalks |
+| `<map>.swmap.hier` | `hierarchy` | Profile-independent junction order (nested dissection) and contraction shortcuts shared by every mode and profile |
+| `<map>.swmap.hier.<16 hex>` | `hierarchy --customize` | One profile's customized `u16` potential weights on the hierarchy, named by canonical SHA-256 hash of its parameters |
+| `<map>.swmap.transit` | `transit build`, `transit link` | Linked public transit timetable (`transit link` re-links an existing timetable to a newer map build) |
+| `<order>.order` | `hierarchy --order-file` | Optional saved junction order reused across daily OSM updates when topology drift stays within tolerance |
 
-## The sections format
+## Binary Sections Container
 
-The map and the files beside it share one layout (`crates/core/src/sections.rs`, `graph::save`): an 8-byte magic; the number of sections (u64, little-endian); a table of 32-byte entries, each a section's name (16 bytes, NUL-padded), offset and length (u64 each); then each section at a 64-byte boundary. The server memory-maps a file and reads its sections in place, as arrays of little-endian numbers, so a file is only read where a trip goes.
+The map and all its sidecars share one container layout (`crates/core/src/sections.rs`):
+
+- An 8-byte format magic + explicit header carrying a 16-byte `graph_id` digest (sidecars check their stored `graph_id` against the loaded `.swmap`)
+- A section count (`u64`, little-endian)
+- A table of 32-byte section entries: 16-byte NUL-padded ASCII name, `u64` byte offset, `u64` byte length
+- Section payloads aligned to 64-byte cache-line boundaries
+
+The server memory-maps each file read-only and casts sections in place via `bytemuck::try_cast_slice`, validating bounds and cross-section invariants on load. Unknown sections from newer compatible builds are skipped; incompatible format magics or mismatched `graph_id` values fail cleanly on load.
 
 | Magic | File |
 |---|---|
-| `BYWAYG03` | the map (format 3) |
-| `BYWAYA01` | `.areas` |
-| `BYWAYL02`, `BYWAYL03` | `.alt`: continental sets; with regional tiles |
-| `BYWAYH01` | `.hier` |
-| `BYWAYW01` | `.hier.<hash>` |
-| `BYWAYO01` | a saved junction order (`hierarchy --order-file`) |
-| `BYWAYT01` | `.transit` |
-| `SWAREAP1` | an areas places file |
+| `SWMAP004` | `<map>.swmap` (map format v4) |
+| `SWAREA04` | `<map>.swmap.areas` |
+| `SWHIER04` | `<map>.swmap.hier` |
+| `SWWGHT04` | `<map>.swmap.hier.<hash>` |
+| `SWORD004` | Saved junction order (`hierarchy --order-file`) |
+| `SWTRNS04` | `<map>.swmap.transit` |
+| `SWAREAP1` | Optional areas places input (`areas --places`) |
 
-A newer section an older binary doesn't know is skipped; a section that changes shape changes the format, and the old file is refused.
+## Areas Places File (`SWAREAP1`)
 
-## An areas places file
+Optional input read by `sidewinder areas --places` (`crates/build/src/map_areas.rs`, `PlacesAreas`), using the sections container with magic `SWAREAP1`:
 
-What `areas --places` reads (`crates/build/src/map_areas.rs`, `PlacesAreas`), in the sections format with magic `SWAREAP1`:
-
-| Section | What it holds |
+| Section | Contents |
 |---|---|
-| `meta` | JSON: `format` (1), `sights` (how many) and `lively` (how many vibrant places), and anything else you want to record |
-| `sights` | 12-byte records: longitude and latitude in degrees × 10⁷ (i32 each), how worth a detour it is × 10 (u8, 40 to 100), its kind (u8: 0 other, 1 art, 2 history, 3 nature, 4 view, 5 water, 6 odd), two bytes of padding |
-| `lively` | The vibrant places: longitude and latitude in degrees × 10⁷ (i32 each), one pair a place |
+| `meta` | JSON with `format` (`1`), `sights` count, `lively` count, and any custom provenance metadata |
+| `sights` | 12-byte records: longitude and latitude in degrees × 10⁷ (`i32` each), detour score × 10 (`u8`, 40–100), kind (`u8`: 0 other, 1 art, 2 history, 3 nature, 4 view, 5 water, 6 odd), 2 padding bytes |
+| `lively` | Vibrant place points: longitude and latitude in degrees × 10⁷ (`i32` each) |
 
-The vibrant places' section is called `lively`, an older word, so files stay readable across versions. A file that can't be read is logged and left out: the areas are then the extract's alone.
+If an `--areas --places` file is missing or unreadable, Sidewinder logs a warning and falls back to computing vibrant blocks from the OSM extract alone.

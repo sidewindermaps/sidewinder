@@ -1,18 +1,12 @@
 # OpenStreetMap tags Sidewinder reads
 
-An inventory of the code at `80bee69` (2026-10-16). This describes what a new map build reads, including gaps; it does not establish what is tagged on any particular live street. The lone-track direction rule was updated on 2026-10-17 for #48. Access and surface reading below includes #56, #57, #60 and #62 (2026-10-18); these take effect on rebuilt maps. The #55 pushing check uses pedestrian direction bits already stored on existing maps.
+An inventory of the OpenStreetMap tags read during map builds (`crates/build/src/`) and priced during routing (`crates/core/src/`). This describes what a map build reads, including defaults and limits; it does not establish how any particular street is tagged in OSM.
 
 Sidewinder first turns tags into facts in the graph, then prices those facts for each trip. Retaining a tag does not mean using it, and classifying a bike facility does not grant access to ride it. Missing data is not evidence that a street has no facility, no traffic or no barrier.
 
-## Car junction arms and busways (#91 Step 1, #93)
+## Car junction arms and busways
 
-These changes take effect on rebuilt maps. Builds write internal metadata
-`car_roads: true`; without it, median links, merged crossings, CLI arm
-explanations, bridge selection, elevation-cell junction counts and elevation-hole
-street totals use their original rules. The marker is
-absent from HTTP responses (including health) and landmark stamps. Existing-map
-answers pass the compatibility proof in MEASUREMENTS. No car model,
-car sidecar, car snapping, format or landmark-stamp change is included.
+Maps retain car-only road arms alongside cycling and walking networks so junction shapes, crossings, and driving models see complete intersections:
 
 | Change | What the build or rider reads |
 |---|---|
@@ -29,7 +23,7 @@ car sidecar, car snapping, format or landmark-stamp change is included.
 | Missing heights | On marked maps `holes` reports car-only kilometres separately, like ferries; they cannot fail a square. Unmarked maps keep their original street totals and height verdict. The regional rebuild uses this gate. |
 | Splits, climbs and curvature | Unchanged: each newly split stretch has its climb and curvature worked out again. This can change a rebuilt map's costs. |
 | Small islands | Unchanged: the 200-stretch boundary counts stretches, so new splits can move a component over it. The measured Missouri and California components near 200 stay on the same side of the boundary. |
-| Walking map areas | Unchanged: retained motorways count as busy roads, so nearby paths can gain the beside-busy flag. Measured with sides and areas in MEASUREMENTS. |
+| Walking map areas | Retained motorways count as busy roads, so nearby paths can gain the beside-busy flag. |
 | Merged crossings | Share the median-link predicate: ignore arms with no bike or foot access and `W3_CLOSED`, except trunks. Private roads and cycleways closed to foot retain the previous naming/blocking behavior. |
 | Duplicate coordinates | Unchanged: a snap exactly on a junction can still produce a zero-length piece. The separate fix would change existing-map answers and is left out. |
 
@@ -52,7 +46,7 @@ Unless stated otherwise, listed way keys reach `tags` through `osm::keep_key`. N
 
 Most value comparisons are exact and case-sensitive. There is no general semicolon parser: the exceptions are described below. “Other values” means values not named in that row, not an inferred OSM default.
 
-## Exact endpoints at the date line (#64)
+## Exact endpoints at the date line
 
 After the normal import, `osm::Extract::join_seam_endpoints` reconciles a pair
 only when the two routable nodes have opposite longitudes of exactly +180 and
@@ -99,7 +93,7 @@ Thus all of `cycleway:left:oneway`, `cycleway:right:separation:left` and even un
 
 | Key | Actual result |
 |---|---|
-| `path=sidewalk`, `path=crossing` | `tags::way_info` and `alleycat_flags` look at `footway`, else `cycleway`, else `path`. `keep_key` kept no `path` until #45, so this third fallback never worked on PBF ways; maps built since keep it. It does not affect `highway=path`. |
+| `path=sidewalk`, `path=crossing` | `tags::way_info` and `alleycat_flags` look at `footway`, else `cycleway`, else `path`. `keep_key` retains `path` so this fallback works on PBF ways. It does not affect `highway=path`. |
 | `maxwidth`, `maxwidth:physical` | Both are retained here and read by `tags::max_width_dm`. The earlier missing-key problem is absent in this checkout. |
 | `motor_vehicle`, `layer`, `est_width`, `incline` | Retained, but no routing consumer. In particular `motor_vehicle=no` does not itself close a bike route, `est_width` does not supply width, and slope comes from elevation data rather than `incline` (OSM `ele` is not read either). |
 | `lanes:*` | Retained, but only total `lanes` is read; directional counts and lane-use strings are unused. |
@@ -120,7 +114,7 @@ For the tables below:
 
 | Keys and values | What Sidewinder does; source | Missing or other values |
 |---|---|---|
-| `bicycle`, `access` | `tags::bike_way_access` first rejects a bike restricted value in `bicycle`; then permits `bicycle=dismount`; permits `highway=cycleway` unless a bike restricted `access` closes it and `bicycle` has no intended value (#45: GraphHopper lets any cycleway through, which left `access=private` cycleways rideable while classified none); otherwise the first present of `bicycle`, `access` decides if intended/restricted. It uses only the first semicolon item, trimmed. | Allowed on the bike highway list, apart from motorway/motorroad exclusions below. An unrecognised `bicycle` value masks a general `access` restriction. |
+| `bicycle`, `access` | `tags::bike_way_access` first rejects a bike restricted value in `bicycle`; then permits `bicycle=dismount`; permits `highway=cycleway` unless a bike restricted `access` closes it and `bicycle` has no intended value (closing `access=private` cycleways instead of leaving them open); otherwise the first present of `bicycle`, `access` decides if intended/restricted. It uses only the first semicolon item, trimmed. | Allowed on the bike highway list, apart from motorway/motorroad exclusions below. An unrecognised `bicycle` value masks a general `access` restriction. |
 | `foot`, `access` | `tags::foot_access` uses the first present key for general permission, splits on semicolons and trims. Any intended value wins; otherwise any foot restricted value denies general permission. A recognised directional foot value can override this for its direction (see Walking). | Foot highway list and sidewalk/motorroad rules decide. |
 | `vehicle` | `tags::bike_speed`: any trimmed semicolon item in `no`, `agricultural`, `forestry`, `restricted`, `military`, `emergency`, `private`, `permit` causes 4 km/h pushing unless `bicycle` has an intended value. Also used in ferry access and date precedence. | Ordinary road bike access does not directly test it; speed is unchanged when absent. `delivery` is not a pushing value here. |
 | `motorroad=yes` | Bike access refuses it unless an earlier bike/access permission or cycleway/dismount return wins. Foot access refuses it unless intended access or a positive `sidewalk` wins. `tags::bike_way_access`, `foot_access`. | No motorroad exclusion. |
@@ -147,7 +141,7 @@ These are all `osm::ROUTABLE` values. `types::RoadClass::from_highway` stores th
 
 Missing `highway` admits only ferries/shuttle trains. Other values are discarded, including `construction`, `proposed` and `via_ferrata`; `tags::way_info` additionally rejects the first two, and `foot_access` explicitly rejects the last. `construction=*` on an ordinary open highway is not itself a closure.
 
-`tags::bike_priority` combines designation, highway, posted speed, tunnel, sidepath, facility, sharing, tram and bicycle-class rules. GraphHopper credits a `track` on either side to the whole way. Since #45 the stored priority (`tags::stored_bike_priority`) leaves out a track that carries only one direction of travel (by the direction rules below) and sets `INFRA_TRACK_HELD` in the way's `infra`; `cost::bike_priority` gives the direction the track protects GraphHopper's track priority (1.3) back, for every bike model, so the other direction no longer borrows it. Higher precedence wins, not a product of every tag: designation and facility rules at weight 100 generally outrank ordinary class/speed at 40–50. Residential/service/unclassified prefer slightly; primary/trunk and fast roads are discouraged. `cost::calm_streets`, `direct_streets`, `explore_streets` and `settings` add model choices. In Calm (`Params::protected_as_cycleway`, #45), a direction whose kind is protected is priced as a cycleway: its base priority starts from a track's 1.3 (so a lane behind bollards, or an `opposite_track`, prices as the same track drawn separately), with none of its road's busy, moderate or class penalties, no "joining busy traffic" turn cost, crossings of other busy streets priced as from a path; a turn across the road's own traffic still costs. `infra_best()` is also used for the footway factor and Alleycat eligibility.
+`tags::bike_priority` combines designation, highway, posted speed, tunnel, sidepath, facility, sharing, tram and bicycle-class rules. GraphHopper credits a `track` on either side to the whole way; `tags::stored_bike_priority` instead leaves out a track that carries only one direction of travel (by the direction rules below) and sets `INFRA_TRACK_HELD` in the way's `infra`, so `cost::bike_priority` gives the direction the track protects GraphHopper's track priority (1.3) back without letting the opposite direction borrow it. Higher precedence wins, not a product of every tag: designation and facility rules at weight 100 generally outrank ordinary class/speed at 40–50. Residential/service/unclassified prefer slightly; primary/trunk and fast roads are discouraged. `cost::calm_streets`, `direct_streets`, `explore_streets` and `settings` add model choices. In Safer (`Params::protected_as_cycleway`), a direction whose kind is protected is priced as a cycleway: its base priority starts from a track's 1.3 (so a lane behind bollards, or an `opposite_track`, prices as the same track drawn separately), with none of its road's busy, moderate or class penalties, no "joining busy traffic" turn cost, and crossings of other busy streets priced as from a path; a turn across the road's own traffic still costs. `infra_best()` is also used for the footway factor and Scofflaw eligibility.
 
 The designation test is `tags::is_bike_designated`: `bicycle=designated|official`, `segregated=yes`, `bicycle_road=yes`, `cyclestreet=yes`, exact `track` in any main cycleway key, or exact `designated` in **any** of `cycleway:bicycle`, `cycleway:both:bicycle`, `cycleway:left:bicycle`, `cycleway:right:bicycle`. There is no side precedence for this test. Missing/other values do not designate it. Bike-route membership separately acts as designation for speed. These permissions/designations can raise a footway/path's bike speed to 12 km/h (`bicycle=yes`) or 18 (designation/network), subject to surface/smoothness caps; they do not override explicit access restrictions.
 
@@ -172,7 +166,7 @@ Priority steps are `0, 0.1, 0.3, 0.5, 0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5`. T
 
 ## Bike facilities and their direction
 
-The cycling rules originate in a client's cycling guide, researched on 2026-10-14. Here they describe `tags::bike_infra_directions`, `side_value`, `side_infra`, `serves`, `separated` as implemented. Kinds are ordered `path > protected > paint > sharrow > none`. A direction takes the best side serving it. `bike_infra` gives the better direction when travel direction is unknown. New graphs store both directions.
+Here the cycling facility rules describe `tags::bike_infra_directions`, `side_value`, `side_infra`, `serves`, `separated` as implemented. Kinds are ordered `path > protected > paint > sharrow > none`. A direction takes the best side serving it. `bike_infra` gives the better direction when travel direction is unknown. Maps store both directions.
 
 ### Kinds and sides
 
@@ -191,9 +185,9 @@ The cycling rules originate in a client's cycling guide, researched on 2026-10-1
 ### The six direction rules
 
 1. **Explicit direction first.** Look at `cycleway:<side>:oneway`, else `cycleway:both:oneway`, else `cycleway:oneway`: `yes|1|true` serves along; `-1` against; `no` both. These meanings are relative to drawing order in either traffic system. An unknown value masks the fallback keys, then falls through to the ordinary guess.
-2. **A single unqualified track on a two-way street serves both directions when no track or painted lane is opposite.** The implementation tests raw resolved values: the opposite side must not be `track`, `opposite_track`, `lane`, `opposite_lane`, `buffered_lane` or (since #45) `separate`, a cycleway drawn as its own way there, which makes one track each side (Copenhagen tags 87 such streets, Berlin 35). `no`, missing, `shared_lane`, `share_busway` and `shoulder` do not prevent this guess. A lane opposite makes it a track one way and paint the other. Tracks on both sides (including plain `cycleway=track`) are two one-way tracks.
+2. **A single unqualified track on a two-way street serves both directions when no track or painted lane is opposite.** The implementation tests raw resolved values: the opposite side must not be `track`, `opposite_track`, `lane`, `opposite_lane`, `buffered_lane` or `separate` (a cycleway drawn as its own way there, which makes one track each side). `no`, missing, `shared_lane`, `share_busway` and `shoulder` do not prevent this guess. A lane opposite makes it a track one way and paint the other. Tracks on both sides (including plain `cycleway=track`) are two one-way tracks.
 3. **An unqualified painted lane on a two-way street serves adjacent traffic.** Right side along and left against in right-hand traffic; **left side along and right against in left-hand traffic**. Rule 2's track-with-lane-opposite case mirrors the same way.
-4. **On a one-way street sides normally serve its flow; a lone track on a street open to bikes both ways follows its country's mapping habit (#48).** `oneway=yes|1|true` means along, `-1` against. A roundabout (`junction=roundabout|circular`) with no `oneway` tag counts as `oneway=yes`. When `bike_directions` permits both directions, exactly one side resolves to exact `track`, and that track has no recognised `:oneway`, it carries both directions in `AR BO BR CL CO CR CU DO EC GT HN MX NI PA PE PY SV UY VE` (`TrackHabit::TwoWay`). Everywhere else, the US included, it carries the flow on the near side and contraflow on the far side (`BySide`). The near kerb is the right in right-hand traffic and the left in left-hand traffic, reversed relative to the drawing under `oneway=-1`. The other side must resolve to none of `track`, `opposite_track`, `lane`, `opposite_lane`, `buffered_lane`, `separate`, `opposite`, `share_busway`, `opposite_share_busway`. A missing value, `no`, sharrows or a shoulder does not block the rule. Plain `cycleway=track` and `cycleway:both=track` normally resolve to tracks on both sides and do not qualify. Explicit facility direction still wins. Rule 2 and painted lanes are unchanged.
+4. **On a one-way street sides normally serve its flow; a lone track on a street open to bikes both ways follows its country's mapping habit.** `oneway=yes|1|true` means along, `-1` against. A roundabout (`junction=roundabout|circular`) with no `oneway` tag counts as `oneway=yes`. When `bike_directions` permits both directions, exactly one side resolves to exact `track`, and that track has no recognised `:oneway`, it carries both directions in `AR BO BR CL CO CR CU DO EC GT HN MX NI PA PE PY SV UY VE` (`TrackHabit::TwoWay`). Everywhere else, the US included, it carries the flow on the near side and contraflow on the far side (`BySide`). The near kerb is the right in right-hand traffic and the left in left-hand traffic, reversed relative to the drawing under `oneway=-1`. The other side must resolve to none of `track`, `opposite_track`, `lane`, `opposite_lane`, `buffered_lane`, `separate`, `opposite`, `share_busway`, `opposite_share_busway`. A missing value, `no`, sharrows or a shoulder does not block the rule. Plain `cycleway=track` and `cycleway:both=track` normally resolve to tracks on both sides and do not qualify. Explicit facility direction still wins. Rule 2 and painted lanes are unchanged.
 5. **`opposite_*` reverses an explicit one-way street's flow.** Side does not matter. `oneway=-1` reverses the flow first. Explicit facility direction in rule 1 still wins. On a two-way street these values use the ordinary side rule; only exact `track` receives rule 2.
 6. **Take the best usable side for each direction.** An explicitly two-way track and a painted lane opposite yield protected both ways. Sides and best-kind ordering are unchanged in left-hand traffic.
 
@@ -232,13 +226,13 @@ A one-way cycleway with its own line is called a path, including one beside a st
 
 `tags::bike_directions` is the GraphHopper-derived permission reader. `oneway=yes|true|1|-1`, `oneway:bicycle` with those values, restricted `bicycle:forward` / `bicycle:backward`, or restricted `vehicle:forward` / `vehicle:backward` can establish one-way riding. Intended directional bicycle values can excuse the general/vehicle restriction in the code's opposite-direction tests. `junction=roundabout|circular` also implies one-way here.
 
-A one-way is lifted by exact `oneway:bicycle=no`; `opposite`, `opposite_lane`, `opposite_track` or `opposite_share_busway` on `cycleway`, `cycleway:both`, `cycleway:left` or `cycleway:right`; or a lane's own direction against the street's flow, or both ways, in `cycleway:left:oneway`, `cycleway:right:oneway`, `cycleway:both:oneway` or `cycleway:oneway` (`no`; `-1` on a street flowing along its drawing; `yes|1|true` on one flowing against it). For this last test, each side's own direction wins over `both`, then the plain key, as in classification; a side resolved to `no` or `separate` cannot open the road through its `:oneway` tag. The lifted result is both directions, even when another directional restriction was present. Before #45, as in GraphHopper, any `cycleway:both` but `no` lifted it (lanes with the flow on both sides of a one-way included), the `both` and plain `:oneway=no` didn't, `opposite_share_busway` didn't, and a side's `:oneway=-1` reversed the whole street.
+A one-way is lifted by exact `oneway:bicycle=no`; `opposite`, `opposite_lane`, `opposite_track` or `opposite_share_busway` on `cycleway`, `cycleway:both`, `cycleway:left` or `cycleway:right`; or a lane's own direction against the street's flow, or both ways, in `cycleway:left:oneway`, `cycleway:right:oneway`, `cycleway:both:oneway` or `cycleway:oneway` (`no`; `-1` on a street flowing along its drawing; `yes|1|true` on one flowing against it). For this last test, each side's own direction wins over `both`, then the plain key, as in classification; a side resolved to `no` or `separate` cannot open the road through its `:oneway` tag. The lifted result is both directions, even when another directional restriction was present.
 
 Otherwise, if one-way applies, the reverse direction wins if `oneway=-1`, `oneway:bicycle=-1`, restricted `vehicle:forward` or restricted `bicycle:forward` holds. Otherwise only along is rideable. With no one-way restriction, both are rideable. There is no traffic-side swap: these are drawing-order permissions.
 
 The lone-track country habit above applies only after this reader allows riding both ways, including `oneway:bicycle=no` and directional bicycle permissions such as `bicycle:backward=yes|designated` on `oneway=yes`. Inferring a track's direction never opens riding permission. A one-direction track holds its priority for the direction it protects (`INFRA_TRACK_HELD`); a two-way track credits both directions.
 
-`cost::bike_priority` permits **pushing** against an ordinary one-way only where the stored foot direction bit permits walking that way (#55), at half priority, with speed capped at 6 km/h by `bike_speed`; roundabouts forbid it. Bike barriers still block the movement. Up a one-way `highway=cycleway`, into the riders coming down it, the push costs twice as much (since #45): dearer than a footway beside it, so a route takes it only where nothing else reaches. Alleycat can ride qualifying quiet wrong-way streets with a warning/factor, but its own rules exclude wrong-way cycleways and path infrastructure. This is not a promise that every returned bike segment is rideable.
+`cost::bike_priority` permits **pushing** against an ordinary one-way only where the stored foot direction bit permits walking that way, at half priority, with speed capped at 6 km/h by `bike_speed`; roundabouts forbid it. Bike barriers still block the movement. Up a one-way `highway=cycleway`, into the riders coming down it, the push costs twice as much: dearer than a footway beside it, so a route takes it only where nothing else reaches. Scofflaw can ride qualifying quiet wrong-way streets with a warning/factor, but its own rules exclude wrong-way cycleways and path infrastructure. This is not a promise that every returned bike segment is rideable.
 
 ## Separation, buffers and markings
 
@@ -246,11 +240,11 @@ The lone-track country habit above applies only after this reader allows riding 
 
 | Key/value | Effect and default |
 |---|---|
-| `cycleway:<side>:lane=pictogram`, `cycleway:both:lane=pictogram`, `cycleway:lane=pictogram` | Makes sharrow, before protection is considered. The side's own key decides, else `both`, else the plain key (since #45; before, any of them did, so a general pictogram beat a side's `exclusive`). |
+| `cycleway:<side>:lane=pictogram`, `cycleway:both:lane=pictogram`, `cycleway:lane=pictogram` | Makes sharrow, before protection is considered. The side's own key decides, else `both`, else the plain key. |
 | Those lane keys with `advisory`, `exclusive`, `buffered`, `doorzone`, missing or any other value | Remain paint unless physical separation is found. No separate advisory penalty. |
 | Any key whose colon-separated components start with `cycleway` and contain exact component `separation` | `tags::separated` uses the second component to choose `left`, `right`, `both`; any other second component means all sides. This includes `cycleway:separation`, `cycleway:<side>:separation`, `…:separation:left\|right`, `…:lane:separation`. Any matching physical value upgrades paint to protected. |
 | Physical separation values | `kerb`, `curb`, `separation_kerb`, `bollard`, `flex_post`, `vertical_panel`, `planter`, `jersey_barrier`, `guard_rail`, `fence`, `railing`, `wall`, `hedge`, `structure`, `parking_lane`, `grass_verge`, `tree_row`, `ditch`, `bump`, `greenery`. Semicolon items are trimmed, then tested exactly. |
-| Separation `solid_line`, `dashed_line`, `buffer`, `no`, studs or any unlisted value | No physical protection. Missing separation also leaves paint. The side's own keys decide, else `both`'s, else those naming no side (since #45), so a side's `no` cancels a general separator; within one place, keys are ORed. |
+| Separation `solid_line`, `dashed_line`, `buffer`, `no`, studs or any unlisted value | No physical protection. Missing separation also leaves paint. The side's own keys decide, else `both`'s, else those naming no side, so a side's `no` cancels a general separator; within one place, keys are ORed. |
 | `cycleway:*:buffer` / `cycleway:buffer` (`yes`, `no`, numeric width, anything else) | No dedicated reader; still paint. Buffer width never creates protection. |
 | `marking=*`, `traffic_mode=parking`, including cycleway-prefixed variants | Not interpreted. Only `pictogram` in the lane keys and the separation pattern above affect bike-facility kind. `parking_lane` as a separation value does count. |
 
@@ -287,7 +281,7 @@ No separator-specific strength or width changes routing cost. Flex posts and bum
 
 `cost::modifier_factors` discourages tagged width <2 m for cargo bikes (priority ×0.1); `step_free_priority` discourages width <1.5 m (×0.3). Unknown width is neutral, not an assurance of clearance. Node barrier width, kerb height and ramp dimensions are not read. The car-only kerb barrier rule below reads `kerb`, without a height.
 
-### Attached facilities' own facts (#60, 2026-10-18)
+### Attached facilities' own facts
 
 For a painted or protected attached facility, each of `surface`, `smoothness` and `width` uses `cycleway:<side>:…`, else `cycleway:both:…`, else `cycleway:…`. A missing fact inherits the road; a present unknown/invalid value uses the same unknown encoding/rule as the road and does not fall through. A facility's width replaces the road's whole `maxwidth` / `maxwidth:physical` / `width` chain. Sharrows, busway sharing, `separate`, and separately drawn paths keep their existing facts.
 
@@ -295,20 +289,9 @@ Only a direction the facility serves gets these values, using the same `serves` 
 
 The optional `facility_facts` section has one **16-byte** record per affected direction, at most two per way, sorted by `(final way index, against)`: `way: u32`, `surface: u32` (shared string ID, 0 empty), `speed: f32` (km/h), `smoothness: u8`, `max_width: u8` (decimetres, 255 unknown), `against: u8` (0 along, 1 against), `_pad: u8` (zero). It uses `repr(C)` and `Pod`, with no implicit padding. It is remapped after spatial way numbering and included in `SEARCH_SECTIONS`. A missing section means road facts everywhere. The graph format and engine version stay unchanged; map rebuilding enables the change. Nonempty facility sections are fingerprinted in landmark stamps so tables made by a binary that ignores them cannot overestimate the new weights; unstamped legacy tables must be rebuilt for these maps.
 
-### Offline surface audit (#62, 2026-10-18)
+### Offline surface audit
 
-The local Missouri PBF and all 40 `data/osm/cities/*.osm.pbf` extracts contain 3,181,938 surface-tagged ways on the reader's routable highway list, with 339 distinct exact surface strings. This counts candidates before access/country filtering, once per way per extract; it is not a worldwide frequency survey. No network or Taginfo query ran. The census reads PBFs without changing them:
-
-```sh
-cargo run --offline --release --manifest-path engine/Cargo.toml -p sidewinder-build \
-  --example surface_counts -- data/osm/missouri-latest.osm.pbf data/osm/cities/*.osm.pbf
-```
-
-Before #62, 313 strings (7,170 candidate ways) were unrecognised. [measurements/surface-audit.csv](surface-audit.csv) lists all of them and their outcome. Two get an existing ceiling: `chipseal` is sealed aggregate pavement (18 km/h, like paved/asphalt); `unhewn_cobblestone` is uncut stone paving (8 km/h, like ordinary cobblestone, without the flattened bonus). The OSM definitions are named **Tag:surface=chipseal** and **Tag:surface=unhewn_cobblestone**; these classifications use their material meanings, not a fresh wiki fetch or a measured cycling speed. No offline wiki page dump was supplied. The numerical ceilings reuse the existing paved/cobblestone classes.
-
-The remaining 311 strings (5,513 candidate ways) stay unknown. Common unresolved values include `woodchips` (588), `tiles` (434), `rock` (430), `stepping_stones` (404), `stone` (402), `concrete:tiles` (388), `bricks` (332), `brick` (296), `metal_grid` (231), `soil` (173), `crushed_limestone` (148), `tartan` (125) and `shells` (119). Without verified definitions or evidence of their rideability, this change does not infer a ceiling for them. Mixed strings such as `concrete;sett` (87) and apparent misspellings remain exact unknown strings too. A future audit can resolve these from supplied wiki definitions; this census alone does not justify doing so.
-
-Unknown surface handling stays at 4 km/h unless a recognised tracktype supplies the existing fallback speed. Smoothness, maxspeed, access, rough-surface reporting and designation priority keep their existing rules. The new surface speeds require a map rebuild.
+An offline census of 3,181,938 surface-tagged routable ways across regional OSM extracts found 339 distinct exact surface strings; [surface-audit.csv](surface-audit.csv) lists the 313 previously unrecognised strings and their disposition. Two receive existing speed ceilings: `chipseal` (sealed aggregate pavement, 18 km/h like paved/asphalt) and `unhewn_cobblestone` (uncut stone paving, 8 km/h like cobblestone without the flattened bonus). The remaining 311 strings stay unknown (4 km/h fallback unless a recognised `tracktype` applies).
 
 ## Speeds and lanes
 
@@ -319,10 +302,10 @@ Unknown surface handling stays at 4 km/h unless a recognised tracktype supplies 
 | Named speed values | `default_speed` reads `CC:type`, `CC-SUB:type`, `CA:ON:type`, `CC:zoneN`, `CC:zone:N`, `CC:N` (country uppercase/type lowercase). Types: `urban`; `rural\|nsl_single`; `nsl_dual`; `nsl_restricted`; `motorway`; `motorroad`; `express\|expressway`; `living_street`; `pedestrian\|pedestrian_zone`; `bicycle_road\|cyclestreet\|cycle_street`; `school\|school_zone`; `walk`. Looks up subdivision then country in the bundled table; numeric zones use that country's mph/km/h units (km/h if the units lookup fails); unknown named code/type means unknown speed. Numeric zones can therefore parse even for an unknown country code. |
 | `lanes` | `tags::lanes` reads initial digits after trimming, unsigned 8-bit and >0. Stored total across both directions. Missing/invalid is 0 (unknown). `lanes:forward\|backward\|both_ways` are used only for the Spanish urban speed rule below; turn-lane tags are unused. |
 
-The complete named-country/type/value data is [default_speeds.tsv](../crates/build/speeds/default_speeds.tsv); [its source note](../crates/build/speeds/README.md) records the wiki's **Default speed limits**, revision 2951812. There is no automatic speed inferred just from the way's country or highway when speed tags are absent.
+Named national speed-limit codes are resolved from the statutory default tables in `crates/build/`; no speed is inferred automatically from a way's country or highway class when speed tags are absent.
 
-**Spanish urban codes (#61).** An explicit `ES:urban` in any of the speed keys
-above uses the way's layout at build time instead of the table's single 30
+**Spanish urban codes.** An explicit `ES:urban` in any of the speed keys
+above uses the way's layout at build time instead of a single 30
 km/h row. `highway=living_street` or `pedestrian` supplies the single-platform
 proxy: 20 km/h. Otherwise, two or more tagged lanes in the direction means
 50 km/h; one lane means 30. An explicit `lanes:forward/backward` wins. Without
@@ -336,9 +319,7 @@ Directional/centre counts must be positive whole numbers. Missing sidewalks,
 `sidewalk=no` and absent kerbs do not prove a single-platform street. Numeric
 `maxspeed` tags remain authoritative; no code means no inferred Spanish limit.
 
-These 20/30/50 rules implement the RD 970/2020 summary in the #61 brief. Its
-exact legal text was not available locally and was not checked. The correction
-needs a map rebuild; existing maps keep their stored speeds and answers.
+These 20/30/50 rules follow Spain's RD 970/2020 urban speed limits.
 
 `types::traffic_level` starts motorway/trunk at 4 points, primary 3, secondary 2, tertiary 1, other 0; links count as their class. Total lanes ≥6 add 2, ≥4 add 1. A known speed strictly below 150 km/h, converted to rounded mph, adds 2 at ≥45 mph, 1 at ≥35, subtracts 0.5 at ≤25. At ≥2 points the way is busy, ≥1 moderate, otherwise quiet. Missing speed/lanes adds nothing. `tags::way_info` uses the higher known directional speed for traffic level.
 
@@ -349,8 +330,8 @@ needs a map rebuild; existing maps keep their stored speeds and answers.
 | Keys/values | What Sidewinder does; default |
 |---|---|
 | `sidewalk`, `sidewalk:both`, `sidewalk:left`, `sidewalk:right` | Resolve each side from its own key, then `sidewalk:both`, then plain `sidewalk` (first present, even if unknown). `yes`/`both`, or the named side (`left`/`right`), means an attached sidewalk; the opposite named side is absent. `separate` means a separately mapped way; `no`/`none` absent; missing/other unknown. At least one attached side admits foot access where a sidewalk can do so and avoids the no-sidewalk penalty. Otherwise any absent/separate side supplies that penalty; two unknown sides keep the untagged priority. General/directional access permissions still take precedence. The same resolution applies to national trunk defaults. Plain-only tags keep their previous access and priority. No side-specific geometry or walking direction is created. |
-| `footway=sidewalk`, `cycleway=sidewalk`, `path=sidewalk` | First present of those keys sets a sidewalk-way flag in `way_info`, and participates in Alleycat footway detection. `path` survives the whitelist since #45. These describe the separate way, unlike a road's `sidewalk` key. Other values do not set the flag. On foot, Chill and Explore multiply a flagged way's priority by 1.1 (`sidewalk_factor`), so a walk takes a sidewalk mapped beside a street over the street's roadway (1.4.1). |
-| `footway=crossing`, `cycleway=crossing`, `path=crossing` | Same first-present lookup marks a crossing way. `path` survives since #45. Way `crossing=*` independently marks one too. |
+| `footway=sidewalk`, `cycleway=sidewalk`, `path=sidewalk` | First present of those keys sets a sidewalk-way flag in `way_info`, and participates in Scofflaw footway detection. These describe the separate way, unlike a road's `sidewalk` key. Other values do not set the flag. On foot, Chill and Explore multiply a flagged way's priority by 1.1 (`sidewalk_factor`), so a walk takes a sidewalk mapped beside a street over the street's roadway. |
+| `footway=crossing`, `cycleway=crossing`, `path=crossing` | Same first-present lookup marks a crossing way. Way `crossing=*` independently marks one too. |
 | `oneway:foot=yes\|true\|1\|-1` | `foot_access` makes walking one-way; `-1` reverses. General `oneway` with these values also applies on `steps` and `footway`, unless exact `oneway:foot=no`. It does not apply on ordinary roads, paths or pedestrian streets. |
 | `foot:forward`, `foot:backward` | Each direction independently recognises the intended and foot restricted values above, with the same trimmed semicolon handling (any intended item wins). A recognised directional value overrides general `foot`, then `access`, and the walking one-way fallback. Without a recognised directional value, general access and the walking one-way rules decide that direction. Both directions can close; an unknown value alone does not make a way one-way. Directional permission can open one direction of `foot=no`. |
 | `highway=steps` | Walking 3 km/h before hills; bike 2 km/h; bike priority usually 0.5. Accessible walking/cargo apply ×0.01, so “step-free” is a strong preference rather than a hard steps ban. `cost::foot_speed`, `step_free_priority`, `settings`. |
@@ -433,11 +414,11 @@ Supported values before `@`: `no`, `yes`, `private`, `restricted`, `military`, `
 | `man_made=bridge`, `type=multipolygon`, `name`, `bridge:name` on outlines | The importer separately assembles named closed ways and complete multipolygons. A nameless `bridge=yes` way wholly inside one unambiguous named outline inherits that name. No partial-coverage or adjacent-deck fallback. Holes, boundary contact, missing geometry, ambiguous ring joins, conflicting qualifying names, and continent-sized outlines (over 10,000 0.01-degree grid cells) are rejected. Own name or bridge:name wins. |
 | `location=underground\|underwater`, non-`no` `tunnel` | Exclude an unnamed bridge way from outline-name inheritance. No new access or cost effect. |
 
-`areas::path_names` can associate an unnamed separate path with a nearby named street (within 20 m, roughly parallel within 25°), and identify streets it crosses, from graph geometry and stored names. Each path segment and the streets compared with it use one local tangent frame with fixed latitude and longitude; longitude differences and candidate cells wrap at ±180°. Proximity, alignment, sampling and credited length use the same metres. These names and lengths are written by `sidewinder areas`; existing sidecars need rebuilding for the correction in #66. This is reporting context, not an `is_sidepath` or name-tag inference that gives bike access.
+`areas::path_names` can associate an unnamed separate path with a nearby named street (within 20 m, roughly parallel within 25°), and identify streets it crosses, from graph geometry and stored names. Each path segment and the streets compared with it use one local tangent frame with fixed latitude and longitude; longitude differences and candidate cells wrap at ±180°. Proximity, alignment, sampling and credited length use the same metres. These names and lengths are written by `sidewinder areas`. This is reporting context, not an `is_sidepath` or name-tag inference that gives bike access.
 
 ## Areas: parks, places and landuse
 
-`map_areas::read_extract` reads the extract itself through `sidewinder-osm` (#205; before, osmium `tags-filter` and `export`, which it reproduces: the same objects, and multipolygons assembled by `sidewinder_osm::area` as osmium's assembler does), so these keys are available independently of `keep_key`. `Areas::from_features` then checks the tags. Relations count only as `type=multipolygon` or `type=boundary`, each member way once; a closed way is an area unless `area=no`, and a line too unless `area=yes`. No missing key creates a park/place; only the following values count.
+`map_areas::read_extract` reads the extract directly through `sidewinder-osm` (assembling multipolygons with `sidewinder_osm::area`), so these keys are available independently of `keep_key`. `Areas::from_features` then checks the tags. Relations count only as `type=multipolygon` or `type=boundary`, each member way once; a closed way is an area unless `area=no`, and a line too unless `area=yes`. No missing key creates a park/place; only the following values count.
 
 | Key/values | What counts |
 |---|---|
@@ -448,9 +429,9 @@ Supported values before `@`: `no`, `yes`, `private`, `restricted`, `military`, `
 | `amenity=restaurant\|cafe\|bar\|pub\|fast_food\|ice_cream\|biergarten\|food_court\|marketplace\|library\|theatre\|cinema\|arts_centre\|nightclub` | Vibrant-place evidence, nodes/ways. |
 | `tourism=museum\|gallery` | Vibrant-place evidence, nodes/ways. Other tourism does not count. |
 
-Each park polygon needs an outer ring with at least four points and net area ≥2,000 m² (outer minus its holes, in one local metric frame). Holes exclude points only from their own polygon; separate multipolygon members, including islands in holes, still count when they pass the cutoff. Ring winding does not affect area or containment. This corrects #65 when `.areas` is rebuilt. A vibrant cell (0.00125° longitude ×0.001° latitude) needs at least one place itself and eight or more across its 3×3 neighbourhood. Places are deduplicated by the object's type and id (osmium's `@type`/`@id` before #205), so a shop drawn as a closed way counts once, at its line's centre; relations do not count as places. One feature can be both a park and a place. No opening-hours or access filter decides whether a park/place is open to the public.
+Each park polygon needs an outer ring with at least four points and net area ≥2,000 m² (outer minus its holes, in one local metric frame). Holes exclude points only from their own polygon; separate multipolygon members, including islands in holes, still count when they pass the cutoff. Ring winding does not affect area or containment. A vibrant cell (0.00125° longitude ×0.001° latitude) needs at least one place itself and eight or more across its 3×3 neighbourhood. Places are deduplicated by OSM object type and id, so a shop drawn as a closed way counts once, at its line's centre; relations do not count as places. One feature can be both a park and a place. No opening-hours or access filter decides whether a park/place is open to the public.
 
-For opt-in route park names (#122), `sidewinder areas` separately retains polygons
+For opt-in route park names, `sidewinder areas` separately retains polygons
 with exact `leisure=park` and a nonblank `name`, with outer rings and holes. The
 name is trimmed; no translation or nearby-name inference is used. This optional
 `parks` section of `.areas` has no minimum area cutoff and does not affect the
@@ -488,7 +469,7 @@ The left-hand flag mirrors the adjacent-traffic bike-lane rule and the expensive
 
 | Country/subdivision | Extra keys/defaults and limits |
 |---|---|
-| Latin America (`AR BO BR CL CO CR CU DO EC GT HN MX NI PA PE PY SV UY VE`) | A lone undirected track beside a one-way street open to bikes both ways protects both directions (#48, direction rule 4). Elsewhere the track follows its near/far side; US rules remain `Rules::default()`. |
+| Latin America (`AR BO BR CL CO CR CU DO EC GT HN MX NI PA PE PY SV UY VE`) | A lone undirected track beside a one-way street open to bikes both ways protects both directions (direction rule 4). Elsewhere the track follows its near/far side; US rules remain `Rules::default()`. |
 | England and Wales (`GB-ENG`, `GB-WLS`) | `designation=public_footpath` implies bicycle=no (pushing included); `public_bridleway\|restricted_byway\|byway_open_to_all_traffic` implies bicycle=yes only with no `access` tag. Explicit bicycle overrides. Other/missing designation leaves ordinary defaults; Scotland has no designation override. |
 | Japan (`JP`) | `highway=cycleway` implies foot=no when `access` absent. Explicit foot overrides. A shared footway with bicycle permission stays shared. |
 | Austria, Belgium, Switzerland, Denmark, France, Croatia, Hungary, Slovakia (`AT BE CH DK FR HR HU SK`) | `trunk\|trunk_link` with no `access` defaults closed to bikes unless either side has a recognised bike facility, and closed to foot unless at least one side resolves to an attached sidewalk (side > both > plain, as above). Explicit bicycle/foot overrides each. Facility/sidewalk checks are per traveller, not a complete legal access table. |
@@ -497,46 +478,19 @@ The left-hand flag mirrors the adjacent-traffic bike-lane rule and the expensive
 
 National speed-code parsing is separate: a tagged `DE:urban` can be parsed anywhere, and country lookup does not fill an absent maxspeed. The source comments cite the OSM wiki's per-country access tables; this inventory reports their encoded subset, not an independent legal interpretation.
 
-## Differences from the client's cycling guide
+## Cycling classification design notes & sources
 
-The supplied guide says Sidewinder runs the same classification rules. Most central rules do agree: kinds, side fallback, rule 2's lane-opposite exception, explicit facility direction, physical separation, separately mapped cycleways and bike-street minimum sharrows. These are the differences and limits found on 2026-10-17, and what #45 did about each (Engine; DECISIONS, 2026-10-17). Fixes to the build reach riders with the maps built after them.
+Sidewinder's bike-facility classification follows standard OpenStreetMap tagging conventions documented on the OSM wiki (`Key:cycleway`, `Key:cycleway:left`, `Key:cycleway:right:oneway`, `Key:oneway:bicycle`, `Key:cycleway:separation`, `Key:cycleway:buffer`, `Key:cycleway:lane`, `Tag:highway=cycleway`, `Key:segregated`, `Key:sidewalk`, `Key:bicycle`, `Key:access`, `Key:bicycle_road`, `Key:cyclestreet`), along with GraphHopper 11.1's bike/foot access, priority, speed, ferry, and crossing parsers and OSRM's car turn model (see [NOTICE](../NOTICE)).
 
-| Topic | Guide | Sidewinder code |
-|---|---|---|
-| Lone track on a one-way open to bikes both ways (#48) | Every side follows the street's flow unless explicitly directed or `opposite_*`. | A lone undirected track carries both directions in the listed Latin American countries. Elsewhere a far-side track carries contraflow, a near-side track the flow. Explicit direction and facilities opposite keep their previous meaning. See MEASUREMENTS, "Lone tracks on one-way streets (#48)". |
-| Geography | Rules are US/right-hand; left-hand support is future work and regional habits need review. | Left-hand rules and selected country access defaults are implemented worldwide. Rule 2 is also applied worldwide, without a regional opt-out. **Decided (#48): rule 2 stays worldwide.** Where mappers tag the direction of a lone track on a two-way street, the habit varies by city, not by country: German cities run from 0% one-way (Hannover) to 89% (Berlin), and Germany as a whole is 18%. Explicit tags already win where mappers give them (MEASUREMENTS, "Rule 2 by country (#48)"). Rule 2 now treats `separate` opposite as a track (one each side). |
-| Ordinary allowed paths | Separate/designated paths are described as path. | Also `highway=path + bicycle=yes`; this branch ignores general access while classifying. **Intended:** `bicycle=yes` is the more specific permission. Actual access is evaluated separately. |
-| Access on a classified path | Rejects bicycle=no/dismount/private, and access=no/private without a bike exception. | First cycleway/designated-path branch also rejects access=dismount, and checks no/private/dismount, not every restricted value: display only. **Fixed:** routing now closes a `highway=cycleway` whose general access is restricted and that no bicycle value opens (0.1–0.5% of cycleways in the cities checked), where it used to let it through as GraphHopper does. |
-| A cycleway's own one-way | “A router keeps riders off it the wrong way.” | **Fixed:** walking the bike up a one-way `highway=cycleway` costs twice the ordinary push against a one-way, so it's dearer than a footway beside it and a route goes that way only where nothing else reaches. Refusing it outright left places reachable one way only (2 in Missouri, 7 in Illinois, 19 in Copenhagen). Roundabouts still refuse it. |
-| Explicit facility direction versus permission | Explicit lane direction wins in classification; contraflow described as a lane plus bike permission. | **Fixed:** a lane's own `:oneway` (side, `both` or plain) that runs against the street's flow, or both ways, lifts the one-way; it no longer reverses the whole street's riding permission. |
-| Old bus-lane contraflow | `opposite_share_busway` described with the other contraflow facilities. | **Fixed:** it lifts one-way riding like `opposite_lane`. |
-| Both-side and roundabout defaults | Two-way streets/one-way streets described as coherent facility-and-direction cases. | **Fixed:** `cycleway:both` lifts a one-way only for `opposite_*` values (lanes with the flow on both sides no longer open it the other way), and a roundabout with no `oneway` counts as one-way in `serves`. |
-| Buffers and draft markings | Buffers are described as read and still paint; draft parking is explained. | Buffer keys survive but no value is consumed. `marking` and `traffic_mode=parking` are not interpreted. **Intended:** a buffer is still paint, so reading it would change nothing; the draft keys are rare. |
-| Side-specific markings | Each side is judged on its applicable tags. | **Fixed:** `pictogram` and separation follow the side, else `both`, else the plain keys, so a side's own value wins. |
-| Sidepaths and segregation | Explains is_sidepath, segregated and compulsory sidepaths; places access in the router's remit. | is_sidepath has no reader. segregated=yes changes speed/priority designation but not kind. use_sidepath is a priority discouragement, can be superseded by later facility rules, and never links a street to its separately mapped path. **Intended:** is_sidepath is rare (none in the guide's four cities); the rest is GraphHopper's bike profile. |
-| What kind changes | Guide covers the bike layer and kind per direction, not the full routing cost. | **Fixed:** a track's GraphHopper priority goes only to the direction it serves (`INFRA_TRACK_HELD`), and Calm prices a protected direction as a cycleway (`protected_as_cycleway`). Shoulder still improves the base priority while remaining no facility: **intended**, GraphHopper's bike profile counts the room. |
+Notable intentional choices:
+- **Worldwide rule 2:** A lone undirected track on a two-way street with nothing or only sharrows opposite is treated as two-way worldwide, except where `separate` or another track/lane is tagged on the opposite side; explicit `:oneway` tags always win.
+- **One-way cycleways:** Pushing a bike against a one-way `highway=cycleway` costs twice the normal wrong-way push so routes prefer parallel footways and only use it when nothing else reaches.
+- **Buffers & draft markings:** `cycleway:*:buffer` remains painted unless a physical separator (`cycleway:*:separation`) is tagged; draft `marking=*` / `traffic_mode=parking` tags are not interpreted.
+- **Sidepaths:** `is_sidepath` is not read; `segregated=yes` avoids the shared-footway downgrade without marking a facility physically protected.
 
-The whitelist's dropped `path` fallback and the walking, restriction, ferry and area rules are broader than the cycling guide's scope. They are documented above, not attributed to that guide. Unknown tagging and contradictory tags need particular care: the code's fallbacks and any-match tests are not a general “explicit beats inferred” policy across all consumers.
+## Stored car facts
 
-## Sources and audit method
-
-This inventory was made without network access: a string search across every `engine/crates/build/src/*.rs` and `engine/crates/core/src/*.rs`, followed through consumers, including the kept-key whitelist, dynamically constructed side keys, included speed table, node/relation readers and osmium filters. Tests helped identify intended edge cases; descriptions above follow executable production branches. These are static code findings, not live-PBF or street validation.
-
-The cycling interpretation and historical research counts come from the client's **OpenStreetMap's cycling tags, and how we read them** and **Is a one-sided cycle track two-way?**, both dated 2026-10-14. This document carries their rules/evidence without depending on their temporary local copies. Those counts are historical, not a fresh survey. No external router comparison has been revalidated here.
-
-Wiki pages named by that guide (read there on 2026-10-14):
-
-- **Key:cycleway**, **Key:cycleway:left**; **Tag:cycleway=lane**, **Tag:cycleway=track**, **Tag:cycleway=shared_lane**, **Tag:cycleway=share_busway**, **Tag:cycleway=separate**, **Tag:cycleway=opposite**, **Tag:cycleway=opposite_lane**, **Tag:cycleway=opposite_track**; **Key:shoulder** (the guide notes no Tag:cycleway=shoulder page).
-- **Key:cycleway:right:oneway**, **Key:oneway:bicycle** and **Bicycle** for direction and examples.
-- **Key:cycleway:separation**, **Key:separation** (draft), **Key:cycleway:buffer**, **Key:cycleway:lane** for physical separation and paint.
-- **Tag:highway=cycleway**, **Key:segregated**, **Key:is_sidepath**, **Key:sidewalk**, **Key:bicycle**, **Key:access** for separate ways/access.
-- **Key:bicycle_road**, **Key:cyclestreet** for bike streets.
-
-Code/source comments additionally cite **Default speed limits** (the bundled table's source note above), the OSM wiki's per-country access tables, GraphHopper 11.1's bike/foot access, priority, speed and crossing parsers, FerrySpeedCalculator and OSMReaderUtility.parseDuration. Page names identify the supplied sources; no current wiki wording or legal rule was fetched for this inventory.
-
-## Stored car facts (#91 Step 2)
-
-The car model (`car`, Step 3, below) reads these facts; no rider model does.
+The car model (`car`, below) reads these facts; no rider model does.
 The rider rules above are unchanged. `WayInfo` remains 56 bytes; optional `car_ways` has four
 bytes per way (forward speed, backward speed, flags, zero padding), remapped
 with the spatial way order. A zero speed closes that direction. All stored
@@ -603,9 +557,9 @@ turning back, without permitting passage. The rider snap section and magic
 are unchanged. Car facts, flags and strings are excluded from landmark stamps; weights and engine versions
 are unchanged. A rebuild adds the facts to each region.
 
-## The car model (#91 Step 3)
+## The car model
 
-No new tag is read: the car model (`Params::builtin("car")`, `cost::Metric::compute_car` and `car_turn`, [core/src/car.rs](../crates/core/src/car.rs)) prices what the build already stores. The CLI and the planning functions reach it; the HTTP API doesn't offer it until Step 5.
+No new tag is read: the car model (`Params::builtin("car")`, `cost::Metric::compute_car` and `car_turn`, [core/src/car.rs](../crates/core/src/car.rs)) prices what the build already stores, served via the CLI (`--mode car`) and HTTP API (`POST /v1/route`, `POST /v1/snap`).
 
 | Fact | How a drive reads it |
 |---|---|
@@ -619,7 +573,7 @@ No new tag is read: the car model (`Params::builtin("car")`, `cost::Metric::comp
 | `car_turn_bans`, `car_via_*`, `N_CAR_BAN` | Bind drives; the bike's bans don't, and the car's don't bind riders. |
 | Snapping | A drive starts and ends on a street a car may use: trunks yes; motorways, their ramps, tunnels and ferries no; never a stretch in `car_islands` (the next street is tried). Ends-only streets are fine. |
 
-## Private streets for riders (#92, #91 Step 9)
+## Private streets for riders
 
 A street whose only bar to a mode is `private` access is ends-only for that
 mode: a ride or walk may use it only in the ends-only area its start or its

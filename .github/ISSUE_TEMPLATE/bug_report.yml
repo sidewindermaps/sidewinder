@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a routing bug, crash, panic, or API/CLI defect
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use **GitHub Private Vulnerability Reporting** instead (see `SECURITY.md`).
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact CLI command or `/v1/*` JSON request payload and coordinates (or synthetic OSM tags) that trigger the issue.
+      placeholder: |
+        sidewinder route --graph region.swmap --mode bike --profile safer --from -90.2432,38.6036 --to -90.2600,38.6080
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sidewinder version / commit
+      description: Output of `sidewinder --version` or `git rev-parse --short HEAD`
+      placeholder: "sidewinder 2.1.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Rust version
+      placeholder: "Ubuntu 24.04 x86_64 / macOS 15 arm64, rustc 1.88"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output or API response
+      render: text

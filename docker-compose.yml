@@ -1,0 +1,47 @@
+services:
+  # Builds a runnable demo map from the bundled Tower Grove fixture on first start.
+  # Swap ./tests/fixtures/tower-grove.osm.pbf for your own Geofabrik .osm.pbf in ./data.
+  sidewinder-build:
+    build: .
+    volumes:
+      - sidewinder-data:/data
+      - ./tests/fixtures/tower-grove.osm.pbf:/input/region.osm.pbf:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ ! -f /data/region.swmap ]; then
+          sidewinder build --pbf /input/region.osm.pbf --region demo --out /data/region.swmap
+          sidewinder areas --graph /data/region.swmap --pbf /input/region.osm.pbf
+          sidewinder hierarchy --graph /data/region.swmap --customize safer,direct,explore,walk-direct,car
+          sidewinder extract-places --pbf /input/region.osm.pbf --region demo --out /data/places.geojson
+        fi
+
+  sidewinder:
+    build: .
+    depends_on:
+      sidewinder-build:
+        condition: service_completed_successfully
+    ports:
+      - "8780:8780"
+    volumes:
+      - sidewinder-data:/data:ro
+    environment:
+      # Pass SIDEWINDER_API_KEYS from your shell or mount --clients /data/clients.json
+      # to require Bearer authentication (see docs/API.md).
+      # SIDEWINDER_API_KEYS: ${SIDEWINDER_API_KEYS:-}
+      RUST_BACKTRACE: "1"
+    command:
+      - serve
+      - --graph
+      - /data/region.swmap
+      - --place-list
+      - /data/places.geojson
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8780"
+    restart: unless-stopped
+
+volumes:
+  sidewinder-data:

@@ -1,0 +1,1030 @@
+openapi: 3.1.0
+info:
+  title: Sidewinder Routing & Transit API
+  version: 2.1.0
+  description: |
+    HTTP API (`/v1`) served by `sidewinder serve` for bike, walk, public transit,
+    bike-share, and car routing on OpenStreetMap.
+
+    - All coordinates are `[longitude, latitude]` (WGS 84, GeoJSON order).
+    - Distances are metres, durations are seconds, elevations are metres.
+    - Request bodies are validated strictly: unknown fields return `400 bad_request`.
+    - When API keys are configured (`SIDEWINDER_API_KEYS` or `--clients`), send
+      `Authorization: Bearer <key>` on every endpoint except `GET /v1/health`.
+servers:
+  - url: http://127.0.0.1:8780
+    description: Local `sidewinder serve` instance
+security:
+  - {}
+  - bearerAuth: []
+
+tags:
+  - name: Routing
+    description: Street routing, snapping, loops, sketches, annotations, matrices, and isochrones
+  - name: Transit
+    description: GTFS public transit planning, station departure boards, and multimodal journeys
+  - name: System
+    description: Health, coverage, and custom-profile pre-warming
+
+paths:
+  /v1/health:
+    get:
+      tags: [System]
+      summary: Server health, version, modes, and loaded maps
+      description: |
+        Returns liveness, engine version, supported modes/profiles/preferences,
+        and loaded regional maps. Omits per-cell `coverage.rows` by default for
+        compact probes; pass `?coverage=1` to include full 0.1° coverage grids.
+      security: []
+      parameters:
+        - name: coverage
+          in: query
+          required: false
+          description: Set to `1` or `true` to include 0.1° run-length `coverage.rows`.
+          schema:
+            type: string
+            enum: ["0", "1", "false", "true"]
+      responses:
+        "200":
+          description: Server health summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "401":
+          $ref: "#/components/responses/Problem"
+
+  /v1/route:
+    post:
+      tags: [Routing]
+      summary: Plan a bike, walk, or car route between waypoints
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RouteRequest"
+      responses:
+        "200":
+          description: Computed route with geometry, steps, infra, and crossings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteResponse"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "401":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/Problem"
+
+  /v1/snap:
+    post:
+      tags: [Routing]
+      summary: Snap a coordinate to the nearest usable street or path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SnapRequest"
+      responses:
+        "200":
+          description: Snapped point on the street network
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SnapResponse"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/loop:
+    post:
+      tags: [Routing]
+      summary: Generate a round-trip bike or walk loop from a starting point
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoopRequest"
+      responses:
+        "200":
+          description: Closed loop route
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteResponse"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/sketch:
+    post:
+      tags: [Routing]
+      summary: Fit a hand-drawn polyline to streets and paths
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SketchRequest"
+      responses:
+        "200":
+          description: Fitted route plus `sketch` offset metrics
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RouteResponse"
+                  - type: object
+                    properties:
+                      sketch:
+                        type: object
+                        required: [meanOffset, maxOffset]
+                        properties:
+                          meanOffset: { type: number, description: Distance-weighted mean offset in metres }
+                          maxOffset: { type: number, description: Maximum sampled offset in metres }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/annotate:
+    post:
+      tags: [Routing]
+      summary: Annotate an existing polyline with road classes, bike infra, and crossings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AnnotateRequest"
+      responses:
+        "200":
+          description: Matched annotations for the input line
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matched, classes, infra, crossings, attribution, meta]
+                properties:
+                  matched: { type: number, minimum: 0, maximum: 1 }
+                  classes: { type: array, items: { type: array } }
+                  infra: { type: array, items: { type: array } }
+                  crossings: { type: array, items: { $ref: "#/components/schemas/Crossing" } }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/detours:
+    post:
+      tags: [Routing]
+      summary: Compute extra distance and duration to visit each candidate stop along a trip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DetoursRequest"
+      responses:
+        "200":
+          description: Base trip summary plus per-stop extra cost
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [base, stops, profile, attribution, meta]
+                properties:
+                  base:
+                    type: object
+                    required: [distance, duration]
+                    properties:
+                      distance: { type: number }
+                      duration: { type: number }
+                  stops:
+                    type: array
+                    items:
+                      type: ["object", "null"]
+                      properties:
+                        extraDistance: { type: number }
+                        extraDuration: { type: number }
+                  avoid: { $ref: "#/components/schemas/AvoidResponse" }
+                  profile: { $ref: "#/components/schemas/ProfileEcho" }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/matrix:
+    post:
+      tags: [Routing]
+      summary: One-to-many travel time and distance matrix (up to 200 targets)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MatrixRequest"
+      responses:
+        "200":
+          description: Per-destination travel times and distances (null if unreachable within `maxDuration`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results, profile, attribution, meta]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: ["object", "null"]
+                      properties:
+                        duration: { type: number }
+                        distance: { type: number }
+                  profile: { $ref: "#/components/schemas/ProfileEcho" }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/isochrone:
+    post:
+      tags: [Routing]
+      summary: Compute reachable time bands as GeoJSON MultiPolygons
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IsochroneRequest"
+      responses:
+        "200":
+          description: Nested reachable area bands
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bands, complete, profile, attribution, meta]
+                properties:
+                  bands:
+                    type: array
+                    items:
+                      type: object
+                      required: [duration, area]
+                      properties:
+                        duration: { type: number }
+                        area: { $ref: "#/components/schemas/GeoJsonMultiPolygon" }
+                  complete: { type: boolean }
+                  profile: { $ref: "#/components/schemas/ProfileEcho" }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/profiles/prepare:
+    post:
+      tags: [System]
+      summary: Request background CCH weight customization for a custom profile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StreetChoice"
+      responses:
+        "202":
+          description: Profile identifier and current estimate readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, estimate]
+                properties:
+                  id: { type: string }
+                  estimate:
+                    type: string
+                    enum: [own, preparing, shared, none]
+        "400":
+          $ref: "#/components/responses/Problem"
+
+  /v1/transit:
+    post:
+      tags: [Transit]
+      summary: Plan public transit journeys with walk or bike street access/egress
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransitRequest"
+      responses:
+        "200":
+          description: Transit itinerary options
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransitResponse"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/transit/board:
+    get:
+      tags: [Transit]
+      summary: Upcoming departures for transit lines near a coordinate
+      parameters:
+        - name: at
+          in: query
+          required: true
+          description: Coordinate as `lng,lat`
+          schema:
+            type: string
+            example: "-90.2351,38.6295"
+        - name: time
+          in: query
+          required: false
+          description: ISO 8601 timestamp with timezone offset (defaults to now)
+          schema:
+            type: string
+            format: date-time
+        - name: radius
+          in: query
+          required: false
+          description: Search radius in metres (0 < radius <= 300, default 150)
+          schema:
+            type: number
+            exclusiveMinimum: 0
+            maximum: 300
+            default: 150
+      responses:
+        "200":
+          description: Nearby station board and next departures
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, lines, attribution, meta]
+                properties:
+                  name: { type: string }
+                  lines:
+                    type: array
+                    items:
+                      type: object
+                      required: [kind, name, short, toward, departures]
+                      properties:
+                        kind: { type: string, enum: [train, bus, ferry] }
+                        name: { type: string }
+                        short: { type: string }
+                        toward: { type: string }
+                        color: { type: ["string", "null"] }
+                        textColor: { type: ["string", "null"] }
+                        departures: { type: array, items: { type: string, format: date-time } }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /v1/transit/sources:
+    get:
+      tags: [Transit]
+      summary: Loaded transit feeds, validity windows, and attributions per region
+      responses:
+        "200":
+          description: Loaded transit feeds by region
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [regions, meta]
+                properties:
+                  regions:
+                    type: array
+                    items:
+                      type: object
+                      required: [region, builtAt, validUntil, feeds]
+                      properties:
+                        region: { type: string }
+                        builtAt: { type: string, format: date-time }
+                        validUntil: { type: string, format: date }
+                        feeds:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              id: { type: string }
+                              name: { type: string }
+                              credit: { type: string }
+                              licence: { type: string }
+                              validFrom: { type: string }
+                              validTo: { type: string }
+                              updatedAt: { type: string }
+                              notice: { type: string }
+                              url: { type: string }
+                  meta: { $ref: "#/components/schemas/Meta" }
+
+  /v1/transit/last-departure:
+    post:
+      tags: [Transit]
+      summary: Determine the last scheduled transit departure for a service day
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, to, serviceDay]
+              additionalProperties: false
+              properties:
+                from: { $ref: "#/components/schemas/LngLat" }
+                to: { $ref: "#/components/schemas/LngLat" }
+                serviceDay: { type: string, format: date, example: "2026-11-03" }
+      responses:
+        "200":
+          description: Last-departure assessment (`lastDeparture`, `throughNight`, `noService`, or `unknown`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, serviceDay, attribution, meta]
+                properties:
+                  status: { type: string, enum: [lastDeparture, throughNight, noService, unknown] }
+                  serviceDay: { type: string, format: date }
+                  timezone: { type: string }
+                  departure: { type: string, format: date-time }
+                  arrival: { type: string, format: date-time }
+                  reason: { type: string }
+                  searched: { type: object }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+  /v1/journey:
+    post:
+      tags: [Transit]
+      summary: Plan multimodal bike-share or bike-share + transit journeys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JourneyRequest"
+      responses:
+        "200":
+          description: Multimodal journey options
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [options, profiles, attribution, meta]
+                properties:
+                  options: { type: array, items: { $ref: "#/components/schemas/TransitOption" } }
+                  profiles:
+                    type: object
+                    properties:
+                      walk: { $ref: "#/components/schemas/ProfileEcho" }
+                      bike: { $ref: "#/components/schemas/ProfileEcho" }
+                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  meta: { $ref: "#/components/schemas/Meta" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Static key from `SIDEWINDER_API_KEYS` or hashed key from `clients.json`.
+
+  responses:
+    Problem:
+      description: Structured error response
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    RateLimited:
+      description: Plan rate, concurrency, daily, or monthly limit exceeded
+      headers:
+        Retry-After:
+          description: Seconds until the client may retry
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+
+  schemas:
+    LngLat:
+      type: array
+      minItems: 2
+      maxItems: 3
+      items:
+        type: number
+      example: [-90.2432, 38.6036]
+
+    Problem:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - bad_request
+            - too_far
+            - unauthorized
+            - origin_not_allowed
+            - not_in_plan
+            - plan_limit
+            - not_found
+            - method_not_allowed
+            - timeout
+            - too_large
+            - off_map
+            - not_near
+            - no_route
+            - disconnected_maps
+            - search_exhausted
+            - no_transit
+            - no_share
+            - unknown_ref
+            - no_trip_end
+            - rate_limited
+            - monthly_limit
+            - busy
+            - internal
+        message: { type: string }
+        feature: { type: string }
+        limit: { type: string }
+        max: { type: integer }
+
+    StreetChoice:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [bike, walk, car]
+          default: bike
+        profile:
+          type: string
+          description: Built-in profile for the mode (e.g. `safer`, `direct`, `explore`, `scofflaw`, `chill`, `fastest`, `no-highways`, `fewer-turns`, or `blank`).
+        preferences:
+          type: ["object", "null"]
+          additionalProperties:
+            type: number
+            minimum: 0.2
+            maximum: 5.0
+        modifiers:
+          type: ["object", "null"]
+          additionalProperties: false
+          properties:
+            newRider: { type: boolean }
+            cargo: { type: boolean }
+            stepFree: { type: boolean }
+
+    AvoidEntry:
+      type: object
+      required: [id, point]
+      additionalProperties: false
+      properties:
+        id: { type: string, minLength: 1, maxLength: 64 }
+        point: { $ref: "#/components/schemas/LngLat" }
+        radius: { type: number, minimum: 1, maximum: 50, default: 15 }
+        penalty: { type: number, minimum: 0, maximum: 3600, default: 120 }
+        mode: { type: string, enum: [bike, walk, car] }
+
+    AvoidResponse:
+      type: object
+      required: [matched]
+      properties:
+        matched: { type: array, items: { type: string } }
+        used: { type: array, items: { type: string } }
+
+    PlaceFilter:
+      type: object
+      additionalProperties: false
+      properties:
+        tags: { type: array, maxItems: 64, items: { type: string, minLength: 1, maxLength: 100 } }
+        excludeTags: { type: array, maxItems: 64, items: { type: string, minLength: 1, maxLength: 100 } }
+        minQuality: { type: number, minimum: 0, maximum: 10 }
+        minProminence: { type: number, minimum: 0 }
+        minSightseeing: { type: number, minimum: 0, maximum: 10 }
+        minOffbeat: { type: number, minimum: 0, maximum: 10 }
+
+    PassPlaces:
+      type: object
+      additionalProperties: false
+      properties:
+        filter: { $ref: "#/components/schemas/PlaceFilter" }
+        exclude: { type: array, items: { type: string } }
+        only: { type: array, minItems: 1, maxItems: 100, items: { type: string } }
+        max: { type: integer, minimum: 1, maximum: 5 }
+        within: { type: number, minimum: 10, maximum: 250 }
+        corridor: { type: number, minimum: 50, maximum: 2000 }
+        maxExtraDuration: { type: number, minimum: 0, maximum: 3600 }
+        maxExtraShare: { type: number, minimum: 0, maximum: 1 }
+        busyGuard: { type: boolean, default: true }
+
+    Waypoint:
+      oneOf:
+        - $ref: "#/components/schemas/LngLat"
+        - type: object
+          required: [point]
+          additionalProperties: false
+          properties:
+            point: { $ref: "#/components/schemas/LngLat" }
+            pass: { type: boolean, default: false }
+            within: { type: number, minimum: 10, maximum: 500 }
+            maxExtraDuration: { type: number, minimum: 0, maximum: 3600 }
+            id: { type: string, maxLength: 64 }
+            place: { type: string, minLength: 1, maxLength: 128 }
+        - type: object
+          required: [ref]
+          additionalProperties: false
+          properties:
+            ref: { type: string, minLength: 1, maxLength: 128 }
+            pass: { type: boolean, const: false }
+
+    RouteRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [waypoints]
+          properties:
+            waypoints:
+              type: array
+              minItems: 2
+              maxItems: 30
+              items: { $ref: "#/components/schemas/Waypoint" }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+            passPlaces: { $ref: "#/components/schemas/PassPlaces" }
+            cues:
+              type: array
+              items: { type: string, enum: [ordinal, landmark] }
+            parkNames: { type: boolean, default: false }
+            rampCrossings: { type: boolean, default: false }
+
+    SnapRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [point, maxDistance]
+          properties:
+            point: { $ref: "#/components/schemas/LngLat" }
+            maxDistance: { type: number, exclusiveMinimum: 0, maximum: 50 }
+            kind: { type: string, enum: [any, street, path] }
+            sides: { type: boolean }
+
+    SnapResponse:
+      type: object
+      required: [point, distance, street, roadClass, attribution, meta]
+      properties:
+        point: { $ref: "#/components/schemas/LngLat" }
+        distance: { type: number }
+        street: { type: string }
+        roadClass: { type: string }
+        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        meta: { $ref: "#/components/schemas/Meta" }
+
+    LoopRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [from]
+          properties:
+            from: { $ref: "#/components/schemas/LngLat" }
+            distance: { type: number, description: Target loop distance in metres (mutually exclusive with `duration`) }
+            duration: { type: number, description: Target loop duration in seconds (mutually exclusive with `distance`) }
+            seed: { type: integer, default: 0 }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+            passPlaces: { $ref: "#/components/schemas/PassPlaces" }
+            cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
+
+    SketchRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [line]
+          properties:
+            line:
+              type: array
+              minItems: 2
+              maxItems: 2000
+              items: { $ref: "#/components/schemas/LngLat" }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+            cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
+
+    AnnotateRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [line]
+          properties:
+            line:
+              type: array
+              minItems: 2
+              maxItems: 10000
+              items: { $ref: "#/components/schemas/LngLat" }
+            sides: { type: boolean }
+
+    DetoursRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [from, to, stops]
+          properties:
+            from: { $ref: "#/components/schemas/LngLat" }
+            to: { $ref: "#/components/schemas/LngLat" }
+            stops:
+              type: array
+              minItems: 1
+              maxItems: 64
+              items: { $ref: "#/components/schemas/LngLat" }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    MatrixRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [from, to]
+          properties:
+            from: { $ref: "#/components/schemas/LngLat" }
+            to:
+              type: array
+              minItems: 1
+              maxItems: 200
+              items: { $ref: "#/components/schemas/LngLat" }
+            maxDuration: { type: number, minimum: 1, maximum: 3600, default: 1800 }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    IsochroneRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [from]
+          properties:
+            from: { $ref: "#/components/schemas/LngLat" }
+            bands:
+              type: array
+              minItems: 1
+              maxItems: 3
+              items: { type: number, exclusiveMinimum: 0, maximum: 3600 }
+              default: [600, 1200, 1800]
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    TransitRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [from, to]
+          properties:
+            from: { $ref: "#/components/schemas/LngLat" }
+            to: { $ref: "#/components/schemas/LngLat" }
+            departAt: { type: string, format: date-time }
+            arriveBy: { type: string, format: date-time }
+            speed: { type: number, exclusiveMinimum: 0 }
+            take:
+              type: array
+              items: { type: string, enum: [train, bus] }
+            options: { type: integer, minimum: 1, maximum: 5, default: 3 }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    JourneyRequest:
+      type: object
+      required: [from, to, modes]
+      additionalProperties: false
+      properties:
+        from: { $ref: "#/components/schemas/LngLat" }
+        to: { $ref: "#/components/schemas/LngLat" }
+        modes:
+          type: array
+          minItems: 1
+          maxItems: 2
+          items: { type: string, enum: [share, transit] }
+        walk:
+          type: object
+          properties:
+            profile: { type: string }
+            preferences: { type: ["object", "null"] }
+        bike:
+          type: object
+          properties:
+            profile: { type: string }
+            preferences: { type: ["object", "null"] }
+        modifiers:
+          type: ["object", "null"]
+          properties:
+            newRider: { type: boolean }
+            cargo: { type: boolean }
+            stepFree: { type: boolean }
+        departAt: { type: string, format: date-time }
+        arriveBy: { type: string, format: date-time }
+        speed: { type: number }
+        bikeSpeed: { type: number }
+        shareBike: { type: string, enum: [classic, electric], default: classic }
+        take: { type: array, items: { type: string, enum: [train, bus] } }
+        docks:
+          type: object
+          properties:
+            empty: { type: array, maxItems: 500, items: { type: string } }
+            full: { type: array, maxItems: 500, items: { type: string } }
+        options: { type: integer, minimum: 1, maximum: 5, default: 3 }
+        sides: { type: boolean }
+        avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    GeoJsonLineString:
+      type: object
+      required: [type, coordinates]
+      properties:
+        type: { type: string, const: LineString }
+        coordinates: { type: array, items: { $ref: "#/components/schemas/LngLat" } }
+
+    GeoJsonMultiPolygon:
+      type: object
+      required: [type, coordinates]
+      properties:
+        type: { type: string, const: MultiPolygon }
+        coordinates: { type: array }
+
+    Crossing:
+      type: object
+      required: [index, coord, street, light, kind, class]
+      properties:
+        index: { type: integer }
+        coord: { $ref: "#/components/schemas/LngLat" }
+        street: { type: string }
+        light: { type: boolean }
+        kind: { type: string, enum: [cross, left, right] }
+        class: { type: string }
+        lanes: { type: ["integer", "null"] }
+        maxspeed: { type: ["integer", "null"] }
+        stop: { type: string, enum: [all, approach] }
+
+    Step:
+      type: object
+      required: [distance, duration, street, roadClass, maneuver, text, interval]
+      properties:
+        distance: { type: number }
+        duration: { type: integer }
+        street: { type: string }
+        roadClass: { type: string }
+        maneuver: { type: string }
+        text: { type: string }
+        interval:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { type: integer }
+        exit: { type: [integer, string] }
+        ref: { type: string }
+        destination: { type: string }
+        ordinal: { type: object }
+        landmark: { type: object }
+
+    ProfileEcho:
+      type: object
+      required: [start, id, estimate, preferences]
+      properties:
+        start: { type: string }
+        id: { type: string }
+        estimate: { type: string, enum: [own, shared, preparing, none] }
+        preferences: { type: object, additionalProperties: { type: number } }
+
+    Attribution:
+      type: object
+      required: [source, credit, licence]
+      properties:
+        source: { type: string }
+        credit: { type: string }
+        licence: { type: string }
+        url: { type: string, format: uri }
+        licenceUrl: { type: string, format: uri }
+        notice: { type: string }
+        updatedAt: { type: string }
+        feed: { type: string }
+
+    Meta:
+      type: object
+      required: [engine, version, maps]
+      properties:
+        engine: { type: string, const: sidewinder }
+        version: { type: string, example: "2.1.0" }
+        ms: { type: number }
+        work: { type: integer }
+        detourCapSkipped: { type: boolean }
+        maps:
+          type: array
+          items:
+            type: object
+            required: [region, builtAt]
+            properties:
+              region: { type: string }
+              builtAt: { type: string, format: date-time }
+              osmAsOf: { type: ["string", "null"], format: date-time }
+        places: { type: array, items: { type: object } }
+
+    RouteResponse:
+      type: object
+      required: [distance, duration, ascent, descent, geometry, steps, classes, infra, crossings, profile, attribution, meta]
+      properties:
+        distance: { type: number }
+        duration: { type: number }
+        ascent: { type: number }
+        descent: { type: number }
+        geometry: { $ref: "#/components/schemas/GeoJsonLineString" }
+        steps: { type: array, items: { $ref: "#/components/schemas/Step" } }
+        classes: { type: array, items: { type: array } }
+        infra: { type: array, items: { type: array } }
+        crossings: { type: array, items: { $ref: "#/components/schemas/Crossing" } }
+        liberties: { type: array, items: { type: object } }
+        passes: { type: array, items: { type: object } }
+        passPlaces: { type: object }
+        refs: { type: array, items: { type: object } }
+        avoid: { $ref: "#/components/schemas/AvoidResponse" }
+        profile: { $ref: "#/components/schemas/ProfileEcho" }
+        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        meta: { $ref: "#/components/schemas/Meta" }
+
+    TransitOption:
+      type: object
+      required: [leaveAt, arriveAt, duration, distance, rides, legs]
+      properties:
+        leaveAt: { type: string, format: date-time }
+        arriveAt: { type: string, format: date-time }
+        duration: { type: integer }
+        distance: { type: number }
+        rides: { type: integer }
+        legs: { type: array, items: { type: object } }
+
+    TransitResponse:
+      type: object
+      required: [options, profile, attribution, meta]
+      properties:
+        options: { type: array, items: { $ref: "#/components/schemas/TransitOption" } }
+        profile: { $ref: "#/components/schemas/ProfileEcho" }
+        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        meta: { $ref: "#/components/schemas/Meta" }
+
+    HealthResponse:
+      type: object
+      required: [ok, engine, version, modes, maps]
+      properties:
+        ok: { type: boolean }
+        engine: { type: string, const: sidewinder }
+        version: { type: string, example: "2.1.0" }
+        modes: { type: object }
+        maps:
+          type: array
+          items:
+            type: object
+            required: [region, builtAt, coverage]
+            properties:
+              region: { type: string }
+              builtAt: { type: string, format: date-time }
+              osmAsOf: { type: ["string", "null"], format: date-time }
+              carRoads: { type: boolean }
+              coverage:
+                type: object
+                required: [bbox, cell]
+                properties:
+                  bbox: { type: array, minItems: 4, maxItems: 4, items: { type: number } }
+                  cell: { type: number }
+                  rows: { type: array, items: { type: array, minItems: 3, maxItems: 3, items: { type: integer } } }
+              transit: { type: object }
+        share: { type: array, items: { type: object } }

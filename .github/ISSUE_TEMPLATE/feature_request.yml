@@ -1,0 +1,27 @@
+name: Feature Request
+description: Propose a new routing capability, CLI feature, or API addition
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please open an issue to align on scope and design before opening a large feature PR (see `CONTRIBUTING.md`).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem are you trying to solve for riders, walkers, transit users, or self-hosters?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Sketch the CLI flags, HTTP API fields, OSM tags, or library changes you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Are there simpler workarounds or trade-offs to consider?
