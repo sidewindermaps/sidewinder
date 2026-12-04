@@ -1,0 +1,6 @@
+route_id,agency_id,route_short_name,route_long_name,route_type,route_color,route_text_color
+B10,SM,10,East Park Avenue,3,2E7D32,FFFFFF
+B20,SM,20,South Crosstown,3,E65100,FFFFFF
+B30,SM,30,North Crosstown,3,6A1B9A,FFFFFF
+B40,SM,40,West Boulevard,3,00695C,FFFFFF
+R1,SM,Blue,Blue Rail Line,2,1A5FB4,FFFFFF

@@ -1,5 +1,6 @@
-//! The feed ledger (`feeds.json`): each feed's address,
-//! licence, credit, bike rules and fixes (docs/TRANSIT.md, "The feed ledger").
+//! The feed ledger: optional JSON metadata listing feeds, licences, credits,
+//! bike rules and per-feed overrides for multi-feed builds. Single or local
+//! GTFS builds can skip the ledger and pass `--gtfs` directly.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -18,17 +19,18 @@ pub struct Entry {
     #[serde(default)]
     pub notice: Option<String>,
     pub region: String,
-    /// Deployment region; the pilot keeps using `region`.
+    /// Optional deployment region; defaults to `region`.
     #[serde(default)]
     pub server_region: Option<String>,
-    /// Deployment opt-in, independent of the pilot licence override.
+    /// Deployment opt-in flag.
     #[serde(default)]
     pub serve: bool,
-    /// Absent: every client; internal: environment and clients.json keys only.
+    /// Absent: every client; internal: internal keys only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clients: Option<Clients>,
     #[serde(default)]
     pub catalog: serde_json::Value,
+    #[serde(default)]
     pub url: String,
     /// A dated switch to the next timetable year's address: the daily job
     /// fetches `url` before `next.from` (UTC) and `next.url` on and after it.
@@ -37,15 +39,17 @@ pub struct Entry {
     /// Where the daily job finds the feed's key and how it sends it; never a key.
     #[serde(default)]
     pub key: Option<Key>,
-    /// Ask for a gzip transfer (Trafiklab refuses anything else); the job decodes it.
+    /// Ask for a gzip transfer; the fetcher decodes it.
     #[serde(default)]
     pub gzip: bool,
+    #[serde(default)]
     pub licence: Licence,
     #[serde(default)]
     pub exclude_files: Vec<String>,
-    /// Agencies left out (international trains a rider books ahead).
+    /// Agencies left out (international trains booked ahead).
     #[serde(default)]
     pub exclude_agencies: Vec<String>,
+    #[serde(default)]
     pub bikes: Bikes,
     #[serde(default)]
     pub names: Names,
@@ -86,30 +90,65 @@ pub struct Key {
     pub redirect_hosts: Vec<String>,
 }
 
+fn default_licence_kind() -> String {
+    "unknown".to_string()
+}
+
+fn default_commercial() -> String {
+    "yes".to_string()
+}
+
+fn default_bikes() -> String {
+    "unknown".to_string()
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Licence {
     /// cc0, cc-by, odbl, public-domain, agency-terms, ...
+    #[serde(default = "default_licence_kind")]
     pub kind: String,
+    #[serde(default)]
     pub url: String,
-    /// yes, no or unknown: whether a client's use (a commercial app) is allowed.
+    /// yes, no or unknown: whether commercial use is allowed (defaults to "yes" when omitted).
+    #[serde(default = "default_commercial")]
     pub commercial: String,
+    #[serde(default)]
     pub credit: String,
+    #[serde(default)]
     pub checked: String,
+    #[serde(default)]
     pub by: String,
     #[serde(default)]
     pub terms_sha256: Option<String>,
-    /// Where the credit links, when the licence asks for a link (511.org).
+    /// Where the credit links, when the licence asks for a link.
     #[serde(default)]
     pub link: Option<String>,
     #[serde(default)]
     pub notes: String,
 }
 
+impl Default for Licence {
+    fn default() -> Self {
+        Self {
+            kind: default_licence_kind(),
+            url: String::new(),
+            commercial: default_commercial(),
+            credit: String::new(),
+            checked: String::new(),
+            by: String::new(),
+            terms_sha256: None,
+            link: None,
+            notes: String::new(),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Bikes {
     /// yes, no or unknown, where the feed says nothing and no rule matches.
+    #[serde(default = "default_bikes")]
     pub default: String,
     #[serde(default)]
     pub rules: Vec<BikeRule>,
@@ -118,6 +157,17 @@ pub struct Bikes {
     pub source: String,
     #[serde(default)]
     pub checked: String,
+}
+
+impl Default for Bikes {
+    fn default() -> Self {
+        Self {
+            default: default_bikes(),
+            rules: Vec::new(),
+            source: String::new(),
+            checked: String::new(),
+        }
+    }
 }
 
 /// One rule: on these modes (and agencies), these days and times, bikes are
@@ -148,7 +198,7 @@ pub struct BikeRule {
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Names {
-    /// Names in capitals are title-cased by a client's rules.
+    /// Title-case all-caps stop names when true.
     #[serde(default)]
     pub title_case: bool,
 }
@@ -225,7 +275,7 @@ fn feed_url(url: &str) -> bool {
     !host.is_empty() && url.chars().all(|c| c.is_ascii_graphic())
 }
 
-/// An absolute https URL a client may put behind a credit: a host, no
+/// An absolute https URL suitable for an attribution link: a host, no
 /// credentials, no whitespace or control characters, at most 200 characters.
 pub fn credit_link(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
@@ -236,12 +286,37 @@ pub fn credit_link(url: &str) -> bool {
 }
 
 impl Entry {
-    /// Where a client links the credit: the licence's link, else its page when that's https.
+    /// Minimal ledger entry for building directly from a local GTFS archive or directory.
+    pub fn local(id: impl Into<String>, region: impl Into<String>) -> Entry {
+        Entry {
+            id: id.into(),
+            name: String::new(),
+            notice: None,
+            region: region.into(),
+            server_region: None,
+            serve: false,
+            clients: None,
+            catalog: serde_json::Value::Null,
+            url: String::new(),
+            next: None,
+            key: None,
+            gzip: false,
+            licence: Licence::default(),
+            exclude_files: Vec::new(),
+            exclude_agencies: Vec::new(),
+            bikes: Bikes::default(),
+            names: Names::default(),
+            priority: 0,
+            notes: String::new(),
+        }
+    }
+
+    /// Attribution link: the licence's link, else its page when that's https.
     pub fn credit_url(&self) -> Option<&str> {
         self.licence.link.as_deref().or(Some(self.licence.url.as_str()).filter(|u| credit_link(u)))
     }
 
-    /// Whether the feed may be served: a licence recorded as allowing a client's use.
+    /// Whether the feed may be served: commercial use allowed (or unspecified).
     pub fn live(&self) -> bool {
         self.licence.commercial == "yes"
     }
@@ -254,7 +329,7 @@ mod tests {
     fn read(next: &str) -> Result<Ledger> {
         let feed = format!(
             r#"{{"id": "t", "name": "T", "region": "r", "url": "https://example.invalid/2026",{next}
-            "licence": {{"kind": "cc0", "url": "https://example.invalid/", "commercial": "yes", "credit": "c", "checked": "2026-11-11", "by": "Platform"}},
+            "licence": {{"kind": "cc0", "url": "https://example.invalid/", "commercial": "yes", "credit": "c"}},
             "bikes": {{"default": "unknown"}}}}"#
         );
         static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -264,6 +339,20 @@ mod tests {
         let read = Ledger::read(&path);
         std::fs::remove_file(&path).ok();
         read
+    }
+
+    #[test]
+    fn minimal_ledger_entry_needs_no_commercial_review_fields() {
+        let path = std::env::temp_dir().join(format!("ledger-minimal-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"feeds": [{"id": "local", "name": "Local Bus", "region": "city"}]}"#).unwrap();
+        let ledger = Ledger::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(ledger.feeds.len(), 1);
+        let f = &ledger.feeds[0];
+        assert!(f.live());
+        assert_eq!(f.bikes.default, "unknown");
+        assert_eq!(f.licence.kind, "unknown");
+        assert!(f.clients.is_none());
     }
 
     #[test]

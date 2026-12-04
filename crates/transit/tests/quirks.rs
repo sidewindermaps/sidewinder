@@ -1,5 +1,5 @@
-//! The feed quirks of docs/TRANSIT.md ("Feed quirks, each with a test"), on a
-//! synthetic feed (tests/fixtures/transit/quirks), and RAPTOR on it.
+//! GTFS feed edge cases and RAPTOR search on the synthetic test fixtures
+//! (`tests/fixtures/transit/`).
 
 use chrono::TimeZone;
 use sidewinder_transit::build::{Builder, Source};
@@ -501,9 +501,8 @@ fn stop_cleanup_is_independent_of_ledger_title_casing() {
     }
 }
 
-/// #100: a trip-to-trip rule's stops are the timetable's stop numbers, not
-/// the builder's (Switzerland's file failed its check; the Netherlands' rules
-/// named the wrong stops).
+/// A trip-to-trip rule's stops are the timetable's stop numbers, not
+/// the builder's.
 #[test]
 fn trip_rules_name_the_timetables_stops() {
     let tt = tt();
@@ -522,27 +521,14 @@ fn trip_rules_name_the_timetables_stops() {
     );
 }
 
-/// #100: a feed whose calendar ended before the build date is left out, and
+/// A feed whose calendar ended before the build date is left out, and
 /// the region's validUntil is the least over the feeds actually built.
 #[test]
 fn ended_feed_left_out_of_valid_until() {
     let ledger = Ledger::read(&fixtures().join("feeds.json")).unwrap();
     let quirks = ledger.feeds.iter().find(|f| f.id == "quirks").unwrap();
-    let stl = ledger.feeds.iter().find(|f| f.id == "stl-tower-grove").unwrap();
-    // St. Louis's fixture, its calendar carried on to the end of November.
-    let dir = std::env::temp_dir().join(format!("ended-feed-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    for e in std::fs::read_dir(fixtures().join("stl-tower-grove")).unwrap() {
-        let p = e.unwrap().path();
-        let text = std::fs::read_to_string(&p).unwrap();
-        let text = if p.file_name().unwrap() == "calendar.txt" {
-            text.replace("20261108", "20261130")
-        } else {
-            text
-        };
-        std::fs::write(dir.join(p.file_name().unwrap()), text).unwrap();
-    }
-    // Quirks' calendar ends 8 November.
+    let metro = ledger.feeds.iter().find(|f| f.id == "synthetic-metro").unwrap();
+    // Quirks' calendar ends 8 November 2026; synthetic-metro runs through 2030-12-31.
     let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
     let mut b = Builder::new(date);
     b.add(&Source {
@@ -550,12 +536,15 @@ fn ended_feed_left_out_of_valid_until() {
         path: fixtures().join("quirks"),
     })
     .unwrap();
-    b.add(&Source { entry: stl, path: dir.clone() }).unwrap();
+    b.add(&Source {
+        entry: metro,
+        path: fixtures().join("synthetic-metro"),
+    })
+    .unwrap();
     let (t, _) = b.finish("fixture", date).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
     let feeds: Vec<&str> = t.meta["feeds"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
-    assert_eq!(feeds, ["stl-tower-grove"]);
-    assert_eq!(t.meta["validUntil"], "2026-11-30");
+    assert_eq!(feeds, ["synthetic-metro"]);
+    assert_eq!(t.meta["validUntil"], "2030-12-31");
     assert_eq!(t.meta["leftOut"][0]["id"], "quirks");
     assert_eq!(t.meta["leftOut"][0]["validTo"], "2026-11-08");
     assert!(!t.trips.is_empty());
@@ -619,11 +608,48 @@ fn credit_links_are_plain_https() {
     assert!(Ledger::read(&path).is_err());
     std::fs::remove_file(&path).unwrap();
     let fixture = Ledger::read(&fixtures().join("feeds.json")).unwrap();
-    let stl = fixture.feeds.iter().find(|f| f.id == "stl-tower-grove").unwrap();
-    assert_eq!(stl.credit_url(), Some("https://www.metrostlouis.org/"));
+    let metro = fixture.feeds.iter().find(|f| f.id == "synthetic-metro").unwrap();
+    assert_eq!(metro.credit_url(), Some("https://example.org/synthetic-metro"));
     // No link and a licence page that isn't https: no link.
     let quirks = fixture.feeds.iter().find(|f| f.id == "quirks").unwrap();
     assert_eq!(quirks.credit_url(), None);
+}
+
+#[test]
+fn plain_local_gtfs_builds_without_a_ledger_for_zip_and_directory() {
+    use std::io::Write;
+    let src_dir = fixtures().join("synthetic-metro");
+    // Build directly from the directory on today's date (no ledger, no fixed date required).
+    let today = chrono::DateTime::from_timestamp(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64, 0)
+        .unwrap()
+        .date_naive();
+    let from_dir = sidewinder_transit::build::from_gtfs(std::slice::from_ref(&src_dir), "local", None, today).unwrap();
+    assert!(!from_dir.stops.is_empty());
+    assert!(!from_dir.routes.is_empty());
+    assert!(!from_dir.trips.is_empty());
+    assert_eq!(from_dir.meta["feeds"][0]["id"], "synthetic-metro");
+    assert_eq!(from_dir.meta["feeds"][0]["name"], "Synthetic Metro");
+    assert_eq!(from_dir.meta["feeds"][0]["credit"], "Synthetic Metro");
+    assert!(from_dir.meta["feeds"][0]["clients"].is_null());
+
+    // Zip the synthetic-metro fixture and build directly from the .zip archive too.
+    let zip_path = std::env::temp_dir().join(format!("synthetic-metro-{}.zip", std::process::id()));
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            zw.start_file(name.to_string_lossy(), opts).unwrap();
+            zw.write_all(&std::fs::read(entry.path()).unwrap()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let from_zip = sidewinder_transit::build::from_gtfs(&[zip_path.clone(), src_dir.clone()], "local", None, today).unwrap();
+    assert_eq!(from_zip.meta["feeds"].as_array().unwrap().len(), 2);
+    assert_eq!(from_zip.trips.len(), from_dir.trips.len() * 2);
+    std::fs::remove_file(&zip_path).unwrap();
 }
 
 #[test]

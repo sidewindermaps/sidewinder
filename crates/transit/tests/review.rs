@@ -1,4 +1,4 @@
-//! Regression cases from the phase-one review (#98).
+//! Transit routing regression tests (bike restrictions, transfer chaining, Unicode timestamps).
 use serde_json::json;
 use sidewinder_transit::{
     bikes, plan,

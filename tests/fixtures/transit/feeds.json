@@ -1,34 +1,35 @@
 {
   "feeds": [
     {
-      "id": "stl-tower-grove",
-      "name": "Metro St. Louis, around Tower Grove Park (a cut for tests)",
+      "id": "synthetic-metro",
+      "name": "Synthetic Metro (CC0 test fixture)",
       "region": "fixture",
-      "url": "bench/transit/fixture.py from https://www.metrostlouis.org/Transit/google_transit.zip",
+      "url": "https://example.org/synthetic-metro/gtfs.zip",
       "licence": {
-        "kind": "agency-terms",
-        "url": "https://metrostlouis.org/developer-resources",
+        "kind": "cc0",
+        "url": "https://creativecommons.org/publicdomain/zero/1.0/",
         "commercial": "yes",
-        "credit": "Schedules from Metro St. Louis",
-        "link": "https://www.metrostlouis.org/",
-        "checked": "2026-11-02",
-        "by": "Engine"
+        "credit": "Synthetic Metro (CC0 fixture)",
+        "link": "https://example.org/synthetic-metro"
       },
-      "bikes": {"default": "yes", "rules": []},
-      "names": {"title_case": true}
+      "bikes": {
+        "default": "yes",
+        "rules": [
+          {"modes": ["rail"], "days": "Mo-Fr", "times": ["07:30-08:30"], "bikes": "no", "why": "peak rail bike restriction"}
+        ]
+      },
+      "names": {"title_case": false}
     },
     {
       "id": "quirks",
-      "name": "A synthetic feed with the pilot's quirks",
+      "name": "Synthetic feed covering GTFS edge cases",
       "region": "fixture",
-      "url": "engine/tests/fixtures/transit/quirks",
+      "url": "tests/fixtures/transit/quirks",
       "licence": {
         "kind": "cc0",
         "url": "written for Sidewinder's tests",
         "commercial": "yes",
-        "credit": "Synthetic",
-        "checked": "2026-11-02",
-        "by": "Engine"
+        "credit": "Synthetic"
       },
       "exclude_files": ["ticketing_identifiers.txt"],
       "exclude_agencies": ["INT"],

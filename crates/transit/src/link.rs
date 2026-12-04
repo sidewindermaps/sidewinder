@@ -1,6 +1,5 @@
-//! Where the timetable meets the map (docs/TRANSIT.md, "Stops, stations and
-//! links to the map"): each stop linked for walking and riding to
-//! the nearest usable stretch on the map's main network; through its
+//! Where the timetable meets the map: each stop linked for walking and riding
+//! to the nearest usable stretch on the map's main network; through its
 //! station's entrances where that's poor; footpaths between stops walked on
 //! the map; and change times from the feeds' rules.
 

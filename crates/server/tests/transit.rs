@@ -1,6 +1,5 @@
-//! Transit behind --transit (#98), over HTTP, on the Tower Grove fixture map
-//! and the fixture timetable (Metro St. Louis's buses around the park, and a
-//! synthetic feed): tests/fixtures/transit.
+//! Transit behind --transit, over HTTP, on the Tower Grove fixture map
+//! and the synthetic fixture timetables (`tests/fixtures/transit`).
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -211,7 +210,7 @@ async fn boards_sources_and_health() {
     // A credit's link (the ledger's licence.link) is there only for a feed with one.
     for c in credits {
         match c["feed"].as_str() {
-            Some("stl-tower-grove") => assert_eq!(c["url"], "https://www.metrostlouis.org/", "{c}"),
+            Some("synthetic-metro") => assert_eq!(c["url"], "https://example.org/synthetic-metro", "{c}"),
             _ => assert!(c.get("url").is_none(), "{c}"),
         }
     }
@@ -221,7 +220,7 @@ async fn boards_sources_and_health() {
     assert_eq!(feeds.len(), 2);
     for f in feeds {
         match f["id"].as_str() {
-            Some("stl-tower-grove") => assert_eq!(f["url"], "https://www.metrostlouis.org/", "{f}"),
+            Some("synthetic-metro") => assert_eq!(f["url"], "https://example.org/synthetic-metro", "{f}"),
             // The synthetic feed's licence page isn't a URL, so no link.
             _ => assert!(f.get("url").is_none(), "{f}"),
         }
@@ -278,14 +277,14 @@ async fn internal_transit_latency() {
 
 #[tokio::test]
 async fn portal_feed_holdback_covers_trips_boards_sources_and_credits() {
-    for held in [vec!["quirks"], vec!["stl-tower-grove"], vec!["quirks", "stl-tower-grove"]] {
+    for held in [vec!["quirks"], vec!["synthetic-metro"], vec!["quirks", "synthetic-metro"]] {
         check_feed_holdback(held, false).await;
     }
 }
 
 #[tokio::test]
 async fn old_timetables_fail_closed_for_portal_keys() {
-    check_feed_holdback(vec!["quirks", "stl-tower-grove"], true).await;
+    check_feed_holdback(vec!["quirks", "synthetic-metro"], true).await;
 }
 
 async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {

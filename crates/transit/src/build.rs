@@ -1,8 +1,8 @@
-//! Building a region's timetable from its feeds (docs/TRANSIT.md, "The
-//! timetable"), a feed at a time: each feed's trips become UTC trips with
-//! day sets, grouped by stop pattern; then stops are numbered along a Hilbert
-//! curve, patterns split into routes no trip overtakes in, running times
-//! shared within a route, and day sets shared everywhere.
+//! Building a region's timetable from its feeds, a feed at a time: each feed's
+//! trips become UTC trips with day sets, grouped by stop pattern; then stops
+//! are numbered along a Hilbert curve, patterns split into routes no trip
+//! overtakes in, running times shared within a route, and day sets shared
+//! everywhere.
 
 use crate::bikes;
 use crate::gtfs::{self, Feed};
@@ -115,21 +115,10 @@ pub fn haversine(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 /// A stop's name for matching stations across feeds: lower case, letters
-/// and digits only, without the words that differ between agencies.
+/// and digits only, without generic transit stop words.
 pub fn normalise(name: &str) -> String {
-    const NOISE: [&str; 12] = [
-        "station",
-        "stn",
-        "metrolink",
-        "metra",
-        "cta",
-        "bus",
-        "stop",
-        "platform",
-        "track",
-        "bay",
-        "the",
-        "and",
+    const NOISE: [&str; 13] = [
+        "station", "stn", "rail", "train", "metro", "tram", "bus", "stop", "platform", "track", "bay", "the", "and",
     ];
     name.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -148,8 +137,7 @@ fn colour(s: &str) -> u32 {
     }
 }
 
-/// What riders call a line, as a client names HERE's: "Bus 13", "Blue Line",
-/// "Ferry F4".
+/// Display name for a transit line: "Bus 13", "Blue Line", "Ferry F4".
 pub fn line_name(mode: u8, short: &str, long: &str) -> String {
     match bikes::shown(mode) {
         "bus" => format!("Bus {}", if short.is_empty() { long } else { short }).trim().to_string(),
@@ -192,7 +180,7 @@ fn times(rows: &[gtfs::StopTime]) -> Option<Vec<(i32, i32)>> {
         }
         let (from, to) = (t[a].1, t[b].0);
         for (k, x) in t.iter_mut().enumerate().take(b).skip(i) {
-            let v = from + (to - from) * (k - a) as i32 / (b - a) as i32;
+            let v = (i64::from(from) + (i64::from(to) - i64::from(from)) * (k - a) as i64 / (b - a) as i64) as i32;
             *x = (v, v);
         }
         i = b;
@@ -316,15 +304,24 @@ impl Builder {
             }
         }
         let sha = sha256_file(&src.path).unwrap_or_default();
+        let agency_name = f.agencies.first().map(|a| a.name.trim()).unwrap_or("");
+        let feed_name = if !e.name.is_empty() {
+            e.name.as_str()
+        } else if !agency_name.is_empty() {
+            agency_name
+        } else {
+            e.id.as_str()
+        };
+        let credit = if !e.licence.credit.is_empty() { e.licence.credit.as_str() } else { feed_name };
         self.feeds.push(json!({
             "id": e.id,
-            "name": e.name,
+            "name": feed_name,
             "url": e.url,
             "sha256": sha,
             "validFrom": f.first_date.map(|d| d.to_string()),
             "validTo": f.last_date.map(|d| d.to_string()),
             "licence": {"kind": e.licence.kind, "url": e.licence.url, "commercial": e.licence.commercial},
-            "credit": e.licence.credit,
+            "credit": credit,
             "clients": e.clients,
             // "url" above is the download address; the credit's link is creditUrl.
             "creditUrl": e.credit_url(),
@@ -1084,9 +1081,56 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 
 /// A region's timetable from the ledger's feeds in `feed_dir` (`<id>/gtfs.zip`
 /// each), linked to `g`. Feeds whose licence isn't recorded as allowing
-/// a client's use are left out, unless `all` says otherwise.
+/// commercial use are left out, unless `all` says otherwise.
 pub fn region(ledger: &crate::ledger::Ledger, region: &str, feed_dir: &Path, g: &sidewinder_core::graph::Graph, date: NaiveDate, all: bool) -> Result<Tables> {
     region_optional(ledger, region, feed_dir, Some(g), date, all)
+}
+
+/// Build a timetable directly from one or more local GTFS `.zip` archives or
+/// directories without a ledger file, optionally linked to `g`.
+pub fn from_gtfs(paths: &[PathBuf], region: &str, g: Option<&sidewinder_core::graph::Graph>, date: NaiveDate) -> Result<Tables> {
+    if paths.is_empty() {
+        anyhow::bail!("at least one GTFS archive or directory is required");
+    }
+    let started = std::time::Instant::now();
+    let mut b = Builder::new(date);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for path in paths {
+        let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("feed");
+        let base: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+            .collect();
+        let base = if base.is_empty() { "feed".to_string() } else { base };
+        let count = seen.entry(base.clone()).or_default();
+        *count += 1;
+        let id = if *count == 1 { base } else { format!("{base}-{count}") };
+        let entry = Entry::local(id, region);
+        b.add(&Source {
+            entry: &entry,
+            path: path.clone(),
+        })?;
+    }
+    finish_and_link(b, region, g, date, started)
+}
+
+fn finish_and_link(mut b: Builder, region: &str, g: Option<&sidewinder_core::graph::Graph>, date: NaiveDate, started: std::time::Instant) -> Result<Tables> {
+    let entrances = b.take_entrances();
+    let (mut tables, stop_rules) = b.finish(region, date)?;
+    let built = started.elapsed().as_secs_f64();
+    // Keep every input needed to repeat linking without reading GTFS again.
+    tables.meta["linkInputs"] = json!({
+        "stopRules": stop_rules.iter().map(|(&(a, b), &(kind, min))| [a, b, u32::from(kind), min]).collect::<Vec<_>>(),
+        "entrances": entrances,
+    });
+    let links = if let Some(g) = g {
+        crate::link::link(&mut tables, g, &stop_rules, &entrances)?
+    } else {
+        serde_json::Value::Null
+    };
+    tables.meta["buildSeconds"] = json!((built * 10.0).round() / 10.0);
+    eprintln!("{region}: {} built in {built:.1} s; links {links}", tables.meta["stats"]);
+    Ok(tables)
 }
 
 /// Validate a feed without scanning a map; link only the final regional build.
@@ -1118,22 +1162,7 @@ pub fn region_optional(
             },
         })?;
     }
-    let entrances = b.take_entrances();
-    let (mut tables, stop_rules) = b.finish(region, date)?;
-    let built = started.elapsed().as_secs_f64();
-    // Keep every input needed to repeat linking without reading GTFS again.
-    tables.meta["linkInputs"] = json!({
-        "stopRules": stop_rules.iter().map(|(&(a, b), &(kind, min))| [a, b, u32::from(kind), min]).collect::<Vec<_>>(),
-        "entrances": entrances,
-    });
-    let links = if let Some(g) = g {
-        crate::link::link(&mut tables, g, &stop_rules, &entrances)?
-    } else {
-        serde_json::Value::Null
-    };
-    tables.meta["buildSeconds"] = json!((built * 10.0).round() / 10.0);
-    eprintln!("{region}: {} built in {built:.1} s; links {links}", tables.meta["stats"]);
-    Ok(tables)
+    finish_and_link(b, region, g, date, started)
 }
 
 #[cfg(test)]

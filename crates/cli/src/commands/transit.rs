@@ -1,9 +1,8 @@
-//! `sidewinder transit`: timetables (#98): build one for a region's map,
-//! re-link one to a new map, or plan trips through the server's handler
-//! (the transit guard's).
+//! `sidewinder transit`: build timetables from local GTFS feeds or a feed
+//! ledger, re-link one to a new map, or plan trips through the server handler.
 use crate::maps::server_app_with;
 use crate::peak_rss_mb;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use sidewinder_core::graph;
@@ -28,16 +27,20 @@ pub enum TransitCmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build a region's timetable from the ledger's feeds, linked to its map.
+    /// Build a timetable from local GTFS feeds (`--gtfs`) or a feed ledger (`--feeds`), optionally linked to a map.
     Build {
-        /// The feed ledger (`feeds.json`).
-        #[arg(long)]
-        feeds: PathBuf,
-        /// Where the feeds are: <dir>/<id>/gtfs.zip.
+        /// Local GTFS `.zip` archive or directory (repeat for multiple feeds).
+        #[arg(long, conflicts_with = "feeds", required_unless_present = "feeds")]
+        gtfs: Vec<PathBuf>,
+        /// Feed ledger JSON file (alternative to `--gtfs`).
+        #[arg(long, conflicts_with = "gtfs", required_unless_present = "gtfs")]
+        feeds: Option<PathBuf>,
+        /// Directory holding `<id>/gtfs.zip` feeds named by `--feeds`.
         #[arg(long, default_value = "data/transit/feeds")]
         feed_dir: PathBuf,
+        /// Region name recorded in timetable metadata (required with `--feeds`; defaults to "local" with `--gtfs`).
         #[arg(long)]
-        region: String,
+        region: Option<String>,
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Defaults to <graph>.transit.
@@ -47,7 +50,7 @@ pub enum TransitCmd {
         /// Today (UTC) by default.
         #[arg(long)]
         date: Option<String>,
-        /// Include feeds whose licence isn't recorded as allowing a client's use.
+        /// Include ledger feeds whose licence isn't recorded as allowing commercial use.
         #[arg(long)]
         all_licences: bool,
     },
@@ -82,6 +85,7 @@ pub fn run(args: Args) -> Result<()> {
             tables.write(&out)?;
         }
         TransitCmd::Build {
+            gtfs,
             feeds,
             feed_dir,
             region,
@@ -91,7 +95,6 @@ pub fn run(args: Args) -> Result<()> {
             all_licences,
         } => {
             let t = Instant::now();
-            let ledger = sidewinder_transit::ledger::Ledger::read(&feeds)?;
             let g = gpath.as_ref().map(|p| graph::load(p)).transpose()?;
             let date = match date {
                 Some(d) => chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")?,
@@ -99,11 +102,21 @@ pub fn run(args: Args) -> Result<()> {
                     .context("the clock")?
                     .date_naive(),
             };
-            let tables = sidewinder_transit::build::region_optional(&ledger, &region, &feed_dir, g.as_ref(), date, all_licences)?;
+            let tables = if !gtfs.is_empty() {
+                let region = region.as_deref().unwrap_or("local");
+                sidewinder_transit::build::from_gtfs(&gtfs, region, g.as_ref(), date)?
+            } else {
+                let feeds = feeds.as_ref().context("pass --gtfs or --feeds")?;
+                let Some(region) = region.as_deref() else {
+                    bail!("--region is required when building from --feeds");
+                };
+                let ledger = sidewinder_transit::ledger::Ledger::read(feeds)?;
+                sidewinder_transit::build::region_optional(&ledger, region, &feed_dir, g.as_ref(), date, all_licences)?
+            };
             let out = out.unwrap_or_else(|| serve::transit::path_for(gpath.as_ref().expect("graph or out required")));
             let size = tables.write(&out)?;
             println!(
-                "{}: {:.1} MB, {} stops, {} routes, {} trips; built and linked in {:.1} s; peak memory {:.0} MB",
+                "{}: {:.1} MB, {} stops, {} routes, {} trips; built in {:.1} s; peak memory {:.0} MB",
                 out.display(),
                 size as f64 / 1e6,
                 tables.stops.len(),

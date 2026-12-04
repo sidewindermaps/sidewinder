@@ -1,0 +1,5 @@
+from_stop_id,to_stop_id,transfer_type,min_transfer_time
+SM_E5,SM_R3,2,180
+SM_R3,SM_E5,2,180
+SM_E9,SM_R4,2,150
+SM_R4,SM_E9,2,150

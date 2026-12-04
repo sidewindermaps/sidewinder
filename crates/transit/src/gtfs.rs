@@ -1,7 +1,7 @@
 //! A GTFS feed read from its zip into plain tables, one feed at a time.
 //! `stop_times.txt` and `shapes.txt` are streamed from the zip, never held as
-//! text; the rest is small. Quirks seen in the pilot's feeds (docs/TRANSIT.md,
-//! "Feed quirks") are handled here or counted in `warnings`.
+//! text; the rest is small. Common GTFS quirks are handled here or counted in
+//! `warnings`.
 
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, NaiveDate};
@@ -123,7 +123,7 @@ impl Feed {
 }
 
 /// Columns of a table by name: headers trimmed of spaces and a byte-order mark
-/// (Metra writes `agency_id, agency_name, ...`).
+/// (some feeds write `agency_id, agency_name, ...`).
 struct Columns(HashMap<String, usize>);
 
 impl Columns {
@@ -142,9 +142,8 @@ impl Columns {
     }
 }
 
-/// A field, trimmed (Metra pads values after commas too), decoded tolerantly:
-/// a feed that isn't UTF-8 (Pace's licence file is Windows-1252) gets
-/// replacement characters, not an error.
+/// A field, trimmed (some feeds pad values after commas), decoded tolerantly:
+/// non-UTF-8 bytes (such as Windows-1252) get replacement characters, not an error.
 fn field(r: &csv::ByteRecord, c: Option<usize>) -> std::borrow::Cow<'_, str> {
     let bytes = c.and_then(|c| r.get(c)).unwrap_or(b"");
     match std::str::from_utf8(bytes) {
@@ -153,16 +152,22 @@ fn field(r: &csv::ByteRecord, c: Option<usize>) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// GTFS H:MM:SS, hours past 24 allowed; -1 when empty or unreadable.
+/// GTFS H:MM:SS, hours past 24 allowed; -1 when empty, unreadable, or overflowing `i32`.
 pub fn seconds(t: &str) -> i32 {
     let mut it = t.trim().split(':');
-    let (Some(h), Some(m), Some(s)) = (it.next(), it.next(), it.next()) else {
+    let (Some(h), Some(m), Some(s), None) = (it.next(), it.next(), it.next(), it.next()) else {
         return -1;
     };
-    match (h.trim().parse::<i32>(), m.parse::<i32>(), s.parse::<i32>()) {
-        (Ok(h), Ok(m), Ok(s)) if (0..60).contains(&m) && (0..61).contains(&s) && h >= 0 => h * 3600 + m * 60 + s,
-        _ => -1,
+    let (Ok(h), Ok(m), Ok(s)) = (h.trim().parse::<i32>(), m.parse::<i32>(), s.parse::<i32>()) else {
+        return -1;
+    };
+    if h < 0 || !(0..60).contains(&m) || !(0..61).contains(&s) {
+        return -1;
     }
+    h.checked_mul(3600)
+        .and_then(|x| x.checked_add(m * 60))
+        .and_then(|x| x.checked_add(s))
+        .unwrap_or(-1)
 }
 
 fn date(s: &str) -> Option<NaiveDate> {
@@ -171,6 +176,33 @@ fn date(s: &str) -> Option<NaiveDate> {
 
 fn reader<R: Read>(r: R) -> csv::Reader<R> {
     csv::ReaderBuilder::new().flexible(true).has_headers(true).from_reader(r)
+}
+
+/// Maximum uncompressed bytes allowed for a single streamed GTFS zip table (4 GiB).
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum uncompressed bytes allowed when reading a whole text entry into memory (16 MiB).
+pub const MAX_TEXT_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Streaming reader wrapper that refuses to decompress past `limit` bytes.
+struct BoundedReader<R> {
+    inner: R,
+    name: String,
+    limit: u64,
+    read: u64,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: uncompressed size exceeds {} byte limit", self.name, self.limit),
+            ));
+        }
+        Ok(n)
+    }
 }
 
 /// A feed: its zip, or a directory of its text files (the test fixtures).
@@ -190,11 +222,21 @@ impl Archive {
         ))
     }
 
-    /// A file of the feed, streamed; None if it hasn't one.
-    fn file(&mut self, name: &str) -> Result<Option<Box<dyn Read + '_>>> {
+    /// A file of the feed, streamed with an explicit uncompressed byte cap; None if it hasn't one.
+    pub fn file_bounded(&mut self, name: &str, max_bytes: u64) -> Result<Option<Box<dyn Read + '_>>> {
         match self {
             Archive::Zip(z) => match z.by_name(name) {
-                Ok(e) => Ok(Some(Box::new(e))),
+                Ok(e) => {
+                    if e.size() > max_bytes {
+                        bail!("{name}: declared uncompressed size {} exceeds {} byte limit", e.size(), max_bytes);
+                    }
+                    Ok(Some(Box::new(BoundedReader {
+                        inner: e,
+                        name: name.to_string(),
+                        limit: max_bytes,
+                        read: 0,
+                    })))
+                }
                 Err(zip::result::ZipError::FileNotFound) => Ok(None),
                 Err(e) => Err(e.into()),
             },
@@ -204,6 +246,11 @@ impl Archive {
                 Err(e) => Err(e.into()),
             },
         }
+    }
+
+    /// A file of the feed, streamed; None if it hasn't one.
+    fn file(&mut self, name: &str) -> Result<Option<Box<dyn Read + '_>>> {
+        self.file_bounded(name, MAX_ZIP_ENTRY_BYTES)
     }
 }
 
@@ -382,11 +429,13 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
             note(end);
         }
         let mut d = start.max(lo);
-        while d <= end.min(hi) {
+        let until = end.min(hi);
+        while d <= until {
             if days[d.weekday().num_days_from_monday() as usize] {
                 services[s].insert(d);
             }
-            d = d.succ_opt().unwrap();
+            let Some(next) = d.succ_opt() else { break };
+            d = next;
         }
         Ok(())
     })?;
@@ -547,8 +596,107 @@ pub fn shapes(path: &Path, wanted: &HashSet<&str>, exclude: &HashSet<String>) ->
 /// A text file from the zip, decoded tolerantly (licence files).
 pub fn text(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     let mut z = Archive::open(path)?;
-    let Some(mut entry) = z.file(name)? else { return Ok(None) };
+    let Some(mut entry) = z.file_bounded(name, MAX_TEXT_ENTRY_BYTES)? else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
     entry.read_to_end(&mut out)?;
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn seconds_parses_gtfs_times_and_rejects_overflows() {
+        assert_eq!(seconds("00:00:00"), 0);
+        assert_eq!(seconds("25:10:30"), 25 * 3600 + 630);
+        assert_eq!(seconds("596523:14:07"), i32::MAX);
+        // Would overflow i32 in h * 3600 + m * 60 + s.
+        assert_eq!(seconds("596523:14:08"), -1);
+        assert_eq!(seconds("596524:00:00"), -1);
+        assert_eq!(seconds("999999999:00:00"), -1);
+        assert_eq!(seconds("-1:00:00"), -1);
+        assert_eq!(seconds("12:60:00"), -1);
+        assert_eq!(seconds("12:00:00:00"), -1);
+        assert_eq!(seconds(""), -1);
+    }
+
+    #[test]
+    fn calendar_at_naive_date_max_does_not_panic() {
+        let dir = std::env::temp_dir().join(format!("gtfs-max-date-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\nA,Test,https://example.org,UTC\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("stops.txt"), "stop_id,stop_name,stop_lat,stop_lon\nS1,One,1.0,1.0\nS2,Two,1.01,1.0\n").unwrap();
+        std::fs::write(dir.join("routes.txt"), "route_id,agency_id,route_short_name,route_type\nR1,A,1,3\n").unwrap();
+        std::fs::write(dir.join("trips.txt"), "route_id,service_id,trip_id\nR1,SVC,T1\n").unwrap();
+        std::fs::write(
+            dir.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n",
+        )
+        .unwrap();
+        // Use the largest 4-digit year parseable by %Y%m%d and NaiveDate::MAX as window bound.
+        std::fs::write(
+            dir.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,1,1,99991230,99991231\n",
+        )
+        .unwrap();
+        let max_4digit = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+        let opts = Options {
+            first: max_4digit.pred_opt().unwrap(),
+            last: NaiveDate::MAX,
+            exclude: HashSet::new(),
+        };
+        let feed = load(&dir, "maxdate", &opts).unwrap();
+        assert_eq!(feed.services[0].last().copied(), Some(max_4digit));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zip_entry_size_cap_rejects_oversized_entries() {
+        let path = std::env::temp_dir().join(format!("gtfs-zip-bomb-{}.zip", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            // 17 MiB of zeros compresses to ~17 KiB on disk but exceeds MAX_TEXT_ENTRY_BYTES.
+            zw.start_file("license.txt", opts).unwrap();
+            let chunk = vec![b'0'; 64 * 1024];
+            for _ in 0..(17 * 1024 / 64) {
+                zw.write_all(&chunk).unwrap();
+            }
+            zw.start_file("small.txt", opts).unwrap();
+            zw.write_all(&[b'x'; 2048]).unwrap();
+            zw.finish().unwrap();
+        }
+        // `text()` rejects the 17 MiB entry before allocating it.
+        assert!(text(&path, "license.txt").is_err());
+        // `file_bounded` enforces custom caps both via header size and streaming count.
+        let mut archive = Archive::open(&path).unwrap();
+        assert!(archive.file_bounded("small.txt", 1024).is_err());
+        let mut ok = archive.file_bounded("small.txt", 4096).unwrap().unwrap();
+        let mut buf = Vec::new();
+        ok.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len(), 2048);
+
+        // Verify BoundedReader itself stops streaming even when the underlying stream has no header check.
+        let mut bounded = BoundedReader {
+            inner: std::io::repeat(b'a'),
+            name: "bomb.txt".to_string(),
+            limit: 1024,
+            read: 0,
+        };
+        let mut out = Vec::new();
+        let err = bounded.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(out.len() <= 8192);
+
+        std::fs::remove_file(&path).unwrap();
+    }
 }
