@@ -151,7 +151,7 @@ fn hash(ids: &[i64], parent: &[u32]) -> String {
 
 /// Reads a saved order, checking its format, its sizes, its tree and its hash.
 pub fn read(path: &Path) -> Result<Saved> {
-    let (_map, secs) = crate::sections::read_mapped(path, MAGIC)?;
+    let secs = crate::sections::MappedSections::open(path, MAGIC)?;
     let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("no meta")?).context("its meta")?;
     ensure!(meta["format"] == FORMAT, "order format {}, not {FORMAT}", meta["format"]);
     let ids = secs.get("osm").context("no osm ids")?;

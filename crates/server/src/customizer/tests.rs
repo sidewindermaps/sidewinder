@@ -591,7 +591,7 @@ fn the_least_recently_used_goes_first() {
     let b_mapping = {
         let cached = cache(&app).profiles();
         let b_pooled = cached.iter().find(|x| x.key_hash == key(&app, &b)).unwrap();
-        Arc::downgrade(b_pooled.potentials.mapping.as_ref().unwrap())
+        Arc::downgrade(b_pooled.potentials.mapping().unwrap())
     };
     assert!(cache(&app).request(&key(&app, &c), &c));
     settle(&app);
@@ -788,8 +788,7 @@ fn a_bound_counts_as_use() {
 
 /// A profile whose dials don't come back from JSON text bit for bit
 /// (primary at 5^(-1/16): 0.9043038487434387 reads back as ...388) is
-/// still its own file once made, not refused when read back (review
-/// second review of milestone 6).
+/// still its own file once made, not refused when read back.
 #[test]
 fn a_float_json_rounds_still_matches_its_file() {
     let dir = scratch("roundtrip");

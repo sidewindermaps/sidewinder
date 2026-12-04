@@ -172,7 +172,6 @@ pub fn run(a: Args) -> Result<()> {
                         topology: topology.clone(),
                         up: wl.up,
                         down: wl.down,
-                        mapping: Some(wl.mapping),
                     }),
                     Some(wpath.display().to_string()),
                 )

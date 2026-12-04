@@ -855,7 +855,7 @@ impl Cache {
             if x.last.is_some_and(|t| t.elapsed() < in_use)
                 || Arc::strong_count(&x.pooled) > 1
                 || Arc::strong_count(&x.pooled.potentials) > 1
-                || x.pooled.potentials.mapping.as_ref().is_some_and(|m| Arc::strong_count(m) > 1)
+                || x.pooled.potentials.is_mapping_shared()
             {
                 return Err("eviction candidate recently used or still held by a search".into());
             }
@@ -1129,7 +1129,7 @@ mod review_tests {
         let (candidate, _) = cache.room(false).unwrap().unwrap();
         let handles = cache.profiles();
         let potentials = handles[0].potentials.clone();
-        let mapping = Arc::downgrade(potentials.mapping.as_ref().unwrap());
+        let mapping = Arc::downgrade(potentials.mapping().unwrap());
         drop(handles);
         cache.set_in_use(IN_USE);
         cache.touch(&potentials);
@@ -1141,7 +1141,7 @@ mod review_tests {
         let potentials = handles[0].potentials.clone();
         drop(handles);
         assert!(cache.evict(&candidate).is_err(), "a search's potential protects it");
-        let held_mapping = potentials.mapping.as_ref().unwrap().clone();
+        let held_mapping = potentials.mapping().unwrap().clone();
         drop(potentials);
         assert!(cache.evict(&candidate).is_err(), "mapped disk cannot count as reclaimed");
         assert!(cache.dir.join(file_name(&hash)).exists());
@@ -1161,7 +1161,7 @@ mod review_tests {
         assert!(cache.request(&hash, &p));
         wait_for(|| !cache.preparing(&hash));
         let pooled = cache.profiles().pop().unwrap();
-        let mapping = Arc::downgrade(pooled.potentials.mapping.as_ref().unwrap());
+        let mapping = Arc::downgrade(pooled.potentials.mapping().unwrap());
         let metric = Arc::new(Metric::lazy(cache.g, p).with_potential(Some(sidewinder_core::hierarchy::customize::Estimate::exact(pooled.potentials.clone()))));
         cache.custom.lock().unwrap().get_or_make(hash, || metric);
         drop(pooled);

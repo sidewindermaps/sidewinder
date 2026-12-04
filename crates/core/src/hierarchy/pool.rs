@@ -39,9 +39,12 @@ pub struct Pool {
     /// The hierarchy's id, as its file records it.
     pub id: String,
     pub path: PathBuf,
+    /// The hierarchy topology shared by every profile, kept directly so
+    /// [`topology`](Self::topology) never panics on an empty pool.
+    pub topology: Arc<Hierarchy>,
     pub profiles: Vec<Pooled>,
     /// The downward lists, as mapped: what a customization on the server
-    /// reads (#87, milestone 6); queries never touch them.
+    /// reads; queries never touch them.
     pub down: Arc<Down>,
     /// Weights files left out, each with its reason, for the log.
     pub refused: Vec<String>,
@@ -81,6 +84,7 @@ impl Pool {
         let mut pool = Pool {
             id,
             path: hier.to_path_buf(),
+            topology: topology.clone(),
             profiles: Vec::new(),
             down: Arc::new(down),
             refused: Vec::new(),
@@ -144,20 +148,18 @@ impl Pool {
                 topology: topology.clone(),
                 up: w.up,
                 down: w.down,
-                mapping: Some(w.mapping),
             }),
         })
     }
 
-    /// The hierarchy shared by every profile.
+    /// The hierarchy shared by every profile (safe even on an empty pool).
     pub fn topology(&self) -> &Arc<Hierarchy> {
-        &self.profiles[0].potentials.topology
+        &self.topology
     }
 
-    /// A weights file anywhere (the server's cache of customized profiles,
-    /// #87 milestone 6), read and checked as one beside the hierarchy is.
+    /// A weights file anywhere (the server's cache of customized profiles),
+    /// read and checked as one beside the hierarchy is.
     pub fn weights(&self, path: &Path, g: &Graph) -> Result<Pooled> {
-        anyhow::ensure!(!self.profiles.is_empty(), "a pool without profiles");
         let topology = self.topology().clone();
         Self::profile(path, g, &self.id, topology.n_arcs(), &topology)
     }

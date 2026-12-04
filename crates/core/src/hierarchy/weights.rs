@@ -12,11 +12,12 @@ use super::customize::{self, direction_weights};
 use super::{Down, Hierarchy, Junctions};
 use crate::cost::{INF, Metric, Params};
 use crate::graph::Graph;
+use crate::sections::{MappedSections, MappedSlice};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde_json::{Value, json};
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A weights file: `up`, `down` (u16 an arc, in the hierarchy's arc order)
@@ -113,8 +114,8 @@ pub fn encode_all(w: &[[f64; 2]]) -> (Vec<u16>, Vec<u16>, Counts) {
 pub enum ArcWeights {
     /// Rounded down to f32: tests and measurements.
     F32(Vec<f32>),
-    /// As stored (`encode`), in memory or mapped from a weights file.
-    U16(Cow<'static, [u16]>),
+    /// As stored (`encode`), in memory or safely mapped from a weights file.
+    U16(MappedSlice<u16>),
 }
 
 impl ArcWeights {
@@ -138,6 +139,12 @@ impl ArcWeights {
         match self {
             ArcWeights::F32(w) => w.len() * 4,
             ArcWeights::U16(w) => w.len() * 2,
+        }
+    }
+    pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
+        match self {
+            ArcWeights::F32(_) => None,
+            ArcWeights::U16(w) => w.mapping(),
         }
     }
 }
@@ -198,13 +205,12 @@ impl Profile {
         json!({"params": self.params, "least_turn": self.least_turn, "opened": self.opened})
     }
 
-    /// The key's FNV-1a hash, 16 hex digits: the weights file's name.
+    /// Canonical SHA-256 prefix (16 lowercase hex digits) of the normalized key,
+    /// deterministic regardless of `serde_json/preserve_order`.
     pub fn key_hash(&self) -> String {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for b in self.key().to_string().bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        format!("{hash:016x}")
+        let bytes = crate::sha256::canonical_json_bytes(&self.key());
+        let digest = crate::sha256::digest(&bytes);
+        crate::sha256::hex(&digest[..8])
     }
 }
 
@@ -292,14 +298,11 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
     Ok(size)
 }
 
-/// A weights file, mapped.
+/// A weights file, safely mapped (each `ArcWeights` owns its `Arc<Mmap>`).
 pub struct Loaded {
     pub up: ArcWeights,
     pub down: ArcWeights,
     pub meta: Value,
-    /// The mapping `up` and `down` borrow: keep it as long as them
-    /// (`Potentials::mapping`). Dropped last, it unmaps the file.
-    pub mapping: std::sync::Arc<memmap2::Mmap>,
 }
 
 /// Reads a weights file made for `g` and the hierarchy with id
@@ -307,7 +310,7 @@ pub struct Loaded {
 /// format, map or hierarchy, with the reason. A file made under older
 /// weights is never used as a looser bound: a stale one can overestimate.
 pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, arcs: usize) -> Result<Loaded> {
-    let (mapping, secs) = crate::sections::read_mapped(path, MAGIC)?;
+    let secs = MappedSections::open(path, MAGIC)?;
     let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
     if meta["format"] != FORMAT {
         bail!("{} is weights format {}, not {FORMAT}", path.display(), meta["format"]);
@@ -318,11 +321,8 @@ pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, arcs: usize) -> Result<L
             path.display()
         );
     }
-    let get = |n: &str| -> Result<&'static [u16]> {
-        let b = secs.get(n).with_context(|| format!("{} has no {n}", path.display()))?;
-        bytemuck::try_cast_slice(b).map_err(|e| anyhow::anyhow!("{n}: {e}"))
-    };
-    let (up, down) = (get("up")?, get("down")?);
+    let up = secs.slice::<u16>("up").with_context(|| format!("reading {}", path.display()))?;
+    let down = secs.slice::<u16>("down").with_context(|| format!("reading {}", path.display()))?;
     let a = arcs;
     ensure!(
         up.len() == a && down.len() == a && meta["arcs"] == a,
@@ -330,10 +330,9 @@ pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, arcs: usize) -> Result<L
         path.display()
     );
     Ok(Loaded {
-        up: ArcWeights::U16(Cow::Borrowed(up)),
-        down: ArcWeights::U16(Cow::Borrowed(down)),
+        up: ArcWeights::U16(up),
+        down: ArcWeights::U16(down),
         meta,
-        mapping,
     })
 }
 

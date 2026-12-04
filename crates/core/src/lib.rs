@@ -32,6 +32,7 @@ pub mod rider_ends;
 pub mod route;
 pub mod search;
 pub mod sections;
+pub mod sha256;
 pub mod sketch;
 pub mod snap;
 pub mod via_bans;

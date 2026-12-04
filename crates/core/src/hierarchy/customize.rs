@@ -21,6 +21,7 @@ use crate::cost::INF;
 use crate::graph::NONE;
 use rayon::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `a + b`, rounded down to the f32 below the exact sum.
 #[inline]
@@ -93,22 +94,6 @@ pub fn levels(h: &Hierarchy) -> (Vec<u32>, Vec<u32>) {
     (first, items)
 }
 
-/// Arc weights shared by one level's tasks.
-#[derive(Clone, Copy)]
-struct Shared(*mut [f64; 2]);
-// SAFETY: see `exact`: within a level each task writes only its own arcs and
-// reads only those of junctions below it, done in an earlier level.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
-
-impl Shared {
-    /// Arc `i`'s weights. A method, so that closures take the whole `Shared`.
-    #[inline]
-    fn at(self, i: usize) -> *mut [f64; 2] {
-        self.0.wrapping_add(i)
-    }
-}
-
 /// Basic customization, exactly: for every arc (`h.up_head` order), the
 /// cheapest way from its lower junction to its upper one through junctions
 /// below both, then back (`[up, down]`), INF where there is none. `weights`
@@ -135,8 +120,8 @@ pub fn exact_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], he
 }
 
 /// `exact`, asking `stop` before each level of the elimination tree: None
-/// once it says stop (the server's customizer, cancelled by a shutdown;
-/// #87, milestone 6). What was done is dropped.
+/// once it says stop (the server's customizer, cancelled by a shutdown).
+/// What was done is dropped.
 pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
     let n = h.n_states();
     assert_eq!(n, j.n_junctions(), "a hierarchy of {n} for {} junctions", j.n_junctions());
@@ -145,13 +130,17 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
     for (v, &r) in h.rank.iter().enumerate() {
         junction[r as usize] = v as u32;
     }
-    let mut w = vec![[f64::INFINITY; 2]; h.n_arcs()];
-    let shared = Shared(w.as_mut_ptr());
+    let inf_bits = f64::INFINITY.to_bits();
+    let w: Vec<[AtomicU64; 2]> = (0..h.n_arcs()).map(|_| [AtomicU64::new(inf_bits), AtomicU64::new(inf_bits)]).collect();
+    let load = |idx: usize| -> [f64; 2] {
+        let pair = &w[idx];
+        [f64::from_bits(pair[0].load(Ordering::Relaxed)), f64::from_bits(pair[1].load(Ordering::Relaxed))]
+    };
     // The triangles through each arc z-x into `into`, `x`'s arcs by `up`.
-    // SAFETY (for the reads): `z` is below `x`, in its subtree, on a lower
-    // level whose writes are done; no task of this level writes its arcs.
-    let pull = |shared: Shared, up: &[u32], z: u32, zx: u32, into: &mut [[f64; 2]]| {
-        let [z_to_x, x_to_z] = unsafe { *shared.at(zx as usize) };
+    // Every `z` is in `x`'s subtree on a lower level whose Rayon barrier has
+    // already published its relaxed stores.
+    let pull = |up: &[u32], z: u32, zx: u32, into: &mut [[f64; 2]]| {
+        let [z_to_x, x_to_z] = load(zx as usize);
         if z_to_x == f64::INFINITY && x_to_z == f64::INFINITY {
             return;
         }
@@ -161,7 +150,7 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
         for zy in zx as usize + 1..end {
             let y = h.up_head[zy];
             k += up[k..].partition_point(|&t| t < y);
-            let [z_to_y, y_to_z] = unsafe { *shared.at(zy) };
+            let [z_to_y, y_to_z] = load(zy);
             let a = &mut into[k];
             a[0] = a[0].min(x_to_z + z_to_y);
             a[1] = a[1].min(y_to_z + z_to_x);
@@ -173,11 +162,10 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
             return None;
         }
         let level = &items[first[l] as usize..first[l + 1] as usize];
-        level.par_iter().for_each(|&x| {
+        level.par_iter().for_each_init(Vec::new, |own, &x| {
             let (lo, hi) = (h.up_first[x as usize] as usize, h.up_first[x as usize + 1] as usize);
-            // SAFETY: `x`'s arcs are written by `x` alone (no other task of
-            // this level is `x`), and `w` outlives the level.
-            let own = unsafe { std::slice::from_raw_parts_mut(shared.at(lo), hi - lo) };
+            own.clear();
+            own.resize(hi - lo, [f64::INFINITY; 2]);
             let up = h.up(x);
             // Its stretches to higher junctions: up is from `x`.
             let v = junction[x as usize];
@@ -201,7 +189,7 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
             };
             if dh == dl || work < heavy {
                 for i in dl..dh {
-                    pull(shared, up, down.head[i], down.arc[i], own);
+                    pull(up, down.head[i], down.arc[i], own);
                 }
             } else {
                 let least = (dl..dh)
@@ -210,7 +198,7 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
                     .fold(
                         || vec![[f64::INFINITY; 2]; up.len()],
                         |mut acc, i| {
-                            pull(shared, up, down.head[i], down.arc[i], &mut acc);
+                            pull(up, down.head[i], down.arc[i], &mut acc);
                             acc
                         },
                     )
@@ -229,9 +217,17 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
                     a[1] = a[1].min(b[1]);
                 }
             }
+            for (dst, &[a, b]) in w[lo..hi].iter().zip(own.iter()) {
+                dst[0].store(a.to_bits(), Ordering::Relaxed);
+                dst[1].store(b.to_bits(), Ordering::Relaxed);
+            }
         });
     }
-    Some(w)
+    Some(
+        w.into_iter()
+            .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
+            .collect(),
+    )
 }
 
 /// A junction with this many arcs below it or more is weighed for pulling
@@ -244,13 +240,10 @@ pub struct Potentials {
     /// The node-based hierarchy: junctions by rank, shared by every profile.
     pub topology: Arc<Hierarchy>,
     /// Per arc (`topology.up_head` order): the cheapest way from its lower
-    /// junction to its upper one, then back.
+    /// junction to its upper one, then back. Any underlying `Arc<Mmap>` is
+    /// owned safely inside `ArcWeights`.
     pub up: ArcWeights,
     pub down: ArcWeights,
-    /// The weights file `up` and `down` borrow, if they're mapped: held as
-    /// long as they are, so a file deleted while a search still reads it
-    /// stays readable, and its disk comes back once nothing does.
-    pub mapping: Option<Arc<memmap2::Mmap>>,
 }
 
 /// A model's estimate from a profile's potentials (#87): the potential
@@ -317,12 +310,19 @@ impl Potentials {
                 (ArcWeights::U16(up.into()), ArcWeights::U16(down.into()))
             }
         };
-        Potentials {
-            topology,
-            up,
-            down,
-            mapping: None,
-        }
+        Potentials { topology, up, down }
+    }
+
+    /// Underlying `Arc<Mmap>` if these weights are memory-mapped.
+    pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
+        self.up.mapping().or_else(|| self.down.mapping())
+    }
+
+    /// Whether any external owner holds a handle to the underlying weights mapping.
+    pub fn is_mapping_shared(&self) -> bool {
+        let Some(m) = self.mapping() else { return false };
+        let internal = usize::from(self.up.mapping().is_some_and(|u| Arc::ptr_eq(u, m))) + usize::from(self.down.mapping().is_some_and(|d| Arc::ptr_eq(d, m)));
+        Arc::strong_count(m) > internal
     }
 
     /// Bytes a query reads: the topology without the downward lists

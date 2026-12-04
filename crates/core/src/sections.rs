@@ -1,11 +1,19 @@
-//! Files of named sections, memory-mapped and used in place: the graph's own
-//! layout (an 8-byte magic, a table of names, offsets and lengths, then each
-//! section on a 64-byte boundary), for the files that sit beside a graph.
+//! Files of named sections, memory-mapped and used in place: an 8-byte magic,
+//! a table of names, offsets and lengths, then each section on a 64-byte
+//! boundary.
 
-use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+#[cfg(not(target_endian = "little"))]
+compile_error!("Sidewinder binary section files require a little-endian target");
+
+use anyhow::{Context, Result, bail, ensure};
+use bytemuck::Pod;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
+use std::ops::{Deref, Range};
 use std::path::Path;
+use std::ptr::NonNull;
+use std::sync::{Arc, OnceLock};
 
 /// A section at a time, without keeping the whole file in memory.
 pub struct Writer {
@@ -19,12 +27,14 @@ pub struct Writer {
 impl Writer {
     pub fn new(path: &Path, magic: &[u8; 8], sections: usize) -> Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+        let table_bytes = (sections as u64).checked_mul(32).context("too many sections")?;
+        let end = 16u64.checked_add(table_bytes).context("too many sections")?;
         Ok(Self {
             file,
             magic: *magic,
             capacity: sections,
             table: Vec::new(),
-            end: 16 + sections as u64 * 32,
+            end,
         })
     }
 
@@ -33,7 +43,7 @@ impl Writer {
         if name.len() > 16 || self.table.len() == self.capacity || self.table.iter().any(|s| s.0 == name) {
             bail!("invalid or excess section {name}");
         }
-        let off = (self.end + 63) & !63;
+        let off = self.end.checked_add(63).context("section offset overflow")? & !63;
         self.end = off.checked_add(len).context("section too large")?;
         self.file.set_len(self.end)?;
         self.table.push((name.to_owned(), off, len));
@@ -73,16 +83,17 @@ impl Writer {
 
 /// Writes the sections; returns the file's size.
 pub fn write(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<u64> {
-    let header_len = 16 + secs.len() * 32;
-    let align = |x: usize| (x + 63) & !63;
-    let mut offset = align(header_len);
-    let mut table = Vec::new();
+    let table_bytes = secs.len().checked_mul(32).context("too many sections")?;
+    let header_len = 16usize.checked_add(table_bytes).context("too many sections")?;
+    let align = |x: usize| -> Result<usize> { Ok(x.checked_add(63).context("file size overflow")? & !63) };
+    let mut offset = align(header_len)?;
+    let mut table = Vec::with_capacity(secs.len());
     for (name, bytes) in secs {
         if name.len() > 16 {
             bail!("section name {name} is longer than 16 bytes");
         }
         table.push((*name, offset, bytes.len()));
-        offset = align(offset + bytes.len());
+        offset = align(offset.checked_add(bytes.len()).context("file size overflow")?)?;
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
     f.write_all(magic)?;
@@ -104,10 +115,20 @@ pub fn write(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<u64
     Ok(at as u64)
 }
 
+fn page_size() -> usize {
+    static PAGE: OnceLock<usize> = OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-constant OS setting.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(p > 0, "sysconf(_SC_PAGESIZE) returned non-positive {p}");
+        p as usize
+    })
+}
+
 /// The share of these mapped bytes that's in memory now, 0 to 1: whether
 /// reading them would wait on the disks (mincore; the page cache counts).
 pub fn resident(sections: &[&[u8]]) -> f64 {
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let page = page_size();
     let (mut total, mut present) = (0usize, 0usize);
     let mut flags = Vec::new();
     for s in sections.iter().filter(|s| !s.is_empty()) {
@@ -116,6 +137,8 @@ pub fn resident(sections: &[&[u8]]) -> f64 {
         let pages = (end - start).div_ceil(page);
         flags.clear();
         flags.resize(pages, 0u8);
+        // SAFETY: `start` is page-aligned, `end - start` spans the mapped slice
+        // rounded to whole pages, and `flags` has length `pages` (one byte per page).
         if unsafe { libc::mincore(start as *mut libc::c_void, end - start, flags.as_mut_ptr().cast()) } != 0 {
             continue;
         }
@@ -125,56 +148,293 @@ pub fn resident(sections: &[&[u8]]) -> f64 {
     if total == 0 { 1.0 } else { present as f64 / total as f64 }
 }
 
-/// Maps a file and finds its sections, which live as long as the program.
-pub fn read(path: &Path, magic: &[u8; 8]) -> Result<HashMap<String, &'static [u8]>> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let map: &'static memmap2::Mmap = Box::leak(Box::new(unsafe { memmap2::Mmap::map(&file)? }));
-    table(path, &map[..], magic)
-}
-
-/// A mapping and its sections by name (`read_mapped`).
-pub type Mapped = (std::sync::Arc<memmap2::Mmap>, HashMap<String, &'static [u8]>);
-
-/// Maps a file and finds its sections, which live as long as the mapping
-/// returned: the slices claim `'static`, so whoever keeps them keeps the
-/// mapping too, and drops it only after them (a file the server makes and
-/// later deletes, #87 milestone 6: a leaked mapping would keep its disk).
-pub fn read_mapped(path: &Path, magic: &[u8; 8]) -> Result<Mapped> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let map = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file)? });
-    // SAFETY: the bytes stay mapped while `map` lives; the caller keeps it
-    // beside every slice taken from them.
-    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
-    let found = table(path, bytes, magic)?;
-    Ok((map, found))
-}
-
-/// A sections file's table, over its bytes.
-fn table(path: &Path, bytes: &'static [u8], magic: &[u8; 8]) -> Result<HashMap<String, &'static [u8]>> {
+/// Validates and parses a sections table over raw bytes with overflow-checked
+/// offset and length arithmetic.
+pub fn parse_table(bytes: &[u8], magic: &[u8; 8]) -> Result<Vec<(String, Range<usize>)>> {
     if bytes.len() < 16 || &bytes[..8] != magic {
-        bail!("{} isn't a {} file", path.display(), String::from_utf8_lossy(magic));
+        bail!("not a {} file", String::from_utf8_lossy(magic));
     }
-    let count = u64::from_le_bytes(bytes[8..16].try_into()?) as usize;
-    let mut found = HashMap::new();
+    let count_u64 = u64::from_le_bytes(bytes[8..16].try_into()?);
+    let count = usize::try_from(count_u64).context("section count exceeds address space")?;
+    let table_bytes = count.checked_mul(32).context("section table size overflows")?;
+    let table_end = 16usize.checked_add(table_bytes).context("section table size overflows")?;
+    ensure!(table_end <= bytes.len(), "a truncated section table");
+    let mut seen = HashSet::with_capacity(count);
+    let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let row = bytes.get(16 + i * 32..16 + (i + 1) * 32).context("a truncated section table")?;
-        let name = std::str::from_utf8(&row[..16])?.trim_end_matches('\0').to_string();
-        let off = u64::from_le_bytes(row[16..24].try_into()?) as usize;
-        let len = u64::from_le_bytes(row[24..32].try_into()?) as usize;
-        anyhow::ensure!(!found.contains_key(&name), "duplicate section name: {name}");
-        found.insert(name, bytes.get(off..off + len).context("a section past the end of the file")?);
+        let row_start = 16 + i * 32;
+        let row = &bytes[row_start..row_start + 32];
+        let name = std::str::from_utf8(&row[..16])
+            .context("non-UTF-8 section name")?
+            .trim_end_matches('\0')
+            .to_string();
+        ensure!(!name.contains('\0'), "invalid interior NUL in section name");
+        let off = usize::try_from(u64::from_le_bytes(row[16..24].try_into()?)).context("section offset exceeds address space")?;
+        let len = usize::try_from(u64::from_le_bytes(row[24..32].try_into()?)).context("section length exceeds address space")?;
+        let end = off.checked_add(len).context("section offset + length overflows")?;
+        ensure!(end <= bytes.len(), "section {name} runs past the end of the file");
+        ensure!(seen.insert(name.clone()), "duplicate section name: {name}");
+        out.push((name, off..end));
     }
-    Ok(found)
+    Ok(out)
+}
+
+/// A memory-mapped sections file owning its `Arc<memmap2::Mmap>` alongside its
+/// validated section table.
+///
+/// Borrowed slices returned by [`get`](Self::get) and [`get_pod`](Self::get_pod)
+/// are tied to `&self`, and owned sub-slices returned by [`slice`](Self::slice)
+/// retain an `Arc<Mmap>` handle, making use-after-unmap impossible in safe Rust.
+pub struct MappedSections {
+    map: Arc<memmap2::Mmap>,
+    table: Vec<(String, Range<usize>)>,
+}
+
+impl MappedSections {
+    /// Opens, memory-maps, and validates a sections file. On any error the
+    /// mapping is dropped without leaking.
+    pub fn open(path: &Path, magic: &[u8; 8]) -> Result<Self> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: Sidewinder treats mapped binary files as immutable snapshots
+        // written atomically via temp-file rename and never modified in place
+        // while mapped.
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?);
+        let table = parse_table(&map[..], magic).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self { map, table })
+    }
+
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.table.iter().find(|(n, _)| n == name).map(|(_, r)| &self.map[r.clone()])
+    }
+
+    pub fn get_pod<T: Pod>(&self, name: &str) -> Result<&[T]> {
+        let bytes = self.get(name).with_context(|| format!("missing section {name}"))?;
+        bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("section {name}: {e:?}"))
+    }
+
+    pub fn slice<T: Pod>(&self, name: &str) -> Result<MappedSlice<T>> {
+        let range = self
+            .table
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, r)| r.clone())
+            .with_context(|| format!("missing section {name}"))?;
+        MappedSlice::from_mmap(Arc::clone(&self.map), range).with_context(|| format!("section {name}"))
+    }
+
+    pub fn bytes_slice(&self, name: &str) -> Option<MappedSlice<u8>> {
+        let range = self.table.iter().find(|(n, _)| n == name).map(|(_, r)| r.clone())?;
+        MappedSlice::from_mmap(Arc::clone(&self.map), range).ok()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.table.iter().map(|(n, r)| (n.as_str(), &self.map[r.clone()]))
+    }
+
+    /// Promotes this validated mapping to `'static` by leaking the `Mmap` once.
+    /// Called only after all validation has succeeded, so failed loads never leak.
+    pub fn into_leaked(self) -> HashMap<String, &'static [u8]> {
+        let map: &'static memmap2::Mmap = match Arc::try_unwrap(self.map) {
+            Ok(m) => Box::leak(Box::new(m)),
+            Err(arc) => Box::leak(Box::new(arc)),
+        };
+        self.table.into_iter().map(|(n, r)| (n, &map[r])).collect()
+    }
+}
+
+enum SliceOwner<T: Pod> {
+    Static,
+    Owned(Arc<[T]>),
+    Mapped(Arc<memmap2::Mmap>),
+}
+
+impl<T: Pod> Clone for SliceOwner<T> {
+    fn clone(&self) -> Self {
+        match self {
+            SliceOwner::Static => SliceOwner::Static,
+            SliceOwner::Owned(a) => SliceOwner::Owned(Arc::clone(a)),
+            SliceOwner::Mapped(m) => SliceOwner::Mapped(Arc::clone(m)),
+        }
+    }
+}
+
+/// An immutable slice of `Pod` elements backed by static data, a shared
+/// `Arc<[T]>`, or a validated range within an `Arc<memmap2::Mmap>`.
+///
+/// Cloning is O(1) (refcount bump only) and dropping releases the backing once
+/// the last handle drops.
+pub struct MappedSlice<T: Pod> {
+    ptr: NonNull<T>,
+    len: usize,
+    _owner: SliceOwner<T>,
+}
+
+// SAFETY: `MappedSlice<T>` provides only shared immutable `&[T]` access to `Pod`
+// data whose backing (`'static`, `Arc<[T]>`, or `Arc<Mmap>`) is thread-safe.
+unsafe impl<T: Pod + Send + Sync> Send for MappedSlice<T> {}
+// SAFETY: Shared access `&MappedSlice<T>` yields `&[T]`, which is `Sync` when `T: Sync`.
+unsafe impl<T: Pod + Send + Sync> Sync for MappedSlice<T> {}
+
+impl<T: Pod> MappedSlice<T> {
+    pub const fn empty() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            _owner: SliceOwner::Static,
+        }
+    }
+
+    pub fn from_static(slice: &'static [T]) -> Self {
+        if slice.is_empty() {
+            return Self::empty();
+        }
+        Self {
+            ptr: NonNull::from(slice).cast(),
+            len: slice.len(),
+            _owner: SliceOwner::Static,
+        }
+    }
+
+    pub fn from_vec(vec: Vec<T>) -> Self {
+        if vec.is_empty() {
+            return Self::empty();
+        }
+        let arc: Arc<[T]> = Arc::from(vec);
+        let ptr = NonNull::new(arc.as_ptr().cast_mut()).expect("non-empty Arc slice is non-null");
+        let len = arc.len();
+        Self {
+            ptr,
+            len,
+            _owner: SliceOwner::Owned(arc),
+        }
+    }
+
+    pub fn from_mmap(map: Arc<memmap2::Mmap>, range: Range<usize>) -> Result<Self> {
+        let bytes = map.get(range).context("mapped slice range out of bounds")?;
+        let typed: &[T] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("misaligned or truncated slice: {e:?}"))?;
+        if typed.is_empty() {
+            return Ok(Self::empty());
+        }
+        let ptr = NonNull::new(typed.as_ptr().cast_mut()).expect("non-empty mmap slice is non-null");
+        let len = typed.len();
+        Ok(Self {
+            ptr,
+            len,
+            _owner: SliceOwner::Mapped(map),
+        })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: `ptr` and `len` were validated at construction from either a
+        // `'static` slice, an `Arc<[T]>`, or a `bytemuck::try_cast_slice` over
+        // an `Arc<Mmap>`. The backing allocation is owned by `self._owner` and
+        // has a stable address for at least `&self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// Returns the underlying `Arc<Mmap>` if this slice is memory-mapped.
+    pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
+        match &self._owner {
+            SliceOwner::Mapped(m) => Some(m),
+            SliceOwner::Static | SliceOwner::Owned(_) => None,
+        }
+    }
+}
+
+impl<T: Pod> Clone for MappedSlice<T> {
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            len: self.len,
+            _owner: self._owner.clone(),
+        }
+    }
+}
+
+impl<T: Pod> Default for MappedSlice<T> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T: Pod> Deref for MappedSlice<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Pod> AsRef<[T]> for MappedSlice<T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Pod> From<Vec<T>> for MappedSlice<T> {
+    fn from(v: Vec<T>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl<T: Pod> From<&'static [T]> for MappedSlice<T> {
+    fn from(s: &'static [T]) -> Self {
+        Self::from_static(s)
+    }
+}
+
+impl<T: Pod + PartialEq> PartialEq for MappedSlice<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Pod + Eq> Eq for MappedSlice<T> {}
+
+impl<T: Pod + fmt::Debug> fmt::Debug for MappedSlice<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+/// Maps a file and finds its sections, which live as long as the program.
+/// Validates magic and section table before leaking, so failed reads never leak.
+pub fn read(path: &Path, magic: &[u8; 8]) -> Result<HashMap<String, &'static [u8]>> {
+    Ok(MappedSections::open(path, magic)?.into_leaked())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn duplicate_section_refuses() {
         let path = std::env::temp_dir().join(format!("sidewinder-duplicate-sections-{}", std::process::id()));
-        super::write(&path, b"BYWAYT01", &[("meta", b"approved"), ("meta", b"unrestricted")]).unwrap();
-        let error = super::read(&path, b"BYWAYT01").unwrap_err();
+        write(&path, b"SWTRNS04", &[("meta", b"approved"), ("meta", b"unrestricted")]).unwrap();
+        let error = MappedSections::open(&path, b"SWTRNS04").err().unwrap();
         std::fs::remove_file(path).unwrap();
-        assert!(error.to_string().contains("duplicate section"));
+        assert!(format!("{error:#}").contains("duplicate section"));
+    }
+
+    #[test]
+    fn parse_table_rejects_overflow_and_truncation() {
+        // Count overflow (count * 32 overflows usize)
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SWMAP004");
+        buf.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_table(&buf, b"SWMAP004").is_err());
+
+        // Section off + len overflow
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SWMAP004");
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"meta");
+        buf.extend_from_slice(&name);
+        buf.extend_from_slice(&(u64::MAX - 4).to_le_bytes());
+        buf.extend_from_slice(&16u64.to_le_bytes());
+        assert!(parse_table(&buf, b"SWMAP004").is_err());
     }
 }

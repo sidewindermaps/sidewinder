@@ -36,6 +36,7 @@
 
 use crate::graph::{Graph, NONE};
 use crate::kinds::{N_CAR_BAN, N_VIA_BAN};
+use crate::sections::{MappedSections, MappedSlice};
 use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -478,11 +479,11 @@ impl Union {
 /// elimination tree. Built in memory, or read from a mapped `.hier`.
 pub struct Hierarchy {
     /// Each place's hierarchy id.
-    pub rank: Cow<'static, [u32]>,
-    pub up_first: Cow<'static, [u32]>,
-    pub up_head: Cow<'static, [u32]>,
+    pub rank: MappedSlice<u32>,
+    pub up_first: MappedSlice<u32>,
+    pub up_head: MappedSlice<u32>,
     /// Each hierarchy id's parent, its lowest upward neighbour (`NONE` for a root).
-    pub parent: Cow<'static, [u32]>,
+    pub parent: MappedSlice<u32>,
     /// Distinct undirected pairs among the original arcs (stretches or
     /// transitions): the arcs that aren't fill. 0 for a hierarchy read back.
     pub original_arcs: usize,
@@ -492,9 +493,9 @@ pub struct Hierarchy {
 /// customization reads (`first`, then each arc's lower end in `head` and
 /// its index among the upward arcs in `arc`). Queries never read it.
 pub struct Down {
-    pub first: Cow<'static, [u32]>,
-    pub head: Cow<'static, [u32]>,
-    pub arc: Cow<'static, [u32]>,
+    pub first: MappedSlice<u32>,
+    pub head: MappedSlice<u32>,
+    pub arc: MappedSlice<u32>,
 }
 
 impl Down {
@@ -542,10 +543,68 @@ impl Hierarchy {
     pub fn down(&self) -> Down {
         let (first, head, arc) = self.down_lists();
         Down {
-            first: Cow::Owned(first),
-            head: Cow::Owned(head),
-            arc: Cow::Owned(arc),
+            first: MappedSlice::from_vec(first),
+            head: MappedSlice::from_vec(head),
+            arc: MappedSlice::from_vec(arc),
         }
+    }
+
+    /// Validates every structural invariant on `self` and `down`:
+    /// `rank` is a valid permutation of `0..n`, `up_first`/`down.first` are
+    /// monotone CSR offsets ending at `a`, `up_head` lists are strictly
+    /// ascending above `x` and `< n`, `parent` matches `up(x).first()`
+    /// (guaranteeing acyclicity), and `down` is the exact transpose of `up`.
+    pub fn validate(&self, down: &Down) -> Result<()> {
+        let n = self.rank.len();
+        let a = self.up_head.len();
+        ensure!(
+            self.up_first.len() == n + 1 && down.first.len() == n + 1 && self.parent.len() == n && down.head.len() == a && down.arc.len() == a,
+            "hierarchy sections of the wrong sizes"
+        );
+        ensure!(self.up_first[0] == 0 && self.up_first[n] as usize == a, "hierarchy up_first bounds mismatch");
+        ensure!(down.first[0] == 0 && down.first[n] as usize == a, "hierarchy down_first bounds mismatch");
+        let mut seen = vec![false; n];
+        for &r in self.rank.iter() {
+            let ri = r as usize;
+            ensure!(ri < n && !std::mem::replace(&mut seen[ri], true), "hierarchy rank is not a valid permutation");
+        }
+        for x in 0..n {
+            let lo = self.up_first[x] as usize;
+            let hi = self.up_first[x + 1] as usize;
+            ensure!(lo <= hi && hi <= a, "hierarchy up_first not monotone at {x}");
+            let mut prev: Option<u32> = None;
+            for &y in &self.up_head[lo..hi] {
+                ensure!((y as usize) > x && (y as usize) < n, "hierarchy up_head out of range at {x}");
+                if let Some(p) = prev {
+                    ensure!(y > p, "hierarchy up_head not strictly ascending at {x}");
+                }
+                prev = Some(y);
+            }
+            let expected_parent = if lo < hi { self.up_head[lo] } else { NONE };
+            ensure!(self.parent[x] == expected_parent, "hierarchy parent mismatch or cycle at {x}");
+        }
+        for y in 0..n {
+            let lo = down.first[y] as usize;
+            let hi = down.first[y + 1] as usize;
+            ensure!(lo <= hi && hi <= a, "hierarchy down_first not monotone at {y}");
+            let mut prev: Option<u32> = None;
+            for i in lo..hi {
+                let z = down.head[i];
+                let arc = down.arc[i] as usize;
+                ensure!((z as usize) < y && arc < a, "hierarchy down entry out of range at {y}");
+                if let Some(p) = prev {
+                    ensure!(z > p, "hierarchy down_head not strictly ascending at {y}");
+                }
+                prev = Some(z);
+                let zlo = self.up_first[z as usize] as usize;
+                let zhi = self.up_first[z as usize + 1] as usize;
+                ensure!(
+                    arc >= zlo && arc < zhi && self.up_head[arc] as usize == y,
+                    "hierarchy down_arc disagrees with up_head at {y}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The downward arcs by their upper end: (first, lower end, upward arc
@@ -687,13 +746,9 @@ impl Loaded {
 }
 
 /// Reads a junction hierarchy's `.hier` made for `g`, mapped in place;
-/// refuses one of another format or made for another map, with the reason.
+/// refuses one of another format, made for another map, or failing invariant checks.
 pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
-    let secs = crate::sections::read(path, MAGIC)?;
-    let get = |n: &str| -> Result<Cow<'static, [u32]>> {
-        let b = secs.get(n).with_context(|| format!("{} has no {n}", path.display()))?;
-        Ok(Cow::Borrowed(bytemuck::try_cast_slice(b).map_err(|e| anyhow::anyhow!("{n}: {e}"))?))
-    };
+    let secs = MappedSections::open(path, MAGIC)?;
     let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
     if meta["format"] != FORMAT || meta["over"] != "junctions" {
         bail!(
@@ -707,33 +762,26 @@ pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
     }
     let l = Loaded {
         hierarchy: Hierarchy {
-            rank: get("rank")?,
-            up_first: get("up_first")?,
-            up_head: get("up_head")?,
-            parent: get("parent")?,
+            rank: secs.slice("rank")?,
+            up_first: secs.slice("up_first")?,
+            up_head: secs.slice("up_head")?,
+            parent: secs.slice("parent")?,
             original_arcs: 0,
         },
         down: Down {
-            first: get("down_first")?,
-            head: get("down_head")?,
-            arc: get("down_arc")?,
+            first: secs.slice("down_first")?,
+            head: secs.slice("down_head")?,
+            arc: secs.slice("down_arc")?,
         },
         meta,
     };
     let (h, d) = (&l.hierarchy, &l.down);
-    let (n, a) = (h.rank.len(), h.up_head.len());
     ensure!(
-        n == g.n_nodes()
-            && h.up_first.len() == n + 1
-            && h.up_first[n] as usize == a
-            && d.first.len() == n + 1
-            && d.head.len() == a
-            && d.arc.len() == a
-            && h.parent.len() == n
-            && l.meta["arcs"] == a,
+        h.rank.len() == g.n_nodes() && l.meta["arcs"] == h.up_head.len(),
         "{}: sections of the wrong sizes",
         path.display()
     );
+    h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
     Ok(l)
 }
 
@@ -774,10 +822,10 @@ pub fn contract(u: &Union, order: &[u32]) -> Result<Hierarchy> {
     };
     let (up_first, up_head, parent, original_arcs) = complete(n, pairs)?;
     Ok(Hierarchy {
-        rank: Cow::Owned(rank),
-        up_first: Cow::Owned(up_first),
-        up_head: Cow::Owned(up_head),
-        parent: Cow::Owned(parent),
+        rank: MappedSlice::from_vec(rank),
+        up_first: MappedSlice::from_vec(up_first),
+        up_head: MappedSlice::from_vec(up_head),
+        parent: MappedSlice::from_vec(parent),
         original_arcs,
     })
 }
@@ -803,10 +851,10 @@ pub fn junction_hierarchy(j: &Junctions, order: &[u32]) -> Result<Hierarchy> {
     };
     let (up_first, up_head, parent, original_arcs) = complete(n, pairs)?;
     Ok(Hierarchy {
-        rank: Cow::Owned(rank),
-        up_first: Cow::Owned(up_first),
-        up_head: Cow::Owned(up_head),
-        parent: Cow::Owned(parent),
+        rank: MappedSlice::from_vec(rank),
+        up_first: MappedSlice::from_vec(up_first),
+        up_head: MappedSlice::from_vec(up_head),
+        parent: MappedSlice::from_vec(parent),
         original_arcs,
     })
 }
