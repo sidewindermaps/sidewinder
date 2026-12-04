@@ -371,3 +371,143 @@ fn a_snapped_point_without_reachable_stops_does_not_get_a_straight_way() {
     assert_eq!(ends.code, "not_near");
     assert_eq!(ends.message, crate::NOT_NEAR);
 }
+
+#[test]
+fn last_departure_endpoint_does_not_claim_morning_service_after_overnight_gap() {
+    use chrono::NaiveDate;
+    use sidewinder_transit::build::day_origin;
+    use sidewinder_transit::tt::{ALIGHT, BOARD, LineRec, LinkRec, NONE, Provenance, RouteRec, StationRec, StopRec, Tables, TripRec};
+
+    let mut n = crate::support::Network::new(&[[0, 0], [10_000, 0], [20_000, 0]]);
+    for _ in 0..200 {
+        n.edge(0, 1);
+    }
+    n.edge(1, 2);
+    let g = Box::leak(Box::new(n.build()));
+    let day = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+    let zone = chrono_tz::America::Chicago;
+    let t0 = (day - chrono::Days::new(1)).and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+
+    let mut t = Tables {
+        meta: json!({
+            "format": sidewinder_transit::tt::FORMAT,
+            "t0": t0,
+            "timeZones": [zone.name()],
+            "bikeRules": [{"default": "yes", "rules": []}],
+            "feeds": [{
+                "id": "city",
+                "name": "City Transit",
+                "credit": "Schedules from City Transit",
+                "licence": {"kind": "cc0"},
+                "clients": null,
+                "validFrom": "2026-11-05",
+                "validTo": "2026-11-12",
+            }],
+        }),
+        stops: vec![
+            StopRec {
+                lon: 1000,
+                lat: 0,
+                station: 0,
+                ..Default::default()
+            },
+            StopRec {
+                lon: 19_000,
+                lat: 0,
+                station: 1,
+                ..Default::default()
+            },
+        ],
+        stations: vec![StationRec::default(); 2],
+        station_stops: vec![0, 1],
+        stop_change: vec![0; 2],
+        lines: vec![LineRec::default()],
+        route_stop: vec![0, 1],
+        route_flags: vec![BOARD | ALIGHT; 2],
+        route_maxdep: vec![0, 600],
+        route_minarr: vec![0, 600],
+        route_shape_at: vec![0; 2],
+        profiles: vec![0, 0, 600, 600],
+        stop_routes_at: vec![0, 1, 2],
+        stop_routes: vec![[0, 0], [0, 1]],
+        foot_out_at: vec![0; 3],
+        foot_in_at: vec![0; 3],
+        link_foot: vec![LinkRec::default(); 2],
+        link_bike: vec![LinkRec::default(); 2],
+        shape_at: vec![0],
+        str_offsets: vec![0, 0],
+        gtfs_trip_id: vec![0],
+        ..Default::default()
+    };
+
+    // Late-night service ends at 00:45 (24:45 on `day`); next morning starts at
+    // 04:15 and 05:51 on `day + 1`.
+    let departures = [(0i64, 23 * 3600u32), (0, 24 * 3600 + 45 * 60), (1, 4 * 3600 + 15 * 60), (1, 5 * 3600 + 51 * 60)];
+    let mut rows: Vec<_> = departures
+        .iter()
+        .map(|&(offset, start)| {
+            let d = day + chrono::Duration::days(offset);
+            let abs = day_origin(zone, d) + i64::from(start) - t0;
+            let utcday = abs.div_euclid(86400);
+            let mut days = [0u64; 2];
+            days[utcday as usize / 64] |= 1 << (utcday % 64);
+            let mut dates = [0u64; 2];
+            let i = offset + 1;
+            dates[i as usize / 64] |= 1 << (i % 64);
+            (
+                abs.rem_euclid(86400) as u32,
+                days,
+                Provenance {
+                    dates,
+                    start,
+                    zone: 0,
+                    timing: 0,
+                },
+            )
+        })
+        .collect();
+    rows.sort_by_key(|r| r.0);
+    let mut union = [0u64; 2];
+    for (first_dep, days, p) in rows {
+        for i in 0..2 {
+            union[i] |= days[i];
+        }
+        let id = t.day_sets.len() as u32;
+        t.day_sets.push(days);
+        t.trips.push(TripRec {
+            first_dep,
+            days: id,
+            next: NONE,
+            ..Default::default()
+        });
+        t.provenance.push(p);
+    }
+    let union_id = t.day_sets.len() as u32;
+    t.day_sets.push(union);
+    t.routes.push(RouteRec {
+        n_stops: 2,
+        n_trips: t.trips.len() as u32,
+        days: union_id,
+        shape: NONE,
+        ..Default::default()
+    });
+    link::link(&mut t, g, &HashMap::new(), &HashMap::new()).unwrap();
+    t.coverage = sidewinder_core::coverage::cells(&[[1000, 0], [19_000, 0]]).1;
+    let path = std::env::temp_dir().join(format!("last-gap-server-{}.transit", std::process::id()));
+    t.write(&path).unwrap();
+    let tr = Transit::load(&path, g).unwrap();
+    let app = App::of(Map::new(g).with_transit(tr)).with_transit();
+    let body = LastDepartureBody {
+        from: vec![0.0001, 0.0],
+        to: vec![0.0019, 0.0],
+        service_day: "2026-11-06".into(),
+    };
+    let ans = app.last_departure::<false>(&body, &SearchControl::request()).unwrap();
+    assert_eq!(ans["status"], "lastDeparture", "{ans}");
+    let dep = plan::parse_iso(ans["departure"].as_str().unwrap()).unwrap();
+    let expected_board = day_origin(zone, day) + 24 * 3600 + 45 * 60;
+    // Departure is shortly before the 00:45 boarding (access walk + 60s buffer),
+    // never the 04:15 or 05:51 morning trips.
+    assert!(dep <= expected_board && dep >= expected_board - 300, "unexpected departure {ans}");
+    std::fs::remove_file(path).unwrap();
+}

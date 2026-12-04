@@ -212,9 +212,10 @@ impl Raptor {
         self.prepare(EARLY);
         self.state.backward(tt, q)
     }
-    /// Backward search with a separate predicate on the first boarded ride.
+    /// Backward search with a separate predicate on the first boarded ride
+    /// `(trip, day, board_stop_index, access_seconds)`.
     /// Later rides remain unrestricted by it (including next-service-day transfers).
-    pub fn backward_first(&mut self, tt: &Timetable, q: &Query, first: &dyn Fn(u32, i64, usize) -> bool) -> Vec<Journey> {
+    pub fn backward_first(&mut self, tt: &Timetable, q: &Query, first: &dyn Fn(u32, i64, usize, u32) -> bool) -> Vec<Journey> {
         self.prepare(EARLY);
         self.state.backward_select(tt, q, Some(first))
     }
@@ -496,7 +497,7 @@ impl State {
         self.backward_select(tt, q, None)
     }
 
-    fn backward_select(&mut self, tt: &Timetable, q: &Query, first: Option<&dyn Fn(u32, i64, usize) -> bool>) -> Vec<Journey> {
+    fn backward_select(&mut self, tt: &Timetable, q: &Query, first: Option<&dyn Fn(u32, i64, usize, u32) -> bool>) -> Vec<Journey> {
         let mut selected = Vec::new();
         let n = self.n;
         let rounds = q.rides.min(self.rounds);
@@ -562,7 +563,7 @@ impl State {
                         {
                             let deadline = self.label[prev + alight_stop as usize];
                             let chosen = tt.latest(r, a, deadline, |c, d, arr| {
-                                first(c, d, i)
+                                first(c, d, i, secs)
                                     && (q.trip_ok)(c, d, i, a)
                                     && Self::backward_change(
                                         tt,

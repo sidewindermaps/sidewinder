@@ -228,14 +228,161 @@ fn next_service_day_extends_the_last_departure() {
 }
 
 #[test]
-fn overnight_gap_cannot_borrow_a_departure_after_the_bin() {
+fn overnight_gap_stops_next_service_day_extension() {
     let d = date("2026-11-06");
     let z = chrono_tz::UTC;
-    // Nothing in [02:00, 04:00); 04:00 belongs only to the final bin.
-    let t = fixture(d, z, &[(0, 23 * 3600), (1, 30 * 60), (1, 4 * 3600)]);
+    // Last late-night departure is 00:30 (leave 00:29), then a 3h30m overnight
+    // shutdown before 04:00 and 05:51 morning service: neither morning trip is
+    // claimed as tonight's last departure.
+    let t = fixture(d, z, &[(0, 23 * 3600), (1, 30 * 60), (1, 4 * 3600), (1, 5 * 3600 + 51 * 60)]);
     let a = answer(&t, d, z);
     assert_eq!(a["status"], "lastDeparture", "{a}");
-    assert_eq!(a["departure"], "2026-11-07T03:59:00+00:00");
+    assert_eq!(a["departure"], "2026-11-07T00:29:00+00:00");
+}
+
+#[test]
+fn overnight_gap_over_two_hours_across_four_am_is_not_through_night() {
+    let d = date("2026-11-06");
+    let z = chrono_tz::UTC;
+    // Last night trip at 00:35 (on serviceDay as 24:35), then 3h20m of no
+    // service until an early 03:55 morning trip and 05:45 commuter service.
+    // Fixed two-hour bins [00:00,02:00), [02:00,04:00), [04:00,06:00) were all
+    // non-empty, but the gap exceeds two hours so this is not throughNight.
+    let t = fixture(
+        d,
+        z,
+        &[
+            (0, 23 * 3600),
+            (0, 24 * 3600 + 35 * 60),
+            (1, 3 * 3600 + 55 * 60),
+            (1, 5 * 3600 + 45 * 60),
+            (1, 6 * 3600 + 30 * 60),
+        ],
+    );
+    let a = answer(&t, d, z);
+    assert_eq!(a["status"], "lastDeparture", "{a}");
+    assert_eq!(a["departure"], "2026-11-07T00:34:00+00:00");
+}
+
+#[test]
+fn continuous_next_day_late_night_extends_until_break_and_respects_two_hour_boundary() {
+    let d = date("2026-11-06");
+    let z = chrono_tz::UTC;
+    // Next-service-day trips continue at 00:30 and 01:45 (each <= 2h after the
+    // last), then stop for 3h45m before 05:30 morning service.
+    let t = fixture(d, z, &[(0, 23 * 3600 + 30 * 60), (1, 30 * 60), (1, 3600 + 45 * 60), (1, 5 * 3600 + 30 * 60)]);
+    let a = answer(&t, d, z);
+    assert_eq!(a["status"], "lastDeparture", "{a}");
+    assert_eq!(a["departure"], "2026-11-07T01:44:00+00:00");
+
+    // Exact two-hour headways from midnight through 06:00 are throughNight.
+    let exact_two_h = fixture(d, z, &[(0, 22 * 3600), (1, 60), (1, 2 * 3600 + 60), (1, 4 * 3600 + 60), (1, 6 * 3600 + 60)]);
+    assert_eq!(answer(&exact_two_h, d, z)["status"], "throughNight");
+
+    // One minute over two hours breaks continuity at 00:00.
+    let two_h_one_m = fixture(d, z, &[(0, 22 * 3600), (1, 60), (1, 2 * 3600 + 120), (1, 4 * 3600 + 60), (1, 6 * 3600 + 60)]);
+    let a = answer(&two_h_one_m, d, z);
+    assert_eq!(a["status"], "lastDeparture", "{a}");
+    assert_eq!(a["departure"], "2026-11-07T00:00:00+00:00");
+}
+
+#[test]
+fn midnight_straddling_access_and_cross_timezone_evening_trips_are_found() {
+    let d = date("2026-11-06");
+    let z = chrono_tz::UTC;
+    // With a 15-minute access walk, a 00:05 trip on the next service day
+    // leaves the origin at 23:50 (before midnight) and must beat 23:00.
+    let t = fixture(d, z, &[(0, 23 * 3600), (1, 5 * 60), (1, 5 * 3600 + 30 * 60)]);
+    let tt = t.view();
+    let mut r = Raptor::new(&tt, 7);
+    let a = last::assess(&tt, &mut r, &[(0, 900)], &[(1, 60)], d, z, |_| true, || false).value;
+    assert_eq!(a["status"], "lastDeparture", "{a}");
+    assert_eq!(a["departure"], "2026-11-06T23:50:00+00:00");
+
+    // A feed in America/New_York serving an America/Chicago origin encodes a
+    // 23:25 CST departure as 00:25 EST on the next GTFS service date. Yesterday's
+    // 25:00 trip (00:00 CST on `d`) must not be claimed either.
+    let d = date("2026-11-19");
+    let east = chrono_tz::America::New_York;
+    let central = chrono_tz::America::Chicago;
+    let mut t = fixture(d, east, &[(-1, 25 * 3600), (0, 21 * 3600 + 5 * 60), (1, 25 * 60), (1, 6 * 3600 + 30 * 60)]);
+    t.meta["feeds"][0]["validFrom"] = json!("2026-11-17");
+    let tt = t.view();
+    let mut r = Raptor::new(&tt, 7);
+    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, central, |_| true, || false).value;
+    assert_eq!(a["status"], "lastDeparture", "{a}");
+    assert_eq!(a["departure"], "2026-11-20T05:24:00+00:00");
+}
+
+#[test]
+fn multi_ride_last_departure_reports_earliest_arrival_for_that_departure() {
+    let d = date("2026-11-06");
+    let z = chrono_tz::UTC;
+    // Leg 1: stop 0 -> stop 1 at 23:30 -> 23:40 (on serviceDay).
+    // Leg 2: stop 1 -> stop 2 at 23:50 -> 00:00 AND 01:30 -> 01:40 (both within 3 h).
+    // Backward search from a loose deadline would pick 01:30 -> 01:40; the
+    // answer must report the earliest arrival for leaving at 23:29 (00:01).
+    let mut t = fixture(d, z, &[(0, 23 * 3600 + 30 * 60)]);
+    let leg2 = fixture(d, z, &[(0, 23 * 3600 + 50 * 60), (1, 90 * 60)]);
+    t.stops.push(StopRec::default());
+    t.stop_change.push(0);
+    t.link_foot.push(LinkRec::default());
+    t.link_bike.push(LinkRec::default());
+    t.station_stops.push(2);
+    t.foot_out_at.push(0);
+    t.foot_in_at.push(0);
+    let mut union = [0u64; 2];
+    for (ti, trip) in leg2.trips.iter().enumerate() {
+        let days = leg2.day_sets[trip.days as usize];
+        for i in 0..2 {
+            union[i] |= days[i];
+        }
+        let day_id = t.day_sets.len() as u32;
+        t.day_sets.push(days);
+        t.trips.push(TripRec { days: day_id, ..*trip });
+        t.provenance.push(leg2.provenance[ti]);
+    }
+    let union_id = t.day_sets.len() as u32;
+    t.day_sets.push(union);
+    t.routes.push(RouteRec {
+        stops_at: 2,
+        trips_at: 1,
+        n_trips: 2,
+        n_stops: 2,
+        days: union_id,
+        shape: NONE,
+        ..Default::default()
+    });
+    t.route_stop.extend([1, 2]);
+    t.route_flags.extend([BOARD | ALIGHT; 2]);
+    t.route_maxdep.extend([0, 600]);
+    t.route_minarr.extend([0, 600]);
+    t.route_shape_at.extend([0; 2]);
+    t.stop_routes_at = vec![0, 1, 3, 4];
+    t.stop_routes = vec![[0, 0], [0, 1], [1, 0], [1, 1]];
+    let tt = t.view();
+    let mut r = Raptor::new(&tt, 7);
+    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(2, 60)], d, z, |_| true, || false).value;
+    assert_eq!(a["status"], "lastDeparture", "{a}");
+    assert_eq!(a["departure"], "2026-11-06T23:29:00+00:00");
+    assert_eq!(a["arrival"], "2026-11-07T00:01:00+00:00");
+}
+
+#[test]
+fn dst_nights_with_overnight_gap_do_not_claim_morning_service() {
+    let z = chrono_tz::America::Chicago;
+    // Spring-forward (2026-03-07 -> 2026-03-08, 5 elapsed hours 00:00-06:00)
+    // and fall-back (2026-10-31 -> 2026-11-01, 7 elapsed hours 00:00-06:00).
+    for ds in ["2026-03-07", "2026-10-31"] {
+        let d = date(ds);
+        let t = fixture(d, z, &[(0, 23 * 3600), (0, 24 * 3600 + 30 * 60), (1, 5 * 3600 + 30 * 60)]);
+        let a = answer(&t, d, z);
+        assert_eq!(a["status"], "lastDeparture", "{ds}: {a}");
+        assert_eq!(
+            plan::parse_iso(a["departure"].as_str().unwrap()).unwrap(),
+            day_origin(z, d) + 24 * 3600 + 30 * 60 - 60
+        );
+    }
 }
 
 #[test]

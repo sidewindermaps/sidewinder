@@ -28,6 +28,11 @@ pub struct Answer {
 const FAR: u32 = u32::MAX;
 /// Searches after the first to find the latest departure within the limit.
 const TIGHTEN: usize = 4;
+/// Maximum elapsed gap between consecutive departures in continuous overnight service.
+const OVERNIGHT_GAP_S: i64 = 7200;
+/// Maximum forward steps across an overnight span (at most 8 elapsed hours;
+/// every two steps advance strictly past `OVERNIGHT_GAP_S`).
+const MAX_OVERNIGHT_STEPS: usize = 12;
 /// Stops to look at next, each once.
 struct Pending {
     list: Vec<u32>,
@@ -154,7 +159,7 @@ pub fn assess(
     let mut value = json!({"status":"unknown", "serviceDay":date.to_string(), "timezone":zone.name(),
         "searched":{"from":iso(tt.unix(start)), "to":iso(tt.unix(end + plan::HORIZON_S)),
         "maxRides":plan::MAX_RIDES, "maxJourneySeconds":plan::HORIZON_S, "accessSeconds":2700,
-        "overnight":"one usable departure in each interval of at most two elapsed hours from local midnight to 06:00"}});
+        "overnight":"no gap over two elapsed hours between usable departures from local midnight to 06:00"}});
     let mut feeds = Vec::new();
     macro_rules! unknown {
         ($reason:expr) => {{
@@ -238,31 +243,28 @@ pub fn assess(
     let has_date = |p: &crate::tt::Provenance| has(&p.dates, index);
     let approximate = |trip: u32| tt.provenance[trip as usize].timing == 2;
     let mut inspected = 0usize;
-    let service = |trip: u32, day: i64| {
+    let service_on = |trip: u32, day: i64, d: NaiveDate, idx: i64| {
         let p = &tt.provenance[trip as usize];
-        if !has_date(p) {
+        if !has(&p.dates, idx) {
             return false;
         }
         let tz = zone_of(p.zone).unwrap_or(chrono_tz::UTC);
-        day_origin(tz, date) - tt.t0 + i64::from(p.start) == day * 86400 + i64::from(tt.trips[trip as usize].first_dep)
+        day_origin(tz, d) - tt.t0 + i64::from(p.start) == day * 86400 + i64::from(tt.trips[trip as usize].first_dep)
     };
+    let service = |trip: u32, day: i64| service_on(trip, day, date, index);
     // Generated headway departures are never ridden: their times are invented.
     let exact = |trip: u32, _: i64, _: usize, _: usize| !approximate(trip);
-    let mut run = |lo: i64, hi: i64, dated: bool| -> Option<Journey> {
-        let first = |trip, day, i| {
-            let dep = tt.at(trip, day, i).1;
-            dep >= lo && dep < hi && !approximate(trip) && (!dated || service(trip, day))
-        };
+    let mut search = |time: i64, horizon: i64, first: &dyn Fn(u32, i64, usize, u32) -> bool| -> Option<Journey> {
         let mut query = Query {
             access,
             egress,
-            time: hi + plan::HORIZON_S,
-            horizon: lo - 2701,
+            time,
+            horizon,
             rides: plan::MAX_RIDES,
             route_ok: &relevant,
             trip_ok: &exact,
         };
-        let mut best = r.backward_first(tt, &query, &first).into_iter().max_by_key(Journey::leave)?;
+        let mut best = r.backward_first(tt, &query, first).into_iter().max_by_key(Journey::leave)?;
         // A late deadline can leave a rider waiting at a transfer until noon.
         // A journey within the limit leaves no later than the latest one, so
         // arrives by three hours after it: search again to that deadline.
@@ -272,21 +274,26 @@ pub fn assess(
                 return Some(best);
             }
             query.time = best.leave() + plan::HORIZON_S;
-            best = r.backward_first(tt, &query, &first).into_iter().max_by_key(Journey::leave)?;
+            best = r.backward_first(tt, &query, first).into_iter().max_by_key(Journey::leave)?;
         }
         // Still too long: returned so the caller says it can't settle it.
         Some(best)
     };
-    let mut last = run(start, end, true);
+    let mut last = search(end + plan::HORIZON_S, start - 2701, &|trip, day, i, _| {
+        let dep = tt.at(trip, day, i).1;
+        dep >= start && dep < end && !approximate(trip) && service(trip, day)
+    });
     if stopped() {
         unknown!("work_limit");
     }
-    // Each local interval is converted separately: DST nights have 5 or 7
+    if last.as_ref().is_some_and(|j| j.arrive() - j.leave() > plan::HORIZON_S) {
+        unknown!("journey_exceeds_limit");
+    }
+    // Each local boundary is converted separately: DST nights have 5 or 7
     // elapsed hours, never a fabricated fixed-length civil day.
     let Some(night) = midnight(next) else {
         unknown!("ambiguous_overnight_boundary");
     };
-    let mut through = true;
     let Some(morning) = zone
         .from_local_datetime(&next.and_hms_opt(6, 0, 0).unwrap())
         .single()
@@ -297,51 +304,77 @@ pub fn assess(
     if !(1..=8 * 3600).contains(&(morning - night)) {
         unknown!("overnight_exceeds_limit");
     }
-    // The first overnight interval with no departure: a trip that could
-    // fill it could change the answer too.
-    let mut empty_from = None;
-    let mut lo = night;
-    while lo < morning {
-        let hi = (lo + 7200).min(morning);
-        if stopped() {
-            unknown!("work_limit");
-        }
-        let interval = run(lo, hi, false);
-        if interval.as_ref().is_some_and(|j| j.arrive() - j.leave() > plan::HORIZON_S) {
-            unknown!("journey_exceeds_limit");
-        }
-        if interval.is_none() && empty_from.is_none() {
-            empty_from = Some(lo);
-        }
-        through &= interval.is_some();
-        lo = hi;
-    }
-    if stopped() {
-        unknown!("work_limit");
-    }
-    if !through {
-        for attempt in 0..4 {
-            let Some(j) = &last else { break };
-            if j.arrive() - j.leave() > plan::HORIZON_S {
-                unknown!("journey_exceeds_limit");
-            }
-            if j.leave() + 1 >= morning {
-                break;
-            }
-            // Boarding may follow the origin departure by the access walk.
-            // Requiring progress in leave() avoids rediscovering that ride.
-            let later = run(j.leave() + 1, morning, false).filter(|n| n.leave() > j.leave());
+    // Before local midnight, a feed whose agency timezone lies east of the
+    // origin (or a post-midnight ride whose access walk starts before midnight)
+    // can carry a late-evening departure under the next GTFS service date.
+    if let Some(initial) = &last
+        && initial.leave() < night
+    {
+        let lo = initial.leave() + 1;
+        let hi = night - 1;
+        if lo <= hi {
+            let evening = search(hi + plan::HORIZON_S, lo - 1, &|trip, day, i, secs| {
+                let leave = tt.at(trip, day, i).1 - i64::from(secs);
+                leave >= lo && leave <= hi && !approximate(trip) && service_on(trip, day, next, index + 1)
+            });
             if stopped() {
                 unknown!("work_limit");
             }
-            let Some(later) = later else { break };
-            if later.arrive() - later.leave() > plan::HORIZON_S {
+            if evening.as_ref().is_some_and(|j| j.arrive() - j.leave() > plan::HORIZON_S) {
                 unknown!("journey_exceeds_limit");
             }
-            last = Some(later);
-            if attempt == 3 {
-                unknown!("later_departure_on_next_service_day");
+            if let Some(evening) = evening {
+                last = Some(evening);
             }
+        }
+    }
+    // Walk overnight departures forward from local midnight, each within two
+    // elapsed hours of the last. Reaching local 06:00 without a gap over two
+    // hours is throughNight; otherwise the first gap over two hours marks the
+    // overnight break, and next-service-day morning trips beyond it are never
+    // claimed.
+    let mut through = false;
+    let mut gap_from = None;
+    if last.is_some() {
+        let mut cursor = night;
+        let mut first_step = true;
+        for _ in 0..MAX_OVERNIGHT_STEPS {
+            if stopped() {
+                unknown!("work_limit");
+            }
+            let lo = if first_step {
+                first_step = false;
+                night
+            } else {
+                cursor + 1
+            };
+            let hi = cursor + OVERNIGHT_GAP_S;
+            let found = search(hi + plan::HORIZON_S, lo - 1, &|trip, day, i, secs| {
+                let leave = tt.at(trip, day, i).1 - i64::from(secs);
+                leave >= lo && leave <= hi && !approximate(trip)
+            });
+            if stopped() {
+                unknown!("work_limit");
+            }
+            if found.as_ref().is_some_and(|j| j.arrive() - j.leave() > plan::HORIZON_S) {
+                unknown!("journey_exceeds_limit");
+            }
+            let Some(found) = found else {
+                gap_from = Some(lo);
+                break;
+            };
+            let leave = found.leave();
+            if leave >= morning {
+                through = true;
+                break;
+            }
+            if last.as_ref().is_none_or(|j| leave > j.leave()) {
+                last = Some(found);
+            }
+            cursor = leave;
+        }
+        if !through && gap_from.is_none() {
+            unknown!("later_departure_on_next_service_day");
         }
     }
     if let Some(j) = &last
@@ -361,10 +394,10 @@ pub fn assess(
     if !(last.is_some() && through) {
         // More trips can only add journeys, so throughNight stands. Otherwise
         // a journey that could change the answer leaves after the claimed
-        // departure (or fills an empty overnight interval) and boards before
-        // next-day noon, so it runs between `after` and `end` plus three hours.
+        // departure (or fills the overnight gap) and boards before next-day
+        // noon, so it runs between `after` and `end` plus three hours.
         let after = match &last {
-            Some(j) => (j.leave() + 1).min(empty_from.map_or(i64::MAX, |t| t - 2700)),
+            Some(j) => (j.leave() + 1).min(gap_from.unwrap_or(i64::MAX)),
             None => start - 2700,
         };
         // A feed that dropped trips for broken times can't say where they
@@ -479,9 +512,31 @@ pub fn assess(
     if last.is_some() && through {
         value["status"] = json!("throughNight");
     } else if let Some(j) = last {
+        // Backward search maximizes departure against a loose deadline and can
+        // pick a later transfer than necessary; one forward pass from the
+        // winning departure gives the earliest arrival for leaving at `leave`.
+        let leave = j.leave();
+        let arrive = r
+            .forward(
+                tt,
+                &Query {
+                    access,
+                    egress,
+                    time: leave,
+                    horizon: j.arrive(),
+                    rides: plan::MAX_RIDES,
+                    route_ok: &relevant,
+                    trip_ok: &exact,
+                },
+            )
+            .into_iter()
+            .filter(|f| f.leave() == leave && f.arrive() < j.arrive())
+            .map(|f| f.arrive())
+            .min()
+            .unwrap_or_else(|| j.arrive());
         value["status"] = json!("lastDeparture");
-        value["departure"] = json!(iso(tt.unix(j.leave())));
-        value["arrival"] = json!(iso(tt.unix(j.arrive())));
+        value["departure"] = json!(iso(tt.unix(leave)));
+        value["arrival"] = json!(iso(tt.unix(arrive)));
     } else {
         value["status"] = json!("noService");
     }

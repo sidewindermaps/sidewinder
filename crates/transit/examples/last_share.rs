@@ -47,7 +47,7 @@ fn explain(tt: &Timetable, r: &mut Raptor, access: &[(u32, u32)], egress: &[(u32
     let local = |h: u32| zone.from_local_datetime(&next.and_hms_opt(h, 0, 0).unwrap()).earliest().unwrap().timestamp() - tt.t0;
     for h in [0, 2, 4] {
         let (lo, hi) = (local(h), local(h + 2));
-        let first = |trip: u32, day: i64, i: usize| {
+        let first = |trip: u32, day: i64, i: usize, _: u32| {
             let dep = tt.at(trip, day, i).1;
             dep >= lo && dep < hi && tt.provenance[trip as usize].timing != 2
         };

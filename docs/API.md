@@ -1637,14 +1637,17 @@ The response has `status`, `serviceDay`, `timezone`, `searched`, and `attributio
 
 - `lastDeparture`: `departure` is when to leave the origin and `arrival` is when
   to reach the destination (ISO times with offsets). The first boarded ride
-  may belong to the next GTFS service day when a later journey departs before
-  local 06:00. `serviceDay` still names the requested night, not necessarily the
-  first ride’s GTFS date. This is scheduled service, not a realtime guarantee.
-- `throughNight`: a journey from that service day exists, and there is a usable
-  departure in every interval of at most two elapsed hours between local
-  midnight and 06:00 the next morning. There is no meaningful last departure
-  under this explicit overnight definition; this does not promise continuous
-  service or a two-hour maximum wait across interval boundaries.
+  may belong to the next GTFS service day when late-night service continues
+  past midnight without a gap over two elapsed hours (or when a feed's agency
+  timezone sits east of the origin or an access walk starts before midnight).
+  Once service has an overnight break of more than two elapsed hours, morning
+  trips on the next service day beyond that break are not claimed. `serviceDay`
+  still names the requested night, not necessarily the first ride’s GTFS date.
+  This is scheduled service, not a realtime guarantee.
+- `throughNight`: a journey from that service day exists, and usable departures
+  continue from local midnight to 06:00 the next morning with no gap over two
+  elapsed hours. There is no meaningful last departure under this explicit
+  overnight definition.
 - `noService`: no journey from that service day connects the endpoints within
   the published search limits. It does not mean no vehicles run in the city.
 - `unknown`: `reason` explains why the timetable cannot establish an answer.
@@ -1659,17 +1662,16 @@ horizon starts at GTFS's service-day origin (local noon minus twelve elapsed
 hours), permits first boarding until next-day noon, and arrivals three hours
 later. `searched.from` and `searched.to` publish that absolute interval;
 `maxJourneySeconds` is 10,800, `maxRides` is six, and `accessSeconds` is 2,700.
-Access can start before the first-boarding interval. All intervals are half-open
-for boarding. Overnight bins end at local 06:00, so clock-change nights cover
-five or seven elapsed hours. A longer day or a journey the bounded search cannot
-resolve yields unknown, not an invented last departure. When the latest
-journey found takes over three hours, the search looks again for one arriving
-within three hours of it, up to four more times; still unsettled, the answer
-is `journey_exceeds_limit`. The search uses at most 45 backward passes (nine
-searches of up to five) and inspects at most two million relevant stored trips.
-After finding a dated departure, up to four follow-up searches include the next
-service day before local 06:00. Exhausting that bound returns `unknown` with
-`later_departure_on_next_service_day`.
+Access can start before the first-boarding interval. Overnight continuity walks
+forward from local midnight to local 06:00 in steps of at most two elapsed
+hours, so clock-change nights cover five or seven elapsed hours. A longer day
+or a journey the bounded search cannot resolve yields unknown, not an invented
+last departure. When the latest journey found takes over three hours, the
+search looks again for one arriving within three hours of it, up to four more
+times; still unsettled, the answer is `journey_exceeds_limit`. Once a last
+departure is settled, a forward pass from that departure time reports its
+earliest arrival. If the bounded overnight walk cannot settle before its step
+limit, the answer is `unknown` with `later_departure_on_next_service_day`.
 
 A rider checking at 00:30 sends the previous `serviceDay` to ask about the night
 still in progress. The answer covers only what that client key can see; it must

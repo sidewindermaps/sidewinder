@@ -121,7 +121,7 @@ pub struct LastDepartureBody {
 }
 
 impl App {
-    fn last_departure<const PORTAL: bool>(&self, body: &LastDepartureBody, control: &SearchControl) -> Result<Value, Problem> {
+    pub(super) fn last_departure<const PORTAL: bool>(&self, body: &LastDepartureBody, control: &SearchControl) -> Result<Value, Problem> {
         let started = Instant::now();
         let a = point(&body.from)?;
         let b = point(&body.to)?;
