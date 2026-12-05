@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sidewinder Routing & Transit API
-  version: 2.1.0
+  version: 3.0.0
   description: |
     HTTP API (`/v1`) served by `sidewinder serve` for bike, walk, public transit,
     bike-share, and car routing on OpenStreetMap.
@@ -33,14 +33,16 @@ paths:
       summary: Server health, version, modes, and loaded maps
       description: |
         Returns liveness, engine version, supported modes/profiles/preferences,
-        and loaded regional maps. Omits per-cell `coverage.rows` by default for
-        compact probes; pass `?coverage=1` to include full 0.1° coverage grids.
+        and loaded regional maps. Public and keyless probes omit per-cell
+        `coverage.rows` by default; pass `?coverage=1` to include full 0.1°
+        coverage grids. Authenticated internal keys include `coverage.rows` by
+        default unless `?coverage=0` or `?coverage=false` is passed.
       security: []
       parameters:
         - name: coverage
           in: query
           required: false
-          description: Set to `1` or `true` to include 0.1° run-length `coverage.rows`.
+          description: Set to `1` or `true` to include 0.1° run-length `coverage.rows`, or `0` / `false` to omit them (default is compact for public/keyless requests, full for authenticated internal keys).
           schema:
             type: string
             enum: ["0", "1", "false", "true"]
@@ -1242,7 +1244,7 @@ components:
       required: [engine, version]
       properties:
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "2.1.0" }
+        version: { type: string, example: "3.0.0" }
         ms: { type: number }
         work: { type: integer }
         detourCapSkipped: { type: boolean }
@@ -1307,7 +1309,7 @@ components:
       properties:
         ok: { type: boolean }
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "2.1.0" }
+        version: { type: string, example: "3.0.0" }
         modes: { type: object }
         maps:
           type: array

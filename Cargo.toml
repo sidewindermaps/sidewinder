@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/build", "crates/cli", "crates/core", "crates/osm", "crates/server", "crates/transit"]
 
 [workspace.package]
-version = "2.1.0"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.88"
 # Licence is pending; once finalised, set `license` here and `license.workspace = true`

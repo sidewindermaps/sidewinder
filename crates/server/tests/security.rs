@@ -228,12 +228,12 @@ async fn health_statistics_require_a_valid_key_even_on_a_keyless_server() {
     for keyed in [true, false] {
         let app = if keyed { app() } else { Arc::new(App::new(tower_grove())) };
         let router = router(app);
-        for (coverage, has_rows) in [
-            ("", false),
-            ("?coverage=0", false),
-            ("?coverage=false", false),
-            ("?coverage=1", true),
-            ("?coverage=true", true),
+        for (coverage, public_rows, internal_rows) in [
+            ("", false, true),
+            ("?coverage=0", false, false),
+            ("?coverage=false", false, false),
+            ("?coverage=1", true, true),
+            ("?coverage=true", true, true),
         ] {
             for key in [None, Some("Bearer wrong"), Some("Bearer fixture-secret")] {
                 let mut req = Request::get(format!("/v1/health{coverage}"));
@@ -251,6 +251,7 @@ async fn health_statistics_require_a_valid_key_even_on_a_keyless_server() {
                 for field in ["builtAt", "osmAsOf", "coverage"] {
                     assert!(value["maps"][0].get(field).is_some());
                 }
+                let has_rows = if private { internal_rows } else { public_rows };
                 assert_eq!(value["maps"][0]["coverage"].get("rows").is_some(), has_rows);
                 assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
                 assert!(value["modes"].is_object());

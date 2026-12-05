@@ -2,7 +2,7 @@
 
 Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and car routing. Every routing endpoint shares the same street-choice fields (**`mode`**, **`profile`**, **`preferences`**, **`modifiers`**) and response envelope (`meta`, `attribution`, `profile`, and GeoJSON `geometry`). A machine-readable OpenAPI 3.1 schema lives in [openapi.yaml](openapi.yaml), and release history is in [CHANGELOG.md](../CHANGELOG.md).
 
-**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health` and every response's `meta.version` is the engine version (`2.1.0`); it bumps whenever a change alters routing answers on the same map, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
+**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health` and every response's `meta.version` is the engine version (`3.0.0`); it bumps whenever a change alters routing answers on the same map, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
 
 ## The basics
 
@@ -501,7 +501,7 @@ route in place, without proving that it meets the detour cap.
   "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
   "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
   "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1032,7 +1032,7 @@ that answer's `infra` and `crossings` on the same map.
   "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
   "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
   "unmatched": [[88, 97]],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1274,7 +1274,7 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 {
   "distance": 6982, "duration": 1519,
   "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1300,7 +1300,7 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 ```json
 {
   "results": [{"duration": 412, "distance": 1580}, null],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
 }
 ```
 
@@ -1337,7 +1337,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
     {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
   ],
   "complete": true,
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1459,7 +1459,7 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
   ],
   "profile": { ... },
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
 }
 ```
 
@@ -1495,7 +1495,7 @@ Returns the upcoming departures for lines serving stops near a point. Metered an
     }
   ],
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 1.4, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 1.4, "maps": []}
 }
 ```
 
@@ -1525,7 +1525,7 @@ Lists each loaded region's transit timetable build window and feed credits/licen
       ]
     }
   ],
-  "meta": {"engine": "sidewinder", "version": "2.1.0", "ms": 0.2, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 0.2, "maps": []}
 }
 ```
 
@@ -1637,11 +1637,11 @@ a share answer has already completed.
 
 ## GET /v1/health
 
-Returns server liveness, engine version, available modes/profiles/preferences, and loaded maps. By default `GET /v1/health` returns a **compact** payload omitting per-cell `coverage.rows` so health probes stay small; pass `?coverage=1` (or `?coverage=true`) to include the full 0.1° coverage run-length rows.
+Returns server liveness, engine version, available modes/profiles/preferences, and loaded maps. For public and keyless requests, `GET /v1/health` returns a **compact** payload omitting per-cell `coverage.rows` so health probes stay small; pass `?coverage=1` (or `?coverage=true`) to include the full 0.1° coverage run-length rows. Authenticated internal keys include `coverage.rows` by default and may pass `?coverage=0` (or `?coverage=false`) to request the compact form.
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "2.1.0",
+  "ok": true, "engine": "sidewinder", "version": "3.0.0",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
@@ -1674,7 +1674,7 @@ Internal health (a valid key on an internal plan) adds, to each `maps` entry, `s
 
 `customizer` (internal only) appears when on-demand customization is enabled: per region, `{"files": 2, "cached": 1, "preparing": 0, "made": 3, "refused": 0, "failed": 0}`.
 
-**Coverage rows (`?coverage=1`):** By default `maps[].coverage` (and `maps[].transit.coverage`) omits `rows`, keeping `bbox` and `cell` so `GET /v1/health` stays lightweight for monitors and load balancers. Pass `?coverage=1` (or `?coverage=true`) to include the run-length encoded 0.1° `rows` array (`[y, x_from, x_to]`).
+**Coverage rows (`?coverage=1` / `?coverage=0`):** For public and keyless requests, `maps[].coverage` (and `maps[].transit.coverage`) omits `rows` by default, keeping `bbox` and `cell` so `GET /v1/health` stays lightweight for monitors and load balancers; pass `?coverage=1` (or `?coverage=true`) to include the run-length encoded 0.1° `rows` array (`[y, x_from, x_to]`). For authenticated internal keys, `rows` is included by default unless `?coverage=0` or `?coverage=false` is passed.
 
 - A server with one map has one `maps` entry. Only internal keys receive `resident` (share of search sections resident in RAM, `0`–`1`, refreshed every 30 s).
 - `coverage` (with `?coverage=1`) lists every 0.1° cell (~10 km) holding at least one junction, numbered by `floor(lng / cell)` and `floor(lat / cell)`. A trip with a point outside covered cells returns `422 off_map`, so clients can pre-check locally:

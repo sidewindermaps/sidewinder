@@ -351,8 +351,13 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
         },
         None => (false, None),
     };
-    // Compact by default so health probes stay small; opt in with `?coverage=1` or `?coverage=true`.
-    let coverage = matches!(query.get("coverage").map(String::as_str), Some("1" | "true"));
+    // Public and keyless probes stay compact by default (`?coverage=1` / `?coverage=true` opts in);
+    // authenticated internal callers include coverage rows by default (`?coverage=0` / `?coverage=false` omits them).
+    let coverage = if internal {
+        !matches!(query.get("coverage").map(String::as_str), Some("0" | "false"))
+    } else {
+        matches!(query.get("coverage").map(String::as_str), Some("1" | "true"))
+    };
     let health = app.health.get().expect("health prepared by router");
     let bytes = if internal {
         app.internal_health(coverage)

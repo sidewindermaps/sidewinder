@@ -1624,10 +1624,10 @@ async fn cached_health_matches_the_old_builder_with_and_without_rows() {
             .unwrap();
         let (status, mut actual) = call_on(app.clone(), request).await;
         assert_eq!(status, StatusCode::OK, "{query}");
-        let mut wanted = if matches!(query, "?coverage=1" | "?coverage=true") {
-            expected.clone()
-        } else {
+        let mut wanted = if matches!(query, "?coverage=0" | "?coverage=false") {
             compact.clone()
+        } else {
+            expected.clone()
         };
         for i in 0..oracle_maps.len() {
             let observed = actual["maps"][i]["resident"].take();

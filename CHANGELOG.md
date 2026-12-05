@@ -4,12 +4,16 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same map, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
-## [Unreleased]
+## [3.0.0]
 
-- Added `sidewinder fetch-dem` pure-Rust Copernicus GLO-30/GLO-90 GeoTIFF downloader (`--bbox`, `--pbf`, `--graph`, `--cells`).
-- Added `sidewinder extract-places` pure-Rust OpenStreetMap POI extractor outputting GeoJSON compatible with `sidewinder serve --place-list`.
-- Added `--version` to `sidewinder` and `sidewinder-tools`, enabled negative coordinates without `=` (`--from -90.24,38.60`), validated `--dem` directories before PBF parsing, gated `sidewinder-tools` behind `--features tools`, and switched CLI `route` output to consistent metric units.
-- Added `docs/openapi.yaml` (OpenAPI 3.1), clean-room `bench/` harness, `Dockerfile`, `docker-compose.yml`, systemd unit (`contrib/sidewinder.service`), and `scripts/build-region.sh`.
+**Clean v4 binary format (`.swmap`), self-hosting CLI tools, and API/security hardening.**
+
+- **Breaking binary format cut (v4):** Standardized all map and sidecar formats on version 4 magics (`SWMAP004`, `SWAREA04`, `SWHIER04`, `SWTRNS04`, `SWPLAC04`) and the `.swmap` map file extension. Maps carry a 16-byte SHA-256 `graph_id` in `meta`, and sidecars bind to it directly, eliminating legacy magic fallback paths and `.alt` landmarks. Existing maps, areas, hierarchies, and timetables must be rebuilt with `3.0.0`.
+- **Safe zero-copy binary loading:** Replaced unsafe `transmute`/unchecked slice casting with `bytemuck`-checked aligned mmap loading and strict section bounds validation across `sidewinder-core` and `sidewinder-transit`.
+- **HTTP server hardening:** Public and keyless `GET /v1/health` probes now default to a compact payload omitting per-cell `coverage.rows` (pass `?coverage=1` or `?coverage=true` to opt in; authenticated internal keys continue to receive coverage rows by default unless `?coverage=0` or `?coverage=false` is passed). Tightened `Origin` validation, removed legacy profile/section aliases, and added a `KeySource` trait for pluggable client key stores.
+- **Self-hosting toolkit:** Added `sidewinder fetch-dem` (pure-Rust Copernicus GLO-30/GLO-90 GeoTIFF downloader) and `sidewinder extract-places` (pure-Rust OSM POI extractor for `--place-list`), plus `docs/openapi.yaml` (OpenAPI 3.1), `Dockerfile`, `docker-compose.yml`, `contrib/sidewinder.service`, `scripts/build-region.sh`, and a clean-room `bench/` harness.
+- **CLI ergonomics:** Added `--version` to `sidewinder` and `sidewinder-tools`, enabled negative coordinates without `=` (`--from -90.24,38.60`), validated `--dem` directories before PBF parsing, gated `sidewinder-tools` behind `--features tools`, and standardized CLI `route` output on metric units.
+- **Build & transit improvements:** Hardened GTFS date/ZIP parsing, deterministic build provenance, and cross-platform atomic temp-file writes.
 
 ## [2.1.0]
 
