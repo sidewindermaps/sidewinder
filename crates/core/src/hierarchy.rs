@@ -763,9 +763,25 @@ impl Loaded {
     }
 }
 
+/// Maximum junction count for automatic full O(N) topology and hash validation
+/// during `hierarchy::load`. Larger regional/continental hierarchies validate
+/// magic, graph_id, meta, section lengths, and CSR boundary offsets in O(1) so
+/// mmap startup stays lazy; call `load_verified` for full O(N) checks.
+const DEEP_VERIFY_NODE_LIMIT: usize = 1_000_000;
+
 /// Reads a junction hierarchy's `.hier` made for `g`, mapped in place;
 /// refuses one of another format, made for another map, or failing invariant checks.
 pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
+    load_inner(path, g, false)
+}
+
+/// Like `load`, but always runs full O(N) chordality, stretch-completeness, and
+/// topology-hash verification regardless of hierarchy size.
+pub fn load_verified(path: &Path, g: &Graph) -> Result<Loaded> {
+    load_inner(path, g, true)
+}
+
+fn load_inner(path: &Path, g: &Graph, force_deep: bool) -> Result<Loaded> {
     let secs = MappedSections::open(path, MAGIC)?;
     let graph_id = secs.get("graph_id").context("no graph_id")?;
     ensure!(
@@ -813,29 +829,41 @@ pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
         "{}: sections of the wrong sizes",
         path.display()
     );
-    {
-        use rayon::prelude::*;
-        (0..g.n_edges()).into_par_iter().try_for_each(|e| -> Result<()> {
-            let (ra, rb) = (h.rank[g.edge_from[e] as usize], h.rank[g.edge_to[e] as usize]);
-            ensure!((ra as usize) < n && (rb as usize) < n, "{}: rank out of range at stretch {e}", path.display());
-            if ra != rb {
-                let (lo, hi) = (ra.min(rb) as usize, ra.max(rb));
-                let start = h.up_first[lo] as usize;
-                let end = h.up_first[lo + 1] as usize;
-                let up = (start <= end && end <= a)
-                    .then(|| &h.up_head[start..end])
-                    .with_context(|| format!("{}: invalid up_first bounds at rank {lo}", path.display()))?;
-                ensure!(up.binary_search(&hi).is_ok(), "{}: stretch {e} missing from hierarchy", path.display());
-            }
-            Ok(())
-        })?;
-    }
-    h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
     ensure!(
-        l.meta["id"].as_str() == Some(h.id().as_str()),
-        "{}: hierarchy meta id does not match topology",
+        h.up_first[0] == 0 && h.up_first[n] as usize == a && d.first[0] == 0 && d.first[n] as usize == a,
+        "{}: invalid CSR boundary offsets",
         path.display()
     );
+    ensure!(
+        l.meta["id"].as_str().is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{}: invalid hierarchy meta id",
+        path.display()
+    );
+    if force_deep || n <= DEEP_VERIFY_NODE_LIMIT {
+        {
+            use rayon::prelude::*;
+            (0..g.n_edges()).into_par_iter().try_for_each(|e| -> Result<()> {
+                let (ra, rb) = (h.rank[g.edge_from[e] as usize], h.rank[g.edge_to[e] as usize]);
+                ensure!((ra as usize) < n && (rb as usize) < n, "{}: rank out of range at stretch {e}", path.display());
+                if ra != rb {
+                    let (lo, hi) = (ra.min(rb) as usize, ra.max(rb));
+                    let start = h.up_first[lo] as usize;
+                    let end = h.up_first[lo + 1] as usize;
+                    let up = (start <= end && end <= a)
+                        .then(|| &h.up_head[start..end])
+                        .with_context(|| format!("{}: invalid up_first bounds at rank {lo}", path.display()))?;
+                    ensure!(up.binary_search(&hi).is_ok(), "{}: stretch {e} missing from hierarchy", path.display());
+                }
+                Ok(())
+            })?;
+        }
+        h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
+        ensure!(
+            l.meta["id"].as_str() == Some(h.id().as_str()),
+            "{}: hierarchy meta id does not match topology",
+            path.display()
+        );
+    }
     Ok(l)
 }
 

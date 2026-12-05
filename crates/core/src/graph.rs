@@ -623,14 +623,16 @@ fn validate_areas_sections(secs: &MappedSections, side: &Path, graph_id: &[u8; 1
         && !bytes.is_empty()
     {
         let names: &[PathName] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("path_names: {e:?}"))?;
-        for (i, p) in names.iter().enumerate() {
-            ensure!((p.edge as usize) < n_edges, "path_names[{i}].edge {} out of range ({n_edges})", p.edge);
-            ensure!(
-                (p.beside as usize) < n_str && (p.crosses as usize) < n_str,
-                "path_names[{i}] string id out of range ({n_str})"
-            );
-            if i > 0 {
-                ensure!(names[i - 1].edge < p.edge, "path_names not strictly sorted at {i}");
+        if n_edges <= DEEP_VERIFY_EDGE_LIMIT {
+            for (i, p) in names.iter().enumerate() {
+                ensure!((p.edge as usize) < n_edges, "path_names[{i}].edge {} out of range ({n_edges})", p.edge);
+                ensure!(
+                    (p.beside as usize) < n_str && (p.crosses as usize) < n_str,
+                    "path_names[{i}] string id out of range ({n_str})"
+                );
+                if i > 0 {
+                    ensure!(names[i - 1].edge < p.edge, "path_names not strictly sorted at {i}");
+                }
             }
         }
     }
@@ -1082,7 +1084,7 @@ pub const ANSWER_SECTIONS: &[&str] = &[
 #[allow(clippy::type_complexity)]
 pub fn pinned_set(path: &Path) -> Result<(Vec<(String, &'static [u8])>, Vec<&'static str>)> {
     let secs = MappedSections::open(path, MAGIC)?;
-    validate_mapped_sections(&secs, true).with_context(|| format!("reading {}", path.display()))?;
+    validate_mapped_sections(&secs, true, false).with_context(|| format!("reading {}", path.display()))?;
     let graph_id: [u8; 16] = secs.get("graph_id").and_then(|b| b.try_into().ok()).context("graph has no valid graph_id")?;
     let n_edges = secs.get_pod::<u32>("edge_from")?.len();
     let n_str = secs.get_pod::<u32>("str_offsets")?.len().saturating_sub(1);
@@ -1414,11 +1416,27 @@ pub fn save(g: &Graph, path: &Path) -> Result<u64> {
     Ok(at as u64)
 }
 
+/// Maximum stretch count for automatic full O(N) element-by-element validation
+/// during `graph::load`. Larger regional/continental maps validate headers,
+/// alignments, section lengths, boundary offsets, coverage, and snap headers in
+/// O(1) so mmap startup stays lazy; call `load_verified` for full O(N) checks.
+const DEEP_VERIFY_EDGE_LIMIT: usize = 1_000_000;
+
 /// Opens, memory-maps, validates, and loads a v4 `.swmap` graph and its
 /// optional `.areas` sidecar. Failed loads never leak `Mmap`.
 pub fn load(path: &Path) -> Result<Graph> {
+    load_inner(path, false)
+}
+
+/// Like `load`, but always runs full O(N) element-by-element cross-section
+/// verification regardless of graph size (faulting cold pages from disk).
+pub fn load_verified(path: &Path) -> Result<Graph> {
+    load_inner(path, true)
+}
+
+fn load_inner(path: &Path, force_deep: bool) -> Result<Graph> {
     let secs = MappedSections::open(path, MAGIC)?;
-    validate_mapped_sections(&secs, true).with_context(|| format!("reading {}", path.display()))?;
+    validate_mapped_sections(&secs, true, force_deep).with_context(|| format!("reading {}", path.display()))?;
     let found = secs.into_leaked();
     let g = build_from_map(&found, true).with_context(|| format!("reading {}", path.display()))?;
     Ok(g.with_areas(path))
@@ -1471,17 +1489,20 @@ fn opt_cast<'a, T: Pod>(get: &impl Fn(&str) -> Option<&'a [u8]>, name: &str) -> 
     }
 }
 
-fn validate_mapped_sections(secs: &MappedSections, require_complete: bool) -> Result<()> {
-    validate_sections(&|name| secs.get(name), require_complete)
+fn validate_mapped_sections(secs: &MappedSections, require_complete: bool, force_deep: bool) -> Result<()> {
+    validate_sections(&|name| secs.get(name), require_complete, force_deep)
 }
 
 fn validate_found(found: &HashMap<String, &[u8]>, require_complete: bool) -> Result<()> {
-    validate_sections(&|name| found.get(name).copied(), require_complete)
+    validate_sections(&|name| found.get(name).copied(), require_complete, false)
 }
 
-/// Thorough cross-section invariant validation on borrowed bytes (runs before
-/// any mapping is leaked, so corrupt files return `Err` cleanly with zero leak).
-fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_complete: bool) -> Result<()> {
+/// Cross-section invariant validation on borrowed bytes (runs before any
+/// mapping is leaked, so corrupt files return `Err` cleanly with zero leak).
+/// Always validates O(1) structural invariants (section alignment, lengths, CSR
+/// endpoints, coverage rows, and snap header); runs full O(N) element scans when
+/// `force_deep` is set or `n_edges <= DEEP_VERIFY_EDGE_LIMIT`.
+fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_complete: bool, force_deep: bool) -> Result<()> {
     let node_coord: &[[i32; 2]] = try_cast(req(get, "node_coord")?, "node_coord")?;
     let node_flags: &[u32] = try_cast(req(get, "node_flags")?, "node_flags")?;
     let node_osm: &[i64] = try_cast(req(get, "node_osm")?, "node_osm")?;
@@ -1569,20 +1590,14 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         car_ways.len()
     );
 
-    // CSR monotonicity and bounds.
+    // O(1) boundary, metadata, coverage, and snap header checks (zero bulk page faults).
     ensure!(first_out[0] == 0 && first_out[n_nodes] as usize == n_dirs, "invalid first_out bounds");
-    ensure!(first_out.windows(2).all(|w| w[0] <= w[1]), "first_out is not monotone");
     ensure!(edge_geom[0] == 0 && edge_geom[n_edges] as usize == geom.len(), "invalid edge_geom bounds");
-    ensure!(
-        edge_geom.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] >= 2),
-        "edge_geom is not monotone or has edge with fewer than 2 points"
-    );
     if !str_offsets.is_empty() {
         ensure!(
             str_offsets[0] == 0 && *str_offsets.last().unwrap() as usize == str_bytes.len(),
             "invalid str_offsets bounds"
         );
-        ensure!(str_offsets.windows(2).all(|w| w[0] <= w[1]), "str_offsets is not monotone");
     } else {
         ensure!(str_bytes.is_empty(), "str_bytes non-empty with empty str_offsets");
     }
@@ -1591,6 +1606,42 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         n_strings >= 1 || (ways.is_empty() && facility_facts.is_empty() && car_signs.is_empty() && car_exits.is_empty()),
         "string table is empty while string-referencing sections are non-empty"
     );
+    validate_coverage_rows(coverage, "coverage")?;
+    validate_coverage_rows(area, "area")?;
+    if let Some(snap) = get("snap")
+        && !snap.is_empty()
+    {
+        crate::snap::Snapper::validate_bytes(snap, n_edges).context("invalid snap section")?;
+    }
+    if require_complete {
+        let id = req(get, "graph_id")?;
+        ensure!(id.len() == 16, "graph_id length {} != 16", id.len());
+        let rider_words = n_edges.div_ceil(32) * 2;
+        ensure!(
+            rider_end_bits.is_empty() || rider_end_bits.len() == rider_words,
+            "rider_end_bits length {} != {rider_words}",
+            rider_end_bits.len()
+        );
+        ensure!(
+            rider_islands.is_empty() || rider_islands.len() == rider_words,
+            "rider_islands length {} != {rider_words}",
+            rider_islands.len()
+        );
+    }
+
+    if !force_deep && n_edges > DEEP_VERIFY_EDGE_LIMIT {
+        return Ok(());
+    }
+
+    // Full O(N) element-value integrity checks (always run on small graphs and via load_verified).
+    ensure!(first_out.windows(2).all(|w| w[0] <= w[1]), "first_out is not monotone");
+    ensure!(
+        edge_geom.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] >= 2),
+        "edge_geom is not monotone or has edge with fewer than 2 points"
+    );
+    if !str_offsets.is_empty() {
+        ensure!(str_offsets.windows(2).all(|w| w[0] <= w[1]), "str_offsets is not monotone");
+    }
 
     // Edge endpoints, ways, and arcs.
     ensure!(edge_from.iter().all(|&v| (v as usize) < n_nodes), "edge_from out of range");
@@ -1684,8 +1735,6 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         "street_context out of range"
     );
     ensure!(street_context.windows(2).all(|w| w[0][0] < w[1][0]), "street_context not strictly sorted");
-    validate_coverage_rows(coverage, "coverage")?;
-    validate_coverage_rows(area, "area")?;
     validate_edge_pieces(cross_streets, n_edges, edge_geom, "cross_streets")?;
     validate_edge_pieces(cross_bridges, n_edges, edge_geom, "cross_bridges")?;
     validate_node_pieces(cross_lights, n_nodes, "cross_lights")?;
@@ -1696,28 +1745,6 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     ensure!(bike_ends.windows(2).all(|w| w[0][0] < w[1][0]), "bike_ends not strictly sorted");
     ensure!(foot_ends.iter().all(|r| (r[0] as usize) < n_edges), "foot_ends edge out of range");
     ensure!(foot_ends.windows(2).all(|w| w[0][0] < w[1][0]), "foot_ends not strictly sorted");
-
-    if let Some(snap) = get("snap")
-        && !snap.is_empty()
-    {
-        crate::snap::Snapper::validate_bytes(snap, n_edges).context("invalid snap section")?;
-    }
-
-    if require_complete {
-        let id = req(get, "graph_id")?;
-        ensure!(id.len() == 16, "graph_id length {} != 16", id.len());
-        let rider_words = n_edges.div_ceil(32) * 2;
-        ensure!(
-            rider_end_bits.is_empty() || rider_end_bits.len() == rider_words,
-            "rider_end_bits length {} != {rider_words}",
-            rider_end_bits.len()
-        );
-        ensure!(
-            rider_islands.is_empty() || rider_islands.len() == rider_words,
-            "rider_islands length {} != {rider_words}",
-            rider_islands.len()
-        );
-    }
 
     Ok(())
 }
