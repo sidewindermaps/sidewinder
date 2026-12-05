@@ -70,10 +70,15 @@ const MIN_PARK_M2: f64 = 2000.0;
 const BUSY_HALF_WIDTH_M: f64 = 13.0;
 /// Stretches are looked at every this many metres.
 const SAMPLE_M: f64 = 10.0;
-/// Parks are found through a grid of cells this many degrees across.
+/// Parks are found through a two-level grid: 0.01° cells for ordinary parks and
+/// 0.25° coarse cells for large national parks/reserves, spilling to linear bbox
+/// scans only for pathological polygons larger than ~16° x 16°.
 const PARK_CELL: f64 = 0.01;
-const MAX_PARK_CELLS: usize = 250_000;
-const MAX_TOTAL_CELLS: usize = 10_000_000;
+const PARK_COARSE_CELL: f64 = 0.25;
+const MAX_FINE_PARK_CELLS: usize = 4_096;
+const MAX_TOTAL_FINE_CELLS: usize = 25_000_000;
+const MAX_COARSE_PARK_CELLS: usize = 4_096;
+const MAX_TOTAL_COARSE_CELLS: usize = 10_000_000;
 /// Busy streets are found through a grid of cells this many degrees across (about 50 m).
 const BUSY_CELL: f64 = 0.0005;
 
@@ -438,9 +443,11 @@ struct Park {
 pub struct Areas {
     pub named_parks: Vec<sidewinder_core::parks::Park>,
     polygons: Vec<Park>,
-    /// Polygons whose box reaches into each PARK_CELL cell.
+    /// Polygons whose box reaches into each PARK_CELL (0.01°) cell.
     park_grid: HashMap<(i32, i32), Vec<u32>>,
-    /// Oversized parks (or parks past the cell budget) checked directly by bbox.
+    /// Larger polygons whose box reaches into each PARK_COARSE_CELL (0.25°) cell.
+    coarse_park_grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Pathologically oversized parks (past the coarse cell budget) checked directly by bbox.
     big: Vec<u32>,
     /// Vibrant cells by the extract's count, which every model but Explore
     /// and wander reads (AREA_VIBRANT),
@@ -739,33 +746,49 @@ impl Areas {
             }
         }
         let mut park_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut coarse_park_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         let mut big: Vec<u32> = Vec::new();
-        let mut total_cells: usize = 0;
-        let cell = |v: f64| (v / PARK_CELL).floor();
-        for (i, r) in polygons.iter().enumerate() {
-            let (x0, x1) = (cell(r.bbox[0]), cell(r.bbox[2]));
-            let (y0, y1) = (cell(r.bbox[1]), cell(r.bbox[3]));
+        let mut total_fine_cells: usize = 0;
+        let mut total_coarse_cells: usize = 0;
+        let grid_bounds = |bbox: [f64; 4], step: f64, max_cells: usize| -> Option<(i64, i64, i64, i64, usize)> {
+            let (x0, x1) = ((bbox[0] / step).floor(), (bbox[2] / step).floor());
+            let (y0, y1) = ((bbox[1] / step).floor(), (bbox[3] / step).floor());
             let nx = x1 - x0 + 1.0;
             let ny = y1 - y0 + 1.0;
-            let cells = if nx.is_finite() && ny.is_finite() && nx >= 0.0 && ny >= 0.0 {
+            if nx.is_finite() && ny.is_finite() && nx >= 0.0 && ny >= 0.0 {
                 let prod = nx * ny;
-                (prod <= MAX_PARK_CELLS as f64).then_some(prod as usize)
-            } else {
-                None
-            };
-            let Some(cells) = cells.filter(|&n| n <= MAX_PARK_CELLS && total_cells.saturating_add(n) <= MAX_TOTAL_CELLS) else {
-                big.push(i as u32);
-                continue;
-            };
-            total_cells += cells;
-            let (x0, x1, y0, y1) = (x0 as i64, x1 as i64, y0 as i64, y1 as i64);
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    park_grid
-                        .entry((wrap_cell(x, (360.0 / PARK_CELL) as i64) as i32, y as i32))
-                        .or_default()
-                        .push(i as u32);
+                if prod <= max_cells as f64 {
+                    return Some((x0 as i64, x1 as i64, y0 as i64, y1 as i64, prod as usize));
                 }
+            }
+            None
+        };
+        let fine_period = (360.0 / PARK_CELL) as i64;
+        let coarse_period = (360.0 / PARK_COARSE_CELL) as i64;
+        for (i, r) in polygons.iter().enumerate() {
+            if let Some((x0, x1, y0, y1, n)) =
+                grid_bounds(r.bbox, PARK_CELL, MAX_FINE_PARK_CELLS).filter(|&(_, _, _, _, n)| total_fine_cells.saturating_add(n) <= MAX_TOTAL_FINE_CELLS)
+            {
+                total_fine_cells += n;
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        park_grid.entry((wrap_cell(x, fine_period) as i32, y as i32)).or_default().push(i as u32);
+                    }
+                }
+            } else if let Some((x0, x1, y0, y1, n)) = grid_bounds(r.bbox, PARK_COARSE_CELL, MAX_COARSE_PARK_CELLS)
+                .filter(|&(_, _, _, _, n)| total_coarse_cells.saturating_add(n) <= MAX_TOTAL_COARSE_CELLS)
+            {
+                total_coarse_cells += n;
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        coarse_park_grid
+                            .entry((wrap_cell(x, coarse_period) as i32, y as i32))
+                            .or_default()
+                            .push(i as u32);
+                    }
+                }
+            } else {
+                big.push(i as u32);
             }
         }
         let vibrant = vibrant_cells(&counts, VIBRANT_MIN);
@@ -803,6 +826,7 @@ impl Areas {
             parks: polygons.len(),
             polygons,
             park_grid,
+            coarse_park_grid,
             big,
             vibrant,
             vibrant_explore,
@@ -867,11 +891,27 @@ impl Areas {
     }
 
     fn in_park(&self, p: [f64; 2]) -> bool {
-        let key = (
+        let fine = (
             wrap_cell((p[0] / PARK_CELL).floor() as i64, (360.0 / PARK_CELL) as i64) as i32,
             (p[1] / PARK_CELL).floor() as i32,
         );
-        self.park_grid.get(&key).is_some_and(|ids| ids.iter().any(|&i| self.contains_park(i, p))) || self.big.iter().any(|&i| self.contains_park(i, p))
+        if self.park_grid.get(&fine).is_some_and(|ids| ids.iter().any(|&i| self.contains_park(i, p))) {
+            return true;
+        }
+        if !self.coarse_park_grid.is_empty() {
+            let coarse = (
+                wrap_cell((p[0] / PARK_COARSE_CELL).floor() as i64, (360.0 / PARK_COARSE_CELL) as i64) as i32,
+                (p[1] / PARK_COARSE_CELL).floor() as i32,
+            );
+            if self
+                .coarse_park_grid
+                .get(&coarse)
+                .is_some_and(|ids| ids.iter().any(|&i| self.contains_park(i, p)))
+            {
+                return true;
+            }
+        }
+        self.big.iter().any(|&i| self.contains_park(i, p))
     }
 
     pub fn is_vibrant(&self, p: [f64; 2]) -> bool {
@@ -1689,11 +1729,41 @@ mod tests {
         let areas = Areas::from_features(&[huge], None, VIBRANT_MIN_PLACES);
         assert_eq!(areas.parks, 1);
         assert!(areas.park_grid.is_empty());
+        assert!(areas.coarse_park_grid.is_empty());
         assert_eq!(areas.big, vec![0]);
         assert!(areas.in_park([0.0, 0.0]));
         assert!(areas.in_park([100.0, 40.0]));
         assert!(areas.in_park([-100.0, -40.0]));
         assert!(!areas.in_park([0.0, 85.0]));
         assert!(!areas.in_park([179.5, 0.0]));
+    }
+
+    #[test]
+    fn large_national_park_uses_coarse_grid_without_spilling_to_big() {
+        let reserve = Feature {
+            kind: Some(Ty::Way),
+            id: Some(2),
+            tags: AreaTags {
+                leisure: Some("nature_reserve".into()),
+                ..Default::default()
+            },
+            // 6° x 6° reserve straddling the antimeridian.
+            geometry: Geometry::Polygons(vec![vec![vec![
+                [177.0, -25.0],
+                [-177.0, -25.0],
+                [-177.0, -19.0],
+                [177.0, -19.0],
+                [177.0, -25.0],
+            ]]]),
+        };
+        let areas = Areas::from_features(&[reserve], None, VIBRANT_MIN_PLACES);
+        assert_eq!(areas.parks, 1);
+        assert!(areas.park_grid.is_empty());
+        assert!(!areas.coarse_park_grid.is_empty());
+        assert!(areas.big.is_empty());
+        assert!(areas.in_park([179.5, -22.0]));
+        assert!(areas.in_park([-179.5, -22.0]));
+        assert!(!areas.in_park([176.0, -22.0]));
+        assert!(!areas.in_park([0.0, -22.0]));
     }
 }

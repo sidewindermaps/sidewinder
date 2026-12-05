@@ -883,7 +883,7 @@ fn areas_oom_parks_and_pinned_set_validation() {
     let side = graph::areas_path(&g_path);
     let oom_parks = [sidewinder_core::parks::Park {
         name: "OOM".into(),
-        outer: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+        outer: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
         holes: vec![],
     }];
     let flags = vec![0u8; loaded.n_edges()];

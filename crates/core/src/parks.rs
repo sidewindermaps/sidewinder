@@ -15,13 +15,21 @@ pub struct Park {
 pub struct Parks {
     parks: Vec<Park>,
     grid: HashMap<(i32, i32), Vec<usize>>,
+    coarse_grid: HashMap<(i32, i32), Vec<usize>>,
 }
 const CELL: f64 = 0.01;
+const COARSE_CELL: f64 = 0.25;
 fn cell(x: f64) -> i32 {
     (x / CELL).floor() as i32
 }
+fn coarse_cell(x: f64) -> i32 {
+    (x / COARSE_CELL).floor() as i32
+}
 fn wrap(x: i32) -> i32 {
     (x + 18000).rem_euclid(36000) - 18000
+}
+fn wrap_coarse(x: i32) -> i32 {
+    (x + 720).rem_euclid(1440) - 720
 }
 fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
     a[0] * b[1] - a[1] * b[0]
@@ -53,16 +61,21 @@ fn inside(ring: &[[f64; 2]], p: [f64; 2]) -> (bool, bool) {
     }
     (odd, false)
 }
-const MAX_PARK_CELLS: usize = 250_000;
-const MAX_TOTAL_CELLS: usize = 10_000_000;
+const MAX_FINE_PARK_CELLS: usize = 4_096;
+const MAX_TOTAL_FINE_CELLS: usize = 25_000_000;
+const MAX_COARSE_PARK_CELLS: usize = 4_096;
+const MAX_TOTAL_COARSE_CELLS: usize = 10_000_000;
 
 impl Parks {
-    /// Builds a spatial park index, validating coordinates, degree spans, and
-    /// cell budgets so malformed polygons cannot exhaust memory.
+    /// Builds a two-level spatial park index (0.01° fine + 0.25° coarse),
+    /// validating coordinates, degree spans, and cell budgets so malformed
+    /// polygons cannot exhaust memory while real large national parks still load.
     pub fn try_new(mut parks: Vec<Park>) -> Result<Self> {
         parks.retain(|p| !p.name.trim().is_empty() && p.outer.len() >= 4);
         let mut grid: HashMap<_, Vec<_>> = HashMap::new();
-        let mut total_cells: usize = 0;
+        let mut coarse_grid: HashMap<_, Vec<_>> = HashMap::new();
+        let mut total_fine_cells: usize = 0;
+        let mut total_coarse_cells: usize = 0;
         for (id, p) in parks.iter_mut().enumerate() {
             for v in p.outer.iter().chain(p.holes.iter().flatten()) {
                 ensure!(v[0].is_finite() && v[1].is_finite(), "park {:?} has non-finite coordinate", p.name);
@@ -88,23 +101,44 @@ impl Parks {
                 hi[0] - lo[0],
                 hi[1] - lo[1]
             );
-            let (x0, x1) = (cell(lo[0]), cell(hi[0]));
-            let (y0, y1) = (cell(lo[1]), cell(hi[1]));
-            let nx = i64::from(x1) - i64::from(x0) + 1;
-            let ny = i64::from(y1) - i64::from(y0) + 1;
-            let cells = nx.checked_mul(ny).and_then(|c| usize::try_from(c).ok()).context("park cell count overflow")?;
-            ensure!(cells <= MAX_PARK_CELLS, "park {:?} covers {cells} grid cells (limit {MAX_PARK_CELLS})", p.name);
-            total_cells = total_cells
-                .checked_add(cells)
-                .filter(|&n| n <= MAX_TOTAL_CELLS)
-                .with_context(|| format!("park grid exceeds {MAX_TOTAL_CELLS} total cells"))?;
-            for x in x0..=x1 {
-                for y in y0..=y1 {
-                    grid.entry((wrap(x), y)).or_default().push(id);
+            let (fx0, fx1) = (cell(lo[0]), cell(hi[0]));
+            let (fy0, fy1) = (cell(lo[1]), cell(hi[1]));
+            let fnx = i64::from(fx1) - i64::from(fx0) + 1;
+            let fny = i64::from(fy1) - i64::from(fy0) + 1;
+            let fine_cells = fnx.checked_mul(fny).and_then(|c| usize::try_from(c).ok());
+            if let Some(n) = fine_cells.filter(|&n| n <= MAX_FINE_PARK_CELLS && total_fine_cells.saturating_add(n) <= MAX_TOTAL_FINE_CELLS) {
+                total_fine_cells += n;
+                for x in fx0..=fx1 {
+                    for y in fy0..=fy1 {
+                        grid.entry((wrap(x), y)).or_default().push(id);
+                    }
+                }
+            } else {
+                let (cx0, cx1) = (coarse_cell(lo[0]), coarse_cell(hi[0]));
+                let (cy0, cy1) = (coarse_cell(lo[1]), coarse_cell(hi[1]));
+                let cnx = i64::from(cx1) - i64::from(cx0) + 1;
+                let cny = i64::from(cy1) - i64::from(cy0) + 1;
+                let coarse_cells = cnx
+                    .checked_mul(cny)
+                    .and_then(|c| usize::try_from(c).ok())
+                    .context("park coarse cell count overflow")?;
+                ensure!(
+                    coarse_cells <= MAX_COARSE_PARK_CELLS,
+                    "park {:?} covers {coarse_cells} coarse grid cells (limit {MAX_COARSE_PARK_CELLS})",
+                    p.name
+                );
+                total_coarse_cells = total_coarse_cells
+                    .checked_add(coarse_cells)
+                    .filter(|&n| n <= MAX_TOTAL_COARSE_CELLS)
+                    .with_context(|| format!("park coarse grid exceeds {MAX_TOTAL_COARSE_CELLS} total cells"))?;
+                for x in cx0..=cx1 {
+                    for y in cy0..=cy1 {
+                        coarse_grid.entry((wrap_coarse(x), y)).or_default().push(id);
+                    }
                 }
             }
         }
-        Ok(Self { parks, grid })
+        Ok(Self { parks, grid, coarse_grid })
     }
 
     pub fn new(parks: Vec<Park>) -> Self {
@@ -125,6 +159,15 @@ impl Parks {
                 for y in cell(a[1].min(b[1]))..=cell(a[1].max(b[1])) {
                     if let Some(found) = self.grid.get(&(wrap(x), y)) {
                         ids.extend(found.iter().copied());
+                    }
+                }
+            }
+            if !self.coarse_grid.is_empty() {
+                for x in coarse_cell(a[0].min(b[0]))..=coarse_cell(a[0].max(b[0])) {
+                    for y in coarse_cell(a[1].min(b[1]))..=coarse_cell(a[1].max(b[1])) {
+                        if let Some(found) = self.coarse_grid.get(&(wrap_coarse(x), y)) {
+                            ids.extend(found.iter().copied());
+                        }
                     }
                 }
             }
@@ -245,13 +288,16 @@ mod tests {
         assert!(Parks::try_new(vec![poly("Lon", vec![[1e20, 0.0], [1e20 + 1.0, 0.0], [1e20 + 1.0, 0.01], [1e20, 0.01]])]).is_err());
         // Excessive span (> 180 deg).
         assert!(Parks::try_new(vec![poly("Wide", vec![[0.0, 0.0], [-170.0, 0.0], [170.0, 0.0], [170.0, 0.01], [0.0, 0.01]])]).is_err());
-        // Exceeds per-park cell budget (250_000 cells): 6 deg x 6 deg = 360_000 cells.
-        assert!(Parks::try_new(vec![poly("Huge", vec![[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0]])]).is_err());
-        // Exceeds total grid cell budget (10_000_000): 41 parks of 5.0 x 4.99 = 250_000 cells each.
-        let many: Vec<Park> = (0..41)
+        // A real 6 deg x 6 deg national park uses the 0.25 deg coarse grid and clips lines cleanly.
+        let big = Parks::try_new(vec![poly("Big Reserve", vec![[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0], [0.0, 0.0]])]).unwrap();
+        assert_eq!(big.spans(&[[-1.0, 3.0], [7.0, 3.0]]).len(), 1);
+        // Exceeds per-park coarse cell budget (4_096 cells): 20 deg x 20 deg = 6_561 coarse cells.
+        assert!(Parks::try_new(vec![poly("Huge", vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]])]).is_err());
+        // Exceeds total coarse grid cell budget (10_000_000): 2_501 parks of 15.75 x 15.75 = 4_096 coarse cells each.
+        let many: Vec<Park> = (0..2_501)
             .map(|i| {
                 let x = (i % 5) as f64;
-                poly(&format!("Big-{i}"), vec![[x, 0.0], [x + 4.99, 0.0], [x + 4.99, 4.99], [x, 4.99], [x, 0.0]])
+                poly(&format!("Big-{i}"), vec![[x, 0.0], [x + 15.75, 0.0], [x + 15.75, 15.75], [x, 15.75], [x, 0.0]])
             })
             .collect();
         assert!(Parks::try_new(many).is_err());
