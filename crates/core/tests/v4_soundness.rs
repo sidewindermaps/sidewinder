@@ -1,6 +1,5 @@
 //! Soundness, binary-loader hardening, and v4 format regression tests.
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 
 use serde_json::json;
 use sidewinder_core::{

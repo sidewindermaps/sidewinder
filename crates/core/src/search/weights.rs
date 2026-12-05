@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 // 512 KiB per active lazy point search, independent of graph size. At the
 // live service's 12 permits this is 6 MiB, with no region/model retention.
-// Smaller tables lose most long-trip reuse; see local benchmarks (#70).
+// Smaller tables lose most long-trip weight reuse.
 const SLOTS: usize = 65_536;
 
 // The callback (including avoid/corridor/loop additions) is fixed for this

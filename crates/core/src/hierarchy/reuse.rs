@@ -1,5 +1,4 @@
-//! Reusing a region's junction order between its daily builds (#87, 7f;
-//! design notes 2.9).
+//! Reusing a region's junction order across daily map rebuilds.
 //!
 //! Ordering is most of the hierarchy's build (North America: 44 of its 47
 //! minutes on the builder), and a day's map differs from the last by a

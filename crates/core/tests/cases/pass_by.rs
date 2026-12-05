@@ -1,5 +1,5 @@
-//! Pass-by points (#135, design notes): the search over
-//! (direction, points passed) against a slow reference of its own, with no
+//! Pass-by points: the search over (direction, points passed) verified against
+//! an exact reference implementation, with no
 //! estimate, under landmarks and under the hierarchy's potentials, at every
 //! stage; where a route passes each point; and the stretches that pass one.
 use super::potentials::write_pool;

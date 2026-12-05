@@ -356,7 +356,6 @@ mod tests {
     use crate::town::{town, write_pool};
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use sidewinder_core::cost::Metric;
     use sidewinder_core::graph::Graph;
     use sidewinder_core::search::{SearchControl, Snap};
     use tower::ServiceExt;

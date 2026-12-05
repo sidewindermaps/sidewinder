@@ -99,11 +99,10 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// Both topology and prices contribute to this fingerprint. Car roads change
 /// the rebuilt fixture, not prices on existing graphs (checked separately).
 ///
-/// The fingerprint also feeds each model's name. Re-recorded for the names
-/// design notes renamed (calm, alleycat and walk-local became safer,
-/// scofflaw and walk-chill; the fourth, car-no-motorways, isn't hashed): with
-/// the old names, through their aliases, it is still the previous
-/// 0xda89_bb59_ba16_e6ee, so no weight or turn changed (local benchmarks).
+/// The fingerprint also feeds each model's name. Re-recorded after renaming
+/// calm, alleycat and walk-local to safer, scofflaw and walk-chill: with
+/// the old names, through their aliases, it matches the previous
+/// 0xda89_bb59_ba16_e6ee, confirming no weight or turn changed.
 /// Re-recorded for 1.0.1 (#137): Explore's unlit left across busy traffic
 /// costs 45 s, not 20 (it was 0xecb6_7a45_8916_489d).
 /// Re-recorded for 1.4.1: Chill and Explore prefer a sidewalk beside a

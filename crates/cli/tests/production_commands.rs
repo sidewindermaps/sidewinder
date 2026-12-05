@@ -42,7 +42,10 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
         ],
     ),
     (&["pin"], &["--graph", "--warm", "--once", "--no-lock"]),
-    (&["transit", "build"], &["--gtfs", "--feeds", "--feed-dir", "--region", "--graph", "--out", "--date"]),
+    (
+        &["transit", "build"],
+        &["--gtfs", "--feeds", "--feed-dir", "--region", "--graph", "--out", "--date"],
+    ),
     (&["transit", "link"], &["--timetable", "--graph", "--out"]),
     (&["transit", "plan"], &["--graph", "--bodies", "--body"]),
     (&["clients", "init"], &["--file"]),

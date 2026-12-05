@@ -84,7 +84,7 @@ pub fn run(args: Args) -> Result<()> {
     let snapper = snap::Snapper::new(&g);
     let t_snap = t0.elapsed() - t_metric;
     // Private streets at a trip's ends, matching `serve` on this map.
-    let pool = if g.rider_ends { load_hierarchy(&g, &graph) } else { None };
+    let pool = load_hierarchy(&g, &graph);
     let marks = sidewinder_core::rider_ends::Marks {
         hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
     };

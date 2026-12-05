@@ -166,8 +166,7 @@ pub struct Params {
     /// many times the best, for a far smaller search. 1 is exact.
     pub long_leg_m: f32,
     pub long_leg_weight: f32,
-    /// The same, on a leg with regional landmarks (L03, historical notes):
-    /// their bound is tight enough that a small weight does the work.
+    /// Weight applied on long legs when tighter regional estimates are available.
     pub tile_leg_weight: f32,
     /// A leg whose route runs more than this many times Direct's distance is
     /// searched again with a higher distance influence (`plan::capped`). 0 is off.
@@ -344,8 +343,8 @@ impl Default for Params {
     }
 }
 
-/// A built-in model's name as it is now: four were renamed (design notes)
-/// and their old names are still accepted wherever a model is named
+/// A built-in model's canonical name: historical aliases (calm, alleycat,
+/// walk-local, wander, etc.) are still accepted wherever a model is named
 /// (`Params::builtin`, `landmarks --models`, `hierarchy --customize`), so
 /// deploy scripts and notes can follow. Any other name comes back as given.
 pub fn canonical_model(name: &str) -> &str {
@@ -492,8 +491,7 @@ impl Params {
                 distance_influence: 100.0,
                 ..Params::default()
             },
-            // Direct with 5 s a turn: 10% fewer turns on the hold-out trips
-            // at no extra distance (local benchmarks, 2026-10-13).
+            // Direct with 5 s a turn: ~10% fewer turns at no extra distance.
             "direct" => Params {
                 rules: "gh-direct".into(),
                 distance_influence: 100.0,
@@ -545,8 +543,7 @@ impl Params {
                 vibrant_factor: 1.4,
                 // Past sights worth a detour (#128): x3 for a detourScore of
                 // 10, x1.3 for a 4. On St. Louis's 38 rides: 307 -> 346
-                // sights passed, parks 0.4-0.6 points lower, distance
-                // -0.4% / +0.3% (local benchmarks, place quality stage 3).
+                // sights passed, parks 0.4-0.6 points lower, distance -0.4% / +0.3%.
                 sight_factor: 3.0,
                 places_vibrant: true,
                 // explore_streets: a service road 1.0, a residential street 1.8.
@@ -589,8 +586,8 @@ impl Params {
             },
             // Local and Explore keep off busy streets; Explore favours parks
             // and curbs detours for vibrant blocks. Explore prices non-vibrant busy
-            // streets at 2×; Local keeps 5× (2026-10-24). Tuned on 16 API bench walks
-            // while keeping the unlit crossing counts (local benchmarks).
+            // streets at 2×; Chill keeps 5×, tuned on walking benchmarks
+            // while holding unlit crossing counts steady.
             //
             // Sidewinder's walks also pay a fixed cost for crossing a busy street
             // without a light (60 s, 120 for Local), and a third of that for a
@@ -614,15 +611,15 @@ impl Params {
                 park_factor: 2.5,
                 vibrant_factor: 1.4,
                 // Past sights (#128): x4 for a detourScore of 10, x1.4 for a
-                // 4. St. Louis's 12 walks pass 49 -> 91 sights, parks and
-                // distance held (local benchmarks, place quality stage 3).
+                // 4. St. Louis benchmark walks pass 49 -> 91 sights with parks and
+                // distance held steady.
                 sight_factor: 4.0,
                 places_vibrant: true,
                 distance_influence: 60.0,
                 ..with_sidewalks(with_walk_crossing_costs(Params::builtin("gh-explore-walk", None)?, 60.0))
             },
-            // Blank by bike (#84, design notes section 2): the bike
-            // profile's own sense of streets, Direct's detour and turn prices,
+            // Blank by bike: the bike profile's own sense of streets, Direct's
+            // detour and turn prices,
             // half Safer's crossing prices (each within a 0.2-5 preference of
             // every built-in's), Safer's lit and stop-sign readings of a
             // crossing and its detour cap, and protected lanes ridden as the
@@ -1603,7 +1600,7 @@ fn rounded_longitude_delta(from: i32, to: i32) -> f64 {
     }
 }
 
-/// The ruler's rule (crossings-oracle.py): an all-way stop within the radius,
+/// Stop-sign crossing rule: an all-way stop within the radius,
 /// or a stop sign on the busy street (a node whose every stretch is busy)
 /// 3 m to the radius away (an approach stop: `all` false). A bare stop sign
 /// on the junction itself doesn't say whose traffic stops.
@@ -2906,7 +2903,7 @@ fn has_modifiers(p: &Params) -> bool {
     p.new_rider || p.cargo || p.prefer_alleys || p.hills != "any" || p.step_free
 }
 
-/// λ for an estimate (#87, design notes 3.3): the most model
+/// λ for a potential estimate: the most model
 /// `t` can make any cost cheaper than model `s` does, from their
 /// parameters alone, so a lower bound worked out under `s` and divided by
 /// λ never overestimates a cost under `t`.

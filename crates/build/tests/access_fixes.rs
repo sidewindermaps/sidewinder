@@ -106,7 +106,7 @@ fn assert_foot(tags: &[(&str, &str)], expected: (bool, bool)) {
 
 #[test]
 fn directional_walking_resolves_each_access_value_independently() {
-    // Paris ways 223726790 and 1448499723, reported in historical notes.
+    // Paris ways 223726790 and 1448499723 (directional foot access tags).
     assert_foot(
         &[("highway", "residential"), ("foot:forward", "private"), ("foot:backward", "permissive")],
         (false, true),

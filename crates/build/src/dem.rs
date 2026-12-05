@@ -181,7 +181,7 @@ impl Dem {
     /// drops most trees and roofs from the surface model, then the mean of
     /// each 3x3 block to smooth it. On 512 of GraphHopper's routes in St.
     /// Louis this put total climbing at 0.92x GraphHopper's, against 2.7x
-    /// for the surface model as it is (local benchmarks).
+    /// for the raw surface model.
     pub fn cleaned(self) -> Dem {
         self.with_filter(Filter::ErodeMean)
     }

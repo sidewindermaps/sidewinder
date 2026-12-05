@@ -1,6 +1,5 @@
-//! The hierarchy's estimate as a server serves it (#87, milestone 3;
-//! design notes section 6, tests 2-4): a pool of profiles
-//! written to disk and read back (`hierarchy::Pool`), each request's model
+//! Hierarchy potential estimates as served: a pool of profiles written to disk
+//! and read back (`hierarchy::Pool`), each request's model
 //! bounded by its own profile or another's divided by λ (`cost::lowering`),
 //! against the Bellman-Ford oracle, with private streets opened at a leg's
 //! ends, an overlay, and the detour cap's retries.

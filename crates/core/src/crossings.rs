@@ -532,7 +532,7 @@ impl Index {
         [self.streets.list.len(), self.bridges.list.len(), self.lights.list.len()]
     }
 
-    /// A faithful port of crossings-oracle.py, on the answer's simplified line.
+    /// Find busy-street crossings along a simplified route line.
     pub fn crossings(&self, g: &Graph, coords: &[Point]) -> Vec<Crossing> {
         self.crossings_on(g, coords, &[])
     }

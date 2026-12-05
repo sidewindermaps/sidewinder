@@ -27,7 +27,6 @@ async fn crossings_timings() {
     empty_meta["crossing_grids"] = json!(sidewinder_core::crossings::GRIDS);
     let g_without = Box::leak(Box::new(Graph {
         meta: Box::leak(serde_json::to_vec(&empty_meta).unwrap().into_boxed_slice()),
-        has_crossings: true,
         cross_streets: &[],
         cross_bridges: &[],
         cross_lights: &[],

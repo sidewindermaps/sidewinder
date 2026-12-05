@@ -572,9 +572,8 @@ impl Search {
         found
     }
 
-    /// The model's best route from `src` to `dst` that passes each of
-    /// `passes`' points, in order (#135, design notes): one search
-    /// over (direction, points passed so far), with the leg's own estimate
+    /// The model's best route from `src` to `dst` passing each of `passes` in
+    /// order: one search over (direction, points passed so far), with the leg's own estimate
     /// at every stage, so the hierarchy, landmarks and the long-leg
     /// weighting work as on any leg. It never turns back on a stretch (no
     /// U-turn), nor rides a direction `passes` bans. Not for drives: None.
@@ -767,7 +766,7 @@ impl Search {
         // Landmark bounds are admissible but not consistent (they're rounded,
         // and leave out turns), and settling each direction once would then
         // break the guarantee that the route costs at most hw times the best
-        // (historical notes: 18 against a best of 10 at weight 1.2).
+        // (stopping early could return 18 against a best of 10 at weight 1.2).
         let mut best = INF;
         let mut best_end: Option<(u32, M::S, u32)> = None;
         let (sf, sb) = (es * 2, es * 2 + 1);

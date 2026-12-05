@@ -73,9 +73,7 @@ async fn keyless_local_server_serves_car_route_snap_and_health() {
     // Without car ways on the map, car stays absent from health.
     let no_car = Box::leak(Box::new(Graph {
         car_ways: &[],
-        car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
-        rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-        ..*tower_grove()
+        ..tower_grove().clone()
     }));
     let no_car_app = Arc::new(App::new(no_car));
     assert!(health(&no_car_app, "", None).await["modes"].get("car").is_none());

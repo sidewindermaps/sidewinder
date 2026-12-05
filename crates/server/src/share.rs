@@ -669,9 +669,7 @@ mod tests {
         dem_meta["elevation"] = json!("Copernicus GLO-30");
         let dem_g: &'static sidewinder_core::graph::Graph = Box::leak(Box::new(sidewinder_core::graph::Graph {
             meta: Box::leak(serde_json::to_vec(&dem_meta).unwrap().into_boxed_slice()),
-            car_exit_index: Box::leak(Box::new(std::sync::OnceLock::new())),
-            rider_area_bits: Box::leak(Box::new(std::sync::OnceLock::new())),
-            ..*base_g
+            ..base_g.clone()
         }));
         let dem_app = Arc::new(App::of(Map::new(dem_g)).with_share(vec![path]).unwrap().with_clients(store_path).unwrap());
         let res = crate::router(dem_app)

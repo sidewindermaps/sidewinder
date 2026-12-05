@@ -62,9 +62,8 @@ const CELL_LAT: f64 = 0.001;
 /// A cell is vibrant when it and the eight around it have this many places.
 const VIBRANT_MIN: u32 = 8;
 /// ...or this many independent places worth a look, counted from the
-/// region's places (`PlacesAreas`). Set on St. Louis so the share of
-/// vibrant stretches stays where the OSM count had it, 5.0% (local benchmarks,
-/// place quality stage 3): the blocks move from chain strips to main streets.
+/// region's places (`PlacesAreas`). Calibrated on St. Louis so the share of
+/// vibrant stretches stays at ~5.0%, shifting blocks from chain strips to main streets.
 pub const VIBRANT_MIN_PLACES: u32 = 5;
 const MIN_PARK_M2: f64 = 2000.0;
 /// A busy street and its sidewalks: this far either side of its line.

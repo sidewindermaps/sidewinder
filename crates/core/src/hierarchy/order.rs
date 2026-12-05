@@ -15,8 +15,7 @@
 //! junctions touching every cut stretch (a minimum vertex cover of the
 //! cut), and a leaf's junctions go by minimum degree. Weighing each junction
 //! by its degree instead, as the junction lift weighs it by its arriving
-//! states, made 4.6-5.8% more arcs (Missouri, California; local benchmarks,
-//! "Long trips' hierarchy, milestone 2").
+//! states, made 4.6-5.8% more arcs on Missouri and California graphs.
 //!
 //! Two ways to lift the junction graph's cuts to states (`Lift`):
 //!
@@ -26,8 +25,7 @@
 //! - `Stretch`: the separator is the cut's stretches, both directions and
 //!   their clones. A stretch is a state of the expanded graph, so a cut of
 //!   the junction graph's stretches is a separator of the states as it is.
-//!   The default: 24-30% fewer arcs (local benchmarks, "Long trips'
-//!   hierarchy, milestone 1"), since a cut stretch costs two states and a
+//!   The default produces 24-30% fewer arcs, since a cut stretch costs two states and a
 //!   separator junction every state arriving at it.
 //!
 //! Deterministic: every tie is broken by id, and subproblems run in parallel

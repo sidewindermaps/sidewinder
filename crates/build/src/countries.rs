@@ -1,6 +1,5 @@
 //! Which country a place is in, and the rules that come with it: which side
-//! traffic drives on, and national access defaults (`tags::Rules`;
-//! historical notes, "Country rules").
+//! traffic drives on, and national access defaults (`tags::Rules`).
 //!
 //! The borders are GraphHopper 11.1's countries.geojson (OpenStreetMap data,
 //! ODbL; borders/README.md), compiled in, so every region of a world build looks

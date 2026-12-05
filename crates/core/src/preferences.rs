@@ -1,5 +1,5 @@
-//! Custom profiles (#84, #87; design notes): a mode, a start
-//! (blank, or a built-in profile as a template), the preferences on it,
+//! Custom profiles: a mode, a starting template (blank or a built-in profile),
+//! the rider preferences on it,
 //! and the modifiers on top.
 //!
 //! A preference is a multiplier on what the start already charges for one
@@ -183,8 +183,8 @@ impl Preferences {
         self.steps.iter().all(|&k| k == 0)
     }
 
-    /// Whether every preference but `hills` is the start's: a built-in with
-    /// only a hill setting stays a built-in (design notes 2.4).
+    /// Whether every preference but `hills` matches the start: a built-in with
+    /// only a hill adjustment stays classified as a built-in.
     pub fn only_hills(&self) -> bool {
         self.names().iter().zip(&self.steps).all(|(n, &k)| k == 0 || *n == "hills")
     }

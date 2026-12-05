@@ -1,5 +1,5 @@
-//! Pass-by points (#135, design notes): a point a route goes
-//! past, near enough to see it, without stopping, turning back or a step
+//! Pass-by points: a point a route passes near enough to see without stopping,
+//! turning back, or emitting a waypoint step.
 //! for it.
 //!
 //! A route passes a point once its line comes within `within` metres of

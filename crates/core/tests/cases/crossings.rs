@@ -1,10 +1,8 @@
 use crate::support::Network;
-use serde_json::{Value, json};
+use serde_json::json;
 use sidewinder_core::crossings::{self, Index, data};
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::kinds::{BUSY, MODERATE, N_SIGNALS, QUIET, RoadClass};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 fn network(origin: [f64; 2], kind: usize) -> Graph {
     let point = |x: f64, y: f64| {
@@ -69,21 +67,13 @@ fn network(origin: [f64; 2], kind: usize) -> Graph {
 }
 
 #[test]
-fn python_parity_for_bridges_lights_clearance_groups_and_cell_boundaries() {
-    // The oracle, crossings-oracle.py, is outside engine/ (#113, R2): skipped in a checkout without it.
-    let oracle = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../crossings-oracle.py");
-    if !oracle.exists() {
-        eprintln!("crossings parity skipped: no crossings-oracle.py");
-        return;
-    }
-    let mut inputs = Vec::new();
-    let mut actual = Vec::new();
+fn saved_crossing_grids_match_scanned_for_bridges_lights_and_cell_boundaries() {
     for origin in [[0.0_f64, 0.0], [-90.0, 38.0], [30.0, -38.0], [179.0, 65.0]] {
         let point = |x: f64, y: f64| [origin[0] + x / (origin[1].to_radians().cos() * 111320.0), origin[1] + y / 110540.0].map(|v| (v * 1e5).round() / 1e5);
         for kind in 0..15 {
             let g = network(origin, kind);
             let index = Index::new(&g);
-            let path = std::env::temp_dir().join(format!("sidewinder-crossings-{}.byway", std::process::id()));
+            let path = std::env::temp_dir().join(format!("sidewinder-crossings-{}.swmap", std::process::id()));
             graph::save(&g, &path).unwrap();
             let mapped = graph::load(&path).unwrap();
             std::fs::remove_file(&path).unwrap();
@@ -128,40 +118,12 @@ fn python_parity_for_bridges_lights_clearance_groups_and_cell_boundaries() {
                 let (dx, dy) = (100.0 * angle.to_radians().sin(), 100.0 * angle.to_radians().cos());
                 lines.push(vec![point(-dx, -dy), point(dx, dy)]);
             }
-            let tile = data(&g, [-180.0, -90.0, 180.0, 90.0]);
             for line in lines {
                 let crossings = index.crossings(&g, &line);
                 assert_eq!(crossings, saved.crossings(&mapped, &line));
-                actual.push(json!(crossings));
-                // Repeated tiles must not change ownership or candidate order.
-                inputs.push(json!({"coords": line, "tiles": [&tile, &tile]}));
             }
         }
     }
-    let mut python = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            "import json,runpy,sys; c=runpy.run_path(sys.argv[1])['crossings']; print(json.dumps([c(r['coords'],r['tiles']) for r in json.load(sys.stdin)]))",
-        ])
-        .arg(&oracle)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Read stdout while Python consumes the larger fixture input.
-    let mut stdin = python.stdin.take().unwrap();
-    let input = serde_json::to_vec(&inputs).unwrap();
-    let writer = std::thread::spawn(move || stdin.write_all(&input).unwrap());
-    let output = python.wait_with_output().unwrap();
-    writer.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let expected: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
-        assert_eq!(actual, expected, "fixture {i}: {}", inputs[i]);
-    }
-    assert_eq!(actual.len(), expected.len());
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! The hierarchy for long trips (#87; design notes, sections
-//! 2.1 and 2.2): built once per map, the same for every mode and profile.
+//! The contraction hierarchy for long trips: built once per map, shared across
+//! every mode and profile.
 //!
 //! Its states are the search's: each direction of every stretch, then the
 //! bike's via-way clones, then the car's. Its transitions are the union of
@@ -20,8 +20,7 @@
 //!
 //! Hierarchy ids are ranks: id `h` is the `h`-th state contracted.
 //!
-//! Milestone 1 measured it (local benchmarks, "Long trips' hierarchy,
-//! milestone 1"): 9.5 arcs a state on Missouri and 10.9 on California, over
+//! Measured across regional graphs: ~9.5 arcs/state on Missouri and ~10.9 on California, over
 //! the design's gate of 8. Milestone 1b took the node-based hierarchy
 //! instead (`junction_hierarchy`: junctions, no turns, one arc a stretch
 //! either way), customized per profile (`customize`) and used as the

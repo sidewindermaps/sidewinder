@@ -1,5 +1,5 @@
-//! A map's hierarchy and the profiles customized on it, as a server or a
-//! bench loads them (#87, milestone 3; design notes 2.6).
+//! A map's hierarchy and the profiles customized on it, loaded by the server
+//! and CLI tools.
 //!
 //! The `.hier` beside a graph and every weights file beside it
 //! (`<graph>.hier.<16 hex digits>`), each checked against the map: a file
