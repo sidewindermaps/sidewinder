@@ -178,14 +178,16 @@ fn reader<R: Read>(r: R) -> csv::Reader<R> {
     csv::ReaderBuilder::new().flexible(true).has_headers(true).from_reader(r)
 }
 
-/// Maximum uncompressed bytes allowed for a single streamed GTFS table (2 GiB).
-pub const MAX_ZIP_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// Maximum cumulative uncompressed bytes allowed across all tables read from one archive (6 GiB).
-pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+/// Maximum uncompressed bytes allowed for a single streamed GTFS table (8 GiB).
+/// National GTFS feeds routinely exceed 2 GiB in `stop_times.txt` (e.g. ~2.8–3.8 GiB)
+/// and are streamed row-by-row rather than buffered in memory.
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes allowed across all tables read from one archive (16 GiB).
+pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Maximum uncompressed bytes allowed when reading a whole text entry into memory (16 MiB).
 pub const MAX_TEXT_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum CSV rows allowed in a single GTFS table.
-pub const MAX_TABLE_ROWS: usize = 100_000_000;
+pub const MAX_TABLE_ROWS: usize = 200_000_000;
 /// Maximum `frequencies.txt` `end_time` in seconds after service-day origin (48 h).
 pub const MAX_FREQ_END_SECS: i32 = 48 * 3600;
 /// Maximum frequency-expanded departures allowed for one trip in a feed.
