@@ -342,12 +342,12 @@ impl Rings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::{Result, ensure};
     use crate::search::{Found, Search, SearchStopped};
     use crate::{
         cost::Params,
         test_support::{Network, at},
     };
+    use anyhow::{Result, ensure};
     #[allow(clippy::too_many_arguments)]
     fn run(search: &mut Search, g: &Graph, m: &Metric, facts: &Facts, a: &Snap, b: &Snap, points: [[f64; 2]; 2], factor: f32) -> Result<Option<Found>> {
         ensure!(m.p.foot, "walking only");

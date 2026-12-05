@@ -112,10 +112,7 @@ impl Pool {
         let least_turn = key["least_turn"].as_bool().context("its key has no least_turn")?;
         let opened = key["opened"].as_bool().context("its key has no opened")?;
         if !params.is_car() {
-            anyhow::ensure!(
-                opened,
-                "customized with private streets closed; run `sidewinder hierarchy --customize` again"
-            );
+            anyhow::ensure!(opened, "customized with private streets closed; run `sidewinder hierarchy --customize` again");
             anyhow::ensure!(
                 w.meta["rider_ends"]["rules"].as_u64() == Some(crate::rider_ends::RULES),
                 "customized under another private-street rule; run `sidewinder hierarchy --customize` again"

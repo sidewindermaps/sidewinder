@@ -241,8 +241,5 @@ fn an_older_calm_weight_set_is_not_used() {
     let pool = Pool::load(&crate::potentials::write_pool_params(&g, &dir, &[("old", &old)]), &g).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(pool.potential_for(&g, &old).is_some());
-    assert!(
-        pool.potential_for(&g, &calm).is_none(),
-        "its bound could overestimate the cheaper track"
-    );
+    assert!(pool.potential_for(&g, &calm).is_none(), "its bound could overestimate the cheaper track");
 }

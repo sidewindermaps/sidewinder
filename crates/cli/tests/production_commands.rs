@@ -123,18 +123,7 @@ fn tools_answer_their_help() {
     let bin = env!("CARGO_BIN_EXE_sidewinder-tools");
     let mut got = listed(&help(bin, &[]));
     got.sort();
-    assert_eq!(
-        got,
-        [
-            "api-replay",
-            "ban-diff",
-            "lanes",
-            "potentials",
-            "price-line",
-            "score-lines",
-            "tags"
-        ]
-    );
+    assert_eq!(got, ["api-replay", "ban-diff", "lanes", "potentials", "price-line", "score-lines", "tags"]);
     for name in got {
         help(bin, &[&name]);
     }

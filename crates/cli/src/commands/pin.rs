@@ -131,12 +131,7 @@ fn warm_hierarchy(path: &std::path::Path) -> Result<(usize, &'static str)> {
     let pool = hierarchy::Pool::load(&hier, &g)?;
     let topo = pool.topology();
     let mut bytes = 0usize;
-    for slice in [
-        topo.rank.as_bytes(),
-        topo.up_first.as_bytes(),
-        topo.up_head.as_bytes(),
-        topo.parent.as_bytes(),
-    ] {
+    for slice in [topo.rank.as_bytes(), topo.up_first.as_bytes(), topo.up_head.as_bytes(), topo.parent.as_bytes()] {
         bytes += read_in(slice);
     }
     let safer = cost::Params::builtin("safer", None)?;

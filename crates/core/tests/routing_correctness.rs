@@ -326,11 +326,7 @@ fn profiles_and_reused_workspaces_match_reference() {
         let params: Vec<_> = params.into_iter().map(support::unsided).collect();
         for p in params {
             for cached in [true, false] {
-                let m = if cached {
-                    Metric::cached(&g, p.clone())
-                } else {
-                    Metric::lazy(&g, p.clone())
-                };
+                let m = if cached { Metric::cached(&g, p.clone()) } else { Metric::lazy(&g, p.clone()) };
                 for (src, dst) in &queries {
                     let expected = reference(&g, &m, src, dst);
                     let found = reused.route(&g, &m, src, dst);
@@ -472,7 +468,13 @@ fn preferred_alleys_with_the_profiles_potentials_match_reference() {
     for seed in 1..=8 {
         let g = varied_grid(seed);
         let j = Junctions::of(&g);
-        let order = hierarchy::junction_order(&j, &OrderParams { leaf: 4, ..OrderParams::default() });
+        let order = hierarchy::junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
         let topology = Arc::new(hierarchy::junction_hierarchy(&j, &order).unwrap());
         let mut rng = Random(seed * 777);
         for profile in ["calm", "explore"] {

@@ -308,4 +308,15 @@ mod tests {
         let both = CarWay { flags: CAR_ENDS_ONLY, ..c };
         assert!(ends_only(&both, 0) && ends_only(&both, 1));
     }
+
+    #[test]
+    fn parse_knobs_falls_back_on_malformed_json() {
+        let def = Knobs::default();
+        let bad = parse_knobs(Some("{not valid json"));
+        assert_eq!(bad.turn, def.turn);
+        assert_eq!(bad.signal, def.signal);
+        let good = parse_knobs(Some(r#"{"signal": 12.5}"#));
+        assert_eq!(good.signal, 12.5);
+        assert_eq!(good.turn, def.turn);
+    }
 }

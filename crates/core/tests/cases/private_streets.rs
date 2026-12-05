@@ -4,12 +4,12 @@
 use crate::support::{Network, at, close, unsided};
 use sidewinder_core::cost::{Liberty, Metric, Params};
 use sidewinder_core::graph::{self, Graph};
+use sidewinder_core::hierarchy::Pool;
 use sidewinder_core::kinds::{N_BARRIER, N_BLOCKS_BIKE, N_BLOCKS_FOOT, N_PRIVATE_BIKE, N_PRIVATE_FOOT};
 use sidewinder_core::plan::Planner;
 use sidewinder_core::rider_ends::{self, RIDER_BIKE, RIDER_FOOT, RiderWay, View};
-use sidewinder_core::snap::{MIN_NETWORK_EDGES, Snapper};
-use sidewinder_core::hierarchy::Pool;
 use sidewinder_core::search::Search;
+use sidewinder_core::snap::{MIN_NETWORK_EDGES, Snapper};
 
 const BUILTINS: [&str; 7] = ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore"];
 

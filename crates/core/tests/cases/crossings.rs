@@ -100,7 +100,10 @@ fn python_parity_for_bridges_lights_clearance_groups_and_cell_boundaries() {
                 assert_eq!(rescanned.lists(), index.lists());
             }
             // Construction must not inspect edge facts, even for three empty grids.
-            let no_facts = Graph { edge_way: &[], ..mapped.clone() };
+            let no_facts = Graph {
+                edge_way: &[],
+                ..mapped.clone()
+            };
             assert_eq!(Index::from_graph(&no_facts).entries(), index.entries());
             let straight = vec![point(-100.0, 0.0), point(100.0, 0.0)];
             let cross = index.crossings(&g, &straight);

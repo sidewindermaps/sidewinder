@@ -826,7 +826,14 @@ pub fn foot_usable(g: &Graph, de: u32) -> bool {
 fn ferry_speed(g: &Graph, de: u32, lo: f32, hi: f32) -> f32 {
     let e = (de >> 1) as usize;
     let (secs, len) = match g.ferry(g.edge_way[e]) {
-        Some(f) => (f.duration_s, if f.length_m.is_finite() && f.length_m > 0.0 { f.length_m } else { g.edge_len[e] }),
+        Some(f) => (
+            f.duration_s,
+            if f.length_m.is_finite() && f.length_m > 0.0 {
+                f.length_m
+            } else {
+                g.edge_len[e]
+            },
+        ),
         None => (0.0, g.edge_len[e]),
     };
     let from_duration = (secs.is_finite() && secs > 0.0).then(|| len / 1000.0 / (secs / 3600.0)).filter(|&v| v >= 0.1);
@@ -2627,7 +2634,8 @@ impl<'g> Metric<'g> {
 
     /// The bike rule uses the same 25 m signal radius as the crossing ruler.
     fn crossing_signals(&self, v: u32) -> bool {
-        self.g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0 || self.bike_signals.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
+        self.g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0
+            || self.bike_signals.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
     }
 
     /// Crossing a divided road through its median link (#43): a busy

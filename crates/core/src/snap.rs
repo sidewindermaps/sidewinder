@@ -187,10 +187,7 @@ impl Snapper {
     fn validate_words(w: &[u32], expected_edges: usize) -> Result<(usize, Vec<usize>, usize)> {
         ensure!(w.len() >= 3 && w[0] == MAGIC, "invalid snap index header");
         let n_edges = w[1] as usize;
-        ensure!(
-            n_edges == expected_edges,
-            "snap index edge count {n_edges} != graph edges {expected_edges}"
-        );
+        ensure!(n_edges == expected_edges, "snap index edge count {n_edges} != graph edges {expected_edges}");
         let n_levels = w[2] as usize;
         ensure!((1..=64).contains(&n_levels), "invalid snap level count {n_levels}");
         let header_end = 3usize.checked_add(n_levels).context("snap header overflows")?;
@@ -227,8 +224,7 @@ impl Snapper {
         let mut at = header_end;
         let mut levels = Vec::with_capacity(lens.len());
         for len in lens {
-            let slice: &[BoxI] = bytemuck::try_cast_slice(&words[at..at + len * 4])
-                .map_err(|e| anyhow::anyhow!("snap level cast: {e:?}"))?;
+            let slice: &[BoxI] = bytemuck::try_cast_slice(&words[at..at + len * 4]).map_err(|e| anyhow::anyhow!("snap level cast: {e:?}"))?;
             levels.push(MappedSlice::from_vec(slice.to_vec()));
             at += len * 4;
         }
@@ -246,8 +242,7 @@ impl Snapper {
         let mut at = header_end;
         let mut levels = Vec::with_capacity(lens.len());
         for len in lens {
-            let slice: &'static [BoxI] = bytemuck::try_cast_slice(&w[at..at + len * 4])
-                .map_err(|e| anyhow::anyhow!("snap level cast: {e:?}"))?;
+            let slice: &'static [BoxI] = bytemuck::try_cast_slice(&w[at..at + len * 4]).map_err(|e| anyhow::anyhow!("snap level cast: {e:?}"))?;
             levels.push(MappedSlice::from_static(slice));
             at += len * 4;
         }

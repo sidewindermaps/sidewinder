@@ -882,7 +882,10 @@ pub fn build_file_with_area(
         out.with_graph(|g| {
             eprintln!(
                 "car barriers: {}",
-                g.node_flags.iter().filter(|&&f| f & u32::from(sidewinder_core::kinds::N_BLOCKS_CAR) != 0).count()
+                g.node_flags
+                    .iter()
+                    .filter(|&&f| f & u32::from(sidewinder_core::kinds::N_BLOCKS_CAR) != 0)
+                    .count()
             );
             Ok(crate::car_network::islands(g))
         })

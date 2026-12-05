@@ -1030,4 +1030,35 @@ mod tests {
         assert!(inflate(&zlib_file(&block, block.len() as u64 + 1)).is_err());
         assert!(inflate(&zlib_file(&block, 33 << 20)).is_err());
     }
+
+    #[test]
+    fn dense_delta_and_coordinate_overflow_returns_err() {
+        let zigzag = |v: i64| -> Vec<u8> {
+            let mut u = ((v << 1) ^ (v >> 63)) as u64;
+            let mut out = Vec::new();
+            loop {
+                let mut b = (u & 0x7f) as u8;
+                u >>= 7;
+                if u != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if u == 0 {
+                    break;
+                }
+            }
+            out
+        };
+        let mut ids = zigzag(i64::MAX);
+        ids.extend(zigzag(1)); // i64::MAX + 1 overflows
+        let mut dense = field(1, &ids);
+        dense.extend(field(8, &[0, 0]));
+        dense.extend(field(9, &[0, 0]));
+        let mut block = field(1, &field(1, b""));
+        block.extend(field(2, &field(2, &dense)));
+        let f = file(&[("OSMHeader", header(&["OsmSchema-V0.6", "DenseNodes"])), ("OSMData", block)]);
+        let pbf = Pbf::open(&f.0).unwrap();
+        let err = pbf.with_block(0, |b| b.nodes(|_, _, _, _| Ok(())));
+        assert!(err.is_err(), "i64 delta overflow must return Err");
+    }
 }

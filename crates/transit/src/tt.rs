@@ -800,3 +800,51 @@ impl<'a> Timetable<'a> {
         stops[board..=alight].iter().map(|&s| self.coord(s)).collect()
     }
 }
+
+#[cfg(test)]
+mod v4_tests {
+    use super::*;
+    use sidewinder_core::graph::Graph;
+
+    #[test]
+    fn timetable_rejects_mismatched_graph_id_and_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-tt-v4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut g_a = Graph::empty();
+        g_a.graph_id = [0xAA; 16];
+        let mut g_b = Graph::empty();
+        g_b.graph_id = [0xBB; 16];
+
+        let tables = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "map": crate::link::stamp(&g_a),
+            }),
+            stop_routes_at: vec![0],
+            foot_out_at: vec![0],
+            foot_in_at: vec![0],
+            str_offsets: vec![0],
+            shape_at: vec![0],
+            ..Default::default()
+        };
+
+        let path = dir.join("map.swmap.transit");
+        tables.write(&path).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[..8], MAGIC);
+
+        let mapped = MappedTimetable::load(&path).unwrap();
+        assert!(mapped.check_graph(&g_a).is_ok());
+        assert!(mapped.check_graph(&g_b).is_err(), "mismatched graph_id must be rejected");
+
+        // Truncated and wrong-magic files return Err without panicking.
+        let bad = dir.join("bad.swmap.transit");
+        for bytes in [b"".as_slice(), b"SWTRNS03", b"BYWAYT01xxxx", b"SWTRNS04\xff\xff\xff\xff\xff\xff\xff\xff"] {
+            std::fs::write(&bad, bytes).unwrap();
+            assert!(MappedTimetable::load(&bad).is_err());
+            assert!(Timetable::load(&bad).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

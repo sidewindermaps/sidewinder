@@ -206,4 +206,28 @@ mod tests {
         assert!(Big::<i64>::zeroed(1 << 20).iter().all(|&v| v == 0));
         assert!(Big::<u8>::zeroed(0).is_empty());
     }
+
+    #[test]
+    fn send_sync_alignment_and_page_tail_unmap() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Big<u64>>();
+        assert_send_sync::<Big<[u64; 4]>>();
+        let mut b: Big<[u64; 4]> = Big::zeroed(1024);
+        assert_eq!(b.as_ptr().align_offset(align_of::<[u64; 4]>()), 0);
+        for (i, slot) in b.iter_mut().enumerate() {
+            *slot = [i as u64; 4];
+        }
+        b.truncate(17);
+        assert_eq!(b.len(), 17);
+        assert_eq!(b[16], [16; 4]);
+        b.truncate(0);
+        assert!(b.is_empty());
+        assert_eq!(b.mapped, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn whole_pages_panics_cleanly_on_overflow() {
+        let _ = super::whole_pages(usize::MAX);
+    }
 }

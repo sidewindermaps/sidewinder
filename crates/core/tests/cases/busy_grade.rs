@@ -131,10 +131,7 @@ fn older_ungraded_bounds_are_accepted_but_graded_bounds_cannot_price_cheaper_mod
         busy_grade: 0.8,
         ..off.clone()
     };
-    let stronger = Params {
-        busy_grade: 0.6,
-        ..on.clone()
-    };
+    let stronger = Params { busy_grade: 0.6, ..on.clone() };
     assert_eq!(cost::lowering(&off, &on, true), Some(1.0));
     assert_eq!(cost::lowering(&on, &off, true), None);
     assert_eq!(cost::lowering(&on, &stronger, true), Some(1.0));

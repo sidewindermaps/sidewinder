@@ -40,10 +40,7 @@ impl Fixture {
         let g = graph::load(&self.path).unwrap();
         let pool = hierarchy::Pool::load(&hierarchy::path_for(&self.path), &g).unwrap();
         let topo = pool.topology();
-        let mut bytes = topo.rank.as_bytes().len()
-            + topo.up_first.as_bytes().len()
-            + topo.up_head.as_bytes().len()
-            + topo.parent.as_bytes().len();
+        let mut bytes = topo.rank.as_bytes().len() + topo.up_first.as_bytes().len() + topo.up_head.as_bytes().len() + topo.parent.as_bytes().len();
         let safer = cost::Params::builtin("safer", None).unwrap();
         let picked = pool.potential_for(&g, &safer).unwrap().potentials;
         for w in [&picked.up, &picked.down] {

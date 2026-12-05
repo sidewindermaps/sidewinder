@@ -10,10 +10,10 @@ fn main() {
     let g = Box::leak(Box::new(graph::load(&path).unwrap()));
     let mut map = Map::new(g).with_region(path.file_stem().unwrap().to_str().unwrap());
     let hier = hierarchy::path_for(&path);
-    if hier.exists() {
-        if let Ok(pool) = hierarchy::Pool::load(&hier, g) {
-            map = map.with_hierarchy(Some(std::sync::Arc::new(pool)));
-        }
+    if hier.exists()
+        && let Ok(pool) = hierarchy::Pool::load(&hier, g)
+    {
+        map = map.with_hierarchy(Some(std::sync::Arc::new(pool)));
     }
     let app = App::of(map);
     app.warm();

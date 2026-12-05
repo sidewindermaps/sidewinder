@@ -92,11 +92,7 @@ fn overlapping_sequences_match_a_literal_history_search() {
         } else {
             Metric::lazy(&g, plain())
         };
-        let m = if mode >= 2 {
-            m.with_potential(pool.potential_for(&g, &plain()))
-        } else {
-            m
-        };
+        let m = if mode >= 2 { m.with_potential(pool.potential_for(&g, &plain())) } else { m };
         assert_eq!(m.potential.is_some(), mode >= 2);
         let mut search = Search::new(&g);
         for source in 0..g.n_edges() as u32 {

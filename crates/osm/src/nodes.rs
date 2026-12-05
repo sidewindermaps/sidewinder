@@ -156,4 +156,27 @@ mod tests {
         assert_eq!(n.get(5000), None);
         assert_eq!((n.wanted(), n.found()), (5, 3));
     }
+
+    #[test]
+    fn zeroed_atomics_supports_writes_reads_and_drop() {
+        let empty = zeroed_atomics(0);
+        assert!(empty.is_empty());
+        let atomics = zeroed_atomics(2048);
+        assert_eq!(atomics.len(), 2048);
+        assert!(atomics.iter().all(|a| a.load(Ordering::Relaxed) == 0));
+        for (i, a) in atomics.iter().enumerate() {
+            a.store((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15), Ordering::Relaxed);
+        }
+        for (i, a) in atomics.iter().enumerate() {
+            assert_eq!(a.load(Ordering::Relaxed), (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+    }
+
+    #[test]
+    fn try_new_rejects_excessive_max_node_id() {
+        assert!(Nodes::try_new(MAX_NODE_ID + 1).is_err());
+        assert!(Nodes::try_new(i64::MAX).is_err());
+        assert!(Nodes::try_new(0).is_ok());
+        assert!(Nodes::try_new(-1).is_ok());
+    }
 }

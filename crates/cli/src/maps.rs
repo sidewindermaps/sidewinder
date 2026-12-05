@@ -94,10 +94,7 @@ pub fn server_app_with(paths: &[PathBuf], lazy_weights: bool, transit: bool, hie
             hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
         };
         let rider_ends = rider_rule(g, path, marks);
-        let mut map = serve::Map::new(g)
-            .with_hierarchy(pool)
-            .with_pinned_set(pinned_set)
-            .with_rider_ends(rider_ends);
+        let mut map = serve::Map::new(g).with_hierarchy(pool).with_pinned_set(pinned_set).with_rider_ends(rider_ends);
         // A map whose build didn't name its region goes by its file's name
         // (every live map names its own).
         if g.meta()["region"].is_null() {

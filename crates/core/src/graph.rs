@@ -205,6 +205,9 @@ impl WayInfo {
     }
 }
 
+#[doc(hidden)]
+pub type NearbyStops = Arc<(Vec<u32>, Vec<u32>)>;
+
 pub struct Graph {
     /// Canonical 16-byte SHA-256 content digest identifying this graph across
     /// all v4 sidecars (`.areas`, `.hier`, `.hier.<hash>`, `.transit`).
@@ -313,9 +316,9 @@ pub struct Graph {
     #[doc(hidden)]
     pub custom_nearby_signals: Mutex<Vec<(u32, Arc<Vec<u32>>)>>,
     #[doc(hidden)]
-    pub default_nearby_stops: OnceLock<Arc<(Vec<u32>, Vec<u32>)>>,
+    pub default_nearby_stops: OnceLock<NearbyStops>,
     #[doc(hidden)]
-    pub custom_nearby_stops: Mutex<Vec<(u32, Arc<(Vec<u32>, Vec<u32>)>)>>,
+    pub custom_nearby_stops: Mutex<Vec<(u32, NearbyStops)>>,
 }
 
 impl Clone for Graph {
@@ -730,10 +733,7 @@ impl Graph {
             let n_str = self.str_offsets.len().saturating_sub(1) as u32;
             for (i, p) in names.iter().enumerate() {
                 ensure!(p.edge < n, "path_names[{i}].edge {} out of range ({n})", p.edge);
-                ensure!(
-                    p.beside < n_str && p.crosses < n_str,
-                    "path_names[{i}] string id out of range ({n_str})"
-                );
+                ensure!(p.beside < n_str && p.crosses < n_str, "path_names[{i}] string id out of range ({n_str})");
                 if i > 0 {
                     ensure!(names[i - 1].edge < p.edge, "path_names not strictly sorted at {i}");
                 }
@@ -1330,8 +1330,16 @@ pub fn save(g: &Graph, path: &Path) -> Result<u64> {
     secs.push(("bike_ends", bytemuck::cast_slice(g.bike_ends)));
     secs.push(("foot_ends", bytemuck::cast_slice(g.foot_ends)));
     let rider_words = g.n_edges().div_ceil(32) * 2;
-    let empty_bits = if g.rider_end_bits.len() != rider_words { vec![0u32; rider_words] } else { Vec::new() };
-    let empty_islands = if g.rider_islands.len() != rider_words { vec![0u32; rider_words] } else { Vec::new() };
+    let empty_bits = if g.rider_end_bits.len() != rider_words {
+        vec![0u32; rider_words]
+    } else {
+        Vec::new()
+    };
+    let empty_islands = if g.rider_islands.len() != rider_words {
+        vec![0u32; rider_words]
+    } else {
+        Vec::new()
+    };
     secs.push((
         "rider_end_bits",
         if g.rider_end_bits.len() == rider_words {
@@ -1440,7 +1448,7 @@ fn validate_mapped_sections(secs: &MappedSections, require_complete: bool) -> Re
     validate_sections(&|name| secs.get(name), require_complete)
 }
 
-fn validate_found<'a>(found: &HashMap<String, &'a [u8]>, require_complete: bool) -> Result<()> {
+fn validate_found(found: &HashMap<String, &[u8]>, require_complete: bool) -> Result<()> {
     validate_sections(&|name| found.get(name).copied(), require_complete)
 }
 
@@ -1537,10 +1545,7 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     // CSR monotonicity and bounds.
     ensure!(first_out[0] == 0 && first_out[n_nodes] as usize == n_dirs, "invalid first_out bounds");
     ensure!(first_out.windows(2).all(|w| w[0] <= w[1]), "first_out is not monotone");
-    ensure!(
-        edge_geom[0] == 0 && edge_geom[n_edges] as usize == geom.len(),
-        "invalid edge_geom bounds"
-    );
+    ensure!(edge_geom[0] == 0 && edge_geom[n_edges] as usize == geom.len(), "invalid edge_geom bounds");
     ensure!(edge_geom.windows(2).all(|w| w[0] <= w[1]), "edge_geom is not monotone");
     if !str_offsets.is_empty() {
         ensure!(
@@ -1570,13 +1575,25 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     ensure!(ferries.iter().all(|f| (f.way as usize) < n_ways), "ferries way index out of range");
     ensure!(ferries.windows(2).all(|w| w[0].way < w[1].way), "ferries not strictly sorted");
     ensure!(
-        facility_facts.iter().all(|f| (f.way as usize) < n_ways && (n_strings == 0 || (f.surface as usize) < n_strings)),
+        facility_facts
+            .iter()
+            .all(|f| (f.way as usize) < n_ways && (n_strings == 0 || (f.surface as usize) < n_strings)),
         "facility_facts index out of range"
     );
     ensure!(riding_speeds.iter().all(|r| (r.way as usize) < n_ways), "riding_speeds way out of range");
     ensure!(rider_ways.iter().all(|r| (r.way as usize) < n_ways), "rider_ways way out of range");
     ensure!(car_signs.iter().all(|s| (s.way as usize) < n_ways), "car_signs way out of range");
-    let _ = (car_exits, turn_bans, car_turn_bans, via_turns, via_back, via_clones, car_via_turns, car_via_back, car_via_clones);
+    let _ = (
+        car_exits,
+        turn_bans,
+        car_turn_bans,
+        via_turns,
+        via_back,
+        via_clones,
+        car_via_turns,
+        car_via_back,
+        car_via_clones,
+    );
     ensure!(via_states.iter().all(|&d| (d as usize) < n_dirs), "via_states direction out of range");
     ensure!(car_via_states.iter().all(|&d| (d as usize) < n_dirs), "car_via_states direction out of range");
     ensure!(
