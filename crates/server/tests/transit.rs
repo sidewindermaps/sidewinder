@@ -554,6 +554,8 @@ async fn old_timetable_last_departure_is_unknown_and_existing_board_is_identical
 #[tokio::test]
 async fn journey_without_share_coverage_returns_plain_transit() {
     let app = app(true);
+    sidewinder_core::credit::prepare();
+    let osm = sidewinder_core::credit::MAP.as_array().unwrap()[0].clone();
     for arriving in [false, true] {
         let mut body = trip();
         if arriving {
@@ -571,9 +573,40 @@ async fn journey_without_share_coverage_returns_plain_transit() {
         let (status, journey) = call(app.clone(), post("/v1/journey", body.clone())).await;
         assert_eq!(status, StatusCode::OK, "{journey}");
         assert_eq!(journey["options"], plain["options"]);
-        assert_eq!(journey["attribution"], plain["attribution"]);
+        let mut expected = plain["attribution"].as_array().unwrap().clone();
+        expected.push(osm.clone());
+        assert_eq!(journey["attribution"], Value::Array(expected));
         body["bikeSpeed"] = json!(-1);
         let (status, _) = call(app.clone(), post("/v1/journey", body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
+}
+
+#[tokio::test]
+async fn journey_fallback_carries_dem_attribution_when_map_has_elevation() {
+    sidewinder_core::credit::prepare();
+    let dem_meta = {
+        let mut m = graph().meta();
+        m["elevation"] = json!("Copernicus GLO-30");
+        Box::leak(serde_json::to_vec(&m).unwrap().into_boxed_slice())
+    };
+    let dem_graph: &'static Graph = Box::leak(Box::new(Graph {
+        meta: dem_meta,
+        ..graph().clone()
+    }));
+    let dem_app = Arc::new(App::of(Map::new(dem_graph).with_transit(Transit::load(&timetable(), dem_graph).unwrap())).with_transit());
+    let mut body = trip();
+    body["modes"] = json!(["transit", "share"]);
+    let obj = body.as_object_mut().unwrap();
+    obj.remove("mode");
+    obj.remove("profile");
+    body["walk"] = json!({"profile": "chill"});
+    let (status, journey) = call(dem_app, post("/v1/journey", body)).await;
+    assert_eq!(status, StatusCode::OK, "{journey}");
+    let sources: Vec<&str> = journey["attribution"].as_array().unwrap().iter().filter_map(|c| c["source"].as_str()).collect();
+    assert!(sources.iter().any(|s| s.starts_with("transit:")), "{sources:?}");
+    assert!(sources.contains(&"osm"), "{sources:?}");
+    assert!(sources.contains(&"copernicus-dem"), "{sources:?}");
+    let unique: std::collections::HashSet<&str> = sources.iter().copied().collect();
+    assert_eq!(unique.len(), sources.len(), "duplicate attribution entries: {sources:?}");
 }

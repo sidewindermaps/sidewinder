@@ -11,6 +11,7 @@ use crate::{
     raptor::{Journey, Query, Raptor},
     tt::{self, Timetable},
 };
+use anyhow::{Context, Result};
 use chrono::{NaiveDate, TimeZone};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -147,15 +148,19 @@ pub fn assess(
     zone: chrono_tz::Tz,
     allowed: impl Fn(u32) -> bool,
     stopped: impl Fn() -> bool,
-) -> Answer {
-    let next = date.succ_opt().unwrap();
+) -> Result<Answer> {
+    let t0_date = chrono::DateTime::from_timestamp(tt.t0, 0).context("timetable t0 out of range")?.date_naive();
+    let next = date.succ_opt().context("service date past NaiveDate::MAX")?;
     let midnight = |d: NaiveDate| {
-        zone.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
-            .earliest()
-            .map(|t| t.timestamp() - tt.t0)
+        d.and_hms_opt(0, 0, 0)
+            .and_then(|dt| zone.from_local_datetime(&dt).earliest())
+            .and_then(|t| t.timestamp().checked_sub(tt.t0))
     };
-    let start = day_origin(zone, date) - tt.t0;
-    let end = day_origin(zone, next) - tt.t0 + 12 * 3600;
+    let start = day_origin(zone, date).checked_sub(tt.t0).context("timetable t0 out of range")?;
+    let end = day_origin(zone, next)
+        .checked_sub(tt.t0)
+        .and_then(|v| v.checked_add(12 * 3600))
+        .context("timetable t0 out of range")?;
     let mut value = json!({"status":"unknown", "serviceDay":date.to_string(), "timezone":zone.name(),
         "searched":{"from":iso(tt.unix(start)), "to":iso(tt.unix(end + plan::HORIZON_S)),
         "maxRides":plan::MAX_RIDES, "maxJourneySeconds":plan::HORIZON_S, "accessSeconds":2700,
@@ -164,7 +169,7 @@ pub fn assess(
     macro_rules! unknown {
         ($reason:expr) => {{
             value["reason"] = json!($reason);
-            return Answer { value, feeds };
+            return Ok(Answer { value, feeds });
         }};
     }
     if tt.provenance.is_empty() {
@@ -174,7 +179,6 @@ pub fn assess(
         unknown!("outside_timetable_window");
     }
     let zone_of = |z: u16| tt.meta["timeZones"][z as usize].as_str().and_then(|s| s.parse::<chrono_tz::Tz>().ok());
-    let t0_date = chrono::DateTime::from_timestamp(tt.t0, 0).unwrap().date_naive();
     let index = date.signed_duration_since(t0_date).num_days();
     let has = |dates: &tt::Days, i: i64| (0..crate::tt::DAYS as i64).contains(&i) && dates[i as usize / 64] & (1 << (i % 64)) != 0;
     // Routes and feeds this client may use. A route is searched only if it
@@ -462,7 +466,10 @@ pub fn assess(
                 };
                 starts.sort_unstable();
                 starts.dedup();
-                let origin = day_origin(tz, t0_date + chrono::Days::new(i.max(0) as u64)) - tt.t0;
+                let target_date = t0_date
+                    .checked_add_days(chrono::Days::new(i.max(0) as u64))
+                    .context("headway date out of range")?;
+                let origin = day_origin(tz, target_date) - tt.t0;
                 let lo = origin + i64::from(starts[0]);
                 let gap = starts.windows(2).map(|w| i64::from(w[1] - w[0])).max();
                 let hi = gap.map(|g| origin + i64::from(starts[starts.len() - 1]) + g + length);
@@ -540,5 +547,5 @@ pub fn assess(
     } else {
         value["status"] = json!("noService");
     }
-    Answer { value, feeds }
+    Ok(Answer { value, feeds })
 }

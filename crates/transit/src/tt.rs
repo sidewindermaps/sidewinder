@@ -343,11 +343,11 @@ impl Tables {
     /// atomically (written beside it, then renamed).
     pub fn write(&self, path: &Path) -> Result<u64> {
         let meta = serde_json::to_vec(&self.meta)?;
-        let graph_id = self.meta["map"]["graph_id"].as_str().and_then(sidewinder_core::graph::parse_graph_id_hex);
-        let mut secs: Vec<(&str, &[u8])> = vec![("meta", &meta)];
-        if let Some(id) = &graph_id {
-            secs.push(("graph_id", id));
-        }
+        let graph_id: [u8; 16] = match self.meta["map"]["graph_id"].as_str() {
+            Some(hex) => sidewinder_core::graph::parse_graph_id_hex(hex).context("invalid meta.map.graph_id")?,
+            None => [0u8; 16],
+        };
+        let mut secs: Vec<(&str, &[u8])> = vec![("meta", &meta), ("graph_id", &graph_id)];
         macro_rules! push {
             ($name:ident, $t:ty) => {
                 if stringify!($name) != "provenance" || !self.$name.is_empty() {
@@ -356,10 +356,41 @@ impl Tables {
             };
         }
         sections!(push);
-        let tmp = path.with_extension("transit.tmp");
-        let size = sidewinder_core::sections::write(&tmp, MAGIC, &secs)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(size)
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("timetable");
+        let mut writer = None;
+        let mut tmp = std::path::PathBuf::new();
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tmp = path.with_file_name(format!("{base}.tmp.{pid}.{seq}"));
+            match sidewinder_core::sections::Writer::new(&tmp, MAGIC, secs.len()) {
+                Ok(w) => {
+                    writer = Some(w);
+                    break;
+                }
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut w = writer.context("could not allocate unique temp file for timetable")?;
+        let res = (|| -> Result<u64> {
+            for &(name, bytes) in &secs {
+                w.write(name, bytes)?;
+            }
+            let size = w.finish()?;
+            std::fs::rename(&tmp, path)?;
+            Ok(size)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 }
 
@@ -409,12 +440,11 @@ impl MappedTimetable {
         if meta["format"].as_u64() != Some(u64::from(FORMAT)) {
             bail!("{}: timetable format {} isn't {FORMAT}", path.display(), meta["format"]);
         }
-        if let Some(id_bytes) = secs.get("graph_id") {
-            ensure!(id_bytes.len() == 16, "{}: invalid graph_id length ({})", path.display(), id_bytes.len());
-            if let Some(hex) = meta["map"]["graph_id"].as_str() {
-                let expected = sidewinder_core::graph::parse_graph_id_hex(hex).context("invalid meta map.graph_id")?;
-                ensure!(id_bytes == expected, "{}: graph_id section disagrees with meta", path.display());
-            }
+        let id_bytes = secs.get("graph_id").with_context(|| format!("{}: no graph_id section", path.display()))?;
+        ensure!(id_bytes.len() == 16, "{}: invalid graph_id length ({})", path.display(), id_bytes.len());
+        if let Some(hex) = meta["map"]["graph_id"].as_str() {
+            let expected = sidewinder_core::graph::parse_graph_id_hex(hex).context("invalid meta map.graph_id")?;
+            ensure!(id_bytes == expected, "{}: graph_id section disagrees with meta", path.display());
         }
         let tt = view_from_mapped(&secs, &meta)?;
         tt.check()?;
@@ -428,9 +458,8 @@ impl MappedTimetable {
 
     /// Validates that this timetable was linked against `g`.
     pub fn check_graph(&self, g: &sidewinder_core::graph::Graph) -> Result<()> {
-        if let Some(id_bytes) = self.secs.get("graph_id") {
-            ensure!(id_bytes == g.graph_id, "timetable graph_id does not match graph");
-        }
+        let id_bytes = self.secs.get("graph_id").context("no graph_id section")?;
+        ensure!(id_bytes == g.graph_id, "timetable graph_id does not match graph");
         self.view().check_graph(g)
     }
 }
@@ -512,22 +541,47 @@ impl<'a> Timetable<'a> {
         std::iter::once(main[s as usize]).chain(local.get(s as usize).copied()).filter(|l| l.linked())
     }
 
-    /// Validates that this timetable was linked against `g` (exact `graph_id` match).
+    /// Validates that this timetable was linked against `g` (exact `graph_id`,
+    /// stretch count, and valid edge/segment link targets).
     pub fn check_graph(&self, g: &sidewinder_core::graph::Graph) -> Result<()> {
         let got = self.meta["map"]["graph_id"].as_str().context("timetable meta missing map.graph_id")?;
         let want = g.graph_id_hex();
         ensure!(got == want, "timetable graph_id ({got}) does not match graph ({want})");
+        ensure!(
+            self.meta["map"]["stretches"].as_u64() == Some(g.n_edges() as u64),
+            "timetable stretches ({}) does not match graph ({})",
+            self.meta["map"]["stretches"],
+            g.n_edges()
+        );
+        for l in self.link_foot.iter().chain(self.link_bike).chain(self.local_foot).chain(self.local_bike) {
+            if l.linked() {
+                let edge = l.edge as usize;
+                ensure!(edge < g.n_edges(), "timetable link edge {edge} out of range ({})", g.n_edges());
+                let n_pts = g.edge_points(edge).len();
+                ensure!(
+                    (l.seg as usize).checked_add(1).is_some_and(|next| next < n_pts),
+                    "timetable link segment {} out of range for edge {edge} ({n_pts} points)",
+                    l.seg
+                );
+                ensure!(l.t.is_finite() && (0.0..=1.0).contains(&l.t), "timetable link t {} out of range", l.t);
+            }
+        }
         Ok(())
     }
 
     /// The lengths agree with each other, so reading never goes out of bounds.
     pub fn check(&self) -> Result<()> {
         let n = self.stops.len();
+        let feeds_ok = self.lines.is_empty()
+            || self.meta["feeds"]
+                .as_array()
+                .is_some_and(|feeds| self.lines.iter().all(|l| (l.feed as usize) < feeds.len()));
         let ok = (self.provenance.is_empty() || self.provenance.len() == self.trips.len())
             && self
                 .provenance
                 .iter()
                 .all(|p| p.timing <= 2 && (p.zone as usize) < self.meta["timeZones"].as_array().map_or(0, Vec::len))
+            && feeds_ok
             && self.stop_change.len() == n
             && self.stop_routes_at.len() == n + 1
             && self.foot_kind.len() == self.foot_out.len()
@@ -547,9 +601,13 @@ impl<'a> Timetable<'a> {
             && self.foot_in_at.last().is_some_and(|&l| l as usize == self.foot_in.len())
             && self.str_offsets.last().is_some_and(|&l| l as usize == self.str_bytes.len())
             && self.shape_at.last().is_some_and(|&l| l as usize == self.shape_pts.len())
+            && self.stations.windows(2).all(|w| w[0].stops_at <= w[1].stops_at)
+            && self.stations.iter().all(|s| (s.stops_at as usize) <= self.station_stops.len())
+            && self.station_stops.iter().all(|&s| (s as usize) < n)
             && self.routes.iter().all(|r| {
-                u64::from(r.stops_at) + u64::from(r.n_stops) <= self.route_stop.len() as u64
-                    && u64::from(r.trips_at) + u64::from(r.n_trips) <= self.trips.len() as u64
+                r.n_stops > 0
+                    && r.stops_at.checked_add(r.n_stops).is_some_and(|end| end as usize <= self.route_stop.len())
+                    && r.trips_at.checked_add(r.n_trips).is_some_and(|end| end as usize <= self.trips.len())
                     && (r.line as usize) < self.lines.len()
                     && (r.days as usize) < self.day_sets.len()
                     && (r.shape == NONE || (r.shape as usize) + 1 < self.shape_at.len())
@@ -589,8 +647,10 @@ impl<'a> Timetable<'a> {
         }
         // Every trip's profile fits within the profiles.
         for r in self.routes {
-            for t in &self.trips[r.trips_at as usize..(r.trips_at + r.n_trips) as usize] {
-                if t.profile as usize + 2 * r.n_stops as usize > self.profiles.len() {
+            let trips_end = r.trips_at.checked_add(r.n_trips).context("route trips overflow")? as usize;
+            let span = (r.n_stops as usize).checked_mul(2).context("route stops overflow")?;
+            for t in &self.trips[r.trips_at as usize..trips_end] {
+                if (t.profile as usize).checked_add(span).is_none_or(|end| end > self.profiles.len()) {
                     bail!("a trip's times past the end of the profiles");
                 }
             }
@@ -838,13 +898,161 @@ mod v4_tests {
         assert!(mapped.check_graph(&g_a).is_ok());
         assert!(mapped.check_graph(&g_b).is_err(), "mismatched graph_id must be rejected");
 
-        // Truncated and wrong-magic files return Err without panicking.
+        // Truncated, wrong-magic, and missing-graph_id files return Err without panicking.
         let bad = dir.join("bad.swmap.transit");
         for bytes in [b"".as_slice(), b"SWTRNS03", b"BYWAYT01xxxx", b"SWTRNS04\xff\xff\xff\xff\xff\xff\xff\xff"] {
             std::fs::write(&bad, bytes).unwrap();
             assert!(MappedTimetable::load(&bad).is_err());
             assert!(Timetable::load(&bad).is_err());
         }
+
+        // Missing graph_id binary section must be rejected at load.
+        let secs = sidewinder_core::sections::read(&path, MAGIC).unwrap();
+        let without_id: Vec<(&str, &[u8])> = secs.iter().filter(|(k, _)| k.as_str() != "graph_id").map(|(k, v)| (k.as_str(), *v)).collect();
+        let no_id_path = dir.join("no-id.swmap.transit");
+        sidewinder_core::sections::write(&no_id_path, MAGIC, &without_id).unwrap();
+        assert!(MappedTimetable::load(&no_id_path).is_err());
+        assert!(Timetable::load(&no_id_path).is_err());
+
+        // Check `check_graph` verifies stretches and LinkRec edge/seg bounds against real graph geometry.
+        let g_with_edge = Graph {
+            graph_id: [0xCC; 16],
+            edge_from: &[0],
+            edge_to: &[1],
+            edge_way: &[0],
+            edge_len: &[100.0],
+            edge_geom: &[0, 2],
+            geom: &[[0, 0], [10_000, 0]],
+            node_coord: &[[0, 0], [10_000, 0]],
+            ..Graph::empty()
+        };
+        let mut linked_tables = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "map": crate::link::stamp(&g_with_edge),
+            }),
+            stops: vec![StopRec::default()],
+            stations: vec![StationRec::default()],
+            station_stops: vec![0],
+            stop_change: vec![0],
+            stop_routes_at: vec![0, 0],
+            foot_out_at: vec![0, 0],
+            foot_in_at: vec![0, 0],
+            link_foot: vec![LinkRec {
+                edge: 0,
+                seg: 0,
+                t: 0.5,
+                extra: 0,
+                dist: 0,
+            }],
+            link_bike: vec![LinkRec::default()],
+            str_offsets: vec![0],
+            shape_at: vec![0],
+            ..Default::default()
+        };
+        assert!(linked_tables.view().check().is_ok());
+        assert!(linked_tables.view().check_graph(&g_with_edge).is_ok());
+
+        // Out-of-bounds segment on valid edge must fail check_graph.
+        linked_tables.link_foot[0].seg = 1;
+        assert!(linked_tables.view().check_graph(&g_with_edge).is_err());
+        linked_tables.link_foot[0].seg = 0;
+
+        // Mismatched stretches count must fail check_graph.
+        linked_tables.meta["map"]["stretches"] = serde_json::json!(99);
+        assert!(linked_tables.view().check_graph(&g_with_edge).is_err());
+
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_rejects_bad_stations_zero_stop_routes_overflows_and_bad_line_feeds() {
+        let base = || Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "feeds": [{"id": "f0"}],
+            }),
+            stops: vec![StopRec::default(), StopRec::default()],
+            stations: vec![
+                StationRec {
+                    stops_at: 0,
+                    ..Default::default()
+                },
+                StationRec {
+                    stops_at: 1,
+                    ..Default::default()
+                },
+            ],
+            station_stops: vec![0, 1],
+            stop_change: vec![0; 2],
+            lines: vec![LineRec { feed: 0, ..Default::default() }],
+            routes: vec![RouteRec {
+                stops_at: 0,
+                n_stops: 2,
+                trips_at: 0,
+                n_trips: 1,
+                line: 0,
+                shape: NONE,
+                days: 0,
+            }],
+            route_stop: vec![0, 1],
+            route_flags: vec![BOARD | ALIGHT; 2],
+            route_maxdep: vec![0, 60],
+            route_minarr: vec![0, 60],
+            route_shape_at: vec![0; 2],
+            trips: vec![TripRec {
+                next: NONE,
+                ..Default::default()
+            }],
+            profiles: vec![0, 0, 60, 60],
+            day_sets: vec![[1, 0]],
+            stop_routes_at: vec![0, 1, 2],
+            stop_routes: vec![[0, 0], [0, 1]],
+            foot_out_at: vec![0; 3],
+            foot_in_at: vec![0; 3],
+            link_foot: vec![LinkRec::default(); 2],
+            link_bike: vec![LinkRec::default(); 2],
+            shape_at: vec![0],
+            str_offsets: vec![0],
+            gtfs_trip_id: vec![0],
+            ..Default::default()
+        };
+        assert!(base().view().check().is_ok());
+
+        // Non-monotone stations.stops_at
+        let mut t = base();
+        t.stations[0].stops_at = 2;
+        t.stations[1].stops_at = 1;
+        assert!(t.view().check().is_err());
+
+        // stations.stops_at past station_stops.len()
+        let mut t = base();
+        t.stations[1].stops_at = 3;
+        assert!(t.view().check().is_err());
+
+        // station_stops entry >= stops.len()
+        let mut t = base();
+        t.station_stops[1] = 2;
+        assert!(t.view().check().is_err());
+
+        // Route with n_stops == 0
+        let mut t = base();
+        t.routes[0].n_stops = 0;
+        assert!(t.view().check().is_err());
+
+        // Route trips_at + n_trips wrapping u32
+        let mut t = base();
+        t.routes[0].trips_at = u32::MAX;
+        t.routes[0].n_trips = 2;
+        assert!(t.view().check().is_err());
+
+        // Line feed >= feeds.len()
+        let mut t = base();
+        t.lines[0].feed = 1;
+        assert!(t.view().check().is_err());
     }
 }

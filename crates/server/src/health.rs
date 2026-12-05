@@ -332,7 +332,13 @@ impl App {
 
 pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderMap, Query(query): Query<HashMap<String, String>>) -> Response {
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
-        app.usage.unauthenticated();
+        let unix = crate::usage::now();
+        let day_str = crate::usage::day(unix);
+        if !app.usage.has_day(false, &day_str) {
+            let meter = app.usage.clone();
+            let _ = tokio::task::spawn_blocking(move || meter.ensure_day(false, &day_str)).await;
+        }
+        app.usage.unauthenticated_at(unix);
         return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
     }
     let req_origin = crate::origins::request_origin(&headers);

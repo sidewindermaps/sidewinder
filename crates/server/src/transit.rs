@@ -97,6 +97,7 @@ impl Transit {
                 tt.meta["map"]["hash"]
             );
         }
+        tt.check_graph(g)?;
         let rules = tt.meta["bikeRules"]
             .as_array()
             .context("no bike rules")?

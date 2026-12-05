@@ -346,7 +346,7 @@ pub struct Meter {
     dir: Option<PathBuf>,
     max_tracked_daily_ids: AtomicUsize,
     managed_predicate: RwLock<Option<ManagedPredicate>>,
-    known_managed: Mutex<HashSet<String>>,
+    known_managed: Mutex<HashMap<String, String>>,
     state: Mutex<State>,
     managed: Mutex<State>,
     /// Requests whose month was looked up: only plans with a monthly rule.
@@ -419,7 +419,7 @@ impl Meter {
             dir,
             max_tracked_daily_ids: AtomicUsize::new(DEFAULT_MAX_TRACKED_DAILY_IDS),
             managed_predicate: RwLock::new(None),
-            known_managed: Mutex::new(HashSet::new()),
+            known_managed: Mutex::new(HashMap::new()),
             state: Mutex::new(State {
                 managed: false,
                 retained_ids: None,
@@ -512,16 +512,72 @@ impl Meter {
         if let Some(pred) = self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
             return pred(id);
         }
-        self.known_managed.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
+        self.known_managed.lock().unwrap_or_else(PoisonError::into_inner).contains_key(id)
+    }
+    fn evict_known_managed(known: &mut HashMap<String, String>, max_len: usize, current_day: &str) {
+        while known.len() > max_len {
+            let victim = known
+                .iter()
+                .filter(|(_, d)| d.as_str() != current_day)
+                .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+                .or_else(|| known.iter().min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0))))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    known.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    /// Ensures `id` is tracked in `known_managed` when already seen or when no
+    /// disk shard migration is possible; returns `true` when `register_managed_id`
+    /// must run outside the `managed` lock to migrate persisted totals from `state`.
+    fn ensure_managed_registered(&self, id: &str, day: &str) -> bool {
+        if self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return false;
+        }
+        let mut known = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev_day) = known.get_mut(id) {
+            if day > prev_day.as_str() {
+                *prev_day = day.to_string();
+            }
+            return false;
+        }
+        if self.dir.is_some() {
+            return true;
+        }
+        let cap = self.max_tracked_daily_ids();
+        Self::evict_known_managed(&mut known, cap.saturating_sub(1), day);
+        if cap > 0 {
+            known.insert(id.to_string(), day.to_string());
+        }
+        false
     }
     /// When no managed predicate is configured, remember an identity seen with
     /// `managed = true` and migrate any pre-restart persisted totals for it
     /// from the primary shard once.
-    fn register_managed_id(&self, id: &str) {
+    fn register_managed_id(&self, id: &str, day: &str) {
         if self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).is_some() {
             return;
         }
-        let inserted = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner).insert(id.to_string());
+        let inserted = {
+            let mut known = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev_day) = known.get_mut(id) {
+                if day > prev_day.as_str() {
+                    *prev_day = day.to_string();
+                }
+                false
+            } else {
+                let cap = self.max_tracked_daily_ids();
+                Self::evict_known_managed(&mut known, cap.saturating_sub(1), day);
+                if cap > 0 {
+                    known.insert(id.to_string(), day.to_string()).is_none()
+                } else {
+                    false
+                }
+            }
+        };
         if !inserted || self.dir.is_none() {
             return;
         }
@@ -650,6 +706,23 @@ impl Meter {
             state.month.closed.clear();
         }
         state.month.dirty = true;
+        if state.managed {
+            let cap = self.max_tracked_daily_ids();
+            let mut live: HashSet<&str> = state.days.values().flat_map(|d| d.clients.keys().map(String::as_str)).collect();
+            for b in state.buckets.iter().chain(&state.search_buckets) {
+                if b.1.active.load(Ordering::Relaxed) > 0 {
+                    live.insert(b.0.as_str());
+                }
+            }
+            if let Some(retained) = &state.retained_ids {
+                for id in retained {
+                    live.insert(id.as_str());
+                }
+            }
+            let mut known = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner);
+            known.retain(|id, last_day| live.contains(id.as_str()) || last_day.as_str() >= closing.as_str());
+            Self::evict_known_managed(&mut known, cap, day);
+        }
     }
     pub fn retain_managed_ids(&self, ids: HashSet<String>) {
         let mut state = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -665,14 +738,8 @@ impl Meter {
     #[doc(hidden)]
     pub fn begin(self: &Arc<Self>, identity: &Identity, endpoint: &str, kind: QueueKind, unix: u64, at: Instant) -> (Ticket, Result<Arc<Lease>, Limited>) {
         let day = day(unix);
-        if identity.managed {
-            self.register_managed_id(&identity.id);
-        }
-        let mut state = self.lock_with_day(identity.managed, &day);
-        self.roll(&mut state, &day);
-        if self.past_bound(&state, &day, &identity.id) {
-            // No bucket, counter or tracked ticket for identities past the bound.
-            return (
+        let past_ticket = |day: String| {
+            (
                 Ticket {
                     meter: self.clone(),
                     day,
@@ -690,7 +757,22 @@ impl Meter {
                     code: "rate_limited",
                     message: "Shared keys are busy right now. Try again in a second.",
                 }),
-            );
+            )
+        };
+        let mut state = self.lock_with_day(identity.managed, &day);
+        self.roll(&mut state, &day);
+        if self.past_bound(&state, &day, &identity.id) {
+            // No bucket, counter or tracked ticket for identities past the bound.
+            return past_ticket(day);
+        }
+        if identity.managed && self.ensure_managed_registered(&identity.id, &day) {
+            drop(state);
+            self.register_managed_id(&identity.id, &day);
+            state = self.lock_with_day(true, &day);
+            self.roll(&mut state, &day);
+            if self.past_bound(&state, &day, &identity.id) {
+                return past_ticket(day);
+            }
         }
         let daily_requests = state.days[&day].clients.get(&identity.id).map_or(0, admitted);
         let p = &identity.plan;
@@ -812,13 +894,19 @@ impl Meter {
     /// no rate token and no concurrency.
     pub(crate) fn refused(self: &Arc<Self>, identity: &Identity, endpoint: &str, kind: QueueKind, unix: u64, code: &'static str) {
         let day = day(unix);
-        if identity.managed {
-            self.register_managed_id(&identity.id);
-        }
         let mut state = self.lock_with_day(identity.managed, &day);
         self.roll(&mut state, &day);
         if self.past_bound(&state, &day, &identity.id) {
             return;
+        }
+        if identity.managed && self.ensure_managed_registered(&identity.id, &day) {
+            drop(state);
+            self.register_managed_id(&identity.id, &day);
+            state = self.lock_with_day(true, &day);
+            self.roll(&mut state, &day);
+            if self.past_bound(&state, &day, &identity.id) {
+                return;
+            }
         }
         let ticket = Ticket {
             meter: self.clone(),
@@ -836,10 +924,14 @@ impl Meter {
         drop(state);
         ticket.answer(403, Some(code));
     }
+    #[cfg(test)]
     pub(crate) fn unauthenticated(self: &Arc<Self>) {
+        self.unauthenticated_at(now());
+    }
+    pub(crate) fn unauthenticated_at(self: &Arc<Self>, unix: u64) {
         let ticket = Ticket {
             meter: self.clone(),
-            day: today(),
+            day: day(unix),
             client: "_unauthenticated".into(),
             endpoint: "all".into(),
             admitted: false,
@@ -1245,14 +1337,29 @@ mod tests {
         let meter = Meter::open(None).unwrap().with_max_tracked_daily_ids(2);
         assert_eq!(meter.max_tracked_daily_ids(), 2);
         let plan = Plan::internal();
+        let unix = now();
         for i in 0..2 {
             let who = Identity::new(format!("ext_{i}"), plan.clone()).with_managed(true);
-            let (_, lease) = meter.begin(&who, "/v1/route", crate::admission::QueueKind::Routing, now(), Instant::now());
+            let (_, lease) = meter.begin(&who, "/v1/route", crate::admission::QueueKind::Routing, unix, Instant::now());
             assert!(lease.is_ok());
         }
-        let third = Identity::new("ext_2", plan).with_managed(true);
-        let (_, lease) = meter.begin(&third, "/v1/route", crate::admission::QueueKind::Routing, now(), Instant::now());
-        assert!(lease.err().is_some_and(|l| l.pool_busy));
+        // Rotating past the cap must not grow known_managed past max_tracked_daily_ids.
+        for i in 2..10 {
+            let extra = Identity::new(format!("ext_{i}"), plan.clone()).with_managed(true);
+            let (_, lease) = meter.begin(&extra, "/v1/route", crate::admission::QueueKind::Routing, unix, Instant::now());
+            assert!(lease.err().is_some_and(|l| l.pool_busy));
+            meter.refused(&extra, "/v1/route", crate::admission::QueueKind::Routing, unix, "not_in_plan");
+        }
+        assert!(meter.known_managed.lock().unwrap().len() <= 2);
+        // Rolling over across days also keeps known_managed bounded to the cap.
+        for day_offset in 1..=3 {
+            let next_unix = unix + day_offset * 86400;
+            for i in 0..5 {
+                let who = Identity::new(format!("ext_d{day_offset}_{i}"), plan.clone()).with_managed(true);
+                let _ = meter.begin(&who, "/v1/route", crate::admission::QueueKind::Routing, next_unix, Instant::now());
+            }
+            assert!(meter.known_managed.lock().unwrap().len() <= 2);
+        }
     }
 
     #[test]

@@ -157,7 +157,8 @@ impl App {
             .unwrap_or_else(|| Raptor::new(&tr.tt, plan::MAX_RIDES + 1));
         let mut answer = sidewinder_transit::last::assess(&tr.tt, &mut r, &access.stops, &egress.stops, date, zone, allowed, || {
             control.request_result().is_err()
-        });
+        })
+        .map_err(|_| Problem::new(500, "internal", "Couldn't check the last departure."))?;
         tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).push(r);
         answer.value["attribution"] = json!(attribution(&tr.tt, &answer.feeds));
         answer.value["meta"] = self.meta(started, None, &[map]);

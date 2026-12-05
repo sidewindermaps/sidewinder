@@ -8,7 +8,7 @@ use crate::bikes;
 use crate::gtfs::{self, Feed};
 use crate::ledger::Entry;
 use crate::tt::{self, DAYS, Days, LineRec, NONE, RouteRec, StationRec, StopRec, Tables, TripRec, TripRule};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, TimeZone};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -229,11 +229,15 @@ pub struct Builder {
 
 impl Builder {
     /// A timetable whose day 0 is the day before `date`.
-    pub fn new(date: NaiveDate) -> Builder {
-        let first_day = date.pred_opt().unwrap();
-        Builder {
+    pub fn new(date: NaiveDate) -> Result<Builder> {
+        let first_day = date.pred_opt().context("date before NaiveDate::MIN")?;
+        first_day
+            .checked_add_days(chrono::Days::new(DAYS as u64 - 1))
+            .context("timetable window past NaiveDate::MAX")?;
+        let t0 = first_day.and_hms_opt(0, 0, 0).context("invalid midnight")?.and_utc().timestamp();
+        Ok(Builder {
             first_day,
-            t0: first_day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+            t0,
             strings: Interner::new(),
             stops: Vec::new(),
             stop_of: Vec::new(),
@@ -251,11 +255,13 @@ impl Builder {
             feeds: Vec::new(),
             bike_rules: Vec::new(),
             left_out: Vec::new(),
-        }
+        })
     }
 
     pub fn last_day(&self) -> NaiveDate {
-        self.first_day + chrono::Days::new(DAYS as u64 - 1)
+        self.first_day
+            .checked_add_days(chrono::Days::new(DAYS as u64 - 1))
+            .expect("validated in Builder::new")
     }
 
     fn tz_index(&mut self, tz: chrono_tz::Tz) -> u16 {
@@ -279,7 +285,7 @@ impl Builder {
             exclude: e.exclude_files.iter().cloned().collect(),
         };
         let mut f = gtfs::load(&src.path, &e.id, &opts).with_context(|| format!("reading {}", e.id))?;
-        let build_date = self.first_day.succ_opt().unwrap();
+        let build_date = self.first_day.succ_opt().context("build_date out of range")?;
         if let Some(last) = f.last_date.filter(|&d| d < build_date) {
             eprintln!("{}: calendar ended {last}, before {build_date}; left out", e.id);
             self.left_out.push(json!({"id": e.id, "validTo": last.to_string()}));
@@ -303,7 +309,7 @@ impl Builder {
                 self.shapes.insert((fi, k), v);
             }
         }
-        let sha = sha256_file(&src.path).unwrap_or_default();
+        let sha = sha256_file(&src.path).with_context(|| format!("hashing {}", src.path.display()))?;
         let agency_name = f.agencies.first().map(|a| a.name.trim()).unwrap_or("");
         let feed_name = if !e.name.is_empty() {
             e.name.as_str()
@@ -403,6 +409,7 @@ impl Builder {
             m
         });
         let approximate: HashSet<u32> = f.frequencies.iter().filter(|x| !x.exact).map(|x| x.trip).collect();
+        let mut total_freq_departures = 0usize;
         // Per (block, service): (first departure, trip, first stop, last stop, last arrival).
         let mut blocks: HashMap<(u32, u32), Vec<BlockTrip>> = HashMap::new();
         let rows = std::mem::take(&mut f.stop_times);
@@ -496,7 +503,34 @@ impl Builder {
             let dep0 = tms[0].1;
             let profile: Vec<u32> = tms.iter().flat_map(|&(a, d)| [(a - dep0).max(0) as u32, (d - dep0).max(0) as u32]).collect();
             let starts: Vec<i32> = match freq.get(&t) {
-                Some(rows) => rows.iter().flat_map(|&(s, e, h)| (s..e).step_by(h as usize)).collect(),
+                Some(freq_rows) => {
+                    let mut trip_total = 0usize;
+                    let mut out = Vec::new();
+                    for &(start_s, end_s, headway) in freq_rows {
+                        ensure!(
+                            start_s >= 0 && end_s > start_s && end_s <= gtfs::MAX_FREQ_END_SECS && headway >= 1,
+                            "{}: invalid frequency window ({start_s}..{end_s} step {headway})",
+                            e.id
+                        );
+                        let count = ((i64::from(end_s) - i64::from(start_s) - 1) / i64::from(headway) + 1) as usize;
+                        trip_total = trip_total.saturating_add(count);
+                        ensure!(
+                            trip_total <= gtfs::MAX_FREQ_DEPARTURES_PER_TRIP,
+                            "{}: trip frequency expansion ({trip_total}) exceeds {} limit",
+                            e.id,
+                            gtfs::MAX_FREQ_DEPARTURES_PER_TRIP
+                        );
+                        total_freq_departures = total_freq_departures.saturating_add(count);
+                        ensure!(
+                            total_freq_departures <= gtfs::MAX_FREQ_DEPARTURES_PER_FEED,
+                            "{}: total frequency expansion ({total_freq_departures}) exceeds {} limit",
+                            e.id,
+                            gtfs::MAX_FREQ_DEPARTURES_PER_FEED
+                        );
+                        out.extend((start_s..end_s).step_by(headway as usize));
+                    }
+                    out
+                }
                 None => vec![dep0],
             };
             if trip.block != 0 && !freq.contains_key(&t) {
@@ -1068,10 +1102,28 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     if path.is_dir() {
-        let mut names: Vec<PathBuf> = std::fs::read_dir(path)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        names.sort();
-        for n in names {
-            std::io::copy(&mut std::fs::File::open(n)?, &mut h)?;
+        let mut entries: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if !ft.is_file() {
+                continue;
+            }
+            entries.push((entry.file_name(), entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, file_path) in entries {
+            let mut f = std::fs::File::open(&file_path)?;
+            let meta = f.metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
+            let name_bytes = name.as_encoded_bytes();
+            h.update((name_bytes.len() as u64).to_le_bytes());
+            h.update(name_bytes);
+            h.update(meta.len().to_le_bytes());
+            let copied = std::io::copy(&mut f, &mut h)?;
+            ensure!(copied == meta.len(), "file size changed while hashing {}", file_path.display());
         }
         return Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect());
     }
@@ -1093,7 +1145,7 @@ pub fn from_gtfs(paths: &[PathBuf], region: &str, g: Option<&sidewinder_core::gr
         anyhow::bail!("at least one GTFS archive or directory is required");
     }
     let started = std::time::Instant::now();
-    let mut b = Builder::new(date);
+    let mut b = Builder::new(date)?;
     let mut seen: HashMap<String, usize> = HashMap::new();
     for path in paths {
         let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("feed");
@@ -1143,7 +1195,7 @@ pub fn region_optional(
     all: bool,
 ) -> Result<Tables> {
     let started = std::time::Instant::now();
-    let mut b = Builder::new(date);
+    let mut b = Builder::new(date)?;
     let entries = ledger.region(region);
     if entries.is_empty() {
         anyhow::bail!("the ledger has no feeds for {region}");
@@ -1185,5 +1237,32 @@ mod source_tests {
         std::fs::write(dir.join("last-good.json"), br#"{"fetchedAt":"2026-11-01T06:00:00Z"}"#).unwrap();
         assert_eq!(source_updated_at(&path).unwrap(), "2026-11-01T06:00:00Z");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn builder_new_rejects_min_and_max_dates_cleanly() {
+        assert!(Builder::new(NaiveDate::MIN).is_err());
+        assert!(Builder::new(NaiveDate::MAX).is_err());
+    }
+
+    #[test]
+    fn sha256_file_handles_gtfs_dir_with_subdirectories_and_delimiters() {
+        let dir = std::env::temp_dir().join(format!("sha-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("__MACOSX")).unwrap();
+        std::fs::write(dir.join("__MACOSX/._agency.txt"), b"junk").unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("b.txt"), b"world").unwrap();
+
+        let digest_ab = sha256_file(&dir).unwrap();
+        assert_eq!(digest_ab.len(), 64);
+
+        // Changing file boundaries ("hellow" + "orld" vs "hello" + "world") must change the digest.
+        std::fs::write(dir.join("a.txt"), b"hellow").unwrap();
+        std::fs::write(dir.join("b.txt"), b"orld").unwrap();
+        let digest_shifted = sha256_file(&dir).unwrap();
+        assert_ne!(digest_ab, digest_shifted);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

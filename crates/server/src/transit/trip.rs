@@ -90,6 +90,16 @@ impl App {
         self.transit_with_share::<PUBLIC>(body, control, None)
     }
 
+    pub(super) fn transit_map(&self, a: [f64; 2], b: [f64; 2]) -> Result<&Map, Problem> {
+        if !self.maps.iter().any(|m| m.holds(a) && m.holds(b)) {
+            return Err(off_map());
+        }
+        self.maps
+            .iter()
+            .find(|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds(a) || t.holds(b)))
+            .ok_or_else(no_transit)
+    }
+
     pub(crate) fn transit_with_share<const PUBLIC: bool>(
         &self,
         body: &TransitBody,
@@ -109,7 +119,16 @@ impl App {
         if shared.is_err() {
             control.request_result().map_err(stopped)?;
         }
-        merge_share_answers(body, shared, plain, started)
+        let fallback_credits = if shared.is_err() && plain.is_ok() {
+            point(&body.from)
+                .ok()
+                .zip(point(&body.to).ok())
+                .and_then(|(a, b)| self.transit_map(a, b).ok())
+                .map(|m| crate::elevation_attribution(&[m]))
+        } else {
+            None
+        };
+        merge_share_answers(body, shared, plain, fallback_credits.as_ref(), started)
     }
 
     pub(super) fn transit_with_share_impl<const PUBLIC: bool>(
@@ -153,14 +172,7 @@ impl App {
         let pace = pace(bike, body.speed);
         let nominal = if bike { 18.0 / 3.6 } else { 5.0 / 3.6 };
         let buffer = if bike { BUFFER_BIKE_S } else { BUFFER_FOOT_S };
-        if !self.maps.iter().any(|m| m.holds(a) && m.holds(b)) {
-            return Err(off_map());
-        }
-        let map = self
-            .maps
-            .iter()
-            .find(|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds(a) || t.holds(b)))
-            .ok_or_else(no_transit)?;
+        let map = self.transit_map(a, b)?;
         let tr = map.transit.as_ref().unwrap();
         let tt = &tr.tt;
         let arriving_by = body.arrive_by.is_some();
@@ -546,6 +558,7 @@ pub(super) fn merge_share_answers(
     body: &TransitBody,
     shared: Result<Value, Problem>,
     plain: Result<Value, Problem>,
+    fallback_credits: Option<&Value>,
     started: Instant,
 ) -> Result<Value, Problem> {
     match (shared, plain) {
@@ -559,11 +572,8 @@ pub(super) fn merge_share_answers(
                 options.push(fallback);
             }
             sort_journey_options(options, body);
-            for credit in plain["attribution"].as_array().unwrap() {
-                let credits = answer["attribution"].as_array_mut().unwrap();
-                if !credits.contains(credit) {
-                    credits.push(credit.clone());
-                }
+            if let (Some(credits), Some(extra)) = (answer["attribution"].as_array_mut(), plain["attribution"].as_array()) {
+                crate::journey::transit_share::merge_attribution(credits, extra);
             }
             // A replaced share option may have been the only user of a system.
             let used: std::collections::HashSet<String> = answer["options"]
@@ -581,6 +591,11 @@ pub(super) fn merge_share_answers(
             Ok(answer)
         }
         (Err(_), Ok(mut plain)) => {
+            // Walk+transit fallback still routes walk access/egress legs on the map
+            // and must carry OSM (plus Copernicus DEM when present) attribution.
+            if let (Some(credits), Some(extra)) = (plain["attribution"].as_array_mut(), fallback_credits.and_then(Value::as_array)) {
+                crate::journey::transit_share::merge_attribution(credits, extra);
+            }
             plain["meta"]["ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
             Ok(plain)
         }
@@ -782,7 +797,7 @@ mod share_merge_tests {
                     "options":n,"arriveBy":if arriving {Some("2026-11-14T18:00:00Z")} else {None}}))
                 .unwrap();
                 let shared = if n == 1 { vec![early.clone()] } else { vec![early.clone(), late.clone()] };
-                let got = merge_share_answers(&body, Ok(answer(shared)), Ok(answer(vec![fallback.clone()])), Instant::now()).unwrap();
+                let got = merge_share_answers(&body, Ok(answer(shared)), Ok(answer(vec![fallback.clone()])), None, Instant::now()).unwrap();
                 let expected = if n == 1 {
                     vec![early.clone()]
                 } else if arriving {
@@ -803,7 +818,7 @@ mod share_merge_tests {
             stopped(sidewinder_core::search::SearchStopped::Exhausted),
             stopped(sidewinder_core::search::SearchStopped::Cancelled),
         ] {
-            let got = merge_share_answers(&body, Ok(shared.clone()), Err(error), Instant::now()).unwrap();
+            let got = merge_share_answers(&body, Ok(shared.clone()), Err(error), None, Instant::now()).unwrap();
             assert_eq!(got["options"], shared["options"]);
         }
     }

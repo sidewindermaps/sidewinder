@@ -84,7 +84,7 @@ fn fixture(day: NaiveDate, zone: chrono_tz::Tz, departures: &[(i64, u32)]) -> Ta
 fn answer(t: &Tables, d: NaiveDate, z: chrono_tz::Tz) -> serde_json::Value {
     let tt = t.view();
     let mut r = Raptor::new(&tt, 7);
-    last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, z, |_| true, || false).value
+    last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, z, |_| true, || false).unwrap().value
 }
 #[test]
 fn real_last_and_nothing_that_day() {
@@ -130,7 +130,7 @@ fn held_feed_and_old_file_fail_closed() {
     let mut t = fixture(d, z, &[(0, 23 * 3600)]);
     let tt = t.view();
     let mut r = Raptor::new(&tt, 7);
-    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, z, |_| false, || false);
+    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, z, |_| false, || false).unwrap();
     assert_eq!(a.value["status"], "noService");
     assert!(a.feeds.is_empty());
     t.provenance.clear();
@@ -208,7 +208,7 @@ fn first_ride_date_does_not_filter_next_day_transfer() {
     t.stop_routes = vec![[0, 0], [0, 1], [1, 0], [1, 1]];
     let tt = t.view();
     let mut r = Raptor::new(&tt, 7);
-    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(2, 60)], d, z, |_| true, || false).value;
+    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(2, 60)], d, z, |_| true, || false).unwrap().value;
     assert_eq!(a["status"], "lastDeparture", "{a}");
     assert_eq!(
         plan::parse_iso(a["departure"].as_str().unwrap()).unwrap(),
@@ -295,7 +295,7 @@ fn midnight_straddling_access_and_cross_timezone_evening_trips_are_found() {
     let t = fixture(d, z, &[(0, 23 * 3600), (1, 5 * 60), (1, 5 * 3600 + 30 * 60)]);
     let tt = t.view();
     let mut r = Raptor::new(&tt, 7);
-    let a = last::assess(&tt, &mut r, &[(0, 900)], &[(1, 60)], d, z, |_| true, || false).value;
+    let a = last::assess(&tt, &mut r, &[(0, 900)], &[(1, 60)], d, z, |_| true, || false).unwrap().value;
     assert_eq!(a["status"], "lastDeparture", "{a}");
     assert_eq!(a["departure"], "2026-11-06T23:50:00+00:00");
 
@@ -309,7 +309,7 @@ fn midnight_straddling_access_and_cross_timezone_evening_trips_are_found() {
     t.meta["feeds"][0]["validFrom"] = json!("2026-11-17");
     let tt = t.view();
     let mut r = Raptor::new(&tt, 7);
-    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, central, |_| true, || false).value;
+    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, central, |_| true, || false).unwrap().value;
     assert_eq!(a["status"], "lastDeparture", "{a}");
     assert_eq!(a["departure"], "2026-11-20T05:24:00+00:00");
 }
@@ -362,7 +362,7 @@ fn multi_ride_last_departure_reports_earliest_arrival_for_that_departure() {
     t.stop_routes = vec![[0, 0], [0, 1], [1, 0], [1, 1]];
     let tt = t.view();
     let mut r = Raptor::new(&tt, 7);
-    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(2, 60)], d, z, |_| true, || false).value;
+    let a = last::assess(&tt, &mut r, &[(0, 60)], &[(2, 60)], d, z, |_| true, || false).unwrap().value;
     assert_eq!(a["status"], "lastDeparture", "{a}");
     assert_eq!(a["departure"], "2026-11-06T23:29:00+00:00");
     assert_eq!(a["arrival"], "2026-11-07T00:01:00+00:00");
@@ -567,4 +567,20 @@ fn a_feed_whose_calendar_ran_out_still_refuses() {
     t.meta["feeds"][0]["validTo"] = json!("2026-11-04");
     let a = answer(&t, date("2026-11-09"), z);
     assert_eq!(a["reason"], "incomplete_calendar", "{a}");
+}
+
+#[test]
+fn assess_rejects_max_date_and_out_of_range_t0_cleanly() {
+    let d = date("2026-11-02");
+    let z = chrono_tz::UTC;
+    let mut t = fixture(d, z, &[(0, 23 * 3600)]);
+    {
+        let tt = t.view();
+        let mut r = Raptor::new(&tt, 7);
+        assert!(last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], NaiveDate::MAX, z, |_| true, || false).is_err());
+    }
+    t.meta["t0"] = json!(i64::MAX);
+    let tt = t.view();
+    let mut r = Raptor::new(&tt, 7);
+    assert!(last::assess(&tt, &mut r, &[(0, 60)], &[(1, 60)], d, z, |_| true, || false).is_err());
 }

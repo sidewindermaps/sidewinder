@@ -110,8 +110,34 @@ fn tile_url(base_30: &str, base_90: &str, lat: i32, lon: i32, resolution: u8) ->
     format!("{base}/{name}/{name}.tif")
 }
 
+fn is_tiff_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 8 && (bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"))
+}
+
+fn is_valid_tile(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 8 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).is_ok() && is_tiff_header(&head)
+}
+
 fn has_nonempty_tile(paths: &[PathBuf]) -> bool {
-    paths.iter().any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+    paths.iter().any(|p| is_valid_tile(p))
+}
+
+fn normalize_corner(lat: i32, lon: i32) -> Option<(i32, i32)> {
+    ((-90..=90).contains(&lat) && (-180..=180).contains(&lon)).then(|| {
+        let lat = if lat == 90 { 89 } else { lat };
+        let lon = if lon == 180 { -180 } else { lon };
+        (lat, lon)
+    })
 }
 
 fn parse_bbox(raw: &str) -> Result<Vec<Cell>> {
@@ -164,6 +190,7 @@ fn parse_cells_reader(reader: impl BufRead, label: &str) -> Result<Vec<Cell>> {
             "{label}:{}: coordinate out of range",
             idx + 1
         );
+        let (lat, lon) = normalize_corner(lat, lon).expect("checked above");
         let count = if cols.len() == 3 {
             Some(cols[2].parse::<u64>().with_context(|| format!("{label}:{}: invalid count", idx + 1))?)
         } else {
@@ -193,8 +220,8 @@ fn cells_from_pbf(path: &Path) -> Result<Vec<Cell>> {
             .nodes(|_id, lon, lat, _tags| {
                 let lat_deg = lat.div_euclid(10_000_000);
                 let lon_deg = lon.div_euclid(10_000_000);
-                if (-90..=90).contains(&lat_deg) && (-180..=180).contains(&lon_deg) {
-                    *counts.entry((lat_deg, lon_deg)).or_insert(0) += 1;
+                if let Some(cell) = normalize_corner(lat_deg, lon_deg) {
+                    *counts.entry(cell).or_insert(0) += 1;
                 }
                 Ok(())
             })
@@ -217,7 +244,13 @@ fn resolve_cells(args: &Args) -> Result<Vec<Cell>> {
         cells_from_pbf(pbf)
     } else if let Some(graph_path) = &args.graph {
         let g = graph::load(graph_path).with_context(|| format!("loading graph {}", graph_path.display()))?;
-        Ok(sidewinder_core::coverage::elevation_cells(&g)
+        let mut squares: BTreeMap<(i32, i32), u64> = BTreeMap::new();
+        for ((lat, lon), junctions) in sidewinder_core::coverage::elevation_cells(&g) {
+            if let Some(cell) = normalize_corner(lat, lon) {
+                *squares.entry(cell).or_insert(0) += junctions;
+            }
+        }
+        Ok(squares
             .into_iter()
             .map(|((lat, lon), junctions)| Cell {
                 lat,
@@ -280,10 +313,7 @@ impl Drop for PartGuard {
 }
 
 fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat: i32, lon: i32, resolution: u8) -> Result<FetchStatus> {
-    ensure!(
-        (-90..=90).contains(&lat) && (-180..=180).contains(&lon),
-        "invalid elevation cell ({lat}, {lon})"
-    );
+    let (lat, lon) = normalize_corner(lat, lon).with_context(|| format!("invalid elevation cell ({lat}, {lon})"))?;
     ensure!(resolution == 30 || resolution == 90, "unsupported resolution {resolution}");
     let paths = tile_paths(out, lat, lon, resolution);
     if has_nonempty_tile(&paths) {
@@ -295,7 +325,11 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
     let _guard = PartGuard(part.clone());
 
     let url = tile_url(base_30, base_90, lat, lon, resolution);
-    let mut response = agent.get(&url).call().with_context(|| format!("requesting {url}"))?;
+    let mut response = agent
+        .get(&url)
+        .header("x-amz-checksum-mode", "ENABLED")
+        .call()
+        .with_context(|| format!("requesting {url}"))?;
     let status = response.status().as_u16();
     if status == 404 {
         return Ok(FetchStatus::Sea);
@@ -323,11 +357,16 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
     let mut reader = response.body_mut().as_reader();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
+    let mut head = Vec::with_capacity(8);
     let mut written = 0u64;
     loop {
         let n = reader.read(&mut buf).with_context(|| format!("reading {url}"))?;
         if n == 0 {
             break;
+        }
+        if head.len() < 8 {
+            let take = (8 - head.len()).min(n);
+            head.extend_from_slice(&buf[..take]);
         }
         writer.write_all(&buf[..n]).with_context(|| format!("writing {}", part.display()))?;
         hasher.update(&buf[..n]);
@@ -344,6 +383,7 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
         let actual = base64_encode(&hasher.finalize());
         ensure!(actual == expected, "SHA-256 mismatch for {url}: got {actual}, expected {expected}");
     }
+    ensure!(written >= 8 && is_tiff_header(&head), "downloaded response from {url} is not a valid TIFF tile");
     fs::rename(&part, dest).with_context(|| format!("renaming {} to {}", part.display(), dest.display()))?;
     Ok(FetchStatus::Fetched(written))
 }
@@ -388,7 +428,7 @@ fn build_agent(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(https_only)
         .http_status_as_error(false)
-        .max_redirects(5)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_read(Some(Duration::from_secs(60)))
@@ -658,26 +698,32 @@ mod tests {
 
     #[test]
     fn local_http_fetch_verifies_checksum_skips_existing_and_records_sea() {
-        let payload = b"fake-geotiff-bytes-for-test".to_vec();
+        let mut payload = b"II*\0\x08\0\0\0".to_vec();
+        payload.extend_from_slice(b"fake-geotiff-bytes-for-test");
         let sha_b64 = base64_encode(&Sha256::digest(&payload));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let good_path = format!("/{0}/{0}.tif", tile_name(38, -91, 30));
+        let payload_copy = payload.clone();
         let server = std::thread::spawn(move || {
             // Expect 3 requests: tile 38,-91 (200), sea 0,0 GLO-30 (404), sea 0,0 GLO-90 (404).
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut req_buf = [0u8; 1024];
+                let mut req_buf = [0u8; 2048];
                 let n = stream.read(&mut req_buf).unwrap();
                 let req = String::from_utf8_lossy(&req_buf[..n]);
+                assert!(
+                    req.lines().any(|l| l.eq_ignore_ascii_case("x-amz-checksum-mode: ENABLED")),
+                    "missing x-amz-checksum-mode header in request:\n{req}"
+                );
                 let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
                 if path == good_path {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-amz-checksum-sha256: {sha_b64}\r\nConnection: close\r\n\r\n",
-                        payload.len()
+                        payload_copy.len()
                     );
                     stream.write_all(head.as_bytes()).unwrap();
-                    stream.write_all(&payload).unwrap();
+                    stream.write_all(&payload_copy).unwrap();
                 } else {
                     stream
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -716,16 +762,82 @@ mod tests {
 
         assert_eq!(summary.fetched_30, 1);
         assert_eq!(summary.sea, [(0, 0)]);
-        assert_eq!(
-            fs::read(dir.join(format!("{}.tif", tile_name(38, -91, 30)))).unwrap(),
-            b"fake-geotiff-bytes-for-test"
-        );
+        assert_eq!(fs::read(dir.join(format!("{}.tif", tile_name(38, -91, 30)))).unwrap(), payload);
         assert_eq!(read_unpublished(&dir), BTreeSet::from([(0, 0)]));
 
         // Second run skips the already-downloaded tile without touching the network.
         let again = fetch_all(&agent, &cfg, &cells[..1]).unwrap();
         assert_eq!(again.kept_30, 1);
         assert_eq!(again.fetched_30, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_rejects_redirects_and_non_tiff_payloads_and_bad_cached_tiles() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-fetch-dem-hardening-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Corrupt or truncated cached files must not be accepted as valid TIFFs.
+        let tile = dir.join(format!("{}.tif", tile_name(38, -91, 30)));
+        fs::write(&tile, b"<html>AccessDenied</html>").unwrap();
+        assert!(!has_nonempty_tile(std::slice::from_ref(&tile)));
+        fs::write(&tile, b"II*\0").unwrap();
+        assert!(!has_nonempty_tile(std::slice::from_ref(&tile)));
+        fs::write(&tile, b"MM\0*\0\0\0\x08").unwrap();
+        assert!(has_nonempty_tile(std::slice::from_ref(&tile)));
+        fs::remove_file(&tile).unwrap();
+
+        let agent = build_agent(false);
+        for response in [
+            "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<html>error</html>".to_string(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nII*\0".to_string(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                stream.write_all(response.as_bytes()).unwrap();
+            });
+            let base = format!("http://{addr}");
+            let err = fetch_one(&agent, &base, &base, &dir, 38, -91, 30).unwrap_err();
+            server.join().unwrap();
+            assert!(!tile.exists(), "invalid response left {tile:?}: {err}");
+            let part = PathBuf::from(format!("{}.part", tile.display()));
+            assert!(!part.exists(), "part file leaked: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corner_normalization_wraps_antimeridian_and_clamps_north_pole() {
+        let cells = parse_cells_reader(io::Cursor::new("90 180 50\n89 -180 120\n"), "edge").unwrap();
+        assert_eq!(
+            cells,
+            [Cell {
+                lat: 89,
+                lon: -180,
+                count: Some(120),
+            }]
+        );
+        assert_eq!(normalize_corner(90, 180), Some((89, -180)));
+        assert_eq!(normalize_corner(91, 0), None);
+        assert_eq!(normalize_corner(0, 181), None);
+
+        // `fetch_one` normalizes (90, 180) to N89 W180.
+        let dir = std::env::temp_dir().join(format!("sidewinder-fetch-dem-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let expected = dir.join(format!("{}.tif", tile_name(89, -180, 30)));
+        fs::write(&expected, b"II*\0\x08\0\0\0").unwrap();
+        let agent = build_agent(false);
+        assert_eq!(
+            fetch_one(&agent, "http://127.0.0.1:1", "http://127.0.0.1:1", &dir, 90, 180, 30).unwrap(),
+            FetchStatus::Kept
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

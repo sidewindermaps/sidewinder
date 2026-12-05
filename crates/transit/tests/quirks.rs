@@ -20,7 +20,7 @@ fn built() -> &'static Tables {
         let entry = ledger.feeds.iter().find(|f| f.id == "quirks").unwrap();
         // Day 0 is 31 October, the day before the clocks change.
         let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-        let mut b = Builder::new(date);
+        let mut b = Builder::new(date).unwrap();
         b.add(&Source {
             entry,
             path: fixtures().join("quirks"),
@@ -489,7 +489,7 @@ fn stop_cleanup_is_independent_of_ledger_title_casing() {
     let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
     for (title_case, expected) in [(true, "Grand & Gravois"), (false, "GRAND & GRAVOIS")] {
         entry.names.title_case = title_case;
-        let mut b = Builder::new(date);
+        let mut b = Builder::new(date).unwrap();
         b.add(&Source {
             entry: &entry,
             path: fixtures().join("quirks"),
@@ -530,7 +530,7 @@ fn ended_feed_left_out_of_valid_until() {
     let metro = ledger.feeds.iter().find(|f| f.id == "synthetic-metro").unwrap();
     // Quirks' calendar ends 8 November 2026; synthetic-metro runs through 2030-12-31.
     let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
-    let mut b = Builder::new(date);
+    let mut b = Builder::new(date).unwrap();
     b.add(&Source {
         entry: quirks,
         path: fixtures().join("quirks"),

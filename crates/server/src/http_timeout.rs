@@ -16,24 +16,34 @@ use tokio::time::{Instant, Sleep};
 /// on the first request, or from the first byte of a subsequent keep-alive request).
 pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum write/flush inactivity time while sending an HTTP response.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum idle time between keep-alive requests on an open connection.
 pub(crate) const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct TimedListener {
     inner: TcpListener,
     header_timeout: Duration,
+    write_timeout: Duration,
     keepalive_timeout: Duration,
 }
 
 impl TimedListener {
     pub(crate) fn new(inner: TcpListener) -> Self {
-        Self::with_timeouts(inner, HEADER_READ_TIMEOUT, KEEPALIVE_IDLE_TIMEOUT)
+        Self::with_all_timeouts(inner, HEADER_READ_TIMEOUT, WRITE_TIMEOUT, KEEPALIVE_IDLE_TIMEOUT)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_timeouts(inner: TcpListener, header_timeout: Duration, keepalive_timeout: Duration) -> Self {
+        Self::with_all_timeouts(inner, header_timeout, WRITE_TIMEOUT, keepalive_timeout)
+    }
+
+    pub(crate) fn with_all_timeouts(inner: TcpListener, header_timeout: Duration, write_timeout: Duration, keepalive_timeout: Duration) -> Self {
         Self {
             inner,
             header_timeout,
+            write_timeout,
             keepalive_timeout,
         }
     }
@@ -46,7 +56,7 @@ impl Listener for TimedListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (stream, addr) = Listener::accept(&mut self.inner).await;
         let _ = stream.set_nodelay(true);
-        (TimedStream::new(stream, self.header_timeout, self.keepalive_timeout), addr)
+        (TimedStream::new(stream, self.header_timeout, self.write_timeout, self.keepalive_timeout), addr)
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -61,23 +71,27 @@ enum Phase {
     ReadingHeaders { tail: [u8; 3], tail_len: usize },
     /// Complete headers received; body uploads are bounded by `admission::UPLOAD_WAIT`.
     RequestActive,
-    /// Response written; waiting for the next keep-alive request (timer armed lazily on read).
+    /// Writing/flushing response bytes; inactivity on write/flush arms `write_timeout`.
+    WritingResponse { write_armed: bool },
+    /// Response flushed; waiting for the next keep-alive request (timer armed lazily on read).
     KeepAliveIdle { armed: bool },
 }
 
 pub(crate) struct TimedStream {
     inner: TcpStream,
     header_timeout: Duration,
+    write_timeout: Duration,
     keepalive_timeout: Duration,
     phase: Phase,
     sleep: Pin<Box<Sleep>>,
 }
 
 impl TimedStream {
-    fn new(inner: TcpStream, header_timeout: Duration, keepalive_timeout: Duration) -> Self {
+    fn new(inner: TcpStream, header_timeout: Duration, write_timeout: Duration, keepalive_timeout: Duration) -> Self {
         Self {
             inner,
             header_timeout,
+            write_timeout,
             keepalive_timeout,
             phase: Phase::Initial,
             sleep: Box::pin(tokio::time::sleep(header_timeout)),
@@ -85,9 +99,28 @@ impl TimedStream {
     }
 
     fn note_response_write(&mut self, first_chunk: &[u8]) {
-        if !first_chunk.is_empty() && !first_chunk.starts_with(b"HTTP/1.1 100 ") {
-            self.phase = Phase::KeepAliveIdle { armed: false };
+        if !first_chunk.is_empty() && !first_chunk.starts_with(b"HTTP/1.1 100 ") && !matches!(self.phase, Phase::WritingResponse { .. }) {
+            self.phase = Phase::WritingResponse { write_armed: false };
         }
+    }
+
+    fn reset_write_inactivity(&mut self) {
+        if let Phase::WritingResponse { write_armed } = &mut self.phase {
+            *write_armed = false;
+        }
+    }
+
+    fn poll_write_timeout(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Phase::WritingResponse { write_armed } = &mut self.phase {
+            if !*write_armed {
+                *write_armed = true;
+                self.sleep.as_mut().reset(Instant::now() + self.write_timeout);
+            }
+            if self.sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP response write timeout")));
+            }
+        }
+        Poll::Pending
     }
 }
 
@@ -149,14 +182,14 @@ impl AsyncRead for TimedStream {
                                 this.phase = Phase::RequestActive;
                             }
                         }
-                        Phase::RequestActive => {}
+                        Phase::RequestActive | Phase::WritingResponse { .. } => {}
                     }
                 }
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Pending => match &mut this.phase {
-                Phase::RequestActive => Poll::Pending,
+                Phase::RequestActive | Phase::WritingResponse { .. } => Poll::Pending,
                 Phase::KeepAliveIdle { armed } => {
                     if !*armed {
                         *armed = true;
@@ -179,14 +212,38 @@ impl AsyncRead for TimedStream {
 impl AsyncWrite for TimedStream {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         self.note_response_write(buf);
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.reset_write_inactivity();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match self.poll_write_timeout(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
         if let Some(first) = bufs.iter().find(|b| !b.is_empty()) {
             self.note_response_write(first);
         }
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.reset_write_inactivity();
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match self.poll_write_timeout(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -194,11 +251,29 @@ impl AsyncWrite for TimedStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                if matches!(self.phase, Phase::WritingResponse { .. }) {
+                    self.phase = Phase::KeepAliveIdle { armed: false };
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => match self.poll_write_timeout(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Pending => match self.poll_write_timeout(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
     }
 }
 
@@ -295,6 +370,136 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(n, 0, "silent connection must be closed by server");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_write_times_out_while_slow_active_response_outlives_keepalive_timeout() {
+        use tokio::net::TcpSocket;
+
+        // Large payload (> typical TCP send+recv buffers) so the server stays in
+        // `WritingResponse` across multiple `poll_write` cycles before `poll_flush`.
+        let payload = axum::body::Bytes::from(vec![b'x'; 8 * 1024 * 1024]);
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = TimedListener::with_all_timeouts(tcp, Duration::from_millis(200), Duration::from_millis(180), Duration::from_millis(70));
+        let body = payload.clone();
+        let app = Router::new().route(
+            "/big",
+            get(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        );
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(TimedNotifyListener { inner: listener, done_tx }, app).await;
+        });
+
+        struct TimedNotifyListener {
+            inner: TimedListener,
+            done_tx: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+        impl Listener for TimedNotifyListener {
+            type Io = NotifyDropStream;
+            type Addr = SocketAddr;
+            async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+                let (s, a) = self.inner.accept().await;
+                (
+                    NotifyDropStream {
+                        inner: s,
+                        done_tx: self.done_tx.clone(),
+                    },
+                    a,
+                )
+            }
+            fn local_addr(&self) -> io::Result<Self::Addr> {
+                self.inner.local_addr()
+            }
+        }
+        struct NotifyDropStream {
+            inner: TimedStream,
+            done_tx: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+        impl Drop for NotifyDropStream {
+            fn drop(&mut self) {
+                let _ = self.done_tx.send(());
+            }
+        }
+        impl AsyncRead for NotifyDropStream {
+            fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for NotifyDropStream {
+            fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+            }
+            fn is_write_vectored(&self) -> bool {
+                self.inner.is_write_vectored()
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        // 1. Slow-ish active reader: reads in small chunks over > keepalive_timeout (70ms),
+        //    but each pause (< 180ms write_timeout) stays well under write_timeout.
+        //    Response must complete intact without keepalive timeout firing mid-write.
+        let sock = TcpSocket::new_v4().unwrap();
+        let _ = sock.set_recv_buffer_size(16 * 1024);
+        let slow_reader = sock.connect(addr).await.unwrap();
+        write_all(&slow_reader, b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        let header_end;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), read_some(&slow_reader, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "connection closed mid-response at {} bytes", received.len());
+            received.extend_from_slice(&buf[..n]);
+            if let Some(pos) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        // Sleep longer than keepalive_timeout (70ms) while server is still mid-write.
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        while received.len() < header_end + payload.len() {
+            let n = tokio::time::timeout(Duration::from_secs(2), read_some(&slow_reader, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "keepalive idle timeout fired mid-write at {} bytes", received.len());
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&received[header_end..], payload.as_ref());
+
+        // Now that the response has finished flushing, an idle keep-alive socket closes cleanly.
+        let eof = tokio::time::timeout(Duration::from_secs(1), read_some(&slow_reader, &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof, 0, "idle keep-alive connection must close after response finishes");
+        let _ = tokio::time::timeout(Duration::from_secs(1), done_rx.recv()).await.unwrap();
+
+        // 2. Stalled reader that never reads past initial buffer hits write_timeout (~180ms).
+        let stalled_sock = TcpSocket::new_v4().unwrap();
+        let _ = stalled_sock.set_recv_buffer_size(16 * 1024);
+        let stalled = stalled_sock.connect(addr).await.unwrap();
+        write_all(&stalled, b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+            .await
+            .expect("stalled response write did not time out");
 
         server.abort();
     }

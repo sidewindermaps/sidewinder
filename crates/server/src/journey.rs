@@ -26,7 +26,7 @@ use ways::{LEG_WORK, StreetPreferences, Way};
 
 #[cfg(test)]
 pub(crate) mod tests;
-mod transit_share;
+pub(crate) mod transit_share;
 pub(crate) mod ways;
 
 // Foot travel can include a 15 km/h ferry, three times nominal walking

@@ -14,9 +14,11 @@ use serde_json::{Map, Value, json};
 use sidewinder_osm::area::{self, Location};
 use sidewinder_osm::pbf::{Pbf, Ty};
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(clap::Args)]
@@ -126,7 +128,25 @@ fn deg(loc: Location) -> [f64; 2] {
     [round6(f64::from(loc[0]) / 1e7), round6(f64::from(loc[1]) / 1e7)]
 }
 
-/// Approximate polygon area in square metres (equirectangular projection).
+fn valid_coord(pt: [f64; 2]) -> bool {
+    pt[0].is_finite() && pt[1].is_finite() && (-180.0..=180.0).contains(&pt[0]) && (-90.0..=90.0).contains(&pt[1])
+}
+
+fn valid_deg(loc: Location) -> Option<[f64; 2]> {
+    let pt = deg(loc);
+    valid_coord(pt).then_some(pt)
+}
+
+fn unwrap_dlon(dlon: i64) -> f64 {
+    const TURN: i64 = 3_600_000_000;
+    const HALF_TURN: i64 = 1_800_000_000;
+    let d = dlon.rem_euclid(TURN);
+    let wrapped = if d > HALF_TURN { d - TURN } else { d };
+    wrapped as f64
+}
+
+/// Approximate polygon area in square metres (equirectangular projection,
+/// using `i64` deltas with antimeridian unwrapping).
 fn polygons_area_m2(polys: &[area::Polygon]) -> f64 {
     let ring_area = |ring: &[Location]| -> f64 {
         if ring.len() < 4 {
@@ -136,13 +156,15 @@ fn polygons_area_m2(polys: &[area::Polygon]) -> f64 {
         let kx = lat0.to_radians().cos().abs() * 111_320.0 / 1e7;
         let ky = 110_540.0 / 1e7;
         let o = ring[0];
-        let mut sum = 0.0;
+        let mut x0 = 0.0_f64;
+        let mut y0 = 0.0_f64;
+        let mut sum = 0.0_f64;
         for w in ring.windows(2) {
-            let x0 = f64::from(w[0][0] - o[0]) * kx;
-            let y0 = f64::from(w[0][1] - o[1]) * ky;
-            let x1 = f64::from(w[1][0] - o[0]) * kx;
-            let y1 = f64::from(w[1][1] - o[1]) * ky;
+            let x1 = x0 + unwrap_dlon(i64::from(w[1][0]) - i64::from(w[0][0])) * kx;
+            let y1 = (i64::from(w[1][1]) - i64::from(o[1])) as f64 * ky;
             sum += x0 * y1 - x1 * y0;
+            x0 = x1;
+            y0 = y1;
         }
         0.5 * sum.abs()
     };
@@ -156,30 +178,33 @@ fn polygons_area_m2(polys: &[area::Polygon]) -> f64 {
         .sum()
 }
 
-fn polygons_centroid(polys: &[area::Polygon]) -> [f64; 2] {
+fn bounds_centroid<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> Option<[f64; 2]> {
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for p in polys {
-        for &loc in &p.outer {
-            let d = deg(loc);
-            b[0] = b[0].min(d[0]);
-            b[1] = b[1].min(d[1]);
-            b[2] = b[2].max(d[0]);
-            b[3] = b[3].max(d[1]);
+    let mut any = false;
+    for &d in pts {
+        if !valid_coord(d) {
+            continue;
         }
-    }
-    [round6((b[0] + b[2]) * 0.5), round6((b[1] + b[3]) * 0.5)]
-}
-
-fn line_centroid(locs: &[Location]) -> [f64; 2] {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for &loc in locs {
-        let d = deg(loc);
+        any = true;
         b[0] = b[0].min(d[0]);
         b[1] = b[1].min(d[1]);
         b[2] = b[2].max(d[0]);
         b[3] = b[3].max(d[1]);
     }
-    [round6((b[0] + b[2]) * 0.5), round6((b[1] + b[3]) * 0.5)]
+    if !any {
+        return None;
+    }
+    let center = [round6((b[0] + b[2]) * 0.5), round6((b[1] + b[3]) * 0.5)];
+    valid_coord(center).then_some(center)
+}
+
+fn polygons_centroid(coords: &[Vec<Vec<[f64; 2]>>]) -> Option<[f64; 2]> {
+    bounds_centroid(coords.iter().filter_map(|rings| rings.first()).flatten())
+}
+
+fn line_centroid(locs: &[Location]) -> Option<[f64; 2]> {
+    let pts: Vec<[f64; 2]> = locs.iter().copied().map(valid_deg).collect::<Option<_>>()?;
+    bounds_centroid(pts.iter())
 }
 
 /// Classify a named OSM feature into category, tags, and heuristic scores.
@@ -732,11 +757,14 @@ fn polygons_geometry(polys: &[area::Polygon]) -> Option<(Value, [f64; 2])> {
         if p.outer.len() < 4 {
             return None;
         }
+        let outer: Vec<[f64; 2]> = p.outer.iter().copied().map(valid_deg).collect::<Option<_>>()?;
         let mut rings = Vec::with_capacity(1 + p.inners.len());
-        rings.push(p.outer.iter().copied().map(deg).collect());
+        rings.push(outer);
         for inner in &p.inners {
-            if inner.len() >= 4 {
-                rings.push(inner.iter().copied().map(deg).collect());
+            if inner.len() >= 4
+                && let Some(valid_inner) = inner.iter().copied().map(valid_deg).collect::<Option<Vec<_>>>()
+            {
+                rings.push(valid_inner);
             }
         }
         Some(rings)
@@ -745,13 +773,30 @@ fn polygons_geometry(polys: &[area::Polygon]) -> Option<(Value, [f64; 2])> {
     if coords.is_empty() {
         return None;
     }
-    let center = polygons_centroid(polys);
+    let center = polygons_centroid(&coords)?;
     let geom = if coords.len() == 1 {
         json!({"type": "Polygon", "coordinates": coords[0]})
     } else {
         json!({"type": "MultiPolygon", "coordinates": coords})
     };
     Some((geom, center))
+}
+
+struct PartGuard(PathBuf);
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn unique_part_path(out_path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("places.geojson");
+    parent.join(format!(".{name}.part.{pid}.{seq}"))
 }
 
 fn default_region(pbf: &Path) -> String {
@@ -780,6 +825,10 @@ pub struct ExtractSummary {
 pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Option<[f64; 4]>, min_quality: Option<f64>) -> Result<ExtractSummary> {
     if let Some(q) = min_quality {
         ensure!(q.is_finite() && (0.0..=10.0).contains(&q), "--min-quality must be between 0 and 10");
+    }
+    let region_name = region.map(str::to_string).unwrap_or_else(|| default_region(pbf_path));
+    if region_name.is_empty() {
+        bail!("--region must be a non-empty string");
     }
     let pbf = Pbf::open(pbf_path).with_context(|| format!("opening {}", pbf_path.display()))?;
     let ranges = pbf.ranges()?;
@@ -898,20 +947,52 @@ pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Opt
 
     let resolve_line = |refs: &[i64]| -> Option<Vec<Location>> { refs.iter().map(|id| wanted.binary_search(id).ok().and_then(|i| locations[i])).collect() };
 
-    let mut features: Vec<Value> = Vec::new();
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let part_path = unique_part_path(out_path);
+    let guard = PartGuard(part_path.clone());
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&part_path)
+        .with_context(|| format!("creating {}", part_path.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let attribution = json!([{
+        "source": "osm",
+        "credit": "© OpenStreetMap contributors",
+        "licence": "ODbL-1.0",
+        "url": "https://www.openstreetmap.org/copyright",
+    }]);
+    writer.write_all(b"{\"type\":\"FeatureCollection\",\"region\":")?;
+    serde_json::to_writer(&mut writer, &region_name)?;
+    writer.write_all(b",\"builtAt\":")?;
+    serde_json::to_writer(&mut writer, &now_rfc3339())?;
+    writer.write_all(b",\"attribution\":")?;
+    serde_json::to_writer(&mut writer, &attribution)?;
+    writer.write_all(b",\"features\":[")?;
+
     let mut summary = ExtractSummary {
         total: 0,
         sights: 0,
         offbeat: 0,
         polygons: 0,
     };
-    let mut push_place = |id: String, name: &str, c: Classified, geom: Value, pt: [f64; 2], poly_pt: Option<[f64; 2]>| {
-        if !in_bbox(pt, bbox) {
-            return;
+    let mut write_place = |id: String, name: &str, c: Classified, geom: Value, pt: [f64; 2], poly_pt: Option<[f64; 2]>| -> Result<()> {
+        if !valid_coord(pt) || !in_bbox(pt, bbox) {
+            return Ok(());
         }
         if min_quality.is_some_and(|min| c.quality < min) {
-            return;
+            return Ok(());
         }
+        let feature = feature_json(&id, name, &c, geom, poly_pt);
+        if summary.total > 0 {
+            writer.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut writer, &feature)?;
         if c.sightseeing.is_some() {
             summary.sights += 1;
         }
@@ -922,17 +1003,17 @@ pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Opt
             summary.polygons += 1;
         }
         summary.total += 1;
-        features.push(feature_json(&id, name, &c, geom, poly_pt));
+        Ok(())
     };
 
     // Emit nodes in deterministic ID order.
     node_places.sort_by_key(|(id, _, _)| *id);
     for (id, tags, loc) in &node_places {
-        let pt = deg(*loc);
+        let Some(pt) = valid_deg(*loc) else { continue };
         if let Some(c) = classify(tags, None)
             && let Some(name) = tags.name.as_deref()
         {
-            push_place(format!("osm:node/{id}"), name, c, json!({"type": "Point", "coordinates": pt}), pt, None);
+            write_place(format!("osm:node/{id}"), name, c, json!({"type": "Point", "coordinates": pt}), pt, None)?;
         }
     }
 
@@ -952,15 +1033,15 @@ pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Opt
         {
             let a = polygons_area_m2(&polys);
             if let Some(c) = classify(tags, Some(a)) {
-                push_place(format!("osm:way/{id}"), name, c, geom, center, Some(center));
+                write_place(format!("osm:way/{id}"), name, c, geom, center, Some(center))?;
                 continue;
             }
         }
-        if !line.is_empty() {
-            let pt = line_centroid(&line);
-            if let Some(c) = classify(tags, None) {
-                push_place(format!("osm:way/{id}"), name, c, json!({"type": "Point", "coordinates": pt}), pt, None);
-            }
+        if !line.is_empty()
+            && let Some(pt) = line_centroid(&line)
+            && let Some(c) = classify(tags, None)
+        {
+            write_place(format!("osm:way/{id}"), name, c, json!({"type": "Point", "coordinates": pt}), pt, None)?;
         }
     }
 
@@ -986,37 +1067,21 @@ pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Opt
         {
             let a = polygons_area_m2(&polys);
             if let Some(c) = classify(tags, Some(a)) {
-                push_place(format!("osm:relation/{id}"), name, c, geom, center, Some(center));
+                write_place(format!("osm:relation/{id}"), name, c, geom, center, Some(center))?;
             }
         }
     }
 
-    let region_name = region.map(str::to_string).unwrap_or_else(|| default_region(pbf_path));
-    if region_name.is_empty() {
-        bail!("--region must be a non-empty string");
-    }
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let root = json!({
-        "type": "FeatureCollection",
-        "region": region_name,
-        "builtAt": now_rfc3339(),
-        "attribution": [{
-            "source": "osm",
-            "credit": "© OpenStreetMap contributors",
-            "licence": "ODbL-1.0",
-            "url": "https://www.openstreetmap.org/copyright",
-        }],
-        "features": features,
-    });
-    let file = File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, &root).with_context(|| format!("writing {}", out_path.display()))?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
+    writer.write_all(b"]}\n")?;
+    writer.flush().with_context(|| format!("flushing {}", part_path.display()))?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| e.into_error())
+        .with_context(|| format!("finishing {}", part_path.display()))?;
+    file.sync_all().with_context(|| format!("syncing {}", part_path.display()))?;
+    drop(file);
+    fs::rename(&part_path, out_path).with_context(|| format!("renaming {} to {}", part_path.display(), out_path.display()))?;
+    std::mem::forget(guard);
     Ok(summary)
 }
 
@@ -1096,5 +1161,69 @@ mod tests {
         assert!(m.tags.contains(&"sight".to_string()));
         assert!(m.sightseeing.unwrap() >= 7.5);
         assert!(m.quality >= 7.0);
+    }
+
+    #[test]
+    fn antimeridian_polygon_area_avoids_i32_overflow() {
+        // 0.2 deg wide (straddling 180 deg) x 0.1 deg high at equator:
+        // ~22,264 m x 11,054 m ≈ 2.46e8 m^2. Note dx = +1.799e9 - (-1.799e9) overflows i32.
+        let poly = area::Polygon {
+            outer: vec![
+                [1_799_000_000, 0],
+                [-1_799_000_000, 0],
+                [-1_799_000_000, 1_000_000],
+                [1_799_000_000, 1_000_000],
+                [1_799_000_000, 0],
+            ],
+            inners: vec![],
+        };
+        let m2 = polygons_area_m2(&[poly]);
+        assert!((m2 - 246_106_000.0).abs() < 1_000_000.0, "unexpected area {m2}");
+    }
+
+    #[test]
+    fn rejects_out_of_range_coords_and_computes_centroid_from_validated_polygons() {
+        let invalid = area::Polygon {
+            outer: vec![[2_000_000_000, 0], [2_001_000_000, 0], [2_001_000_000, 10_000_000], [2_000_000_000, 0]],
+            inners: vec![],
+        };
+        let valid = area::Polygon {
+            outer: vec![
+                [10_000_000, 20_000_000],
+                [30_000_000, 20_000_000],
+                [30_000_000, 40_000_000],
+                [10_000_000, 20_000_000],
+            ],
+            inners: vec![],
+        };
+        let (_, center) = polygons_geometry(&[invalid, valid]).unwrap();
+        assert_eq!(center, [2.0, 3.0]);
+        assert!(
+            polygons_geometry(&[area::Polygon {
+                outer: vec![[2_000_000_000, 0], [0, 0], [0, 1], [2_000_000_000, 0]],
+                inners: vec![],
+            }])
+            .is_none()
+        );
+        assert!(line_centroid(&[[0, 1_000_000_000]]).is_none());
+    }
+
+    #[test]
+    fn failed_extract_leaves_no_temp_files_or_corrupt_output() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-extract-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("places.geojson");
+        fs::write(&out, b"existing").unwrap();
+        assert!(extract(&dir.join("missing.osm.pbf"), &out, Some("test"), None, None).is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"existing");
+        assert!(extract(&dir.join("missing.osm.pbf"), &out, Some(""), None, None).is_err());
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover part files: {leftover:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

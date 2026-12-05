@@ -520,7 +520,12 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
     let arrival_day = usage::now();
     let client = identity(&app, req.headers());
     if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 || (!app.keys.open() && client.is_none()) {
-        app.usage.unauthenticated();
+        let day_str = usage::day(arrival_day);
+        if !app.usage.has_day(false, &day_str) {
+            let meter = app.usage.clone();
+            let _ = tokio::task::spawn_blocking(move || meter.ensure_day(false, &day_str)).await;
+        }
+        app.usage.unauthenticated_at(arrival_day);
         return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
     }
     // The endpoint, as it was declared when the router was built: only
@@ -534,6 +539,12 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
             crate::origins::OriginDecision::ServerKey => None,
             crate::origins::OriginDecision::Allowed(origin) => Some(origin.to_owned()),
             crate::origins::OriginDecision::Denied => {
+                let day_str = usage::day(arrival_day);
+                if !app.usage.has_day(client.managed, &day_str) {
+                    let meter = app.usage.clone();
+                    let managed = client.managed;
+                    let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day_str)).await;
+                }
                 app.usage
                     .refused(client, endpoint.label, app.admission.kind(endpoint.queue), arrival_day, "origin_not_allowed");
                 return crate::origins::origin_not_allowed();
@@ -595,7 +606,7 @@ async fn run_keyed(
         return next.run(req).await;
     }
     let Some(client) = client else {
-        return admit(app, endpoint, req, next, arrived).await;
+        return admit(app, endpoint, req, next).await;
     };
     let kind = app.admission.kind(endpoint.queue);
     // On UTC midnight rollover, preload the day file off the async worker thread.
@@ -625,7 +636,7 @@ async fn run_keyed(
                         _lease: lease,
                         _hold: Arc::new(hold),
                     },
-                    admit(app, endpoint, req, next, arrived),
+                    admit(app, endpoint, req, next),
                 )
                 .await
         }
@@ -645,16 +656,17 @@ async fn run_keyed(
     response
 }
 
-pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next: Next, arrived: Instant) -> Response {
+pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next: Next) -> Response {
     // Each endpoint's queue, bounded, taken before its body is read.
     let permit = match app.admission.admit(endpoint.queue) {
         Ok(permit) => Some(permit),
         Err(full) => return answer(Err(full)),
     };
     let (parts, body) = req.into_parts();
-    // Bound collection before the JSON extractor. Upload has its own deadline
-    // so a 1 MB annotation at 2 Mbit/s retains the full queue allowance.
-    let bytes = match tokio::time::timeout_at((arrived + app.admission.upload_wait).into(), to_bytes(body, MAX_BODY_BYTES)).await {
+    // Bound collection before the JSON extractor. Recorded after any midnight
+    // ensure_day preload so disk I/O never steals from the body-upload window.
+    let upload_started = Instant::now();
+    let bytes = match tokio::time::timeout_at((upload_started + app.admission.upload_wait).into(), to_bytes(body, MAX_BODY_BYTES)).await {
         Err(_) => return answer(Err(Problem::new(408, "timeout", "The request took too long to arrive."))),
         Ok(Err(e)) => {
             use std::error::Error;
@@ -665,7 +677,7 @@ pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next:
         }
         Ok(Ok(bytes)) => bytes,
     };
-    if arrived.elapsed() >= app.admission.upload_wait {
+    if upload_started.elapsed() >= app.admission.upload_wait {
         return answer(Err(Problem::new(408, "timeout", "The request took too long to arrive.")));
     }
     ADMITTED

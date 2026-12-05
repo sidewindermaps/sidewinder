@@ -178,20 +178,31 @@ fn reader<R: Read>(r: R) -> csv::Reader<R> {
     csv::ReaderBuilder::new().flexible(true).has_headers(true).from_reader(r)
 }
 
-/// Maximum uncompressed bytes allowed for a single streamed GTFS zip table (4 GiB).
-pub const MAX_ZIP_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum uncompressed bytes allowed for a single streamed GTFS table (2 GiB).
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes allowed across all tables read from one archive (6 GiB).
+pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// Maximum uncompressed bytes allowed when reading a whole text entry into memory (16 MiB).
 pub const MAX_TEXT_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum CSV rows allowed in a single GTFS table.
+pub const MAX_TABLE_ROWS: usize = 100_000_000;
+/// Maximum `frequencies.txt` `end_time` in seconds after service-day origin (48 h).
+pub const MAX_FREQ_END_SECS: i32 = 48 * 3600;
+/// Maximum frequency-expanded departures allowed for one trip in a feed.
+pub const MAX_FREQ_DEPARTURES_PER_TRIP: usize = 4096;
+/// Maximum frequency-expanded departures allowed across a whole feed.
+pub const MAX_FREQ_DEPARTURES_PER_FEED: usize = 2_000_000;
 
-/// Streaming reader wrapper that refuses to decompress past `limit` bytes.
-struct BoundedReader<R> {
+/// Streaming reader wrapper that refuses to read past per-entry and cumulative archive caps.
+struct BoundedReader<'a, R> {
     inner: R,
     name: String,
     limit: u64,
     read: u64,
+    archive_remaining: Option<&'a mut u64>,
 }
 
-impl<R: Read> Read for BoundedReader<R> {
+impl<R: Read> Read for BoundedReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.read = self.read.saturating_add(n as u64);
@@ -201,50 +212,139 @@ impl<R: Read> Read for BoundedReader<R> {
                 format!("{}: uncompressed size exceeds {} byte limit", self.name, self.limit),
             ));
         }
+        if let Some(rem) = self.archive_remaining.as_deref_mut() {
+            if (n as u64) > *rem {
+                *rem = 0;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: cumulative archive uncompressed size exceeds limit", self.name),
+                ));
+            }
+            *rem -= n as u64;
+        }
         Ok(n)
     }
 }
 
-/// A feed: its zip, or a directory of its text files (the test fixtures).
-pub enum Archive {
+fn safe_entry_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('\\') {
+        bail!("invalid GTFS entry name: {name:?}");
+    }
+    let mut any = false;
+    for comp in Path::new(name).components() {
+        match comp {
+            std::path::Component::Normal(_) => any = true,
+            _ => bail!("invalid GTFS entry path: {name:?}"),
+        }
+    }
+    if !any {
+        bail!("invalid GTFS entry name: {name:?}");
+    }
+    Ok(())
+}
+
+enum ArchiveKind {
     Zip(zip::ZipArchive<std::fs::File>),
     Dir(std::path::PathBuf),
 }
 
+/// A feed: its zip, or a directory of its text files (the test fixtures).
+pub struct Archive {
+    kind: ArchiveKind,
+    remaining_bytes: u64,
+}
+
 impl Archive {
     pub fn open(path: &Path) -> Result<Archive> {
+        Self::open_with_limit(path, MAX_ARCHIVE_UNCOMPRESSED_BYTES)
+    }
+
+    pub(crate) fn open_with_limit(path: &Path, total_limit: u64) -> Result<Archive> {
         if path.is_dir() {
-            return Ok(Archive::Dir(path.to_path_buf()));
+            return Ok(Archive {
+                kind: ArchiveKind::Dir(path.to_path_buf()),
+                remaining_bytes: total_limit,
+            });
         }
         let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Ok(Archive::Zip(
-            zip::ZipArchive::new(file).with_context(|| format!("{} isn't a zip", path.display()))?,
-        ))
+        Ok(Archive {
+            kind: ArchiveKind::Zip(zip::ZipArchive::new(file).with_context(|| format!("{} isn't a zip", path.display()))?),
+            remaining_bytes: total_limit,
+        })
     }
 
     /// A file of the feed, streamed with an explicit uncompressed byte cap; None if it hasn't one.
     pub fn file_bounded(&mut self, name: &str, max_bytes: u64) -> Result<Option<Box<dyn Read + '_>>> {
-        match self {
-            Archive::Zip(z) => match z.by_name(name) {
+        safe_entry_name(name)?;
+        match &mut self.kind {
+            ArchiveKind::Zip(z) => match z.by_name(name) {
                 Ok(e) => {
+                    if e.enclosed_name().is_none() || !e.is_file() || e.unix_mode().is_some_and(|m| (m & 0o170000) == 0o120000) {
+                        bail!("{name}: unsafe or non-regular zip entry");
+                    }
                     if e.size() > max_bytes {
                         bail!("{name}: declared uncompressed size {} exceeds {} byte limit", e.size(), max_bytes);
+                    }
+                    if e.size() > self.remaining_bytes {
+                        bail!(
+                            "{name}: declared uncompressed size {} exceeds remaining archive limit {}",
+                            e.size(),
+                            self.remaining_bytes
+                        );
                     }
                     Ok(Some(Box::new(BoundedReader {
                         inner: e,
                         name: name.to_string(),
                         limit: max_bytes,
                         read: 0,
+                        archive_remaining: Some(&mut self.remaining_bytes),
                     })))
                 }
                 Err(zip::result::ZipError::FileNotFound) => Ok(None),
                 Err(e) => Err(e.into()),
             },
-            Archive::Dir(d) => match std::fs::File::open(d.join(name)) {
-                Ok(f) => Ok(Some(Box::new(std::io::BufReader::new(f)))),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            },
+            ArchiveKind::Dir(d) => {
+                let mut cur = d.clone();
+                for comp in Path::new(name).components() {
+                    cur.push(comp);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(m) => {
+                            if m.file_type().is_symlink() {
+                                bail!("{name}: symlinks are not allowed in GTFS directories");
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let meta = match std::fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                };
+                if !meta.is_file() {
+                    bail!("{name}: GTFS entry is not a regular file");
+                }
+                let canon_dir = d.canonicalize().with_context(|| format!("canonicalizing {}", d.display()))?;
+                let canon_file = cur.canonicalize().with_context(|| format!("canonicalizing {}", cur.display()))?;
+                if !canon_file.starts_with(&canon_dir) {
+                    bail!("{name}: path escapes GTFS directory");
+                }
+                if meta.len() > max_bytes {
+                    bail!("{name}: file size {} exceeds {} byte limit", meta.len(), max_bytes);
+                }
+                if meta.len() > self.remaining_bytes {
+                    bail!("{name}: file size {} exceeds remaining archive limit {}", meta.len(), self.remaining_bytes);
+                }
+                let f = std::fs::File::open(&cur)?;
+                Ok(Some(Box::new(BoundedReader {
+                    inner: std::io::BufReader::new(f),
+                    name: name.to_string(),
+                    limit: max_bytes,
+                    read: 0,
+                    archive_remaining: Some(&mut self.remaining_bytes),
+                })))
+            }
         }
     }
 
@@ -263,7 +363,12 @@ fn table(z: &mut Archive, name: &str, exclude: &HashSet<String>, mut each: impl 
     let mut rows = reader(entry);
     let cols = Columns::of(rows.byte_headers()?);
     let mut r = csv::ByteRecord::new();
+    let mut count = 0usize;
     while rows.read_byte_record(&mut r).with_context(|| format!("reading {name}"))? {
+        count += 1;
+        if count > MAX_TABLE_ROWS {
+            bail!("{name}: row count exceeds {MAX_TABLE_ROWS} limit");
+        }
         each(&cols, &r)?;
     }
     Ok(true)
@@ -543,11 +648,29 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     feed.transfers = transfers;
 
     let mut frequencies = Vec::new();
+    let mut freq_per_trip: HashMap<u32, usize> = HashMap::new();
+    let mut freq_total: usize = 0;
     table(&mut z, "frequencies.txt", ex, |c, r| {
         if let Some(&trip) = trip_index.get(field(r, c.get("trip_id")).as_ref()) {
             let (start, end) = (seconds(&field(r, c.get("start_time"))), seconds(&field(r, c.get("end_time"))));
             let headway: i32 = field(r, c.get("headway_secs")).parse().unwrap_or(0);
-            if start >= 0 && end > start && headway > 0 {
+            if start >= 0 && end > start {
+                if headway < 1 {
+                    bail!("{id}: frequencies.txt headway_secs {headway} must be >= 1");
+                }
+                if end > MAX_FREQ_END_SECS {
+                    bail!("{id}: frequencies.txt end_time {end}s exceeds {MAX_FREQ_END_SECS}s limit");
+                }
+                let count = ((i64::from(end) - i64::from(start) - 1) / i64::from(headway) + 1) as usize;
+                let trip_count = freq_per_trip.entry(trip).or_default();
+                *trip_count = trip_count.saturating_add(count);
+                if *trip_count > MAX_FREQ_DEPARTURES_PER_TRIP {
+                    bail!("{id}: trip frequency expansion ({trip_count}) exceeds {MAX_FREQ_DEPARTURES_PER_TRIP} limit");
+                }
+                freq_total = freq_total.saturating_add(count);
+                if freq_total > MAX_FREQ_DEPARTURES_PER_FEED {
+                    bail!("{id}: total frequency expansion ({freq_total}) exceeds {MAX_FREQ_DEPARTURES_PER_FEED} limit");
+                }
                 frequencies.push(Frequency {
                     trip,
                     start,
@@ -691,6 +814,7 @@ mod tests {
             name: "bomb.txt".to_string(),
             limit: 1024,
             read: 0,
+            archive_remaining: None,
         };
         let mut out = Vec::new();
         let err = bounded.read_to_end(&mut out).unwrap_err();
@@ -698,5 +822,111 @@ mod tests {
         assert!(out.len() <= 8192);
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn archive_cumulative_limit_and_dir_bounds_and_symlinks_reject() {
+        let dir = std::env::temp_dir().join(format!("gtfs-dir-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Directory traversal and symlink escapes are refused.
+        let outside = std::env::temp_dir().join(format!("gtfs-outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, dir.join("agency.txt")).unwrap();
+        let mut archive = Archive::open(&dir).unwrap();
+        assert!(archive.file("../etc/passwd").is_err());
+        #[cfg(unix)]
+        assert!(archive.file("agency.txt").is_err(), "symlink must be refused");
+        let _ = std::fs::remove_file(&outside);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(dir.join("agency.txt"));
+
+        // 2. BoundedReader caps Archive::Dir entries and cumulative reads.
+        std::fs::write(dir.join("a.txt"), vec![b'a'; 600]).unwrap();
+        std::fs::write(dir.join("b.txt"), vec![b'b'; 600]).unwrap();
+        let mut dir_arch = Archive::open_with_limit(&dir, 1000).unwrap();
+        assert!(dir_arch.file_bounded("a.txt", 500).is_err());
+        let mut buf = Vec::new();
+        dir_arch.file_bounded("a.txt", 1000).unwrap().unwrap().read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len(), 600);
+        // Cumulative limit (1000) prevents reading another 600-byte file.
+        assert!(dir_arch.file_bounded("b.txt", 1000).is_err());
+
+        // 3. Zip cumulative limit stacks across entries.
+        let zip_path = dir.join("multi.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("a.txt", opts).unwrap();
+            zw.write_all(&vec![b'a'; 600]).unwrap();
+            zw.start_file("b.txt", opts).unwrap();
+            zw.write_all(&vec![b'b'; 600]).unwrap();
+            zw.finish().unwrap();
+        }
+        let mut zip_arch = Archive::open_with_limit(&zip_path, 1000).unwrap();
+        buf.clear();
+        zip_arch.file_bounded("a.txt", 1000).unwrap().unwrap().read_to_end(&mut buf).unwrap();
+        assert!(zip_arch.file_bounded("b.txt", 1000).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frequencies_reject_unbounded_end_zero_headway_and_excessive_expansions() {
+        let dir = std::env::temp_dir().join(format!("gtfs-freq-bounds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\nA,Test,https://example.org,UTC\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("stops.txt"), "stop_id,stop_name,stop_lat,stop_lon\nS1,One,1.0,1.0\nS2,Two,1.01,1.0\n").unwrap();
+        std::fs::write(dir.join("routes.txt"), "route_id,agency_id,route_short_name,route_type\nR1,A,1,3\n").unwrap();
+        std::fs::write(dir.join("trips.txt"), "route_id,service_id,trip_id\nR1,SVC,T1\n").unwrap();
+        std::fs::write(
+            dir.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,1,1,20261101,20261110\n",
+        )
+        .unwrap();
+        let opts = Options {
+            first: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+            exclude: HashSet::new(),
+        };
+
+        // 1. end_time > 48:00:00
+        std::fs::write(
+            dir.join("frequencies.txt"),
+            "trip_id,start_time,end_time,headway_secs\nT1,06:00:00,49:00:00,1800\n",
+        )
+        .unwrap();
+        assert!(load(&dir, "freq", &opts).is_err());
+
+        // 2. headway_secs = 0
+        std::fs::write(
+            dir.join("frequencies.txt"),
+            "trip_id,start_time,end_time,headway_secs\nT1,06:00:00,07:00:00,0\n",
+        )
+        .unwrap();
+        assert!(load(&dir, "freq", &opts).is_err());
+
+        // 3. Per-trip expansion > MAX_FREQ_DEPARTURES_PER_TRIP (00:00..02:00 at 1s = 7200 > 4096)
+        std::fs::write(
+            dir.join("frequencies.txt"),
+            "trip_id,start_time,end_time,headway_secs\nT1,00:00:00,02:00:00,1\n",
+        )
+        .unwrap();
+        assert!(load(&dir, "freq", &opts).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

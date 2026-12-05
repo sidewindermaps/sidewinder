@@ -380,8 +380,15 @@ fn atomic_write_options(path: &Path, bytes: &[u8], mode: u32, preserve: bool, ad
             let gid = metadata.gid();
             // SAFETY: `file` is a valid open descriptor owned by this function,
             // and `uid`/`gid` are valid ids (`uid_t::MAX` leaves uid unchanged).
+            // Unprivileged callers (e.g. non-root CLI commands in /tmp or another
+            // user's group) may get EPERM when matching group ownership; ignore
+            // EPERM when non-root while still failing for real errors or root.
             if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
+                let err = std::io::Error::last_os_error();
+                let is_root = unsafe { libc::geteuid() } == 0;
+                if is_root || err.raw_os_error() != Some(libc::EPERM) {
+                    return Err(err.into());
+                }
             }
         }
         file.set_permissions(fs::Permissions::from_mode(if preserve {
@@ -726,5 +733,27 @@ mod tests {
         Store::defaults().write(&t.store()).unwrap();
         assert!(registry.reload().unwrap());
         assert!(!registry.reload().unwrap());
+    }
+
+    #[test]
+    fn non_root_store_writes_succeed_directly_in_temp_dir() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let store = dir.join(format!("sidewinder-clients-nonroot-{pid}.json"));
+        let last_good = dir.join("clients.last-good.json");
+        let plans = dir.join("plans.json");
+        let s = Store::defaults();
+        s.write(&store).unwrap();
+        assert!(store.exists());
+        let _ = fs::remove_file(&store);
+        // Use a dedicated subdirectory too in case concurrent tests write plans/last-good.
+        let t = Temp::new();
+        let nested_store = t.store();
+        s.write(&nested_store).unwrap();
+        s.write_last_good(&nested_store).unwrap();
+        s.write_plans(&nested_store).unwrap();
+        assert!(nested_store.exists());
+        assert!(t.0.join(last_good.file_name().unwrap()).exists());
+        assert!(t.0.join(plans.file_name().unwrap()).exists());
     }
 }

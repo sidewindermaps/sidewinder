@@ -387,6 +387,19 @@ async fn browser_keys_cors_preflight_origin_enforcement_and_quota_isolation() {
     assert_eq!(health_bare_opt.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(health_bare_opt.headers()[header::ALLOW], "GET");
 
+    let health_post = r.clone().oneshot(Request::post("/v1/health").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(health_post.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        health_post
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("GET"))
+    );
+    let health_post_json: Value = serde_json::from_slice(&to_bytes(health_post.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(health_post_json["code"], "method_not_allowed");
+    assert!(!health_post_json["message"].as_str().unwrap().is_empty());
+
     let (a, b) = ([-90.259, 38.6076], [-90.25, 38.6076]);
     let route_body = json!({"waypoints": [a, b]}).to_string();
     for origin in [None, Some("https://app.example.com")] {

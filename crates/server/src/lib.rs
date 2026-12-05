@@ -664,22 +664,25 @@ pub fn router(app: Arc<App>) -> Router {
         app: app.clone(),
         endpoints: Arc::new(by_path),
     };
+    let method_not_allowed = || async {
+        answer(Err(Problem::new(
+            405,
+            "method_not_allowed",
+            "Couldn't read that request: method not allowed for this endpoint.",
+        )))
+    };
     // Every route is added before the 405 fallback; `require_key` enforces
     // auth and per-endpoint allowed methods first (with an accurate `Allow`
-    // header), leaving this fallback only as a safety net.
+    // header), leaving `keyed`'s fallback wrapped as a safety net while the
+    // outer fallback covers `/v1/health` with JSON + `Allow`.
     let keyed = keyed
-        .method_not_allowed_fallback(|| async {
-            answer(Err(Problem::new(
-                405,
-                "method_not_allowed",
-                "Couldn't read that request: method not allowed for this endpoint.",
-            )))
-        })
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(keyed_state, admission::require_key));
     Router::new()
         .merge(keyed)
         .route(paths::HEALTH, get(health::health_handler).options(origins::health_preflight))
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(|| async { answer(Err(Problem::new(404, "not_found", "There's no such endpoint."))) })
         .with_state(app)
 }

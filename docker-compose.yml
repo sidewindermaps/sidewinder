@@ -25,6 +25,8 @@ services:
     ports:
       - "8780:8780"
     volumes:
+      # Mounted read-only by default. Remove `:ro` (or mount a separate writable volume)
+      # when enabling `--usage-dir` or `--customize`.
       - sidewinder-data:/data:ro
     environment:
       # Pass SIDEWINDER_API_KEYS from your shell or mount --clients /data/clients.json

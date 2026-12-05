@@ -52,7 +52,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
         "401":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
 
   /v1/route:
     post:
@@ -72,17 +74,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/RouteResponse"
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
         "401":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
         "503":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/snap:
     post:
@@ -102,9 +110,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/SnapResponse"
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/loop:
     post:
@@ -122,11 +144,25 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RouteResponse"
+                $ref: "#/components/schemas/LoopResponse"
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/sketch:
     post:
@@ -147,6 +183,7 @@ paths:
                 allOf:
                   - $ref: "#/components/schemas/RouteResponse"
                   - type: object
+                    required: [sketch]
                     properties:
                       sketch:
                         type: object
@@ -155,14 +192,28 @@ paths:
                           meanOffset: { type: number, description: Distance-weighted mean offset in metres }
                           maxOffset: { type: number, description: Maximum sampled offset in metres }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/annotate:
     post:
       tags: [Routing]
-      summary: Annotate an existing polyline with road classes, bike infra, and crossings
+      summary: Annotate an existing polyline with bike infra, crossings, and unmatched spans
       requestBody:
         required: true
         content:
@@ -176,18 +227,39 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [matched, classes, infra, crossings, attribution, meta]
+                required: [matched, infra, crossings, unmatched, profile, attribution, meta]
                 properties:
                   matched: { type: number, minimum: 0, maximum: 1 }
-                  classes: { type: array, items: { type: array } }
                   infra: { type: array, items: { type: array } }
                   crossings: { type: array, items: { $ref: "#/components/schemas/Crossing" } }
+                  unmatched:
+                    type: array
+                    items:
+                      type: array
+                      minItems: 2
+                      maxItems: 2
+                      items: { type: integer }
+                  profile: { $ref: "#/components/schemas/ProfileEcho" }
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/detours:
     post:
@@ -206,18 +278,15 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [base, stops, profile, attribution, meta]
+                required: [distance, duration, stops, profile, attribution, meta]
                 properties:
-                  base:
-                    type: object
-                    required: [distance, duration]
-                    properties:
-                      distance: { type: number }
-                      duration: { type: number }
+                  distance: { type: number }
+                  duration: { type: number }
                   stops:
                     type: array
                     items:
                       type: ["object", "null"]
+                      required: [extraDistance, extraDuration]
                       properties:
                         extraDistance: { type: number }
                         extraDuration: { type: number }
@@ -226,9 +295,23 @@ paths:
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/matrix:
     post:
@@ -253,6 +336,7 @@ paths:
                     type: array
                     items:
                       type: ["object", "null"]
+                      required: [duration, distance]
                       properties:
                         duration: { type: number }
                         distance: { type: number }
@@ -260,9 +344,23 @@ paths:
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/isochrone:
     post:
@@ -296,9 +394,23 @@ paths:
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/profiles/prepare:
     post:
@@ -317,14 +429,29 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, estimate]
+                required: [id, estimate, meta]
                 properties:
                   id: { type: string }
                   estimate:
                     type: string
                     enum: [own, preparing, shared, none]
+                  meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/transit:
     post:
@@ -344,9 +471,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/TransitResponse"
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/transit/board:
     get:
@@ -402,11 +543,21 @@ paths:
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/transit/sources:
     get:
@@ -445,6 +596,14 @@ paths:
                               notice: { type: string }
                               url: { type: string }
                   meta: { $ref: "#/components/schemas/Meta" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   /v1/transit/last-departure:
     post:
@@ -481,9 +640,23 @@ paths:
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /v1/journey:
     post:
@@ -507,15 +680,30 @@ paths:
                   options: { type: array, items: { $ref: "#/components/schemas/TransitOption" } }
                   profiles:
                     type: object
+                    required: [walk, bike]
                     properties:
                       walk: { $ref: "#/components/schemas/ProfileEcho" }
                       bike: { $ref: "#/components/schemas/ProfileEcho" }
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/Problem"
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
 components:
   securitySchemes:
@@ -525,8 +713,49 @@ components:
       description: Static key from `SIDEWINDER_API_KEYS` or hashed key from `clients.json`.
 
   responses:
-    Problem:
-      description: Structured error response
+    BadRequest:
+      description: Invalid request syntax, unknown field, or out-of-range parameter
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Unauthorized:
+      description: Missing, invalid, or duplicate API key
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Forbidden:
+      description: Key lacks required plan capability or request origin is not allowed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    MethodNotAllowed:
+      description: HTTP method not allowed for this endpoint
+      headers:
+        Allow:
+          description: Allowed HTTP method(s) for this endpoint
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    RequestTimeout:
+      description: Request upload timed out or search was cancelled on disconnect
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    PayloadTooLarge:
+      description: Request body exceeds the 1 MB limit
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    UnprocessableEntity:
+      description: Coordinates unroutable, off loaded maps, or search budget exhausted
       content:
         application/json:
           schema:
@@ -542,12 +771,26 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Problem"
+    ServiceUnavailable:
+      description: Server admission queue is full
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Problem"
 
   schemas:
     LngLat:
       type: array
       minItems: 2
       maxItems: 3
+      items:
+        type: number
+      example: [-90.2432, 38.6036]
+
+    LngLat2:
+      type: array
+      minItems: 2
+      maxItems: 2
       items:
         type: number
       example: [-90.2432, 38.6036]
@@ -568,6 +811,7 @@ components:
             - not_found
             - method_not_allowed
             - timeout
+            - cancelled
             - too_large
             - off_map
             - not_near
@@ -593,7 +837,7 @@ components:
         mode:
           type: string
           enum: [bike, walk, car]
-          default: bike
+          description: Travel mode. Defaults to `walk` on `/v1/transit` and `bike` on all other street endpoints; `car` is only accepted on `/v1/route` and `/v1/snap`.
         profile:
           type: string
           description: Built-in profile for the mode (e.g. `safer`, `direct`, `explore`, `scofflaw`, `chill`, `fastest`, `no-highways`, `fewer-turns`, or `blank`).
@@ -645,14 +889,21 @@ components:
       additionalProperties: false
       properties:
         filter: { $ref: "#/components/schemas/PlaceFilter" }
-        exclude: { type: array, items: { type: string } }
-        only: { type: array, minItems: 1, maxItems: 100, items: { type: string } }
-        max: { type: integer, minimum: 1, maximum: 5 }
-        within: { type: number, minimum: 10, maximum: 250 }
-        corridor: { type: number, minimum: 50, maximum: 2000 }
-        maxExtraDuration: { type: number, minimum: 0, maximum: 3600 }
-        maxExtraShare: { type: number, minimum: 0, maximum: 1 }
-        busyGuard: { type: boolean, default: true }
+        exclude:
+          type: array
+          maxItems: 500
+          items: { type: string, minLength: 1, maxLength: 128 }
+        only:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { type: string, minLength: 1, maxLength: 128 }
+        max: { type: integer, minimum: 1, maximum: 5, default: 3 }
+        within: { type: number, minimum: 10, maximum: 200, default: 40 }
+        corridor: { type: number, minimum: 50, maximum: 1000, description: "Search corridor in metres (default `400` on bike, `200` on foot; routes only)" }
+        maxExtraDuration: { type: number, minimum: 0, maximum: 1800, default: 300, description: "Maximum extra seconds (routes only)" }
+        maxExtraShare: { type: number, minimum: 0, maximum: 1, default: 0.15, description: "Maximum extra time as a fraction of the base route (routes only)" }
+        busyGuard: { type: boolean, description: "Defaults to `true` on bike and `false` on foot" }
 
     Waypoint:
       oneOf:
@@ -663,7 +914,7 @@ components:
           properties:
             point: { $ref: "#/components/schemas/LngLat" }
             pass: { type: boolean, default: false }
-            within: { type: number, minimum: 10, maximum: 500 }
+            within: { type: number, minimum: 10, maximum: 200, default: 40 }
             maxExtraDuration: { type: number, minimum: 0, maximum: 3600 }
             id: { type: string, maxLength: 64 }
             place: { type: string, minLength: 1, maxLength: 128 }
@@ -700,19 +951,17 @@ components:
         - type: object
           required: [point, maxDistance]
           properties:
-            point: { $ref: "#/components/schemas/LngLat" }
+            point: { $ref: "#/components/schemas/LngLat2" }
             maxDistance: { type: number, exclusiveMinimum: 0, maximum: 50 }
             kind: { type: string, enum: [any, street, path] }
-            sides: { type: boolean }
 
     SnapResponse:
       type: object
-      required: [point, distance, street, roadClass, attribution, meta]
+      required: [point, distance, profile, attribution, meta]
       properties:
-        point: { $ref: "#/components/schemas/LngLat" }
+        point: { $ref: "#/components/schemas/LngLat2" }
         distance: { type: number }
-        street: { type: string }
-        roadClass: { type: string }
+        profile: { $ref: "#/components/schemas/ProfileEcho" }
         attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
         meta: { $ref: "#/components/schemas/Meta" }
 
@@ -723,13 +972,43 @@ components:
           required: [from]
           properties:
             from: { $ref: "#/components/schemas/LngLat" }
-            distance: { type: number, description: Target loop distance in metres (mutually exclusive with `duration`) }
-            duration: { type: number, description: Target loop duration in seconds (mutually exclusive with `distance`) }
+            distance:
+              type: number
+              minimum: 500
+              maximum: 100000
+              description: Target loop distance in metres (mutually exclusive with `duration`; bike `1000..=100000`, walk `500..=30000`)
+            duration:
+              type: number
+              minimum: 300
+              maximum: 21600
+              description: Target loop duration in seconds (mutually exclusive with `distance`; bike `300..=21600`, walk `360..=21600`)
             seed: { type: integer, default: 0 }
             sides: { type: boolean }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
             passPlaces: { $ref: "#/components/schemas/PassPlaces" }
             cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
+
+    LoopResponse:
+      allOf:
+        - $ref: "#/components/schemas/RouteResponse"
+        - type: object
+          required: [loop]
+          properties:
+            loop:
+              type: object
+              required: [target, seed]
+              properties:
+                target:
+                  oneOf:
+                    - type: object
+                      required: [distance]
+                      properties:
+                        distance: { type: number }
+                    - type: object
+                      required: [duration]
+                      properties:
+                        duration: { type: number }
+                seed: { type: integer }
 
     SketchRequest:
       allOf:
@@ -757,7 +1036,7 @@ components:
               minItems: 2
               maxItems: 10000
               items: { $ref: "#/components/schemas/LngLat" }
-            sides: { type: boolean }
+            rampCrossings: { type: boolean, default: false }
 
     DetoursRequest:
       allOf:
@@ -769,9 +1048,14 @@ components:
             to: { $ref: "#/components/schemas/LngLat" }
             stops:
               type: array
-              minItems: 1
-              maxItems: 64
+              maxItems: 200
               items: { $ref: "#/components/schemas/LngLat" }
+            maxExtraDuration:
+              type: number
+              minimum: 0
+              maximum: 1800
+              default: 360
+              description: Exclude stops that add more than this many seconds (values above `1800` are clamped to `1800`)
             sides: { type: boolean }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
 
@@ -787,7 +1071,12 @@ components:
               minItems: 1
               maxItems: 200
               items: { $ref: "#/components/schemas/LngLat" }
-            maxDuration: { type: number, minimum: 1, maximum: 3600, default: 1800 }
+            maxDuration:
+              type: number
+              minimum: 0
+              maximum: 3600
+              default: 1800
+              description: Maximum travel time in seconds (values above `3600` are clamped to `3600`)
             sides: { type: boolean }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
 
@@ -813,6 +1102,10 @@ components:
         - type: object
           required: [from, to]
           properties:
+            mode:
+              type: string
+              enum: [walk, bike]
+              default: walk
             from: { $ref: "#/components/schemas/LngLat" }
             to: { $ref: "#/components/schemas/LngLat" }
             departAt: { type: string, format: date-time }
@@ -834,9 +1127,14 @@ components:
         to: { $ref: "#/components/schemas/LngLat" }
         modes:
           type: array
-          minItems: 1
-          maxItems: 2
-          items: { type: string, enum: [share, transit] }
+          description: Accepted combinations are `["share"]`, `["transit", "share"]`, or `["share", "transit"]`.
+          enum:
+            - [share]
+            - [transit, share]
+            - [share, transit]
+          items:
+            type: string
+            enum: [share, transit]
         walk:
           type: object
           properties:
@@ -855,8 +1153,8 @@ components:
             stepFree: { type: boolean }
         departAt: { type: string, format: date-time }
         arriveBy: { type: string, format: date-time }
-        speed: { type: number }
-        bikeSpeed: { type: number }
+        speed: { type: number, exclusiveMinimum: 0 }
+        bikeSpeed: { type: number, exclusiveMinimum: 0 }
         shareBike: { type: string, enum: [classic, electric], default: classic }
         take: { type: array, items: { type: string, enum: [train, bus] } }
         docks:
@@ -941,7 +1239,7 @@ components:
 
     Meta:
       type: object
-      required: [engine, version, maps]
+      required: [engine, version]
       properties:
         engine: { type: string, const: sidewinder }
         version: { type: string, example: "2.1.0" }
@@ -958,6 +1256,8 @@ components:
               builtAt: { type: string, format: date-time }
               osmAsOf: { type: ["string", "null"], format: date-time }
         places: { type: array, items: { type: object } }
+        transit: { type: object }
+        share: { type: object }
 
     RouteResponse:
       type: object

@@ -13,6 +13,14 @@ fn retain_faster(paths: &mut HashMap<u32, TransitSharePath>, walking: &[(u32, u3
     }
 }
 
+pub(crate) fn merge_attribution(credits: &mut Vec<Value>, extra: &[Value]) {
+    for c in extra {
+        if !credits.iter().any(|old| old["source"] == c["source"]) {
+            credits.push(c.clone());
+        }
+    }
+}
+
 pub(crate) struct TransitShareEnds {
     pub(crate) settled: usize,
     there: HashMap<u32, TransitSharePath>,
@@ -55,10 +63,8 @@ impl TransitShareEnds {
         } else {
             &*sidewinder_core::credit::MAP
         };
-        for c in base.as_array().unwrap() {
-            if !credits.iter().any(|old| old["source"] == c["source"]) {
-                credits.push(c.clone());
-            }
+        if let Some(extra) = base.as_array() {
+            merge_attribution(credits, extra);
         }
         engine["share"] = json!({"systems":self.systems,"pickups":self.pickups,"dropoffs":self.dropoffs,"treesMs":ms,"legsMs":engine["transit"]["legsMs"]});
     }
