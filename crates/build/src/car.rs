@@ -1,4 +1,13 @@
-//! Car access and stored driving facts; routing does not read these yet.
+// Car access, highway default speeds, rough-surface caps and barriers include
+// rules ported from:
+// - GraphHopper 11.1 (https://github.com/graphhopper/graphhopper/tree/11.1),
+//   Copyright 2012 - 2024 GraphHopper GmbH, Apache License, Version 2.0.
+// - Project OSRM `profiles/car.lua` (https://github.com/Project-OSRM/osrm-backend),
+//   Copyright (c) 2017, Project OSRM contributors, BSD 2-Clause License.
+// Modified for Sidewinder: Rust graph/types, ends-only access handling and local fixes.
+// See NOTICE, LICENSES/Apache-2.0.txt and LICENSES/BSD-2-Clause.txt; this is not an unchanged upstream file.
+
+//! Car access, speeds, barriers and stored driving facts.
 use crate::tags::{self, Tags};
 use sidewinder_core::car::{CAR_ENDS_BWD, CAR_ENDS_FWD, CAR_ENDS_ONLY, CAR_FERRY, CAR_SIGNED, CAR_TOLL, CarWay};
 

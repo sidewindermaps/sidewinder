@@ -391,7 +391,7 @@ fn long_journey_cannot_be_claimed_as_last() {
     let z = chrono_tz::UTC;
     let duration = plan::HORIZON_S as u32 + 1;
     // Every ride on the route takes longer than the limit: no journey within
-    // it connects the ends, which the bounds prove without a search (#199).
+    // it connects the ends, which the bounds prove without a search.
     for rows in [vec![(0, 23 * 3600)], vec![(0, 23 * 3600), (1, 30 * 60)]] {
         let mut t = fixture(d, z, &rows);
         t.profiles = vec![0, 0, duration, duration];

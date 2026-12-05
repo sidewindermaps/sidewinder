@@ -13,12 +13,14 @@ Apache License, Version 2.0: LICENSES/Apache-2.0.txt.
   Copyright 2012 - 2024 GraphHopper GmbH
   (from GraphHopper 11.1's NOTICE.md)
 
-GraphHopper's bike and foot access, speed and priority rules, its profile,
+GraphHopper's bike, foot and car access, speed and priority rules, its profile,
 elevation and ferry rules, and its turn-instruction rules and sign constants
 were ported to Rust, and then changed, in:
   crates/build/src/tags.rs        (BikeCommonAccessParser, BikeCommonPriorityParser,
                                    BikeCommonAverageSpeedParser, BikePriorityParser,
                                    FootAccessParser, FootPriorityParser)
+  crates/build/src/car.rs         (car ferry access, highway default speeds,
+                                   rough-surface speed caps)
   crates/build/src/osm.rs         (node tags, crossings, barriers and route networks:
                                    WaySegmentParser, OSMCrossingParser)
   crates/core/src/cost.rs         (the profiles' weighting, elevation, FerrySpeedCalculator)
@@ -34,6 +36,20 @@ into the binary (crates/build/src/countries.rs). crates/build/borders/README.md
 has its provenance.
 
 
+Project OSRM (osrm-backend)
+https://github.com/Project-OSRM/osrm-backend
+BSD 2-Clause License: LICENSES/BSD-2-Clause.txt.
+
+  Copyright (c) 2017, Project OSRM contributors
+
+Rules from OSRM's `profiles/car.lua` were ported to Rust and adapted in:
+  crates/build/src/car.rs         (restricted ends-only access list, living-street
+                                   and service speeds, car barrier passability)
+  crates/core/src/car.rs          (turn duration sigmoid and oncoming traffic wait:
+                                   `osrm_turn`)
+They are modified ports, not unchanged upstream files.
+
+
 OpenStreetMap
 Map data © OpenStreetMap contributors, under the Open Database Licence (ODbL) 1.0.
 https://www.openstreetmap.org/copyright
@@ -46,32 +62,6 @@ builds from an extract: a map file is a database derived from OpenStreetMap,
 and so is what's built beside it. Whoever publishes one, or answers from one in
 public, owes OpenStreetMap's credit (the API's answers carry it in
 `attribution`) and the ODbL's terms for derived databases.
-
-
-OpenStreetMap wiki: default speed limits
-© OpenStreetMap wiki contributors, under Creative Commons
-Attribution-ShareAlike 2.0.
-https://wiki.openstreetmap.org/wiki/Default_speed_limits
-https://creativecommons.org/licenses/by-sa/2.0/
-
-crates/build/speeds/default_speeds.tsv is a selection of that page's table
-(revision 2951812, 2026-02-04), as compiled by osm-legal-default-speeds
-(https://github.com/westnordost/osm-legal-default-speeds; its code, BSD-3-Clause,
-isn't used, only its compiled table). The selection keeps each country's and
-subdivision's plain speeds and leaves out per-vehicle and conditional limits.
-The table stays under CC BY-SA 2.0, apart from the code around it, and is
-compiled into the binary (crates/build/src/tags.rs): a copy of the binary
-carries the table, and with it this credit and the licence's address.
-crates/build/speeds/README.md has the details and how to make it again.
-
-
-Metro St. Louis (Bi-State Development Agency)
-tests/fixtures/transit/stl-tower-grove is a cut of Metro's published GTFS
-feed, around Tower Grove Park, for tests. Metro's terms for its data
-(https://www.metrostlouis.org/developer-resources/) grant revocable rights to
-use, reproduce and redistribute it, keep Metro's title to it, provide it as
-is, and don't allow Metro's marks to be used with it without approval.
-tests/fixtures/transit/quirks is synthetic.
 
 
 Copernicus DEM

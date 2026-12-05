@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Synthetic streets for dated access tests. No OSM data. -->
-<osm version="0.6" generator="byway-test">
+<osm version="0.6" generator="sidewinder-test">
   <node id="1" lat="0" lon="0" version="1"/>
   <node id="2" lat="0" lon="0.001" version="1"/>
   <node id="3" lat="0" lon="0.002" version="1"/>

@@ -9,11 +9,10 @@
 //! Two sets of rules live here:
 //! - GraphHopper's bike profile (access, oneways, priority, speed), ported
 //!   from its 11.1 source (BikeCommonAccessParser, BikeCommonPriorityParser,
-//!   BikeCommonAverageSpeedParser), so the first comparison with a client's
-//!   GraphHopper routes is like for like. Its quirks are kept on purpose: a
+//!   BikeCommonAverageSpeedParser). Its quirks are kept on purpose: a
 //!   street with no posted speed has no speed (not 0, not 50).
-//! - The facts a client shows a rider: how busy a street is
-//!   and what bike infrastructure it has.
+//! - Street classification facts: how busy a street is (`traffic_level`) and
+//!   what bike infrastructure it has (`bike_infra_directions`).
 //!
 //! `way_info` gathers both into what the graph keeps per way.
 
@@ -39,7 +38,7 @@ pub trait Tags {
     fn drives_on_left(&self) -> bool {
         false
     }
-    /// How an undirected lone track on a one-way street carries bikes (#48).
+    /// How an undirected lone track on a one-way street carries bikes.
     fn one_way_tracks(&self) -> TrackHabit {
         TrackHabit::BySide
     }
@@ -109,7 +108,7 @@ pub fn parse_speed(v: &str, highway: &str) -> Option<f32> {
 /// The posted speed one way along the way (GraphHopper's parseMaxSpeed), and
 /// a national default named by its code (`DE:urban`, `GB:nsl_single`) in
 /// `maxspeed`, or, where that says nothing, in `maxspeed:type`,
-/// `source:maxspeed` or `zone:maxspeed` (#26). Posted numeric limits take
+/// `source:maxspeed` or `zone:maxspeed`. Posted numeric limits take
 /// precedence over named defaults. A way with no speed at all stays unknown.
 pub fn maxspeed(w: &(impl Tags + ?Sized), backward: bool) -> Option<f32> {
     let hw = w.tag("highway").unwrap_or("");
@@ -123,23 +122,274 @@ pub fn maxspeed(w: &(impl Tags + ?Sized), backward: bool) -> Option<f32> {
         .or_else(|| ["maxspeed:type", "source:maxspeed", "zone:maxspeed"].iter().find_map(|k| named(k)))
 }
 
-/// National default speeds, by country or subdivision and road type: the OSM
-/// wiki's "Default speed limits" (speeds/README.md).
-static DEFAULT_SPEEDS: std::sync::LazyLock<std::collections::HashMap<(&'static str, &'static str), &'static str>> = std::sync::LazyLock::new(|| {
-    include_str!("../speeds/default_speeds.tsv")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .filter_map(|l| {
-            let mut f = l.split('\t');
-            Some(((f.next()?, f.next()?), f.next()?))
-        })
-        .collect()
-});
+/// Basic statutory national/regional road default speed limits used to resolve
+/// named OSM speed codes (`DE:urban`, `GB:nsl_single`, `US:rural`, etc.).
+#[derive(Clone, Copy)]
+struct StatutorySpeeds {
+    code: &'static str,
+    mph: bool,
+    urban: Option<&'static str>,
+    rural: Option<&'static str>,
+    dual: Option<&'static str>,
+    motorroad: Option<&'static str>,
+    motorway: Option<&'static str>,
+    living_street: Option<&'static str>,
+    pedestrian: Option<&'static str>,
+    bicycle_road: Option<&'static str>,
+    school: Option<&'static str>,
+}
+
+impl StatutorySpeeds {
+    const fn kmh(
+        code: &'static str,
+        urban: Option<&'static str>,
+        rural: Option<&'static str>,
+        dual: Option<&'static str>,
+        motorroad: Option<&'static str>,
+        motorway: Option<&'static str>,
+    ) -> Self {
+        Self {
+            code,
+            mph: false,
+            urban,
+            rural,
+            dual,
+            motorroad,
+            motorway,
+            living_street: None,
+            pedestrian: None,
+            bicycle_road: None,
+            school: None,
+        }
+    }
+
+    const fn mph(
+        code: &'static str,
+        urban: Option<&'static str>,
+        rural: Option<&'static str>,
+        dual: Option<&'static str>,
+        motorway: Option<&'static str>,
+    ) -> Self {
+        Self {
+            code,
+            mph: true,
+            urban,
+            rural,
+            dual,
+            motorroad: None,
+            motorway,
+            living_street: None,
+            pedestrian: None,
+            bicycle_road: None,
+            school: None,
+        }
+    }
+
+    const fn with_streets(
+        mut self,
+        living_street: Option<&'static str>,
+        pedestrian: Option<&'static str>,
+        bicycle_road: Option<&'static str>,
+        school: Option<&'static str>,
+    ) -> Self {
+        self.living_street = living_street;
+        self.pedestrian = pedestrian;
+        self.bicycle_road = bicycle_road;
+        self.school = school;
+        self
+    }
+
+    fn get(&self, kind: &str) -> Option<&'static str> {
+        match kind {
+            "urban" | "nsl_restricted" => self.urban,
+            "rural" | "nsl_single" => self.rural,
+            "nsl_dual" => self.dual.or(self.motorway),
+            "motorway" => self.motorway,
+            "motorroad" => self.motorroad.or(self.dual).or(self.rural),
+            "express" | "expressway" => self.motorroad.or(self.motorway),
+            "living_street" => self.living_street,
+            "pedestrian" | "pedestrian_zone" => self.pedestrian,
+            "bicycle_road" | "cyclestreet" | "cycle_street" => self.bicycle_road,
+            "school" | "school_zone" => self.school,
+            _ => None,
+        }
+    }
+}
+
+/// Compact built-in table of statutory national road speed defaults.
+/// Builders may extend or override this table at runtime via `--default-speeds`.
+const STATUTORY_SPEEDS: &[StatutorySpeeds] = &[
+    // Europe
+    StatutorySpeeds::kmh("AT", Some("50"), Some("100"), None, Some("100"), Some("130")).with_streets(Some("walk"), Some("walk"), Some("30"), None),
+    StatutorySpeeds::kmh("BE", Some("50"), Some("90"), Some("120"), Some("120"), Some("120")).with_streets(Some("20"), Some("walk"), Some("30"), None),
+    StatutorySpeeds::kmh("BE-BRU", Some("30"), Some("70"), Some("120"), Some("120"), Some("120")).with_streets(Some("20"), Some("walk"), Some("30"), None),
+    StatutorySpeeds::kmh("BE-VLG", Some("50"), Some("70"), Some("120"), Some("120"), Some("120")).with_streets(Some("20"), Some("walk"), Some("30"), None),
+    StatutorySpeeds::kmh("BE-WAL", Some("50"), Some("90"), Some("120"), Some("120"), Some("120")).with_streets(Some("20"), Some("walk"), Some("30"), None),
+    StatutorySpeeds::kmh("BG", Some("50"), Some("90"), None, Some("120"), Some("140")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("BY", Some("60"), Some("90"), None, None, Some("110")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("CH", Some("50"), Some("80"), None, Some("100"), Some("120")).with_streets(Some("20"), Some("walk"), None, None),
+    StatutorySpeeds::kmh("CZ", Some("50"), Some("90"), None, Some("110"), Some("130")).with_streets(Some("20"), Some("20"), None, None),
+    StatutorySpeeds::kmh("DE", Some("50"), Some("100"), None, Some("100"), Some("none")).with_streets(Some("walk"), Some("walk"), Some("30"), None),
+    StatutorySpeeds::kmh("DK", Some("50"), Some("80"), None, None, Some("130")).with_streets(Some("15"), None, None, None),
+    StatutorySpeeds::kmh("EE", Some("50"), Some("90"), None, None, Some("110")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("ES", Some("30"), Some("90"), None, None, Some("120")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("FI", Some("50"), Some("80"), None, None, Some("120")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("FR", Some("50"), Some("80"), Some("110"), Some("110"), Some("130")).with_streets(Some("20"), Some("walk"), None, None),
+    StatutorySpeeds::mph("GB", Some("30 mph"), Some("60 mph"), Some("70 mph"), Some("70 mph")),
+    StatutorySpeeds::kmh("GR", Some("50"), Some("90"), None, Some("110"), Some("130")),
+    StatutorySpeeds::kmh("HR", Some("50"), Some("90"), None, Some("110"), Some("130")),
+    StatutorySpeeds::kmh("HU", Some("50"), Some("90"), None, Some("110"), Some("130")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("IE", Some("50"), Some("80"), Some("100"), None, Some("120")),
+    StatutorySpeeds::kmh("IS", Some("50"), Some("90"), None, None, None),
+    StatutorySpeeds::kmh("IT", Some("50"), Some("90"), Some("110"), Some("110"), Some("130")),
+    StatutorySpeeds::kmh("LT", Some("50"), Some("90"), None, Some("120"), Some("130")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("LU", Some("50"), Some("90"), None, None, Some("130")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("LV", Some("50"), Some("90"), None, None, None).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("NL", Some("50"), Some("80"), None, Some("100"), Some("130")).with_streets(Some("15"), None, None, None),
+    StatutorySpeeds::kmh("NO", Some("50"), Some("80"), None, None, Some("110")).with_streets(Some("walk"), Some("walk"), None, None),
+    StatutorySpeeds::kmh("PL", Some("50"), Some("90"), Some("100"), Some("120"), Some("140")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("PT", Some("50"), Some("90"), None, Some("100"), Some("120")),
+    StatutorySpeeds::kmh("RO", Some("50"), Some("90"), None, Some("120"), Some("130")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("RS", Some("50"), Some("80"), None, Some("100"), Some("130")),
+    StatutorySpeeds::kmh("RU", Some("60"), Some("90"), None, None, Some("110")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("SE", Some("50"), Some("70"), None, None, Some("110")).with_streets(Some("walk"), Some("walk"), None, None),
+    StatutorySpeeds::kmh("SI", Some("50"), Some("90"), None, Some("110"), Some("130")).with_streets(Some("10"), None, None, None),
+    StatutorySpeeds::kmh("SK", Some("50"), Some("90"), None, Some("130"), Some("130")).with_streets(Some("20"), None, None, None),
+    StatutorySpeeds::kmh("TR", Some("50"), Some("90"), Some("110"), None, Some("130")),
+    StatutorySpeeds::kmh("UA", Some("50"), Some("90"), Some("110"), None, Some("130")).with_streets(Some("20"), None, None, None),
+    // Americas
+    StatutorySpeeds::kmh("AR", Some("40"), Some("110"), Some("120"), None, Some("130")).with_streets(None, None, None, Some("20")),
+    StatutorySpeeds::kmh("BR", Some("60"), Some("100"), Some("110"), None, Some("110")),
+    StatutorySpeeds::kmh("CA", Some("50"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::kmh("CA-AB", Some("50"), Some("100"), None, None, Some("110")),
+    StatutorySpeeds::kmh("CA-BC", Some("50"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::kmh("CA-ON", Some("50"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::kmh("CA-QC", Some("50"), Some("90"), None, None, Some("100")),
+    StatutorySpeeds::kmh("CL", Some("50"), Some("100"), Some("120"), None, Some("120")),
+    StatutorySpeeds::kmh("CO", Some("50"), Some("90"), Some("120"), None, Some("120")),
+    StatutorySpeeds::kmh("MX", Some("50"), Some("80"), None, None, Some("110")),
+    StatutorySpeeds::kmh("PE", Some("50"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::mph("US", Some("25 mph"), Some("55 mph"), Some("65 mph"), Some("65 mph")).with_streets(None, None, None, Some("20 mph")),
+    StatutorySpeeds::kmh("UY", Some("45"), Some("90"), None, None, Some("110")),
+    // Asia-Pacific & Middle East
+    StatutorySpeeds::kmh("AE", Some("60"), Some("100"), None, None, Some("120")),
+    StatutorySpeeds::kmh("AU", Some("50"), Some("100"), None, None, Some("110")),
+    StatutorySpeeds::kmh("AU-NT", Some("50"), Some("110"), None, None, Some("130")),
+    StatutorySpeeds::kmh("AU-WA", Some("50"), Some("110"), None, None, Some("110")),
+    StatutorySpeeds::kmh("CN", Some("50"), Some("70"), None, None, Some("120")),
+    StatutorySpeeds::kmh("HK", Some("50"), Some("50"), None, Some("70"), Some("70")),
+    StatutorySpeeds::kmh("ID", Some("50"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::kmh("IL", Some("50"), Some("80"), Some("90"), Some("90"), Some("110")),
+    StatutorySpeeds::kmh("IN", Some("50"), Some("80"), None, None, Some("120")),
+    StatutorySpeeds::kmh("JP", Some("40"), Some("60"), None, Some("100"), Some("100")),
+    StatutorySpeeds::kmh("KR", Some("50"), Some("60"), Some("80"), None, Some("100")),
+    StatutorySpeeds::kmh("MY", Some("60"), Some("90"), None, None, Some("110")),
+    StatutorySpeeds::kmh("NZ", Some("50"), Some("100"), None, None, Some("100")),
+    StatutorySpeeds::kmh("PH", Some("40"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::kmh("SA", Some("80"), Some("120"), None, None, Some("120")),
+    StatutorySpeeds::kmh("SG", Some("50"), Some("50"), None, Some("90"), Some("90")),
+    StatutorySpeeds::kmh("TH", Some("80"), Some("90"), None, None, Some("120")),
+    StatutorySpeeds::kmh("TW", Some("50"), Some("50"), None, Some("90"), Some("110")),
+    StatutorySpeeds::kmh("VN", Some("50"), Some("80"), Some("90"), None, Some("120")),
+    // Africa
+    StatutorySpeeds::kmh("EG", Some("60"), Some("90"), None, None, Some("100")),
+    StatutorySpeeds::kmh("KE", Some("50"), Some("100"), None, None, Some("110")),
+    StatutorySpeeds::kmh("MA", Some("60"), Some("100"), None, None, Some("120")),
+    StatutorySpeeds::kmh("NG", Some("50"), Some("80"), None, None, Some("100")),
+    StatutorySpeeds::kmh("ZA", Some("60"), Some("100"), None, None, Some("120")),
+];
+
+/// Countries/territories using mph where no full statutory row is listed above.
+const MPH_COUNTRIES: &[&str] = &["AS", "BS", "BZ", "GG", "GU", "IM", "JE", "LR", "MM", "PR", "VI"];
+
+fn statutory_entry(code: &str) -> Option<&'static StatutorySpeeds> {
+    STATUTORY_SPEEDS.iter().find(|entry| entry.code == code)
+}
+
+/// Optional external table of national default speeds loaded from a TSV file
+/// (`CODE\tKIND\tSPEED` per line, `#` comments ignored).
+#[derive(Clone, Debug, Default)]
+pub struct DefaultSpeeds {
+    entries: std::collections::HashMap<(String, String), String>,
+}
+
+impl DefaultSpeeds {
+    /// Parses a tab-separated default-speeds file.
+    pub fn parse_tsv(text: &str) -> anyhow::Result<Self> {
+        let mut entries = std::collections::HashMap::new();
+        for (idx, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split('\t');
+            let (Some(code), Some(kind), Some(speed)) = (fields.next(), fields.next(), fields.next()) else {
+                anyhow::bail!("default speeds line {}: expected 3 tab-separated columns (CODE\\tKIND\\tSPEED)", idx + 1);
+            };
+            let (code, kind, speed) = (code.trim(), kind.trim(), speed.trim());
+            if code.is_empty() || kind.is_empty() || speed.is_empty() {
+                anyhow::bail!("default speeds line {}: empty column", idx + 1);
+            }
+            entries.insert((code.to_ascii_uppercase(), kind.to_ascii_lowercase()), speed.to_string());
+        }
+        Ok(Self { entries })
+    }
+
+    /// Loads a tab-separated default-speeds file from disk.
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading default speeds {}: {e}", path.display()))?;
+        Self::parse_tsv(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn lookup<'a>(&'a self, code: &str, country: &str, names: &[&str]) -> Option<&'a str> {
+        [code, country]
+            .iter()
+            .find_map(|c| names.iter().find_map(|n| self.entries.get(&((*c).to_string(), (*n).to_string()))))
+            .map(String::as_str)
+    }
+
+    fn uses_mph(&self, code: &str, country: &str) -> Option<bool> {
+        self.lookup(code, country, &["urban", "other"]).map(|s| s.ends_with("mph"))
+    }
+}
+
+static HAS_DEFAULT_SPEEDS_OVERRIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DEFAULT_SPEEDS_OVERRIDE: std::sync::RwLock<Option<DefaultSpeeds>> = std::sync::RwLock::new(None);
+
+/// Loads an external default-speeds TSV file to override built-in statutory defaults
+/// for subsequent builds in this process.
+pub fn load_default_speeds(path: &std::path::Path) -> anyhow::Result<usize> {
+    let table = DefaultSpeeds::load(path)?;
+    let count = table.len();
+    *DEFAULT_SPEEDS_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = Some(table);
+    HAS_DEFAULT_SPEEDS_OVERRIDE.store(true, std::sync::atomic::Ordering::Release);
+    Ok(count)
+}
 
 /// A speed named by a country's code: `DE:urban`, `BE-VLG:rural`, `CA:ON:urban`
 /// (a province), `GB:nsl_single`, `DE:zone30`, `DE:zone:30`, `DE:30`. None for
-/// a code the table doesn't have. ES:urban uses the way's layout (#61).
+/// a code not present in the statutory defaults (or custom override). `ES:urban`
+/// uses the way's layout.
 pub fn default_speed(v: &str, w: &(impl Tags + ?Sized), backward: bool) -> Option<f32> {
+    if HAS_DEFAULT_SPEEDS_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
+        let guard = DEFAULT_SPEEDS_OVERRIDE.read().unwrap_or_else(|e| e.into_inner());
+        default_speed_with(v, w, backward, guard.as_ref())
+    } else {
+        default_speed_with(v, w, backward, None)
+    }
+}
+
+/// As [`default_speed`], checking an explicit custom `DefaultSpeeds` table before
+/// falling back to the built-in statutory defaults.
+pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, custom: Option<&DefaultSpeeds>) -> Option<f32> {
     let highway = w.tag("highway").unwrap_or("");
     let v = v.split(';').next().unwrap_or("").trim();
     let parts: Vec<&str> = v.split(':').map(str::trim).collect();
@@ -154,38 +404,49 @@ pub fn default_speed(v: &str, w: &(impl Tags + ?Sized), backward: bool) -> Optio
     if code.chars().take(2).filter(char::is_ascii_alphabetic).count() < 2 {
         return None;
     }
-    let country = code.split('-').next().unwrap_or(&code).to_string();
-    if code == "ES" && kind == "urban" {
+    let country = code.split('-').next().unwrap_or(&code);
+    if code == "ES" && kind == "urban" && custom.and_then(|t| t.lookup(&code, country, &["urban"])).is_none() {
         return Some(spanish_urban_speed(w, backward));
     }
     // A zone's or a code's own number, in the country's units: DE:zone30 is
     // 30 km/h, GB:zone20 20 mph.
     let digits = kind.strip_prefix("zone").unwrap_or(&kind);
     if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-        let mph = [code.as_str(), country.as_str()]
-            .iter()
-            .find_map(|c| ["urban", "other"].iter().find_map(|n| DEFAULT_SPEEDS.get(&(*c, *n))))
-            .is_some_and(|s| s.ends_with("mph"));
+        let mph = custom.and_then(|t| t.uses_mph(&code, country)).unwrap_or_else(|| {
+            statutory_entry(&code)
+                .or_else(|| statutory_entry(country))
+                .map(|e| e.mph)
+                .unwrap_or_else(|| MPH_COUNTRIES.contains(&country))
+        });
         return parse_speed(&if mph { format!("{digits} mph") } else { digits.to_string() }, highway);
     }
-    let names: &[&str] = match kind.as_str() {
-        "urban" => &["urban"],
-        "rural" | "nsl_single" => &["rural", "other"],
-        "nsl_dual" => &["dual carriageway", "rural dual carriageway"],
-        "nsl_restricted" => &["United Kingdom: restricted road", "urban"],
-        "motorway" => &["motorway", "rural motorway"],
-        "motorroad" => &["motorroad", "rural motorroad"],
-        "express" | "expressway" => &["expressway", "rural expressway", "motorway", "rural motorway"],
-        "living_street" => &["living street"],
-        "pedestrian" | "pedestrian_zone" => &["pedestrian zone"],
-        "bicycle_road" | "cyclestreet" | "cycle_street" => &["cycle street"],
-        "school" | "school_zone" => &["school zone"],
-        "walk" => return Some(6.0),
-        _ => return None,
-    };
-    [code.as_str(), country.as_str()]
+    if kind == "walk" {
+        return Some(6.0);
+    }
+    if let Some(table) = custom {
+        let names: &[&str] = match kind.as_str() {
+            "urban" => &["urban"],
+            "rural" | "nsl_single" => &["rural", "nsl_single", "other"],
+            "nsl_dual" => &["nsl_dual", "dual carriageway", "rural dual carriageway"],
+            "nsl_restricted" => &["nsl_restricted", "restricted road", "urban"],
+            "motorway" => &["motorway", "rural motorway"],
+            "motorroad" => &["motorroad", "rural motorroad"],
+            "express" | "expressway" => &["express", "expressway", "rural expressway", "motorway", "rural motorway"],
+            "living_street" => &["living_street", "living street"],
+            "pedestrian" | "pedestrian_zone" => &["pedestrian", "pedestrian_zone", "pedestrian zone"],
+            "bicycle_road" | "cyclestreet" | "cycle_street" => &["bicycle_road", "cyclestreet", "cycle_street", "cycle street"],
+            "school" | "school_zone" => &["school", "school_zone", "school zone"],
+            _ => &[],
+        };
+        if !names.is_empty()
+            && let Some(speed) = table.lookup(&code, country, names)
+        {
+            return parse_speed(speed, highway);
+        }
+    }
+    [code.as_str(), country]
         .iter()
-        .find_map(|c| names.iter().find_map(|n| DEFAULT_SPEEDS.get(&(*c, *n))))
+        .find_map(|c| statutory_entry(c).and_then(|entry| entry.get(&kind)))
         .and_then(|s| parse_speed(s, highway))
 }
 
@@ -220,7 +481,7 @@ pub fn lanes(w: &(impl Tags + ?Sized)) -> Option<u8> {
 
 /// The lanes for a street's traffic level, which counts them as on a two-way
 /// street: every lane of a one-way carries the rider's direction, so two lanes
-/// one way count as four, as Furth's tables read lanes per direction (#73).
+/// one way count as four, as Furth's tables read lanes per direction.
 /// A divided road's carriageways are one-ways too, and count the same way.
 pub fn traffic_lanes(w: &(impl Tags + ?Sized)) -> Option<u8> {
     let n = lanes(w)?;
@@ -280,8 +541,8 @@ pub fn bike_way_access(w: &(impl Tags + ?Sized)) -> bool {
         return true;
     }
     // A cycleway is for bikes, unless its general access closes it and
-    // nothing opens it to bikes (`access=private`, no `bicycle=yes`): the
-    // cycling-tags guide's rule, where GraphHopper lets any cycleway through.
+    // nothing opens it to bikes (`access=private`, no `bicycle=yes`), whereas
+    // GraphHopper lets any cycleway through.
     if hw == "cycleway" {
         return first_value(w, &["bicycle"]).is_some_and(|v| INTENDED.contains(&v))
             || !first_value(w, &["access"]).is_some_and(|v| BIKE_RESTRICTED.contains(&v));
@@ -421,7 +682,7 @@ pub fn foot_access(w: &(impl Tags + ?Sized)) -> Option<(bool, bool)> {
         .and_then(permission)
         .unwrap_or_else(|| sidewalks(w).contains(&Sidewalk::OnRoad) || (FOOT_HIGHWAYS.contains(&hw) && !is(w, "motorroad", "yes")));
     // GraphHopper reads a way's own oneway on foot only on steps. Sidewinder reads
-    // it on footways too (#35): there the traffic is walkers, as at a border's
+    // it on footways too: there the traffic is walkers, as at a border's
     // inspection lanes. Not on paths (often a mountain bike's direction) or
     // pedestrian streets (their delivery traffic's).
     let walkers_oneway = matches!(hw, "steps" | "footway") && has(w, "oneway", ONEWAYS) && !is(w, "oneway:foot", "no");
@@ -706,7 +967,7 @@ fn surface_speed(s: &str) -> Option<f32> {
         // Chipseal is a sealed aggregate pavement; unhewn cobbles are uncut
         // stones, kept at the ordinary (not flattened) cobblestone ceiling.
         // OSM surface definitions: Tag:surface=chipseal and
-        // Tag:surface=unhewn_cobblestone. Offline audit: docs/TAGS.md (#62).
+        // Tag:surface=unhewn_cobblestone (see docs/TAGS.md).
         "paved" | "asphalt" | "concrete" | "chipseal" => 18.0,
         "cobblestone" | "unhewn_cobblestone" => 8.0,
         "cobblestone:flattened" => 10.0,
@@ -815,24 +1076,21 @@ pub fn bike_speed(w: &(impl Tags + ?Sized), on_bike_network: bool) -> (f32, f32)
     (fwd, bwd)
 }
 
-/// Bike infrastructure on a way.
-/// Whether the map keeps a lane kind for each direction of travel, by the
-/// rules agreed with a client in docs/providers/openstreetmap/cycling-tags.md
-/// there (24855b5; rule 2 as of 6ca92f8). Off, a way has one kind, the better of its two directions.
+/// Whether the map keeps a lane kind for each direction of travel. Off, a way
+/// has one kind, the better of its two directions.
 pub const INFRA_DIRECTIONS_IN_MAP: bool = true;
 
 /// The way as a whole, where the direction of travel isn't known: the better
-/// of its two directions (bike_lanes.py's `classify()`).
+/// of its two directions.
 pub fn bike_infra(w: &(impl Tags + ?Sized)) -> u8 {
     let (along, against) = bike_infra_directions(w);
     along.max(against)
 }
 
-/// What a rider has going along the way as drawn, and going against it
-/// (bike_lanes.py's `directions()`). Each side is judged on its own tags and
-/// carries the directions `serves` says; a direction takes its best side, so
-/// a track on the left and paint on the right of a two-way street is
-/// protected one way and paint the other.
+/// What a rider has going along the way as drawn, and going against it.
+/// Each side is judged on its own tags and carries the directions `serves`
+/// says; a direction takes its best side, so a track on the left and paint on
+/// the right of a two-way street is protected one way and paint the other.
 pub fn bike_infra_directions(w: &(impl Tags + ?Sized)) -> (u8, u8) {
     const NOT_FOR_BIKES: &[&str] = &["no", "dismount", "private"];
     let hw = w.tag("highway").unwrap_or("");
@@ -883,7 +1141,7 @@ fn track_directions(w: &(impl Tags + ?Sized)) -> (bool, bool) {
 /// A track that carries only one direction of travel: GraphHopper's
 /// priority credits it to the whole way, so the way's priority is worked
 /// out without it, and the direction it protects gets it back as it's
-/// searched (`INFRA_TRACK_HELD`, #45).
+/// searched (`INFRA_TRACK_HELD`).
 fn track_held(w: &(impl Tags + ?Sized)) -> bool {
     let (along, against) = track_directions(w);
     along != against
@@ -933,11 +1191,11 @@ fn side_oneway<'a>(w: &'a (impl Tags + ?Sized), side: &str) -> Option<&'a str> {
 }
 
 /// Which directions a side's lane carries: (along the way as drawn, against
-/// it) (bike_lanes.py's `_serves`). On a two-way street the near side (the
-/// right, or the left where traffic drives on the left) carries travel along
-/// the way and the far side travel against it. On a one-way, sides carry the
-/// flow, except `opposite_*` and a lone track where bikes may ride both ways:
-/// by country habit, that track carries its side's direction or both (#48).
+/// it). On a two-way street the near side (the right, or the left where
+/// traffic drives on the left) carries travel along the way and the far side
+/// travel against it. On a one-way, sides carry the flow, except `opposite_*`
+/// and a lone track where bikes may ride both ways: by country habit, that
+/// track carries its side's direction or both.
 /// A side's explicit `:oneway` wins; `no` means both directions.
 fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
     const ONEWAY: &[&str] = &["yes", "1", "true"];
@@ -956,12 +1214,9 @@ fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
     } else {
         // A two-way street with no :oneway on the side: a one-sided track is
         // two-way when nothing is painted or built opposite; with a lane
-        // opposite, each side carries the traffic beside it (a client's
-        // cycling-tags.md rule 2, 6ca92f8: OSM's direction-tagged tracks and
-        // cities' own data agree). A painted lane carries the traffic beside it.
-        // A cycleway drawn as its own way opposite (`separate`) is a track
-        // there too: one on each side (Copenhagen tags 87 such streets,
-        // Berlin 35; MEASUREMENTS, "Protected lanes in Calm").
+        // opposite, each side carries the traffic beside it. A painted lane
+        // carries the traffic beside it. A cycleway drawn as its own way
+        // opposite (`separate`) counts as a facility on that side too.
         const OPPOSITE: &[&str] = &["track", "opposite_track", "lane", "opposite_lane", "buffered_lane", "separate"];
         let other = if side == "right" { "left" } else { "right" };
         if side_value(w, side) == "track" && !OPPOSITE.contains(&side_value(w, other)) {
@@ -971,7 +1226,7 @@ fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
         return if side == near { (true, false) } else { (false, true) };
     };
     // Lone tracks on streets open to bikes both ways follow the local
-    // mapping habit: Latin America's two-way ciclovías, or their side (#48).
+    // mapping habit: two-way ciclovías, or each side's own direction.
     const OPPOSITE: &[&str] = &[
         "track",
         "opposite_track",
@@ -1006,8 +1261,7 @@ fn side_value<'a>(w: &'a (impl Tags + ?Sized), side: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// What one side of the street has (bike_lanes.py's `_side_kind`): its own
-/// key, else `both`, else the plain key.
+/// What one side of the street has: its own key, else `both`, else the plain key.
 fn side_infra(w: &(impl Tags + ?Sized), side: &str) -> Option<u8> {
     let value = w
         .tag(&format!("cycleway:{side}"))
@@ -1036,8 +1290,7 @@ fn side_infra(w: &(impl Tags + ?Sized), side: &str) -> Option<u8> {
 }
 
 /// Something physical between that side's lane and the traffic, however the
-/// separation is tagged (bike_lanes.py's `_separated`). Paint, a buffer or
-/// studs don't count.
+/// separation is tagged. Paint, a buffer or studs don't count.
 fn separated(w: &(impl Tags + ?Sized), side: &str) -> bool {
     const BARRIERS: &[&str] = &[
         "kerb",
@@ -1187,7 +1440,7 @@ fn smoothness_rank(v: &str) -> u8 {
 }
 
 /// The name a step tells: the way's own, else its bridge's (`bridge:name`), so
-/// a path over the Gordie Howe bridge isn't a bare "Turn slight left" (#35).
+/// a path over a named bridge isn't a bare "Turn slight left".
 pub fn street_name(w: &(impl Tags + ?Sized)) -> &str {
     match w.tag("name").map(str::trim) {
         Some(n) if !n.is_empty() => n,
@@ -1487,7 +1740,7 @@ pub fn way_info_on(
     Some((info, speeds))
 }
 
-// ---------------------------------------------------------------- private streets for riders (#92)
+// ---------------------------------------------------------------- private streets for riders
 /// Highways whose `private` access a rider's ends-only rule lifts: streets.
 /// Service roads stay Alleycat's (as before), driveways and tracks out.
 const PRIVATE_STREETS: &[&str] = &[
@@ -1535,7 +1788,7 @@ impl<W: Tags + ?Sized> Tags for PrivateLifted<'_, W> {
 }
 
 /// A street's rider facts with its `private` access lifted, for the modes
-/// whose only bar it is (#92): the deciding value of the bike's access chain
+/// whose only bar it is: the deciding value of the bike's access chain
 /// (`bike_way_access`), or of the foot's (`foot_access`). `bicycle=no` or
 /// `foot=no` keeps it closed to that mode, and so does a dated closure in
 /// force. `info` is the way as kept, which stays closed to those modes.
@@ -1580,8 +1833,7 @@ pub fn rider_way_in(
 
 // ---------------------------------------------------------------- country rules
 /// The rules of the country a way is in (`countries.rs`): which side traffic
-/// drives on, and the access a way has when its tags don't say
-/// (historical notes, "Country rules"). The default is the US's:
+/// drives on, and the access a way has when its tags don't say. The default is
 /// right-hand traffic and GraphHopper's access.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
@@ -1591,7 +1843,7 @@ pub struct Rules {
 }
 
 /// Which direction a rider has protection on a lone, undirected track beside
-/// a one-way street open to bikes both ways: its side's, or both (#48).
+/// a one-way street open to bikes both ways: its side's, or both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrackHabit {
     #[default]
@@ -1865,9 +2117,8 @@ mod tests {
         }
     }
 
-    // #92: these inputs need different rider permissions. The way as kept
-    // stays today's, closed to riders, for older binaries; the rider facts
-    // beside it (`rider_way_in`) tell them apart.
+    // These inputs need different rider permissions. The way as kept
+    // stays closed to riders; the rider facts beside it (`rider_way_in`) tell them apart.
     #[test]
     fn private_street_access_provenance_is_in_the_rider_facts_not_the_way() {
         let resident = way(&[("highway", "residential"), ("access", "private")]);
@@ -2033,7 +2284,7 @@ mod tests {
             "oneway is for vehicles"
         );
         assert_eq!(acc(&[("highway", "footway"), ("oneway:foot", "-1")]), Some((false, true)));
-        // Sidewinder, not GraphHopper (#35): a footway's oneway is for its walkers.
+        // Sidewinder, not GraphHopper: a footway's oneway is for its walkers.
         assert_eq!(acc(&[("highway", "footway"), ("oneway", "yes")]), Some((true, false)));
         assert_eq!(acc(&[("highway", "footway"), ("oneway", "-1")]), Some((false, true)));
         assert_eq!(acc(&[("highway", "steps"), ("oneway", "-1")]), Some((false, true)));
@@ -2053,7 +2304,7 @@ mod tests {
         assert_eq!(acc(&[("highway", "via_ferrata")]), None);
     }
 
-    /// Freeze plain sidewalk values before adding side-qualified tags (#58).
+    /// Freeze plain sidewalk values alongside side-qualified tags.
     #[test]
     fn plain_sidewalk_access_and_priority_are_unchanged() {
         // (tags, priority with yes/unknown, priority with no/none/separate)
@@ -2279,6 +2530,35 @@ mod tests {
         );
         assert_eq!(ms(&[("highway", "residential"), ("zone:maxspeed", "DE:30")]), Some(30.0));
         assert_eq!(ms(&[("highway", "residential")]), None, "no speed stays unknown");
+        assert_eq!(
+            default_speed("DE:motorway", &way(&[("highway", "motorway")]), false),
+            Some(150.0),
+            "unrestricted German motorway parses as 150 km/h on motorways"
+        );
+        assert!((sp("US:rural").unwrap() - 88.51).abs() < 0.02, "55 mph");
+        assert!((sp("US:motorway").unwrap() - 104.61).abs() < 0.02, "65 mph");
+        assert!((sp("US:zone25").unwrap() - 40.23).abs() < 0.02, "US zones are in mph");
+    }
+
+    #[test]
+    fn custom_default_speeds_tsv_overrides_and_extends_statutory_table() {
+        let tsv = "\
+# Custom overrides
+DE\turban\t40
+XX\turban\t45
+XX\trural\t85
+YY\turban\t35 mph
+";
+        let custom = DefaultSpeeds::parse_tsv(tsv).unwrap();
+        assert_eq!(custom.len(), 4);
+        let w = way(&[("highway", "secondary")]);
+        assert_eq!(default_speed_with("DE:urban", &w, false, Some(&custom)), Some(40.0));
+        assert_eq!(default_speed_with("DE:rural", &w, false, Some(&custom)), Some(100.0), "falls back to statutory");
+        assert_eq!(default_speed_with("XX:urban", &w, false, Some(&custom)), Some(45.0));
+        assert_eq!(default_speed_with("XX:rural", &w, false, Some(&custom)), Some(85.0));
+        assert!((default_speed_with("YY:zone20", &w, false, Some(&custom)).unwrap() - 32.19).abs() < 0.02);
+        assert!(DefaultSpeeds::parse_tsv("BAD_LINE_ONLY_TWO\tCOLS\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\t\t50\n").is_err());
     }
 
     #[test]
@@ -2359,8 +2639,7 @@ mod tests {
         assert!(!bike_way_access(&way(&[("highway", "residential"), ("access", "private")])));
         assert!(bike_way_access(&way(&[("highway", "residential"), ("access", "private"), ("bicycle", "yes")])));
         // A cycleway is for bikes unless it's closed, generally or to bikes,
-        // with nothing opening it to bikes (the cycling-tags guide; 0.1-0.5%
-        // of cycleways in the cities checked, MEASUREMENTS).
+        // with nothing opening it to bikes.
         assert!(bike_way_access(&way(&[("highway", "cycleway")])));
         assert!(!bike_way_access(&way(&[("highway", "cycleway"), ("access", "no")])));
         assert!(!bike_way_access(&way(&[("highway", "cycleway"), ("access", "private")])));
@@ -2422,7 +2701,7 @@ mod tests {
         assert_eq!(traffic_level(RoadClass::Tertiary, false, None, Some(4)), BUSY);
         assert_eq!(traffic_level(RoadClass::Residential, false, None, None), QUIET);
         assert_eq!(traffic_level(RoadClass::Primary, false, None, None), BUSY);
-        // Lanes count per direction (#73): two lanes one way are as busy as four both ways.
+        // Lanes count per direction: two lanes one way are as busy as four both ways.
         let level = |tags: &[(&str, &str)]| traffic_level(RoadClass::Tertiary, false, None, traffic_lanes(&way(tags)));
         assert_eq!(level(&[("lanes", "2")]), MODERATE, "two lanes, one each way");
         assert_eq!(level(&[("lanes", "2"), ("oneway", "yes")]), BUSY, "two lanes, both one way");
@@ -2436,11 +2715,9 @@ mod tests {
         assert_eq!(traffic_lanes(&way(&[("lanes", "3"), ("oneway", "yes")])), Some(6));
     }
 
-    /// `lanes` reads like a client's traffic.py `lanes_both_ways()`, which the
-    /// crossings' `lanes` reports: leading digits, doubled for a tagged oneway.
-    /// (It reads "0" as 0 and "300" as 300 where the map keeps no lanes.)
+    /// `lanes` reads leading digits, doubled for a tagged oneway.
     #[test]
-    fn lanes_both_ways_reads_like_a_clients_rule() {
+    fn lanes_both_ways_doubles_tagged_oneways() {
         for (value, expected) in [
             ("4", Some(4)),
             (" 3", Some(3)),
@@ -2491,7 +2768,7 @@ mod tests {
             k(&[("highway", "primary"), ("cycleway:right", "lane"), ("cycleway:right:separation", "solid_line")]),
             INFRA_PAINT
         );
-        // A client's St. Louis cases (bike_lanes.py, #14).
+        // Representative urban street tagging combinations.
         for (tags, kind) in [
             (
                 &[("highway", "primary"), ("oneway", "yes"), ("cycleway:left", "no"), ("cycleway:right", "lane")][..],
@@ -2558,9 +2835,9 @@ mod tests {
         );
     }
 
-    /// docs/TAGS.md's differences from the cycling guide, fixed (#45).
+    /// Directional cycleway access and infrastructure rules (docs/TAGS.md).
     #[test]
-    fn tags_read_as_the_cycling_guide_says() {
+    fn tags_read_directional_cycleway_rules() {
         let dirs = |t: &[(&str, &str)]| bike_directions(&way(t));
         let one = [("highway", "secondary"), ("oneway", "yes")];
         let with = |extra: &[(&'static str, &'static str)]| [&one[..], extra].concat();
@@ -2759,7 +3036,7 @@ mod tests {
     }
 
     /// GraphHopper credits a track to the whole way; a track that carries one
-    /// direction is left out of the stored priority and flagged (#45).
+    /// direction is left out of the stored priority and flagged.
     #[test]
     fn a_one_way_track_is_held_out_of_the_way_priority() {
         let both = [("highway", "secondary"), ("cycleway:right", "track"), ("cycleway:left", "no")];

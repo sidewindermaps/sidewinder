@@ -1,0 +1,37 @@
+stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,wheelchair_boarding
+ST_HUB,Central Hub Station,38.602880,-90.242830,1,,1
+EN_HUB,Central Hub East Entrance,38.602820,-90.242600,2,ST_HUB,1
+ST_NORTH,North Hub Station,38.615390,-90.242650,1,,1
+EN_NORTH,North Hub Street Entrance,38.615300,-90.242500,2,ST_NORTH,1
+SM_E1,South Gate,38.591470,-90.241050,0,,1
+SM_E2,South Park Terrace,38.593810,-90.243640,0,,1
+SM_E3,Midtown South,38.596080,-90.243680,0,,1
+SM_E4,Wyoming Commons,38.599210,-90.243500,0,,1
+SM_E5,Central Hub Bus,38.602880,-90.242830,0,ST_HUB,0
+SM_E6,Midtown North,38.605010,-90.241930,0,,1
+SM_E7,Botanical Crossing,38.608850,-90.242310,0,,1
+SM_E8,Flora Terrace,38.612330,-90.241150,0,,1
+SM_E9,North Hub Bus,38.615390,-90.242650,0,ST_NORTH,1
+SM_E10,North Park Terminal,38.616470,-90.242490,0,,1
+SM_R1,South Park Rail,38.593850,-90.243550,0,,1
+SM_R2,Midtown South Rail,38.596120,-90.243600,0,,1
+SM_R3,Central Hub Rail,38.602920,-90.242750,0,ST_HUB,1
+SM_R4,North Hub Rail,38.615420,-90.242720,0,ST_NORTH,2
+SM_R5,West Park Rail,38.615420,-90.267130,0,,1
+SM_S1,Westgate South,38.602260,-90.269710,0,,1
+SM_S2,West Lawn,38.601710,-90.262160,0,,1
+SM_S3,Oak Grove,38.601960,-90.255490,0,,1
+SM_S4,Midtown West,38.602100,-90.249760,0,,1
+SM_S5,Eastside Plaza,38.602580,-90.237590,0,,1
+SM_S6,Eastgate South,38.602210,-90.231900,0,,1
+SM_N1,Westgate North,38.614670,-90.266570,0,,1
+SM_N2,Parkview West,38.614980,-90.260580,0,,1
+SM_N3,Parkview Center,38.614750,-90.253760,0,,1
+SM_N4,Parkview East,38.614410,-90.248220,0,,1
+SM_N5,Compton West,38.613200,-90.238320,0,,1
+SM_N6,Eastgate North,38.614400,-90.232800,0,,1
+SM_W1,Southwest Corner,38.591930,-90.263050,0,,1
+SM_W2,Westside South,38.595950,-90.262460,0,,1
+SM_W3,Westside Mid,38.598720,-90.262560,0,,1
+SM_W4,Westside Park,38.605080,-90.268010,0,,1
+SM_W5,Magnolia West,38.609710,-90.267550,0,,1

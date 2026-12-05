@@ -1,0 +1,532 @@
+route_id,service_id,trip_id,trip_headsign,shape_id,bikes_allowed,wheelchair_accessible
+B10,WKD,B10_WN_1,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_1,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_2,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_2,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_3,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_3,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_4,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_4,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_5,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_5,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_6,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_6,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_7,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_7,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_8,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_8,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_9,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_9,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_10,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_10,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_11,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_11,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_12,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_12,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_13,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_13,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_14,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_14,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_15,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_15,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_16,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_16,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_17,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_17,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_18,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_18,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_19,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_19,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_20,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_20,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_21,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_21,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_22,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_22,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_23,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_23,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_24,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_24,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_25,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_25,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_26,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_26,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_27,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_27,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_28,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_28,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_29,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_29,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_30,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_30,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_31,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_31,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_32,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_32,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_33,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_33,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_34,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_34,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_35,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_35,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_36,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_36,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_37,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_37,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_38,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_38,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_39,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_39,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_40,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_40,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_41,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_41,South Gate,SH_B10_S,1,1
+B10,WKD,B10_WN_42,North Park Terminal,SH_B10_N,1,1
+B10,WKD,B10_WS_42,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_1,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_1,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_2,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_2,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_3,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_3,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_4,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_4,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_5,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_5,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_6,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_6,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_7,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_7,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_8,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_8,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_9,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_9,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_10,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_10,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_11,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_11,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_12,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_12,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_13,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_13,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_14,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_14,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_15,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_15,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_16,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_16,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_17,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_17,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_18,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_18,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_19,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_19,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_20,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_20,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_21,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_21,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_22,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_22,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_23,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_23,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_24,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_24,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_25,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_25,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_26,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_26,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_27,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_27,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_28,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_28,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_29,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_29,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_30,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_30,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_31,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_31,South Gate,SH_B10_S,1,1
+B10,SAT,B10_AN_32,North Park Terminal,SH_B10_N,1,1
+B10,SAT,B10_AS_32,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_1,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_1,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_2,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_2,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_3,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_3,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_4,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_4,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_5,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_5,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_6,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_6,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_7,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_7,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_8,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_8,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_9,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_9,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_10,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_10,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_11,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_11,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_12,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_12,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_13,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_13,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_14,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_14,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_15,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_15,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_16,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_16,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_17,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_17,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_18,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_18,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_19,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_19,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_20,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_20,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_21,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_21,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_22,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_22,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_23,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_23,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_24,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_24,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_25,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_25,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_26,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_26,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_27,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_27,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_28,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_28,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_29,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_29,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_30,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_30,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_31,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_31,South Gate,SH_B10_S,1,1
+B10,SUN,B10_UN_32,North Park Terminal,SH_B10_N,1,1
+B10,SUN,B10_US_32,South Gate,SH_B10_S,1,1
+B10,DAILY,B10_ON_1,North Park Terminal,SH_B10_N,1,1
+B10,DAILY,B10_OS_1,South Gate,SH_B10_S,1,1
+B10,DAILY,B10_ON_2,North Park Terminal,SH_B10_N,1,1
+B10,DAILY,B10_OS_2,South Gate,SH_B10_S,1,1
+R1,WKD,R1_WN_1,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_1,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_2,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_2,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_3,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_3,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_4,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_4,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_5,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_5,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_6,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_6,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_7,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_7,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_8,West Park Rail,SH_R1_N,2,1
+R1,WKD,R1_WS_8,South Park Rail,SH_R1_S,2,1
+R1,WKD,R1_WN_9,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_9,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_10,West Park Rail,SH_R1_N,0,2
+R1,WKD,R1_WS_10,South Park Rail,SH_R1_S,0,2
+R1,WKD,R1_WN_11,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_11,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_12,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_12,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_13,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_13,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_14,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_14,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_15,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_15,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_16,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_16,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_17,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_17,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_18,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_18,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_19,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_19,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_20,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_20,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_21,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_21,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_22,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_22,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_23,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_23,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_24,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_24,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_25,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_25,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_26,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_26,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_27,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_27,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_28,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_28,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_29,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_29,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_30,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_30,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_31,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_31,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_32,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_32,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_33,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_33,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_34,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_34,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_35,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_35,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_36,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_36,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_37,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_37,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_38,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_38,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_39,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_39,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_40,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_40,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_41,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_41,South Park Rail,SH_R1_S,0,1
+R1,WKD,R1_WN_42,West Park Rail,SH_R1_N,0,1
+R1,WKD,R1_WS_42,South Park Rail,SH_R1_S,0,1
+R1,SAT,R1_AN_1,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_1,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_2,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_2,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_3,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_3,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_4,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_4,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_5,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_5,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_6,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_6,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_7,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_7,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_8,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_8,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_9,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_9,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_10,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_10,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_11,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_11,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_12,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_12,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_13,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_13,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_14,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_14,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_15,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_15,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_16,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_16,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_17,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_17,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_18,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_18,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_19,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_19,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_20,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_20,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_21,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_21,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_22,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_22,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_23,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_23,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_24,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_24,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_25,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_25,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_26,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_26,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_27,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_27,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_28,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_28,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_29,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_29,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_30,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_30,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_31,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_31,South Park Rail,SH_R1_S,1,1
+R1,SAT,R1_AN_32,West Park Rail,SH_R1_N,1,1
+R1,SAT,R1_AS_32,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_1,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_1,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_2,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_2,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_3,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_3,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_4,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_4,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_5,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_5,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_6,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_6,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_7,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_7,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_8,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_8,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_9,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_9,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_10,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_10,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_11,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_11,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_12,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_12,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_13,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_13,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_14,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_14,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_15,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_15,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_16,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_16,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_17,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_17,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_18,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_18,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_19,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_19,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_20,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_20,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_21,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_21,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_22,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_22,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_23,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_23,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_24,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_24,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_25,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_25,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_26,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_26,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_27,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_27,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_28,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_28,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_29,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_29,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_30,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_30,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_31,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_31,South Park Rail,SH_R1_S,1,1
+R1,SUN,R1_UN_32,West Park Rail,SH_R1_N,1,1
+R1,SUN,R1_US_32,South Park Rail,SH_R1_S,1,1
+B20,DAILY,B20_E_1,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_1,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_1,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_1,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_1,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_1,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_2,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_2,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_2,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_2,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_2,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_2,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_3,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_3,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_3,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_3,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_3,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_3,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_4,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_4,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_4,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_4,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_4,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_4,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_5,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_5,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_5,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_5,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_5,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_5,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_6,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_6,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_6,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_6,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_6,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_6,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_7,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_7,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_7,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_7,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_7,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_7,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_8,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_8,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_8,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_8,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_8,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_8,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_9,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_9,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_9,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_9,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_9,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_9,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_10,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_10,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_10,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_10,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_10,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_10,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_11,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_11,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_11,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_11,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_11,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_11,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_12,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_12,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_12,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_12,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_12,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_12,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_13,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_13,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_13,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_13,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_13,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_13,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_14,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_14,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_14,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_14,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_14,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_14,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_15,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_15,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_15,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_15,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_15,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_15,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_16,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_16,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_16,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_16,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_16,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_16,Southwest Corner,SH_B40_S,1,1
+B20,DAILY,B20_E_17,Eastgate South,SH_B20_E,1,1
+B20,DAILY,B20_W_17,Westgate South,SH_B20_W,1,1
+B30,DAILY,B30_E_17,Eastgate North,SH_B30_E,1,1
+B30,DAILY,B30_W_17,Westgate North,SH_B30_W,1,1
+B40,DAILY,B40_N_17,Westgate North,SH_B40_N,1,1
+B40,DAILY,B40_S_17,Southwest Corner,SH_B40_S,1,1
+B30,WKD,B30_FREQ,Eastgate North,SH_B30_E,1,1

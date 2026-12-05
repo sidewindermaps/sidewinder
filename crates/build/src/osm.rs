@@ -9,13 +9,11 @@
 //! Two passes over the file through the shared reader (`sidewinder_osm`),
 //! each spread across every core: ways and relations first, then the nodes
 //! those ways reference, each unpacking only the blocks holding its kinds.
-//! A tag that isn't UTF-8 is an error, as it is for the tiles and the
-//! geocoder (osmpbf, before #205, stopped reading the object's tags there);
-//! a role that isn't is no role, as before. Memory is what
-//! limits how big a region can be built, so a way is worked out as it's read
-//! (`tags::way_info`) and only that is kept, on disk until the graph is
-//! written, with its nodes in one flat list: never its tags, and nothing on
-//! the heap per way.
+//! A tag that isn't UTF-8 is an error; a role that isn't is treated as empty.
+//! Memory is what limits how big a region can be built, so a way is worked out
+//! as it's read (`tags::way_info`) and only that is kept, on disk until the
+//! graph is written, with its nodes in one flat list: never its tags, and
+//! nothing on the heap per way.
 
 use crate::mapped_arrays::Big;
 use crate::tags::{self, Tags};
@@ -190,7 +188,7 @@ fn node_flags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> u16 {
             "highway" if v == "traffic_signals" => f |= N_SIGNALS,
             "highway" if v == "crossing" => f |= N_CROSSING,
             "highway" if v == "stop" => f |= N_STOP,
-            // An all-way stop (#37); it comes with highway=stop, which makes the node a junction.
+            // An all-way stop; it comes with highway=stop, which makes the node a junction.
             "stop" if v == "all" => f |= N_STOP_ALL,
             "highway" if v == "give_way" => f |= N_GIVE_WAY,
             "crossing" => {
@@ -256,7 +254,7 @@ fn node_flags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> u16 {
         };
         let foot_blocked =
             |access: &str, foot: &str| matches!(foot, "no" | "private") || matches!(barrier, "fence" | "wall") || matches!(access, "no" | "private");
-        // Blocked only because it's private (#92): with `private` lifted, it passes.
+        // Blocked only because it's private: with `private` lifted, it passes.
         let lifted = |v: &'a str| if v == "private" { "" } else { v };
         if bike_blocked(access, bicycle) && !matches!(bicycle, "yes" | "designated" | "permissive" | "dismount") {
             f |= N_BLOCKS_BIKE;
@@ -708,7 +706,7 @@ pub struct Extract {
     pub(crate) car_ways: Vec<CarWay>,
     pub(crate) car_signs: Vec<CarSign>,
     pub(crate) car_exits: Vec<CarExit>,
-    /// Private streets' rider facts (#92), sorted by way index.
+    /// Private streets' rider facts, sorted by way index.
     pub(crate) rider_ways: Vec<RiderWay>,
     pub(crate) facility_facts: Vec<sidewinder_core::graph::FacilityFacts>,
     pub(crate) riding_speeds: Vec<sidewinder_core::graph::RidingSpeed>,
@@ -761,7 +759,7 @@ struct Pass1 {
     way_sides: Vec<u8>,
     car_ways: Vec<CarWay>,
     car_signs: Vec<CarSign>,
-    /// Private streets' rider facts (#92), by the blob's way index.
+    /// Private streets' rider facts, by the blob's way index.
     rider: Vec<RiderWay>,
     lens: Vec<u32>,
     nodes: Vec<i64>,
@@ -1771,7 +1769,7 @@ mod tests {
     #[test]
     fn unmarked_crossings_as_graphhopper_reads_them() {
         let unmarked = |tags: &[(&str, &str)]| node_flags(tags.iter().copied()) & N_CROSSING_UNMARKED != 0;
-        // A crossing with no crossing=* is unmarked: GraphHopper's guess, which a client's walks were tuned on.
+        // A crossing with no crossing=* is unmarked, matching GraphHopper's default.
         assert!(unmarked(&[("highway", "crossing")]));
         assert!(unmarked(&[("highway", "crossing"), ("crossing", "unmarked")]));
         assert!(unmarked(&[("highway", "crossing"), ("crossing", "no")]));
@@ -1796,7 +1794,7 @@ mod tests {
             0,
             "a junction, so the stretches either side get it"
         );
-        // An all-way stop (#37), and a stop sign that says nothing of the others.
+        // An all-way stop, and a stop sign that says nothing of the others.
         let all = node_flags([("highway", "stop"), ("stop", "all")].into_iter());
         assert_eq!(all & (N_STOP | N_STOP_ALL), N_STOP | N_STOP_ALL);
         assert_eq!(node_flags([("highway", "stop")].into_iter()) & N_STOP_ALL, 0);

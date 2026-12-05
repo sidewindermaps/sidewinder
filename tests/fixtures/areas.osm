@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Synthetic park topology for #65, near 38 N, 90 W. Relation 2000 has a
+<!-- Synthetic park multipolygon topology near 38 N, 90 W. Relation 2000 has a
      hole, an island with its own hole, a separate outer, a 784 m2 net
      component and a 400 m2 component. Footways 1000-1007 probe them.
      Regenerate with osmium cat areas.osm -o areas.osm.pbf, overwriting. -->
-<osm version="0.6" generator="Byway test fixture">
+<osm version="0.6" generator="sidewinder-test">
   <node id="1" version="1" lon="-90.0000000" lat="38.0000000"/>
   <node id="2" version="1" lon="-89.9965801" lat="38.0000000"/>
   <node id="3" version="1" lon="-89.9965801" lat="38.0027139"/>

@@ -1,4 +1,4 @@
-<osm version="0.6" generator="byway fixture">
+<osm version="0.6" generator="sidewinder-test">
   <node id="1" version="1" lon="-90.002" lat="38" />
   <node id="2" version="1" lon="-90.001" lat="38" />
   <node id="3" version="1" lon="-90" lat="38.0006" />

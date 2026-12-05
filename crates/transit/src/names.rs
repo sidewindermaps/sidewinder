@@ -1,6 +1,6 @@
-//! Names as a client shows them: headsigns and
-//! names in capitals title-cased, initials kept, and a brand suffix every
-//! station on a trip shares dropped.
+//! Display formatting for transit stop names and headsigns: all-caps
+//! title-casing with initialisms preserved, direction-code stripping, and
+//! shared station-suffix trimming.
 
 /// Whether a string has letters and they're all capitals (Python's isupper).
 fn is_upper(s: &str) -> bool {
@@ -172,8 +172,8 @@ pub fn stop(text: &str) -> String {
         .join(" ")
 }
 
-/// The suffix every name shares ("Metrolink Station"), if they all have one
-/// and it's the same: then it can go.
+/// The suffix every name shares (for example `"Transit Station"`), if they all
+/// have one and it's the same: then it can go.
 pub fn shared_suffix(names: &[&str]) -> Option<String> {
     let mut suffix: Option<String> = None;
     for n in names {
@@ -205,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headsigns_from_capitals_read_as_a_client_shows_them() {
+    fn headsigns_from_capitals_are_title_cased() {
         assert_eq!(headsign("RED LINE TO SHILOH SCOTT"), "Red Line to Shiloh Scott");
         assert_eq!(headsign("TO CENTRAL WEST END TC"), "To Central West End TC");
         assert_eq!(headsign("BROADWAY TAYLOR TC"), "Broadway Taylor TC");
