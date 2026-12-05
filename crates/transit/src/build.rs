@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Maximum cumulative expanded stop-times allowed for a single feed's `frequencies.txt`.
+pub const MAX_FREQ_EXPANDED_STOP_TIMES: usize = 50_000_000;
+
 /// A feed to build from: its ledger entry and its zip.
 pub struct Source<'a> {
     pub entry: &'a Entry,
@@ -277,14 +280,28 @@ impl Builder {
 
     /// Reads one feed and adds its trips; the feed's rows are dropped after.
     pub fn add(&mut self, src: &Source) -> Result<()> {
+        self.add_checked(src, || {})
+    }
+
+    fn add_checked(&mut self, src: &Source, after_hash: impl FnOnce()) -> Result<()> {
         let e = src.entry;
         let started = std::time::Instant::now();
+        let stamp_before = feed_stamp(&src.path).with_context(|| format!("inspecting {}", src.path.display()))?;
+        let sha = sha256_file(&src.path).with_context(|| format!("hashing {}", src.path.display()))?;
+        let updated_at = source_updated_at(&src.path)?;
+        after_hash();
         let opts = gtfs::Options {
             first: self.first_day,
             last: self.last_day(),
             exclude: e.exclude_files.iter().cloned().collect(),
         };
         let mut f = gtfs::load(&src.path, &e.id, &opts).with_context(|| format!("reading {}", e.id))?;
+        ensure!(
+            feed_stamp(&src.path).with_context(|| format!("re-checking {}", src.path.display()))? == stamp_before,
+            "{}: feed {} changed while reading",
+            e.id,
+            src.path.display()
+        );
         let build_date = self.first_day.succ_opt().context("build_date out of range")?;
         if let Some(last) = f.last_date.filter(|&d| d < build_date) {
             eprintln!("{}: calendar ended {last}, before {build_date}; left out", e.id);
@@ -308,8 +325,13 @@ impl Builder {
             for (k, v) in gtfs::shapes(&src.path, &wanted_ref, &opts.exclude)? {
                 self.shapes.insert((fi, k), v);
             }
+            ensure!(
+                feed_stamp(&src.path).with_context(|| format!("re-checking {}", src.path.display()))? == stamp_before,
+                "{}: feed {} changed while reading shapes",
+                e.id,
+                src.path.display()
+            );
         }
-        let sha = sha256_file(&src.path).with_context(|| format!("hashing {}", src.path.display()))?;
         let agency_name = f.agencies.first().map(|a| a.name.trim()).unwrap_or("");
         let feed_name = if !e.name.is_empty() {
             e.name.as_str()
@@ -332,7 +354,7 @@ impl Builder {
             // "url" above is the download address; the credit's link is creditUrl.
             "creditUrl": e.credit_url(),
             "notice": e.notice,
-            "updatedAt": source_updated_at(&src.path)?,
+            "updatedAt": updated_at,
             "warnings": f.warnings,
             "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         }));
@@ -410,6 +432,7 @@ impl Builder {
         });
         let approximate: HashSet<u32> = f.frequencies.iter().filter(|x| !x.exact).map(|x| x.trip).collect();
         let mut total_freq_departures = 0usize;
+        let mut total_expanded_stops = 0usize;
         // Per (block, service): (first departure, trip, first stop, last stop, last arrival).
         let mut blocks: HashMap<(u32, u32), Vec<BlockTrip>> = HashMap::new();
         let rows = std::mem::take(&mut f.stop_times);
@@ -456,6 +479,7 @@ impl Builder {
             if seq.len() < 2 {
                 continue;
             }
+            let stop_count = seq.len();
             if !trip.headsign.is_empty() {
                 headsign = self.strings.get(&crate::names::headsign(&trip.headsign));
             }
@@ -527,6 +551,11 @@ impl Builder {
                             e.id,
                             gtfs::MAX_FREQ_DEPARTURES_PER_FEED
                         );
+                        let added_stops = count.checked_mul(stop_count).context("frequency expansion stop-times overflow")?;
+                        total_expanded_stops = total_expanded_stops
+                            .checked_add(added_stops)
+                            .filter(|&n| n <= MAX_FREQ_EXPANDED_STOP_TIMES)
+                            .with_context(|| format!("{}: expanded frequency stop-times exceed {} limit", e.id, MAX_FREQ_EXPANDED_STOP_TIMES))?;
                         out.extend((start_s..end_s).step_by(headway as usize));
                     }
                     out
@@ -1098,6 +1127,52 @@ fn source_updated_at(path: &Path) -> Result<String> {
     Ok(sidewinder_core::graph::iso8601(modified.as_secs() as i64))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FeedStamp {
+    File(FileStamp),
+    Dir(Vec<(std::ffi::OsString, FileStamp)>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    }
+}
+
+fn feed_stamp(path: &Path) -> Result<FeedStamp> {
+    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.is_dir() {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            entries.push((entry.file_name(), file_stamp(&entry.metadata()?)));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(FeedStamp::Dir(entries));
+    }
+    Ok(FeedStamp::File(file_stamp(&meta)))
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -1127,7 +1202,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         return Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect());
     }
-    std::io::copy(&mut std::fs::File::open(path)?, &mut h)?;
+    let mut f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    let copied = std::io::copy(&mut f, &mut h)?;
+    ensure!(copied == meta.len(), "file size changed while hashing {}", path.display());
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -1262,6 +1340,143 @@ mod source_tests {
         std::fs::write(dir.join("b.txt"), b"orld").unwrap();
         let digest_shifted = sha256_file(&dir).unwrap();
         assert_ne!(digest_ab, digest_shifted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_feed_rejects_excessive_expanded_frequency_stop_times() {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let mut builder = Builder::new(date).unwrap();
+        let entry = Entry::local("freq-stop-cap", "test");
+        let rules = bikes::FeedRules::compile(&entry.bikes).unwrap();
+        let stop_times: Vec<gtfs::StopTime> = (0..13_000u32)
+            .map(|seq| gtfs::StopTime {
+                trip: 0,
+                seq,
+                stop: seq % 2,
+                arr: seq as i32 * 10,
+                dep: seq as i32 * 10,
+                headsign: 0,
+                pickup: 0,
+                drop: 0,
+            })
+            .collect();
+        let mut feed = Feed {
+            id: "freq-stop-cap".into(),
+            agencies: vec![gtfs::Agency {
+                id: "A".into(),
+                name: "Agency".into(),
+                tz: chrono_tz::UTC,
+            }],
+            stops: vec![
+                gtfs::Stop {
+                    id: "S1".into(),
+                    name: "One".into(),
+                    lat: 1.0,
+                    lon: 1.0,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+                gtfs::Stop {
+                    id: "S2".into(),
+                    name: "Two".into(),
+                    lat: 1.01,
+                    lon: 1.0,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+            ],
+            stop_index: HashMap::from([("S1".into(), 0), ("S2".into(), 1)]),
+            routes: vec![gtfs::Route {
+                id: "R1".into(),
+                agency: 0,
+                short: "1".into(),
+                long: String::new(),
+                rtype: 3,
+                color: String::new(),
+                text_color: String::new(),
+            }],
+            trips: vec![gtfs::Trip {
+                id: "T1".into(),
+                route: 0,
+                service: 0,
+                headsign: String::new(),
+                bikes: 0,
+                wheelchair: 0,
+                block: 0,
+                shape: 0,
+            }],
+            services: vec![vec![date]],
+            stop_times,
+            headsigns: vec![String::new()],
+            blocks: vec![String::new()],
+            shape_ids: vec![String::new()],
+            transfers: Vec::new(),
+            frequencies: vec![gtfs::Frequency {
+                trip: 0,
+                start: 0,
+                end: 4000,
+                headway: 1,
+                exact: true,
+            }],
+            last_date: Some(date),
+            first_date: Some(date),
+            warnings: Default::default(),
+        };
+        let err = builder.add_feed(&mut feed, 0, &entry, &rules).unwrap_err();
+        assert!(err.to_string().contains("50000000"), "{err}");
+        assert!(builder.variants.is_empty());
+    }
+
+    #[test]
+    fn builder_add_detects_feed_replaced_after_hashing() {
+        let dir = std::env::temp_dir().join(format!("feed-toctou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let feed_dir = dir.join("gtfs");
+        std::fs::create_dir_all(&feed_dir).unwrap();
+        std::fs::write(
+            feed_dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\nA,Test,https://example.org,UTC\n",
+        )
+        .unwrap();
+        std::fs::write(
+            feed_dir.join("stops.txt"),
+            "stop_id,stop_name,stop_lat,stop_lon\nS1,One,1.0,1.0\nS2,Two,1.01,1.0\n",
+        )
+        .unwrap();
+        std::fs::write(feed_dir.join("routes.txt"), "route_id,agency_id,route_short_name,route_type\nR1,A,1,3\n").unwrap();
+        std::fs::write(feed_dir.join("trips.txt"), "route_id,service_id,trip_id\nR1,SVC,T1\n").unwrap();
+        std::fs::write(
+            feed_dir.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,S1,1\nT1,08:10:00,08:10:00,S2,2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            feed_dir.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,1,1,20261101,20261110\n",
+        )
+        .unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let entry = Entry::local("toctou", "test");
+        let src = Source {
+            entry: &entry,
+            path: feed_dir.clone(),
+        };
+        let mut builder = Builder::new(date).unwrap();
+        let err = builder
+            .add_checked(&src, || {
+                // Swap a file mid-build (after sha256_file, before gtfs::load finishes).
+                std::fs::write(feed_dir.join("routes.txt"), "route_id,agency_id,route_short_name,route_type\nR1,A,999,3\n").unwrap();
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("changed while reading"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

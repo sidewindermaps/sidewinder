@@ -1522,9 +1522,9 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     let car_via_back: &[[u32; 2]] = opt_cast(get, "car_via_back")?;
     let car_via_clones: &[[u32; 2]] = opt_cast(get, "car_via_clones")?;
     let rider_ways: &[crate::rider_ends::RiderWay] = opt_cast(get, "rider_ways")?;
-    let _coverage: &[[i32; 3]] = opt_cast(get, "coverage")?;
+    let coverage: &[[i32; 3]] = opt_cast(get, "coverage")?;
     let _coverage_bbox: &[[i32; 4]] = opt_cast(get, "coverage_bbox")?;
-    let _area: &[[i32; 3]] = opt_cast(get, "area")?;
+    let area: &[[i32; 3]] = opt_cast(get, "area")?;
     let cross_streets: &[crate::crossings::Piece] = opt_cast(get, "cross_streets")?;
     let cross_bridges: &[crate::crossings::Piece] = opt_cast(get, "cross_bridges")?;
     let cross_lights: &[crate::crossings::Piece] = opt_cast(get, "cross_lights")?;
@@ -1597,6 +1597,25 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     ensure!(edge_to.iter().all(|&v| (v as usize) < n_nodes), "edge_to out of range");
     ensure!(edge_way.iter().all(|&w| (w as usize) < n_ways), "edge_way out of range");
     ensure!(arc_de.iter().all(|&d| (d as usize) < n_dirs), "arc_de out of range");
+    let mut seen_de = vec![0u64; n_dirs.div_ceil(64)];
+    for (v, win) in first_out.windows(2).enumerate() {
+        for &de in &arc_de[win[0] as usize..win[1] as usize] {
+            let e = (de >> 1) as usize;
+            let tail = if de & 1 == 0 { edge_from[e] } else { edge_to[e] };
+            ensure!(tail as usize == v, "arc_de {de} at node {v} has tail {tail}");
+            let idx = de as usize;
+            let word = &mut seen_de[idx >> 6];
+            let mask = 1u64 << (idx & 63);
+            ensure!(*word & mask == 0, "duplicate arc_de {de}");
+            *word |= mask;
+        }
+    }
+    let nonneg_finite = |v: f32| v.is_finite() && v >= 0.0;
+    ensure!(edge_len.iter().all(|&l| nonneg_finite(l)), "edge_len must be finite and nonnegative");
+    ensure!(
+        ways.iter().all(|w| nonneg_finite(w.bike_speed_fwd) && nonneg_finite(w.bike_speed_bwd)),
+        "way bike speed must be finite and nonnegative"
+    );
     ensure!(
         ways.iter()
             .all(|w| (w.name as usize) < n_strings && (w.ref_ as usize) < n_strings && (w.surface as usize) < n_strings),
@@ -1604,14 +1623,32 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     );
 
     // Auxiliary way-keyed and edge-keyed tables.
-    ensure!(ferries.iter().all(|f| (f.way as usize) < n_ways), "ferries way index out of range");
+    ensure!(
+        ferries
+            .iter()
+            .all(|f| (f.way as usize) < n_ways && nonneg_finite(f.length_m) && (f.duration_s.is_nan() || nonneg_finite(f.duration_s))),
+        "ferries entry out of range or invalid"
+    );
     ensure!(ferries.windows(2).all(|w| w[0].way < w[1].way), "ferries not strictly sorted");
     ensure!(
-        facility_facts.iter().all(|f| (f.way as usize) < n_ways && (f.surface as usize) < n_strings),
-        "facility_facts index out of range"
+        facility_facts
+            .iter()
+            .all(|f| (f.way as usize) < n_ways && (f.surface as usize) < n_strings && nonneg_finite(f.speed)),
+        "facility_facts index or speed invalid"
     );
-    ensure!(riding_speeds.iter().all(|r| (r.way as usize) < n_ways), "riding_speeds way out of range");
+    ensure!(
+        facility_facts.windows(2).all(|w| (w[0].way, w[0].against) < (w[1].way, w[1].against)),
+        "facility_facts not strictly sorted"
+    );
+    ensure!(
+        riding_speeds
+            .iter()
+            .all(|r| (r.way as usize) < n_ways && nonneg_finite(r.fwd) && nonneg_finite(r.bwd)),
+        "riding_speeds way or speed invalid"
+    );
+    ensure!(riding_speeds.windows(2).all(|w| w[0].way < w[1].way), "riding_speeds not strictly sorted");
     ensure!(rider_ways.iter().all(|r| (r.way as usize) < n_ways), "rider_ways way out of range");
+    ensure!(rider_ways.windows(2).all(|w| w[0].way < w[1].way), "rider_ways not strictly sorted");
     ensure!(
         car_signs.iter().all(|s| {
             (s.way as usize) < n_ways
@@ -1621,6 +1658,7 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         }),
         "car_signs index out of range"
     );
+    ensure!(car_signs.windows(2).all(|w| w[0].way < w[1].way), "car_signs not strictly sorted");
     ensure!(
         car_exits.iter().all(|e| {
             (e.ref_ as usize) < n_strings
@@ -1634,6 +1672,7 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         }),
         "car_exits index out of range"
     );
+    ensure!(car_exits.windows(2).all(|w| w[0].node < w[1].node), "car_exits not strictly sorted");
     validate_turn_bans(turn_bans, n_dirs, "turn_bans")?;
     validate_turn_bans(car_turn_bans, n_dirs, "car_turn_bans")?;
     validate_via_tables(via_states, via_turns, via_back, via_clones, n_dirs, "")?;
@@ -1645,13 +1684,18 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         "street_context out of range"
     );
     ensure!(street_context.windows(2).all(|w| w[0][0] < w[1][0]), "street_context not strictly sorted");
+    validate_coverage_rows(coverage, "coverage")?;
+    validate_coverage_rows(area, "area")?;
     validate_edge_pieces(cross_streets, n_edges, edge_geom, "cross_streets")?;
     validate_edge_pieces(cross_bridges, n_edges, edge_geom, "cross_bridges")?;
     validate_node_pieces(cross_lights, n_nodes, "cross_lights")?;
     validate_node_pieces(cross_stops, n_nodes, "cross_stops")?;
     ensure!(car_ends.iter().all(|r| (r[0] as usize) < n_edges), "car_ends edge out of range");
+    ensure!(car_ends.windows(2).all(|w| w[0][0] < w[1][0]), "car_ends not strictly sorted");
     ensure!(bike_ends.iter().all(|r| (r[0] as usize) < n_edges), "bike_ends edge out of range");
+    ensure!(bike_ends.windows(2).all(|w| w[0][0] < w[1][0]), "bike_ends not strictly sorted");
     ensure!(foot_ends.iter().all(|r| (r[0] as usize) < n_edges), "foot_ends edge out of range");
+    ensure!(foot_ends.windows(2).all(|w| w[0][0] < w[1][0]), "foot_ends not strictly sorted");
 
     if let Some(snap) = get("snap")
         && !snap.is_empty()
@@ -1675,6 +1719,18 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         );
     }
 
+    Ok(())
+}
+
+fn validate_coverage_rows(rows: &[[i32; 3]], label: &str) -> Result<()> {
+    ensure!(
+        rows.iter().all(|r| r[1] <= r[2] && r[0] < i32::MAX && r[2] < i32::MAX),
+        "{label} row bounds invalid"
+    );
+    ensure!(
+        rows.windows(2).all(|w| w[0][0] < w[1][0] || (w[0][0] == w[1][0] && w[0][2] < w[1][1])),
+        "{label} rows not sorted and non-overlapping"
+    );
     Ok(())
 }
 

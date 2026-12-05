@@ -68,7 +68,7 @@ enum Phase {
     /// New TCP connection waiting for the first byte of its first request.
     Initial,
     /// Receiving request headers; deadline does not reset on drip-fed bytes.
-    ReadingHeaders { tail: [u8; 3], tail_len: usize },
+    ReadingHeaders { started: bool, tail: [u8; 3], tail_len: usize },
     /// Complete headers received; body uploads are bounded by `admission::UPLOAD_WAIT`.
     RequestActive,
     /// Writing/flushing response bytes; inactivity on write/flush arms `write_timeout`.
@@ -125,12 +125,19 @@ impl TimedStream {
 }
 
 /// Scans `tail[..tail_len]` followed by `chunk` for an HTTP header terminator
-/// (`\r\n\r\n` or `\n\n`), updating `tail` with the trailing up-to-3 bytes.
-fn scan_header_end(tail: &mut [u8; 3], tail_len: &mut usize, chunk: &[u8]) -> bool {
+/// (`\r\n\r\n` or `\n\n`) only after a non-`\r`/non-`\n` request byte has been
+/// observed (`*started == true`), ignoring leading empty lines per RFC 9112 §2.2.
+fn scan_header_end(started: &mut bool, tail: &mut [u8; 3], tail_len: &mut usize, chunk: &[u8]) -> bool {
     let mut window = [0u8; 4];
     let mut wlen = *tail_len;
     window[..wlen].copy_from_slice(&tail[..wlen]);
     for &b in chunk {
+        if !*started {
+            if b == b'\r' || b == b'\n' {
+                continue;
+            }
+            *started = true;
+        }
         if wlen < 4 {
             window[wlen] = b;
             wlen += 1;
@@ -161,24 +168,24 @@ impl AsyncRead for TimedStream {
                 if !got.is_empty() {
                     match &mut this.phase {
                         Phase::Initial => {
-                            let (mut tail, mut tail_len) = ([0u8; 3], 0usize);
-                            if scan_header_end(&mut tail, &mut tail_len, got) {
+                            let (mut started, mut tail, mut tail_len) = (false, [0u8; 3], 0usize);
+                            if scan_header_end(&mut started, &mut tail, &mut tail_len, got) {
                                 this.phase = Phase::RequestActive;
                             } else {
-                                this.phase = Phase::ReadingHeaders { tail, tail_len };
+                                this.phase = Phase::ReadingHeaders { started, tail, tail_len };
                             }
                         }
                         Phase::KeepAliveIdle { .. } => {
                             this.sleep.as_mut().reset(Instant::now() + this.header_timeout);
-                            let (mut tail, mut tail_len) = ([0u8; 3], 0usize);
-                            if scan_header_end(&mut tail, &mut tail_len, got) {
+                            let (mut started, mut tail, mut tail_len) = (false, [0u8; 3], 0usize);
+                            if scan_header_end(&mut started, &mut tail, &mut tail_len, got) {
                                 this.phase = Phase::RequestActive;
                             } else {
-                                this.phase = Phase::ReadingHeaders { tail, tail_len };
+                                this.phase = Phase::ReadingHeaders { started, tail, tail_len };
                             }
                         }
-                        Phase::ReadingHeaders { tail, tail_len } => {
-                            if scan_header_end(tail, tail_len, got) {
+                        Phase::ReadingHeaders { started, tail, tail_len } => {
+                            if scan_header_end(started, tail, tail_len, got) {
                                 this.phase = Phase::RequestActive;
                             }
                         }
@@ -307,16 +314,99 @@ mod tests {
     }
 
     #[test]
-    fn header_end_scanner_handles_split_terminators() {
-        let (mut tail, mut len) = ([0u8; 3], 0);
-        assert!(!scan_header_end(&mut tail, &mut len, b"GET / HTTP/1.1\r"));
-        assert!(!scan_header_end(&mut tail, &mut len, b"\nHost: a\r\n"));
-        assert!(!scan_header_end(&mut tail, &mut len, b"\r"));
-        assert!(scan_header_end(&mut tail, &mut len, b"\n"));
+    fn header_end_scanner_handles_split_terminators_and_ignores_leading_crlf() {
+        let (mut started, mut tail, mut len) = (false, [0u8; 3], 0);
+        assert!(!scan_header_end(&mut started, &mut tail, &mut len, b"\r\n\r\n"));
+        assert!(!started);
+        assert!(!scan_header_end(&mut started, &mut tail, &mut len, b"\n\n"));
+        assert!(!started);
+        assert!(!scan_header_end(&mut started, &mut tail, &mut len, b"GET / HTTP/1.1\r"));
+        assert!(started);
+        assert!(!scan_header_end(&mut started, &mut tail, &mut len, b"\nHost: a\r\n"));
+        assert!(!scan_header_end(&mut started, &mut tail, &mut len, b"\r"));
+        assert!(scan_header_end(&mut started, &mut tail, &mut len, b"\n"));
 
-        let (mut tail, mut len) = ([0u8; 3], 0);
-        assert!(!scan_header_end(&mut tail, &mut len, b"GET / HTTP/1.1\n"));
-        assert!(scan_header_end(&mut tail, &mut len, b"\n"));
+        let (mut started, mut tail, mut len) = (false, [0u8; 3], 0);
+        assert!(!scan_header_end(&mut started, &mut tail, &mut len, b"\r\nGET / HTTP/1.1\n"));
+        assert!(started);
+        assert!(scan_header_end(&mut started, &mut tail, &mut len, b"\n"));
+    }
+
+    async fn read_http_ok(stream: &TcpStream) {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), read_some(stream, &mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0, "connection closed before full 200 OK response");
+            received.extend_from_slice(&buf[..n]);
+            if received.ends_with(b"\r\n\r\nok") {
+                let text = std::str::from_utf8(&received).unwrap();
+                assert!(text.contains("200 OK"), "{text:?}");
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn leading_crlf_silence_hits_header_timeout_on_fresh_and_keepalive_while_idle_uses_keepalive_timeout() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = TimedListener::with_timeouts(tcp, Duration::from_millis(80), Duration::from_millis(350));
+        let app = Router::new().route("/ok", get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Fresh socket sending only leading CRLFs + silence times out at header_timeout (~80ms), not keepalive_timeout (350ms).
+        let fresh = TcpStream::connect(addr).await.unwrap();
+        write_all(&fresh, b"\r\n\r\n").await.unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_millis(250), read_some(&fresh, &mut buf))
+            .await
+            .expect("fresh leading-CRLF connection did not hit header_timeout")
+            .unwrap();
+        assert_eq!(n, 0);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(250),
+            "unexpected fresh timeout duration: {elapsed:?}"
+        );
+
+        // 2. Keep-alive socket after a completed request: sending leading CRLFs + silence hits header_timeout (~80ms).
+        let keep = TcpStream::connect(addr).await.unwrap();
+        write_all(&keep, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        read_http_ok(&keep).await;
+        write_all(&keep, b"\r\n\r\n").await.unwrap();
+        let ka_started = std::time::Instant::now();
+        let n = tokio::time::timeout(Duration::from_millis(250), read_some(&keep, &mut buf))
+            .await
+            .expect("keep-alive leading-CRLF connection did not hit header_timeout")
+            .unwrap();
+        assert_eq!(n, 0);
+        let ka_elapsed = ka_started.elapsed();
+        assert!(
+            ka_elapsed >= Duration::from_millis(50) && ka_elapsed < Duration::from_millis(250),
+            "unexpected keep-alive leading-CRLF timeout duration: {ka_elapsed:?}"
+        );
+
+        // 3. Normal idle keep-alive socket stays open past header_timeout (80ms) and closes at keepalive_timeout (~350ms).
+        let idle = TcpStream::connect(addr).await.unwrap();
+        write_all(&idle, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        read_http_ok(&idle).await;
+        let idle_started = std::time::Instant::now();
+        let n = tokio::time::timeout(Duration::from_secs(2), read_some(&idle, &mut buf)).await.unwrap().unwrap();
+        assert_eq!(n, 0);
+        assert!(
+            idle_started.elapsed() >= Duration::from_millis(250),
+            "idle keep-alive closed too early at {:?}",
+            idle_started.elapsed()
+        );
+
+        server.abort();
     }
 
     #[tokio::test]

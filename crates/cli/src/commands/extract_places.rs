@@ -180,6 +180,7 @@ fn polygons_area_m2(polys: &[area::Polygon]) -> f64 {
 
 fn bounds_centroid<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> Option<[f64; 2]> {
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut shifted_lon = [f64::INFINITY, f64::NEG_INFINITY];
     let mut any = false;
     for &d in pts {
         if !valid_coord(d) {
@@ -190,11 +191,22 @@ fn bounds_centroid<'a>(pts: impl Iterator<Item = &'a [f64; 2]>) -> Option<[f64; 
         b[1] = b[1].min(d[1]);
         b[2] = b[2].max(d[0]);
         b[3] = b[3].max(d[1]);
+        let s = if d[0] < 0.0 { d[0] + 360.0 } else { d[0] };
+        shifted_lon[0] = shifted_lon[0].min(s);
+        shifted_lon[1] = shifted_lon[1].max(s);
     }
     if !any {
         return None;
     }
-    let center = [round6((b[0] + b[2]) * 0.5), round6((b[1] + b[3]) * 0.5)];
+    let mut lon = if b[2] - b[0] > 180.0 {
+        (shifted_lon[0] + shifted_lon[1]) * 0.5
+    } else {
+        (b[0] + b[2]) * 0.5
+    };
+    if lon > 180.0 {
+        lon -= 360.0;
+    }
+    let center = [round6(lon), round6((b[1] + b[3]) * 0.5)];
     valid_coord(center).then_some(center)
 }
 
@@ -1179,6 +1191,47 @@ mod tests {
         };
         let m2 = polygons_area_m2(&[poly]);
         assert!((m2 - 246_106_000.0).abs() < 1_000_000.0, "unexpected area {m2}");
+
+        // Antimeridian polygon centroid at +179.5 and -179.5 must land near +-180, not 0.
+        let anti = area::Polygon {
+            outer: vec![
+                [1_795_000_000, 10_000_000],
+                [-1_795_000_000, 10_000_000],
+                [-1_795_000_000, 20_000_000],
+                [1_795_000_000, 20_000_000],
+                [1_795_000_000, 10_000_000],
+            ],
+            inners: vec![],
+        };
+        let (_, center) = polygons_geometry(&[anti]).unwrap();
+        assert!(center[0].abs() > 179.0, "antimeridian centroid fell near 0: {center:?}");
+        assert_eq!(center, [180.0, 1.5]);
+
+        let asym_east = area::Polygon {
+            outer: vec![
+                [1_796_000_000, 0],
+                [-1_798_000_000, 0],
+                [-1_798_000_000, 10_000_000],
+                [1_796_000_000, 10_000_000],
+                [1_796_000_000, 0],
+            ],
+            inners: vec![],
+        };
+        let (_, asym_center) = polygons_geometry(&[asym_east]).unwrap();
+        assert_eq!(asym_center, [179.9, 0.5]);
+
+        let asym_west = area::Polygon {
+            outer: vec![
+                [1_798_000_000, 0],
+                [-1_796_000_000, 0],
+                [-1_796_000_000, 10_000_000],
+                [1_798_000_000, 10_000_000],
+                [1_798_000_000, 0],
+            ],
+            inners: vec![],
+        };
+        let (_, asym_w_center) = polygons_geometry(&[asym_west]).unwrap();
+        assert_eq!(asym_w_center, [-179.9, 0.5]);
     }
 
     #[test]

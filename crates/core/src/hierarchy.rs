@@ -602,27 +602,19 @@ impl Hierarchy {
                 );
             }
         }
-        // Chordal completion invariant: for every arc z -> x, every higher neighbour
-        // y of z above x must also be an upward neighbour of x.
+        // Chordal completion invariant: for every vertex z with upward neighbours,
+        // every higher neighbour y above z's lowest upward neighbour (parent) p
+        // must also be an upward neighbour of p. Since all z in 0..n are
+        // checked, this is equivalent to the full all-pairs clique condition.
         for z in 0..n {
             let nz = self.up(z as u32);
-            for (i, &x) in nz.iter().enumerate() {
-                let rest = &nz[i + 1..];
-                if rest.is_empty() {
-                    continue;
-                }
-                let nx = self.up(x);
-                let mut k = 0;
-                for &y in rest {
-                    while k < nx.len() && nx[k] < y {
-                        k += 1;
-                    }
-                    ensure!(
-                        k < nx.len() && nx[k] == y,
-                        "hierarchy not chordally complete: {z}->{x} missing {z}->{y} in up({x})"
-                    );
-                    k += 1;
-                }
+            let Some((&p, rest)) = nz.split_first() else { continue };
+            let np = self.up(p);
+            let mut k = 0;
+            for &y in rest {
+                k += np[k..].partition_point(|&w| w < y);
+                ensure!(np.get(k) == Some(&y), "hierarchy not chordally complete at {z}: {y} not above parent {p}");
+                k += 1;
             }
         }
         Ok(())
@@ -808,28 +800,42 @@ pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
         meta,
     };
     let (h, d) = (&l.hierarchy, &l.down);
+    let n = g.n_nodes();
+    let a = h.up_head.len();
     ensure!(
-        h.rank.len() == g.n_nodes() && l.meta["arcs"] == h.up_head.len(),
+        h.rank.len() == n
+            && h.up_first.len() == n + 1
+            && d.first.len() == n + 1
+            && h.parent.len() == n
+            && d.head.len() == a
+            && d.arc.len() == a
+            && l.meta["arcs"] == a,
         "{}: sections of the wrong sizes",
-        path.display()
-    );
-    h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
-    ensure!(
-        l.meta["id"].as_str() == Some(h.id().as_str()),
-        "{}: hierarchy meta id does not match topology",
         path.display()
     );
     {
         use rayon::prelude::*;
         (0..g.n_edges()).into_par_iter().try_for_each(|e| -> Result<()> {
             let (ra, rb) = (h.rank[g.edge_from[e] as usize], h.rank[g.edge_to[e] as usize]);
+            ensure!((ra as usize) < n && (rb as usize) < n, "{}: rank out of range at stretch {e}", path.display());
             if ra != rb {
-                let (lo, hi) = (ra.min(rb), ra.max(rb));
-                ensure!(h.up(lo).binary_search(&hi).is_ok(), "{}: stretch {e} missing from hierarchy", path.display());
+                let (lo, hi) = (ra.min(rb) as usize, ra.max(rb));
+                let start = h.up_first[lo] as usize;
+                let end = h.up_first[lo + 1] as usize;
+                let up = (start <= end && end <= a)
+                    .then(|| &h.up_head[start..end])
+                    .with_context(|| format!("{}: invalid up_first bounds at rank {lo}", path.display()))?;
+                ensure!(up.binary_search(&hi).is_ok(), "{}: stretch {e} missing from hierarchy", path.display());
             }
             Ok(())
         })?;
     }
+    h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
+    ensure!(
+        l.meta["id"].as_str() == Some(h.id().as_str()),
+        "{}: hierarchy meta id does not match topology",
+        path.display()
+    );
     Ok(l)
 }
 

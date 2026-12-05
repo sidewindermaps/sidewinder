@@ -16,7 +16,7 @@ pub fn merge(mut rows: Vec<Row>) -> Vec<Row> {
     for [y, from, to] in rows {
         if let Some(last) = out.last_mut()
             && last[0] == y
-            && from <= last[2] + 1
+            && i64::from(from) <= i64::from(last[2]) + 1
         {
             last[2] = last[2].max(to);
         } else {
@@ -171,7 +171,12 @@ impl Coverage {
         let rows = merge(rows.iter().map(|r| [r[0], r[1].min(r[2]), r[1].max(r[2])]).collect());
         let e7 = |v: i32| (f64::from(v) * cell * 1e7).round() as i32;
         let bbox = match (rows.iter().map(|r| r[1]).min(), rows.iter().map(|r| r[2]).max()) {
-            (Some(west), Some(east)) => [e7(west), e7(rows[0][0]), e7(east + 1), e7(rows[rows.len() - 1][0] + 1)],
+            (Some(west), Some(east)) => [
+                e7(west),
+                e7(rows[0][0]),
+                e7(east.saturating_add(1)),
+                e7(rows[rows.len() - 1][0].saturating_add(1)),
+            ],
             _ => [0; 4],
         };
         Self {

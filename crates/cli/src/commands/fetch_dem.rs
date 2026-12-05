@@ -312,6 +312,19 @@ impl Drop for PartGuard {
     }
 }
 
+fn unique_part_path(out_path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("tile.tif");
+    parent.join(format!(".{name}.part.{pid}.{seq}"))
+}
+
+fn should_verify_sha256(expected: &str, checksum_type: Option<&str>) -> bool {
+    !expected.contains('-') && checksum_type.is_none_or(|t| t.eq_ignore_ascii_case("FULL_OBJECT"))
+}
+
 fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat: i32, lon: i32, resolution: u8) -> Result<FetchStatus> {
     let (lat, lon) = normalize_corner(lat, lon).with_context(|| format!("invalid elevation cell ({lat}, {lon})"))?;
     ensure!(resolution == 30 || resolution == 90, "unsupported resolution {resolution}");
@@ -320,9 +333,8 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
         return Ok(FetchStatus::Kept);
     }
     let dest = &paths[0];
-    let part = PathBuf::from(format!("{}.part", dest.display()));
-    let _ = fs::remove_file(&part);
-    let _guard = PartGuard(part.clone());
+    let part = unique_part_path(dest);
+    let guard = PartGuard(part.clone());
 
     let url = tile_url(base_30, base_90, lat, lon, resolution);
     let mut response = agent
@@ -344,6 +356,11 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
     let expected_sha256: Option<String> = response
         .headers()
         .get("x-amz-checksum-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+    let checksum_type: Option<String> = response
+        .headers()
+        .get("x-amz-checksum-type")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string());
 
@@ -373,18 +390,26 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
         written += n as u64;
     }
     writer.flush().with_context(|| format!("flushing {}", part.display()))?;
-    drop(writer);
+    let file = writer
+        .into_inner()
+        .map_err(|e| e.into_error())
+        .with_context(|| format!("finishing {}", part.display()))?;
 
     ensure!(written > 0, "empty elevation tile from {url}");
     if let Some(len) = expected_len {
         ensure!(written == len, "truncated elevation tile from {url}: got {written} of {len} bytes");
     }
-    if let Some(expected) = expected_sha256 {
+    if let Some(expected) = expected_sha256
+        && should_verify_sha256(&expected, checksum_type.as_deref())
+    {
         let actual = base64_encode(&hasher.finalize());
         ensure!(actual == expected, "SHA-256 mismatch for {url}: got {actual}, expected {expected}");
     }
     ensure!(written >= 8 && is_tiff_header(&head), "downloaded response from {url} is not a valid TIFF tile");
+    file.sync_all().with_context(|| format!("syncing {}", part.display()))?;
+    drop(file);
     fs::rename(&part, dest).with_context(|| format!("renaming {} to {}", part.display(), dest.display()))?;
+    std::mem::forget(guard);
     Ok(FetchStatus::Fetched(written))
 }
 
@@ -414,13 +439,23 @@ fn record_unpublished(out: &Path, asked: &[(i32, i32)], sea: &[(i32, i32)]) -> R
     if squares.is_empty() && !path.exists() {
         return Ok(());
     }
-    let part = out.join(format!("{UNPUBLISHED_FILE}.part"));
+    let part = unique_part_path(&path);
+    let guard = PartGuard(part.clone());
     let mut body = String::new();
     for (lat, lon) in squares {
         body.push_str(&format!("{lat} {lon}\n"));
     }
-    fs::write(&part, body).with_context(|| format!("writing {}", part.display()))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&part)
+        .with_context(|| format!("creating {}", part.display()))?;
+    file.write_all(body.as_bytes()).with_context(|| format!("writing {}", part.display()))?;
+    file.sync_all().with_context(|| format!("syncing {}", part.display()))?;
+    drop(file);
     fs::rename(&part, &path).with_context(|| format!("renaming {} to {}", part.display(), path.display()))?;
+    std::mem::forget(guard);
     Ok(())
 }
 
@@ -806,9 +841,80 @@ mod tests {
             let err = fetch_one(&agent, &base, &base, &dir, 38, -91, 30).unwrap_err();
             server.join().unwrap();
             assert!(!tile.exists(), "invalid response left {tile:?}: {err}");
-            let part = PathBuf::from(format!("{}.part", tile.display()));
-            assert!(!part.exists(), "part file leaked: {err}");
+            let leftover: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+                .collect();
+            assert!(leftover.is_empty(), "part file leaked: {leftover:?} ({err})");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipart_s3_composite_checksums_skip_strict_full_object_comparison() {
+        let digest = base64_encode(&[0u8; 32]);
+        let composite = format!("{digest}-4");
+        assert!(should_verify_sha256(&digest, None));
+        assert!(should_verify_sha256(&digest, Some("FULL_OBJECT")));
+        assert!(!should_verify_sha256(&composite, None));
+        assert!(!should_verify_sha256(&digest, Some("COMPOSITE")));
+
+        let mut payload = b"II*\0\x08\0\0\0".to_vec();
+        payload.extend_from_slice(b"multipart-geotiff-bytes");
+        let dir = std::env::temp_dir().join(format!("sidewinder-fetch-dem-multipart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let agent = build_agent(false);
+
+        // 1. Composite `<b64>-4` and `x-amz-checksum-type: COMPOSITE` succeed cleanly.
+        for header in [
+            "x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=-4\r\nx-amz-checksum-type: COMPOSITE\r\n",
+            "x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=-2\r\n",
+            "x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\nx-amz-checksum-type: COMPOSITE\r\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload_copy = payload.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{header}Connection: close\r\n\r\n", payload_copy.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&payload_copy).unwrap();
+            });
+            let base = format!("http://{addr}");
+            let tile = dir.join(format!("{}.tif", tile_name(38, -91, 30)));
+            let _ = fs::remove_file(&tile);
+            let res = fetch_one(&agent, &base, &base, &dir, 38, -91, 30).unwrap();
+            server.join().unwrap();
+            assert_eq!(res, FetchStatus::Fetched(payload.len() as u64));
+            assert_eq!(fs::read(&tile).unwrap(), payload);
+        }
+
+        // 2. Explicit `FULL_OBJECT` mismatch still fails cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_copy = payload.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\nx-amz-checksum-type: FULL_OBJECT\r\nConnection: close\r\n\r\n",
+                payload_copy.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&payload_copy).unwrap();
+        });
+        let base = format!("http://{addr}");
+        let tile = dir.join(format!("{}.tif", tile_name(38, -91, 30)));
+        let _ = fs::remove_file(&tile);
+        assert!(fetch_one(&agent, &base, &base, &dir, 38, -91, 30).is_err());
+        server.join().unwrap();
+        assert!(!tile.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

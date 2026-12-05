@@ -316,6 +316,15 @@ pub struct DefaultSpeeds {
     entries: std::collections::HashMap<(String, String), String>,
 }
 
+fn class_for_kind(kind: &str) -> &'static str {
+    match kind.to_ascii_lowercase().as_str() {
+        "motorway" | "rural motorway" | "motorway_link" | "trunk" | "trunk_link" | "motorroad" | "rural motorroad" | "express" | "expressway"
+        | "rural expressway" => "motorway",
+        "primary" => "primary",
+        _ => "residential",
+    }
+}
+
 impl DefaultSpeeds {
     /// Parses a tab-separated default-speeds file.
     pub fn parse_tsv(text: &str) -> anyhow::Result<Self> {
@@ -335,8 +344,8 @@ impl DefaultSpeeds {
                 anyhow::bail!("default speeds line {}: empty column", idx + 1);
             }
             anyhow::ensure!(
-                parse_speed(speed, "motorway").is_some(),
-                "default speeds line {}: invalid speed {speed:?}",
+                parse_speed(speed, class_for_kind(kind)).is_some(),
+                "default speeds line {}: invalid speed {speed:?} for kind {kind:?}",
                 idx + 1
             );
             entries.insert((code.to_ascii_uppercase(), kind.to_ascii_lowercase()), speed.to_string());
@@ -438,8 +447,8 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
         } else {
             table.lookup(&code, country, &[kind.as_str()])
         };
-        if let Some(speed) = speed {
-            return parse_speed(speed, highway);
+        if let Some(parsed) = speed.and_then(|s| parse_speed(s, highway)) {
+            return Some(parsed);
         }
     }
     if code == "ES" && kind == "urban" {
@@ -2590,7 +2599,19 @@ YY\turban\t35 MPH
         assert!(bad_speed.contains("line 1") && bad_speed.contains("not_a_speed"), "{bad_speed}");
         assert!(DefaultSpeeds::parse_tsv("DE\turban\t0\n").is_err());
         assert!(DefaultSpeeds::parse_tsv("DE\turban\t-20\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\turban\tnone\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\trural\tnone\n").is_err());
         assert!(DefaultSpeeds::parse_tsv("DE\tmotorway\tnone\n").is_ok());
+
+        // Custom entry returning None from parse_speed for a road class falls through to statutory defaults.
+        let none_motorway = DefaultSpeeds::parse_tsv("DE\tmotorway\tnone\n").unwrap();
+        let secondary = way(&[("highway", "secondary")]);
+        assert_eq!(default_speed_with("DE:express", &secondary, false, Some(&none_motorway)), Some(100.0));
+        assert_eq!(default_speed_with("DE:motorway", &secondary, false, Some(&none_motorway)), None);
+        assert_eq!(
+            default_speed_with("DE:motorway", &way(&[("highway", "motorway")]), false, Some(&none_motorway)),
+            Some(150.0)
+        );
     }
 
     #[test]

@@ -193,8 +193,12 @@ pub(super) async fn last_departure_handler(
 pub(super) async fn transit_board_handler(
     State(app): State<Arc<App>>,
     Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
-    Query(q): Query<BoardQuery>,
+    q: Result<Query<BoardQuery>, QueryRejection>,
 ) -> Response {
+    let Query(q) = match q {
+        Ok(q) => q,
+        Err(e) => return crate::answer(Err(Problem::bad(format!("Couldn't read that request: {}", e.body_text())))),
+    };
     let at = match parse_at(&q.at) {
         Ok(at) => at,
         Err(p) => return crate::answer(Err(p)),

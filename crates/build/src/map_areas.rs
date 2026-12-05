@@ -72,6 +72,8 @@ const BUSY_HALF_WIDTH_M: f64 = 13.0;
 const SAMPLE_M: f64 = 10.0;
 /// Parks are found through a grid of cells this many degrees across.
 const PARK_CELL: f64 = 0.01;
+const MAX_PARK_CELLS: usize = 250_000;
+const MAX_TOTAL_CELLS: usize = 10_000_000;
 /// Busy streets are found through a grid of cells this many degrees across (about 50 m).
 const BUSY_CELL: f64 = 0.0005;
 
@@ -438,6 +440,8 @@ pub struct Areas {
     polygons: Vec<Park>,
     /// Polygons whose box reaches into each PARK_CELL cell.
     park_grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Oversized parks (or parks past the cell budget) checked directly by bbox.
+    big: Vec<u32>,
     /// Vibrant cells by the extract's count, which every model but Explore
     /// and wander reads (AREA_VIBRANT),
     vibrant: HashSet<(i64, i64)>,
@@ -735,12 +739,30 @@ impl Areas {
             }
         }
         let mut park_grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        let mut big: Vec<u32> = Vec::new();
+        let mut total_cells: usize = 0;
+        let cell = |v: f64| (v / PARK_CELL).floor();
         for (i, r) in polygons.iter().enumerate() {
-            let c = |v: f64| (v / PARK_CELL).floor() as i32;
-            for x in c(r.bbox[0])..=c(r.bbox[2]) {
-                for y in c(r.bbox[1])..=c(r.bbox[3]) {
+            let (x0, x1) = (cell(r.bbox[0]), cell(r.bbox[2]));
+            let (y0, y1) = (cell(r.bbox[1]), cell(r.bbox[3]));
+            let nx = x1 - x0 + 1.0;
+            let ny = y1 - y0 + 1.0;
+            let cells = if nx.is_finite() && ny.is_finite() && nx >= 0.0 && ny >= 0.0 {
+                let prod = nx * ny;
+                (prod <= MAX_PARK_CELLS as f64).then_some(prod as usize)
+            } else {
+                None
+            };
+            let Some(cells) = cells.filter(|&n| n <= MAX_PARK_CELLS && total_cells.saturating_add(n) <= MAX_TOTAL_CELLS) else {
+                big.push(i as u32);
+                continue;
+            };
+            total_cells += cells;
+            let (x0, x1, y0, y1) = (x0 as i64, x1 as i64, y0 as i64, y1 as i64);
+            for x in x0..=x1 {
+                for y in y0..=y1 {
                     park_grid
-                        .entry((wrap_cell(x as i64, (360.0 / PARK_CELL) as i64) as i32, y))
+                        .entry((wrap_cell(x, (360.0 / PARK_CELL) as i64) as i32, y as i32))
                         .or_default()
                         .push(i as u32);
                 }
@@ -781,6 +803,7 @@ impl Areas {
             parks: polygons.len(),
             polygons,
             park_grid,
+            big,
             vibrant,
             vibrant_explore,
             places: places_n,
@@ -837,17 +860,18 @@ impl Areas {
         best
     }
 
+    fn contains_park(&self, i: u32, p: [f64; 2]) -> bool {
+        let r = &self.polygons[i as usize];
+        let p = [unwrap_longitude(r.outer[0][0], p[0]), p[1]];
+        p[0] >= r.bbox[0] && p[0] <= r.bbox[2] && p[1] >= r.bbox[1] && p[1] <= r.bbox[3] && inside(&r.outer, p) && !r.holes.iter().any(|h| inside(h, p))
+    }
+
     fn in_park(&self, p: [f64; 2]) -> bool {
         let key = (
             wrap_cell((p[0] / PARK_CELL).floor() as i64, (360.0 / PARK_CELL) as i64) as i32,
             (p[1] / PARK_CELL).floor() as i32,
         );
-        let Some(ids) = self.park_grid.get(&key) else { return false };
-        ids.iter().any(|&i| {
-            let r = &self.polygons[i as usize];
-            let p = [unwrap_longitude(r.outer[0][0], p[0]), p[1]];
-            p[0] >= r.bbox[0] && p[0] <= r.bbox[2] && p[1] >= r.bbox[1] && p[1] <= r.bbox[3] && inside(&r.outer, p) && !r.holes.iter().any(|h| inside(h, p))
-        })
+        self.park_grid.get(&key).is_some_and(|ids| ids.iter().any(|&i| self.contains_park(i, p))) || self.big.iter().any(|&i| self.contains_park(i, p))
     }
 
     pub fn is_vibrant(&self, p: [f64; 2]) -> bool {
@@ -1642,5 +1666,34 @@ mod tests {
         );
         assert!(PlacesAreas::read(&dir.join("missing")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_park_polygon_spills_without_oom_and_in_park_works() {
+        let huge = Feature {
+            kind: Some(Ty::Way),
+            id: Some(1),
+            tags: AreaTags {
+                leisure: Some("park".into()),
+                ..Default::default()
+            },
+            geometry: Geometry::Polygons(vec![vec![vec![
+                [0.0, -80.0],
+                [179.0, -80.0],
+                [179.0, 80.0],
+                [-179.0, 80.0],
+                [-179.0, -80.0],
+                [0.0, -80.0],
+            ]]]),
+        };
+        let areas = Areas::from_features(&[huge], None, VIBRANT_MIN_PLACES);
+        assert_eq!(areas.parks, 1);
+        assert!(areas.park_grid.is_empty());
+        assert_eq!(areas.big, vec![0]);
+        assert!(areas.in_park([0.0, 0.0]));
+        assert!(areas.in_park([100.0, 40.0]));
+        assert!(areas.in_park([-100.0, -40.0]));
+        assert!(!areas.in_park([0.0, 85.0]));
+        assert!(!areas.in_park([179.5, 0.0]));
     }
 }

@@ -610,3 +610,14 @@ async fn journey_fallback_carries_dem_attribution_when_map_has_elevation() {
     let unique: std::collections::HashSet<&str> = sources.iter().copied().collect();
     assert_eq!(unique.len(), sources.len(), "duplicate attribution entries: {sources:?}");
 }
+
+#[tokio::test]
+async fn transit_board_query_rejection_returns_json_problem() {
+    for uri in ["/v1/transit/board", "/v1/transit/board?at=0,0&radius=notanumber"] {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let (status, body) = call(app(true), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["code"], "bad_request", "{uri}: {body}");
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()), "{uri}: {body}");
+    }
+}

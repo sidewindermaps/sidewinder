@@ -159,6 +159,25 @@ fn corrupt_truncated_and_misaligned_swmap_returns_err() {
     // 8. Mismatched `node_flags` length (e.g. old u16 size).
     assert!(graph::load(&write_with("short-nflags", "node_flags", Some(&[0u8; 8]))).is_err());
 
+    // 9. Swapped `arc_de` entries from different nodes and duplicate `arc_de` must fail.
+    let mut bad_arc_de: Vec<u32> = bytemuck::cast_slice(secs["arc_de"]).to_vec();
+    // Node 0 owns de 0 (edge 0->1); node 1 owns de 1 (edge 1->0), 2 (edge 1->2), 4 (edge 1->3).
+    bad_arc_de.swap(0, 1);
+    assert!(graph::load(&write_with("swapped-arc-de", "arc_de", Some(bytemuck::cast_slice(&bad_arc_de)))).is_err());
+    let mut dup_arc_de: Vec<u32> = bytemuck::cast_slice(secs["arc_de"]).to_vec();
+    dup_arc_de[2] = dup_arc_de[1];
+    assert!(graph::load(&write_with("dup-arc-de", "arc_de", Some(bytemuck::cast_slice(&dup_arc_de)))).is_err());
+
+    // 10. Negative or non-finite edge_len / WayInfo::bike_speed_fwd must fail.
+    let mut bad_len: Vec<f32> = bytemuck::cast_slice(secs["edge_len"]).to_vec();
+    bad_len[0] = -1.0;
+    assert!(graph::load(&write_with("neg-edge-len", "edge_len", Some(bytemuck::cast_slice(&bad_len)))).is_err());
+    bad_len[0] = f32::NAN;
+    assert!(graph::load(&write_with("nan-edge-len", "edge_len", Some(bytemuck::cast_slice(&bad_len)))).is_err());
+    let mut bad_ways: Vec<graph::WayInfo> = bytemuck::cast_slice(secs["ways"]).to_vec();
+    bad_ways[0].bike_speed_fwd = -5.0;
+    assert!(graph::load(&write_with("neg-way-speed", "ways", Some(bytemuck::cast_slice(&bad_ways)))).is_err());
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -741,6 +760,113 @@ fn validate_sections_rejects_corrupt_tables_strings_geom_restrictions_and_crossi
         assert!(graph::load(&write_mutated(&format!("{sec}-node"), &[(sec, bytemuck::cast_slice(&oob_node))])).is_err());
         assert!(graph::load(&write_mutated(&format!("{sec}-sort"), &[(sec, bytemuck::cast_slice(&unsorted))])).is_err());
     }
+
+    // 9. Corrupt coverage and area rows: west > east, east == i32::MAX, lat == i32::MAX, unsorted/overlapping.
+    for sec in ["coverage", "area"] {
+        assert!(graph::load(&write_mutated(&format!("{sec}-inv"), &[(sec, bytemuck::cast_slice(&[[0i32, 5, 4]]))])).is_err());
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{sec}-east-max"),
+                &[(sec, bytemuck::cast_slice(&[[0i32, 0, i32::MAX]]))]
+            ))
+            .is_err()
+        );
+        assert!(graph::load(&write_mutated(&format!("{sec}-lat-max"), &[(sec, bytemuck::cast_slice(&[[i32::MAX, 0, 1]]))])).is_err());
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{sec}-unsorted"),
+                &[(sec, bytemuck::cast_slice(&[[2i32, 0, 1], [1, 0, 1]]))]
+            ))
+            .is_err()
+        );
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{sec}-overlap"),
+                &[(sec, bytemuck::cast_slice(&[[1i32, 0, 5], [1, 5, 7]]))]
+            ))
+            .is_err()
+        );
+    }
+
+    // 10. Unsorted binary-searched auxiliary tables: facility_facts, riding_speeds, rider_ways,
+    // car_ends, bike_ends, foot_ends, car_exits, car_signs.
+    let unsorted_ff = [
+        graph::FacilityFacts {
+            way: 0,
+            surface: 0,
+            speed: 15.0,
+            against: 1,
+            ..Default::default()
+        },
+        graph::FacilityFacts {
+            way: 0,
+            surface: 0,
+            speed: 15.0,
+            against: 0,
+            ..Default::default()
+        },
+    ];
+    assert!(graph::load(&write_mutated("ff-unsorted", &[("facility_facts", bytemuck::cast_slice(&unsorted_ff))])).is_err());
+    let neg_ff = [graph::FacilityFacts {
+        way: 0,
+        surface: 0,
+        speed: -1.0,
+        against: 0,
+        ..Default::default()
+    }];
+    assert!(graph::load(&write_mutated("ff-neg", &[("facility_facts", bytemuck::cast_slice(&neg_ff))])).is_err());
+
+    let unsorted_rs = [
+        graph::RidingSpeed { way: 2, fwd: 15.0, bwd: 15.0 },
+        graph::RidingSpeed { way: 1, fwd: 15.0, bwd: 15.0 },
+    ];
+    assert!(graph::load(&write_mutated("rs-unsorted", &[("riding_speeds", bytemuck::cast_slice(&unsorted_rs))])).is_err());
+    let neg_rs = [graph::RidingSpeed { way: 0, fwd: 15.0, bwd: -2.0 }];
+    assert!(graph::load(&write_mutated("rs-neg", &[("riding_speeds", bytemuck::cast_slice(&neg_rs))])).is_err());
+
+    let unsorted_rw = [
+        sidewinder_core::rider_ends::RiderWay { way: 2, ..Default::default() },
+        sidewinder_core::rider_ends::RiderWay { way: 1, ..Default::default() },
+    ];
+    assert!(graph::load(&write_mutated("rw-unsorted", &[("rider_ways", bytemuck::cast_slice(&unsorted_rw))])).is_err());
+
+    for sec in ["car_ends", "bike_ends", "foot_ends"] {
+        assert!(graph::load(&write_mutated(&format!("{sec}-unsorted"), &[(sec, bytemuck::cast_slice(&[[2u32, 1], [1, 1]]))])).is_err());
+    }
+
+    let unsorted_exits = [
+        sidewinder_core::car::CarExit {
+            node: 99,
+            location: 1,
+            point: graph::NONE,
+            ref_: 0,
+            name: 0,
+        },
+        sidewinder_core::car::CarExit {
+            node: 1,
+            location: 0,
+            point: graph::NONE,
+            ref_: 0,
+            name: 0,
+        },
+    ];
+    assert!(graph::load(&write_mutated("exits-unsorted", &[("car_exit_points", bytemuck::cast_slice(&unsorted_exits))])).is_err());
+
+    let unsorted_signs = [
+        sidewinder_core::car::CarSign {
+            way: 2,
+            destination: 0,
+            destination_ref: 0,
+            junction_ref: 0,
+        },
+        sidewinder_core::car::CarSign {
+            way: 1,
+            destination: 0,
+            destination_ref: 0,
+            junction_ref: 0,
+        },
+    ];
+    assert!(graph::load(&write_mutated("signs-unsorted", &[("car_signs", bytemuck::cast_slice(&unsorted_signs))])).is_err());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

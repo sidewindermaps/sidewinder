@@ -148,6 +148,9 @@ pub fn resident(sections: &[&[u8]]) -> f64 {
     if total == 0 { 1.0 } else { present as f64 / total as f64 }
 }
 
+/// Maximum number of sections permitted in a binary sections file.
+pub const MAX_SECTIONS: usize = 256;
+
 /// Validates and parses a sections table over raw bytes with overflow-checked
 /// offset and length arithmetic.
 pub fn parse_table(bytes: &[u8], magic: &[u8; 8]) -> Result<Vec<(String, Range<usize>)>> {
@@ -156,6 +159,7 @@ pub fn parse_table(bytes: &[u8], magic: &[u8; 8]) -> Result<Vec<(String, Range<u
     }
     let count_u64 = u64::from_le_bytes(bytes[8..16].try_into()?);
     let count = usize::try_from(count_u64).context("section count exceeds address space")?;
+    ensure!(count <= MAX_SECTIONS, "too many sections: {count} (limit {MAX_SECTIONS})");
     let table_bytes = count.checked_mul(32).context("section table size overflows")?;
     let table_end = 16usize.checked_add(table_bytes).context("section table size overflows")?;
     ensure!(table_end <= bytes.len(), "a truncated section table");
@@ -433,6 +437,13 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"SWMAP004");
         buf.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_table(&buf, b"SWMAP004").is_err());
+
+        // Section count exceeding MAX_SECTIONS is rejected even when trailing bytes are present.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SWMAP004");
+        buf.extend_from_slice(&((MAX_SECTIONS as u64) + 1).to_le_bytes());
+        buf.resize(16 + (MAX_SECTIONS + 1) * 32, 0);
         assert!(parse_table(&buf, b"SWMAP004").is_err());
 
         // Section off + len overflow

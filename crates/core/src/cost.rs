@@ -797,6 +797,31 @@ impl Params {
             (0.0..=500.0).contains(&self.crossing_signal_radius),
             "crossing_signal_radius must be finite and in [0, 500]"
         );
+        anyhow::ensure!(self.distance_influence >= 0.0, "distance_influence must be finite and nonnegative");
+        anyhow::ensure!(self.detour_cap >= 0.0, "detour_cap must be finite and nonnegative");
+        anyhow::ensure!(self.detour_extra_m >= 0.0, "detour_extra_m must be finite and nonnegative");
+        anyhow::ensure!(self.long_leg_m >= 0.0, "long_leg_m must be finite and nonnegative");
+        anyhow::ensure!(self.long_leg_weight >= 1.0, "long_leg_weight must be finite and at least 1");
+        anyhow::ensure!(self.tile_leg_weight >= 1.0, "tile_leg_weight must be finite and at least 1");
+        for (name, val) in [
+            ("new_rider_secondary", self.new_rider_secondary),
+            ("alley_factor", self.alley_factor),
+            ("hills_strength", self.hills_strength),
+            ("busy_factor", self.busy_factor),
+            ("moderate_factor", self.moderate_factor),
+            ("footway_factor", self.footway_factor),
+            ("park_factor", self.park_factor),
+            ("vibrant_factor", self.vibrant_factor),
+            ("beside_busy_factor", self.beside_busy_factor),
+            ("vibrant_busy_factor", self.vibrant_busy_factor),
+            ("sight_factor", self.sight_factor),
+            ("fast_road_factor", self.fast_road_factor),
+        ] {
+            anyhow::ensure!(val >= 0.0, "{name} must be finite and nonnegative");
+        }
+        for (i, d) in self.class_dials.iter().enumerate() {
+            anyhow::ensure!(*d >= 0.0, "class_dials[{i}] must be finite and nonnegative");
+        }
         Ok(())
     }
 }
@@ -2293,73 +2318,79 @@ impl<'g> Metric<'g> {
     /// `opened`: an opened private street, or a street behind private gates,
     /// which Alleycat rides at its riding speed whether or not it lists it.
     fn compute_on(&self, de: u32, wi: &graph::WayInfo, opened: bool) -> (f32, f32) {
-        if self.p.foot {
-            return self.compute_foot(de, wi);
-        }
-        let (g, p) = (self.g, &self.p);
-        let len = g.edge_len[(de >> 1) as usize];
-        let protected = self.protected(de);
-        let (gp, pushing) = if p.alleycat {
-            courier_priority_of(wi, de, p)
+        let (w, secs) = if self.p.foot {
+            self.compute_foot(de, wi)
         } else {
-            bike_priority_of(wi, de, if protected { kinds::TRACK_PRIORITY } else { 0.0 })
-        };
-        if gp <= 0.0 {
-            return (INF, INF);
-        }
-        let mut pr = gp
-            * match p.rules.as_str() {
-                "gh-calm" => reference_calm_streets(g, de),
-                "safer" => calm_streets(g, de, protected),
-                "gh-direct" => direct_streets(g, de),
-                "gh-fun" => explore_streets(g, de),
-                _ => 1.0,
+            let (g, p) = (self.g, &self.p);
+            let len = g.edge_len[(de >> 1) as usize];
+            let protected = self.protected(de);
+            let (gp, pushing) = if p.alleycat {
+                courier_priority_of(wi, de, p)
+            } else {
+                bike_priority_of(wi, de, if protected { kinds::TRACK_PRIORITY } else { 0.0 })
             };
-        // A custom profile's road types and fast roads (all 1 in a built-in:
-        // multiplying by 1 changes no weight).
-        pr *= p.class_dials[class_dial_index(wi, protected)];
-        if p.fast_road_factor != 1.0 && !protected && wi.rc() != RoadClass::Cycleway && fast_road(wi, de) {
-            pr *= p.fast_road_factor;
-        }
-        let facility = if pushing { None } else { g.facility(de) };
-        let (setting, speed_factor) = modifier_factors(g, de, p, protected, facility);
-        pr *= setting;
-        match self.riding_level(de) {
-            kinds::BUSY => {
-                pr *= p.busy_factor;
-                if p.busy_grade != 1.0 {
-                    let speed = if de & 1 == 0 { wi.maxspeed_fwd } else { wi.maxspeed_bwd };
-                    let severity = (kinds::traffic_points(wi.rc(), Some(speed), Some(wi.lanes)) - 2.0).max(0.0);
-                    // Clamp here too: Params can be constructed without builtin's
-                    // validation. Grading must never make a stretch cheaper.
-                    pr *= p.busy_grade.clamp(0.0, 1.0).powf(severity);
-                }
+            if gp <= 0.0 {
+                return (INF, INF);
             }
-            kinds::MODERATE => pr *= p.moderate_factor,
-            _ => {}
+            let mut pr = gp
+                * match p.rules.as_str() {
+                    "gh-calm" => reference_calm_streets(g, de),
+                    "safer" => calm_streets(g, de, protected),
+                    "gh-direct" => direct_streets(g, de),
+                    "gh-fun" => explore_streets(g, de),
+                    _ => 1.0,
+                };
+            // A custom profile's road types and fast roads (all 1 in a built-in:
+            // multiplying by 1 changes no weight).
+            pr *= p.class_dials[class_dial_index(wi, protected)];
+            if p.fast_road_factor != 1.0 && !protected && wi.rc() != RoadClass::Cycleway && fast_road(wi, de) {
+                pr *= p.fast_road_factor;
+            }
+            let facility = if pushing { None } else { g.facility(de) };
+            let (setting, speed_factor) = modifier_factors(g, de, p, protected, facility);
+            pr *= setting;
+            match self.riding_level(de) {
+                kinds::BUSY => {
+                    pr *= p.busy_factor;
+                    if p.busy_grade != 1.0 {
+                        let speed = if de & 1 == 0 { wi.maxspeed_fwd } else { wi.maxspeed_bwd };
+                        let severity = (kinds::traffic_points(wi.rc(), Some(speed), Some(wi.lanes)) - 2.0).max(0.0);
+                        // Clamp here too: Params can be constructed without builtin's
+                        // validation. Grading must never make a stretch cheaper.
+                        pr *= p.busy_grade.clamp(0.0, 1.0).powf(severity);
+                    }
+                }
+                kinds::MODERATE => pr *= p.moderate_factor,
+                _ => {}
+            }
+            if matches!(
+                wi.rc(),
+                RoadClass::Footway | RoadClass::Pedestrian | RoadClass::Path | RoadClass::Steps | RoadClass::Platform
+            ) && wi.infra_best() != kinds::INFRA_PATH
+            {
+                pr *= p.footway_factor;
+            }
+            let area = g.area((de >> 1) as usize);
+            if area & graph::AREA_PARK != 0 {
+                pr *= p.park_factor;
+            }
+            if area & vibrant_flag(g, p) != 0 {
+                pr *= p.vibrant_factor;
+            }
+            pr *= sight_priority(area, p.sight_factor);
+            if pr <= 0.0 {
+                return (INF, INF);
+            }
+            let riding = p.alleycat && wi.rc() != RoadClass::Steps && (opened || liberties_of(wi, de).next().is_some());
+            let v = bike_speed(g, de, pushing, riding, facility) * speed_factor;
+            let secs = len / (v / 3.6);
+            (secs / pr + len * p.distance_influence / 1000.0, secs)
+        };
+        if w.is_finite() && w >= 0.0 && secs.is_finite() && secs >= 0.0 {
+            (w, secs)
+        } else {
+            (INF, INF)
         }
-        if matches!(
-            wi.rc(),
-            RoadClass::Footway | RoadClass::Pedestrian | RoadClass::Path | RoadClass::Steps | RoadClass::Platform
-        ) && wi.infra_best() != kinds::INFRA_PATH
-        {
-            pr *= p.footway_factor;
-        }
-        let area = g.area((de >> 1) as usize);
-        if area & graph::AREA_PARK != 0 {
-            pr *= p.park_factor;
-        }
-        if area & vibrant_flag(g, p) != 0 {
-            pr *= p.vibrant_factor;
-        }
-        pr *= sight_priority(area, p.sight_factor);
-        if pr <= 0.0 {
-            return (INF, INF);
-        }
-        let riding = p.alleycat && wi.rc() != RoadClass::Steps && (opened || liberties_of(wi, de).next().is_some());
-        let v = bike_speed(g, de, pushing, riding, facility) * speed_factor;
-        let secs = len / (v / 3.6);
-        (secs / pr + len * p.distance_influence / 1000.0, secs)
     }
 
     /// (weight, seconds) for a direction by car: its length at the way's
@@ -3821,6 +3852,42 @@ mod tests {
         assert_eq!(keys.len(), MAX_CUSTOM_NEARBY);
         assert!(keys.contains(&1.0f32.to_bits()));
         assert!(!keys.contains(&2.0f32.to_bits()));
+    }
+
+    #[test]
+    fn params_reject_negative_weights_caps_and_compute_on_guards_bad_outputs() {
+        for bad in [
+            r#"{"distance_influence": -1.0}"#,
+            r#"{"detour_cap": -0.5}"#,
+            r#"{"detour_extra_m": -1.0}"#,
+            r#"{"long_leg_m": -10.0}"#,
+            r#"{"long_leg_weight": 0.99}"#,
+            r#"{"tile_leg_weight": 0.5}"#,
+            r#"{"park_factor": -1.0}"#,
+            r#"{"hills_strength": -0.1}"#,
+            r#"{"class_dials": [-0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]}"#,
+        ] {
+            assert!(Params::builtin("safer", Some(bad)).is_err(), "expected Err for {bad}");
+        }
+
+        // Valid zero-length stretch remains zero weight/seconds, while negative or zero-speed
+        // corrupt inputs are clamped to (INF, INF) by compute_on.
+        let mut n = crate::test_support::Network::new(&[[0, 0], [0, 0]]);
+        n.edge(0, 1);
+        let mut g = n.build();
+        let m_zero = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
+        assert_eq!(m_zero.weight_and_seconds(0), (0.0, 0.0));
+
+        g.edge_len = &[-10.0];
+        let m_neg = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
+        assert_eq!(m_neg.weight_and_seconds(0), (INF, INF));
+
+        g.edge_len = &[100.0];
+        let mut bad_way = *g.way_of(0);
+        bad_way.bike_speed_fwd = -5.0;
+        g.ways = Box::leak(vec![bad_way].into_boxed_slice());
+        let m_neg_speed = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
+        assert_eq!(m_neg_speed.weight_and_seconds(0), (INF, INF));
     }
 }
 
