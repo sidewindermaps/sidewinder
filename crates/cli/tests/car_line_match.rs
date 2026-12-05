@@ -1,7 +1,6 @@
 //! Reference-line pricing must keep partial edges and enforce driving rules.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use serde_json::json;
+use sidewinder_osm::test_support as pbf;
 use std::{path::PathBuf, process::Command};
 
 #[test]

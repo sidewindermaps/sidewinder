@@ -1,10 +1,9 @@
 //! Dense sidewalk facts through both way permutations, country rereads,
 //! route membership, the streaming writer and the core save/load path.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use graph::Side::{Absent, Attached, Unknown};
 use sidewinder_build::{conditional::Date, osm::Extract};
 use sidewinder_core::{graph, sections};
+use sidewinder_osm::test_support as pbf;
 
 #[test]
 fn tags_country_network_and_both_way_orders_store_dense_sides() {

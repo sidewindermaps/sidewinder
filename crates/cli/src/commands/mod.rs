@@ -1,10 +1,11 @@
-//! The commands production and the checks run: the daily build and the
-//! server's units (deploy/), the guards and the tests.
+//! Engine subcommands exposed by the `sidewinder` CLI and reusable as a library.
 pub mod areas;
 pub mod build;
 pub mod busy_streets;
 pub mod cells;
 pub mod clients;
+pub mod extract_places;
+pub mod fetch_dem;
 pub mod hierarchy;
 pub mod holes;
 pub mod info;
@@ -15,84 +16,75 @@ pub mod serve;
 pub mod transit;
 pub mod usage;
 
-/// The engine's commands, as a library (design notes 4.1):
-/// a binary flattens them beside its own and its `serve` (`serve::Args`,
-/// `serve::app`, `serve::run`). Each one's `display_order` keeps `--help` in
-/// the one order the `sidewinder` command has always listed.
+/// Subcommands of `sidewinder`, ordered by the core build-to-serve workflow.
+/// A downstream binary can flatten `Command` alongside its own commands and
+/// `serve` (`serve::Args`, `serve::app`, `serve::run`).
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Manage the hashed client store (run with sudo on the server).
-    #[command(display_order = 3)]
-    Clients(clients::Args),
-    /// Print daily counts, without request or credential data.
-    #[command(display_order = 5)]
-    Usage(usage::Args),
-    /// Build a graph from an extract (and elevation tiles).
-    #[command(display_order = 6)]
+    /// Build a map from an OpenStreetMap extract (and optional elevation tiles).
+    #[command(display_order = 1)]
     Build(build::Args),
-    /// What's in a graph.
-    #[command(display_order = 7)]
-    Info(info::Args),
-    /// One route, with its turns. Name a model (`--model`, with `--params`
-    /// to change a number), or say it as a client does: `--mode` and
-    /// `--profile`, then `--preferences` and `--modifiers`.
-    #[command(display_order = 8)]
+    /// Download Copernicus GLO-30 / GLO-90 elevation GeoTIFF tiles for a region.
+    #[command(name = "fetch-dem", display_order = 2)]
+    FetchDem(fetch_dem::Args),
+    /// Extract named OpenStreetMap places to GeoJSON for `serve --place-list`.
+    #[command(name = "extract-places", display_order = 3)]
+    ExtractPlaces(extract_places::Args),
+    /// Compute walk and Explore map areas (parks, busy corridors, vibrant blocks) beside the map.
+    #[command(display_order = 4)]
+    Areas(areas::Args),
+    /// Build the long-trip contraction hierarchy and customize profile weights beside the map.
+    #[command(display_order = 5)]
+    Hierarchy(hierarchy::Args),
+    /// Plan a single route on the command line, printing summary stats and turn-by-turn steps.
+    #[command(display_order = 6)]
     Route(route::Args),
-    /// Busy streets, bridges and traffic lights in a box, in the shape of
-    /// a client's crossing tiles, for the bench.
+    /// Build, re-link, or query GTFS public transit timetables.
+    #[command(display_order = 8)]
+    Transit(transit::Args),
+    /// Print map counts, build metadata, and section sizes.
+    #[command(display_order = 9)]
+    Info(info::Args),
+    /// List the 1° elevation squares a map covers ("lat lon junctions", south-west corners).
+    #[command(name = "elevation-cells", alias = "cells", display_order = 10)]
+    Cells(cells::Args),
+    /// Report streets missing elevation data; exits non-zero when a square exceeds --min-km.
+    #[command(name = "elevation-holes", alias = "holes", display_order = 11)]
+    Holes(holes::Args),
+    /// Lock or warm a map's search sections in memory (mlock / page cache).
+    #[command(display_order = 12)]
+    Pin(pin::Args),
+    /// Export busy streets, bridges, and traffic lights within a bounding box as JSON.
     #[command(name = "busy-streets", alias = "crossing-data", display_order = 13)]
     CrossingData(busy_streets::Args),
-    /// Transit timetables (#98): build one for a region's map, or plan a trip.
-    #[command(display_order = 15)]
-    Transit(transit::Args),
-    /// Work out each stretch's map areas for walks (busy streets, parks,
-    /// vibrant blocks) and write them beside the graph (`<graph>.areas`).
-    #[command(display_order = 16)]
-    Areas(areas::Args),
-    /// The 1° squares a graph has junctions or line points in, a line each ("lat lon
-    /// junctions", south-west corners): the elevation tiles it needs, and
-    /// which are towns and cities (GLO-30) or open country (GLO-90).
-    #[command(name = "elevation-cells", alias = "cells", display_order = 18)]
-    Cells(cells::Args),
-    /// Where a map's streets have no elevation: the share of stretch points
-    /// without it, and the 1° squares with streets and no elevation at all (a
-    /// missing or unreadable tile: routes there read as flat). Exits non-zero
-    /// when any square with `--min-km` of streets or more has none; squares
-    /// partly without (coasts, piers) are listed but pass.
-    #[command(name = "elevation-holes", alias = "holes", display_order = 19)]
-    Holes(holes::Args),
-    /// Keep maps' search and answer sections and map areas in memory (mlock),
-    /// so the first trip in a city doesn't wait on the disks, until stopped. Pages locked
-    /// here stay in memory for every process, the server's included.
-    #[command(display_order = 20)]
-    Pin(pin::Args),
-    /// Build the hierarchy for long trips (`<graph>.hier`, #87): the
-    /// junctions ordered by nested dissection and contracted; and with
-    /// `--customize`, each profile's weights on it (`<graph>.hier.<key
-    /// hash>`, u16). Prints its size, the elimination tree's depth, each
-    /// customization's times, and peak memory.
-    #[command(display_order = 21)]
-    Hierarchy(hierarchy::Args),
-    /// Route a set of trips in the bench route format.
-    #[command(name = "route-trips", alias = "bench", display_order = 23)]
+    /// Route a JSON batch of trips and record geometry, timings, and diagnostics.
+    #[command(name = "route-trips", alias = "bench", display_order = 14)]
     Bench(route_trips::Args),
+    /// Manage hashed API client keys and rate-limit plans in a clients.json store.
+    #[command(display_order = 15)]
+    Clients(clients::Args),
+    /// Print daily and month-to-date request counts (without request or credential data).
+    #[command(display_order = 16)]
+    Usage(usage::Args),
 }
 
-/// Runs one of `Command`'s commands.
+/// Runs one of `Command`'s subcommands.
 pub fn run(cmd: Command) -> anyhow::Result<()> {
     match cmd {
-        Command::Clients(args) => clients::run(args),
-        Command::Usage(args) => usage::run(args),
         Command::Build(args) => build::run(args),
-        Command::Info(args) => info::run(args),
-        Command::Route(args) => route::run(args),
-        Command::CrossingData(args) => busy_streets::run(args),
-        Command::Transit(args) => transit::run(args),
+        Command::FetchDem(args) => fetch_dem::run(args),
+        Command::ExtractPlaces(args) => extract_places::run(args),
         Command::Areas(args) => areas::run(args),
+        Command::Hierarchy(args) => hierarchy::run(args),
+        Command::Route(args) => route::run(args),
+        Command::Transit(args) => transit::run(args),
+        Command::Info(args) => info::run(args),
         Command::Cells(args) => cells::run(args),
         Command::Holes(args) => holes::run(args),
         Command::Pin(args) => pin::run(args),
-        Command::Hierarchy(args) => hierarchy::run(args),
+        Command::CrossingData(args) => busy_streets::run(args),
         Command::Bench(args) => route_trips::run(args),
+        Command::Clients(args) => clients::run(args),
+        Command::Usage(args) => usage::run(args),
     }
 }

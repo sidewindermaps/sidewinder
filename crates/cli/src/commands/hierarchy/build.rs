@@ -1,12 +1,9 @@
-//! `sidewinder hierarchy`: builds the hierarchy for long trips (#87,
-//! design notes, milestone 2) and the pool's weights, and
-//! prints what it measures.
+//! `sidewinder hierarchy`: builds the contraction hierarchy for long trips
+//! and customized profile weights, printing timing and memory statistics.
 //!
-//! By default the node-based hierarchy: the junctions ordered by nested
-//! dissection, contracted, and written as `<graph>.hier`; then each profile
-//! given to `--customize`, customized on it and written as
-//! `<graph>.hier.<key hash>`. `--expanded` is milestone 1's measurement
-//! instead: the turn-expanded hierarchy, measured and never written.
+//! By default builds the node-based hierarchy (`<graph>.hier`) and customizes
+//! each profile passed to `--customize` (`<graph>.hier.<key hash>`). With
+//! `--expanded`, measures a turn-expanded hierarchy without writing files.
 use anyhow::{Context, Result};
 use serde_json::json;
 use sidewinder_core::hierarchy::{self, Hierarchy, Junctions, Lift, OrderParams, Union, customize, reuse, weights};
@@ -47,8 +44,7 @@ pub struct Args {
     pub within: Option<String>,
 }
 
-/// The most this process has held in memory, bytes (the graph's pages
-/// touched included: it is mapped).
+/// Peak resident set size of this process in bytes.
 pub fn peak_rss() -> u64 {
     sidewinder_core::memory::peak_rss_bytes()
 }

@@ -20,10 +20,13 @@ pub struct Args {
 pub enum TransitCmd {
     /// Re-link a timetable to a new map, preserving its feed rules and entrances.
     Link {
+        /// Existing timetable file to re-link.
         #[arg(long)]
         timetable: PathBuf,
+        /// Target built map file.
         #[arg(long)]
         graph: PathBuf,
+        /// Output path for the re-linked timetable.
         #[arg(long)]
         out: PathBuf,
     },
@@ -32,7 +35,7 @@ pub enum TransitCmd {
         /// Local GTFS `.zip` archive or directory (repeat for multiple feeds).
         #[arg(long, conflicts_with = "feeds", required_unless_present = "feeds")]
         gtfs: Vec<PathBuf>,
-        /// Feed ledger JSON file (alternative to `--gtfs`).
+        /// Feed ledger JSON file (alternative to `--gtfs`; see tests/fixtures/transit/feeds.json).
         #[arg(long, conflicts_with = "gtfs", required_unless_present = "gtfs")]
         feeds: Option<PathBuf>,
         /// Directory holding `<id>/gtfs.zip` feeds named by `--feeds`.
@@ -41,26 +44,28 @@ pub enum TransitCmd {
         /// Region name recorded in timetable metadata (required with `--feeds`; defaults to "local" with `--gtfs`).
         #[arg(long)]
         region: Option<String>,
+        /// Built map file to link stops against (optional if `--out` is set).
         #[arg(long)]
         graph: Option<PathBuf>,
-        /// Defaults to <graph>.transit.
+        /// Output timetable path (defaults to `<graph>.transit`).
         #[arg(long, required_unless_present = "graph")]
         out: Option<PathBuf>,
-        /// The build's day (YYYY-MM-DD): the timetable starts the day before.
-        /// Today (UTC) by default.
+        /// Build reference date (`YYYY-MM-DD`); timetable window starts the day before. Defaults to today (UTC).
         #[arg(long)]
         date: Option<String>,
-        /// Include ledger feeds whose licence isn't recorded as allowing commercial use.
+        /// Include ledger feeds regardless of recorded licence flags.
         #[arg(long)]
         all_licences: bool,
     },
-    /// Plan one trip through the server's own handler: a /v1/transit body as JSON.
+    /// Plan one or more transit trips through the server handler using `/v1/transit` JSON bodies.
     Plan {
+        /// Built map file(s) with adjacent `.transit` timetables; repeatable.
         #[arg(long, required = true)]
         graph: Vec<PathBuf>,
+        /// Single `/v1/transit` JSON request body.
         #[arg(long)]
         body: Option<String>,
-        /// Many trips: a file of bodies, one a line; one answer a line.
+        /// File of `/v1/transit` JSON request bodies, one per line; prints one JSON response per line.
         #[arg(long)]
         bodies: Option<PathBuf>,
     },

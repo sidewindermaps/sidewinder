@@ -1,8 +1,14 @@
 [package]
 name = "sidewinder-transit"
-description = "Sidewinder's public transit: GTFS feeds, the timetable file, RAPTOR and the options"
+description = "Sidewinder's public transit: GTFS feeds, timetable format, RAPTOR search, and journey planning"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 
 [lib]
@@ -15,8 +21,8 @@ bytemuck.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono = { version = "0.4.45", default-features = false, features = ["std"] }
-chrono-tz = "0.10.4"
+chrono.workspace = true
+chrono-tz.workspace = true
 csv = "1.4.0"
-sha2 = "0.10.9"
+sha2.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"] }

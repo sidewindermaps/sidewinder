@@ -1,6 +1,5 @@
 //! Map-area counterexamples from #65 and #66, including the build's PBF paths.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
+use sidewinder_osm::test_support as pbf;
 
 use sidewinder_build::{map_areas, osm::Extract};
 use sidewinder_core::graph::{AREA_PARK, Graph};

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private)
+    url: https://github.com/sidewindermaps/sidewinder/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories.
+  - name: API & Architecture Documentation
+    url: https://github.com/sidewindermaps/sidewinder/blob/main/docs/API.md
+    about: Read the /v1 HTTP API reference, OSM tag inventory, and architecture guide.

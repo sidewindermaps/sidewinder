@@ -3,9 +3,7 @@
 //! coordinate rounding), hostile bands are refused, capped searches agree with
 //! full trees across ferries and rider settings, and Safer's distance-cap
 //! reroutes remain inside their band.
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 use serde_json::json;
 use sidewinder_core::isochrone::{Polygon, Shape, areas};

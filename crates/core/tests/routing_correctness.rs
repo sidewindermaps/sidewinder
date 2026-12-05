@@ -40,7 +40,7 @@ mod roundabouts;
 mod snapping;
 #[path = "cases/stops.rs"]
 mod stops;
-mod support;
+use sidewinder_core::test_support as support;
 #[path = "cases/via.rs"]
 mod via_bans;
 #[path = "cases/walk_areas.rs"]

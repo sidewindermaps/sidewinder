@@ -1,11 +1,10 @@
 //! Attached facilities through the PBF reader, country rules, build and costs.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use sidewinder_build::{conditional::Date, osm::Extract};
 use sidewinder_core::{
     cost::{Metric, Params},
     graph::{self, FacilityFacts, Graph},
 };
+use sidewinder_osm::test_support as pbf;
 
 fn line(tags: &[(&str, &str)], london: bool) -> Graph {
     let mut p = pbf::Pbf::default();

@@ -1,6 +1,6 @@
-# Format, lint and tests, the guard among them (crates/cli/tests/guard.rs), on
-# every push and pull request. GitHub's standard runners are free for public
-# repositories. osmium-tool lets two tests compare the areas' reader with it.
+# Format, lint, unit/integration tests, routing guard, macOS build, and MSRV check.
+# osmium-tool enables two cross-check tests comparing the pure-Rust area reader
+# against libosmium on Ubuntu.
 name: check
 on:
   push:
@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  linux:
+    name: Linux (stable)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -28,4 +29,31 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y osmium-tool
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo clippy --locked --release --all-targets --features sidewinder/tools -- -D warnings
       - run: cargo test --locked --release
+      - run: cargo test --locked --release -p sidewinder --features tools
+
+  macos:
+    name: macOS (stable)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: cargo test --locked --release
+
+  msrv:
+    name: MSRV (Rust 1.88)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked --workspace --all-targets

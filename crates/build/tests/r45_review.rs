@@ -1,7 +1,5 @@
 //! Tag counterexamples from the independent #45 review.
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_build::tags::{self, Tags};
 use sidewinder_core::{

@@ -1,4 +1,4 @@
-//! `sidewinder route-trips`: route a set of trips in the bench's format (the guard's).
+//! `sidewinder route-trips`: route a JSON batch of trips with timing and diagnostics.
 use crate::answers::{WalkSides, explain_route, explain_sides, gh_shape};
 use crate::maps::rider_rule;
 use crate::peak_rss_mb;
@@ -20,15 +20,19 @@ pub struct Args {
     /// Include per-stretch OSM ids, areas, weights and turn costs.
     #[arg(long)]
     explain: bool,
+    /// Built map file to route on.
     #[arg(long)]
     graph: PathBuf,
+    /// Built-in model name (e.g. `safer`, `direct`, `explore`, `walk-chill`, `car`).
     #[arg(long, default_value = "safer")]
     model: String,
     /// Changes to the model, as JSON: '{"cross_busy": 0}'.
     #[arg(long)]
     params: Option<String>,
+    /// Input JSON object mapping trip names to `[[lon, lat], ...]` waypoint arrays.
     #[arg(long)]
     trips: PathBuf,
+    /// Output JSON file path for routed results.
     #[arg(long)]
     out: PathBuf,
     /// Route each trip this many times and report the median time.
@@ -37,21 +41,16 @@ pub struct Args {
     /// Weights kept for every stretch ("cached") or worked out as the search goes ("lazy").
     #[arg(long, default_value = "auto")]
     weights: String,
-    /// A custom profile's preferences on the model, as JSON: '{"parks": 1.5}'.
+    /// Custom profile preferences as JSON (e.g. `'{"parks": 1.5}'`).
     #[arg(long, alias = "tune")]
     preferences: Option<String>,
-    /// With --preferences: search long legs exactly (weight 1), Direct's
-    /// reference under a detour cap too.
+    /// With --preferences: search long legs exactly (weight 1) for comparison.
     #[arg(long)]
     exact: bool,
-    /// Use the graph's hierarchy (`<graph>.hier` and its weights) as the
-    /// server would: the profile that bounds the model (divided by λ), long
-    /// legs exact. A model none bounds goes on the straight line, and a long
-    /// leg with no estimate or one divided by more than 3 may settle 16 M.
+    /// Use the map's contraction hierarchy (`<graph>.hier` and weights) as `serve` does.
     #[arg(long)]
     hierarchy: bool,
-    /// Add each answer's `crossings`, as the server lists them (busy
-    /// streets crossed, turned across or joined; their lights and facts).
+    /// Include `crossings` arrays in each answer, matching the HTTP API.
     #[arg(long)]
     crossings: bool,
 }
@@ -200,8 +199,8 @@ pub fn run(args: Args) -> Result<()> {
         eprintln!(
             "{name:45} {}",
             answer.get("distance").map_or("error".to_string(), |d| format!(
-                "{:.2} mi  {:.1} ms",
-                d.as_f64().unwrap_or(0.0) / 1609.344,
+                "{:.2} km  {:.1} ms",
+                d.as_f64().unwrap_or(0.0) / 1000.0,
                 times.get(times.len() / 2).copied().unwrap_or(0.0)
             ))
         );

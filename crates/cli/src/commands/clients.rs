@@ -14,63 +14,86 @@ pub enum Command {
     Init,
     /// Hash SIDEWINDER_API_KEYS from a server environment file.
     ImportEnv {
+        /// Stable client identifier.
         #[arg(long)]
         client: String,
+        /// Plan identifier to assign.
         #[arg(long)]
         plan: String,
+        /// Path to environment file containing `SIDEWINDER_API_KEYS=...`.
         #[arg(long)]
         env: PathBuf,
     },
     /// Restore a validated store through the same owner/mode-preserving write.
     Restore {
+        /// Path to backup `clients.json` to restore from.
         #[arg(long)]
         from: PathBuf,
     },
+    /// Register a new client in the store.
     Add {
+        /// Stable client identifier.
         #[arg(long)]
         client: String,
+        /// Human-readable display name.
         #[arg(long)]
         name: String,
+        /// Plan identifier to assign.
         #[arg(long)]
         plan: String,
     },
     /// Print one new key on stdout, only after saving its hash.
     /// Pass repeatable --origin to make a browser key limited to those origins.
     AddKey {
+        /// Client identifier that will own the new key.
         #[arg(long)]
         client: String,
+        /// Allowed browser origin (repeatable; omit for a server key).
         #[arg(long = "origin")]
         origins: Vec<String>,
     },
     /// Replace a key's allowed browser origins (omit --origin to make it a server key).
     SetOrigins {
+        /// Client identifier owning the key.
         #[arg(long)]
         client: String,
+        /// Key hash prefix or id to update.
         #[arg(long)]
         key: String,
+        /// Allowed browser origin (repeatable; omit for a server key).
         #[arg(long = "origin")]
         origins: Vec<String>,
     },
+    /// Revoke an existing API key.
     Revoke {
+        /// Client identifier owning the key.
         #[arg(long)]
         client: String,
+        /// Key hash prefix or id to revoke.
         #[arg(long)]
         key: String,
     },
     /// Add or update a non-internal plan and export its limits.
     SetPlan {
+        /// Plan identifier (lowercase ASCII, digits, `_`, `-`).
         #[arg(long)]
         plan: String,
+        /// Sustained requests-per-second rate limit.
         #[arg(long)]
         requests_per_second: u32,
+        /// Token-bucket burst allowance.
         #[arg(long)]
         burst: u32,
+        /// UTC daily request quota.
         #[arg(long)]
         daily_requests: u64,
+        /// Maximum simultaneous in-flight requests.
         #[arg(long)]
         concurrent: u32,
     },
+    /// List plans and clients in the store.
     List,
+    /// Validate the store file without modifying it.
     Check,
 }
 

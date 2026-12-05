@@ -1,4 +1,5 @@
 //! Laying lines onto a small grid of streets (`matching`, #83).
+use sidewinder_core::test_support as support;
 use sidewinder_core::{
     cost::{Metric, Params},
     graph::{self, Graph},
@@ -7,8 +8,6 @@ use sidewinder_core::{
     search::{Search, SearchControl},
     snap::Snapper,
 };
-#[allow(dead_code)]
-mod support;
 
 /// A 21 x 21 grid of quiet streets, blocks about 87 m by 89 m, with what
 /// `extra` adds.

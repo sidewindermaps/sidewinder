@@ -193,13 +193,19 @@ impl SearchControl {
         if let Some(reason) = self.stop(settled) {
             return Some(reason);
         }
-        if self
-            .work
-            .used
-            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |n| (n < self.work.limit).then(|| n + 1))
-            .is_err()
-        {
-            return Some(SearchStopped::Exhausted);
+        let mut used = self.work.used.load(AtomicOrdering::Relaxed);
+        loop {
+            if used >= self.work.limit {
+                return Some(SearchStopped::Exhausted);
+            }
+            match self
+                .work
+                .used
+                .compare_exchange_weak(used, used + 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
         }
         if let Some(total) = &self.work.total {
             total.used.fetch_add(1, AtomicOrdering::Relaxed);

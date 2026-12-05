@@ -1,15 +1,15 @@
-//! Sidewinder: bike and foot routing on OpenStreetMap.
+//! Sidewinder: bike, walk, transit, and car routing on OpenStreetMap.
 //!
-//!     sidewinder build --pbf data/osm/missouri-latest.osm.pbf --dem data/dem --out data/graphs/missouri.swmap
-//!     sidewinder route --graph data/graphs/missouri.swmap --model gh-calm --from -90.3245,38.6128 --to -90.2555,38.6075
-//!     sidewinder bench --graph data/graphs/missouri.swmap --model gh-calm --trips ../bench/trips.json --out out.json
+//!     sidewinder build --pbf region.osm.pbf --dem dem --out region.swmap
+//!     sidewinder route --graph region.swmap --mode bike --profile safer --from -90.2432,38.6036 --to -90.2600,38.6080
+//!     sidewinder serve --graph region.swmap --port 8780
 
 use anyhow::Result;
 use clap::Parser;
 use sidewinder_cli::commands::{self, Command, serve};
 
 #[derive(Parser)]
-#[command(name = "sidewinder", about = "Bike and foot routing on OpenStreetMap")]
+#[command(name = "sidewinder", version, about = "Bike, walk, transit, and car routing on OpenStreetMap")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -19,8 +19,8 @@ struct Cli {
 enum Cmd {
     #[command(flatten)]
     Engine(Command),
-    /// Serve Sidewinder's API over HTTP (docs/API.md).
-    #[command(display_order = 14)]
+    /// Serve Sidewinder's HTTP routing and transit API (docs/API.md).
+    #[command(display_order = 7)]
     Serve(serve::Args),
 }
 

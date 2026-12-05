@@ -1,0 +1,90 @@
+# Changelog
+
+Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
+
+The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same map, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
+
+## [Unreleased]
+
+- Added `sidewinder fetch-dem` pure-Rust Copernicus GLO-30/GLO-90 GeoTIFF downloader (`--bbox`, `--pbf`, `--graph`, `--cells`).
+- Added `sidewinder extract-places` pure-Rust OpenStreetMap POI extractor outputting GeoJSON compatible with `sidewinder serve --place-list`.
+- Added `--version` to `sidewinder` and `sidewinder-tools`, enabled negative coordinates without `=` (`--from -90.24,38.60`), validated `--dem` directories before PBF parsing, gated `sidewinder-tools` behind `--features tools`, and switched CLI `route` output to consistent metric units.
+- Added `docs/openapi.yaml` (OpenAPI 3.1), clean-room `bench/` harness, `Dockerfile`, `docker-compose.yml`, systemd unit (`contrib/sidewinder.service`), and `scripts/build-region.sh`.
+
+## [2.1.0]
+
+**Browser keys with CORS and overnight-break last departures.**
+
+- API keys in `clients.json` can now declare `allowed_origins` for browser use: matched cross-origin requests receive CORS headers (`Access-Control-Allow-Origin`, `Access-Control-Expose-Headers: Retry-After`, `Vary: Origin`) and `OPTIONS` preflight answers `204` on `/v1/*`. Server keys never receive CORS headers, and mismatched or missing `Origin` on a browser key returns `403 origin_not_allowed` before limits or body reads.
+- `POST /v1/transit/last-departure` walks overnight departures forward from local midnight in steps of at most two elapsed hours and stops at the first break over two hours instead of claiming early-morning commuter trips past the break, and tightens multi-ride arrival times with a forward pass.
+- Routes, loops, walks, and server keys answer identically to `2.0.1`. No map or timetable rebuild required.
+
+## [2.0.1]
+
+**Primary category ordering for filtered place sources.**
+
+- When a place source filters by `tags`, places whose own category or a signal tag matched are ranked ahead of places that matched only through secondary categories, and rows carry `matchedBy` (`"category"`, `"signal"`, or `"extra"`).
+- Routing answers are unchanged from `2.0.0`. No map rebuild required.
+
+## [2.0.0]
+
+**Unified tag vocabulary for places (`passPlaces`, `--place-list`, landmark cues).**
+
+- Replaced legacy `interests`, `minDetourScore`, `minQuality`, and `chains` filters with a unified `filter` object (`tags`, `excludeTags`, `minQuality`, `minProminence`, `minSightseeing`, `minOffbeat`) and four scores (`quality`, `prominence`, `sightseeing`, `offbeat`).
+- Default `passPlaces` filter is `{"tags": ["sight", "offbeat"]}` (or every place among `only` when supplied); chain places are no longer dropped unless `excludeTags` includes `"chain"`.
+- Place rows and `--place-list` GeoJSON features use `category`, `categoryLabel`, `tags`, `sightseeing`, and `offbeat` in place of `kind`, `cat`, `catLabel`, `cats`, `interests`, and `detourScore`; turn `landmark` cues use `category` and `categoryLabel`.
+- Breaking change for `passPlaces`, `--place-list` files, and landmark cues; routes, loops, and turn steps without them are unchanged.
+
+## [1.7.1]
+
+**Cleaner crosswalk ends and dense-street landmark cues.**
+
+- Trips starting or ending where a crosswalk meets a short path are no longer announced as crossing that street.
+- With `cues: ["landmark"]`, a turn's landmark is suppressed when a same-name place was already passed earlier on a dense street.
+- Routes, distances, and durations are unchanged.
+
+## [1.7.0]
+
+**Sharper `passPlaces` selection on routes and loops.**
+
+- Added `passPlaces.only` (up to 100 place IDs) to plan strictly past specific places without applying default sightseeing/quality floors.
+- Places already within `within` metres of a trip's start, stop, or finish are excluded from detour planning and `max` caps while still reported as passed.
+- Improved loop retry diversity, added a bounded busy-street approach allowance for places situated along busy corridors (`busyGuard: false` still disables the guard), and varied subset/direction choices across seeds on small pools.
+
+## [1.6.0]
+
+**Ordinal and corner-landmark turn cues.**
+
+- Added `cues` (`["ordinal", "landmark"]`) to `/v1/route`, `/v1/loop`, and `/v1/sketch` so turns onto unnamed streets report opening counts ("Take the 2nd left") and corner landmarks ("Turn left at ...").
+- Eliminated zero-length phantom start/end/U-turn steps when trips begin, stop, or end directly on a junction.
+- Added `meta.detourCapSkipped: true` when a detour cap exhausts its search budget.
+- Made `/v1/matrix` return `400` on unreadable coordinates (readable off-map points remain `null`).
+- Enabled background custom-profile weight preparation via `/v1/profiles/prepare` regardless of preference distance.
+
+## [1.5.0]
+
+**Reduced grid zigzagging in Explore by bike.**
+
+- Added a 6 s turn cost and mild busy-street penalty (`0.8`) to bike `explore`, cutting unnecessary back-and-forth turns across street grids by ~26–32% while preserving park, path, and quiet-street affinity.
+- Bike `explore` now accepts the `turns` preference.
+
+## [1.1.1]
+
+**Unified `attribution` format across all endpoints.**
+
+- Standardized every `attribution` entry to `{source, credit, licence}` plus optional `url`, `licenceUrl`, `notice`, and `updatedAt`.
+- Transit endpoints credit only feeds actually ridden in returned options; duplicate identical credits are deduplicated across map and place sources.
+
+## [1.1.0]
+
+**Passing places worth seeing (`passPlaces`).**
+
+- Added `passPlaces` on `POST /v1/route` to detour within a time budget past places supplied by `--place-list` or a custom `PlaceSource`.
+- Added `place` ID support on pass-by waypoints to match against polygon outlines.
+
+## [1.0.0]
+
+**Unified `/v1` API.**
+
+- Consolidated all routing, snapping, loops, sketches, annotations, detours, matrices, isochrones, transit, journeys, and profile preparation under `/v1` with strict unknown-field validation (`400 bad_request`).
+- Standardized response schema: `meta`, GeoJSON `geometry`, `duration` (seconds), step `maneuver`, `/v1/matrix`, and `/v1/profiles/prepare`.

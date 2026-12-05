@@ -1,0 +1,13 @@
+.git
+.github
+target
+bench
+docs
+examples
+guard
+tests
+*.swmap*
+*.byway*
+*.osm.pbf
+*.tif
+*.geojson

@@ -2,9 +2,7 @@
 //! hierarchy match routes without it, internal health reports per-model
 //! estimates, every endpoint serves without landmarks, and long drives lift the
 //! 100 km cap where the hierarchy carries car weights.
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 #[path = "support/town.rs"]
 mod town;
 

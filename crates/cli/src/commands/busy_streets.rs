@@ -1,15 +1,17 @@
-//! `sidewinder busy-streets`: busy streets, bridges and lights in a box, for the bench.
+//! `sidewinder busy-streets`: export busy streets, bridges, and lights in a bounding box as JSON.
 use anyhow::Result;
 use sidewinder_core::graph;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to read.
     #[arg(long)]
     graph: PathBuf,
-    /// west,south,east,north
-    #[arg(long)]
+    /// Bounding box as `west,south,east,north` in decimal degrees.
+    #[arg(long, allow_hyphen_values = true)]
     bbox: String,
+    /// Output JSON file path.
     #[arg(long)]
     out: PathBuf,
 }

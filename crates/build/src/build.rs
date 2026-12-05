@@ -580,12 +580,15 @@ pub fn build_file_with_area(
     };
     let (car_bans, car_flags) = car_restrictions.resolve_with(&edge_way, &first_out, &arc_de, car_usable);
     let car_expanded = car_via.resolve_with(&edge_way, &first_out, &arc_de, &edge_to, &first, car_usable);
-    eprintln!("car node restrictions: {:?}; {} bans", car_restrictions.stats, car_bans.len());
     eprintln!(
-        "car via restrictions: {:?}; {} states, {} turns",
-        car_via.stats,
+        "car restrictions: {} used, {} skipped, {} banned turns; via-way: {} used, {} skipped ({} states, {} turns)",
+        car_restrictions.stats.used,
+        car_restrictions.stats.skipped(),
+        car_bans.len(),
+        car_via.stats.used,
+        car_via.stats.skipped(),
         car_expanded.states.len(),
-        car_expanded.turns.len()
+        car_expanded.turns.len(),
     );
     let expanded = via.resolve(&edge_way, &first_out, &arc_de, &edge_to, &first);
     // Restriction preparation relies on OSM-id order. Resolve both node and

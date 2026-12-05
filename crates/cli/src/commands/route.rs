@@ -12,6 +12,7 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to route on.
     #[arg(long)]
     graph: PathBuf,
     /// A built-in profile's model by name, as `Params::builtin` has them
@@ -37,9 +38,11 @@ pub struct Args {
     /// "stepFree": false}' (bike and walk).
     #[arg(long)]
     modifiers: Option<String>,
-    #[arg(long)]
+    /// Start coordinate as `lon,lat` in decimal degrees.
+    #[arg(long, allow_hyphen_values = true)]
     from: String,
-    #[arg(long)]
+    /// Destination coordinate as `lon,lat` in decimal degrees.
+    #[arg(long, allow_hyphen_values = true)]
     to: String,
 }
 
@@ -80,9 +83,8 @@ pub fn run(args: Args) -> Result<()> {
     let t_metric = t0.elapsed();
     let snapper = snap::Snapper::new(&g);
     let t_snap = t0.elapsed() - t_metric;
-    // Private streets as `serve` has them on this map: checked against
-    // the hierarchy's weights when a `.hier` is present.
-    let pool = load_hierarchy(&g, &graph);
+    // Private streets at a trip's ends, matching `serve` on this map.
+    let pool = if g.rider_ends { load_hierarchy(&g, &graph) } else { None };
     let marks = sidewinder_core::rider_ends::Marks {
         hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
     };
@@ -92,9 +94,13 @@ pub fn run(args: Args) -> Result<()> {
     let t = Instant::now();
     let r = p.plan_capped(parse_point(&from)?, parse_point(&to)?)?;
     let took = t.elapsed();
+    let dist = if r.distance >= 1000.0 {
+        format!("{:.2} km", r.distance / 1000.0)
+    } else {
+        format!("{:.0} m", r.distance)
+    };
     println!(
-        "{:.2} mi, {:.0} min, up {:.0} m, down {:.0} m; {} directions settled in {:.1?} (metric {:.1?}, snap index {:.1?}); peak memory {:.0} MB",
-        r.distance / 1609.344,
+        "{dist}, {:.0} min, up {:.0} m, down {:.0} m; {} directions settled in {:.1?} (metric {:.1?}, snap index {:.1?}); peak memory {:.0} MB",
         r.time / 60.0,
         r.ascent,
         r.descent,
@@ -113,8 +119,8 @@ pub fn run(args: Args) -> Result<()> {
 
 /// A model from a request's own words: the mode, a built-in profile's id (the
 /// old ids calm, wander, alleycat and no-motorways work too), the modifiers and
-/// the preferences (design notes). The modifiers are the rider's and
-/// the trip's facts, which are never saved in a profile.
+/// the preferences. The modifiers are the rider's and the trip's facts, which
+/// are never saved in a profile.
 fn model_from_words(mode: &str, profile: Option<&str>, modifiers: Option<&str>, preferences: Option<&str>) -> Result<cost::Params> {
     let (mut new_rider, mut cargo, mut step_free) = (false, false, false);
     if let Some(json) = modifiers {

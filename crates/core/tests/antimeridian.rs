@@ -1,5 +1,4 @@
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_core::{
     cost::{Metric, Params},

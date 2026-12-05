@@ -1165,9 +1165,7 @@ async fn alleycat_route_detours_and_foot_rejection() {
     );
 }
 
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 #[test]
 fn liberty_ranges_merge_across_stops_and_keep_simplified_indexes() {

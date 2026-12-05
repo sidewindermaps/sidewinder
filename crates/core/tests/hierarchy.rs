@@ -1,8 +1,7 @@
 //! The hierarchy for long trips (#87, design notes 2.1-2.2):
 //! its union of every mode's moves, its order, and its chordal completion,
 //! each against a slow independent oracle on small networks.
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_core::graph::{Graph, NONE};
 use sidewinder_core::hierarchy::{self, Junctions, Lift, OrderParams, Union};

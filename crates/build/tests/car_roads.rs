@@ -1,12 +1,11 @@
 //! Car roads retained as junction arms, through the real PBF importer.
-#[path = "../../../tests/support/pbf.rs"]
-mod pbf;
 use sidewinder_build::{conditional::Date, osm::Extract};
 use sidewinder_core::{
     cost::{Metric, Params},
     graph::{self, Graph},
     kinds::N_SIGNALS,
 };
+use sidewinder_osm::test_support as pbf;
 
 fn build(p: &pbf::Pbf) -> (Graph, sidewinder_build::build::BuildStats) {
     let f = pbf::File::new(&p.blocks());

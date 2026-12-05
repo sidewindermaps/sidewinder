@@ -1,8 +1,6 @@
 //! Routing invariants across maps, seams, avoid areas, top-speed pruning and
 //! ref placement through the public server API.
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};

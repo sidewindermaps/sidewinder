@@ -1,8 +1,14 @@
 [package]
 name = "sidewinder-build"
-description = "Building Sidewinder graphs from OpenStreetMap extracts and elevation tiles"
+description = "Building Sidewinder maps from OpenStreetMap extracts and elevation tiles"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 
 [lib]
@@ -20,4 +26,6 @@ libc.workspace = true
 memmap2.workspace = true
 
 [dev-dependencies]
+sidewinder-core = { workspace = true, features = ["test-support"] }
+sidewinder-osm = { workspace = true, features = ["test-support"] }
 sidewinder-server.workspace = true

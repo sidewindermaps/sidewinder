@@ -1,7 +1,6 @@
 //! Focused admissibility checks: stamped weights refuse changed map areas,
 //! and the numerical counterexamples run on every check.
-#[allow(dead_code)]
-mod support;
+use sidewinder_core::test_support as support;
 
 use sidewinder_core::{
     cost::{self, Metric, Params},

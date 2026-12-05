@@ -1,8 +1,14 @@
 [package]
 name = "sidewinder"
-description = "The sidewinder command: build graphs, serve routes, run the bench"
+description = "The sidewinder command: build maps, fetch elevation, extract places, route, and serve the HTTP API"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish.workspace = true
 
 [lib]
@@ -13,16 +19,38 @@ path = "src/lib.rs"
 name = "sidewinder"
 path = "src/main.rs"
 
+[[bin]]
+name = "sidewinder-tools"
+path = "src/bin/sidewinder-tools/main.rs"
+required-features = ["tools"]
+
+[[test]]
+name = "lanes"
+required-features = ["tools"]
+
+[[test]]
+name = "car_line_match"
+required-features = ["tools"]
+
 [dependencies]
+sidewinder-osm.workspace = true
 sidewinder-core.workspace = true
 sidewinder-build.workspace = true
 sidewinder-server.workspace = true
 sidewinder-transit.workspace = true
 rayon.workspace = true
-chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+chrono.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
 serde_json.workspace = true
-serde.workspace = true
+sha2.workspace = true
 tokio.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+sidewinder-osm = { workspace = true, features = ["test-support"] }
+
+[features]
+# Build the optional offline diagnostics binary (`sidewinder-tools`).
+tools = []

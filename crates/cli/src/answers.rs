@@ -13,6 +13,7 @@ use sidewinder_server as serve;
 /// Opt-in switches for the main walking search and exposure diagnostics.
 #[derive(clap::Args)]
 pub struct WalkSides {
+    /// Enable walking-side modeling for sidewalk presence and mid-block crossings.
     #[arg(long)]
     sides: bool,
     /// Extra edge cost on explicit absent/separate sides; unknown is unchanged.

@@ -10,17 +10,16 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Built map file to pin or warm; repeatable.
     #[arg(long, required = true)]
     graph: Vec<PathBuf>,
-    /// Then read in, once, the hierarchy and Safer's weights: kept if memory
-    /// allows, not locked (long trips read them most).
+    /// Also fault the hierarchy and Safer's weights into the page cache (not locked).
     #[arg(long)]
     warm: bool,
-    /// Exit after locking and warming (for measuring), instead of holding.
+    /// Exit after locking and warming (for measurement) instead of holding open.
     #[arg(long)]
     once: bool,
-    /// Read the sections in rather than lock them: the server starts warm,
-    /// and the pages stay free to give way (NVMe, `pin=no`).
+    /// Fault sections into the OS page cache without calling mlock.
     #[arg(long)]
     no_lock: bool,
 }
@@ -89,11 +88,11 @@ pub fn run(args: Args) -> Result<()> {
 
 /// Keeps a mapped section in memory until the process ends, reading it in first.
 fn lock(s: &[u8], name: &str) -> Result<()> {
-    // SAFETY: `s` is a valid live slice of `s.len()` bytes; `mlock` does not
-    // mutate memory or retain the pointer past process exit.
+    // SAFETY: `s` is a valid readable slice backed by an mmap whose lifetime
+    // spans this process; `mlock` only locks the address range in RAM.
     if !s.is_empty() && unsafe { libc::mlock(s.as_ptr().cast(), s.len()) } != 0 {
         bail!(
-            "can't lock {name} ({:.2} GiB): {}; the unit needs LimitMEMLOCK=infinity",
+            "can't lock {name} ({:.2} GiB): {}; raise RLIMIT_MEMLOCK (e.g. LimitMEMLOCK=infinity)",
             gib(s.len()),
             std::io::Error::last_os_error()
         );
@@ -105,11 +104,11 @@ fn lock(s: &[u8], name: &str) -> Result<()> {
 /// kernel reads ahead), without locking it; returns its size.
 fn read_in(s: &[u8]) -> usize {
     let mut sum = 0u8;
-    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and returns the OS page size.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let page = usize::try_from(page).ok().filter(|&p| p > 0).unwrap_or(4096);
+    // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and is thread-safe.
+    let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = usize::try_from(raw_page).ok().filter(|&p| p > 0).unwrap_or(4096);
     for i in (0..s.len()).step_by(page) {
-        // SAFETY: `i < s.len()`, so `&s[i]` is a valid aligned readable `u8`.
+        // SAFETY: `i < s.len()`, so `&s[i]` is valid and aligned for `u8`.
         sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(&s[i]) });
     }
     // Sections are cache-line aligned, not page aligned. The final page can

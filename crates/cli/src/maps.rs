@@ -5,18 +5,15 @@ use sidewinder_core::graph;
 use sidewinder_server as serve;
 use std::path::PathBuf;
 
-/// Shared by HTTP serving and the socket-free server bench.
-/// The server for these maps. The first (North America's) keeps its bike
-/// weights; the others work them out as the search goes
-/// (historical notes, "Serving the planet from 64 GB"), and so
-/// does the first with `lazy_weights`.
+/// Shared by HTTP serving and the socket-free server replay.
+/// The first map keeps cached bike weights unless `lazy_weights` is set;
+/// additional regional maps compute weights lazily during search.
 pub fn server_app(paths: &[PathBuf], lazy_weights: bool, hierarchy: bool) -> Result<serve::App> {
     server_app_with(paths, lazy_weights, false, hierarchy)
 }
 
-/// A map's hierarchy and its profiles' weights, each refusal said in
-/// the log; None without a `.hier`, or with one that's refused or has no
-/// profile: the map then serves on straight-line bounds.
+/// Load a map's hierarchy and customized profile weights, logging any refused files.
+/// Returns `None` if no `.hier` exists or no profile weights load.
 pub fn load_hierarchy(g: &graph::Graph, path: &std::path::Path) -> Option<std::sync::Arc<sidewinder_core::hierarchy::Pool>> {
     let hier = sidewinder_core::hierarchy::path_for(path);
     if !hier.exists() {
@@ -43,7 +40,7 @@ pub fn load_hierarchy(g: &graph::Graph, path: &std::path::Path) -> Option<std::s
     }
 }
 
-/// `serve`'s customizer flags as settings (#87, milestone 6).
+/// Convert `serve`'s customizer flags into server settings.
 pub fn customizer_settings(
     files: &[String],
     dir: Option<PathBuf>,
@@ -147,8 +144,7 @@ pub fn server_app_with(paths: &[PathBuf], lazy_weights: bool, transit: bool, hie
     Ok(if transit { app.with_transit() } else { app })
 }
 
-/// Whether a map's routes may use private streets (#92), said in the log:
-/// only a map with their facts whose estimates were worked out for them.
+/// Whether a map's routes may use private streets at trip ends, logged once.
 pub fn rider_rule(g: &graph::Graph, path: &std::path::Path, marks: sidewinder_core::rider_ends::Marks) -> bool {
     match sidewinder_core::rider_ends::rule(g, marks) {
         Ok(true) => {

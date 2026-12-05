@@ -4,9 +4,7 @@
 //! `tests/fixtures/place-list.geojson`, a few made-up sights in and beside
 //! the park.
 
-#[allow(dead_code)]
-#[path = "../../core/tests/support/mod.rs"]
-mod support;
+use sidewinder_core::test_support as support;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};

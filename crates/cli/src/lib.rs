@@ -1,6 +1,6 @@
-//! The `sidewinder` command's code: one module a command under `commands`,
-//! and what several share (`maps`, `answers`). The diagnostics are a second
-//! binary, `sidewinder-tools` (src/bin/sidewinder-tools), on top of this.
+//! The `sidewinder` command's code: one module per command under `commands`,
+//! plus shared helpers (`maps`, `answers`). Offline diagnostics live in the
+//! optional `sidewinder-tools` binary (`--features tools`).
 use anyhow::{Result, bail};
 
 pub mod answers;
@@ -9,8 +9,8 @@ pub mod maps;
 
 pub fn parse_point(s: &str) -> Result<[f64; 2]> {
     let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
-    match (it.next(), it.next()) {
-        (Some(Ok(lon)), Some(Ok(lat))) => Ok([lon, lat]),
+    match (it.next(), it.next(), it.next()) {
+        (Some(Ok(lon)), Some(Ok(lat)), None) => Ok([lon, lat]),
         _ => bail!("expected lon,lat, got {s}"),
     }
 }
