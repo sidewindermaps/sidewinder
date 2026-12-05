@@ -1,7 +1,7 @@
-//! Isochrone outline drawing stress test: 10,000 cases of 100 lone timed
-//! points on a lattice (xorshift64, seed 517), bands 60, 120 and 180 s, by
-//! bike and on foot in turn, every third case drawn again on bigger cells
-//! (30 points a band at most). Prints each case's bands as a JSON line.
+//! Isochrone polygonization stress test: 10,000 cases of 100 lone timed points
+//! on a lattice (xorshift64, seed 517), bands 60, 120 and 180 s, by bike and on
+//! foot in turn, every third case drawn again on bigger cells (30 points a band
+//! at most). Prints each case's bands as a JSON line, coordinates as served.
 //! cargo run --release -p sidewinder-server --example isochrone_stress > stress.jsonl
 use serde_json::json;
 use sidewinder_core::isochrone::{Shape, areas};

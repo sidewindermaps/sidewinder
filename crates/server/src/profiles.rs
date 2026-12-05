@@ -1,15 +1,16 @@
-//! Custom profiles on the server (#84, #87; design notes): their
-//! metrics, kept in a bounded cache per map; how each profile's long legs are
-//! bounded (`estimate`); `POST /v1/profiles/prepare`; and health's `modes`.
+//! Custom profiles on the server: their metrics, kept in a bounded cache per
+//! map; how each profile's long legs are bounded (`estimate`);
+//! `POST /v1/profiles/prepare`; and health's `modes`.
 
 use super::*;
-use crate::admission::{queue_started, search_within_limits};
+use crate::admission::before_search;
 use axum::Extension;
 use axum::extract::State;
 use serde::Deserialize;
 use sidewinder_core::graph;
 use sidewinder_core::hierarchy::Pool;
 use sidewinder_core::preferences::{self, Preferences};
+use std::sync::PoisonError;
 
 /// Custom profiles' metrics kept per map. A lazy metric is its parameters
 /// and a few shared handles (its signal bits are the map's), about 2 KB
@@ -71,7 +72,7 @@ impl Map {
     /// A custom profile's metric on this map, from the bounded cache.
     pub(super) fn custom_metric(&self, p: &Params) -> Arc<Metric<'static>> {
         let key = serde_json::to_string(p).unwrap_or_default();
-        let mut lru = self.custom.lock().unwrap();
+        let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
         let m = lru.get_or_make(key, || {
             let mut m = Metric::lazy(self.g, p.clone()).with_potential(self.potential_for(p));
             m.side_source = self.side_source.clone();
@@ -88,7 +89,7 @@ impl Map {
 
     /// Custom metrics kept now (tests).
     pub fn custom_metrics(&self) -> usize {
-        self.custom.lock().unwrap().len()
+        self.custom.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// How long legs under `p` are bounded on this map, as the answer's
@@ -210,18 +211,15 @@ impl Map {
     }
 }
 
-/// `POST /v1/profiles/prepare` (#87, milestone 6; #84; naming.md): a rider
-/// saved a custom profile, so its own weights are made now in every region
-/// whose customizer is on, whatever bounds its long legs today. Answers 202
-/// at once with the profile's id and its estimate over those regions, the
-/// worst of them: `own` (made already, or a built-in's), `preparing`
-/// (queued or being made: a minute or two), `shared` (nothing coming, but
-/// its long legs are bounded within 3 times meanwhile), or `none` (nothing
-/// coming: no region's customizer is on, or the server refused it for now).
+/// `POST /v1/profiles/prepare`: queues background customization for a custom
+/// profile in every region whose customizer is on, whatever bounds its long
+/// legs today. Answers 202 immediately with the profile's id and its estimate
+/// over those regions, the worst of them: `own`, `preparing`, `shared`, or
+/// `none`.
 ///
 /// Only an internal key queues anything; any other gets the estimate as it
-/// stands, as if the customizer were off for it. Run under the same
-/// limits as the other endpoints.
+/// stands, as if the customizer were off for it. Enqueueing runs off the async
+/// runtime without taking a routing search worker permit.
 pub(super) async fn prepare_handler(
     State(app): State<Arc<App>>,
     Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
@@ -239,9 +237,10 @@ pub(super) async fn prepare_handler(
     let may = access == crate::clients::Access::Internal;
     let what = street::log_line("prepare", &resolved, 1);
     let started = Instant::now();
-    let out = search_within_limits(app, what, queue_started(), QUEUE_WAIT, false, move |app, _| {
+    let worker = app.clone();
+    let out = before_search(move || {
         let p = &resolved.params;
-        let on: Vec<&Map> = app.maps.iter().filter(|m| m.cache.is_some()).collect();
+        let on: Vec<&Map> = worker.maps.iter().filter(|m| m.cache.is_some()).collect();
         let estimate = on
             .iter()
             .map(|m| {
@@ -252,9 +251,15 @@ pub(super) async fn prepare_handler(
             })
             .max_by_key(|e| street::estimate_rank(e))
             .unwrap_or("none");
-        Ok(json!({"id": resolved.echo()["id"].clone(), "estimate": estimate, "meta": app.meta(started, None, &[])}))
+        json!({"id": resolved.echo()["id"].clone(), "estimate": estimate, "meta": worker.meta(started, None, &[])})
     })
-    .await;
+    .await
+    .ok_or_else(|| Problem::new(500, "internal", "Couldn't prepare that profile. Try again in a moment."));
+    let ms = (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    match &out {
+        Ok(v) => eprintln!("{what}: {} in {ms} ms", v["estimate"]),
+        Err(p) => eprintln!("{what}: {} {} in {ms} ms", p.status, p.code),
+    }
     let ok = out.is_ok();
     let mut response = answer(out);
     if ok {
@@ -279,7 +284,7 @@ impl street::Request for Prepare {
 }
 
 /// A list of preference names with each old name (deprecated) right after
-/// its new one (#150): `vibrant`, then `lively`.
+/// its new one: `vibrant`, then `lively`.
 fn with_old_names(names: &[&'static str]) -> Vec<&'static str> {
     let mut out = Vec::with_capacity(names.len() + preferences::OLD_NAMES.len());
     for &n in names {
@@ -322,9 +327,9 @@ pub fn modes(car: bool) -> Value {
     out
 }
 
-/// Each map's long-trip pool by region; where its customizer is on (#87,
-/// milestone 6), with the profiles `cached` and `preparing` now. Internal
-/// health only: an operator's view (a client's is `profile.estimate`).
+/// Each map's long-trip pool by region; where its customizer is on, with the
+/// profiles `cached` and `preparing` now. Internal health only: an operator's
+/// view (a client's is `profile.estimate`).
 pub(super) fn hierarchy(app: &App) -> Value {
     let hierarchy: serde_json::Map<String, Value> = app
         .maps
@@ -342,4 +347,137 @@ pub(super) fn hierarchy(app: &App) -> Value {
         })
         .collect();
     Value::Object(hierarchy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::support::{Network, at};
+    use crate::town::{town, write_pool};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use sidewinder_core::cost::Metric;
+    use sidewinder_core::graph::Graph;
+    use sidewinder_core::search::{SearchControl, Snap};
+    use tower::ServiceExt;
+
+    #[test]
+    fn car_metric_stays_lazy() {
+        let app = App::new(crate::test_util::fixture_graph());
+        assert!(!app.maps[0].metric(&Params::builtin("car", None).unwrap()).is_cached());
+    }
+
+    #[tokio::test]
+    async fn prepare_does_not_wait_on_routing_search_permits() {
+        let app = Arc::new(App::new(crate::test_util::fixture_graph()).with_workers(1));
+        let _all_workers_busy = app.hold_search_permits_for_test().await;
+        let req = Request::post(crate::paths::PREPARE)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"mode": "bike", "profile": "safer", "preferences": {"parks": 2}}).to_string()))
+            .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), crate::router(app).oneshot(req))
+            .await
+            .expect("prepare must not wait for a routing worker permit")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn hierarchy_selects_own_divided_or_straight_line_estimates() {
+        let g = town();
+        let dir = crate::test_util::Temp::new();
+        let pool = write_pool(g, &dir.0, &["safer", "direct", "explore", "walk-direct"]);
+        let with = App::of(Map::new(g).with_hierarchy(Some(pool)));
+        let without = App::of(Map::new(g));
+        let (a, b) = (at(g, 3, 0.4), at(g, 200, 0.6));
+        let far = Snap {
+            point: [a.point[0] + 0.5, a.point[1]],
+            ..b
+        };
+        for (mode, profile, preferences, modifiers, own) in [
+            ("bike", "safer", json!({}), json!({}), Some(true)),
+            ("bike", "direct", json!({}), json!({}), Some(true)),
+            ("bike", "explore", json!({}), json!({}), Some(true)),
+            ("bike", "safer", json!({"hills": 0.2}), json!({"cargo": true}), Some(false)),
+            ("bike", "scofflaw", json!({}), json!({}), None),
+            ("walk", "direct", json!({}), json!({}), Some(true)),
+            ("walk", "chill", json!({}), json!({}), None),
+        ] {
+            let p = crate::street::model(mode, profile, preferences, modifiers);
+            let m = with.maps[0].metric(&p);
+            let lambda = m.potential.as_ref().map(|e| e.divide);
+            assert_eq!(lambda.map(|l| l == 1.0), own, "{mode} {profile}: λ {lambda:?}");
+            assert!(without.maps[0].metric(&p).potential.is_none());
+        }
+        for (preferences, modifiers, more) in [(json!({}), json!({"cargo": true}), true), (json!({"hills": 0.2}), json!({}), false)] {
+            let m = with.maps[0].metric(&crate::street::model("bike", "safer", preferences, modifiers));
+            let e = m.potential.as_ref().expect("Safer's potential, divided");
+            assert_eq!(e.divide > POTENTIAL_LAMBDA_MAX, more, "λ {}", e.divide);
+            let mut control = SearchControl::default();
+            let usual = control.max_settled;
+            with.maps[0].loose_leg_budget(&mut control, &m, &a, &far);
+            assert_eq!(control.max_settled, if more { PREPARING_SETTLED.max(usual) } else { usual });
+        }
+    }
+
+    #[test]
+    fn hierarchy_map_lifts_loose_long_legs_limit() {
+        let g = town();
+        let dir = crate::test_util::Temp::new();
+        let pool = write_pool(g, &dir.0.join("pool"), &["safer", "direct", "explore", "walk-direct"]);
+        let bare = App::of(Map::new(g).with_hierarchy(Some(pool)));
+        let no_hier = App::of(Map::new(g));
+        let (a, b) = (at(g, 3, 0.4), at(g, 200, 0.6));
+        let tight = SearchControl {
+            max_settled: 5,
+            ..SearchControl::default()
+        };
+        for (profile, modifiers) in [("scofflaw", json!({})), ("safer", json!({"cargo": true}))] {
+            for (app, lifted) in [(&bare, true), (&no_hier, false)] {
+                let mut p = crate::street::model("bike", profile, json!({}), modifiers.clone());
+                p.long_leg_m = 100.0;
+                let map = &app.maps[0];
+                let m = map.metric(&p);
+                assert!(m.potential.as_ref().is_none_or(|e| e.divide > POTENTIAL_LAMBDA_MAX), "{profile}");
+                let plain = map.search(&m, &a, &b, &tight);
+                let capped = map.search_capped_controlled(&m, &a, &b, &tight);
+                assert_eq!(plain.is_ok(), lifted, "{profile} lifted {lifted}");
+                assert_eq!(capped.is_ok(), lifted, "{profile} lifted {lifted}");
+                if let Err(e) = plain {
+                    assert_eq!(e.code, "search_exhausted");
+                }
+            }
+            let p = bare.builtin("bike", profile);
+            let m = bare.maps[0].metric(&p);
+            assert!(bare.maps[0].search(&m, &a, &b, &tight).is_err(), "{profile}, short");
+        }
+    }
+
+    #[test]
+    fn drives_far_requires_car_hierarchy() {
+        let nodes: Vec<[i32; 2]> = (0..=20).map(|k| [k * 10_000, 0]).collect();
+        let mut n = Network::new(&nodes);
+        for k in 0..20 {
+            n.edge(k, k + 1);
+        }
+        let mut g = n.build();
+        g.car_ways = vec![
+            sidewinder_core::car::CarWay {
+                fwd: 80,
+                bwd: 80,
+                flags: 0,
+                _pad: 0,
+            };
+            g.ways.len()
+        ]
+        .leak();
+        let g: &'static Graph = Box::leak(Box::new(g));
+        let dir = crate::test_util::Temp::new();
+        let car = App::of(Map::new(g).with_hierarchy(Some(write_pool(g, &dir.0.join("car"), &["car"]))));
+        let bike = App::of(Map::new(g).with_hierarchy(Some(write_pool(g, &dir.0.join("bike"), &["direct"]))));
+        let bare = App::of(Map::new(g));
+        let p = Params::builtin("car", None).unwrap();
+        assert!(car.maps[0].drives_far(&p));
+        assert!(!bike.maps[0].drives_far(&p) && !bare.maps[0].drives_far(&p));
+    }
 }

@@ -1,6 +1,6 @@
 use super::*;
 #[test]
-fn portal_board_names_only_stops_with_allowed_routes() {
+fn public_board_names_only_stops_with_allowed_routes() {
     use sidewinder_transit::tt::StationRec;
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let g = Box::leak(Box::new(
@@ -57,11 +57,11 @@ fn portal_board_names_only_stops_with_allowed_routes() {
     let time = Some("2026-11-02T07:00:00-06:00");
     let internal = app.transit_board_for::<false>(at, time, 400.0).unwrap();
     assert_eq!(internal["name"], expected_held);
-    let portal = app.transit_board_for::<true>(at, time, 400.0).unwrap();
-    assert_eq!(portal["name"], expected_allowed);
-    assert!(!portal["lines"].as_array().unwrap().is_empty());
+    let public = app.transit_board_for::<true>(at, time, 400.0).unwrap();
+    assert_eq!(public["name"], expected_allowed);
+    assert!(!public["lines"].as_array().unwrap().is_empty());
     tr = Transit::load(&path, g).unwrap();
-    tr.portal_routes.fill(false);
+    tr.public_routes.fill(false);
     let app = App::of(Map::new(g).with_transit(tr));
     assert_eq!(
         app.transit_board_for::<true>(at, time, 400.0).unwrap(),
@@ -275,7 +275,7 @@ fn island_stop_keeps_main_links_and_routes_access_and_egress_for_both_profiles()
     let t = Box::leak(Box::new(t));
     let tr = Transit {
         tt: t.view(),
-        portal_routes: vec![],
+        public_routes: vec![],
         rules: vec![],
         zones: vec![],
         grid: HashMap::from([((0, 0), vec![0])]),
@@ -353,7 +353,7 @@ fn a_snapped_point_without_reachable_stops_does_not_get_a_straight_way() {
     let p = tables.view().coord(0);
     let tr = Transit {
         tt: tables.view(),
-        portal_routes: vec![],
+        public_routes: vec![],
         rules: vec![],
         zones: vec![],
         grid: HashMap::from([(((p[1] / CELL).floor() as i32, (p[0] / CELL).floor() as i32), vec![0])]),

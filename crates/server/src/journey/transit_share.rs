@@ -21,6 +21,7 @@ pub(crate) struct TransitShareEnds {
     systems: Vec<String>,
     pickups: usize,
     dropoffs: usize,
+    has_elevation: bool,
 }
 impl TransitShareEnds {
     pub(crate) fn merge(&self, ends: &mut Ends, forward: bool, buffer: f64) {
@@ -49,7 +50,12 @@ impl TransitShareEnds {
                 credits.push(c.clone());
             }
         }
-        for c in sidewinder_core::credit::ELEVATION.as_array().unwrap() {
+        let base = if self.has_elevation {
+            &*sidewinder_core::credit::ELEVATION
+        } else {
+            &*sidewinder_core::credit::MAP
+        };
+        for c in base.as_array().unwrap() {
             if !credits.iter().any(|old| old["source"] == c["source"]) {
                 credits.push(c.clone());
             }
@@ -116,6 +122,7 @@ impl App {
             systems: Vec::new(),
             pickups: 0,
             dropoffs: 0,
+            has_elevation: crate::map_has_elevation(map),
         };
         for forward in [true, false] {
             let at = point(if forward { &body.from } else { &body.to })?;

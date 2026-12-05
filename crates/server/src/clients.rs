@@ -16,9 +16,9 @@ fn required_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) 
     Option::deserialize(d)
 }
 
-/// What a tier does past its monthly limit (tiers' `over_monthly`,
-/// design notes 2.3). Only a tier sets it: the store's and the
-/// environment's plans carry none, and are never checked against a month.
+/// What a plan does past its monthly limit. Only set programmatically by a
+/// custom `Keys` implementation: store and environment plans carry none and
+/// are never checked against a month.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverMonthly {
     /// 429 `monthly_limit` until 00:00 UTC on the 1st.
@@ -38,9 +38,8 @@ pub struct Plan {
     pub daily_requests: Option<u64>,
     /// Requests a calendar month (UTC). Optional and left out when null, so a
     /// store without it loads and an older binary reads a store we wrote.
-    /// Enforced only with `over_monthly`, which only a tier sets: a store
-    /// plan's value is read and kept, never checked, and nothing writes one
-    /// (a binary from before T2 can't read it: DECISIONS, T4).
+    /// Enforced only with `over_monthly`, which only custom plans set: a store
+    /// plan's value is read and kept, never checked, and nothing writes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monthly_requests: Option<u64>,
     #[serde(deserialize_with = "required_option")]
@@ -98,17 +97,21 @@ pub struct Store {
     pub plans: BTreeMap<String, Plan>,
     pub clients: Vec<Client>,
 }
-/// Who a key is (design notes 1.2): its usage id ("env", a
-/// store client's, an account's "p_..."), its plan, its access, whether it
-/// drives, and what a `Keys` implementation keeps for itself (accounts: the
-/// tier's features and pool), opaque to the engine.
+/// Who a key is: its usage id (`"env"`, a store client id, or an external
+/// managed account id), its plan, its access level, whether it may drive,
+/// whether it belongs to the managed-key shard in the usage meter, its
+/// allowed browser origins, and opaque extension data for custom `Keys`
+/// implementations.
 #[derive(Clone)]
 pub struct Identity {
     pub id: String,
     pub plan: Plan,
     pub access: Access,
-    /// Internal, a store plan with `driving`, or a tier that lists it.
+    /// Internal, a store plan with `driving`, or a custom plan that allows driving.
     pub drives: bool,
+    /// Whether this identity belongs to the separate bounded managed-key shard
+    /// in the usage meter. Managed identities always have `Access::Public`.
+    pub managed: bool,
     /// Allowed browser origins for this key (empty = server key).
     pub allowed_origins: Arc<[String]>,
     pub ext: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -117,24 +120,30 @@ impl Identity {
     pub fn new(id: impl Into<String>, plan: Plan) -> Identity {
         Identity::with_ext(id, plan, None)
     }
-    /// Every identity is made here: an account's id ("p_...") or a plan
-    /// that isn't internal is Public, whatever else it says.
+    /// Constructs an identity from its id, plan, and optional extension data.
+    /// Non-internal plans receive `Access::Public`.
     pub fn with_ext(id: impl Into<String>, plan: Plan, ext: Option<Arc<dyn std::any::Any + Send + Sync>>) -> Identity {
         let id = id.into();
-        let access = if id.starts_with("p_") || !plan.internal {
-            Access::Public
-        } else {
-            Access::Internal
-        };
+        let access = if plan.internal { Access::Internal } else { Access::Public };
         let drives = plan.internal || plan.driving;
         Identity {
             id,
             plan,
             access,
             drives,
+            managed: false,
             allowed_origins: Arc::from([]),
             ext,
         }
+    }
+    /// Marks this identity as belonging to the separate managed-key shard.
+    /// Managed identities are always `Access::Public`.
+    pub fn with_managed(mut self, managed: bool) -> Identity {
+        self.managed = managed;
+        if managed {
+            self.access = Access::Public;
+        }
+        self
     }
     /// Sets the allowed browser origins for this identity (empty = server key).
     pub fn with_origins(mut self, allowed_origins: Arc<[String]>) -> Identity {
@@ -206,7 +215,7 @@ impl Store {
         let mut hashes = HashSet::new();
         for c in &self.clients {
             ensure!(
-                identifier(&c.id) && !c.id.starts_with("p_") && !matches!(c.id.as_str(), "env" | "_unauthenticated"),
+                identifier(&c.id) && !matches!(c.id.as_str(), "env" | "_unauthenticated"),
                 "Invalid or reserved client id"
             );
             ensure!(clients.insert(&c.id), "Duplicate client id");
@@ -345,8 +354,8 @@ impl Store {
 }
 
 /// Unique temp in the same directory, fsync before rename, then fsync the directory.
-/// Existing store owner and mode survive rotation. Initial creation uses the
-/// service group when running as root; otherwise the parent group.
+/// Existing store owner and mode survive rotation; initial creation inherits
+/// the parent directory's group.
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32, preserve: bool) -> Result<()> {
     atomic_write_options(path, bytes, mode, preserve, preserve)
 }
@@ -367,17 +376,11 @@ fn atomic_write_options(path: &Path, bytes: &[u8], mode: u32, preserve: bool, ad
             let previous = old.as_ref().filter(|_| preserve);
             let metadata = previous.cloned().unwrap_or(fs::metadata(parent)?);
             use std::os::fd::AsRawFd;
-            let mut gid = metadata.gid();
-            if previous.is_none() && unsafe { libc::geteuid() } == 0 {
-                // Initial creation uses the service group when present; developer machines without the
-                // service account use their parent directory's group.
-                let group = unsafe { libc::getgrnam(c"sidewinder".as_ptr()) };
-                if !group.is_null() {
-                    gid = unsafe { (*group).gr_gid };
-                }
-            }
-            // A non-root operator can preserve their own uid/group too.
-            if unsafe { libc::fchown(file.as_raw_fd(), if previous.is_some() { metadata.uid() } else { libc::uid_t::MAX }, gid) } != 0 {
+            let uid = if previous.is_some() { metadata.uid() } else { libc::uid_t::MAX };
+            let gid = metadata.gid();
+            // SAFETY: `file` is a valid open descriptor owned by this function,
+            // and `uid`/`gid` are valid ids (`uid_t::MAX` leaves uid unchanged).
+            if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
@@ -535,17 +538,20 @@ impl Registry {
     pub fn contains(&self, digest: &str) -> bool {
         self.current.read().unwrap_or_else(PoisonError::into_inner).keys.contains_key(digest)
     }
-    pub fn portal_plan(&self, name: &str) -> Option<Plan> {
+    /// A non-internal, non-driving plan from the store, suitable for external public keys.
+    pub fn public_plan(&self, name: &str) -> Option<Plan> {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
         current.plans.get(name).filter(|p| name != "internal" && !p.internal && !p.driving).cloned()
     }
-    pub fn portal_identity(&self, digest: &str, id: &str, name: &str) -> Option<Identity> {
+    /// Resolves an external managed-key identity against a public plan in this store,
+    /// returning `None` if `digest` already belongs to the store or the plan isn't public.
+    pub fn managed_identity(&self, digest: &str, id: &str, name: &str) -> Option<Identity> {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
         if current.keys.contains_key(digest) {
             return None;
         }
         let plan = current.plans.get(name).filter(|p| name != "internal" && !p.internal && !p.driving)?.clone();
-        Some(Identity::new(id, plan))
+        Some(Identity::new(id, plan).with_managed(true))
     }
     #[cfg(test)]
     // Some(None) means revoked: it must shadow a matching legacy env key.
@@ -554,11 +560,10 @@ impl Registry {
     }
 }
 
-/// The engine's keys (design notes 1.3): environment keys
-/// (`SIDEWINDER_API_KEYS`, compared in constant time when there's no store)
-/// and the client store, with per-key rate, burst, daily and concurrency
-/// limits. It refuses no capability and offers none; account ids ("p_...")
-/// are reserved for an extension's accounts.
+/// The engine's keys: environment keys (`SIDEWINDER_API_KEYS`, compared in
+/// constant time when there's no store) and the client store, with per-key
+/// rate, burst, daily and concurrency limits. It refuses no capability and
+/// offers none.
 #[derive(Default)]
 pub struct ClientKeys {
     /// Keys a request may carry, padded, while there's no store.
@@ -660,13 +665,23 @@ impl StoreLock {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(lock)?;
-        ensure!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0, "Cannot lock client store");
+        loop {
+            // SAFETY: `file` is a valid open descriptor owned by this function.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err).context("Cannot lock client store");
+            }
+        }
         Ok(Self(file))
     }
 }
 impl Drop for StoreLock {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
+        // SAFETY: `self.0` is an open file descriptor owned by `StoreLock`.
         unsafe {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
@@ -676,8 +691,16 @@ impl Drop for StoreLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_tests::Temp;
+    use crate::test_util::Temp;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn store_mode_keeps_zero_plaintext_env_keys() {
+        let t = Temp::new();
+        Store::defaults().write(&t.store()).unwrap();
+        let keys = ClientKeys::default().with_env(&["env-only".into()]).with_store(t.store()).unwrap();
+        assert_eq!(keys.kept(), 0, "store mode must retain only hashes");
+    }
 
     #[test]
     fn poisoned_registry_locks_recover() {

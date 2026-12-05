@@ -1,6 +1,5 @@
-//! Passing places worth seeing (#136, design notes): a route
-//! that goes a little out of its way to pass a few places from the places
-//! index, chosen by the engine, and says which.
+//! Passing places worth seeing: a route that goes a little out of its way to
+//! pass a few places from a `PlaceSource`, chosen by the engine, and says which.
 //!
 //! A route request with `passPlaces` is planned as asked first (the plain
 //! route: exactly the request without it). Then the places along it come
@@ -42,7 +41,7 @@ use std::sync::Arc;
 mod on_loops;
 pub(crate) use on_loops::LoopTrip;
 
-/// Worth a minute of extra time costs (DECISIONS, #136).
+/// Worth a minute of extra time costs.
 const PER_MINUTE: f64 = 0.5;
 /// Two picked places at least this far apart along the line (a client's `APART_M`).
 const APART_M: f64 = 180.0;
@@ -1269,7 +1268,7 @@ mod tests {
     }
 
     fn town_trip() -> Town {
-        let g = crate::hierarchy_tests::town();
+        let g = crate::town::town();
         let app = App::of(Map::new(g));
         let p = app.builtin("bike", "safer");
         Town {

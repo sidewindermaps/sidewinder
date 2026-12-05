@@ -1,9 +1,8 @@
-//! Pass-by points on `/v1/route` (#135, design notes), on the
-//! hierarchy tests' town: passed without a stop, dropped when nothing
-//! passes or it costs too much, in order, with ids, on foot, under the
-//! hierarchy, and every request that can't be one refused.
-use crate::hierarchy_tests::{town, write_pool};
+//! Pass-by points on `/v1/route`, on the test town: passed without a stop,
+//! dropped when nothing passes or it costs too much, in order, with ids, on
+//! foot, under the hierarchy, and every invalid request refused.
 use crate::support::at;
+use crate::town::{town, write_pool};
 use crate::*;
 use sidewinder_core::graph;
 use sidewinder_core::hierarchy::Pool;

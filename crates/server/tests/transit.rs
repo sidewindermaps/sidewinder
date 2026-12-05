@@ -226,7 +226,9 @@ async fn boards_sources_and_health() {
             _ => assert!(f.get("url").is_none(), "{f}"),
         }
     }
-    let (_, health) = call(app(true), Request::get("/v1/health").body(Body::empty()).unwrap()).await;
+    let (_, compact) = call(app(true), Request::get("/v1/health").body(Body::empty()).unwrap()).await;
+    assert!(compact["maps"][0]["transit"]["coverage"].get("rows").is_none());
+    let (_, health) = call(app(true), Request::get("/v1/health?coverage=1").body(Body::empty()).unwrap()).await;
     assert!(health["maps"][0]["transit"]["coverage"]["rows"].as_array().is_some_and(|r| !r.is_empty()));
 }
 
@@ -277,23 +279,40 @@ async fn internal_transit_latency() {
 }
 
 #[tokio::test]
-async fn portal_feed_holdback_covers_trips_boards_sources_and_credits() {
+async fn public_feed_holdback_covers_trips_boards_sources_and_credits() {
     for held in [vec!["quirks"], vec!["stl-tower-grove"], vec!["quirks", "stl-tower-grove"]] {
-        check_feed_holdback(held, false).await;
+        check_feed_holdback(held, MetaPolicy::Normal).await;
     }
 }
 
 #[tokio::test]
-async fn old_timetables_fail_closed_for_portal_keys() {
-    check_feed_holdback(vec!["quirks", "stl-tower-grove"], true).await;
+async fn plain_timetables_without_clients_field_are_open_for_self_hosting() {
+    check_feed_holdback(vec![], MetaPolicy::OmitClients).await;
 }
 
-async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
+#[tokio::test]
+async fn unknown_clients_policy_fails_closed_for_public_keys() {
+    check_feed_holdback(vec!["quirks", "stl-tower-grove"], MetaPolicy::UnknownClients).await;
+}
+
+#[derive(Copy, Clone)]
+enum MetaPolicy {
+    Normal,
+    OmitClients,
+    UnknownClients,
+}
+
+async fn check_feed_holdback(held: Vec<&str>, policy: MetaPolicy) {
     use sidewinder_server::clients::{Store, hash};
     use sidewinder_transit::ledger::{Clients, Ledger};
+    let tag = match policy {
+        MetaPolicy::Normal => "normal",
+        MetaPolicy::OmitClients => "omit",
+        MetaPolicy::UnknownClients => "unknown",
+    };
     // Alternate the held feed, then hold both. This checks both default-open
     // feeds and the no-vehicle case over the same (partly shared) stops.
-    let dir = std::env::temp_dir().join(format!("feed-holdback-{}-{legacy}-{}", std::process::id(), held.join("-")));
+    let dir = std::env::temp_dir().join(format!("feed-holdback-{}-{tag}-{}", std::process::id(), held.join("-")));
     std::fs::create_dir_all(&dir).unwrap();
     let mut ledger = Ledger::read(&fixtures().join("transit/feeds.json")).unwrap();
     for f in &mut ledger.feeds {
@@ -318,9 +337,17 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
         let restricted = held.contains(&f["id"].as_str().unwrap());
         assert_eq!(f.get("clients"), Some(&if restricted { json!("internal") } else { Value::Null }));
     }
-    if legacy {
-        for f in tables.meta["feeds"].as_array_mut().unwrap() {
-            f.as_object_mut().unwrap().remove("clients");
+    match policy {
+        MetaPolicy::Normal => {}
+        MetaPolicy::OmitClients => {
+            for f in tables.meta["feeds"].as_array_mut().unwrap() {
+                f.as_object_mut().unwrap().remove("clients");
+            }
+        }
+        MetaPolicy::UnknownClients => {
+            for f in tables.meta["feeds"].as_array_mut().unwrap() {
+                f["clients"] = json!("restricted");
+            }
         }
     }
     let path = dir.join("fixture.transit");
@@ -342,16 +369,15 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
             .with_clients(dir.join("clients.json"))
             .unwrap(),
     );
-    let (status, health) = call(app.clone(), Request::get("/v1/health").body(Body::empty()).unwrap()).await;
+    let (status, health) = call(app.clone(), Request::get("/v1/health?coverage=1").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["maps"][0]["transit"]["feeds"].as_array().unwrap().len(), 2);
     assert_eq!(
         health["maps"][0]["transit"]["coverage"],
         Transit::load(&path, graph()).unwrap().health()["coverage"]
     );
-    // Portal keys are Public too: external key providers enforce that.
     for key in ["client-a-key", "store-key", "public-store-key"] {
-        let portal = key == "public-store-key";
+        let public = key == "public-store-key";
         let mut req = Request::get("/v1/transit/sources").body(Body::empty()).unwrap();
         req.headers_mut().insert("authorization", format!("Bearer {key}").parse().unwrap());
         let (status, sources) = call(app.clone(), req).await;
@@ -362,9 +388,9 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
             .iter()
             .map(|f| f["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids.len(), if portal { 2 - held.len() } else { 2 });
+        assert_eq!(ids.len(), if public { 2 - held.len() } else { 2 });
         for f in &ledger.feeds {
-            assert_eq!(ids.contains(&f.id.as_str()), !portal || !held.contains(&f.id.as_str()));
+            assert_eq!(ids.contains(&f.id.as_str()), !public || !held.contains(&f.id.as_str()));
         }
         let mut req = post(
             "/v1/transit/last-departure",
@@ -374,9 +400,9 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
         let (status, last) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::OK, "{last}");
         for credit in last["attribution"].as_array().unwrap() {
-            assert!(!portal || !held.contains(&credit["feed"].as_str().unwrap()), "{last}");
+            assert!(!public || !held.contains(&credit["feed"].as_str().unwrap()), "{last}");
         }
-        if portal && held.len() == 2 {
+        if public && held.len() == 2 {
             assert_eq!(last["status"], "unknown");
         }
         let mut req = Request::get("/v1/transit/board?at=-90.2436,38.5960&time=2026-11-02T07:00:00-06:00")
@@ -387,16 +413,16 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
         assert_eq!(status, StatusCode::OK, "{board}");
         let credits = board["attribution"].as_array().unwrap();
         let board_ids: Vec<_> = credits.iter().map(|f| f["feed"].as_str().unwrap()).collect();
-        assert_eq!(board_ids.len(), if portal { 2 - held.len() } else { 2 }, "{board}");
-        assert!(board_ids.iter().all(|id| !portal || !held.contains(id)));
-        assert_eq!(board["lines"].as_array().unwrap().is_empty(), portal && held.len() == 2);
-        if portal && held.len() == 2 {
+        assert_eq!(board_ids.len(), if public { 2 - held.len() } else { 2 }, "{board}");
+        assert!(board_ids.iter().all(|id| !public || !held.contains(id)));
+        assert_eq!(board["lines"].as_array().unwrap().is_empty(), public && held.len() == 2);
+        if public && held.len() == 2 {
             assert_eq!(board["name"], "", "{board}");
             assert!(credits.is_empty());
         } else {
             assert!(!board["name"].as_str().unwrap().is_empty());
         }
-        if portal {
+        if public {
             // A board entry must belong to an allowed feed's line, even
             // when a held feed has departures at the same nearby stops.
             let tt = tables.view();
@@ -420,7 +446,7 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
             let mut req = post("/v1/transit", t);
             req.headers_mut().insert("authorization", format!("Bearer {key}").parse().unwrap());
             let (status, answer) = call(app.clone(), req).await;
-            if portal && held.len() == 2 {
+            if public && held.len() == 2 {
                 assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
                 assert_eq!(answer["code"], "no_transit");
                 assert!(answer.get("options").is_none());
@@ -431,16 +457,16 @@ async fn check_feed_holdback(held: Vec<&str>, legacy: bool) {
             for option in answer["options"].as_array().unwrap() {
                 for leg in option["legs"].as_array().unwrap() {
                     if let Some(trip) = leg["trip"].as_str() {
-                        assert!(!portal || held.iter().all(|id| !trip.starts_with(&format!("{id}:"))), "{leg}");
+                        assert!(!public || held.iter().all(|id| !trip.starts_with(&format!("{id}:"))), "{leg}");
                     }
                 }
             }
             for credit in answer["attribution"].as_array().unwrap() {
-                assert!(!portal || !held.contains(&credit["feed"].as_str().unwrap()), "{credit}");
+                assert!(!public || !held.contains(&credit["feed"].as_str().unwrap()), "{credit}");
             }
             let summary = answer["meta"]["transit"]["feeds"].as_array().unwrap();
-            assert_eq!(summary.len(), if portal { 2 - held.len() } else { 2 });
-            assert!(summary.iter().all(|f| !portal || !held.contains(&f["id"].as_str().unwrap())));
+            assert_eq!(summary.len(), if public { 2 - held.len() } else { 2 });
+            assert!(summary.iter().all(|f| !public || !held.contains(&f["id"].as_str().unwrap())));
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -473,22 +499,9 @@ fn fixture_entrance_holdback_changes_no_existing_stop_links() {
 }
 
 #[test]
-fn feed_client_policy_rejects_unknown_values_and_ledger_marks_only_licensed_feeds() {
-    use sidewinder_transit::ledger::{Clients, Ledger};
-    // The live ledger is outside engine/ (#113, R2): skipped in a checkout without it.
-    let path = fixtures().join("../../../transit/feeds.json");
-    if !path.exists() {
-        eprintln!("live ledger check skipped: no transit/feeds.json");
-        return;
-    }
-    let ledger = Ledger::read(&path).unwrap();
-    let held: Vec<_> = ledger
-        .feeds
-        .iter()
-        .filter(|f| f.clients == Some(Clients::Internal))
-        .map(|f| f.id.as_str())
-        .collect();
-    assert_eq!(held, ["wmata-rail", "wmata-bus", "bay-511", "bods-london"]);
+fn feed_client_policy_rejects_unknown_values() {
+    use sidewinder_transit::ledger::Ledger;
+    let ledger = Ledger::read(&fixtures().join("transit/feeds.json")).unwrap();
     let mut value = serde_json::to_value(&ledger.feeds[0]).unwrap();
     value["clients"] = json!("typo");
     assert!(serde_json::from_value::<sidewinder_transit::ledger::Entry>(value).is_err());

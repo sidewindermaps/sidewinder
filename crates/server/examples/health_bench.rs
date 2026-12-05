@@ -1,4 +1,4 @@
-//! Health through axum without a socket. See local benchmarks for comparisons.
+//! Health endpoint serialization microbenchmark through axum without a socket.
 //! cargo run --release -p sidewinder-server --example health_bench -- GRAPH...
 //! --no-resident isolates serialization; --cell=0.005 enlarges coverage using
 //! the actual junctions. Neither option changes any map file.

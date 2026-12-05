@@ -817,7 +817,12 @@ impl App {
                 }
             };
             let before = trip.control.work.used();
-            let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(map.g));
+            let mut search = map
+                .searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop()
+                .unwrap_or_else(|| Search::new(map.g));
             search.control = trip.control.clone();
             let result = loops::plan_past(map.g, m, &map.snapper, &mut search, trip.start, trip.target, set.heading, &points, &mut accept);
             map.return_search(search);
@@ -1178,7 +1183,7 @@ mod tests {
 
     #[test]
     fn loop_past_places_charges_approach_work_and_still_answers_when_budget_exhausts() {
-        let g = crate::hierarchy_tests::town();
+        let g = crate::town::town();
         let start_pt = crate::support::at(g, 3, 0.4).point;
         let spot_pt = crate::support::at(g, 50, 0.5).point;
         let fc = json!({

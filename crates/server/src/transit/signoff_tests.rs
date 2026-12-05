@@ -19,7 +19,7 @@ fn share_ends_choose_walk_on_ties_and_keep_labels_in_both_directions() {
     let tr = Transit {
         tt: tables.view(),
         rules: vec![],
-        portal_routes: vec![],
+        public_routes: vec![],
         zones: vec![],
         grid: HashMap::from([((0, 0), vec![0, 1, 2])]),
         raptors: Mutex::new(vec![]),
@@ -67,6 +67,7 @@ fn share_ends_choose_walk_on_ties_and_keep_labels_in_both_directions() {
     public.finish(&[], &mut credits, &mut engine, 0.0);
     assert!(!engine.to_string().contains("held"));
     assert!(!credits.iter().any(|c| c["source"].as_str().unwrap().starts_with("share:")));
+    assert!(!credits.iter().any(|c| c["source"] == "copernicus-dem"));
 }
 #[test]
 fn notices_are_optional_and_dates_reach_sources() {
@@ -83,7 +84,7 @@ fn notices_are_optional_and_dates_reach_sources() {
     }));
     let tr = Transit {
         tt: t.view(),
-        portal_routes: vec![],
+        public_routes: vec![],
         rules: vec![],
         zones: vec![],
         grid: HashMap::new(),

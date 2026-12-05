@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, PoisonError, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -110,10 +110,10 @@ impl Health {
                 if !m.g.car_ways.is_empty() {
                     value["driving"] = json!(true);
                 }
-                // Which estimate long trips search under (#87): the
-                // hierarchy's, or landmarks'. Internal health only.
+                // Which estimate long trips search under: the hierarchy's, or
+                // landmarks'. Internal health only.
                 value["estimate"] = json!(m.estimate());
-                // Transit (#98): only served with --transit, so only then here.
+                // Transit: only served with --transit, so only then here.
                 if let Some(t) = &m.transit
                     && transit
                 {
@@ -169,44 +169,41 @@ impl Health {
 
     fn refresh(&self, measure: impl FnMut(&[&[u8]]) -> f64) {
         let resident = Self::sample(&self.sections, measure);
-        if self.snapshot.read().unwrap().resident == resident {
+        if self.snapshot.read().unwrap_or_else(PoisonError::into_inner).resident == resident {
             return;
         }
         let bodies = self.templates.each_ref().map(|t| t.render(&resident));
         let next = Snapshot { resident, bodies };
-        let previous = std::mem::replace(&mut *self.snapshot.write().unwrap(), next);
+        let previous = std::mem::replace(&mut *self.snapshot.write().unwrap_or_else(PoisonError::into_inner), next);
         drop(previous);
     }
 
-    /// `drives`: whether some tier offers driving (`Catalogue::offers`).
+    /// `drives`: whether unauthenticated or public callers may drive.
     pub(super) fn public_body(&self, coverage: bool, drives: bool) -> Bytes {
         self.public[usize::from(drives)][usize::from(!coverage)].clone()
     }
 
     /// The internal answer, the cached buffer itself.
     pub(super) fn body(&self, coverage: bool) -> Bytes {
-        self.snapshot.read().unwrap().bodies[usize::from(!coverage)].clone()
+        self.snapshot.read().unwrap_or_else(PoisonError::into_inner).bodies[usize::from(!coverage)].clone()
     }
 }
 
-/// Where a block goes in health's answer (design notes 1.6,
-/// item 31). Blocks follow the maps in this order, whatever order they're
-/// pushed in; within a place, in the order pushed.
+/// Where a block goes in health's answer. Blocks follow the maps in this
+/// order, whatever order they're pushed in; within a place, in the order pushed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
-    /// Right after the maps: the keys' own (`clientStore`).
+    /// Right after the maps: key-store status (`clientStore`).
     AfterMaps,
-    /// The places index's regions (`places`).
-    Places,
-    /// The geocoder's regions and version (`geocode`, `geocodeVersion`).
-    Geocode,
+    /// Mounted endpoint families, in mount order.
+    Extensions,
     /// Bike share's systems (`share`).
     Share,
     /// The customizer's caches (`customizer`), internal only.
     Customizer,
     /// Each map's long-trip pool (`hierarchy`), internal only.
     Hierarchy,
-    /// Last: an extension's keys (`portalKeys`).
+    /// Last: trailing extension blocks.
     Last,
 }
 
@@ -288,9 +285,8 @@ impl Drop for Refresher {
 }
 
 impl App {
-    /// Every block but the maps', each at its place: the keys', places',
-    /// geocode's and share's, and internally the customizer's and the
-    /// hierarchy's.
+    /// Every block but the maps', each at its place: the keys', mounted
+    /// families' and share's, and internally the customizer's and hierarchy's.
     pub(crate) fn health_blocks(&self, internal: bool) -> Blocks {
         let mut blocks = Blocks::default();
         self.keys.health(internal, &mut blocks);
@@ -299,7 +295,7 @@ impl App {
         }
         share::health(self, internal, &mut blocks);
         if internal {
-            // Each region's cache, only while a customizer is on (#87, milestone 6).
+            // Each region's cache, only while a customizer is on.
             if self.customizer.is_some() {
                 let regions: serde_json::Map<String, Value> = self
                     .maps
@@ -349,13 +345,14 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
         },
         None => (false, None),
     };
-    let coverage = !matches!(query.get("coverage").map(String::as_str), Some("0" | "false"));
+    // Compact by default so health probes stay small; opt in with `?coverage=1` or `?coverage=true`.
+    let coverage = matches!(query.get("coverage").map(String::as_str), Some("1" | "true"));
     let health = app.health.get().expect("health prepared by router");
     let bytes = if internal {
         app.internal_health(coverage)
     } else {
-        // Car is listed while some plan offers driving to developer keys.
-        let drives = app.keys.offers(crate::gates::Capability::DRIVING);
+        // Car is listed on keyless servers and when a configured plan offers driving.
+        let drives = app.keys.open() || app.keys.offers(crate::gates::Capability::DRIVING);
         app.health_blocks(false).render(health.public_body(coverage, drives))
     };
     let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();

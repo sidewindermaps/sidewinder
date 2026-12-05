@@ -1,11 +1,10 @@
-//! On-demand customization (#87, milestone 6): the queue keeps one entry a
-//! key; a shutdown stops a customization and its file is never served; a
-//! new map drops the old one's files; the cache evicts the least recently
-//! used; the disk is never taken below what's kept free; prepare checks
-//! its fields and answers `own` for a key already made; and with every
-//! region off, nothing changes.
-use crate::hierarchy_tests::{town, write_pool};
+//! On-demand customization: the queue keeps one entry per key; a shutdown
+//! stops a customization and its file is never served; a new map drops the
+//! old one's files; the cache evicts the least recently used; the disk is
+//! never taken below what's kept free; prepare checks its fields and answers
+//! `own` for a key already made; and with every region off, nothing changes.
 use crate::support::at;
+use crate::town::{town, write_pool};
 use crate::*;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
@@ -48,7 +47,7 @@ fn served_with(dir: &Path, files: usize, keep_free: u64, per_hour: usize, keyed:
         keep_free,
         threads: 2,
         per_hour,
-        root: dir.to_path_buf(),
+        lock_file: None,
         memory_margin: 0,
         after_settled: customizer::AFTER_SETTLED,
     };

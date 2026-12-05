@@ -74,17 +74,17 @@ pub(crate) async fn snap_handler(
 ) -> Response {
     let (body, mut uses): (SnapBody, Vec<crate::gates::Capability>) = match read_body(&app, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let street = body.street().clone();
     if street.mode == "car" {
         match crate::gates::driving(&app, &grant) {
             Ok(driving) => uses.extend(driving),
-            Err(r) => return r,
+            Err(r) => return *r,
         }
     }
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
-        return r;
+        return *r;
     }
     let what = street::log_line("snap", &street, 1);
     run(app, what, move |app, _| app.snap(&body).map(|out| street::with_profile(app, out, &street))).await

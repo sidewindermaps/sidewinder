@@ -1,7 +1,6 @@
 //! A places file (`serve --place-list`, docs/API.md, "A places file") read by
-//! `passPlaces` and a pass-by point's `place`: the trips of
-//! external place-source tests, on the Tower Grove
-//! routing fixture (tests/fixtures/tower-grove.osm.pbf, OSM ODbL), over
+//! `passPlaces` and a pass-by point's `place` on the Tower Grove routing
+//! fixture (tests/fixtures/tower-grove.osm.pbf, OSM ODbL), over
 //! `tests/fixtures/place-list.geojson`: a statue on Explore's way through
 //! the park, one a hundred metres off it, a garden with an outline and a
 //! chain's café.

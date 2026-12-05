@@ -1,9 +1,9 @@
 //! Sidewinder's HTTP API, version 1 (docs/API.md).
 //!
-//! One API since 1.0.0 (#138, design notes): every endpoint that
-//! plans on streets takes the street choice (mode, profile, preferences,
-//! modifiers: `street.rs`), every request is read strictly, and every answer
-//! carries `meta`, `attribution` and the `profile` it was routed on.
+//! Every endpoint that plans on streets takes the street choice (mode,
+//! profile, preferences, modifiers: `street.rs`), every request is read
+//! strictly, and every answer carries `meta`, `attribution` and the `profile`
+//! it was routed on.
 //!
 //! - `POST /v1/route`: a route's GeoJSON line, its steps, the street classes
 //!   and the bike infrastructure it rides (`infra`), and the busy streets it
@@ -49,9 +49,10 @@ use std::time::{Duration, Instant};
 pub mod admission;
 pub mod family;
 pub mod gates;
+mod http_timeout;
 mod map;
 mod shape;
-pub use admission::{Endpoint, QueueKind};
+pub use admission::{AllowedMethod, Endpoint, QueueKind};
 pub use family::{Family, Mount};
 pub use map::{DEFAULT_REGION, Map};
 pub use shape::{Leg, shape, shape_legs, shape_with_cues};
@@ -212,34 +213,32 @@ fn point(p: &[f64]) -> Result<[f64; 2], Problem> {
 pub struct App {
     /// The maps, North America's first (`sidewinder serve --graph`, in order).
     maps: Vec<Map>,
-    /// Who may ask (`admission::Keys`): `client_keys`, or keys around them
-    /// (`with_key_source`: accounts' portal keys and tiers).
+    /// Who may ask (`admission::Keys`): `client_keys`, or a custom wrapper
+    /// installed with `with_key_source`.
     keys: Arc<dyn admission::Keys>,
     /// The engine's keys: the environment's and the client store. With
     /// none, anyone may ask.
     client_keys: Arc<clients::ClientKeys>,
     usage: Arc<usage::Meter>,
-    /// Who waits where: every queue (routing's, places', geocode's, the
-    /// blended search's) and the search pools (searches, car, isochrones).
+    /// Who waits where: every registered queue and the search pools
+    /// (searches, car, isochrones).
     admission: admission::Admission,
     /// Fixed walking parameters for a local bench server; never supplied over HTTP.
     walk_params: Option<HashMap<String, Params>>,
     /// Both health answers, prepared before the router accepts requests.
     health: OnceLock<Arc<health::Health>>,
-    /// Transit's endpoints (`--transit`, #98): off unless asked for.
+    /// Transit's endpoints (`--transit`): off unless asked for.
     transit: bool,
-    /// The endpoint families mounted beside the engine's endpoints, in order
-    /// (places', geocode's), with their routes.
+    /// Mounted endpoint families, in mount order, with their routes.
     families: Vec<family::Mounted>,
     /// Where a route's places come from (`passPlaces`, a pass-by point's
-    /// `place`): the places index, or none.
+    /// `place`): a places source, or none.
     place_source: Option<Arc<dyn place_source::PlaceSource>>,
     /// Where a stop's `ref` is looked up (a geocoder, a places file), or
     /// none: a ref is then refused.
     ref_source: Option<Arc<dyn refs::RefSource>>,
     share: Option<share::Share>,
-    /// On-demand customization (#87, milestone 6): None unless a region's
-    /// customizer is on.
+    /// On-demand customization: None unless a region's customizer is on.
     customizer: Option<Arc<customizer::Runner>>,
 }
 
@@ -248,8 +247,9 @@ impl App {
         Self::of(Map::new(g))
     }
 
-    #[cfg(test)]
-    fn indexed(g: &'static Graph, crossings: CrossingIndex) -> App {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn indexed_for_test(g: &'static Graph, crossings: CrossingIndex) -> App {
         Self::of(Map::indexed(g, crossings))
     }
 
@@ -282,6 +282,7 @@ impl App {
     }
 
     /// Writes the day's usage now, for tests that read it.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn usage_flush_for_test(&self) {
         self.usage.flush().expect("usage flushed");
@@ -289,6 +290,7 @@ impl App {
 
     /// Every place in a queue, by name, until the guard is dropped: for
     /// tests that show a full queue turns requests away before their bodies.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn hold_queue_for_test(&self, name: &str) -> tokio::sync::OwnedSemaphorePermit {
         let queue = self.admission.queue(name);
@@ -297,6 +299,7 @@ impl App {
 
     /// Every routing permit, until the guard is dropped: for tests that
     /// show what does and doesn't wait on routing.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn hold_search_permits_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         let n = self.admission.search.available_permits() as u32;
@@ -369,9 +372,9 @@ impl App {
         Ok(self)
     }
 
-    /// Who may ask, in place of the engine's own keys: keys around them
-    /// (external key and tier extensions). Set once the engine's
-    /// keys, workers and usage directory are, since it's built on them.
+    /// Who may ask, in place of the engine's own keys (e.g., an external key
+    /// and plan source wrapping `ClientKeys`). Set once the engine's keys,
+    /// workers and usage directory are configured, since wrappers build on them.
     pub fn with_key_source(mut self, keys: Arc<dyn admission::Keys>) -> App {
         self.keys = keys;
         self
@@ -394,12 +397,6 @@ impl App {
         assert!(!wrapped, "{what} comes before with_key_source");
     }
 
-    /// The client store, for tests that edit and reload it.
-    #[cfg(test)]
-    fn clients(&self) -> Option<&clients::Registry> {
-        self.client_keys.clients()
-    }
-
     /// The usage meter.
     pub fn usage(&self) -> &Arc<usage::Meter> {
         &self.usage
@@ -419,6 +416,13 @@ impl App {
         self.engine_keys_only("with_usage_dir");
         self.usage = usage::Meter::open(path)?;
         Ok(self)
+    }
+
+    /// Sets the daily cap on distinct managed-key identities tracked by the
+    /// usage meter.
+    pub fn with_max_tracked_daily_ids(self, max: usize) -> App {
+        self.usage.set_max_tracked_daily_ids(max);
+        self
     }
 
     /// A built-in profile's model by mode and id (`bike`, `safer`), for
@@ -536,35 +540,51 @@ fn unreadable(e: JsonRejection) -> Response {
     answer(Err(Problem::bad(format!("Couldn't read that request: {}", e.body_text()))))
 }
 
+/// Whether `map` was built with elevation data (metadata `"elevation"` is a
+/// non-empty string other than `"none"`).
+pub(crate) fn map_has_elevation(map: &Map) -> bool {
+    map.g
+        .meta()
+        .get("elevation")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+}
+
+/// Map attribution for endpoints that report elevation: credits Copernicus DEM
+/// only when at least one consulted map carries elevation data.
+pub(crate) fn elevation_attribution(maps: &[&Map]) -> Value {
+    if maps.iter().any(|m| map_has_elevation(m)) {
+        sidewinder_core::credit::ELEVATION.clone()
+    } else {
+        sidewinder_core::credit::MAP.clone()
+    }
+}
+
 /// A request body as JSON, or the response refusing it.
-#[allow(clippy::result_large_err)]
-fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Response> {
-    body.map(|Json(v)| v).map_err(unreadable)
+fn json_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, Box<Response>> {
+    body.map(|Json(v)| v).map_err(|e| Box::new(unreadable(e)))
 }
 
 /// A request read and its street choice resolved, with the features its
 /// street choice uses (`preferences`, `modifiers`: `gates::street_uses`), or
 /// the response refusing it. The caller checks the gates with its own.
-#[allow(clippy::result_large_err)]
-fn read_body<B: street::Request>(app: &App, body: Result<Json<Value>, JsonRejection>) -> Result<(B, Vec<gates::Capability>), Response> {
+fn read_body<B: street::Request>(app: &App, body: Result<Json<Value>, JsonRejection>) -> Result<(B, Vec<gates::Capability>), Box<Response>> {
     let body = json_body(body)?;
     let uses = gates::street_uses(&body);
-    let read = street::read_tuned(body, app.walk_params.as_ref()).map_err(|p| answer(Err(p)))?;
+    let read = street::read_tuned(body, app.walk_params.as_ref()).map_err(|p| Box::new(answer(Err(p))))?;
     Ok((read, uses))
 }
 
 /// `read_body` with its gates checked, for a request that has no request
 /// gate of its own.
-#[allow(clippy::result_large_err)]
-fn read_gated<B: street::Request>(app: &App, grant: &gates::Grant, body: Result<Json<Value>, JsonRejection>) -> Result<B, Response> {
+fn read_gated<B: street::Request>(app: &App, grant: &gates::Grant, body: Result<Json<Value>, JsonRejection>) -> Result<B, Box<Response>> {
     let (read, uses) = read_body(app, body)?;
     gates::check(app, grant, &uses)?;
     Ok(read)
 }
 
-/// The keyed routes as they're built, with each endpoint's declaration
-/// (design notes 1.5): the key check finds a request's by
-/// its matched route, and `paths::public` lists them.
+/// The keyed routes as they're built, with each endpoint's declaration: the
+/// key check finds a request's by its matched route, and `paths::public` lists them.
 pub(crate) struct Routes {
     router: Router<Arc<App>>,
     endpoints: Vec<Endpoint>,
@@ -593,8 +613,7 @@ impl Routes {
 }
 
 /// Every keyed endpoint this server mounts: the engine's, transit's with
-/// `--transit`, then each family's in the order they were mounted (places',
-/// geocode's: autocomplete with blended search).
+/// `--transit`, then each mounted family's in mount order.
 fn keyed_routes(app: &App) -> Routes {
     use gates::Capability;
     let endpoint = |path| Endpoint::new(path, admission::ROUTING);
@@ -609,7 +628,7 @@ fn keyed_routes(app: &App) -> Routes {
         .route(endpoint(paths::ANNOTATE).gated(Capability::ANNOTATE), post(annotate::handler))
         .route(endpoint(paths::ISOCHRONE).gated(Capability::ISOCHRONE), post(isochrone::handler))
         .route(endpoint(paths::PREPARE), post(profiles::prepare_handler));
-    // Transit (#98): with --transit, which loads the maps' timetables.
+    // Transit: with --transit, which loads the maps' timetables.
     let keyed = if app.transit { transit::routes(keyed) } else { keyed };
     app.families
         .iter()
@@ -645,15 +664,15 @@ pub fn router(app: Arc<App>) -> Router {
         app: app.clone(),
         endpoints: Arc::new(by_path),
     };
-    // Every route is added before the 405 fallback, which covers only the
-    // routes that exist when it's set; the key check wraps it, so a wrong
-    // method on a keyed path meets the key check first.
+    // Every route is added before the 405 fallback; `require_key` enforces
+    // auth and per-endpoint allowed methods first (with an accurate `Allow`
+    // header), leaving this fallback only as a safety net.
     let keyed = keyed
         .method_not_allowed_fallback(|| async {
             answer(Err(Problem::new(
                 405,
                 "method_not_allowed",
-                "Couldn't read that request: use POST for this request.",
+                "Couldn't read that request: method not allowed for this endpoint.",
             )))
         })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -670,17 +689,16 @@ pub async fn serve(app: App, host: &str, port: u16) -> Result<()> {
         walk_tuning::check_host(host)?;
     }
     let health = app.health_cache().clone();
-    let listener = tokio::net::TcpListener::bind((host, port)).await?;
+    let listener = http_timeout::TimedListener::new(tokio::net::TcpListener::bind((host, port)).await?);
     let _resident_refresh = health::Refresher::start(health)?;
     eprintln!("Sidewinder listening on {host}:{port}");
-    // Asked to stop (a restart), it answers what it has already started on,
-    // while Caddy holds new requests until the next process is listening.
+    // On graceful shutdown, drain in-flight requests cleanly before exiting.
     let app = Arc::new(app);
     if !app.usage.persistent() {
         eprintln!("No usage directory: usage is in memory only; daily quotas count from startup.");
     }
     let (reload, flush) = maintenance(app.clone());
-    let looked = places_upkeep(app.clone());
+    let looked = family_upkeep(app.clone());
     let docks = share::upkeep(app.clone());
     let result = axum::serve(listener, router(app.clone())).with_graceful_shutdown(asked_to_stop()).await;
     // A customization stops at its next level; its file is deleted.
@@ -713,10 +731,9 @@ async fn drain_usage(usage: &usage::Meter, limit: Duration) {
 }
 
 // Separate timers keep a slow disk flush from delaying credential reloads.
-/// Each family's upkeep (places' and geocode's links), every two seconds
-/// off the async threads, one family after another, so health follows a
-/// swap with no request to open it (health itself never opens).
-fn places_upkeep(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+/// Each mounted family's upkeep, every two seconds off the async threads, one
+/// family after another, so health follows reloads without blocking requests.
+fn family_upkeep(app: Arc<App>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
@@ -789,21 +806,57 @@ mod tests {
     }
 }
 
-// Tests that go through the router across endpoints, and the fixtures other
-// tests share (`client_tests::Temp`, `hierarchy_tests::town`, `support`). A
-// test of one subject sits beside it instead.
 #[cfg(test)]
-mod car_tests;
-#[cfg(test)]
-mod client_tests;
-#[cfg(test)]
-mod hierarchy_tests;
-#[cfg(test)]
-mod plan_size_tests;
-#[cfg(test)]
-mod review_tests;
-#[cfg(test)]
-mod security_tests;
+pub(crate) mod test_util {
+    use super::*;
+    use axum::body::{Bytes, HttpBody};
+    use std::convert::Infallible;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    pub(crate) struct Temp(pub(crate) PathBuf);
+    impl Temp {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!("sidewinder-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        pub(crate) fn store(&self) -> PathBuf {
+            self.0.join("clients.json")
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn fixture_graph() -> &'static Graph {
+        static G: OnceLock<&'static Graph> = OnceLock::new();
+        G.get_or_init(|| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower-grove.osm.pbf");
+            let extract = sidewinder_build::osm::Extract::read(&path, &std::env::temp_dir()).unwrap();
+            Box::leak(Box::new(sidewinder_build::build(extract, None).unwrap().0))
+        })
+    }
+
+    pub(crate) fn fixture_app() -> Arc<App> {
+        Arc::new(App::new(fixture_graph()).with_workers(1).with_keys(vec!["fixture-secret".into()]))
+    }
+
+    pub(crate) struct UnreadBody;
+    impl HttpBody for UnreadBody {
+        type Data = Bytes;
+        type Error = Infallible;
+        fn poll_frame(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+            panic!("request body read before authentication or for a non-body endpoint")
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../core/tests/support/mod.rs"]

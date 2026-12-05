@@ -67,7 +67,12 @@ impl App {
         {
             let nominal_limit = (limit * pace / nominal) as f32;
             let candidates = tr.near(src.point, top_speed(&m.p) * f64::from(nominal_limit) + 50.0);
-            let (mut fwd, mut bwd) = map.trees.lock().unwrap().pop().unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
+            let (mut fwd, mut bwd) = map
+                .trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop()
+                .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
             let tree = if forward { &mut fwd } else { &mut bwd };
             tree.control = control.clone();
             // Only what's in time, and a rim: a route the rider's model

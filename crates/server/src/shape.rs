@@ -10,8 +10,7 @@ use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::cues as turn_cues;
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::instructions::{self, CONTINUE_ON_STREET, FINISH, U_TURN_UNKNOWN};
-use sidewinder_core::kinds as tags;
-use sidewinder_core::kinds as osm;
+use sidewinder_core::kinds;
 use sidewinder_core::route::{self, Route};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,7 +46,7 @@ fn dominant<T: PartialEq + Clone>(spans: &[(usize, usize, T)], cum: &[f64], a: u
             return Some(v.clone());
         }
     }
-    totals.into_iter().max_by(|x, y| x.1.partial_cmp(&y.1).unwrap()).map(|t| t.0)
+    totals.into_iter().max_by(|x, y| x.1.total_cmp(&y.1)).map(|t| t.0)
 }
 
 pub(crate) struct Crossing {
@@ -84,14 +83,14 @@ fn left_crossings(g: &Graph, r: &Route, index: &CrossingIndex) -> Vec<Crossing> 
         let delta = sidewinder_core::cost::angle_delta(g.bearing_in(a), g.bearing_out(b));
         let left_hand = g.way_of(a).has3(graph::W3_LEFT_HAND);
         let mut crossed: Option<(&str, &'static str, u32)> = None;
-        if delta.abs() > 30.0 && sidewinder_core::cost::across_traffic(delta, left_hand) && (lv_in == tags::BUSY || lv_out == tags::BUSY) {
+        if delta.abs() > 30.0 && sidewinder_core::cost::across_traffic(delta, left_hand) && (lv_in == kinds::BUSY || lv_out == kinds::BUSY) {
             // A turn onto or off a busy street across its traffic.
-            let busy = if lv_out == tags::BUSY { b } else { a };
+            let busy = if lv_out == kinds::BUSY { b } else { a };
             crossed = Some((g.name(g.way_of(busy).name), if left_hand { "right" } else { "left" }, busy));
         }
         if let Some((street, kind, busy)) = crossed {
             let near = near.get_or_insert_with(|| sidewinder_core::cost::nearby_signals(g, TURN_SIGNAL_RADIUS_M));
-            let lit = g.node_flags[v as usize] & u32::from(osm::N_SIGNALS) != 0
+            let lit = g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0
                 || near.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
                 || (r.pieces[k - 1].len > 0.0 && g.way_of(a).has2(graph::W2_CROSSING_SIGNALS))
                 || (r.pieces[k].len > 0.0 && g.way_of(b).has2(graph::W2_CROSSING_SIGNALS));
@@ -259,7 +258,7 @@ pub(crate) fn traffic_level(g: &Graph, m: &Metric, de: u32) -> u8 {
     let w = g.way_of(de);
     let beside =
         m.p.foot && (w.rc().is_path() || w.has2(graph::W2_SIDEWALK)) && !w.has2(graph::W2_CROSSING) && g.area((de >> 1) as usize) & graph::AREA_BUSY != 0;
-    if beside { tags::BUSY.max(w.level) } else { w.level }
+    if beside { kinds::BUSY.max(w.level) } else { w.level }
 }
 
 /// A stretch's road class in the answer; a ferry says so (it has no highway tag).
@@ -404,7 +403,7 @@ pub(crate) fn shape_legs_cued(
             (
                 class_name(w).to_string(),
                 LEVELS[traffic_level(g, m, p.de) as usize].to_string(),
-                if tags::is_rough(surface) { surface.to_string() } else { String::new() },
+                if kinds::is_rough(surface) { surface.to_string() } else { String::new() },
             )
         });
         for (a, b, v) in full {
@@ -423,8 +422,8 @@ pub(crate) fn shape_legs_cued(
                 let w = g.way_of(p.de);
                 (w.infra_for(p.de & 1 == 1), w.name)
             }) {
-                if kind.0 != tags::INFRA_NONE {
-                    infra.push((a + offset, b + offset, tags::INFRA_NAMES[kind.0 as usize], g.name(kind.1).to_string()));
+                if kind.0 != kinds::INFRA_NONE {
+                    infra.push((a + offset, b + offset, kinds::INFRA_NAMES[kind.0 as usize], g.name(kind.1).to_string()));
                 }
             }
             cross.extend(
@@ -760,8 +759,6 @@ pub(crate) fn shape_legs_cued(
     (out, kept, corners)
 }
 
-#[cfg(test)]
-mod crossings_bench;
 #[cfg(test)]
 mod tests {
     use super::*;

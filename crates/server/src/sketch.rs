@@ -70,7 +70,12 @@ impl App {
         } else {
             map.snap(&m, *points.last().unwrap())?
         };
-        let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(map.g));
+        let mut search = map
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(map.g));
         search.control = control.clone();
         let result = sketch::fit(map.g, &m, &map.snapper, &mut search, &points, &start, &end);
         map.return_search(search);
@@ -81,7 +86,7 @@ impl App {
         let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings, cues);
         // Landmarks at the turns' corners (#41): one read of the places along the line.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
-        out["attribution"] = sidewinder_core::credit::ELEVATION.clone();
+        out["attribution"] = crate::elevation_attribution(&[map]);
         out["meta"] = self.meta(started, Some(fit.route.settled), &[map]);
         if let Some(landmarks) = landmarks {
             landmarks.answer(&mut out);
@@ -99,7 +104,7 @@ pub(super) async fn handler(
 ) -> Response {
     let body: SketchBody = match crate::read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let street = body.street().clone();
     let what = street::log_line("sketch", &street, body.line.len());

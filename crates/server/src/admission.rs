@@ -13,7 +13,7 @@ use axum::response::Response;
 use serde_json::Value;
 use sidewinder_core::search::SearchControl;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -22,33 +22,57 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const ROUTING: &str = "routing";
 
 /// What kind of queue an endpoint waits in: routing's, or a search's
-/// (typing and map pans: places, geocode, the blended search). A search
-/// counts in a key's second bucket and skips the portal routing pools.
+/// (interactive lookups and map tiles). A search counts in a key's second
+/// rate bucket and skips shared routing concurrency pools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueKind {
     Routing,
     Search,
 }
 
-/// An endpoint, as it's mounted (design notes 1.5): the
-/// route as axum matches it, usage's name for it, the queue it waits in,
-/// its endpoint gate, and whether requests other than POSTs are counted.
+/// The HTTP method a keyed endpoint accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllowedMethod {
+    Post,
+    Get,
+}
+
+impl AllowedMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "POST",
+            Self::Get => "GET",
+        }
+    }
+
+    pub fn matches(self, method: &Method) -> bool {
+        match self {
+            Self::Post => *method == Method::POST,
+            Self::Get => *method == Method::GET,
+        }
+    }
+}
+
+/// An endpoint, as it's mounted: the route as axum matches it, usage's name
+/// for it, the queue it waits in, its endpoint gate, its accepted HTTP method,
+/// and whether GET requests are metered and queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub path: &'static str,
-    /// Usage's name: the path, but one name for every places tile.
+    /// Usage's name: the path, or a shared label for parameterised routes.
     pub label: &'static str,
-    /// Its queue, by name: `routing`, `places`, `geocode` or `blended`.
+    /// Its queue, by name (for example `routing`).
     pub queue: &'static str,
     /// The capability a key's plan needs to use it at all.
     pub capability: Option<Capability>,
-    /// Every request is counted, whatever its method, as POSTs are
-    /// everywhere: places' categories and tiles, which are GETs.
+    /// Whether GET requests on this endpoint are metered, rate-limited and queued.
     pub counted_gets: bool,
+    /// The HTTP method this endpoint accepts (`POST` by default).
+    pub method: AllowedMethod,
 }
 
 impl Endpoint {
-    /// An endpoint at `path`, waiting in `queue`, counted under its path.
+    /// A POST endpoint at `path`, waiting in `queue`, counted under its path.
     pub const fn new(path: &'static str, queue: &'static str) -> Endpoint {
         Endpoint {
             path,
@@ -56,6 +80,7 @@ impl Endpoint {
             queue,
             capability: None,
             counted_gets: false,
+            method: AllowedMethod::Post,
         }
     }
     pub const fn gated(self, capability: Capability) -> Endpoint {
@@ -67,8 +92,28 @@ impl Endpoint {
     pub const fn labelled(self, label: &'static str) -> Endpoint {
         Endpoint { label, ..self }
     }
+    /// Marks this endpoint as an unmetered GET endpoint.
+    pub const fn get(self) -> Endpoint {
+        Endpoint {
+            method: AllowedMethod::Get,
+            ..self
+        }
+    }
+    /// Marks this endpoint as a metered, queued GET endpoint.
     pub const fn counting_gets(self) -> Endpoint {
-        Endpoint { counted_gets: true, ..self }
+        Endpoint {
+            counted_gets: true,
+            method: AllowedMethod::Get,
+            ..self
+        }
+    }
+    /// Whether `method` is accepted by this endpoint.
+    pub fn allows(&self, method: &Method) -> bool {
+        self.method.matches(method)
+    }
+    /// Whether accepted requests on this endpoint are metered and queued.
+    pub const fn metered(&self) -> bool {
+        matches!(self.method, AllowedMethod::Post) || self.counted_gets
     }
 }
 
@@ -80,11 +125,10 @@ struct Queue {
     busy: fn() -> Problem,
 }
 
-/// Who waits where (design notes 1.1): every queue a request
-/// can be admitted to, by name, and the search pools a request waits in
-/// until its deadline. The engine registers `routing`; places and geocode
-/// register theirs. A family's own workers stay its own: they're how it runs
-/// work it has already admitted.
+/// Who waits where: every queue a request can be admitted to, by name, and the
+/// search pools a request waits in until its deadline. The engine registers
+/// `routing`; mounted families register theirs. A family's own workers stay
+/// its own: they're how it runs work it has already admitted.
 pub struct Admission {
     queues: HashMap<&'static str, Queue>,
     /// The search workers: searches that may run at once, one a hardware thread.
@@ -173,8 +217,7 @@ impl Admission {
     }
 
     /// A place in a queue, without waiting: for a handler that takes a
-    /// second queue once its body says so (places search with `types`
-    /// takes `blended`), or a family's work given no place.
+    /// second queue once its body says so, or a family's work given no place.
     pub fn try_queue(&self, name: &str) -> Option<OwnedSemaphorePermit> {
         self.named(name).semaphore.clone().try_acquire_owned().ok()
     }
@@ -218,8 +261,8 @@ pub(crate) async fn run_within_limits(
     answer(search_within_limits(app, what, started, wait, car, f).await)
 }
 
-/// `run_within_limits`' answer before it's a response: along's detours
-/// (mounted places handlers) route this way too.
+/// `run_within_limits`' answer before it's a response, for extension families
+/// that run routing searches within the server's search pools.
 #[doc(hidden)]
 pub async fn search_within_limits(
     app: Arc<App>,
@@ -250,11 +293,11 @@ pub async fn search_within_limits(
         return Err(busy());
     }
     // The request's routing queue place goes back now it has a worker: the
-    // queue bounds requests waiting, not running. A family's place (places
-    // along's detours) isn't this search's to give back.
+    // queue bounds requests waiting, not running. A family's own queue place
+    // isn't this search's to give back.
     let _ = ADMITTED.try_with(|a| {
         if a.queue == ROUTING {
-            a.permit.lock().unwrap().take();
+            a.permit.lock().unwrap_or_else(PoisonError::into_inner).take();
         }
     });
     struct CancelOnDrop(SearchControl);
@@ -345,9 +388,9 @@ pub struct Refusal {
     pub name: String,
 }
 
-/// Who may ask, and on what terms (design notes 1.2): the
-/// one extension point for keys. `ClientKeys` (clients.rs) by default;
-/// downstream `AccountKeys` wraps it with portal keys and tiers.
+/// Who may ask, and on what terms: the extension point for API keys.
+/// `ClientKeys` (`clients.rs`) by default; custom wrappers can layer external
+/// key lists, feature gates, and shared concurrency pools around it.
 pub trait Keys: std::any::Any + Send + Sync {
     /// The key a request presents. Called only with exactly one well-formed
     /// bearer key.
@@ -400,7 +443,7 @@ pub fn identity(app: &App, headers: &HeaderMap) -> Option<clients::Identity> {
 }
 
 /// What one request on a key holds beside the server's own pools while it
-/// runs (`Keys::hold`: accounts' portal pools), until its blocking work exits.
+/// runs (`Keys::hold`), until its blocking work exits.
 #[derive(Default)]
 pub struct Hold(Vec<OwnedSemaphorePermit>);
 
@@ -429,7 +472,7 @@ pub(crate) fn queue_started() -> Instant {
     ADMITTED.try_with(|a| a.queued).unwrap_or_else(|_| Instant::now())
 }
 /// The place the request was admitted with, for a family that holds it
-/// through its work (places, geocode).
+/// through its work.
 pub fn take_admitted() -> Option<OwnedSemaphorePermit> {
     ADMITTED.try_with(|a| a.permit.lock().unwrap_or_else(|e| e.into_inner()).take()).ok().flatten()
 }
@@ -507,6 +550,16 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
     response
 }
 
+pub(crate) fn method_not_allowed(allowed: AllowedMethod) -> Response {
+    let mut response = answer(Err(Problem::new(
+        405,
+        "method_not_allowed",
+        format!("Couldn't read that request: use {} for this request.", allowed.as_str()),
+    )));
+    response.headers_mut().insert(header::ALLOW, header::HeaderValue::from_static(allowed.as_str()));
+    response
+}
+
 async fn run_keyed(
     app: Arc<App>,
     endpoint: Endpoint,
@@ -516,35 +569,50 @@ async fn run_keyed(
     arrived: Instant,
     arrival_day: u64,
 ) -> Response {
+    // Reject wrong HTTP methods before capability checks, metering, or body
+    // reads so a wrong method never burns quota or returns a misleading Allow.
+    if !endpoint.allows(req.method()) {
+        return method_not_allowed(endpoint.method);
+    }
     // The endpoint gate, before any metering (no rate token, quota or pool
-    // slot) and before unmetered GETs leave (transit's board and sources).
-    // Only a tier's key is ever refused, so there's a client to count it on.
+    // slot) and before unmetered GETs leave (transit sources).
     if let Some(capability) = endpoint.capability
         && let Some(client) = &client
         && let Some(refusal) = app.keys.refuse(client, &[capability])
     {
+        let day_str = usage::day(arrival_day);
+        if !app.usage.has_day(client.managed, &day_str) {
+            let meter = app.usage.clone();
+            let managed = client.managed;
+            let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day_str)).await;
+        }
         app.usage
             .refused(client, endpoint.label, app.admission.kind(endpoint.queue), arrival_day, "not_in_plan");
         return gates::refusal(refusal);
     }
-    // Counting follows the method: POSTs, and every request to an endpoint
-    // that counts its GETs (places' categories and tiles). The rest leave
-    // here, after the key and the endpoint gate, taking nothing.
-    if req.method() != Method::POST && !endpoint.counted_gets {
+    // Unmetered GET endpoints leave here, after auth and the endpoint gate.
+    if !endpoint.metered() {
         return next.run(req).await;
     }
     let Some(client) = client else {
         return admit(app, endpoint, req, next, arrived).await;
     };
     let kind = app.admission.kind(endpoint.queue);
+    // On UTC midnight rollover, preload the day file off the async worker thread.
+    let day_str = usage::day(arrival_day);
+    if !app.usage.has_day(client.managed, &day_str) {
+        let meter = app.usage.clone();
+        let managed = client.managed;
+        let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day_str)).await;
+    }
     // The key's limits (month, day, concurrency, rate), then what the key
-    // holds beside the server's pools (accounts: the portal pools).
+    // holds beside the server's pools (`Keys::hold`).
     let (mut ticket, lease) = app.usage.begin(&client, endpoint.label, kind, arrival_day, arrived);
     let admitted = lease.and_then(|lease| Ok((lease, app.keys.hold(&client, &endpoint, kind)?)));
-    let mut portal_busy = false;
+    let mut pool_busy = false;
     let response = match admitted {
         Err(limit) => {
-            portal_busy = limit.portal_busy;
+            pool_busy = limit.pool_busy;
             let mut response = answer(Err(Problem::new(429, limit.code, limit.message)));
             response.headers_mut().insert(header::RETRY_AFTER, limit.seconds.to_string().parse().unwrap());
             response
@@ -562,14 +630,14 @@ async fn run_keyed(
                 .await
         }
     };
-    // A request its body labelled (places search with `types`) is counted there.
+    // A request whose body picked a usage label is counted under it.
     if let Some(label) = response.extensions().get::<usage::Label>() {
         ticket.relabel(label.0);
     }
     ticket.answer(
         response.status().as_u16(),
-        if portal_busy {
-            Some("portal_busy")
+        if pool_busy {
+            Some("pool_busy")
         } else {
             response.extensions().get::<ProblemCode>().map(|c| c.0)
         },
@@ -578,9 +646,7 @@ async fn run_keyed(
 }
 
 pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next: Next, arrived: Instant) -> Response {
-    // Each endpoint's queue, bounded, taken before its body is read:
-    // routing's, or places', geocode's or the blended search's (their
-    // families), whose pools take the place over.
+    // Each endpoint's queue, bounded, taken before its body is read.
     let permit = match app.admission.admit(endpoint.queue) {
         Ok(permit) => Some(permit),
         Err(full) => return answer(Err(full)),

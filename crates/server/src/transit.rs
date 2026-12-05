@@ -1,9 +1,9 @@
-//! Transit behind `--transit` (docs/TRANSIT.md, section 6; #98, phase 1):
-//! `POST /v1/transit`, `GET /v1/transit/board`, `GET /v1/transit/sources`,
-//! and each map's `transit` in health. The way to the stops and from them
-//! is the rider's own: one tree out from the start and one into the finish,
-//! in the request's mode, kind of route and settings; the legs in the
-//! answer are routed as `/v1/route` routes them.
+//! Transit behind `--transit`: `POST /v1/transit`, `GET /v1/transit/board`,
+//! `GET /v1/transit/sources`, `POST /v1/transit/last-departure`, and each
+//! map's `transit` in health. The way to the stops and from them is the
+//! rider's own: one tree out from the start and one into the finish, in the
+//! request's mode, kind of route and settings; the legs in the answer are
+//! routed as `/v1/route` routes them.
 //!
 //! Here: the timetable as served (`Transit`), the endpoints' routes and
 //! what their answers share. `trip`: `POST /v1/transit`. `board`: the
@@ -30,7 +30,7 @@ use sidewinder_transit::tt::Timetable;
 use sidewinder_transit::{link, names, plan};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 mod board;
@@ -40,9 +40,15 @@ use board::{last_departure_handler, transit_board_handler, transit_sources_handl
 use trip::transit_handler;
 pub use trip::{TransitBody, pace};
 
-/// Only explicit null allows portal clients. Old or unknown metadata fails closed.
-fn portal_feed(feed: &Value) -> bool {
-    feed.get("clients").is_some_and(Value::is_null)
+/// Feeds are open to public keys by default (absent, null, or `"public"`).
+/// Explicit `"internal"` (or any unrecognized non-null value) restricts the
+/// feed to internal keys.
+fn public_feed(feed: &Value) -> bool {
+    match feed.get("clients") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s == "public",
+        Some(_) => false,
+    }
 }
 
 /// The way to or from the rides: at most this long by default, and on foot
@@ -65,7 +71,7 @@ pub struct Transit {
     pub tt: Timetable<'static>,
     rules: Vec<FeedRules>,
     /// Precomputed once at load; internal searches never read it.
-    portal_routes: Vec<bool>,
+    public_routes: Vec<bool>,
     zones: Vec<chrono_tz::Tz>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     raptors: Mutex<Vec<Raptor>>,
@@ -109,13 +115,13 @@ impl Transit {
             grid.entry(((c[1] / CELL).floor() as i32, (c[0] / CELL).floor() as i32)).or_default().push(s);
         }
         let coverage = Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, tt.coverage);
-        let portal_routes = tt
+        let public_routes = tt
             .routes
             .iter()
-            .map(|r| portal_feed(&tt.meta["feeds"][tt.lines[r.line as usize].feed as usize]))
+            .map(|r| public_feed(&tt.meta["feeds"][tt.lines[r.line as usize].feed as usize]))
             .collect();
         Ok(Transit {
-            portal_routes,
+            public_routes,
             tt,
             rules,
             zones,
@@ -159,12 +165,12 @@ impl Transit {
         })
     }
 
-    fn sources<const PORTAL: bool>(&self) -> Value {
+    fn sources<const PUBLIC: bool>(&self) -> Value {
         let meta = self.tt.meta;
         json!({
             "builtAt": meta["builtAt"],
             "validUntil": meta["validUntil"],
-            "feeds": meta["feeds"].as_array().into_iter().flatten().filter(|f| !PORTAL || portal_feed(f)).map(|f| with_extras(f, json!({
+            "feeds": meta["feeds"].as_array().into_iter().flatten().filter(|f| !PUBLIC || public_feed(f)).map(|f| with_extras(f, json!({
                 "id": f["id"], "name": f["name"], "credit": f["credit"], "licence": f["licence"]["kind"],
                 "validFrom": f["validFrom"], "validTo": f["validTo"], "updatedAt": f["updatedAt"],
             }))).collect::<Vec<_>>(),
@@ -236,9 +242,9 @@ pub(crate) fn routes(keyed: crate::Routes) -> crate::Routes {
     let endpoint = |path| crate::Endpoint::new(path, crate::admission::ROUTING).gated(crate::gates::Capability::TRANSIT);
     keyed
         .route(endpoint(paths::TRANSIT), post(transit_handler))
-        .route(endpoint(paths::TRANSIT_BOARD), get(transit_board_handler))
+        .route(endpoint(paths::TRANSIT_BOARD).counting_gets(), get(transit_board_handler))
         .route(endpoint(paths::TRANSIT_LAST_DEPARTURE), post(last_departure_handler))
-        .route(endpoint(paths::TRANSIT_SOURCES), get(transit_sources_handler))
+        .route(endpoint(paths::TRANSIT_SOURCES).get(), get(transit_sources_handler))
 }
 
 #[derive(Deserialize)]

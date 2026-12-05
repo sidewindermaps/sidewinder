@@ -253,7 +253,12 @@ impl App {
         let src = map.snap_point(&fm, a)?;
         let dst = map.snap_point(&fm, b)?;
         let tree_start = Instant::now();
-        let (mut out, mut back) = map.trees.lock().unwrap().pop().unwrap_or_else(|| (Tree::new(map.g), Tree::new(map.g)));
+        let (mut out, mut back) = map
+            .trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(map.g), Tree::new(map.g)));
         out.control = control.shared(LEG_WORK);
         back.control = control.shared(LEG_WORK);
         let bound = (600.0 * walk_pace / (5.0 / 3.6)) as f32;
@@ -534,7 +539,7 @@ impl App {
             let Way { leg, .. } = walk.ok_or_else(no_share)?;
             options.push(option(vec![leg], when, body.arrive_by.is_some()));
         }
-        let mut credits = sidewinder_core::credit::ELEVATION.as_array().unwrap().clone();
+        let mut credits = crate::elevation_attribution(&[map]).as_array().unwrap().clone();
         for i in used {
             let s = systems[i];
             credits.push(s.credit());
@@ -584,7 +589,7 @@ pub(crate) async fn handler(
         }
     }
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
-        return r;
+        return *r;
     }
     crate::admission::run(app, "journey share".into(), move |app, control| {
         if access == crate::clients::Access::Public {

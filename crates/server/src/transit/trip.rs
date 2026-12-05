@@ -86,33 +86,33 @@ impl App {
         self.transit_controlled::<false>(body, &SearchControl::request())
     }
 
-    pub(crate) fn transit_controlled<const PORTAL: bool>(&self, body: &TransitBody, control: &SearchControl) -> Result<Value, Problem> {
-        self.transit_with_share::<PORTAL>(body, control, None)
+    pub(crate) fn transit_controlled<const PUBLIC: bool>(&self, body: &TransitBody, control: &SearchControl) -> Result<Value, Problem> {
+        self.transit_with_share::<PUBLIC>(body, control, None)
     }
 
-    pub(crate) fn transit_with_share<const PORTAL: bool>(
+    pub(crate) fn transit_with_share<const PUBLIC: bool>(
         &self,
         body: &TransitBody,
         control: &SearchControl,
         share: Option<&crate::journey::Body>,
     ) -> Result<Value, Problem> {
         let Some(_) = share else {
-            return self.transit_with_share_impl::<PORTAL>(body, control, None);
+            return self.transit_with_share_impl::<PUBLIC>(body, control, None);
         };
         let started = Instant::now();
-        let shared = self.transit_with_share_impl::<PORTAL>(body, control, share);
+        let shared = self.transit_with_share_impl::<PUBLIC>(body, control, share);
         match &shared {
             Err(e) if e.code != "no_share" && e.code != "no_transit" => return shared,
             _ => {}
         }
-        let plain = self.transit_with_share_impl::<PORTAL>(body, control, None);
+        let plain = self.transit_with_share_impl::<PUBLIC>(body, control, None);
         if shared.is_err() {
             control.request_result().map_err(stopped)?;
         }
         merge_share_answers(body, shared, plain, started)
     }
 
-    pub(super) fn transit_with_share_impl<const PORTAL: bool>(
+    pub(super) fn transit_with_share_impl<const PUBLIC: bool>(
         &self,
         body: &TransitBody,
         control: &SearchControl,
@@ -177,7 +177,7 @@ impl App {
         let resolved = avoid.resolve(map, &p);
         let m = resolved.metric.clone();
         let share_started = Instant::now();
-        let shared = share.map(|s| self.transit_share_ends::<PORTAL>(map, tr, s, control)).transpose()?;
+        let shared = share.map(|s| self.transit_share_ends::<PUBLIC>(map, tr, s, control)).transpose()?;
         let share_ms = share_started.elapsed().as_secs_f64() * 1000.0;
         let mut settled = shared.as_ref().map_or(0, |s| s.settled);
         let mut found: Vec<Journey> = Vec::new();
@@ -226,9 +226,14 @@ impl App {
                 // A few spare: an option can fall out once its ways are routed.
                 options: n_options + 2,
             };
-            let mut r = tr.raptors.lock().unwrap().pop().unwrap_or_else(|| Raptor::new(tt, plan::MAX_RIDES + 1));
-            let got = if PORTAL {
-                let allowed = |route: u32| tr.portal_routes[route as usize];
+            let mut r = tr
+                .raptors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .unwrap_or_else(|| Raptor::new(tt, plan::MAX_RIDES + 1));
+            let got = if PUBLIC {
+                let allowed = |route: u32| tr.public_routes[route as usize];
                 if arriving_by {
                     plan::arrive_by_filtered(&mut r, tt, &ask, t, allowed)
                 } else {
@@ -239,7 +244,7 @@ impl App {
             } else {
                 plan::leave_at(&mut r, tt, &ask, t)
             };
-            tr.raptors.lock().unwrap().push(r);
+            tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).push(r);
             runs += got.runs;
             raptor_ms += t0.elapsed().as_secs_f64() * 1000.0;
             if got.journeys.is_empty() {
@@ -469,7 +474,7 @@ impl App {
         let mut engine = self.meta(started, Some(settled), &[map]);
         engine["transit"] = json!({
             "builtAt": tt.meta["builtAt"],
-            "feeds": tt.meta["feeds"].as_array().into_iter().flatten().filter(|f| !PORTAL || portal_feed(f)).map(|f| json!({"id": f["id"], "validTo": f["validTo"]})).collect::<Vec<_>>(),
+            "feeds": tt.meta["feeds"].as_array().into_iter().flatten().filter(|f| !PUBLIC || public_feed(f)).map(|f| json!({"id": f["id"], "validTo": f["validTo"]})).collect::<Vec<_>>(),
             "runs": runs,
             "accessStops": access.stops.len(),
             "egressStops": egress.stops.len(),
@@ -736,7 +741,7 @@ pub(super) async fn transit_handler(
     let access = grant.access;
     let body: TransitBody = match crate::read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let street = body.street().clone();
     let what = format!(

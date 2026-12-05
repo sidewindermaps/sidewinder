@@ -62,7 +62,7 @@ pub fn write_pool(g: &Graph, dir: &std::path::Path, names: &[&str]) -> Arc<Pool>
         },
     );
     let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
-    let hier = dir.join("town.byway.hier");
+    let hier = dir.join("town.swmap.hier");
     h.write(&hier, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
     let (down, id) = (h.down(), h.id());
     for name in names {

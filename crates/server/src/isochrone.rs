@@ -34,17 +34,16 @@ pub const MAX_BAND_S: f64 = 3600.0;
 /// what it has settled is past the longest band; then it widens the cap by
 /// `WIDEN` while more than `UNSETTLED` of what could be in time is still
 /// unsettled, and that share fell by a tenth or more (`FALLING`) at the last
-/// widening. It stops wherever it stands at `WIDEN_UNTIL` directions settled
-/// (MEASUREMENTS, "Isochrones").
+/// widening. It stops wherever it stands at `WIDEN_UNTIL` directions settled.
 pub const CAP: f32 = 1.5;
 pub const UNSETTLED: f64 = 0.03;
 pub const WIDEN: f32 = 1.5;
 pub const FALLING: f64 = 0.9;
 pub const WIDEN_UNTIL: usize = 1_000_000;
 
-/// Direct's search for Calm's distance cap: to the longest band, its cost
+/// Direct's search for Safer's distance cap: to the longest band, its cost
 /// capped as the isochrone's own is first (`CAP`), and at most this many
-/// settled (MEASUREMENTS, "Isochrones and Calm's distance cap").
+/// settled.
 pub const DIRECT_UNTIL: usize = 500_000;
 
 /// By bike: a 25 m grid, streets widened by up to 100 m at riding pace (18
@@ -218,7 +217,12 @@ impl App {
             .then(|| plan::direct_params(&m))
             .flatten()
             .map(|d| (*map.metric(&d)).clone().with_overlay_from(&m));
-        let (mut fwd, mut aux) = map.trees.lock().unwrap().pop().unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
+        let (mut fwd, mut aux) = map
+            .trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
         let timing = timed(g, &m, direct.as_ref(), &src, longest, &shape, &mut fwd, &mut aux);
         map.return_trees(fwd, aux);
@@ -253,8 +257,8 @@ pub(super) fn slots(workers: usize) -> Arc<Semaphore> {
     Arc::new(Semaphore::new((workers / 3).max(1)))
 }
 
-/// Portal identities may hold at most half the shared isochrone capacity (at least one).
-pub fn portal_slots(workers: usize) -> Arc<Semaphore> {
+/// Shared-pool keys may hold at most half the server's isochrone capacity (at least one).
+pub fn shared_pool_slots(workers: usize) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(((workers / 3).max(1) / 2).max(1)))
 }
 
@@ -265,7 +269,7 @@ pub(super) async fn handler(
 ) -> Response {
     let body: IsochroneBody = match crate::read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     serve(app, body, queue_started(), QUEUE_WAIT).await
 }
@@ -342,7 +346,7 @@ mod tests {
         assert_eq!(super::slots(1).available_permits(), 1);
         for workers in [1, 4, 6, 9, 12, 24] {
             let shared = super::slots(workers).available_permits();
-            assert_eq!(super::portal_slots(workers).available_permits(), (shared / 2).max(1));
+            assert_eq!(super::shared_pool_slots(workers).available_permits(), (shared / 2).max(1));
         }
     }
 }
