@@ -84,15 +84,18 @@ const FOOT_RESTRICTED: &[&str] = &["no", "restricted", "military", "emergency", 
 /// only counts on motorways, trunks and primaries; anything over 150 is 150.
 pub fn parse_speed(v: &str, highway: &str) -> Option<f32> {
     let v = v.split(';').next().unwrap_or("").trim();
-    if v == "none" {
+    if v.eq_ignore_ascii_case("none") {
         return matches!(highway, "motorway" | "motorway_link" | "trunk" | "trunk_link" | "primary").then_some(150.0);
     }
-    if v == "walk" {
+    if v.eq_ignore_ascii_case("walk") {
         return Some(6.0);
     }
     let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
     let n: f32 = num.parse().ok()?;
-    let rest = v[num.len()..].trim();
+    if !n.is_finite() {
+        return None;
+    }
+    let rest = v[num.len()..].trim().to_ascii_lowercase();
     let kmh = if rest.starts_with("mph") {
         n * 1.609344
     } else if rest.starts_with("knots") {
@@ -102,7 +105,7 @@ pub fn parse_speed(v: &str, highway: &str) -> Option<f32> {
     } else {
         return None;
     };
-    (kmh > 0.0).then_some(kmh.min(150.0))
+    (kmh.is_finite() && kmh > 0.0).then_some(kmh.min(150.0))
 }
 
 /// The posted speed one way along the way (GraphHopper's parseMaxSpeed), and
@@ -318,18 +321,24 @@ impl DefaultSpeeds {
     pub fn parse_tsv(text: &str) -> anyhow::Result<Self> {
         let mut entries = std::collections::HashMap::new();
         for (idx, raw) in text.lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
+            let line = raw.trim_matches(|c| c == ' ' || c == '\r' || c == '\n');
             let mut fields = line.split('\t');
-            let (Some(code), Some(kind), Some(speed)) = (fields.next(), fields.next(), fields.next()) else {
+            let (Some(code), Some(kind), Some(speed), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
                 anyhow::bail!("default speeds line {}: expected 3 tab-separated columns (CODE\\tKIND\\tSPEED)", idx + 1);
             };
             let (code, kind, speed) = (code.trim(), kind.trim(), speed.trim());
             if code.is_empty() || kind.is_empty() || speed.is_empty() {
                 anyhow::bail!("default speeds line {}: empty column", idx + 1);
             }
+            anyhow::ensure!(
+                parse_speed(speed, "motorway").is_some(),
+                "default speeds line {}: invalid speed {speed:?}",
+                idx + 1
+            );
             entries.insert((code.to_ascii_uppercase(), kind.to_ascii_lowercase()), speed.to_string());
         }
         Ok(Self { entries })
@@ -357,7 +366,8 @@ impl DefaultSpeeds {
     }
 
     fn uses_mph(&self, code: &str, country: &str) -> Option<bool> {
-        self.lookup(code, country, &["urban", "other"]).map(|s| s.ends_with("mph"))
+        self.lookup(code, country, &["urban", "other"])
+            .map(|s| s.trim_end().to_ascii_lowercase().ends_with("mph"))
     }
 }
 
@@ -395,7 +405,7 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
     let parts: Vec<&str> = v.split(':').map(str::trim).collect();
     let (code, kind) = match parts.as_slice() {
         [c, k] => (c.to_ascii_uppercase(), k.to_ascii_lowercase()),
-        [c, "zone", n] => (c.to_ascii_uppercase(), format!("zone{n}")),
+        [c, z, n] if z.eq_ignore_ascii_case("zone") => (c.to_ascii_uppercase(), format!("zone{}", n.to_ascii_lowercase())),
         [c, s, k] if s.len() <= 3 && s.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
             (format!("{}-{}", c.to_ascii_uppercase(), s.to_ascii_uppercase()), k.to_ascii_lowercase())
         }
@@ -405,7 +415,34 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
         return None;
     }
     let country = code.split('-').next().unwrap_or(&code);
-    if code == "ES" && kind == "urban" && custom.and_then(|t| t.lookup(&code, country, &["urban"])).is_none() {
+    if let Some(table) = custom {
+        let names: &[&str] = match kind.as_str() {
+            "urban" => &["urban"],
+            "rural" | "nsl_single" => &["rural", "nsl_single", "other"],
+            "nsl_dual" => &["nsl_dual", "dual carriageway", "rural dual carriageway"],
+            "nsl_restricted" => &["nsl_restricted", "restricted road", "urban"],
+            "motorway" => &["motorway", "rural motorway"],
+            "motorroad" => &["motorroad", "rural motorroad"],
+            "express" | "expressway" => &["express", "expressway", "rural expressway", "motorway", "rural motorway"],
+            "living_street" => &["living_street", "living street"],
+            "pedestrian" | "pedestrian_zone" => &["pedestrian", "pedestrian_zone", "pedestrian zone"],
+            "bicycle_road" | "cyclestreet" | "cycle_street" => &["bicycle_road", "cyclestreet", "cycle_street", "cycle street"],
+            "school" | "school_zone" => &["school", "school_zone", "school zone"],
+            _ => &[],
+        };
+        let speed = if !names.is_empty() {
+            table.lookup(&code, country, names)
+        } else if let Some(digits) = kind.strip_prefix("zone").filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
+            let colon = format!("zone:{digits}");
+            table.lookup(&code, country, &[kind.as_str(), colon.as_str()])
+        } else {
+            table.lookup(&code, country, &[kind.as_str()])
+        };
+        if let Some(speed) = speed {
+            return parse_speed(speed, highway);
+        }
+    }
+    if code == "ES" && kind == "urban" {
         return Some(spanish_urban_speed(w, backward));
     }
     // A zone's or a code's own number, in the country's units: DE:zone30 is
@@ -422,27 +459,6 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
     }
     if kind == "walk" {
         return Some(6.0);
-    }
-    if let Some(table) = custom {
-        let names: &[&str] = match kind.as_str() {
-            "urban" => &["urban"],
-            "rural" | "nsl_single" => &["rural", "nsl_single", "other"],
-            "nsl_dual" => &["nsl_dual", "dual carriageway", "rural dual carriageway"],
-            "nsl_restricted" => &["nsl_restricted", "restricted road", "urban"],
-            "motorway" => &["motorway", "rural motorway"],
-            "motorroad" => &["motorroad", "rural motorroad"],
-            "express" | "expressway" => &["express", "expressway", "rural expressway", "motorway", "rural motorway"],
-            "living_street" => &["living_street", "living street"],
-            "pedestrian" | "pedestrian_zone" => &["pedestrian", "pedestrian_zone", "pedestrian zone"],
-            "bicycle_road" | "cyclestreet" | "cycle_street" => &["bicycle_road", "cyclestreet", "cycle_street", "cycle street"],
-            "school" | "school_zone" => &["school", "school_zone", "school zone"],
-            _ => &[],
-        };
-        if !names.is_empty()
-            && let Some(speed) = table.lookup(&code, country, names)
-        {
-            return parse_speed(speed, highway);
-        }
     }
     [code.as_str(), country]
         .iter()
@@ -2545,20 +2561,36 @@ mod tests {
         let tsv = "\
 # Custom overrides
 DE\turban\t40
+DE\tzone30\t22
+DE\twalk\t8
 XX\turban\t45
 XX\trural\t85
-YY\turban\t35 mph
+YY\turban\t35 MPH
 ";
         let custom = DefaultSpeeds::parse_tsv(tsv).unwrap();
-        assert_eq!(custom.len(), 4);
+        assert_eq!(custom.len(), 6);
         let w = way(&[("highway", "secondary")]);
         assert_eq!(default_speed_with("DE:urban", &w, false, Some(&custom)), Some(40.0));
+        assert_eq!(default_speed_with("DE:zone30", &w, false, Some(&custom)), Some(22.0));
+        assert_eq!(default_speed_with("DE:zone:30", &w, false, Some(&custom)), Some(22.0));
+        assert_eq!(default_speed_with("DE:ZONE:30", &w, false, Some(&custom)), Some(22.0));
+        assert_eq!(default_speed_with("DE:walk", &w, false, Some(&custom)), Some(8.0));
         assert_eq!(default_speed_with("DE:rural", &w, false, Some(&custom)), Some(100.0), "falls back to statutory");
         assert_eq!(default_speed_with("XX:urban", &w, false, Some(&custom)), Some(45.0));
         assert_eq!(default_speed_with("XX:rural", &w, false, Some(&custom)), Some(85.0));
         assert!((default_speed_with("YY:zone20", &w, false, Some(&custom)).unwrap() - 32.19).abs() < 0.02);
+        assert!((default_speed_with("YY:ZONE:20", &w, false, Some(&custom)).unwrap() - 32.19).abs() < 0.02);
+        assert_eq!(default_speed_with("DE:ZONE:30", &w, false, None), Some(30.0));
+        // Reject != 3 columns and invalid speeds at load time.
         assert!(DefaultSpeeds::parse_tsv("BAD_LINE_ONLY_TWO\tCOLS\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\turban\t50\textra\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\turban\t50\t\n").is_err());
         assert!(DefaultSpeeds::parse_tsv("DE\t\t50\n").is_err());
+        let bad_speed = DefaultSpeeds::parse_tsv("DE\turban\tnot_a_speed\n").unwrap_err().to_string();
+        assert!(bad_speed.contains("line 1") && bad_speed.contains("not_a_speed"), "{bad_speed}");
+        assert!(DefaultSpeeds::parse_tsv("DE\turban\t0\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\turban\t-20\n").is_err());
+        assert!(DefaultSpeeds::parse_tsv("DE\tmotorway\tnone\n").is_ok());
     }
 
     #[test]

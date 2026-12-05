@@ -476,3 +476,476 @@ fn v4_spare_flags_and_ferries_section_round_trip() {
     assert!(m_default.seconds(2) > m.seconds(2) * 1.5, "without FerryInfo falls back to slow short ferry");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn validate_sections_rejects_corrupt_tables_strings_geom_restrictions_and_crossings() {
+    let dir = scratch("validate-all");
+    let mut n = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_990_000, 380_010_000],
+    ]);
+    n.edge(0, 1);
+    n.edge(1, 2);
+    n.edge(1, 3);
+    let mut g = n.build();
+    g.str_offsets = &[0, 0, 4];
+    g.str_bytes = b"Main";
+    g.car_signs = Box::leak(
+        vec![sidewinder_core::car::CarSign {
+            way: 0,
+            destination: 1,
+            destination_ref: 0,
+            junction_ref: 0,
+        }]
+        .into_boxed_slice(),
+    );
+    g.car_exits = Box::leak(
+        vec![
+            sidewinder_core::car::CarExit {
+                node: 1,
+                location: 1,
+                point: graph::NONE,
+                ref_: 1,
+                name: 0,
+            },
+            sidewinder_core::car::CarExit {
+                node: 99,
+                location: 0,
+                point: 1,
+                ref_: 0,
+                name: 1,
+            },
+        ]
+        .into_boxed_slice(),
+    );
+    g.street_context = &[[0, 0, 2], [1, 0, 2]];
+    g.context_geom = &[[-900_000_000, 380_000_000], [-899_990_000, 380_000_000]];
+    g.turn_bans = &[[0, 2]];
+    g.car_turn_bans = &[[0, 4]];
+    g.via_states = &[0]; // clone id 6
+    g.via_turns = &[[0, 2, 6], [6, 4, graph::NONE]];
+    g.via_back = &[[6, 0]];
+    g.via_clones = &[[0, 6]];
+    g.car_via_states = &[0];
+    g.car_via_turns = &[[0, 2, 6], [6, 4, graph::NONE]];
+    g.car_via_back = &[[6, 0]];
+    g.car_via_clones = &[[0, 6]];
+
+    let valid_path = dir.join("valid.swmap");
+    graph::save(&g, &valid_path).unwrap();
+    assert!(graph::load(&valid_path).is_ok());
+
+    let secs = sections::read(&valid_path, graph::MAGIC).unwrap();
+    let write_mutated = |name: &str, updates: &[(&str, &[u8])]| -> PathBuf {
+        let mut out: Vec<(&str, &[u8])> = secs
+            .iter()
+            .filter(|(k, _)| !updates.iter().any(|(uk, _)| uk == &k.as_str()))
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        out.extend_from_slice(updates);
+        let p = dir.join(format!("{name}.swmap"));
+        sections::write(&p, graph::MAGIC, &out).unwrap();
+        p
+    };
+
+    // 1. n_strings == 0 with non-empty ways must fail (both empty str_offsets and [0]).
+    assert!(graph::load(&write_mutated("empty-str", &[("str_offsets", &[]), ("str_bytes", &[])])).is_err());
+    assert!(
+        graph::load(&write_mutated(
+            "zero-str",
+            &[("str_offsets", bytemuck::cast_slice(&[0u32])), ("str_bytes", &[])]
+        ))
+        .is_err()
+    );
+
+    // 2. edge_geom with < 2 points for an edge (even when total geom len matches).
+    assert!(graph::load(&write_mutated("short-edge-geom", &[("edge_geom", bytemuck::cast_slice(&[0u32, 1, 4, 6]))])).is_err());
+
+    // 3. Corrupt street_context: OOB edge, < 2 context points, OOB context_geom, unsorted/duplicate.
+    assert!(graph::load(&write_mutated("ctx-oob-edge", &[("street_context", bytemuck::cast_slice(&[[99u32, 0, 2]]))])).is_err());
+    assert!(graph::load(&write_mutated("ctx-short", &[("street_context", bytemuck::cast_slice(&[[0u32, 0, 1]]))])).is_err());
+    assert!(graph::load(&write_mutated("ctx-oob-geom", &[("street_context", bytemuck::cast_slice(&[[0u32, 0, 9]]))])).is_err());
+    assert!(
+        graph::load(&write_mutated(
+            "ctx-unsorted",
+            &[("street_context", bytemuck::cast_slice(&[[1u32, 0, 2], [0, 0, 2]]))]
+        ))
+        .is_err()
+    );
+    assert!(
+        graph::load(&write_mutated(
+            "ctx-dup",
+            &[("street_context", bytemuck::cast_slice(&[[0u32, 0, 2], [0, 0, 2]]))]
+        ))
+        .is_err()
+    );
+
+    // 4. Corrupt car_signs.
+    for (label, sign) in [
+        (
+            "sign-way",
+            sidewinder_core::car::CarSign {
+                way: 99,
+                destination: 0,
+                destination_ref: 0,
+                junction_ref: 0,
+            },
+        ),
+        (
+            "sign-dest",
+            sidewinder_core::car::CarSign {
+                way: 0,
+                destination: 99,
+                destination_ref: 0,
+                junction_ref: 0,
+            },
+        ),
+        (
+            "sign-dref",
+            sidewinder_core::car::CarSign {
+                way: 0,
+                destination: 0,
+                destination_ref: 99,
+                junction_ref: 0,
+            },
+        ),
+        (
+            "sign-jref",
+            sidewinder_core::car::CarSign {
+                way: 0,
+                destination: 0,
+                destination_ref: 0,
+                junction_ref: 99,
+            },
+        ),
+    ] {
+        assert!(graph::load(&write_mutated(label, &[("car_signs", bytemuck::bytes_of(&sign))])).is_err());
+    }
+
+    // 5. Corrupt car_exits.
+    for (label, exit) in [
+        (
+            "exit-ref",
+            sidewinder_core::car::CarExit {
+                node: 1,
+                location: 0,
+                point: graph::NONE,
+                ref_: 99,
+                name: 0,
+            },
+        ),
+        (
+            "exit-name",
+            sidewinder_core::car::CarExit {
+                node: 1,
+                location: 0,
+                point: graph::NONE,
+                ref_: 0,
+                name: 99,
+            },
+        ),
+        (
+            "exit-node-oob",
+            sidewinder_core::car::CarExit {
+                node: 1,
+                location: 99,
+                point: graph::NONE,
+                ref_: 0,
+                name: 0,
+            },
+        ),
+        (
+            "exit-edge-oob",
+            sidewinder_core::car::CarExit {
+                node: 1,
+                location: 99,
+                point: 0,
+                ref_: 0,
+                name: 0,
+            },
+        ),
+        (
+            "exit-pt-oob",
+            sidewinder_core::car::CarExit {
+                node: 1,
+                location: 0,
+                point: 2,
+                ref_: 0,
+                name: 0,
+            },
+        ),
+    ] {
+        assert!(graph::load(&write_mutated(label, &[("car_exit_points", bytemuck::bytes_of(&exit))])).is_err());
+    }
+
+    // 6. Corrupt turn_bans and car_turn_bans (OOB and unsorted).
+    for sec in ["turn_bans", "car_turn_bans"] {
+        assert!(graph::load(&write_mutated(&format!("{sec}-oob"), &[(sec, bytemuck::cast_slice(&[[0u32, 99]]))])).is_err());
+        assert!(graph::load(&write_mutated(&format!("{sec}-unsorted"), &[(sec, bytemuck::cast_slice(&[[0u32, 4], [0, 2]]))])).is_err());
+    }
+
+    // 7. Corrupt via_* and car_via_* (OOB states, invalid NONE, unsorted).
+    for prefix in ["", "car_"] {
+        let turns = format!("{prefix}via_turns");
+        let back = format!("{prefix}via_back");
+        let clones = format!("{prefix}via_clones");
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{turns}-oob-from"),
+                &[(&turns, bytemuck::cast_slice(&[[99u32, 0, 0]]))]
+            ))
+            .is_err()
+        );
+        assert!(graph::load(&write_mutated(&format!("{turns}-oob-de"), &[(&turns, bytemuck::cast_slice(&[[0u32, 6, 0]]))])).is_err());
+        assert!(graph::load(&write_mutated(&format!("{turns}-oob-to"), &[(&turns, bytemuck::cast_slice(&[[0u32, 2, 7]]))])).is_err());
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{turns}-unsorted"),
+                &[(&turns, bytemuck::cast_slice(&[[6u32, 4, 0], [0, 2, 6]]))]
+            ))
+            .is_err()
+        );
+        assert!(graph::load(&write_mutated(&format!("{back}-oob"), &[(&back, bytemuck::cast_slice(&[[6u32, graph::NONE]]))])).is_err());
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{back}-unsorted"),
+                &[(&back, bytemuck::cast_slice(&[[6u32, 1], [6, 0]]))]
+            ))
+            .is_err()
+        );
+        assert!(graph::load(&write_mutated(&format!("{clones}-oob"), &[(&clones, bytemuck::cast_slice(&[[0u32, 7]]))])).is_err());
+        assert!(
+            graph::load(&write_mutated(
+                &format!("{clones}-unsorted"),
+                &[(&clones, bytemuck::cast_slice(&[[1u32, 6], [0, 6]]))]
+            ))
+            .is_err()
+        );
+    }
+
+    // 8. Corrupt crossings Piece tables (OOB owner, OOB segment, unsorted key).
+    use sidewinder_core::crossings::Piece;
+    for sec in ["cross_streets", "cross_bridges"] {
+        let oob_edge = [Piece { key: 1, owner: 99, segment: 0 }];
+        let oob_seg = [Piece { key: 1, owner: 0, segment: 1 }];
+        let unsorted = [Piece { key: 10, owner: 0, segment: 0 }, Piece { key: 5, owner: 0, segment: 0 }];
+        assert!(graph::load(&write_mutated(&format!("{sec}-edge"), &[(sec, bytemuck::cast_slice(&oob_edge))])).is_err());
+        assert!(graph::load(&write_mutated(&format!("{sec}-seg"), &[(sec, bytemuck::cast_slice(&oob_seg))])).is_err());
+        assert!(graph::load(&write_mutated(&format!("{sec}-sort"), &[(sec, bytemuck::cast_slice(&unsorted))])).is_err());
+    }
+    for sec in ["cross_lights", "cross_stops"] {
+        let oob_node = [Piece { key: 1, owner: 99, segment: 0 }];
+        let unsorted = [Piece { key: 10, owner: 0, segment: 0 }, Piece { key: 5, owner: 0, segment: 0 }];
+        assert!(graph::load(&write_mutated(&format!("{sec}-node"), &[(sec, bytemuck::cast_slice(&oob_node))])).is_err());
+        assert!(graph::load(&write_mutated(&format!("{sec}-sort"), &[(sec, bytemuck::cast_slice(&unsorted))])).is_err());
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn areas_oom_parks_and_pinned_set_validation() {
+    let dir = scratch("areas-pin");
+    let g = small_graph();
+    let g_path = dir.join("g.swmap");
+    graph::save(&g, &g_path).unwrap();
+    let mut loaded = graph::load(&g_path).unwrap();
+
+    // OOM park polygon in .areas is rejected by try_load_areas without leaking.
+    let side = graph::areas_path(&g_path);
+    let oom_parks = [sidewinder_core::parks::Park {
+        name: "OOM".into(),
+        outer: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+        holes: vec![],
+    }];
+    let flags = vec![0u8; loaded.n_edges()];
+    graph::save_areas_with_parks(&g_path, &flags, &[], &json!({}), &oom_parks).unwrap();
+    assert!(loaded.try_load_areas(&side).is_err());
+
+    // Valid .swmap + valid .areas succeeds in pinned_set.
+    graph::save_areas(&g_path, &flags, &[], &json!({})).unwrap();
+    assert!(graph::pinned_set(&g_path).is_ok());
+
+    // Mismatched graph_id in .areas is rejected by pinned_set.
+    let meta = serde_json::to_vec(&json!({"format": graph::AREAS_FORMAT})).unwrap();
+    sections::write(
+        &side,
+        graph::AREAS_MAGIC,
+        &[("graph_id", &[0xABu8; 16]), ("meta", &meta), ("edge_area", &flags)],
+    )
+    .unwrap();
+    assert!(graph::pinned_set(&g_path).is_err());
+
+    // Corrupt .swmap is rejected by pinned_set.
+    let bad_path = dir.join("bad.swmap");
+    let secs = sections::read(&g_path, graph::MAGIC).unwrap();
+    let mut out: Vec<(&str, &[u8])> = secs.iter().filter(|(k, _)| k.as_str() != "edge_geom").map(|(k, v)| (k.as_str(), *v)).collect();
+    let bad_eg = [0u32, 1, 4, 6];
+    out.push(("edge_geom", bytemuck::cast_slice(&bad_eg)));
+    sections::write(&bad_path, graph::MAGIC, &out).unwrap();
+    assert!(graph::pinned_set(&bad_path).is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hier_chordal_meta_id_and_missing_stretch_validation() {
+    let dir = scratch("hier-chordal");
+    // Triangle of 4 nodes 0-1-2-3 where 0 connects to 1 and 2, 1-3, 2-3.
+    let mut n = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_985_000, 380_010_000],
+    ]);
+    n.edge(0, 1);
+    n.edge(0, 2);
+    n.edge(1, 3);
+    n.edge(2, 3);
+    let g = n.build();
+    let g_path = dir.join("g.swmap");
+    graph::save(&g, &g_path).unwrap();
+    let g = graph::load(&g_path).unwrap();
+    let hier_path = hierarchy::path_for(&g_path);
+    let j = Junctions::of(&g);
+    let h = hierarchy::junction_hierarchy(&j, &[0, 1, 2, 3]).unwrap();
+    h.write(&hier_path, &json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
+
+    // Tampered meta["id"] is rejected even when topology and stamps are valid.
+    let secs = sections::read(&hier_path, hierarchy::MAGIC).unwrap();
+    let mut bad_meta: serde_json::Value = serde_json::from_slice(secs["meta"]).unwrap();
+    bad_meta["id"] = json!("0000000000000000");
+    let bad_meta_bytes = serde_json::to_vec(&bad_meta).unwrap();
+    let mut out: Vec<(&str, &[u8])> = secs.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
+    out.push(("meta", &bad_meta_bytes));
+    let bad_id_path = dir.join("bad-id.hier");
+    sections::write(&bad_id_path, hierarchy::MAGIC, &out).unwrap();
+    assert!(hierarchy::load(&bad_id_path, &g).is_err());
+
+    // Non-chordal hierarchy: up(0)=[1,2], up(1)=[3], up(2)=[3] (missing fill arc 1->2),
+    // with matching down transpose and matching meta["id"]!
+    let non_chordal = hierarchy::Hierarchy {
+        rank: vec![0u32, 1, 2, 3].into(),
+        up_first: vec![0u32, 2, 3, 4, 4].into(),
+        up_head: vec![1u32, 2, 3, 3].into(),
+        parent: vec![1u32, 3, 3, graph::NONE].into(),
+        original_arcs: 0,
+    };
+    let down = non_chordal.down();
+    assert!(non_chordal.validate(&down).is_err());
+    let nc_path = dir.join("non-chordal.hier");
+    non_chordal.write(&nc_path, &json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
+    assert!(hierarchy::load(&nc_path, &g).is_err());
+
+    // Direct exact_until on an unvalidated non-chordal Hierarchy does not panic OOB.
+    let w = vec![1.0f32; g.n_edges() * 2];
+    let _ = hierarchy::customize::exact_until(&non_chordal, &down, &j, &w, 0, &|| false);
+
+    // Chordally complete hierarchy missing stretch (0, 2) of g is rejected by hierarchy::load.
+    let missing_stretch = hierarchy::Hierarchy {
+        rank: vec![0u32, 1, 2, 3].into(),
+        up_first: vec![0u32, 1, 2, 3, 3].into(),
+        up_head: vec![1u32, 3, 3].into(),
+        parent: vec![1u32, 3, 3, graph::NONE].into(),
+        original_arcs: 0,
+    };
+    let ms_down = missing_stretch.down();
+    assert!(missing_stretch.validate(&ms_down).is_ok());
+    let ms_path = dir.join("missing-stretch.hier");
+    missing_stretch.write(&ms_path, &json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
+    assert!(hierarchy::load(&ms_path, &g).is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cost_overflow_cache_cap_and_canonical_params_and_snap_and_isochrone() {
+    let mut n = Network::new(&[[-900_000_000, 380_000_000], [-899_990_000, 380_000_000], [-899_980_000, 380_000_000]]);
+    n.flags[1] = sidewinder_core::kinds::N_SIGNALS | sidewinder_core::kinds::N_STOP | sidewinder_core::kinds::N_STOP_ALL;
+    n.edge(0, 1).way.level = sidewinder_core::kinds::BUSY;
+    n.edge(1, 2).way.level = sidewinder_core::kinds::BUSY;
+    let g = n.build();
+
+    // Finding 4: huge/zero/negative/NaN radius in signals_within / nearby_signals + cache cap at 8.
+    assert!(sidewinder_core::cost::signals_within(&g, 0.0).is_empty());
+    assert!(sidewinder_core::cost::signals_within(&g, -10.0).is_empty());
+    assert!(sidewinder_core::cost::signals_within(&g, f32::NAN).is_empty());
+    assert!(sidewinder_core::cost::signals_within(&g, f32::INFINITY).is_empty());
+    assert!(!sidewinder_core::cost::signals_within(&g, 1e12).is_empty());
+    for i in 1..=20 {
+        let _ = sidewinder_core::cost::nearby_signals(&g, 30.0 + i as f32);
+        let p = Params::builtin(
+            "safer",
+            Some(&json!({"crossing_signal_radius": 30.0 + i as f32, "cross_stop_all_factor": 0.5}).to_string()),
+        )
+        .unwrap();
+        let _ = Metric::lazy(&g, p);
+    }
+    assert_eq!(g.custom_nearby_signals.lock().unwrap().len(), 8);
+    assert_eq!(g.custom_nearby_stops.lock().unwrap().len(), 8);
+
+    // crossing_signal_radius bounds in Params::builtin.
+    assert!(Params::builtin("safer", Some(r#"{"crossing_signal_radius": 500.0}"#)).is_ok());
+    assert!(Params::builtin("safer", Some(r#"{"crossing_signal_radius": 500.1}"#)).is_err());
+    assert!(Params::builtin("safer", Some(r#"{"crossing_signal_radius": -0.1}"#)).is_err());
+    assert!(Params::builtin("safer", Some(r#"{"crossing_signal_radius": 1e40}"#)).is_err());
+
+    // Finding 9: -0.0 normalization and NaN / +-INF rejection in Params::builtin and Profile::key_hash.
+    let p_pos = Params::builtin(
+        "safer",
+        Some(r#"{"right": 0.0, "class_dials": [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]}"#),
+    )
+    .unwrap();
+    let p_neg = Params::builtin(
+        "safer",
+        Some(r#"{"right": -0.0, "class_dials": [-0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]}"#),
+    )
+    .unwrap();
+    assert!(!p_neg.right.is_sign_negative());
+    assert!(!p_neg.class_dials[0].is_sign_negative());
+    assert_eq!(
+        weights::Profile::of(&g, "safer", &p_pos).key_hash(),
+        weights::Profile::of(&g, "safer", &p_neg).key_hash()
+    );
+    assert!(Params::builtin("safer", Some(r#"{"right": 1e40}"#)).is_err());
+    assert!(Params::builtin("safer", Some(r#"{"right": -1e40}"#)).is_err());
+    assert!(Params::builtin("safer", Some(r#"{"u_turn": -1e40}"#)).is_err());
+    assert!(Params::builtin("safer", Some(r#"{"u_turn": null}"#)).unwrap().u_turn.is_infinite());
+
+    // Finding 6: NaN / non-finite / negative snap queries never panic.
+    let snapper = Snapper::new(&g);
+    let m = Metric::lazy(&g, p_pos);
+    for bad_p in [[f64::NAN, 38.0], [-90.0, f64::NAN], [f64::INFINITY, 38.0], [1e305, 38.0]] {
+        assert!(snapper.snap(&g, &m, bad_p, 100.0).is_none());
+        assert!(snapper.within_radius(&g, &m, bad_p, 100.0).is_empty());
+        assert!(snapper.near(&g, &m, bad_p, 100.0).is_empty());
+        assert!(snapper.passing(&g, &m, bad_p, 100.0).is_empty());
+    }
+    for bad_m in [f64::NAN, -1.0, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(snapper.snap(&g, &m, [-90.0, 38.0], bad_m).is_none());
+    }
+
+    // Finding 11: isochrone timed_streets / along with step <= 0 or non-finite or tiny never spins.
+    let src = support::at(&g, 0, 0.5);
+    let mut tree = sidewinder_core::search::Tree::new(&g);
+    tree.forward_time_capped(&g, &m, &src, 60.0, 2.0, 1000);
+    for bad_step in [0.0, -5.0, f64::NAN, f64::INFINITY, 1e-320] {
+        let res = tree.timed_streets(
+            &g,
+            &m,
+            &src,
+            sidewinder_core::search::Sampling {
+                seconds: 60.0,
+                step: bad_step,
+                top_speed: 5.0,
+                margin: 20.0,
+            },
+            None,
+            |_, _| {},
+            |_| {},
+        );
+        assert!(res.is_ok());
+    }
+}

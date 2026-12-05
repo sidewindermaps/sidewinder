@@ -34,12 +34,22 @@ pub struct Sampling {
 /// Points about every `step` metres along a stretch, its ends included:
 /// (share of its length, point, segment).
 fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, control: &SearchControl) -> Result<(), SearchStopped> {
+    out.clear();
+    if !step.is_finite() || step <= 0.0 {
+        return Ok(());
+    }
     let points: Vec<[f64; 2]> = g.edge_points(e as usize).iter().map(|p| [to_deg(p[0]), to_deg(p[1])]).collect();
+    if points.is_empty() {
+        return Ok(());
+    }
     let lens: Vec<f64> = points.windows(2).map(|w| haversine(w[0], w[1])).collect();
     let total: f64 = lens.iter().sum();
-    let n = (total / step).ceil().max(1.0) as usize;
+    let raw = (total / step).ceil();
+    if !raw.is_finite() {
+        return Ok(());
+    }
+    let n = (raw as usize).clamp(1, 10_000_000);
     let (mut seg, mut before) = (0usize, 0.0);
-    out.clear();
     for k in 0..=n {
         if k % 4096 == 0 {
             control.request_result()?;

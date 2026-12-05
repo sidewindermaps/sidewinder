@@ -1,5 +1,6 @@
 //! Named parks are answer context only. Clip the returned line, never search costs.
 use crate::geo::unwrap_longitude;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -52,11 +53,22 @@ fn inside(ring: &[[f64; 2]], p: [f64; 2]) -> (bool, bool) {
     }
     (odd, false)
 }
+const MAX_PARK_CELLS: usize = 250_000;
+const MAX_TOTAL_CELLS: usize = 10_000_000;
+
 impl Parks {
-    pub fn new(mut parks: Vec<Park>) -> Self {
+    /// Builds a spatial park index, validating coordinates, degree spans, and
+    /// cell budgets so malformed polygons cannot exhaust memory.
+    pub fn try_new(mut parks: Vec<Park>) -> Result<Self> {
         parks.retain(|p| !p.name.trim().is_empty() && p.outer.len() >= 4);
         let mut grid: HashMap<_, Vec<_>> = HashMap::new();
+        let mut total_cells: usize = 0;
         for (id, p) in parks.iter_mut().enumerate() {
+            for v in p.outer.iter().chain(p.holes.iter().flatten()) {
+                ensure!(v[0].is_finite() && v[1].is_finite(), "park {:?} has non-finite coordinate", p.name);
+                ensure!((-90.0..=90.0).contains(&v[1]), "park {:?} has out-of-range latitude {}", p.name, v[1]);
+                ensure!((-360.0..=360.0).contains(&v[0]), "park {:?} has out-of-range longitude {}", p.name, v[0]);
+            }
             let origin = p.outer[0][0];
             for v in p.outer.iter_mut().chain(p.holes.iter_mut().flatten()) {
                 v[0] = unwrap_longitude(origin, v[0]);
@@ -69,13 +81,34 @@ impl Parks {
                     hi[k] = hi[k].max(v[k]);
                 }
             }
-            for x in cell(lo[0])..=cell(hi[0]) {
-                for y in cell(lo[1])..=cell(hi[1]) {
+            ensure!(
+                hi[0] - lo[0] <= 180.0 && hi[1] - lo[1] <= 180.0,
+                "park {:?} spans {}x{} degrees (limit 180)",
+                p.name,
+                hi[0] - lo[0],
+                hi[1] - lo[1]
+            );
+            let (x0, x1) = (cell(lo[0]), cell(hi[0]));
+            let (y0, y1) = (cell(lo[1]), cell(hi[1]));
+            let nx = i64::from(x1) - i64::from(x0) + 1;
+            let ny = i64::from(y1) - i64::from(y0) + 1;
+            let cells = nx.checked_mul(ny).and_then(|c| usize::try_from(c).ok()).context("park cell count overflow")?;
+            ensure!(cells <= MAX_PARK_CELLS, "park {:?} covers {cells} grid cells (limit {MAX_PARK_CELLS})", p.name);
+            total_cells = total_cells
+                .checked_add(cells)
+                .filter(|&n| n <= MAX_TOTAL_CELLS)
+                .with_context(|| format!("park grid exceeds {MAX_TOTAL_CELLS} total cells"))?;
+            for x in x0..=x1 {
+                for y in y0..=y1 {
                     grid.entry((wrap(x), y)).or_default().push(id);
                 }
             }
         }
-        Self { parks, grid }
+        Ok(Self { parks, grid })
+    }
+
+    pub fn new(parks: Vec<Park>) -> Self {
+        Self::try_new(parks).expect("valid park polygons")
     }
 
     /// Fractional coordinate indexes on the supplied line; holes and edges excluded.
@@ -195,5 +228,32 @@ mod tests {
         let parks = Parks::new(vec![square("Seam", 179.995)]);
         assert_eq!(parks.spans(&[[179.99, 0.005], [-179.99, 0.005]]).len(), 1);
         assert!(parks.spans(&[[-0.01, 0.005], [0.01, 0.005]]).is_empty());
+    }
+
+    #[test]
+    fn try_new_rejects_non_finite_out_of_range_and_oom_polygons() {
+        let poly = |name: &str, outer: Vec<[f64; 2]>| Park {
+            name: name.into(),
+            outer,
+            holes: vec![],
+        };
+        // Non-finite coordinates.
+        assert!(Parks::try_new(vec![poly("NaN", vec![[f64::NAN, 0.0], [0.01, 0.0], [0.01, 0.01], [0.0, 0.01]])]).is_err());
+        assert!(Parks::try_new(vec![poly("Inf", vec![[0.0, f64::INFINITY], [0.01, 0.0], [0.01, 0.01], [0.0, 0.01]])]).is_err());
+        // Out-of-range latitude / longitude.
+        assert!(Parks::try_new(vec![poly("Lat", vec![[0.0, 91.0], [0.01, 91.0], [0.01, 91.01], [0.0, 91.01]])]).is_err());
+        assert!(Parks::try_new(vec![poly("Lon", vec![[1e20, 0.0], [1e20 + 1.0, 0.0], [1e20 + 1.0, 0.01], [1e20, 0.01]])]).is_err());
+        // Excessive span (> 180 deg).
+        assert!(Parks::try_new(vec![poly("Wide", vec![[0.0, 0.0], [-170.0, 0.0], [170.0, 0.0], [170.0, 0.01], [0.0, 0.01]])]).is_err());
+        // Exceeds per-park cell budget (250_000 cells): 6 deg x 6 deg = 360_000 cells.
+        assert!(Parks::try_new(vec![poly("Huge", vec![[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0]])]).is_err());
+        // Exceeds total grid cell budget (10_000_000): 41 parks of 5.0 x 4.99 = 250_000 cells each.
+        let many: Vec<Park> = (0..41)
+            .map(|i| {
+                let x = (i % 5) as f64;
+                poly(&format!("Big-{i}"), vec![[x, 0.0], [x + 4.99, 0.0], [x + 4.99, 4.99], [x, 4.99], [x, 0.0]])
+            })
+            .collect();
+        assert!(Parks::try_new(many).is_err());
     }
 }

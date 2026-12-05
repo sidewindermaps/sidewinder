@@ -682,7 +682,11 @@ impl Params {
                 "no model called {other}: safer, direct, scofflaw, explore, bike-blank, walk-chill, walk-direct, walk-explore, walk-blank, car, car-no-highways, car-fewer-turns, or gh-calm, gh-direct, gh-wander, gh-plain, gh-foot, gh-direct-walk, gh-local-walk, gh-explore-walk (calm, alleycat, walk-local and car-no-motorways are the old names of four of them)"
             ),
         };
-        let Some(o) = overrides else { return Ok(base) };
+        let Some(o) = overrides else {
+            let mut base = base;
+            base.normalize_and_validate()?;
+            return Ok(base);
+        };
         let mut v = serde_json::to_value(&base)?;
         let o: serde_json::Value = serde_json::from_str(o)?;
         for (k, x) in o.as_object().ok_or_else(|| anyhow::anyhow!("--params must be a JSON object"))? {
@@ -692,42 +696,108 @@ impl Params {
             }
             v[k] = x.clone();
         }
-        let p: Params = serde_json::from_value(v)?;
+        let mut p: Params = serde_json::from_value(v)?;
+        p.normalize_and_validate()?;
+        Ok(p)
+    }
+
+    /// Normalizes `-0.0` to `0.0` across all float parameters and verifies that
+    /// every parameter satisfies finiteness and domain bounds.
+    fn normalize_and_validate(&mut self) -> anyhow::Result<()> {
+        let mut scalars: [(&str, &mut f32); 46] = [
+            ("car_motorway_extra", &mut self.car_motorway_extra),
+            ("car_trunk_extra", &mut self.car_trunk_extra),
+            ("car_turn_extra", &mut self.car_turn_extra),
+            ("car_turn_per_km", &mut self.car_turn_per_km),
+            ("car_turn_max", &mut self.car_turn_max),
+            ("car_bend_extra", &mut self.car_bend_extra),
+            ("alleycat_wrong_way", &mut self.alleycat_wrong_way),
+            ("alleycat_footway", &mut self.alleycat_footway),
+            ("alleycat_alley", &mut self.alleycat_alley),
+            ("alleycat_private", &mut self.alleycat_private),
+            ("alleycat_pedestrian", &mut self.alleycat_pedestrian),
+            ("new_rider_secondary", &mut self.new_rider_secondary),
+            ("alley_factor", &mut self.alley_factor),
+            ("hills_strength", &mut self.hills_strength),
+            ("absent_side_factor", &mut self.absent_side_factor),
+            ("distance_influence", &mut self.distance_influence),
+            ("right", &mut self.right),
+            ("left", &mut self.left),
+            ("sharp_extra", &mut self.sharp_extra),
+            ("left_across_busy", &mut self.left_across_busy),
+            ("left_across_busy_light", &mut self.left_across_busy_light),
+            ("enter_busy", &mut self.enter_busy),
+            ("cross_busy", &mut self.cross_busy),
+            ("cross_busy_light", &mut self.cross_busy_light),
+            ("cross_moderate", &mut self.cross_moderate),
+            ("through_busy", &mut self.through_busy),
+            ("through_busy_light", &mut self.through_busy_light),
+            ("crossing_signal_radius", &mut self.crossing_signal_radius),
+            ("cross_stop_all_factor", &mut self.cross_stop_all_factor),
+            ("cross_stop_approach_factor", &mut self.cross_stop_approach_factor),
+            ("long_leg_m", &mut self.long_leg_m),
+            ("long_leg_weight", &mut self.long_leg_weight),
+            ("tile_leg_weight", &mut self.tile_leg_weight),
+            ("detour_cap", &mut self.detour_cap),
+            ("detour_extra_m", &mut self.detour_extra_m),
+            ("busy_factor", &mut self.busy_factor),
+            ("busy_grade", &mut self.busy_grade),
+            ("moderate_factor", &mut self.moderate_factor),
+            ("footway_factor", &mut self.footway_factor),
+            ("park_factor", &mut self.park_factor),
+            ("vibrant_factor", &mut self.vibrant_factor),
+            ("beside_busy_factor", &mut self.beside_busy_factor),
+            ("vibrant_busy_factor", &mut self.vibrant_busy_factor),
+            ("sight_factor", &mut self.sight_factor),
+            ("fast_road_factor", &mut self.fast_road_factor),
+            ("sidewalk_factor", &mut self.sidewalk_factor),
+        ];
+        for (name, v) in &mut scalars {
+            if **v == 0.0 {
+                **v = 0.0;
+            }
+            anyhow::ensure!(v.is_finite(), "{name} must be finite");
+        }
+        for (i, d) in self.class_dials.iter_mut().enumerate() {
+            if *d == 0.0 {
+                *d = 0.0;
+            }
+            anyhow::ensure!(d.is_finite(), "class_dials[{i}] must be finite");
+        }
+        if self.u_turn == 0.0 {
+            self.u_turn = 0.0;
+        }
+        anyhow::ensure!(self.u_turn.is_finite() || self.u_turn == INF, "u_turn must be finite or +infinity");
         anyhow::ensure!(
             [
-                p.car_motorway_extra,
-                p.car_trunk_extra,
-                p.car_turn_extra,
-                p.car_turn_per_km,
-                p.car_turn_max,
-                p.car_bend_extra
+                self.car_motorway_extra,
+                self.car_trunk_extra,
+                self.car_turn_extra,
+                self.car_turn_per_km,
+                self.car_turn_max,
+                self.car_bend_extra
             ]
             .into_iter()
-            .all(|v| v.is_finite() && v >= 0.0),
+            .all(|v| v >= 0.0),
             "Car preference costs must be finite and nonnegative"
         );
         for factor in [
-            p.alleycat_wrong_way,
-            p.alleycat_footway,
-            p.alleycat_alley,
-            p.alleycat_private,
-            p.alleycat_pedestrian,
+            self.alleycat_wrong_way,
+            self.alleycat_footway,
+            self.alleycat_alley,
+            self.alleycat_private,
+            self.alleycat_pedestrian,
         ] {
-            anyhow::ensure!(factor.is_finite() && factor >= 0.0, "Alleycat priority factors must be finite and nonnegative");
+            anyhow::ensure!(factor >= 0.0, "Alleycat priority factors must be finite and nonnegative");
         }
+        anyhow::ensure!(self.busy_grade > 0.0 && self.busy_grade <= 1.0, "busy_grade must be in (0, 1]");
+        anyhow::ensure!(self.absent_side_factor >= 1.0, "absent_side_factor must be finite and at least 1");
+        anyhow::ensure!(self.sidewalk_factor > 0.0, "sidewalk_factor must be finite and more than 0");
         anyhow::ensure!(
-            p.busy_grade.is_finite() && p.busy_grade > 0.0 && p.busy_grade <= 1.0,
-            "busy_grade must be in (0, 1]"
+            (0.0..=500.0).contains(&self.crossing_signal_radius),
+            "crossing_signal_radius must be finite and in [0, 500]"
         );
-        anyhow::ensure!(
-            p.absent_side_factor.is_finite() && p.absent_side_factor >= 1.0,
-            "absent_side_factor must be finite and at least 1"
-        );
-        anyhow::ensure!(
-            p.sidewalk_factor.is_finite() && p.sidewalk_factor > 0.0,
-            "sidewalk_factor must be finite and more than 0"
-        );
-        Ok(p)
+        Ok(())
     }
 }
 
@@ -1521,9 +1591,39 @@ fn calm_streets(g: &Graph, de: u32, protected: bool) -> f32 {
     p
 }
 
+const MAX_CUSTOM_NEARBY: usize = 8;
+
+fn cached_nearby<T>(cache: &std::sync::Mutex<Vec<(u32, Arc<T>)>>, key: u32, compute: impl FnOnce() -> T) -> Arc<T> {
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|e| e.0 == key) {
+            let entry = guard.remove(pos);
+            let bits = entry.1.clone();
+            guard.push(entry);
+            return bits;
+        }
+    }
+    let computed = Arc::new(compute());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|e| e.0 == key) {
+        let entry = guard.remove(pos);
+        let bits = entry.1.clone();
+        guard.push(entry);
+        return bits;
+    }
+    if guard.len() >= MAX_CUSTOM_NEARBY {
+        guard.remove(0);
+    }
+    guard.push((key, computed.clone()));
+    computed
+}
+
 /// A bit per junction: a signal within `radius` metres. Cached per graph
 /// and radius so every model on the same graph shares the scan.
 pub fn nearby_signals(g: &Graph, radius: f32) -> Arc<Vec<u32>> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Arc::new(Vec::new());
+    }
     let key = radius.to_bits();
     if key == SIGNAL_RADIUS_M.to_bits() {
         return g
@@ -1531,19 +1631,9 @@ pub fn nearby_signals(g: &Graph, radius: f32) -> Arc<Vec<u32>> {
             .get_or_init(|| Arc::new(stored_signals(g, radius).unwrap_or_else(|| signals_within(g, radius))))
             .clone();
     }
-    {
-        let cache = g.custom_nearby_signals.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
-            return bits.clone();
-        }
-    }
-    let computed = Arc::new(stored_signals(g, radius).unwrap_or_else(|| signals_within(g, radius)));
-    let mut cache = g.custom_nearby_signals.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
-        return bits.clone();
-    }
-    cache.push((key, computed.clone()));
-    computed
+    cached_nearby(&g.custom_nearby_signals, key, || {
+        stored_signals(g, radius).unwrap_or_else(|| signals_within(g, radius))
+    })
 }
 
 /// The map's own signals-near-junctions bits, when they were worked out
@@ -1561,6 +1651,9 @@ fn stored_signals(g: &Graph, radius: f32) -> Option<Vec<u32>> {
 /// Junctions near a stop that halts a busy street's traffic, one bit each,
 /// cached per graph like `nearby_signals`.
 fn nearby_stops(g: &Graph, radius: f32) -> Arc<(Vec<u32>, Vec<u32>)> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Arc::new((Vec::new(), Vec::new()));
+    }
     let key = radius.to_bits();
     if key == SIGNAL_RADIUS_M.to_bits() {
         return g
@@ -1568,19 +1661,7 @@ fn nearby_stops(g: &Graph, radius: f32) -> Arc<(Vec<u32>, Vec<u32>)> {
             .get_or_init(|| Arc::new((stops_within(g, radius, true), stops_within(g, radius, false))))
             .clone();
     }
-    {
-        let cache = g.custom_nearby_stops.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
-            return bits.clone();
-        }
-    }
-    let computed = Arc::new((stops_within(g, radius, true), stops_within(g, radius, false)));
-    let mut cache = g.custom_nearby_stops.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, bits)) = cache.iter().find(|e| e.0 == key) {
-        return bits.clone();
-    }
-    cache.push((key, computed.clone()));
-    computed
+    cached_nearby(&g.custom_nearby_stops, key, || (stops_within(g, radius, true), stops_within(g, radius, false)))
 }
 
 fn bit(bits: &[u32], v: u32) -> bool {
@@ -1589,7 +1670,7 @@ fn bit(bits: &[u32], v: u32) -> bool {
 
 /// Longitude step in the rounded crossing coordinates (1e-5 degrees).
 fn rounded_longitude_delta(from: i32, to: i32) -> f64 {
-    let d = f64::from(to - from);
+    let d = f64::from(to) - f64::from(from);
     // Keep normal distance calculations bit-for-bit, without a unit round trip.
     if d > 18_000_000.0 {
         d - 36_000_000.0
@@ -1605,6 +1686,9 @@ fn rounded_longitude_delta(from: i32, to: i32) -> f64 {
 /// 3 m to the radius away (an approach stop: `all` false). A bare stop sign
 /// on the junction itself doesn't say whose traffic stops.
 fn stops_within(g: &Graph, radius: f32, all_way: bool) -> Vec<u32> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
     let rounded = |v: u32| g.node_coord[v as usize].map(|x| (x as f64 / 100.0).round() as i32);
     let mut stops: Vec<(i32, i32, bool)> = (0..g.n_nodes() as u32)
         .filter_map(|v| {
@@ -1622,7 +1706,7 @@ fn stops_within(g: &Graph, radius: f32, all_way: bool) -> Vec<u32> {
         })
         .collect();
     stops.sort_unstable();
-    let pad = (radius as f64 / 1.1054).ceil() as i32;
+    let pad = (f64::from(radius) / 1.1054).ceil() as i64;
     let (radius2, own2) = ((radius as f64).powi(2), 3.0f64.powi(2));
     (0..g.n_nodes().div_ceil(32))
         .into_par_iter()
@@ -1634,11 +1718,13 @@ fn stops_within(g: &Graph, radius: f32, all_way: bool) -> Vec<u32> {
                 }
                 let [x, y] = rounded(v as u32);
                 let kx = (y as f64 * 1e-5).to_radians().cos() * 1.1132;
-                let lo = stops.partition_point(|p| p.0 < y - pad);
-                let hi = stops.partition_point(|p| p.0 <= y + pad);
+                let lo_y = i64::from(y).saturating_sub(pad);
+                let hi_y = i64::from(y).saturating_add(pad);
+                let lo = stops.partition_point(|p| i64::from(p.0) < lo_y);
+                let hi = stops.partition_point(|p| i64::from(p.0) <= hi_y);
                 if stops[lo..hi].iter().any(|&(sy, sx, all)| {
                     let dx = rounded_longitude_delta(x, sx) * kx;
-                    let dy = (sy - y) as f64 * 1.1054;
+                    let dy = (i64::from(sy) - i64::from(y)) as f64 * 1.1054;
                     let d2 = dx * dx + dy * dy;
                     d2 <= radius2 && (all || d2 >= own2)
                 }) {
@@ -1667,6 +1753,9 @@ pub const SIGNAL_RULES: u32 = 1;
 
 /// A bit per junction (u32 words): a signal within `radius` metres.
 pub fn signals_within(g: &Graph, radius: f32) -> Vec<u32> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
     let rounded = |v: u32| g.node_coord[v as usize].map(|x| (x as f64 / 100.0).round() as i32);
     let mut lights: Vec<_> = (0..g.n_nodes() as u32)
         .filter(|&v| g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0)
@@ -1676,7 +1765,7 @@ pub fn signals_within(g: &Graph, radius: f32) -> Vec<u32> {
         })
         .collect();
     lights.sort_unstable();
-    let pad = (radius as f64 / 1.1054).ceil() as i32;
+    let pad = (f64::from(radius) / 1.1054).ceil() as i64;
     let radius2 = (radius as f64).powi(2);
     (0..g.n_nodes().div_ceil(32))
         .into_par_iter()
@@ -1688,11 +1777,13 @@ pub fn signals_within(g: &Graph, radius: f32) -> Vec<u32> {
                 }
                 let [x, y] = rounded(v as u32);
                 let kx = (y as f64 * 1e-5).to_radians().cos() * 1.1132;
-                let lo = lights.partition_point(|p| p.0 < y - pad);
-                let hi = lights.partition_point(|p| p.0 <= y + pad);
+                let lo_y = i64::from(y).saturating_sub(pad);
+                let hi_y = i64::from(y).saturating_add(pad);
+                let lo = lights.partition_point(|p| i64::from(p.0) < lo_y);
+                let hi = lights.partition_point(|p| i64::from(p.0) <= hi_y);
                 if lights[lo..hi].iter().any(|&(ly, lx)| {
                     let dx = rounded_longitude_delta(x, lx) * kx;
-                    let dy = (ly - y) as f64 * 1.1054;
+                    let dy = (i64::from(ly) - i64::from(y)) as f64 * 1.1054;
                     dx * dx + dy * dy <= radius2
                 }) {
                     bits |= 1 << (v % 32);
@@ -3704,6 +3795,32 @@ mod tests {
                     ..explore.clone()
                 })
         );
+    }
+
+    #[test]
+    fn stops_within_handles_huge_and_nonpositive_radii_and_lru_evicts_oldest() {
+        let mut n = crate::test_support::Network::new(&[[0, 0], [1000, 0]]);
+        n.flags[1] = kinds::N_STOP | kinds::N_STOP_ALL | kinds::N_SIGNALS;
+        n.edge(0, 1).way.level = kinds::BUSY;
+        let g = n.build();
+
+        assert!(stops_within(&g, 0.0, true).is_empty());
+        assert!(stops_within(&g, -1.0, false).is_empty());
+        assert!(stops_within(&g, f32::NAN, true).is_empty());
+        assert!(stops_within(&g, f32::INFINITY, true).is_empty());
+        assert!(!stops_within(&g, 1e12, true).is_empty());
+        assert!(!stops_within(&g, 1e12, false).is_empty());
+
+        for r in 1..=8 {
+            let _ = nearby_signals(&g, r as f32);
+        }
+        // Touch radius 1.0 so radius 2.0 becomes least recently used, then insert 9.0.
+        let _ = nearby_signals(&g, 1.0);
+        let _ = nearby_signals(&g, 9.0);
+        let keys: Vec<u32> = g.custom_nearby_signals.lock().unwrap().iter().map(|e| e.0).collect();
+        assert_eq!(keys.len(), MAX_CUSTOM_NEARBY);
+        assert!(keys.contains(&1.0f32.to_bits()));
+        assert!(!keys.contains(&2.0f32.to_bits()));
     }
 }
 
