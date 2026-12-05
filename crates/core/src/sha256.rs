@@ -180,7 +180,11 @@ fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         Value::Number(n) => {
-            let _ = serde_json::to_writer(&mut *out, n);
+            if n.is_f64() && n.as_f64() == Some(0.0) {
+                out.extend_from_slice(b"0.0");
+            } else {
+                let _ = serde_json::to_writer(&mut *out, n);
+            }
         }
         Value::String(s) => {
             let _ = serde_json::to_writer(&mut *out, s);
@@ -255,5 +259,16 @@ mod tests {
         let bytes_b = canonical_json_bytes(&Value::Object(b));
         assert_eq!(bytes_a, bytes_b);
         assert_eq!(String::from_utf8(bytes_a).unwrap(), r#"{"a":2,"nested":{"a":false,"b":true},"z":1}"#);
+    }
+
+    #[test]
+    fn canonical_json_normalizes_negative_zero() {
+        let pos: Value = serde_json::from_str(r#"{"x":0.0,"i":0,"arr":[-0.0,0.0]}"#).unwrap();
+        let neg: Value = serde_json::from_str(r#"{"x":-0.0,"i":0,"arr":[0.0,-0.0]}"#).unwrap();
+        let pos_bytes = canonical_json_bytes(&pos);
+        let neg_bytes = canonical_json_bytes(&neg);
+        assert_eq!(pos_bytes, neg_bytes);
+        assert_eq!(String::from_utf8(neg_bytes).unwrap(), r#"{"arr":[0.0,0.0],"i":0,"x":0.0}"#);
+        assert_eq!(digest(&pos_bytes), digest(&canonical_json_bytes(&neg)));
     }
 }

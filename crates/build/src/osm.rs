@@ -322,7 +322,7 @@ fn routable_ways<'a>(block: &Block<'a>, mut f: impl FnMut(i64, &[(&'a str, &'a s
         let mut refs = w.refs;
         let mut id = 0i64;
         while let Some(d) = refs.next_sint()? {
-            id += d;
+            id = id.checked_add(d).context("way node ref overflows i64")?;
             nodes.push(id);
         }
         nodes.dedup();
@@ -1836,5 +1836,61 @@ mod tests {
     #[test]
     fn a_way_on_two_routes_takes_the_bigger_network() {
         assert_eq!(networks(vec![(7, 1), (3, 2), (7, 3), (7, 2)]), [(3, 2), (7, 3)]);
+    }
+
+    #[test]
+    fn routable_ways_rejects_node_ref_delta_overflow() {
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn field(num: u64, data: &[u8]) -> Vec<u8> {
+            let mut out = varint((num << 3) | 2);
+            out.extend(varint(data.len() as u64));
+            out.extend_from_slice(data);
+            out
+        }
+        fn zigzag(v: i64) -> Vec<u8> {
+            varint(((v << 1) ^ (v >> 63)) as u64)
+        }
+        let mut refs = zigzag(i64::MAX);
+        refs.extend(zigzag(1));
+        let strings: Vec<u8> = ["", "highway", "residential"].iter().flat_map(|s| field(1, s.as_bytes())).collect();
+        let mut way = varint(1 << 3);
+        way.extend(varint(1));
+        way.extend(field(2, &[1]));
+        way.extend(field(3, &[2]));
+        way.extend(field(8, &refs));
+        let mut block = field(1, &strings);
+        block.extend(field(2, &field(3, &way)));
+
+        let header_data: Vec<u8> = field(4, b"OsmSchema-V0.6");
+        let mut file_bytes = Vec::new();
+        for (kind, data) in [("OSMHeader", header_data), ("OSMData", block)] {
+            let blob = field(1, &data);
+            let mut hdr = field(1, kind.as_bytes());
+            hdr.extend(varint(3 << 3));
+            hdr.extend(varint(blob.len() as u64));
+            file_bytes.extend_from_slice(&(hdr.len() as u32).to_be_bytes());
+            file_bytes.extend(hdr);
+            file_bytes.extend(blob);
+        }
+        let path = std::env::temp_dir().join(format!("sidewinder-osm-ref-overflow-{}.osm.pbf", std::process::id()));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let pbf = Pbf::open(&path).unwrap();
+        let err = pbf.with_block(0, |b| routable_ways(b, |_, _, _| {})).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.contains("overflows i64"), "{err}");
     }
 }

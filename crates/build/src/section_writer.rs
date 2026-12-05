@@ -98,14 +98,14 @@ impl GraphFile {
     }
 
     /// A short-lived read-only mapping for a build pass, released before any
-    /// subsequent file writes. Taking `&self` (and never handing out `&mut Self`)
-    /// prevents mutating the backing file while mapped.
+    /// subsequent file writes. Taking `&mut self` prevents mutating or
+    /// truncating the backing file through this `GraphFile` while mapped.
     ///
     /// # Safety
     /// Neither the return value nor any side-channel state may retain references
     /// borrowed from the temporary `&Graph`. No concurrent process may modify or
     /// truncate the temporary build file while mapped.
-    pub unsafe fn with_graph<T>(&self, pass: impl FnOnce(&Graph) -> Result<T>) -> Result<T> {
+    pub unsafe fn with_graph<T>(&mut self, pass: impl FnOnce(&Graph) -> Result<T>) -> Result<T> {
         // SAFETY: `self.file` is an exclusive build output file not mutated during
         // this read-only pass; the mapping is dropped before `with_graph` returns.
         let map = unsafe { memmap2::Mmap::map(&self.file)? };

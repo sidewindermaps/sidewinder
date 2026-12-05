@@ -602,6 +602,29 @@ impl Hierarchy {
                 );
             }
         }
+        // Chordal completion invariant: for every arc z -> x, every higher neighbour
+        // y of z above x must also be an upward neighbour of x.
+        for z in 0..n {
+            let nz = self.up(z as u32);
+            for (i, &x) in nz.iter().enumerate() {
+                let rest = &nz[i + 1..];
+                if rest.is_empty() {
+                    continue;
+                }
+                let nx = self.up(x);
+                let mut k = 0;
+                for &y in rest {
+                    while k < nx.len() && nx[k] < y {
+                        k += 1;
+                    }
+                    ensure!(
+                        k < nx.len() && nx[k] == y,
+                        "hierarchy not chordally complete: {z}->{x} missing {z}->{y} in up({x})"
+                    );
+                    k += 1;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -791,6 +814,22 @@ pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
         path.display()
     );
     h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
+    ensure!(
+        l.meta["id"].as_str() == Some(h.id().as_str()),
+        "{}: hierarchy meta id does not match topology",
+        path.display()
+    );
+    {
+        use rayon::prelude::*;
+        (0..g.n_edges()).into_par_iter().try_for_each(|e| -> Result<()> {
+            let (ra, rb) = (h.rank[g.edge_from[e] as usize], h.rank[g.edge_to[e] as usize]);
+            if ra != rb {
+                let (lo, hi) = (ra.min(rb), ra.max(rb));
+                ensure!(h.up(lo).binary_search(&hi).is_ok(), "{}: stretch {e} missing from hierarchy", path.display());
+            }
+            Ok(())
+        })?;
+    }
     Ok(l)
 }
 

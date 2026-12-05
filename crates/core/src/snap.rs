@@ -153,7 +153,7 @@ fn islands(g: &Graph, can: fn(&Graph, u32) -> bool, blocks: u16) -> Vec<u32> {
     bits
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Item {
     d: f64,
     level: u32,
@@ -161,7 +161,7 @@ struct Item {
 }
 impl PartialEq for Item {
     fn eq(&self, o: &Self) -> bool {
-        self.d == o.d
+        self.d.total_cmp(&o.d) == Ordering::Equal
     }
 }
 impl Eq for Item {}
@@ -172,7 +172,7 @@ impl PartialOrd for Item {
 }
 impl Ord for Item {
     fn cmp(&self, o: &Self) -> Ordering {
-        o.d.partial_cmp(&self.d).unwrap_or(Ordering::Equal)
+        o.d.total_cmp(&self.d)
     }
 }
 
@@ -328,12 +328,15 @@ impl Snapper {
     /// metres. Unlike endpoint snapping, this includes tunnels, ferries,
     /// small islands and Alleycat-only ways. No access or snap rules change.
     pub fn within_radius(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<u32> {
-        if self.levels.is_empty() || self.n_edges == 0 {
+        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
             return Vec::new();
         }
         let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
         let ky = 110_540.0 * 1e-7;
         let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
+        if !qx.is_finite() || !qy.is_finite() {
+            return Vec::new();
+        }
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         let mut found = Vec::new();
@@ -373,12 +376,15 @@ impl Snapper {
     /// islands: for laying a line onto the graph (`matching`), not choosing
     /// where a route starts.
     pub fn near(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<Candidate> {
-        if self.levels.is_empty() || self.n_edges == 0 {
+        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
             return Vec::new();
         }
         let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
         let ky = 110_540.0 * 1e-7;
         let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
+        if !qx.is_finite() || !qy.is_finite() {
+            return Vec::new();
+        }
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         let mut found: Vec<(f64, u32, u32, f64)> = Vec::new();
@@ -429,12 +435,15 @@ impl Snapper {
     /// where a rider can't see the point, nor a small island no route
     /// reaches (the islands snapping keeps off).
     pub fn passing(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<(u32, Vec<(f64, f64)>)> {
-        if self.levels.is_empty() || self.n_edges == 0 {
+        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
             return Vec::new();
         }
         let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
         let ky = 110_540.0 * 1e-7;
         let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
+        if !qx.is_finite() || !qy.is_finite() {
+            return Vec::new();
+        }
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         let mut found = Vec::new();
@@ -544,13 +553,16 @@ impl Snapper {
     }
 
     fn snap_filtered(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, keep: &dyn Fn(u32) -> bool) -> Option<Snap> {
-        if self.levels.is_empty() || self.n_edges == 0 {
+        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !max_m.is_finite() || max_m < 0.0 {
             return None;
         }
         // Metres per OSM unit (1e-7 degrees), around the point.
         let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
         let ky = 110_540.0 * 1e-7;
         let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
+        if !qx.is_finite() || !qy.is_finite() {
+            return None;
+        }
         let box_d = |b: &BoxI| {
             // Boxes stay in the stored coordinate range. The query can be
             // beside either side of one, across the date line.
@@ -606,7 +618,7 @@ impl Snapper {
                 }
             }
         }
-        found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
         let nearest_d = found.first()?.0;
         found.retain(|c| c.0 <= nearest_d + SHUT_IN_ALT_M);
         let (dist, (e, seg, t)) = found[shut_in(g, m, &found)];
@@ -852,5 +864,26 @@ pub fn snap_at(g: &Graph, e: u32, seg: u32, t: f64, dist: f64) -> Snap {
         seg,
         dist_m: dist as f32,
         original: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Item;
+
+    #[test]
+    fn item_ord_is_a_strict_total_order_with_nan_and_signed_zero() {
+        let vals = [f64::NAN, f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY];
+        let mut items: Vec<Item> = vals.iter().enumerate().map(|(i, &d)| Item { d, level: 0, idx: i as u32 }).collect();
+        items.sort();
+        for i in 0..items.len() {
+            for j in i..items.len() {
+                assert!(items[i] <= items[j]);
+                assert!(items[j] >= items[i]);
+                if i == j {
+                    assert_eq!(items[i], items[j]);
+                }
+            }
+        }
     }
 }

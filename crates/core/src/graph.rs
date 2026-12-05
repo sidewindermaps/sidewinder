@@ -588,6 +588,60 @@ pub fn save_areas_for(
     sections::write(out, AREAS_MAGIC, &secs)
 }
 
+/// Validates `.areas` sidecar invariants before leaking its mapping.
+fn validate_areas_sections(secs: &MappedSections, side: &Path, graph_id: &[u8; 16], n_edges: usize, n_str: usize) -> Result<()> {
+    let id_bytes = secs.get("graph_id").with_context(|| format!("{} has no graph_id", side.display()))?;
+    let areas_id: [u8; 16] = id_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{}: invalid graph_id length ({})", side.display(), id_bytes.len()))?;
+    ensure!(
+        &areas_id == graph_id,
+        "{}: areas graph_id ({}) does not match graph ({}); run `sidewinder areas` again",
+        side.display(),
+        sha256::hex(&areas_id),
+        sha256::hex(graph_id)
+    );
+    let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("areas has no meta")?).context("reading areas meta")?;
+    ensure!(
+        meta["format"].as_u64() == Some(u64::from(AREAS_FORMAT)),
+        "{}: areas format {} isn't {AREAS_FORMAT}",
+        side.display(),
+        meta["format"]
+    );
+    if let Some(hex_id) = meta["graph_id"].as_str() {
+        ensure!(hex_id == sha256::hex(graph_id), "{}: meta graph_id disagrees with graph", side.display());
+    }
+    let flags = secs.get("edge_area").context("areas has no edge_area")?;
+    ensure!(
+        flags.len() == n_edges,
+        "{}: edge_area length {} does not match {} stretches",
+        side.display(),
+        flags.len(),
+        n_edges
+    );
+    if let Some(bytes) = secs.get("path_names")
+        && !bytes.is_empty()
+    {
+        let names: &[PathName] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("path_names: {e:?}"))?;
+        for (i, p) in names.iter().enumerate() {
+            ensure!((p.edge as usize) < n_edges, "path_names[{i}].edge {} out of range ({n_edges})", p.edge);
+            ensure!(
+                (p.beside as usize) < n_str && (p.crosses as usize) < n_str,
+                "path_names[{i}] string id out of range ({n_str})"
+            );
+            if i > 0 {
+                ensure!(names[i - 1].edge < p.edge, "path_names not strictly sorted at {i}");
+            }
+        }
+    }
+    if let Some(bytes) = secs.get("sights")
+        && !bytes.is_empty()
+    {
+        let _: &[Sight] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("sights: {e:?}"))?;
+    }
+    Ok(())
+}
+
 impl Graph {
     /// An empty in-memory graph, for tests and constructors.
     pub fn empty() -> Graph {
@@ -696,58 +750,16 @@ impl Graph {
     /// `graph_id` match and every section invariant before keeping the mapping.
     pub fn try_load_areas(&mut self, side: &Path) -> Result<()> {
         let secs = MappedSections::open(side, AREAS_MAGIC)?;
-        let id_bytes = secs.get("graph_id").with_context(|| format!("{} has no graph_id", side.display()))?;
-        let areas_id: [u8; 16] = id_bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("{}: invalid graph_id length ({})", side.display(), id_bytes.len()))?;
-        ensure!(
-            areas_id == self.graph_id,
-            "{}: areas graph_id ({}) does not match graph ({}); run `sidewinder areas` again",
-            side.display(),
-            sha256::hex(&areas_id),
-            self.graph_id_hex()
-        );
-        let meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("areas has no meta")?).context("reading areas meta")?;
-        ensure!(
-            meta["format"].as_u64() == Some(u64::from(AREAS_FORMAT)),
-            "{}: areas format {} isn't {AREAS_FORMAT}",
-            side.display(),
-            meta["format"]
-        );
-        if let Some(hex_id) = meta["graph_id"].as_str() {
-            ensure!(hex_id == self.graph_id_hex(), "{}: meta graph_id disagrees with graph", side.display());
-        }
-        let flags = secs.get("edge_area").context("areas has no edge_area")?;
-        ensure!(
-            flags.len() == self.n_edges(),
-            "{}: edge_area length {} does not match {} stretches",
-            side.display(),
-            flags.len(),
-            self.n_edges()
-        );
-        if let Some(bytes) = secs.get("path_names")
-            && !bytes.is_empty()
-        {
-            let names: &[PathName] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("path_names: {e:?}"))?;
-            let n = self.n_edges() as u32;
-            let n_str = self.str_offsets.len().saturating_sub(1) as u32;
-            for (i, p) in names.iter().enumerate() {
-                ensure!(p.edge < n, "path_names[{i}].edge {} out of range ({n})", p.edge);
-                ensure!(p.beside < n_str && p.crosses < n_str, "path_names[{i}] string id out of range ({n_str})");
-                if i > 0 {
-                    ensure!(names[i - 1].edge < p.edge, "path_names not strictly sorted at {i}");
-                }
-            }
-        }
-        if let Some(bytes) = secs.get("sights")
-            && !bytes.is_empty()
-        {
-            let _: &[Sight] = bytemuck::try_cast_slice(bytes).map_err(|e| anyhow::anyhow!("sights: {e:?}"))?;
-        }
+        let n_str = self.str_offsets.len().saturating_sub(1);
+        validate_areas_sections(&secs, side, &self.graph_id, self.n_edges(), n_str)?;
         let parks = match secs.get("parks") {
             Some(bytes) if !bytes.is_empty() => {
                 let parsed: Vec<crate::parks::Park> = serde_json::from_slice(bytes).context("reading areas parks")?;
-                (!parsed.is_empty()).then(|| Arc::new(crate::parks::Parks::new(parsed)))
+                if parsed.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(crate::parks::Parks::try_new(parsed).context("invalid areas parks")?))
+                }
             }
             _ => None,
         };
@@ -1066,21 +1078,36 @@ pub const ANSWER_SECTIONS: &[&str] = &[
 
 /// What `sidewinder pin` keeps in memory: a map's search and answer sections and
 /// its map areas, mapped, with the names of any the file lacks.
+/// Validates `.swmap` and `.areas` (including `graph_id` match) before leaking mappings.
 #[allow(clippy::type_complexity)]
 pub fn pinned_set(path: &Path) -> Result<(Vec<(String, &'static [u8])>, Vec<&'static str>)> {
-    let secs = sections::read(path, MAGIC)?;
+    let secs = MappedSections::open(path, MAGIC)?;
+    validate_mapped_sections(&secs, true).with_context(|| format!("reading {}", path.display()))?;
+    let graph_id: [u8; 16] = secs.get("graph_id").and_then(|b| b.try_into().ok()).context("graph has no valid graph_id")?;
+    let n_edges = secs.get_pod::<u32>("edge_from")?.len();
+    let n_str = secs.get_pod::<u32>("str_offsets")?.len().saturating_sub(1);
+    let areas = areas_path(path);
+    let area_secs = if areas.exists() {
+        let area_secs = MappedSections::open(&areas, AREAS_MAGIC)?;
+        validate_areas_sections(&area_secs, &areas, &graph_id, n_edges, n_str)?;
+        Some(area_secs)
+    } else {
+        None
+    };
+
+    let found = secs.into_leaked();
     let mut set = Vec::new();
     let mut missing = Vec::new();
     for name in SEARCH_SECTIONS.iter().chain(ANSWER_SECTIONS) {
-        match secs.get(*name) {
+        match found.get(*name) {
             Some(s) => set.push((name.to_string(), *s)),
             None => missing.push(*name),
         }
     }
-    let areas = areas_path(path);
-    if areas.exists() {
+    if let Some(area_secs) = area_secs {
         set.extend(
-            sections::read(&areas, AREAS_MAGIC)?
+            area_secs
+                .into_leaked()
                 .into_iter()
                 .filter(|(name, _)| !matches!(name.as_str(), "vibrance" | "graph_id")),
         );
@@ -1498,10 +1525,10 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     let _coverage: &[[i32; 3]] = opt_cast(get, "coverage")?;
     let _coverage_bbox: &[[i32; 4]] = opt_cast(get, "coverage_bbox")?;
     let _area: &[[i32; 3]] = opt_cast(get, "area")?;
-    let _cross_streets: &[crate::crossings::Piece] = opt_cast(get, "cross_streets")?;
-    let _cross_bridges: &[crate::crossings::Piece] = opt_cast(get, "cross_bridges")?;
-    let _cross_lights: &[crate::crossings::Piece] = opt_cast(get, "cross_lights")?;
-    let _cross_stops: &[crate::crossings::Piece] = opt_cast(get, "cross_stops")?;
+    let cross_streets: &[crate::crossings::Piece] = opt_cast(get, "cross_streets")?;
+    let cross_bridges: &[crate::crossings::Piece] = opt_cast(get, "cross_bridges")?;
+    let cross_lights: &[crate::crossings::Piece] = opt_cast(get, "cross_lights")?;
+    let cross_stops: &[crate::crossings::Piece] = opt_cast(get, "cross_stops")?;
     let _near_signals: &[u32] = opt_cast(get, "near_signals")?;
     let car_ends: &[[u32; 2]] = opt_cast(get, "car_ends")?;
     let _car_islands: &[u32] = opt_cast(get, "car_islands")?;
@@ -1546,7 +1573,10 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
     ensure!(first_out[0] == 0 && first_out[n_nodes] as usize == n_dirs, "invalid first_out bounds");
     ensure!(first_out.windows(2).all(|w| w[0] <= w[1]), "first_out is not monotone");
     ensure!(edge_geom[0] == 0 && edge_geom[n_edges] as usize == geom.len(), "invalid edge_geom bounds");
-    ensure!(edge_geom.windows(2).all(|w| w[0] <= w[1]), "edge_geom is not monotone");
+    ensure!(
+        edge_geom.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] >= 2),
+        "edge_geom is not monotone or has edge with fewer than 2 points"
+    );
     if !str_offsets.is_empty() {
         ensure!(
             str_offsets[0] == 0 && *str_offsets.last().unwrap() as usize == str_bytes.len(),
@@ -1557,51 +1587,68 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         ensure!(str_bytes.is_empty(), "str_bytes non-empty with empty str_offsets");
     }
     let n_strings = str_offsets.len().saturating_sub(1);
+    ensure!(
+        n_strings >= 1 || (ways.is_empty() && facility_facts.is_empty() && car_signs.is_empty() && car_exits.is_empty()),
+        "string table is empty while string-referencing sections are non-empty"
+    );
 
     // Edge endpoints, ways, and arcs.
     ensure!(edge_from.iter().all(|&v| (v as usize) < n_nodes), "edge_from out of range");
     ensure!(edge_to.iter().all(|&v| (v as usize) < n_nodes), "edge_to out of range");
     ensure!(edge_way.iter().all(|&w| (w as usize) < n_ways), "edge_way out of range");
     ensure!(arc_de.iter().all(|&d| (d as usize) < n_dirs), "arc_de out of range");
-    if n_strings > 0 {
-        ensure!(
-            ways.iter()
-                .all(|w| (w.name as usize) < n_strings && (w.ref_ as usize) < n_strings && (w.surface as usize) < n_strings),
-            "way string id out of range"
-        );
-    }
+    ensure!(
+        ways.iter()
+            .all(|w| (w.name as usize) < n_strings && (w.ref_ as usize) < n_strings && (w.surface as usize) < n_strings),
+        "way string id out of range"
+    );
 
     // Auxiliary way-keyed and edge-keyed tables.
     ensure!(ferries.iter().all(|f| (f.way as usize) < n_ways), "ferries way index out of range");
     ensure!(ferries.windows(2).all(|w| w[0].way < w[1].way), "ferries not strictly sorted");
     ensure!(
-        facility_facts
-            .iter()
-            .all(|f| (f.way as usize) < n_ways && (n_strings == 0 || (f.surface as usize) < n_strings)),
+        facility_facts.iter().all(|f| (f.way as usize) < n_ways && (f.surface as usize) < n_strings),
         "facility_facts index out of range"
     );
     ensure!(riding_speeds.iter().all(|r| (r.way as usize) < n_ways), "riding_speeds way out of range");
     ensure!(rider_ways.iter().all(|r| (r.way as usize) < n_ways), "rider_ways way out of range");
-    ensure!(car_signs.iter().all(|s| (s.way as usize) < n_ways), "car_signs way out of range");
-    let _ = (
-        car_exits,
-        turn_bans,
-        car_turn_bans,
-        via_turns,
-        via_back,
-        via_clones,
-        car_via_turns,
-        car_via_back,
-        car_via_clones,
+    ensure!(
+        car_signs.iter().all(|s| {
+            (s.way as usize) < n_ways
+                && (s.destination as usize) < n_strings
+                && (s.destination_ref as usize) < n_strings
+                && (s.junction_ref as usize) < n_strings
+        }),
+        "car_signs index out of range"
     );
-    ensure!(via_states.iter().all(|&d| (d as usize) < n_dirs), "via_states direction out of range");
-    ensure!(car_via_states.iter().all(|&d| (d as usize) < n_dirs), "car_via_states direction out of range");
+    ensure!(
+        car_exits.iter().all(|e| {
+            (e.ref_ as usize) < n_strings
+                && (e.name as usize) < n_strings
+                && if e.point == NONE {
+                    (e.location as usize) < n_nodes
+                } else {
+                    let loc = e.location as usize;
+                    loc < n_edges && (e.point as usize) < (edge_geom[loc + 1] - edge_geom[loc]) as usize
+                }
+        }),
+        "car_exits index out of range"
+    );
+    validate_turn_bans(turn_bans, n_dirs, "turn_bans")?;
+    validate_turn_bans(car_turn_bans, n_dirs, "car_turn_bans")?;
+    validate_via_tables(via_states, via_turns, via_back, via_clones, n_dirs, "")?;
+    validate_via_tables(car_via_states, car_via_turns, car_via_back, car_via_clones, n_dirs, "car_")?;
     ensure!(
         street_context
             .iter()
-            .all(|c| (c[0] as usize) < n_edges && c[1] <= c[2] && (c[2] as usize) <= context_geom.len()),
+            .all(|c| (c[0] as usize) < n_edges && c[1] <= c[2] && c[2] - c[1] >= 2 && (c[2] as usize) <= context_geom.len()),
         "street_context out of range"
     );
+    ensure!(street_context.windows(2).all(|w| w[0][0] < w[1][0]), "street_context not strictly sorted");
+    validate_edge_pieces(cross_streets, n_edges, edge_geom, "cross_streets")?;
+    validate_edge_pieces(cross_bridges, n_edges, edge_geom, "cross_bridges")?;
+    validate_node_pieces(cross_lights, n_nodes, "cross_lights")?;
+    validate_node_pieces(cross_stops, n_nodes, "cross_stops")?;
     ensure!(car_ends.iter().all(|r| (r[0] as usize) < n_edges), "car_ends edge out of range");
     ensure!(bike_ends.iter().all(|r| (r[0] as usize) < n_edges), "bike_ends edge out of range");
     ensure!(foot_ends.iter().all(|r| (r[0] as usize) < n_edges), "foot_ends edge out of range");
@@ -1628,6 +1675,60 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, require_comple
         );
     }
 
+    Ok(())
+}
+
+fn validate_turn_bans(bans: &[[u32; 2]], n_dirs: usize, label: &str) -> Result<()> {
+    ensure!(
+        bans.iter().all(|b| (b[0] as usize) < n_dirs && (b[1] as usize) < n_dirs),
+        "{label} direction out of range"
+    );
+    ensure!(bans.windows(2).all(|w| w[0] <= w[1]), "{label} not sorted");
+    Ok(())
+}
+
+fn validate_via_tables(states: &[u32], turns: &[[u32; 3]], back: &[[u32; 2]], clones: &[[u32; 2]], n_dirs: usize, prefix: &str) -> Result<()> {
+    ensure!(states.iter().all(|&d| (d as usize) < n_dirs), "{prefix}via_states direction out of range");
+    let n_states = n_dirs.checked_add(states.len()).context("via state count overflows")?;
+    ensure!(n_states <= NONE as usize, "via state count overflows NONE sentinel");
+    ensure!(
+        turns
+            .iter()
+            .all(|r| (r[0] as usize) < n_states && (r[1] as usize) < n_dirs && (r[2] == NONE || (r[2] as usize) < n_states)),
+        "{prefix}via_turns state out of range"
+    );
+    ensure!(turns.windows(2).all(|w| w[0] <= w[1]), "{prefix}via_turns not sorted");
+    ensure!(
+        back.iter().all(|r| (r[0] as usize) < n_states && (r[1] as usize) < n_states),
+        "{prefix}via_back state out of range"
+    );
+    ensure!(back.windows(2).all(|w| w[0] <= w[1]), "{prefix}via_back not sorted");
+    ensure!(
+        clones.iter().all(|r| (r[0] as usize) < n_dirs && (r[1] as usize) < n_states),
+        "{prefix}via_clones state out of range"
+    );
+    ensure!(clones.windows(2).all(|w| w[0] <= w[1]), "{prefix}via_clones not sorted");
+    Ok(())
+}
+
+fn validate_node_pieces(pieces: &[crate::crossings::Piece], n_nodes: usize, label: &str) -> Result<()> {
+    ensure!(pieces.iter().all(|p| (p.owner as usize) < n_nodes), "{label} node out of range");
+    ensure!(pieces.windows(2).all(|w| w[0].key <= w[1].key), "{label} not sorted by key");
+    Ok(())
+}
+
+fn validate_edge_pieces(pieces: &[crate::crossings::Piece], n_edges: usize, edge_geom: &[u32], label: &str) -> Result<()> {
+    ensure!(
+        pieces.iter().all(|p| {
+            let e = p.owner as usize;
+            e < n_edges
+                && (p.segment as usize)
+                    .checked_add(1)
+                    .is_some_and(|next| next < (edge_geom[e + 1] - edge_geom[e]) as usize)
+        }),
+        "{label} edge/segment out of range"
+    );
+    ensure!(pieces.windows(2).all(|w| w[0].key <= w[1].key), "{label} not sorted by key");
     Ok(())
 }
 

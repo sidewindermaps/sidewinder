@@ -12,7 +12,7 @@
 //! curve, so the builder works through a tile's streets together and the
 //! cache stays small.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 pub use sidewinder_core::kinds::Climb;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -217,10 +217,13 @@ impl Dem {
             let f = std::io::BufReader::new(std::fs::File::open(path)?);
             let mut dec = tiff::decoder::Decoder::new(f)?;
             let (w, h) = dec.dimensions()?;
+            anyhow::ensure!(w > 0 && h > 0, "DEM tile has zero dimension ({w}x{h})");
+            let expected = (w as usize).checked_mul(h as usize).context("DEM tile dimensions overflow")?;
             let data = match dec.read_image()? {
                 tiff::decoder::DecodingResult::F32(v) => v,
                 _ => anyhow::bail!("expected 32-bit float elevations"),
             };
+            anyhow::ensure!(data.len() == expected, "DEM tile length {} != expected {expected} ({w}x{h})", data.len());
             Ok(Tile {
                 width: w as usize,
                 height: h as usize,
@@ -523,6 +526,50 @@ mod tests {
         assert!(dem.cache.lock().unwrap().len() <= 2, "the oldest tile goes");
         assert_eq!(dem.elevation(-90.5, 38.5), Some(100.0), "and is read again when it's wanted");
         assert_eq!(dem.elevation(-80.5, 38.5), None, "no tile there");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_zero_dim_and_mismatched_length_tiffs_return_none_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-dem-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Zero-dimension TIFF: patch IFD ImageWidth tag (256) to 0.
+        let base_path = dir.join(format!("{}.tif", tile_name(38, -91)));
+        {
+            let f = std::fs::File::create(&base_path).unwrap();
+            tiff::encoder::TiffEncoder::new(f)
+                .unwrap()
+                .write_image::<tiff::encoder::colortype::Gray32Float>(1, 4, &[10.0; 4])
+                .unwrap();
+        }
+        let mut zero_dim = std::fs::read(&base_path).unwrap();
+        let ifd_off = u32::from_le_bytes(zero_dim[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(zero_dim[ifd_off..ifd_off + 2].try_into().unwrap()) as usize;
+        for i in 0..count {
+            let entry = ifd_off + 2 + i * 12;
+            let tag = u16::from_le_bytes(zero_dim[entry..entry + 2].try_into().unwrap());
+            if tag == 256 {
+                zero_dim[entry + 8..entry + 12].copy_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        std::fs::write(&base_path, &zero_dim).unwrap();
+        let dem_zero = Dem::load_dir(&dir).unwrap();
+        assert_eq!(dem_zero.elevation(-90.5, 38.5), None);
+
+        // 2) Mismatched decoded length vs (width * height): a 3-channel
+        // RGB32Float 4x4 TIFF decodes as DecodingResult::F32 with 48 floats != 16.
+        {
+            let f = std::fs::File::create(&base_path).unwrap();
+            tiff::encoder::TiffEncoder::new(f)
+                .unwrap()
+                .write_image::<tiff::encoder::colortype::RGB32Float>(4, 4, &[10.0; 48])
+                .unwrap();
+        }
+        let dem_mismatch = Dem::load_dir(&dir).unwrap();
+        assert_eq!(dem_mismatch.elevation(-90.5, 38.5), None);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

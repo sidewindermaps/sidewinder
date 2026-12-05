@@ -150,6 +150,9 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
         for zy in zx as usize + 1..end {
             let y = h.up_head[zy];
             k += up[k..].partition_point(|&t| t < y);
+            if k >= up.len() || up[k] != y {
+                continue;
+            }
             let [z_to_y, y_to_z] = load(zy);
             let a = &mut into[k];
             a[0] = a[0].min(x_to_z + z_to_y);
