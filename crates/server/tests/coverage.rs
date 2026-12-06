@@ -112,8 +112,8 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     eprintln!("fixture transit load with two-audience tables: {load_ms:.2} ms");
 
-    // M8 invariant: internal computed rows match tt.coverage written at build time,
-    // and internal validUntil matches meta.validUntil.
+    // Two-audience coverage invariant: internal computed rows match tt.coverage
+    // written at build time, and internal validUntil matches meta.validUntil.
     assert_eq!(tr.coverage_rows_for(Access::Internal), tr.tt.coverage);
     assert_eq!(tr.valid_until_for(Access::Internal), Some("2026-11-10"));
     assert_eq!(tr.valid_until_for(Access::Public), Some("2026-12-20"));
@@ -124,7 +124,7 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     let app = Arc::new(App::of(map).with_transit().with_clients(t.store()).unwrap());
     let r = router(app);
 
-    // M8: GET /v1/transit/sources returns audience-filtered validUntil.
+    // GET /v1/transit/sources returns audience-filtered validUntil.
     let (s, _, _, int_src) = call(&r, get("/v1/transit/sources", Some("int-key"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(int_src["regions"][0]["validUntil"], "2026-11-10");
@@ -136,7 +136,8 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     assert_eq!(pub_src["regions"][0]["feeds"].as_array().unwrap().len(), 1);
     assert_eq!(pub_src["regions"][0]["feeds"][0]["id"], "synthetic-metro");
 
-    // M9 Point in public cell (-90.25, 38.60): both audiences see transit, each with its own validUntil.
+    // Point coverage in public cell (-90.25, 38.60): both audiences see transit,
+    // each with its own validUntil.
     let (s, headers, _, int_pub_cell) = call(&r, get("/v1/coverage?at=-90.25,38.60", Some("int-key"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=300");
@@ -157,8 +158,8 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     assert_eq!(pub_pub_cell["transit"]["available"], true);
     assert_eq!(pub_pub_cell["transit"]["validUntil"], "2026-12-20");
 
-    // M9 Point in held-only cell (-90.05, 38.60): internal sees transit, public gets
-    // {"available": false} — byte-for-byte identical to an unserved cell!
+    // Point coverage in held-only cell (-90.05, 38.60): internal sees transit,
+    // public gets {"available": false} — byte-for-byte identical to an unserved cell.
     let (s, _, _, int_held) = call(&r, get("/v1/coverage?at=-90.05,38.60", Some("int-key"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(int_held["transit"]["available"], true);
@@ -174,7 +175,7 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     );
     assert_eq!(pub_held["transit"], json!({"available": false}));
 
-    // M9 World view without rows vs with ?rows=1 for both audiences.
+    // World coverage view without rows vs with ?rows=1 for both audiences.
     let (s, headers, _, int_world) = call(&r, get("/v1/coverage", Some("int-key"))).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=300");

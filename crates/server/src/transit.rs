@@ -168,9 +168,16 @@ impl Transit {
         let internal = build_audience_view(feeds, false, &audience_cov.internal);
         let public = build_audience_view(feeds, true, &audience_cov.public);
         let coverage = Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, tt.coverage);
+        let region = tt.meta["region"].as_str().unwrap_or("-");
+        if audience_cov.internal.as_slice() != tt.coverage {
+            eprintln!(
+                "WARNING: transit coverage {region}: recomputed internal rows ({}) differ from stored tt.coverage ({})",
+                audience_cov.internal.len(),
+                tt.coverage.len()
+            );
+        }
         eprintln!(
-            "transit coverage {}: {} internal / {} public rows in {:.2} ms",
-            tt.meta["region"].as_str().unwrap_or("-"),
+            "transit coverage {region}: {} internal / {} public rows in {:.2} ms",
             audience_cov.internal.len(),
             audience_cov.public.len(),
             cov_started.elapsed().as_secs_f64() * 1000.0
@@ -192,11 +199,15 @@ impl Transit {
     #[cfg(test)]
     fn test_stub(tt: Timetable<'static>, grid: HashMap<(i32, i32), Vec<u32>>) -> Transit {
         let feeds = tt.meta["feeds"].as_array().map_or(&[][..], Vec::as_slice);
-        let internal = build_audience_view(feeds, false, tt.coverage);
-        let public = build_audience_view(feeds, true, tt.coverage);
+        let public_feeds: Vec<bool> = feeds.iter().map(public_feed).collect();
+        let audience_cov = tt.coverage_by_audience(sidewinder_transit::tt::COVERAGE_FROM_DAY, |feed| {
+            public_feeds.get(feed as usize).copied().unwrap_or(false)
+        });
+        let internal = build_audience_view(feeds, false, &audience_cov.internal);
+        let public = build_audience_view(feeds, true, &audience_cov.public);
         Transit {
+            public_routes: audience_cov.public_routes,
             tt,
-            public_routes: vec![],
             rules: vec![],
             zones: vec![],
             grid,

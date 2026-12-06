@@ -1159,7 +1159,7 @@ mod v4_tests {
     #[test]
     fn audience_coverage_matches_build_rules_and_excludes_held_only_cells() {
         // Stop 0 (public-only, in window), Stop 1 (shared public + held, in window),
-        // Stop 2 (held-only, in window), Stop 3 (public, outside 7-day window day 10).
+        // Stop 2 (held-only, in window), Stop 3 (public, day 8 — outside 7-day window 1..8).
         let t = Tables {
             meta: serde_json::json!({
                 "format": FORMAT,
@@ -1198,7 +1198,7 @@ mod v4_tests {
             ],
             lines: vec![LineRec { feed: 0, ..Default::default() }, LineRec { feed: 1, ..Default::default() }],
             routes: vec![
-                // Route 0: public, days 1..8 (day 1 bit = 1 << 1), serves stops 0 and 1.
+                // Route 0: public, runs on day 1 (first day of 7-day window 1..8), serves stops 0 and 1.
                 RouteRec {
                     stops_at: 0,
                     n_stops: 2,
@@ -1207,7 +1207,7 @@ mod v4_tests {
                     shape: NONE,
                     ..Default::default()
                 },
-                // Route 1: held, days 1..8 (day 7 bit = 1 << 7), serves stops 1 and 2.
+                // Route 1: held, runs on day 7 (last day of 7-day window 1..8), serves stops 1 and 2.
                 RouteRec {
                     stops_at: 2,
                     n_stops: 2,
@@ -1216,7 +1216,7 @@ mod v4_tests {
                     shape: NONE,
                     ..Default::default()
                 },
-                // Route 2: public, day 8 (just outside 7-day window 1..8), serves stop 3.
+                // Route 2: public, runs on day 8 (just outside 7-day window 1..8), serves stop 3.
                 RouteRec {
                     stops_at: 4,
                     n_stops: 1,

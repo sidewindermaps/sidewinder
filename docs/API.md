@@ -1535,7 +1535,7 @@ Lists each loaded region's transit timetable build window and feed credits/licen
 }
 ```
 
-- **Restricted feeds:** feeds marked `clients: "internal"` in a multi-feed ledger are excluded from trips, station boards, sources, coverage, and credits for non-internal keys. `validUntil` is computed over only the feeds visible to the caller's key (`null` when no visible feed sets `validTo`).
+- **Restricted feeds:** feeds marked `clients: "internal"` in a multi-feed ledger are excluded from trips, station boards, `/v1/transit/sources`, `/v1/coverage`, and credits for non-internal keys; `validUntil` on `/v1/transit/sources` and `/v1/coverage` is computed over only the feeds visible to the caller's key (`null` when no visible feed sets `validTo`), while `/v1/health` remains unfiltered.
 - **Coverage:** `/v1/coverage` returns audience-filtered routing and transit availability per point or region (including `?rows=1` for transit cells). Each map's entry in `/v1/health` also carries `transit` (`feeds`, `validUntil`, and `coverage`, with `rows` included when `?coverage=1` is passed).
 - **Last departure:** see [POST /v1/transit/last-departure](#post-v1transitlast-departure) below.
 
