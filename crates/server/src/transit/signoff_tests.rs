@@ -66,8 +66,7 @@ fn share_ends_choose_walk_on_ties_and_keep_labels_in_both_directions() {
     let mut credits = vec![];
     public.finish(&[], &mut credits, &mut engine, 0.0);
     assert!(!engine.to_string().contains("held"));
-    assert!(!credits.iter().any(|c| c["source"].as_str().unwrap().starts_with("share:")));
-    assert!(!credits.iter().any(|c| c["source"] == "copernicus-dem"));
+    assert!(credits.is_empty(), "empty options must not claim credits: {credits:?}");
 }
 #[test]
 fn notices_are_optional_and_dates_reach_sources() {

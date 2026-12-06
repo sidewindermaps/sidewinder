@@ -119,16 +119,7 @@ impl App {
         if shared.is_err() {
             control.request_result().map_err(stopped)?;
         }
-        let fallback_credits = if shared.is_err() && plain.is_ok() {
-            point(&body.from)
-                .ok()
-                .zip(point(&body.to).ok())
-                .and_then(|(a, b)| self.transit_map(a, b).ok())
-                .map(|m| crate::elevation_attribution(&[m]))
-        } else {
-            None
-        };
-        merge_share_answers(body, shared, plain, fallback_credits.as_ref(), started)
+        merge_share_answers(body, shared, plain, started)
     }
 
     pub(super) fn transit_with_share_impl<const PUBLIC: bool>(
@@ -482,7 +473,10 @@ impl App {
                 }
             }
         }
-        let mut attribution = attribution(tt, &feeds_used);
+        // Base OSM (and Copernicus DEM when the map carries elevation) credits
+        // come first, followed by the feeds of the options returned, each once.
+        let mut credits = crate::elevation_attribution(&[map]).as_array().cloned().unwrap_or_default();
+        crate::journey::transit_share::merge_attribution(&mut credits, &attribution(tt, &feeds_used));
         let mut engine = self.meta(started, Some(settled), &[map]);
         engine["transit"] = json!({
             "builtAt": tt.meta["builtAt"],
@@ -495,9 +489,9 @@ impl App {
             "legsMs": (legs_started.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
         });
         if let Some(shared) = shared {
-            shared.finish(&options, &mut attribution, &mut engine, share_ms);
+            shared.finish(&options, &mut credits, &mut engine, share_ms);
         }
-        Ok(json!({"options": options, "attribution": attribution, "meta": engine}))
+        Ok(json!({"options": options, "attribution": credits, "meta": engine}))
     }
 }
 
@@ -558,21 +552,25 @@ pub(super) fn merge_share_answers(
     body: &TransitBody,
     shared: Result<Value, Problem>,
     plain: Result<Value, Problem>,
-    fallback_credits: Option<&Value>,
     started: Instant,
 ) -> Result<Value, Problem> {
     match (shared, plain) {
         (Ok(mut answer), Ok(plain)) => {
-            let fallback = plain["options"][0].clone();
             let options = answer["options"].as_array_mut().unwrap();
-            if body.options.unwrap_or(3) >= 2 && !options.contains(&fallback) {
+            let added_fallback = if let Some(fallback) = plain["options"].as_array().and_then(|a| a.first()).cloned()
+                && body.options.unwrap_or(3) >= 2
+                && !options.contains(&fallback)
+            {
                 if options.len() >= body.options.unwrap_or(3) {
                     options.pop();
                 }
                 options.push(fallback);
-            }
+                true
+            } else {
+                false
+            };
             sort_journey_options(options, body);
-            if let (Some(credits), Some(extra)) = (answer["attribution"].as_array_mut(), plain["attribution"].as_array()) {
+            if added_fallback && let (Some(credits), Some(extra)) = (answer["attribution"].as_array_mut(), plain["attribution"].as_array()) {
                 crate::journey::transit_share::merge_attribution(credits, extra);
             }
             // A replaced share option may have been the only user of a system.
@@ -591,11 +589,8 @@ pub(super) fn merge_share_answers(
             Ok(answer)
         }
         (Err(_), Ok(mut plain)) => {
-            // Walk+transit fallback still routes walk access/egress legs on the map
-            // and must carry OSM (plus Copernicus DEM when present) attribution.
-            if let (Some(credits), Some(extra)) = (plain["attribution"].as_array_mut(), fallback_credits.and_then(Value::as_array)) {
-                crate::journey::transit_share::merge_attribution(credits, extra);
-            }
+            // Plain transit answers already carry base OSM (plus Copernicus DEM
+            // when the map has elevation) and ridden-feed credits.
             plain["meta"]["ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
             Ok(plain)
         }
@@ -797,7 +792,7 @@ mod share_merge_tests {
                     "options":n,"arriveBy":if arriving {Some("2026-11-14T18:00:00Z")} else {None}}))
                 .unwrap();
                 let shared = if n == 1 { vec![early.clone()] } else { vec![early.clone(), late.clone()] };
-                let got = merge_share_answers(&body, Ok(answer(shared)), Ok(answer(vec![fallback.clone()])), None, Instant::now()).unwrap();
+                let got = merge_share_answers(&body, Ok(answer(shared)), Ok(answer(vec![fallback.clone()])), Instant::now()).unwrap();
                 let expected = if n == 1 {
                     vec![early.clone()]
                 } else if arriving {
@@ -818,8 +813,37 @@ mod share_merge_tests {
             stopped(sidewinder_core::search::SearchStopped::Exhausted),
             stopped(sidewinder_core::search::SearchStopped::Cancelled),
         ] {
-            let got = merge_share_answers(&body, Ok(shared.clone()), Err(error), None, Instant::now()).unwrap();
+            let got = merge_share_answers(&body, Ok(shared.clone()), Err(error), Instant::now()).unwrap();
             assert_eq!(got["options"], shared["options"]);
         }
+    }
+    #[test]
+    fn fallback_merge_deduplicates_base_and_feed_credits() {
+        sidewinder_core::credit::prepare();
+        let ele = sidewinder_core::credit::ELEVATION.as_array().unwrap();
+        let osm = ele[0].clone();
+        let dem = ele[1].clone();
+        let feed_a = json!({"source": "transit:a", "feed": "a", "credit": "Feed A", "licence": "CC0-1.0"});
+        let feed_b = json!({"source": "transit:b", "feed": "b", "credit": "Feed B", "licence": "CC0-1.0"});
+        let share = json!({"source": "share:city", "credit": "City Bike", "licence": "CC0-1.0"});
+        let shared_opt = json!({
+            "leaveAt": "2026-11-14T10:00:00-06:00",
+            "arriveAt": "2026-11-14T11:30:00-06:00",
+            "legs": [{"kind": "bike", "vehicle": {"system": "city"}}]
+        });
+        let plain_opt = option("2026-11-14T10:05:00-06:00", "2026-11-14T11:45:00-06:00");
+        let body: TransitBody = crate::street::read(json!({"from":[0,0],"to":[1,1],"options":3})).unwrap();
+        let shared_ans = json!({
+            "options": [shared_opt],
+            "attribution": [osm.clone(), dem.clone(), feed_a.clone(), share.clone()],
+            "meta": {}
+        });
+        let plain_ans = json!({
+            "options": [plain_opt],
+            "attribution": [osm.clone(), dem.clone(), feed_a.clone(), feed_b.clone()],
+            "meta": {}
+        });
+        let got = merge_share_answers(&body, Ok(shared_ans), Ok(plain_ans), Instant::now()).unwrap();
+        assert_eq!(got["attribution"], json!([osm, dem, feed_a, share, feed_b]));
     }
 }

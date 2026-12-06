@@ -55,16 +55,18 @@ impl TransitShareEnds {
             .collect();
         for c in &self.credits {
             if used.contains(c["source"].as_str().unwrap().strip_prefix("share:").unwrap()) {
-                credits.push(c.clone());
+                merge_attribution(credits, std::slice::from_ref(c));
             }
         }
-        let base = if self.has_elevation {
-            &*sidewinder_core::credit::ELEVATION
-        } else {
-            &*sidewinder_core::credit::MAP
-        };
-        if let Some(extra) = base.as_array() {
-            merge_attribution(credits, extra);
+        if !options.is_empty() {
+            let base = if self.has_elevation {
+                &*sidewinder_core::credit::ELEVATION
+            } else {
+                &*sidewinder_core::credit::MAP
+            };
+            if let Some(extra) = base.as_array() {
+                merge_attribution(credits, extra);
+            }
         }
         engine["share"] = json!({"systems":self.systems,"pickups":self.pickups,"dropoffs":self.dropoffs,"treesMs":ms,"legsMs":engine["transit"]["legsMs"]});
     }

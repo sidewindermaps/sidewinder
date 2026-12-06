@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sidewinder Routing & Transit API
-  version: 3.0.0
+  version: 3.0.1
   description: |
     HTTP API (`/v1`) served by `sidewinder serve` for bike, walk, public transit,
     bike-share, and car routing on OpenStreetMap.
@@ -542,7 +542,10 @@ paths:
                         color: { type: ["string", "null"] }
                         textColor: { type: ["string", "null"] }
                         departures: { type: array, items: { type: string, format: date-time } }
-                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  attribution:
+                    type: array
+                    description: Feed credits for the lines shown (timetable feeds only; empty when no departures are returned).
+                    items: { $ref: "#/components/schemas/Attribution" }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
           $ref: "#/components/responses/BadRequest"
@@ -639,7 +642,10 @@ paths:
                   arrival: { type: string, format: date-time }
                   reason: { type: string }
                   searched: { type: object }
-                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  attribution:
+                    type: array
+                    description: Timetable feed credits for the feeds assessed (empty when no accessible served stops exist).
+                    items: { $ref: "#/components/schemas/Attribution" }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
           $ref: "#/components/responses/BadRequest"
@@ -686,7 +692,10 @@ paths:
                     properties:
                       walk: { $ref: "#/components/schemas/ProfileEcho" }
                       bike: { $ref: "#/components/schemas/ProfileEcho" }
-                  attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+                  attribution:
+                    type: array
+                    description: Base OpenStreetMap credit (plus Copernicus DEM when the map carries elevation), ridden transit feed credits, and used bike-share system credits.
+                    items: { $ref: "#/components/schemas/Attribution" }
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
           $ref: "#/components/responses/BadRequest"
@@ -1249,7 +1258,7 @@ components:
       required: [engine, version]
       properties:
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.0.0" }
+        version: { type: string, example: "3.0.1" }
         ms: { type: number }
         work: { type: integer }
         detourCapSkipped: { type: boolean }
@@ -1305,7 +1314,10 @@ components:
       properties:
         options: { type: array, items: { $ref: "#/components/schemas/TransitOption" } }
         profile: { $ref: "#/components/schemas/ProfileEcho" }
-        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        attribution:
+          type: array
+          description: Base OpenStreetMap credit (plus Copernicus DEM when the map carries elevation), followed by one entry per transit feed ridden in the returned options.
+          items: { $ref: "#/components/schemas/Attribution" }
         meta: { $ref: "#/components/schemas/Meta" }
 
     HealthResponse:
@@ -1314,7 +1326,7 @@ components:
       properties:
         ok: { type: boolean }
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.0.0" }
+        version: { type: string, example: "3.0.1" }
         modes: { type: object }
         maps:
           type: array

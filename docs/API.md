@@ -2,7 +2,7 @@
 
 Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and car routing. Every routing endpoint shares the same street-choice fields (**`mode`**, **`profile`**, **`preferences`**, **`modifiers`**) and response envelope (`meta`, `attribution`, `profile`, and GeoJSON `geometry`). A machine-readable OpenAPI 3.1 schema lives in [openapi.yaml](openapi.yaml), and release history is in [CHANGELOG.md](../CHANGELOG.md).
 
-**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health` and every response's `meta.version` is the engine version (`3.0.0`); it bumps whenever a change alters routing answers on the same map, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
+**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health` and every response's `meta.version` is the engine version (`3.0.1`); it bumps whenever a change alters routing answers on the same map, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
 
 ## The basics
 
@@ -176,7 +176,7 @@ A modifier for the other mode is refused when `true` (`stepFree` by bike, `newRi
 Every successful answer has, beside its own fields:
 
 - **`meta`**: `engine` (`"sidewinder"`), `version`, `ms` (left out where the answer is served from bytes kept ready: places tiles and tags), `work` (directions settled, every search's, where a search ran), `maps` (the road maps the answer used, each once, in the order first used: `{region, builtAt, osmAsOf}`), and on places answers, routes and loops with `passPlaces`, and route-shaped answers with `landmark` cues, `places` (the places snapshots consulted, always a list of `{region, builtAt}`; empty when none covers the trip), with `placesError` where a landmark's places couldn't be read ([Cues](#cues-which-opening-and-whats-at-the-corner)). Transit and journeys add `transit` and `share`, diagnostic blocks. These are for logs and checks; cache by health's `version` and `maps[].builtAt` (below).
-- **`attribution`**: the credits for what the answer carries, each once. Map answers carry OSM's, and route-shaped answers (route, loop, sketch) Copernicus DEM's too, for heights:
+- **`attribution`**: the credits for what the answer carries, each once. Map answers carry OSM's, and endpoints that route with elevation (`route`, `loop`, `sketch`, `transit`, `journey`) Copernicus DEM's too, when the map carries elevation:
 
 ```json
 "attribution": [
@@ -193,10 +193,11 @@ Every successful answer has, beside its own fields:
 
   | Answers | `attribution` |
   |---|---|
-  | `route`, `loop`, `sketch` | OSM, Copernicus DEM; a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
+  | `route`, `loop`, `sketch` | OSM, Copernicus DEM (when the map has elevation); a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
   | `snap`, `annotate`, `detours`, `matrix`, `isochrone` | OSM |
-  | `/v1/journey` | OSM, Copernicus DEM, and the share systems of the returned options |
-  | `/v1/transit`, `last-departure`, `/v1/transit/board` | The feeds of the options returned (of the lines shown, on a board). A transit trip with share bikes adds OSM, Copernicus DEM and the systems ridden. |
+  | `POST /v1/transit` | OSM, Copernicus DEM (when the map has elevation), and the feeds of the options returned |
+  | `POST /v1/journey` | OSM, Copernicus DEM (when the map has elevation), the feeds of any transit rides, and the share systems of the returned options |
+  | `POST /v1/transit/last-departure`, `GET /v1/transit/board` | The feeds behind the assessment (or the lines shown, on a board) |
   | `health`, `/v1/transit/sources`, `profiles/prepare` | None: they describe, they don't deliver map data |
 
   Copernicus's `notice` carries the licence attribution text for GLO-30 and GLO-90: include it wherever you display heights, climbs, or grades. Maps built without elevation omit the `copernicus-dem` entry.
@@ -501,7 +502,7 @@ route in place, without proving that it meets the detour cap.
   "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
   "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
   "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1032,7 +1033,7 @@ that answer's `infra` and `crossings` on the same map.
   "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
   "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
   "unmatched": [[88, 97]],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1274,7 +1275,7 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 {
   "distance": 6982, "duration": 1519,
   "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1300,7 +1301,7 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 ```json
 {
   "results": [{"duration": 412, "distance": 1580}, null],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
 }
 ```
 
@@ -1337,7 +1338,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
     {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
   ],
   "complete": true,
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1458,11 +1459,16 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
     }
   ],
   "profile": { ... },
-  "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
+  "attribution": [
+    {"source": "osm", "credit": "© OpenStreetMap contributors", "licence": "ODbL-1.0", "url": "https://www.openstreetmap.org/copyright", "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/"},
+    {"source": "copernicus-dem", "credit": "Elevation: Copernicus DEM", "licence": "Copernicus-DEM", "url": "...", "notice": "..."},
+    {"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}
+  ],
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
 }
 ```
 
+- **Attribution:** `attribution` lists the base OpenStreetMap credit (and Copernicus DEM when the map carries elevation), followed by one entry per transit feed ridden in the returned `options` (identified by `feed` and `source: "transit:<feed>"`).
 - **Bikes:** a ride leg's `bikes` is `"yes"`, `"no"`, or `"unknown"`. When `mode: "bike"` is sent, only trips whose bike rule permits carrying a bike are boarded.
 - **Errors:** `422 off_map` when endpoints fall outside loaded maps, `422 not_near` when an endpoint cannot snap to a street, `422 no_transit` when no timetable covers the area/date or no scheduled trip connects the endpoints.
 
@@ -1495,7 +1501,7 @@ Returns the upcoming departures for lines serving stops near a point. Metered an
     }
   ],
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 1.4, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 1.4, "maps": []}
 }
 ```
 
@@ -1525,7 +1531,7 @@ Lists each loaded region's transit timetable build window and feed credits/licen
       ]
     }
   ],
-  "meta": {"engine": "sidewinder", "version": "3.0.0", "ms": 0.2, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 0.2, "maps": []}
 }
 ```
 
@@ -1641,7 +1647,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.0.0",
+  "ok": true, "engine": "sidewinder", "version": "3.0.1",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],

@@ -4,6 +4,15 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same map, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.0.1]
+
+**Base OpenStreetMap and Copernicus DEM attribution on `POST /v1/transit`.**
+
+- `POST /v1/transit` answers now include the base OpenStreetMap credit (`source: "osm"`) — and the Copernicus DEM credit (`source: "copernicus-dem"`) when the map was built with elevation — before the ridden timetable feed credits (`source: "transit:<feed>"`), matching `/v1/route`, `/v1/loop`, `/v1/sketch`, and `/v1/journey`.
+- `POST /v1/journey` transit+share responses deduplicate base map and feed credits cleanly when appending a plain transit fallback option.
+- Timetable-only endpoints (`GET /v1/transit/board`, `POST /v1/transit/last-departure`) continue to credit only timetable feeds (and return `[]` when empty), and `422 no_transit` responses remain unchanged.
+- Routes, options, times, and legs are unchanged from `3.0.0`. No map or timetable rebuild required.
+
 ## [3.0.0]
 
 **Clean v4 binary format (`.swmap`), self-hosting CLI tools, and API/security hardening.**

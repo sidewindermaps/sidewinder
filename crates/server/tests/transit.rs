@@ -116,9 +116,14 @@ async fn a_trip_in_the_clients_shape_with_its_ways_routed() {
         assert!(first.get("straight").is_none(), "{first}");
         assert!(first["steps"].as_array().is_some_and(|s| !s.is_empty()));
     }
-    assert!(v["attribution"].as_array().is_some_and(|a| !a.is_empty()));
-    // One credit shape (1.1.1): a feed's source is transit:<feed>, and only
-    // the feeds of the options returned are credited.
+    sidewinder_core::credit::prepare();
+    let osm = sidewinder_core::credit::MAP.as_array().unwrap()[0].clone();
+    let credits = v["attribution"].as_array().unwrap();
+    assert!(!credits.is_empty());
+    // One credit shape: base OSM credit first (no Copernicus DEM on an
+    // elevation-free graph), then only the feeds of the options returned.
+    assert_eq!(credits[0], osm, "{credits:?}");
+    assert!(!credits.iter().any(|c| c["source"] == "copernicus-dem"), "{credits:?}");
     let rode: std::collections::BTreeSet<String> = v["options"]
         .as_array()
         .unwrap()
@@ -126,10 +131,14 @@ async fn a_trip_in_the_clients_shape_with_its_ways_routed() {
         .flat_map(|o| o["legs"].as_array().unwrap())
         .filter_map(|l| l["trip"].as_str().and_then(|t| t.split(':').next()).map(str::to_string))
         .collect();
-    for c in v["attribution"].as_array().unwrap() {
-        assert_eq!(c["source"], format!("transit:{}", c["feed"].as_str().unwrap()), "{c}");
-        assert!(rode.contains(c["feed"].as_str().unwrap()), "{c} {rode:?}");
+    let mut credited_feeds = std::collections::BTreeSet::new();
+    for c in &credits[1..] {
+        let feed = c["feed"].as_str().unwrap();
+        assert_eq!(c["source"], format!("transit:{feed}"), "{c}");
+        assert!(rode.contains(feed), "{c} {rode:?}");
+        assert!(credited_feeds.insert(feed.to_string()), "duplicate feed credit: {c}");
     }
+    assert_eq!(credited_feeds, rode);
     assert!(v["options"].as_array().unwrap().iter().all(|o| o.get("_feeds").is_none()));
     assert!(v["meta"]["transit"]["builtAt"].is_string());
     // Leaving at: none another beats.
@@ -147,6 +156,7 @@ async fn arriving_by_and_by_bike() {
     t["arriveBy"] = json!("2026-11-02T09:00:00-06:00");
     let (status, v) = call(app(true), post("/v1/transit", t.clone())).await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["attribution"][0]["source"], "osm", "{v}");
     for o in v["options"].as_array().unwrap() {
         assert!(o["arriveAt"].as_str().unwrap() <= "2026-11-02T09:00-06:00");
     }
@@ -157,6 +167,7 @@ async fn arriving_by_and_by_bike() {
     t["take"] = json!(["train"]);
     let (status, v) = call(app(true), post("/v1/transit", t)).await;
     if status == StatusCode::OK {
+        assert_eq!(v["attribution"][0]["source"], "osm", "{v}");
         for o in v["options"].as_array().unwrap() {
             for l in o["legs"].as_array().unwrap() {
                 assert_ne!(l["bikes"], "no", "{l}");
@@ -460,7 +471,10 @@ async fn check_feed_holdback(held: Vec<&str>, policy: MetaPolicy) {
                     }
                 }
             }
-            for credit in answer["attribution"].as_array().unwrap() {
+            let answer_credits = answer["attribution"].as_array().unwrap();
+            assert_eq!(answer_credits[0]["source"], "osm", "{answer_credits:?}");
+            assert!(!answer_credits.iter().any(|c| c["source"] == "copernicus-dem"), "{answer_credits:?}");
+            for credit in &answer_credits[1..] {
                 assert!(!public || !held.contains(&credit["feed"].as_str().unwrap()), "{credit}");
             }
             let summary = answer["meta"]["transit"]["feeds"].as_array().unwrap();
@@ -564,6 +578,9 @@ async fn journey_without_share_coverage_returns_plain_transit() {
         }
         let (status, plain) = call(app.clone(), post("/v1/transit", body.clone())).await;
         assert_eq!(status, StatusCode::OK);
+        let plain_credits = plain["attribution"].as_array().unwrap();
+        assert_eq!(plain_credits[0], osm, "{plain_credits:?}");
+        assert_eq!(plain_credits.iter().filter(|c| c["source"] == "osm").count(), 1, "{plain_credits:?}");
         body["modes"] = json!(["transit", "share"]);
         // A journey names one profile per mode.
         let obj = body.as_object_mut().unwrap();
@@ -573,29 +590,39 @@ async fn journey_without_share_coverage_returns_plain_transit() {
         let (status, journey) = call(app.clone(), post("/v1/journey", body.clone())).await;
         assert_eq!(status, StatusCode::OK, "{journey}");
         assert_eq!(journey["options"], plain["options"]);
-        let mut expected = plain["attribution"].as_array().unwrap().clone();
-        expected.push(osm.clone());
-        assert_eq!(journey["attribution"], Value::Array(expected));
+        assert_eq!(journey["attribution"], plain["attribution"]);
         body["bikeSpeed"] = json!(-1);
         let (status, _) = call(app.clone(), post("/v1/journey", body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
 
+fn dem_graph() -> &'static Graph {
+    static G: OnceLock<&'static Graph> = OnceLock::new();
+    G.get_or_init(|| {
+        let dem_meta = {
+            let mut m = graph().meta();
+            m["elevation"] = json!("Copernicus GLO-30");
+            Box::leak(serde_json::to_vec(&m).unwrap().into_boxed_slice())
+        };
+        Box::leak(Box::new(Graph {
+            meta: dem_meta,
+            ..graph().clone()
+        }))
+    })
+}
+
 #[tokio::test]
 async fn journey_fallback_carries_dem_attribution_when_map_has_elevation() {
     sidewinder_core::credit::prepare();
-    let dem_meta = {
-        let mut m = graph().meta();
-        m["elevation"] = json!("Copernicus GLO-30");
-        Box::leak(serde_json::to_vec(&m).unwrap().into_boxed_slice())
-    };
-    let dem_graph: &'static Graph = Box::leak(Box::new(Graph {
-        meta: dem_meta,
-        ..graph().clone()
-    }));
-    let dem_app = Arc::new(App::of(Map::new(dem_graph).with_transit(Transit::load(&timetable(), dem_graph).unwrap())).with_transit());
-    let mut body = trip();
+    let expected_base = sidewinder_core::credit::ELEVATION.as_array().unwrap();
+    let dem_app = Arc::new(App::of(Map::new(dem_graph()).with_transit(Transit::load(&timetable(), dem_graph()).unwrap())).with_transit());
+    let plain_body = trip();
+    let (status, plain) = call(dem_app.clone(), post("/v1/transit", plain_body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let plain_credits = plain["attribution"].as_array().unwrap();
+    assert_eq!(&plain_credits[..2], expected_base.as_slice(), "{plain_credits:?}");
+    let mut body = plain_body;
     body["modes"] = json!(["transit", "share"]);
     let obj = body.as_object_mut().unwrap();
     obj.remove("mode");
@@ -603,12 +630,131 @@ async fn journey_fallback_carries_dem_attribution_when_map_has_elevation() {
     body["walk"] = json!({"profile": "chill"});
     let (status, journey) = call(dem_app, post("/v1/journey", body)).await;
     assert_eq!(status, StatusCode::OK, "{journey}");
+    assert_eq!(journey["attribution"], plain["attribution"]);
     let sources: Vec<&str> = journey["attribution"].as_array().unwrap().iter().filter_map(|c| c["source"].as_str()).collect();
     assert!(sources.iter().any(|s| s.starts_with("transit:")), "{sources:?}");
     assert!(sources.contains(&"osm"), "{sources:?}");
     assert!(sources.contains(&"copernicus-dem"), "{sources:?}");
     let unique: std::collections::HashSet<&str> = sources.iter().copied().collect();
     assert_eq!(unique.len(), sources.len(), "duplicate attribution entries: {sources:?}");
+}
+
+#[tokio::test]
+async fn timetable_only_endpoints_and_empty_answers_never_credit_osm_or_dem() {
+    let dem_app = Arc::new(App::of(Map::new(dem_graph()).with_transit(Transit::load(&timetable(), dem_graph()).unwrap())).with_transit());
+    // Station board with departures: feed credits only, even on a DEM graph.
+    let req = Request::get("/v1/transit/board?at=-90.2436,38.5960&time=2026-11-02T07:00:00-06:00")
+        .body(Body::empty())
+        .unwrap();
+    let (status, board) = call(dem_app.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let board_credits = board["attribution"].as_array().unwrap();
+    assert!(!board_credits.is_empty());
+    assert!(
+        board_credits
+            .iter()
+            .all(|c| c["source"].as_str().is_some_and(|s| s.starts_with("transit:")) && c["feed"].is_string()),
+        "{board_credits:?}"
+    );
+    // Station board with no departures: empty attribution, never OSM/DEM.
+    let req = Request::get("/v1/transit/board?at=-90.2436,38.5960&time=2027-06-01T07:00:00-05:00")
+        .body(Body::empty())
+        .unwrap();
+    let (status, empty_board) = call(dem_app.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "{empty_board}");
+    assert_eq!(empty_board["lines"], json!([]));
+    assert_eq!(empty_board["attribution"], json!([]));
+    // Last departure: timetable assessment only, never OSM/DEM.
+    let (status, last) = call(
+        dem_app.clone(),
+        post(
+            "/v1/transit/last-departure",
+            json!({"from":[-90.2436,38.5905],"to":[-90.2440,38.6175],"serviceDay":"2026-11-02"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert!(
+        last["attribution"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["source"].as_str().is_some_and(|s| s.starts_with("transit:")) && c["feed"].is_string()),
+        "{last}"
+    );
+    // Plain /v1/transit with no routes found returns 422 no_transit with no attribution.
+    let mut no_routes = trip();
+    no_routes["departAt"] = json!("2027-06-01T08:00:00-05:00");
+    let (status, err) = call(dem_app, post("/v1/transit", no_routes)).await;
+    assert_eq!((status, err["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("no_transit")));
+    assert!(err.get("attribution").is_none(), "{err}");
+}
+
+#[tokio::test]
+async fn transit_with_share_and_walk_fallback_deduplicates_base_credits() {
+    sidewinder_core::credit::prepare();
+    let share_path = std::env::temp_dir().join(format!("tower-grove-share-{}.json", std::process::id()));
+    std::fs::write(
+        &share_path,
+        json!({
+            "builtAt": "2026-11-01T00:00:00Z",
+            "systems": [{
+                "id": "fixture-bike",
+                "name": "Fixture Bike",
+                "url": "https://example.org/bike",
+                "clients": "public",
+                "credit": "Fixture Bike Share",
+                "licence": {"kind": "CC0-1.0", "checked": "2026-11-01", "by": "test"},
+                "fetchedAt": "2026-11-01T00:00:00Z",
+                "offers": ["classic", "electric"],
+                "unlock": 30,
+                "dockTime": 30,
+                "docks": [
+                    {"id": "d-west", "name": "West Dock", "at": [-90.2625, 38.6062], "capacity": 10, "rental": {}},
+                    {"id": "d-grand", "name": "Grand Dock", "at": [-90.2436, 38.6062], "capacity": 10, "rental": {}}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (g, has_dem) in [(graph(), false), (dem_graph(), true)] {
+        let map = Map::new(g).with_transit(Transit::load(&timetable(), g).unwrap());
+        let app = Arc::new(App::of(map).with_transit().with_share(vec![share_path.clone()]).unwrap());
+        let body = json!({
+            "from": [-90.2625, 38.6062],
+            "to": [-90.2440, 38.6175],
+            "modes": ["transit", "share"],
+            "take": ["train", "bus"],
+            "walk": {"profile": "chill"},
+            "bike": {"profile": "safer"},
+            "options": 3,
+            "departAt": "2026-11-02T06:50:00-06:00"
+        });
+        let (status, journey) = call(app, post("/v1/journey", body)).await;
+        assert_eq!(status, StatusCode::OK, "has_dem={has_dem}: {journey}");
+        let options = journey["options"].as_array().unwrap();
+        assert!(
+            options
+                .iter()
+                .any(|o| o["legs"].as_array().unwrap().iter().any(|l| l["vehicle"]["shared"] == true)),
+            "expected a share+transit option: {journey}"
+        );
+        assert!(
+            options
+                .iter()
+                .any(|o| o["legs"].as_array().unwrap().iter().all(|l| l["vehicle"]["shared"] != true)),
+            "expected a plain walk+transit fallback option: {journey}"
+        );
+        let sources: Vec<&str> = journey["attribution"].as_array().unwrap().iter().filter_map(|c| c["source"].as_str()).collect();
+        let unique: std::collections::HashSet<&str> = sources.iter().copied().collect();
+        assert_eq!(unique.len(), sources.len(), "duplicate attribution entries (has_dem={has_dem}): {sources:?}");
+        assert_eq!(sources[0], "osm", "{sources:?}");
+        assert_eq!(sources.contains(&"copernicus-dem"), has_dem, "{sources:?}");
+        assert!(sources.contains(&"share:fixture-bike"), "{sources:?}");
+        assert!(sources.iter().any(|s| s.starts_with("transit:")), "{sources:?}");
+    }
+    let _ = std::fs::remove_file(&share_path);
 }
 
 #[tokio::test]
