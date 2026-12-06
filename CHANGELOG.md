@@ -2,7 +2,16 @@
 
 Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
-The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same map, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
+The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
+
+## [3.1.0]
+
+**`GET /v1/coverage` endpoint and two-audience transit coverage tables.**
+
+- **New endpoint `GET /v1/coverage`:** keyed, unmetered, worker-free coverage lookup supporting point queries (`?at=lng,lat`), world summaries (no query), and single-region views (`?region=<name>`), with optional `?rows=1` for 0.1° transit coverage cells. Responses return `Cache-Control: private, max-age=300` and `Vary: Authorization`, list `routing.profiles` as `["bike", "foot"]`, filter transit availability, `validUntil`, `feeds`, and `rows` by caller access, and splice blocks from mounted endpoint families (`Family::coverage_point` and `Family::coverage_regions`).
+- **Two-audience transit tables:** timetable load computes internal and public 7-day served-stop coverage grids, feed lists, and `validUntil` dates in a single pass using the same coverage helper as timetable builds (no timetable format change or rebuild required).
+- **Audience-filtered `validUntil` on `GET /v1/transit/sources`:** `validUntil` now reflects only the feeds visible to the caller's key (`null` when no visible feed sets `validTo`).
+- Routing, transit trip planning, and `/v1/health` answers are unchanged from `3.0.1`. No graph or timetable rebuild required.
 
 ## [3.0.1]
 

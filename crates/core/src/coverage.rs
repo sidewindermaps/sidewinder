@@ -210,8 +210,24 @@ impl Coverage {
         self.rows.get(i).is_some_and(|r| r[0] == y && r[1] <= x)
     }
 
+    pub fn cell(&self) -> f64 {
+        self.cell
+    }
+
+    pub fn bbox(&self) -> [f64; 4] {
+        self.bbox.map(|v| f64::from(v) / 1e7)
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     pub fn to_json(&self) -> Value {
-        json!({"bbox": self.bbox.map(|v| f64::from(v) / 1e7), "cell": self.cell, "rows": self.rows})
+        json!({"bbox": self.bbox(), "cell": self.cell, "rows": self.rows})
     }
 }
 

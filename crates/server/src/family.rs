@@ -91,7 +91,9 @@ pub fn log_line(endpoint: &str, street: &sidewinder_core::preferences::Resolved,
     crate::street::log_line(endpoint, street, count)
 }
 
-// Usage and health.
+// Usage, health and coverage.
+pub use crate::clients::Access;
+pub use crate::coverage::{CoveragePoint, CoverageRegions};
 pub use crate::health::{Blocks, Place};
 pub use crate::usage::Label;
 
@@ -126,6 +128,15 @@ pub trait Family: Any + Send + Sync {
     fn mount(self: Arc<Self>, m: &mut Mount);
     /// Its health blocks, from what it last published: never opens or waits.
     fn health(&self, _internal: bool, _blocks: &mut Blocks) {}
+    /// Its point coverage block for `GET /v1/coverage?at=lng,lat`, from what
+    /// it last published: never opens, waits, or touches disk.
+    fn coverage_point(&self, _access: Access, _at: [f64; 2], _blocks: &mut CoveragePoint) {}
+    /// Its per-region coverage blocks for `GET /v1/coverage` and
+    /// `GET /v1/coverage?region=<name>`, from what it last published: never
+    /// opens, waits, or touches disk. When `region` is `Some(name)`, only that
+    /// region needs to be populated (call `blocks.declare` when active so
+    /// uncovered regions still report `{"available": false}`).
+    fn coverage_regions(&self, _access: Access, _region: Option<&str>, _blocks: &mut CoverageRegions) {}
     /// Every two seconds, off the async threads (`places_upkeep`).
     fn upkeep(&self) {}
 }

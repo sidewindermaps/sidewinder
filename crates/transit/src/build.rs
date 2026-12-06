@@ -1026,25 +1026,14 @@ impl Builder {
             .collect();
         // Coverage: cells with a stop served in the seven days from the build.
         let from = (date - self.first_day).num_days();
-        let mut served = vec![false; n];
-        for r in &tables.routes {
-            let d = &tables.day_sets[r.days as usize];
-            if (from..from + 7).any(|day| (0..DAYS as i64).contains(&day) && d[day as usize / 64] & (1 << (day % 64)) != 0) {
-                for &s in &tables.route_stop[r.stops_at as usize..(r.stops_at + r.n_stops) as usize] {
-                    served[s as usize] = true;
-                }
-            }
-        }
-        let coords: Vec<[i32; 2]> = tables.stops.iter().zip(&served).filter(|x| *x.1).map(|(s, _)| [s.lon, s.lat]).collect();
-        let (_, rows) = sidewinder_core::coverage::cells(&coords);
-        tables.coverage = rows;
+        tables.coverage = tables.view().coverage_rows(from);
         // Strings.
         tables.str_offsets.push(0);
         for s in &self.strings.strings {
             tables.str_bytes.extend_from_slice(s.as_bytes());
             tables.str_offsets.push(tables.str_bytes.len() as u32);
         }
-        let valid_until = self.feeds.iter().filter_map(|f| f["validTo"].as_str()).min().map(str::to_string);
+        let valid_until = tt::valid_until(&self.feeds);
         tables.meta = json!({
             "format": tt::FORMAT,
             "region": region,

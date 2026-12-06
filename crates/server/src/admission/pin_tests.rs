@@ -103,32 +103,78 @@ async fn the_search_wait_starts_once_the_body_is_in() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waits_for_a_worker_are_first_come_first_served() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Record acquisition order inside the search closure while the worker
+    // permit is still held, rather than after HTTP response delivery (the
+    // permit releases when spawn_blocking exits, so a later task could
+    // otherwise finish reading its HTTP response before an earlier task).
+    struct FifoFamily {
+        entered: AtomicUsize,
+        order: Mutex<Vec<usize>>,
+    }
+    impl Family for FifoFamily {
+        fn mount(self: Arc<Self>, m: &mut Mount) {
+            let own = axum::Extension(self);
+            m.route(
+                Endpoint::new("/v1/test/fifo", ROUTING),
+                axum::routing::post(
+                    |axum::extract::State(app): axum::extract::State<Arc<App>>,
+                     axum::Extension(family): axum::Extension<Arc<FifoFamily>>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        let n = body["n"].as_u64().unwrap() as usize;
+                        family.entered.fetch_add(1, Ordering::SeqCst);
+                        run(app, format!("fifo {n}"), move |_, _| {
+                            family.order.lock().unwrap().push(n);
+                            Ok(json!({"n": n}))
+                        })
+                        .await
+                    },
+                )
+                .layer(own),
+            );
+        }
+    }
+
     // Two workers, so a queue of four; one is held throughout, so the
     // waiting requests take the other one at a time.
-    let app = Arc::new(App::new(fixture_graph()).with_workers(2).with_keys(vec!["fixture-secret".into()]));
+    let family = Arc::new(FifoFamily {
+        entered: AtomicUsize::new(0),
+        order: Mutex::new(Vec::new()),
+    });
+    let app = Arc::new(
+        App::new(fixture_graph())
+            .with_workers(2)
+            .with_keys(vec!["fixture-secret".into()])
+            .mount(family.clone()),
+    );
     let _other = app.admission.search.clone().acquire_owned().await.unwrap();
     let held = app.admission.search.clone().acquire_owned().await.unwrap();
     let r = router(app.clone());
-    let order = Arc::new(Mutex::new(Vec::new()));
     let mut tasks = Vec::new();
     for n in 0..4 {
-        let (r, order) = (r.clone(), order.clone());
+        let r = r.clone();
         tasks.push(tokio::spawn(async move {
-            let (s, _, _) = send(
-                &r,
-                post(paths::ROUTE, Some("fixture-secret"), Body::from(json!({"waypoints": [A, B]}).to_string())),
-            )
-            .await;
-            order.lock().unwrap().push((n, s));
+            send(&r, post("/v1/test/fifo", Some("fixture-secret"), Body::from(json!({"n": n}).to_string())))
+                .await
+                .0
         }));
-        // Each is waiting before the next arrives.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Wait until request `n` has passed auth, queue admission, and body
+        // parsing and entered the handler immediately before `acquire_owned`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while family.entered.load(Ordering::SeqCst) < n + 1 {
+            assert!(Instant::now() < deadline, "request {n} never entered handler");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Let the straight-line poll register on `admission.search` before the next arrives.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(app.admission.queue(ROUTING).available_permits(), 0);
     drop(held);
     for task in tasks {
-        task.await.unwrap();
+        assert_eq!(task.await.unwrap(), 200);
     }
-    assert_eq!(*order.lock().unwrap(), [(0, 200), (1, 200), (2, 200), (3, 200)]);
+    assert_eq!(*family.order.lock().unwrap(), [0, 1, 2, 3]);
 }
 
 // ---------------------------------------------------------------- items 6, 16 and 28
@@ -147,6 +193,7 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
     let get_counted = |path, cap: Option<C>| (path, "routing", cap.map(|c| c.0), path, true, AllowedMethod::Get);
     let get_plain = |path, cap: Option<C>| (path, "routing", cap.map(|c| c.0), path, false, AllowedMethod::Get);
     let want = vec![
+        get_plain(paths::COVERAGE, None),
         post(paths::ROUTE, None),
         post(paths::JOURNEY, None),
         post(paths::SNAP, None),
@@ -213,6 +260,9 @@ async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
         ("/v1/route/", "POST", None, 404),
         ("/v1/route", "GET", None, 401),
         ("/v1/route", "GET", Some("Bearer fixture-secret"), 405),
+        ("/v1/coverage", "GET", None, 401),
+        ("/v1/coverage", "POST", Some("Bearer fixture-secret"), 405),
+        ("/v1/coverage", "GET", Some("Bearer fixture-secret"), 200),
         ("/v1/health", "GET", None, 200),
         ("/v1/health", "HEAD", None, 200),
     ] {

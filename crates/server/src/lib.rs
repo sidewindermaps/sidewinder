@@ -59,6 +59,7 @@ pub use shape::{Leg, shape, shape_legs, shape_with_cues};
 
 // The endpoints, a family a module: each its request, checks, handler and answer.
 mod annotate;
+pub mod coverage;
 mod detours;
 pub mod health;
 pub mod isochrone;
@@ -252,6 +253,8 @@ pub struct App {
     walk_params: Option<HashMap<String, Params>>,
     /// Both health answers, prepared before the router accepts requests.
     health: OnceLock<Arc<health::Health>>,
+    /// Per-audience coverage fragments, prepared before the router accepts requests.
+    coverage: OnceLock<Arc<coverage::CoverageCache>>,
     /// Transit's endpoints (`--transit`): off unless asked for.
     transit: bool,
     /// Mounted endpoint families, in mount order, with their routes.
@@ -291,6 +294,7 @@ impl App {
             admission: admission::Admission::new(workers),
             walk_params: None,
             health: OnceLock::new(),
+            coverage: OnceLock::new(),
             transit: false,
             families: Vec::new(),
             place_source: None,
@@ -336,6 +340,7 @@ impl App {
     pub fn with_map(mut self, map: Map) -> App {
         self.maps.push(map);
         self.health.take();
+        self.coverage.take();
         self
     }
 
@@ -343,6 +348,7 @@ impl App {
     pub fn with_transit(mut self) -> App {
         self.transit = true;
         self.health.take();
+        self.coverage.take();
         self
     }
 
@@ -473,6 +479,7 @@ impl App {
             }
         }
         self.health_cache();
+        self.coverage_cache();
     }
 
     /// The map each leg goes on (docs/WORLD.md, "Choosing a region for a
@@ -645,6 +652,7 @@ fn keyed_routes(app: &App) -> Routes {
     use gates::Capability;
     let endpoint = |path| Endpoint::new(path, admission::ROUTING);
     let keyed = Routes::new()
+        .route(endpoint(paths::COVERAGE).get(), get(coverage::coverage_handler))
         .route(endpoint(paths::ROUTE), post(route::route_handler))
         .route(endpoint(paths::JOURNEY), post(journey::handler))
         .route(endpoint(paths::SNAP), post(snap::snap_handler))
@@ -670,8 +678,9 @@ pub fn endpoints(app: &App) -> Vec<Endpoint> {
 
 pub fn router(app: Arc<App>) -> Router {
     // Initialization may scan coverage and query page residency. It must
-    // finish before any request can enter the async health handler.
+    // finish before any request can enter the async handlers.
     app.health_cache();
+    app.coverage_cache();
     if app.keys.open() {
         eprintln!("WARNING: NO API KEYS CONFIGURED; POST requests are open to anyone.");
     }

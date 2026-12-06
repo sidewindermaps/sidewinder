@@ -2,7 +2,7 @@
 
 Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and car routing. Every routing endpoint shares the same street-choice fields (**`mode`**, **`profile`**, **`preferences`**, **`modifiers`**) and response envelope (`meta`, `attribution`, `profile`, and GeoJSON `geometry`). A machine-readable OpenAPI 3.1 schema lives in [openapi.yaml](openapi.yaml), and release history is in [CHANGELOG.md](../CHANGELOG.md).
 
-**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health` and every response's `meta.version` is the engine version (`3.0.1`); it bumps whenever a change alters routing answers on the same map, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
+**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.1.0`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
 
 ## The basics
 
@@ -10,10 +10,10 @@ Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and c
 - Distances are metres, times seconds, elevations metres. A span of seconds is called a `duration` everywhere.
 - **Every request is read strictly.** A field an endpoint doesn't take, at the top or inside an object it takes (a heads-up, a waypoint, `preferences`, `modifiers`, a journey's `walk` or `bike`, along's `detours`), answers 400 `bad_request` naming it: "There's no field called vibe in a route request." Nothing is silently ignored. A preference or a modifier sent at the top is told where it goes.
 - Where a trip starts is `from` and where it ends `to`; a line sent is `line`.
-- **Keys:** when the server has keys, every POST and the places' GETs need one, sent as `Authorization: Bearer <key>`. `/v1/health` never needs one. The server reads its keys from `SIDEWINDER_API_KEYS` (comma-separated). Without it, anyone can ask, which is how it runs on a laptop, with a loud startup warning. Empty comma-separated entries are ignored; a configured list with no nonempty keys is refused with a clear startup error, as are keys over 1,024 bytes. Multiple Authorization headers are refused with 401, even on a keyless server. Health statistics require a valid internal key; keyless serving does not expose them.
+- **Keys:** when the server has keys, every POST and every keyed GET (`/v1/coverage`, `/v1/transit/board`, `/v1/transit/sources`, and mounted extension GETs) need one, sent as `Authorization: Bearer <key>`. `/v1/health` never needs one. The server reads its keys from `SIDEWINDER_API_KEYS` (comma-separated). Without it, anyone can ask, which is how it runs on a laptop, with a loud startup warning. Empty comma-separated entries are ignored; a configured list with no nonempty keys is refused with a clear startup error, as are keys over 1,024 bytes. Multiple Authorization headers are refused with 401, even on a keyless server. Health statistics require a valid internal key; keyless serving does not expose them.
 - **Client plans:** a server can also load `--clients clients.json`. Each key belongs to a client and a plan. New keys start with `sw_`; only their SHA-256 hashes are stored. Several keys for one client share its limits. Environment keys keep working alongside the store; a matching store entry takes precedence, including a revoked entry. Unknown and revoked keys return the same 401 `unauthorized`. Rotation and revocation take effect within five seconds without a restart.
 - **Browser keys and CORS:** a key in `clients.json` (or from an admission extension) may list up to 10 `allowed_origins` (`sidewinder clients add-key --origin ...` / `set-origins`). A key with no allowed origins is a **server key**: it works with or without an `Origin` header and never receives `Access-Control-Allow-Origin`, so a web page cannot read responses made with it. A key with one or more allowed origins is a **browser key**: every request to a keyed endpoint must carry a single valid `Origin` header matching one of its entries, or it is refused with 403 `origin_not_allowed` (before endpoint gates, limits and body reading, with no `Access-Control-Allow-Origin`). `Origin` is authoritative rather than `Referer` because browsers always send `Origin` on cross-origin fetches and cannot suppress it with `Referrer-Policy`. Entries match exact origins (`https://example.com`, `https://app.example.com:8443`, `http://localhost:5173`, `http://127.0.0.1:8080`, `capacitor://localhost`, `ionic://localhost`) and two local-development port patterns (`http://localhost:*`, `http://127.0.0.1:*`, `https://<host>:*`, `http://private:*` / `https://private:*` for RFC 1918 IPv4 addresses on any port); no `*` or subdomain wildcards and no plain `http://` for public hosts. `OPTIONS` CORS preflight requests on mounted `/v1/*` routes answer `204` with `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type`, `Access-Control-Max-Age: 86400` and `Vary: Origin` (never `Access-Control-Allow-Credentials`). Actual responses authenticated with a matching browser key — including 4xx, 429 and 5xx errors — carry `Access-Control-Allow-Origin`, `Access-Control-Expose-Headers: Retry-After` and `Vary: Origin`. Because browser keys sit in client-side code, origin checks stop unauthorized websites from embedding a key while rate and daily limits bound abuse; non-browser callers can forge `Origin`, so keep private keys server-side.
-- **Plan limits:** authenticated POST endpoints and metered search GET endpoints (`/v1/transit/board`) are rate- and quota-limited. A client can have a requests-per-second token bucket, a daily UTC request quota and a concurrent-request cap. Null limits are unlimited. Exceeding any one returns 429 `rate_limited` and an integer `Retry-After` header: seconds to the next token, seconds to UTC midnight, or 1 for concurrency. Authentication comes first, then client limits, any pools an admission extension adds, global admission, and upload. Global overload still returns 503 `busy`. Every 429 and 503 `busy` is metered but does not spend the daily quota. Health GETs never consume limits or usage; only internal plans receive its internal statistics.
+- **Plan limits:** authenticated POST endpoints and metered search GET endpoints (`/v1/transit/board`) are rate- and quota-limited. A client can have a requests-per-second token bucket, a daily UTC request quota and a concurrent-request cap. Null limits are unlimited. Exceeding any one returns 429 `rate_limited` and an integer `Retry-After` header: seconds to the next token, seconds to UTC midnight, or 1 for concurrency. Authentication comes first, then client limits, any pools an admission extension adds, global admission, and upload. Global overload still returns 503 `busy`. Every 429 and 503 `busy` is metered but does not spend the daily quota. Health GETs and unmetered metadata GETs (`/v1/coverage`, `/v1/transit/sources`) never consume limits or usage; only internal plans receive health's internal statistics.
 - **Monthly limits:** a plan from an admission extension can also have a calendar-month quota (UTC), counted on the same requests as the daily one and reset at 00:00 UTC on the 1st. Past it, a plan either refuses, with 429 `monthly_limit` and `Retry-After` set to the seconds until 00:00 UTC on the 1st, or keeps answering and counts on. The month is checked before the day, so a refused request gets the later reset. A refusal doesn't spend the month. Keys in the client store and the environment never meet it.
 - **Feature gates:** a plan from an admission extension can leave out features: an endpoint (isochrones, matrices, loops, sketches, annotate, detours, transit, or mounted extension endpoints) or something a request asks for (pass-by points, `passPlaces`, `preferences`, `modifiers`, a route leg of 25 km or more between two stops in a straight line, `transit` or `share` in a journey's `modes`). A request using one its plan leaves out answers 403 `not_in_plan`, with the feature's stable id in `feature` beside `code` and `message`. Where a request uses two, it names the first in that order. An endpoint's gate comes after the key and before the plan's limits, so its refusal spends no rate, daily or monthly count; a request's comes once its body is read, and gives the day's and month's count back. `preferences` and `modifiers` count as sent when present and not null. Routes and snaps with a built-in profile, and health, are never gated. Keys in the client store and the environment are never gated.
 - **Size limits:** a plan from an admission extension can cap a size below the engine's own limit. One so far: `matrix_points`, the points in one `/v1/matrix` request (the engine's own limit is 200). Past it, the request answers 403 `plan_limit`, with the size's id in `limit` and the plan's most in `max` beside `code` and `message`: `{"code": "plan_limit", "message": "Your plan's matrix takes up to 25 points at a time.", "limit": "matrix_points", "max": 25}`. It's checked once the body is read, before any search, and gives the day's and month's count back. Keys in the client store and the environment, and any key whose plan sets no cap, meet only the engine's own limit.
@@ -198,7 +198,7 @@ Every successful answer has, beside its own fields:
   | `POST /v1/transit` | OSM, Copernicus DEM (when the map has elevation), and the feeds of the options returned |
   | `POST /v1/journey` | OSM, Copernicus DEM (when the map has elevation), the feeds of any transit rides, and the share systems of the returned options |
   | `POST /v1/transit/last-departure`, `GET /v1/transit/board` | The feeds behind the assessment (or the lines shown, on a board) |
-  | `health`, `/v1/transit/sources`, `profiles/prepare` | None: they describe, they don't deliver map data |
+  | `health`, `/v1/coverage`, `/v1/transit/sources`, `profiles/prepare` | None: they describe, they don't deliver map data |
 
   Copernicus's `notice` carries the licence attribution text for GLO-30 and GLO-90: include it wherever you display heights, climbs, or grades. Maps built without elevation omit the `copernicus-dem` entry.
 - **`profile`**, on every answer to a request with a street choice: what it was routed on.
@@ -502,7 +502,7 @@ route in place, without proving that it meets the detour cap.
   "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
   "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
   "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1033,7 +1033,7 @@ that answer's `infra` and `crossings` on the same map.
   "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
   "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
   "unmatched": [[88, 97]],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1275,7 +1275,7 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 {
   "distance": 6982, "duration": 1519,
   "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1301,7 +1301,7 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 ```json
 {
   "results": [{"duration": 412, "distance": 1580}, null],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
 }
 ```
 
@@ -1338,7 +1338,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
     {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
   ],
   "complete": true,
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1464,7 +1464,7 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
     {"source": "copernicus-dem", "credit": "Elevation: Copernicus DEM", "licence": "Copernicus-DEM", "url": "...", "notice": "..."},
     {"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}
   ],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
 }
 ```
 
@@ -1501,7 +1501,7 @@ Returns the upcoming departures for lines serving stops near a point. Metered an
     }
   ],
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 1.4, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 1.4, "maps": []}
 }
 ```
 
@@ -1531,12 +1531,12 @@ Lists each loaded region's transit timetable build window and feed credits/licen
       ]
     }
   ],
-  "meta": {"engine": "sidewinder", "version": "3.0.1", "ms": 0.2, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 0.2, "maps": []}
 }
 ```
 
-- **Restricted feeds:** feeds marked `clients: "internal"` in a multi-feed ledger are excluded from trips, station boards, sources, and credits for non-internal keys.
-- **Coverage:** each map's entry in `/v1/health` carries `transit` (`feeds`, `validUntil`, and `coverage`, with `rows` included when `?coverage=1` is passed).
+- **Restricted feeds:** feeds marked `clients: "internal"` in a multi-feed ledger are excluded from trips, station boards, sources, coverage, and credits for non-internal keys. `validUntil` is computed over only the feeds visible to the caller's key (`null` when no visible feed sets `validTo`).
+- **Coverage:** `/v1/coverage` returns audience-filtered routing and transit availability per point or region (including `?rows=1` for transit cells). Each map's entry in `/v1/health` also carries `transit` (`feeds`, `validUntil`, and `coverage`, with `rows` included when `?coverage=1` is passed).
 - **Last departure:** see [POST /v1/transit/last-departure](#post-v1transitlast-departure) below.
 
 
@@ -1647,7 +1647,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.0.1",
+  "ok": true, "engine": "sidewinder", "version": "3.1.0",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
@@ -1711,6 +1711,79 @@ A server can load several maps, one per region (`serve --graph` once for each). 
 - **Which map a trip goes on:** one map for the whole trip when one has every point, the one whose region holds the start first. Otherwise each leg goes on the map whose region holds its start and that has its end, or failing that, the one whose region holds its end and that has its start; the trip changes map at that stop, and the answer reads as one trip. A leg no map has both ends of answers `off_map`.
 - **Transfers at a stop:** when consecutive maps snap to different places, the answer keeps both points and counts the gap in its distance and time (at walking pace), as part of the next leg's first step: no instruction of its own. Snaps more than 50 m apart return `disconnected_maps`. This checks their separation; it does not establish that the short transfer crosses open ground.
 - **Caching:** an answer depends on the build of every region whose `coverage` holds any of the trip's points, so a cache key from `/v1/health` should take the `builtAt` of each of them. That covers the overlap, without knowing which map a leg used.
+
+## GET /v1/coverage
+
+Returns audience-filtered routing, transit, and mounted-extension coverage from precomputed in-memory tables, without taking a worker or touching disk. Requires a valid API key when keys are configured (`401 unauthorized` without one; keyless local servers receive internal access). Unmetered: requests do not consume plan rate, concurrency, daily, or monthly quotas. Successful responses carry `Cache-Control: private, max-age=300` and `Vary: Authorization` (plus CORS headers for matched browser keys).
+
+**Query parameters:**
+
+| Parameter | Means |
+|---|---|
+| `at` | Point lookup as `lng,lat` (e.g. `?at=-77.03,38.90`). Mutually exclusive with `region` and `rows`. |
+| `region` | Filter the regional summary to one loaded region (e.g. `?region=europe`). Answers `404 not_found` if no loaded graph, timetable, or mounted extension serves that region. |
+| `rows` | Optional `1`/`true` or `0`/`false` (default `0`). When `1`/`true`, adds transit's `cell` (`0.1`) and run-length encoded 0.1° `rows` (`[[lat_cell, lon_start, lon_end], ...]`) for the caller's audience. Street cells stay in `/v1/health`. |
+
+Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unknown parameters, empty `region`, or combining `at` with `region` or `rows` answer `400 bad_request`.
+
+**Point response (`GET /v1/coverage?at=-77.03,38.90`):**
+
+```json
+{
+  "at": [-77.03, 38.9],
+  "routing": {
+    "available": true,
+    "region": "north-america",
+    "profiles": ["bike", "foot"],
+    "builtAt": "2026-11-04T05:38:30Z",
+    "osmAsOf": "2026-11-02T21:21:26Z"
+  },
+  "transit": {
+    "available": true,
+    "region": "north-america",
+    "validUntil": "2026-11-18",
+    "builtAt": "2026-11-05T05:21:00Z"
+  },
+  "engine": {"name": "sidewinder", "version": "3.1.0"}
+}
+```
+
+- Each block names its own `region` (since regional graphs overlap across borders; overlaps prefer the owning region).
+- When nothing serves that point for a block, it is `{"available": false}` with no extra fields.
+- `routing.profiles` always lists `["bike", "foot"]` (driving availability varies independently by key plan).
+- `transit` reflects only feeds visible to the caller's key: for a public key, a cell served only by internal feeds returns `{"available": false}`, identical to an unserved cell.
+- Mounted extension families (when enabled) splice their own top-level blocks alongside `routing` and `transit`.
+
+**World or single-region response (`GET /v1/coverage` or `GET /v1/coverage?region=north-america&rows=1`):**
+
+```json
+{
+  "regions": {
+    "north-america": {
+      "routing": {
+        "available": true,
+        "profiles": ["bike", "foot"],
+        "builtAt": "2026-11-04T05:38:30Z",
+        "osmAsOf": "2026-11-02T21:21:26Z",
+        "bbox": [-168.0, 14.5, -52.6, 71.5]
+      },
+      "transit": {
+        "available": true,
+        "builtAt": "2026-11-05T05:21:00Z",
+        "validUntil": "2026-11-18",
+        "feeds": ["cta", "mta"],
+        "bbox": [-123.3, 25.7, -71.0, 49.3],
+        "cell": 0.1,
+        "rows": [[385, -903, -903]]
+      }
+    }
+  },
+  "engine": {"name": "sidewinder", "version": "3.1.0"}
+}
+```
+
+- `cell` and `rows` appear under `transit` only when `?rows=1` (or `?rows=true`) is passed and `transit.available` is `true`.
+- When a region has no timetable, `--transit` is off, or all of its feeds are restricted for the caller's key, `transit` is `{"available": false}`.
 
 ## POST /v1/transit/last-departure
 

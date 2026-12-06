@@ -16,16 +16,7 @@ fn share_ends_choose_walk_on_ties_and_keep_labels_in_both_directions() {
     };
     link::link(&mut tables, map.g, &HashMap::new(), &HashMap::new()).unwrap();
     let tables = Box::leak(Box::new(tables));
-    let tr = Transit {
-        tt: tables.view(),
-        rules: vec![],
-        public_routes: vec![],
-        zones: vec![],
-        grid: HashMap::from([((0, 0), vec![0, 1, 2])]),
-        raptors: Mutex::new(vec![]),
-        coverage: Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, &[]),
-        path: PathBuf::new(),
-    };
+    let tr = Transit::test_stub(tables.view(), HashMap::from([((0, 0), vec![0, 1, 2])]));
     let body = json!({"from":[0.001,0],"to":[0.031,0],"modes":["transit","share"],"sides":false});
     let share = app
         .transit_share_ends::<false>(map, &tr, &crate::journey::read(body.clone(), None).unwrap(), &SearchControl::request())
@@ -81,18 +72,9 @@ fn notices_are_optional_and_dates_reach_sources() {
         meta: json!({"feeds":[f]}),
         ..Default::default()
     }));
-    let tr = Transit {
-        tt: t.view(),
-        public_routes: vec![],
-        rules: vec![],
-        zones: vec![],
-        grid: HashMap::new(),
-        raptors: Mutex::new(vec![]),
-        coverage: Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, &[]),
-        path: PathBuf::new(),
-    };
-    assert_eq!(tr.sources::<false>()["feeds"][0]["updatedAt"], "2026-11-01T06:00:00Z");
-    assert_eq!(tr.sources::<false>()["feeds"][0]["notice"], "Required credit");
+    let tr = Transit::test_stub(t.view(), HashMap::new());
+    assert_eq!(tr.sources(crate::clients::Access::Internal)["feeds"][0]["updatedAt"], "2026-11-01T06:00:00Z");
+    assert_eq!(tr.sources(crate::clients::Access::Internal)["feeds"][0]["notice"], "Required credit");
 }
 #[test]
 fn known_accessibility_wins_before_final_deduplication() {

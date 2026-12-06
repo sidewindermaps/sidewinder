@@ -10,6 +10,7 @@ macro_rules! public_paths {
 
 public_paths! {
     HEALTH = "/v1/health",
+    COVERAGE = "/v1/coverage",
     JOURNEY = "/v1/journey",
     ROUTE = "/v1/route",
     SNAP = "/v1/snap",

@@ -99,12 +99,12 @@ impl App {
 
     /// GET /v1/transit/sources: each region's feeds, credits and licences.
     pub fn transit_sources(&self) -> Value {
-        self.transit_sources_for::<false>()
+        self.transit_sources_for(crate::clients::Access::Internal)
     }
 
-    pub(super) fn transit_sources_for<const PUBLIC: bool>(&self) -> Value {
+    pub(super) fn transit_sources_for(&self, access: crate::clients::Access) -> Value {
         json!({"regions": self.maps.iter().filter_map(|m| m.transit.as_ref().map(|t| {
-            let mut v = t.sources::<PUBLIC>();
+            let mut v = t.sources(access);
             v["region"] = json!(m.region());
             v
         })).collect::<Vec<_>>()})
@@ -227,11 +227,7 @@ pub(super) async fn transit_sources_handler(
     Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
 ) -> Response {
     let started = Instant::now();
-    let mut out = if access == crate::clients::Access::Public {
-        app.transit_sources_for::<true>()
-    } else {
-        app.transit_sources()
-    };
+    let mut out = app.transit_sources_for(access);
     out["meta"] = app.meta(started, None, &[]);
     crate::answer(Ok(out))
 }

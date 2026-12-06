@@ -66,6 +66,46 @@ const RIDE_KINDS: [&str; 3] = ["train", "bus", "ferry"];
 const NO_TRANSIT: &str = "There's no transit for that trip then.";
 const CELL: f64 = 0.01;
 
+/// Precomputed per-audience timetable coverage, validity window, and feed lists.
+pub(crate) struct AudienceView {
+    pub(crate) coverage: Coverage,
+    pub(crate) valid_until: Option<String>,
+    pub(crate) feed_ids: Vec<String>,
+    pub(crate) sources: Vec<Value>,
+}
+
+fn feed_source_entry(f: &Value) -> Value {
+    with_extras(
+        f,
+        json!({
+            "id": f["id"], "name": f["name"], "credit": f["credit"], "licence": f["licence"]["kind"],
+            "validFrom": f["validFrom"], "validTo": f["validTo"], "updatedAt": f["updatedAt"],
+        }),
+    )
+}
+
+fn build_audience_view(feeds: &[Value], public_only: bool, rows: &[[i32; 3]]) -> AudienceView {
+    let mut visible = Vec::new();
+    let mut feed_ids = Vec::new();
+    let mut sources = Vec::new();
+    for f in feeds {
+        if !public_only || public_feed(f) {
+            visible.push(f);
+            if let Some(id) = f.get("id").and_then(Value::as_str) {
+                feed_ids.push(id.to_string());
+            }
+            sources.push(feed_source_entry(f));
+        }
+    }
+    let valid_until = sidewinder_transit::tt::valid_until(visible);
+    AudienceView {
+        coverage: Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, rows),
+        valid_until,
+        feed_ids,
+        sources,
+    }
+}
+
 /// A region's timetable, loaded beside its map.
 pub struct Transit {
     pub tt: Timetable<'static>,
@@ -75,7 +115,11 @@ pub struct Transit {
     zones: Vec<chrono_tz::Tz>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     raptors: Mutex<Vec<Raptor>>,
+    /// Built timetable coverage (`tt.coverage`) for `/v1/health` and routing.
     coverage: Coverage,
+    /// Two-audience precomputed tables built in a single pass at load.
+    internal: AudienceView,
+    public: AudienceView,
     pub path: PathBuf,
 }
 
@@ -115,22 +159,53 @@ impl Transit {
             let c = tt.coord(s);
             grid.entry(((c[1] / CELL).floor() as i32, (c[0] / CELL).floor() as i32)).or_default().push(s);
         }
+        let cov_started = Instant::now();
+        let feeds = tt.meta["feeds"].as_array().map_or(&[][..], Vec::as_slice);
+        let public_feeds: Vec<bool> = feeds.iter().map(public_feed).collect();
+        let audience_cov = tt.coverage_by_audience(sidewinder_transit::tt::COVERAGE_FROM_DAY, |feed| {
+            public_feeds.get(feed as usize).copied().unwrap_or(false)
+        });
+        let internal = build_audience_view(feeds, false, &audience_cov.internal);
+        let public = build_audience_view(feeds, true, &audience_cov.public);
         let coverage = Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, tt.coverage);
-        let public_routes = tt
-            .routes
-            .iter()
-            .map(|r| public_feed(&tt.meta["feeds"][tt.lines[r.line as usize].feed as usize]))
-            .collect();
+        eprintln!(
+            "transit coverage {}: {} internal / {} public rows in {:.2} ms",
+            tt.meta["region"].as_str().unwrap_or("-"),
+            audience_cov.internal.len(),
+            audience_cov.public.len(),
+            cov_started.elapsed().as_secs_f64() * 1000.0
+        );
         Ok(Transit {
-            public_routes,
+            public_routes: audience_cov.public_routes,
             tt,
             rules,
             zones,
             grid,
             raptors: Mutex::new(Vec::new()),
             coverage,
+            internal,
+            public,
             path: path.to_path_buf(),
         })
+    }
+
+    #[cfg(test)]
+    fn test_stub(tt: Timetable<'static>, grid: HashMap<(i32, i32), Vec<u32>>) -> Transit {
+        let feeds = tt.meta["feeds"].as_array().map_or(&[][..], Vec::as_slice);
+        let internal = build_audience_view(feeds, false, tt.coverage);
+        let public = build_audience_view(feeds, true, tt.coverage);
+        Transit {
+            tt,
+            public_routes: vec![],
+            rules: vec![],
+            zones: vec![],
+            grid,
+            raptors: Mutex::new(vec![]),
+            coverage: Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, tt.coverage),
+            internal,
+            public,
+            path: PathBuf::new(),
+        }
     }
 
     /// Stops within `m` metres of a point, with their distance.
@@ -156,6 +231,28 @@ impl Transit {
         self.coverage.contains(p)
     }
 
+    /// Whether this timetable covers `p` for callers with `access`.
+    pub fn holds_for(&self, access: crate::clients::Access, p: [f64; 2]) -> bool {
+        self.audience(access).coverage.contains(p)
+    }
+
+    /// Precomputed 0.1° coverage rows for callers with `access`.
+    pub fn coverage_rows_for(&self, access: crate::clients::Access) -> &[[i32; 3]] {
+        self.audience(access).coverage.rows()
+    }
+
+    /// Precomputed earliest `validTo` across feeds visible to `access`.
+    pub fn valid_until_for(&self, access: crate::clients::Access) -> Option<&str> {
+        self.audience(access).valid_until.as_deref()
+    }
+
+    pub(crate) fn audience(&self, access: crate::clients::Access) -> &AudienceView {
+        match access {
+            crate::clients::Access::Internal => &self.internal,
+            crate::clients::Access::Public => &self.public,
+        }
+    }
+
     pub fn health(&self) -> Value {
         let meta = self.tt.meta;
         json!({
@@ -166,15 +263,12 @@ impl Transit {
         })
     }
 
-    fn sources<const PUBLIC: bool>(&self) -> Value {
-        let meta = self.tt.meta;
+    fn sources(&self, access: crate::clients::Access) -> Value {
+        let view = self.audience(access);
         json!({
-            "builtAt": meta["builtAt"],
-            "validUntil": meta["validUntil"],
-            "feeds": meta["feeds"].as_array().into_iter().flatten().filter(|f| !PUBLIC || public_feed(f)).map(|f| with_extras(f, json!({
-                "id": f["id"], "name": f["name"], "credit": f["credit"], "licence": f["licence"]["kind"],
-                "validFrom": f["validFrom"], "validTo": f["validTo"], "updatedAt": f["updatedAt"],
-            }))).collect::<Vec<_>>(),
+            "builtAt": self.tt.meta["builtAt"],
+            "validUntil": view.valid_until,
+            "feeds": view.sources,
         })
     }
 

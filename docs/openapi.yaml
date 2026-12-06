@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sidewinder Routing & Transit API
-  version: 3.0.1
+  version: 3.1.0
   description: |
     HTTP API (`/v1`) served by `sidewinder serve` for bike, walk, public transit,
     bike-share, and car routing on OpenStreetMap.
@@ -55,6 +55,72 @@ paths:
                 $ref: "#/components/schemas/HealthResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /v1/coverage:
+    get:
+      tags: [System]
+      summary: Audience-filtered routing, transit, and extension coverage
+      description: |
+        Fast, unmetered, in-memory coverage lookup for a point (`?at=lng,lat`),
+        all loaded regions (no parameters), or a single region (`?region=<name>`).
+        Requires a valid API key when keys are configured (`401` keyless).
+        Responses carry `Cache-Control: private, max-age=300` and `Vary: Authorization`.
+      parameters:
+        - name: at
+          in: query
+          required: false
+          description: Coordinate as `lng,lat` for a point lookup. Cannot be combined with `region` or `rows`.
+          schema:
+            type: string
+            example: "-77.03,38.90"
+        - name: region
+          in: query
+          required: false
+          description: Return only this region's coverage block (`404 not_found` if unknown). Cannot be combined with `at`.
+          schema:
+            type: string
+            example: "north-america"
+        - name: rows
+          in: query
+          required: false
+          description: Set to `1` or `true` to include transit's 0.1° `cell` and run-length `rows` for the caller's audience (`0` or `false` to omit). Cannot be combined with `at`.
+          schema:
+            type: string
+            enum: ["0", "1", "false", "true"]
+      responses:
+        "200":
+          description: Point coverage or per-region coverage summary
+          headers:
+            Cache-Control:
+              description: Private response cache policy (`private, max-age=300`)
+              schema:
+                type: string
+                example: "private, max-age=300"
+            Vary:
+              description: Varies by `Authorization` (and `Origin` for browser keys)
+              schema:
+                type: string
+                example: "Authorization"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/CoveragePointResponse"
+                  - $ref: "#/components/schemas/CoverageRegionsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Requested region is not served by any loaded graph, timetable, or mounted extension
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Problem"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
 
@@ -585,7 +651,10 @@ paths:
                       properties:
                         region: { type: string }
                         builtAt: { type: string, format: date-time }
-                        validUntil: { type: string, format: date }
+                        validUntil:
+                          type: ["string", "null"]
+                          format: date
+                          description: Earliest `validTo` across feeds visible to the caller's key (`null` when no visible feed sets `validTo`).
                         feeds:
                           type: array
                           items:
@@ -1258,7 +1327,7 @@ components:
       required: [engine, version]
       properties:
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.0.1" }
+        version: { type: string, example: "3.1.0" }
         ms: { type: number }
         work: { type: integer }
         detourCapSkipped: { type: boolean }
@@ -1326,7 +1395,7 @@ components:
       properties:
         ok: { type: boolean }
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.0.1" }
+        version: { type: string, example: "3.1.0" }
         modes: { type: object }
         maps:
           type: array
@@ -1347,3 +1416,99 @@ components:
                   rows: { type: array, items: { type: array, minItems: 3, maxItems: 3, items: { type: integer } } }
               transit: { type: object }
         share: { type: array, items: { type: object } }
+
+    CoverageEngine:
+      type: object
+      required: [name, version]
+      properties:
+        name: { type: string, const: sidewinder }
+        version: { type: string, example: "3.1.0" }
+
+    CoverageUnavailable:
+      type: object
+      required: [available]
+      additionalProperties: false
+      properties:
+        available: { type: boolean, const: false }
+
+    CoverageRoutingPoint:
+      oneOf:
+        - type: object
+          required: [available, region, profiles, builtAt, osmAsOf]
+          properties:
+            available: { type: boolean, const: true }
+            region: { type: string }
+            profiles:
+              type: array
+              items: { type: string, enum: [bike, foot] }
+              example: [bike, foot]
+            builtAt: { type: ["string", "null"], format: date-time }
+            osmAsOf: { type: ["string", "null"], format: date-time }
+        - $ref: "#/components/schemas/CoverageUnavailable"
+
+    CoverageTransitPoint:
+      oneOf:
+        - type: object
+          required: [available, region, validUntil, builtAt]
+          properties:
+            available: { type: boolean, const: true }
+            region: { type: string }
+            validUntil: { type: ["string", "null"], format: date }
+            builtAt: { type: ["string", "null"], format: date-time }
+        - $ref: "#/components/schemas/CoverageUnavailable"
+
+    CoverageRoutingRegion:
+      oneOf:
+        - type: object
+          required: [available, profiles, builtAt, osmAsOf, bbox]
+          properties:
+            available: { type: boolean, const: true }
+            profiles:
+              type: array
+              items: { type: string, enum: [bike, foot] }
+              example: [bike, foot]
+            builtAt: { type: ["string", "null"], format: date-time }
+            osmAsOf: { type: ["string", "null"], format: date-time }
+            bbox: { type: array, minItems: 4, maxItems: 4, items: { type: number } }
+        - $ref: "#/components/schemas/CoverageUnavailable"
+
+    CoverageTransitRegion:
+      oneOf:
+        - type: object
+          required: [available, builtAt, validUntil, feeds, bbox]
+          properties:
+            available: { type: boolean, const: true }
+            builtAt: { type: ["string", "null"], format: date-time }
+            validUntil: { type: ["string", "null"], format: date }
+            feeds: { type: array, items: { type: string } }
+            bbox: { type: array, minItems: 4, maxItems: 4, items: { type: number } }
+            cell: { type: number, example: 0.1 }
+            rows: { type: array, items: { type: array, minItems: 3, maxItems: 3, items: { type: integer } } }
+        - $ref: "#/components/schemas/CoverageUnavailable"
+
+    CoveragePointResponse:
+      type: object
+      required: [at, routing, transit, engine]
+      additionalProperties: true
+      properties:
+        at: { $ref: "#/components/schemas/LngLat2" }
+        routing: { $ref: "#/components/schemas/CoverageRoutingPoint" }
+        transit: { $ref: "#/components/schemas/CoverageTransitPoint" }
+        engine: { $ref: "#/components/schemas/CoverageEngine" }
+
+    CoverageRegionEntry:
+      type: object
+      required: [routing, transit]
+      additionalProperties: true
+      properties:
+        routing: { $ref: "#/components/schemas/CoverageRoutingRegion" }
+        transit: { $ref: "#/components/schemas/CoverageTransitRegion" }
+
+    CoverageRegionsResponse:
+      type: object
+      required: [regions, engine]
+      properties:
+        regions:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/CoverageRegionEntry" }
+        engine: { $ref: "#/components/schemas/CoverageEngine" }

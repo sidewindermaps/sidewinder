@@ -273,16 +273,7 @@ fn island_stop_keeps_main_links_and_routes_access_and_egress_for_both_profiles()
     assert!(t.local_bike[0].edge < 200);
     assert!(t.foot_out.is_empty());
     let t = Box::leak(Box::new(t));
-    let tr = Transit {
-        tt: t.view(),
-        public_routes: vec![],
-        rules: vec![],
-        zones: vec![],
-        grid: HashMap::from([((0, 0), vec![0])]),
-        raptors: Mutex::new(vec![]),
-        coverage: Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, &[]),
-        path: PathBuf::new(),
-    };
+    let tr = Transit::test_stub(t.view(), HashMap::from([((0, 0), vec![0])]));
     let app = App::of(Map::new(g));
     let map = &app.maps[0];
     for mode in ["walk", "bike"] {
@@ -351,16 +342,10 @@ fn a_snapped_point_without_reachable_stops_does_not_get_a_straight_way() {
         ..Default::default()
     }));
     let p = tables.view().coord(0);
-    let tr = Transit {
-        tt: tables.view(),
-        public_routes: vec![],
-        rules: vec![],
-        zones: vec![],
-        grid: HashMap::from([(((p[1] / CELL).floor() as i32, (p[0] / CELL).floor() as i32), vec![0])]),
-        raptors: Mutex::new(vec![]),
-        coverage: Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, &[]),
-        path: PathBuf::new(),
-    };
+    let tr = Transit::test_stub(
+        tables.view(),
+        HashMap::from([(((p[1] / CELL).floor() as i32, (p[0] / CELL).floor() as i32), vec![0])]),
+    );
     let ends = app
         .transit_ends(map, &tr, &m, at, true, 1200.0, 1.4, 1.4, 60.0, &SearchControl::default())
         .unwrap();

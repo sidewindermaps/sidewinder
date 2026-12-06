@@ -17,6 +17,43 @@ pub const FORMAT: u32 = 4;
 pub const DAYS: usize = 128;
 pub type Days = [u64; DAYS / 64];
 pub const NONE: u32 = u32::MAX;
+/// Day index of the build date relative to `t0` (day 0 is the UTC day before the build).
+pub const COVERAGE_FROM_DAY: i64 = 1;
+/// Number of days from the build date counted toward timetable coverage.
+pub const COVERAGE_DAYS: i64 = 7;
+
+/// Two-audience 7-day served-stop coverage computed in a single pass over routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudienceCoverage {
+    /// Parallel to `Timetable::routes`: whether each route belongs to a public feed.
+    pub public_routes: Vec<bool>,
+    /// 0.1° run-length rows for all served stops (internal audience).
+    pub internal: Vec<[i32; 3]>,
+    /// 0.1° run-length rows for stops served by public routes (public audience).
+    pub public: Vec<[i32; 3]>,
+}
+
+/// Bitmask of the `COVERAGE_DAYS` (7) days starting at `from`.
+fn coverage_mask(from: i64) -> Days {
+    let mut mask = [0u64; DAYS / 64];
+    for day in from..from + COVERAGE_DAYS {
+        if (0..DAYS as i64).contains(&day) {
+            mask[day as usize / 64] |= 1u64 << (day % 64);
+        }
+    }
+    mask
+}
+
+/// Earliest `validTo` date across built `feeds` (`YYYY-MM-DD`), matching what
+/// `build` writes into `meta["validUntil"]`. Stale feeds whose calendars ended
+/// before the build date were already excluded into `meta["leftOut"]`.
+pub fn valid_until<'a>(feeds: impl IntoIterator<Item = &'a Value>) -> Option<String> {
+    feeds
+        .into_iter()
+        .filter_map(|f| f.get("validTo").and_then(Value::as_str))
+        .min()
+        .map(str::to_string)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
@@ -840,6 +877,69 @@ impl<'a> Timetable<'a> {
         self.meta["timeZones"][i].as_str().and_then(|s| s.parse().ok()).unwrap_or(chrono_tz::UTC)
     }
 
+    /// Run-length 0.1° coverage rows for stops served in the seven days
+    /// starting at `from` (all routes). Shared by build and load.
+    pub fn coverage_rows(&self, from: i64) -> Vec<[i32; 3]> {
+        self.coverage_pass(from, None::<fn(u16) -> bool>).internal
+    }
+
+    /// Single pass over `routes` computing per-route public membership and
+    /// 7-day served-stop coverage rows for both internal (all routes) and
+    /// public (routes whose feed satisfies `is_public_feed`) audiences.
+    pub fn coverage_by_audience(&self, from: i64, is_public_feed: impl FnMut(u16) -> bool) -> AudienceCoverage {
+        self.coverage_pass(from, Some(is_public_feed))
+    }
+
+    fn coverage_pass(&self, from: i64, mut is_public_feed: Option<impl FnMut(u16) -> bool>) -> AudienceCoverage {
+        const INTERNAL: u8 = 1;
+        const PUBLIC: u8 = 2;
+        let mask = coverage_mask(from);
+        let mut public_routes = Vec::with_capacity(if is_public_feed.is_some() { self.routes.len() } else { 0 });
+        let mut served = vec![0u8; self.stops.len()];
+        let mut all_public = true;
+        for r in self.routes {
+            let is_public = match is_public_feed.as_mut() {
+                Some(f) => {
+                    let ok = f(self.lines[r.line as usize].feed);
+                    public_routes.push(ok);
+                    all_public &= ok;
+                    ok
+                }
+                None => false,
+            };
+            let d = &self.day_sets[r.days as usize];
+            if d.iter().zip(&mask).any(|(a, b)| a & b != 0) {
+                let bit = if is_public { INTERNAL | PUBLIC } else { INTERNAL };
+                for &s in &self.route_stop[r.stops_at as usize..(r.stops_at + r.n_stops) as usize] {
+                    served[s as usize] |= bit;
+                }
+            }
+        }
+        let rows_for = |flag: u8| {
+            let coords: Vec<[i32; 2]> = self
+                .stops
+                .iter()
+                .zip(&served)
+                .filter(|&(_, &bits)| bits & flag != 0)
+                .map(|(s, _)| [s.lon, s.lat])
+                .collect();
+            sidewinder_core::coverage::cells(&coords).1
+        };
+        let internal = rows_for(INTERNAL);
+        let public = if is_public_feed.is_none() {
+            Vec::new()
+        } else if all_public {
+            internal.clone()
+        } else {
+            rows_for(PUBLIC)
+        };
+        AudienceCoverage {
+            public_routes,
+            internal,
+            public,
+        }
+    }
+
     /// The shape of a route between two of its stops, as [lng, lat] points;
     /// straight lines between the stops where it has none.
     pub fn shape_between(&self, route: u32, board: usize, alight: usize) -> Vec<[f64; 2]> {
@@ -1054,5 +1154,104 @@ mod v4_tests {
         let mut t = base();
         t.lines[0].feed = 1;
         assert!(t.view().check().is_err());
+    }
+
+    #[test]
+    fn audience_coverage_matches_build_rules_and_excludes_held_only_cells() {
+        // Stop 0 (public-only, in window), Stop 1 (shared public + held, in window),
+        // Stop 2 (held-only, in window), Stop 3 (public, outside 7-day window day 10).
+        let t = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "feeds": [
+                    {"id": "open", "validTo": "2026-12-20"},
+                    {"id": "held", "validTo": "2026-11-10"},
+                ],
+            }),
+            stops: vec![
+                StopRec {
+                    lon: 0,
+                    lat: 0,
+                    feed: 0,
+                    ..Default::default()
+                },
+                StopRec {
+                    lon: 1_000_000,
+                    lat: 0,
+                    feed: 0,
+                    ..Default::default()
+                },
+                StopRec {
+                    lon: 3_000_000,
+                    lat: 0,
+                    feed: 1,
+                    ..Default::default()
+                },
+                StopRec {
+                    lon: 5_000_000,
+                    lat: 0,
+                    feed: 0,
+                    ..Default::default()
+                },
+            ],
+            lines: vec![LineRec { feed: 0, ..Default::default() }, LineRec { feed: 1, ..Default::default() }],
+            routes: vec![
+                // Route 0: public, days 1..8 (day 1 bit = 1 << 1), serves stops 0 and 1.
+                RouteRec {
+                    stops_at: 0,
+                    n_stops: 2,
+                    line: 0,
+                    days: 0,
+                    shape: NONE,
+                    ..Default::default()
+                },
+                // Route 1: held, days 1..8 (day 7 bit = 1 << 7), serves stops 1 and 2.
+                RouteRec {
+                    stops_at: 2,
+                    n_stops: 2,
+                    line: 1,
+                    days: 1,
+                    shape: NONE,
+                    ..Default::default()
+                },
+                // Route 2: public, day 8 (just outside 7-day window 1..8), serves stop 3.
+                RouteRec {
+                    stops_at: 4,
+                    n_stops: 1,
+                    line: 0,
+                    days: 2,
+                    shape: NONE,
+                    ..Default::default()
+                },
+            ],
+            route_stop: vec![0, 1, 1, 2, 3],
+            day_sets: vec![[1 << 1, 0], [1 << 7, 0], [1 << 8, 0]],
+            ..Default::default()
+        };
+        let tt = t.view();
+        let build_rows = tt.coverage_rows(COVERAGE_FROM_DAY);
+        let audience = tt.coverage_by_audience(COVERAGE_FROM_DAY, |feed| feed == 0);
+        assert_eq!(audience.public_routes, [true, false, true]);
+        assert_eq!(audience.internal, build_rows);
+        assert_eq!(audience.internal, [[0, 0, 1], [0, 3, 3]]);
+        assert_eq!(audience.public, [[0, 0, 1]]);
+
+        // All feeds held -> public coverage is empty, internal still has all cells.
+        let none_public = tt.coverage_by_audience(COVERAGE_FROM_DAY, |_| false);
+        assert_eq!(none_public.internal, build_rows);
+        assert!(none_public.public.is_empty());
+
+        // All feeds public -> public equals internal.
+        let all_public = tt.coverage_by_audience(COVERAGE_FROM_DAY, |_| true);
+        assert_eq!(all_public.internal, build_rows);
+        assert_eq!(all_public.public, build_rows);
+
+        // valid_until selects earliest validTo among visible feeds.
+        let feeds = t.meta["feeds"].as_array().unwrap();
+        assert_eq!(valid_until(feeds.iter()), Some("2026-11-10".to_string()));
+        assert_eq!(valid_until(feeds.iter().filter(|f| f["id"] == "open")), Some("2026-12-20".to_string()));
+        assert_eq!(valid_until(std::iter::empty()), None);
     }
 }
