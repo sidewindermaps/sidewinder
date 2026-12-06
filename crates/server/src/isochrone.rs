@@ -332,6 +332,9 @@ mod tests {
         let response = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
         let took = started.elapsed();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "busy");
+        assert_eq!(body["reason"], "queue");
         assert!(took >= wait, "answered early: {took:?}");
         assert!(took < wait + Duration::from_millis(200), "waits added up: {took:?}");
         assert_eq!(app.admission.isochrone.available_permits() as u32, n_slots, "the slot was returned");

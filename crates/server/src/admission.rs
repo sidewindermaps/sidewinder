@@ -213,7 +213,14 @@ impl Admission {
     /// A place in a queue, without waiting, or its family's 503.
     pub(crate) fn admit(&self, name: &str) -> Result<OwnedSemaphorePermit, Problem> {
         let q = self.named(name);
-        q.semaphore.clone().try_acquire_owned().map_err(|_| (q.busy)())
+        q.semaphore.clone().try_acquire_owned().map_err(|_| {
+            let p = (q.busy)();
+            if p.code == "busy" && p.reason.is_none() {
+                p.with_reason(Problem::REASON_QUEUE)
+            } else {
+                p
+            }
+        })
     }
 
     /// A place in a queue, without waiting: for a handler that takes a

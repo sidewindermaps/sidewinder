@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::{Map, Value, json};
 use sidewinder_core::graph::Graph;
-use sidewinder_server::family::{Capability, LookedUp, Lookup, Named, Problem, RefSource, StreetTest};
+use sidewinder_server::family::{Capability, Endpoint, Family, LookedUp, Lookup, Mount, Named, Problem, QueueKind, RefSource, StreetTest};
 use sidewinder_server::place_list::PlaceList;
 use sidewinder_server::{App, router};
 use std::path::PathBuf;
@@ -70,6 +70,12 @@ impl RefSource for Made {
         self.lookups.fetch_add(ids.len(), Ordering::SeqCst);
         if ids.contains(&"busy") {
             return Err(Problem::new(503, "busy", "Busy."));
+        }
+        if ids.contains(&"busy-timeout") {
+            return Err(Problem::new(503, "busy", "Lookup timed out.").with_reason(Problem::REASON_TIMEOUT));
+        }
+        if ids.contains(&"unavailable") {
+            return Err(Problem::new(503, "unavailable", "No index loaded."));
         }
         let mut meta = Map::new();
         meta.insert("made".into(), json!([{"builtAt": "2026-11-23T00:00:00Z"}]));
@@ -249,7 +255,14 @@ async fn refs_that_name_nothing_or_no_stop_are_refused_each_its_way() {
             422,
             refused("no_trip_end", "Waypoint 1's ref is a postcode, not somewhere a trip ends: send a point in it."),
         ),
-        (with_made(), to("busy"), 503, refused("busy", "Busy.")),
+        (with_made(), to("busy"), 503, json!({"code": "busy", "reason": "lookup", "message": "Busy."})),
+        (
+            with_made(),
+            to("busy-timeout"),
+            503,
+            json!({"code": "busy", "reason": "lookup", "message": "Lookup timed out."}),
+        ),
+        (with_made(), to("unavailable"), 503, refused("unavailable", "No index loaded.")),
         (
             bare(),
             to("statue-on-the-way"),
@@ -338,4 +351,52 @@ async fn requests_without_a_ref_answer_byte_for_byte_as_without_a_source() {
     // An old error reads as it did: the fields a waypoint object takes don't name ref.
     let (_, v) = post(bare(), json!({"waypoints": [FROM, {"point": TO, "colour": "red"}]})).await;
     assert!(!v["message"].as_str().unwrap().contains("ref"), "{v}");
+}
+
+#[tokio::test]
+async fn busy_reason_tells_a_ref_lookup_from_a_full_queue() {
+    struct ExtFamily;
+    impl Family for ExtFamily {
+        fn mount(self: Arc<Self>, m: &mut Mount) {
+            m.queue("ext", 1, QueueKind::Search, || Problem::new(503, "busy", "Extension is busy."));
+            m.route(
+                Endpoint::new("/v1/ext", "ext"),
+                axum::routing::post(|| async { sidewinder_server::family::answer(Ok(json!({"ok": true}))) }),
+            );
+        }
+    }
+
+    let source = Arc::new(Made::default());
+    let app = Arc::new(App::new(graph()).with_workers(1).with_ref_source(source.clone()).mount(Arc::new(ExtFamily)));
+
+    // 1. Routing admission queue full: reason is "queue", and no ref lookup runs.
+    let q = app.admission().queue(sidewinder_server::admission::ROUTING);
+    let full = q.clone().acquire_many_owned(q.available_permits() as u32).await.unwrap();
+    let (s, v) = post(app.clone(), json!({"waypoints": [FROM, {"ref": "on-grand"}]})).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        v,
+        json!({"code": "busy", "reason": "queue", "message": "Routing is busy right now. Try again in a minute."})
+    );
+    assert_eq!(source.lookups.load(Ordering::SeqCst), 0);
+    drop(full);
+
+    // 2. Routing queue open, ref lookup busy: reason is "lookup".
+    let (s, v) = post(app.clone(), json!({"waypoints": [FROM, {"ref": "busy"}]})).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v, json!({"code": "busy", "reason": "lookup", "message": "Busy."}));
+    assert_eq!(source.lookups.load(Ordering::SeqCst), 1);
+
+    // 3. Mounted family admission queue full: reason defaults to "queue".
+    let ext_q = app.admission().queue("ext");
+    let ext_full = ext_q.clone().acquire_many_owned(ext_q.available_permits() as u32).await.unwrap();
+    let req = Request::post("/v1/ext")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let res = router(app.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body, json!({"code": "busy", "reason": "queue", "message": "Extension is busy."}));
+    drop(ext_full);
 }

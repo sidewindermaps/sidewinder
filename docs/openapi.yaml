@@ -774,7 +774,7 @@ components:
           schema:
             $ref: "#/components/schemas/Problem"
     ServiceUnavailable:
-      description: Server admission queue is full
+      description: "Server admission queue or worker pool is full (`busy` with `reason: queue`), a stop `ref` lookup was busy or timed out (`busy` with `reason: lookup`), or a ref source has nothing loaded (`unavailable`)"
       content:
         application/json:
           schema:
@@ -827,8 +827,13 @@ components:
             - rate_limited
             - monthly_limit
             - busy
+            - unavailable
             - internal
         message: { type: string }
+        reason:
+          type: string
+          enum: [queue, lookup, timeout]
+          description: Optional detail beside `code`. Present on `503 busy` (`queue` when an admission queue or worker pool is full, `lookup` when looking up a stop's `ref` timed out or its source was busy, `timeout` when a mounted endpoint's work deadline elapsed).
         feature: { type: string }
         limit: { type: string }
         max: { type: integer }

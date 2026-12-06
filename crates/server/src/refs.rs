@@ -30,7 +30,7 @@ pub trait RefSource: Send + Sync + 'static {
     /// What each of `ids` names, in order, a request's together: read now,
     /// from one set of snapshots, within one deadline of the source's own.
     /// Err for an id the source can't read (a 400), or a source that can't
-    /// answer now (a 503).
+    /// answer now (a 503; any `busy` error is labelled with `reason: "lookup"`).
     fn look_up(&self, ids: &[&str]) -> Result<LookedUp, Problem>;
 }
 
@@ -197,7 +197,9 @@ impl App {
         // Every ref looked up first, together; the first that names nothing
         // refuses the request before anything is snapped.
         let ids: Vec<&str> = asked(waypoints).collect();
-        let LookedUp { found: looked, meta, credits } = source.look_up(&ids)?;
+        let LookedUp { found: looked, meta, credits } = source
+            .look_up(&ids)
+            .map_err(|p| if p.code == "busy" { p.with_reason(Problem::REASON_LOOKUP) } else { p })?;
         if looked.len() != ids.len() {
             return Err(fault());
         }

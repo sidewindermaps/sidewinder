@@ -152,7 +152,10 @@ async fn a_full_server_keeps_health_free_and_does_not_run_expired_work() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(started.elapsed() >= QUEUE_WAIT);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], "busy");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "busy");
+    assert_eq!(v["reason"], "queue");
+    assert_eq!(v["message"], "Routing is busy right now. Try again in a minute.");
     drop(held);
     assert_eq!(run(app, "test recovered queue".into(), |_, _| Ok(json!({}))).await.status(), StatusCode::OK);
     assert!(!called.load(Ordering::SeqCst), "expired work never runs later");
@@ -269,7 +272,9 @@ async fn waiting_drives_leave_rider_permits_free_and_share_the_queue_deadline() 
     .await;
     assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
     let bytes = to_bytes(expired.into_body(), 4096).await.unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["code"], "busy");
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["code"], "busy");
+    assert_eq!(v["reason"], "queue");
     release_tx.send(()).unwrap();
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
     assert_eq!(second.await.unwrap().status(), StatusCode::OK);
@@ -661,4 +666,5 @@ async fn transit_board_respects_routing_queue_cap() {
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(v["code"], "busy");
+    assert_eq!(v["reason"], "queue");
 }

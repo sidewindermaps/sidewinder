@@ -143,7 +143,9 @@ const NOT_A_POINT: &str = "A point is off the map.";
 const NO_MAP: &str = "There's no map there yet.";
 
 /// A problem a rider can act on: the HTTP status to answer with (a client's
-/// RoutingError), a code for the caller, and words for the rider.
+/// RoutingError), a code for the caller, words for the rider, and an optional
+/// machine-readable `reason` beside `code` (for example `"queue"` or `"lookup"`
+/// on a 503 `busy` response).
 #[derive(Debug, PartialEq)]
 pub struct Problem {
     pub status: u16,
@@ -151,25 +153,48 @@ pub struct Problem {
     /// off_map, not_near, no_route, search_exhausted, unauthorized, internal, ...
     pub code: &'static str,
     pub message: String,
+    /// Optional machine-readable detail beside `code`: on 503 `busy`,
+    /// `"queue"` when a queue or worker pool is full, `"lookup"` when
+    /// looking up a stop's `ref` timed out or its source was busy, or
+    /// `"timeout"` when an endpoint's work deadline elapsed.
+    pub reason: Option<&'static str>,
 }
 
 impl Problem {
+    /// `busy` reason: the admission queue or worker pool is full, or no
+    /// worker came free within the wait deadline.
+    pub const REASON_QUEUE: &'static str = "queue";
+    /// `busy` reason: looking up a stop's `ref` timed out or its source was busy.
+    pub const REASON_LOOKUP: &'static str = "lookup";
+    /// `busy` reason: a running request exceeded its own work deadline.
+    pub const REASON_TIMEOUT: &'static str = "timeout";
+
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Problem {
         Problem {
             status,
             code,
             message: message.into(),
+            reason: None,
         }
     }
 
     pub fn bad(message: impl Into<String>) -> Problem {
         Problem::new(400, "bad_request", message)
     }
+
+    /// Sets `reason` beside `code` in the error JSON.
+    pub fn with_reason(mut self, reason: &'static str) -> Problem {
+        self.reason = Some(reason);
+        self
+    }
 }
 
 impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}: {}", self.status, self.code, self.message)
+        match self.reason {
+            Some(reason) => write!(f, "{} {} ({reason}): {}", self.status, self.code, self.message),
+            None => write!(f, "{} {}: {}", self.status, self.code, self.message),
+        }
     }
 }
 
@@ -520,17 +545,19 @@ fn answer(r: Result<Value, Problem>) -> Response {
         Ok(v) => Json(v).into_response(),
         Err(p) => {
             let status = StatusCode::from_u16(p.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            {
-                let mut response = (status, Json(json!({"code": p.code, "message": p.message}))).into_response();
-                response.extensions_mut().insert(ProblemCode(p.code));
-                response
-            }
+            let body = match p.reason {
+                Some(reason) => json!({"code": p.code, "reason": reason, "message": p.message}),
+                None => json!({"code": p.code, "message": p.message}),
+            };
+            let mut response = (status, Json(body)).into_response();
+            response.extensions_mut().insert(ProblemCode(p.code));
+            response
         }
     }
 }
 
 fn busy() -> Problem {
-    Problem::new(503, "busy", "Routing is busy right now. Try again in a minute.")
+    Problem::new(503, "busy", "Routing is busy right now. Try again in a minute.").with_reason(Problem::REASON_QUEUE)
 }
 
 fn unreadable(e: JsonRejection) -> Response {
@@ -806,6 +833,25 @@ mod tests {
             DISCONNECTED_MAPS,
             "The route can't go on from that stop: two regions' streets are more than 50 m apart there. Try moving the stop."
         );
+    }
+
+    #[tokio::test]
+    async fn problem_reason_serializes_beside_code_only_when_set() {
+        let plain = Problem::new(400, "bad_request", "Bad.");
+        assert_eq!(plain.to_string(), "400 bad_request: Bad.");
+        let res = answer(Err(plain));
+        let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"code": "bad_request", "message": "Bad."}));
+
+        for reason in [Problem::REASON_QUEUE, Problem::REASON_LOOKUP, Problem::REASON_TIMEOUT] {
+            let p = Problem::new(503, "busy", "Busy.").with_reason(reason);
+            assert_eq!(p.to_string(), format!("503 busy ({reason}): Busy."));
+            let res = answer(Err(p));
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(res.extensions().get::<ProblemCode>().map(|c| c.0), Some("busy"));
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body, json!({"code": "busy", "reason": reason, "message": "Busy."}));
+        }
     }
 }
 

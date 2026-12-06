@@ -21,7 +21,7 @@ Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and c
 
 ### Errors
 
-`{"code": "...", "message": "..."}` (a `not_in_plan` refusal adds `feature`; a `plan_limit` refusal adds `limit` and `max`). The code is for the caller, one meaning a code; the message is worded for a rider.
+`{"code": "...", "message": "..."}` (a `not_in_plan` refusal adds `feature`; a `plan_limit` refusal adds `limit` and `max`; a `busy` refusal adds `reason`). The code is for the caller, one meaning a code; the message is worded for a rider.
 
 | Status | Code | Means |
 |---|---|---|
@@ -45,10 +45,10 @@ Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and c
 | 422 | `no_trip_end` | A route's stop given by `ref` names an area or a postcode, not somewhere a trip ends |
 | 429 | `rate_limited` | A plan limit, or a pool an admission extension adds, is full; `Retry-After` is always present |
 | 429 | `monthly_limit` | The key's plan has used this month's requests; `Retry-After` is the seconds until 00:00 UTC on the 1st. Don't retry before then |
-| 503 | `busy` | The server is full: twice the worker count is already uploading, parsing or waiting, or no worker came free within 5 s |
+| 503 | `busy` | The server is full or a lookup couldn't answer in time; `reason` says why: `queue` (twice the worker count is already uploading, parsing or waiting, or no worker came free within 5 s), `lookup` (looking up a stop's `ref` was busy or timed out — a client can retry the route with plain coordinates), or `timeout` (a mounted endpoint's work deadline elapsed) |
 | 500 | `internal` | A fault in the server |
 
-A client choosing whether to fall back on another planner: `off_map` is expected outside coverage, `busy` means the server is full, and `internal` never should be.
+A client choosing whether to fall back on another planner: `off_map` is expected outside coverage, `busy` means the server is full (or, with `reason: "lookup"`, that a stop's `ref` couldn't be looked up in time), and `internal` never should be.
 
 The server logs each request: the endpoint, the mode and profile it resolved to (`route bike/safer`, with `custom` for a custom profile), how many points, how it ended, and how long it took. Never where: riders' places stay out of the logs.
 
@@ -603,7 +603,7 @@ What an id can name depends on the server: its **ref source**. On a server run o
 | 422 | `no_trip_end` | It names an area or a postcode, whose point is a centre: "Waypoint 1's ref is a postcode, not somewhere a trip ends: send a point in it." |
 | 422 | `not_near` | Nothing the trip can use within 500 m of it: "What waypoint 1's ref names isn't near a street or path this trip can use." |
 | 422 | `off_map` | Off every map, or a drive on a map without driving, as for a point there |
-| 503 | `busy`, `unavailable` | The source couldn't answer in time, or has nothing loaded |
+| 503 | `busy`, `unavailable` | The source couldn't answer in time (`busy`, with `reason: "lookup"` so a client can tell it from a full routing queue's `reason: "queue"` and retry with points), or has nothing loaded (`unavailable`) |
 
 A drive's refs are checked like its points: a key that can't drive is refused before any lookup. Without `ref`, a request answers byte for byte as it did, errors included. Not yet on `/v1/loop`, `/v1/matrix`, `/v1/isochrone` or `/v1/journey`: their points are points.
 
@@ -898,7 +898,7 @@ rebuild. `highway=construction` and `highway=proposed` stay out; a separate
 | 422 | `disconnected_maps` | The route can't go on from that stop: two regions' streets are more than 50 m apart there. Try moving the stop. | Consecutive legs snap more than 50 m apart on different maps |
 | 429 | `rate_limited` | You're sending requests too quickly. Try again shortly. | Client plan limit, or a pool an admission extension adds, full; `Retry-After` is always present. Daily quota: “You've reached today's request limit. Try again after midnight UTC.” Concurrency: “You have too many requests running. Try again in a second.” |
 | 429 | `monthly_limit` | You've reached this month's request limit. It resets on the 1st at 00:00 UTC. | A plan from an admission extension with a monthly limit that refuses past it, checked before the daily quota; `Retry-After` is the seconds until 00:00 UTC on the 1st (up to 2,678,400). Counted as the rejection `monthly_limit` in usage, and not spent. Store and environment keys never get it |
-| 503 | `busy` | Routing is busy right now. Try again in a minute. | Twice the worker count is already uploading, parsing or waiting; or no worker came free within 5 s after upload (including parsing and an isochrone's slot wait; one worker per hardware thread) |
+| 503 | `busy` | Routing is busy right now. Try again in a minute. (or the ref source's words) | `reason: "queue"` when twice the worker count is already uploading, parsing or waiting, or no worker came free within 5 s after upload (including parsing and an isochrone's slot wait; one worker per hardware thread); `reason: "lookup"` when looking up a stop's `ref` timed out or its source was busy |
 | 500 | `internal` | Couldn't get a route. Try again in a moment. | A fault in the server |
 
 ### Scofflaw

@@ -289,7 +289,13 @@ async fn admission_precedes_body_and_releases_on_cancel() {
         .header(header::AUTHORIZATION, "Bearer fixture-secret")
         .body(Body::new(UnreadBody))
         .unwrap();
-    assert_eq!(router.oneshot(request).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"code": "busy", "reason": "queue", "message": "Routing is busy right now. Try again in a minute."})
+    );
     for task in tasks {
         task.abort();
         let _ = task.await;
@@ -343,6 +349,9 @@ async fn expired_absolute_queue_deadline_never_starts_a_free_worker() {
     })
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["code"], "busy");
+    assert_eq!(body["reason"], "queue");
     assert_eq!(app.admission.search.available_permits(), 1);
 }
 
