@@ -16,6 +16,14 @@ If you used an AI coding assistant or LLM to generate or substantially edit your
 2. **You are responsible for every line** in the diff: read, understand, and test it yourself. Unreviewed drive-by PRs will be closed without review.
 3. **Never introduce unattributed or license-incompatible code or data.** Third-party ports must be compatible with the project's license and documented in [NOTICE](NOTICE).
 
+## Terminology
+
+To avoid confusion across routing data and rendering products, use:
+- **`graph` / `graphs`**: compiled routing network files (`*.swmap`) and their sidecars (`.areas`, `.hier*`, `.transit`).
+- **`tiles`**: visual vector map tiles (e.g. PMTiles / MVT layers).
+
+Avoid bare "map" in new docs, issues, and code comments where it could mean either (keep `maps` only when naming an existing API field such as `/v1/health`'s `maps[]`).
+
 ## Development Setup
 
 Sidewinder targets **Linux and macOS** on **Rust 1.88+ (2024 edition)**.

@@ -1,6 +1,6 @@
 # Files
 
-What the Sidewinder engine reads and writes. Binary map and sidecar files are versioned and linked by a 16-byte content `graph_id`: a file built for an older format or a different map is refused with a clear reason ("rebuild it with this version"), never silently misread. Binary byte layouts belong to the engine code named below and are not a wire-stability promise across major format cuts.
+What the Sidewinder engine reads and writes. Binary routing graphs (`.swmap`) and sidecar files are versioned and linked by a 16-byte content `graph_id`: a file built for an older format or a different graph is refused with a clear reason ("rebuild it with this version"), never silently misread. Binary byte layouts belong to the engine code named below and are not a wire-stability promise across major format cuts.
 
 ## Inputs
 
@@ -18,11 +18,11 @@ What the Sidewinder engine reads and writes. Binary map and sidecar files are ve
 
 ## Outputs
 
-A built map is `<name>.swmap`; every sidecar built for it sits alongside it with a matching prefix and verifies the map's 16-byte `graph_id` on load.
+A built routing graph is `<name>.swmap`; every sidecar built for it sits alongside it with a matching prefix and verifies the graph's 16-byte `graph_id` on load.
 
 | File | Written by | Description |
 |---|---|---|
-| `<map>.swmap` | `build` | The map: junctions, stretches, way attributes, Hilbert-ordered geometry, elevation, snapping index, crossings, turn restrictions, coverage grid, and JSON `meta` (`sidewinder info` inspects it) |
+| `<graph>.swmap` | `build` | The routing graph: junctions, stretches, way attributes, Hilbert-ordered geometry, elevation, snapping index, crossings, turn restrictions, coverage grid, and JSON `meta` (`sidewinder info` inspects it) |
 | `<map>.swmap.areas` | `areas` | Walk and Explore map areas: busy corridors, parks, vibrant blocks, sights, and inferred names for unnamed paths/crosswalks |
 | `<map>.swmap.hier` | `hierarchy` | Profile-independent junction order (nested dissection) and contraction shortcuts shared by every mode and profile |
 | `<map>.swmap.hier.<16 hex>` | `hierarchy --customize` | One profile's customized `u16` potential weights on the hierarchy, named by canonical SHA-256 hash of its parameters |
