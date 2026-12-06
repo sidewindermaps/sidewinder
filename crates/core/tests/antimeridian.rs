@@ -108,7 +108,7 @@ fn crossing_geometry_lights_stops_and_stored_grids_agree_across_the_seam() {
             assert_eq!(hits[0].stop, if flag == N_SIGNALS { None } else { Some("all") });
             assert!(longitude_delta(hits[0].coord[0], x).abs() < 1e-5);
             assert_eq!(hits[0].coord[1], 0.0);
-            let path = std::env::temp_dir().join(format!("sidewinder-seam-{lon}-{flag}-{}.byway", std::process::id()));
+            let path = std::env::temp_dir().join(format!("sidewinder-seam-{lon}-{flag}-{}.swmap", std::process::id()));
             graph::save(&g, &path).unwrap();
             let mapped = graph::load(&path).unwrap();
             std::fs::remove_file(path).unwrap();

@@ -11,7 +11,7 @@ fn serve(list: &str, text: Option<&str>) -> (bool, String) {
     }
     let out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
         .args(["serve", "--graph"])
-        .arg(dir.join("no-such-map.byway"))
+        .arg(dir.join("no-such-map.swmap"))
         .arg("--place-list")
         .arg(&path)
         .env_remove("SIDEWINDER_API_KEYS")

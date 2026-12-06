@@ -109,7 +109,7 @@ fn detour_trees_agree_with_routes_in_both_directions_including_partial_via_edges
 #[test]
 fn optional_sections_survive_a_file_round_trip() {
     let g = build("no_straight_on", "");
-    let path = std::env::temp_dir().join(format!("sidewinder-via-{}.byway", std::process::id()));
+    let path = std::env::temp_dir().join(format!("sidewinder-via-{}.swmap", std::process::id()));
     graph::save(&g, &path).unwrap();
     let back = graph::load(&path).unwrap();
     assert_eq!(back.via_states, g.via_states);

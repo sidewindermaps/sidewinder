@@ -498,7 +498,7 @@ fn a_leg_answers_past_points_wherever_it_answers_without_them() {
 #[test]
 fn columbia_to_st_louis_back_and_forth_answers_as_it_does_without() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let path = root.join("data/graphs/missouri.byway");
+    let path = root.join("data/graphs/missouri.swmap");
     if !path.exists() {
         eprintln!("skip: Missouri graph unavailable");
         return;

@@ -8,7 +8,7 @@ fn bench_reports_exhausted_sided_search_on_a_map_without_sidewalk_facts() {
     let extract = sidewinder_build::osm::Extract::read(&fixture, &dir).unwrap();
     let (mut graph, _) = sidewinder_build::build(extract, None).unwrap();
     graph.way_sides = &[];
-    let path = dir.join("map.byway");
+    let path = dir.join("map.swmap");
     sidewinder_core::graph::save(&graph, &path).unwrap();
     let trips = dir.join("trips.json");
     std::fs::write(&trips, r#"{"trip":[[-90.2540,38.6075],[-90.2460,38.6075]]}"#).unwrap();

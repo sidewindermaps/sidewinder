@@ -486,7 +486,7 @@ fn crossing_signals_belong_to_the_travelled_arms() {
 #[test]
 fn crossing_way_signals_work_with_existing_persisted_node_only_grids() {
     let dir = Dir::new();
-    let path = dir.0.join("crossing.byway");
+    let path = dir.0.join("crossing.swmap");
     let original = crossing(false);
     assert!(original.cross_lights.is_empty(), "way signals never enter the node proximity grid");
     graph::save(&original, &path).unwrap();

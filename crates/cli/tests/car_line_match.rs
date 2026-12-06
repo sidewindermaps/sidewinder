@@ -25,7 +25,7 @@ fn car_reference_endpoints_are_matched_without_new_trip_snap_rules() {
         let file = pbf::File::new(&p.blocks());
         let extract = sidewinder_build::osm::Extract::read(&file.0, &dir).unwrap();
         let (g, _) = sidewinder_build::build(extract, None).unwrap();
-        let map = dir.join("map.byway");
+        let map = dir.join("map.swmap");
         sidewinder_core::graph::save(&g, &map).unwrap();
         let input = dir.join("lines.json");
         std::fs::write(

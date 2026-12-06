@@ -35,7 +35,7 @@ fn transit_build_from_plain_gtfs_without_ledger() {
     assert!(tt.meta["feeds"][0]["clients"].is_null());
 
     // Repeatable `--gtfs` works with a map (`--graph`) and no `--out`.
-    let graph = dir.join("tg.byway");
+    let graph = dir.join("tg.swmap");
     let build = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
         .args(["build", "--pbf"])
         .arg(root().join("tests/fixtures/tower-grove.osm.pbf"))
@@ -74,7 +74,7 @@ fn build_accepts_optional_default_speeds_tsv_override() {
     std::fs::create_dir_all(&dir).unwrap();
     let tsv = dir.join("speeds.tsv");
     std::fs::write(&tsv, "# Custom override\nDE\turban\t40\nXX\trural\t75\n").unwrap();
-    let graph = dir.join("lanes.byway");
+    let graph = dir.join("lanes.swmap");
     let out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
         .args(["build", "--pbf"])
         .arg(root().join("tests/fixtures/lanes.osm.pbf"))

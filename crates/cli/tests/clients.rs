@@ -135,11 +135,11 @@ fn invalid_store_edits_do_not_replace_the_previous_file() {
 #[test]
 fn import_env_reads_only_the_sidewinder_name_even_when_empty() {
     let new_key = sidewinder_server::clients::new_key().unwrap();
-    let old_key = sidewinder_server::clients::new_key().unwrap();
+    let other_key = sidewinder_server::clients::new_key().unwrap();
     let t = Temp::new();
     t.ok(&["init"]);
     let file = t.0.join("env");
-    std::fs::write(&file, format!("SIDEWINDER_API_KEYS='{new_key}'\nBYWAY_API_KEYS='{old_key}'")).unwrap();
+    std::fs::write(&file, format!("SIDEWINDER_API_KEYS='{new_key}'\nOTHER_API_KEYS='{other_key}'")).unwrap();
     let out = t.run(&["import-env", "--client", "client-a", "--plan", "internal", "--env", file.to_str().unwrap()]);
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
@@ -147,16 +147,16 @@ fn import_env_reads_only_the_sidewinder_name_even_when_empty() {
     let store = sidewinder_server::clients::Store::read(&t.0.join("clients.json")).unwrap();
     assert_eq!(store.clients[0].keys.len(), 1);
     assert_eq!(store.clients[0].keys[0].sha256, sidewinder_server::clients::hash(&new_key));
-    // The old name alone, or behind an empty new one, is not read.
+    // Other variable names alone, or behind an empty SIDEWINDER_API_KEYS, are not read.
     for text in [
-        format!("BYWAY_API_KEYS='{old_key}'"),
-        format!("SIDEWINDER_API_KEYS=\nBYWAY_API_KEYS='{old_key}'"),
+        format!("OTHER_API_KEYS='{other_key}'"),
+        format!("SIDEWINDER_API_KEYS=\nOTHER_API_KEYS='{other_key}'"),
     ] {
         std::fs::write(&file, text).unwrap();
         let out = t.run(&["import-env", "--client", "client-a", "--plan", "internal", "--env", file.to_str().unwrap()]);
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&out.stderr).contains(&old_key));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&other_key));
     }
 }
 

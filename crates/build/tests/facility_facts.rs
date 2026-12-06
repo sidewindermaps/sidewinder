@@ -197,7 +197,7 @@ fn encoding_roundtrip_and_missing_section() {
     let g = line(&[("surface", "asphalt"), ("cycleway", "lane"), ("cycleway:surface", "sett")], false);
     let dir = std::env::temp_dir().join(format!("sidewinder-facility-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("new.byway");
+    let path = dir.join("new.swmap");
     graph::save(&g, &path).unwrap();
     let back = graph::load(&path).unwrap();
     assert_eq!(
@@ -210,7 +210,7 @@ fn encoding_roundtrip_and_missing_section() {
         .filter(|(n, _)| n.as_str() != "facility_facts")
         .map(|(n, b)| (n.as_str(), *b))
         .collect();
-    let path = dir.join("old.byway");
+    let path = dir.join("old.swmap");
     sidewinder_core::sections::write(&path, graph::MAGIC, &old).unwrap();
     let old = graph::load(&path).unwrap();
     assert!(old.facility_facts.is_empty());

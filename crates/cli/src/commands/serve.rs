@@ -184,11 +184,11 @@ mod environment_tests {
 
     #[test]
     fn serve_keys_read_only_the_sidewinder_name() {
-        // Legacy env vars are ignored; only SIDEWINDER_API_KEYS is read.
-        for (new, old, expected) in [
-            (Some(" new-one, new-two "), Some("old"), "new-one,new-two"),
-            (None, Some("old"), ""),
-            (Some(""), Some("old"), "ERROR"),
+        // Only SIDEWINDER_API_KEYS is read; other env vars are ignored.
+        for (new, other, expected) in [
+            (Some(" new-one, new-two "), Some("other"), "new-one,new-two"),
+            (None, Some("other"), ""),
+            (Some(""), Some("other"), "ERROR"),
             (Some(" , , "), None, "ERROR"),
             (Some(" first, , second, "), None, "first,second"),
             (None, None, ""),
@@ -197,13 +197,13 @@ mod environment_tests {
             child
                 .args(["--exact", "commands::serve::environment_tests::api_keys_read_in_child"])
                 .env_remove("SIDEWINDER_API_KEYS")
-                .env_remove("BYWAY_API_KEYS")
+                .env_remove("OTHER_API_KEYS")
                 .env("EXPECTED_KEYS", expected);
             if let Some(v) = new {
                 child.env("SIDEWINDER_API_KEYS", v);
             }
-            if let Some(v) = old {
-                child.env("BYWAY_API_KEYS", v);
+            if let Some(v) = other {
+                child.env("OTHER_API_KEYS", v);
             }
             assert!(child.status().unwrap().success());
         }

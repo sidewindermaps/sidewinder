@@ -10,7 +10,7 @@ use std::process::Command;
 fn exports_routing_labels_and_client_shape() {
     let dir = std::env::temp_dir().join(format!("sidewinder-lanes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("fixture.byway");
+    let path = dir.join("fixture.swmap");
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/lanes.osm.pbf");
     let ex = sidewinder_build::osm::Extract::read(&fixture, &dir).unwrap();
     let g = sidewinder_build::build(ex, None).unwrap().0;

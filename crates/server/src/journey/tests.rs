@@ -189,7 +189,7 @@ fn request_models_and_exclusion_limits() {
 #[ignore]
 async fn chicago_router_bench() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let g = sidewinder_core::graph::load(&root.join("data/graphs/illinois.byway")).unwrap();
+    let g = sidewinder_core::graph::load(&root.join("data/graphs/illinois.swmap")).unwrap();
     let g = Box::leak(Box::new(g));
     let transit = std::env::var_os("SHARE_TRANSIT_BENCH").is_some();
     let map = if transit {

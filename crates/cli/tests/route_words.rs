@@ -26,7 +26,7 @@ fn route_takes_a_models_name_or_a_requests_words() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower-grove.osm.pbf");
     let extract = sidewinder_build::osm::Extract::read(&fixture, &dir).unwrap();
     let (graph, _) = sidewinder_build::build(extract, None).unwrap();
-    let path = dir.join("map.byway");
+    let path = dir.join("map.swmap");
     sidewinder_core::graph::save(&graph, &path).unwrap();
 
     for (words, same_as) in [

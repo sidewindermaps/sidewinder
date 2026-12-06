@@ -111,7 +111,7 @@ fn exits_on_discarded_runs_are_skipped_and_counted_before_sizing() {
         p.way(20, &[98, 4, 99], &[("highway", "motorway_link")]);
         let file = pbf::File::new(&p.blocks());
         let ex = Extract::read(&file.0, &std::env::temp_dir()).unwrap();
-        let out = std::env::temp_dir().join(format!("car-cut-exits-{}-{retained_exit}.byway", std::process::id()));
+        let out = std::env::temp_dir().join(format!("car-cut-exits-{}-{retained_exit}.swmap", std::process::id()));
         let (g, stats) = sidewinder_build::build::build_file(ex, None, serde_json::json!({}), &out).unwrap();
         assert_eq!(stats.car_exits_skipped, 1);
         assert_eq!(g.n_edges(), 1);

@@ -705,7 +705,7 @@ fn weights_files_read_back_and_refuse_another_hierarchy() {
     let down = h.down();
     let dir = std::env::temp_dir().join(format!("sidewinder-weights-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let hier = dir.join("g.byway.hier");
+    let hier = dir.join("g.swmap.hier");
     h.write(&hier, &serde_json::json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
     let id = h.id();
     for model in ["safer", "walk-direct", "car"] {
@@ -737,7 +737,7 @@ fn write_pool(g: &Graph, dir: &std::path::Path, names: &[&str]) -> std::path::Pa
     use sidewinder_core::hierarchy::weights;
     std::fs::create_dir_all(dir).unwrap();
     let h = junction_hierarchy(g);
-    let hier = dir.join("g.byway.hier");
+    let hier = dir.join("g.swmap.hier");
     h.write(&hier, &serde_json::json!({"graph": hierarchy::stamp_of(g)})).unwrap();
     let (down, id) = (h.down(), h.id());
     for name in names {
@@ -844,10 +844,10 @@ fn a_pool_refuses_another_maps_files_and_keeps_the_rest() {
         .find(|p| p != &other_hier)
         .unwrap();
     let hash = stray.file_name().unwrap().to_string_lossy().rsplit('.').next().unwrap().to_string();
-    std::fs::copy(&stray, dir.join(format!("g.byway.hier.{hash}"))).unwrap();
+    std::fs::copy(&stray, dir.join(format!("g.swmap.hier.{hash}"))).unwrap();
     // Files that aren't weights: a partial write, and a name that's no key.
-    std::fs::write(dir.join("g.byway.hier.0123456789abcdef.partial"), b"x").unwrap();
-    std::fs::write(dir.join("g.byway.hier.notakey"), b"x").unwrap();
+    std::fs::write(dir.join("g.swmap.hier.0123456789abcdef.partial"), b"x").unwrap();
+    std::fs::write(dir.join("g.swmap.hier.notakey"), b"x").unwrap();
     let pool = Pool::load(&hier, &g).unwrap();
     assert_eq!(pool.profiles.len(), 2);
     assert_eq!(pool.refused.len(), 1, "{:?}", pool.refused);

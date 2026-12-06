@@ -7,7 +7,6 @@ examples
 guard
 tests
 *.swmap*
-*.byway*
 *.osm.pbf
 *.tif
 *.geojson

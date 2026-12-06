@@ -1687,11 +1687,11 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires local Missouri PBF and target/car-facts/mo-new.byway"]
+    #[ignore = "requires local Missouri PBF and target/car-facts/mo-new.swmap"]
     fn every_missouri_exit_has_its_exact_imported_route_location() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let ex = Extract::read(&root.join("data/osm/missouri-latest.osm.pbf"), &root.join("target")).unwrap();
-        let g = sidewinder_core::graph::load(&root.join("target/car-facts/mo-new.byway")).unwrap();
+        let g = sidewinder_core::graph::load(&root.join("target/car-facts/mo-new.swmap")).unwrap();
         assert_eq!(g.car_exits.len(), ex.car_exits.len());
         let mut geometry = 0;
         for exit in g.car_exits {
@@ -1713,7 +1713,7 @@ mod tests {
     fn reviewed_connectivity_rules_on_unchanged_round_one_facts() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         for r in ["mo", "ca"] {
-            let g = sidewinder_core::graph::load(&root.join(format!("target/car-facts/{r}-round1.byway"))).unwrap();
+            let g = sidewinder_core::graph::load(&root.join(format!("target/car-facts/{r}-round1.swmap"))).unwrap();
             let (rows, areas, pieces) = crate::car_network::ends(&g);
             let (_, sccs, islands) = crate::car_network::islands(&g);
             eprintln!(

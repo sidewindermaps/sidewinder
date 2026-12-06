@@ -31,7 +31,7 @@ fn explore_crosses_a_grid_without_a_staircase() {
     let dir = std::env::temp_dir().join(format!("sidewinder-explore-turns-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let pbf = root().join("tests/fixtures/carondelet.osm.pbf");
-    let graph = dir.join("carondelet.byway");
+    let graph = dir.join("carondelet.swmap");
     for args in [
         vec!["build", "--pbf", pbf.to_str().unwrap(), "--out", graph.to_str().unwrap()],
         vec!["areas", "--pbf", pbf.to_str().unwrap(), "--graph", graph.to_str().unwrap()],

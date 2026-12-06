@@ -155,7 +155,7 @@ fn round_trips_through_the_file() {
     let g = fixture();
     let dir = std::env::temp_dir().join(format!("sidewinder-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("tg.byway");
+    let path = dir.join("tg.swmap");
     sidewinder_core::graph::save(g, &path).unwrap();
     let back = sidewinder_core::graph::load(&path).unwrap();
     assert_eq!((back.n_nodes(), back.n_edges(), back.geom.len()), (g.n_nodes(), g.n_edges(), g.geom.len()));
