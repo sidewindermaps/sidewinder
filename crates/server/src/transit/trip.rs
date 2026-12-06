@@ -573,18 +573,35 @@ pub(super) fn merge_share_answers(
             if added_fallback && let (Some(credits), Some(extra)) = (answer["attribution"].as_array_mut(), plain["attribution"].as_array()) {
                 crate::journey::transit_share::merge_attribution(credits, extra);
             }
-            // A replaced share option may have been the only user of a system.
-            let used: std::collections::HashSet<String> = answer["options"]
+            // A replaced share option or unmerged plain option may have been
+            // the only user of a share system or transit feed.
+            let mut used_share = std::collections::HashSet::new();
+            let mut used_feeds = std::collections::HashSet::new();
+            for leg in answer["options"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .flat_map(|o| o["legs"].as_array().unwrap())
-                .filter_map(|l| l["vehicle"]["system"].as_str().map(str::to_owned))
-                .collect();
-            answer["attribution"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|c| c["source"].as_str().and_then(|s| s.strip_prefix("share:")).is_none_or(|s| used.contains(s)));
+                .flat_map(|o| o["legs"].as_array().into_iter().flatten())
+            {
+                if let Some(sys) = leg["vehicle"]["system"].as_str() {
+                    used_share.insert(sys.to_owned());
+                }
+                if let Some(feed) = leg["trip"].as_str().and_then(|t| t.split(':').next()).filter(|s| !s.is_empty()) {
+                    used_feeds.insert(feed.to_owned());
+                }
+            }
+            answer["attribution"].as_array_mut().unwrap().retain(|c| {
+                let Some(src) = c["source"].as_str() else {
+                    return true;
+                };
+                if let Some(sys) = src.strip_prefix("share:") {
+                    used_share.contains(sys)
+                } else if let Some(feed) = src.strip_prefix("transit:") {
+                    used_feeds.contains(feed)
+                } else {
+                    true
+                }
+            });
             answer["meta"]["ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
             Ok(answer)
         }
@@ -829,9 +846,16 @@ mod share_merge_tests {
         let shared_opt = json!({
             "leaveAt": "2026-11-14T10:00:00-06:00",
             "arriveAt": "2026-11-14T11:30:00-06:00",
-            "legs": [{"kind": "bike", "vehicle": {"system": "city"}}]
+            "legs": [
+                {"kind": "bike", "vehicle": {"system": "city"}},
+                {"kind": "train", "trip": "a:t1:20261114"}
+            ]
         });
-        let plain_opt = option("2026-11-14T10:05:00-06:00", "2026-11-14T11:45:00-06:00");
+        let plain_opt = json!({
+            "leaveAt": "2026-11-14T10:05:00-06:00",
+            "arriveAt": "2026-11-14T11:45:00-06:00",
+            "legs": [{"kind": "bus", "trip": "b:t2:20261114"}]
+        });
         let body: TransitBody = crate::street::read(json!({"from":[0,0],"to":[1,1],"options":3})).unwrap();
         let shared_ans = json!({
             "options": [shared_opt],
@@ -845,5 +869,71 @@ mod share_merge_tests {
         });
         let got = merge_share_answers(&body, Ok(shared_ans), Ok(plain_ans), Instant::now()).unwrap();
         assert_eq!(got["attribution"], json!([osm, dem, feed_a, share, feed_b]));
+    }
+    #[test]
+    fn fallback_merge_prunes_unmerged_plain_and_popped_share_feeds() {
+        sidewinder_core::credit::prepare();
+        let ele = sidewinder_core::credit::ELEVATION.as_array().unwrap();
+        let osm = ele[0].clone();
+        let dem = ele[1].clone();
+        let feed = |id: &str| json!({"source": format!("transit:{id}"), "feed": id, "credit": format!("Feed {id}"), "licence": "CC0-1.0"});
+        let share = |id: &str| json!({"source": format!("share:{id}"), "credit": format!("Bike {id}"), "licence": "CC0-1.0"});
+        let kept_share_opt = json!({
+            "leaveAt": "2026-11-14T10:00:00-06:00",
+            "arriveAt": "2026-11-14T11:20:00-06:00",
+            "legs": [
+                {"kind": "bike", "vehicle": {"system": "kept-bike"}},
+                {"kind": "train", "trip": "kept-feed:t1:20261114"}
+            ]
+        });
+        let popped_share_opt = json!({
+            "leaveAt": "2026-11-14T10:10:00-06:00",
+            "arriveAt": "2026-11-14T11:35:00-06:00",
+            "legs": [
+                {"kind": "bike", "vehicle": {"system": "popped-bike"}},
+                {"kind": "bus", "trip": "popped-feed:t2:20261114"}
+            ]
+        });
+        let merged_plain_opt = json!({
+            "leaveAt": "2026-11-14T10:05:00-06:00",
+            "arriveAt": "2026-11-14T11:40:00-06:00",
+            "legs": [{"kind": "bus", "trip": "fallback-feed:t3:20261114"}]
+        });
+        let unmerged_plain_opt = json!({
+            "leaveAt": "2026-11-14T10:15:00-06:00",
+            "arriveAt": "2026-11-14T11:55:00-06:00",
+            "legs": [{"kind": "bus", "trip": "unmerged-feed:t4:20261114"}]
+        });
+        // options: 2 causes popped_share_opt to be popped for merged_plain_opt,
+        // while unmerged_plain_opt (plain["options"][1]) is never added.
+        let body: TransitBody = crate::street::read(json!({"from":[0,0],"to":[1,1],"options":2})).unwrap();
+        let shared_ans = json!({
+            "options": [kept_share_opt, popped_share_opt],
+            "attribution": [
+                osm.clone(),
+                dem.clone(),
+                feed("kept-feed"),
+                feed("popped-feed"),
+                share("kept-bike"),
+                share("popped-bike")
+            ],
+            "meta": {}
+        });
+        let plain_ans = json!({
+            "options": [merged_plain_opt, unmerged_plain_opt],
+            "attribution": [
+                osm.clone(),
+                dem.clone(),
+                feed("fallback-feed"),
+                feed("unmerged-feed")
+            ],
+            "meta": {}
+        });
+        let got = merge_share_answers(&body, Ok(shared_ans), Ok(plain_ans), Instant::now()).unwrap();
+        assert_eq!(got["options"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            got["attribution"],
+            json!([osm, dem, feed("kept-feed"), share("kept-bike"), feed("fallback-feed")])
+        );
     }
 }
