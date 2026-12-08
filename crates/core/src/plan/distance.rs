@@ -70,6 +70,7 @@ pub(super) fn longer_than(g: &Graph, a: &Snap, b: &Snap, threshold: f64, control
     let targets = [g.edge_from[b.edge as usize], g.edge_to[b.edge as usize]];
     let budget = MAX_SETTLED.min(control.max_settled);
     let mut settled = 0;
+    let mut work = control.batch();
     while let Some(Item { bound, distance: d, node }) = heap.pop() {
         if control.cancelled.load(AtomicOrdering::Relaxed) {
             return (false, settled);
@@ -83,7 +84,7 @@ pub(super) fn longer_than(g: &Graph, a: &Snap, b: &Snap, threshold: f64, control
         if targets.contains(&node) || settled >= budget {
             return (false, settled);
         }
-        if control.settle(settled).is_some() {
+        if work.settle(settled).is_some() {
             return (false, settled);
         }
         settled += 1;

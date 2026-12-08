@@ -109,12 +109,13 @@ pub fn areas_until(
     }
     let longest = times.last().copied().unwrap_or(0.0);
     let mut found: Vec<Vec<Polygon>> = vec![Vec::new(); times.len()];
+    let splats = splats(points, runs, beside);
     for scale in [1.0, 1.5, 2.25, 3.375, 5.0625] {
         found = vec![Vec::new(); times.len()];
         if stop() {
             return vec![Vec::new(); bands.len()];
         }
-        let Some(grid) = Grid::new(points, runs, beside, longest, shape, scale, stop) else {
+        let Some(grid) = Grid::new(points, runs, &splats, longest, shape, scale, stop) else {
             break;
         };
         for view in &grid.views {
@@ -141,6 +142,74 @@ pub fn areas_until(
 
 fn ring_area(ring: &Ring) -> f64 {
     ring.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum::<f64>().abs()
+}
+
+/// The buffer in cells (`Grid::nearest`), squared as it's tested, the
+/// square of nodes round a point it can reach, and of each row of it, how
+/// many columns either side of the point's: wherever the point is in its
+/// cell, and wider than rounding could make a node pass the test.
+struct Reach {
+    r2_f32: f32,
+    n: i64,
+    columns: Vec<i64>,
+}
+impl Reach {
+    fn new(r: f64) -> Reach {
+        let n = r.ceil() as i64 + 1;
+        // A node `rows` rows from the point's cell is at least `rows - 0.5`
+        // cells across rows from it, and its column `cols` from the point's
+        // more than `cols - 0.5` along.
+        let reach = r * r * (1.0 + 1e-5) + 1e-9;
+        let columns = (0..=n)
+            .map(|rows| {
+                let across = (rows as f64 - 0.5).max(0.0);
+                ((reach - across * across).max(0.0).sqrt() + 0.5).floor().min(n as f64) as i64
+            })
+            .collect();
+        Reach {
+            r2_f32: (r * r) as f32,
+            n,
+            columns,
+        }
+    }
+}
+
+/// The points `Grid::nearest` takes, streets' and those beside them (no
+/// time), without most repeats: a point at the same place as another, no
+/// earlier, can't change a node's nearest, and a junction ends every stretch
+/// from it, so it's in several runs, and beside too. The nearest of a node
+/// is the least (distance, time) of the points in reach, whatever order they
+/// come in; with a NaN time it isn't, so then all of them, as they came.
+fn splats(points: &[([f64; 2], f32)], runs: &[Range<usize>], beside: &[[f64; 2]]) -> Vec<([f64; 2], f32)> {
+    let all = || runs.iter().flat_map(|run| points[run.clone()].iter().copied());
+    if all().any(|(_, t)| t.is_nan()) {
+        return all().chain(beside.iter().map(|&p| (p, f32::INFINITY))).collect();
+    }
+    // A run's inner points are each its own: only its ends and the points
+    // beside (each stretch's ends among them) are looked for twice.
+    let mut out: Vec<([f64; 2], f32)> = runs
+        .iter()
+        .filter(|run| run.len() > 2)
+        .flat_map(|run| points[run.start + 1..run.end - 1].iter().copied())
+        .collect();
+    let ends = out.len();
+    out.extend(runs.iter().filter(|run| !run.is_empty()).flat_map(|run| {
+        let last = (run.len() > 1).then(|| points[run.end - 1]);
+        std::iter::once(points[run.start]).chain(last)
+    }));
+    out.extend(beside.iter().map(|&p| (p, f32::INFINITY)));
+    let place = |p: [f64; 2]| (p[0].to_bits(), p[1].to_bits());
+    let shared = &mut out[ends..];
+    shared.sort_unstable_by(|a, b| place(a.0).cmp(&place(b.0)).then(a.1.total_cmp(&b.1)));
+    let mut kept = ends;
+    for k in ends..out.len() {
+        if kept == ends || place(out[k].0) != place(out[kept - 1].0) {
+            out[kept] = out[k];
+            kept += 1;
+        }
+    }
+    out.truncate(kept);
+    out
 }
 
 /// Columns drawn as one piece, and what to add to their longitudes.
@@ -171,7 +240,7 @@ impl Grid {
     fn new(
         points: &[([f64; 2], f32)],
         runs: &[Range<usize>],
-        beside: &[[f64; 2]],
+        splats: &[([f64; 2], f32)],
         longest: f32,
         shape: &Shape,
         scale: f64,
@@ -276,15 +345,12 @@ impl Grid {
             let q = unwrap(p);
             [(q[0] - origin_lng) / dx, (q[1] - origin_lat) / dy]
         };
-        // The nearest street point to each node, in cells squared, and its time.
-        let mut nearest = vec![(f32::INFINITY, f32::INFINITY); w * h];
         for run in runs {
             for k in run.clone() {
                 if k % 4096 == 0 && stop() {
                     return None;
                 }
                 let (p, t) = points[k];
-                grid.nearest(&mut nearest, at(p), t);
                 let (q, u) = if k + 1 < run.end { points[k + 1] } else { (p, t) };
                 let tmin = t.min(u);
                 if tmin <= longest {
@@ -292,11 +358,14 @@ impl Grid {
                 }
             }
         }
-        for (i, &p) in beside.iter().enumerate() {
+        // The nearest street point to each node, in cells squared, and its time.
+        let mut nearest = vec![(f32::INFINITY, f32::INFINITY); w * h];
+        let reach = Reach::new(grid.shape.buffer / grid.cell);
+        for (i, &(p, t)) in splats.iter().enumerate() {
             if i % 4096 == 0 && stop() {
                 return None;
             }
-            grid.nearest(&mut nearest, at(p), f32::INFINITY);
+            grid.nearest(&mut nearest, at(p), t, &reach);
         }
         let walk = (grid.cell / grid.shape.speed) as f32;
         for (n, &(d2, t)) in grid.time.iter_mut().zip(&nearest) {
@@ -334,16 +403,26 @@ impl Grid {
 
     /// Make a point the nearest street point of the nodes within the buffer
     /// it's nearer to than any so far (an earlier time breaks a tie).
-    fn nearest(&self, nearest: &mut [(f32, f32)], p: [f64; 2], t: f32) {
-        let r = self.shape.buffer / self.cell;
+    fn nearest(&self, nearest: &mut [(f32, f32)], p: [f64; 2], t: f32, reach: &Reach) {
+        let Reach { r2_f32, n, ref columns } = *reach;
         let (ci, cj) = (p[0].floor() as i64, p[1].floor() as i64);
-        let n = r.ceil() as i64 + 1;
         for j in (cj - n).max(0)..=(cj + n).min(self.h as i64 - 1) {
-            for i in (ci - n).max(0)..=(ci + n).min(self.w as i64 - 1) {
-                let (ex, ey) = (i as f64 + 0.5 - p[0], j as f64 + 0.5 - p[1]);
-                let d2 = (ex * ex + ey * ey) as f32;
-                if d2 <= (r * r) as f32 {
-                    let slot = &mut nearest[j as usize * self.w + i as usize];
+            let ey = j as f64 + 0.5 - p[1];
+            let ey2 = ey * ey;
+            // Rounding is monotonic, so no node in a row is nearer than its
+            // offset across rows alone.
+            if ey2 as f32 > r2_f32 {
+                continue;
+            }
+            // The test below still decides each node of the row's span.
+            let span = columns[(j - cj).unsigned_abs() as usize];
+            let (i0, i1) = ((ci - span).max(0), (ci + span).min(self.w as i64 - 1));
+            let row = j as usize * self.w;
+            for i in i0..=i1 {
+                let ex = i as f64 + 0.5 - p[0];
+                let d2 = (ex * ex + ey2) as f32;
+                if d2 <= r2_f32 {
+                    let slot = &mut nearest[row + i as usize];
                     if d2 < slot.0 || (d2 == slot.0 && t < slot.1) {
                         *slot = (d2, t);
                     }
@@ -929,6 +1008,104 @@ mod tests {
             y += step;
         }
         assert!(tried > 50, "{tried} witnesses");
+    }
+
+    /// `Grid::nearest` as it was: every node of the square round a point.
+    fn nearest_by_square(grid: &Grid, nearest: &mut [(f32, f32)], p: [f64; 2], t: f32) {
+        let r = grid.shape.buffer / grid.cell;
+        let (ci, cj) = (p[0].floor() as i64, p[1].floor() as i64);
+        let n = r.ceil() as i64 + 1;
+        for j in (cj - n).max(0)..=(cj + n).min(grid.h as i64 - 1) {
+            for i in (ci - n).max(0)..=(ci + n).min(grid.w as i64 - 1) {
+                let (ex, ey) = (i as f64 + 0.5 - p[0], j as f64 + 0.5 - p[1]);
+                let d2 = (ex * ex + ey * ey) as f32;
+                if d2 <= (r * r) as f32 {
+                    let slot = &mut nearest[j as usize * grid.w + i as usize];
+                    if d2 < slot.0 || (d2 == slot.0 && t < slot.1) {
+                        *slot = (d2, t);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_point_once_and_the_circle_alone_draw_the_same_nodes() {
+        // A street grid: every inner junction ends four stretches, so is in four runs.
+        let mut lines = Vec::new();
+        for k in 0..5 {
+            let at = f64::from(k) * 150.0;
+            for (a, b) in [
+                ([at, 0.0], [at, 150.0]),
+                ([at, 150.0], [at, 300.0]),
+                ([0.0, at], [150.0, at]),
+                ([150.0, at], [300.0, at]),
+            ] {
+                lines.push(line(a, b, (a[0] + a[1]) as f32 / 4.0, 5.0));
+            }
+        }
+        let (mut points, mut runs) = (Vec::new(), Vec::new());
+        for l in &lines {
+            runs.push(points.len()..points.len() + l.len());
+            points.extend_from_slice(l);
+        }
+        // Points beside, some on the streets' own.
+        let beside: Vec<[f64; 2]> = (0..40)
+            .map(|k| lng_lat(f64::from(k) * 9.7 - 50.0, 320.0))
+            .chain(points.iter().step_by(7).map(|p| p.0))
+            .collect();
+        let once = splats(&points, &runs, &beside);
+        let mut all: Vec<([f64; 2], f32)> = runs.iter().flat_map(|r| points[r.clone()].iter().copied()).collect();
+        all.extend(beside.iter().map(|&p| (p, f32::INFINITY)));
+        assert!(once.len() < all.len(), "{} of {} points drawn", once.len(), all.len());
+        for shape in [
+            SHAPE,
+            Shape { cell: 25.0, ..SHAPE },
+            Shape {
+                cell: 10.0,
+                buffer: 50.0,
+                ..SHAPE
+            },
+            Shape {
+                cell: 7.3,
+                buffer: 61.0,
+                ..SHAPE
+            },
+            Shape {
+                cell: 45.0,
+                buffer: 45.0,
+                ..SHAPE
+            },
+        ] {
+            let drawn = Grid::new(&points, &runs, &once, 400.0, &shape, 1.0, &|| false).unwrap();
+            let before = Grid::new(&points, &runs, &all, 400.0, &shape, 1.0, &|| false).unwrap();
+            assert!(drawn.time.iter().zip(&before.time).all(|(a, b)| a.to_bits() == b.to_bits()));
+            // Each point alone, against the square, wherever it falls in a cell.
+            let reach = Reach::new(shape.buffer / drawn.cell);
+            let empty = (f32::INFINITY, f32::INFINITY);
+            let (mut circle, mut square) = (vec![empty; drawn.time.len()], vec![empty; drawn.time.len()]);
+            let mut alone = |p: [f64; 2]| {
+                drawn.nearest(&mut circle, p, 1.0, &reach);
+                nearest_by_square(&drawn, &mut square, p, 1.0);
+                let mut reached = 0;
+                for (a, b) in circle.iter_mut().zip(&mut square) {
+                    assert!(a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits(), "{p:?}");
+                    reached += usize::from(a.0.is_finite());
+                    (*a, *b) = (empty, empty);
+                }
+                assert!(reached > 0);
+            };
+            let mut state = 11u64;
+            for k in 0..300 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let f = (state >> 11) as f64 / (1u64 << 53) as f64;
+                alone([5.0 + f64::from(k % 17) + f, 5.0 + f64::from(k / 17) * 0.37 + (f * 7.0).fract()]);
+            }
+            // On the lattice of quarter cells, where nodes fall right on the circle.
+            for k in 0..144 {
+                alone([6.0 + f64::from(k % 12) * 0.25, 6.0 + f64::from(k / 12) * 0.25]);
+            }
+        }
     }
 
     #[test]

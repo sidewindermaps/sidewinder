@@ -3,12 +3,11 @@
 //! a lower bound on it where the search stopped before settling it, or where
 //! /v1/route could take another route there.
 
+use super::heap::{Keyed, Quad};
 use super::{Pages, SearchControl, SearchStopped, Snap, Tree, portion, sides};
 use crate::cost::{INF, Metric};
 use crate::geo::{haversine, interpolate, to_deg};
 use crate::graph::Graph;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
 
 /// A point along a street: where, how far along (a share of its length), and
 /// the seconds to it: the route's own when `exact`, else a lower bound.
@@ -31,18 +30,28 @@ pub struct Sampling {
     pub margin: f64,
 }
 
+/// `along`'s working space, kept from one stretch to the next.
+#[derive(Default)]
+struct Along {
+    points: Vec<[f64; 2]>,
+    lens: Vec<f64>,
+}
+
 /// Points about every `step` metres along a stretch, its ends included:
 /// (share of its length, point, segment).
-fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, control: &SearchControl) -> Result<(), SearchStopped> {
+fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, space: &mut Along, control: &SearchControl) -> Result<(), SearchStopped> {
     out.clear();
     if !step.is_finite() || step <= 0.0 {
         return Ok(());
     }
-    let points: Vec<[f64; 2]> = g.edge_points(e as usize).iter().map(|p| [to_deg(p[0]), to_deg(p[1])]).collect();
+    let Along { points, lens } = space;
+    points.clear();
+    points.extend(g.edge_points(e as usize).iter().map(|p| [to_deg(p[0]), to_deg(p[1])]));
     if points.is_empty() {
         return Ok(());
     }
-    let lens: Vec<f64> = points.windows(2).map(|w| haversine(w[0], w[1])).collect();
+    lens.clear();
+    lens.extend(points.windows(2).map(|w| haversine(w[0], w[1])));
     let total: f64 = lens.iter().sum();
     let raw = (total / step).ceil();
     if !raw.is_finite() {
@@ -75,17 +84,12 @@ fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, cont
 }
 
 /// A direction and the earliest any route could enter it, for the bound's search.
-#[derive(PartialEq)]
+#[derive(Clone, Copy)]
 struct Entry(f32, u32);
-impl Eq for Entry {}
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for Entry {
-    fn cmp(&self, o: &Self) -> Ordering {
-        o.0.total_cmp(&self.0).then(o.1.cmp(&self.1))
+impl Keyed for Entry {
+    #[inline]
+    fn key(&self) -> f32 {
+        self.0
     }
 }
 
@@ -101,17 +105,18 @@ fn physical(g: &Graph, m: &Metric, id: u32) -> u32 {
 }
 
 /// A direction's search states, each with its weight.
-fn states(g: &Graph, m: &Metric, de: u32) -> Vec<(u32, f32)> {
-    if m.sided() {
+fn states<'a>(g: &'a Graph, m: &'a Metric, de: u32) -> impl Iterator<Item = (u32, f32)> + 'a {
+    let sided = m.sided();
+    let via = !sided && !m.p.foot && g.has_via_bans();
+    let w = m.weight(de);
+    let sided_states = sided.then(|| {
         sides::choices(g, de)
             .iter()
-            .map(|&side| (sides::id(g, de, side), m.weight(de) * sides::factor(m, de, side)))
-            .collect()
-    } else if !m.p.foot && g.has_via_bans() {
-        g.states::<true>(de).map(|s| (s, m.weight(de))).collect()
-    } else {
-        vec![(de, m.weight(de))]
-    }
+            .map(move |&side| (sides::id(g, de, side), w * sides::factor(m, de, side)))
+    });
+    let via_states = via.then(|| g.states::<true>(de).map(move |s| (s, w)));
+    let plain = (!sided && !via).then_some((de, w));
+    sided_states.into_iter().flatten().chain(via_states.into_iter().flatten()).chain(plain)
 }
 
 /// The least riding time from a start to anywhere, with turn rules aside: no
@@ -131,8 +136,8 @@ impl Fastest {
     pub fn new(g: &Graph, m: &Metric, src: &Snap, bound: f32, control: &SearchControl) -> Fastest {
         let mut entry = Pages::new(g.n_edges() * 2, INF);
         entry.reset();
-        let mut heap = BinaryHeap::new();
-        let offer = |de: u32, t: f32, entry: &mut Pages<f32>, heap: &mut BinaryHeap<Entry>| {
+        let mut heap = Quad::new();
+        let offer = |de: u32, t: f32, entry: &mut Pages<f32>, heap: &mut Quad<Entry>| {
             if t <= bound && t < entry.get(de) && m.usable(de) {
                 entry.set(de, t);
                 heap.push(Entry(t, de));
@@ -151,11 +156,12 @@ impl Fastest {
         }
         let mut settled = 0;
         let mut stopped = None;
+        let mut work = control.batch();
         while let Some(Entry(t, de)) = heap.pop() {
             if t > entry.get(de) {
                 continue;
             }
-            stopped = control.settle(settled);
+            stopped = work.settle(settled);
             if stopped.is_some() {
                 break;
             }
@@ -233,15 +239,17 @@ impl Tree {
     /// The bound's search (`timed_streets`): the earliest any route could
     /// enter each direction the last search didn't wholly settle, within
     /// `seconds`. Nothing when the search ran to its own bound.
-    fn earliest(&self, g: &Graph, m: &Metric, src: &Snap, seconds: f32) -> Result<HashMap<u32, f32>, SearchStopped> {
+    /// Directions it didn't enter read INF.
+    fn earliest(&self, g: &Graph, m: &Metric, src: &Snap, seconds: f32) -> Result<Pages<f32>, SearchStopped> {
         let next = self.frontier;
         let settled = |state: u32| self.get(state) < next;
-        let blocked = |de: u32| states(g, m, de).iter().all(|&(s, _)| settled(s));
-        let mut earliest: HashMap<u32, f32> = HashMap::new();
-        let mut heap = BinaryHeap::new();
-        let offer = |de: u32, t: f32, earliest: &mut HashMap<u32, f32>, heap: &mut BinaryHeap<Entry>| {
-            if t <= seconds && m.usable(de) && t < earliest.get(&de).copied().unwrap_or(INF) && !blocked(de) {
-                earliest.insert(de, t);
+        let blocked = |de: u32| states(g, m, de).all(|(s, _)| settled(s));
+        let mut earliest = Pages::new(g.n_edges() * 2, INF);
+        earliest.reset();
+        let mut heap = Quad::new();
+        let offer = |de: u32, t: f32, earliest: &mut Pages<f32>, heap: &mut Quad<Entry>| {
+            if t <= seconds && m.usable(de) && t < earliest.get(de) && !blocked(de) {
+                earliest.set(de, t);
                 heap.push(Entry(t, de));
             }
         };
@@ -262,11 +270,12 @@ impl Tree {
             }
         }
         let mut work = 0;
+        let mut batch = self.control.batch();
         while let Some(Entry(t, de)) = heap.pop() {
-            if t > earliest[&de] {
+            if t > earliest.get(de) {
                 continue;
             }
-            if let Some(reason) = self.control.settle(work) {
+            if let Some(reason) = batch.settle(work) {
                 return Err(reason);
             }
             work += 1;
@@ -288,7 +297,8 @@ impl Tree {
     pub fn unsettled_share(&self, g: &Graph, m: &Metric, src: &Snap, seconds: f32) -> Result<f64, SearchStopped> {
         let next = self.frontier;
         let settled = self.reached().filter(|(_, (c, _, t))| *c < next && *t <= seconds).count();
-        Ok(self.earliest(g, m, src, seconds)?.len() as f64 / settled.max(1) as f64)
+        let entered = self.earliest(g, m, src, seconds)?.written().filter(|(_, t)| t.is_finite()).count();
+        Ok(entered as f64 / settled.max(1) as f64)
     }
 
     /// Visit every street the last forward search could put a traveller on
@@ -362,7 +372,7 @@ impl Tree {
                 let de = physical(id);
                 (t - m.seconds(de) <= seconds || de >> 1 == src.edge).then_some(de >> 1)
             })
-            .chain(earliest.keys().map(|&de| de >> 1))
+            .chain(earliest.written().filter(|(_, t)| t.is_finite()).map(|(de, _)| de >> 1))
             .chain(fastest.iter().flat_map(|f| f.reached().map(|de| de >> 1)))
             .collect();
         edges.sort_unstable();
@@ -370,6 +380,7 @@ impl Tree {
         // Each way onto a street: (direction, entry cost, entry seconds, weight, seconds along, settled, entry metres).
         let mut entries: Vec<(u32, f32, f32, f32, f32, bool, f32)> = Vec::new();
         let mut samples = Vec::new();
+        let mut space = Along::default();
         let mut timed: Vec<Timed> = Vec::new();
         for &e in &edges {
             self.control.request_result()?;
@@ -387,7 +398,7 @@ impl Tree {
                     }
                 }
             }
-            along(g, e, step, &mut samples, &self.control)?;
+            along(g, e, step, &mut samples, &mut space, &self.control)?;
             timed.clear();
             for (i, &(frac, point, seg)) in samples.iter().enumerate() {
                 if i % 4096 == 0 {
@@ -437,7 +448,8 @@ impl Tree {
                                 for x in entries.iter().filter(|x| x.0 == de && x.5) {
                                     bound = bound.min(x.2 + along);
                                 }
-                                if let Some(&at) = earliest.get(&de) {
+                                let at = earliest.get(de);
+                                if at.is_finite() {
                                     bound = bound.min(at + along);
                                 }
                             }
@@ -523,7 +535,7 @@ impl Tree {
             if !near(g.coord(g.edge_from[e as usize])) && !near(g.coord(g.edge_to[e as usize])) {
                 continue;
             }
-            along(g, e, step, &mut samples, &self.control)?;
+            along(g, e, step, &mut samples, &mut space, &self.control)?;
             points.clear();
             points.extend(samples.iter().map(|s| s.1));
             beside(&points);
