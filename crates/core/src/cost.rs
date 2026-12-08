@@ -831,6 +831,137 @@ pub struct Metric<'g> {
     opened_min_per_m: f32,
     /// An Alleycat view (#92): its weights read the areas of public streets.
     alleycat_view: bool,
+    /// What `p` decides for every stretch and turn, worked out once. Code
+    /// that changes `p` afterwards changes only fields these don't read
+    /// (sides, a sided walk's absent-side factor, a drive's turn prices).
+    decided: Decided,
+    /// Whether any busy or crossing price can be charged (`busy_turns`).
+    busy_turns: bool,
+}
+
+/// A model's street rules (`Params::rules`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rules {
+    ReferenceCalm,
+    Safer,
+    Direct,
+    Explore,
+    DirectWalk,
+    LocalWalk,
+    ExploreWalk,
+    Other,
+}
+
+/// A model's hill setting (`Params::hills`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hills {
+    Any,
+    Avoid,
+    Seek,
+    /// Not a setting: no hill rule, but not "any" either.
+    Other,
+}
+
+/// What a model's `Params` decide for every stretch's weight, decided once
+/// for the metric rather than once a stretch.
+#[derive(Clone)]
+struct Decided {
+    rules: Rules,
+    hills: Hills,
+    /// A rider's setting or the hills' applies (`modifier_factors`).
+    modifiers: bool,
+    /// Some road type's dial isn't 1 (multiplying by 1 changes nothing).
+    class_dials: bool,
+    /// A park, vibrant block or sight changes a ride's priority.
+    areas: bool,
+    /// The hill rules' factors to the `hills_strength`, in the order
+    /// `modifier_factors` applies them.
+    hill: [f32; 8],
+    /// `busy_grade` (clamped) to each half-point severity, 0 to 8.
+    busy_grade: [f32; 17],
+    /// Rough surface names, learnt as stretches ask.
+    rough: Arc<RoughNames>,
+}
+
+impl Decided {
+    fn new(p: &Params) -> Self {
+        let rules = match p.rules.as_str() {
+            "gh-calm" => Rules::ReferenceCalm,
+            "safer" => Rules::Safer,
+            "gh-direct" => Rules::Direct,
+            "gh-fun" => Rules::Explore,
+            "direct-walk" => Rules::DirectWalk,
+            "local-walk" => Rules::LocalWalk,
+            "explore-walk" => Rules::ExploreWalk,
+            _ => Rules::Other,
+        };
+        let hills = match p.hills.as_str() {
+            "any" => Hills::Any,
+            "avoid" => Hills::Avoid,
+            "seek" => Hills::Seek,
+            _ => Hills::Other,
+        };
+        let k = p.hills_strength;
+        let f = |x: f32| x.powf(k);
+        let hill = match hills {
+            Hills::Avoid => [f(0.4), f(0.7), f(1.3), f(1.2), 1.0, 1.0, 1.0, 1.0],
+            Hills::Seek => [f(2.5), f(2.0), f(1.5), f(0.5), f(1.8), f(1.4), f(0.7), f(1.3)],
+            _ => [1.0; 8],
+        };
+        let grade = p.busy_grade.clamp(0.0, 1.0);
+        Decided {
+            rules,
+            hills,
+            modifiers: p.new_rider || p.cargo || p.prefer_alleys || hills != Hills::Any,
+            class_dials: p.class_dials.iter().any(|&d| d != 1.0),
+            areas: p.park_factor != 1.0 || p.vibrant_factor != 1.0 || p.sight_factor != 1.0,
+            hill,
+            busy_grade: std::array::from_fn(|i| grade.powf(i as f32 * 0.5)),
+            rough: Arc::default(),
+        }
+    }
+
+    /// `busy_grade.clamp(0, 1).powf(severity)`, to the bit: `traffic_points`
+    /// moves in half points, so a severity is one of the table's.
+    #[inline]
+    fn busy_grade(&self, p: &Params, severity: f32) -> f32 {
+        let half = severity * 2.0;
+        if (0.0..=16.0).contains(&half) && half.fract() == 0.0 {
+            self.busy_grade[half as usize]
+        } else {
+            p.busy_grade.clamp(0.0, 1.0).powf(severity)
+        }
+    }
+}
+
+/// Which string ids name a rough surface (`kinds::is_rough`), kept as
+/// stretches ask: a map names few surfaces, so a small direct-mapped table
+/// answers nearly every stretch without reading the name. The graph's
+/// strings can't change while a metric borrows it.
+struct RoughNames([std::sync::atomic::AtomicU64; 256]);
+
+impl Default for RoughNames {
+    fn default() -> Self {
+        RoughNames(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))
+    }
+}
+
+impl RoughNames {
+    #[inline]
+    fn get(&self, g: &Graph, id: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (id + 1) << 1 | rough; 0 is empty. Each entry is whole, so a race
+        // only recomputes.
+        let slot = &self.0[(id.wrapping_mul(0x9e37_79b9) >> 24) as usize];
+        let key = (u64::from(id) + 1) << 1;
+        let kept = slot.load(Relaxed);
+        if kept & !1 == key {
+            return kept & 1 != 0;
+        }
+        let rough = kinds::is_rough(g.name(id));
+        slot.store(key | u64::from(rough), Relaxed);
+        rough
+    }
 }
 
 /// Sparse nonnegative costs per physical stretch, shared by request views
@@ -1114,8 +1245,7 @@ fn courier_own_priority_of(w: &graph::WayInfo, de: u32, p: &Params) -> (f32, boo
 
 /// Reference Calm model as written for GraphHopper, including its reading of
 /// missing tags: no posted speed is infinitely fast, no lanes tag is one lane.
-fn reference_calm_streets(g: &Graph, de: u32) -> f32 {
-    let wi = g.way_of(de);
+fn reference_calm_streets(wi: &graph::WayInfo, de: u32) -> f32 {
     let rc = wi.rc();
     let ms = wi.maxspeed(de & 1 == 1).unwrap_or(f32::INFINITY);
     let lanes = if wi.lanes == 0 { 1 } else { wi.lanes };
@@ -1141,8 +1271,7 @@ fn reference_calm_streets(g: &Graph, de: u32) -> f32 {
 
 /// Reference Direct bike model: prefers faster direct arterials and secondary
 /// streets using GraphHopper's reading of missing tags.
-fn direct_streets(g: &Graph, de: u32) -> f32 {
-    let wi = g.way_of(de);
+fn direct_streets(wi: &graph::WayInfo, de: u32) -> f32 {
     let ms = wi.maxspeed(de & 1 == 1).unwrap_or(f32::INFINITY);
     let lanes = if wi.lanes == 0 { 1 } else { wi.lanes };
     let mut p = match wi.rc() {
@@ -1160,8 +1289,7 @@ fn direct_streets(g: &Graph, de: u32) -> f32 {
 }
 
 /// Explore bike street rules: favours paths, side streets and walking routes.
-fn explore_streets(g: &Graph, de: u32) -> f32 {
-    let wi = g.way_of(de);
+fn explore_streets(wi: &graph::WayInfo) -> f32 {
     let rc = wi.rc();
     let walking_route = wi.foot_net != 0;
     let mut p = 1.0;
@@ -1381,8 +1509,7 @@ fn walk_explore_streets(g: &Graph, de: u32, quiet_unmarked: bool) -> f32 {
 }
 
 /// Step-free walking rules: penalize steps, steep slopes, rough ground, and narrow ways.
-fn step_free_priority(g: &Graph, de: u32) -> f32 {
-    let wi = g.way_of(de);
+fn step_free_priority(g: &Graph, de: u32, wi: &graph::WayInfo, rough: bool) -> f32 {
     let (_, _, slope, _) = g.climb(de);
     let mut p = 1.0;
     if wi.rc() == RoadClass::Steps {
@@ -1394,7 +1521,7 @@ fn step_free_priority(g: &Graph, de: u32) -> f32 {
     if slope.abs() > 3.0 {
         p *= 0.3;
     }
-    if kinds::is_rough(g.name(wi.surface)) {
+    if rough {
         p *= 0.2;
     }
     match wi.smoothness {
@@ -1449,117 +1576,12 @@ fn with_sidewalks(p: Params) -> Params {
 /// blocks out of its way for one.
 pub const SIDEWALK_FACTOR: f32 = 1.1;
 
-/// Rider settings (new rider, cargo bike, hill preference) and preferAlleys:
-/// (priority factor, speed factor). A protected lane (`protected`) counts
-/// as the cycleway it's priced as: a new rider's secondary and a cargo
-/// bike's main road are about riding in their traffic.
-fn modifier_factors(g: &Graph, de: u32, p: &Params, protected: bool, facility: Option<&graph::FacilityFacts>) -> (f32, f32) {
-    if !p.new_rider && !p.cargo && !p.prefer_alleys && p.hills == "any" {
-        return (1.0, 1.0);
-    }
-    let wi = g.way_of(de);
-    let (rc, ms) = if protected {
-        (RoadClass::Cycleway, f32::INFINITY)
-    } else {
-        (wi.rc(), wi.maxspeed(de & 1 == 1).unwrap_or(f32::INFINITY))
-    };
-    let (_, _, slope, steepest) = g.climb(de);
-    let rough = kinds::is_rough(g.name(facility.map_or(wi.surface, |f| f.surface)));
-    let width = facility.map_or(wi.max_width, |f| f.max_width);
-    let (mut pr, mut speed) = (1.0f32, 1.0f32);
-    if p.new_rider && !p.alleycat && rc == RoadClass::Secondary {
-        pr *= p.new_rider_secondary;
-    }
-    if p.prefer_alleys && !p.alleycat && wi.has3(graph::W3_ALLEY) {
-        pr *= p.alley_factor;
-    }
-    if p.cargo && !p.alleycat {
-        if rc == RoadClass::Steps {
-            pr *= 0.01;
-        }
-        if width != graph::NO_WIDTH && width < 20 {
-            pr *= 0.1;
-        }
-        if rc == RoadClass::Cycleway {
-            pr *= 2.2;
-        }
-        if wi.bike_net != 0 {
-            pr *= 1.9;
-        }
-        if slope > 4.0 {
-            pr *= 0.3;
-        }
-        if slope > 2.0 {
-            pr *= 0.6;
-        }
-        if rc == RoadClass::Residential && ms <= 30.0 {
-            pr *= 1.6;
-        }
-        if rc == RoadClass::Primary || (ms > 50.0 && ms < 150.0) {
-            pr *= 0.2;
-        }
-        if rough {
-            pr *= 0.3;
-        }
-        if slope > 3.0 {
-            speed *= 0.6;
-        }
-    }
-    let k = p.hills_strength;
-    let f = |x: f32| x.powf(k);
-    match p.hills.as_str() {
-        "avoid" => {
-            if slope > 6.0 {
-                pr *= f(0.4);
-            }
-            if slope > 4.0 {
-                pr *= f(0.7);
-            }
-            if slope <= 2.0 {
-                pr *= f(1.3);
-            }
-            if matches!(rc, RoadClass::Residential | RoadClass::Cycleway) {
-                pr *= f(1.2);
-            }
-        }
-        "seek" => {
-            if slope > 6.0 {
-                pr *= f(2.5);
-            }
-            if slope > 4.0 {
-                pr *= f(2.0);
-            }
-            if slope > 2.0 {
-                pr *= f(1.5);
-            }
-            if (-1.0..=1.0).contains(&slope) {
-                pr *= f(0.5);
-            }
-            if steepest > 10.0 {
-                pr *= f(1.8);
-            }
-            if rc == RoadClass::Cycleway || wi.bike_net != 0 {
-                pr *= f(1.4);
-            }
-            if rough {
-                pr *= f(0.7);
-            }
-            if rc == RoadClass::Residential {
-                pr *= f(1.3);
-            }
-        }
-        _ => {}
-    }
-    (pr, speed)
-}
-
 /// Sidewinder's Safer bike rules: missing speed or lane tags stay unknown. A street with
 /// no posted speed is judged by its class, not as infinitely fast; a missing
 /// lanes tag is unknown, not one lane. A protected lane (`protected`) is a
 /// cycleway beside the road, whatever the road, as the same track drawn as
 /// its own way would be.
-fn calm_streets(g: &Graph, de: u32, protected: bool) -> f32 {
-    let wi = g.way_of(de);
+fn calm_streets(de: u32, wi: &graph::WayInfo, protected: bool) -> f32 {
     if protected {
         return if wi.bike_net != 0 { 1.4 * 1.6 } else { 1.4 };
     }
@@ -1798,6 +1820,43 @@ fn crosses_busy_line(incoming: f32, turn: f32) -> bool {
     (25.0..=155.0).contains(&incoming.abs()) && (25.0..=155.0).contains(&outgoing.abs()) && incoming.is_sign_positive() == outgoing.is_sign_positive()
 }
 
+/// A junction as a ride arriving by `de_in` meets it, read once for every
+/// turn out of it (`Metric::turns_from_allowed`).
+struct Arrival<'a> {
+    de_in: u32,
+    v: u32,
+    arcs: &'a [u32],
+    /// Each arm's heading off ours (`bearing_delta`) and its road's level.
+    info: &'a [(f32, u8)],
+    ring_in: bool,
+    protected_in: bool,
+    /// The traffic we ride in (`Metric::riding_level`).
+    lv_in: u8,
+}
+
+/// Whether any busy or crossing price of a turn could be other than +0.0:
+/// with none, `busy_price`, `walk_crossing`, `median_crossing` and
+/// `busy_junction` all price +0.0, and a turn costs its angle alone.
+fn busy_turns(p: &Params) -> bool {
+    let zero = |x: f32| x.to_bits() == 0;
+    // An unlit crossing's +0.0 times a stop's factor stays +0.0.
+    let stays = |f: f32| zero(0.0 * f);
+    ![
+        p.cross_busy,
+        p.cross_busy_light,
+        p.cross_moderate,
+        p.left_across_busy,
+        p.left_across_busy_light,
+        p.enter_busy,
+        p.through_busy,
+        p.through_busy_light,
+    ]
+    .into_iter()
+    .all(zero)
+        || !stays(p.cross_stop_all_factor)
+        || !stays(p.cross_stop_approach_factor)
+}
+
 /// A junction as a drive arriving by one direction meets it (`Metric::car_junction`).
 struct CarJunction {
     flags: u32,
@@ -1882,7 +1941,11 @@ impl<'g> Metric<'g> {
             Arc::new((Vec::new(), Vec::new()))
         };
         let car = p.is_car();
+        let decided = Decided::new(&p);
+        let busy_turns = busy_turns(&p);
         Metric {
+            decided,
+            busy_turns,
             car,
             g,
             p,
@@ -2293,9 +2356,12 @@ impl<'g> Metric<'g> {
         let (w, secs) = if self.p.foot {
             self.compute_foot(de, wi)
         } else {
-            let (g, p) = (self.g, &self.p);
+            let (g, p, d) = (self.g, &self.p, &self.decided);
             let len = g.edge_len[(de >> 1) as usize];
-            let protected = self.protected(de);
+            // The stretch's own way, as the rules read it (`wi` may be an
+            // opened private street's).
+            let own = g.way_of(de);
+            let protected = self.protected_on(own, de);
             let (gp, pushing) = if p.alleycat {
                 courier_priority_of(wi, de, p)
             } else {
@@ -2305,23 +2371,26 @@ impl<'g> Metric<'g> {
                 return (INF, INF);
             }
             let mut pr = gp
-                * match p.rules.as_str() {
-                    "gh-calm" => reference_calm_streets(g, de),
-                    "safer" => calm_streets(g, de, protected),
-                    "gh-direct" => direct_streets(g, de),
-                    "gh-fun" => explore_streets(g, de),
+                * match d.rules {
+                    Rules::ReferenceCalm => reference_calm_streets(own, de),
+                    Rules::Safer => calm_streets(de, own, protected),
+                    Rules::Direct => direct_streets(own, de),
+                    Rules::Explore => explore_streets(own),
                     _ => 1.0,
                 };
             // A custom profile's road types and fast roads (all 1 in a built-in:
             // multiplying by 1 changes no weight).
-            pr *= p.class_dials[class_dial_index(wi, protected)];
+            if d.class_dials {
+                pr *= p.class_dials[class_dial_index(wi, protected)];
+            }
             if p.fast_road_factor != 1.0 && !protected && wi.rc() != RoadClass::Cycleway && fast_road(wi, de) {
                 pr *= p.fast_road_factor;
             }
             let facility = if pushing { None } else { g.facility(de) };
-            let (setting, speed_factor) = modifier_factors(g, de, p, protected, facility);
+            let (setting, speed_factor) = self.modifier_factors(de, own, protected, facility);
             pr *= setting;
-            match self.riding_level(de) {
+            // `riding_level`.
+            match if protected { kinds::QUIET } else { own.level } {
                 kinds::BUSY => {
                     pr *= p.busy_factor;
                     if p.busy_grade != 1.0 {
@@ -2329,7 +2398,7 @@ impl<'g> Metric<'g> {
                         let severity = (kinds::traffic_points(wi.rc(), Some(speed), Some(wi.lanes)) - 2.0).max(0.0);
                         // Clamp here too: Params can be constructed without builtin's
                         // validation. Grading must never make a stretch cheaper.
-                        pr *= p.busy_grade.clamp(0.0, 1.0).powf(severity);
+                        pr *= d.busy_grade(p, severity);
                     }
                 }
                 kinds::MODERATE => pr *= p.moderate_factor,
@@ -2342,14 +2411,17 @@ impl<'g> Metric<'g> {
             {
                 pr *= p.footway_factor;
             }
-            let area = g.area((de >> 1) as usize);
-            if area & graph::AREA_PARK != 0 {
-                pr *= p.park_factor;
+            // Each factor of 1 changes nothing.
+            if d.areas {
+                let area = g.area((de >> 1) as usize);
+                if area & graph::AREA_PARK != 0 {
+                    pr *= p.park_factor;
+                }
+                if area & vibrant_flag(g, p) != 0 {
+                    pr *= p.vibrant_factor;
+                }
+                pr *= sight_priority(area, p.sight_factor);
             }
-            if area & vibrant_flag(g, p) != 0 {
-                pr *= p.vibrant_factor;
-            }
-            pr *= sight_priority(area, p.sight_factor);
             if pr <= 0.0 {
                 return (INF, INF);
             }
@@ -2454,30 +2526,140 @@ impl<'g> Metric<'g> {
         }
     }
 
+    /// Rider settings (new rider, cargo bike, hill preference) and preferAlleys:
+    /// (priority factor, speed factor). A protected lane (`protected`) counts
+    /// as the cycleway it's priced as: a new rider's secondary and a cargo
+    /// bike's main road are about riding in their traffic.
+    fn modifier_factors(&self, de: u32, wi: &graph::WayInfo, protected: bool, facility: Option<&graph::FacilityFacts>) -> (f32, f32) {
+        let (g, p, d) = (self.g, &self.p, &self.decided);
+        if !d.modifiers {
+            return (1.0, 1.0);
+        }
+        let (rc, ms) = if protected {
+            (RoadClass::Cycleway, f32::INFINITY)
+        } else {
+            (wi.rc(), wi.maxspeed(de & 1 == 1).unwrap_or(f32::INFINITY))
+        };
+        let (_, _, slope, steepest) = g.climb(de);
+        let rough = || d.rough.get(g, facility.map_or(wi.surface, |f| f.surface));
+        let width = facility.map_or(wi.max_width, |f| f.max_width);
+        let (mut pr, mut speed) = (1.0f32, 1.0f32);
+        if p.new_rider && !p.alleycat && rc == RoadClass::Secondary {
+            pr *= p.new_rider_secondary;
+        }
+        if p.prefer_alleys && !p.alleycat && wi.has3(graph::W3_ALLEY) {
+            pr *= p.alley_factor;
+        }
+        if p.cargo && !p.alleycat {
+            if rc == RoadClass::Steps {
+                pr *= 0.01;
+            }
+            if width != graph::NO_WIDTH && width < 20 {
+                pr *= 0.1;
+            }
+            if rc == RoadClass::Cycleway {
+                pr *= 2.2;
+            }
+            if wi.bike_net != 0 {
+                pr *= 1.9;
+            }
+            if slope > 4.0 {
+                pr *= 0.3;
+            }
+            if slope > 2.0 {
+                pr *= 0.6;
+            }
+            if rc == RoadClass::Residential && ms <= 30.0 {
+                pr *= 1.6;
+            }
+            if rc == RoadClass::Primary || (ms > 50.0 && ms < 150.0) {
+                pr *= 0.2;
+            }
+            if rough() {
+                pr *= 0.3;
+            }
+            if slope > 3.0 {
+                speed *= 0.6;
+            }
+        }
+        // Each factor to the hills' strength (`Decided::hill`).
+        let f = &d.hill;
+        match d.hills {
+            Hills::Avoid => {
+                if slope > 6.0 {
+                    pr *= f[0];
+                }
+                if slope > 4.0 {
+                    pr *= f[1];
+                }
+                if slope <= 2.0 {
+                    pr *= f[2];
+                }
+                if matches!(rc, RoadClass::Residential | RoadClass::Cycleway) {
+                    pr *= f[3];
+                }
+            }
+            Hills::Seek => {
+                if slope > 6.0 {
+                    pr *= f[0];
+                }
+                if slope > 4.0 {
+                    pr *= f[1];
+                }
+                if slope > 2.0 {
+                    pr *= f[2];
+                }
+                if (-1.0..=1.0).contains(&slope) {
+                    pr *= f[3];
+                }
+                if steepest > 10.0 {
+                    pr *= f[4];
+                }
+                if rc == RoadClass::Cycleway || wi.bike_net != 0 {
+                    pr *= f[5];
+                }
+                if rough() {
+                    pr *= f[6];
+                }
+                if rc == RoadClass::Residential {
+                    pr *= f[7];
+                }
+            }
+            Hills::Any | Hills::Other => {}
+        }
+        (pr, speed)
+    }
+
     /// (weight, seconds) for a direction on foot, its access from `wi`.
     fn compute_foot(&self, de: u32, wi: &graph::WayInfo) -> (f32, f32) {
-        let (g, p) = (self.g, &self.p);
+        let (g, p, d) = (self.g, &self.p, &self.decided);
         let len = g.edge_len[(de >> 1) as usize];
         let mut pr = foot_priority_of(wi, de);
         if pr <= 0.0 {
             return (INF, INF);
         }
-        pr *= match p.rules.as_str() {
-            "direct-walk" => walk_direct_streets(g, de),
-            "local-walk" => walk_calm_streets(g, de, p.quiet_unmarked_crossings),
-            "explore-walk" => walk_explore_streets(g, de, p.quiet_unmarked_crossings),
+        pr *= match d.rules {
+            Rules::DirectWalk => walk_direct_streets(g, de),
+            Rules::LocalWalk => walk_calm_streets(g, de, p.quiet_unmarked_crossings),
+            Rules::ExploreWalk => walk_explore_streets(g, de, p.quiet_unmarked_crossings),
             _ => 1.0,
         };
         if wi.has2(graph::W2_SIDEWALK) {
             pr *= p.sidewalk_factor;
         }
-        pr *= p.class_dials[class_dial_index(wi, false)];
+        // A dial of 1 changes nothing.
+        if d.class_dials {
+            pr *= p.class_dials[class_dial_index(wi, false)];
+        }
         pr *= walk_area_priority(g, de, p);
+        // The stretch's own way, as the rules read it (`wi` may be an opened
+        // private street's).
+        let own = g.way_of(de);
         if p.step_free {
-            pr *= step_free_priority(g, de);
+            pr *= step_free_priority(g, de, own, d.rough.get(g, own.surface));
         }
         // The hills setting, as for bikes.
-        let (setting, _) = modifier_factors(g, de, p, false, None);
+        let (setting, _) = self.modifier_factors(de, own, false, None);
         pr *= setting;
         if pr <= 0.0 {
             return (INF, INF);
@@ -2491,6 +2673,11 @@ impl<'g> Metric<'g> {
     #[inline]
     fn protected(&self, de: u32) -> bool {
         self.p.protected_as_cycleway && !self.p.foot && self.g.way_of(de).infra_for(de & 1 == 1) == kinds::INFRA_PROTECTED
+    }
+    /// `protected`, with the direction's way already read.
+    #[inline]
+    fn protected_on(&self, own: &graph::WayInfo, de: u32) -> bool {
+        self.p.protected_as_cycleway && !self.p.foot && own.infra_for(de & 1 == 1) == kinds::INFRA_PROTECTED
     }
 
     /// How busy the traffic a direction rides in is: its road's, or quiet on
@@ -2523,11 +2710,12 @@ impl<'g> Metric<'g> {
     /// in `out_arcs` order: `turn` for all of them, reading each street at
     /// the junction once rather than once per turn.
     pub fn turns_from(&self, de_in: u32, out: &mut Vec<f32>) {
-        self.turns_from_allowed(de_in, out, |_| true);
+        self.turns_from_allowed(de_in, out, |_, _| true);
     }
-    /// Price only departures the caller may relax. Omitted arms still count
-    /// as crossing traffic, and output retains the ordinary adjacency order.
-    pub(crate) fn turns_from_allowed(&self, de_in: u32, out: &mut Vec<f32>, allowed: impl Fn(u32) -> bool) {
+    /// Price only departures the caller may relax: `allowed` is asked once
+    /// for each, with its place in `out_arcs`. Omitted arms still count as
+    /// crossing traffic, and output retains the ordinary adjacency order.
+    pub(crate) fn turns_from_allowed(&self, de_in: u32, out: &mut Vec<f32>, mut allowed: impl FnMut(usize, u32) -> bool) {
         let g = self.g;
         let v = g.head(de_in);
         let arcs = g.out_arcs(v);
@@ -2535,30 +2723,34 @@ impl<'g> Metric<'g> {
         if self.car {
             let j = self.car_junction(de_in);
             if self.prefers_turns() {
-                out.extend(arcs.iter().map(|&a| if allowed(a) { j.turn::<true>(self, de_in, a) } else { INF }));
+                out.extend(
+                    arcs.iter()
+                        .enumerate()
+                        .map(|(i, &a)| if allowed(i, a) { j.turn::<true>(self, de_in, a) } else { INF }),
+                );
             } else {
-                out.extend(arcs.iter().map(|&a| if allowed(a) { j.turn::<false>(self, de_in, a) } else { INF }));
+                out.extend(
+                    arcs.iter()
+                        .enumerate()
+                        .map(|(i, &a)| if allowed(i, a) { j.turn::<false>(self, de_in, a) } else { INF }),
+                );
             }
             return;
         }
         if g.node_flags[v as usize] & self.blocks() != 0 {
             // A private gate this view may open: price each movement on its own.
             if self.ends.is_some() && g.node_flags[v as usize] & u32::from(kinds::N_PRIVATE_BIKE | kinds::N_PRIVATE_FOOT) != 0 {
-                out.extend(arcs.iter().map(|&a| if allowed(a) { self.turn(de_in, a) } else { INF }));
+                out.extend(arcs.iter().enumerate().map(|(i, &a)| if allowed(i, a) { self.turn(de_in, a) } else { INF }));
             } else {
                 out.resize(arcs.len(), INF);
             }
             return;
         }
-        if !arcs.iter().any(|&a| allowed(a)) {
-            out.resize(arcs.len(), INF);
-            return;
-        }
         let t = &self.p;
         if !t.turns || arcs.len() > 16 {
             let bans = !t.foot && g.node_flags[v as usize] & u32::from(kinds::N_TURN_BAN) != 0;
-            out.extend(arcs.iter().map(|&a| {
-                if !allowed(a) {
+            out.extend(arcs.iter().enumerate().map(|(i, &a)| {
+                if !allowed(i, a) {
                     INF
                 } else if !t.turns && !bans && a != de_in ^ 1 {
                     0.0
@@ -2568,22 +2760,77 @@ impl<'g> Metric<'g> {
             }));
             return;
         }
+        // Ask once a departure; with none to price, read nothing more.
+        let mut mask = 0u16;
+        for (i, &a) in arcs.iter().enumerate() {
+            if allowed(i, a) {
+                mask |= 1 << i;
+            }
+        }
+        if mask == 0 {
+            out.resize(arcs.len(), INF);
+            return;
+        }
+        let allowed = |i: usize| mask & (1 << i) != 0;
+        debug_assert_eq!(self.busy_turns, busy_turns(t), "Metric::p changed a price after construction");
         let b_in = g.de_bearing[de_in as usize][1];
+        let context_in = if t.alleycat { None } else { g.street_context_id(de_in) };
+        if !self.busy_turns {
+            // Nothing busy or crossed costs anything: every busy price and
+            // crossing below adds +0.0, and the cost they'd add to starts at
+            // +0.0, so is never -0.0 and adding +0.0 leaves it as it is.
+            // Only the turn's own angle and the street it stays on count.
+            for (i, &a) in arcs.iter().enumerate() {
+                if !allowed(i) {
+                    out.push(INF);
+                } else if a == de_in ^ 1 {
+                    out.push(t.u_turn);
+                } else if context_in.is_some() && g.street_context_id(a) == context_in {
+                    out.push(0.0);
+                } else {
+                    let delta = bearing_delta(b_in, g.de_bearing[a as usize][0]);
+                    let mut cost = 0.0;
+                    if delta.abs() >= 30.0 {
+                        cost += if delta > 0.0 { t.right } else { t.left };
+                        if delta.abs() >= 120.0 {
+                            cost += t.sharp_extra;
+                        }
+                    }
+                    out.push(cost);
+                }
+            }
+            self.ban_turns(de_in, v, arcs, out);
+            return;
+        }
         // The traffic we ride in, and the road's own, which a turn across it crosses.
-        let lv_in = self.riding_level(de_in);
-        let road_in = g.way_of(de_in).level;
-        let left_hand = g.way_of(de_in).has3(graph::W3_LEFT_HAND);
+        let w_in = g.way_of(de_in);
+        let protected_in = self.protected(de_in);
+        let road_in = w_in.level;
+        let lv_in = if protected_in { kinds::QUIET } else { road_in };
+        let left_hand = w_in.has3(graph::W3_LEFT_HAND);
         // Each street's heading off ours, how busy its road is, and the
         // traffic we'd ride in on it.
         let mut info = [(0.0f32, 0u8); 16];
         for (i, &a) in arcs.iter().enumerate() {
             info[i] = (bearing_delta(b_in, g.de_bearing[a as usize][0]), g.way_of(a).level);
         }
-        let bike_crossings = t.bike_crossings && !t.foot && lv_in != kinds::BUSY && info[..arcs.len()].iter().any(|&(_, lv)| lv == kinds::BUSY);
+        let info = &info[..arcs.len()];
+        // At a node of two streets, no other is crossed or passed: the scans
+        // over a junction's other arms below would find none.
+        let crossing = arcs.len() > 2;
+        let bike_crossings = crossing && t.bike_crossings && !t.foot && lv_in != kinds::BUSY && info.iter().any(|&(_, lv)| lv == kinds::BUSY);
         let din = de_in >> 1;
-        let context_in = if t.alleycat { None } else { g.street_context_id(de_in) };
+        let at = Arrival {
+            de_in,
+            v,
+            arcs,
+            info,
+            ring_in: w_in.has(graph::W_ROUNDABOUT),
+            protected_in,
+            lv_in,
+        };
         for (i, &a) in arcs.iter().enumerate() {
-            if !allowed(a) {
+            if !allowed(i) {
                 out.push(INF);
                 continue;
             }
@@ -2591,13 +2838,16 @@ impl<'g> Metric<'g> {
                 out.push(t.u_turn);
                 continue;
             }
-            let signals = self.turn_signals(v, de_in, a);
+            // The movement's lights, read only where a price depends on them.
+            let lit = std::cell::OnceCell::new();
+            let signals = || *lit.get_or_init(|| self.turn_signals(v, de_in, a));
+            let protected_out = self.protected(a);
+            let (delta, road_out) = info[i];
+            let lv_out = if protected_out { kinds::QUIET } else { road_out };
             if context_in.is_some() && g.street_context_id(a) == context_in {
-                out.push(self.median_crossing(de_in, a, signals) + self.busy_junction(de_in, a, signals));
+                out.push(self.median_crossing(de_in, a, signals) + self.busy_junction_at(&at, i, protected_out, lv_out, signals));
                 continue;
             }
-            let (delta, road_out) = info[i];
-            let lv_out = self.riding_level(a);
             let abs = delta.abs();
             let walked = self.walk_crossing(v, de_in, a);
             if walked > 0.0 {
@@ -2608,10 +2858,10 @@ impl<'g> Metric<'g> {
                 && lv_out != kinds::BUSY
                 && arcs
                     .iter()
-                    .zip(&info)
+                    .zip(info)
                     .any(|(&b, &(off, lv))| lv == kinds::BUSY && b >> 1 != din && b >> 1 != a >> 1 && crosses_busy_line(off, delta));
             let mut cost = if crosses {
-                self.busy_price(v, signals, t.cross_busy_light, t.cross_busy)
+                self.busy_price(v, signals(), t.cross_busy_light, t.cross_busy)
             } else {
                 0.0
             };
@@ -2624,16 +2874,15 @@ impl<'g> Metric<'g> {
                     cost += t.sharp_extra;
                 }
                 if across_traffic(delta, left_hand) && (road_in == kinds::BUSY || road_out == kinds::BUSY) {
-                    cost += self.busy_price(v, signals, t.left_across_busy_light, t.left_across_busy);
+                    cost += self.busy_price(v, signals(), t.left_across_busy_light, t.left_across_busy);
                 }
-            } else {
+            } else if crossing {
                 let (mut left, mut right) = (kinds::QUIET, kinds::QUIET);
-                for (j, &b) in arcs.iter().enumerate() {
+                for (&b, &(off, lv)) in arcs.iter().zip(info) {
                     let e = b >> 1;
                     if e == din || e == a >> 1 {
                         continue;
                     }
-                    let (off, lv) = info[j];
                     if (45.0..=135.0).contains(&off) {
                         right = right.max(lv);
                     } else if (-135.0..=-45.0).contains(&off) {
@@ -2642,14 +2891,21 @@ impl<'g> Metric<'g> {
                 }
                 let worst = left.min(right);
                 if worst == kinds::BUSY && lv_in != kinds::BUSY && lv_out != kinds::BUSY && (!t.bike_crossings || t.foot) {
-                    cost += self.busy_price(v, signals, t.cross_busy_light, t.cross_busy);
-                } else if worst == kinds::MODERATE && lv_in == kinds::QUIET && lv_out == kinds::QUIET && !signals && cost == 0.0 {
+                    cost += self.busy_price(v, signals(), t.cross_busy_light, t.cross_busy);
+                } else if worst == kinds::MODERATE && lv_in == kinds::QUIET && lv_out == kinds::QUIET && cost == 0.0 && !signals() {
                     cost += t.cross_moderate;
                 }
             }
-            out.push(cost + self.median_crossing(de_in, a, signals) + self.busy_junction(de_in, a, signals));
+            out.push(cost + self.median_crossing(de_in, a, signals) + self.busy_junction_at(&at, i, protected_out, lv_out, signals));
         }
-        if !t.foot && g.node_flags[v as usize] & u32::from(kinds::N_TURN_BAN) != 0 {
+        self.ban_turns(de_in, v, arcs, out);
+    }
+
+    /// Close the banned turns out of `de_in` at `v` (bikes only).
+    #[inline]
+    fn ban_turns(&self, de_in: u32, v: u32, arcs: &[u32], out: &mut [f32]) {
+        let g = self.g;
+        if !self.p.foot && g.node_flags[v as usize] & u32::from(kinds::N_TURN_BAN) != 0 {
             for (&a, cost) in arcs.iter().zip(out) {
                 if g.turn_bans.binary_search(&[de_in, a]).is_ok() {
                     *cost = INF;
@@ -2734,7 +2990,7 @@ impl<'g> Metric<'g> {
     /// costs. A link ridden on a protected lane is quiet to ride, so the
     /// straight-on rule already prices each carriageway it crosses.
     #[inline]
-    fn median_crossing(&self, de_in: u32, de_out: u32, signals: bool) -> f32 {
+    fn median_crossing(&self, de_in: u32, de_out: u32, signals: impl FnOnce() -> bool) -> f32 {
         let t = &self.p;
         if !t.foot
             && t.turns
@@ -2742,7 +2998,7 @@ impl<'g> Metric<'g> {
             && self.riding_level(de_out) == kinds::BUSY
             && crate::median_links::is_entry(self.g, de_in, de_out)
         {
-            self.busy_price(self.g.head(de_in), signals, t.cross_busy_light, t.cross_busy)
+            self.busy_price(self.g.head(de_in), signals(), t.cross_busy_light, t.cross_busy)
         } else {
             0.0
         }
@@ -2789,6 +3045,48 @@ impl<'g> Metric<'g> {
         }
         if left && right {
             self.busy_price(g.head(incoming), signals, p.through_busy_light, p.through_busy)
+        } else {
+            0.0
+        }
+    }
+
+    /// `busy_junction` for departure `i` of a junction `turns_from_allowed`
+    /// has read (`Arrival`): the same price to the bit, from the arms'
+    /// headings and levels already worked out, reading the lights only
+    /// where it charges.
+    #[inline]
+    fn busy_junction_at(&self, at: &Arrival, i: usize, protected_out: bool, lv_out: u8, signals: impl FnOnce() -> bool) -> f32 {
+        let (g, p) = (self.g, &self.p);
+        if p.foot || !p.turns || (p.through_busy == 0.0 && p.through_busy_light == 0.0) || at.protected_in || protected_out {
+            return 0.0;
+        }
+        let outgoing = at.arcs[i];
+        if at.ring_in != g.way_of(outgoing).has(graph::W_ROUNDABOUT) {
+            return 0.0;
+        }
+        let ring = at.ring_in;
+        // `info`'s heading is `angle_delta` of the stored bearings, to the bit
+        // (`bearing_delta`), and protected directions have returned above,
+        // so each level is the direction's riding level.
+        if !ring && (at.lv_in != kinds::BUSY || lv_out != kinds::BUSY || at.info[i].0.abs() >= 30.0) {
+            return 0.0;
+        }
+        let (mut left, mut right) = (false, false);
+        for (&arc, &(off, lv)) in at.arcs.iter().zip(at.info) {
+            if arc >> 1 == at.de_in >> 1 || arc >> 1 == outgoing >> 1 || lv != kinds::BUSY {
+                continue;
+            }
+            if ring {
+                if !g.way_of(arc).has(graph::W_ROUNDABOUT) {
+                    return self.busy_price(at.v, signals(), p.through_busy_light, p.through_busy);
+                }
+            } else {
+                right |= (45.0..=135.0).contains(&off);
+                left |= (-135.0..=-45.0).contains(&off);
+            }
+        }
+        if left && right {
+            self.busy_price(at.v, signals(), p.through_busy_light, p.through_busy)
         } else {
             0.0
         }
@@ -2908,7 +3206,7 @@ impl<'g> Metric<'g> {
         }
         if !t.alleycat && g.same_street_context(de_in, de_out) {
             let signals = self.turn_signals(v, de_in, de_out);
-            return self.median_crossing(de_in, de_out, signals) + self.busy_junction(de_in, de_out, signals);
+            return self.median_crossing(de_in, de_out, || signals) + self.busy_junction(de_in, de_out, signals);
         }
         let walked = self.walk_crossing(v, de_in, de_out);
         if walked > 0.0 {
@@ -2965,7 +3263,7 @@ impl<'g> Metric<'g> {
                 cost += t.cross_moderate;
             }
         }
-        cost + self.median_crossing(de_in, de_out, signals) + self.busy_junction(de_in, de_out, signals)
+        cost + self.median_crossing(de_in, de_out, || signals) + self.busy_junction(de_in, de_out, signals)
     }
 }
 
@@ -3598,7 +3896,13 @@ mod tests {
                         }
                         for keep in [None, Some(2), Some(4), Some(1)] {
                             let mut costs = vec![123.0];
-                            m.turns_from_allowed(0, &mut costs, |a| Some(a) == keep);
+                            let mut asked = Vec::new();
+                            m.turns_from_allowed(0, &mut costs, |i, a| {
+                                asked.push((i, a));
+                                Some(a) == keep
+                            });
+                            assert!(asked.iter().all(|&(i, a)| g.out_arcs(1)[i] == a));
+                            assert!(asked.windows(2).all(|w| w[0].0 < w[1].0), "each departure asked once, in order");
                             assert_eq!(costs.len(), g.out_arcs(1).len());
                             for (&a, &price) in g.out_arcs(1).iter().zip(&costs) {
                                 let expected = if Some(a) == keep { m.turn(0, a) } else { INF };
@@ -3607,6 +3911,164 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn junction_turns_match_each_turn_to_the_bit() {
+        use crate::test_support::Network;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut models: Vec<Params> = [
+            "safer",
+            "direct",
+            "scofflaw",
+            "explore",
+            "walk-chill",
+            "walk-direct",
+            "walk-explore",
+            "bike-blank",
+            "walk-blank",
+        ]
+        .iter()
+        .map(|m| Params::builtin(m, None).unwrap())
+        .collect();
+        for (m, ov) in [
+            ("direct", r#"{"right":-1.0,"sharp_extra":-3.0}"#),
+            ("walk-direct", r#"{"cross_busy":0.0,"cross_moderate":0.0}"#),
+            ("safer", r#"{"through_busy":0.0,"through_busy_light":0.0,"bike_crossings":false}"#),
+            ("bike-blank", r#"{"cross_stop_all_factor":0.5,"cross_stop_approach_factor":2.0}"#),
+        ] {
+            models.push(Params::builtin(m, Some(ov)).unwrap());
+        }
+        // A price of -0.0, or a stop's factor that can't keep +0.0, is busy.
+        for p in [
+            Params {
+                cross_moderate: -0.0,
+                ..Params::builtin("direct", None).unwrap()
+            },
+            Params {
+                cross_stop_all_factor: f32::INFINITY,
+                crossing_signal_radius: 25.0,
+                ..Params::builtin("direct", None).unwrap()
+            },
+        ] {
+            assert!(busy_turns(&p));
+            models.push(p);
+        }
+        let busy: Vec<bool> = models.iter().map(busy_turns).collect();
+        assert_eq!(
+            busy,
+            [true, false, false, true, true, true, true, true, true, false, false, true, true, true, true]
+        );
+        for _ in 0..300 {
+            // A junction of 2 to 7 arms at random headings, levels and controls.
+            let arms = 1 + rnd(6) as usize;
+            let mut nodes = vec![[0, 0], [-1000, rnd(400) as i32 - 200]];
+            nodes.extend((0..arms).map(|_| [rnd(2000) as i32 - 1000, rnd(2000) as i32 - 1000]));
+            let mut n = Network::new(&nodes);
+            for v in 1..nodes.len() as u32 {
+                let s = if rnd(2) == 0 { n.edge(v, 0) } else { n.edge(0, v) };
+                s.way.level = rnd(3) as u8;
+                if rnd(5) == 0 {
+                    s.way.flags |= graph::W_ROUNDABOUT;
+                }
+                if rnd(6) == 0 {
+                    s.way.flags2 |= graph::W2_CROSSING_SIGNALS;
+                }
+                if rnd(6) == 0 {
+                    s.way.flags3 |= graph::W3_LEFT_HAND;
+                }
+                if rnd(4) == 0 {
+                    s.way.infra = kinds::INFRA_PROTECTED;
+                }
+            }
+            n.flags[0] = [0, kinds::N_SIGNALS, kinds::N_STOP, kinds::N_CROSSING][rnd(4) as usize];
+            let mut g = n.build();
+            if rnd(3) == 0 {
+                // Two arms split from one street (`street_context_id`).
+                g.street_context = Box::leak(vec![[0, 0, 0], [1, 0, 0]].into_boxed_slice());
+            }
+            for p in &models {
+                let m = Metric::lazy(&g, p.clone());
+                for &de_in in g.out_arcs(0) {
+                    let de_in = de_in ^ 1;
+                    let mut costs = Vec::new();
+                    m.turns_from(de_in, &mut costs);
+                    for (&a, &price) in g.out_arcs(0).iter().zip(&costs) {
+                        assert_eq!(price.to_bits(), m.turn(de_in, a).to_bits(), "{}: {de_in} -> {a}", p.rules);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decided_tables_match_their_formulas_to_the_bit() {
+        for grade in [0.9f32, 0.5, 0.0, 1.0, 1.5, -0.25, f32::NAN] {
+            let p = Params {
+                busy_grade: grade,
+                ..Params::default()
+            };
+            let d = Decided::new(&p);
+            for severity in (0..=20).map(|i| i as f32 * 0.25).chain([-0.0, 0.1, 100.0, f32::NAN]) {
+                assert_eq!(
+                    d.busy_grade(&p, severity).to_bits(),
+                    grade.clamp(0.0, 1.0).powf(severity).to_bits(),
+                    "{grade} {severity}"
+                );
+            }
+        }
+        for (hills, k) in [("avoid", 2.0f32), ("seek", 1.0), ("seek", 0.5)] {
+            let p = Params {
+                hills: hills.into(),
+                hills_strength: k,
+                ..Params::default()
+            };
+            let d = Decided::new(&p);
+            let bases: &[f32] = if hills == "avoid" {
+                &[0.4, 0.7, 1.3, 1.2]
+            } else {
+                &[2.5, 2.0, 1.5, 0.5, 1.8, 1.4, 0.7, 1.3]
+            };
+            for (f, b) in d.hill.iter().zip(bases) {
+                assert_eq!(f.to_bits(), b.powf(k).to_bits());
+            }
+        }
+        let p = Params {
+            hills: "flat".into(),
+            ..Params::default()
+        };
+        assert!(Decided::new(&p).modifiers && !Decided::new(&Params::default()).modifiers);
+    }
+
+    #[test]
+    fn rough_names_answer_as_the_names_do() {
+        let mut n = crate::test_support::Network::new(&[[0, 0], [1000, 0]]);
+        n.edge(0, 1);
+        let mut g = n.build();
+        let names = ["", "gravel", "asphalt", "sand", "fine_gravel", "cobblestone", "paved"];
+        let mut offsets = vec![0u32];
+        let mut bytes = Vec::new();
+        for name in names {
+            bytes.extend_from_slice(name.as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        bytes.extend_from_slice(&[b'g', 0xff]);
+        offsets.push(bytes.len() as u32);
+        g.str_offsets = Box::leak(offsets.into_boxed_slice());
+        g.str_bytes = Box::leak(bytes.into_boxed_slice());
+        let rough = RoughNames::default();
+        for _ in 0..2 {
+            for id in 0..=names.len() as u32 {
+                assert_eq!(rough.get(&g, id), kinds::is_rough(g.name(id)));
+                assert_eq!(g.name_is_empty(id), g.name(id).is_empty());
             }
         }
     }

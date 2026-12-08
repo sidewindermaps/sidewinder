@@ -105,5 +105,5 @@ pub(crate) fn is_entry(g: &Graph, incoming: u32, outgoing: u32) -> bool {
 /// a median crossing. A through-junction charge is decided separately.
 fn along_its_road(g: &Graph, incoming: u32, outgoing: u32) -> bool {
     let (from, to) = (g.way_of(incoming), g.way_of(outgoing));
-    from.level == BUSY && from.name == to.name && !g.name(from.name).is_empty()
+    from.level == BUSY && from.name == to.name && !g.name_is_empty(from.name)
 }
