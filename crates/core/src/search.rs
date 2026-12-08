@@ -398,6 +398,8 @@ pub struct Search {
     heap: BinaryHeap<Item>,
     /// Turn costs out of the junction being settled.
     turns: Vec<f32>,
+    /// A lazy point search's weights, stamped per search (`weights::Memo`).
+    weight_memo: weights::Memo,
     rings: sides::Rings,
     /// The last search stopped at the limit on its work, not for want of a way.
     pub gave_up: bool,
@@ -421,6 +423,7 @@ impl Search {
             state: Pages::new(g.n_edges() * 2 + g.via_states.len(), (INF, NONE)),
             heap: BinaryHeap::new(),
             turns: Vec::new(),
+            weight_memo: weights::Memo::default(),
             rings: sides::Rings::default(),
             gave_up: false,
             settled: 0,
@@ -438,6 +441,7 @@ impl Search {
             + self.state.bytes()
             + self.heap.capacity() * std::mem::size_of::<Item>()
             + self.turns.capacity() * std::mem::size_of::<f32>()
+            + self.weight_memo.bytes()
             + self.potential.bytes()
             + self.blend.bytes()
     }
@@ -452,6 +456,7 @@ impl Search {
             self.heap.shrink_to_fit();
             self.turns.clear();
             self.turns.shrink_to_fit();
+            self.weight_memo.release();
             self.potential = potential::Query::default();
             self.blend = potential::Query::default();
         }
@@ -658,7 +663,10 @@ impl Search {
         let cached = m.is_cached();
         #[cfg(feature = "lazy-profile")]
         let cached = cached || crate::env::var_os("PROFILE_UNCACHED").is_some();
-        let weights = weights::Weights::new(cached, weight);
+        if !cached {
+            self.weight_memo.begin();
+        }
+        let weights = weights::Weights::new(cached, weight, &self.weight_memo);
         let weight = |de| weights.get(de);
         // The bike's via-way states, or the car's (which can be more).
         let via = g.via_tables(m.is_car());
@@ -948,24 +956,47 @@ impl Search {
                 // Via overrides have separate state labels; keep their old
                 // path rather than compare them to an ordinary arc's label.
                 let via_turns = if VIA { via.turns_at(de, v) } else { &[] };
-                m.turns_from_allowed(physical, &mut turns, |arc| {
+                // Each departure's weight, and its label where the filter
+                // read it, asked once here and handed to `relax` (junctions
+                // of more than 16 arms ask again there).
+                let mut seen = [(0.0f32, f32::NAN); 16];
+                m.turns_from_allowed(physical, &mut turns, |i, arc| {
                     let w = weight(arc);
-                    w.is_finite()
-                        && !barred(physical, arc)
-                        && (!nonnegative_turns || !via_turns.is_empty() || d + w < labels.cost(arc, machine.after(stage, arc, 0.0, 1.0)))
+                    let ok = w.is_finite() && !barred(physical, arc) && {
+                        if !nonnegative_turns || !via_turns.is_empty() {
+                            true
+                        } else {
+                            let label = labels.cost(arc, machine.after(stage, arc, 0.0, 1.0));
+                            if let Some(s) = seen.get_mut(i) {
+                                s.1 = label;
+                            }
+                            d + w < label
+                        }
+                    };
+                    if let Some(s) = seen.get_mut(i) {
+                        s.0 = w;
+                    }
+                    ok
                 });
-                let mut relax = |arc, next, t: f32| {
+                let mut relax = |i: usize, arc, next, t: f32| {
                     // The turn first: a departure priced out needs no weight.
                     if !t.is_finite() {
                         return;
                     }
-                    let w = weight(arc);
+                    // A finite turn was allowed, so its weight was asked.
+                    let (w, label) = seen.get(i).map_or_else(|| (weight(arc), f32::NAN), |&s| s);
                     if !w.is_finite() {
                         return;
                     }
                     let nd = d + t + w;
                     let next_stage = machine.after(stage, arc, 0.0, 1.0);
-                    if nd < labels.cost(next, next_stage) {
+                    // No label kept is NaN (or another direction's): read it.
+                    let label = if next == arc && !label.is_nan() {
+                        label
+                    } else {
+                        labels.cost(next, next_stage)
+                    };
+                    if nd < label {
                         labels.put(next, next_stage, nd, de, stage);
                         heap.push(entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
                     }
@@ -973,14 +1004,14 @@ impl Search {
                 // Ordinary junctions keep their original inner loop. Resolve the
                 // sparse override list once, only where a restriction can apply.
                 if via_turns.is_empty() {
-                    for (&arc, &t) in g.out_arcs(v).iter().zip(&turns) {
-                        relax(arc, arc, t);
+                    for (i, (&arc, &t)) in g.out_arcs(v).iter().zip(&turns).enumerate() {
+                        relax(i, arc, arc, t);
                     }
                 } else {
-                    for (&arc, &t) in g.out_arcs(v).iter().zip(&turns) {
+                    for (i, (&arc, &t)) in g.out_arcs(v).iter().zip(&turns).enumerate() {
                         let next = via_turns.binary_search_by_key(&arc, |r| r[1]).map_or(arc, |i| via_turns[i][2]);
                         if next != NONE {
-                            relax(arc, next, t);
+                            relax(i, arc, next, t);
                         }
                     }
                 }

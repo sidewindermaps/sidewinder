@@ -936,6 +936,13 @@ impl Graph {
         let (a, b) = (self.str_offsets[id as usize] as usize, self.str_offsets[id as usize + 1] as usize);
         std::str::from_utf8(&self.str_bytes[a..b]).unwrap_or("")
     }
+    /// Whether `name(id)` is "": no bytes, or bytes that aren't UTF-8. An
+    /// empty name is answered from its offsets alone.
+    #[inline]
+    pub fn name_is_empty(&self, id: u32) -> bool {
+        let (a, b) = (self.str_offsets[id as usize] as usize, self.str_offsets[id as usize + 1] as usize);
+        a == b || std::str::from_utf8(&self.str_bytes[a..b]).is_err()
+    }
     /// An edge's point elevations in metres (NaN where unknown), from `edge_from` to `edge_to`.
     pub fn edge_ele(&self, e: usize) -> Vec<f32> {
         self.geom_ele[self.edge_geom[e] as usize..self.edge_geom[e + 1] as usize]

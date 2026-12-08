@@ -57,13 +57,13 @@ impl Metric<'_> {
             "compute_ns": time(dirs, |de| self.compute(de)),
             "access_ns": time(dirs, |de| if p.foot { (foot_priority(g, de), false) } else { bike_priority_at_least(g, de, if self.protected(de) { kinds::TRACK_PRIORITY } else { 0.0 }) }),
             "rules_ns": time(dirs, |de| match p.rules.as_str() {
-                "safer" => calm_streets(g, de, self.protected(de)),
-                "gh-direct" => direct_streets(g, de),
-                "gh-fun" => explore_streets(g, de),
+                "safer" => calm_streets(de, g.way_of(de), self.protected(de)),
+                "gh-direct" => direct_streets(g.way_of(de), de),
+                "gh-fun" => explore_streets(g.way_of(de)),
                 "local-walk" => walk_calm_streets(g, de, p.quiet_unmarked_crossings),
                 _ => 1.0,
             }),
-            "settings_ns": time(dirs, |de| modifier_factors(g, de, p, self.protected(de), if p.foot { None } else { g.facility(de) })),
+            "settings_ns": time(dirs, |de| self.modifier_factors(de, g.way_of(de), self.protected(de), if p.foot { None } else { g.facility(de) })),
             "traffic_areas_ns": time(dirs, |de| (self.riding_level(de), g.area((de >> 1) as usize))),
             "speed_ns": time(dirs, |de| if p.foot { foot_speed(g, de, p.walk_slopes) } else { bike_speed(g, de, bike_priority(g, de).1, false, g.facility(de)) }),
         })
