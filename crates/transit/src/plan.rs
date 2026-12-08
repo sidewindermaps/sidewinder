@@ -407,9 +407,13 @@ pub fn board(tt: &Timetable, stops: &[u32], t: i64, per_line: usize) -> Vec<Boar
     board_filtered(tt, stops, t, per_line, |_| true)
 }
 
+/// Station boards look at most this far ahead (24 hours), regardless of UTC midnight.
+pub const BOARD_HORIZON_S: i64 = 24 * 3600;
+
 /// A board with vehicles from disallowed routes omitted before departures are scanned.
 pub fn board_filtered<F: Fn(u32) -> bool>(tt: &Timetable, stops: &[u32], t: i64, per_line: usize, allowed: F) -> Vec<BoardLine> {
     let mut lines: Vec<BoardLine> = Vec::new();
+    let deadline = t + BOARD_HORIZON_S;
     for &s in stops {
         for &[r, pos] in tt.stop_routes(s) {
             if !allowed(r) {
@@ -425,6 +429,9 @@ pub fn board_filtered<F: Fn(u32) -> bool>(tt: &Timetable, stops: &[u32], t: i64,
                 let Some((trip, _, dep)) = tt.earliest(r, pos as usize, from, |_, _, _| true) else {
                     break;
                 };
+                if dep > deadline {
+                    break;
+                }
                 let headsign = tt.trips[trip as usize].headsign;
                 match lines.iter_mut().find(|l| l.line == route.line && l.headsign == headsign) {
                     Some(l) => {
@@ -469,5 +476,53 @@ mod accessibility_tests {
         let unknown = |j: &Journey| matches!(j.legs[0], Leg::Ride { trip: 0, .. });
         let kept = choose_ranked(vec![make(0, 600), make(1, 620)], 1, false, &unknown);
         assert!(!unknown(&kept[0]));
+    }
+
+    #[test]
+    fn board_crosses_utc_midnight_and_caps_at_24_hours() {
+        use crate::tt::{ALIGHT, BOARD, FORMAT, LineRec, NONE, RouteRec, StopRec, Tables, TripRec};
+        let t = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "feeds": [{"id": "commuter"}],
+            }),
+            stops: vec![StopRec::default(), StopRec::default()],
+            lines: vec![LineRec::default()],
+            routes: vec![RouteRec {
+                stops_at: 0,
+                n_stops: 2,
+                trips_at: 0,
+                n_trips: 1,
+                line: 0,
+                days: 0,
+                shape: NONE,
+            }],
+            route_stop: vec![0, 1],
+            route_flags: vec![BOARD, ALIGHT],
+            route_maxdep: vec![0, 600],
+            route_minarr: vec![0, 600],
+            stop_routes_at: vec![0, 1, 1],
+            stop_routes: vec![[0, 0]],
+            trips: vec![TripRec {
+                first_dep: 1680, // 00:28 UTC
+                profile: 0,
+                days: 0,
+                next: NONE,
+                ..Default::default()
+            }],
+            profiles: vec![0, 0, 600, 600],
+            day_sets: vec![[1 << 2, 0]], // runs on day 2 only
+            ..Default::default()
+        };
+        let tt = t.view();
+        // Day 1 at 23:30 UTC: 58 minutes before day 2 00:28 UTC -> visible on the board.
+        let near = board(&tt, &[0], 86_400 + 23 * 3600 + 30 * 60, 2);
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0].departures, vec![2 * 86_400 + 1680]);
+        // Day 1 at 00:01 UTC: 24h 27m before day 2 00:28 UTC -> beyond 24h board horizon.
+        let far = board(&tt, &[0], 86_400 + 60, 2);
+        assert!(far.is_empty());
     }
 }

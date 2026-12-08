@@ -502,7 +502,7 @@ route in place, without proving that it meets the detour cap.
   "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
   "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
   "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1033,7 +1033,7 @@ that answer's `infra` and `crossings` on the same map.
   "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
   "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
   "unmatched": [[88, 97]],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1275,7 +1275,7 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 {
   "distance": 6982, "duration": 1519,
   "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1301,7 +1301,7 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 ```json
 {
   "results": [{"duration": 412, "distance": 1580}, null],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
 }
 ```
 
@@ -1338,7 +1338,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
     {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
   ],
   "complete": true,
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1464,7 +1464,7 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
     {"source": "copernicus-dem", "credit": "Elevation: Copernicus DEM", "licence": "Copernicus-DEM", "url": "...", "notice": "..."},
     {"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}
   ],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
 }
 ```
 
@@ -1474,7 +1474,7 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
 
 ### GET /v1/transit/board
 
-Returns the upcoming departures for lines serving stops near a point. Metered and queued like routing endpoints.
+Returns the upcoming departures (within 24 hours of `time`) for lines serving stops near a point. Metered and queued like routing endpoints.
 
 **Query parameters:**
 
@@ -1501,7 +1501,7 @@ Returns the upcoming departures for lines serving stops near a point. Metered an
     }
   ],
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 1.4, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 1.4, "maps": []}
 }
 ```
 
@@ -1531,7 +1531,7 @@ Lists each loaded region's transit timetable build window and feed credits/licen
       ]
     }
   ],
-  "meta": {"engine": "sidewinder", "version": "3.1.0", "ms": 0.2, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 0.2, "maps": []}
 }
 ```
 
@@ -1620,9 +1620,11 @@ and a 5-minute walk between dock and stop. At most 64 endpoint docks and two
 systems per end seed the search. At most 64 dock-to-stop walks are computed per
 end per request, split equally between shortlisted systems. Pre-ranking filters
 stops to the request's `take` modes and visible feeds, keeps the fastest dock
-per distinct rail/ferry station (up to half the budget when buses are also
-requested), and spreads remaining slots spatially by time to reach the dock
-plus straight-line walking time to its nearest linked stop.
+per distinct rail/ferry station within five-minute crow-fly walking range
+(heavy rail and ferries before urban metro/tram, up to half the budget when
+buses are also requested), and spreads remaining slots across ~300 m spatial
+cells by time to reach the dock plus straight-line walking time to its nearest
+linked stop.
 The estimate ranks docks only; every returned chain requires a routed walk.
 The quicker chain at each stop wins; ties retain walking. The chosen chain is
 routed into walk/bike/walk legs before or after the transit rides. It may appear
@@ -1747,7 +1749,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
     "validUntil": "2026-11-18",
     "builtAt": "2026-11-05T05:21:00Z"
   },
-  "engine": {"name": "sidewinder", "version": "3.1.0"}
+  "engine": {"name": "sidewinder", "version": "3.1.1"}
 }
 ```
 
@@ -1781,7 +1783,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
       }
     }
   },
-  "engine": {"name": "sidewinder", "version": "3.1.0"}
+  "engine": {"name": "sidewinder", "version": "3.1.1"}
 }
 ```
 

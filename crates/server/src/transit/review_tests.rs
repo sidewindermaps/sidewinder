@@ -507,12 +507,12 @@ fn zero_distance_routed_transfer_emits_empty_steps_without_dummy_turns() {
         stops: vec![
             StopRec {
                 lon: 5000,
-                lat: 0,
+                lat: 1000,
                 ..Default::default()
             },
             StopRec {
                 lon: 5000,
-                lat: 0,
+                lat: -1000,
                 ..Default::default()
             },
         ],
@@ -533,7 +533,10 @@ fn zero_distance_routed_transfer_emits_empty_steps_without_dummy_turns() {
     let leg = app.transit_transfer(&app.maps[0], &t.view(), 0, 1, &SearchControl::request()).unwrap();
     assert_eq!(leg["kind"], "walk");
     assert!(leg.get("within").is_none());
-    assert_eq!(leg["distance"], 0);
+    assert!(leg["distance"].as_f64().unwrap() > 10.0);
     assert_eq!(leg["duration"], 60);
     assert_eq!(leg["steps"], json!([]));
+    let coords = leg["geometry"]["coordinates"].as_array().unwrap();
+    assert_eq!(coords.len(), 2);
+    assert_ne!(coords[0], coords[1]);
 }

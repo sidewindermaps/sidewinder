@@ -76,18 +76,19 @@ impl App {
             return None;
         }
         let (a, b) = (link::snap_of(map.g, &a), link::snap_of(map.g, &b));
-        if graph::haversine(a.point, b.point) < 0.01 {
+        let m = map.metric(&link::foot_params());
+        let route = map.search(&m, &a, &b, &control.shared(LEG_WORK)).ok()?;
+        if route.distance < 0.01 {
+            let (fa, tb) = (tt.coord(from), tt.coord(to));
             return Some(json!({
                 "kind": "walk",
-                "from": {"name": "", "coord": round_point(a.point), "time": Value::Null},
-                "to": {"name": "", "coord": round_point(b.point), "time": Value::Null},
-                "geometry": {"type": "LineString", "coordinates": [round_point(a.point)]},
-                "distance": 0, "duration": paths[i][1],
+                "from": {"name": "", "coord": round_point(fa), "time": Value::Null},
+                "to": {"name": "", "coord": round_point(tb), "time": Value::Null},
+                "geometry": {"type": "LineString", "coordinates": [round_point(fa), round_point(tb)]},
+                "distance": graph::haversine(fa, tb), "duration": paths[i][1],
                 "steps": [], "classes": [], "infra": [], "ascent": 0,
             }));
         }
-        let m = map.metric(&link::foot_params());
-        let route = map.search(&m, &a, &b, &control.shared(LEG_WORK)).ok()?;
         let r = crate::shape(map.g, &m, &[route], &map.crossings);
         Some(way_leg(&r, a.point, b.point, ("", ""), "walk", r["duration"].as_f64()?))
     }

@@ -128,6 +128,9 @@ struct Excluded {
 /// Maximum share-bike riding duration on a standalone share journey (seconds),
 /// excluding unlocking and docking.
 const SHARE_RIDE_S: f64 = 45.0 * 60.0;
+/// Settled-direction allowance for the standalone 45-minute share-bike tree
+/// (matching bike isochrone tree budgets so dense cities do not exhaust early).
+const SHARE_TREE_WORK: usize = 1_000_000;
 
 fn no_share() -> Problem {
     Problem::new(422, "no_share", "There's no share bike for that trip.")
@@ -353,7 +356,7 @@ impl App {
                 .collect();
             let targets: Vec<_> = to.iter().map(|&(di, _)| placed[&(*si, di)].unwrap()).collect();
             let mut tree = SeedTree::new(map.g);
-            tree.control = control.shared(LEG_WORK);
+            tree.control = control.shared(SHARE_TREE_WORK);
             tree.forward_seeds(
                 map.g,
                 &bm,
