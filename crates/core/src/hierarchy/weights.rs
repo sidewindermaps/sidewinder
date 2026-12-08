@@ -60,7 +60,7 @@ pub fn encode(v: f64) -> (u16, bool) {
 }
 
 /// What a stored code stands for: exactly an f32.
-#[inline]
+#[inline(always)]
 pub fn decode(c: u16) -> f32 {
     if c == NO_WAY {
         INF
@@ -119,7 +119,7 @@ pub enum ArcWeights {
 }
 
 impl ArcWeights {
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> f32 {
         match self {
             ArcWeights::F32(w) => w[i],

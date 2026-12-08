@@ -65,6 +65,20 @@ fn portion(value: f32, share: f64) -> f32 {
     (f64::from(value) * share) as f32
 }
 
+/// The cutoff a leg's potential is bounded by (#262), as `(scale, extra)`
+/// on the start's own potential: None for the whole of it. Any cutoff
+/// leaves the route as it was (the search widens before a cut-off estimate
+/// could be popped); this one is wide enough that it seldom has to, and
+/// wider where the potential is a looser bound. A leg past pass-by points
+/// takes its stages' bounds from the estimate before searching, and a
+/// potential divided by more than 4 bounds too loosely to cut off.
+fn potential_margin(e: &crate::hierarchy::customize::Estimate, staged: bool) -> Option<(f32, f32)> {
+    if staged || e.divide > 4.0 {
+        return None;
+    }
+    Some((2.0 * e.divide, 600.0 * e.divide))
+}
+
 /// MAX_SETTLED, or SIDEWINDER_MAX_SETTLED from the environment (for tests).
 fn max_settled() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -233,10 +247,18 @@ const PAGE: usize = 1 << PAGE_BITS;
 /// The fixed graph-sized page directory is separate from this budget.
 const MAX_BYTES_KEPT: usize = 32 * 1024 * 1024;
 
+/// One page's slot in the directory: its stamp beside its storage, so a
+/// lookup reads one line. A slot stamped with the current search always
+/// has its page.
+struct PageSlot<T> {
+    stamp: u32,
+    data: Option<Box<[T; PAGE]>>,
+}
+
 /// Per-direction state in pages, valid only for the current search.
 struct Pages<T: Copy> {
-    pages: Vec<Option<Box<[T]>>>,
-    stamp: Vec<u32>,
+    slots: Vec<PageSlot<T>>,
+    /// Never 0: a slot stamped 0 holds nothing for any search.
     cur: u32,
     held: usize,
     empty: T,
@@ -246,9 +268,8 @@ impl<T: Copy> Pages<T> {
     fn new(n: usize, empty: T) -> Self {
         let n_pages = n.div_ceil(PAGE);
         Pages {
-            pages: (0..n_pages).map(|_| None).collect(),
-            stamp: vec![0; n_pages],
-            cur: 0,
+            slots: (0..n_pages).map(|_| PageSlot { stamp: 0, data: None }).collect(),
+            cur: 1,
             held: 0,
             empty,
         }
@@ -256,14 +277,13 @@ impl<T: Copy> Pages<T> {
 
     fn ensure(&mut self, n: usize) {
         let n = n.div_ceil(PAGE);
-        if n > self.pages.len() {
-            self.pages.resize_with(n, || None);
-            self.stamp.resize(n, 0);
+        if n > self.slots.len() {
+            self.slots.resize_with(n, || PageSlot { stamp: 0, data: None });
         }
     }
 
     fn directory_bytes(&self) -> usize {
-        self.pages.capacity() * std::mem::size_of::<Option<Box<[T]>>>() + self.stamp.capacity() * 4
+        self.slots.capacity() * std::mem::size_of::<PageSlot<T>>()
     }
 
     /// A new search: everything reads as empty again.
@@ -272,47 +292,66 @@ impl<T: Copy> Pages<T> {
             self.release();
         }
         if self.cur == u32::MAX {
-            self.stamp.iter_mut().for_each(|s| *s = 0);
+            self.slots.iter_mut().for_each(|s| s.stamp = 0);
             self.cur = 0;
         }
         self.cur += 1;
     }
 
     fn release(&mut self) {
-        self.pages.iter_mut().for_each(|p| *p = None);
-        self.stamp.fill(0);
+        self.slots.iter_mut().for_each(|s| *s = PageSlot { stamp: 0, data: None });
         self.held = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&self, de: u32) -> T {
-        let p = (de >> PAGE_BITS) as usize;
-        match &self.pages[p] {
-            Some(page) if self.stamp[p] == self.cur => page[de as usize & (PAGE - 1)],
+        let slot = &self.slots[(de >> PAGE_BITS) as usize];
+        match &slot.data {
+            Some(page) if slot.stamp == self.cur => page[de as usize & (PAGE - 1)],
             _ => self.empty,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn set(&mut self, de: u32, v: T) {
         let p = (de >> PAGE_BITS) as usize;
-        if self.stamp[p] != self.cur {
-            match &mut self.pages[p] {
-                Some(page) => page.fill(self.empty),
-                None => {
-                    self.pages[p] = Some(vec![self.empty; PAGE].into_boxed_slice());
-                    self.held += 1;
-                }
-            }
-            self.stamp[p] = self.cur;
+        let cur = self.cur;
+        let slot = &mut self.slots[p];
+        if slot.stamp == cur
+            && let Some(page) = &mut slot.data
+        {
+            page[de as usize & (PAGE - 1)] = v;
+        } else {
+            self.page_for(p)[de as usize & (PAGE - 1)] = v;
         }
-        self.pages[p].as_mut().unwrap()[de as usize & (PAGE - 1)] = v;
+    }
+
+    /// Page `p` made current: emptied, or allocated empty.
+    #[cold]
+    #[inline(never)]
+    fn page_for(&mut self, p: usize) -> &mut [T; PAGE] {
+        let (cur, empty) = (self.cur, self.empty);
+        let slot = &mut self.slots[p];
+        slot.stamp = cur;
+        match &mut slot.data {
+            Some(page) => {
+                page.fill(empty);
+                page
+            }
+            data @ None => {
+                self.held += 1;
+                // Built on the heap: a page is too big for the stack.
+                let page: Box<[T; PAGE]> = vec![empty; PAGE].into_boxed_slice().try_into().ok().expect("a page's length");
+                data.insert(page)
+            }
+        }
     }
 
     /// Every id set in this search, with its value (pages written this search, in id order).
     fn written(&self) -> impl Iterator<Item = (u32, T)> + '_ {
-        self.pages.iter().enumerate().filter(|&(p, _)| self.stamp[p] == self.cur).flat_map(|(p, page)| {
-            page.iter()
+        self.slots.iter().enumerate().filter(|(_, s)| s.stamp == self.cur).flat_map(|(p, s)| {
+            s.data
+                .iter()
                 .flat_map(move |page| page.iter().enumerate().map(move |(i, &v)| (((p << PAGE_BITS) | i) as u32, v)))
         })
     }
@@ -697,11 +736,23 @@ impl Search {
         // the second seeded as the first, so the two parts' shares of the last
         // stretch add up to its weight.
         let blend = pot.and_then(|e| e.blend.as_ref());
-        if let Some(e) = pot {
-            let seeds = [(enter_f, partial(et * 2, dst.frac)), (enter_b, partial(et * 2 + 1, 1.0 - dst.frac))];
-            scratch.borrow_mut().prepare(&e.potentials, &seeds);
+        let seeds = pot.map(|_| [(enter_f, partial(et * 2, dst.frac)), (enter_b, partial(et * 2 + 1, 1.0 - dst.frac))]);
+        // The potential bounded by the start's own (#262): a key from here
+        // on may be an entry's whose estimate was cut off, so the search
+        // widens to the whole potential before it pops one (below).
+        let mut widen_at = INF;
+        if let (Some(e), Some(seeds)) = (pot, &seeds) {
+            let mut q = scratch.borrow_mut();
+            match potential_margin(e, M::STAGED) {
+                Some((scale, extra)) => {
+                    q.prepare_bounded(&e.potentials, &[g.edge_from[es as usize], g.edge_to[es as usize]], seeds, scale, extra);
+                    widen_at = q.cutoff() / e.divide * LOWER_BOUND_SCALE;
+                }
+                None => q.prepare(&e.potentials, seeds),
+            }
+            drop(q);
             if let Some((b, _)) = blend {
-                blend_scratch.borrow_mut().prepare(b, &seeds);
+                blend_scratch.borrow_mut().prepare(b, seeds);
             }
         }
         // A way on to the finish runs at least the straight line to it, less
@@ -854,6 +905,23 @@ impl Search {
             }
             if key >= best {
                 break;
+            }
+            if key >= widen_at {
+                // Every key popped so far was under any a cut-off estimate
+                // gave, so the search has gone just as it would have with the
+                // whole potential: worked out in full now, every entry's key
+                // with it, it goes on as that one would.
+                widen_at = INF;
+                if let (Some(e), Some(seeds)) = (pot, &seeds) {
+                    scratch.borrow_mut().prepare(&e.potentials, seeds);
+                }
+                heap.push(item);
+                heap.rekey(|item| {
+                    let (_, d, de, stage) = M::S::parts(item);
+                    let physical = if SIDES { sides::decode(g, de).0 } else { via.physical::<VIA>(de) };
+                    entry(d + h(g.head(physical), stage), d, de, stage)
+                });
+                continue;
             }
             if d > labels.cost(de, stage) {
                 continue; // a stale entry

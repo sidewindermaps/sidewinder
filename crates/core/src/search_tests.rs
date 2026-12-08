@@ -107,13 +107,13 @@ fn pool_trim_counts_heap_capacity_and_keeps_small_allocations() {
     let dst = at(&g, 1, 0.8);
     let mut search = Search::new(&g);
     search.route(&g, &m, &src, &dst).unwrap();
-    let page = search.state.pages[0].as_ref().unwrap().as_ptr();
+    let page = search.state.slots[0].data.as_ref().unwrap().as_ptr();
     let heap = search.heap.capacity();
     let turns = search.turns.as_ptr();
     for _ in 0..10 {
         search.trim();
         search.route(&g, &m, &src, &dst).unwrap();
-        assert_eq!(search.state.pages[0].as_ref().unwrap().as_ptr(), page);
+        assert_eq!(search.state.slots[0].data.as_ref().unwrap().as_ptr(), page);
         assert_eq!(search.heap.capacity(), heap);
         assert_eq!(search.turns.as_ptr(), turns);
     }
@@ -126,12 +126,12 @@ fn pool_trim_counts_heap_capacity_and_keeps_small_allocations() {
 
     let mut tree = Tree::new(&g);
     tree.forward_time(&g, &m, &src, 1800.0);
-    let page = tree.state.pages[0].as_ref().unwrap().as_ptr();
+    let page = tree.state.slots[0].data.as_ref().unwrap().as_ptr();
     let turns = tree.turns.as_ptr();
     tree.trim();
     tree.forward_time(&g, &m, &src, 1800.0);
     assert_eq!(tree.turns.as_ptr(), turns);
-    assert_eq!(tree.state.pages[0].as_ref().unwrap().as_ptr(), page);
+    assert_eq!(tree.state.slots[0].data.as_ref().unwrap().as_ptr(), page);
     let count = MAX_BYTES_KEPT / (PAGE * std::mem::size_of::<(f32, f32, f32)>()) + 1;
     tree.state = Pages::new(count * PAGE, (INF, 0.0, 0.0));
     tree.state.reset();

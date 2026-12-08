@@ -11,22 +11,47 @@
 //! of parents to the first junction already known, then back down, fills
 //! in everything it needs.
 //!
+//! `prepare_bounded` does the same under a cutoff `T` worked out from the
+//! start (#262): it searches up from the start's junctions too, and once the
+//! two searches meet at cost `mu` (the start's potential, or more), `T` is
+//! `mu * scale + extra`. No way down at `T` or more is carried further up,
+//! and every junction above the highest one with a way down under `T` reads
+//! as `T`, so a short trip's `get` stops near where the two met instead of
+//! climbing to the tree's root and back. A potential under `T` is exactly
+//! what `prepare` gives (every part of its way costs less, and none is cut
+//! off); any other is `T`: `get` gives `min(T, potential)`, still a lower
+//! bound, and the search widens once to `prepare` before it could matter.
+//!
 //! Scratch is kept in stamped pages by rank, as the search's own state is:
-//! a leg touches the top of the tree and the cells it passes through.
+//! a leg touches the top of the tree and the cells it passes through. The
+//! ways down and up are written only for the ancestors a leg goes through,
+//! so the next leg sets just those back rather than emptying their pages.
 
-use super::Pages;
+use super::{MAX_BYTES_KEPT, Pages};
 use crate::cost::INF;
 use crate::graph::NONE;
+use crate::hierarchy::Hierarchy;
 use crate::hierarchy::customize::{Potentials, add_down};
+use crate::hierarchy::weights::{self, ArcWeights};
 
 /// A search's scratch for the potential: reused leg after leg.
 pub struct Query {
     /// The cheapest way down from an ancestor of the finish to it; NaN for
     /// a junction that isn't one.
     down: Pages<f32>,
+    /// The cheapest way up from the start to an ancestor of it, for
+    /// `prepare_bounded`; NaN for a junction that isn't one.
+    up: Pages<f32>,
     /// Potentials worked out this leg; NaN for those not yet.
     pot: Pages<f32>,
     chain: Vec<u32>,
+    /// The ancestors the last `prepare` wrote in `down` or `up`, by rank.
+    touched: Vec<u32>,
+    /// What a potential of `cutoff` or more reads as: INF unbounded.
+    cutoff: f32,
+    /// Ranks from here up all read as `cutoff` (`NONE` unbounded): none
+    /// has a way down under it.
+    limit: u32,
     /// Junctions whose potential this leg worked out, and the tree's
     /// ancestors the finish's search went through.
     pub evaluated: usize,
@@ -37,83 +62,230 @@ impl Default for Query {
     fn default() -> Self {
         Query {
             down: Pages::new(0, f32::NAN),
+            up: Pages::new(0, f32::NAN),
             pot: Pages::new(0, f32::NAN),
             chain: Vec::new(),
+            touched: Vec::new(),
+            cutoff: INF,
+            limit: NONE,
             evaluated: 0,
             ancestors: 0,
         }
     }
 }
 
+/// An arc's weight as stored, read without asking which way it's stored
+/// arc by arc: None for no way at all.
+trait Code: Copy {
+    fn weight(self) -> Option<f32>;
+}
+
+impl Code for u16 {
+    #[inline(always)]
+    fn weight(self) -> Option<f32> {
+        (self != weights::NO_WAY).then(|| weights::decode(self))
+    }
+}
+
+impl Code for f32 {
+    #[inline(always)]
+    fn weight(self) -> Option<f32> {
+        self.is_finite().then_some(self)
+    }
+}
+
+/// Carries `x`'s cost `b` over its upward arcs, weighed by `w`, into
+/// `cost`: where it's cheaper there.
+#[inline(always)]
+fn relax<W: Code>(cost: &mut Pages<f32>, h: &Hierarchy, w: &[W], x: u32, b: f32) {
+    let first = h.up_first[x as usize] as usize;
+    let ups = h.up(x);
+    for (&y, &c) in ups.iter().zip(&w[first..first + ups.len()]) {
+        if let Some(c) = c.weight() {
+            let c = add_down(b, c);
+            if c < cost.get(y) {
+                cost.set(y, c);
+            }
+        }
+    }
+}
+
+/// `relax` with each arc's weight read from `w`, stored either way.
+#[inline(always)]
+fn relax_by(cost: &mut Pages<f32>, h: &Hierarchy, w: &ArcWeights, x: u32, b: f32) {
+    match w {
+        ArcWeights::U16(w) => relax(cost, h, w, x, b),
+        ArcWeights::F32(w) => relax(cost, h, w, x, b),
+    }
+}
+
+/// Every potential on `chain`, from its top down (each junction's upper
+/// neighbours are known by then), weighed by `w`: the cheapest of its own
+/// way down and its ways up to an upper neighbour and on, none above
+/// `cutoff`, and from ranks `limit` and up nothing under it.
+fn fill<W: Code>(pot: &mut Pages<f32>, down: &Pages<f32>, h: &Hierarchy, w: &[W], chain: &mut Vec<u32>, cutoff: f32, limit: u32) {
+    while let Some(x) = chain.pop() {
+        let b = down.get(x);
+        let mut best = if b.is_nan() { cutoff } else { b.min(cutoff) };
+        let first = h.up_first[x as usize] as usize;
+        let ups = h.up(x);
+        // Upper neighbours rise by rank: past `limit`, every one is `cutoff`
+        // or more on top of its arc's weight.
+        for (&y, &c) in ups.iter().zip(&w[first..first + ups.len()]) {
+            if y >= limit {
+                break;
+            }
+            if let Some(c) = c.weight() {
+                best = best.min(add_down(c, pot.get(y)));
+            }
+        }
+        pot.set(x, best);
+    }
+}
+
 impl Query {
-    /// A new leg: the finish is reached from each `(junction, cost)` seed.
-    pub fn prepare(&mut self, p: &Potentials, seeds: &[(u32, f32)]) {
-        let h = &*p.topology;
+    /// A new leg on `h`: last leg's ancestors forgotten, no potential known.
+    fn start(&mut self, h: &Hierarchy) {
         let n = h.n_states();
         self.down.ensure(n);
+        self.up.ensure(n);
         self.pot.ensure(n);
-        self.down.reset();
+        if self.down.bytes() + self.up.bytes() > MAX_BYTES_KEPT {
+            self.down.release();
+            self.up.release();
+        } else {
+            for &x in &self.touched {
+                for cost in [&mut self.down, &mut self.up] {
+                    if !cost.get(x).is_nan() {
+                        cost.set(x, f32::NAN);
+                    }
+                }
+            }
+        }
+        self.touched.clear();
         self.pot.reset();
-        let mut chain = std::mem::take(&mut self.chain);
-        chain.clear();
+        self.evaluated = 0;
+    }
+
+    /// Each seed's ancestors marked in `down` (INF), with the seed's cost;
+    /// those new to `touched` added to it.
+    fn mark_down(&mut self, h: &Hierarchy, seeds: &[(u32, f32)]) {
         for &(v, cost) in seeds {
             let r = h.rank[v as usize];
             let mut x = r;
             while x != NONE && self.down.get(x).is_nan() {
                 self.down.set(x, INF);
-                chain.push(x);
+                if self.up.get(x).is_nan() {
+                    self.touched.push(x);
+                }
                 x = h.parent[x as usize];
             }
             if cost < self.down.get(r) {
                 self.down.set(r, cost);
             }
         }
+    }
+
+    /// A new leg: the finish is reached from each `(junction, cost)` seed.
+    pub fn prepare(&mut self, p: &Potentials, seeds: &[(u32, f32)]) {
+        let h = &*p.topology;
+        self.start(h);
+        self.mark_down(h, seeds);
         // Up the tree in rank order: each ancestor's way down passes its
         // lower neighbours, all of them done by then.
-        chain.sort_unstable();
-        self.ancestors = chain.len();
-        self.evaluated = 0;
-        for &x in &chain {
+        self.touched.sort_unstable();
+        self.ancestors = self.touched.len();
+        for &x in &self.touched {
             let b = self.down.get(x);
-            if b == INF {
-                continue;
-            }
-            let first = h.up_first[x as usize] as usize;
-            for (i, &y) in h.up(x).iter().enumerate() {
-                let c = add_down(b, p.down.get(first + i));
-                if c < self.down.get(y) {
-                    self.down.set(y, c);
-                }
+            if b != INF {
+                relax_by(&mut self.down, h, &p.down, x, b);
             }
         }
-        self.chain = chain;
+        self.cutoff = INF;
+        self.limit = NONE;
+    }
+
+    /// `prepare`, bounded (#262): the start is the junctions `from`, each
+    /// at no cost; every potential of `mu * scale + extra` or more reads as
+    /// that, where `mu` is the cheapest way from the start to the finish
+    /// the two searches up the tree find (INF, unbounded, where there's
+    /// none). `scale` is 1 or more and `extra` nothing or more.
+    pub fn prepare_bounded(&mut self, p: &Potentials, from: &[u32], seeds: &[(u32, f32)], scale: f32, extra: f32) {
+        debug_assert!(scale >= 1.0 && extra >= 0.0);
+        let h = &*p.topology;
+        self.start(h);
+        self.mark_down(h, seeds);
+        for &v in from {
+            let r = h.rank[v as usize];
+            let mut x = r;
+            while x != NONE && self.up.get(x).is_nan() {
+                self.up.set(x, INF);
+                if self.down.get(x).is_nan() {
+                    self.touched.push(x);
+                }
+                x = h.parent[x as usize];
+            }
+            self.up.set(r, 0.0);
+        }
+        self.touched.sort_unstable();
+        self.ancestors = self.touched.len();
+        // Both searches up the tree together, in rank order. Where they
+        // meet, `mu` is a way from the start to the finish; `t` falls with
+        // it, and a way down already carried on under an earlier `t` only
+        // finds more. A way up `mu` or more can't meet one cheaper, nor a
+        // way down `t` or more lead to one under `t` (no weight is less than
+        // nothing).
+        let (mut mu, mut t) = (INF, INF);
+        for &x in &self.touched {
+            let (u, b) = (self.up.get(x), self.down.get(x));
+            // NaN (not an ancestor of both) never compares less.
+            if u + b < mu {
+                mu = u + b;
+                t = mu * scale + extra;
+            }
+            if b < t {
+                relax_by(&mut self.down, h, &p.down, x, b);
+            }
+            if u < mu {
+                relax_by(&mut self.up, h, &p.up, x, u);
+            }
+        }
+        self.cutoff = t;
+        // Above the highest way down under `t`, every potential is `t`: a
+        // junction's ancestors rank above it.
+        self.limit = self.touched.iter().rev().find(|&&x| self.down.get(x) < t).map_or(0, |&x| x + 1);
+    }
+
+    /// What every potential at or above it reads as: INF unless bounded.
+    pub fn cutoff(&self) -> f32 {
+        self.cutoff
     }
 
     /// The least a way on from junction `v` to the finish costs, turns left
-    /// out: INF where there is none.
+    /// out: INF where there is none (under `prepare_bounded`, the least of
+    /// that and the cutoff).
     pub fn get(&mut self, p: &Potentials, v: u32) -> f32 {
         let h = &*p.topology;
         let r = h.rank[v as usize];
+        if r >= self.limit {
+            return self.cutoff;
+        }
         let known = self.pot.get(r);
         if !known.is_nan() {
             return known;
         }
         let mut chain = std::mem::take(&mut self.chain);
         chain.clear();
+        // `NONE` is never under `limit`.
         let mut x = r;
-        while x != NONE && self.pot.get(x).is_nan() {
+        while x < self.limit && self.pot.get(x).is_nan() {
             chain.push(x);
             x = h.parent[x as usize];
         }
-        while let Some(x) = chain.pop() {
-            let b = self.down.get(x);
-            let mut best = if b.is_nan() { INF } else { b };
-            let first = h.up_first[x as usize] as usize;
-            for (i, &y) in h.up(x).iter().enumerate() {
-                best = best.min(add_down(p.up.get(first + i), self.pot.get(y)));
-            }
-            self.pot.set(x, best);
-            self.evaluated += 1;
+        self.evaluated += chain.len();
+        match &p.up {
+            ArcWeights::U16(w) => fill(&mut self.pot, &self.down, h, w, &mut chain, self.cutoff, self.limit),
+            ArcWeights::F32(w) => fill(&mut self.pot, &self.down, h, w, &mut chain, self.cutoff, self.limit),
         }
         self.chain = chain;
         self.pot.get(r)
@@ -121,6 +293,131 @@ impl Query {
 
     /// Bytes of scratch held.
     pub fn bytes(&self) -> usize {
-        self.down.bytes() + self.pot.bytes() + self.chain.capacity() * 4
+        self.down.bytes() + self.up.bytes() + self.pot.bytes() + (self.chain.capacity() + self.touched.capacity()) * 4
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::{Metric, Params};
+    use crate::graph::Graph;
+    use crate::hierarchy::customize::{Encoding, direction_weights};
+    use crate::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order};
+    use crate::kinds::{BUSY, RoadClass};
+    use crate::test_support::Network;
+    use std::sync::Arc;
+
+    struct Random(u32);
+    impl Random {
+        fn next(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 % n
+        }
+    }
+
+    /// A jittered grid with streets missing, a few diagonals and busy
+    /// roads, and an island of its own off to one side.
+    fn town(seed: u32, side: u32) -> Graph {
+        let mut rng = Random(seed);
+        let mut nodes: Vec<[i32; 2]> = (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as i32, (i / side) as i32);
+                [-900_000_000 + x * 4000 + rng.next(900) as i32, 380_000_000 + y * 3000 + rng.next(900) as i32]
+            })
+            .collect();
+        let island = nodes.len() as u32;
+        nodes.extend([[-890_000_000, 390_000_000], [-890_000_000, 390_004_000], [-889_996_000, 390_000_000]]);
+        let mut n = Network::new(&nodes);
+        for y in 0..side {
+            for x in 0..side {
+                let a = y * side + x;
+                let mut link = |b: u32, rng: &mut Random| {
+                    if rng.next(10) == 0 {
+                        return;
+                    }
+                    let s = n.edge(a, b);
+                    if rng.next(6) == 0 {
+                        s.way.road_class = RoadClass::Primary as u8;
+                        s.way.level = BUSY;
+                    }
+                };
+                if x + 1 < side {
+                    link(a + 1, &mut rng);
+                }
+                if y + 1 < side {
+                    link(a + side, &mut rng);
+                }
+                if x + 1 < side && y + 1 < side && rng.next(5) == 0 {
+                    link(a + side + 1, &mut rng);
+                }
+            }
+        }
+        n.edge(island, island + 1);
+        n.edge(island + 1, island + 2);
+        n.build()
+    }
+
+    /// Bounded by any cutoff, from any start, every potential is exactly
+    /// the least of the cutoff and the whole one (so never more than it):
+    /// asked in any order, with the cutoff over, under or among the costs
+    /// of the ways on, and the same scratch reused leg after leg, bounded
+    /// or not, against a scratch only ever prepared in full.
+    #[test]
+    fn a_bounded_potential_is_the_whole_one_cut_off() {
+        let mut cut = 0;
+        for seed in 1..=4u32 {
+            let g = town(seed * 7919, 9 + seed * 2);
+            let j = Junctions::of(&g);
+            let order = junction_order(
+                &j,
+                &OrderParams {
+                    leaf: 4,
+                    ..OrderParams::default()
+                },
+            );
+            let topology = Arc::new(junction_hierarchy(&j, &order).unwrap());
+            let mut rng = Random(seed * 31 + 7);
+            let (mut whole, mut bounded) = (Query::default(), Query::default());
+            let n = g.n_nodes() as u32;
+            for model in ["safer", "walk-direct"] {
+                let m = Metric::lazy(&g, Params::builtin(model, None).unwrap());
+                let w = direction_weights(&m, !m.sided());
+                for encoding in [Encoding::F32, Encoding::U16] {
+                    let p = Potentials::customize(topology.clone(), &j, &w, encoding);
+                    for leg in 0..40 {
+                        let seeds = [(rng.next(n), rng.next(300) as f32 * 0.37), (rng.next(n), rng.next(300) as f32 * 0.37)];
+                        let from = [rng.next(n), rng.next(n)];
+                        let (scale, extra) = [(1.0, 0.0), (1.0, 50.0), (1.5, 0.0), (2.0, 600.0), (1.0, 1e9)][leg % 5];
+                        whole.prepare(&p, &seeds);
+                        if leg % 7 == 6 {
+                            // Unbounded on the scratch that's been bounded.
+                            bounded.prepare(&p, &seeds);
+                            assert_eq!(bounded.cutoff(), INF);
+                        } else {
+                            bounded.prepare_bounded(&p, &from, &seeds, scale, extra);
+                        }
+                        let t = bounded.cutoff();
+                        // The cutoff is no less than the start's potential.
+                        let start = whole.get(&p, from[0]).min(whole.get(&p, from[1]));
+                        assert!(t >= start, "seed {seed}, leg {leg}: cutoff {t} under the start's {start}");
+                        assert_eq!(t.is_finite(), start.is_finite() && leg % 7 != 6, "seed {seed}, leg {leg}");
+                        let k = rng.next(n);
+                        for i in 0..n {
+                            let v = (i * 7919 + k) % n;
+                            let (got, want) = (bounded.get(&p, v), whole.get(&p, v));
+                            let context = format!("seed {seed}, {model}, {encoding:?}, leg {leg}, junction {v}");
+                            assert!(got <= want, "{context}: {got} over {want}");
+                            assert_eq!(got.to_bits(), want.min(t).to_bits(), "{context}: {got}, not {want} cut off at {t}");
+                            cut += usize::from(want > t);
+                        }
+                        assert!(bounded.evaluated <= whole.evaluated, "seed {seed}, leg {leg}");
+                    }
+                }
+            }
+        }
+        assert!(cut > 1000, "only {cut} potentials over their cutoffs");
     }
 }

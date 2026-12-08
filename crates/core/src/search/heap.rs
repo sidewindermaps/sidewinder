@@ -86,6 +86,14 @@ impl<T: Keyed> Quad<T> {
         self.items[at] = last;
         Some(top)
     }
+    /// Every entry replaced by `f` of it, keys and all, in heap order again.
+    pub(crate) fn rekey(&mut self, mut f: impl FnMut(T) -> T) {
+        let items = std::mem::take(&mut self.items);
+        self.items.reserve(items.len());
+        for item in items {
+            self.push(f(item));
+        }
+    }
 }
 
 #[cfg(test)]
