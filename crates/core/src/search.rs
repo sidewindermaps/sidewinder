@@ -220,6 +220,77 @@ impl SearchControl {
             None
         }
     }
+    /// `settle` for one search's loop, drawing its allowance a chunk at a time.
+    pub fn batch(&self) -> WorkBatch<'_> {
+        WorkBatch { control: self, reserved: 0 }
+    }
+}
+
+/// Settled directions a `WorkBatch` takes from its allowance at once.
+const WORK_CHUNK: usize = 256;
+
+/// One search's `SearchControl::settle`: it charges the allowance (and the
+/// request's work) up to `WORK_CHUNK` directions at a time, and gives back
+/// what it didn't settle when dropped. So a search stops where `settle`
+/// would, and once dropped the work counted is what it settled, while its
+/// loop touches shared counters once a chunk instead of every settle.
+pub struct WorkBatch<'a> {
+    control: &'a SearchControl,
+    /// Directions charged but not yet settled.
+    reserved: usize,
+}
+impl WorkBatch<'_> {
+    /// `SearchControl::settle`, for the search this batch belongs to.
+    #[inline]
+    pub fn settle(&mut self, settled: usize) -> Option<SearchStopped> {
+        if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            return Some(SearchStopped::Cancelled);
+        }
+        if settled >= self.control.max_settled {
+            return Some(SearchStopped::Exhausted);
+        }
+        if self.reserved > 0 {
+            self.reserved -= 1;
+            return None;
+        }
+        self.refill()
+    }
+    /// Charge the next chunk, settling the first direction of it.
+    #[cold]
+    fn refill(&mut self) -> Option<SearchStopped> {
+        let work = &self.control.work;
+        let mut used = work.used.load(AtomicOrdering::Relaxed);
+        let take = loop {
+            if used >= work.limit {
+                return Some(SearchStopped::Exhausted);
+            }
+            let take = WORK_CHUNK.min(work.limit - used);
+            match work
+                .used
+                .compare_exchange_weak(used, used + take, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+            {
+                Ok(_) => break take,
+                Err(actual) => used = actual,
+            }
+        };
+        if let Some(total) = &work.total {
+            total.used.fetch_add(take, AtomicOrdering::Relaxed);
+        }
+        self.reserved = take - 1;
+        None
+    }
+}
+impl Drop for WorkBatch<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let work = &self.control.work;
+            work.used.fetch_sub(self.reserved, AtomicOrdering::Relaxed);
+            if let Some(total) = &work.total {
+                total.used.fetch_sub(self.reserved, AtomicOrdering::Relaxed);
+            }
+            self.reserved = 0;
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchStopped {
@@ -845,6 +916,8 @@ impl Search {
         let mut settled = 0usize;
         let nonnegative_turns = m.nonnegative_turns();
         let mut turns = std::mem::take(&mut self.turns);
+        let control = self.control.clone();
+        let mut work = control.batch();
         while let Some(item) = heap.pop() {
             let (key, d, de, stage) = M::S::parts(item);
             if self.control.cancelled.load(AtomicOrdering::Relaxed) {
@@ -864,7 +937,7 @@ impl Search {
                 (via.physical::<VIA>(de), sides::UNSIDED)
             };
             let v = g.head(physical);
-            if let Some(reason) = self.control.settle(settled) {
+            if let Some(reason) = work.settle(settled) {
                 self.stopped = Some(reason);
                 self.gave_up = reason == SearchStopped::Exhausted;
                 self.turns = turns;
@@ -986,6 +1059,7 @@ impl Search {
                 }
             }
         }
+        drop(work);
         self.turns = turns;
         let (last, last_stage, end) = best_end?;
         let (end_de, end_side) = if SIDES { sides::decode(g, end) } else { (end, sides::UNSIDED) };
@@ -1582,6 +1656,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             mut cap,
         } = at;
         let mut bounded_at = None;
+        let control = self.control.clone();
+        let mut work = control.batch();
         loop {
             // Before each settle: pause once every near reach point is final.
             // Nothing below changes for it, so the search goes on (`resume`)
@@ -1615,7 +1691,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             if key > self.get(de) {
                 continue;
             }
-            self.stopped = self.control.settle(self.settled);
+            self.stopped = work.settle(self.settled);
             if self.stopped.is_some() {
                 if LABELS {
                     self.frontier = key;
@@ -1712,6 +1788,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 }
             }
         }
+        drop(work);
         self.frontier = bounded_at.unwrap_or_else(|| heap.peek().map_or(INF, |i| i.key));
     }
 

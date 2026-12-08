@@ -284,6 +284,77 @@ fn a_drives_legs_share_one_allowance_within_the_requests() {
 }
 
 #[test]
+fn a_work_batch_stops_where_settle_would() {
+    use super::SearchStopped::Exhausted;
+    // Allowances short of a chunk, a chunk, and past several, each settled
+    // through by one batch: every one in it, and not one more.
+    for limit in [0, 1, 3, 255, 256, 257, 1000] {
+        let request = super::SearchControl::request();
+        let leg = request.shared(limit);
+        let mut batch = leg.batch();
+        for i in 0..limit {
+            assert_eq!(batch.settle(i), None, "limit {limit}, settle {i}");
+        }
+        assert_eq!(batch.settle(limit), Some(Exhausted));
+        assert_eq!(batch.settle(limit), Some(Exhausted));
+        drop(batch);
+        assert_eq!((leg.work.used(), request.work.used()), (limit, limit));
+        assert_eq!(leg.settle(0), Some(Exhausted));
+    }
+    // A search's own cap, ahead of the allowance.
+    let capped = super::SearchControl {
+        max_settled: 2,
+        ..super::SearchControl::request().shared(100)
+    };
+    let mut batch = capped.batch();
+    assert_eq!((batch.settle(0), batch.settle(1), batch.settle(2)), (None, None, Some(Exhausted)));
+    drop(batch);
+    assert_eq!(capped.work.used(), 2);
+}
+
+#[test]
+fn a_work_batch_gives_back_what_it_did_not_settle() {
+    let request = super::SearchControl::request();
+    let drive = request.shared(600);
+    // Batches one after another draw on the allowance as `settle` would.
+    for (settles, used) in [(3, 3), (300, 303), (0, 303), (297, 600)] {
+        let mut batch = drive.batch();
+        for i in 0..settles {
+            assert_eq!(batch.settle(i), None);
+        }
+        // While a batch is live, it holds no more than a chunk unsettled.
+        assert!(drive.work.used() >= used && drive.work.used() < used + 256);
+        drop(batch);
+        assert_eq!((drive.work.used(), request.work.used()), (used, used));
+    }
+    assert_eq!(drive.batch().settle(0), Some(super::SearchStopped::Exhausted));
+    assert_eq!(request.work.used(), 600);
+    // A live batch holds what it took; dropped, it's there for the next.
+    let leg = request.shared(10);
+    let mut batch = leg.batch();
+    assert_eq!(batch.settle(0), None);
+    assert_eq!(leg.work.used(), 10, "the batch holds the rest");
+    assert_eq!(leg.settle(0), Some(super::SearchStopped::Exhausted));
+    drop(batch);
+    assert_eq!(leg.work.used(), 1);
+    assert_eq!(leg.settle(0), None);
+    assert_eq!((leg.work.used(), request.work.used()), (2, 602));
+}
+
+#[test]
+fn a_work_batch_sees_cancellation_mid_chunk() {
+    let request = super::SearchControl::request();
+    let leg = request.for_leg();
+    let mut batch = leg.batch();
+    assert_eq!(batch.settle(0), None);
+    assert_eq!(batch.settle(1), None);
+    request.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(batch.settle(2), Some(super::SearchStopped::Cancelled));
+    drop(batch);
+    assert_eq!((leg.work.used(), request.work.used()), (2, 2));
+}
+
+#[test]
 fn annotation_correspondence_keeps_request_control() {
     let line = [[-90.259, 38.6076], [-90.254, 38.6076]];
     let control = super::SearchControl::request();
