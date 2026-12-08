@@ -618,14 +618,7 @@ mod tests {
         let mut f = facts(&g);
         f.ways[0] = ATTACHED | (ABSENT << 2);
         let mut search = Search::new(&g);
-        for model in [
-            "walk-chill",
-            "walk-explore",
-            "walk-direct",
-            "gh-local-walk",
-            "gh-explore-walk",
-            "gh-direct-walk",
-        ] {
+        for model in ["walk-chill", "walk-explore", "walk-direct", "walk-blank"] {
             let m = Metric::new(&g, Params::builtin(model, None).unwrap());
             for e in 0..g.n_edges() as u32 {
                 for other in 0..g.n_edges() as u32 {
@@ -723,15 +716,7 @@ mod tests {
                 let f = Facts {
                     ways: vec![bits; g.ways.len()],
                 };
-                for model in [
-                    "walk-chill",
-                    "walk-explore",
-                    "walk-direct",
-                    "gh-foot",
-                    "gh-local-walk",
-                    "gh-explore-walk",
-                    "gh-direct-walk",
-                ] {
+                for model in ["walk-chill", "walk-explore", "walk-direct", "walk-blank"] {
                     for absent in [1.0, 1.5, 3.5] {
                         let mut m = Metric::new(g, Params::builtin(model, None).unwrap()).with_side_source(std::sync::Arc::new(f.clone()));
                         m.p.sides = true;
@@ -1102,15 +1087,14 @@ mod integration_tests {
             "direct",
             "explore",
             "scofflaw",
+            "bike-blank",
             "walk-chill",
             "walk-direct",
             "walk-explore",
-            "gh-local-walk",
-            "gh-direct-walk",
-            "gh-explore-walk",
+            "walk-blank",
         ] {
             let p = Params::builtin(name, None).unwrap();
-            // Sidewinder's walks are sided by default (#79); GraphHopper's ports and bikes aren't.
+            // Walks are sided by default (#79); bikes aren't.
             let sidewinder_walk = name.starts_with("walk-");
             assert_eq!(p.sides, sidewinder_walk, "{name}");
             assert_eq!(p.absent_side_factor, if sidewinder_walk { 1.5 } else { 1.0 }, "{name}");

@@ -70,11 +70,18 @@ fn legal_reverse_pushing_keeps_the_existing_speed_and_priority() {
         for model in ["safer", "direct", "explore", "scofflaw"] {
             assert!(routes(&g, model, true), "legal push: {highway} {model}");
         }
-        // Plain GraphHopper cost isolates the old 6 km/h cap and half priority,
+        // Plain cost isolates the old 6 km/h cap and half priority,
         // halved again for a reverse cycleway push (the 0.15.0 rule).
         let de = snap(&g, 20).edge * 2 + 1;
         let wi = g.way_of(de);
-        let m = Metric::lazy(&g, Params::builtin("gh-plain", None).unwrap());
+        let m = Metric::lazy(
+            &g,
+            Params {
+                rules: "plain".into(),
+                distance_influence: 0.0,
+                ..Params::default()
+            },
+        );
         let secs = g.edge_len[(de >> 1) as usize] / (6.0 / 3.6);
         let priority = wi.bike_priority * if highway == "cycleway" { 0.25 } else { 0.5 };
         assert!((m.seconds(de) - secs).abs() < 0.001);

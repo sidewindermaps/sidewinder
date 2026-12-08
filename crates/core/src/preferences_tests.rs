@@ -419,7 +419,7 @@ fn raising_preferences_keep_the_starts_bound() {
 }
 
 /// The reviewer's cross-pair check (#84 review), seeded: every built-in
-/// model (and GraphHopper's references) against a few thousand random
+/// model against a few thousand random
 /// custom profiles with preferences at the dial ends, on every stretch and
 /// turn of the fixture: where `cost::lowering` gives a λ, no estimate made
 /// from the built-in's costs (divided by λ, or in `cost::bound`'s form)
@@ -427,16 +427,8 @@ fn raising_preferences_keep_the_starts_bound() {
 #[test]
 fn every_builtin_bounds_random_custom_profiles_where_it_says_so() {
     let g = mixed_streets();
-    let bike_s = ["safer", "direct", "explore", "gh-calm", "gh-direct", "gh-wander", "gh-plain"];
-    let walk_s = [
-        "walk-chill",
-        "walk-direct",
-        "walk-explore",
-        "gh-foot",
-        "gh-direct-walk",
-        "gh-local-walk",
-        "gh-explore-walk",
-    ];
+    let bike_s = ["safer", "direct", "explore", "bike-blank"];
+    let walk_s = ["walk-chill", "walk-direct", "walk-explore", "walk-blank"];
     let models: Vec<(bool, &str, Params)> = bike_s
         .iter()
         .map(|n| (false, *n, cost::profile_only(&builtin(n))))
@@ -450,7 +442,7 @@ fn every_builtin_bounds_random_custom_profiles_where_it_says_so() {
         seed % k
     };
     let (mut pairs, mut bounded, mut fails) = (0, 0, Vec::new());
-    for trial in 0..1500 {
+    for trial in 0..2500 {
         let walk = next(2) == 1;
         let starts: &[&str] = if walk {
             &["walk-blank", "walk-chill", "walk-direct", "walk-explore"]

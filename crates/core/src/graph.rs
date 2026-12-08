@@ -131,9 +131,9 @@ pub struct WayInfo {
     /// Posted speed in km/h each way along the way; NaN when it isn't posted.
     pub maxspeed_fwd: f32,
     pub maxspeed_bwd: f32,
-    /// GraphHopper's bike_priority (1.0 neutral).
+    /// Base bike priority (1.0 neutral).
     pub bike_priority: f32,
-    /// GraphHopper's bike_average_speed each way (km/h, before hills; 0 on ferries in v4).
+    /// Base bike speed each way (km/h, before hills; 0 on ferries in v4).
     pub bike_speed_fwd: f32,
     pub bike_speed_bwd: f32,
     pub road_class: u8,
@@ -155,7 +155,7 @@ pub struct WayInfo {
     pub smoothness: u8,
     /// Which ways along the way someone on foot may go: `FOOT_FWD`, `FOOT_BWD`.
     pub foot: u8,
-    /// GraphHopper's foot_priority, as its code (10 neutral), for the way off
+    /// Base foot priority code (10 neutral), for the way off
     /// any walking route; on one, it counts as 10.
     pub foot_priority: u8,
     /// Width in decimetres (maxwidth, maxwidth:physical or width), `NO_WIDTH` when not tagged.
@@ -166,7 +166,7 @@ pub struct WayInfo {
 
 pub const FOOT_FWD: u8 = 1;
 pub const FOOT_BWD: u8 = 2;
-/// No width tagged, or 12.7 m or more: GraphHopper's max_width reads it as infinite.
+/// No width tagged, or 12.7 m or more (treated as unbounded width).
 pub const NO_WIDTH: u8 = 255;
 
 impl WayInfo {

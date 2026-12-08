@@ -1,7 +1,7 @@
 //! Which country a place is in, and the rules that come with it: which side
 //! traffic drives on, and national access defaults (`tags::Rules`).
 //!
-//! The borders are GraphHopper 11.1's countries.geojson (OpenStreetMap data,
+//! The borders are built from JOSM's `boundaries.osm` (OpenStreetMap data,
 //! ODbL; borders/README.md), compiled in, so every region of a world build looks
 //! up the same ones. A lookup takes the countries whose outline's box holds
 //! the point (from a 1° grid), then casts a ray east through just the border
@@ -14,13 +14,9 @@ use anyhow::{Context, Result, bail};
 const BORDERS: &str = include_str!("../borders/countries.geojson");
 
 /// What the build looked countries up in, for the graph's meta.
-pub const SOURCE: &str = "GraphHopper 11.1 countries.geojson";
+pub const SOURCE: &str = "JOSM boundaries.osm (OpenStreetMap ODbL)";
 
-/// Countries and territories that drive on the left. GraphHopper 11.1's list
-/// misses Bangladesh, Bermuda, Brunei, the Cook Islands, the British Indian
-/// Ocean Territory, Montserrat, Niue, St Helena, Tokelau, Hong Kong, Macau,
-/// the US Virgin Islands, Norfolk Island, Christmas Island and the Cocos
-/// Islands; they're here.
+/// Countries and territories that drive on the left.
 const LEFT_HAND: &[&str] = &[
     "AG", "AI", "AU", "BB", "BD", "BM", "BN", "BS", "BT", "BW", "CC", "CK", "CX", "CY", "DM", "FJ", "FK", "GB", "GD", "GG", "GY", "HK", "ID", "IE", "IM", "IN",
     "IO", "JE", "JM", "JP", "KE", "KI", "KN", "KY", "LC", "LK", "LS", "MO", "MS", "MT", "MU", "MV", "MW", "MY", "MZ", "NA", "NF", "NP", "NR", "NU", "NZ", "PG",

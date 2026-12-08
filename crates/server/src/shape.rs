@@ -1,5 +1,5 @@
-//! A route's answer: its legs joined into one line, simplified as
-//! GraphHopper simplifies, with the steps, street classes, bike
+//! A route's answer: its legs joined into one line, simplified within
+//! 1 m tolerance, with the steps, street classes, bike
 //! infrastructure, crossings and liberties told along it. `/v1/route` and
 //! every endpoint that answers with a route shape theirs here.
 
@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// Alleycat's liberties shorter than this aren't listed (a client's route facts skip them too).
 const LIBERTY_MIN_M: f64 = 25.0;
 
-/// GraphHopper's simplification of a route's line (routing.way_point_max_distance).
+/// Ramer-Douglas-Peucker simplification tolerance for route geometry, metres.
 const SIMPLIFY_M: f64 = 1.0;
 
 /// One answer's leg: the map it was routed on, the model, and the route.
@@ -151,7 +151,7 @@ fn fill_elevation_holes(pts: &mut [[f64; 3]]) {
     }
 }
 
-/// GraphHopper's simplification (Ramer-Douglas-Peucker): between each pair of
+/// Ramer-Douglas-Peucker simplification: between each pair of
 /// points that must stay, the fewest points that keep the line within `tol`
 /// metres of where it was. Marks the points kept.
 fn simplify(pts: &[[f64; 3]], keep: &mut [bool], tol: f64) {
@@ -266,9 +266,9 @@ fn class_name(w: &graph::WayInfo) -> &'static str {
     if w.has(graph::W_FERRY) { "ferry" } else { w.rc().name() }
 }
 
-/// The legs of a trip, joined into one answer in a client's shape, on a line
-/// simplified as GraphHopper simplifies its own. Every index in the answer
-/// counts points on the simplified line.
+/// The legs of a trip, joined into one answer in the route response shape,
+/// simplified within 1 m tolerance. Every index in the answer counts points on
+/// the simplified line.
 pub fn shape(g: &Graph, m: &Metric, legs: &[Route], crossings: &CrossingIndex) -> Value {
     shape_cued(g, m, legs, crossings, Cues::NONE).0
 }
@@ -453,7 +453,7 @@ pub(crate) fn shape_legs_cued(
         for (i, ins) in ins.into_iter().enumerate() {
             instruction_points.extend(ins.via.iter().map(|&i| i + offset));
             if ins.sign == FINISH && li + 1 < legs.len() {
-                // A stop on the way, as GraphHopper marks it.
+                // An intermediate waypoint stop on the route.
                 steps.push(Step {
                     distance: 0.0,
                     time: 0.0,
@@ -764,7 +764,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn simplifies_as_graphhopper_does() {
+    fn simplifies_within_one_metre_tolerance() {
         // East for 430 m, wobbling by under half a metre, then north for 550 m.
         let mut pts: Vec<[f64; 3]> = (0..=50)
             .map(|i| [-90.25 + f64::from(i) * 0.0001, 38.6 + if i % 2 == 1 { 0.000004 } else { 0.0 }, 150.0])

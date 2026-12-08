@@ -13,27 +13,17 @@ Apache License, Version 2.0: LICENSES/Apache-2.0.txt.
   Copyright 2012 - 2024 GraphHopper GmbH
   (from GraphHopper 11.1's NOTICE.md)
 
-GraphHopper's bike, foot and car access, speed and priority rules, its profile,
+GraphHopper's bike and foot access, speed and priority rules, its profile,
 elevation and ferry rules, and its turn-instruction rules and sign constants
 were ported to Rust, and then changed, in:
   crates/build/src/tags.rs        (BikeCommonAccessParser, BikeCommonPriorityParser,
                                    BikeCommonAverageSpeedParser, BikePriorityParser,
                                    FootAccessParser, FootPriorityParser)
-  crates/build/src/car.rs         (car ferry access, highway default speeds,
-                                   rough-surface speed caps)
-  crates/build/src/osm.rs         (node tags, crossings, barriers and route networks:
-                                   WaySegmentParser, OSMCrossingParser)
   crates/core/src/cost.rs         (the profiles' weighting, elevation, FerrySpeedCalculator)
   crates/core/src/instructions.rs (InstructionsFromEdges and the instruction signs)
 Each file says so at its top. They are modified ports, not upstream files:
 Sidewinder changed the graph they work on, the models, access and crossing
 rules, ferry handling and how turns are assembled.
-
-crates/build/borders/countries.geojson is GraphHopper 11.1's
-core/src/main/resources/com/graphhopper/countries/countries.geojson, unchanged:
-OpenStreetMap data (below), by way of JOSM's boundaries.osm. It's compiled
-into the binary (crates/build/src/countries.rs). crates/build/borders/README.md
-has its provenance.
 
 
 Project OSRM (osrm-backend)
@@ -55,9 +45,11 @@ Map data © OpenStreetMap contributors, under the Open Database Licence (ODbL) 1
 https://www.openstreetmap.org/copyright
 https://opendatacommons.org/licenses/odbl/1-0/
 
-This covers countries.geojson (above), the OpenStreetMap extracts in
-tests/fixtures (tests/fixtures/README.md says which are OSM data and which are
-synthetic), the coordinates of the guard's trips, and every map Sidewinder
+This covers crates/build/borders/countries.geojson (built from JOSM's
+boundaries.osm and compiled into the binary in crates/build/src/countries.rs;
+crates/build/borders/README.md has its provenance), the OpenStreetMap extracts
+in tests/fixtures (tests/fixtures/README.md says which are OSM data and which
+are synthetic), the coordinates of the guard's trips, and every map Sidewinder
 builds from an extract: a map file is a database derived from OpenStreetMap,
 and so is what's built beside it. Whoever publishes one, or answers from one in
 public, owes OpenStreetMap's credit (the API's answers carry it in

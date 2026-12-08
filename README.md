@@ -5,8 +5,6 @@
 Sidewinder compiles any OpenStreetMap `.osm.pbf` extract (plus optional Copernicus DEM elevation tiles and GTFS transit feeds) into a memory-mapped `.swmap` file and serves an HTTP `/v1` API with turn-by-turn directions, per-stretch bike infrastructure, signaled vs. unsignaled busy crossings, walking-side modeling, live custom-profile customization, round trips, isochrones, map-matching, matrices, and RAPTOR transit journeys.
 
 > **Platform & toolchain:** Linux and macOS (Unix `pread`/`mmap`), Rust **1.88+** (2024 edition). Windows is not currently supported.
->
-> **Open-source foundations:** Bike, foot, and car street classification and turn instructions build on modified ports of [GraphHopper 11.1](https://github.com/graphhopper/graphhopper) and [OSRM](https://github.com/Project-OSRM/osrm-backend); see [NOTICE](NOTICE) for full attributions and terms.
 
 ---
 

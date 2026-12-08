@@ -165,7 +165,7 @@ fn walking_search_accounts_for_faster_ferry_connections() {
     ferry.bike_priority = 0.9;
     ferry.bike_speed_fwd = 10.0; // tagged duration in seconds, capped at 15 km/h on foot
     let g = n.build();
-    for name in ["gh-foot", "walk-direct", "walk-chill", "walk-explore"] {
+    for name in ["walk-blank", "walk-direct", "walk-chill", "walk-explore"] {
         let p = Params::builtin(name, None).unwrap();
         for m in [Metric::cached(&g, p.clone()), Metric::lazy(&g, p)] {
             compare(&g, &m, &at(&g, 0, 1.0), &at(&g, 1, 0.0), &mut Search::new(&g));

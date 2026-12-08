@@ -19,7 +19,7 @@ const TRACK_BOTH: u8 = INFRA_BY_DIRECTION | INFRA_PROTECTED | (INFRA_PROTECTED <
 fn stretch(infra: Option<u8>) -> Graph {
     let mut n = Network::new(&[point(0.0, 0.0), point(200.0, 0.0)]);
     let w = &mut n.edge(0, 1).way;
-    w.bike_priority = 1.3; // GraphHopper's VERY_NICE: a track, or a cycleway
+    w.bike_priority = 1.3; // track or cycleway priority
     match infra {
         Some(infra) => {
             w.road_class = RoadClass::Secondary as u8;
@@ -60,7 +60,7 @@ fn a_track_is_priced_as_the_cycleway_it_would_be_drawn_as() {
         },
     );
     assert!(off.weight(0) > 1.5 * Metric::cached(&path, calm).weight(0));
-    let reference = Metric::cached(&road, Params::builtin("gh-calm", None).unwrap());
+    let reference = Metric::cached(&road, Params::builtin("direct", None).unwrap());
     assert_eq!(reference.weight(0), reference.weight(1));
 }
 
@@ -167,7 +167,7 @@ fn a_protected_lane_crosses_a_busy_street_as_a_path_does() {
 fn a_held_track_bonus_goes_to_the_direction_the_track_protects() {
     use sidewinder_core::kinds::{INFRA_TRACK_HELD, TRACK_PRIORITY};
     // As the build stores a secondary with a track one way and paint the
-    // other: GraphHopper's priority for the secondary with its lane.
+    // other: priority for the secondary with its lane.
     let held = {
         let mut n = Network::new(&[point(0.0, 0.0), point(200.0, 0.0)]);
         let w = &mut n.edge(0, 1).way;
@@ -224,7 +224,14 @@ fn walking_up_a_one_way_cycleway_is_dearer_than_the_footway_beside_it() {
     let w = &mut n.edge(0, 1).way;
     w.flags = graph::W_BIKE | graph::W_BIKE_FWD;
     let g = n.build();
-    let m = Metric::cached(&g, Params::builtin("gh-plain", None).unwrap());
+    let m = Metric::cached(
+        &g,
+        Params {
+            rules: "plain".into(),
+            distance_influence: 0.0,
+            ..Params::default()
+        },
+    );
     assert!(m.weight(1) > 1.9 * m.weight(3), "{} against {}", m.weight(1), m.weight(3));
 }
 

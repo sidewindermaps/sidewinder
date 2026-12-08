@@ -192,7 +192,7 @@ pub fn sights_passed(g: &graph::Graph, coords: &[[f64; 2]]) -> Value {
     json!({"count": count, "score": (score * 10.0).round() / 10.0})
 }
 
-/// A route in the shape a client's bench reads from GraphHopper. Alleycat
+/// A route in the bench output shape. Alleycat
 /// uses the API shape so the bench measures its simplified liberty ranges.
 pub fn gh_shape(g: &graph::Graph, m: &cost::Metric, r: &route::Route, crossings: &sidewinder_core::crossings::Index) -> Value {
     // Metres in public alleys, for preferAlleys (#31).

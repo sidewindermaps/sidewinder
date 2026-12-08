@@ -24,7 +24,16 @@ fn batched_tree_matches_scalar_turns_bit_for_bit() {
     g.via_turns = ex.turns.leak();
     g.via_back = ex.back.leak();
     g.via_clones = ex.clones.leak();
-    for model in ["safer", "direct", "explore", "scofflaw", "gh-plain", "walk-direct", "walk-chill"] {
+    for model in [
+        "safer",
+        "direct",
+        "explore",
+        "scofflaw",
+        "bike-blank",
+        "walk-direct",
+        "walk-chill",
+        "walk-blank",
+    ] {
         let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
         let mut batch = Tree::new(&g);
         let mut scalar = Tree::new(&g);

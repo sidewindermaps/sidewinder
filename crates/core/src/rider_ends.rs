@@ -35,7 +35,7 @@ pub const RULES: u64 = 1;
 pub struct RiderWay {
     /// The way, in the graph's numbering (`edge_way`).
     pub way: u32,
-    /// GraphHopper's bike priority with the street open (bikes only).
+    /// Base bike priority with the street open (bikes only).
     pub bike_priority: f32,
     /// `RIDER_BIKE`, `RIDER_FOOT`.
     pub modes: u8,
@@ -44,7 +44,7 @@ pub struct RiderWay {
     pub flags: u8,
     /// `FOOT_FWD`, `FOOT_BWD` with the street open (walkers only).
     pub foot: u8,
-    /// GraphHopper's foot priority code with the street open (walkers only).
+    /// Base foot priority code with the street open (walkers only).
     pub foot_priority: u8,
     /// Alleycat's facts with the street open (bikes only): `W3_PRIVATE`, its
     /// one-way bits and the country's side of the road.

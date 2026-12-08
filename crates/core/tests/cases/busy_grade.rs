@@ -97,17 +97,14 @@ fn grading_defaults_off_for_every_other_model_and_rejects_cost_reductions() {
         "scofflaw",
         "direct",
         "explore",
-        "gh-calm",
-        "gh-direct",
-        "gh-direct-walk",
-        "gh-explore-walk",
-        "gh-foot",
-        "gh-local-walk",
-        "gh-plain",
-        "gh-wander",
+        "bike-blank",
         "walk-direct",
         "walk-explore",
         "walk-chill",
+        "walk-blank",
+        "car",
+        "car-no-highways",
+        "car-fewer-turns",
     ] {
         assert_eq!(Params::builtin(name, None).unwrap().busy_grade, 1.0, "{name}");
     }

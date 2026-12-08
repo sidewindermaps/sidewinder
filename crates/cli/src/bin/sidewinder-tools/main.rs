@@ -34,7 +34,7 @@ enum Cmd {
     /// along it, and its line (`sidewinder_core::lanes`).
     Lanes(lanes::Args),
     /// Score other engines' answers by Sidewinder's ruler: lay each line onto the
-    /// graph and give back GraphHopper's shape with Sidewinder's tags and turns.
+    /// graph and give back the bench shape with Sidewinder's tags and turns.
     #[command(name = "score-lines", alias = "rescore")]
     Rescore(score_lines::Args),
     /// A way's raw tags from an extract (debugging).

@@ -1153,7 +1153,7 @@ mod tests {
             Params {
                 foot,
                 turns,
-                rules: if foot { "gh-foot" } else { "plain" }.into(),
+                rules: if foot { "none" } else { "plain" }.into(),
                 u_turn: 0.0,
                 ..Default::default()
             },

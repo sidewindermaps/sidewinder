@@ -98,7 +98,7 @@ fn protected_paint_is_priced_as_a_separate_cycleway() {
     let actual = Metric::lazy(&road, p.clone()).weight(0);
     let expected = Metric::lazy(&path, p.clone()).weight(0);
     assert!((actual - expected).abs() < 0.001, "protected paint {actual}, separate cycleway {expected}");
-    // A contraflow track (`opposite_track`), which GraphHopper credits only a lane's step.
+    // A contraflow track (`opposite_track`) protects the reverse direction.
     let contraflow = stretch(&[("highway", "secondary"), ("oneway", "yes"), ("cycleway", "opposite_track")]);
     assert_eq!(contraflow.way_of(0).infra_for(true), kinds::INFRA_PROTECTED);
     let actual = Metric::lazy(&contraflow, p).weight(1);

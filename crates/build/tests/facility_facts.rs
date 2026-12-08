@@ -123,7 +123,7 @@ fn riding_uses_facility_walking_and_reverse_keep_road() {
         "direct",
         "explore",
         "scofflaw",
-        "gh-plain",
+        "bike-blank",
         "walk-direct",
         "walk-chill",
         "walk-explore",
@@ -214,7 +214,7 @@ fn encoding_roundtrip_and_missing_section() {
     sidewinder_core::sections::write(&path, graph::MAGIC, &old).unwrap();
     let old = graph::load(&path).unwrap();
     assert!(old.facility_facts.is_empty());
-    let m = Metric::lazy(&old, params("gh-plain", false));
+    let m = Metric::lazy(&old, params("bike-blank", false));
     assert_eq!(m.seconds(0), old.edge_len[0] / (18.0 / 3.6));
     assert!(graph::SEARCH_SECTIONS.contains(&"facility_facts"));
     std::fs::remove_dir_all(dir).unwrap();
@@ -237,7 +237,7 @@ fn smooth_track_beside_cobbles_can_be_faster_and_paint_can_be_protected() {
     );
     assert_eq!(g.way_of(0).infra_for(false), sidewinder_core::kinds::INFRA_PROTECTED);
     assert_eq!(g.facility(0).unwrap().speed, 15.0);
-    let m = Metric::lazy(&g, params("gh-plain", false));
+    let m = Metric::lazy(&g, params("bike-blank", false));
     assert_eq!(m.seconds(0), g.edge_len[0] / (15.0 / 3.6));
     assert_eq!(m.seconds(1), g.edge_len[0] / (5.0 / 3.6));
 }
@@ -305,7 +305,7 @@ fn cargo_reads_width_and_roughness_independently_of_speed() {
         let mut tags = road;
         tags.extend([("cycleway:right", "lane"), own]);
         let mut g = line(&tags, false);
-        let p = params("gh-plain", true);
+        let p = params("bike-blank", true);
         let distance = g.edge_len[0] * p.distance_influence / 1000.0;
         let m = Metric::lazy(&g, p.clone());
         let (weight, seconds) = (m.weight(0), m.seconds(0));

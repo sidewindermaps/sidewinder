@@ -1265,7 +1265,7 @@ fn junction_start_on_crosswalk_meeting_path_does_not_cross_the_street() {
         beside_dm: 0,
         crosses: 1,
     }]));
-    let m = Metric::lazy(&g, Params::builtin("gh-foot", None).unwrap());
+    let m = Metric::lazy(&g, Params::builtin("walk-blank", None).unwrap());
     let crossings = sidewinder_core::crossings::Index::new(&g);
 
     // Start at junction 1 on the crosswalk's end, walk north along the short path.

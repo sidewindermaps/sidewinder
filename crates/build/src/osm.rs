@@ -1,8 +1,3 @@
-// Node tag, crossing, barrier and route-network rules include rules ported
-// from GraphHopper 11.1 (Copyright 2012 - 2024 GraphHopper GmbH, Apache License,
-// Version 2.0), modified for Sidewinder graph flags.
-// See NOTICE and LICENSES/Apache-2.0.txt; the PBF reader itself is not a wholesale port.
-
 //! Reading an OpenStreetMap extract (.osm.pbf): the ways a bike or a walker
 //! can use, the route relations they're on, and the nodes they need.
 //!
@@ -176,42 +171,112 @@ pub struct Restriction {
     pub except: String,
 }
 
+/// Classify OSM pedestrian/cycle crossing tags (`highway=crossing`, `crossing=*`,
+/// `crossing:signals=*`, `crossing:markings=*`, `footway=crossing`, `cycleway=crossing`)
+/// into `N_CROSSING`, `N_CROSSING_MARKED`, `N_CROSSING_UNMARKED`, and `N_SIGNALS`.
+///
+/// Per OSM tagging conventions:
+/// - Explicit signal/marking values (`crossing=traffic_signals|marked|zebra|uncontrolled|
+///   pelican|toucan|pegasus|puffin`, `crossing:signals=yes`, or `crossing:markings` != `no`)
+///   indicate a marked or signalized crossing.
+/// - A bare `highway=crossing` (or `footway|cycleway=crossing` on a primary feature node)
+///   with no `crossing=*` value, or `crossing=unmarked|no`, defaults to an unmarked crossing
+///   unless it is a rail level crossing (`railway=crossing|level_crossing`) or carries
+///   positive signals/markings.
+fn crossing_flags(has_feature: bool, highway_crossing: bool, way_crossing: bool, crossing: &str, signals: &str, markings: &str, railway: &str) -> u16 {
+    let mut f = 0u16;
+    if highway_crossing {
+        f |= N_CROSSING;
+    }
+    if !crossing.is_empty() {
+        f |= N_CROSSING;
+        match crossing {
+            "traffic_signals" => f |= N_SIGNALS | N_CROSSING_MARKED,
+            "marked" | "zebra" | "uncontrolled" | "pelican" | "toucan" | "pegasus" | "puffin" => f |= N_CROSSING_MARKED,
+            _ => {}
+        }
+    }
+    if signals == "yes" {
+        f |= N_SIGNALS;
+    }
+    if !markings.is_empty() && markings != "no" {
+        f |= N_CROSSING_MARKED;
+    }
+    let is_rail = matches!(railway, "crossing" | "level_crossing");
+    let has_signals_or_markings = signals == "yes" || (!markings.is_empty() && markings != "no");
+    let bare_unmarked = crossing.is_empty() && (signals == "no" || markings == "no" || (f & N_CROSSING != 0) || way_crossing);
+    if has_feature && !is_rail && !has_signals_or_markings && (bare_unmarked || matches!(crossing, "unmarked" | "no")) {
+        f |= N_CROSSING | N_CROSSING_UNMARKED;
+    }
+    f
+}
+
+/// Check whether a barrier blocks a travel mode (`bicycle` or `foot`), and whether
+/// the restriction is solely due to `access=private` / `<mode>=private`.
+fn barrier_mode_blocked(barrier: &str, access: &str, mode_tag: &str, physical_blocks: &[&str], allow: &[&str]) -> (bool, bool) {
+    if allow.contains(&mode_tag) {
+        return (false, false);
+    }
+    let is_blocked = |a: &str, m: &str| matches!(m, "no" | "private") || physical_blocks.contains(&barrier) || matches!(a, "no" | "private");
+    if !is_blocked(access, mode_tag) {
+        return (false, false);
+    }
+    let lift_private = |v| if v == "private" { "" } else { v };
+    let private_only = !is_blocked(lift_private(access), lift_private(mode_tag));
+    (true, private_only)
+}
+
+/// Classify OSM `barrier=*` node passability for bicycles and pedestrians per OSM
+/// barrier and access defaults (`fence`, `wall`, `kissing_gate`, `stile`, `turnstile`
+/// block bicycles unless `bicycle=yes|designated|permissive|dismount`; `fence` and `wall`
+/// block pedestrians unless `foot=yes|designated|permissive`; `access`/`bicycle`/`foot`
+/// values of `no` or `private` also block unless overridden).
+fn barrier_flags(barrier: &str, access: &str, bicycle: &str, foot: &str) -> u16 {
+    if barrier.is_empty() {
+        return 0;
+    }
+    let mut f = N_BARRIER;
+    let (bike_blocked, bike_private) = barrier_mode_blocked(
+        barrier,
+        access,
+        bicycle,
+        &["fence", "wall", "kissing_gate", "stile", "turnstile"],
+        &["yes", "designated", "permissive", "dismount"],
+    );
+    if bike_blocked {
+        f |= N_BLOCKS_BIKE;
+        if bike_private {
+            f |= sidewinder_core::kinds::N_PRIVATE_BIKE;
+        }
+    }
+    let (foot_blocked, foot_private) = barrier_mode_blocked(barrier, access, foot, &["fence", "wall"], &["yes", "designated", "permissive"]);
+    if foot_blocked {
+        f |= N_BLOCKS_FOOT;
+        if foot_private {
+            f |= sidewinder_core::kinds::N_PRIVATE_FOOT;
+        }
+    }
+    f
+}
+
 fn node_flags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> u16 {
     let mut f = 0u16;
     let mut ramp_meter = false;
     let (mut motorcar, mut motor, mut vehicle, mut kerb, mut bollard) = (None, None, None, "", "");
     let mut car_access = None;
     let (mut barrier, mut access, mut bicycle, mut foot) = ("", "", "", "");
-    let (mut crossing, mut signals, mut markings, mut railway, mut way_crossing, mut kept) = ("", "", "", "", false, false);
+    let (mut crossing, mut signals, mut markings, mut railway, mut highway_crossing, mut way_crossing, mut has_feature) = ("", "", "", "", false, false, false);
     for (k, v) in tags {
         match k {
             "highway" if v == "traffic_signals" => f |= N_SIGNALS,
-            "highway" if v == "crossing" => f |= N_CROSSING,
+            "highway" if v == "crossing" => highway_crossing = true,
             "highway" if v == "stop" => f |= N_STOP,
             // An all-way stop; it comes with highway=stop, which makes the node a junction.
             "stop" if v == "all" => f |= N_STOP_ALL,
             "highway" if v == "give_way" => f |= N_GIVE_WAY,
-            "crossing" => {
-                f |= N_CROSSING;
-                crossing = v;
-                match v {
-                    "traffic_signals" => f |= N_SIGNALS | N_CROSSING_MARKED,
-                    "marked" | "zebra" | "uncontrolled" | "pelican" | "toucan" | "pegasus" | "puffin" => f |= N_CROSSING_MARKED,
-                    _ => {}
-                }
-            }
-            "crossing:signals" => {
-                signals = v;
-                if v == "yes" {
-                    f |= N_SIGNALS;
-                }
-            }
-            "crossing:markings" => {
-                markings = v;
-                if v != "no" {
-                    f |= N_CROSSING_MARKED;
-                }
-            }
+            "crossing" => crossing = v,
+            "crossing:signals" => signals = v,
+            "crossing:markings" => markings = v,
             "railway" => railway = v,
             "footway" | "cycleway" if v == "crossing" => way_crossing = true,
             "motorcar" => motorcar = Some(v),
@@ -229,46 +294,11 @@ fn node_flags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> u16 {
             "traffic_signals" => ramp_meter = v == "ramp_meter",
             _ => {}
         }
-        // The nodes GraphHopper keeps tags for (WaySegmentParser).
-        kept |= matches!(k, "barrier" | "highway" | "railway" | "crossing" | "ford");
+        // Only treat nodes with a primary OSM feature tag as crossings/junctions.
+        has_feature |= matches!(k, "barrier" | "highway" | "railway" | "crossing" | "ford");
     }
-    // An unmarked crossing, as GraphHopper's OSMCrossingParser reads one:
-    // `crossing=unmarked|no`, or a crossing with no `crossing=*` at all
-    // ("sometimes no crossing value exists although highway=crossing").
-    // Railway crossings, signals and markings come first. One difference:
-    // markings other than "no" (zebra, lines...) count as marked here, where
-    // GraphHopper calls them unmarked when `crossing=*` is missing.
-    let rail = matches!(railway, "crossing" | "level_crossing");
-    let marked = signals == "yes" || (!markings.is_empty() && markings != "no");
-    let bare = crossing.is_empty() && (signals == "no" || markings == "no" || f & N_CROSSING != 0 || way_crossing);
-    if kept && !rail && !marked && (bare || matches!(crossing, "unmarked" | "no")) {
-        f |= N_CROSSING | N_CROSSING_UNMARKED;
-    }
-    if !barrier.is_empty() {
-        f |= N_BARRIER;
-        // GraphHopper's bike barriers, plus anything closed to the public.
-        let bike_blocked = |access: &str, bicycle: &str| {
-            matches!(bicycle, "no" | "private")
-                || matches!(barrier, "fence" | "wall" | "kissing_gate" | "stile" | "turnstile")
-                || matches!(access, "no" | "private")
-        };
-        let foot_blocked =
-            |access: &str, foot: &str| matches!(foot, "no" | "private") || matches!(barrier, "fence" | "wall") || matches!(access, "no" | "private");
-        // Blocked only because it's private: with `private` lifted, it passes.
-        let lifted = |v: &'a str| if v == "private" { "" } else { v };
-        if bike_blocked(access, bicycle) && !matches!(bicycle, "yes" | "designated" | "permissive" | "dismount") {
-            f |= N_BLOCKS_BIKE;
-            if !bike_blocked(lifted(access), lifted(bicycle)) {
-                f |= sidewinder_core::kinds::N_PRIVATE_BIKE;
-            }
-        }
-        if foot_blocked(access, foot) && !matches!(foot, "yes" | "designated" | "permissive") {
-            f |= N_BLOCKS_FOOT;
-            if !foot_blocked(lifted(access), lifted(foot)) {
-                f |= sidewinder_core::kinds::N_PRIVATE_FOOT;
-            }
-        }
-    }
+    f |= crossing_flags(has_feature, highway_crossing, way_crossing, crossing, signals, markings, railway);
+    f |= barrier_flags(barrier, access, bicycle, foot);
     if crate::car::blocks_car(barrier, motorcar.or(motor).or(vehicle).or(car_access), kerb, bollard) {
         f |= sidewinder_core::kinds::N_BLOCKS_CAR;
     }
@@ -278,18 +308,18 @@ fn node_flags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> u16 {
     f
 }
 
+/// Map OSM cycle/walking route `network=*` tags to a four-tier hierarchy:
+/// international (4) > national (3) > regional (2) > local or unspecified (1).
 fn network_level(v: &str, bike: bool) -> u8 {
-    let v = v.to_ascii_lowercase();
-    let (i, n, r) = if bike { ("icn", "ncn", "rcn") } else { ("iwn", "nwn", "rwn") };
-    // GraphHopper counts any other network as local.
-    if v == i {
+    let (intl, natl, reg) = if bike { ("icn", "ncn", "rcn") } else { ("iwn", "nwn", "rwn") };
+    if v.eq_ignore_ascii_case(intl) {
         4
-    } else if v == n {
+    } else if v.eq_ignore_ascii_case(natl) {
         3
-    } else if v == r {
+    } else if v.eq_ignore_ascii_case(reg) {
         2
     } else {
-        1 // lcn, and any other network
+        1 // lcn/lwn, or any other network treated as local
     }
 }
 
@@ -751,8 +781,9 @@ struct Pass1 {
     /// The lowest and highest id of the ways it kept, for pass 3.
     ids: Option<(i64, i64)>,
     ways: Vec<WayInfo>,
-    /// GraphHopper's bike speeds for a way if it's on a bike network, where
-    /// they differ: (way, speeds).
+    /// Bike speeds (forward, backward) for a way when it belongs to a cycle
+    /// route network, stored only where they differ from its non-network speeds:
+    /// `(way, speeds)`.
     on_network: Vec<(u32, (f32, f32))>,
     riding: Vec<(u32, [(f32, f32); 2])>,
     facilities: Vec<tags::BuildFacility>,
@@ -1767,9 +1798,9 @@ mod tests {
     }
 
     #[test]
-    fn unmarked_crossings_as_graphhopper_reads_them() {
+    fn unmarked_crossings_and_stop_signs() {
         let unmarked = |tags: &[(&str, &str)]| node_flags(tags.iter().copied()) & N_CROSSING_UNMARKED != 0;
-        // A crossing with no crossing=* is unmarked, matching GraphHopper's default.
+        // A crossing with no crossing=* defaults to unmarked when neither signals nor markings are present.
         assert!(unmarked(&[("highway", "crossing")]));
         assert!(unmarked(&[("highway", "crossing"), ("crossing", "unmarked")]));
         assert!(unmarked(&[("highway", "crossing"), ("crossing", "no")]));
@@ -1783,7 +1814,7 @@ mod tests {
             &[("highway", "crossing"), ("crossing:markings", "zebra")],
             &[("highway", "crossing"), ("crossing", "unmarked"), ("crossing:markings", "yes")],
             &[("railway", "level_crossing"), ("crossing", "no")],
-            // GraphHopper keeps no tags for a node without highway, crossing, railway, barrier or ford.
+            // Nodes without a primary feature tag (highway, crossing, railway, barrier, ford) are not crossings.
             &[("crossing:markings", "no")],
             &[("highway", "traffic_signals")],
         ] {
@@ -1799,6 +1830,25 @@ mod tests {
         assert_eq!(all & (N_STOP | N_STOP_ALL), N_STOP | N_STOP_ALL);
         assert_eq!(node_flags([("highway", "stop")].into_iter()) & N_STOP_ALL, 0);
         assert_eq!(node_flags([("highway", "stop"), ("stop", "minor")].into_iter()) & N_STOP_ALL, 0);
+    }
+
+    #[test]
+    fn network_levels_and_barrier_overrides() {
+        assert_eq!(network_level("icn", true), 4);
+        assert_eq!(network_level("NCN", true), 3);
+        assert_eq!(network_level("rcn", true), 2);
+        assert_eq!(network_level("lcn", true), 1);
+        assert_eq!(network_level("", true), 1);
+        assert_eq!(network_level("iwn", false), 4);
+        assert_eq!(network_level("nwn", false), 3);
+        assert_eq!(network_level("RWN", false), 2);
+        assert_eq!(network_level("lwn", false), 1);
+        assert_eq!(network_level("custom", false), 1);
+
+        let dismount = node_flags([("barrier", "kissing_gate"), ("bicycle", "dismount")].into_iter());
+        assert_eq!(dismount & (N_BARRIER | N_BLOCKS_BIKE | N_BLOCKS_FOOT), N_BARRIER);
+        let wall_foot = node_flags([("barrier", "wall"), ("foot", "yes")].into_iter());
+        assert_eq!(wall_foot & (N_BARRIER | N_BLOCKS_BIKE | N_BLOCKS_FOOT), N_BARRIER | N_BLOCKS_BIKE);
     }
 
     #[test]

@@ -67,7 +67,7 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 
 **Custom profiles.** Clients can start from `blank` (minimal mode physics) or any built-in profile and adjust up to 18 bike or 16 walk `preferences` (`0.2` to `5.0`, quantized to 33 logarithmic steps; higher always means more of that feature). One-shot `modifiers` (`newRider`, `cargo`, `stepFree`), `sides`, and `avoid` heads-ups layer cleanly on top without mutating saved profiles.
 
-**Stretch & turn costs.** Base stretch cost follows GraphHopper's `seconds / priority + distance * distance_influence / 1000` form (with modified ports of GraphHopper 11.1 bike/foot/car classifiers and OSRM's car turn model underneath; see [NOTICE](../NOTICE)), extended with:
+**Stretch & turn costs.** Base stretch cost is `seconds / priority + distance * distance_influence / 1000` (see [NOTICE](../NOTICE) for upstream attributions), extended with:
 - directional turn penalties (left turns across busy traffic cost most),
 - crossing penalties for busy and moderate streets (cheaper at traffic signals),
 - graded busy-street riding/walking penalties,
@@ -92,7 +92,7 @@ To keep continental searches fast without losing exact turns, restrictions, walk
 - **Snapping:** endpoints snap to the nearest eligible stretch within 500 m, excluding motorways/trunks/tunnels (for bikes/walks) and disconnected islands under 200 stretches.
 - **Multi-region selection:** with multiple `--graph` maps loaded, each leg picks a map whose coverage holds both ends (preferring the map whose `--area` owns the leg's start). Consecutive legs on different maps join seamlessly if snaps stay within 50 m.
 - **Pass-by points & `passPlaces`:** pass-by waypoints extend the search state by `(direction, passed_count)` so routes brush past waypoints without forced stops or U-turns. `passPlaces` queries a `PlaceSource` (such as `--place-list` GeoJSON from `sidewinder extract-places`), prices top candidates within a detour budget, and routes past the highest-value subset.
-- **Turn instructions & cues:** turn steps follow GraphHopper's maneuver rules, naming unnamed sidewalks/crosswalks from their parent street and collapsing divided-road crossings into single steps. Optional `cues` add opening counts (`ordinal`, e.g., *"Take the 2nd left"*) from junction geometry and corner places (`landmark`, e.g., *"Turn left at ..."*) from the active `PlaceSource`.
+- **Turn instructions & cues:** turn steps assemble maneuvers along named and unnamed streets, naming unnamed sidewalks/crosswalks from their parent street and collapsing divided-road crossings into single steps. Optional `cues` add opening counts (`ordinal`, e.g., *"Take the 2nd left"*) from junction geometry and corner places (`landmark`, e.g., *"Turn left at ..."*) from the active `PlaceSource`.
 
 ## Public Transit & Bike Share
 

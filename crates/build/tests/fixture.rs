@@ -44,25 +44,8 @@ fn builds_the_neighbourhood() {
 
 /// Hash geometry-dependent weights and turns in a fixed order.
 fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
-    // Every name accepted by Params::builtin, in a fixed order. Include the
-    // GraphHopper models too: they can also have landmark tables.
-    const BUILTINS: [&str; 15] = [
-        "scofflaw",
-        "safer",
-        "direct",
-        "explore",
-        "gh-calm",
-        "gh-direct",
-        "gh-direct-walk",
-        "gh-explore-walk",
-        "gh-foot",
-        "gh-local-walk",
-        "gh-plain",
-        "gh-wander",
-        "walk-direct",
-        "walk-explore",
-        "walk-chill",
-    ];
+    // Built-in profiles, in a fixed order.
+    const BUILTINS: [&str; 7] = ["scofflaw", "safer", "direct", "explore", "walk-direct", "walk-explore", "walk-chill"];
     // FNV-1a 64, explicit little-endian integers, no platform/default hasher.
     // Round finite weights to 1e-3 cost units; reserve MAX for inaccessible.
     let mut hash = 0xcbf29ce484222325u64;
@@ -111,10 +94,12 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// every other model's JSON, so no stored key or weights version moves.
 /// Re-recorded for 1.5.0 (#217): Explore by bike's turns cost 6 s, not
 /// nothing, and its busy riding counts 0.8 (it was 0x5113_e070_86c8_11b5).
+/// Re-recorded after dropping the gh-* built-in models from `BUILTINS`
+/// (it was 0xb2f8_34e0_492b_4ec3).
 #[test]
 fn weights_match_the_recorded_version() {
     use sidewinder_core::cost::WEIGHTS_VERSION;
-    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0xb2f8_34e0_492b_4ec3));
+    assert_eq!((WEIGHTS_VERSION, weight_fingerprint(fixture())), (11, 0xba3c_80ad_ca96_7ba1));
 }
 
 /// On foot, a sidewalk mapped beside a quiet street is walked rather than

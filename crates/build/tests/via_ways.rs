@@ -49,7 +49,7 @@ fn ways(g: &Graph, des: &[u32]) -> Vec<i64> {
 #[test]
 fn bike_avoids_the_whole_banned_sequence_but_walk_does_not() {
     let g = build("no_straight_on", "");
-    for (model, banned) in [("gh-plain", true), ("safer", true), ("scofflaw", true), ("walk-direct", false)] {
+    for (model, banned) in [("bike-blank", true), ("safer", true), ("scofflaw", true), ("walk-direct", false)] {
         let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
         let r = Search::new(&g).route(&g, &m, &snap(&g, 10, 0.5), &snap(&g, 30, 0.5)).unwrap();
         assert_eq!(ways(&g, &r.des).windows(4).any(|p| p == [10, 20, 21, 30]), !banned);
@@ -64,12 +64,12 @@ fn only_restriction_prevents_leaving_early_and_except_bicycle_keeps_the_direct_r
     for kind in ["only_straight_on", "no_straight_on"] {
         let g = build(kind, "bus; bicycle");
         assert!(!g.has_via_bans());
-        let m = Metric::cached(&g, Params::builtin("gh-plain", None).unwrap());
+        let m = Metric::cached(&g, Params::builtin("bike-blank", None).unwrap());
         let r = Search::new(&g).route(&g, &m, &snap(&g, 10, 0.5), &snap(&g, 30, 0.5)).unwrap();
         assert_eq!(ways(&g, &r.des), [10, 20, 21, 30]);
     }
     let g = build("only_straight_on", "");
-    let m = Metric::cached(&g, Params::builtin("gh-plain", None).unwrap());
+    let m = Metric::cached(&g, Params::builtin("bike-blank", None).unwrap());
     let r = Search::new(&g).route(&g, &m, &snap(&g, 10, 0.5), &snap(&g, 40, 0.5)).unwrap();
     let w = ways(&g, &r.des);
     let entered = w.windows(2).position(|p| p == [10, 20]).unwrap();
@@ -80,7 +80,7 @@ fn only_restriction_prevents_leaving_early_and_except_bicycle_keeps_the_direct_r
 fn detour_trees_agree_with_routes_in_both_directions_including_partial_via_edges() {
     for kind in ["no_straight_on", "only_straight_on"] {
         let g = build(kind, "");
-        for model in ["gh-plain", "walk-direct"] {
+        for model in ["bike-blank", "walk-direct"] {
             let m = Metric::cached(&g, Params::builtin(model, None).unwrap());
             let mut search = Search::new(&g);
             for source in [10, 20, 21, 30, 40, 50, 60] {

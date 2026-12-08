@@ -189,12 +189,11 @@ pub const INFRA_NAMES: [&str; 5] = ["", "sharrow", "paint", "protected", "path"]
 /// against it in bits 3-5. Graphs built before 2026-10-14 have one kind
 /// for both ways and no marker.
 pub const INFRA_BY_DIRECTION: u8 = 0x80;
-/// In `WayInfo::infra`: the way's GraphHopper priority leaves out a track
-/// that serves only one direction of travel (GraphHopper credits any track
-/// to the whole way), and the direction it protects gets the track's
-/// priority back as it's searched (#45). Older graphs don't set it.
+/// In `WayInfo::infra`: the way's base bike priority leaves out a track
+/// that serves only one direction of travel, and the direction it protects
+/// gets the track's priority back as it's searched (#45). Older graphs don't set it.
 pub const INFRA_TRACK_HELD: u8 = 0x40;
-/// GraphHopper's priority for a way with a track (VERY_NICE).
+/// Base bike priority for a way with a cycle track.
 pub const TRACK_PRIORITY: f32 = 1.3;
 
 /// Rough surfaces worth noting to a rider.

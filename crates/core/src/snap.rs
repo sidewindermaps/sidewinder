@@ -1,7 +1,7 @@
 //! Snapping a point to the network: the nearest stretch the rider can use,
 //! never a motorway, a trunk road or a tunnel (a client's snap_preventions),
 //! and never an island of under 200 usable stretches, where no route could
-//! start or end (GraphHopper's min_network_size). Islands are worked out
+//! start or end (`MIN_NETWORK_EDGES`). Islands are worked out
 //! for bikes and for walkers separately: a footpath network can be cut off
 //! for one and not the other.
 //!
@@ -99,7 +99,7 @@ pub fn build_index(g: &Graph) -> Vec<u32> {
 
 /// Stretches on islands of under MIN_NETWORK_EDGES, among those `can` lets someone use.
 /// A junction with a barrier closed to them (`blocks`, such as a private gate)
-/// joins nothing, as the search can't pass it (GraphHopper splits such nodes).
+/// joins nothing, as the search can't pass it (barriers split connectivity).
 fn islands(g: &Graph, can: fn(&Graph, u32) -> bool, blocks: u16) -> Vec<u32> {
     let n = g.n_nodes();
     let mut parent: Vec<u32> = (0..n as u32).collect();

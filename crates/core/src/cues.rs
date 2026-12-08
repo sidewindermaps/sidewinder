@@ -209,7 +209,7 @@ pub struct Ordinal {
     pub after: Option<u32>,
 }
 
-/// GraphHopper's orientation: radians, east 0, counterclockwise positive.
+/// Heading orientation: radians, east 0, counterclockwise positive.
 fn orientation(a: [f64; 2], b: [f64; 2]) -> f64 {
     let shrink = ((a[1] + b[1]) / 2.0).to_radians().cos();
     (b[1] - a[1]).atan2(shrink * longitude_delta(a[0], b[0]))

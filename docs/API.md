@@ -509,7 +509,7 @@ route in place, without proving that it meets the detour cap.
 | Field | Means |
 |---|---|
 | `distance`, `duration`, `ascent`, `descent` | The whole trip, rounded: metres, seconds, metres. |
-| `geometry` | A GeoJSON LineString; its `coordinates` are `[lng, lat, elevation]`. Five decimals (about a metre), elevation in whole metres. Where the elevation tiles have a hole, a point takes its height from the nearest points on the line that have one; it is 0 only on a map built without elevation, or a line with none anywhere. The line is simplified as GraphHopper simplifies its own (Douglas-Peucker, 1 m), and every index in the answer counts points on it. |
+| `geometry` | A GeoJSON LineString; its `coordinates` are `[lng, lat, elevation]`. Five decimals (about a metre), elevation in whole metres. Where the elevation tiles have a hole, a point takes its height from the nearest points on the line that have one; it is 0 only on a map built without elevation, or a line with none anywhere. The line is simplified with Ramer–Douglas–Peucker (1 m tolerance), and every index in the answer counts points on it. |
 | `steps` | The turn-by-turn instructions. `distance` is metres to one decimal and `duration` is seconds. `street` is the street's name and `text` the English instruction. `from` and `to` are indexes into `geometry.coordinates`. `roadClass` and `traffic` (quiet, moderate or busy) are whatever covers most of the step. `maneuver` names the turn ([Maneuvers](#maneuvers), below). An unnamed sidewalk or sidepath takes the name of the street it runs beside, and a crosswalk gets `crosses`: the street it crosses. Sidewinder works these out when it builds the map, so no street tiles are needed per request. |
 | `classes` | `[from, to, roadClass, traffic]`, plus a fifth item where the surface is rough (cobblestone, gravel, dirt, grass and the like). They run on from each other, from the first point to the last. |
 | `infra` | `[from, to, kind, name]` where the route is on bike infrastructure. `kind` is `path`, `protected`, `paint` or `sharrow`, by Sidewinder's rules for bike infrastructure ([TAGS.md](TAGS.md)). `protected` is a cycle track, or a lane behind something physical (`cycleway:*:separation`). |
@@ -554,7 +554,7 @@ A ramp meter (`traffic_signals=ramp_meter`) is not a light for riders. Without t
 
 Where traffic drives on the left (the UK, Japan, India, Australia and about 70 other countries and territories), routes keep their side of the road: a painted lane on the left of a two-way street carries traffic along it, and the right turn is the one across traffic. Steps, signs and roundabout exits read the same either side: they come from the route's geometry. Maps built before 2026-10-15 read every country as driving on the right.
 
-Maps also apply national access rules where a way's own tags don't say: in England and Wales, a public footpath is closed to bikes (pushing too) and bridleways and restricted byways may be ridden; in Japan, a cycleway is for bikes only; in Austria, Belgium, Croatia, Denmark, France, Hungary, Slovakia and Switzerland, a trunk road is an expressway, closed to bikes and walkers. Everywhere else, and in the US, access follows GraphHopper's rules ([TAGS.md](TAGS.md)).
+Maps also apply national access rules where a way's own tags don't say: in England and Wales, a public footpath is closed to bikes (pushing too) and bridleways and restricted byways may be ridden; in Japan, a cycleway is for bikes only; in Austria, Belgium, Croatia, Denmark, France, Hungary, Slovakia and Switzerland, a trunk road is an expressway, closed to bikes and walkers. Everywhere else, and in the US, access follows standard OSM access rules ([TAGS.md](TAGS.md)).
 
 Ferry boarding says "Take the ferry <name>" (or "Take the ferry" when unnamed), maneuver `ferry`; landing says "Leave the ferry", with the next street when named, and `continue`. A continuous crossing is one step even when its mapped line bends or spans several ways; its distance, time and coordinate interval cover the crossing, and its `roadClass` (in the step and in `classes`) is `ferry`.
 
@@ -839,9 +839,9 @@ A step's `maneuver`, one name for each kind of step:
 | `uTurn` | A U-turn: turning back along the same street, at a stop on a dead end for example |
 | `uTurnLeft`, `uTurnRight` | A U-turn made as two turns within 35 m onto the same street, to the left or the right |
 
-A client that wants GraphHopper's sign numbers maps them one for one: `continue` 0, `slightLeft` -1, `left` -2, `sharpLeft` -3, `slightRight` 1, `right` 2, `sharpRight` 3, `keepLeft` -7, `keepRight` 7, `arrive` 4, `waypoint` 5, `roundabout` 6, `uTurn` -98, `uTurnLeft` -8, `uTurnRight` 8, `ferry` 9.
+Maneuvers map one for one to numeric sign codes: `continue` 0, `slightLeft` -1, `left` -2, `sharpLeft` -3, `slightRight` 1, `right` 2, `sharpRight` 3, `keepLeft` -7, `keepRight` 7, `arrive` 4, `waypoint` 5, `roundabout` 6, `uTurn` -98, `uTurnLeft` -8, `uTurnRight` 8, `ferry` 9.
 
-**Road classes** are GraphHopper's names: motorway, trunk, primary, secondary, tertiary, residential, unclassified, service, road, track, bridleway, steps, cycleway, path, living_street, footway, pedestrian, platform, corridor and other. A link (`primary_link`) counts as its road.
+**Road classes** are: motorway, trunk, primary, secondary, tertiary, residential, unclassified, service, road, track, bridleway, steps, cycleway, path, living_street, footway, pedestrian, platform, corridor and other. A link (`primary_link`) counts as its road.
 
 Chill and Explore walks keep further from busy streets. Explore favours parks
 and curbs long detours for vibrant blocks. Both retain the fixed cost for an unlit busy crossing;
@@ -865,7 +865,7 @@ These are map-build decisions, not live closures: a closure starting or ending
 after the build takes effect on the next rebuild. The graph metadata records
 `access_date`; `osmAsOf` remains the source data's age. Existing maps need a
 rebuild. `highway=construction` and `highway=proposed` stay out; a separate
-`construction=*` on an ordinary road does not itself close it, as in GraphHopper.
+`construction=*` on an ordinary road does not itself close it.
 
 **Notes on the answer:**
 

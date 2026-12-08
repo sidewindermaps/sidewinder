@@ -48,9 +48,8 @@ pub struct Snap {
     pub original: Option<[f64; 2]>,
 }
 
-/// How many directions one search may settle before giving up (GraphHopper's
-/// max_visited_nodes is 1M). Missouri's longest 90-mile trips settle 1.7M,
-/// Los Angeles to Oceanside (75 miles crow-fly) 5.8M.
+/// How many directions one search may settle before giving up. Missouri's
+/// longest 90-mile trips settle 1.7M, Los Angeles to Oceanside (75 miles crow-fly) 5.8M.
 pub const MAX_SETTLED: usize = 8_000_000;
 
 /// Roundoff allowance on the whole lower bound, before weighted A* inflates

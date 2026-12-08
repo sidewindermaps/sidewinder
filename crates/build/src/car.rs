@@ -1,11 +1,9 @@
-// Car access, highway default speeds, rough-surface caps and barriers include
-// rules ported from:
-// - GraphHopper 11.1 (https://github.com/graphhopper/graphhopper/tree/11.1),
-//   Copyright 2012 - 2024 GraphHopper GmbH, Apache License, Version 2.0.
+// Restricted access (`ENDS`), living_street/service speeds and barrier
+// passability include rules ported from:
 // - Project OSRM `profiles/car.lua` (https://github.com/Project-OSRM/osrm-backend),
 //   Copyright (c) 2017, Project OSRM contributors, BSD 2-Clause License.
 // Modified for Sidewinder: Rust graph/types, ends-only access handling and local fixes.
-// See NOTICE, LICENSES/Apache-2.0.txt and LICENSES/BSD-2-Clause.txt; this is not an unchanged upstream file.
+// See NOTICE and LICENSES/BSD-2-Clause.txt; this is not an unchanged upstream file.
 
 //! Car access, speeds, barriers and stored driving facts.
 use crate::tags::{self, Tags};
@@ -61,15 +59,20 @@ fn verdict(v: &str) -> Access {
 /// Whether a car may use the way, and how.
 pub fn access(w: &(impl Tags + ?Sized)) -> Access {
     let Some(hw) = w.tag("highway") else {
-        // GraphHopper's car ferries: open when the motor tags say so, or
-        // when nothing says only bikes or walkers.
+        // Ferries (`route=ferry`): follow OSM motorcar > motor_vehicle > vehicle > access
+        // hierarchy. When no motor/vehicle tag is set, a ferry tagged only for foot or
+        // bicycle traffic is treated as non-motorized unless a motor tag allows cars.
         if tags::is_ferry(w) {
-            let motor = value(w, &["motorcar", "motor_vehicle"]);
-            let open = match motor {
-                Some(v) => verdict(v) == Access::Yes,
-                None => w.tag("foot").is_none() && w.tag("bicycle").is_none() && value(w, &["vehicle", "access"]).is_none_or(|v| verdict(v) == Access::Yes),
-            };
-            return if open { Access::Yes } else { Access::No };
+            if let Some(v) = value(w, &["motorcar", "motor_vehicle", "vehicle"]) {
+                return if verdict(v) == Access::Yes { Access::Yes } else { Access::No };
+            }
+            if value(w, &["access"]).is_some_and(|v| verdict(v) != Access::Yes) {
+                return Access::No;
+            }
+            let non_motorized = ["foot", "bicycle"]
+                .into_iter()
+                .any(|k| value(w, &[k]).is_some_and(|v| verdict(v) == Access::Yes));
+            return if non_motorized { Access::No } else { Access::Yes };
         }
         return Access::No;
     };
@@ -146,20 +149,22 @@ pub fn directions(w: &(impl Tags + ?Sized)) -> (bool, bool) {
     (fwd, bwd)
 }
 
-/// GraphHopper's default speeds by highway (km/h), with OSRM's living street.
+/// Default free-flow speeds by OSM `highway=*` class (km/h), with OSRM's
+/// living_street and service-aisle speeds.
 fn class_speed(w: &(impl Tags + ?Sized)) -> f32 {
     match w.tag("highway").unwrap_or("") {
-        "motorway" => 100.0,
-        "motorway_link" => 70.0,
-        "trunk" => 70.0,
-        "trunk_link" => 65.0,
-        "primary" => 65.0,
-        "primary_link" => 60.0,
-        "secondary" => 60.0,
-        "secondary_link" => 50.0,
-        "tertiary" => 50.0,
-        "tertiary_link" => 40.0,
-        "unclassified" | "residential" => 30.0,
+        "motorway" => 110.0,
+        "motorway_link" => 65.0,
+        "trunk" => 85.0,
+        "trunk_link" => 55.0,
+        "primary" => 70.0,
+        "primary_link" => 50.0,
+        "secondary" => 55.0,
+        "secondary_link" => 45.0,
+        "tertiary" => 45.0,
+        "tertiary_link" => 35.0,
+        "unclassified" => 35.0,
+        "residential" => 30.0,
         "living_street" => 10.0,
         "service" => match w.tag("service") {
             // OSRM halves these (service_penalties); here, as a speed.
@@ -171,19 +176,19 @@ fn class_speed(w: &(impl Tags + ?Sized)) -> f32 {
             Some("grade2") => 15.0,
             _ => 10.0,
         },
-        "pedestrian" | "busway" => 10.0,
-        _ => 20.0,
+        "pedestrian" => 10.0,
+        _ => 25.0,
     }
 }
 
-/// GraphHopper's caps on rough surfaces (BAD_SURFACES).
+/// Free-flow speed caps on unpaved or rough OSM `surface=*` tags (km/h).
 fn surface_cap(w: &(impl Tags + ?Sized)) -> Option<f32> {
     Some(match w.tag("surface")? {
-        "paving_stones" => 60.0,
-        "compacted" | "fine_gravel" => 50.0,
-        "gravel" => 40.0,
-        "unpaved" | "cobblestone" | "dirt" | "ground" | "wood" => 30.0,
-        "sand" | "grass" => 20.0,
+        "paving_stones" | "sett" => 50.0,
+        "compacted" | "fine_gravel" => 45.0,
+        "gravel" | "pebblestone" => 40.0,
+        "unpaved" | "cobblestone" | "unhewn_cobblestone" | "dirt" | "earth" | "ground" | "wood" => 30.0,
+        "sand" | "grass" | "mud" => 20.0,
         _ => return None,
     })
 }
@@ -308,6 +313,13 @@ mod tests {
         ] {
             assert!(!car_way(tags.as_slice()));
         }
+        assert_eq!(access(&[("route", "ferry")][..]), Access::Yes);
+        assert_eq!(access(&[("route", "ferry"), ("foot", "no")][..]), Access::Yes);
+        assert_eq!(access(&[("route", "ferry"), ("foot", "yes")][..]), Access::No);
+        assert_eq!(access(&[("route", "ferry"), ("bicycle", "designated")][..]), Access::No);
+        assert_eq!(access(&[("route", "ferry"), ("foot", "yes"), ("motorcar", "yes")][..]), Access::Yes);
+        assert_eq!(access(&[("route", "ferry"), ("motor_vehicle", "no")][..]), Access::No);
+        assert_eq!(access(&[("route", "ferry"), ("access", "private")][..]), Access::No);
     }
 }
 

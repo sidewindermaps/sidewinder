@@ -228,7 +228,7 @@ pub fn told_ends(r: &Route) -> Option<(&Piece, &Piece)> {
     Some((told.first()?, told.last()?))
 }
 
-/// GraphHopper-style details: [from, to, value] over coordinate indices,
+/// Span details: `[from, to, value]` over coordinate indices,
 /// merged where the value doesn't change.
 pub fn details<T: PartialEq + Clone>(r: &Route, value: impl Fn(&Piece) -> T) -> Vec<(usize, usize, T)> {
     let mut out: Vec<(usize, usize, T)> = Vec::new();

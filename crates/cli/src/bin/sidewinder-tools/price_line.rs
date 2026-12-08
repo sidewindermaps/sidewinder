@@ -15,7 +15,7 @@ pub struct Args {
     model: String,
     #[arg(long)]
     params: Option<String>,
-    /// A JSON list of [lon, lat], e.g. a GraphHopper answer's coords.
+    /// A JSON list of [lon, lat] coordinates.
     #[arg(long)]
     line: PathBuf,
 }

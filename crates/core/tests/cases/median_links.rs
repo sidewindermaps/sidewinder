@@ -145,7 +145,7 @@ fn a_u_turn_via_the_median_pays_on_entry_only() {
 #[test]
 fn walking_disabled_turns_and_disabled_crossings_stay_the_same() {
     let g = junction(30.0, false, false, None).build();
-    for name in ["walk-chill", "walk-direct", "walk-explore", "direct", "scofflaw", "gh-calm"] {
+    for name in ["walk-chill", "walk-direct", "walk-explore", "direct", "scofflaw"] {
         let p = Params::builtin(name, None).unwrap();
         let m = Metric::lazy(&g, p.clone());
         assert_eq!(m.turn(0, 2), if p.foot { p.cross_busy } else { 0.0 });

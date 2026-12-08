@@ -69,10 +69,8 @@ pub const PARAM_ALIASES: [(&str, &str); 3] = [
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Params {
-    /// Street preferences on top of GraphHopper's bike profile: "gh-calm"
-    /// (reference Calm as written for GraphHopper), "safer" (Sidewinder's Safer rules:
-    /// the same, with missing tags read as unknown), "gh-direct" and "gh-fun"
-    /// (Direct and Explore models), or "plain" (the profile alone).
+    /// Street preferences on top of the bike profile: "safer", "gh-direct",
+    /// "gh-fun", or "plain" / "none".
     pub rules: String,
     /// Car styles (#95): preference costs on top of the fastest drive, never
     /// below it, so the fastest's landmarks still bound them. None of them
@@ -115,9 +113,9 @@ pub struct Params {
     /// How hard the hills rules pull: each of their factors raised to this
     /// power (1 uses the base hill weights as written).
     pub hills_strength: f32,
-    /// On foot rather than by bike: GraphHopper's foot profile, with `rules`
-    /// one of the walking models ("direct-walk", "local-walk",
-    /// "explore-walk") or "gh-foot" for the profile alone.
+    /// On foot rather than by bike, with `rules` one of the walking models
+    /// ("direct-walk", "local-walk", "explore-walk") or "none" / "plain"
+    /// for the base profile alone.
     pub foot: bool,
     /// Opt-in side-of-street walking. Bikes always use direction-only states.
     pub sides: bool,
@@ -275,7 +273,7 @@ fn f32_or_never<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error>
 impl Default for Params {
     fn default() -> Self {
         Params {
-            rules: "gh-calm".into(),
+            rules: "none".into(),
             car_motorway_extra: 0.0,
             car_trunk_extra: 0.0,
             car_turn_extra: 0.0,
@@ -434,12 +432,6 @@ impl Params {
     /// walk-local walk-chill and car-no-motorways car-no-highways.
     pub fn builtin(name: &str, overrides: Option<&str>) -> anyhow::Result<Params> {
         let base = match canonical_model(name) {
-            "gh-calm" => Params::default(),
-            "gh-plain" => Params {
-                rules: "plain".into(),
-                distance_influence: 0.0,
-                ..Params::default()
-            },
             // Safer bike profile: balances calm streets, protected bike lanes,
             // and busy-crossing / busy-junction avoidance.
             "safer" => Params {
@@ -485,12 +477,6 @@ impl Params {
                 detour_extra_m: 25_000.0,
                 ..Params::default()
             },
-            // Reference Direct and Explore by bike, as written for GraphHopper.
-            "gh-direct" => Params {
-                rules: "gh-direct".into(),
-                distance_influence: 100.0,
-                ..Params::default()
-            },
             // Direct with 5 s a turn: ~10% fewer turns at no extra distance.
             "direct" => Params {
                 rules: "gh-direct".into(),
@@ -519,11 +505,6 @@ impl Params {
                 long_leg_weight: 1.0,
                 ..Params::builtin("direct", None)?
             },
-            "gh-wander" => Params {
-                rules: "gh-fun".into(),
-                distance_influence: 25.0,
-                ..Params::default()
-            },
             // Explore: drawn to parks (x2), vibrant blocks (x1.4), and sights,
             // while pricing turns and unlit crossings of busy traffic.
             "explore" => Params {
@@ -550,47 +531,13 @@ impl Params {
                 alley_factor: 2.2,
                 ..Params::default()
             },
-            // On foot: GraphHopper's foot profile (its distance influence by
-            // default is 70), alone or with the walking models.
-            "gh-foot" => Params {
-                rules: "gh-foot".into(),
-                foot: true,
-                distance_influence: 70.0,
-                ..Params::default()
-            },
-            "gh-direct-walk" => Params {
-                rules: "direct-walk".into(),
-                foot: true,
-                distance_influence: 100.0,
-                ..Params::default()
-            },
-            // Map-area rules for Chill and Explore walks: parks, vibrant
-            // blocks, and busy streets that aren't vibrant.
-            "gh-local-walk" => Params {
-                rules: "local-walk".into(),
-                foot: true,
-                distance_influence: 300.0,
-                park_factor: 1.3,
-                vibrant_factor: 1.3,
-                beside_busy_factor: 0.6,
-                ..Params::default()
-            },
-            "gh-explore-walk" => Params {
-                rules: "explore-walk".into(),
-                foot: true,
-                distance_influence: 20.0,
-                park_factor: 2.0,
-                vibrant_factor: 1.8,
-                beside_busy_factor: 0.5,
-                ..Params::default()
-            },
-            // Local and Explore keep off busy streets; Explore favours parks
+            // Chill and Explore keep off busy streets; Explore favours parks
             // and curbs detours for vibrant blocks. Explore prices non-vibrant busy
             // streets at 2×; Chill keeps 5×, tuned on walking benchmarks
             // while holding unlit crossing counts steady.
             //
             // Sidewinder's walks also pay a fixed cost for crossing a busy street
-            // without a light (60 s, 120 for Local), and a third of that for a
+            // without a light (60 s, 120 for Chill), and a third of that for a
             // moderate one (Metric::walk_crossing); no other turn costs.
             // A busy street on a vibrant block costs a little too (×0.8, #36):
             // fewer walks run beside one, and South Grand's still do.
@@ -602,9 +549,27 @@ impl Params {
             "walk-chill" => Params {
                 beside_busy_factor: 0.2,
                 vibrant_busy_factor: 0.8,
-                ..with_sidewalks(with_walk_crossing_costs(Params::builtin("gh-local-walk", None)?, 120.0))
+                ..with_sidewalks(with_walk_crossing_costs(
+                    Params {
+                        rules: "local-walk".into(),
+                        foot: true,
+                        distance_influence: 300.0,
+                        park_factor: 1.3,
+                        vibrant_factor: 1.3,
+                        ..Params::default()
+                    },
+                    120.0,
+                ))
             },
-            "walk-direct" => with_walk_crossing_costs(Params::builtin("gh-direct-walk", None)?, 60.0),
+            "walk-direct" => with_walk_crossing_costs(
+                Params {
+                    rules: "direct-walk".into(),
+                    foot: true,
+                    distance_influence: 100.0,
+                    ..Params::default()
+                },
+                60.0,
+            ),
             "walk-explore" => Params {
                 beside_busy_factor: 0.5,
                 vibrant_busy_factor: 0.8,
@@ -616,7 +581,14 @@ impl Params {
                 sight_factor: 4.0,
                 places_vibrant: true,
                 distance_influence: 60.0,
-                ..with_sidewalks(with_walk_crossing_costs(Params::builtin("gh-explore-walk", None)?, 60.0))
+                ..with_sidewalks(with_walk_crossing_costs(
+                    Params {
+                        rules: "explore-walk".into(),
+                        foot: true,
+                        ..Params::default()
+                    },
+                    60.0,
+                ))
             },
             // Blank by bike: the bike profile's own sense of streets, Direct's
             // detour and turn prices,
@@ -679,7 +651,7 @@ impl Params {
                 ..Params::builtin("car", None)?
             },
             other => anyhow::bail!(
-                "no model called {other}: safer, direct, scofflaw, explore, bike-blank, walk-chill, walk-direct, walk-explore, walk-blank, car, car-no-highways, car-fewer-turns, or gh-calm, gh-direct, gh-wander, gh-plain, gh-foot, gh-direct-walk, gh-local-walk, gh-explore-walk (calm, alleycat, walk-local and car-no-motorways are the old names of four of them)"
+                "no model called {other}: safer, direct, scofflaw, explore, bike-blank, walk-chill, walk-direct, walk-explore, walk-blank, car, car-no-highways, car-fewer-turns (calm, alleycat, walk-local and car-no-motorways are the old names of four of them)"
             ),
         };
         let Some(o) = overrides else {
@@ -3430,7 +3402,7 @@ fn street_range(p: &Params, index: usize, protected: bool) -> Option<(f32, f32)>
             (lo * 0.5 * 0.4, hi * 1.6)
         }
         // No table: the mode's own profile alone.
-        "none" | "plain" | "gh-foot" => (1.0, 1.0),
+        "none" | "plain" => (1.0, 1.0),
         _ => return None,
     };
     Some(r)
@@ -3618,7 +3590,7 @@ mod tests {
                 n.flags[1] = flags;
                 let mut g = n.build();
                 g.turn_bans = &[[0, 4]];
-                for model in ["safer", "direct", "walk-chill", "gh-plain"] {
+                for model in ["safer", "direct", "walk-chill", "bike-blank"] {
                     let p = Params::builtin(model, None).unwrap();
                     for m in [Metric::lazy(&g, p.clone()), Metric::cached(&g, p)] {
                         if model == "safer" && flags == 0 {
@@ -3644,7 +3616,7 @@ mod tests {
         let mut n = crate::test_support::Network::new(&[[0, 0], [1000, 0]]);
         n.edge(0, 1);
         let g = n.build();
-        for model in ["safer", "direct", "walk-chill", "gh-plain"] {
+        for model in ["safer", "direct", "walk-chill", "bike-blank"] {
             assert!(Metric::lazy(&g, Params::builtin(model, None).unwrap()).nonnegative_turns());
         }
         for field in [
@@ -3715,7 +3687,7 @@ mod tests {
             assert_eq!(Params::builtin(old, Some(changed)).unwrap().right, 3.0, "{old} with changes");
         }
         assert_eq!(canonical_model("direct"), "direct");
-        assert_eq!(canonical_model("gh-calm"), "gh-calm");
+        assert!(Params::builtin("gh-calm", None).is_err());
         assert!(Params::builtin("calm-ish", None).is_err());
     }
 
@@ -3723,13 +3695,13 @@ mod tests {
     fn builtins_and_changes() {
         let calm = Params::builtin("safer", None).unwrap();
         assert!(calm.turns && calm.busy_factor < 1.0 && calm.footway_factor < 1.0);
-        let gh = Params::builtin("gh-calm", None).unwrap();
-        assert!(!gh.turns && gh.u_turn.is_infinite());
+        let plain = crate::test_support::plain();
+        assert!(!plain.turns && plain.u_turn.is_infinite());
         let tuned = Params::builtin("safer", Some(r#"{"right": 3, "busy_factor": 0.5}"#)).unwrap();
         assert_eq!((tuned.right, tuned.busy_factor), (3.0, 0.5));
         assert!(Params::builtin("safer", Some(r#"{"no_such_knob": 1}"#)).is_err());
-        let gh = Params::builtin("gh-calm", Some(r#"{"new_rider": true}"#)).unwrap();
-        assert!(gh.new_rider && gh.u_turn.is_infinite(), "a model that never U-turns survives a change");
+        let blank = Params::builtin("bike-blank", Some(r#"{"new_rider": true}"#)).unwrap();
+        assert!(blank.new_rider && blank.u_turn.is_infinite(), "a model that never U-turns survives a change");
         assert!(Params::builtin("no-such-model", None).is_err());
     }
 

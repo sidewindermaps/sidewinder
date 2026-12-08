@@ -30,7 +30,11 @@ pub fn street() -> WayInfo {
 }
 
 pub fn plain() -> Params {
-    Params::builtin("gh-plain", None).unwrap()
+    Params {
+        rules: "plain".into(),
+        distance_influence: 0.0,
+        ..Params::default()
+    }
 }
 
 pub struct Street {

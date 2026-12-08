@@ -131,7 +131,7 @@ fn other_models_walks_disabled_costs_and_large_junctions() {
     let g = n.build();
     assert_eq!(added(&g, &params(), 0, 2), 40.0);
     agree(&g, params());
-    for model in ["direct", "explore", "scofflaw", "gh-calm", "walk-direct", "walk-chill", "walk-explore"] {
+    for model in ["direct", "explore", "scofflaw", "walk-direct", "walk-chill", "walk-explore"] {
         let p = Params::builtin(model, None).unwrap();
         assert_eq!((p.through_busy, p.through_busy_light), (0.0, 0.0));
         assert_eq!(added(&g, &p, 0, 2), 0.0);

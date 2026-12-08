@@ -205,7 +205,7 @@ fn shut_in(m: &Metric, e: u32, other: u32, forward: bool) -> Vec<u32> {
 }
 
 /// The car model's delays, seconds. OSRM's turn sigmoid and oncoming wait
-/// (car.lua); a light's wait is ours (OSRM's is 2 s, GraphHopper has none).
+/// (car.lua); a light's wait is ours (OSRM's is 2 s).
 /// For sensitivity runs, `SIDEWINDER_CAR_KNOBS` takes a JSON object of them;
 /// the server never sets it.
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
