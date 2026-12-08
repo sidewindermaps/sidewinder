@@ -772,15 +772,19 @@ impl<'a> Timetable<'a> {
 
     /// The earliest trip of `route` leaving its i-th stop at or after `t` that
     /// `ok` accepts: (trip, day, departure). Looks at trips of today and the
-    /// two days before, which may still be running (times past 24:00).
+    /// two days before (which may still be running past 24:00), and the next
+    /// UTC day when nothing earlier departs before its midnight.
     pub fn earliest(&self, route: u32, i: usize, t: i64, mut ok: impl FnMut(u32, i64, i64) -> bool) -> Option<(u32, i64, i64)> {
         let r = &self.routes[route as usize];
         let maxdep = i64::from(self.route_maxdep[r.stops_at as usize + i]);
         let trips = &self.trips[r.trips_at as usize..(r.trips_at + r.n_trips) as usize];
         let mut best: Option<(u32, i64, i64)> = None;
         let today = t.div_euclid(86_400);
-        for back in 0..=2 {
-            let day = today - back;
+        for offset in [0, -1, -2, 1] {
+            if offset == 1 && !best.is_none_or(|b| b.2 >= (today + 1) * 86_400) {
+                continue;
+            }
+            let day = today + offset;
             if !(0..DAYS as i64).contains(&day) || !self.route_runs(route, day) {
                 continue;
             }
@@ -788,7 +792,11 @@ impl<'a> Timetable<'a> {
             if local - maxdep >= 86_400 {
                 continue;
             }
-            let from = trips.partition_point(|x| i64::from(x.first_dep) + maxdep < local);
+            let from = if local <= 0 {
+                0
+            } else {
+                trips.partition_point(|x| i64::from(x.first_dep) + maxdep < local)
+            };
             for (k, x) in trips.iter().enumerate().skip(from) {
                 let j = r.trips_at + k as u32;
                 if let Some(b) = best
@@ -1253,5 +1261,78 @@ mod v4_tests {
         assert_eq!(valid_until(feeds.iter()), Some("2026-11-10".to_string()));
         assert_eq!(valid_until(feeds.iter().filter(|f| f["id"] == "open")), Some("2026-12-20".to_string()));
         assert_eq!(valid_until(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn earliest_crosses_utc_midnight_to_next_day() {
+        // Two stops on one route. Trip 0 starts at 00:28 UTC on day 2 (e.g. 18:28 UTC-6),
+        // and Trip 1 starts at 23:28 UTC on day 1 (e.g. 17:28 UTC-6) with a 90-minute offset
+        // to stop 1 (departing stop 1 at 00:58 UTC on day 2).
+        let t = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "feeds": [{"id": "commuter"}],
+            }),
+            stops: vec![StopRec::default(), StopRec::default()],
+            lines: vec![LineRec::default()],
+            routes: vec![RouteRec {
+                stops_at: 0,
+                n_stops: 2,
+                trips_at: 0,
+                n_trips: 2,
+                line: 0,
+                days: 0,
+                shape: NONE,
+            }],
+            route_stop: vec![0, 1],
+            route_flags: vec![BOARD, ALIGHT],
+            route_maxdep: vec![0, 5400],
+            route_minarr: vec![0, 120],
+            trips: vec![
+                // Trip 0: 00:28 UTC (1680s), reaches stop 1 in 2 min (00:30 UTC). Runs on day 2.
+                TripRec {
+                    first_dep: 1680,
+                    profile: 0,
+                    days: 1,
+                    next: NONE,
+                    ..Default::default()
+                },
+                // Trip 1: 23:28 UTC (84480s), reaches stop 1 in 90 min (24:58 = 00:58 UTC day 2). Runs on day 1.
+                TripRec {
+                    first_dep: 84_480,
+                    profile: 4,
+                    days: 2,
+                    next: NONE,
+                    ..Default::default()
+                },
+            ],
+            profiles: vec![0, 0, 120, 120, 0, 0, 5400, 5400],
+            day_sets: vec![
+                [(1 << 1) | (1 << 2), 0], // route union
+                [1 << 2, 0],              // trip 0: day 2 only
+                [1 << 1, 0],              // trip 1: day 1 only
+            ],
+            ..Default::default()
+        };
+        let tt = t.view();
+
+        // At 23:25 UTC on day 1, stop 0 catches Trip 1 on day 1 (23:28 UTC).
+        let before = tt.earliest(0, 0, 86_400 + 23 * 3600 + 25 * 60, |_, _, _| true);
+        assert_eq!(before, Some((1, 1, 86_400 + 84_480)));
+
+        // At 23:30 UTC on day 1 (just after Trip 1), stop 0 must cross UTC midnight
+        // and find Trip 0 at 00:28 UTC on day 2.
+        let across = tt.earliest(0, 0, 86_400 + 23 * 3600 + 30 * 60, |_, _, _| true);
+        assert_eq!(across, Some((0, 2, 2 * 86_400 + 1680)));
+
+        // At 23:55 UTC on day 1 at stop 1: Trip 1 from day 1 departs stop 1 at 00:58 UTC on day 2,
+        // but Trip 0 starting on day 2 departs stop 1 earlier at 00:30 UTC and must win.
+        let beat = tt.earliest(0, 1, 86_400 + 23 * 3600 + 55 * 60, |_, _, _| true);
+        assert_eq!(beat, Some((0, 2, 2 * 86_400 + 1800)));
+
+        // Past the last day with service (day 3) returns None cleanly.
+        assert_eq!(tt.earliest(0, 0, 3 * 86_400, |_, _, _| true), None);
     }
 }

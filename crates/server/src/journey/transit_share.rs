@@ -13,6 +13,119 @@ fn retain_faster(paths: &mut HashMap<u32, TransitSharePath>, walking: &[(u32, u3
     }
 }
 
+struct ReachedDock {
+    di: usize,
+    other: usize,
+    elapsed: f64,
+    score: f64,
+    rail: Option<(u32, f64)>,
+    cell: (i64, i64),
+}
+
+fn dock_cell(at: [f64; 2]) -> (i64, i64) {
+    ((at[0] / 0.003).floor() as i64, (at[1] / 0.0025).floor() as i64)
+}
+
+fn stop_modes(tr: &crate::transit::Transit, stop: u32, public: bool, take_train: bool, take_bus: bool) -> (bool, bool) {
+    if tr.tt.routes.is_empty() {
+        return (true, false);
+    }
+    let mut allowed = false;
+    let mut rail = false;
+    for &[r, _] in tr.tt.stop_routes(stop) {
+        if public && !tr.public_routes[r as usize] {
+            continue;
+        }
+        match sidewinder_transit::bikes::take_kind(tr.tt.line_of(r).mode) {
+            0 if take_train => {
+                allowed = true;
+                rail = true;
+            }
+            1 if take_bus => {
+                allowed = true;
+            }
+            2 | 3 => {
+                allowed = true;
+                rail = true;
+            }
+            _ => {}
+        }
+    }
+    (allowed, rail)
+}
+
+/// Choose up to `limit` reached docks without letting dense clusters near the
+/// endpoint crowd out rail hubs further along the 20-minute bike radius:
+/// 1. Keep the fastest dock per distinct rail/ferry station (up to half the
+///    budget when buses are also requested, or all of it for train-only).
+/// 2. Spread remaining slots across distinct ~300 m spatial cells by chain time.
+/// 3. Fill any leftover slots by chain time.
+fn select_docks(reached: Vec<ReachedDock>, limit: usize, take_bus: bool) -> Vec<(usize, usize, f64)> {
+    if limit == 0 || reached.is_empty() {
+        return Vec::new();
+    }
+    if reached.len() <= limit {
+        let mut order: Vec<usize> = (0..reached.len()).collect();
+        order.sort_by(|&a, &b| reached[a].score.total_cmp(&reached[b].score).then(reached[a].di.cmp(&reached[b].di)));
+        return order.into_iter().map(|i| (reached[i].di, reached[i].other, reached[i].elapsed)).collect();
+    }
+    let mut picked = vec![false; reached.len()];
+    let mut selected = Vec::with_capacity(limit);
+    let mut used_cells = HashSet::new();
+
+    // Pass 1: best dock per distinct rail/ferry station.
+    let mut best_by_station: HashMap<u32, (usize, f64)> = HashMap::new();
+    for (idx, r) in reached.iter().enumerate() {
+        if let Some((station, rail_score)) = r.rail {
+            match best_by_station.get_mut(&station) {
+                Some((old_idx, old_score)) if rail_score < *old_score || (rail_score == *old_score && r.di < reached[*old_idx].di) => {
+                    *old_idx = idx;
+                    *old_score = rail_score;
+                }
+                None => {
+                    best_by_station.insert(station, (idx, rail_score));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut rail_picks: Vec<(usize, f64)> = best_by_station.into_values().collect();
+    rail_picks.sort_by(|a, b| a.1.total_cmp(&b.1).then(reached[a.0].di.cmp(&reached[b.0].di)));
+    let rail_cap = if take_bus { limit / 2 } else { limit };
+    for (idx, _) in rail_picks.into_iter().take(rail_cap) {
+        if !picked[idx] {
+            picked[idx] = true;
+            used_cells.insert(reached[idx].cell);
+            selected.push((reached[idx].di, reached[idx].other, reached[idx].elapsed));
+        }
+    }
+
+    // Pass 2: spatially spread remaining docks by estimated chain time.
+    let mut by_score: Vec<usize> = (0..reached.len()).filter(|&i| !picked[i]).collect();
+    by_score.sort_by(|&a, &b| reached[a].score.total_cmp(&reached[b].score).then(reached[a].di.cmp(&reached[b].di)));
+    for &idx in &by_score {
+        if selected.len() >= limit {
+            break;
+        }
+        if used_cells.insert(reached[idx].cell) {
+            picked[idx] = true;
+            selected.push((reached[idx].di, reached[idx].other, reached[idx].elapsed));
+        }
+    }
+
+    // Pass 3: fill any remaining slots by chain time.
+    for idx in by_score {
+        if selected.len() >= limit {
+            break;
+        }
+        if !picked[idx] {
+            picked[idx] = true;
+            selected.push((reached[idx].di, reached[idx].other, reached[idx].elapsed));
+        }
+    }
+    selected
+}
+
 pub(crate) fn merge_attribution(credits: &mut Vec<Value>, extra: &[Value]) {
     for c in extra {
         if !credits.iter().any(|old| old["source"] == c["source"]) {
@@ -91,6 +204,10 @@ impl App {
         if body.bike_speed.is_some_and(|s| !s.is_finite() || s <= 0.0) {
             return Err(Problem::bad("BikeSpeed must be positive metres per second."));
         }
+        let (take_train, take_bus) = match body.take.as_deref() {
+            Some(t) if !t.is_empty() => (t.iter().any(|x| x == "train"), t.iter().any(|x| x == "bus")),
+            _ => (true, true),
+        };
         let walk_pace = crate::transit::pace(false, body.speed);
         let avoid: crate::avoid::Avoid = if body.avoid.is_null() {
             Default::default()
@@ -262,22 +379,41 @@ impl App {
                         continue;
                     }
                     // Estimate the final walk before spending one of the bounded
-                    // street trees. Only linked stops can supply a usable chain;
-                    // the selected docks still need an actual five-minute walk.
-                    let stop_walk = tr
-                        .near(d.at, 300.0 * walk_pace * 3.0 + 200.0)
-                        .into_iter()
-                        .filter(|(stop, _)| tr.tt.stop_links(*stop, false).next().is_some())
-                        .map(|(_, metres)| metres / walk_pace)
-                        .min_by(f64::total_cmp);
-                    if let Some(stop_walk) = stop_walk {
-                        reached.push((di, other, elapsed, elapsed + stop_walk));
+                    // street trees. Only linked stops serving a requested mode
+                    // can supply a usable chain; selected docks still need an
+                    // actual five-minute routed walk.
+                    let mut best_any: Option<f64> = None;
+                    let mut best_rail: Option<(u32, f64)> = None;
+                    for (stop, metres) in tr.near(d.at, 300.0 * walk_pace * 3.0 + 200.0) {
+                        if tr.tt.stop_links(stop, false).next().is_none() {
+                            continue;
+                        }
+                        let (allowed, rail) = stop_modes(tr, stop, PUBLIC, take_train, take_bus);
+                        if !allowed {
+                            continue;
+                        }
+                        let walk_s = metres / walk_pace;
+                        if best_any.is_none_or(|old| walk_s < old) {
+                            best_any = Some(walk_s);
+                        }
+                        if rail && best_rail.is_none_or(|(_, old)| walk_s < old) {
+                            let st = tr.tt.stops[stop as usize].station;
+                            let station_key = if st != sidewinder_transit::tt::NONE { st } else { stop | 0x8000_0000 };
+                            best_rail = Some((station_key, walk_s));
+                        }
+                    }
+                    if let Some(stop_walk) = best_any {
+                        reached.push(ReachedDock {
+                            di,
+                            other,
+                            elapsed,
+                            score: elapsed + stop_walk,
+                            rail: best_rail.map(|(st, w)| (st, elapsed + w)),
+                            cell: dock_cell(d.at),
+                        });
                     }
                 }
-                // Rank the whole estimated chain, with a stable dock-index tie.
-                reached.sort_by(|a, b| a.3.total_cmp(&b.3).then(a.0.cmp(&b.0)));
-                reached.truncate(dock_limit);
-                for (di, other, elapsed, _) in reached {
+                for (di, other, elapsed) in select_docks(reached, dock_limit, take_bus) {
                     let d = &s.docks[di];
                     let ends = self.transit_ends(map, tr, &fm, d.at, forward, 300.0, walk_pace, 5.0 / 3.6, 0.0, &control.shared(LEG_WORK))?;
                     result.settled += ends.settled;
@@ -403,5 +539,61 @@ mod dominance_tests {
     fn geographic_walk_bound_includes_ferries_and_snap_offset() {
         assert!(near_walk([0.0, 0.0], [0.03, 0.0], 600.0, 2.0));
         assert!(!near_walk([0.0, 0.0], [0.04, 0.0], 600.0, 2.0));
+    }
+
+    #[test]
+    fn select_docks_preserves_distant_rail_hub_past_dense_bus_cluster() {
+        // 80 dense bus-only docks clustered close to the destination, plus one
+        // commuter rail hub (station 42) further away within the 20-minute ride.
+        let mut reached: Vec<ReachedDock> = (0..80)
+            .map(|i| ReachedDock {
+                di: i,
+                other: 0,
+                elapsed: 200.0 + i as f64 * 5.0,
+                score: 220.0 + i as f64 * 5.0,
+                rail: None,
+                cell: ((i / 10) as i64, 0),
+            })
+            .collect();
+        reached.push(ReachedDock {
+            di: 99,
+            other: 0,
+            elapsed: 1050.0,
+            score: 1120.0,
+            rail: Some((42, 1120.0)),
+            cell: (50, 50),
+        });
+        let picked = select_docks(reached, 64, true);
+        assert_eq!(picked.len(), 64);
+        assert!(picked.iter().any(|(di, _, _)| *di == 99), "rail hub dock must survive shortlisting");
+    }
+
+    #[test]
+    fn select_docks_deduplicates_multiple_docks_around_same_rail_station() {
+        // 10 docks right beside station 1 should take only 1 rail-champion slot
+        // so station 2 (further away) still gets its best dock.
+        let mut reached = Vec::new();
+        for i in 0..10 {
+            reached.push(ReachedDock {
+                di: i,
+                other: 0,
+                elapsed: 100.0 + i as f64 * 10.0,
+                score: 120.0 + i as f64 * 10.0,
+                rail: Some((1, 120.0 + i as f64 * 10.0)),
+                cell: (0, 0),
+            });
+        }
+        reached.push(ReachedDock {
+            di: 20,
+            other: 0,
+            elapsed: 900.0,
+            score: 950.0,
+            rail: Some((2, 950.0)),
+            cell: (10, 10),
+        });
+        let picked = select_docks(reached, 4, true);
+        assert_eq!(picked.len(), 4);
+        assert!(picked.iter().any(|(di, _, _)| *di == 0), "best dock for station 1");
+        assert!(picked.iter().any(|(di, _, _)| *di == 20), "best dock for station 2");
     }
 }

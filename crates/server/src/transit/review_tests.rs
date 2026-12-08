@@ -496,3 +496,44 @@ fn last_departure_endpoint_does_not_claim_morning_service_after_overnight_gap() 
     assert!(dep <= expected_board && dep >= expected_board - 300, "unexpected departure {ans}");
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn zero_distance_routed_transfer_emits_empty_steps_without_dummy_turns() {
+    use sidewinder_transit::tt::{LinkRec, StationRec, StopRec, Tables};
+    let mut n = crate::support::Network::new(&[[0, 0], [10_000, 0]]);
+    n.edge(0, 1);
+    let g = Box::leak(Box::new(n.build()));
+    let mut t = Tables {
+        stops: vec![
+            StopRec {
+                lon: 5000,
+                lat: 0,
+                ..Default::default()
+            },
+            StopRec {
+                lon: 5000,
+                lat: 0,
+                ..Default::default()
+            },
+        ],
+        stations: vec![StationRec::default()],
+        stop_routes_at: vec![0; 3],
+        stop_change: vec![60; 2],
+        link_foot: vec![LinkRec::default(); 2],
+        link_bike: vec![LinkRec::default(); 2],
+        ..Default::default()
+    };
+    link::link(&mut t, g, &HashMap::new(), &HashMap::new()).unwrap();
+    t.foot_out_at = vec![0, 1, 1];
+    t.foot_out = vec![[1, 60]];
+    t.foot_kind = vec![0];
+    t.foot_in_at = vec![0, 0, 1];
+    t.foot_in = vec![[0, 60]];
+    let app = App::of(Map::new(g));
+    let leg = app.transit_transfer(&app.maps[0], &t.view(), 0, 1, &SearchControl::request()).unwrap();
+    assert_eq!(leg["kind"], "walk");
+    assert!(leg.get("within").is_none());
+    assert_eq!(leg["distance"], 0);
+    assert_eq!(leg["duration"], 60);
+    assert_eq!(leg["steps"], json!([]));
+}

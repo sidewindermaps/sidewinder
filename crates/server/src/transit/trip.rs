@@ -76,6 +76,16 @@ impl App {
             return None;
         }
         let (a, b) = (link::snap_of(map.g, &a), link::snap_of(map.g, &b));
+        if graph::haversine(a.point, b.point) < 0.01 {
+            return Some(json!({
+                "kind": "walk",
+                "from": {"name": "", "coord": round_point(a.point), "time": Value::Null},
+                "to": {"name": "", "coord": round_point(b.point), "time": Value::Null},
+                "geometry": {"type": "LineString", "coordinates": [round_point(a.point)]},
+                "distance": 0, "duration": paths[i][1],
+                "steps": [], "classes": [], "infra": [], "ascent": 0,
+            }));
+        }
         let m = map.metric(&link::foot_params());
         let route = map.search(&m, &a, &b, &control.shared(LEG_WORK)).ok()?;
         let r = crate::shape(map.g, &m, &[route], &map.crossings);

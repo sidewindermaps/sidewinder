@@ -125,6 +125,10 @@ struct Excluded {
     #[serde(default)]
     full: Vec<String>,
 }
+/// Maximum share-bike riding duration on a standalone share journey (seconds),
+/// excluding unlocking and docking.
+const SHARE_RIDE_S: f64 = 45.0 * 60.0;
+
 fn no_share() -> Problem {
     Problem::new(422, "no_share", "There's no share bike for that trip.")
 }
@@ -354,7 +358,7 @@ impl App {
                 map.g,
                 &bm,
                 &seeds,
-                ((1800.0 + 600.0 + f64::from(system.unlock)) * scale) as f32,
+                ((SHARE_RIDE_S + 600.0 + f64::from(system.unlock)) * scale) as f32,
                 crate::isochrone::WIDEN_UNTIL,
                 Some(&targets),
             );
@@ -373,7 +377,7 @@ impl App {
                     let fi = label as usize;
                     let initial = from.iter().find(|x| x.0 == fi).unwrap().1 + f64::from(system.unlock);
                     let elapsed = f64::from(secs) / scale;
-                    if fi != di && elapsed - initial <= 1800.0 {
+                    if fi != di && elapsed - initial <= SHARE_RIDE_S {
                         candidates.push(Candidate {
                             system: *si,
                             from: fi,
@@ -410,7 +414,7 @@ impl App {
             let Some(last) = self.transit_way(&prefs, walk_street, t.at, b, (&t.name, ""), "walk", walk_pace, 5.0 / 3.6, control) else {
                 continue;
             };
-            if first.seconds > 600.0 || last.seconds > 600.0 || ride.seconds > 1800.0 {
+            if first.seconds > 600.0 || last.seconds > 600.0 || ride.seconds > SHARE_RIDE_S {
                 continue;
             }
             let cost = first.seconds + ride.cost + last.seconds + f64::from(s.unlock + s.dock_time);
@@ -460,7 +464,7 @@ impl App {
                 ) else {
                     continue;
                 };
-                if first.seconds > 600.0 || ride.seconds > 1800.0 {
+                if first.seconds > 600.0 || ride.seconds > SHARE_RIDE_S {
                     continue;
                 }
                 ride.seconds += f64::from(s.unlock + s.dock_time);

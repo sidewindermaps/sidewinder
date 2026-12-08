@@ -4,6 +4,16 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.1.1]
+
+**UTC-midnight transit departures, rail-hub share shortlisting, 45-minute standalone share rides, and clean zero-distance transfers.**
+
+- **UTC-midnight departure search (`Timetable::earliest`):** `earliest()` now checks `today + 1` whenever no earlier departure exists before the next UTC midnight (or when a trip starting on `today` departs stop `i` after UTC midnight and could be beaten by a trip starting on `today + 1`). Fixes missed evening commuter-rail and bus departures and station boards across western-hemisphere time zones right before `00:00 UTC`.
+- **Transit + share dock shortlisting (`POST /v1/journey`):** Dock-to-stop pre-ranking now filters stops to the caller's requested `take` modes and visible audience routes, preserves the fastest dock per distinct rail/ferry station, and spreads remaining slots spatially across ~300 m cells so dense clusters near an endpoint no longer starve major rail hubs further out in the 20-minute bike radius.
+- **Standalone share-bike ride cap (`POST /v1/journey`):** Raised the standalone share-bike riding bound from 30 minutes to 45 minutes (excluding unlocking and docking), matching standard docked bike-share ride windows.
+- **Zero-distance routed station transfers (`POST /v1/transit`):** Routed footpaths whose endpoints snap to the same street point (`< 0.01 m`) now emit empty `steps` and `distance: 0` (matching `transit_way`) instead of dummy `continue` / `arrive` turns.
+- No graph or timetable rebuild required.
+
 ## [3.1.0]
 
 **`GET /v1/coverage` endpoint and two-audience transit coverage tables.**

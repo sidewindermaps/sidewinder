@@ -2,7 +2,7 @@
 
 Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and car routing. Every routing endpoint shares the same street-choice fields (**`mode`**, **`profile`**, **`preferences`**, **`modifiers`**) and response envelope (`meta`, `attribution`, `profile`, and GeoJSON `geometry`). A machine-readable OpenAPI 3.1 schema lives in [openapi.yaml](openapi.yaml), and release history is in [CHANGELOG.md](../CHANGELOG.md).
 
-**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.1.0`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
+**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.1.1`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
 
 ## The basics
 
@@ -1590,7 +1590,7 @@ Walking wins if viable routed share options would take longer. Without a
 viable share option, the answer is `no_share`, regardless of walk length.
 Each of `docks.empty` and `docks.full` allows at most 500 ids (including
 duplicates); exceeding either limit returns 400. Walks to docks
-are bounded at 10 minutes; riding at 30 minutes, excluding unlocking/docking.
+are bounded at 10 minutes; riding at 45 minutes, excluding unlocking/docking.
 Options prefer distinct pick-up and drop-off docks, never repeat a dock pair,
 and use a pick-up at most twice unless the bounded candidate pool has no other
 choice. Returned options are ordered by model cost, not duration.
@@ -1618,8 +1618,11 @@ no bike is carried aboard. Walking remains available at every stop. Share
 access and egress each allow a 10-minute endpoint walk, a 20-minute bike ride,
 and a 5-minute walk between dock and stop. At most 64 endpoint docks and two
 systems per end seed the search. At most 64 dock-to-stop walks are computed per
-end per request, split equally between shortlisted systems and ordered by
-time to reach the dock plus straight-line walking time to its nearest linked stop.
+end per request, split equally between shortlisted systems. Pre-ranking filters
+stops to the request's `take` modes and visible feeds, keeps the fastest dock
+per distinct rail/ferry station (up to half the budget when buses are also
+requested), and spreads remaining slots spatially by time to reach the dock
+plus straight-line walking time to its nearest linked stop.
 The estimate ranks docks only; every returned chain requires a routed walk.
 The quicker chain at each stop wins; ties retain walking. The chosen chain is
 routed into walk/bike/walk legs before or after the transit rides. It may appear
@@ -1647,7 +1650,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.1.0",
+  "ok": true, "engine": "sidewinder", "version": "3.1.1",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],

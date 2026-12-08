@@ -111,7 +111,7 @@ pub struct Transit {
     pub tt: Timetable<'static>,
     rules: Vec<FeedRules>,
     /// Precomputed once at load; internal searches never read it.
-    public_routes: Vec<bool>,
+    pub(crate) public_routes: Vec<bool>,
     zones: Vec<chrono_tz::Tz>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     raptors: Mutex<Vec<Raptor>>,

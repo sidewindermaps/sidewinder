@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sidewinder Routing & Transit API
-  version: 3.1.0
+  version: 3.1.1
   description: |
     HTTP API (`/v1`) served by `sidewinder serve` for bike, walk, public transit,
     bike-share, and car routing on OpenStreetMap.
@@ -1327,7 +1327,7 @@ components:
       required: [engine, version]
       properties:
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.1.0" }
+        version: { type: string, example: "3.1.1" }
         ms: { type: number }
         work: { type: integer }
         detourCapSkipped: { type: boolean }
@@ -1395,7 +1395,7 @@ components:
       properties:
         ok: { type: boolean }
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.1.0" }
+        version: { type: string, example: "3.1.1" }
         modes: { type: object }
         maps:
           type: array
@@ -1422,7 +1422,7 @@ components:
       required: [name, version]
       properties:
         name: { type: string, const: sidewinder }
-        version: { type: string, example: "3.1.0" }
+        version: { type: string, example: "3.1.1" }
 
     CoverageUnavailable:
       type: object

@@ -182,6 +182,23 @@ fn request_models_and_exclusion_limits() {
             .code,
         "no_share"
     );
+    // The 2.89 km ride between public-0 (0.003) and public-1 (0.029) takes ~37 min at
+    // 1.3 m/s (within the 45-minute cap) and ~50 min at 0.95 m/s (over the cap).
+    let mut medium = ask();
+    medium["bikeSpeed"] = json!(1.3);
+    medium["speed"] = json!(0.7);
+    let ok = app
+        .share_journey::<true>(&crate::journey::read(medium, None).unwrap(), &SearchControl::request())
+        .unwrap();
+    assert_eq!(ok["options"][0]["legs"][1]["kind"], "bike");
+    let mut too_long = ask();
+    too_long["bikeSpeed"] = json!(0.95);
+    assert_eq!(
+        app.share_journey::<true>(&crate::journey::read(too_long, None).unwrap(), &SearchControl::request())
+            .unwrap_err()
+            .code,
+        "no_share"
+    );
 }
 
 /// Same HTTP router/handlers without a socket, for sandboxed offline benches.
