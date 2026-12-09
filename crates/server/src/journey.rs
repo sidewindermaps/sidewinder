@@ -269,8 +269,11 @@ impl App {
         out.control = control.shared(LEG_WORK);
         back.control = control.shared(LEG_WORK);
         let bound = (600.0 * walk_pace / (5.0 / 3.6)) as f32;
-        out.forward_within(map.g, &fm, &src, bound, crate::isochrone::WIDEN_UNTIL);
-        back.backward_within(map.g, &fm, &dst, bound, crate::isochrone::WIDEN_UNTIL);
+        // Each its own allowance: grown at once, they answer as one after the other.
+        self.join(
+            || out.forward_within(map.g, &fm, &src, bound, crate::isochrone::WIDEN_UNTIL),
+            || back.backward_within(map.g, &fm, &dst, bound, crate::isochrone::WIDEN_UNTIL),
+        );
         if let Err(reason) = out.result().and(back.result()) {
             map.return_trees(out, back);
             return Err(stopped(reason));

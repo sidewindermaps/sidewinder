@@ -315,3 +315,42 @@ async fn chicago_router_bench() {
     )
     .unwrap();
 }
+/// An answer without its timings, which are all that may differ between runs.
+fn untimed(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.retain(|k, _| k != "ms" && !k.ends_with("Ms"));
+            o.values_mut().for_each(untimed);
+        }
+        Value::Array(a) => a.iter_mut().for_each(untimed),
+        _ => {}
+    }
+}
+#[test]
+fn share_trips_answer_the_same_with_idle_workers_helping_or_none() {
+    let app = fixture();
+    let bodies = [
+        ask(),
+        json!({"from":[0.002,0],"to":[0.03,0],"modes":["share"],"sides":false,"arriveBy":"2026-11-14T10:45:00-06:00"}),
+        json!({"from":[0.0035,0],"to":[0.0285,0],"modes":["share"],"sides":false,"departAt":"2026-11-14T07:05:00-06:00"}),
+    ];
+    let answers = || -> Vec<Value> {
+        bodies
+            .iter()
+            .map(|b| {
+                let mut v = app
+                    .share_journey::<false>(&crate::journey::read(b.clone(), None).unwrap(), &SearchControl::request())
+                    .unwrap();
+                untimed(&mut v);
+                v
+            })
+            .collect()
+    };
+    let helped = answers();
+    let search = app.admission.search.clone();
+    let busy = search.clone().try_acquire_many_owned(search.available_permits() as u32).unwrap();
+    let alone = answers();
+    drop(busy);
+    assert_eq!(helped, alone);
+    assert!(helped.iter().all(|v| !v["options"].as_array().unwrap().is_empty()));
+}

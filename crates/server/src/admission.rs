@@ -228,6 +228,39 @@ impl Admission {
     pub fn try_queue(&self, name: &str) -> Option<OwnedSemaphorePermit> {
         self.named(name).semaphore.clone().try_acquire_owned().ok()
     }
+
+    /// A search worker idle now, lent to a running request for part of its
+    /// own work (`App::join`) until the permit is dropped; None when every
+    /// worker is busy. Never waits, so no request waits on another's
+    /// helpers; and never takes a worker a request is waiting for: a worker
+    /// given back goes to the first request waiting, not to the pool.
+    pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
+        self.search.clone().try_acquire_owned().ok()
+    }
+}
+
+impl App {
+    /// `(a(), b())`, with `a` on a helper thread while `b` runs on this one
+    /// when a search worker is idle (`Admission::try_helper`), holding that
+    /// worker until `a` is done. Only for work that answers the same either
+    /// way: searches that share nothing, or whose shared allowance can't
+    /// run out between them.
+    pub(crate) fn join<A: Send, B>(&self, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+        let Some(worker) = self.admission.try_helper() else {
+            return (a(), b());
+        };
+        std::thread::scope(|s| {
+            let helper = s.spawn(move || {
+                let _worker = worker;
+                a()
+            });
+            let b = b();
+            match helper.join() {
+                Ok(a) => (a, b),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })
+    }
 }
 
 /// The key check's state: the server, and its endpoints by route, as the
@@ -699,6 +732,8 @@ pub(crate) async fn admit(app: Arc<App>, endpoint: Endpoint, req: Request, next:
         .await
 }
 
+#[cfg(test)]
+mod helper_tests;
 #[cfg(test)]
 mod load_tests;
 #[cfg(test)]

@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use sidewinder_core::graph;
 use sidewinder_core::preferences::Resolved;
-use sidewinder_core::search::{SearchControl, Tree};
+use sidewinder_core::search::{SearchControl, Snap, Tree};
 use sidewinder_transit::link;
 use std::collections::HashMap;
 
@@ -58,12 +58,32 @@ impl App {
         buffer: f64,
         control: &SearchControl,
     ) -> Result<Ends, Problem> {
+        let src = map.snap_point(m, at)?;
+        self.transit_ends_from(map, tr, m, at, &src, forward, limit, pace, nominal, buffer, control)
+    }
+
+    /// `transit_ends` from `at` snapped already (`src`), as a planner that
+    /// grows trees from the same ends more than once snaps them once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transit_ends_from(
+        &self,
+        map: &Map,
+        tr: &Transit,
+        m: &sidewinder_core::cost::Metric<'static>,
+        at: [f64; 2],
+        src: &Snap,
+        forward: bool,
+        limit: f64,
+        pace: f64,
+        nominal: f64,
+        buffer: f64,
+        control: &SearchControl,
+    ) -> Result<Ends, Problem> {
         let g = map.g;
         let bike = !m.p.foot;
         let mut stops: Vec<(u32, u32)> = Vec::new();
         let mut links = HashMap::new();
         let settled;
-        let src = map.snap_point(m, at)?;
         {
             let nominal_limit = (limit * pace / nominal) as f32;
             let candidates = tr.near(src.point, top_speed(&m.p) * f64::from(nominal_limit) + 50.0);
@@ -79,9 +99,9 @@ impl App {
             // prices far above its time (a long busy road) doesn't draw the
             // tree across the map proving cheaper routes past it too slow (#102).
             if forward {
-                tree.forward_within(g, m, &src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+                tree.forward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
             } else {
-                tree.backward_within(g, m, &src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+                tree.backward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
             }
             if let Err(reason) = tree.result() {
                 map.return_trees(fwd, bwd);

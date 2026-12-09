@@ -680,3 +680,49 @@ fn service_provenance_roundtrips_without_changing_ordinary_arrays() {
     println!("quirks provenance bytes before={before} after={after} trips={}", t.trips.len());
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_reused_search_answers_as_a_fresh_one_in_either_direction() {
+    let tt = tt();
+    let n = tt.stops.len() as u32;
+    let times = [at(&tt, 2026, 11, 2, 6, 0), at(&tt, 2026, 11, 2, 8, 30), at(&tt, 2026, 11, 2, 23, 0)];
+    // Several ends, one named twice (the least seconds counts), so a stale
+    // end or ride left by one search would show in the next.
+    let ends = |s: u32| [(s, 300), ((s + 1) % n, 60), (s, 120)];
+    let mut reused = Raptor::new(&tt, 7);
+    let mut answered = 0;
+    for from in 0..n {
+        for to in (0..n).filter(|&to| to != from) {
+            for &time in &times {
+                let (access, egress) = (ends(from), ends(to));
+                let q = |time: i64, horizon: i64| Query {
+                    access: &access,
+                    egress: &egress,
+                    time,
+                    horizon,
+                    rides: 7,
+                    route_ok: &|_| true,
+                    trip_ok: &|_, _, _, _| true,
+                };
+                let legs = |js: Vec<sidewinder_transit::raptor::Journey>| js.into_iter().map(|j| j.legs).collect::<Vec<_>>();
+                let first = |c: u32, _: i64, _: usize, _: u32| c.is_multiple_of(2);
+                let forward = q(time, time + 6 * 3600);
+                let backward = q(time, time - 6 * 3600);
+                let fresh = || Raptor::new(&tt, 7);
+                let want = (
+                    legs(fresh().forward(&tt, &forward)),
+                    legs(fresh().backward(&tt, &backward)),
+                    legs(fresh().backward_first(&tt, &backward, &first)),
+                );
+                let got = (
+                    legs(reused.forward(&tt, &forward)),
+                    legs(reused.backward(&tt, &backward)),
+                    legs(reused.backward_first(&tt, &backward, &first)),
+                );
+                assert_eq!(got, want, "from {from} to {to} at {time}");
+                answered += usize::from(!want.0.is_empty()) + usize::from(!want.1.is_empty());
+            }
+        }
+    }
+    assert!(answered > 0);
+}
