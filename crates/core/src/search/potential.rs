@@ -78,6 +78,8 @@ impl Default for Query {
 /// arc by arc: None for no way at all.
 trait Code: Copy {
     fn weight(self) -> Option<f32>;
+    /// The weight, INF for no way, without a branch.
+    fn cost(self) -> f32;
 }
 
 impl Code for u16 {
@@ -85,12 +87,20 @@ impl Code for u16 {
     fn weight(self) -> Option<f32> {
         (self != weights::NO_WAY).then(|| weights::decode(self))
     }
+    #[inline(always)]
+    fn cost(self) -> f32 {
+        weights::decode_select(self)
+    }
 }
 
 impl Code for f32 {
     #[inline(always)]
     fn weight(self) -> Option<f32> {
         self.is_finite().then_some(self)
+    }
+    #[inline(always)]
+    fn cost(self) -> f32 {
+        self
     }
 }
 
@@ -135,9 +145,12 @@ fn fill<W: Code>(pot: &mut Pages<f32>, down: &Pages<f32>, h: &Hierarchy, w: &[W]
             if y >= limit {
                 break;
             }
-            if let Some(c) = c.weight() {
-                best = best.min(add_down(c, pot.get(y)));
-            }
+            // No way at all is INF, which changes nothing: cheaper than a
+            // branch on it, as one-way streets and pruned weights (#269, a
+            // quarter of the directions) have no way at no pattern a branch
+            // could learn, and the upper neighbours' potentials were just
+            // worked out (in cache).
+            best = best.min(add_down(c.cost(), pot.get(y)));
         }
         pot.set(x, best);
     }

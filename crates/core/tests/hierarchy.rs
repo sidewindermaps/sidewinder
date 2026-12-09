@@ -694,6 +694,201 @@ fn customization_is_the_same_on_any_number_of_threads() {
     }
 }
 
+/// Each direction's weight for the perfect customization's tests: a
+/// profile's, or small whole numbers with many ties, ways of nothing and
+/// one-way streets (sums exact in f64, f32 and u16 alike).
+fn trial_weights(g: &Graph, model: &str, rng: &mut Random) -> Vec<f32> {
+    use sidewinder_core::cost::Params;
+    use sidewinder_core::hierarchy::{customize, weights};
+    if model != "whole" {
+        let profile = weights::Profile::of(g, model, &Params::builtin(model, None).unwrap());
+        return customize::direction_weights(&profile.metric(g), profile.least_turn);
+    }
+    (0..g.n_edges() * 2)
+        .map(|_| match rng.next(12) {
+            0 | 1 => 0.0,
+            2 => f32::INFINITY,
+            r => (r % 4 + 1) as f32,
+        })
+        .collect()
+}
+
+const TRIALS: [&str; 5] = ["whole", "safer", "walk-direct", "car", "whole"];
+
+/// Perfect customization (#269): every arc's weight each way is an f64
+/// Dijkstra's between its ends through any junctions at all (exactly, for
+/// whole numbers), on any number of triangles pulled in parallel; the
+/// stored weights drop exactly the directions it made strictly cheaper and
+/// keep the rest as basic customization had them, to the bit.
+#[test]
+fn perfect_customization_is_the_cheapest_way_through_any_junctions() {
+    use sidewinder_core::hierarchy::customize;
+    let (mut finite, mut dropped) = (0u64, 0u64);
+    let mut graphs = graphs();
+    graphs.extend((7..=10).map(|seed| network(seed * 7919, 9 + seed as i32 % 3)));
+    for (i, g) in graphs.iter().enumerate() {
+        let h = junction_hierarchy(g);
+        let down = h.down();
+        let j = Junctions::of(g);
+        let mut junction = vec![0u32; h.n_states()];
+        for (v, &r) in h.rank.iter().enumerate() {
+            junction[r as usize] = v as u32;
+        }
+        let mut rng = Random(i as u32 * 131 + 17);
+        for model in TRIALS {
+            let w = trial_weights(g, model, &mut rng);
+            let basic = customize::exact(&h, &down, &j, &w);
+            let perfect = customize::perfect_with(&h, &down, &j, &w, customize::HEAVY_TRIANGLES);
+            for heavy in [0, usize::MAX] {
+                let other = customize::perfect_with(&h, &down, &j, &w, heavy);
+                assert!(
+                    other.iter().flatten().zip(perfect.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{model}: heavy from {heavy}"
+                );
+            }
+            let (pruned, count) = customize::pruned_with(&h, &down, &j, &w, customize::HEAVY_TRIANGLES);
+            let mut counted = 0;
+            for x in 0..h.n_states() as u32 {
+                let v = junction[x as usize];
+                let (to, from) = (through_lower(g, &h, &w, v, u32::MAX, true), through_lower(g, &h, &w, v, u32::MAX, false));
+                for (k, &y) in h.up(x).iter().enumerate() {
+                    let a = h.up_first[x as usize] as usize + k;
+                    let u = junction[y as usize] as usize;
+                    for (dir, want, way) in [(0, to[u], "up"), (1, from[u], "down")] {
+                        let (got, was, kept) = (perfect[a][dir], basic[a][dir], pruned[a][dir]);
+                        let context = format!("graph {i}, {model}: arc {x}-{y} {way}");
+                        if want.is_infinite() {
+                            assert!(
+                                got.is_infinite() && was.is_infinite() && kept.is_infinite(),
+                                "{context}: {got} where there's no way"
+                            );
+                            continue;
+                        }
+                        if model == "whole" {
+                            assert_eq!(got, want, "{context}: Dijkstra {want}");
+                        } else {
+                            assert!((got - want).abs() <= want * 1e-12, "{context}: {got}, Dijkstra {want}");
+                        }
+                        assert!(got <= was, "{context}: perfect {got} over basic {was}");
+                        if got < was {
+                            assert!(kept.is_infinite(), "{context}: {was} kept where {got} beats it");
+                            counted += u64::from(was.is_finite());
+                        } else {
+                            assert_eq!(kept.to_bits(), was.to_bits(), "{context}: dropped, though nothing beats it");
+                        }
+                        if was.is_finite() {
+                            finite += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(count, counted, "graph {i}, {model}");
+            dropped += count;
+        }
+    }
+    let share = dropped as f64 / finite as f64;
+    eprintln!("{dropped} of {finite} finite directions dropped ({:.1}%)", share * 100.0);
+    assert!(share > 0.1, "only {:.1}% dropped", share * 100.0);
+}
+
+/// Dropping the beaten directions changes no potential (#269): every
+/// junction's, from any finish, bounded by any cutoff or not, as f32 and
+/// as u16, is the one basic customization's weights give, to the bit for
+/// whole numbers; for a profile's, never less (fewer ways), never over the
+/// cheapest way on (still a lower bound), and its cutoff the same.
+#[test]
+fn dropping_beaten_directions_keeps_every_potential() {
+    use sidewinder_core::hierarchy::customize::{self, Encoding, Potentials};
+    use sidewinder_core::search::potential::Query;
+    use std::sync::Arc;
+    let (mut asked, mut moved) = (0u64, 0u64);
+    for (i, g) in graphs().into_iter().enumerate() {
+        let topology = Arc::new(junction_hierarchy(&g));
+        let down = topology.down();
+        let j = Junctions::of(&g);
+        let mut rng = Random(i as u32 * 71 + 3);
+        let n = g.n_nodes() as u32;
+        let (mut q0, mut q1) = (Query::default(), Query::default());
+        for model in TRIALS {
+            let w = trial_weights(&g, model, &mut rng);
+            let basic = customize::exact(&topology, &down, &j, &w);
+            let (pruned, _) = customize::pruned_with(&topology, &down, &j, &w, customize::HEAVY_TRIANGLES);
+            for encoding in [Encoding::F32, Encoding::U16] {
+                let before = Potentials::of_exact(topology.clone(), &basic, encoding);
+                let after = Potentials::of_exact(topology.clone(), &pruned, encoding);
+                for leg in 0..24 {
+                    let cost = |r: &mut Random| if model == "whole" { r.next(9) as f32 } else { r.next(500) as f32 * 0.37 };
+                    let seeds = [(rng.next(n), cost(&mut rng)), (rng.next(n), cost(&mut rng))];
+                    let from = [rng.next(n), rng.next(n)];
+                    let (scale, extra) = [(1.0, 0.0), (1.0, 3.0), (1.5, 0.0), (2.0, 60.0)][leg % 4];
+                    if leg % 3 == 0 {
+                        q0.prepare(&before, &seeds);
+                        q1.prepare(&after, &seeds);
+                    } else {
+                        q0.prepare_bounded(&before, &from, &seeds, scale, extra);
+                        q1.prepare_bounded(&after, &from, &seeds, scale, extra);
+                    }
+                    let context = format!("graph {i}, {model}, {encoding:?}, leg {leg}");
+                    assert_eq!(q0.cutoff().to_bits(), q1.cutoff().to_bits(), "{context}: cutoff");
+                    let expected = way_on(&g, &w, &seeds);
+                    for k in 0..n {
+                        let v = (k * 7919 + leg as u32) % n;
+                        let (was, got) = (q0.get(&before, v), q1.get(&after, v));
+                        let want = expected[v as usize];
+                        asked += 1;
+                        if model == "whole" {
+                            assert_eq!(got.to_bits(), was.to_bits(), "{context}, junction {v}: {got}, basic {was}");
+                        } else {
+                            assert!(got >= was, "{context}, junction {v}: {got} under basic {was}");
+                            assert!(f64::from(got) <= want * (1.0 + 1e-12), "{context}, junction {v}: {got} over {want}");
+                            moved += u64::from(got != was);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{moved} of {asked} potentials moved by rounding");
+}
+
+/// The stored weights are the same, to the bit, on any number of threads
+/// and however triangles are pulled; a stop asked before any level, up the
+/// tree or back down, gives nothing.
+#[test]
+fn pruning_is_the_same_on_any_number_of_threads_and_stops() {
+    use sidewinder_core::cost::Params;
+    use sidewinder_core::hierarchy::{customize, weights};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let g = network(31337, 24);
+    let h = junction_hierarchy(&g);
+    let down = h.down();
+    let j = Junctions::of(&g);
+    let profile = weights::Profile::of(&g, "safer", &Params::builtin("safer", None).unwrap());
+    let w = customize::direction_weights(&profile.metric(&g), profile.least_turn);
+    let bits = |e: (Vec<[f64; 2]>, u64)| (e.0.into_iter().flat_map(|a| [a[0].to_bits(), a[1].to_bits()]).collect::<Vec<u64>>(), e.1);
+    let one = bits(customize::pruned_with(&h, &down, &j, &w, customize::HEAVY_TRIANGLES));
+    assert!(one.1 > 0);
+    for threads in [1, 2, 3, 8] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        for heavy in [usize::MAX, 0, 1 << 12] {
+            let got = bits(pool.install(|| customize::pruned_with(&h, &down, &j, &w, heavy)));
+            assert!(got == one, "{threads} threads, heavy from {heavy}");
+        }
+    }
+    let levels = customize::levels(&h).0.len() - 1;
+    for at in [0, 1, levels - 1, levels, levels + 1, 2 * levels - 1] {
+        let asked = AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, Ordering::Relaxed) >= at;
+        assert!(
+            customize::pruned_until(&h, &down, &j, &w, 0, &stop).is_none(),
+            "stopped at level {at} of {levels} each way"
+        );
+    }
+    let asked = AtomicUsize::new(0);
+    let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 2 * levels;
+    assert!(customize::pruned_until(&h, &down, &j, &w, 0, &stop).is_some());
+}
+
 /// A weights file holds the codes it was written with, names its profile,
 /// and is refused for another hierarchy or map.
 #[test]
@@ -726,6 +921,20 @@ fn weights_files_read_back_and_refuse_another_hierarchy() {
         assert!(other.is_some_and(|e| e.contains("another map or hierarchy")), "{model}");
         let other = weights::load(&path, &network(4242, 10), &id, h.n_arcs()).err();
         assert!(other.is_some(), "{model}: another map's weights are refused");
+        // Pruned (#269): the same codes but where a direction is dropped,
+        // each counted as pruned and as no way.
+        assert_eq!(c.counts.pruned, 0);
+        let p = weights::customize_with(&g, &h, &down, &profile, true, &|| false).unwrap();
+        let dropped = (0..h.n_arcs())
+            .flat_map(|a| [(c.up[a], p.up[a]), (c.down[a], p.down[a])])
+            .filter(|&(was, now)| {
+                assert!(now == was || now == weights::NO_WAY, "{model}: {was} became {now}");
+                now != was
+            })
+            .count() as u64;
+        assert_eq!(p.counts.pruned, dropped, "{model}");
+        assert_eq!(p.counts.none, c.counts.none + dropped, "{model}");
+        assert!(model == "car" || dropped > 0, "{model}: nothing dropped");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -733,6 +942,11 @@ fn weights_files_read_back_and_refuse_another_hierarchy() {
 /// Writes `g`'s hierarchy and each profile's weights into `dir`, as
 /// `sidewinder hierarchy --customize` does; returns the `.hier`.
 fn write_pool(g: &Graph, dir: &std::path::Path, names: &[&str]) -> std::path::PathBuf {
+    write_pool_pruned(g, dir, names, false)
+}
+
+/// `write_pool`, with `--prune-dominated` or not.
+fn write_pool_pruned(g: &Graph, dir: &std::path::Path, names: &[&str], prune: bool) -> std::path::PathBuf {
     use sidewinder_core::cost::Params;
     use sidewinder_core::hierarchy::weights;
     std::fs::create_dir_all(dir).unwrap();
@@ -742,7 +956,7 @@ fn write_pool(g: &Graph, dir: &std::path::Path, names: &[&str]) -> std::path::Pa
     let (down, id) = (h.down(), h.id());
     for name in names {
         let profile = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
-        let c = weights::customize(g, &h, &down, &profile);
+        let c = weights::customize_with(g, &h, &down, &profile, prune, &|| false).unwrap();
         weights::write(&weights::path_for(&hier, &profile), g, &id, &profile, &c, &serde_json::json!({})).unwrap();
     }
     hier
@@ -760,7 +974,12 @@ fn the_pools_estimate_keeps_the_best_route_through_via_clones_and_sides() {
     use sidewinder_core::search::Search;
     for (i, g) in graphs().into_iter().enumerate() {
         let dir = std::env::temp_dir().join(format!("sidewinder-pool-via-{}-{i}", std::process::id()));
-        let pool = Pool::load(&write_pool(&g, &dir, &["safer", "direct", "explore", "walk-direct", "walk-chill"]), &g).unwrap();
+        // Every other network's weights with the beaten directions dropped (#269).
+        let pool = Pool::load(
+            &write_pool_pruned(&g, &dir, &["safer", "direct", "explore", "walk-direct", "walk-chill"], i % 2 == 1),
+            &g,
+        )
+        .unwrap();
         assert!(pool.refused.is_empty(), "{:?}", pool.refused);
         let mut rng = Random(i as u32 * 29 + 5);
         let queries: Vec<_> = (0..32)

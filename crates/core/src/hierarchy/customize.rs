@@ -10,6 +10,11 @@
 //! never more than the real cost, since turn and crossing prices are never
 //! negative, and exact but for them.
 //!
+//! A second pass back down the tree (`pruned_until`, #269) can then drop
+//! every arc's direction that a cheaper way through higher junctions
+//! beats (a fifth to a third of them on Missouri): a query finds the same
+//! least without them. Optional (`weights::customize_with`).
+//!
 //! The sums are made in f64 (`exact`), in parallel by the elimination
 //! tree's levels, and only then rounded down: to u16 as stored
 //! (`weights::encode`), or to f32 for tests and measurements. A stored
@@ -123,6 +128,30 @@ pub fn exact_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], he
 /// once it says stop (the server's customizer, cancelled by a shutdown).
 /// What was done is dropped.
 pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
+    let (first, items) = levels(h);
+    let w = basic(h, down, j, weights, heavy, &first, &items, stop)?;
+    Some(
+        w.into_iter()
+            .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
+            .collect(),
+    )
+}
+
+/// `exact`'s weights as they're worked out: f64 bits, each arc's own.
+type Shared = Vec<[AtomicU64; 2]>;
+
+/// Basic customization into `Shared`, the levels given.
+#[allow(clippy::too_many_arguments)]
+fn basic(
+    h: &Hierarchy,
+    down: &Down,
+    j: &Junctions,
+    weights: &[f32],
+    heavy: usize,
+    first: &[u32],
+    items: &[u32],
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Shared> {
     let n = h.n_states();
     assert_eq!(n, j.n_junctions(), "a hierarchy of {n} for {} junctions", j.n_junctions());
     assert_eq!(weights.len(), j.n_stretches() * 2);
@@ -159,7 +188,6 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
             a[1] = a[1].min(y_to_z + z_to_x);
         }
     };
-    let (first, items) = levels(h);
     for l in 0..first.len() - 1 {
         if stop() {
             return None;
@@ -226,17 +254,188 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
             }
         });
     }
-    Some(
-        w.into_iter()
-            .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
-            .collect(),
-    )
+    Some(w)
 }
 
 /// A junction with this many arcs below it or more is weighed for pulling
 /// in parallel; with this many lower triangles or more, it is.
 const HEAVY_ARCS: usize = 32;
 pub const HEAVY_TRIANGLES: usize = 1 << 12;
+
+/// Perfect customization (#269; Dibbelt, Strasser and Wagner's section
+/// 3.3): every arc's weight each way is the cheapest way between its ends
+/// through any junctions at all (`[up, down]`, INF where there is none).
+/// `exact`, then a pass down the elimination tree's levels, root first.
+#[doc(hidden)]
+pub fn perfect_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize) -> Vec<[f64; 2]> {
+    let (first, items) = levels(h);
+    let w = basic(h, down, j, weights, heavy, &first, &items, &|| false).expect("never stopped");
+    perfect(h, &w, heavy, &first, &items, &|| false).expect("never stopped");
+    w.into_iter().map(|[a, b]| [unmarked(a.into_inner()), unmarked(b.into_inner())]).collect()
+}
+
+/// `exact`'s weights with every direction a cheaper way through higher
+/// junctions beats dropped (INF), and how many finite ones were: what is
+/// stored. A query finds the same least as on `exact`'s weights.
+///
+/// An arc each way is kept with its weight from `exact`, which is then its
+/// perfect one too, or dropped when that is strictly less. Every dropped
+/// direction `x`-`v` has a way through a first higher junction `u`, its
+/// first part `x`-`u` from `exact` and the rest perfect, that is less than
+/// `exact`'s `x`-`v`; f64 sums of weights that are never negative never
+/// fall below a part, so `exact`'s `x`-`u` is less again, and following
+/// such firsts down always ends at a kept arc, the rest being made of kept
+/// arcs above (by the same, a level up). So no direction is dropped for a
+/// way only as cheap (a tie, or ways of nothing), and every pair keeps a
+/// way up and down at the least `exact`'s weights find: the same
+/// potentials, but for rounding (a potential is then never less than on
+/// `exact`'s, rounded alike, and still a lower bound).
+pub fn pruned_until(
+    h: &Hierarchy,
+    down: &Down,
+    j: &Junctions,
+    weights: &[f32],
+    heavy: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(Vec<[f64; 2]>, u64)> {
+    let (first, items) = levels(h);
+    let w = basic(h, down, j, weights, heavy, &first, &items, stop)?;
+    let dropped = perfect(h, &w, heavy, &first, &items, stop)?;
+    let kept = |bits: u64| if bits & SIGN != 0 { f64::INFINITY } else { f64::from_bits(bits) };
+    Some((w.into_iter().map(|[a, b]| [kept(a.into_inner()), kept(b.into_inner())]).collect(), dropped))
+}
+
+/// `pruned_until`, never stopped.
+pub fn pruned_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize) -> (Vec<[f64; 2]>, u64) {
+    pruned_until(h, down, j, weights, heavy, &|| false).expect("never stopped")
+}
+
+/// The f64 sign bit: weights are never negative, so in `perfect` it marks
+/// a direction beaten through higher junctions (including -0.0, beaten at
+/// nothing).
+const SIGN: u64 = 1 << 63;
+
+/// A weight from `perfect`'s bits, marked or not.
+#[inline(always)]
+fn unmarked(bits: u64) -> f64 {
+    f64::from_bits(bits & !SIGN)
+}
+
+/// The pass down: `w` from `exact` to perfect, in place, each direction
+/// that changed marked (`SIGN`); how many changed from a finite weight.
+/// None once `stop` says stop, before a level.
+///
+/// A junction `x` works out only its own upward arcs, from their weights
+/// from `exact` and the arcs among its upper neighbours (a clique), all
+/// its ancestors and on higher levels, perfect by then: the cheapest way
+/// from `x` to an upper neighbour `v` leaves `x`'s cells first at some
+/// upper neighbour `u` (`v` itself if never), by a way through lower
+/// junctions only, which `exact`'s `x`-`u` is, then takes the cheapest way
+/// from `u` to `v`, perfect `u`-`v`; and back alike. So every triangle
+/// `x < u < v` once, each way: `x`-`v` through `u` and `x`-`u` through `v`.
+/// A junction with many triangles (`heavy` or more) does them in parallel,
+/// each task into its own copy, as `exact` does; the least is the same in
+/// any order.
+fn perfect(h: &Hierarchy, w: &[[AtomicU64; 2]], heavy: usize, first: &[u32], items: &[u32], stop: &(dyn Fn() -> bool + Sync)) -> Option<u64> {
+    let load = |idx: usize| -> [f64; 2] {
+        let pair = &w[idx];
+        [unmarked(pair[0].load(Ordering::Relaxed)), unmarked(pair[1].load(Ordering::Relaxed))]
+    };
+    // The triangles from `x`'s `i`th upper neighbour `u` to each above it,
+    // `v`, into `into`; `own` is `x`'s arcs from `exact`.
+    let pull = |up: &[u32], own: &[[f64; 2]], i: usize, into: &mut [[f64; 2]]| {
+        let u = up[i];
+        let ([x_to_u, u_to_x], lo) = (own[i], h.up_first[u as usize] as usize);
+        let ups = h.up(u);
+        let mut k = 0;
+        for (jv, &v) in up.iter().enumerate().skip(i + 1) {
+            let [x_to_v, v_to_x] = own[jv];
+            if x_to_u == f64::INFINITY && u_to_x == f64::INFINITY && x_to_v == f64::INFINITY && v_to_x == f64::INFINITY {
+                continue;
+            }
+            // `x`'s upper neighbours above `u` are all `u`'s.
+            k += ups[k..].partition_point(|&t| t < v);
+            if k >= ups.len() || ups[k] != v {
+                continue;
+            }
+            let [u_to_v, v_to_u] = load(lo + k);
+            let b = &mut into[jv];
+            b[0] = b[0].min(x_to_u + u_to_v);
+            b[1] = b[1].min(v_to_u + u_to_x);
+            let a = &mut into[i];
+            a[0] = a[0].min(x_to_v + v_to_u);
+            a[1] = a[1].min(u_to_v + v_to_x);
+        }
+    };
+    let mut dropped = 0;
+    for l in (0..first.len() - 1).rev() {
+        if stop() {
+            return None;
+        }
+        let level = &items[first[l] as usize..first[l + 1] as usize];
+        dropped += level
+            .par_iter()
+            .map_init(
+                || (Vec::new(), Vec::new()),
+                |(own, best), &x| {
+                    let up = h.up(x);
+                    let d = up.len();
+                    if d < 2 {
+                        return 0;
+                    }
+                    let lo = h.up_first[x as usize] as usize;
+                    // Its own arcs: no one else writes them, and no lower
+                    // level's pass has read them yet.
+                    own.clear();
+                    own.extend((lo..lo + d).map(load));
+                    best.clear();
+                    best.extend_from_slice(own);
+                    if d * (d - 1) / 2 < heavy {
+                        for i in 0..d - 1 {
+                            pull(up, own, i, best);
+                        }
+                    } else {
+                        let least = (0..d - 1)
+                            .into_par_iter()
+                            .with_min_len(16)
+                            .fold(
+                                || vec![[f64::INFINITY; 2]; d],
+                                |mut acc, i| {
+                                    pull(up, own, i, &mut acc);
+                                    acc
+                                },
+                            )
+                            .reduce(
+                                || vec![[f64::INFINITY; 2]; d],
+                                |mut a, b| {
+                                    for (a, b) in a.iter_mut().zip(&b) {
+                                        a[0] = a[0].min(b[0]);
+                                        a[1] = a[1].min(b[1]);
+                                    }
+                                    a
+                                },
+                            );
+                        for (a, b) in best.iter_mut().zip(&least) {
+                            a[0] = a[0].min(b[0]);
+                            a[1] = a[1].min(b[1]);
+                        }
+                    }
+                    let mut changed = 0u64;
+                    for ((dst, was), now) in w[lo..lo + d].iter().zip(own.iter()).zip(best.iter()) {
+                        for k in 0..2 {
+                            if now[k] < was[k] {
+                                changed += u64::from(was[k].is_finite());
+                                dst[k].store(now[k].to_bits() | SIGN, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    changed
+                },
+            )
+            .sum::<u64>();
+    }
+    Some(dropped)
+}
 
 /// The junction hierarchy with one profile's weights on it.
 pub struct Potentials {
@@ -301,7 +500,7 @@ impl Potentials {
         Potentials::of_exact(topology, &w, encoding)
     }
 
-    /// From `exact`'s weights, rounded down.
+    /// From `exact`'s weights (or `pruned_until`'s), rounded down.
     pub fn of_exact(topology: Arc<Hierarchy>, w: &[[f64; 2]], encoding: Encoding) -> Potentials {
         let (up, down) = match encoding {
             Encoding::F32 => (
