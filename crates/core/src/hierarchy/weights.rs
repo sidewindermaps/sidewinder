@@ -72,6 +72,15 @@ pub fn decode(c: u16) -> f32 {
     }
 }
 
+/// `decode`, by selects rather than branches.
+#[inline(always)]
+pub fn decode_select(c: u16) -> f32 {
+    let small = f32::from(c) * (1.0 / 1024.0);
+    let normal = f32::from_bits((u32::from(c) << 12) + (127 << 23));
+    let v = if c < NORMAL { small } else { normal };
+    if c == NO_WAY { INF } else { v }
+}
+
 /// The most a stored code can be under what it stands for: the step from
 /// it to the next code.
 pub fn step(c: u16) -> f64 {
@@ -85,9 +94,14 @@ pub struct Counts {
     pub none: u64,
     /// Directions whose weight was too great to store, kept as `MAX`.
     pub saturated: u64,
+    /// Directions with a way of their own that a cheaper way through higher
+    /// junctions beats, stored as no way (`customize::pruned_until`;
+    /// counted in `none` too).
+    pub pruned: u64,
 }
 
-/// Every arc's `[up, down]` from `customize::exact`, rounded down to u16.
+/// Every arc's `[up, down]` from `customize::exact` (or `pruned_until`),
+/// rounded down to u16.
 pub fn encode_all(w: &[[f64; 2]]) -> (Vec<u16>, Vec<u16>, Counts) {
     // The codes, then the counts in a second pass: no wider scratch beside
     // the f64 weights (an eighth of North America's arcs' bytes again).
@@ -96,6 +110,7 @@ pub fn encode_all(w: &[[f64; 2]]) -> (Vec<u16>, Vec<u16>, Counts) {
         let counts = Counts {
             none: codes.par_iter().filter(|&&c| c == NO_WAY).count() as u64,
             saturated: w.par_iter().filter(|a| encode(a[i]).1).count() as u64,
+            pruned: 0,
         };
         (codes, counts)
     };
@@ -106,6 +121,7 @@ pub fn encode_all(w: &[[f64; 2]]) -> (Vec<u16>, Vec<u16>, Counts) {
         Counts {
             none: a.none + b.none,
             saturated: a.saturated + b.saturated,
+            pruned: 0,
         },
     )
 }
@@ -239,7 +255,8 @@ pub struct Customized {
     pub up: Vec<u16>,
     pub down: Vec<u16>,
     pub counts: Counts,
-    /// Seconds: each direction's weight, the triangles, the rounding.
+    /// Seconds: each direction's weight, the triangles (both passes when
+    /// pruned), the rounding.
     pub seconds: [f64; 3],
 }
 
@@ -252,15 +269,35 @@ pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile) -> Cu
 /// `customize`, asking `stop` before each level of the triangles: None once
 /// it says stop (the server's customizer, #87 milestone 6).
 pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_with(g, h, down, profile, false, stop)
+}
+
+/// `customize_until`; with `prune`, every direction a cheaper way through
+/// higher junctions beats is stored as no way (`customize::pruned_until`,
+/// #269), `stop` asked before each level back down too.
+///
+/// Off by default: on Missouri it drops 20-30% of the finite directions
+/// for about 1.85 times the triangles' time, but the potentials and routes
+/// are the same and a query is no faster for it. A query still reads every
+/// upward arc of each junction it climbs through (their potentials just
+/// worked out, in cache), so a direction stored as no way saves only an
+/// add and a compare. What it is for: a format that leaves dropped arcs out.
+pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, prune: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
     let t = Instant::now();
     let w = direction_weights(&profile.metric(g), profile.least_turn);
     let weights_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let exact = customize::exact_until(h, down, &Junctions::of(g), &w, customize::HEAVY_TRIANGLES, stop)?;
+    let j = Junctions::of(g);
+    let (exact, pruned) = if prune {
+        customize::pruned_until(h, down, &j, &w, customize::HEAVY_TRIANGLES, stop)?
+    } else {
+        (customize::exact_until(h, down, &j, &w, customize::HEAVY_TRIANGLES, stop)?, 0)
+    };
     drop(w);
     let triangles_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let (up, down, counts) = encode_all(&exact);
+    let (up, down, mut counts) = encode_all(&exact);
+    counts.pruned = pruned;
     drop(exact);
     Some(Customized {
         up,
@@ -400,5 +437,13 @@ mod tests {
         assert!(f64::from(decode(MAX)) > 4.2e9);
         assert_eq!(decode(0), 0.0);
         assert_eq!(decode(2048), 2.0);
+    }
+
+    /// Decoding by selects is decoding, every code.
+    #[test]
+    fn decode_select_is_decode() {
+        for c in 0..=u16::MAX {
+            assert_eq!(decode_select(c).to_bits(), decode(c).to_bits(), "{c}");
+        }
     }
 }

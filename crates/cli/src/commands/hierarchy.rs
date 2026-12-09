@@ -22,6 +22,11 @@ pub struct Args {
     /// customizes Safer at its detour cap's 1600 rung.
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     customize: Vec<String>,
+    /// Store each direction a cheaper way through higher junctions beats as
+    /// no way (perfect customization, #269): the same potentials and routes,
+    /// for about 1.85 times the triangles' time.
+    #[arg(long)]
+    prune_dominated: bool,
     /// Cells of at most this many junctions are ordered by minimum degree.
     #[arg(long, default_value_t = 64)]
     leaf: usize,
@@ -68,6 +73,7 @@ pub fn run(args: Args) -> Result<()> {
         out,
         dry_run,
         customize,
+        prune_dominated,
         leaf,
         balance,
         threads,
@@ -86,6 +92,7 @@ pub fn run(args: Args) -> Result<()> {
         out,
         dry_run,
         customize,
+        prune_dominated,
         leaf,
         balance,
         threads,

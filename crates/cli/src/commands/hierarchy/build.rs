@@ -32,6 +32,7 @@ pub struct Args {
     pub out: Option<PathBuf>,
     pub dry_run: bool,
     pub customize: Vec<String>,
+    pub prune_dominated: bool,
     pub leaf: usize,
     pub balance: f64,
     pub threads: Option<usize>,
@@ -167,7 +168,9 @@ pub fn run(a: Args) -> Result<()> {
     let mut pool_out = Vec::new();
     for (name, params) in &profiles {
         let profile = weights::Profile::of(&g, name, params);
-        let c = pool.install(|| weights::customize(&g, h, &down, &profile));
+        let c = pool
+            .install(|| weights::customize_with(&g, h, &down, &profile, a.prune_dominated, &|| false))
+            .expect("never stopped");
         let path = weights::path_for(&out, &profile);
         let t = Instant::now();
         let bytes = if a.dry_run {
@@ -183,7 +186,7 @@ pub fn run(a: Args) -> Result<()> {
         let write_s = t.elapsed().as_secs_f64();
         let directions = 2.0 * arcs as f64;
         eprintln!(
-            "hierarchy: {name} customized (least turn {}, opened {}): weights {:.2} s, triangles {:.2} s, rounding {:.2} s, write {write_s:.2} s; {:.4}% saturated, {:.2}% no way{}",
+            "hierarchy: {name} customized (least turn {}, opened {}): weights {:.2} s, triangles {:.2} s, rounding {:.2} s, write {write_s:.2} s; {:.4}% saturated, {:.2}% no way ({:.2}% pruned){}",
             profile.least_turn,
             profile.opened,
             c.seconds[0],
@@ -191,6 +194,7 @@ pub fn run(a: Args) -> Result<()> {
             c.seconds[2],
             c.counts.saturated as f64 / directions * 100.0,
             c.counts.none as f64 / directions * 100.0,
+            c.counts.pruned as f64 / directions * 100.0,
             bytes.map_or(String::new(), |b| format!("; wrote {} ({:.1} MB)", path.display(), b as f64 / 1e6)),
         );
         pool_out.push(json!({
