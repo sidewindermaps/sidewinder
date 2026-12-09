@@ -11,8 +11,10 @@
 //! A search asks for a direction through its thread's own small table of the
 //! pages it read last, without a lock or an atomic read-modify-write; only a
 //! page the thread hasn't got takes the pool's lock. A page the pool forgets
-//! lives on only while a thread still holds it, and every thread lets go of
-//! all it holds at its next lookup after any page is forgotten anywhere.
+//! lives on only while a thread still holds it; each thread periodically lets
+//! go of its table after `EVICT_SWEEP` evictions in a shard (or when a metric
+//! is dropped) so forgotten pages are reclaimed without wiping every worker's
+//! table on every eviction.
 //!
 //! Only the base is kept, never a request's overlay or private-street view:
 //! those apply on top of it (`Metric::weight`), so a kept weight is the bit
@@ -41,6 +43,11 @@ const LOCAL_SLOTS: usize = 128;
 /// The pool's shards at most, each with its own lock and share of the budget.
 const SHARDS: usize = 16;
 
+/// Evictions per shard before nudging threads to drop stale local handles.
+/// Avoids wiping every worker's local table on every eviction once the pool
+/// is full; lingering handles are still bounded to `LOCAL_SLOTS` per thread.
+const EVICT_SWEEP: usize = 256;
+
 type Page = [AtomicU64];
 
 /// Every metric's id is different, across pools too (0 is none's).
@@ -60,6 +67,7 @@ struct Shard {
     index: HashMap<(u64, u32), usize>,
     frames: Vec<Frame>,
     hand: usize,
+    evicts: usize,
 }
 
 struct Frame {
@@ -88,6 +96,7 @@ impl WeightPool {
                     index: HashMap::new(),
                     frames: Vec::new(),
                     hand: 0,
+                    evicts: 0,
                 })
             })
             .collect();
@@ -113,13 +122,23 @@ impl WeightPool {
     /// The page for `key`, made if the pool hasn't got it, forgetting
     /// another past the budget.
     fn page(&self, key: (u64, u32)) -> Arc<Page> {
-        let mut s = lock(self.shard(key));
+        let shard = self.shard(key);
+        {
+            let mut s = lock(shard);
+            if let Some(&i) = s.index.get(&key) {
+                let f = &mut s.frames[i];
+                f.used = true;
+                return f.page.clone();
+            }
+        }
+        // Allocate and initialise the 32 KiB page outside the shard lock.
+        let page: Arc<Page> = (0..PAGE).map(|_| AtomicU64::new(EMPTY)).collect();
+        let mut s = lock(shard);
         if let Some(&i) = s.index.get(&key) {
             let f = &mut s.frames[i];
             f.used = true;
             return f.page.clone();
         }
-        let page: Arc<Page> = (0..PAGE).map(|_| AtomicU64::new(EMPTY)).collect();
         let frame = Frame {
             key,
             page: page.clone(),
@@ -139,7 +158,10 @@ impl WeightPool {
             let old = std::mem::replace(&mut s.frames[i], frame);
             s.index.remove(&old.key);
             s.hand = i + 1;
-            FORGOTTEN.fetch_add(1, Relaxed);
+            s.evicts += 1;
+            if s.evicts.is_multiple_of(EVICT_SWEEP) {
+                FORGOTTEN.fetch_add(1, Relaxed);
+            }
             i
         };
         s.index.insert(key, at);
