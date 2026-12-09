@@ -14,7 +14,9 @@
 use crate::cost::{INF, Metric};
 use crate::geo::{haversine, line_at_most};
 use crate::graph::{Graph, NONE};
-use heap::Quad as BinaryHeap;
+#[cfg(test)]
+use Queue as BinaryHeap;
+use heap::Oct;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::{
@@ -470,6 +472,41 @@ impl heap::Keyed for Item {
     }
 }
 
+/// A point search's queue, kept between searches. An `Item` in and out
+/// for the bidirectional search (and the tests' reference trees).
+#[derive(Default)]
+pub(crate) struct Queue(Oct<Item>);
+
+impl Queue {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::default()
+    }
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    #[cfg(test)]
+    fn reserve(&mut self, more: usize) {
+        self.0.reserve(more);
+    }
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, item: Item) {
+        self.0.push(item.key, item);
+    }
+    #[inline]
+    pub(crate) fn peek(&self) -> Option<Item> {
+        self.0.peek().map(|(_, item)| item)
+    }
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Item> {
+        self.0.pop().map(|(_, item)| item)
+    }
+}
+
 pub struct Found {
     pub weight: f32,
     /// Directions travelled, in order; the first and last are partial.
@@ -510,7 +547,7 @@ impl Found {
 pub struct Search {
     /// (cost so far, the direction it came from) per direction.
     state: Pages<(f32, u32)>,
-    heap: BinaryHeap<Item>,
+    heap: Queue,
     /// Turn costs out of the junction being settled.
     turns: Vec<f32>,
     /// A lazy point search's weights, stamped per search (`weights::Memo`).
@@ -536,7 +573,7 @@ impl Search {
     pub fn new(g: &Graph) -> Self {
         Search {
             state: Pages::new(g.n_edges() * 2 + g.via_states.len(), (INF, NONE)),
-            heap: BinaryHeap::new(),
+            heap: Queue::default(),
             turns: Vec::new(),
             weight_memo: weights::Memo::default(),
             rings: sides::Rings::default(),
@@ -554,7 +591,7 @@ impl Search {
     pub fn bytes(&self) -> usize {
         self.rings.bytes()
             + self.state.bytes()
-            + self.heap.capacity() * std::mem::size_of::<Item>()
+            + self.heap.0.bytes()
             + self.turns.capacity() * std::mem::size_of::<f32>()
             + self.weight_memo.bytes()
             + self.potential.bytes()
@@ -568,7 +605,7 @@ impl Search {
             self.state.release();
             self.rings = sides::Rings::default();
             self.heap.clear();
-            self.heap.shrink_to_fit();
+            self.heap.0.shrink_to_fit();
             self.turns.clear();
             self.turns.shrink_to_fit();
             self.weight_memo.release();
@@ -682,10 +719,10 @@ impl Search {
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
         self.trim();
         let mut labels = std::mem::replace(&mut self.state, Pages::new(0, (INF, NONE)));
-        let mut heap = std::mem::take(&mut self.heap);
+        let mut heap = std::mem::take(&mut self.heap.0);
         let found = self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(g, m, src, dst, active, weight, &scratch, &blend, &Plain, &mut labels, &mut heap);
         self.state = labels;
-        self.heap = heap;
+        self.heap.0 = heap;
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
         found
@@ -751,7 +788,7 @@ impl Search {
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
         self.trim();
         let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
-        let mut heap = BinaryHeap::new();
+        let mut heap = Oct::new();
         let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(g, m, src, dst, 4, weight, &scratch, &blend, passes, &mut labels, &mut heap);
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
@@ -771,7 +808,7 @@ impl Search {
         blend_scratch: &std::cell::RefCell<potential::Query>,
         machine: &M,
         labels: &mut L,
-        heap: &mut BinaryHeap<<M::S as Stage>::Entry>,
+        heap: &mut Oct<<M::S as Stage>::Entry>,
     ) -> Option<Found> {
         #[cfg(feature = "lazy-profile")]
         let _profile = lazy_profile::begin(m);
@@ -800,6 +837,7 @@ impl Search {
         self.stages_reached = 0;
         let start = M::S::default();
         let entry = <M::S as Stage>::entry;
+        let push = |heap: &mut Oct<_>, e| heap.push(heap::Keyed::key(&e), e);
         if let Some(reason) = self.control.stop(0) {
             self.stopped = Some(reason);
             self.gave_up = reason == SearchStopped::Exhausted;
@@ -946,7 +984,7 @@ impl Search {
                     }
                     let d = portion(w, share);
                     labels.put(id, stage, d, NONE, start);
-                    heap.push(entry(d + h(g.head(de), stage), d, id, stage));
+                    push(heap, entry(d + h(g.head(de), stage), d, id, stage));
                 }
             }
         } else {
@@ -970,7 +1008,7 @@ impl Search {
                     let stage = machine.after(start, de, lo, hi);
                     let d = portion(weight(de), share);
                     labels.put(de, stage, d, NONE, start);
-                    heap.push(entry(d + h(g.head(de), stage), d, de, stage));
+                    push(heap, entry(d + h(g.head(de), stage), d, de, stage));
                 }
             }
         }
@@ -982,7 +1020,7 @@ impl Search {
         let mut turns = std::mem::take(&mut self.turns);
         let control = self.control.clone();
         let mut work = control.batch();
-        while let Some(item) = heap.pop() {
+        while let Some((_, item)) = heap.pop() {
             let (key, d, de, stage) = M::S::parts(item);
             if self.control.cancelled.load(AtomicOrdering::Relaxed) {
                 self.stopped = Some(SearchStopped::Cancelled);
@@ -1001,11 +1039,12 @@ impl Search {
                 if let (Some(e), Some(seeds)) = (pot, &seeds) {
                     scratch.borrow_mut().prepare(&e.potentials, seeds);
                 }
-                heap.push(item);
-                heap.rekey(|item| {
+                push(heap, item);
+                heap.rekey(|_, item| {
                     let (_, d, de, stage) = M::S::parts(item);
                     let physical = if SIDES { sides::decode(g, de).0 } else { via.physical::<VIA>(de) };
-                    entry(d + h(g.head(physical), stage), d, de, stage)
+                    let key = d + h(g.head(physical), stage);
+                    (key, entry(key, d, de, stage))
                 });
                 continue;
             }
@@ -1071,7 +1110,7 @@ impl Search {
                         let nd = d + t + w;
                         if nd < labels.cost(next, next_stage) {
                             labels.put(next, next_stage, nd, de, stage);
-                            heap.push(entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
+                            push(heap, entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
                         }
                     }
                 }
@@ -1144,7 +1183,7 @@ impl Search {
                     };
                     if nd < label {
                         labels.put(next, next_stage, nd, de, stage);
-                        heap.push(entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
+                        push(heap, entry(nd + h(g.head(arc), next_stage), nd, next, next_stage));
                     }
                 };
                 // Ordinary junctions keep their original inner loop. Resolve the
@@ -1252,7 +1291,8 @@ enum ForwardBound {
 
 /// What a paused time-bounded search needs to go on exactly as if it hadn't stopped.
 struct Paused {
-    heap: BinaryHeap<Item>,
+    /// (cost, state).
+    heap: Oct<u32>,
     limit: f32,
     bound: ForwardBound,
     pending: Option<HashSet<u32>>,
@@ -1701,7 +1741,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             return;
         }
         self.pairs.begin();
-        let mut heap = BinaryHeap::new();
+        let mut heap = Oct::new();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let src = &seed.snap;
             let el = g.edge_len[src.edge as usize];
@@ -1731,7 +1771,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         }
                         self.set_seed(id, seed_index);
                         self.state.set(id, (d, portion(el, share), t));
-                        heap.push(Item { key: d, d, de: id });
+                        heap.push(d, id);
                     }
                 }
             }
@@ -1768,7 +1808,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             // exactly as if it hadn't paused.
             // Or at the cost cap or the budget, short of the bound: `widen`
             // goes on from there.
-            let next = heap.peek().map_or(INF, |i| i.key);
+            let next = heap.peek_key().unwrap_or(INF);
             let capped = (next > cap.at || self.settled >= cap.budget) && next <= limit;
             if capped || early.as_mut().is_some_and(|e| self.near_points_final(g, m, e, next)) {
                 if capped || LABELS {
@@ -1783,7 +1823,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 });
                 return;
             }
-            let Some(Item { key, de, .. }) = heap.pop() else { break };
+            let Some((key, de)) = heap.pop() else { break };
             if self.control.cancelled.load(AtomicOrdering::Relaxed) {
                 self.stopped = Some(SearchStopped::Cancelled);
                 return;
@@ -1887,13 +1927,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     if next != NONE && nd < self.state.get(next).0 && within {
                         Self::copy_label(&mut self.seeds, de, next);
                         self.state.set(next, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
-                        heap.push(Item { key: nd, d: nd, de: next });
+                        heap.push(nd, next);
                     }
                 }
             }
         }
         drop(work);
-        self.frontier = bounded_at.unwrap_or_else(|| heap.peek().map_or(INF, |i| i.key));
+        self.frontier = bounded_at.unwrap_or_else(|| heap.peek_key().unwrap_or(INF));
     }
 
     /// Backward into `dst`: the cost from the start of each direction,
@@ -1947,7 +1987,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             return;
         }
         self.pairs.begin();
-        let mut heap = BinaryHeap::new();
+        let mut heap = Oct::new();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let dst = &seed.snap;
             let el = g.edge_len[dst.edge as usize];
@@ -1977,13 +2017,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             }
                             self.set_seed(state, seed_index);
                             self.state.set(state, (d, portion(el, share), t));
-                            heap.push(Item { key: d, d, de: state });
+                            heap.push(d, state);
                         }
                     }
                 }
             }
         }
-        while let Some(Item { key, de, .. }) = heap.pop() {
+        while let Some((key, de)) = heap.pop() {
             if self.control.cancelled.load(AtomicOrdering::Relaxed) {
                 self.stopped = Some(SearchStopped::Cancelled);
                 return;
@@ -2063,7 +2103,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     if nd < self.state.get(state).0 && within {
                         Self::copy_label(&mut self.seeds, de, state);
                         self.state.set(state, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
-                        heap.push(Item { key: nd, d: nd, de: state });
+                        heap.push(nd, state);
                     }
                 }
             }

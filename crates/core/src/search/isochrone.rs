@@ -3,7 +3,7 @@
 //! a lower bound on it where the search stopped before settling it, or where
 //! /v1/route could take another route there.
 
-use super::heap::{Keyed, Quad};
+use super::heap::Oct;
 use super::{Pages, SearchControl, SearchStopped, Snap, Tree, portion, sides};
 use crate::cost::{INF, Metric};
 use crate::geo::{haversine, interpolate, to_deg};
@@ -83,16 +83,6 @@ fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, spac
     Ok(())
 }
 
-/// A direction and the earliest any route could enter it, for the bound's search.
-#[derive(Clone, Copy)]
-struct Entry(f32, u32);
-impl Keyed for Entry {
-    #[inline]
-    fn key(&self) -> f32 {
-        self.0
-    }
-}
-
 /// A search state's direction of travel.
 fn physical(g: &Graph, m: &Metric, id: u32) -> u32 {
     if m.sided() {
@@ -136,11 +126,11 @@ impl Fastest {
     pub fn new(g: &Graph, m: &Metric, src: &Snap, bound: f32, control: &SearchControl) -> Fastest {
         let mut entry = Pages::new(g.n_edges() * 2, INF);
         entry.reset();
-        let mut heap = Quad::new();
-        let offer = |de: u32, t: f32, entry: &mut Pages<f32>, heap: &mut Quad<Entry>| {
+        let mut heap = Oct::new();
+        let offer = |de: u32, t: f32, entry: &mut Pages<f32>, heap: &mut Oct<u32>| {
             if t <= bound && t < entry.get(de) && m.usable(de) {
                 entry.set(de, t);
-                heap.push(Entry(t, de));
+                heap.push(t, de);
             }
         };
         let e = src.edge;
@@ -157,7 +147,7 @@ impl Fastest {
         let mut settled = 0;
         let mut stopped = None;
         let mut work = control.batch();
-        while let Some(Entry(t, de)) = heap.pop() {
+        while let Some((t, de)) = heap.pop() {
             if t > entry.get(de) {
                 continue;
             }
@@ -246,11 +236,11 @@ impl Tree {
         let blocked = |de: u32| states(g, m, de).all(|(s, _)| settled(s));
         let mut earliest = Pages::new(g.n_edges() * 2, INF);
         earliest.reset();
-        let mut heap = Quad::new();
-        let offer = |de: u32, t: f32, earliest: &mut Pages<f32>, heap: &mut Quad<Entry>| {
+        let mut heap = Oct::new();
+        let offer = |de: u32, t: f32, earliest: &mut Pages<f32>, heap: &mut Oct<u32>| {
             if t <= seconds && m.usable(de) && t < earliest.get(de) && !blocked(de) {
                 earliest.set(de, t);
-                heap.push(Entry(t, de));
+                heap.push(t, de);
             }
         };
         if self.finished() || !next.is_finite() {
@@ -271,7 +261,7 @@ impl Tree {
         }
         let mut work = 0;
         let mut batch = self.control.batch();
-        while let Some(Entry(t, de)) = heap.pop() {
+        while let Some((t, de)) = heap.pop() {
             if t > earliest.get(de) {
                 continue;
             }
