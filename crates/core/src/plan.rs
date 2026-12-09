@@ -32,6 +32,13 @@ pub const DETOUR_STEPS: [f32; 5] = [400.0, 800.0, 1600.0, 3200.0, 6400.0];
 const FAR_OVER: f64 = 1.25;
 const FAR_STEP: f32 = 1600.0;
 
+/// A route at most this many times its limit climbs the ladder rung by rung:
+/// 400 or 800 closes most such legs. Further over, the ladder is bisected
+/// (#268), from 1600 on the full ladder: on 77 capped Missouri legs, 13%
+/// fewer junctions settled than climbing, where bisecting every leg settled
+/// 11% more (a high rung's search settles more than a low one's).
+const NEAR_OVER: f64 = 1.1;
+
 /// How long a leg's route may run against a reference distance (Direct's
 /// route, or the straight line, which Direct can't beat): `detour_cap` times
 /// it, and no more than `detour_extra_m` longer where that's set.
@@ -55,8 +62,10 @@ pub fn direct_params(m: &Metric) -> Option<Params> {
     Some(direct)
 }
 
-/// The distance influences a capped leg tries, in order: the ladder above the
-/// model's own, from FAR_STEP when the route is far over its limit.
+/// The distance influences a capped leg may try, lowest first: the ladder
+/// above the model's own, from FAR_STEP when the route is far over its
+/// limit. The first that fits is the one taken, whichever order they're
+/// searched in (`capped_with`).
 pub fn detour_steps(p: &Params, distance: f64, limit: f64) -> Vec<f32> {
     let first = if distance > FAR_OVER * limit { FAR_STEP } else { 0.0 };
     DETOUR_STEPS.into_iter().filter(|&d| d > p.distance_influence && d >= first).collect()
@@ -65,9 +74,12 @@ pub fn detour_steps(p: &Params, distance: f64, limit: f64) -> Vec<f32> {
 /// A leg's route under the model's detour cap (DECISIONS, 2026-10-15): when
 /// the route runs more than `detour_cap` times Direct's distance on the same
 /// leg, or more than `detour_extra_m` past it (`detour_limit`), the model is searched again with its distance influence raised in
-/// steps until the route fits, and if none does the last try stands (still
-/// the model's rules, never Direct's). If Direct's reference or a retry runs
-/// out of work, the route so far stands, marked `cap_skipped`. Direct is only
+/// steps until the route fits, and if none does the last step's route
+/// stands (still the model's rules, never Direct's). The lowest step that
+/// fits is found climbing when the route is near its limit, else bisecting
+/// (#268) where the searches are exact. If Direct's reference or a retry
+/// runs out of work before one fits, the route so far stands (the highest
+/// step tried, else the model's own), marked `cap_skipped`. Direct is only
 /// searched when the route is longer than the straight-line limit and a
 /// bounded, relaxed distance proof cannot rule out a shorter Direct route.
 /// `metric_for` gives the metric for a model; the route is returned with the
@@ -128,9 +140,8 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
         return Some((Route { settled, ..route }, None));
     }
     let steps = detour_steps(&m.p, route.distance, limit);
-    let mut best = (route, None);
-    for influence in steps {
-        let rm = metric_for(Params {
+    let mut retry = |influence| {
+        metric_for(Params {
             distance_influence: influence,
             detour_cap: 0.0,
             // Its tiles, worked out under a lower distance influence, bound
@@ -139,22 +150,61 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
             // more than on the straight line alone.
             tile_leg_weight: m.p.tile_leg_weight.max(m.p.long_leg_weight),
             ..m.p.clone()
-        });
+        })
+    };
+    // Each rung's metric, made once: some are made early, to see whether
+    // the ladder may be bisected.
+    let mut rungs: Vec<Option<R>> = steps.iter().map(|_| None).collect();
+    // Bisecting finds the rung climbing would: an exact search's route
+    // runs no longer under a higher distance influence (`w0 + d·len`: if
+    // P1 is best at d1 < d2 and P2 at d2, adding the two inequalities
+    // gives (d2 − d1)·len(P2) ≤ (d2 − d1)·len(P1)), so the rungs that fit
+    // are all those from the lowest one up. A weighted search (#13) has
+    // no such order: the ladder is climbed.
+    let bisect = steps.len() > 2
+        && route.distance > NEAR_OVER * limit
+        && (exactly(&m.p, a, b) || steps.iter().zip(&mut rungs).all(|(&d, rung)| guided(rung.insert(retry(d)))));
+    // The rungs below `lo` don't fit; `hi` and every rung above it do.
+    let (mut lo, mut hi) = (0, steps.len());
+    let mut fit = None;
+    let mut over = (route, None);
+    while lo < hi {
+        let i = if bisect { (lo + hi) / 2 } else { lo };
+        let rm = rungs[i].take().unwrap_or_else(|| retry(steps[i]));
         let Some(f) = find(search, &rm) else {
-            // Out of work before a retry fit: the cap isn't held.
-            best.0.cap_skipped = search.gave_up;
+            // Out of work before a retry fit: the cap isn't held. A rung
+            // already found to fit (bisecting) still holds it, and stands.
+            over.0.cap_skipped = search.gave_up;
             break;
         };
         settled += f.settled;
         let r = route::assemble(g, &rm, &f, a, b);
-        let fits = r.distance <= limit;
-        best = (r, Some(rm));
-        if fits {
-            break;
+        if r.distance <= limit {
+            fit = Some((r, Some(rm)));
+            hi = i;
+        } else {
+            over = (r, Some(rm));
+            lo = i + 1;
         }
     }
+    // The lowest rung that fits, else the highest tried.
+    let mut best = fit.unwrap_or(over);
     best.0.settled = settled;
     Some(best)
+}
+
+/// Whether every search from `a` to `b` under `p`'s rules is exact
+/// whatever its estimate: a leg under `long_leg_m` in a straight line, or
+/// a model that doesn't inflate its bound on longer ones
+/// (`long_leg_weight`, as `Search::route` weighs it).
+fn exactly(p: &Params, a: &Snap, b: &Snap) -> bool {
+    p.long_leg_weight <= 1.0 || haversine(a.point, b.point) < f64::from(p.long_leg_m)
+}
+
+/// Whether `m`'s searches are guided by its hierarchy potential, and so
+/// exact on a leg of any length (as `Search::route` takes the potential).
+fn guided(m: &Metric) -> bool {
+    m.potential.is_some() && m.bounded_by_potential()
 }
 
 pub struct Planner<'a> {

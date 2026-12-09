@@ -299,8 +299,23 @@ fn large_detours_pay_no_extra_proof_work() {
     let m = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
     let (a, b) = (at(&g, 0, 0.5), at(&g, 2, 0.5));
     let expected = original_cap(&g, &m, &a, &b);
-    let (r, _) = plan::capped(&mut Search::new(&g), &g, &m, &a, &b, |p| Box::new(Metric::lazy(&g, p))).unwrap();
-    assert_eq!(r.settled, expected.settled);
+    // Its work is its searches' alone, whichever rungs the ladder searched.
+    let mut searched = 0;
+    let (r, _) = plan::capped_with(
+        &mut Search::new(&g),
+        &g,
+        &m,
+        &a,
+        &b,
+        |p| Box::new(Metric::lazy(&g, p)),
+        |s, sm| {
+            let found = s.route(&g, sm, &a, &b);
+            searched += found.as_ref().map_or(0, |f| f.settled);
+            found
+        },
+    )
+    .unwrap();
+    assert_eq!(r.settled, searched);
     assert_eq!(r.coords, expected.coords);
 }
 
@@ -312,7 +327,267 @@ fn curved_same_stretch_keeps_the_original_cap_decision() {
     let m = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
     let (a, b) = (at(&g, 0, 0.1), at(&g, 0, 0.9));
     let expected = original_cap(&g, &m, &a, &b);
-    let (r, _) = plan::capped(&mut Search::new(&g), &g, &m, &a, &b, |p| Box::new(Metric::lazy(&g, p))).unwrap();
-    assert_eq!(r.settled, expected.settled);
+    // Its work is its searches' alone, whichever rungs the ladder searched.
+    let mut searched = 0;
+    let (r, _) = plan::capped_with(
+        &mut Search::new(&g),
+        &g,
+        &m,
+        &a,
+        &b,
+        |p| Box::new(Metric::lazy(&g, p)),
+        |s, sm| {
+            let found = s.route(&g, sm, &a, &b);
+            searched += found.as_ref().map_or(0, |f| f.settled);
+            found
+        },
+    )
+    .unwrap();
+    assert_eq!(r.settled, searched);
     assert_eq!(r.coords, expected.coords);
+}
+
+// Metres east and north of a point in Missouri, as a fixture's node.
+fn metres(x: f64, y: f64) -> [i32; 2] {
+    [
+        (-90.0e7 + x / (38_f64.to_radians().cos() * 111_320.0) * 1e7).round() as i32,
+        (38.0e7 + y / 110_540.0 * 1e7).round() as i32,
+    ]
+}
+
+// A busy kilometre between two quiet ends, and a way round it at each
+// `(height, quiet)`: up `height` metres, along the first `quiet` metres
+// quietly and the rest busy, and down. The higher ways ride less of the
+// busy road for more distance, so each distance influence has its own.
+// Every length is `scale` times as long.
+fn ladder_network(arms: &[(f64, f64)], scale: f64) -> sidewinder_core::graph::Graph {
+    let at = |x: f64, y: f64| metres(x * scale, y * scale);
+    let mut nodes = vec![at(-100.0, 0.0), at(0.0, 0.0), at(1000.0, 0.0), at(1100.0, 0.0)];
+    for &(h, q) in arms {
+        nodes.extend([at(0.0, h), at(q, h), at(1000.0, h)]);
+    }
+    let mut n = crate::support::Network::new(&nodes);
+    let busy = |s: &mut crate::support::Street| {
+        s.way.road_class = sidewinder_core::kinds::RoadClass::Primary as u8;
+        s.way.level = sidewinder_core::kinds::BUSY;
+        s.way.maxspeed_fwd = 60.0;
+        s.way.maxspeed_bwd = 60.0;
+    };
+    n.edge(0, 1);
+    busy(n.edge(1, 2));
+    n.edge(2, 3);
+    for j in 0..arms.len() as u32 {
+        let (p, m, q) = (4 + 3 * j, 5 + 3 * j, 6 + 3 * j);
+        n.edge(1, p);
+        n.edge(p, m);
+        busy(n.edge(m, q));
+        n.edge(q, 2);
+    }
+    n.build()
+}
+
+// Ways round each, of the fixture's: between them, the ladder's rungs from
+// 400 to 6400 each fit some cap, climbing near the limit, bisecting further.
+const ARMS: [&[(f64, f64)]; 3] = [
+    &[(200.0, 200.0), (400.0, 400.0), (600.0, 600.0), (800.0, 800.0), (1000.0, 1000.0)],
+    &[(100.0, 300.0), (300.0, 500.0), (500.0, 700.0), (900.0, 900.0), (1500.0, 1000.0)],
+    &[(150.0, 500.0), (300.0, 800.0), (600.0, 950.0), (1200.0, 1000.0)],
+];
+
+fn ladder_model(g: &sidewinder_core::graph::Graph, cap: f32) -> Metric<'_> {
+    Metric::lazy(
+        g,
+        Params {
+            detour_cap: cap,
+            detour_extra_m: 0.0,
+            ..Params::builtin("safer", None).unwrap()
+        },
+    )
+}
+
+// A capped leg's route, its retry's distance influence, and the retries'
+// distance influences in the order they were searched.
+fn capped_tried<'g>(
+    g: &'g sidewinder_core::graph::Graph,
+    m: &Metric<'g>,
+    a: &sidewinder_core::search::Snap,
+    b: &sidewinder_core::search::Snap,
+    mut starve: impl FnMut(f32) -> bool,
+) -> (sidewinder_core::route::Route, Option<f32>, Vec<f32>) {
+    let mut searches = 0;
+    let mut tried = Vec::new();
+    let mut search = Search::new(g);
+    let whole = search.control.max_settled;
+    let (r, retry) = plan::capped_with(
+        &mut search,
+        g,
+        m,
+        a,
+        b,
+        |p| Box::new(Metric::lazy(g, p)),
+        |s, sm| {
+            searches += 1;
+            // The model's own search, then Direct's reference, then retries.
+            if searches > 2 {
+                tried.push(sm.p.distance_influence);
+                if starve(sm.p.distance_influence) {
+                    s.control.max_settled = 1;
+                    let found = s.route(g, sm, a, b);
+                    s.control.max_settled = whole;
+                    return found;
+                }
+            }
+            s.route(g, sm, a, b)
+        },
+    )
+    .unwrap();
+    (r, retry.map(|rm| rm.p.distance_influence), tried)
+}
+
+// The ladder as it was first climbed, rung by rung from the bottom: the
+// route, the rung taken, and how many retries it searched.
+fn climbed(
+    g: &sidewinder_core::graph::Graph,
+    m: &Metric,
+    a: &sidewinder_core::search::Snap,
+    b: &sidewinder_core::search::Snap,
+) -> (sidewinder_core::route::Route, Option<f32>, usize) {
+    let mut search = Search::new(g);
+    let own = search.route(g, m, a, b).unwrap();
+    let r = sidewinder_core::route::assemble(g, m, &own, a, b);
+    let direct = Metric::lazy(g, Params::builtin("direct", None).unwrap());
+    let d = search.route(g, &direct, a, b).unwrap();
+    let limit = plan::detour_limit(&m.p, sidewinder_core::route::assemble(g, &direct, &d, a, b).distance);
+    if r.distance <= limit {
+        return (r, None, 0);
+    }
+    let mut best = (r, None, 0);
+    for influence in plan::detour_steps(&m.p, best.0.distance, limit) {
+        let rm = Metric::lazy(
+            g,
+            Params {
+                distance_influence: influence,
+                detour_cap: 0.0,
+                tile_leg_weight: m.p.tile_leg_weight.max(m.p.long_leg_weight),
+                ..m.p.clone()
+            },
+        );
+        let found = search.route(g, &rm, a, b).unwrap();
+        best = (sidewinder_core::route::assemble(g, &rm, &found, a, b), Some(influence), best.2 + 1);
+        if best.0.distance <= limit {
+            break;
+        }
+    }
+    best
+}
+
+/// Bisecting the detour cap's ladder (#268) takes the very rung climbing
+/// it would, route for route, and on a leg far over its limit searches
+/// fewer rungs: an exact search's route runs no longer as its distance
+/// influence rises. Near the limit it still climbs from the bottom.
+#[test]
+fn bisecting_the_ladder_takes_the_rung_climbing_would() {
+    let (mut bisected, mut climbed_too) = (0, 0);
+    let mut taken = std::collections::BTreeSet::new();
+    for arms in ARMS {
+        let g = ladder_network(arms, 1.0);
+        let (a, b) = (at(&g, 0, 0.5), at(&g, 2, 0.5));
+        // From a cap nothing fits (the last rung stands) to one Calm's own route does.
+        for cap in [0.9, 1.05, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8, 2.0, 2.3, 2.6, 3.0] {
+            let m = ladder_model(&g, cap);
+            let (expected, rung, searched) = climbed(&g, &m, &a, &b);
+            let (got, retry, tried) = capped_tried(&g, &m, &a, &b, |_| false);
+            assert_eq!(got.coords, expected.coords, "cap {cap}: tried {tried:?}");
+            assert_eq!(got.distance.to_bits(), expected.distance.to_bits());
+            assert_eq!(got.weight.to_bits(), expected.weight.to_bits());
+            assert_eq!(retry, rung, "cap {cap}: tried {tried:?}");
+            assert!(!got.cap_skipped);
+            // Bisected, at most three of five rungs (two of three);
+            // climbed, the very rungs climbing searched.
+            if tried.windows(2).any(|w| w[1] < w[0]) || tried.first().is_some_and(|&d| d > 1600.0) {
+                bisected += 1;
+                assert!(tried.len() <= 3, "cap {cap}: {tried:?}");
+            } else {
+                assert_eq!(tried.len(), searched, "cap {cap}: {tried:?}");
+                climbed_too += usize::from(searched > 0);
+            }
+            if let Some(d) = rung {
+                taken.insert(d as u32);
+            }
+        }
+    }
+    assert!(bisected >= 10 && climbed_too >= 2, "{bisected} bisected, {climbed_too} climbed");
+    assert_eq!(taken.into_iter().collect::<Vec<_>>(), [400, 1600, 3200, 6400]);
+}
+
+/// Far over its limit, the ladder bisects from its middle; within
+/// NEAR_OVER of it, it climbs from 400, as most such legs fit low.
+#[test]
+fn the_ladder_climbs_near_its_limit_and_bisects_far_over() {
+    let g = ladder_network(ARMS[2], 1.0);
+    let (a, b) = (at(&g, 0, 0.5), at(&g, 2, 0.5));
+    // 1.05 times over: 400, 800, then 1600 fits.
+    let (_, retry, tried) = capped_tried(&g, &ladder_model(&g, 2.0), &a, &b, |_| false);
+    assert_eq!((retry, tried), (Some(1600.0), vec![400.0, 800.0, 1600.0]));
+    // 1.17 times over: 1600 fits, then 800 doesn't; climbing searched three.
+    let (_, retry, tried) = capped_tried(&g, &ladder_model(&g, 1.8), &a, &b, |_| false);
+    assert_eq!((retry, tried), (Some(1600.0), vec![1600.0, 800.0]));
+    // Far over (from 1600 up): 3200 doesn't fit, so 1600 is never searched.
+    let (_, retry, tried) = capped_tried(&g, &ladder_model(&g, 1.1), &a, &b, |_| false);
+    assert_eq!((retry, tried), (Some(6400.0), vec![3200.0, 6400.0]));
+}
+
+/// A long leg searched without a hierarchy inflates its bound (weighted
+/// A*, #13): its routes needn't shorten as the distance influence rises,
+/// so its ladder is still climbed. The same leg searched exactly bisects.
+#[test]
+fn a_weighted_long_leg_climbs_the_ladder() {
+    let g = ladder_network(ARMS[2], 30.0);
+    let (a, b) = (at(&g, 0, 0.5), at(&g, 2, 0.5));
+    let model = |weight| {
+        Metric::lazy(
+            &g,
+            Params {
+                long_leg_weight: weight,
+                ..ladder_model(&g, 1.8).p
+            },
+        )
+    };
+    let weighted = model(1.2);
+    assert!(sidewinder_core::graph::haversine(a.point, b.point) > f64::from(weighted.p.long_leg_m));
+    let (r, retry, tried) = capped_tried(&g, &weighted, &a, &b, |_| false);
+    let (expected, rung, searched) = climbed(&g, &weighted, &a, &b);
+    assert_eq!((r.coords, retry), (expected.coords, rung));
+    assert_eq!(tried.len(), searched);
+    assert!(tried[0] == 400.0 && tried.windows(2).all(|w| w[0] < w[1]), "climbed: {tried:?}");
+    let (_, retry, tried) = capped_tried(&g, &model(1.0), &a, &b, |_| false);
+    assert_eq!((retry, tried), (Some(1600.0), vec![1600.0, 800.0]), "exact, bisected");
+}
+
+/// A bisected ladder whose search runs out of work keeps the lowest rung
+/// already found to fit, the cap held; with none, the highest rung tried
+/// stands (or Calm's own route), marked `cap_skipped` only for want of work.
+#[test]
+fn a_bisected_ladder_out_of_work_keeps_what_it_found() {
+    let g = ladder_network(ARMS[2], 1.0);
+    let (a, b) = (at(&g, 0, 0.5), at(&g, 2, 0.5));
+    let m = ladder_model(&g, 1.8);
+    let (fits, _, _) = capped_tried(&g, &m, &a, &b, |_| false);
+    // 1600 fits, then 800 runs out: 1600's route stands, the cap held.
+    let (r, retry, tried) = capped_tried(&g, &m, &a, &b, |d| d == 800.0);
+    assert_eq!((retry, tried), (Some(1600.0), vec![1600.0, 800.0]));
+    assert_eq!(r.coords, fits.coords);
+    assert!(!r.cap_skipped);
+    // The first rung runs out: Calm's own route, over the cap.
+    let (own, _, _) = capped_tried(&g, &ladder_model(&g, 0.0), &a, &b, |_| false);
+    let (r, retry, tried) = capped_tried(&g, &m, &a, &b, |d| d == 1600.0);
+    assert_eq!((retry, tried), (None, vec![1600.0]));
+    assert_eq!(r.coords, own.coords);
+    assert!(r.cap_skipped);
+    // 3200 doesn't fit, then 6400 runs out: 3200's route, over the cap.
+    let m = ladder_model(&g, 1.1);
+    let (r, retry, tried) = capped_tried(&g, &m, &a, &b, |d| d == 6400.0);
+    assert_eq!((retry, tried), (Some(3200.0), vec![3200.0, 6400.0]));
+    assert!(r.cap_skipped);
+    assert!(r.distance > plan::detour_limit(&m.p, 1099.0));
 }
