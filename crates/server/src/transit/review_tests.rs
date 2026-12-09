@@ -540,3 +540,88 @@ fn zero_distance_routed_transfer_emits_empty_steps_without_dummy_turns() {
     assert_eq!(coords.len(), 2);
     assert_ne!(coords[0], coords[1]);
 }
+
+/// An answer without its timings, which are all that may differ between runs.
+fn untimed(mut v: Value) -> Value {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.retain(|k, _| k != "ms" && !k.ends_with("Ms"));
+                o.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut v);
+    v
+}
+
+#[test]
+fn trips_answer_the_same_with_idle_workers_helping_or_none() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let g = Box::leak(Box::new(
+        sidewinder_build::build(
+            sidewinder_build::osm::Extract::read(&fixtures.join("tower-grove.osm.pbf"), &std::env::temp_dir()).unwrap(),
+            None,
+        )
+        .unwrap()
+        .0,
+    ));
+    let ledger = sidewinder_transit::ledger::Ledger::read(&fixtures.join("transit/feeds.json")).unwrap();
+    let tables = sidewinder_transit::build::region(
+        &ledger,
+        "fixture",
+        &fixtures.join("transit"),
+        g,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        false,
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("helpers-{}.transit", getrandom::u64().unwrap()));
+    tables.write(&path).unwrap();
+    let tr = Transit::load(&path, g).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let app = App::of(Map::new(g).with_transit(tr)).with_transit();
+    let tt = &app.maps[0].transit.as_ref().unwrap().tt;
+    let n = tt.stops.len() as u32;
+    // A little off the stops, so both trees have streets to grow over.
+    let near = |s: u32| {
+        let p = tt.coord(s);
+        [p[0] + 0.0012, p[1] - 0.0009]
+    };
+    let mut bodies = Vec::new();
+    for (i, from) in (0..n).step_by(3).enumerate() {
+        let to = (from * 7 + 5) % n;
+        let mut b = json!({"from": near(from), "to": near(to)});
+        b[if i % 2 == 0 { "departAt" } else { "arriveBy" }] = json!(format!("2026-11-02T{:02}:20:00-06:00", 7 + i % 3));
+        if i % 3 == 2 {
+            b["mode"] = json!("bike");
+        }
+        bodies.push(b);
+    }
+    let answers = |app: &App| -> Vec<Value> {
+        bodies
+            .iter()
+            .map(|b| match app.transit(&crate::street::read(b.clone()).unwrap()) {
+                Ok(v) => untimed(v),
+                Err(p) => json!({"code": p.code}),
+            })
+            .collect()
+    };
+    let helped = answers(&app);
+    let alone = {
+        // Every worker busy: no helper can be had, and each tree grows in turn.
+        let search = &app.admission.search;
+        let _busy = search.clone().try_acquire_many_owned(search.available_permits() as u32).unwrap();
+        assert!(app.admission.try_helper().is_none());
+        answers(&app)
+    };
+    assert_eq!(helped, alone);
+    assert!(helped.iter().filter(|v| v.get("options").is_some()).count() >= 3, "{helped:?}");
+    assert_eq!(
+        app.admission.search.available_permits(),
+        app.admission.workers(),
+        "helpers give their workers back"
+    );
+}

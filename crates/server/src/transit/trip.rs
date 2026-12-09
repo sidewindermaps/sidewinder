@@ -52,6 +52,14 @@ pub fn pace(bike: bool, speed: Option<f64>) -> f64 {
     }
 }
 
+/// Whether the trees to and from the rides, which draw on the request's
+/// own allowance, can grow at once and answer exactly as one after the
+/// other: each settles at most `WIDEN_UNTIL` and holds a chunk more while
+/// it runs, so with room for both, neither finds it run out either way.
+fn trees_fit(control: &SearchControl) -> bool {
+    control.work.remaining() >= 2 * (crate::isochrone::WIDEN_UNTIL + sidewinder_core::search::WORK_CHUNK)
+}
+
 impl App {
     /// Draw a stored footpath on the exact links and model used at build time.
     /// Rider settings and endpoint snapping apply only to access and egress.
@@ -200,6 +208,8 @@ impl App {
         let (mut trees_ms, mut raptor_ms) = (0.0, 0.0);
         let limits: &[f64] = if bike { &[ACCESS_S] } else { &[ACCESS_S, ACCESS_WIDE_S, ACCESS_LONG_S] };
         let mut tried = 0.0;
+        // The ends are snapped once, for every limit's trees.
+        let (src, dst) = (map.snap_point(&m, a)?, map.snap_point(&m, b)?);
         for &limit in limits {
             // A longer walk is offered only when it gets the rider there half
             // an hour sooner (below), and a walk longer than the last limit
@@ -219,8 +229,10 @@ impl App {
             }
             tried = limit;
             let t0 = Instant::now();
-            let mut there = self.transit_ends(map, tr, &m, a, true, limit, pace, nominal, buffer, control)?;
-            let mut back = self.transit_ends(map, tr, &m, b, false, limit, pace, nominal, 0.0, control)?;
+            let there = || self.transit_ends_from(map, tr, &m, a, &src, true, limit, pace, nominal, buffer, control);
+            let back = || self.transit_ends_from(map, tr, &m, b, &dst, false, limit, pace, nominal, 0.0, control);
+            let (there, back) = if trees_fit(control) { self.join(there, back) } else { (there(), back()) };
+            let (mut there, mut back) = (there?, back?);
             if let Some(shared) = &shared {
                 shared.merge(&mut there, true, buffer);
                 shared.merge(&mut back, false, 0.0);

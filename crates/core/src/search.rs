@@ -113,6 +113,10 @@ impl WorkBudget {
     pub fn exhausted(&self) -> bool {
         self.used() >= self.limit
     }
+    /// Directions still to be settled before this allowance runs out.
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used())
+    }
 }
 
 /// Per-search work and request lifetime, shared by point and tree searches.
@@ -240,8 +244,9 @@ impl SearchControl {
     }
 }
 
-/// Settled directions a `WorkBatch` takes from its allowance at once.
-const WORK_CHUNK: usize = 256;
+/// Settled directions a `WorkBatch` takes from its allowance at once: a
+/// search running holds at most this many more than it has settled.
+pub const WORK_CHUNK: usize = 256;
 
 /// One search's `SearchControl::settle`: it charges the allowance (and the
 /// request's work) up to `WORK_CHUNK` directions at a time, and gives back

@@ -124,7 +124,18 @@ pub struct State {
     label: Vec<i64>,
     parent: Vec<Parent>,
     best: Vec<i64>,
-    rides: Vec<std::collections::HashMap<u32, (i64, Parent)>>,
+    /// Each round's ride to each stop (`ride`), as `label` is laid out: the
+    /// stop's place in `rides`, or NONE. A walk on in the same round can
+    /// overwrite `label` and `parent`, so a round's ride is kept apart from
+    /// them; reset with them by `touched`.
+    ride_at: Vec<u32>,
+    /// The ride arrivals (forward; departures backward) a search has found,
+    /// with their parents, in the order found.
+    rides: Vec<(i64, Parent)>,
+    /// Seconds from each stop to the far end (forward: egress; backward:
+    /// access), the least where the query names a stop twice; set and
+    /// cleared by each search.
+    end_secs: Vec<Option<u32>>,
     touched: Vec<u32>,
     is_touched: Vec<bool>,
     marked: Vec<bool>,
@@ -160,7 +171,9 @@ impl State {
             label: vec![empty; n * (rounds + 1)],
             parent: vec![Parent::None; n * (rounds + 1)],
             best: vec![empty; n],
-            rides: (0..=rounds).map(|_| Default::default()).collect(),
+            ride_at: vec![NONE; n * (rounds + 1)],
+            rides: Vec::new(),
+            end_secs: vec![None; n],
             touched: Vec::new(),
             is_touched: vec![false; n],
             marked: vec![false; n],
@@ -181,7 +194,13 @@ impl Raptor {
     pub fn bytes(&self) -> usize {
         [&self.state, &self.other]
             .iter()
-            .map(|s| s.label.len() * 8 + s.parent.len() * std::mem::size_of::<Parent>() + s.n * 10)
+            .map(|s| {
+                s.label.len() * 8
+                    + s.parent.len() * std::mem::size_of::<Parent>()
+                    + s.ride_at.len() * 4
+                    + s.rides.capacity() * std::mem::size_of::<(i64, Parent)>()
+                    + s.n * 18
+            })
             .sum()
     }
     fn prepare(&mut self, empty: i64) {
@@ -189,14 +208,13 @@ impl Raptor {
             std::mem::swap(&mut self.state, &mut self.other);
         }
         let state = &mut self.state;
-        for rides in &mut state.rides {
-            rides.clear();
-        }
+        state.rides.clear();
         for s in state.touched.drain(..) {
             let s = s as usize;
             for k in 0..=state.rounds {
                 state.label[k * state.n + s] = empty;
                 state.parent[k * state.n + s] = Parent::None;
+                state.ride_at[k * state.n + s] = NONE;
             }
             state.best[s] = empty;
             state.is_touched[s] = false;
@@ -225,6 +243,44 @@ impl State {
         if !self.is_touched[s] {
             self.is_touched[s] = true;
             self.touched.push(s as u32);
+        }
+    }
+
+    /// Round `k`'s ride to stop `p`, if a ride reached it that round.
+    fn ride(&self, k: usize, p: u32) -> Option<(i64, Parent)> {
+        let i = self.ride_at[k * self.n + p as usize];
+        (i != NONE).then(|| self.rides[i as usize])
+    }
+
+    /// Round `k`'s ride to stop `p`, replacing any before it; the one it
+    /// replaced. A stop given a ride must be touched or its ride taken back
+    /// (`unset_ride`) before the next search.
+    fn set_ride(&mut self, k: usize, p: u32, ride: (i64, Parent)) -> Option<(i64, Parent)> {
+        let at = &mut self.ride_at[k * self.n + p as usize];
+        if *at == NONE {
+            *at = self.rides.len() as u32;
+            self.rides.push(ride);
+            None
+        } else {
+            Some(std::mem::replace(&mut self.rides[*at as usize], ride))
+        }
+    }
+
+    fn unset_ride(&mut self, k: usize, p: u32) {
+        self.ride_at[k * self.n + p as usize] = NONE;
+    }
+
+    /// The query's far ends (`end_secs`), the least seconds for each stop.
+    fn set_ends(&mut self, ends: &[(u32, u32)]) {
+        for &(s, secs) in ends {
+            let e = &mut self.end_secs[s as usize];
+            *e = Some(e.map_or(secs, |e| e.min(secs)));
+        }
+    }
+
+    fn clear_ends(&mut self, ends: &[(u32, u32)]) {
+        for &(s, _) in ends {
+            self.end_secs[s as usize] = None;
         }
     }
 
@@ -291,11 +347,7 @@ impl State {
                 }
             }
         }
-        let mut egress: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(q.egress.len());
-        for &(s, secs) in q.egress {
-            let e = egress.entry(s).or_insert(secs);
-            *e = (*e).min(secs);
-        }
+        self.set_ends(q.egress);
         for k in 1..=rounds {
             for &s in &marked {
                 self.marked[s as usize] = false;
@@ -358,7 +410,7 @@ impl State {
                                     alight: i as u16,
                                 };
                                 let _ = seated;
-                                self.rides[k].insert(p as u32, (a, self.parent[cur + p]));
+                                self.set_ride(k, p as u32, (a, self.parent[cur + p]));
                                 improved.push(p as u32);
                             }
                         }
@@ -391,7 +443,7 @@ impl State {
             for &p in &improved {
                 let p = p as usize;
                 // Only from a ride's arrival: walks don't chain.
-                let Some(&(a, _)) = self.rides[k].get(&(p as u32)) else { continue };
+                let Some((a, _)) = self.ride(k, p as u32) else { continue };
                 for &[o, secs] in tt.foot_out(p as u32) {
                     let o = o as usize;
                     let t = a + i64::from(secs);
@@ -416,8 +468,8 @@ impl State {
                 // finish already times the way from every stop near it, so a
                 // walk on to another stop first would only stretch the way
                 // past its limit.
-                let Some(&(ride_time, _)) = self.rides[k].get(&p) else { continue };
-                if let Some(&secs) = egress.get(&p) {
+                let Some((ride_time, _)) = self.ride(k, p) else { continue };
+                if let Some(secs) = self.end_secs[p as usize] {
                     let t = ride_time + i64::from(secs);
                     if t < target && round_best.is_none_or(|b| t < b.0) {
                         round_best = Some((t, p));
@@ -435,7 +487,12 @@ impl State {
         for &s in &marked {
             self.marked[s as usize] = false;
         }
-        found.into_iter().filter_map(|(k, p)| self.journey_forward(tt, k, p, egress[&p])).collect()
+        let journeys: Vec<Journey> = found
+            .into_iter()
+            .filter_map(|(k, p)| self.journey_forward(tt, k, p, self.end_secs[p as usize].expect("an egress stop")))
+            .collect();
+        self.clear_ends(q.egress);
+        journeys
     }
 
     fn journey_forward(&self, tt: &Timetable, mut k: usize, mut p: u32, egress: u32) -> Option<Journey> {
@@ -448,7 +505,7 @@ impl State {
             if guard > 64 {
                 return None;
             }
-            let parent = if ride { self.rides[k].get(&p)?.1 } else { self.parent[k * n + p as usize] };
+            let parent = if ride { self.ride(k, p)?.1 } else { self.parent[k * n + p as usize] };
             ride = false;
             match parent {
                 Parent::Ride {
@@ -518,11 +575,7 @@ impl State {
                 }
             }
         }
-        let mut access: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(q.access.len());
-        for &(s, secs) in q.access {
-            let e = access.entry(s).or_insert(secs);
-            *e = (*e).min(secs);
-        }
+        self.set_ends(q.access);
         for k in 1..=rounds {
             for &s in &marked {
                 self.marked[s as usize] = false;
@@ -559,7 +612,7 @@ impl State {
                     {
                         let alight_stop = tt.route_stops(r)[a];
                         if let Some(first) = first
-                            && let Some(&secs) = access.get(&(p as u32))
+                            && let Some(secs) = self.end_secs[p]
                         {
                             let deadline = self.label[prev + alight_stop as usize];
                             let chosen = tt.latest(r, a, deadline, |c, d, arr| {
@@ -623,7 +676,7 @@ impl State {
                                     board: i as u16,
                                     alight: a as u16,
                                 };
-                                self.rides[k].insert(p as u32, (d, self.parent[cur + p]));
+                                self.set_ride(k, p as u32, (d, self.parent[cur + p]));
                                 improved.push(p as u32);
                             }
                         }
@@ -652,7 +705,7 @@ impl State {
             let mut walked: Vec<u32> = Vec::new();
             for &p in &improved {
                 let p = p as usize;
-                let Some(&(d, _)) = self.rides[k].get(&(p as u32)) else { continue };
+                let Some((d, _)) = self.ride(k, p as u32) else { continue };
                 for &[o, secs] in tt.foot_in(p as u32) {
                     let o = o as usize;
                     let t = d - i64::from(secs);
@@ -672,22 +725,26 @@ impl State {
                 }
             }
             if let Some((leaving, p, parent)) = first_best {
-                let old = self.rides[k].insert(p, (leaving + i64::from(access[&p]), parent));
-                if let Some(j) = self.journey_backward(tt, k, p, access[&p]) {
+                let secs = self.end_secs[p as usize].expect("an access stop");
+                // The first ride stands in for the round's own ride to `p`
+                // only while its journey is read back.
+                let old = self.set_ride(k, p, (leaving + i64::from(secs), parent));
+                if let Some(j) = self.journey_backward(tt, k, p, secs) {
                     target = leaving;
                     selected.push(j);
                 }
-                if let Some(old) = old {
-                    self.rides[k].insert(p, old);
-                } else {
-                    self.rides[k].remove(&p);
+                match old {
+                    Some(old) => {
+                        self.set_ride(k, p, old);
+                    }
+                    None => self.unset_ride(k, p),
                 }
             }
             let mut round_best: Option<(i64, u32)> = None;
             for &p in &marked {
-                let Some(&(ride_time, _)) = self.rides[k].get(&p) else { continue };
+                let Some((ride_time, _)) = self.ride(k, p) else { continue };
                 if first.is_none()
-                    && let Some(&secs) = access.get(&p)
+                    && let Some(secs) = self.end_secs[p as usize]
                 {
                     let t = ride_time - i64::from(secs);
                     if t > target && round_best.is_none_or(|b| t > b.0) {
@@ -706,11 +763,16 @@ impl State {
         for &s in &marked {
             self.marked[s as usize] = false;
         }
-        if first.is_some() {
+        let journeys: Vec<Journey> = if first.is_some() {
             selected
         } else {
-            found.into_iter().filter_map(|(k, p)| self.journey_backward(tt, k, p, access[&p])).collect()
-        }
+            found
+                .into_iter()
+                .filter_map(|(k, p)| self.journey_backward(tt, k, p, self.end_secs[p as usize].expect("an access stop")))
+                .collect()
+        };
+        self.clear_ends(q.access);
+        journeys
     }
 
     fn journey_backward(&self, tt: &Timetable, mut k: usize, mut p: u32, access: u32) -> Option<Journey> {
@@ -723,7 +785,7 @@ impl State {
             if guard > 64 {
                 return None;
             }
-            let parent = if ride { self.rides[k].get(&p)?.1 } else { self.parent[k * n + p as usize] };
+            let parent = if ride { self.ride(k, p)?.1 } else { self.parent[k * n + p as usize] };
             ride = false;
             match parent {
                 Parent::Ride {
