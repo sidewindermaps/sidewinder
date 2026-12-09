@@ -322,7 +322,10 @@ impl Grid {
         Self { list: Cow::Owned(list) }
     }
 
-    fn near(&self, g: &Graph, plane: Plane, a: Point, b: Point, pad: f64, lights: bool) -> Vec<Seg> {
+    /// The segments near a to b, in the order Python's grid visits them, in
+    /// `near`'s buffers (kept for the next query).
+    #[allow(clippy::too_many_arguments)]
+    fn near<'n>(&self, g: &Graph, plane: Plane, a: Point, b: Point, pad: f64, lights: bool, near: &'n mut Near) -> impl Iterator<Item = &'n Seg> {
         let lo = [
             (a[0].min(b[0]) - pad).div_euclid(CELL_M) as i32,
             (a[1].min(b[1]) - pad).div_euclid(CELL_M) as i32,
@@ -336,16 +339,18 @@ impl Grid {
         let east = cell((hi[0] + 1) as f64 * CELL_M / (plane.0 * 111320.0) + 1e-9);
         let south = cell(lo[1] as f64 * CELL_M / 110540.0 - 1e-9);
         let north = cell((hi[1] + 1) as f64 * CELL_M / 110540.0 + 1e-9);
-        let mut pieces = Vec::new();
+        let Near { pieces, segs } = near;
+        pieces.clear();
+        segs.clear();
+        // Unsigned cell keys wrap at the equator.
+        let (ranges, count) = if south < 0 && north >= 0 {
+            ([(south, -1), (0, north)], 2)
+        } else {
+            ([(south, north), (0, 0)], 1)
+        };
         for x in west..=east {
             let x = longitude_cell(x);
-            // Unsigned cell keys wrap at the equator.
-            let ranges = if south < 0 && north >= 0 {
-                vec![(south, -1), (0, north)]
-            } else {
-                vec![(south, north)]
-            };
-            for (s, n) in ranges {
+            for &(s, n) in &ranges[..count] {
                 let from = self.list.partition_point(|p| p.key < key(x, s));
                 let to = from + self.list[from..].partition_point(|p| p.key <= key(x, n));
                 pieces.extend(self.list[from..to].iter().map(|p| (p.owner, p.segment)));
@@ -353,8 +358,7 @@ impl Grid {
         }
         pieces.sort_unstable();
         pieces.dedup();
-        let mut segs = Vec::new();
-        for (owner, i) in pieces {
+        for &(owner, i) in pieces.iter() {
             let (a, b) = if lights {
                 let p = plane.at(rounded(g.node_coord[owner as usize]));
                 (p, p)
@@ -371,8 +375,15 @@ impl Grid {
         // Python visits cells x then y, and pieces in their input order.
         // Keep that order even for coincident hits: sorting hits is stable.
         segs.sort_unstable_by_key(|s| s.0);
-        segs.into_iter().map(|s| s.1).collect()
+        segs.iter().map(|s| &s.1)
     }
+}
+
+/// `Grid::near`'s working buffers, reused query to query.
+#[derive(Default)]
+struct Near {
+    pieces: Vec<(u32, u32)>,
+    segs: Vec<((i32, i32, u32, u32), Seg)>,
 }
 
 #[derive(Default)]
@@ -476,10 +487,10 @@ impl Index {
 
     /// What stops the busy traffic near these points (in the plane), if
     /// anything (#37): "all" wins over "approach".
-    fn stop_near(&self, g: &Graph, plane: Plane, points: &[Point]) -> Option<&'static str> {
+    fn stop_near(&self, g: &Graph, plane: Plane, points: &[Point], near: &mut Near) -> Option<&'static str> {
         let mut found = None;
         for &p in points {
-            for s in self.stops.near(g, plane, p, p, STOP_M, true) {
+            for s in self.stops.near(g, plane, p, p, STOP_M, true, near) {
                 let d = (s.a[0] - p[0]).hypot(s.a[1] - p[1]);
                 if d <= STOP_M && g.node_flags[s.owner as usize] & u32::from(N_STOP_ALL) != 0 {
                     return Some("all");
@@ -496,7 +507,7 @@ impl Index {
     pub fn stop_at(&self, g: &Graph, v: u32) -> Option<&'static str> {
         let p = rounded(g.node_coord[v as usize]);
         let plane = Plane(p[1].to_radians().cos(), p[0]);
-        self.stop_near(g, plane, &[plane.at(p)])
+        self.stop_near(g, plane, &[plane.at(p)], &mut Near::default())
     }
 
     pub fn lists(&self) -> [&[Piece]; 3] {
@@ -609,11 +620,13 @@ impl Index {
             let f = (s - cum[lo]) / if span == 0.0 { 1.0 } else { span };
             [pts[lo][0] + f * (pts[hi][0] - pts[lo][0]), pts[lo][1] + f * (pts[hi][1] - pts[lo][1])]
         };
-        let clear_of = |p, street: &str, owner| {
+        // One set of buffers for the line's segments, one for the queries
+        // made about each hit.
+        let (mut outer, mut inner) = (Near::default(), Near::default());
+        let clear_of = |p, street: &str, owner, near: &mut Near| {
             !self
                 .streets
-                .near(g, plane, p, p, CLEAR_M, false)
-                .iter()
+                .near(g, plane, p, p, CLEAR_M, false, near)
                 .any(|s| (s.owner == owner || (!street.is_empty() && name(g, s.owner) == street)) && s.distance(p) < CLEAR_M)
         };
         let mut hits = Vec::new();
@@ -623,7 +636,7 @@ impl Index {
             if length <= 0.0 {
                 continue;
             }
-            for seg in self.streets.near(g, plane, a, b, 0.0, false) {
+            for seg in self.streets.near(g, plane, a, b, 0.0, false, &mut outer) {
                 let Some(t) = seg.intersect(a, b) else {
                     continue;
                 };
@@ -633,8 +646,7 @@ impl Index {
                 let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
                 let on_bridge = self
                     .bridges
-                    .near(g, plane, p, p, ON_BRIDGE_M, false)
-                    .iter()
+                    .near(g, plane, p, p, ON_BRIDGE_M, false, &mut inner)
                     .any(|s| s.distance(p) <= ON_BRIDGE_M && s.angle(a, b) < MIN_ANGLE);
                 if !on_bridge {
                     hits.push(Hit {
@@ -642,7 +654,7 @@ impl Index {
                         position: i as f64 + t,
                         index: if t < 0.5 { i } else { i + 1 },
                         p,
-                        seg,
+                        seg: *seg,
                     });
                 }
             }
@@ -663,7 +675,7 @@ impl Index {
             let (first, last) = (&group[0], &group[group.len() - 1]);
             let street = name(g, first.seg.owner);
             let (before, after) = (at(first.along - CROSS_M), at(last.along + CROSS_M));
-            if !(clear_of(before, &street, first.seg.owner) && clear_of(after, &street, last.seg.owner)) {
+            if !(clear_of(before, &street, first.seg.owner, &mut inner) && clear_of(after, &street, last.seg.owner, &mut inner)) {
                 continue;
             }
             if first.seg.side(before) == first.seg.side(after) {
@@ -676,8 +688,7 @@ impl Index {
                 signals.iter().any(|&(a, b)| a < b && h.position >= a - 1e-9 && h.position <= b + 1e-9)
                     || self
                         .lights
-                        .near(g, plane, h.p, h.p, LIGHT_M, true)
-                        .iter()
+                        .near(g, plane, h.p, h.p, LIGHT_M, true, &mut inner)
                         .any(|s| (s.a[0] - h.p[0]).hypot(s.a[1] - h.p[1]) <= LIGHT_M)
             });
             let points: Vec<Point> = group.iter().map(|h| h.p).collect();
@@ -686,7 +697,7 @@ impl Index {
                 coord: plane.back(first.p),
                 street: if ramps { g.name(g.way_of(first.seg.owner * 2).name).into() } else { street },
                 light,
-                stop: if light { None } else { self.stop_near(g, plane, &points) },
+                stop: if light { None } else { self.stop_near(g, plane, &points, &mut inner) },
                 facts: group_facts(g, &group.iter().map(|h| h.seg.owner).collect::<Vec<_>>()),
                 ramp: if ramps { Some(ramp_details(g, first.seg.owner * 2)) } else { None },
             });
@@ -717,6 +728,7 @@ struct Hit {
     p: Point,
     seg: Seg,
 }
+#[derive(Clone, Copy)]
 struct Seg {
     a: Point,
     b: Point,

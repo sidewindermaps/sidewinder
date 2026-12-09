@@ -1170,8 +1170,9 @@ mod review_tests {
         wait_for(|| !cache.preparing(&hash));
         let pooled = cache.profiles().pop().unwrap();
         let mapping = Arc::downgrade(pooled.potentials.mapping().unwrap());
-        let metric = Arc::new(Metric::lazy(cache.g, p).with_potential(Some(sidewinder_core::hierarchy::customize::Estimate::exact(pooled.potentials.clone()))));
-        cache.custom.lock().unwrap().get_or_make(hash, || metric);
+        let metric =
+            Arc::new(Metric::lazy(cache.g, p.clone()).with_potential(Some(sidewinder_core::hierarchy::customize::Estimate::exact(pooled.potentials.clone()))));
+        cache.custom.lock().unwrap().get_or_make(&p, || metric);
         drop(pooled);
         // Simulate the worker's retirement. No request can become the
         // last mapping owner through stale-generation LRU cleanup anymore.

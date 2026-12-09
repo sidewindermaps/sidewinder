@@ -582,7 +582,7 @@ mod tests {
         let map = &app.maps[0];
         let calm = map.metric(&Params::builtin("safer", None).unwrap());
         map.metric(&Params::builtin("direct", None).unwrap());
-        let count = || map.metrics.lock().unwrap().values().filter_map(|m| m.get()).filter(|m| m.is_cached()).count();
+        let count = || map.metrics.read().unwrap().values().filter_map(|m| m.get()).filter(|m| m.is_cached()).count();
         let before = count();
         let (a, b) = cap_ends(&app);
         let (route, retry) = map

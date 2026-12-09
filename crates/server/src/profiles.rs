@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::admission::before_search;
+use crate::metric_key;
 use axum::Extension;
 use axum::extract::State;
 use serde::Deserialize;
@@ -31,16 +32,16 @@ pub const POTENTIAL_LAMBDA_MAX: f32 = 3.0;
 /// The least recently used custom metrics are forgotten first.
 #[derive(Default)]
 pub struct Lru {
-    entries: HashMap<String, (Arc<Metric<'static>>, u64)>,
+    entries: HashMap<metric_key::Key, (Arc<Metric<'static>>, u64)>,
     tick: u64,
 }
 
 impl Lru {
-    /// The metric kept for `key`, or `make`'s, kept.
-    pub fn get_or_make(&mut self, key: String, make: impl FnOnce() -> Arc<Metric<'static>>) -> Arc<Metric<'static>> {
+    /// The metric kept for `p`, or `make`'s, kept.
+    pub fn get_or_make(&mut self, p: &Params, make: impl FnOnce() -> Arc<Metric<'static>>) -> Arc<Metric<'static>> {
         self.tick += 1;
         let tick = self.tick;
-        if let Some((m, used)) = self.entries.get_mut(&key) {
+        if let Some((m, used)) = self.entries.get_mut(p as &dyn metric_key::Keyed) {
             *used = tick;
             return m.clone();
         }
@@ -50,7 +51,7 @@ impl Lru {
             self.entries.remove(&oldest);
         }
         let m = make();
-        self.entries.insert(key, (m.clone(), tick));
+        self.entries.insert(metric_key::Key::of(p), (m.clone(), tick));
         m
     }
 
@@ -71,9 +72,8 @@ impl Lru {
 impl Map {
     /// A custom profile's metric on this map, from the bounded cache.
     pub(super) fn custom_metric(&self, p: &Params) -> Arc<Metric<'static>> {
-        let key = serde_json::to_string(p).unwrap_or_default();
         let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
-        let m = lru.get_or_make(key, || {
+        let m = lru.get_or_make(p, || {
             let mut m = Metric::lazy(self.g, p.clone()).with_potential(self.potential_for(p));
             m.side_source = self.side_source.clone();
             Arc::new(m)
