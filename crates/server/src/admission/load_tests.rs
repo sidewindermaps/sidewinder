@@ -117,7 +117,7 @@ fn lazy_server_skips_warmup_and_keeps_the_same_weights() {
     let cached = app(1);
     let lazy = App::new(cached.maps[0].g).with_lazy_weights();
     lazy.warm();
-    assert!(lazy.maps[0].metrics.lock().unwrap().is_empty());
+    assert!(lazy.maps[0].metrics.read().unwrap().is_empty());
     for profile in ["safer", "direct", "explore", "scofflaw"] {
         let a = cached.metric("bike", profile);
         let b = lazy.metric("bike", profile);

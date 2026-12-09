@@ -2,7 +2,7 @@
 //! crossing indexes, its models and their estimates, and the searches every
 //! endpoint runs on it.
 
-use crate::{CrossingIndex, NO_WAY, NOT_NEAR, Problem, customizer, mode_of, profiles, stopped, too_far, transit};
+use crate::{CrossingIndex, NO_WAY, NOT_NEAR, Problem, customizer, metric_key, mode_of, profiles, stopped, too_far, transit};
 use serde_json::Value;
 use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::coverage::Coverage;
@@ -13,7 +13,7 @@ use sidewinder_core::route::{self, Route};
 use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree};
 use sidewinder_core::snap::Snapper;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 /// What a map is called when its build didn't name it and nothing else does
@@ -31,7 +31,8 @@ pub struct Map {
     pub(crate) g: &'static Graph,
     pub(crate) snapper: Snapper,
     pub(crate) crossings: CrossingIndex,
-    pub(crate) metrics: Mutex<HashMap<String, MetricCell>>,
+    /// Built-in models' metrics, kept for good: read under a shared lock.
+    pub(crate) metrics: RwLock<HashMap<metric_key::Key, MetricCell>>,
     /// Custom profiles' metrics (v2's preferences, #84): a bounded cache, the
     /// least recently used forgotten first (`profiles::CUSTOM_METRICS`).
     pub(crate) custom: Arc<Mutex<profiles::Lru>>,
@@ -94,7 +95,7 @@ impl Map {
             g,
             snapper: Snapper::new(g),
             crossings,
-            metrics: Mutex::new(HashMap::new()),
+            metrics: RwLock::new(HashMap::new()),
             custom: Arc::new(Mutex::new(profiles::Lru::default())),
             searches: Mutex::new(Vec::new()),
             trees: Mutex::new(Vec::new()),
@@ -322,10 +323,12 @@ impl Map {
         if p.custom {
             return self.custom_metric(p);
         }
-        let p = &self.model(p);
-        let key = serde_json::to_string(p).unwrap_or_default();
-        let cell = self.metrics.lock().unwrap().entry(key).or_default().clone();
+        // The request's parameters key their model (the same ones, the same
+        // model), so a metric already kept is found without copying them.
+        let found = self.metrics.read().unwrap().get(p as &dyn metric_key::Keyed).cloned();
+        let cell = found.unwrap_or_else(|| self.metrics.write().unwrap().entry(metric_key::Key::of(p)).or_default().clone());
         cell.get_or_init(|| {
+            let p = &self.model(p);
             // Plain bike profiles keep their weights unless lazy weights were requested.
             let plain = !self.lazy_weights && !p.is_car() && !p.foot && !p.new_rider && !p.cargo && !p.prefer_alleys && p.hills == "any";
             let m = if plain {

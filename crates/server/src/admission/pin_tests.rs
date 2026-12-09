@@ -273,7 +273,7 @@ async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
         let response = router.clone().oneshot(request.body(Body::new(UnreadBody)).unwrap()).await.unwrap();
         assert_eq!(response.status().as_u16(), status);
     }
-    assert!(app.maps[0].metrics.lock().unwrap().is_empty());
+    assert!(app.maps[0].metrics.read().unwrap().is_empty());
 }
 
 #[test]

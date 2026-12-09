@@ -233,8 +233,9 @@ struct State {
     wrong: bool,
 }
 
+/// Junctions' ids hashed with one multiply: no SipHash for keys a request makes.
 #[derive(Default)]
-struct NodeHasher(u64);
+pub(crate) struct NodeHasher(u64);
 impl Hasher for NodeHasher {
     fn finish(&self) -> u64 {
         self.0
@@ -248,7 +249,7 @@ impl Hasher for NodeHasher {
         self.0 = u64::from(x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
-type Nodes<V> = HashMap<u32, V, BuildHasherDefault<NodeHasher>>;
+pub(crate) type Nodes<V> = HashMap<u32, V, BuildHasherDefault<NodeHasher>>;
 
 /// The best way found to a junction: its cost, length, wrong-way metres,
 /// and its first and last directions (NONE at the source).

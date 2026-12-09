@@ -51,6 +51,7 @@ pub mod family;
 pub mod gates;
 mod http_timeout;
 mod map;
+mod metric_key;
 mod shape;
 pub use admission::{AllowedMethod, Endpoint, QueueKind};
 pub use family::{Family, Mount};

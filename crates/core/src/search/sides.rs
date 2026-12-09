@@ -230,21 +230,67 @@ pub(super) fn factor(m: &Metric, de: u32, side: u8) -> f32 {
 /// controls. Positions are indexed in out_arcs order so expansion/ties retain
 /// the original ordering. f64 prefixes avoid cancellation on long rings.
 pub(super) struct Ring {
-    positions: Vec<usize>,
-    prefix: Vec<[f64; 2]>,
+    positions: Small<u32, ARMS>,
+    prefix: Small<[f64; 2], { ARMS + 1 }>,
     midblock: bool,
     blocked: bool,
 }
+
+/// Arms a ring keeps in place; a junction with more (rare) spills to the heap.
+const ARMS: usize = 8;
+
+/// Up to N values in place, or more on the heap.
+enum Small<T, const N: usize> {
+    Inline(u8, [T; N]),
+    Heap(Vec<T>),
+}
+impl<T: Copy + Default, const N: usize> Small<T, N> {
+    fn new(len: usize) -> Self {
+        if len <= N {
+            Small::Inline(len as u8, [T::default(); N])
+        } else {
+            Small::Heap(vec![T::default(); len])
+        }
+    }
+    fn bytes(&self) -> usize {
+        match self {
+            Small::Inline(..) => 0,
+            Small::Heap(v) => v.capacity() * std::mem::size_of::<T>(),
+        }
+    }
+}
+impl<T, const N: usize> std::ops::Deref for Small<T, N> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Small::Inline(len, a) => &a[..*len as usize],
+            Small::Heap(v) => v,
+        }
+    }
+}
+impl<T, const N: usize> std::ops::DerefMut for Small<T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self {
+            Small::Inline(len, a) => &mut a[..*len as usize],
+            Small::Heap(v) => v,
+        }
+    }
+}
+
 impl Ring {
     pub(super) fn new(g: &Graph, m: &Metric, v: u32) -> Self {
         let arcs = g.out_arcs(v);
-        let mut order: Vec<_> = (0..arcs.len()).collect();
+        let mut order = Small::<usize, ARMS>::new(arcs.len());
+        for (i, o) in order.iter_mut().enumerate() {
+            *o = i;
+        }
         order.sort_unstable_by(|&a, &b| g.bearing_out(arcs[a]).total_cmp(&g.bearing_out(arcs[b])).then(arcs[a].cmp(&arcs[b])));
-        let mut positions = vec![0; arcs.len()];
-        let mut prefix = Vec::with_capacity(arcs.len() + 1);
-        prefix.push([0.0, 0.0]);
+        let mut positions = Small::new(arcs.len());
+        let mut prefix = Small::<[f64; 2], { ARMS + 1 }>::new(arcs.len() + 1);
         for (i, &j) in order.iter().enumerate() {
-            positions[j] = i;
+            positions[j] = i as u32;
             let a = arcs[j];
             let mut price = [0.0, 0.0];
             if m.p.turns && sided(g, a) {
@@ -257,8 +303,8 @@ impl Ring {
                     f64::from(m.p.cross_busy_light),
                 ];
             }
-            let prev = prefix.last().unwrap();
-            prefix.push([prev[0] + price[0], prev[1] + price[1]]);
+            let prev = prefix[i];
+            prefix[i + 1] = [prev[0] + price[0], prev[1] + price[1]];
         }
         Self {
             positions,
@@ -268,7 +314,7 @@ impl Ring {
         }
     }
     pub(super) fn bytes(&self) -> usize {
-        self.positions.capacity() * std::mem::size_of::<usize>() + self.prefix.capacity() * std::mem::size_of::<[f64; 2]>()
+        self.positions.bytes() + self.prefix.bytes()
     }
     /// i and j are the incoming reverse arm and outgoing arm's out_arcs indices.
     #[allow(clippy::too_many_arguments)]
@@ -284,7 +330,7 @@ impl Ring {
         if n == 1 {
             return if from != to { 0.0 } else { INF };
         }
-        let (i, j) = (self.positions[i], self.positions[j]);
+        let (i, j) = (self.positions[i] as usize, self.positions[j] as usize);
         let before = (i + n - 1) % n;
         let after = (j + n - 1) % n;
         let starts = match from {
@@ -319,7 +365,7 @@ impl Ring {
 /// Request-local prices: never reused with a different metric or graph.
 #[derive(Default)]
 pub(super) struct Rings {
-    rings: std::collections::HashMap<u32, Ring>,
+    rings: crate::matching::Nodes<Ring>,
     allocated: usize,
 }
 impl Rings {

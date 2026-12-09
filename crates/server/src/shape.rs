@@ -110,6 +110,11 @@ fn left_crossings(g: &Graph, r: &Route, index: &CrossingIndex) -> Vec<Crossing> 
     out
 }
 
+/// An answer's object from its fields.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> serde_json::Map<String, Value> {
+    fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
 pub(crate) fn round5(x: f64) -> f64 {
     (x * 1e5).round() / 1e5
 }
@@ -567,9 +572,10 @@ pub(crate) fn shape_legs_cued(
     fill_elevation_holes(&mut pts);
     simplify(&pts, &mut keep, SIMPLIFY_M);
     let mut at = vec![0usize; pts.len()];
-    let mut coords = Vec::new();
-    let mut line = Vec::new();
-    let mut kept = Vec::new();
+    let count = keep.iter().filter(|&&k| k).count();
+    let mut coords = Vec::with_capacity(count);
+    let mut line = Vec::with_capacity(count);
+    let mut kept = Vec::with_capacity(count);
     for (i, p) in pts.iter().enumerate() {
         if !keep[i] {
             at[i] = coords.len().saturating_sub(1);
@@ -659,64 +665,94 @@ pub(crate) fn shape_legs_cued(
         cross = ramps::group(cross, &line);
     }
 
-    let mut out = json!({
-        "distance": distance.round() as i64,
-        "duration": time.round() as i64,
-        "ascent": ascent.round() as i64,
-        "descent": descent.round() as i64,
-        "geometry": {"type": "LineString", "coordinates": coords},
-        "steps": steps.iter().map(|s| {
-            let mut v = json!({
-                "distance": (s.distance * 10.0).round() / 10.0,
-                "duration": s.time.round() as i64,
-                "street": s.street,
-                "roadClass": s.road_class,
-                "traffic": s.traffic,
-                "maneuver": instructions::maneuver(s.sign),
-                "text": s.text,
-                "from": at[s.from],
-                "to": at[s.to],
-            });
+    // The answer's arrays are moved into it, not copied (as `json!` would):
+    // their numbers are written as before, by `json!`.
+    let steps: Vec<Value> = steps
+        .into_iter()
+        .map(|s| {
+            let mut v = object([
+                ("distance", json!((s.distance * 10.0).round() / 10.0)),
+                ("duration", json!(s.time.round() as i64)),
+                ("street", Value::String(s.street)),
+                ("roadClass", Value::String(s.road_class)),
+                ("traffic", Value::String(s.traffic)),
+                ("maneuver", json!(instructions::maneuver(s.sign))),
+                ("text", Value::String(s.text)),
+                ("from", json!(at[s.from])),
+                ("to", json!(at[s.to])),
+            ]);
             if let Some(car) = &s.car {
-                v.as_object_mut().unwrap().extend(serde_json::to_value(car).unwrap().as_object().unwrap().clone());
+                let Value::Object(car) = serde_json::to_value(car).unwrap() else {
+                    unreachable!("a car step is an object")
+                };
+                v.extend(car);
             }
-            if let Some(c) = &s.crosses {
-                v["crosses"] = json!(c);
+            if let Some(c) = s.crosses {
+                v.insert("crosses".into(), Value::String(c));
             }
-            if let Some((o, after)) = &s.ordinal {
-                v["ordinal"] = json!({"n": o.n, "counts": o.counts.name()});
+            if let Some((o, after)) = s.ordinal {
+                let mut ordinal = object([("n", json!(o.n)), ("counts", json!(o.counts.name()))]);
                 if o.after.is_some() {
-                    v["ordinal"]["after"] = json!(after);
+                    ordinal.insert("after".into(), Value::String(after));
                 }
+                v.insert("ordinal".into(), Value::Object(ordinal));
             }
-            v
-        }).collect::<Vec<_>>(),
-        "classes": classes.iter().map(|(a, b, (rc, lv, rough))| {
-            if rough.is_empty() { json!([at[*a], at[*b], rc, lv]) } else { json!([at[*a], at[*b], rc, lv, rough]) }
-        }).collect::<Vec<_>>(),
-        "infra": infra.iter().map(|(a, b, kind, name)| json!([at[*a], at[*b], kind, name])).collect::<Vec<_>>(),
-        "crossings": cross.iter().map(|c| {
-            let mut v = json!({
-                "index": c.index,
-                "coord": if c.kind == "cross" { c.coord } else { c.coord.map(round5) },
-                "street": c.street,
-                "light": c.light,
-                "kind": c.kind,
-                "class": c.facts.class,
-                "lanes": c.facts.lanes,
-                "maxspeed": c.facts.maxspeed,
-            });
+            Value::Object(v)
+        })
+        .collect();
+    let classes: Vec<Value> = classes
+        .into_iter()
+        .map(|(a, b, (rc, lv, rough))| {
+            let mut v = vec![json!(at[a]), json!(at[b]), Value::String(rc), Value::String(lv)];
+            if !rough.is_empty() {
+                v.push(Value::String(rough));
+            }
+            Value::Array(v)
+        })
+        .collect();
+    let infra: Vec<Value> = infra
+        .into_iter()
+        .map(|(a, b, kind, name)| Value::Array(vec![json!(at[a]), json!(at[b]), json!(kind), Value::String(name)]))
+        .collect();
+    let crossings: Vec<Value> = cross
+        .into_iter()
+        .map(|c| {
+            let mut v = object([
+                ("index", json!(c.index)),
+                ("coord", json!(if c.kind == "cross" { c.coord } else { c.coord.map(round5) })),
+                ("street", Value::String(c.street)),
+                ("light", json!(c.light)),
+                ("kind", json!(c.kind)),
+                ("class", json!(c.facts.class)),
+                ("lanes", json!(c.facts.lanes)),
+                ("maxspeed", json!(c.facts.maxspeed)),
+            ]);
             if let Some(ramp) = &c.ramp {
-                for (key, value) in serde_json::to_value(ramp).unwrap().as_object().unwrap() {
-                    v[key] = value.clone();
-                }
+                let Value::Object(ramp) = serde_json::to_value(ramp).unwrap() else {
+                    unreachable!("a ramp is an object")
+                };
+                v.extend(ramp);
             }
             if let Some(stop) = c.stop {
-                v["stop"] = json!(stop);
+                v.insert("stop".into(), json!(stop));
             }
-            v
-        }).collect::<Vec<_>>(),
-    });
+            Value::Object(v)
+        })
+        .collect();
+    let mut out = Value::Object(object([
+        ("distance", json!(distance.round() as i64)),
+        ("duration", json!(time.round() as i64)),
+        ("ascent", json!(ascent.round() as i64)),
+        ("descent", json!(descent.round() as i64)),
+        (
+            "geometry",
+            Value::Object(object([("type", json!("LineString")), ("coordinates", Value::Array(coords))])),
+        ),
+        ("steps", Value::Array(steps)),
+        ("classes", Value::Array(classes)),
+        ("infra", Value::Array(infra)),
+        ("crossings", Value::Array(crossings)),
+    ]));
     if p.foot && !legs.is_empty() && legs.iter().all(|l| !l.g.edge_area.is_empty()) {
         let metres = |flag| {
             let length: f64 = legs
@@ -737,14 +773,19 @@ pub(crate) fn shape_legs_cued(
         // rider about; a private road or a stair always is.
         liberties.retain(|l| l.3 >= LIBERTY_MIN_M || matches!(l.0, sidewinder_core::cost::Liberty::Private | sidewinder_core::cost::Liberty::Stairs));
         liberties.sort_by_key(|l| l.1);
-        out["liberties"] = json!(
+        out["liberties"] = Value::Array(
             liberties
-                .iter()
-                .map(|(kind, from, to, distance, street)| json!({
-                    "kind": kind, "from": at[*from], "to": at[*to],
-                    "distance": (distance * 10.0).round() / 10.0, "street": street,
-                }))
-                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(kind, from, to, distance, street)| {
+                    Value::Object(object([
+                        ("kind", json!(kind)),
+                        ("from", json!(at[from])),
+                        ("to", json!(at[to])),
+                        ("distance", json!((distance * 10.0).round() / 10.0)),
+                        ("street", Value::String(street)),
+                    ]))
+                })
+                .collect(),
         );
     }
     add(&mut out, &kept);
