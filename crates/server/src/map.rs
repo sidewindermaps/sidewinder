@@ -12,6 +12,7 @@ use sidewinder_core::plan::{self, SNAP_M};
 use sidewinder_core::route::{self, Route};
 use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree};
 use sidewinder_core::snap::Snapper;
+use sidewinder_core::weight_cache::{self, WeightPool};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -54,6 +55,9 @@ pub struct Map {
     pub(crate) cache: Option<Arc<customizer::Cache>>,
     /// Work out even plain bike weights as the search goes, for maps larger than RAM.
     pub(crate) lazy_weights: bool,
+    /// Where lazy built-in models keep their weights as they're worked out
+    /// (#274): one pool for every map an `App` serves. None: kept nowhere.
+    pub(crate) weight_pool: Option<Arc<WeightPool>>,
     pub(crate) side_source: Option<Arc<dyn sidewinder_core::search::sides::Source>>,
     /// The sections every search reads, which `sidewinder pin` keeps in memory:
     /// health says how much of them is (docs/SERVER.md, "Memory").
@@ -106,6 +110,7 @@ impl Map {
             hierarchy: None,
             cache: None,
             lazy_weights: false,
+            weight_pool: None,
             side_source: None,
             pinned_set: Vec::new(),
             rider_ends: false,
@@ -262,13 +267,31 @@ impl Map {
             .join(", ")
     }
 
-    /// Keep no graph-sized bike weight caches, including during warm-up.
+    /// Keep no graph-sized bike weight caches, including during warm-up:
+    /// weights are worked out as searches go, and kept in a bounded pool
+    /// (`weight_cache::DEFAULT_MB`, unless `with_weight_pool` gives another).
     pub fn with_lazy_weights(mut self) -> Map {
         self.lazy_weights = true;
+        if self.weight_pool.is_none() {
+            self.weight_pool = WeightPool::with_mb(weight_cache::DEFAULT_MB);
+        }
         self.metrics.get_mut().unwrap().clear();
         let retired = self.custom.lock().unwrap().take();
         drop(retired);
         self
+    }
+
+    /// Keep lazy models' weights in this pool (None: nowhere), as
+    /// `App::with_weight_cache_mb` shares one among its maps.
+    pub fn with_weight_pool(mut self, pool: Option<Arc<WeightPool>>) -> Map {
+        self.weight_pool = pool;
+        self.metrics.get_mut().unwrap().clear();
+        self
+    }
+
+    /// The pool this map's lazy models keep their weights in.
+    pub fn weight_pool(&self) -> Option<&Arc<WeightPool>> {
+        self.weight_pool.as_ref()
     }
 
     /// The region's id, where the file doesn't carry one.
@@ -337,6 +360,9 @@ impl Map {
                 Metric::lazy(self.g, p.clone())
             };
             let mut m = m.with_potential(self.potential_for(p));
+            if let Some(pool) = &self.weight_pool {
+                m = m.with_weight_pool(pool);
+            }
             m.side_source = self.side_source.clone();
             Arc::new(m)
         })
@@ -423,8 +449,14 @@ impl Map {
         self.loose_leg_budget(&mut search.control, m, a, b);
         search.control.max_settled = search.control.max_settled.min(most);
         // Each retry, and Direct's reference, gets the estimate its own
-        // model has on this map: the hierarchy's where it bounds it.
-        let metric_for = |p| {
+        // model has on this map: the hierarchy's where it bounds it. On a
+        // map with lazy weights a built-in one is the map's own metric, and
+        // so shares its kept weights (#274): a leg's rungs are a few of
+        // `plan::DETOUR_STEPS` over its own model's, so few are ever made.
+        let metric_for = |p: Params| {
+            if self.lazy_weights && !p.custom {
+                return Arc::new(Metric::clone(&self.metric(&p)).with_overlay_from(m));
+            }
             let potential = self.potential_for(&p);
             Arc::new(Metric::lazy(self.g, p).with_potential(potential).with_overlay_from(m))
         };

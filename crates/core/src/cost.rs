@@ -807,6 +807,10 @@ pub struct Metric<'g> {
     pub g: &'g Graph,
     pub p: Params,
     cache: Option<Arc<[f32]>>,
+    /// A lazy metric's base weights and times, kept in a shared, bounded
+    /// pool as they're worked out (#274): `compute`'s own, which read only
+    /// `p` fields nothing changes afterwards (as `decided`'s).
+    paged: Option<crate::weight_cache::PagedWeights>,
     pub side_source: Option<Arc<dyn crate::search::sides::Source>>,
     overlay: Option<Arc<Overlay>>,
     /// Signal proximity for bike crossing costs, shared by every model on the
@@ -1950,6 +1954,7 @@ impl<'g> Metric<'g> {
             g,
             p,
             cache: None,
+            paged: None,
             side_source: None,
             overlay: None,
             bike_signals,
@@ -2201,8 +2206,34 @@ impl<'g> Metric<'g> {
         g.out_arcs(v).iter().any(|&a| self.gate_opens(v, a, a))
     }
 
+    /// Whether every weight was worked out at once and kept (`cached`);
+    /// not for weights kept in a pool as they're worked out.
     pub fn is_cached(&self) -> bool {
         self.cache.is_some()
+    }
+
+    /// Keep this lazy metric's weights in `pool` as they're worked out
+    /// (#274), for it and every view made from it. A cached metric keeps
+    /// its own.
+    pub fn with_weight_pool(mut self, pool: &Arc<crate::weight_cache::WeightPool>) -> Self {
+        if self.cache.is_none() {
+            self.paged = Some(crate::weight_cache::PagedWeights::new(pool));
+        }
+        self
+    }
+
+    /// Whether this metric keeps its weights in a pool.
+    pub fn is_paged(&self) -> bool {
+        self.paged.is_some()
+    }
+
+    /// `compute`, from the pool where this metric keeps its weights there.
+    #[inline]
+    fn base(&self, de: u32) -> (f32, f32) {
+        match &self.paged {
+            Some(paged) => paged.get_or(de, || self.compute(de)),
+            None => self.compute(de),
+        }
     }
 
     /// A cheap request view: cached weights, indexes and bounds stay shared.
@@ -2236,7 +2267,7 @@ impl<'g> Metric<'g> {
             None => {
                 #[cfg(feature = "lazy-profile")]
                 crate::search::lazy_profile::compute(de, false);
-                self.compute(de).0
+                self.base(de).0
             }
         };
         // A private street this request's view opens (#92); for Alleycat's
@@ -2258,7 +2289,7 @@ impl<'g> Metric<'g> {
     pub fn seconds(&self, de: u32) -> f32 {
         #[cfg(feature = "lazy-profile")]
         crate::search::lazy_profile::compute(de, true);
-        let secs = self.compute(de).1;
+        let secs = self.base(de).1;
         if secs == INF {
             if self.ends.is_some() { self.opened(de).1 } else { secs }
         } else if self.alleycat_view {
@@ -2271,7 +2302,7 @@ impl<'g> Metric<'g> {
     /// `weight` and `seconds` together, each to the bit, from one working
     /// out of the direction: what a tree asks of every street it reaches.
     pub fn weight_and_seconds(&self, de: u32) -> (f32, f32) {
-        let (computed, secs) = self.compute(de);
+        let (computed, secs) = self.base(de);
         let base = match &self.cache {
             Some(c) => c[de as usize],
             None => computed,
@@ -2313,6 +2344,7 @@ impl<'g> Metric<'g> {
         if self.cache.is_none() {
             let w: Vec<f32> = (0..self.g.n_edges() as u32 * 2).into_par_iter().map(|de| self.compute(de).0).collect();
             self.cache = Some(w.into());
+            self.paged = None;
         }
         let c = Arc::make_mut(self.cache.as_mut().unwrap());
         for e in 0..self.g.n_edges() {

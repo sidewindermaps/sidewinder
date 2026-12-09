@@ -123,10 +123,34 @@ fn lazy_server_skips_warmup_and_keeps_the_same_weights() {
         let b = lazy.metric("bike", profile);
         assert!(a.is_cached());
         assert!(!b.is_cached());
-        for de in 0..cached.maps[0].g.n_edges() as u32 * 2 {
-            assert_eq!(a.weight(de), b.weight(de));
+        assert!(b.is_paged(), "lazy weights are kept as they're worked out (#274)");
+        // Worked out, then kept: the same bits both times.
+        for _ in 0..2 {
+            for de in 0..cached.maps[0].g.n_edges() as u32 * 2 {
+                assert_eq!(a.weight(de).to_bits(), b.weight(de).to_bits());
+                assert_eq!(a.seconds(de).to_bits(), b.seconds(de).to_bits());
+                let ((aw, as_), (bw, bs)) = (a.weight_and_seconds(de), b.weight_and_seconds(de));
+                assert_eq!((aw.to_bits(), as_.to_bits()), (bw.to_bits(), bs.to_bits()));
+            }
         }
     }
+    assert!(lazy.maps[0].weight_pool().is_some_and(|p| p.pages() > 0));
+}
+
+#[test]
+fn lazy_maps_share_one_weight_budget() {
+    let g = app(1).maps[0].g;
+    let both = App::of(Map::new(g).with_region("a").with_lazy_weights()).with_map(Map::new(g).with_region("b").with_lazy_weights());
+    let (a, b) = (both.maps[0].weight_pool().unwrap(), both.maps[1].weight_pool().unwrap());
+    assert!(Arc::ptr_eq(a, b), "one pool for every lazy map");
+    let tuned = both.with_weight_cache_mb(1);
+    assert!(Arc::ptr_eq(tuned.maps[0].weight_pool().unwrap(), tuned.maps[1].weight_pool().unwrap()));
+    assert_eq!(tuned.maps[0].weight_pool().unwrap().capacity(), 32);
+    let off = tuned.with_weight_cache_mb(0);
+    assert!(off.maps.iter().all(|m| m.weight_pool().is_none()));
+    assert!(!off.metric("bike", "safer").is_paged());
+    // A map that keeps cached weights gets no pool.
+    assert!(App::new(g).with_weight_cache_mb(64).maps[0].weight_pool().is_none());
 }
 
 #[tokio::test]

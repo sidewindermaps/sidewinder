@@ -41,6 +41,10 @@ pub struct Args {
     /// skip the graph-wide profile warm-up.
     #[arg(long, display_order = 13)]
     pub lazy_weights: bool,
+    /// MiB of lazy weights kept as they're worked out, one budget across
+    /// every lazy map (default 384); 0 keeps none.
+    #[arg(long, value_name = "MIB", display_order = 15)]
+    pub weight_cache_mb: Option<usize>,
     /// Enable public transit routing from each map's `<graph>.transit` timetable
     /// and mount the `/v1/transit*` endpoints.
     #[arg(long, display_order = 14)]
@@ -126,6 +130,9 @@ pub fn app(args: &Args) -> Result<App> {
         .with_usage_dir(args.usage_dir.clone().or_else(clients::usage_dir))?;
     if let Some(path) = &args.clients {
         app = app.with_clients(path.clone())?;
+    }
+    if let Some(mb) = args.weight_cache_mb {
+        app = app.with_weight_cache_mb(mb);
     }
     if let Some(n) = args.workers {
         app = app.with_workers(n);

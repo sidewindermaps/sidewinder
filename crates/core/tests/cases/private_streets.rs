@@ -467,3 +467,37 @@ fn the_rule_reads_the_hierarchys_mark() {
     assert!(marks(Some(RULES + 1)).is_err());
     assert!(marks(Some(0)).is_err());
 }
+
+/// Kept weights (#274) give a private-street view's weights and times to
+/// the bit: only the base is kept, the view applies on top of it.
+#[test]
+fn kept_weights_price_every_view_to_the_bit() {
+    let pool = sidewinder_core::weight_cache::WeightPool::with_pages(2).unwrap();
+    for g in [estate(false), two_gates(), grid_with_estate().0] {
+        let n = g.n_edges() as u32;
+        for name in BUILTINS {
+            let plain = Metric::lazy(&g, builtin(name));
+            let kept = Metric::lazy(&g, builtin(name)).with_weight_pool(&pool);
+            assert!(kept.is_paged() && !kept.is_cached());
+            let mut views = vec![
+                (plain.clone(), kept.clone()),
+                (plain.with_rider_view(View::everywhere()), kept.with_rider_view(View::everywhere())),
+            ];
+            for (a, b) in [(0, n - 1), (n - 1, 0), (1, n / 2)] {
+                views.push((plain.with_rider_view(View::leg(&plain, a, b)), kept.with_rider_view(View::leg(&kept, a, b))));
+            }
+            // Twice: worked out, then kept.
+            for _ in 0..2 {
+                for (p, k) in &views {
+                    for de in 0..n * 2 {
+                        assert_eq!(p.weight(de).to_bits(), k.weight(de).to_bits(), "{name} {de}");
+                        assert_eq!(p.seconds(de).to_bits(), k.seconds(de).to_bits(), "{name} {de}");
+                        let (pw, ps) = p.weight_and_seconds(de);
+                        let (kw, ks) = k.weight_and_seconds(de);
+                        assert_eq!((pw.to_bits(), ps.to_bits()), (kw.to_bits(), ks.to_bits()), "{name} {de}");
+                    }
+                }
+            }
+        }
+    }
+}

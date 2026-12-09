@@ -34,6 +34,7 @@ pub mod sha256;
 pub mod sketch;
 pub mod snap;
 pub mod via_bans;
+pub mod weight_cache;
 
 #[cfg(any(test, feature = "test-support"))]
 extern crate self as sidewinder_core;
