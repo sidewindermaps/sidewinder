@@ -61,3 +61,52 @@ fn lazy_memo_matches_cached_routes_bits_sides_and_overlays() {
         }
     }
 }
+
+/// Kept weights (#274) match working them out, to the bit, for every
+/// model, with and without an overlay, the first time and after; and a
+/// search under them is the same search.
+#[test]
+fn kept_weights_match_lazy_ones_to_the_bit() {
+    let pool = sidewinder_core::weight_cache::WeightPool::with_pages(3).unwrap();
+    for seed in 1..=2 {
+        let g = crate::varied_grid(seed);
+        let mut search = Search::new(&g);
+        for name in ["safer", "direct", "explore", "scofflaw", "walk-chill", "walk-direct", "walk-explore", "car"] {
+            for overrides in [None, Some(r#"{"hills":"avoid","hills_strength":2.0,"step_free":true}"#)] {
+                let params = Params::builtin(name, overrides).unwrap();
+                let lazy = Metric::lazy(&g, params.clone());
+                let kept = Metric::lazy(&g, params).with_weight_pool(&pool);
+                assert!(kept.is_paged() && !kept.is_cached());
+                for penalties in [Vec::new(), (0..g.n_edges() as u32).step_by(3).map(|e| (e, 123.25)).collect()] {
+                    let overlay = Arc::new(Overlay::new(penalties));
+                    let (l, k) = (lazy.with_overlay(overlay.clone()), kept.with_overlay(overlay));
+                    for _ in 0..2 {
+                        for de in 0..g.n_edges() as u32 * 2 {
+                            assert_eq!(l.weight(de).to_bits(), k.weight(de).to_bits());
+                            assert_eq!(l.seconds(de).to_bits(), k.seconds(de).to_bits());
+                            let ((lw, ls), (kw, ks)) = (l.weight_and_seconds(de), k.weight_and_seconds(de));
+                            assert_eq!((lw.to_bits(), ls.to_bits()), (kw.to_bits(), ks.to_bits()));
+                        }
+                    }
+                    for src in [0, 7, 23] {
+                        for dst in (0..g.n_edges() as u32).step_by(5) {
+                            let (a, b) = (at(&g, src, 0.2), at(&g, dst, 0.7));
+                            equal(search.route(&g, &l, &a, &b), search.route(&g, &k, &a, &b));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A restricted metric keeps its own weights, not the pool's.
+#[test]
+fn restricting_a_kept_metric_caches_it() {
+    let g = crate::varied_grid(1);
+    let pool = sidewinder_core::weight_cache::WeightPool::with_pages(1).unwrap();
+    let mut m = Metric::lazy(&g, Params::builtin("safer", None).unwrap()).with_weight_pool(&pool);
+    m.restrict(|e| e % 2 == 0);
+    assert!(m.is_cached() && !m.is_paged());
+    assert!(!m.usable(2) && !m.usable(3));
+}

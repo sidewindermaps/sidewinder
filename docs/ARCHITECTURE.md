@@ -74,7 +74,7 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 - explicit handling of unknown OSM tags instead of assuming fast or single-lane defaults,
 - **walking sides**: state-expanded search tracking which side of a moderate/busy street a pedestrian is on, charging to cross mid-block or at unlit intersections.
 
-**Lazy weights.** By default (`serve --lazy-weights` and on secondary regions), edge weights are computed on demand during search rather than storing gigabytes of precomputed edge-weight arrays per profile.
+**Lazy weights.** By default (`serve --lazy-weights` and on secondary regions), edge weights are computed on demand during search rather than storing gigabytes of precomputed edge-weight arrays per profile. What a built-in profile works out is kept in a bounded pool shared by every map (`--weight-cache-mb`, 384 MiB by default): pages of 4096 directions' weights and times, the least recently used forgotten first, so busy cities' streets aren't worked out again on every search.
 
 **Turn-expanded A\* search.** Search runs over directed stretches (plus via-way restriction clones and optional walking-side / pass-by stage state) so turn costs and multi-way turn restrictions are exact. Searches cap at 8 million settled directions (16 million on long legs without a tight heuristic, 64 million across a leg's retries) before returning `422 search_exhausted`.
 

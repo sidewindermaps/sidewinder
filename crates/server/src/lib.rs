@@ -338,7 +338,13 @@ impl App {
 
     /// Another region's map. A leg goes to the first map that suits it, so
     /// North America's comes first.
-    pub fn with_map(mut self, map: Map) -> App {
+    pub fn with_map(mut self, mut map: Map) -> App {
+        // The maps' kept weights share one budget (`with_weight_cache_mb`).
+        if map.lazy_weights
+            && let Some(pool) = self.maps.iter().find(|m| m.lazy_weights).map(|m| m.weight_pool.clone())
+        {
+            map = map.with_weight_pool(pool);
+        }
         self.maps.push(map);
         self.health.take();
         self.coverage.take();
@@ -372,9 +378,23 @@ impl App {
         self
     }
 
-    /// Keep no graph-sized bike weight caches on any map, including during warm-up.
+    /// Keep no graph-sized bike weight caches on any map, including during
+    /// warm-up: every map keeps weights as they're worked out, in one pool
+    /// of `weight_cache::DEFAULT_MB` for them all.
     pub fn with_lazy_weights(mut self) -> App {
         self.maps = self.maps.into_iter().map(Map::with_lazy_weights).collect();
+        self.with_weight_cache_mb(sidewinder_core::weight_cache::DEFAULT_MB)
+    }
+
+    /// One pool of up to `mb` MiB for every lazy map's kept weights (#274),
+    /// 0 for none: the budget holds across all the maps.
+    pub fn with_weight_cache_mb(mut self, mb: usize) -> App {
+        let pool = sidewinder_core::weight_cache::WeightPool::with_mb(mb);
+        self.maps = self
+            .maps
+            .into_iter()
+            .map(|m| if m.lazy_weights { m.with_weight_pool(pool.clone()) } else { m })
+            .collect();
         self
     }
 
