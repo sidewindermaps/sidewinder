@@ -825,6 +825,8 @@ pub struct Metric<'g> {
     /// (`cost::bound`; measurements may divide by under 1 for weighted A*
     /// on it). Served through `with_potential`.
     pub potential: Option<crate::hierarchy::Estimate>,
+    /// Exact public-network turn-table CCH for direct sub-millisecond queries (#273).
+    pub turn_table: Option<Arc<crate::hierarchy::TurnTable>>,
     /// The car model (`Params::is_car`), decided once.
     car: bool,
     /// Private streets open to this view (#92, `rider_ends`): a request's
@@ -1961,6 +1963,7 @@ impl<'g> Metric<'g> {
             bike_stops,
             min_per_m,
             potential: None,
+            turn_table: None,
             ends: None,
             opened_min_per_m: f32::INFINITY,
             alleycat_view: false,
@@ -1992,7 +1995,26 @@ impl<'g> Metric<'g> {
             price
         };
         leg.p.car_turn_per_km = 0.0;
+        leg.turn_table = None;
         leg
+    }
+
+    /// Exact turn-table CCH for direct queries (`hierarchy::Pool::turn_table_for`).
+    pub fn with_turn_table(mut self, table: Option<Arc<crate::hierarchy::TurnTable>>) -> Self {
+        if let Some(tt) = table
+            && self.p.nonnegative_turns()
+            && !self.sided()
+            && !(self.car && self.p.car_turn_per_km > 0.0)
+        {
+            self.turn_table = Some(tt);
+        }
+        self
+    }
+
+    /// Whether this metric carries an overlay (avoid areas, penalties).
+    #[inline]
+    pub fn has_overlay(&self) -> bool {
+        self.overlay.is_some()
     }
 
     /// The hierarchy's estimate for this model (`hierarchy::Pool::potential_for`):
@@ -2347,6 +2369,7 @@ impl<'g> Metric<'g> {
             self.paged = None;
         }
         let c = Arc::make_mut(self.cache.as_mut().unwrap());
+        self.turn_table = None;
         for e in 0..self.g.n_edges() {
             if !keep(e) {
                 c[e * 2] = INF;

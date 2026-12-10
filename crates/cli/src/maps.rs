@@ -24,7 +24,7 @@ pub fn load_hierarchy(g: &graph::Graph, path: &std::path::Path) -> Option<std::s
             for why in &pool.refused {
                 eprintln!("{why}; left out");
             }
-            if pool.profiles.is_empty() {
+            if pool.profiles.is_empty() && pool.turn_tables.is_empty() {
                 eprintln!("{}: no profile's weights beside it; continuing without the hierarchy", hier.display());
                 return None;
             }

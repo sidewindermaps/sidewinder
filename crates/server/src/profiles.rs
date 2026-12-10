@@ -74,7 +74,9 @@ impl Map {
     pub(super) fn custom_metric(&self, p: &Params) -> Arc<Metric<'static>> {
         let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
         let m = lru.get_or_make(p, || {
-            let mut m = Metric::lazy(self.g, p.clone()).with_potential(self.potential_for(p));
+            let mut m = Metric::lazy(self.g, p.clone())
+                .with_potential(self.potential_for(p))
+                .with_turn_table(self.turn_table_for(p));
             m.side_source = self.side_source.clone();
             Arc::new(m)
         });

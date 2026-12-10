@@ -50,6 +50,12 @@ pub struct Args {
     /// Use the map's contraction hierarchy (`<graph>.hier` and weights) as `serve` does.
     #[arg(long)]
     hierarchy: bool,
+    /// Optional explicit `.hier` path to load with `--hierarchy` (default: `<graph>.hier`).
+    #[arg(long)]
+    hier: Option<PathBuf>,
+    /// Bypass loaded Turn-Table CCH sidecars and force A* (for A/B benchmarks).
+    #[arg(long)]
+    no_turn_tables: bool,
     /// Include `crossings` arrays in each answer, matching the HTTP API.
     #[arg(long)]
     crossings: bool,
@@ -69,6 +75,8 @@ pub fn run(args: Args) -> Result<()> {
         preferences,
         exact,
         hierarchy,
+        hier: hier_override,
+        no_turn_tables,
         crossings: list_crossings,
     } = args;
     let mut p = cost::Params::builtin(&model, params.as_deref())?;
@@ -98,7 +106,7 @@ pub fn run(args: Args) -> Result<()> {
     let facts = experiment.load(&g, &graph, &mut m, explain)?;
     // The hierarchy, as `serve` loads it: refused files are logged.
     let pool = if hierarchy {
-        let hier = sidewinder_core::hierarchy::path_for(&graph);
+        let hier = hier_override.unwrap_or_else(|| sidewinder_core::hierarchy::path_for(&graph));
         anyhow::ensure!(hier.exists(), "no hierarchy at {}: `sidewinder hierarchy --customize` makes it", hier.display());
         let pool = std::sync::Arc::new(sidewinder_core::hierarchy::Pool::load(&hier, &g)?);
         for why in &pool.refused {
@@ -114,7 +122,14 @@ pub fn run(args: Args) -> Result<()> {
             eprintln!("hierarchy: blended with another profile's weights times {share:.4}");
         }
         m = m.with_potential(potential);
-        if m.potential.is_none() {
+        if !no_turn_tables {
+            let tt = pool.turn_table_for(&g, &m.p);
+            if tt.is_some() {
+                eprintln!("hierarchy: turn-table CCH active ({} loaded)", pool.turn_tables.len());
+            }
+            m = m.with_turn_table(tt);
+        }
+        if m.potential.is_none() && m.turn_table.is_none() {
             eprintln!("estimate: the straight line");
         }
         Some(pool)
@@ -138,6 +153,7 @@ pub fn run(args: Args) -> Result<()> {
     for (name, pts) in &trips {
         let pts: Vec<[f64; 2]> = serde_json::from_value(pts.clone())?;
         let mut p = Planner::new(&g, &m, &snapper).with_rider_ends(rider_ends).with_hierarchy(pool.clone());
+        p.search.disable_turn_tables = no_turn_tables;
         // As `serve` budgets a map with a hierarchy: a long leg with no close
         // estimate may settle 16 M.
         if hierarchy
@@ -240,7 +256,8 @@ fn plan_tuned(p: &mut Planner, a: [f64; 2], b: [f64; 2], exact: bool) -> Result<
             None if same => m.potential.clone(),
             None => None,
         };
-        Box::new(r.with_potential(potential))
+        let turn_table = pool.as_ref().and_then(|pool| pool.turn_table_for(g, &r.p));
+        Box::new(r.with_potential(potential).with_turn_table(turn_table))
     });
     let (route, _) = found.with_context(|| {
         if p.search.gave_up {

@@ -169,9 +169,9 @@ impl Map {
 
     /// The map's hierarchy and its profiles' weights (`hierarchy::Pool::load`):
     /// a model they bound searches under their potential, exactly. A pool
-    /// without profiles is no hierarchy.
+    /// without profiles or turn tables is no hierarchy.
     pub fn with_hierarchy(mut self, pool: Option<Arc<Pool>>) -> Map {
-        self.hierarchy = pool.filter(|p| !p.profiles.is_empty());
+        self.hierarchy = pool.filter(|p| !p.profiles.is_empty() || !p.turn_tables.is_empty());
         self.metrics.get_mut().unwrap().clear();
         let retired = self.custom.lock().unwrap().take();
         drop(retired);
@@ -203,6 +203,11 @@ impl Map {
         }
     }
 
+    /// Exact turn-table CCH for `p` on this map, when loaded.
+    pub fn turn_table_for(&self, p: &Params) -> Option<Arc<sidewinder_core::hierarchy::TurnTable>> {
+        self.hierarchy.as_ref()?.turn_table_for(self.g, p)
+    }
+
     /// Whether a drive's leg over `car::LEG_MAX_M` may be searched here
     /// (#87 7f, #91): the map's hierarchy carries the car's weights, so the
     /// car (and its styles, which never price below it) has an exact
@@ -210,7 +215,12 @@ impl Map {
     /// (`search::MAX_SETTLED` a search, `car::REQUEST_WORK` a drive). Not
     /// on a map without a hierarchy, or whose pool has no car.
     pub fn drives_far(&self, p: &Params) -> bool {
-        p.is_car() && self.hierarchy.as_ref().is_some_and(|pool| pool.profiles.iter().any(|x| x.params.is_car())) && self.potential_for(p).is_some()
+        p.is_car()
+            && self
+                .hierarchy
+                .as_ref()
+                .is_some_and(|pool| pool.profiles.iter().any(|x| x.params.is_car()) || pool.turn_tables.iter().any(|x| x.params.is_car()))
+            && (self.potential_for(p).is_some() || self.turn_table_for(p).is_some())
     }
 
     /// The region's customizer's cache, when it's on.
@@ -359,7 +369,7 @@ impl Map {
             } else {
                 Metric::lazy(self.g, p.clone())
             };
-            let mut m = m.with_potential(self.potential_for(p));
+            let mut m = m.with_potential(self.potential_for(p)).with_turn_table(self.turn_table_for(p));
             if let Some(pool) = &self.weight_pool {
                 m = m.with_weight_pool(pool);
             }
@@ -458,23 +468,37 @@ impl Map {
                 return Arc::new(Metric::clone(&self.metric(&p)).with_overlay_from(m));
             }
             let potential = self.potential_for(&p);
-            Arc::new(Metric::lazy(self.g, p).with_potential(potential).with_overlay_from(m))
+            let turn_table = self.turn_table_for(&p);
+            Arc::new(
+                Metric::lazy(self.g, p)
+                    .with_potential(potential)
+                    .with_turn_table(turn_table)
+                    .with_overlay_from(m),
+            )
         };
         let biggest = std::cell::Cell::new(0);
         // The model's own first search's work, whether it found a way, ran
         // out or was cancelled (`Ladder::first`).
         let first = std::cell::Cell::new(None);
-        let found = plan::capped_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
-            let found = match passes {
-                None => s.route(self.g, m, a, b),
-                Some(passes) => s.route_passing(self.g, m, a, b, passes),
-            };
-            biggest.set(biggest.get().max(s.settled));
-            if first.get().is_none() {
-                first.set(Some(s.settled));
-            }
-            found
-        });
+        let found = if passes.is_none() {
+            plan::capped_single_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
+                let found = s.route(self.g, m, a, b);
+                biggest.set(biggest.get().max(s.settled));
+                if first.get().is_none() {
+                    first.set(Some(s.settled));
+                }
+                found
+            })
+        } else {
+            plan::capped_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
+                let found = s.route_passing(self.g, m, a, b, passes.unwrap());
+                biggest.set(biggest.get().max(s.settled));
+                if first.get().is_none() {
+                    first.set(Some(s.settled));
+                }
+                found
+            })
+        };
         let gave_up = search.gave_up;
         let ladder = Ladder {
             reached: search.stages_reached,

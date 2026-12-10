@@ -79,18 +79,22 @@ pub fn run(args: Args) -> Result<()> {
     };
     let t0 = Instant::now();
     let g = graph::load(&graph)?;
-    let m = cost::Metric::new(&g, p);
+    let mut m = cost::Metric::new(&g, p);
     let t_metric = t0.elapsed();
     let snapper = snap::Snapper::new(&g);
     let t_snap = t0.elapsed() - t_metric;
     // Private streets at a trip's ends, matching `serve` on this map.
     let pool = load_hierarchy(&g, &graph);
+    if let Some(ref pool) = pool {
+        let potential = pool.potential_for(&g, &m.p);
+        let turn_table = pool.turn_table_for(&g, &m.p);
+        m = m.with_potential(potential).with_turn_table(turn_table);
+    }
     let marks = sidewinder_core::rider_ends::Marks {
         hierarchy: pool.as_ref().and_then(|p| p.rider_ends()),
     };
-    drop(pool);
     let rider_ends = rider_rule(&g, &graph, marks);
-    let mut p = Planner::new(&g, &m, &snapper).with_rider_ends(rider_ends);
+    let mut p = Planner::new(&g, &m, &snapper).with_rider_ends(rider_ends).with_hierarchy(pool);
     let t = Instant::now();
     let r = p.plan_capped(parse_point(&from)?, parse_point(&to)?)?;
     let took = t.elapsed();

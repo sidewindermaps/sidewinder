@@ -10,13 +10,14 @@
 //! with a negative turn price.
 
 use super::customize::{Estimate, Potentials};
+use super::turn_table::{self, TurnTable};
 use super::weights::{self, ArcWeights, Profile};
 use super::{Down, Hierarchy, Loaded};
 use crate::cost::{self, Params};
 use crate::graph::Graph;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// One profile's weights, as loaded.
 pub struct Pooled {
@@ -34,6 +35,16 @@ pub struct Pooled {
     pub potentials: Arc<Potentials>,
 }
 
+/// One profile's turn-table CCH, as loaded.
+pub struct PooledTurnTable {
+    pub name: String,
+    pub params: Params,
+    pub key_hash: String,
+    pub key: serde_json::Value,
+    pub path: PathBuf,
+    pub table: Arc<TurnTable>,
+}
+
 /// A map's hierarchy and its profiles.
 pub struct Pool {
     /// The hierarchy's id, as its file records it.
@@ -43,6 +54,11 @@ pub struct Pool {
     /// [`topology`](Self::topology) never panics on an empty pool.
     pub topology: Arc<Hierarchy>,
     pub profiles: Vec<Pooled>,
+    /// Turn-table CCH profiles loaded from `<hier>.<hash>.tt` sidecars.
+    pub turn_tables: Vec<PooledTurnTable>,
+    /// Shared inverse rank table (`order[rank] -> junction`), populated lazily.
+    #[doc(hidden)]
+    pub order: Arc<OnceLock<Vec<u32>>>,
     /// The downward lists, as mapped: what a customization on the server
     /// reads; queries never touch them.
     pub down: Arc<Down>,
@@ -61,6 +77,17 @@ fn is_weights(hier: &Path, file: &Path) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// A turn-table CCH file beside `hier`: `<hier>.<16 hex digits>.tt`.
+fn is_turn_table(hier: &Path, file: &Path) -> bool {
+    let (Some(stem), Some(name)) = (hier.file_name().and_then(|n| n.to_str()), file.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    name.strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".tt"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl Pool {
     /// The hierarchy at `hier` (`hierarchy::path_for(graph)`) and every
     /// weights file beside it, made for `g`. Err: the hierarchy itself is
@@ -75,18 +102,24 @@ impl Pool {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         };
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
             .with_context(|| format!("listing {}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| is_weights(hier, p))
             .collect();
+        let mut files: Vec<PathBuf> = entries.iter().filter(|p| is_weights(hier, p)).cloned().collect();
         files.sort();
+        let mut tt_files: Vec<PathBuf> = entries.into_iter().filter(|p| is_turn_table(hier, p)).collect();
+        tt_files.sort();
+        let down = Arc::new(down);
+        let order = Arc::new(OnceLock::new());
         let mut pool = Pool {
             id,
             path: hier.to_path_buf(),
             topology: topology.clone(),
             profiles: Vec::new(),
-            down: Arc::new(down),
+            turn_tables: Vec::new(),
+            order: order.clone(),
+            down: down.clone(),
             refused: Vec::new(),
         };
         for path in files {
@@ -98,7 +131,53 @@ impl Pool {
                 Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
             }
         }
+        for path in tt_files {
+            match Self::turn_table_profile(&path, g, &pool.id, &topology, &down, &order) {
+                Ok(p) if pool.turn_tables.iter().any(|q| q.key == p.key) => {
+                    pool.refused.push(format!("{}: the same turn-table profile as another file", path.display()));
+                }
+                Ok(p) => pool.turn_tables.push(p),
+                Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
+            }
+        }
         Ok(pool)
+    }
+
+    fn turn_table_profile(
+        path: &Path,
+        g: &Graph,
+        id: &str,
+        topology: &Arc<Hierarchy>,
+        down: &Arc<Down>,
+        order: &Arc<OnceLock<Vec<u32>>>,
+    ) -> Result<PooledTurnTable> {
+        let loaded = turn_table::load(path, g, id, topology.clone(), down.clone(), order.clone())?;
+        let key = &loaded.meta["key"];
+        let params: Params = serde_json::from_value(key["params"].clone()).context("turn-table key has no parameters")?;
+        let opened = key["opened"].as_bool().context("turn-table key has no opened flag")?;
+        anyhow::ensure!(!opened, "turn-table sidecar must be customized with private streets closed");
+        anyhow::ensure!(params.nonnegative_turns(), "turn-table sidecar has negative turn prices");
+        let car_knobs: Option<crate::car::Knobs> = if params.is_car() {
+            Some(serde_json::from_value(key["car_knobs"].clone()).context("car turn-table key missing car_knobs")?)
+        } else {
+            None
+        };
+        let name = loaded.meta["profile"].as_str().unwrap_or_default().to_string();
+        let decoded = turn_table::Profile {
+            name: name.clone(),
+            params: params.clone(),
+            car_knobs,
+        };
+        let key_hash = decoded.key_hash();
+        let key = decoded.key();
+        Ok(PooledTurnTable {
+            name,
+            params,
+            key_hash,
+            key,
+            path: path.to_path_buf(),
+            table: loaded.table,
+        })
     }
 
     /// One weights file, checked: the map's, the hierarchy's, and on a map
@@ -244,6 +323,18 @@ impl Pool {
             per_m: 0.0,
             blend: Some((upper.potentials.clone(), c * less)),
         })
+    }
+
+    /// Exact matching turn-table CCH for `p` on `g`, when loaded.
+    /// Never matches across different profiles, looser bounds, blends, or sided walks.
+    pub fn turn_table_for(&self, g: &Graph, p: &Params) -> Option<Arc<TurnTable>> {
+        if p.sides || self.turn_tables.is_empty() {
+            return None;
+        }
+        let profile = turn_table::Profile::of(g, "", p)?;
+        let hash = profile.key_hash();
+        let key = profile.key();
+        self.turn_tables.iter().find(|x| x.key_hash == hash && x.key == key).map(|x| x.table.clone())
     }
 
     /// Which profile `potential_for` takes for `p`, with its divisor and
