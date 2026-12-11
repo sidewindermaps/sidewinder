@@ -185,6 +185,44 @@ pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) ->
     }
 }
 
+/// Fast `(distance_m, duration_s)` readout for a [`Found`] route without
+/// assembling polyline geometry or elevation profiles, accumulating edge
+/// lengths and durations in the exact same `f32` order as `Tree::to_point`
+/// (plus `car_turn_seconds` for car metrics).
+pub fn measure(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> (f64, f64) {
+    let des = &found.des;
+    if des.is_empty() {
+        return (0.0, 0.0);
+    }
+    if des.len() == 1 {
+        let de = des[0];
+        let share = (dst.frac - src.frac).abs();
+        let el = g.edge_len[(de >> 1) as usize];
+        let secs = m.seconds(de);
+        return (f64::from((f64::from(el) * share) as f32), f64::from((f64::from(secs) * share) as f32));
+    }
+    let last_idx = des.len() - 1;
+    let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
+    let mut dist = (f64::from(g.edge_len[(des[0] >> 1) as usize]) * s0) as f32;
+    let mut secs = (f64::from(m.seconds(des[0])) * s0) as f32;
+    let is_car = m.is_car();
+    for i in 0..last_idx {
+        let next = des[i + 1];
+        if is_car {
+            secs += m.car_turn_seconds(des[i], next);
+        }
+        if i + 1 == last_idx {
+            let sk = if next & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
+            dist += (f64::from(g.edge_len[(next >> 1) as usize]) * sk) as f32;
+            secs += (f64::from(m.seconds(next)) * sk) as f32;
+        } else {
+            dist += g.edge_len[(next >> 1) as usize];
+            secs += m.seconds(next);
+        }
+    }
+    (f64::from(dist), f64::from(secs))
+}
+
 /// A first or last piece shorter than this is the snapped junction itself.
 const EMPTY_M: f64 = 0.01;
 

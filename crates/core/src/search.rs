@@ -231,7 +231,7 @@ impl SearchControl {
         }
         None
     }
-    fn stop(&self, settled: usize) -> Option<SearchStopped> {
+    pub(crate) fn stop(&self, settled: usize) -> Option<SearchStopped> {
         if self.cancelled.load(AtomicOrdering::Relaxed) {
             Some(SearchStopped::Cancelled)
         } else if settled >= self.max_settled || self.work.exhausted() {
@@ -657,22 +657,11 @@ impl Search {
             self.last_turn_table = Outcome::Ineligible;
             return None;
         }
-        let Some(tt) = m.turn_table.as_deref() else {
+        let Some(tt) = crate::hierarchy::turn_table::metric_eligible(m) else {
             self.last_turn_table = Outcome::Ineligible;
             return None;
         };
-        if m.has_overlay() || m.sided() || !m.nonnegative_turns() {
-            self.last_turn_table = Outcome::Ineligible;
-            return None;
-        }
-        if m.is_car() {
-            if m.p.car_turn_per_km > 0.0 || crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some() {
-                self.last_turn_table = Outcome::Ineligible;
-                return None;
-            }
-        } else if let Some(view) = m.rider_view()
-            && (m.p.alleycat || view.is_everywhere() || !view.areas().is_empty())
-        {
+        if m.is_car() && (crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some()) {
             self.last_turn_table = Outcome::Ineligible;
             return None;
         }

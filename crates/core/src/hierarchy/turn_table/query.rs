@@ -36,16 +36,16 @@ pub enum QueryResult {
 }
 
 #[derive(Clone, Copy)]
-struct FwdParent {
+pub(crate) struct FwdParent {
     /// `NONE` for a start seed (`from_out_port` holds 0/1 selecting `sf`/`sb`).
-    from_rank: u32,
-    w: f32,
-    from_in_port: u16,
-    from_out_port: u16,
+    pub(crate) from_rank: u32,
+    pub(crate) w: f32,
+    pub(crate) from_in_port: u16,
+    pub(crate) from_out_port: u16,
 }
 
 impl FwdParent {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         from_rank: NONE,
         w: 0.0,
         from_in_port: 0,
@@ -54,16 +54,16 @@ impl FwdParent {
 }
 
 #[derive(Clone, Copy)]
-struct BwdParent {
+pub(crate) struct BwdParent {
     /// `NONE` for an end seed (`to_in_port` holds 0/1 selecting `tf`/`tb`).
-    to_rank: u32,
-    w: f32,
-    to_in_port: u16,
-    to_out_port: u16,
+    pub(crate) to_rank: u32,
+    pub(crate) w: f32,
+    pub(crate) to_in_port: u16,
+    pub(crate) to_out_port: u16,
 }
 
 impl BwdParent {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         to_rank: NONE,
         w: 0.0,
         to_in_port: 0,
@@ -80,16 +80,16 @@ struct NodeSlot {
 }
 
 #[derive(Clone, Copy)]
-struct ShortcutStep {
-    u: u32,
-    v: u32,
-    out_port: u16,
-    in_port: u16,
-    w: f32,
+pub(crate) struct ShortcutStep {
+    pub(crate) u: u32,
+    pub(crate) v: u32,
+    pub(crate) out_port: u16,
+    pub(crate) in_port: u16,
+    pub(crate) w: f32,
     /// Incoming port at `u` before taking `out_port` (for unpacking `T^*_u`).
-    turn_in_u: u16,
+    pub(crate) turn_in_u: u16,
     /// Outgoing port at `v` after arriving on `in_port` (for unpacking `T^*_v`).
-    turn_out_v: u16,
+    pub(crate) turn_out_v: u16,
 }
 
 /// Reusable scratch space for Turn-Table CCH queries (lives inside `Search`).
@@ -821,7 +821,9 @@ pub fn passes_via_bans(g: &Graph, is_car: bool, des: &[u32]) -> bool {
 
 /// Recomputes exact `f32` route cost matching `Search::route` and verifies every
 /// edge, junction continuity, turn cost, and agreement with the CCH cost `cch_cost`.
-fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<f32> {
+/// When `MEASURE` is true, also accumulates exact `(distance_m, duration_s)`
+/// matching `Tree::to_point` (plus `car_turn_seconds` for car profiles).
+fn verify_and_score_inner<const MEASURE: bool>(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<(f32, f64, f64)> {
     if des.len() < 2 || des[0] >> 1 != src.edge || *des.last()? >> 1 != dst.edge {
         return None;
     }
@@ -831,6 +833,9 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
     }
     let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
     let mut acc = portion(w0, s0);
+    let mut dist = if MEASURE { portion(g.edge_len[(des[0] >> 1) as usize], s0) } else { 0.0 };
+    let mut secs = if MEASURE { portion(m.seconds(des[0]), s0) } else { 0.0 };
+    let is_car = MEASURE && m.is_car();
     let last_idx = des.len() - 1;
     for i in 0..last_idx {
         let prev = des[i];
@@ -843,11 +848,22 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
         if !t.is_finite() || !w.is_finite() {
             return None;
         }
+        if is_car {
+            secs += m.car_turn_seconds(prev, next);
+        }
         if i + 1 == last_idx {
             let sk = if next & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
             acc = acc + t + portion(w, sk);
+            if MEASURE {
+                dist += portion(g.edge_len[(next >> 1) as usize], sk);
+                secs += portion(m.seconds(next), sk);
+            }
         } else {
             acc = acc + t + w;
+            if MEASURE {
+                dist += g.edge_len[(next >> 1) as usize];
+                secs += m.seconds(next);
+            }
         }
     }
     if !acc.is_finite() {
@@ -857,7 +873,17 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
     if (acc - cch_cost).abs() > tol {
         return None;
     }
-    Some(acc)
+    Some((acc, f64::from(dist), f64::from(secs)))
+}
+
+pub(crate) fn verify_score_and_measure(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<(f32, f64, f64)> {
+    verify_and_score_inner::<true>(g, m, src, dst, des, cch_cost)
+}
+
+/// Recomputes exact `f32` route cost matching `Search::route` and verifies every
+/// edge, junction continuity, turn cost, and agreement with the CCH cost `cch_cost`.
+fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<f32> {
+    verify_and_score_inner::<false>(g, m, src, dst, des, cch_cost).map(|(cost, _, _)| cost)
 }
 
 /// Evaluates `T^*_z[p, q]` for a single `(p, q)` pair at rank `z`.
@@ -875,13 +901,33 @@ fn closed_turn_entry(tt: &TurnTable, g: &Graph, m: &Metric, z: u32, node_z: u32,
     best
 }
 
+/// Per-query cache mapping `(u, v, a, b)` shortcuts to their unpacked directed
+/// edge slices in `arena`, amortizing repeated top-separator unpacking across
+/// `1 × N` and `M × N` matrix targets (#276).
+#[derive(Default)]
+pub(crate) struct UnpackCache {
+    index: std::collections::HashMap<(u32, u32, u16, u16), (u32, u32)>,
+    arena: Vec<u32>,
+}
+
+impl UnpackCache {
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.arena.clear();
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.index.capacity() * std::mem::size_of::<((u32, u32, u16, u16), (u32, u32))>() + self.arena.capacity() * 4
+    }
+}
+
 /// Recursively unpacks shortcut `W_{u -> v}[a, b]` (with known stored cost
 /// `expected_w`) into original directed edges.
 /// Scans common lower neighbors in descending rank order, pre-filtering by
 /// `w1 + w2` before evaluating junction turn costs and stopping immediately
 /// upon finding a witness achieving `expected_w`.
 #[allow(clippy::too_many_arguments)]
-fn unpack_shortcut(
+pub(crate) fn unpack_shortcut(
     tt: &TurnTable,
     g: &Graph,
     m: &Metric,
@@ -894,6 +940,31 @@ fn unpack_shortcut(
     upward: bool,
     out: &mut Vec<u32>,
 ) -> Result<(), ()> {
+    unpack_shortcut_with_cache(tt, g, m, order, u, v, a, b, expected_w, upward, None, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_shortcut_with_cache(
+    tt: &TurnTable,
+    g: &Graph,
+    m: &Metric,
+    order: &[u32],
+    u: u32,
+    v: u32,
+    a: u16,
+    b: u16,
+    expected_w: f32,
+    upward: bool,
+    mut cache: Option<&mut UnpackCache>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    if let Some(c) = cache.as_deref()
+        && let Some(&(off, len)) = c.index.get(&(u, v, a, b))
+    {
+        out.extend_from_slice(&c.arena[off as usize..(off + len) as usize]);
+        return Ok(());
+    }
+    let start_len = out.len();
     let lo = if upward { u } else { v };
     let hi = if upward { v } else { u };
     let target_thresh = f64::from(expected_w) * (1.0 + 1e-6) + 1e-6;
@@ -920,6 +991,11 @@ fn unpack_shortcut(
             choice = Choice::Direct(first_de);
             if best_cost <= target_thresh {
                 out.push(first_de);
+                if let Some(c) = cache {
+                    let off = c.arena.len() as u32;
+                    c.arena.push(first_de);
+                    c.index.insert((u, v, a, b), (off, 1));
+                }
                 return Ok(());
             }
         }
@@ -1027,22 +1103,43 @@ fn unpack_shortcut(
     match choice {
         Choice::Direct(de) => {
             out.push(de);
-            Ok(())
         }
         Choice::Split { z, p_z, q_z, w1, w2 } => {
-            unpack_shortcut(tt, g, m, order, u, z, a, p_z, w1, false, out)?;
-            unpack_turn_loop(tt, g, m, order, z, p_z, q_z, out)?;
-            unpack_shortcut(tt, g, m, order, z, v, q_z, b, w2, true, out)?;
-            Ok(())
+            unpack_shortcut_with_cache(tt, g, m, order, u, z, a, p_z, w1, false, cache.as_deref_mut(), out)?;
+            unpack_turn_loop_with_cache(tt, g, m, order, z, p_z, q_z, cache.as_deref_mut(), out)?;
+            unpack_shortcut_with_cache(tt, g, m, order, z, v, q_z, b, w2, true, cache.as_deref_mut(), out)?;
         }
-        Choice::None => Err(()),
+        Choice::None => return Err(()),
     }
+    if let Some(c) = cache {
+        let added = &out[start_len..];
+        let off = c.arena.len() as u32;
+        let len = added.len() as u32;
+        c.arena.extend_from_slice(added);
+        c.index.insert((u, v, a, b), (off, len));
+    }
+    Ok(())
 }
 
 /// Unpacks any lower-loop excursion(s) inside `T^*_z[p, q]` when a loop through
 /// lower-ranked junctions or a self-loop stretch strictly beats the direct turn.
 #[allow(clippy::too_many_arguments)]
-fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32, p: u16, q: u16, out: &mut Vec<u32>) -> Result<(), ()> {
+pub(crate) fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32, p: u16, q: u16, out: &mut Vec<u32>) -> Result<(), ()> {
+    unpack_turn_loop_with_cache(tt, g, m, order, z, p, q, None, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_turn_loop_with_cache(
+    tt: &TurnTable,
+    g: &Graph,
+    m: &Metric,
+    order: &[u32],
+    z: u32,
+    p: u16,
+    q: u16,
+    mut cache: Option<&mut UnpackCache>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
     if !tt.has_loop(z) {
         return Ok(());
     }
@@ -1198,9 +1295,9 @@ fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32
             match l_wit[qi as usize * d + pi as usize] {
                 LoopWitness::SelfLoop(de) => out.push(de),
                 LoopWitness::Excursion { w, p_w, q_w, w1, w2 } => {
-                    unpack_shortcut(tt, g, m, order, z, w, qi, p_w, w1, false, out)?;
-                    unpack_turn_loop(tt, g, m, order, w, p_w, q_w, out)?;
-                    unpack_shortcut(tt, g, m, order, w, z, q_w, pi, w2, true, out)?;
+                    unpack_shortcut_with_cache(tt, g, m, order, z, w, qi, p_w, w1, false, cache.as_deref_mut(), out)?;
+                    unpack_turn_loop_with_cache(tt, g, m, order, w, p_w, q_w, cache.as_deref_mut(), out)?;
+                    unpack_shortcut_with_cache(tt, g, m, order, w, z, q_w, pi, w2, true, cache.as_deref_mut(), out)?;
                 }
                 LoopWitness::None => return Err(()),
             }

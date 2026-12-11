@@ -1,8 +1,11 @@
-//! `POST /v1/matrix`: travel times from one point to many, in one shared
-//! outward search, with Calm's distance cap checked point by point.
+//! `POST /v1/matrix`: travel times from one point to many, accelerated by
+//! Turn-Table CCH / RPHAST (`SWTTCH01`) or CCH-guided A* (`SWWGHT04`) when
+//! available, with automatic `Tree` fallback and Calm's distance cap checked
+//! point by point.
 
 use crate::admission::run;
 use crate::detours::{MAX_STOPS, STOP_SNAP_M};
+use crate::map::Map;
 use crate::{App, Avoid, Problem, off_map, point, stopped, street};
 use axum::Json;
 use axum::extract::State;
@@ -10,14 +13,42 @@ use axum::extract::rejection::JsonRejection;
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sidewinder_core::cost::Params;
+use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::graph;
-use sidewinder_core::search::{SearchControl, SearchStopped, Snap, Tree};
+use sidewinder_core::hierarchy::turn_table::{self, MatrixCell, SharedForwardQuery, TurnTable, TurnTableRphastQuery, TurnTableTargetSelection};
+use sidewinder_core::search::{MAX_SETTLED, Search, SearchControl, SearchStopped, Snap, Tree};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub(crate) const DEFAULT_MAX_TIME_S: f64 = 1800.0;
 pub(crate) const MAX_TIME_S: f64 = 3600.0;
+
+/// Minimum number of unique near targets at which Turn-Table RPHAST's target
+/// selection + downward sweep beats lazy shared-forward-climb TT-CCH on `1 × N`
+/// (Missouri measurements show RPHAST beating shared-climb from 4+ targets).
+const TT_RPHAST_MIN_TARGETS: usize = 4;
+
+/// Maximum `Estimate::looseness()` for `SWWGHT04` CCH-guided A* matrix dispatch.
+const POTENTIAL_LOOSENESS_MAX: f32 = 2.0;
+
+/// Internal engine selection for `/v1/matrix` (publicly hidden for parity tests
+/// and A/B benchmarks).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixEngine {
+    /// Automatic dispatch: `SWTTCH01` (shared climb / RPHAST) -> `SWWGHT04` A* -> `Tree`.
+    Auto,
+    /// Legacy outward `Tree::forward_time_reach` Dijkstra.
+    Tree,
+    /// Per-target `SWWGHT04` CCH-guided A* (bypassing Turn-Table CCH).
+    PotentialAstar,
+    /// Lazy incremental shared-forward-climb Turn-Table CCH (`SWTTCH01`).
+    TurnTableShared,
+    /// Full Turn-Table RPHAST downward sweep (`SWTTCH01`).
+    TurnTableRphast,
+}
 
 /// Travel times from one point to many (`POST /v1/matrix`).
 #[derive(Deserialize)]
@@ -42,13 +73,70 @@ pub(crate) fn default_max_time() -> f64 {
     DEFAULT_MAX_TIME_S
 }
 
+/// Whether per-target `SWWGHT04` CCH-guided A* beats an unguided outward `Tree`
+/// Dijkstra search for `unique_targets` near points spread up to `max_straight`
+/// metres under `max_time` seconds.
+fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f64, max_time: f64) -> bool {
+    if unique_targets <= 1 {
+        return true;
+    }
+    let tree_radius = max_straight.min(top_speed(p) * max_time);
+    if tree_radius < 500.0 && unique_targets > 4 {
+        return false;
+    }
+    if max_time < 240.0 && unique_targets > 12 {
+        return false;
+    }
+    // Profiles with large cost-to-time spread (like Safer or Explore) inflate
+    // `Tree::forward_time`'s cost limit far beyond the time radius, settling
+    // 3-5x more directions than Direct.
+    let wide_tree = p.detour_cap > 0.0 || (!p.foot && p.distance_influence < 200.0);
+    if wide_tree {
+        if tree_radius >= 6_000.0 {
+            unique_targets <= 128
+        } else {
+            unique_targets <= 64
+        }
+    } else if tree_radius >= 6_000.0 {
+        unique_targets <= 128
+    } else if tree_radius >= 1_500.0 {
+        unique_targets <= 64
+    } else {
+        unique_targets <= 16
+    }
+}
+
+/// Deduplication key for target snaps: identical edge + fraction (plus original
+/// coordinates on sided walks) produce identical routes.
+fn snap_key(s: &Snap, sided: bool) -> (u32, u64, Option<[u64; 2]>) {
+    let orig = if sided { s.original.map(|p| [p[0].to_bits(), p[1].to_bits()]) } else { None };
+    (s.edge, s.frac.to_bits(), orig)
+}
+
 impl App {
-    /// POST /v1/matrix: a shared outward search, with per-point cap checks.
+    /// POST /v1/matrix: travel times and distances from one point to many,
+    /// with per-point cap checks.
     pub fn matrix(&self, body: &MatrixBody) -> Result<Value, Problem> {
         self.matrix_controlled(body, &SearchControl::request())
     }
 
+    /// Runs `/v1/matrix` with an explicit engine backend (for parity tests and
+    /// controlled A/B benchmarks).
+    #[doc(hidden)]
+    pub fn matrix_with_engine(&self, body: &MatrixBody, engine: MatrixEngine) -> Result<Value, Problem> {
+        self.matrix_controlled_with_engine(body, &SearchControl::request(), engine)
+    }
+
+    #[doc(hidden)]
+    pub fn matrix_with_engine_controlled(&self, body: &MatrixBody, control: &SearchControl, engine: MatrixEngine) -> Result<Value, Problem> {
+        self.matrix_controlled_with_engine(body, control, engine)
+    }
+
     pub(crate) fn matrix_controlled(&self, body: &MatrixBody, control: &SearchControl) -> Result<Value, Problem> {
+        self.matrix_controlled_with_engine(body, control, MatrixEngine::Auto)
+    }
+
+    fn matrix_controlled_with_engine(&self, body: &MatrixBody, control: &SearchControl, engine: MatrixEngine) -> Result<Value, Problem> {
         let started = Instant::now();
         let from = point(&body.from)?;
         if !(1..=MAX_STOPS).contains(&body.to.len()) {
@@ -101,9 +189,11 @@ impl App {
         // A point a straight line at the mode's top speed can't reach in
         // time is null on any route, the tree's and the capped search's alike.
         // The search pauses once every other point's answer is final.
+        let straights: Vec<f64> = snaps.iter().map(|s| s.as_ref().map_or(0.0, |s| graph::haversine(src.point, s.point))).collect();
         let far: Vec<bool> = snaps
             .iter()
-            .map(|s| s.as_ref().is_some_and(|s| out_of_reach(&p, graph::haversine(src.point, s.point), max_time)))
+            .zip(&straights)
+            .map(|(s, &straight)| s.is_some() && out_of_reach(&p, straight, max_time))
             .collect();
         // Each point in another area: its leg's uncapped search, as the
         // tree's answer would be (None: not such a point).
@@ -121,75 +211,191 @@ impl App {
                 Err(e) => return Err(e),
             });
         }
-        let pick = |want: bool| -> Vec<Snap> {
-            snaps
-                .iter()
-                .zip(&far)
-                .zip(&own)
-                .filter(|&((_, &f), &o)| f == want && !o)
-                .filter_map(|((s, _), _)| *s)
-                .collect()
-        };
-        let (near, beyond) = (pick(false), pick(true));
-        let (mut fwd, bwd) = map
-            .trees
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-            .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
-        fwd.control = control.clone();
-        let mut paused = fwd.forward_time_reach(g, &tree_m, &src, max_time as f32, &near, &beyond);
-        let answers = |fwd: &Tree, paused: bool| -> ReachRows {
-            let tree: Vec<Option<(f64, f64)>> = snaps
-                .iter()
-                .zip(&own_rows)
-                .map(|(s, own)| match own {
-                    Some(row) => *row,
-                    None => s
-                        .as_ref()
-                        .and_then(|s| fwd.to_point(g, &tree_m, s))
-                        .map(|(_, d, t)| (f64::from(d), f64::from(t))),
-                })
-                .collect();
-            // Whether each point needs /route's capped search: None for a
-            // point beyond reach whose tree answer the pause left unknown.
-            let needs = snaps
-                .iter()
-                .zip(&tree)
-                .zip(&far)
-                .map(|((s, t), &far)| {
-                    (!(paused && far)).then(|| {
-                        s.as_ref()
-                            .is_some_and(|s| reach_needs_capped_search(&p, t.map(|(d, _)| d), graph::haversine(src.point, s.point), max_time))
-                    })
-                })
-                .collect();
-            (tree, needs)
-        };
-        let (mut tree, mut checks) = if fwd.result().is_ok() {
-            answers(&fwd, paused)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        // The points beyond reach still count towards the capped searches'
-        // limit when the whole search would have reached them on a route more
-        // than twice the straight line. Only when they could tip the count, and
-        // the count matters, does the search go on to find out.
-        let certain = checks.iter().filter(|&&c| c == Some(true)).count();
-        let unknown = checks.iter().filter(|c| c.is_none()).count();
-        if paused && unknown > 0 && (1..=REACH_CAP_CHECKS).contains(&certain) && certain + unknown > REACH_CAP_CHECKS {
-            fwd.resume(g, &tree_m);
-            paused = false;
-            if fwd.result().is_ok() {
-                (tree, checks) = answers(&fwd, paused);
+
+        // Deduplicate near targets so identical snaps are routed once.
+        let sided = tree_m.sided();
+        let mut near_indices: Vec<usize> = Vec::new();
+        let mut unique_snaps: Vec<Snap> = Vec::new();
+        let mut near_to_unique: Vec<usize> = Vec::new();
+        let mut dedup: HashMap<(u32, u64, Option<[u64; 2]>), usize> = HashMap::new();
+        let mut max_straight = 0.0f64;
+        for (i, s) in snaps.iter().enumerate() {
+            let Some(s) = *s else { continue };
+            if own[i] || far[i] {
+                continue;
             }
+            near_indices.push(i);
+            max_straight = max_straight.max(straights[i]);
+            let key = snap_key(&s, sided);
+            let uid = match dedup.get(&key) {
+                Some(&u) => u,
+                None => {
+                    let u = unique_snaps.len();
+                    dedup.insert(key, u);
+                    unique_snaps.push(s);
+                    u
+                }
+            };
+            near_to_unique.push(uid);
         }
-        if let Err(reason) = fwd.result() {
-            map.return_trees(fwd, bwd);
-            return Err(stopped(reason));
-        }
-        settled += fwd.settled;
-        map.return_trees(fwd, bwd);
+
+        let tt_opt = turn_table::metric_eligible(&tree_m);
+        let pot_ok = tree_m.bounded_by_potential() && tree_m.potential.as_ref().is_some_and(|e| e.looseness() <= POTENTIAL_LOOSENESS_MAX);
+
+        let chosen = match engine {
+            MatrixEngine::Tree => MatrixEngine::Tree,
+            MatrixEngine::TurnTableShared => {
+                if tt_opt.is_some() {
+                    MatrixEngine::TurnTableShared
+                } else {
+                    MatrixEngine::Tree
+                }
+            }
+            MatrixEngine::TurnTableRphast => {
+                if tt_opt.is_some() {
+                    MatrixEngine::TurnTableRphast
+                } else {
+                    MatrixEngine::Tree
+                }
+            }
+            MatrixEngine::PotentialAstar => {
+                if pot_ok {
+                    MatrixEngine::PotentialAstar
+                } else {
+                    MatrixEngine::Tree
+                }
+            }
+            MatrixEngine::Auto => {
+                // For very dense nearby clusters (e.g. >= 32 points all within
+                // 1.5 km), an outward `Tree` settles only ~1-2k directions
+                // (~1.2 ms), beating per-target unpacking and selection setup.
+                let dense_local = max_straight < 1_500.0 && unique_snaps.len() >= 32;
+                if tt_opt.is_some() && !dense_local {
+                    if unique_snaps.len() >= TT_RPHAST_MIN_TARGETS {
+                        MatrixEngine::TurnTableRphast
+                    } else {
+                        MatrixEngine::TurnTableShared
+                    }
+                } else if !dense_local && pot_ok && should_use_potential_astar(&p, unique_snaps.len(), max_straight, max_time) {
+                    MatrixEngine::PotentialAstar
+                } else {
+                    MatrixEngine::Tree
+                }
+            }
+        };
+
+        let (tree, checks) = if chosen == MatrixEngine::Tree {
+            self.matrix_via_tree(
+                map,
+                &tree_m,
+                &p,
+                &src,
+                &snaps,
+                &straights,
+                &far,
+                &own,
+                &own_rows,
+                max_time,
+                control,
+                &mut settled,
+            )?
+        } else {
+            let unique_rows = if unique_snaps.is_empty() {
+                Vec::new()
+            } else {
+                match chosen {
+                    MatrixEngine::TurnTableShared => {
+                        self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, false, control, &mut settled)?
+                    }
+                    MatrixEngine::TurnTableRphast => {
+                        self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, true, control, &mut settled)?
+                    }
+                    MatrixEngine::PotentialAstar => {
+                        let bypass_tt = engine == MatrixEngine::PotentialAstar;
+                        self.matrix_via_potential_astar(map, &tree_m, &src, &unique_snaps, bypass_tt, control, &mut settled)?
+                    }
+                    MatrixEngine::Auto | MatrixEngine::Tree => unreachable!(),
+                }
+            };
+
+            let mut rows: Vec<Option<(f64, f64)>> = snaps.iter().zip(&own_rows).map(|(_, own_row)| own_row.flatten()).collect();
+            let mut costs: Vec<f32> = vec![sidewinder_core::cost::INF; snaps.len()];
+            let mut max_in_time_cost = 0.0f32;
+            for (&i, &uid) in near_indices.iter().zip(&near_to_unique) {
+                if let Some((c, d, t)) = unique_rows[uid] {
+                    rows[i] = Some((d, t));
+                    costs[i] = c;
+                    if t <= max_time && c > max_in_time_cost {
+                        max_in_time_cost = c;
+                    }
+                }
+            }
+
+            let checks: Vec<Option<bool>> = snaps
+                .iter()
+                .zip(&rows)
+                .zip(&straights)
+                .zip(&far)
+                .map(|(((s, r), &straight), &is_far)| {
+                    (!is_far).then(|| s.as_ref().is_some_and(|_| reach_needs_capped_search(&p, r.map(|(d, _)| d), straight, max_time)))
+                })
+                .collect();
+
+            // Exact parity guard for Calm's `REACH_CAP_CHECKS` cutoff: every
+            // in-time near target proves `Tree::forward_time`'s cost limit is
+            // at least `max_in_time_cost`, so any target strictly cheaper than
+            // that is provably settled by `Tree` (never `None` -> false positive).
+            // Only if the remaining ambiguous points (`far` or slow targets with
+            // cost >= `max_in_time_cost`) could tip the count past
+            // `REACH_CAP_CHECKS` do we defer to `Tree`.
+            let needs_tree_tiebreak = if p.detour_cap > 0.0 {
+                let definite_yes = checks.iter().filter(|&&c| c == Some(true)).count();
+                if (1..=REACH_CAP_CHECKS).contains(&definite_yes) {
+                    let proved_limit = max_in_time_cost * (1.0 - 1e-4);
+                    let maybe_extra = snaps
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, s)| {
+                            if s.is_none() || own[i] {
+                                return false;
+                            }
+                            if far[i] {
+                                return true;
+                            }
+                            checks[i] == Some(false)
+                                && rows[i].is_some_and(|(_, t)| t > max_time)
+                                && costs[i] >= proved_limit
+                                && straights[i] <= top_speed(&p) * max_time
+                        })
+                        .count();
+                    definite_yes + maybe_extra > REACH_CAP_CHECKS
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if needs_tree_tiebreak {
+                self.matrix_via_tree(
+                    map,
+                    &tree_m,
+                    &p,
+                    &src,
+                    &snaps,
+                    &straights,
+                    &far,
+                    &own,
+                    &own_rows,
+                    max_time,
+                    control,
+                    &mut settled,
+                )?
+            } else {
+                (rows, checks)
+            }
+        };
+
         control.request_result().map_err(stopped)?;
         // The points where Calm's distance cap could change the answer get
         // /route's capped search, if there are only a few. A chaser far behind
@@ -232,11 +438,286 @@ impl App {
         body.avoid.respond(&mut out, &[(&resolved, None)], false);
         Ok(out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matrix_via_tree(
+        &self,
+        map: &Map,
+        tree_m: &Metric<'static>,
+        p: &Params,
+        src: &Snap,
+        snaps: &[Option<Snap>],
+        straights: &[f64],
+        far: &[bool],
+        own: &[bool],
+        own_rows: &[Option<Option<(f64, f64)>>],
+        max_time: f64,
+        control: &SearchControl,
+        settled: &mut usize,
+    ) -> Result<ReachRows, Problem> {
+        let g = map.g;
+        let pick = |want: bool| -> Vec<Snap> {
+            snaps
+                .iter()
+                .zip(far)
+                .zip(own)
+                .filter(|&((_, &f), &o)| f == want && !o)
+                .filter_map(|((s, _), _)| *s)
+                .collect()
+        };
+        let (near, beyond) = (pick(false), pick(true));
+        let (mut fwd, bwd) = map
+            .trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
+        fwd.control = control.clone();
+        let mut paused = fwd.forward_time_reach(g, tree_m, src, max_time as f32, &near, &beyond);
+        let answers = |fwd: &Tree, paused: bool| -> ReachRows {
+            let tree: Vec<Option<(f64, f64)>> = snaps
+                .iter()
+                .zip(own_rows)
+                .map(|(s, own)| match own {
+                    Some(row) => *row,
+                    None => s
+                        .as_ref()
+                        .and_then(|s| fwd.to_point(g, tree_m, s))
+                        .map(|(_, d, t)| (f64::from(d), f64::from(t))),
+                })
+                .collect();
+            // Whether each point needs /route's capped search: None for a
+            // point beyond reach whose tree answer the pause left unknown.
+            let needs = snaps
+                .iter()
+                .zip(&tree)
+                .zip(straights)
+                .zip(far)
+                .map(|(((s, t), &straight), &is_far)| {
+                    (!(paused && is_far)).then(|| s.as_ref().is_some_and(|_| reach_needs_capped_search(p, t.map(|(d, _)| d), straight, max_time)))
+                })
+                .collect();
+            (tree, needs)
+        };
+        let (mut tree, mut checks) = if fwd.result().is_ok() {
+            answers(&fwd, paused)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // The points beyond reach still count towards the capped searches'
+        // limit when the whole search would have reached them on a route more
+        // than twice the straight line. Only when they could tip the count, and
+        // the count matters, does the search go on to find out.
+        let certain = checks.iter().filter(|&&c| c == Some(true)).count();
+        let unknown = checks.iter().filter(|c| c.is_none()).count();
+        if paused && unknown > 0 && (1..=REACH_CAP_CHECKS).contains(&certain) && certain + unknown > REACH_CAP_CHECKS {
+            fwd.resume(g, tree_m);
+            paused = false;
+            if fwd.result().is_ok() {
+                (tree, checks) = answers(&fwd, paused);
+            }
+        }
+        if let Err(reason) = fwd.result() {
+            map.return_trees(fwd, bwd);
+            return Err(stopped(reason));
+        }
+        *settled += fwd.settled;
+        map.return_trees(fwd, bwd);
+        Ok((tree, checks))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matrix_via_turn_table(
+        &self,
+        map: &Map,
+        tree_m: &Metric<'static>,
+        tt: &TurnTable,
+        src: &Snap,
+        unique_snaps: &[Snap],
+        use_rphast: bool,
+        control: &SearchControl,
+        settled: &mut usize,
+    ) -> Result<Vec<MatrixRow>, Problem> {
+        let g = map.g;
+        let (mut shared, mut rphast) = map
+            .tt_matrices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
+
+        let mut cells = vec![MatrixCell::Unreachable; unique_snaps.len()];
+        let tt_res = if use_rphast {
+            let sel = TurnTableTargetSelection::new(tt, g, tree_m, unique_snaps);
+            rphast.one_to_many(tt, g, tree_m, &sel, src, control, &mut cells)
+        } else {
+            shared.one_to_many(tt, g, tree_m, src, unique_snaps, control, &mut cells)
+        };
+        map.return_tt_matrix(shared, rphast);
+        let tt_settled = tt_res.map_err(stopped)?;
+        *settled += tt_settled;
+
+        let mut rows = Vec::with_capacity(unique_snaps.len());
+        for (cell, dst) in cells.into_iter().zip(unique_snaps) {
+            match cell {
+                MatrixCell::Reached { cost, distance, duration } => rows.push(Some((cost, distance, duration))),
+                MatrixCell::Unreachable => rows.push(None),
+                MatrixCell::Fallback(_) => {
+                    let found = map.search_measured(tree_m, src, dst, control, true).map_err(stopped)?;
+                    match found {
+                        Some((c, d, t, s)) => {
+                            *settled += s;
+                            rows.push(Some((c, d, t)));
+                        }
+                        None => rows.push(None),
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matrix_via_potential_astar(
+        &self,
+        map: &Map,
+        tree_m: &Metric<'static>,
+        src: &Snap,
+        unique_snaps: &[Snap],
+        bypass_tt: bool,
+        control: &SearchControl,
+        settled: &mut usize,
+    ) -> Result<Vec<MatrixRow>, Problem> {
+        let g = map.g;
+        let n = unique_snaps.len();
+        // Borrow up to 3 idle search workers when multiple targets run under a
+        // full production budget; never starve waiting requests, and stay
+        // single-threaded under tight per-search `max_settled` test limits.
+        let helpers = if n >= 2 && control.max_settled >= MAX_SETTLED {
+            self.admission.try_helpers((n - 1).min(3))
+        } else {
+            Vec::new()
+        };
+
+        if helpers.is_empty() {
+            let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(g));
+            search.disable_turn_tables = bypass_tt;
+            let mut rows = Vec::with_capacity(n);
+            let mut batch_settled = 0usize;
+            let res: Result<(), SearchStopped> = (|| {
+                for dst in unique_snaps {
+                    let mut leg_control = control.clone();
+                    if leg_control.max_settled < MAX_SETTLED {
+                        leg_control.max_settled = leg_control.max_settled.saturating_sub(batch_settled);
+                    }
+                    search.control = leg_control;
+                    let found = search.route(g, tree_m, src, dst);
+                    batch_settled += search.settled;
+                    if control.cancelled.load(Ordering::Relaxed) || search.stopped == Some(SearchStopped::Cancelled) {
+                        return Err(SearchStopped::Cancelled);
+                    }
+                    if found.is_none() && (search.gave_up || search.stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
+                        return Err(SearchStopped::Exhausted);
+                    }
+                    rows.push(found.map(|f| {
+                        let (d, t) = sidewinder_core::route::measure(g, tree_m, &f, src, dst);
+                        (f.weight, d, t)
+                    }));
+                }
+                Ok(())
+            })();
+            search.disable_turn_tables = false;
+            map.return_search(search);
+            res.map_err(stopped)?;
+            *settled += batch_settled;
+            return Ok(rows);
+        }
+
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let slots: Vec<std::sync::Mutex<Option<MatrixRow>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let run_worker = || -> Result<usize, SearchStopped> {
+            let mut search = map.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(g));
+            search.disable_turn_tables = bypass_tt;
+            let mut local_settled = 0usize;
+            let res: Result<(), SearchStopped> = (|| {
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        return Ok(());
+                    }
+                    let dst = &unique_snaps[idx];
+                    search.control = control.clone();
+                    let found = search.route(g, tree_m, src, dst);
+                    local_settled += search.settled;
+                    if control.cancelled.load(Ordering::Relaxed) || search.stopped == Some(SearchStopped::Cancelled) {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(SearchStopped::Cancelled);
+                    }
+                    if found.is_none() && (search.gave_up || search.stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(SearchStopped::Exhausted);
+                    }
+                    let val = found.map(|f| {
+                        let (d, t) = sidewinder_core::route::measure(g, tree_m, &f, src, dst);
+                        (f.weight, d, t)
+                    });
+                    *slots[idx].lock().unwrap() = Some(val);
+                }
+            })();
+            search.disable_turn_tables = false;
+            map.return_search(search);
+            res.map(|()| local_settled)
+        };
+
+        let mut worker_results: Vec<Result<usize, SearchStopped>> = Vec::with_capacity(1 + helpers.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(helpers.len());
+            for permit in helpers {
+                handles.push(s.spawn(|| {
+                    let _permit = permit;
+                    run_worker()
+                }));
+            }
+            worker_results.push(run_worker());
+            for h in handles {
+                match h.join() {
+                    Ok(r) => worker_results.push(r),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
+
+        let mut batch_settled = 0usize;
+        let mut first_err: Option<SearchStopped> = None;
+        for r in worker_results {
+            match r {
+                Ok(s) => batch_settled += s,
+                Err(e) => {
+                    if first_err.is_none() || e == SearchStopped::Cancelled {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(reason) = first_err {
+            return Err(stopped(reason));
+        }
+        *settled += batch_settled;
+        let rows = slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap_or(None)).collect();
+        Ok(rows)
+    }
 }
 
 /// A reach checks Calm's distance cap point by point for at most this many
 /// points; past that, every point keeps the outward search's answer.
 pub(crate) const REACH_CAP_CHECKS: usize = 8;
+
+/// One resolved matrix target: `(cost, distance_m, duration_s)`, or `None` if unreachable.
+type MatrixRow = Option<(f32, f64, f64)>;
 
 /// The reach tree's answer for each point, (metres, seconds), and whether each
 /// needs /route's capped search (None: unknown when the search paused).

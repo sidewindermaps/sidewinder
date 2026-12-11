@@ -8,6 +8,7 @@ use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::coverage::Coverage;
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::hierarchy::Pool;
+use sidewinder_core::hierarchy::turn_table::{SharedForwardQuery, TurnTableRphastQuery};
 use sidewinder_core::plan::{self, SNAP_M};
 use sidewinder_core::route::{self, Route};
 use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree};
@@ -39,6 +40,7 @@ pub struct Map {
     pub(crate) custom: Arc<Mutex<profiles::Lru>>,
     pub(crate) searches: Mutex<Vec<Search>>,
     pub(crate) trees: Mutex<Vec<(Tree, Tree)>>,
+    pub(crate) tt_matrices: Mutex<Vec<(SharedForwardQuery, TurnTableRphastQuery)>>,
     /// When the map's OpenStreetMap data is from, and when it was built, if the file says.
     pub(crate) osm_as_of: Value,
     pub(crate) built_at: Option<String>,
@@ -103,6 +105,7 @@ impl Map {
             custom: Arc::new(Mutex::new(profiles::Lru::default())),
             searches: Mutex::new(Vec::new()),
             trees: Mutex::new(Vec::new()),
+            tt_matrices: Mutex::new(Vec::new()),
             osm_as_of: meta["osm_as_of"].clone(),
             built_at: meta["built_at_unix"].as_i64().map(graph::iso8601),
             coverage: Coverage::from_graph(g),
@@ -394,6 +397,48 @@ impl Map {
         fwd.trim();
         bwd.trim();
         self.trees.lock().unwrap().push((fwd, bwd));
+    }
+
+    pub(crate) fn return_tt_matrix(&self, mut shared: SharedForwardQuery, mut rphast: TurnTableRphastQuery) {
+        shared.trim();
+        rphast.trim();
+        self.tt_matrices.lock().unwrap().push((shared, rphast));
+    }
+
+    /// Runs a single-leg search and returns `(cost, distance_m, duration_s, settled)`
+    /// without assembling polyline geometry (`route::measure`). When
+    /// `bypass_turn_tables` is true, goes directly to A* (used after a
+    /// Turn-Table CCH via-ban fallback or for diagnostic A/B comparisons).
+    pub(crate) fn search_measured(
+        &self,
+        m: &Metric,
+        a: &Snap,
+        b: &Snap,
+        control: &SearchControl,
+        bypass_turn_tables: bool,
+    ) -> Result<Option<(f32, f64, f64, usize)>, SearchStopped> {
+        let mut search = self.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(self.g));
+        search.control = control.clone();
+        search.disable_turn_tables = bypass_turn_tables;
+        if search.control.max_settled >= sidewinder_core::search::MAX_SETTLED {
+            self.loose_leg_budget(&mut search.control, m, a, b);
+        }
+        let found = search.route(self.g, m, a, b);
+        let gave_up = search.gave_up;
+        let settled = search.settled;
+        let stopped = search.stopped;
+        search.disable_turn_tables = false;
+        self.return_search(search);
+        if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) || stopped == Some(SearchStopped::Cancelled) {
+            return Err(SearchStopped::Cancelled);
+        }
+        if found.is_none() && (gave_up || stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
+            return Err(SearchStopped::Exhausted);
+        }
+        Ok(found.map(|f| {
+            let (d, t) = route::measure(self.g, m, &f, a, b);
+            (f.weight, d, t, settled)
+        }))
     }
 
     /// On a map with a hierarchy, a long leg with no close estimate (none from
