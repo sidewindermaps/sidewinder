@@ -15,8 +15,40 @@ use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree};
 use sidewinder_core::snap::Snapper;
 use sidewinder_core::weight_cache::{self, WeightPool};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Instant;
+
+/// Minimum and maximum budgets for the isolated custom-profile `WeightPool`
+/// when `weight_pool` is enabled (`1/8` of the built-in pool, clamped to
+/// 16-64 MiB, and never exceeding half of a tiny test budget).
+const CUSTOM_WEIGHT_MIN_PAGES: usize = 16 * (1 << 20) / weight_cache::PAGE_BYTES;
+const CUSTOM_WEIGHT_MAX_PAGES: usize = 64 * (1 << 20) / weight_cache::PAGE_BYTES;
+
+pub(crate) fn custom_weight_pool_pages(main_pages: usize) -> usize {
+    if main_pages == 0 {
+        return 0;
+    }
+    let min = CUSTOM_WEIGHT_MIN_PAGES.min((main_pages / 2).max(1));
+    (main_pages / 8).clamp(min, CUSTOM_WEIGHT_MAX_PAGES)
+}
+
+/// Returns the bounded custom `WeightPool` paired with `pool`: maps in an
+/// `App` that share one built-in `weight_pool` also share one isolated
+/// `custom_weight_pool`, so the custom budget holds across every region.
+fn custom_weight_pool_for(pool: &Arc<WeightPool>) -> Option<Arc<WeightPool>> {
+    static SHARED: Mutex<Vec<(Weak<WeightPool>, Weak<WeightPool>)>> = Mutex::new(Vec::new());
+    let mut table = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    table.retain(|(k, v)| k.strong_count() > 0 && v.strong_count() > 0);
+    if let Some(existing) = table
+        .iter()
+        .find_map(|(k, v)| k.upgrade().filter(|k| Arc::ptr_eq(k, pool)).and_then(|_| v.upgrade()))
+    {
+        return Some(existing);
+    }
+    let custom = WeightPool::with_pages(custom_weight_pool_pages(pool.capacity()))?;
+    table.push((Arc::downgrade(pool), Arc::downgrade(&custom)));
+    Some(custom)
+}
 
 /// What a map is called when its build didn't name it and nothing else does
 /// (`Map::new` alone, as in tests). `sidewinder serve` names such a map by its
@@ -63,6 +95,10 @@ pub struct Map {
     /// Where lazy built-in models keep their weights as they're worked out
     /// (#274): one pool for every map an `App` serves. None: kept nowhere.
     pub(crate) weight_pool: Option<Arc<WeightPool>>,
+    /// Separate, bounded pool for custom profiles' lazy weights so custom
+    /// traffic gets cross-query weight caching without ever touching or
+    /// evicting built-in profiles' `weight_pool`. None when `weight_pool` is off.
+    pub(crate) custom_weight_pool: Option<Arc<WeightPool>>,
     pub(crate) side_source: Option<Arc<dyn sidewinder_core::search::sides::Source>>,
     /// The sections every search reads, which `sidewinder pin` keeps in memory:
     /// health says how much of them is (docs/SERVER.md, "Memory").
@@ -117,6 +153,7 @@ impl Map {
             cache: None,
             lazy_weights: false,
             weight_pool: None,
+            custom_weight_pool: None,
             side_source: None,
             pinned_set: Vec::new(),
             rider_ends: false,
@@ -199,14 +236,20 @@ impl Map {
     /// A custom profile is also bounded by the profiles customized for this
     /// map on demand (`customizer`), its own among them once made.
     pub fn potential_for(&self, p: &Params) -> Option<sidewinder_core::hierarchy::Estimate> {
+        self.potentials_for(p).map(|(primary, _)| primary)
+    }
+
+    /// `potential_for`, together with an optional second certified lower bound
+    /// for loose custom profiles (`hierarchy::Pool::potentials_among`).
+    pub fn potentials_for(&self, p: &Params) -> Option<(sidewinder_core::hierarchy::Estimate, Option<sidewinder_core::hierarchy::Estimate>)> {
         let pool = self.hierarchy.as_ref()?;
         match &self.cache {
             Some(cache) if p.custom => {
                 let cached = cache.profiles();
                 let all: Vec<_> = pool.profiles.iter().chain(cached.iter().map(|x| &**x)).collect();
-                Pool::potential_among(self.g, p, &all)
+                Pool::potentials_among(self.g, p, &all)
             }
-            _ => pool.potential_for(self.g, p),
+            _ => pool.potentials_for(self.g, p),
         }
     }
 
@@ -287,8 +330,9 @@ impl Map {
         if self.weight_pool.is_none() {
             self.weight_pool = WeightPool::with_mb(weight_cache::DEFAULT_MB);
         }
+        self.custom_weight_pool = self.weight_pool.as_ref().and_then(custom_weight_pool_for);
         self.metrics.get_mut().unwrap().clear();
-        let retired = self.custom.lock().unwrap().take();
+        let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(retired);
         self
     }
@@ -296,14 +340,22 @@ impl Map {
     /// Keep lazy models' weights in this pool (None: nowhere), as
     /// `App::with_weight_cache_mb` shares one among its maps.
     pub fn with_weight_pool(mut self, pool: Option<Arc<WeightPool>>) -> Map {
+        self.custom_weight_pool = pool.as_ref().and_then(custom_weight_pool_for);
         self.weight_pool = pool;
         self.metrics.get_mut().unwrap().clear();
+        let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(retired);
         self
     }
 
     /// The pool this map's lazy models keep their weights in.
     pub fn weight_pool(&self) -> Option<&Arc<WeightPool>> {
         self.weight_pool.as_ref()
+    }
+
+    /// The separate bounded pool custom profiles keep their lazy weights in.
+    pub fn custom_weight_pool(&self) -> Option<&Arc<WeightPool>> {
+        self.custom_weight_pool.as_ref()
     }
 
     /// The region's id, where the file doesn't carry one.
@@ -531,11 +583,11 @@ impl Map {
             if self.lazy_weights && !p.custom {
                 return Arc::new(Metric::clone(&self.metric(&p)).with_overlay_from(m));
             }
-            let potential = self.potential_for(&p);
+            let potentials = self.potentials_for(&p);
             let turn_table = self.turn_table_for(&p);
             Arc::new(
                 Metric::lazy(self.g, p)
-                    .with_potential(potential)
+                    .with_potentials(potentials)
                     .with_turn_table(turn_table)
                     .with_overlay_from(m),
             )

@@ -34,25 +34,56 @@ pub const POTENTIAL_LAMBDA_MAX: f32 = 3.0;
 pub struct Lru {
     entries: HashMap<metric_key::Key, (Arc<Metric<'static>>, u64)>,
     tick: u64,
+    /// Bumped on every `take()` invalidation so a slow lock-free miss build
+    /// that started before an invalidation never inserts stale estimates after.
+    generation: u64,
 }
 
 impl Lru {
-    /// The metric kept for `p`, or `make`'s, kept.
-    pub fn get_or_make(&mut self, p: &Params, make: impl FnOnce() -> Arc<Metric<'static>>) -> Arc<Metric<'static>> {
+    /// Look up `p`, bumping its recency tick on hit.
+    pub fn get(&mut self, p: &Params) -> Option<Arc<Metric<'static>>> {
+        if let Some((m, used)) = self.entries.get_mut(p as &dyn metric_key::Keyed) {
+            self.tick += 1;
+            *used = self.tick;
+            return Some(m.clone());
+        }
+        None
+    }
+
+    /// Current invalidation generation (bumped by `take`).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Insert `m` for `p` unless another thread beat us to it; returns
+    /// `(winner, retired)` where `retired` is either the evicted oldest entry
+    /// or the losing duplicate `m`, to be dropped outside the mutex.
+    pub fn insert_or_get(&mut self, p: &Params, m: Arc<Metric<'static>>) -> (Arc<Metric<'static>>, Option<Arc<Metric<'static>>>) {
         self.tick += 1;
         let tick = self.tick;
-        if let Some((m, used)) = self.entries.get_mut(p as &dyn metric_key::Keyed) {
+        if let Some((existing, used)) = self.entries.get_mut(p as &dyn metric_key::Keyed) {
             *used = tick;
-            return m.clone();
+            return (existing.clone(), Some(m));
         }
-        if self.entries.len() >= CUSTOM_METRICS
+        let evicted = if self.entries.len() >= CUSTOM_METRICS
             && let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone())
         {
-            self.entries.remove(&oldest);
+            self.entries.remove(&oldest).map(|(old, _)| old)
+        } else {
+            None
+        };
+        self.entries.insert(metric_key::Key::of(p), (m.clone(), tick));
+        (m, evicted)
+    }
+
+    /// The metric kept for `p`, or `make`'s, kept.
+    pub fn get_or_make(&mut self, p: &Params, make: impl FnOnce() -> Arc<Metric<'static>>) -> Arc<Metric<'static>> {
+        if let Some(m) = self.get(p) {
+            return m;
         }
         let m = make();
-        self.entries.insert(metric_key::Key::of(p), (m.clone(), tick));
-        m
+        let (winner, _evicted) = self.insert_or_get(p, m);
+        winner
     }
 
     pub fn len(&self) -> usize {
@@ -65,28 +96,61 @@ impl Lru {
 
     /// Detach under the mutex; the worker drops the retired metrics outside it.
     pub fn take(&mut self) -> Self {
-        std::mem::take(self)
+        let entries = std::mem::take(&mut self.entries);
+        self.tick = 0;
+        self.generation = self.generation.wrapping_add(1);
+        Self {
+            entries,
+            tick: 0,
+            generation: 0,
+        }
     }
 }
 
 impl Map {
     /// A custom profile's metric on this map, from the bounded cache.
+    /// Expensive miss construction (`Metric::lazy`, `potentials_for`,
+    /// `turn_table_for`) runs outside `self.custom.lock()`, and evicted or
+    /// superseded metrics are dropped outside the lock too.
     pub(super) fn custom_metric(&self, p: &Params) -> Arc<Metric<'static>> {
-        let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
-        let m = lru.get_or_make(p, || {
-            let mut m = Metric::lazy(self.g, p.clone())
-                .with_potential(self.potential_for(p))
-                .with_turn_table(self.turn_table_for(p));
-            m.side_source = self.side_source.clone();
-            Arc::new(m)
-        });
-        drop(lru);
-        // A cached profile searched under, as its own or as a bound, is the
-        // last evicted.
+        let generation = {
+            let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(m) = lru.get(p) {
+                drop(lru);
+                self.touch_cached_potentials(&m);
+                return m;
+            }
+            lru.generation()
+        };
+        let mut built = Metric::lazy(self.g, p.clone())
+            .with_potentials(self.potentials_for(p))
+            .with_turn_table(self.turn_table_for(p));
+        if let Some(pool) = &self.custom_weight_pool {
+            built = built.with_weight_pool(pool);
+        }
+        built.side_source = self.side_source.clone();
+        let built = Arc::new(built);
+        let (m, retired) = {
+            let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
+            if lru.generation() == generation {
+                lru.insert_or_get(p, built)
+            } else {
+                // Cache was invalidated while building: serve this request
+                // without reinserting a potentially stale estimate.
+                (built, None)
+            }
+        };
+        drop(retired);
+        self.touch_cached_potentials(&m);
+        m
+    }
+
+    /// A cached profile searched under, as its own or as a primary bound, is
+    /// the last evicted.
+    fn touch_cached_potentials(&self, m: &Metric<'static>) {
         if let (Some(cache), Some(e)) = (&self.cache, &m.potential) {
             cache.touch(&e.potentials);
         }
-        m
     }
 
     /// Custom metrics kept now (tests).
@@ -531,5 +595,100 @@ mod tests {
         assert!(map_mixed.turn_table_for(&p).is_some());
         assert!(map_mixed.potential_for(&p).is_none());
         assert!(!map_mixed.drives_far(&p), "drives_far must require car SWWGHT04 potential");
+    }
+
+    #[test]
+    fn custom_weight_pool_is_isolated_bounded_under_flood_and_respects_budget() {
+        let g = crate::test_util::fixture_graph();
+        // Disabled without lazy weights or when weight cache is 0 MiB.
+        assert!(Map::new(g).custom_weight_pool().is_none());
+        assert!(App::new(g).with_lazy_weights().with_weight_cache_mb(0).maps[0].custom_weight_pool().is_none());
+
+        // Multi-map App shares one custom_weight_pool distinct from weight_pool.
+        let both = App::of(Map::new(g).with_region("a").with_lazy_weights()).with_map(Map::new(g).with_region("b").with_lazy_weights());
+        let main_a = both.maps[0].weight_pool().unwrap();
+        let custom_a = both.maps[0].custom_weight_pool().unwrap();
+        let custom_b = both.maps[1].custom_weight_pool().unwrap();
+        assert!(Arc::ptr_eq(custom_a, custom_b), "multi-map App shares one custom WeightPool");
+        assert!(!Arc::ptr_eq(main_a, custom_a), "custom WeightPool is isolated from built-in pool");
+        assert_eq!(
+            custom_a.capacity(),
+            crate::map::custom_weight_pool_pages(main_a.capacity()),
+            "default 384 MiB pool yields 48 MiB (1536 pages) custom pool"
+        );
+
+        // Tight budget flood test: > CUSTOM_METRICS unique custom profiles never
+        // exceed custom pool capacity and never touch or evict built-in weight_pool.
+        let app = App::new(g).with_lazy_weights().with_weight_cache_mb(1);
+        let map = &app.maps[0];
+        let main_pool = map.weight_pool().unwrap();
+        let custom_pool = map.custom_weight_pool().unwrap();
+        assert_eq!(main_pool.capacity(), 32);
+        assert_eq!(custom_pool.capacity(), 16);
+
+        let builtin = Params::builtin("safer", None).unwrap();
+        let bm = map.metric(&builtin);
+        for de in 0..(g.n_edges() as u32 * 2).min(64) {
+            let _ = bm.weight(de);
+        }
+        let main_pages_before = main_pool.pages();
+        assert!(main_pages_before > 0);
+
+        let mut base = Params::builtin("safer", None).unwrap();
+        base.custom = true;
+        for i in 0..(CUSTOM_METRICS + 120) {
+            let mut p = base.clone();
+            p.park_factor = 1.0 + (i as f32) * 0.01;
+            let cm = map.metric(&p);
+            assert!(cm.is_paged(), "custom metric attaches isolated WeightPool");
+            for de in 0..(g.n_edges() as u32 * 2).min(64) {
+                let _ = cm.weight(de);
+            }
+            assert!(custom_pool.pages() <= custom_pool.capacity());
+            assert!(map.custom_metrics() <= CUSTOM_METRICS);
+        }
+        assert!(custom_pool.pages() > 0 && custom_pool.pages() <= custom_pool.capacity());
+        assert_eq!(
+            main_pool.pages(),
+            main_pages_before,
+            "custom profile flood must never touch or evict built-in weight_pool"
+        );
+        assert_eq!(map.custom_metrics(), CUSTOM_METRICS);
+    }
+
+    #[test]
+    fn custom_metric_concurrent_misses_deduplicate_and_respect_take_invalidation() {
+        let g = town();
+        let dir = crate::test_util::Temp::new();
+        let pool = write_pool(g, &dir.0, &["safer", "direct"]);
+        let map = Arc::new(Map::new(g).with_lazy_weights().with_hierarchy(Some(pool)));
+        let p = crate::street::model("bike", "safer", json!({"parks": 1.8}), json!({}));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let metrics: Vec<Arc<Metric<'static>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let map = map.clone();
+                    let p = p.clone();
+                    let barrier = barrier.clone();
+                    s.spawn(move || {
+                        barrier.wait();
+                        map.metric(&p)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(map.custom_metrics(), 1);
+        for m in &metrics[1..] {
+            assert!(Arc::ptr_eq(&metrics[0], m), "concurrent misses must deduplicate to one Arc<Metric>");
+        }
+
+        // `Lru::take()` bumps generation so an in-flight miss from before `take()`
+        // cannot poison the fresh cache.
+        let mut lru = Lru::default();
+        let gen0 = lru.generation();
+        let _retired = lru.take();
+        assert_ne!(lru.generation(), gen0);
+        assert!(lru.is_empty());
     }
 }

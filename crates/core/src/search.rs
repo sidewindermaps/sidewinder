@@ -705,12 +705,18 @@ impl Search {
         };
         let mut found = if m.is_car() {
             self.drive::<false>(g, m, src, dst, 4)
-        } else if m.sided() {
-            self.route_with::<false, false, true>(g, m, src, dst, 4, |de| m.weight(de))
-        } else if m.has_via_bans() {
-            self.route_with::<true, false, false>(g, m, src, dst, 4, |de| m.weight(de))
         } else {
-            self.route_with::<false, false, false>(g, m, src, dst, 4, |de| m.weight(de))
+            let reader = m.fast_reader();
+            let skip_memo = reader.is_paged();
+            let reader = std::cell::RefCell::new(reader);
+            let w = |de| reader.borrow_mut().weight(de);
+            if m.sided() {
+                self.route_with::<false, false, true>(g, m, src, dst, 4, skip_memo, w)
+            } else if m.has_via_bans() {
+                self.route_with::<true, false, false>(g, m, src, dst, 4, skip_memo, w)
+            } else {
+                self.route_with::<false, false, false>(g, m, src, dst, 4, skip_memo, w)
+            }
         };
         if prior_settled > 0 {
             self.settled += prior_settled;
@@ -794,14 +800,15 @@ impl Search {
             m
         };
         let ends = crate::car::Ends::of(m, src.edge, dst.edge);
+        let reader = std::cell::RefCell::new(m.fast_reader());
         let weight = |de| {
-            let w = m.weight(de);
+            let w = reader.borrow_mut().weight(de);
             if !w.is_finite() || ends.admits(g, de) { w } else { INF }
         };
         if m.has_via_bans() {
-            self.route_with::<true, TIGHT, false>(g, m, src, dst, active, weight)
+            self.route_with::<true, TIGHT, false>(g, m, src, dst, active, false, weight)
         } else {
-            self.route_with::<false, TIGHT, false>(g, m, src, dst, active, weight)
+            self.route_with::<false, TIGHT, false>(g, m, src, dst, active, false, weight)
         }
     }
 
@@ -811,11 +818,11 @@ impl Search {
         if m.is_car() {
             self.drive::<true>(g, m, src, dst, active)
         } else if m.sided() {
-            self.route_with::<false, true, true>(g, m, src, dst, active, |de| m.weight(de))
+            self.route_with::<false, true, true>(g, m, src, dst, active, false, |de| m.weight(de))
         } else if m.has_via_bans() {
-            self.route_with::<true, true, false>(g, m, src, dst, active, |de| m.weight(de))
+            self.route_with::<true, true, false>(g, m, src, dst, active, false, |de| m.weight(de))
         } else {
-            self.route_with::<false, true, false>(g, m, src, dst, active, |de| m.weight(de))
+            self.route_with::<false, true, false>(g, m, src, dst, active, false, |de| m.weight(de))
         }
     }
 
@@ -824,11 +831,11 @@ impl Search {
     pub fn route_penalized(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, used: &HashSet<u32>) -> Option<Found> {
         let weight = |de| m.weight(de) * if used.contains(&(de >> 1)) { 8.0 } else { 1.0 };
         if m.sided() {
-            self.route_with::<false, false, true>(g, m, src, dst, 4, weight)
+            self.route_with::<false, false, true>(g, m, src, dst, 4, false, weight)
         } else if m.has_via_bans() {
-            self.route_with::<true, false, false>(g, m, src, dst, 4, weight)
+            self.route_with::<true, false, false>(g, m, src, dst, 4, false, weight)
         } else {
-            self.route_with::<false, false, false>(g, m, src, dst, 4, weight)
+            self.route_with::<false, false, false>(g, m, src, dst, 4, false, weight)
         }
     }
 
@@ -838,16 +845,17 @@ impl Search {
     pub fn route_corridor(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, extra: impl Fn(u32) -> f32) -> Option<Found> {
         let weight = |de| m.weight(de) + extra(de);
         if m.sided() {
-            self.route_with::<false, false, true>(g, m, src, dst, 4, weight)
+            self.route_with::<false, false, true>(g, m, src, dst, 4, false, weight)
         } else if m.has_via_bans() {
-            self.route_with::<true, false, false>(g, m, src, dst, 4, weight)
+            self.route_with::<true, false, false>(g, m, src, dst, 4, false, weight)
         } else {
-            self.route_with::<false, false, false>(g, m, src, dst, 4, weight)
+            self.route_with::<false, false, false>(g, m, src, dst, 4, false, weight)
         }
     }
 
     /// The search, with the potential's scratch lent to the leg's estimate,
     /// and the search's own labels and queue to its one stage.
+    #[allow(clippy::too_many_arguments)]
     fn route_with<const VIA: bool, const TIGHT: bool, const SIDES: bool>(
         &mut self,
         g: &Graph,
@@ -855,6 +863,7 @@ impl Search {
         src: &Snap,
         dst: &Snap,
         active: usize,
+        skip_memo: bool,
         weight: impl Fn(u32) -> f32,
     ) -> Option<Found> {
         let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
@@ -862,7 +871,8 @@ impl Search {
         self.trim();
         let mut labels = std::mem::replace(&mut self.state, Pages::new(0, (INF, NONE)));
         let mut heap = std::mem::take(&mut self.heap.0);
-        let found = self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(g, m, src, dst, active, weight, &scratch, &blend, &Plain, &mut labels, &mut heap);
+        let found =
+            self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(g, m, src, dst, active, skip_memo, weight, &scratch, &blend, &Plain, &mut labels, &mut heap);
         self.state = labels;
         self.heap.0 = heap;
         self.potential = scratch.into_inner();
@@ -877,7 +887,8 @@ impl Search {
     /// U-turn), nor rides a direction `passes` bans. Not for drives: None.
     /// `stages_reached` says how far a search that found nothing got.
     pub fn route_passing(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, passes: &crate::pass::Passes) -> Option<Found> {
-        self.route_passing_with(g, m, src, dst, passes, |de| m.weight(de))
+        let reader = std::cell::RefCell::new(m.fast_reader());
+        self.route_passing_with(g, m, src, dst, passes, |de| reader.borrow_mut().weight(de))
     }
 
     /// `route_passing` for a loop's leg (`loops::plan_past`): streets in
@@ -931,7 +942,8 @@ impl Search {
         self.trim();
         let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
         let mut heap = Oct::new();
-        let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(g, m, src, dst, 4, weight, &scratch, &blend, passes, &mut labels, &mut heap);
+        let found =
+            self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(g, m, src, dst, 4, false, weight, &scratch, &blend, passes, &mut labels, &mut heap);
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
         found
@@ -945,6 +957,7 @@ impl Search {
         src: &Snap,
         dst: &Snap,
         active: usize,
+        skip_memo: bool,
         weight: impl Fn(u32) -> f32,
         scratch: &std::cell::RefCell<potential::Query>,
         blend_scratch: &std::cell::RefCell<potential::Query>,
@@ -954,7 +967,7 @@ impl Search {
     ) -> Option<Found> {
         #[cfg(feature = "lazy-profile")]
         let _profile = lazy_profile::begin(m);
-        let cached = m.is_cached();
+        let cached = m.is_cached() || skip_memo;
         #[cfg(feature = "lazy-profile")]
         let cached = cached || crate::env::var_os("PROFILE_UNCACHED").is_some();
         if !cached {
@@ -1001,35 +1014,93 @@ impl Search {
         // the second seeded as the first, so the two parts' shares of the last
         // stretch add up to its weight.
         let blend = pot.and_then(|e| e.blend.as_ref());
+        // A second certified lower bound for loose custom profiles (`max(b1, b2)`),
+        // mutually exclusive with `blend` and reusing `blend_scratch`.
+        let secondary = if blend.is_none() {
+            pot.and_then(|_| m.secondary_potential.as_ref().filter(|e| e.blend.is_none()))
+        } else {
+            None
+        };
         let seeds = pot.map(|_| [(enter_f, partial(et * 2, dst.frac)), (enter_b, partial(et * 2 + 1, 1.0 - dst.frac))]);
+        // A way on to the finish runs at least the straight line to it, less
+        // the last stretch (whose share the potential's seeds already carry):
+        // what an estimate's weight a metre is added for (`cost::bound`).
+        let last_m = f64::from(he_t.len);
+        let cos_target = target[1].to_radians().cos();
         // The potential bounded by the start's own (#262): a key from here
         // on may be an entry's whose estimate was cut off, so the search
         // widens to the whole potential before it pops one (below).
-        let mut widen_at = INF;
+        let mut widen_1 = INF;
+        let mut widen_2 = INF;
+        let mut use_primary = pot.is_some();
+        let mut use_secondary = false;
         if let (Some(e), Some(seeds)) = (pot, &seeds) {
+            let he_s = g.hot_edge(es as usize);
+            let from = [he_s.from, he_s.to];
             let mut q = scratch.borrow_mut();
             match potential_margin(e, M::STAGED) {
                 Some((scale, extra)) => {
-                    let he_s = g.hot_edge(es as usize);
-                    q.prepare_bounded(&e.potentials, &[he_s.from, he_s.to], seeds, scale, extra);
-                    widen_at = q.cutoff() / e.divide * LOWER_BOUND_SCALE;
+                    q.prepare_bounded(&e.potentials, &from, seeds, scale, extra);
+                    widen_1 = q.cutoff() / e.divide * LOWER_BOUND_SCALE;
                 }
                 None => q.prepare(&e.potentials, seeds),
             }
             drop(q);
             if let Some((b, _)) = blend {
                 blend_scratch.borrow_mut().prepare(b, seeds);
+            } else if let Some(e2) = secondary {
+                let mut q2 = blend_scratch.borrow_mut();
+                match potential_margin(e2, M::STAGED) {
+                    Some((scale, extra)) => {
+                        q2.prepare_bounded(&e2.potentials, &from, seeds, scale, extra);
+                        widen_2 = q2.cutoff() / e2.divide * LOWER_BOUND_SCALE;
+                    }
+                    None => q2.prepare(&e2.potentials, seeds),
+                }
+                drop(q2);
+                // Origin-gate bound #2 at usable start junctions so a weak
+                // secondary bound pays zero per-node overhead in the A* loop.
+                let (mut s1, mut s2) = (INF, INF);
+                for (de, v) in [(es * 2, he_s.to), (es * 2 + 1, he_s.from)] {
+                    if !m.usable(de) {
+                        continue;
+                    }
+                    let rem_m = if e.per_m > 0.0 || e2.per_m > 0.0 {
+                        (haversine(g.coord(v), target) - last_m).max(0.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let b1 = scratch.borrow_mut().get(&e.potentials, v) / e.divide + e.per_m * rem_m;
+                    let b2 = blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide + e2.per_m * rem_m;
+                    s1 = s1.min(b1);
+                    s2 = s2.min(b2);
+                }
+                if s1.is_finite() && s1 > 0.0 {
+                    if !s2.is_finite() || s2 >= s1 * 0.95 {
+                        use_secondary = true;
+                        if s2.is_finite() && s2 > s1 * 1.25 {
+                            use_primary = false;
+                        }
+                    }
+                } else if s1 == 0.0 && (!s2.is_finite() || s2 > 0.0) {
+                    use_secondary = true;
+                }
+                if !use_primary {
+                    widen_1 = INF;
+                }
+                if !use_secondary {
+                    widen_2 = INF;
+                }
             }
         }
-        // A way on to the finish runs at least the straight line to it, less
-        // the last stretch (whose share the potential's seeds already carry):
-        // what an estimate's weight a metre is added for (`cost::bound`).
-        let last_m = f64::from(he_t.len);
-        let cos_target = target[1].to_radians().cos();
+        let mut widen_at = widen_1.min(widen_2);
+        let active_pot = if use_primary { pot } else { None };
+        let active_secondary = if use_secondary { secondary } else { None };
+        let need_per_m = active_pot.is_some_and(|e| e.per_m > 0.0) || active_secondary.is_some_and(|e| e.per_m > 0.0);
         let h = |v: u32| {
             let at = g.coord(v);
-            match pot {
-                Some(e) if e.per_m > 0.0 => {
+            match (active_pot, active_secondary) {
+                (Some(e), None) if e.per_m > 0.0 => {
                     let metres = haversine(at, target);
                     let mut more = e.per_m * (metres - last_m).max(0.0) as f32;
                     if let Some((b, share)) = blend {
@@ -1045,7 +1116,7 @@ impl Search {
                 // the bound's cost is no more than the potential the line's
                 // isn't either, and the greater of the two is the potential
                 // to the bit. A NaN compares false and takes the long way.
-                Some(e) => {
+                (Some(e), None) => {
                     let mut more = 0.0;
                     if let Some((b, share)) = blend {
                         more += share * blend_scratch.borrow_mut().get(b, v);
@@ -1057,7 +1128,37 @@ impl Search {
                         (haversine(at, target) as f32 * k).max(potential)
                     }
                 }
-                None => haversine(at, target) as f32 * k,
+                (Some(e1), Some(e2)) if need_per_m => {
+                    let metres = haversine(at, target);
+                    let rem_m = (metres - last_m).max(0.0) as f32;
+                    let b1 = scratch.borrow_mut().get(&e1.potentials, v) / e1.divide + e1.per_m * rem_m;
+                    let b2 = blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide + e2.per_m * rem_m;
+                    (metres as f32 * k).max(b1.max(b2))
+                }
+                (Some(e1), Some(e2)) => {
+                    let b1 = scratch.borrow_mut().get(&e1.potentials, v) / e1.divide;
+                    let b2 = blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide;
+                    let potential = b1.max(b2);
+                    if k >= 0.0 && line_at_most(at, target, cos_target) as f32 * k <= potential {
+                        potential
+                    } else {
+                        (haversine(at, target) as f32 * k).max(potential)
+                    }
+                }
+                (None, Some(e2)) if e2.per_m > 0.0 => {
+                    let metres = haversine(at, target);
+                    let rem_m = (metres - last_m).max(0.0) as f32;
+                    (metres as f32 * k).max(blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide + e2.per_m * rem_m)
+                }
+                (None, Some(e2)) => {
+                    let potential = blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide;
+                    if k >= 0.0 && line_at_most(at, target, cos_target) as f32 * k <= potential {
+                        potential
+                    } else {
+                        (haversine(at, target) as f32 * k).max(potential)
+                    }
+                }
+                (None, None) => haversine(at, target) as f32 * k,
             }
         };
         // On a long leg without a hierarchy potential, the straight-line bound
@@ -1071,7 +1172,7 @@ impl Search {
         // Past pass-by points (#135): at a stage with points still ahead, the
         // way on must pass them too, so the greater of the two bounds holds.
         if M::STAGED {
-            machine.prepare(g, dst, k, &h, pot);
+            machine.prepare(g, dst, k, &h, active_pot.or(active_secondary));
         }
         let h = |v: u32, s: M::S| {
             let raw = h(v);
@@ -1179,10 +1280,19 @@ impl Search {
                 // gave, so the search has gone just as it would have with the
                 // whole potential: worked out in full now, every entry's key
                 // with it, it goes on as that one would.
-                widen_at = INF;
-                if let (Some(e), Some(seeds)) = (pot, &seeds) {
-                    scratch.borrow_mut().prepare(&e.potentials, seeds);
+                if key >= widen_1 {
+                    widen_1 = INF;
+                    if let (Some(e), Some(seeds)) = (active_pot, &seeds) {
+                        scratch.borrow_mut().prepare(&e.potentials, seeds);
+                    }
                 }
+                if key >= widen_2 {
+                    widen_2 = INF;
+                    if let (Some(e2), Some(seeds)) = (active_secondary, &seeds) {
+                        blend_scratch.borrow_mut().prepare(&e2.potentials, seeds);
+                    }
+                }
+                widen_at = widen_1.min(widen_2);
                 push(heap, item);
                 heap.rekey(|_, item| {
                     let (_, d, de, stage) = M::S::parts(item);

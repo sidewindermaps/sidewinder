@@ -275,9 +275,23 @@ impl Pool {
         Self::potential_among(g, p, &self.profiles.iter().collect::<Vec<_>>())
     }
 
+    /// `potential_for`, together with an optional second certified lower bound
+    /// for loose custom profiles (`potentials_among`).
+    pub fn potentials_for(&self, g: &Graph, p: &Params) -> Option<(Estimate, Option<Estimate>)> {
+        Self::potentials_among(g, p, &self.profiles.iter().collect::<Vec<_>>())
+    }
+
     /// `potential_for` over these profiles: the pool's, and the server's
     /// cached ones beside them.
     pub fn potential_among(g: &Graph, p: &Params, profiles: &[&Pooled]) -> Option<Estimate> {
+        Self::potentials_among(g, p, profiles).map(|(primary, _)| primary)
+    }
+
+    /// `potential_among`, also returning a complementary second certified lower
+    /// bound for loose custom profiles so A* can evaluate `max(b1, b2)`.
+    /// Non-custom models (and exact matches / blends) return `None` as the
+    /// second bound, preserving their estimates verbatim.
+    pub fn potentials_among(g: &Graph, p: &Params, profiles: &[&Pooled]) -> Option<(Estimate, Option<Estimate>)> {
         if !p.nonnegative_turns()
             || (p.is_car() && !crate::car::knobs().nonnegative())
             || (p.sides && (p.absent_side_factor.is_nan() || p.absent_side_factor < 1.0))
@@ -288,18 +302,59 @@ impl Pool {
         let hash = profile.key_hash();
         let key = profile.key();
         if let Some(own) = profiles.iter().find(|x| x.key_hash == hash && x.key == key) {
-            return Some(Estimate::exact(own.potentials.clone()));
+            return Some((Estimate::exact(own.potentials.clone()), None));
         }
         if !p.custom
             && let Some(e) = Self::blend(&profile, profiles)
         {
-            return Some(e);
+            return Some((e, None));
         }
-        profiles
+        let mut best: Option<(&Pooled, f32, f32)> = None;
+        let mut candidates: Vec<(&Pooled, f32, f32)> = Vec::new();
+        for &x in profiles {
+            let Some((divide, per_m)) = cost::bound(&x.params, p, x.least_turn) else {
+                continue;
+            };
+            if p.custom {
+                candidates.push((x, divide, per_m));
+            }
+            if best.is_none_or(|(_, bd, bp)| divide.total_cmp(&bd).then(per_m.total_cmp(&bp)).is_lt()) {
+                best = Some((x, divide, per_m));
+            }
+        }
+        let (primary_pooled, divide, per_m) = best?;
+        let primary = Estimate {
+            potentials: primary_pooled.potentials.clone(),
+            divide,
+            per_m,
+            blend: None,
+        };
+        let secondary = if p.custom {
+            Self::pick_secondary(primary_pooled, divide, per_m, &candidates)
+        } else {
+            None
+        };
+        Some((primary, secondary))
+    }
+
+    /// Pick the best complementary second certified bound for a custom profile.
+    /// Skips candidates that are absurdly looser than `primary`, and prefers a
+    /// complementary profile family (different `rules` or `distance_influence`)
+    /// when divisors are close.
+    fn pick_secondary(primary: &Pooled, p_divide: f32, p_per_m: f32, candidates: &[(&Pooled, f32, f32)]) -> Option<Estimate> {
+        const MAX_SECONDARY_RATIO: f32 = 3.0;
+        let loose = p_divide > 1.05 || p_per_m > 0.0;
+        let max_divide = if loose { p_divide * MAX_SECONDARY_RATIO } else { 1.5 };
+        let rank = |x: &Pooled, divide: f32| {
+            let same_family = x.params.rules == primary.params.rules && (x.params.distance_influence - primary.params.distance_influence).abs() < 1e-3;
+            if same_family { divide * 1.15 } else { divide }
+        };
+        candidates
             .iter()
-            .filter_map(|x| cost::bound(&x.params, p, x.least_turn).map(|b| (x, b)))
-            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
-            .map(|(x, (divide, per_m))| Estimate {
+            .copied()
+            .filter(|&(x, divide, _)| !Arc::ptr_eq(&x.potentials, &primary.potentials) && divide <= max_divide)
+            .min_by(|&(ax, ad, ap), &(bx, bd, bp)| rank(ax, ad).total_cmp(&rank(bx, bd)).then(ad.total_cmp(&bd)).then(ap.total_cmp(&bp)))
+            .map(|(x, divide, per_m)| Estimate {
                 potentials: x.potentials.clone(),
                 divide,
                 per_m,
@@ -322,20 +377,25 @@ impl Pool {
     /// leasts). Each part is taken a little less, for the f32 sums, as
     /// `cost::bound` does. The nearest such pair; None without one.
     fn blend(profile: &Profile, profiles: &[&Pooled]) -> Option<Estimate> {
-        let shape = |p: &Params, least_turn: bool| {
-            let q = Params {
-                distance_influence: 0.0,
-                ..p.clone()
-            };
-            (serde_json::to_value(q).ok(), least_turn)
-        };
-        let own = shape(&profile.params, profile.least_turn);
         let d = profile.params.distance_influence;
-        let influence = |x: &&&Pooled| x.params.distance_influence;
-        let same: Vec<&&Pooled> = profiles.iter().filter(|x| shape(&x.params, x.least_turn) == own).collect();
-        let lower = same.iter().filter(|x| influence(x) < d).max_by(|a, b| influence(a).total_cmp(&influence(b)))?;
-        let upper = same.iter().filter(|x| influence(x) > d).min_by(|a, b| influence(a).total_cmp(&influence(b)))?;
-        let (lo, hi) = (influence(lower), influence(upper));
+        if !d.is_finite() {
+            return None;
+        }
+        let mut lower: Option<&Pooled> = None;
+        let mut upper: Option<&Pooled> = None;
+        for &x in profiles {
+            let xd = x.params.distance_influence;
+            if x.least_turn != profile.least_turn || !xd.is_finite() || !x.params.same_except_distance_influence(&profile.params) {
+                continue;
+            }
+            if xd < d && lower.is_none_or(|cur| xd > cur.params.distance_influence) {
+                lower = Some(x);
+            } else if xd > d && upper.is_none_or(|cur| xd < cur.params.distance_influence) {
+                upper = Some(x);
+            }
+        }
+        let (lower, upper) = (lower?, upper?);
+        let (lo, hi) = (lower.params.distance_influence, upper.params.distance_influence);
         let c = (d - lo) / (hi - lo);
         let less = 1.0 - 1e-4;
         (c > 0.0 && c < 1.0).then(|| Estimate {
@@ -408,5 +468,262 @@ impl Pool {
         let weights: usize = self.profiles.iter().map(|p| p.potentials.up.bytes() + p.potentials.down.bytes()).sum();
         let tables: usize = self.turn_tables.iter().map(|t| t.table.bytes()).sum();
         topo + down + self.order_bytes() + weights + tables
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::Metric;
+    use crate::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order, stamp_of};
+    use crate::kinds::{BUSY, RoadClass};
+    use crate::preferences;
+    use crate::search::{LOWER_BOUND_SCALE, Search, Snap, potential::Query};
+    use crate::test_support::Network;
+
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 % n
+        }
+    }
+
+    fn mixed_town(seed: u32, side: u32) -> Graph {
+        let mut rng = Rng(seed);
+        let nodes: Vec<[i32; 2]> = (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as i32, (i / side) as i32);
+                [-900_000_000 + x * 4500 + rng.next(900) as i32, 380_000_000 + y * 3500 + rng.next(900) as i32]
+            })
+            .collect();
+        let mut n = Network::new(&nodes);
+        for y in 0..side {
+            for x in 0..side {
+                let a = y * side + x;
+                let mut link = |b: u32, rng: &mut Rng| {
+                    if rng.next(11) == 0 {
+                        return;
+                    }
+                    let s = n.edge(a, b);
+                    match rng.next(6) {
+                        0 => {
+                            s.way.road_class = RoadClass::Primary as u8;
+                            s.way.level = BUSY;
+                        }
+                        1 => {
+                            s.way.road_class = RoadClass::Cycleway as u8;
+                        }
+                        2 => {
+                            s.way.road_class = RoadClass::Secondary as u8;
+                            s.way.level = BUSY;
+                        }
+                        _ => {}
+                    }
+                    if rng.next(4) == 0 {
+                        s.area = crate::graph::AREA_PARK;
+                    }
+                };
+                if x + 1 < side {
+                    link(a + 1, &mut rng);
+                }
+                if y + 1 < side {
+                    link(a + side, &mut rng);
+                }
+            }
+        }
+        n.build()
+    }
+
+    fn build_pool(g: &Graph, dir: &Path, entries: &[(&str, Params)]) -> Pool {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let j = Junctions::of(g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let hier = dir.join("town.swmap.hier");
+        h.write(&hier, &serde_json::json!({"graph": stamp_of(g)})).unwrap();
+        let (down, id) = (h.down(), h.id());
+        for (name, p) in entries {
+            let prof = weights::Profile::of(g, name, p);
+            let c = weights::customize(g, &h, &down, &prof);
+            weights::write(&weights::path_for(&hier, &prof), g, &id, &prof, &c, &serde_json::json!({})).unwrap();
+        }
+        Pool::load(&hier, g).unwrap()
+    }
+
+    fn snap_at(g: &Graph, edge: u32, frac: f64) -> Snap {
+        let a = g.coord(g.edge_from(edge as usize));
+        let b = g.coord(g.edge_to(edge as usize));
+        Snap {
+            edge,
+            frac,
+            point: [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac],
+            seg: 0,
+            dist_m: 0.0,
+            original: None,
+        }
+    }
+
+    #[test]
+    fn multi_bound_potentials_are_strictly_admissible_and_exact_for_custom_profiles() {
+        let g = mixed_town(0x51de_1234, 11);
+        let safer = Params::builtin("safer", None).unwrap();
+        let safer_1600 = Params {
+            distance_influence: 1600.0,
+            ..safer.clone()
+        };
+        let bike_blank = Params::builtin("bike-blank", None).unwrap();
+        let walk_direct = Params::builtin("walk-direct", None).unwrap();
+        let walk_chill = Params::builtin("walk-chill", None).unwrap();
+        let walk_blank = Params::builtin("walk-blank", None).unwrap();
+        let dir = std::env::temp_dir().join(format!("sidewinder-multibound-{}", std::process::id()));
+        let pool = build_pool(
+            &g,
+            &dir,
+            &[
+                ("safer", safer.clone()),
+                ("safer-at-1600", safer_1600),
+                ("bike-blank", bike_blank),
+                ("walk-direct", walk_direct),
+                ("walk-chill", walk_chill),
+                ("walk-blank", walk_blank),
+            ],
+        );
+
+        // Built-ins and non-custom blends must never attach a secondary bound.
+        assert!(pool.potentials_for(&g, &safer).unwrap().1.is_none());
+        let retry_800 = Params {
+            distance_influence: 800.0,
+            detour_cap: 0.0,
+            ..safer.clone()
+        };
+        let (blend_est, blend_sec) = pool.potentials_for(&g, &retry_800).unwrap();
+        assert!(blend_est.blend.is_some());
+        assert!(blend_sec.is_none());
+
+        // Custom profiles with complementary pool bounds attach a distinct secondary bound.
+        let custom_cases: Vec<(&str, Params)> = vec![
+            (
+                "safer detour0.25+parks1.8",
+                preferences::on(&safer, "Safer", r#"{"detour": 0.25, "parks": 1.8}"#).unwrap(),
+            ),
+            (
+                "safer busy2+prim2",
+                preferences::on(&safer, "Safer", r#"{"busy": 2.0, "primary": 2.0}"#).unwrap(),
+            ),
+            (
+                "walk-blank parks2+busy0.3",
+                preferences::on(&Params::builtin("walk-blank", None).unwrap(), "Blank", r#"{"parks": 2.0, "busy": 0.3}"#).unwrap(),
+            ),
+        ];
+
+        let mut rng = Rng(0xbeef_cafe);
+        let pairs: Vec<(Snap, Snap)> = (0..24)
+            .map(|_| {
+                (
+                    snap_at(&g, rng.next(g.n_edges() as u32), rng.next(11) as f64 / 10.0),
+                    snap_at(&g, rng.next(g.n_edges() as u32), rng.next(11) as f64 / 10.0),
+                )
+            })
+            .collect();
+
+        let mut search = Search::new(&g);
+        let mut q1 = Query::default();
+        let mut q2 = Query::default();
+
+        for (label, mut p) in custom_cases {
+            p.custom = true;
+            p.sides = false;
+            let pair = pool.potentials_for(&g, &p).unwrap();
+            let (ref e1, Some(ref e2)) = pair else {
+                panic!("{label}: expected secondary certified bound");
+            };
+            assert!(!Arc::ptr_eq(&e1.potentials, &e2.potentials), "{label}: secondary must be distinct");
+            assert!(e1.blend.is_none() && e2.blend.is_none());
+
+            let plain = Metric::cached(&g, p.clone());
+            let single = plain.clone().with_potential(Some(e1.clone()));
+            let multi = plain.clone().with_potentials(Some(pair.clone()));
+            assert!(multi.secondary_potential.is_some());
+
+            for (idx, (src, dst)) in pairs.iter().enumerate() {
+                let ref_route = search.route(&g, &plain, src, dst);
+                let single_route = search.route(&g, &single, src, dst);
+                let multi_route = search.route(&g, &multi, src, dst);
+                assert_eq!(multi_route.is_some(), ref_route.is_some(), "{label} pair {idx}");
+                assert_eq!(single_route.is_some(), ref_route.is_some(), "{label} pair {idx}");
+                if let (Some(r), Some(s), Some(m)) = (ref_route, single_route, multi_route) {
+                    let tol = 1e-4 * f64::from(r.weight).max(1.0);
+                    assert!(
+                        (f64::from(m.weight) - f64::from(r.weight)).abs() <= tol,
+                        "{label} pair {idx}: multi {} vs plain {} (single {})",
+                        m.weight,
+                        r.weight,
+                        s.weight
+                    );
+                }
+
+                // Pointwise admissibility audit on first 3 destinations across every junction.
+                if idx < 3 {
+                    let et = dst.edge;
+                    let part = |de: u32, share: f64| {
+                        if plain.usable(de) {
+                            (f64::from(plain.weight(de)) * share) as f32
+                        } else {
+                            f32::INFINITY
+                        }
+                    };
+                    let seeds = [
+                        (g.edge_from(et as usize), part(et * 2, dst.frac)),
+                        (g.edge_to(et as usize), part(et * 2 + 1, 1.0 - dst.frac)),
+                    ];
+                    q1.prepare(&e1.potentials, &seeds);
+                    q2.prepare(&e2.potentials, &seeds);
+                    let last = f64::from(g.edge_len(et as usize));
+                    for e in 0..g.n_edges() as u32 {
+                        let v = g.edge_from(e as usize);
+                        let rem = (crate::geo::haversine(g.coord(v), dst.point) - last).max(0.0) as f32;
+                        let b1 = q1.get(&e1.potentials, v) / e1.divide + e1.per_m * rem;
+                        let b2 = q2.get(&e2.potentials, v) / e2.divide + e2.per_m * rem;
+                        let est = b1.max(b2) * LOWER_BOUND_SCALE;
+                        if let Some(best) = search.route(&g, &plain, &snap_at(&g, e, 0.0), dst) {
+                            assert!(
+                                f64::from(est) <= f64::from(best.weight) * (1.0 + 1e-5) + 1e-4,
+                                "{label} dst {idx} junction {v}: max(b1={b1}, b2={b2})*scale={est} > true {}",
+                                best.weight
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Forced-widening test: an overlay penalty barrier pushes true route cost
+        // well past both bounded cutoffs (`widen_1` and `widen_2`), verifying exact
+        // optimal route fidelity through multi-bound widening.
+        let mut p_widen = preferences::on(&safer, "Safer", r#"{"detour": 0.25, "parks": 1.8}"#).unwrap();
+        p_widen.custom = true;
+        let pair = pool.potentials_for(&g, &p_widen).unwrap();
+        assert!(pair.1.is_some());
+        let barrier = Arc::new(crate::cost::Overlay::new((0..g.n_edges() as u32).step_by(2).map(|e| (e, 5000.0)).collect()));
+        let plain = Metric::cached(&g, p_widen.clone()).with_overlay(barrier.clone());
+        let multi = plain.clone().with_potentials(Some(pair));
+        for (idx, (src, dst)) in pairs.iter().take(10).enumerate() {
+            let r = search.route(&g, &plain, src, dst);
+            let m = search.route(&g, &multi, src, dst);
+            assert_eq!(m.is_some(), r.is_some(), "widening pair {idx}");
+            if let (Some(r), Some(m)) = (r, m) {
+                let tol = 1e-4 * f64::from(r.weight).max(1.0);
+                assert!(
+                    (f64::from(m.weight) - f64::from(r.weight)).abs() <= tol,
+                    "widening pair {idx}: {} vs {}",
+                    m.weight,
+                    r.weight
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

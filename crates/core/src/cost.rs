@@ -1059,6 +1059,9 @@ pub struct Metric<'g> {
     /// (`cost::bound`; measurements may divide by under 1 for weighted A*
     /// on it). Served through `with_potential`.
     pub potential: Option<crate::hierarchy::Estimate>,
+    /// Optional second certified hierarchy lower bound for `max(b1, b2)`
+    /// guidance on loose custom profiles (`hierarchy::Pool::potentials_among`).
+    pub secondary_potential: Option<crate::hierarchy::Estimate>,
     /// Exact public-network turn-table CCH for direct sub-millisecond queries (#273).
     pub turn_table: Option<Arc<crate::hierarchy::TurnTable>>,
     /// The car model (`Params::is_car`), decided once.
@@ -2242,6 +2245,7 @@ impl<'g> Metric<'g> {
             bike_stops,
             min_per_m,
             potential: None,
+            secondary_potential: None,
             turn_table: None,
             ends: None,
             opened_min_per_m: f32::INFINITY,
@@ -2311,8 +2315,37 @@ impl<'g> Metric<'g> {
             && self.bounded_by_potential()
         {
             self.potential = Some(e);
+            self.secondary_potential = None;
         }
         self
+    }
+
+    /// Optional second certified hierarchy lower bound for `max(b1, b2)`
+    /// guidance on loose custom profiles (`hierarchy::Pool::potentials_among`).
+    /// Ignored unless a non-blended primary potential is already attached and
+    /// the secondary bound is valid and non-blended.
+    pub fn with_secondary_potential(mut self, secondary: Option<crate::hierarchy::Estimate>) -> Self {
+        if let Some(e) = secondary
+            && self.potential.as_ref().is_some_and(|p| p.blend.is_none())
+            && e.blend.is_none()
+            && e.divide.is_finite()
+            && e.divide >= 1.0
+            && e.per_m.is_finite()
+            && e.per_m >= 0.0
+            && self.bounded_by_potential()
+        {
+            self.secondary_potential = Some(e);
+        }
+        self
+    }
+
+    /// Attach a primary and optional secondary certified hierarchy estimate
+    /// (`hierarchy::Pool::potentials_for` / `potentials_among`).
+    pub fn with_potentials(self, pair: Option<(crate::hierarchy::Estimate, Option<crate::hierarchy::Estimate>)>) -> Self {
+        match pair {
+            Some((primary, secondary)) => self.with_potential(Some(primary)).with_secondary_potential(secondary),
+            None => self,
+        }
     }
 
     /// Whether a potential worked out with turns left out (or their least
@@ -3882,35 +3915,264 @@ struct Lowering {
     per_m: (f32, f32),
 }
 
+/// Finite `f32` equality matching JSON number semantics (`-0.0 == 0.0`);
+/// any non-finite value compares unequal.
+#[inline]
+fn finite_f32_eq(a: f32, b: f32) -> bool {
+    a.is_finite() && b.is_finite() && a == b
+}
+
+/// `u_turn` equality: finite values match as JSON numbers (`-0.0 == 0.0`),
+/// and `+inf` ("never allowed", serialized as JSON `null`) matches `+inf`.
+#[inline]
+fn u_turn_eq(a: f32, b: f32) -> bool {
+    (a == INF && b == INF) || finite_f32_eq(a, b)
+}
+
+impl Params {
+    /// Zero-allocation structural equality over every serialized field of
+    /// `Params` (all fields except `#[serde(skip)]` `custom`). Matches JSON
+    /// value semantics on valid parameters (`-0.0 == 0.0`, `u_turn == INF`),
+    /// and returns `false` if any compared float is non-finite (other than
+    /// `u_turn == +inf`).
+    pub fn same_serialized(&self, other: &Self) -> bool {
+        self.same_serialized_inner(other, false)
+    }
+
+    /// `same_serialized`, ignoring `distance_influence` (used by
+    /// `hierarchy::Pool::blend` to find profiles that differ only in
+    /// distance influence).
+    pub fn same_except_distance_influence(&self, other: &Self) -> bool {
+        self.same_serialized_inner(other, true)
+    }
+
+    fn same_serialized_inner(&self, other: &Self, ignore_distance_influence: bool) -> bool {
+        // Exhaustive destructuring (no `..`): adding a field to `Params`
+        // forces updating this comparison.
+        let Params {
+            rules,
+            car_motorway_extra,
+            car_trunk_extra,
+            car_turn_extra,
+            car_turn_per_km,
+            car_turn_max,
+            car_bend_extra,
+            new_rider,
+            alleycat,
+            alleycat_wrong_way,
+            alleycat_footway,
+            alleycat_alley,
+            alleycat_private,
+            alleycat_pedestrian,
+            new_rider_secondary,
+            cargo,
+            prefer_alleys,
+            alley_factor,
+            hills,
+            hills_strength,
+            foot,
+            sides,
+            absent_side_factor,
+            step_free,
+            walk_slopes,
+            distance_influence,
+            turns,
+            right,
+            left,
+            sharp_extra,
+            u_turn,
+            left_across_busy,
+            left_across_busy_light,
+            enter_busy,
+            cross_busy,
+            cross_busy_light,
+            cross_moderate,
+            through_busy,
+            through_busy_light,
+            bike_crossings,
+            crossing_signal_radius,
+            cross_stop_all_factor,
+            cross_stop_approach_factor,
+            long_leg_m,
+            long_leg_weight,
+            tile_leg_weight,
+            detour_cap,
+            detour_extra_m,
+            busy_factor,
+            busy_grade,
+            moderate_factor,
+            protected_as_cycleway,
+            footway_factor,
+            park_factor,
+            vibrant_factor,
+            beside_busy_factor,
+            vibrant_busy_factor,
+            sight_factor,
+            places_vibrant,
+            class_dials,
+            fast_road_factor,
+            sidewalk_factor,
+            quiet_unmarked_crossings,
+            custom: _,
+        } = self;
+        let Params {
+            rules: o_rules,
+            car_motorway_extra: o_car_motorway_extra,
+            car_trunk_extra: o_car_trunk_extra,
+            car_turn_extra: o_car_turn_extra,
+            car_turn_per_km: o_car_turn_per_km,
+            car_turn_max: o_car_turn_max,
+            car_bend_extra: o_car_bend_extra,
+            new_rider: o_new_rider,
+            alleycat: o_alleycat,
+            alleycat_wrong_way: o_alleycat_wrong_way,
+            alleycat_footway: o_alleycat_footway,
+            alleycat_alley: o_alleycat_alley,
+            alleycat_private: o_alleycat_private,
+            alleycat_pedestrian: o_alleycat_pedestrian,
+            new_rider_secondary: o_new_rider_secondary,
+            cargo: o_cargo,
+            prefer_alleys: o_prefer_alleys,
+            alley_factor: o_alley_factor,
+            hills: o_hills,
+            hills_strength: o_hills_strength,
+            foot: o_foot,
+            sides: o_sides,
+            absent_side_factor: o_absent_side_factor,
+            step_free: o_step_free,
+            walk_slopes: o_walk_slopes,
+            distance_influence: o_distance_influence,
+            turns: o_turns,
+            right: o_right,
+            left: o_left,
+            sharp_extra: o_sharp_extra,
+            u_turn: o_u_turn,
+            left_across_busy: o_left_across_busy,
+            left_across_busy_light: o_left_across_busy_light,
+            enter_busy: o_enter_busy,
+            cross_busy: o_cross_busy,
+            cross_busy_light: o_cross_busy_light,
+            cross_moderate: o_cross_moderate,
+            through_busy: o_through_busy,
+            through_busy_light: o_through_busy_light,
+            bike_crossings: o_bike_crossings,
+            crossing_signal_radius: o_crossing_signal_radius,
+            cross_stop_all_factor: o_cross_stop_all_factor,
+            cross_stop_approach_factor: o_cross_stop_approach_factor,
+            long_leg_m: o_long_leg_m,
+            long_leg_weight: o_long_leg_weight,
+            tile_leg_weight: o_tile_leg_weight,
+            detour_cap: o_detour_cap,
+            detour_extra_m: o_detour_extra_m,
+            busy_factor: o_busy_factor,
+            busy_grade: o_busy_grade,
+            moderate_factor: o_moderate_factor,
+            protected_as_cycleway: o_protected_as_cycleway,
+            footway_factor: o_footway_factor,
+            park_factor: o_park_factor,
+            vibrant_factor: o_vibrant_factor,
+            beside_busy_factor: o_beside_busy_factor,
+            vibrant_busy_factor: o_vibrant_busy_factor,
+            sight_factor: o_sight_factor,
+            places_vibrant: o_places_vibrant,
+            class_dials: o_class_dials,
+            fast_road_factor: o_fast_road_factor,
+            sidewalk_factor: o_sidewalk_factor,
+            quiet_unmarked_crossings: o_quiet_unmarked_crossings,
+            custom: _,
+        } = other;
+
+        rules == o_rules
+            && finite_f32_eq(*car_motorway_extra, *o_car_motorway_extra)
+            && finite_f32_eq(*car_trunk_extra, *o_car_trunk_extra)
+            && finite_f32_eq(*car_turn_extra, *o_car_turn_extra)
+            && finite_f32_eq(*car_turn_per_km, *o_car_turn_per_km)
+            && finite_f32_eq(*car_turn_max, *o_car_turn_max)
+            && finite_f32_eq(*car_bend_extra, *o_car_bend_extra)
+            && new_rider == o_new_rider
+            && alleycat == o_alleycat
+            && finite_f32_eq(*alleycat_wrong_way, *o_alleycat_wrong_way)
+            && finite_f32_eq(*alleycat_footway, *o_alleycat_footway)
+            && finite_f32_eq(*alleycat_alley, *o_alleycat_alley)
+            && finite_f32_eq(*alleycat_private, *o_alleycat_private)
+            && finite_f32_eq(*alleycat_pedestrian, *o_alleycat_pedestrian)
+            && finite_f32_eq(*new_rider_secondary, *o_new_rider_secondary)
+            && cargo == o_cargo
+            && prefer_alleys == o_prefer_alleys
+            && finite_f32_eq(*alley_factor, *o_alley_factor)
+            && hills == o_hills
+            && finite_f32_eq(*hills_strength, *o_hills_strength)
+            && foot == o_foot
+            && sides == o_sides
+            && finite_f32_eq(*absent_side_factor, *o_absent_side_factor)
+            && step_free == o_step_free
+            && walk_slopes == o_walk_slopes
+            && (ignore_distance_influence || finite_f32_eq(*distance_influence, *o_distance_influence))
+            && turns == o_turns
+            && finite_f32_eq(*right, *o_right)
+            && finite_f32_eq(*left, *o_left)
+            && finite_f32_eq(*sharp_extra, *o_sharp_extra)
+            && u_turn_eq(*u_turn, *o_u_turn)
+            && finite_f32_eq(*left_across_busy, *o_left_across_busy)
+            && finite_f32_eq(*left_across_busy_light, *o_left_across_busy_light)
+            && finite_f32_eq(*enter_busy, *o_enter_busy)
+            && finite_f32_eq(*cross_busy, *o_cross_busy)
+            && finite_f32_eq(*cross_busy_light, *o_cross_busy_light)
+            && finite_f32_eq(*cross_moderate, *o_cross_moderate)
+            && finite_f32_eq(*through_busy, *o_through_busy)
+            && finite_f32_eq(*through_busy_light, *o_through_busy_light)
+            && bike_crossings == o_bike_crossings
+            && finite_f32_eq(*crossing_signal_radius, *o_crossing_signal_radius)
+            && finite_f32_eq(*cross_stop_all_factor, *o_cross_stop_all_factor)
+            && finite_f32_eq(*cross_stop_approach_factor, *o_cross_stop_approach_factor)
+            && finite_f32_eq(*long_leg_m, *o_long_leg_m)
+            && finite_f32_eq(*long_leg_weight, *o_long_leg_weight)
+            && finite_f32_eq(*tile_leg_weight, *o_tile_leg_weight)
+            && finite_f32_eq(*detour_cap, *o_detour_cap)
+            && finite_f32_eq(*detour_extra_m, *o_detour_extra_m)
+            && finite_f32_eq(*busy_factor, *o_busy_factor)
+            && finite_f32_eq(*busy_grade, *o_busy_grade)
+            && finite_f32_eq(*moderate_factor, *o_moderate_factor)
+            && protected_as_cycleway == o_protected_as_cycleway
+            && finite_f32_eq(*footway_factor, *o_footway_factor)
+            && finite_f32_eq(*park_factor, *o_park_factor)
+            && finite_f32_eq(*vibrant_factor, *o_vibrant_factor)
+            && finite_f32_eq(*beside_busy_factor, *o_beside_busy_factor)
+            && finite_f32_eq(*vibrant_busy_factor, *o_vibrant_busy_factor)
+            && finite_f32_eq(*sight_factor, *o_sight_factor)
+            && places_vibrant == o_places_vibrant
+            && class_dials.iter().zip(o_class_dials).all(|(&a, &b)| finite_f32_eq(a, b))
+            && finite_f32_eq(*fast_road_factor, *o_fast_road_factor)
+            && finite_f32_eq(*sidewalk_factor, *o_sidewalk_factor)
+            && quiet_unmarked_crossings == o_quiet_unmarked_crossings
+    }
+}
+
 fn lowering_parts(s: &Params, t: &Params, turns: bool) -> Option<Lowering> {
-    let unsided = |p: &Params| Params {
-        sides: false,
-        absent_side_factor: 1.0,
-        ..p.clone()
-    };
-    let (s, mut t) = (unsided(s), unsided(t));
-    if t.car_motorway_extra < s.car_motorway_extra || t.car_trunk_extra < s.car_trunk_extra {
+    if !s.car_motorway_extra.is_finite()
+        || !t.car_motorway_extra.is_finite()
+        || !s.car_trunk_extra.is_finite()
+        || !t.car_trunk_extra.is_finite()
+        || t.car_motorway_extra < s.car_motorway_extra
+        || t.car_trunk_extra < s.car_trunk_extra
+    {
         return None;
     }
-    t.car_motorway_extra = s.car_motorway_extra;
-    t.car_trunk_extra = s.car_trunk_extra;
-    if !turns {
-        // A drive's turn preferences are turns: left out with them.
-        t.car_turn_extra = s.car_turn_extra;
-        t.car_turn_per_km = s.car_turn_per_km;
-        t.car_turn_max = s.car_turn_max;
-        t.car_bend_extra = s.car_bend_extra;
-    }
-    let modifiers = if !has_modifiers(&s) {
-        modifier_factor_max(&t)
-    } else if (s.new_rider, s.cargo, s.prefer_alleys, s.alley_factor, &s.hills, s.hills_strength, s.step_free)
-        == (t.new_rider, t.cargo, t.prefer_alleys, t.alley_factor, &t.hills, t.hills_strength, t.step_free)
+    let modifiers = if !has_modifiers(s) {
+        modifier_factor_max(t)
+    } else if s.new_rider == t.new_rider
+        && s.cargo == t.cargo
+        && s.prefer_alleys == t.prefer_alleys
+        && finite_f32_eq(s.alley_factor, t.alley_factor)
+        && s.hills == t.hills
+        && finite_f32_eq(s.hills_strength, t.hills_strength)
+        && s.step_free == t.step_free
     {
         1.0
     } else {
         return None;
     };
-    let (rise, stretch, turn) = profile_lowering_parts(&s, &t, turns)?;
+    let (rise, stretch, turn) = profile_lowering_parts_with(s, t, turns, true, true, !turns)?;
     let lambda = (stretch * modifiers).max(turn);
     let priority = (rise * modifiers).max(turn);
     (lambda.is_finite() && lambda >= 1.0 && priority.is_finite() && priority >= 1.0).then_some(Lowering {
@@ -3939,64 +4201,179 @@ pub fn bound(s: &Params, t: &Params, turns: bool) -> Option<(f32, f32)> {
     Some(if more > 0.0 { (l.priority, more) } else { (l.lambda, 0.0) })
 }
 
-/// What `profile_lowering` compares: the model without a rider's settings or
-/// the search's own settings, with the fields a lowering is worked out for
-/// set aside to be compared one by one. Without turns, every turn and
-/// crossing setting is set aside too.
-fn comparable(p: &Params, with_turns: bool) -> Params {
-    let mut q = Params {
-        park_factor: 1.0,
-        vibrant_factor: 1.0,
-        busy_factor: 1.0,
-        moderate_factor: 1.0,
-        footway_factor: 1.0,
-        beside_busy_factor: 1.0,
-        vibrant_busy_factor: 1.0,
-        sight_factor: 1.0,
-        busy_grade: 1.0,
-        distance_influence: 0.0,
-        alley_factor: 1.0,
-        long_leg_m: 25_000.0,
-        long_leg_weight: 1.0,
-        tile_leg_weight: 1.0,
-        detour_cap: 0.0,
-        detour_extra_m: 0.0,
-        // Compared by `street_rise`: the street tables, the road-type and
-        // fast-road preferences, and which count of vibrant blocks is read.
-        rules: String::new(),
-        class_dials: [1.0; CLASS_DIALS],
-        fast_road_factor: 1.0,
-        places_vibrant: false,
-        sidewalk_factor: 1.0,
-        quiet_unmarked_crossings: false,
-        ..profile_only(p)
-    };
-    for price in [
-        &mut q.right,
-        &mut q.left,
-        &mut q.sharp_extra,
-        &mut q.u_turn,
-        &mut q.left_across_busy,
-        &mut q.left_across_busy_light,
-        &mut q.enter_busy,
-        &mut q.cross_busy,
-        &mut q.cross_busy_light,
-        &mut q.cross_moderate,
-        &mut q.through_busy,
-        &mut q.through_busy_light,
-    ] {
-        *price = 0.0;
-    }
-    if !with_turns {
-        q.sides = false;
-        q.absent_side_factor = 1.0;
-        q.turns = false;
-        q.bike_crossings = false;
-        q.crossing_signal_radius = 0.0;
-        q.cross_stop_all_factor = 1.0;
-        q.cross_stop_approach_factor = 1.0;
-    }
-    q
+/// Zero-allocation structural check matching what `comparable` leaves fixed:
+/// every serialized field of `Params` not compared individually by
+/// `profile_lowering_parts_with` must agree exactly.
+#[allow(clippy::too_many_arguments)]
+fn same_comparable(
+    s: &Params,
+    t: &Params,
+    with_turns: bool,
+    ignore_sides: bool,
+    ignore_car_road_extras: bool,
+    ignore_car_turns: bool,
+    ignore_turns_flag: bool,
+    ignore_crossings: bool,
+) -> bool {
+    // Exhaustive destructuring (no `..`): adding a field to `Params`
+    // forces deciding here whether lowering compares or requires equality on it.
+    let Params {
+        rules: _,
+        car_motorway_extra,
+        car_trunk_extra,
+        car_turn_extra,
+        car_turn_per_km,
+        car_turn_max,
+        car_bend_extra,
+        new_rider: _,
+        alleycat,
+        alleycat_wrong_way,
+        alleycat_footway,
+        alleycat_alley,
+        alleycat_private,
+        alleycat_pedestrian,
+        new_rider_secondary,
+        cargo: _,
+        prefer_alleys: _,
+        alley_factor: _,
+        hills: _,
+        hills_strength: _,
+        foot,
+        sides,
+        absent_side_factor,
+        step_free: _,
+        walk_slopes,
+        distance_influence: _,
+        turns,
+        right: _,
+        left: _,
+        sharp_extra: _,
+        u_turn: _,
+        left_across_busy: _,
+        left_across_busy_light: _,
+        enter_busy: _,
+        cross_busy: _,
+        cross_busy_light: _,
+        cross_moderate: _,
+        through_busy: _,
+        through_busy_light: _,
+        bike_crossings,
+        crossing_signal_radius,
+        cross_stop_all_factor,
+        cross_stop_approach_factor,
+        long_leg_m: _,
+        long_leg_weight: _,
+        tile_leg_weight: _,
+        detour_cap: _,
+        detour_extra_m: _,
+        busy_factor: _,
+        busy_grade: _,
+        moderate_factor: _,
+        protected_as_cycleway,
+        footway_factor: _,
+        park_factor: _,
+        vibrant_factor: _,
+        beside_busy_factor: _,
+        vibrant_busy_factor: _,
+        sight_factor: _,
+        places_vibrant: _,
+        class_dials: _,
+        fast_road_factor: _,
+        sidewalk_factor: _,
+        quiet_unmarked_crossings: _,
+        custom: _,
+    } = s;
+    let Params {
+        rules: _,
+        car_motorway_extra: t_car_motorway_extra,
+        car_trunk_extra: t_car_trunk_extra,
+        car_turn_extra: t_car_turn_extra,
+        car_turn_per_km: t_car_turn_per_km,
+        car_turn_max: t_car_turn_max,
+        car_bend_extra: t_car_bend_extra,
+        new_rider: _,
+        alleycat: t_alleycat,
+        alleycat_wrong_way: t_alleycat_wrong_way,
+        alleycat_footway: t_alleycat_footway,
+        alleycat_alley: t_alleycat_alley,
+        alleycat_private: t_alleycat_private,
+        alleycat_pedestrian: t_alleycat_pedestrian,
+        new_rider_secondary: t_new_rider_secondary,
+        cargo: _,
+        prefer_alleys: _,
+        alley_factor: _,
+        hills: _,
+        hills_strength: _,
+        foot: t_foot,
+        sides: t_sides,
+        absent_side_factor: t_absent_side_factor,
+        step_free: _,
+        walk_slopes: t_walk_slopes,
+        distance_influence: _,
+        turns: t_turns,
+        right: _,
+        left: _,
+        sharp_extra: _,
+        u_turn: _,
+        left_across_busy: _,
+        left_across_busy_light: _,
+        enter_busy: _,
+        cross_busy: _,
+        cross_busy_light: _,
+        cross_moderate: _,
+        through_busy: _,
+        through_busy_light: _,
+        bike_crossings: t_bike_crossings,
+        crossing_signal_radius: t_crossing_signal_radius,
+        cross_stop_all_factor: t_cross_stop_all_factor,
+        cross_stop_approach_factor: t_cross_stop_approach_factor,
+        long_leg_m: _,
+        long_leg_weight: _,
+        tile_leg_weight: _,
+        detour_cap: _,
+        detour_extra_m: _,
+        busy_factor: _,
+        busy_grade: _,
+        moderate_factor: _,
+        protected_as_cycleway: t_protected_as_cycleway,
+        footway_factor: _,
+        park_factor: _,
+        vibrant_factor: _,
+        beside_busy_factor: _,
+        vibrant_busy_factor: _,
+        sight_factor: _,
+        places_vibrant: _,
+        class_dials: _,
+        fast_road_factor: _,
+        sidewalk_factor: _,
+        quiet_unmarked_crossings: _,
+        custom: _,
+    } = t;
+
+    (ignore_car_road_extras || (finite_f32_eq(*car_motorway_extra, *t_car_motorway_extra) && finite_f32_eq(*car_trunk_extra, *t_car_trunk_extra)))
+        && (ignore_car_turns
+            || (finite_f32_eq(*car_turn_extra, *t_car_turn_extra)
+                && finite_f32_eq(*car_turn_per_km, *t_car_turn_per_km)
+                && finite_f32_eq(*car_turn_max, *t_car_turn_max)
+                && finite_f32_eq(*car_bend_extra, *t_car_bend_extra)))
+        && alleycat == t_alleycat
+        && finite_f32_eq(*alleycat_wrong_way, *t_alleycat_wrong_way)
+        && finite_f32_eq(*alleycat_footway, *t_alleycat_footway)
+        && finite_f32_eq(*alleycat_alley, *t_alleycat_alley)
+        && finite_f32_eq(*alleycat_private, *t_alleycat_private)
+        && finite_f32_eq(*alleycat_pedestrian, *t_alleycat_pedestrian)
+        && finite_f32_eq(*new_rider_secondary, *t_new_rider_secondary)
+        && foot == t_foot
+        && walk_slopes == t_walk_slopes
+        && protected_as_cycleway == t_protected_as_cycleway
+        && (!with_turns
+            || ((ignore_sides || (sides == t_sides && finite_f32_eq(*absent_side_factor, *t_absent_side_factor)))
+                && (ignore_turns_flag || turns == t_turns)
+                && (ignore_crossings
+                    || (bike_crossings == t_bike_crossings
+                        && finite_f32_eq(*crossing_signal_radius, *t_crossing_signal_radius)
+                        && finite_f32_eq(*cross_stop_all_factor, *t_cross_stop_all_factor)
+                        && finite_f32_eq(*cross_stop_approach_factor, *t_cross_stop_approach_factor)))))
 }
 
 fn prices(p: &Params) -> [f32; 12] {
@@ -4033,7 +4410,17 @@ pub fn profile_lowering(s: &Params, t: &Params, with_turns: bool) -> Option<(f32
 
 /// `profile_lowering`, with the priorities' rise (λp) first.
 fn profile_lowering_parts(s: &Params, t: &Params, with_turns: bool) -> Option<(f32, f32, f32)> {
-    let (cs, mut ct) = (comparable(s, with_turns), comparable(t, with_turns));
+    profile_lowering_parts_with(s, t, with_turns, false, false, false)
+}
+
+fn profile_lowering_parts_with(
+    s: &Params,
+    t: &Params,
+    with_turns: bool,
+    ignore_sides: bool,
+    ignore_car_road_extras: bool,
+    ignore_car_turns: bool,
+) -> Option<(f32, f32, f32)> {
     // Any pair (#84) for a custom profile; a built-in's model is bounded only
     // by its own table and vibrant count, as before v2, so v1's estimates,
     // and its answers' work, stay exactly as they were.
@@ -4041,24 +4428,24 @@ fn profile_lowering_parts(s: &Params, t: &Params, with_turns: bool) -> Option<(f
     if !any_pair && (s.rules != t.rules || s.places_vibrant != t.places_vibrant) {
         return None;
     }
-    if with_turns && any_pair {
-        // Without turns `s` charges only U-turns, whatever `t` does at a junction.
-        if !s.turns {
-            ct.turns = cs.turns;
-        }
-        // `s` prices no crossings (Direct): how `t` finds and prices its
-        // crossings only adds to what `s` charges.
-        if crossing_prices(s).iter().all(|&c| c == 0.0) {
-            ct.bike_crossings = cs.bike_crossings;
-            ct.crossing_signal_radius = cs.crossing_signal_radius;
-            ct.cross_stop_all_factor = cs.cross_stop_all_factor;
-            ct.cross_stop_approach_factor = cs.cross_stop_approach_factor;
-        }
-    }
-    if serde_json::to_value(cs).ok()? != serde_json::to_value(ct).ok()? {
+    // Without turns `s` charges only U-turns, whatever `t` does at a junction.
+    let ignore_turns_flag = with_turns && any_pair && !s.turns;
+    // `s` prices no crossings (Direct): how `t` finds and prices its
+    // crossings only adds to what `s` charges.
+    let ignore_crossings = with_turns && any_pair && crossing_prices(s).iter().all(|&c| c == 0.0);
+    if !same_comparable(
+        s,
+        t,
+        with_turns,
+        ignore_sides,
+        ignore_car_road_extras,
+        ignore_car_turns,
+        ignore_turns_flag,
+        ignore_crossings,
+    ) {
         return None;
     }
-    if t.busy_grade > s.busy_grade {
+    if !s.busy_grade.is_finite() || !t.busy_grade.is_finite() || t.busy_grade > s.busy_grade {
         return None;
     }
     // The factors a stretch's priority can take together. On foot a busy
@@ -4091,7 +4478,7 @@ fn profile_lowering_parts(s: &Params, t: &Params, with_turns: bool) -> Option<(f
         lp *= if any_pair { busy.max(moderate) } else { busy * moderate } * rise(s.footway_factor, t.footway_factor)?;
     }
     let (bs, bt) = (s.distance_influence / 1000.0, t.distance_influence / 1000.0);
-    if !(bs >= 0.0 && bt >= 0.0) {
+    if !(bs.is_finite() && bt.is_finite() && bs >= 0.0 && bt >= 0.0) {
         return None;
     }
     let stretch = if bt * lp >= bs {
@@ -4430,6 +4817,30 @@ impl<'a, 'g> MetricReader<'a, 'g> {
         #[cfg(feature = "lazy-profile")]
         {
             false
+        }
+    }
+
+    /// Direction weight, bit-for-bit identical to `Metric::weight`.
+    #[inline(always)]
+    pub(crate) fn weight(&mut self, de: u32) -> f32 {
+        match self {
+            #[cfg(not(feature = "lazy-profile"))]
+            MetricReader::Paged {
+                m,
+                reader,
+                has_ends,
+                has_overlay,
+            } => {
+                let mut w = reader.get_or(de, || m.compute(de)).0;
+                if *has_ends && w == INF {
+                    w = m.opened(de).0;
+                }
+                if *has_overlay && let Some(o) = &m.overlay {
+                    w += o.penalty(de >> 1);
+                }
+                w
+            }
+            MetricReader::Direct(m) => m.weight(de),
         }
     }
 
@@ -5022,11 +5433,114 @@ mod tests {
         let mut reader = base.fast_reader();
         assert!(reader.is_paged());
         for de in 0..(g.n_edges() * 2) as u32 {
+            assert_eq!(reader.weight(de).to_bits(), base.weight(de).to_bits());
             assert_eq!(reader.seconds(de).to_bits(), base.seconds(de).to_bits());
             assert_eq!(reader.weight_and_seconds(de).0.to_bits(), base.weight_and_seconds(de).0.to_bits());
             assert_eq!(reader.weight_and_seconds(de).1.to_bits(), base.weight_and_seconds(de).1.to_bits());
             assert_eq!(reader.usable(de), base.usable(de));
         }
+    }
+
+    #[test]
+    fn params_same_serialized_matches_json_value_and_edge_cases() {
+        let names = [
+            "safer",
+            "direct",
+            "explore",
+            "scofflaw",
+            "bike-blank",
+            "walk-chill",
+            "walk-direct",
+            "walk-explore",
+            "walk-blank",
+            "car",
+            "car-no-highways",
+            "car-fewer-turns",
+        ];
+        let models: Vec<Params> = names.iter().map(|n| Params::builtin(n, None).unwrap()).collect();
+        for a in &models {
+            for b in &models {
+                let json_eq = serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap();
+                assert_eq!(a.same_serialized(b), json_eq, "{} vs {}", a.rules, b.rules);
+                let mut a_no_di = a.clone();
+                let mut b_no_di = b.clone();
+                a_no_di.distance_influence = 0.0;
+                b_no_di.distance_influence = 0.0;
+                let json_no_di_eq = serde_json::to_value(&a_no_di).unwrap() == serde_json::to_value(&b_no_di).unwrap();
+                assert_eq!(a.same_except_distance_influence(b), json_no_di_eq);
+            }
+        }
+        // Negative zero equals positive zero (matching JSON number semantics).
+        let mut neg_zero = Params {
+            right: -0.0,
+            distance_influence: -0.0,
+            ..Params::default()
+        };
+        neg_zero.class_dials[0] = -0.0;
+        let mut pos_zero = Params {
+            right: 0.0,
+            distance_influence: 0.0,
+            ..Params::default()
+        };
+        pos_zero.class_dials[0] = 0.0;
+        assert!(neg_zero.same_serialized(&pos_zero));
+        assert_eq!(serde_json::to_value(&neg_zero).unwrap(), serde_json::to_value(&pos_zero).unwrap());
+
+        // `u_turn = INF` ("never allowed") equals `u_turn = INF`, not finite or NaN.
+        let direct = Params::builtin("direct", None).unwrap();
+        assert_eq!(direct.u_turn, INF);
+        assert!(direct.same_serialized(&direct));
+        let mut finite_u = direct.clone();
+        finite_u.u_turn = 120.0;
+        assert!(!direct.same_serialized(&finite_u));
+        let mut nan_u = direct.clone();
+        nan_u.u_turn = f32::NAN;
+        assert!(!nan_u.same_serialized(&nan_u));
+        assert!(!direct.same_serialized(&nan_u));
+        let mut neg_inf_u = direct.clone();
+        neg_inf_u.u_turn = f32::NEG_INFINITY;
+        assert!(!neg_inf_u.same_serialized(&neg_inf_u));
+
+        // `custom` is `#[serde(skip)]` so toggling it never changes serialized equality.
+        let mut custom = direct.clone();
+        custom.custom = true;
+        assert!(direct.same_serialized(&custom));
+        assert_eq!(serde_json::to_value(&direct).unwrap(), serde_json::to_value(&custom).unwrap());
+
+        // Any non-finite value on a normal float field rejects equality (never matches NaN/Inf).
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let p = Params {
+                right: bad,
+                ..Params::default()
+            };
+            assert!(!p.same_serialized(&p), "non-finite right {bad} must compare false");
+            let mut q = Params::default();
+            q.class_dials[7] = bad;
+            assert!(!q.same_serialized(&q), "non-finite class_dials {bad} must compare false");
+            let mut r = Params::builtin("safer", None).unwrap();
+            r.crossing_signal_radius = bad;
+            assert_eq!(lowering(&r, &r, true), None);
+        }
+
+        // `same_except_distance_influence` ignores distance_influence only.
+        let mut rung = Params::builtin("safer", None).unwrap();
+        rung.distance_influence = 1600.0;
+        assert!(Params::builtin("safer", None).unwrap().same_except_distance_influence(&rung));
+        assert!(!Params::builtin("safer", None).unwrap().same_serialized(&rung));
+        rung.park_factor = 1.5;
+        assert!(!Params::builtin("safer", None).unwrap().same_except_distance_influence(&rung));
+
+        // Mutating individual fields flips equality, matching JSON.
+        let base = Params::builtin("safer", None).unwrap();
+        let mut diff_dial = base.clone();
+        diff_dial.class_dials[ALLEY] = 1.25;
+        assert!(!base.same_serialized(&diff_dial));
+        let mut diff_quiet = base.clone();
+        diff_quiet.quiet_unmarked_crossings = !base.quiet_unmarked_crossings;
+        assert!(!base.same_serialized(&diff_quiet));
+        let mut diff_sidewalk = base.clone();
+        diff_sidewalk.sidewalk_factor = 1.3;
+        assert!(!base.same_serialized(&diff_sidewalk));
     }
 }
 
