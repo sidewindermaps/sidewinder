@@ -17,7 +17,7 @@
 //!      weights for surviving entries so every lower-triangle witness needed
 //!      for unpacking remains intact.
 
-use super::super::customize::{HEAVY_TRIANGLES, levels};
+use super::super::customize::{HEAVY_TRIANGLES, TopologyPrep};
 use super::super::{Down, Hierarchy};
 use super::{Counts, Entry, LONG_ARC, LoopEntry, Profile, WIDE_PORT, pack_ports, public_weight};
 use crate::cost::Metric;
@@ -177,6 +177,32 @@ pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile,
 /// Full turn-table CCH customization; `perfect_prune` enables the top-down
 /// perfect customization pass that drops dominated shortcuts/entries.
 pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, perfect_prune: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_inner(g, h, down, profile, perfect_prune, None, stop)
+}
+
+/// `customize_with`, reusing precomputed [`TopologyPrep`] across multiple
+/// profile customizations on the same hierarchy.
+pub fn customize_with_prep(
+    g: &Graph,
+    h: &Hierarchy,
+    down: &Down,
+    profile: &Profile,
+    perfect_prune: bool,
+    prep: &TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Customized> {
+    customize_inner(g, h, down, profile, perfect_prune, Some(prep), stop)
+}
+
+fn customize_inner(
+    g: &Graph,
+    h: &Hierarchy,
+    down: &Down,
+    profile: &Profile,
+    perfect_prune: bool,
+    prep: Option<&TopologyPrep>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Customized> {
     let t0 = Instant::now();
     let m = profile.metric(g);
     let dir_weights: Vec<f32> = (0..g.n_edges() as u32 * 2).into_par_iter().map(|de| public_weight(g, &m, de)).collect();
@@ -186,116 +212,72 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
     let num_arcs = h.n_arcs();
     assert_eq!(n, g.n_nodes(), "hierarchy size mismatch");
 
-    let mut junction = vec![0u32; n];
-    for (v, &r) in h.rank.iter().enumerate() {
-        junction[r as usize] = v as u32;
-    }
-    let (first, items) = levels(h);
-
-    // Phase 1: bottom-up customization + local dominance pruning + T^* closure.
-    let t1 = Instant::now();
-    let mut basic_up_arena = PagedArena::<Entry>::new();
-    let mut basic_down_arena = PagedArena::<Entry>::new();
-    let mut basic_up_span = vec![0u64; num_arcs];
-    let mut basic_down_span = vec![0u64; num_arcs];
-
-    let mut loop_arena = PagedArena::<LoopEntry>::new();
-    let mut loop_span = vec![0u64; n];
-
-    for l in 0..first.len() - 1 {
-        if stop() {
-            return None;
-        }
-        let level = &items[first[l] as usize..first[l + 1] as usize];
-        for batch in level.chunks(LEVEL_BATCH) {
-            let level_out: Vec<NodeBottomOut> = batch
-                .par_iter()
-                .map_init(BottomScratch::default, |sc, &x| {
-                    customize_node_bottom_up(
-                        g,
-                        &m,
-                        &dir_weights,
-                        h,
-                        down,
-                        &junction,
-                        &basic_up_arena,
-                        &basic_down_arena,
-                        &basic_up_span,
-                        &basic_down_span,
-                        &loop_arena,
-                        &loop_span,
-                        x,
-                        sc,
-                    )
-                })
-                .collect();
-
-            for out in level_out {
-                let x = out.x;
-                if !out.loops.is_empty() {
-                    loop_span[x as usize] = loop_arena.push_slice(&out.loops);
-                }
-                let lo = h.up_first[x as usize] as usize;
-                let du = h.up_first[x as usize + 1] as usize - lo;
-                for i in 0..du {
-                    let u_lo = out.up_off[i] as usize;
-                    let u_hi = out.up_off[i + 1] as usize;
-                    basic_up_span[lo + i] = basic_up_arena.push_slice(&out.up_entries[u_lo..u_hi]);
-                    let d_lo = out.down_off[i] as usize;
-                    let d_hi = out.down_off[i + 1] as usize;
-                    basic_down_span[lo + i] = basic_down_arena.push_slice(&out.down_entries[d_lo..d_hi]);
-                }
+    // Phases 1 & 2 run inside this scope so any locally allocated `TopologyPrep`
+    // and `dir_weights` are freed before Phase 3 packing.
+    let (
+        basic_up_arena,
+        basic_down_arena,
+        final_up_arena,
+        final_down_arena,
+        basic_up_span,
+        basic_down_span,
+        loop_arena,
+        loop_span,
+        pruned_entries,
+        pruned_dirs,
+        bottom_s,
+        perfect_s,
+    ) = {
+        let owned_prep;
+        let prep = match prep {
+            Some(p) => p,
+            None => {
+                owned_prep = TopologyPrep::new(h);
+                &owned_prep
             }
-        }
-    }
-    let bottom_s = t1.elapsed().as_secs_f64();
+        };
+        assert_eq!(prep.junction.len(), n, "topology prep size mismatch");
+        assert_eq!(prep.level_items.len(), n, "topology prep level items mismatch");
+        assert!(
+            !prep.level_first.is_empty() && prep.level_first[0] == 0 && *prep.level_first.last().unwrap() as usize == n,
+            "topology prep level bounds mismatch"
+        );
+        let junction = &prep.junction;
+        let first = &prep.level_first;
+        let items = &prep.level_items;
 
-    // Phase 2: optional top-down perfect customization & dominated-entry pruning.
-    // Overwrites `basic_up_span` / `basic_down_span` in place (marking partially
-    // pruned arcs with `SPAN_ALT_ARENA` into `final_*_arena`), then drops `perf`
-    // arenas before Phase 3 packing to keep peak RAM low.
-    let t2 = Instant::now();
-    let mut pruned_entries = 0u64;
-    let mut pruned_dirs = 0u64;
-    let mut final_up_arena = PagedArena::<Entry>::new();
-    let mut final_down_arena = PagedArena::<Entry>::new();
+        // Phase 1: bottom-up customization + local dominance pruning + T^* closure.
+        let t1 = Instant::now();
+        let mut basic_up_arena = PagedArena::<Entry>::new();
+        let mut basic_down_arena = PagedArena::<Entry>::new();
+        let mut basic_up_span = vec![0u64; num_arcs];
+        let mut basic_down_span = vec![0u64; num_arcs];
 
-    if perfect_prune {
-        let mut perf_up_arena = PagedArena::<Entry>::new();
-        let mut perf_down_arena = PagedArena::<Entry>::new();
-        let mut perf_up_span = vec![0u64; num_arcs];
-        let mut perf_down_span = vec![0u64; num_arcs];
-        let mut pin_up = PinBits::for_arena(&basic_up_arena);
-        let mut pin_down = PinBits::for_arena(&basic_down_arena);
+        let mut loop_arena = PagedArena::<LoopEntry>::new();
+        let mut loop_span = vec![0u64; n];
 
-        for l in (0..first.len() - 1).rev() {
+        for l in 0..first.len() - 1 {
             if stop() {
                 return None;
             }
             let level = &items[first[l] as usize..first[l + 1] as usize];
             for batch in level.chunks(LEVEL_BATCH) {
-                let level_out: Vec<NodeTopOut> = batch
+                let level_out: Vec<NodeBottomOut> = batch
                     .par_iter()
-                    .map_init(TopScratch::default, |sc, &x| {
-                        customize_node_top_down(
+                    .map_init(BottomScratch::default, |sc, &x| {
+                        customize_node_bottom_up(
                             g,
                             &m,
                             &dir_weights,
                             h,
                             down,
-                            &junction,
+                            junction,
                             &basic_up_arena,
                             &basic_down_arena,
                             &basic_up_span,
                             &basic_down_span,
-                            &perf_up_arena,
-                            &perf_down_arena,
-                            &perf_up_span,
-                            &perf_down_span,
                             &loop_arena,
                             &loop_span,
-                            &pin_up,
-                            &pin_down,
                             x,
                             sc,
                         )
@@ -304,61 +286,146 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
 
                 for out in level_out {
                     let x = out.x;
+                    if !out.loops.is_empty() {
+                        loop_span[x as usize] = loop_arena.push_slice(&out.loops);
+                    }
                     let lo = h.up_first[x as usize] as usize;
                     let du = h.up_first[x as usize + 1] as usize - lo;
-                    pruned_entries += out.pruned_entries;
-                    pruned_dirs += out.pruned_dirs;
-                    for (span, idx) in out.pins_up {
-                        pin_up.pin(span, idx as usize);
+                    for i in 0..du {
+                        let u_lo = out.up_off[i] as usize;
+                        let u_hi = out.up_off[i + 1] as usize;
+                        basic_up_span[lo + i] = basic_up_arena.push_slice(&out.up_entries[u_lo..u_hi]);
+                        let d_lo = out.down_off[i] as usize;
+                        let d_hi = out.down_off[i + 1] as usize;
+                        basic_down_span[lo + i] = basic_down_arena.push_slice(&out.down_entries[d_lo..d_hi]);
                     }
-                    for (span, idx) in out.pins_down {
-                        pin_down.pin(span, idx as usize);
-                    }
-                    if out.unchanged {
-                        for i in 0..du {
-                            perf_up_span[lo + i] = basic_up_span[lo + i] | SPAN_ALT_ARENA;
-                            perf_down_span[lo + i] = basic_down_span[lo + i] | SPAN_ALT_ARENA;
+                }
+            }
+        }
+        let bottom_s = t1.elapsed().as_secs_f64();
+
+        // Phase 2: optional top-down perfect customization & dominated-entry pruning.
+        // Overwrites `basic_up_span` / `basic_down_span` in place (marking partially
+        // pruned arcs with `SPAN_ALT_ARENA` into `final_*_arena`), then drops `perf`
+        // arenas before Phase 3 packing to keep peak RAM low.
+        let t2 = Instant::now();
+        let mut pruned_entries = 0u64;
+        let mut pruned_dirs = 0u64;
+        let mut final_up_arena = PagedArena::<Entry>::new();
+        let mut final_down_arena = PagedArena::<Entry>::new();
+
+        if perfect_prune {
+            let mut perf_up_arena = PagedArena::<Entry>::new();
+            let mut perf_down_arena = PagedArena::<Entry>::new();
+            let mut perf_up_span = vec![0u64; num_arcs];
+            let mut perf_down_span = vec![0u64; num_arcs];
+            let mut pin_up = PinBits::for_arena(&basic_up_arena);
+            let mut pin_down = PinBits::for_arena(&basic_down_arena);
+
+            for l in (0..first.len() - 1).rev() {
+                if stop() {
+                    return None;
+                }
+                let level = &items[first[l] as usize..first[l + 1] as usize];
+                for batch in level.chunks(LEVEL_BATCH) {
+                    let level_out: Vec<NodeTopOut> = batch
+                        .par_iter()
+                        .map_init(TopScratch::default, |sc, &x| {
+                            customize_node_top_down(
+                                g,
+                                &m,
+                                &dir_weights,
+                                h,
+                                down,
+                                junction,
+                                &basic_up_arena,
+                                &basic_down_arena,
+                                &basic_up_span,
+                                &basic_down_span,
+                                &perf_up_arena,
+                                &perf_down_arena,
+                                &perf_up_span,
+                                &perf_down_span,
+                                &loop_arena,
+                                &loop_span,
+                                &pin_up,
+                                &pin_down,
+                                x,
+                                sc,
+                            )
+                        })
+                        .collect();
+
+                    for out in level_out {
+                        let x = out.x;
+                        let lo = h.up_first[x as usize] as usize;
+                        let du = h.up_first[x as usize + 1] as usize - lo;
+                        pruned_entries += out.pruned_entries;
+                        pruned_dirs += out.pruned_dirs;
+                        for (span, idx) in out.pins_up {
+                            pin_up.pin(span, idx as usize);
                         }
-                    } else {
-                        for i in 0..du {
-                            let pu_lo = out.perf_up_off[i] as usize;
-                            let pu_hi = out.perf_up_off[i + 1] as usize;
-                            perf_up_span[lo + i] = perf_up_arena.push_slice(&out.perf_up_entries[pu_lo..pu_hi]);
-                            let pd_lo = out.perf_down_off[i] as usize;
-                            let pd_hi = out.perf_down_off[i + 1] as usize;
-                            perf_down_span[lo + i] = perf_down_arena.push_slice(&out.perf_down_entries[pd_lo..pd_hi]);
-
-                            let ku_lo = out.kept_up_off[i] as usize;
-                            let ku_hi = out.kept_up_off[i + 1] as usize;
-                            let ku = &out.kept_up_entries[ku_lo..ku_hi];
-                            let orig_u_len = (basic_up_span[lo + i] & 0xFFFF) as usize;
-                            if ku.is_empty() {
-                                basic_up_span[lo + i] = 0;
-                            } else if ku.len() < orig_u_len {
-                                basic_up_span[lo + i] = final_up_arena.push_slice(ku) | SPAN_ALT_ARENA;
+                        for (span, idx) in out.pins_down {
+                            pin_down.pin(span, idx as usize);
+                        }
+                        if out.unchanged {
+                            for i in 0..du {
+                                perf_up_span[lo + i] = basic_up_span[lo + i] | SPAN_ALT_ARENA;
+                                perf_down_span[lo + i] = basic_down_span[lo + i] | SPAN_ALT_ARENA;
                             }
+                        } else {
+                            for i in 0..du {
+                                let pu_lo = out.perf_up_off[i] as usize;
+                                let pu_hi = out.perf_up_off[i + 1] as usize;
+                                perf_up_span[lo + i] = perf_up_arena.push_slice(&out.perf_up_entries[pu_lo..pu_hi]);
+                                let pd_lo = out.perf_down_off[i] as usize;
+                                let pd_hi = out.perf_down_off[i + 1] as usize;
+                                perf_down_span[lo + i] = perf_down_arena.push_slice(&out.perf_down_entries[pd_lo..pd_hi]);
 
-                            let kd_lo = out.kept_down_off[i] as usize;
-                            let kd_hi = out.kept_down_off[i + 1] as usize;
-                            let kd = &out.kept_down_entries[kd_lo..kd_hi];
-                            let orig_d_len = (basic_down_span[lo + i] & 0xFFFF) as usize;
-                            if kd.is_empty() {
-                                basic_down_span[lo + i] = 0;
-                            } else if kd.len() < orig_d_len {
-                                basic_down_span[lo + i] = final_down_arena.push_slice(kd) | SPAN_ALT_ARENA;
+                                let ku_lo = out.kept_up_off[i] as usize;
+                                let ku_hi = out.kept_up_off[i + 1] as usize;
+                                let ku = &out.kept_up_entries[ku_lo..ku_hi];
+                                let orig_u_len = (basic_up_span[lo + i] & 0xFFFF) as usize;
+                                if ku.is_empty() {
+                                    basic_up_span[lo + i] = 0;
+                                } else if ku.len() < orig_u_len {
+                                    basic_up_span[lo + i] = final_up_arena.push_slice(ku) | SPAN_ALT_ARENA;
+                                }
+
+                                let kd_lo = out.kept_down_off[i] as usize;
+                                let kd_hi = out.kept_down_off[i + 1] as usize;
+                                let kd = &out.kept_down_entries[kd_lo..kd_hi];
+                                let orig_d_len = (basic_down_span[lo + i] & 0xFFFF) as usize;
+                                if kd.is_empty() {
+                                    basic_down_span[lo + i] = 0;
+                                } else if kd.len() < orig_d_len {
+                                    basic_down_span[lo + i] = final_down_arena.push_slice(kd) | SPAN_ALT_ARENA;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    let perfect_s = t2.elapsed().as_secs_f64();
+        let perfect_s = t2.elapsed().as_secs_f64();
+        (
+            basic_up_arena,
+            basic_down_arena,
+            final_up_arena,
+            final_down_arena,
+            basic_up_span,
+            basic_down_span,
+            loop_arena,
+            loop_span,
+            pruned_entries,
+            pruned_dirs,
+            bottom_s,
+            perfect_s,
+        )
+    };
 
-    // Free customization temporaries before packing final flat vectors.
+    // Free direction weights before packing final flat vectors.
     drop(dir_weights);
-    drop(junction);
-    drop((first, items));
 
     // Phase 3: pack into compact flat `SWTTCH01` sections.
     let t3 = Instant::now();
@@ -2490,5 +2557,70 @@ fn customize_node_top_down(
         kept_down_entries,
         pins_up,
         pins_down,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Junctions, OrderParams, junction_hierarchy, junction_order};
+    use super::*;
+    use crate::cost::Params;
+    use crate::test_support::Network;
+
+    #[test]
+    fn customize_with_prep_is_bit_identical_to_customize_with() {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-900_000_000, 380_010_000],
+            [-899_990_000, 380_010_000],
+            [-899_980_000, 380_010_000],
+        ]);
+        for &(a, b) in &[(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5), (0, 4)] {
+            net.edge(a, b);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let h = junction_hierarchy(&j, &order).unwrap();
+        let down = h.down();
+        let prep = TopologyPrep::with_order(&h, order);
+        let params = Params::builtin("safer", None).unwrap();
+        let profile = Profile::of(&g, "safer", &params).unwrap();
+
+        for perfect_prune in [false, true] {
+            let a = customize_with(&g, &h, &down, &profile, perfect_prune, &|| false).unwrap();
+            let b = customize_with_prep(&g, &h, &down, &profile, perfect_prune, &prep, &|| false).unwrap();
+            assert_eq!(a.counts, b.counts);
+            assert_eq!(a.up_node_first, b.up_node_first);
+            assert_eq!(a.down_node_first, b.down_node_first);
+            assert_eq!(a.up_arc_len, b.up_arc_len);
+            assert_eq!(a.down_arc_len, b.down_arc_len);
+            assert_eq!(a.up_ports, b.up_ports);
+            assert_eq!(a.down_ports, b.down_ports);
+            assert_eq!(
+                a.up_weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                b.up_weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                a.down_weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+                b.down_weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(a.up_long, b.up_long);
+            assert_eq!(a.down_long, b.down_long);
+            assert_eq!(a.up_wide, b.up_wide);
+            assert_eq!(a.down_wide, b.down_wide);
+            assert_eq!(a.loop_bits, b.loop_bits);
+            assert_eq!(a.loop_nodes, b.loop_nodes);
+            assert_eq!(a.loop_first, b.loop_first);
+            assert_eq!(a.loop_entries, b.loop_entries);
+        }
     }
 }

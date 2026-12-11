@@ -124,12 +124,70 @@ pub fn exact_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], he
     exact_until(h, down, j, weights, heavy, &|| false).expect("never stopped")
 }
 
+/// Topology-derived data shared across profile customizations on the same
+/// [`Hierarchy`]: the elimination-tree level CSR and the inverse rank map
+/// (`junction[rank] == junction_id`).
+pub struct TopologyPrep {
+    pub(crate) level_first: Vec<u32>,
+    pub(crate) level_items: Vec<u32>,
+    pub(crate) junction: Vec<u32>,
+}
+
+impl TopologyPrep {
+    /// Computes elimination-tree levels and the inverse rank permutation for `h`.
+    pub fn new(h: &Hierarchy) -> Self {
+        let n = h.n_states();
+        let mut junction = vec![0u32; n];
+        for (v, &r) in h.rank.iter().enumerate() {
+            junction[r as usize] = v as u32;
+        }
+        Self::with_order(h, junction)
+    }
+
+    /// Computes elimination-tree levels for `h`, reusing an existing inverse
+    /// rank permutation (`order[rank] == junction_id`).
+    pub fn with_order(h: &Hierarchy, order: Vec<u32>) -> Self {
+        assert_eq!(order.len(), h.n_states(), "order length mismatch");
+        debug_assert!(
+            order
+                .iter()
+                .enumerate()
+                .all(|(r, &v)| (v as usize) < h.rank.len() && h.rank[v as usize] == r as u32),
+            "order is not the inverse of h.rank"
+        );
+        let (level_first, level_items) = levels(h);
+        Self {
+            level_first,
+            level_items,
+            junction: order,
+        }
+    }
+
+    /// Number of levels in the elimination tree.
+    pub fn n_levels(&self) -> usize {
+        self.level_first.len().saturating_sub(1)
+    }
+}
+
 /// `exact`, asking `stop` before each level of the elimination tree: None
 /// once it says stop (the server's customizer, cancelled by a shutdown).
 /// What was done is dropped.
 pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
-    let (first, items) = levels(h);
-    let w = basic(h, down, j, weights, heavy, &first, &items, stop)?;
+    let prep = TopologyPrep::new(h);
+    exact_until_with_prep(h, down, j, weights, heavy, &prep, stop)
+}
+
+/// `exact_until`, reusing precomputed [`TopologyPrep`] across profiles.
+pub fn exact_until_with_prep(
+    h: &Hierarchy,
+    down: &Down,
+    j: &Junctions,
+    weights: &[f32],
+    heavy: usize,
+    prep: &TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<[f64; 2]>> {
+    let w = basic(h, down, j, weights, heavy, prep, stop)?;
     Some(
         w.into_iter()
             .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
@@ -140,25 +198,20 @@ pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
 /// `exact`'s weights as they're worked out: f64 bits, each arc's own.
 type Shared = Vec<[AtomicU64; 2]>;
 
-/// Basic customization into `Shared`, the levels given.
-#[allow(clippy::too_many_arguments)]
-fn basic(
-    h: &Hierarchy,
-    down: &Down,
-    j: &Junctions,
-    weights: &[f32],
-    heavy: usize,
-    first: &[u32],
-    items: &[u32],
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Option<Shared> {
+/// Basic customization into `Shared`, using precomputed topology data.
+fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, prep: &TopologyPrep, stop: &(dyn Fn() -> bool + Sync)) -> Option<Shared> {
     let n = h.n_states();
     assert_eq!(n, j.n_junctions(), "a hierarchy of {n} for {} junctions", j.n_junctions());
+    assert_eq!(prep.junction.len(), n, "topology prep size mismatch");
+    assert_eq!(prep.level_items.len(), n, "topology prep level items mismatch");
+    assert!(
+        !prep.level_first.is_empty() && prep.level_first[0] == 0 && *prep.level_first.last().unwrap() as usize == n,
+        "topology prep level bounds mismatch"
+    );
     assert_eq!(weights.len(), j.n_stretches() * 2);
-    let mut junction = vec![0u32; n];
-    for (v, &r) in h.rank.iter().enumerate() {
-        junction[r as usize] = v as u32;
-    }
+    let junction = &prep.junction;
+    let first = &prep.level_first;
+    let items = &prep.level_items;
     let inf_bits = f64::INFINITY.to_bits();
     let w: Vec<[AtomicU64; 2]> = (0..h.n_arcs()).map(|_| [AtomicU64::new(inf_bits), AtomicU64::new(inf_bits)]).collect();
     let load = |idx: usize| -> [f64; 2] {
@@ -268,9 +321,9 @@ pub const HEAVY_TRIANGLES: usize = 1 << 12;
 /// `exact`, then a pass down the elimination tree's levels, root first.
 #[doc(hidden)]
 pub fn perfect_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize) -> Vec<[f64; 2]> {
-    let (first, items) = levels(h);
-    let w = basic(h, down, j, weights, heavy, &first, &items, &|| false).expect("never stopped");
-    perfect(h, &w, heavy, &first, &items, &|| false).expect("never stopped");
+    let prep = TopologyPrep::new(h);
+    let w = basic(h, down, j, weights, heavy, &prep, &|| false).expect("never stopped");
+    perfect(h, &w, heavy, &prep.level_first, &prep.level_items, &|| false).expect("never stopped");
     w.into_iter().map(|[a, b]| [unmarked(a.into_inner()), unmarked(b.into_inner())]).collect()
 }
 
@@ -298,9 +351,22 @@ pub fn pruned_until(
     heavy: usize,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(Vec<[f64; 2]>, u64)> {
-    let (first, items) = levels(h);
-    let w = basic(h, down, j, weights, heavy, &first, &items, stop)?;
-    let dropped = perfect(h, &w, heavy, &first, &items, stop)?;
+    let prep = TopologyPrep::new(h);
+    pruned_until_with_prep(h, down, j, weights, heavy, &prep, stop)
+}
+
+/// `pruned_until`, reusing precomputed [`TopologyPrep`] across profiles.
+pub fn pruned_until_with_prep(
+    h: &Hierarchy,
+    down: &Down,
+    j: &Junctions,
+    weights: &[f32],
+    heavy: usize,
+    prep: &TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(Vec<[f64; 2]>, u64)> {
+    let w = basic(h, down, j, weights, heavy, prep, stop)?;
+    let dropped = perfect(h, &w, heavy, &prep.level_first, &prep.level_items, stop)?;
     let kept = |bits: u64| if bits & SIGN != 0 { f64::INFINITY } else { f64::from_bits(bits) };
     Some((w.into_iter().map(|[a, b]| [kept(a.into_inner()), kept(b.into_inner())]).collect(), dropped))
 }
@@ -532,5 +598,91 @@ impl Potentials {
     pub fn bytes(&self) -> usize {
         let h = &*self.topology;
         4 * (h.rank.len() + h.up_first.len() + h.up_head.len() + h.parent.len()) + self.up.bytes() + self.down.bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{JunctionEdges, OrderParams, junction_hierarchy, junction_order};
+    use super::*;
+
+    #[test]
+    fn topology_prep_matches_standalone_exact_and_pruned() {
+        let (w, h_grid) = (6usize, 6usize);
+        let mut coords = Vec::with_capacity(w * h_grid);
+        for y in 0..h_grid {
+            for x in 0..w {
+                coords.push([(x as i32) * 1000, (y as i32) * 1000]);
+            }
+        }
+        let mut edge_from = Vec::new();
+        let mut edge_to = Vec::new();
+        let mut lists = vec![Vec::new(); w * h_grid];
+        let mut add = |a: u32, b: u32| {
+            let e = edge_from.len() as u32;
+            edge_from.push(a);
+            edge_to.push(b);
+            lists[a as usize].push(e * 2);
+            lists[b as usize].push(e * 2 + 1);
+        };
+        for y in 0..h_grid {
+            for x in 0..w {
+                let v = (y * w + x) as u32;
+                if x + 1 < w {
+                    add(v, v + 1);
+                }
+                if y + 1 < h_grid {
+                    add(v, v + w as u32);
+                }
+            }
+        }
+        let mut first_out = vec![0u32];
+        let mut arc_de = Vec::new();
+        for l in lists {
+            arc_de.extend(l);
+            first_out.push(arc_de.len() as u32);
+        }
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let hier = junction_hierarchy(&j, &order).unwrap();
+        let down = hier.down();
+        let prep_from_rank = TopologyPrep::new(&hier);
+        let prep_from_order = TopologyPrep::with_order(&hier, order);
+        assert_eq!(prep_from_rank.level_first, prep_from_order.level_first);
+        assert_eq!(prep_from_rank.level_items, prep_from_order.level_items);
+        assert_eq!(prep_from_rank.junction, prep_from_order.junction);
+        assert_eq!(prep_from_rank.n_levels(), levels(&hier).0.len() - 1);
+
+        let dir_w: Vec<f32> = (0..edge_from.len() * 2)
+            .map(|i| if i % 11 == 0 { INF } else { 1.0 + (i % 7) as f32 * 0.5 })
+            .collect();
+        for heavy in [0usize, HEAVY_TRIANGLES] {
+            let e1 = exact_until(&hier, &down, &j, &dir_w, heavy, &|| false).unwrap();
+            let e2 = exact_until_with_prep(&hier, &down, &j, &dir_w, heavy, &prep_from_order, &|| false).unwrap();
+            assert_eq!(e1.len(), e2.len());
+            for (a, b) in e1.iter().zip(&e2) {
+                assert_eq!([a[0].to_bits(), a[1].to_bits()], [b[0].to_bits(), b[1].to_bits()]);
+            }
+            let (p1, d1) = pruned_until(&hier, &down, &j, &dir_w, heavy, &|| false).unwrap();
+            let (p2, d2) = pruned_until_with_prep(&hier, &down, &j, &dir_w, heavy, &prep_from_order, &|| false).unwrap();
+            assert_eq!(d1, d2);
+            for (a, b) in p1.iter().zip(&p2) {
+                assert_eq!([a[0].to_bits(), a[1].to_bits()], [b[0].to_bits(), b[1].to_bits()]);
+            }
+        }
     }
 }
