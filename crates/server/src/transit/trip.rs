@@ -252,12 +252,8 @@ impl App {
                 // A few spare: an option can fall out once its ways are routed.
                 options: n_options + 2,
             };
-            let mut r = tr
-                .raptors
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop()
-                .unwrap_or_else(|| Raptor::new(tt, plan::MAX_RIDES + 1));
+            let pooled = tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let mut r = pooled.unwrap_or_else(|| Raptor::new(tt, plan::MAX_RIDES));
             let got = if PUBLIC {
                 let allowed = |route: u32| tr.public_routes[route as usize];
                 if arriving_by {
