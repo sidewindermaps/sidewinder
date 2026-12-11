@@ -1,10 +1,10 @@
 //! Direct Turn-Table CCH elimination-tree bidirectional query, zero-overhead
 //! lower-triangle witness unpacking, and exact via-ban verification (#273).
 
-use super::{LoopEntry, TurnTable, arc_count, public_weight, unpack_ports};
+use super::{Entry, LoopEntry, TurnTable, WIDE_PORT, arc_count, public_weight, unpack_ports};
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
-use crate::search::{Found, MAX_BYTES_KEPT, Pages, SearchControl, SearchStopped, Snap, portion};
+use crate::search::{Found, SearchControl, SearchStopped, Snap, portion};
 
 /// Outcome of attempting a Turn-Table CCH query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +31,8 @@ pub enum QueryResult {
     NoRoute { settled: usize },
     /// Stopped by cancellation or work budget.
     Stopped { reason: SearchStopped, settled: usize },
-    /// Caller must fall back to A* (with reason).
-    Fallback(Outcome),
+    /// Caller must fall back to A* (with reason and nodes settled before fallback).
+    Fallback { reason: Outcome, settled: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -73,7 +73,6 @@ impl BwdParent {
 
 #[derive(Clone, Copy)]
 struct NodeSlot {
-    rank: u32,
     dist_off: u32,
     min_dist: f32,
     counted: bool,
@@ -92,12 +91,180 @@ struct ShortcutStep {
     turn_out_v: u16,
 }
 
+/// Initial power-of-2 capacity of `RankMap` (4,096 × 8 bytes = 32 KiB per
+/// direction, L1/L2 cache resident with zero page-box thrashing).
+const RANK_MAP_INITIAL_CAP: usize = 4096;
+
+/// Retention budget for an idle `Query` workspace before `trim()` shrinks
+/// scratch buffers back to their compact baseline.
+const QUERY_MAX_BYTES_KEPT: usize = 512 * 1024;
+
+#[inline(always)]
+fn hash_rank(mut x: u32, mask: usize) -> usize {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    (x as usize) & mask
+}
+
+/// Reusable open-addressed map `rank (u32) -> slot index (u32)` cleared in
+/// `O(touched)` time without linear-probe tombstone hazards.
+#[derive(Default)]
+struct RankMap {
+    /// `(rank, slot_id)` with `rank == NONE` for empty buckets. Always empty or power-of-2.
+    entries: Vec<(u32, u32)>,
+    /// Occupied bucket indices in `entries`, enabling O(touched) clear and rehash.
+    touched: Vec<u32>,
+}
+
+impl RankMap {
+    #[inline]
+    fn get(&self, rank: u32) -> u32 {
+        if self.entries.is_empty() {
+            return NONE;
+        }
+        let mask = self.entries.len() - 1;
+        let mut idx = hash_rank(rank, mask);
+        loop {
+            let (k, v) = self.entries[idx];
+            if k == rank {
+                return v;
+            }
+            if k == NONE {
+                return NONE;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, rank: u32, val: u32) {
+        debug_assert_ne!(rank, NONE);
+        if self.entries.is_empty() {
+            self.entries = vec![(NONE, NONE); RANK_MAP_INITIAL_CAP];
+        } else if (self.touched.len() + 1) * 2 > self.entries.len() {
+            self.grow();
+        }
+        let mask = self.entries.len() - 1;
+        let mut idx = hash_rank(rank, mask);
+        loop {
+            let k = self.entries[idx].0;
+            if k == NONE {
+                self.entries[idx] = (rank, val);
+                self.touched.push(idx as u32);
+                return;
+            }
+            if k == rank {
+                self.entries[idx].1 = val;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.entries.len() * 2).max(RANK_MAP_INITIAL_CAP);
+        let mut next = vec![(NONE, NONE); new_cap];
+        let mask = new_cap - 1;
+        for slot_idx in &mut self.touched {
+            let (k, v) = self.entries[*slot_idx as usize];
+            let mut idx = hash_rank(k, mask);
+            while next[idx].0 != NONE {
+                idx = (idx + 1) & mask;
+            }
+            next[idx] = (k, v);
+            *slot_idx = idx as u32;
+        }
+        self.entries = next;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for &idx in &self.touched {
+            self.entries[idx as usize] = (NONE, NONE);
+        }
+        self.touched.clear();
+    }
+
+    fn trim(&mut self) {
+        self.clear();
+        if self.entries.len() > RANK_MAP_INITIAL_CAP {
+            self.entries = vec![(NONE, NONE); RANK_MAP_INITIAL_CAP];
+        }
+        if self.touched.capacity() > RANK_MAP_INITIAL_CAP {
+            self.touched.shrink_to(RANK_MAP_INITIAL_CAP);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(u32, u32)>() + self.touched.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UnpackTask {
+    EmitEdge(u32),
+    Shortcut {
+        u: u32,
+        v: u32,
+        a: u16,
+        b: u16,
+        expected_w: f32,
+        upward: bool,
+    },
+    TurnLoop {
+        z: u32,
+        p: u16,
+        q: u16,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum LoopWitness {
+    None,
+    SelfLoop(u32),
+    Excursion { w: u32, p_w: u16, q_w: u16, w1: f32, w2: f32 },
+}
+
+/// Reusable heap-allocated scratch space for iterative shortcut and loop unpacking.
+#[derive(Default)]
+struct UnpackScratch {
+    stack: Vec<UnpackTask>,
+    left: Vec<(u16, f32)>,
+    right: Vec<(u16, f32)>,
+    loop_t_raw: Vec<f64>,
+    loop_turns: Vec<f32>,
+    loop_cost: Vec<f64>,
+    loop_wit: Vec<LoopWitness>,
+    loop_down_entries: Vec<Entry>,
+    loop_up_entries: Vec<Entry>,
+    loop_dist: Vec<(f64, u32)>,
+    loop_prev: Vec<usize>,
+    loop_visited: Vec<bool>,
+    loop_path: Vec<usize>,
+}
+
+impl UnpackScratch {
+    fn bytes(&self) -> usize {
+        self.stack.capacity() * std::mem::size_of::<UnpackTask>()
+            + (self.left.capacity() + self.right.capacity()) * std::mem::size_of::<(u16, f32)>()
+            + (self.loop_t_raw.capacity() + self.loop_cost.capacity()) * std::mem::size_of::<f64>()
+            + self.loop_turns.capacity() * std::mem::size_of::<f32>()
+            + self.loop_wit.capacity() * std::mem::size_of::<LoopWitness>()
+            + (self.loop_down_entries.capacity() + self.loop_up_entries.capacity()) * std::mem::size_of::<Entry>()
+            + self.loop_dist.capacity() * std::mem::size_of::<(f64, u32)>()
+            + (self.loop_prev.capacity() + self.loop_path.capacity()) * std::mem::size_of::<usize>()
+            + self.loop_visited.capacity() * std::mem::size_of::<bool>()
+    }
+}
+
 /// Reusable scratch space for Turn-Table CCH queries (lives inside `Search`).
+#[derive(Default)]
 pub struct Query {
     /// Maps rank -> index in `nodes_f` (`NONE` when untouched).
-    slot_f: Pages<u32>,
+    slot_f: RankMap,
     /// Maps rank -> index in `nodes_b` (`NONE` when untouched).
-    slot_b: Pages<u32>,
+    slot_b: RankMap,
     nodes_f: Vec<NodeSlot>,
     nodes_b: Vec<NodeSlot>,
     dist_f: Vec<f32>,
@@ -111,28 +278,7 @@ pub struct Query {
     turns: Vec<f32>,
     fwd_chain: Vec<ShortcutStep>,
     bwd_chain: Vec<ShortcutStep>,
-}
-
-impl Default for Query {
-    fn default() -> Self {
-        Self {
-            slot_f: Pages::new(0, NONE),
-            slot_b: Pages::new(0, NONE),
-            nodes_f: Vec::new(),
-            nodes_b: Vec::new(),
-            dist_f: Vec::new(),
-            parent_f: Vec::new(),
-            dist_b: Vec::new(),
-            parent_b: Vec::new(),
-            out_f: Vec::new(),
-            best_in_p: Vec::new(),
-            in_b: Vec::new(),
-            best_out_q: Vec::new(),
-            turns: Vec::new(),
-            fwd_chain: Vec::new(),
-            bwd_chain: Vec::new(),
-        }
-    }
+    unpack: UnpackScratch,
 }
 
 impl Query {
@@ -147,28 +293,26 @@ impl Query {
             + (self.out_f.capacity() + self.in_b.capacity() + self.turns.capacity()) * 4
             + (self.best_in_p.capacity() + self.best_out_q.capacity()) * 2
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
+            + self.unpack.bytes()
     }
 
     pub fn trim(&mut self) {
-        if self.bytes() > MAX_BYTES_KEPT {
-            *self = Self::default();
+        self.slot_f.trim();
+        self.slot_b.trim();
+        if self.bytes() > QUERY_MAX_BYTES_KEPT {
+            let slot_f = std::mem::take(&mut self.slot_f);
+            let slot_b = std::mem::take(&mut self.slot_b);
+            *self = Self {
+                slot_f,
+                slot_b,
+                ..Self::default()
+            };
         }
     }
 
-    fn reset(&mut self, n: usize) {
-        self.slot_f.ensure(n);
-        self.slot_b.ensure(n);
-        if self.slot_f.bytes() + self.slot_b.bytes() > MAX_BYTES_KEPT {
-            self.slot_f.release();
-            self.slot_b.release();
-        } else {
-            for s in &self.nodes_f {
-                self.slot_f.set(s.rank, NONE);
-            }
-            for s in &self.nodes_b {
-                self.slot_b.set(s.rank, NONE);
-            }
-        }
+    fn reset(&mut self) {
+        self.slot_f.clear();
+        self.slot_b.clear();
         self.nodes_f.clear();
         self.nodes_b.clear();
         self.dist_f.clear();
@@ -185,9 +329,8 @@ impl Query {
         }
         let id = self.nodes_f.len();
         let dist_off = self.dist_f.len() as u32;
-        self.slot_f.set(r, id as u32);
+        self.slot_f.insert(r, id as u32);
         self.nodes_f.push(NodeSlot {
-            rank: r,
             dist_off,
             min_dist: INF,
             counted: false,
@@ -205,9 +348,8 @@ impl Query {
         }
         let id = self.nodes_b.len();
         let dist_off = self.dist_b.len() as u32;
-        self.slot_b.set(r, id as u32);
+        self.slot_b.insert(r, id as u32);
         self.nodes_b.push(NodeSlot {
-            rank: r,
             dist_off,
             min_dist: INF,
             counted: false,
@@ -222,9 +364,8 @@ impl Query {
     /// unpacks the optimal route, checks via-bans, and verifies exact `Metric` cost.
     pub fn route(&mut self, tt: &TurnTable, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, control: &SearchControl) -> QueryResult {
         let h = &*tt.topology;
-        let n = h.n_states();
         let order = tt.order();
-        self.reset(n);
+        self.reset();
 
         let (es, et) = (src.edge, dst.edge);
         let (sf, sb) = (es * 2, es * 2 + 1);
@@ -419,10 +560,21 @@ impl Query {
                     let up_ports = &*tt.up_ports;
                     let up_wide = &*tt.up_wide;
                     let mut q_mask = 0u16;
-                    let use_q_mask = d <= 16 && up_wide.is_empty();
+                    let use_q_mask = d <= 16;
                     if use_q_mask {
-                        for &code in &up_ports[up_lo..up_hi] {
-                            q_mask |= 1u16 << (code >> 4);
+                        if up_wide.is_empty() {
+                            for &code in &up_ports[up_lo..up_hi] {
+                                q_mask |= 1u16 << (code >> 4);
+                            }
+                        } else {
+                            for (rel, &code) in up_ports[up_lo..up_hi].iter().enumerate() {
+                                let a = if code != WIDE_PORT {
+                                    code >> 4
+                                } else {
+                                    unpack_ports(code, up_lo + rel, up_wide).0 as u8
+                                };
+                                q_mask |= 1u16 << a;
+                            }
                         }
                         if can_meet {
                             let b_lo = self.nodes_b[b_id as usize].dist_off as usize;
@@ -585,10 +737,21 @@ impl Query {
                     let dn_ports = &*tt.down_ports;
                     let dn_wide = &*tt.down_wide;
                     let mut p_mask = 0u16;
-                    let use_mask = d <= 16 && dn_wide.is_empty();
+                    let use_mask = d <= 16;
                     if use_mask {
-                        for &code in &dn_ports[dn_lo..dn_hi] {
-                            p_mask |= 1u16 << (code & 0x0F);
+                        if dn_wide.is_empty() {
+                            for &code in &dn_ports[dn_lo..dn_hi] {
+                                p_mask |= 1u16 << (code & 0x0F);
+                            }
+                        } else {
+                            for (rel, &code) in dn_ports[dn_lo..dn_hi].iter().enumerate() {
+                                let b = if code != WIDE_PORT {
+                                    code & 0x0F
+                                } else {
+                                    unpack_ports(code, dn_lo + rel, dn_wide).1 as u8
+                                };
+                                p_mask |= 1u16 << b;
+                            }
                         }
                     }
                     for p in 0..d {
@@ -760,35 +923,71 @@ impl Query {
             cur_out = p.to_out_port;
         };
 
-        // Unpack all shortcuts and lower-loop turns into original directed edges.
+        // Unpack all shortcuts and lower-loop turns iteratively on the heap
+        // work stack (immune to stack overflow on tall elimination trees).
         let mut des = Vec::with_capacity(64);
         des.push(start_de);
-        let unpack_ok = (|| -> Result<(), ()> {
-            for step in &self.fwd_chain {
-                unpack_turn_loop(tt, g, m, order, step.u, step.turn_in_u, step.out_port, &mut des)?;
-                unpack_shortcut(tt, g, m, order, step.u, step.v, step.out_port, step.in_port, step.w, true, &mut des)?;
-            }
-            unpack_turn_loop(tt, g, m, order, meet_rank, meet_in, meet_out, &mut des)?;
-            for step in &self.bwd_chain {
-                unpack_shortcut(tt, g, m, order, step.u, step.v, step.out_port, step.in_port, step.w, false, &mut des)?;
-                unpack_turn_loop(tt, g, m, order, step.v, step.in_port, step.turn_out_v, &mut des)?;
-            }
-            des.push(end_de);
-            Ok(())
-        })();
-
-        if unpack_ok.is_err() {
-            return QueryResult::Fallback(Outcome::UnpackFallback);
+        self.unpack.stack.clear();
+        for step in &self.fwd_chain {
+            self.unpack.stack.push(UnpackTask::TurnLoop {
+                z: step.u,
+                p: step.turn_in_u,
+                q: step.out_port,
+            });
+            self.unpack.stack.push(UnpackTask::Shortcut {
+                u: step.u,
+                v: step.v,
+                a: step.out_port,
+                b: step.in_port,
+                expected_w: step.w,
+                upward: true,
+            });
         }
+        self.unpack.stack.push(UnpackTask::TurnLoop {
+            z: meet_rank,
+            p: meet_in,
+            q: meet_out,
+        });
+        for step in &self.bwd_chain {
+            self.unpack.stack.push(UnpackTask::Shortcut {
+                u: step.u,
+                v: step.v,
+                a: step.out_port,
+                b: step.in_port,
+                expected_w: step.w,
+                upward: false,
+            });
+            self.unpack.stack.push(UnpackTask::TurnLoop {
+                z: step.v,
+                p: step.in_port,
+                q: step.turn_out_v,
+            });
+        }
+        self.unpack.stack.reverse();
+
+        let unpack_ok = run_unpack(tt, g, m, order, &mut self.unpack, &mut des);
+        if unpack_ok.is_err() {
+            return QueryResult::Fallback {
+                reason: Outcome::UnpackFallback,
+                settled,
+            };
+        }
+        des.push(end_de);
 
         // Exact via-ban automaton verification in O(des.len()).
         if m.has_via_bans() && !passes_via_bans(g, m.is_car(), &des) {
-            return QueryResult::Fallback(Outcome::ViaBanFallback);
+            return QueryResult::Fallback {
+                reason: Outcome::ViaBanFallback,
+                settled,
+            };
         }
 
         // Compute exact f32 route cost along `des` and verify structural & cost consistency.
         let Some(exact_weight) = verify_and_score(g, m, src, dst, &des, best) else {
-            return QueryResult::Fallback(Outcome::UnpackFallback);
+            return QueryResult::Fallback {
+                reason: Outcome::UnpackFallback,
+                settled,
+            };
         };
 
         QueryResult::Found(Found {
@@ -820,7 +1019,7 @@ pub fn passes_via_bans(g: &Graph, is_car: bool, des: &[u32]) -> bool {
 }
 
 /// Recomputes exact `f32` route cost matching `Search::route` and verifies every
-/// edge, junction continuity, turn cost, and agreement with the CCH cost `cch_cost`.
+/// edge, junction continuity, turn cost, and `f64` agreement with `cch_cost`.
 fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<f32> {
     if des.len() < 2 || des[0] >> 1 != src.edge || *des.last()? >> 1 != dst.edge {
         return None;
@@ -830,7 +1029,9 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
         return None;
     }
     let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
-    let mut acc = portion(w0, s0);
+    let p0 = portion(w0, s0);
+    let mut acc = p0;
+    let mut acc_f64 = f64::from(p0);
     let last_idx = des.len() - 1;
     for i in 0..last_idx {
         let prev = des[i];
@@ -845,16 +1046,19 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
         }
         if i + 1 == last_idx {
             let sk = if next & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
-            acc = acc + t + portion(w, sk);
+            let pk = portion(w, sk);
+            acc = acc + t + pk;
+            acc_f64 += f64::from(t) + f64::from(pk);
         } else {
             acc = acc + t + w;
+            acc_f64 += f64::from(t) + f64::from(w);
         }
     }
-    if !acc.is_finite() {
+    if !acc.is_finite() || !acc_f64.is_finite() {
         return None;
     }
-    let tol = (cch_cost.abs() * 1e-3).max(1e-2);
-    if (acc - cch_cost).abs() > tol {
+    let tol = (f64::from(cch_cost.abs()) * 1e-4).max(1e-3);
+    if (acc_f64 - f64::from(cch_cost)).abs() > tol {
         return None;
     }
     Some(acc)
@@ -875,13 +1079,31 @@ fn closed_turn_entry(tt: &TurnTable, g: &Graph, m: &Metric, z: u32, node_z: u32,
     best
 }
 
-/// Recursively unpacks shortcut `W_{u -> v}[a, b]` (with known stored cost
-/// `expected_w`) into original directed edges.
-/// Scans common lower neighbors in descending rank order, pre-filtering by
-/// `w1 + w2` before evaluating junction turn costs and stopping immediately
-/// upon finding a witness achieving `expected_w`.
+/// Runs the iterative heap-backed unpacker until `sc.stack` drains.
+fn run_unpack(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], sc: &mut UnpackScratch, out: &mut Vec<u32>) -> Result<(), ()> {
+    while let Some(task) = sc.stack.pop() {
+        match task {
+            UnpackTask::EmitEdge(de) => out.push(de),
+            UnpackTask::Shortcut {
+                u,
+                v,
+                a,
+                b,
+                expected_w,
+                upward,
+            } => step_unpack_shortcut(tt, g, m, order, u, v, a, b, expected_w, upward, sc, out)?,
+            UnpackTask::TurnLoop { z, p, q } => step_unpack_turn_loop(tt, g, m, order, z, p, q, sc)?,
+        }
+    }
+    Ok(())
+}
+
+/// One non-recursive step unpacking shortcut `W_{u -> v}[a, b]` (with stored
+/// cost `expected_w`) into either a direct edge or lower-triangle subtasks.
+/// Enforces `best_cost <= bound_w` so missing witnesses never silently select
+/// a suboptimal path.
 #[allow(clippy::too_many_arguments)]
-fn unpack_shortcut(
+fn step_unpack_shortcut(
     tt: &TurnTable,
     g: &Graph,
     m: &Metric,
@@ -892,12 +1114,13 @@ fn unpack_shortcut(
     b: u16,
     expected_w: f32,
     upward: bool,
+    sc: &mut UnpackScratch,
     out: &mut Vec<u32>,
 ) -> Result<(), ()> {
     let lo = if upward { u } else { v };
     let hi = if upward { v } else { u };
-    let target_thresh = f64::from(expected_w) * (1.0 + 1e-6) + 1e-6;
-    let bound_w = f64::from(expected_w) * (1.0 + 1e-4) + 1e-4;
+    let target_thresh = f64::from(expected_w) + 2.0 * f64::from(expected_w.abs() * f32::EPSILON).max(1e-7);
+    let bound_w = f64::from(expected_w) * (1.0 + 1e-5) + 1e-5;
 
     let u_node = order[u as usize];
     let v_node = order[v as usize];
@@ -916,11 +1139,14 @@ fn unpack_shortcut(
     if first_de == last_de {
         let w = public_weight(g, m, first_de);
         if w.is_finite() {
-            best_cost = f64::from(w);
-            choice = Choice::Direct(first_de);
-            if best_cost <= target_thresh {
-                out.push(first_de);
-                return Ok(());
+            let wf = f64::from(w);
+            if wf <= bound_w {
+                best_cost = wf;
+                choice = Choice::Direct(first_de);
+                if best_cost <= target_thresh {
+                    out.push(first_de);
+                    return Ok(());
+                }
             }
         }
     }
@@ -931,13 +1157,12 @@ fn unpack_shortcut(
     let down = &*tt.down;
     let d_lo = down.first[lo as usize] as usize;
     let d_hi = down.first[lo as usize + 1] as usize;
-    let mut left_buf = [(0u16, 0.0f32); 16];
-    let mut right_buf = [(0u16, 0.0f32); 16];
-    let mut left_overflow = Vec::new();
-    let mut right_overflow = Vec::new();
 
     'scan: for di in (d_lo..d_hi).rev() {
         let z = down.head[di];
+        if z >= lo {
+            continue;
+        }
         let z_lo = down.arc[di];
         if upward {
             if tt.down_arc_len[z_lo as usize] == 0 {
@@ -961,50 +1186,30 @@ fn unpack_shortcut(
         }
 
         let (z_u_arc, z_v_arc) = if upward { (z_lo, z_hi) } else { (z_hi, z_lo) };
-        let mut nl = 0usize;
-        left_overflow.clear();
+        sc.left.clear();
         for e in tt.arc_entries(z, z_u_arc, false) {
             if e.a == a && f64::from(e.w) <= bound_w {
-                if nl < 16 {
-                    left_buf[nl] = (e.b, e.w);
-                } else {
-                    if nl == 16 {
-                        left_overflow.extend_from_slice(&left_buf);
-                    }
-                    left_overflow.push((e.b, e.w));
-                }
-                nl += 1;
+                sc.left.push((e.b, e.w));
             }
         }
-        if nl == 0 {
+        if sc.left.is_empty() {
             continue;
         }
-        let mut nr = 0usize;
-        right_overflow.clear();
+        sc.right.clear();
         for e in tt.arc_entries(z, z_v_arc, true) {
             if e.b == b && f64::from(e.w) <= bound_w {
-                if nr < 16 {
-                    right_buf[nr] = (e.a, e.w);
-                } else {
-                    if nr == 16 {
-                        right_overflow.extend_from_slice(&right_buf);
-                    }
-                    right_overflow.push((e.a, e.w));
-                }
-                nr += 1;
+                sc.right.push((e.a, e.w));
             }
         }
-        if nr == 0 {
+        if sc.right.is_empty() {
             continue;
         }
 
-        let left_slice = if nl <= 16 { &left_buf[..nl] } else { &left_overflow[..] };
-        let right_slice = if nr <= 16 { &right_buf[..nr] } else { &right_overflow[..] };
         let node_z = order[z as usize];
-        for &(p_z, w1) in left_slice {
-            for &(q_z, w2) in right_slice {
+        for &(p_z, w1) in &sc.left {
+            for &(q_z, w2) in &sc.right {
                 let sum_w = f64::from(w1) + f64::from(w2);
-                // Turns are nonnegative, so any witness must satisfy `w1 + w2 <= expected_w`.
+                // Turns are nonnegative, so any witness must satisfy `w1 + w2 <= bound_w`.
                 if sum_w > bound_w || sum_w >= best_cost {
                     continue;
                 }
@@ -1013,7 +1218,7 @@ fn unpack_shortcut(
                     continue;
                 }
                 let cand = sum_w + f64::from(t);
-                if cand < best_cost {
+                if cand < best_cost && cand <= bound_w {
                     best_cost = cand;
                     choice = Choice::Split { z, p_z, q_z, w1, w2 };
                     if best_cost <= target_thresh {
@@ -1024,25 +1229,45 @@ fn unpack_shortcut(
         }
     }
 
+    if !best_cost.is_finite() || best_cost > bound_w {
+        return Err(());
+    }
+
     match choice {
         Choice::Direct(de) => {
             out.push(de);
             Ok(())
         }
         Choice::Split { z, p_z, q_z, w1, w2 } => {
-            unpack_shortcut(tt, g, m, order, u, z, a, p_z, w1, false, out)?;
-            unpack_turn_loop(tt, g, m, order, z, p_z, q_z, out)?;
-            unpack_shortcut(tt, g, m, order, z, v, q_z, b, w2, true, out)?;
+            // Push in reverse execution order: (u -> z), loop(z), (z -> v).
+            sc.stack.push(UnpackTask::Shortcut {
+                u: z,
+                v,
+                a: q_z,
+                b,
+                expected_w: w2,
+                upward: true,
+            });
+            sc.stack.push(UnpackTask::TurnLoop { z, p: p_z, q: q_z });
+            sc.stack.push(UnpackTask::Shortcut {
+                u,
+                v: z,
+                a,
+                b: p_z,
+                expected_w: w1,
+                upward: false,
+            });
             Ok(())
         }
         Choice::None => Err(()),
     }
 }
 
-/// Unpacks any lower-loop excursion(s) inside `T^*_z[p, q]` when a loop through
-/// lower-ranked junctions or a self-loop stretch strictly beats the direct turn.
+/// One non-recursive step unpacking lower-loop excursion(s) inside `T^*_z[p, q]`
+/// when a loop through lower-ranked junctions or a self-loop stretch strictly
+/// beats the direct turn. Enforces `dist[goal] <= target_w * (1 + 1e-5) + 1e-5`.
 #[allow(clippy::too_many_arguments)]
-fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32, p: u16, q: u16, out: &mut Vec<u32>) -> Result<(), ()> {
+fn step_unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32, p: u16, q: u16, sc: &mut UnpackScratch) -> Result<(), ()> {
     if !tt.has_loop(z) {
         return Ok(());
     }
@@ -1053,33 +1278,29 @@ fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32
     let arcs = g.out_arcs(node_z);
     let d = arcs.len();
     let raw_direct = m.turn(arcs[p as usize] ^ 1, arcs[q as usize]);
-    if raw_direct.is_finite() && f64::from(raw_direct) <= f64::from(target_w) * (1.0 + 1e-6) + 1e-6 {
+    if raw_direct.is_finite() && f64::from(raw_direct) <= f64::from(target_w) {
         return Ok(());
     }
 
-    let mut t_raw = vec![f64::INFINITY; d * d];
-    let mut turns = Vec::new();
+    sc.loop_t_raw.clear();
+    sc.loop_t_raw.resize(d * d, f64::INFINITY);
     for (pi, &arc_p) in arcs.iter().enumerate() {
         let in_de = arc_p ^ 1;
         if !public_weight(g, m, in_de).is_finite() {
             continue;
         }
-        m.turns_from_allowed(in_de, &mut turns, |_, out_de| public_weight(g, m, out_de).is_finite());
-        for (qi, &t) in turns.iter().enumerate() {
+        m.turns_from_allowed(in_de, &mut sc.loop_turns, |_, out_de| public_weight(g, m, out_de).is_finite());
+        for (qi, &t) in sc.loop_turns.iter().enumerate() {
             if t.is_finite() {
-                t_raw[pi * d + qi] = f64::from(t);
+                sc.loop_t_raw[pi * d + qi] = f64::from(t);
             }
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum LoopWitness {
-        None,
-        SelfLoop(u32),
-        Excursion { w: u32, p_w: u16, q_w: u16, w1: f32, w2: f32 },
-    }
-    let mut l_cost = vec![f64::INFINITY; d * d];
-    let mut l_wit = vec![LoopWitness::None; d * d];
+    sc.loop_cost.clear();
+    sc.loop_cost.resize(d * d, f64::INFINITY);
+    sc.loop_wit.clear();
+    sc.loop_wit.resize(d * d, LoopWitness::None);
 
     for (qi, &de) in arcs.iter().enumerate() {
         if g.head(de) == node_z {
@@ -1088,9 +1309,9 @@ fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32
                 && let Some(pi) = arcs.iter().position(|&other| other == de ^ 1)
             {
                 let idx = qi * d + pi;
-                if f64::from(w) < l_cost[idx] {
-                    l_cost[idx] = f64::from(w);
-                    l_wit[idx] = LoopWitness::SelfLoop(de);
+                if f64::from(w) < sc.loop_cost[idx] {
+                    sc.loop_cost[idx] = f64::from(w);
+                    sc.loop_wit[idx] = LoopWitness::SelfLoop(de);
                 }
             }
         }
@@ -1098,23 +1319,25 @@ fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32
 
     let down = &*tt.down;
     for (w, wz_arc) in down.into(z) {
-        if tt.down_arc_len[wz_arc as usize] == 0 || tt.up_arc_len[wz_arc as usize] == 0 {
+        if w >= z || tt.down_arc_len[wz_arc as usize] == 0 || tt.up_arc_len[wz_arc as usize] == 0 {
             continue;
         }
         let node_w = order[w as usize];
-        let down_entries: Vec<_> = tt.arc_entries(w, wz_arc, false).collect();
-        let up_entries: Vec<_> = tt.arc_entries(w, wz_arc, true).collect();
-        for &e1 in &down_entries {
-            for &e2 in &up_entries {
+        sc.loop_down_entries.clear();
+        sc.loop_down_entries.extend(tt.arc_entries(w, wz_arc, false));
+        sc.loop_up_entries.clear();
+        sc.loop_up_entries.extend(tt.arc_entries(w, wz_arc, true));
+        for &e1 in &sc.loop_down_entries {
+            for &e2 in &sc.loop_up_entries {
                 let t = closed_turn_entry(tt, g, m, w, node_w, e1.b, e2.a);
                 if !t.is_finite() {
                     continue;
                 }
                 let cand = f64::from(e1.w) + f64::from(t) + f64::from(e2.w);
                 let idx = e1.a as usize * d + e2.b as usize;
-                if cand < l_cost[idx] {
-                    l_cost[idx] = cand;
-                    l_wit[idx] = LoopWitness::Excursion {
+                if cand < sc.loop_cost[idx] {
+                    sc.loop_cost[idx] = cand;
+                    sc.loop_wit[idx] = LoopWitness::Excursion {
                         w,
                         p_w: e1.b,
                         q_w: e2.a,
@@ -1127,84 +1350,157 @@ fn unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z: u32
     }
 
     let nv = 2 * d;
-    let mut dist = vec![(f64::INFINITY, u32::MAX); nv];
-    let mut prev = vec![usize::MAX; nv];
-    let mut visited = vec![false; nv];
-    dist[p as usize] = (0.0, 0);
+    sc.loop_dist.clear();
+    sc.loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
+    sc.loop_prev.clear();
+    sc.loop_prev.resize(nv, usize::MAX);
+    sc.loop_visited.clear();
+    sc.loop_visited.resize(nv, false);
+    sc.loop_dist[p as usize] = (0.0, 0);
     let goal = d + q as usize;
 
     for _ in 0..nv {
         let mut best_u = usize::MAX;
         let mut best_d = (f64::INFINITY, u32::MAX);
         for u in 0..nv {
-            if !visited[u] && (dist[u].0 < best_d.0 || (dist[u].0 == best_d.0 && dist[u].1 < best_d.1)) {
-                best_d = dist[u];
+            if !sc.loop_visited[u] && (sc.loop_dist[u].0 < best_d.0 || (sc.loop_dist[u].0 == best_d.0 && sc.loop_dist[u].1 < best_d.1)) {
+                best_d = sc.loop_dist[u];
                 best_u = u;
             }
         }
         if best_u == usize::MAX || !best_d.0.is_finite() || best_u == goal {
             break;
         }
-        visited[best_u] = true;
+        sc.loop_visited[best_u] = true;
         if best_u < d {
-            let row = &t_raw[best_u * d..(best_u + 1) * d];
+            let row = &sc.loop_t_raw[best_u * d..(best_u + 1) * d];
             for (qi, &t) in row.iter().enumerate() {
                 if !t.is_finite() {
                     continue;
                 }
                 let cand = (best_d.0 + t, best_d.1 + 1);
                 let dst_v = d + qi;
-                if cand.0 < dist[dst_v].0 || (cand.0 == dist[dst_v].0 && cand.1 < dist[dst_v].1) {
-                    dist[dst_v] = cand;
-                    prev[dst_v] = best_u;
+                if cand.0 < sc.loop_dist[dst_v].0 || (cand.0 == sc.loop_dist[dst_v].0 && cand.1 < sc.loop_dist[dst_v].1) {
+                    sc.loop_dist[dst_v] = cand;
+                    sc.loop_prev[dst_v] = best_u;
                 }
             }
         } else {
             let qi = best_u - d;
-            let row = &l_cost[qi * d..(qi + 1) * d];
+            let row = &sc.loop_cost[qi * d..(qi + 1) * d];
             for (pi, &l) in row.iter().enumerate() {
                 if !l.is_finite() {
                     continue;
                 }
                 let cand = (best_d.0 + l, best_d.1 + 1);
-                if cand.0 < dist[pi].0 || (cand.0 == dist[pi].0 && cand.1 < dist[pi].1) {
-                    dist[pi] = cand;
-                    prev[pi] = best_u;
+                if cand.0 < sc.loop_dist[pi].0 || (cand.0 == sc.loop_dist[pi].0 && cand.1 < sc.loop_dist[pi].1) {
+                    sc.loop_dist[pi] = cand;
+                    sc.loop_prev[pi] = best_u;
                 }
             }
         }
     }
 
-    if !dist[goal].0.is_finite() {
+    let bound_w = f64::from(target_w) * (1.0 + 1e-5) + 1e-5;
+    if !sc.loop_dist[goal].0.is_finite() || sc.loop_dist[goal].0 > bound_w {
         return Err(());
     }
 
-    let mut path = Vec::new();
+    sc.loop_path.clear();
     let mut cur = goal;
     while cur != p as usize {
-        path.push(cur);
-        cur = prev[cur];
-        if cur == usize::MAX || path.len() > nv {
+        sc.loop_path.push(cur);
+        cur = sc.loop_prev[cur];
+        if cur == usize::MAX || sc.loop_path.len() > nv {
             return Err(());
         }
     }
-    path.push(p as usize);
-    path.reverse();
+    sc.loop_path.push(p as usize);
+    sc.loop_path.reverse();
 
-    for win in path.windows(2) {
+    for win in sc.loop_path.windows(2).rev() {
         if win[0] >= d && win[1] < d {
             let qi = (win[0] - d) as u16;
             let pi = win[1] as u16;
-            match l_wit[qi as usize * d + pi as usize] {
-                LoopWitness::SelfLoop(de) => out.push(de),
+            match sc.loop_wit[qi as usize * d + pi as usize] {
+                LoopWitness::SelfLoop(de) => sc.stack.push(UnpackTask::EmitEdge(de)),
                 LoopWitness::Excursion { w, p_w, q_w, w1, w2 } => {
-                    unpack_shortcut(tt, g, m, order, z, w, qi, p_w, w1, false, out)?;
-                    unpack_turn_loop(tt, g, m, order, w, p_w, q_w, out)?;
-                    unpack_shortcut(tt, g, m, order, w, z, q_w, pi, w2, true, out)?;
+                    // Push in reverse execution order: (z -> w), loop(w), (w -> z).
+                    sc.stack.push(UnpackTask::Shortcut {
+                        u: w,
+                        v: z,
+                        a: q_w,
+                        b: pi,
+                        expected_w: w2,
+                        upward: true,
+                    });
+                    sc.stack.push(UnpackTask::TurnLoop { z: w, p: p_w, q: q_w });
+                    sc.stack.push(UnpackTask::Shortcut {
+                        u: z,
+                        v: w,
+                        a: qi,
+                        b: p_w,
+                        expected_w: w1,
+                        upward: false,
+                    });
                 }
                 LoopWitness::None => return Err(()),
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_map_reuse_growth_clear_and_trim() {
+        let mut map = RankMap::default();
+        assert_eq!(map.bytes(), 0);
+        assert_eq!(map.get(42), NONE);
+
+        // First insert allocates compact 4096-slot table (32 KiB).
+        map.insert(7, 100);
+        assert_eq!(map.entries.len(), RANK_MAP_INITIAL_CAP);
+        assert_eq!(map.get(7), 100);
+        assert_eq!(map.get(8), NONE);
+
+        // Update existing key without duplicating touched entries.
+        map.insert(7, 200);
+        assert_eq!(map.get(7), 200);
+        assert_eq!(map.touched.len(), 1);
+
+        // Clear and verify reuse without reallocation.
+        let ptr_before = map.entries.as_ptr();
+        map.clear();
+        assert_eq!(map.get(7), NONE);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
+
+        // Grow past 50% load factor (> 2048 entries) with scattered ranks.
+        let count = 5000u32;
+        for i in 0..count {
+            let rank = i.wrapping_mul(7919) + 3;
+            map.insert(rank, i);
+        }
+        assert!(map.entries.len() > RANK_MAP_INITIAL_CAP);
+        for i in 0..count {
+            let rank = i.wrapping_mul(7919) + 3;
+            assert_eq!(map.get(rank), i);
+        }
+        assert_eq!(map.get(0), NONE);
+
+        // Clear removes every inserted key (zero probe leaks).
+        map.clear();
+        for i in 0..count {
+            let rank = i.wrapping_mul(7919) + 3;
+            assert_eq!(map.get(rank), NONE);
+        }
+
+        // Trim shrinks oversized table back to RANK_MAP_INITIAL_CAP.
+        map.trim();
+        assert_eq!(map.entries.len(), RANK_MAP_INITIAL_CAP);
+        assert!(map.bytes() <= 64 * 1024);
+    }
 }

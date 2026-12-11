@@ -56,7 +56,8 @@ pub struct Pool {
     pub profiles: Vec<Pooled>,
     /// Turn-table CCH profiles loaded from `<hier>.<hash>.tt` sidecars.
     pub turn_tables: Vec<PooledTurnTable>,
-    /// Shared inverse rank table (`order[rank] -> junction`), populated lazily.
+    /// Shared inverse rank table (`order[rank] -> junction`), populated eagerly
+    /// on load when turn-table sidecars are present.
     #[doc(hidden)]
     pub order: Arc<OnceLock<Vec<u32>>>,
     /// The downward lists, as mapped: what a customization on the server
@@ -140,6 +141,13 @@ impl Pool {
                 Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
             }
         }
+        if pool.turn_tables.is_empty() {
+            // Release any temporary inverse rank table built while validating a refused `.tt` file.
+            pool.order = Arc::new(OnceLock::new());
+        } else {
+            // Eagerly initialized during `io::load`; guarantee populated before returning.
+            let _ = pool.turn_tables[0].table.order();
+        }
         Ok(pool)
     }
 
@@ -156,9 +164,16 @@ impl Pool {
         let params: Params = serde_json::from_value(key["params"].clone()).context("turn-table key has no parameters")?;
         let opened = key["opened"].as_bool().context("turn-table key has no opened flag")?;
         anyhow::ensure!(!opened, "turn-table sidecar must be customized with private streets closed");
+        anyhow::ensure!(!params.sides, "turn-table sidecar cannot be built for sided walks");
         anyhow::ensure!(params.nonnegative_turns(), "turn-table sidecar has negative turn prices");
+        anyhow::ensure!(
+            !(params.is_car() && (!params.car_turn_per_km.is_finite() || params.car_turn_per_km > 0.0)),
+            "turn-table sidecar cannot be built for leg-length-dependent car turn penalties"
+        );
         let car_knobs: Option<crate::car::Knobs> = if params.is_car() {
-            Some(serde_json::from_value(key["car_knobs"].clone()).context("car turn-table key missing car_knobs")?)
+            let k: crate::car::Knobs = serde_json::from_value(key["car_knobs"].clone()).context("car turn-table key missing car_knobs")?;
+            anyhow::ensure!(k.nonnegative(), "car turn-table sidecar has negative or non-finite car_knobs");
+            Some(k)
         } else {
             None
         };
@@ -260,7 +275,10 @@ impl Pool {
     /// `potential_for` over these profiles: the pool's, and the server's
     /// cached ones beside them.
     pub fn potential_among(g: &Graph, p: &Params, profiles: &[&Pooled]) -> Option<Estimate> {
-        if !p.nonnegative_turns() || (p.sides && (p.absent_side_factor.is_nan() || p.absent_side_factor < 1.0)) {
+        if !p.nonnegative_turns()
+            || (p.is_car() && !crate::car::knobs().nonnegative())
+            || (p.sides && (p.absent_side_factor.is_nan() || p.absent_side_factor < 1.0))
+        {
             return None;
         }
         let profile = Profile::of(g, "", p);
@@ -364,5 +382,23 @@ impl Pool {
     /// `deploy/landmarks.py` checks against the region's pool.
     pub fn all_names(&self) -> Vec<&str> {
         self.profiles.iter().map(|x| x.name.as_str()).collect()
+    }
+
+    /// Heap bytes held by the shared inverse rank table (`order[rank] -> junction`),
+    /// populated eagerly when turn-table sidecars are loaded.
+    pub fn order_bytes(&self) -> usize {
+        self.order.get().map_or(0, |o| o.capacity() * std::mem::size_of::<u32>())
+    }
+
+    /// Total mapped and heap bytes held by this pool: topology, downward lists,
+    /// shared inverse rank table, profile weights, and turn-table sidecars.
+    pub fn bytes(&self) -> usize {
+        let h = &*self.topology;
+        let d = &*self.down;
+        let topo = 4 * (h.rank.len() + h.up_first.len() + h.up_head.len() + h.parent.len());
+        let down = 4 * (d.first.len() + d.head.len() + d.arc.len());
+        let weights: usize = self.profiles.iter().map(|p| p.potentials.up.bytes() + p.potentials.down.bytes()).sum();
+        let tables: usize = self.turn_tables.iter().map(|t| t.table.bytes()).sum();
+        topo + down + self.order_bytes() + weights + tables
     }
 }

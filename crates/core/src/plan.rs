@@ -148,16 +148,18 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
         return Some((route, None));
     };
     // When both `m` and Direct can be answered directly by Turn-Table CCH
-    // (~1-2 ms), skip the Dijkstra distance lower-bound proof (~15-20 ms on
-    // cross-state legs). Only ask `metric_for(direct)` ahead of the proof when
-    // `m` itself carries an eligible turn table, so maps without turn tables
-    // never construct a Direct metric when the proof rules out the cap.
+    // (~1-2 ms), skip the unguided Dijkstra distance lower-bound proof (~15-20 ms
+    // on cross-state legs) provided Direct either has no via-bans (cannot fall
+    // back to A*) or carries a valid hierarchy potential (so a rare ViaBanFallback
+    // runs potential-guided Direct A*, never unguided straight-line A*).
     let mut dm = if turn_table_eligible(m, single_leg, search.disable_turn_tables) {
         Some(metric_for(direct.clone()))
     } else {
         None
     };
-    let direct_fast = dm.as_deref().is_some_and(|dm| turn_table_eligible(dm, single_leg, search.disable_turn_tables));
+    let direct_fast = dm.as_deref().is_some_and(|dm| {
+        turn_table_eligible(dm, single_leg, search.disable_turn_tables) && (!dm.has_via_bans() || (dm.potential.is_some() && dm.bounded_by_potential()))
+    });
     // Only the new absolute cap's extra checks need this proof. A large
     // detour already needing Direct under the old ratio takes its original
     // path (including LA's coast retry), with no added work.
@@ -252,14 +254,17 @@ fn turn_table_eligible(m: &Metric, single_leg: bool, disable_turn_tables: bool) 
         && m.turn_table.is_some()
         && !m.has_overlay()
         && !m.sided()
-        && m.p.nonnegative_turns()
+        && m.nonnegative_turns()
+        && !(m.is_car() && (!m.p.car_turn_per_km.is_finite() || m.p.car_turn_per_km > 0.0))
         && m.rider_view().is_none_or(|v| !m.p.alleycat && !v.is_everywhere() && v.areas().is_empty())
 }
 
-/// Whether `m`'s searches are guided by its hierarchy potential or turn-table
-/// CCH, and so exact on a leg of any length.
+/// Whether `m`'s searches are guaranteed exact on a leg of any length (so
+/// detour-cap ladder bisection preserves monotonicity): either Turn-Table CCH
+/// cannot fall back to unguided weighted A* (`!m.has_via_bans()`), or `m` has
+/// an admissible hierarchy potential.
 fn guided(m: &Metric, single_leg: bool, disable_turn_tables: bool) -> bool {
-    turn_table_eligible(m, single_leg, disable_turn_tables) || (m.potential.is_some() && m.bounded_by_potential())
+    (turn_table_eligible(m, single_leg, disable_turn_tables) && !m.has_via_bans()) || (m.potential.is_some() && m.bounded_by_potential())
 }
 
 pub struct Planner<'a> {
@@ -427,5 +432,98 @@ impl<'a> Planner<'a> {
         } else {
             "There's no way through between those points."
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order, turn_table, weights};
+    use crate::kinds::N_VIA_BAN;
+    use crate::test_support::Network;
+    use crate::via_bans;
+    use std::sync::{Arc, OnceLock};
+
+    #[test]
+    fn guided_requires_no_via_bans_or_potential_for_bisection() {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-899_970_000, 380_000_000],
+        ]);
+        net.edge(0, 1);
+        net.edge(1, 2);
+        net.edge(2, 3);
+        let g_plain = net.build();
+
+        let build_tt_and_pot = |g: &Graph, p: &Params| {
+            let j = Junctions::of(g);
+            let ord = junction_order(
+                &j,
+                &OrderParams {
+                    leaf: 2,
+                    ..OrderParams::default()
+                },
+            );
+            let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+            let down = Arc::new(h.down());
+            let tp = turn_table::Profile::of(g, "safer", p).unwrap();
+            let tc = turn_table::customize(g, &h, &down, &tp);
+            let tt = Arc::new(crate::hierarchy::TurnTable::from_customized(
+                h.clone(),
+                down.clone(),
+                Arc::new(OnceLock::new()),
+                tc,
+            ));
+            let wp = weights::Profile::of(g, "safer", p);
+            let wc = weights::customize(g, &h, &down, &wp);
+            let pot = crate::hierarchy::Estimate::exact(Arc::new(crate::hierarchy::Potentials {
+                topology: h,
+                up: crate::hierarchy::weights::ArcWeights::U16(crate::sections::MappedSlice::from_vec(wc.up)),
+                down: crate::hierarchy::weights::ArcWeights::U16(crate::sections::MappedSlice::from_vec(wc.down)),
+            }));
+            (tt, pot)
+        };
+
+        let p = Params::builtin("safer", None).unwrap();
+        let (tt_plain, _) = build_tt_and_pot(&g_plain, &p);
+        let m_plain_tt = Metric::lazy(&g_plain, p.clone()).with_turn_table(Some(tt_plain));
+        assert!(!m_plain_tt.has_via_bans());
+        assert!(guided(&m_plain_tt, true, false), "tt without via-bans is exact");
+        assert!(!guided(&m_plain_tt, false, false), "multi-leg is not tt-guided");
+        assert!(!guided(&m_plain_tt, true, true), "disabled tt is not tt-guided");
+
+        // Now add a via-ban to the graph: without a hierarchy potential, a
+        // ViaBanFallback on a long leg would run weighted A*, so `guided` MUST be false.
+        let mut g_via = g_plain;
+        let expanded = via_bans::expand(
+            &[vec![0, 2, 4]],
+            g_via.n_edges() * 2,
+            |de| g_via.head(de),
+            |de| g_via.out_arcs(g_via.head(de)).to_vec(),
+        );
+        let mut flags = g_via.node_flags.to_vec();
+        for &v in &expanded.junctions {
+            flags[v as usize] |= u32::from(N_VIA_BAN);
+        }
+        g_via.node_flags = Box::leak(flags.into_boxed_slice());
+        g_via.via_states = Box::leak(expanded.states.into_boxed_slice());
+        g_via.via_turns = Box::leak(expanded.turns.into_boxed_slice());
+        g_via.via_back = Box::leak(expanded.back.into_boxed_slice());
+        g_via.via_clones = Box::leak(expanded.clones.into_boxed_slice());
+
+        let (tt_via, pot_via) = build_tt_and_pot(&g_via, &p);
+        let m_via_tt_only = Metric::lazy(&g_via, p.clone()).with_turn_table(Some(tt_via.clone()));
+        assert!(m_via_tt_only.has_via_bans());
+        assert!(
+            !guided(&m_via_tt_only, true, false),
+            "tt-only metric with via-bans must not allow bisection without potential"
+        );
+        let m_via_both = Metric::lazy(&g_via, p).with_potential(Some(pot_via)).with_turn_table(Some(tt_via));
+        assert!(
+            guided(&m_via_both, true, false),
+            "tt metric backed by admissible potential keeps bisection enabled"
+        );
     }
 }

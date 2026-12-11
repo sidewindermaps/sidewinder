@@ -480,5 +480,56 @@ mod tests {
         let p = Params::builtin("car", None).unwrap();
         assert!(car.maps[0].drives_far(&p));
         assert!(!bike.maps[0].drives_far(&p) && !bare.maps[0].drives_far(&p));
+
+        // A `.tt`-only pool (without SWWGHT04 weights) is refused by `Map::with_hierarchy`,
+        // and a pool carrying bike SWWGHT04 + car `.tt` still refuses `drives_far`
+        // so private-end or via-ban fallbacks never drop into unguided straight-line A*.
+        let j = sidewinder_core::hierarchy::Junctions::of(g);
+        let ord = sidewinder_core::hierarchy::junction_order(&j, &sidewinder_core::hierarchy::OrderParams { leaf: 2, ..Default::default() });
+        let h = sidewinder_core::hierarchy::junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let id = h.id();
+
+        let tt_only_dir = dir.0.join("tt-only");
+        std::fs::create_dir_all(&tt_only_dir).unwrap();
+        let tt_only_hier = tt_only_dir.join("test.swmap.hier");
+        h.write(&tt_only_hier, &json!({ "graph": sidewinder_core::hierarchy::stamp_of(g) })).unwrap();
+        let tp_car = sidewinder_core::hierarchy::turn_table::Profile::of(g, "car", &p).unwrap();
+        let tc_car = sidewinder_core::hierarchy::turn_table::customize(g, &h, &down, &tp_car);
+        sidewinder_core::hierarchy::turn_table::write(
+            &sidewinder_core::hierarchy::turn_table::path_for(&tt_only_hier, &tp_car),
+            g,
+            &id,
+            &tp_car,
+            &tc_car,
+            &json!({}),
+        )
+        .unwrap();
+        let tt_only_pool = Arc::new(sidewinder_core::hierarchy::Pool::load(&tt_only_hier, g).unwrap());
+        assert!(tt_only_pool.profiles.is_empty() && !tt_only_pool.turn_tables.is_empty());
+        let map_tt_only = Map::new(g).with_hierarchy(Some(tt_only_pool));
+        assert!(map_tt_only.hierarchy().is_none(), "tt-only pool must not attach as hierarchy");
+        assert!(!map_tt_only.drives_far(&p));
+
+        // Add bike SWWGHT04 weights beside car `.tt` (still no car SWWGHT04):
+        let p_bike = Params::builtin("direct", None).unwrap();
+        let wp_bike = sidewinder_core::hierarchy::weights::Profile::of(g, "direct", &p_bike);
+        let wc_bike = sidewinder_core::hierarchy::weights::customize(g, &h, &down, &wp_bike);
+        sidewinder_core::hierarchy::weights::write(
+            &sidewinder_core::hierarchy::weights::path_for(&tt_only_hier, &wp_bike),
+            g,
+            &id,
+            &wp_bike,
+            &wc_bike,
+            &json!({}),
+        )
+        .unwrap();
+        let mixed_pool = Arc::new(sidewinder_core::hierarchy::Pool::load(&tt_only_hier, g).unwrap());
+        assert!(!mixed_pool.profiles.is_empty() && !mixed_pool.turn_tables.is_empty());
+        let map_mixed = Map::new(g).with_hierarchy(Some(mixed_pool));
+        assert!(map_mixed.hierarchy().is_some());
+        assert!(map_mixed.turn_table_for(&p).is_some());
+        assert!(map_mixed.potential_for(&p).is_none());
+        assert!(!map_mixed.drives_far(&p), "drives_far must require car SWWGHT04 potential");
     }
 }

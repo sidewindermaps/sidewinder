@@ -96,7 +96,7 @@ impl Profile {
         if !p.nonnegative_turns() {
             return None;
         }
-        if p.is_car() && p.car_turn_per_km > 0.0 {
+        if p.is_car() && (!p.car_turn_per_km.is_finite() || p.car_turn_per_km > 0.0 || !crate::car::knobs().nonnegative()) {
             return None;
         }
         let params = Params {
@@ -339,7 +339,8 @@ impl TurnTable {
         })
     }
 
-    /// Total bytes in the turn-table sections (excluding shared topology/down).
+    /// Total bytes in the turn-table sections (excluding shared topology/down/order;
+    /// see [`Self::order_bytes`] and [`super::Pool::bytes`]).
     pub fn bytes(&self) -> usize {
         self.up_node_first.len() * 4
             + self.down_node_first.len() * 4
@@ -357,6 +358,11 @@ impl TurnTable {
             + self.loop_nodes.len() * 4
             + self.loop_first.len() * 4
             + self.loop_entries.len() * std::mem::size_of::<LoopEntry>()
+    }
+
+    /// Heap bytes held by the shared inverse rank table (`order[rank] -> junction`).
+    pub fn order_bytes(&self) -> usize {
+        self.order.get().map_or(0, |o| o.capacity() * std::mem::size_of::<u32>())
     }
 
     /// Underlying `Arc<Mmap>` if memory-mapped.

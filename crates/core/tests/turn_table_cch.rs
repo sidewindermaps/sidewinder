@@ -348,6 +348,13 @@ fn via_ban_triggers_exact_fallback() {
     let want = s_astar.route(&g, &m_base, &sa, &sb).expect("detour exists");
     let got = s_tt.route(&g, &m_tt, &sa, &sb).expect("detour via fallback");
     assert_eq!(s_tt.last_turn_table, Outcome::ViaBanFallback);
+    assert_eq!(got.settled, s_tt.settled, "Found.settled must match Search.settled on fallback");
+    assert!(
+        got.settled > want.settled,
+        "fallback telemetry must include TT-CCH settles ({} vs {})",
+        got.settled,
+        want.settled
+    );
     close(f64::from(got.weight), f64::from(want.weight), "via-ban detour cost");
     assert_eq!(got.des, want.des);
 
@@ -533,6 +540,8 @@ fn car_ends_only_and_shut_in_soundness() {
     let want_shut = s_astar.route(&g, &m_base, &sd, &sb).unwrap();
     let got_shut = s_tt.route(&g, &m_tt, &sd, &sb).unwrap();
     assert_eq!(s_tt.last_turn_table, Outcome::NoPublicRoute);
+    assert_eq!(got_shut.settled, s_tt.settled);
+    assert!(got_shut.settled > want_shut.settled, "NoPublicRoute fallback must include TT-CCH settles");
     close(f64::from(got_shut.weight), f64::from(want_shut.weight), "car shut-in fallback");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -665,4 +674,774 @@ fn p_turn_revisiting_junction_and_self_loop_unpack_exactly() {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Finding #1: every corrupt/malformed `.tt` structure must be rejected by
+/// `turn_table::load` with `Err(...)` and zero panics.
+#[test]
+fn corrupt_tt_files_rejected_without_panic() {
+    use sidewinder_core::hierarchy::turn_table::Customized;
+    use std::sync::OnceLock;
+
+    // Graph with >= 2 loop nodes (so loop_nodes sorting & loop_first monotonicity can be tested)
+    // and multiple arcs with entries.
+    let mut net = Network::new(&[
+        [-900_020_000, 380_000_000], // 0
+        [-900_010_000, 380_000_000], // 1: P-turn A
+        [-900_010_000, 380_010_000], // 2
+        [-900_000_000, 380_000_000], // 3
+        [-900_000_000, 379_990_000], // 4
+        [-900_010_000, 379_990_000], // 5
+        [-899_990_000, 380_000_000], // 6: P-turn B
+        [-899_990_000, 380_010_000], // 7
+        [-899_980_000, 380_000_000], // 8
+        [-899_980_000, 379_990_000], // 9
+        [-899_990_000, 379_990_000], // 10
+    ]);
+    net.edge(0, 1);
+    net.edge(1, 2);
+    net.edge(1, 3);
+    net.edge(3, 4);
+    net.edge(4, 5);
+    net.edge(5, 1);
+    net.edge(3, 6);
+    net.edge(6, 7);
+    net.edge(6, 8);
+    net.edge(8, 9);
+    net.edge(9, 10);
+    net.edge(10, 6);
+    let p2 = net.nodes[2];
+    let sl2 = net.edge(2, 2);
+    sl2.shape = vec![p2, [p2[0] + 400, p2[1]], [p2[0] + 400, p2[1] + 400], p2];
+    let p7 = net.nodes[7];
+    let sl7 = net.edge(7, 7);
+    sl7.shape = vec![p7, [p7[0] + 400, p7[1]], [p7[0] + 400, p7[1] + 400], p7];
+    let mut g = net.build();
+    let mut flags = g.node_flags.to_vec();
+    flags[1] |= u32::from(N_TURN_BAN);
+    flags[6] |= u32::from(N_TURN_BAN);
+    g.node_flags = keep(flags);
+    g.turn_bans = keep(vec![[0, 2]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 2,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+    let down = Arc::new(h.down());
+    let id = h.id();
+    let p = Params::builtin("direct", None).unwrap();
+    let tp = turn_table::Profile::of(&g, "direct", &p).unwrap();
+
+    let dir = scratch_dir("corrupt-tt");
+    let make_base = || turn_table::customize_with(&g, &h, &down, &tp, true, &|| false).unwrap();
+
+    let check_rejected = |label: &str, mutate: &dyn Fn(&mut Customized)| {
+        let mut c = make_base();
+        mutate(&mut c);
+        let path = dir.join(format!("{label}.tt"));
+        turn_table::write(&path, &g, &id, &tp, &c, &serde_json::json!({})).unwrap();
+        let res = turn_table::load(&path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()));
+        assert!(res.is_err(), "corruption case `{label}` must be rejected by io::load");
+    };
+
+    // Baseline valid file loads cleanly.
+    let base = make_base();
+    assert!(base.loop_nodes.len() >= 2, "test graph needs >= 2 loop nodes, got {}", base.loop_nodes.len());
+    assert!(base.up_weights.len() >= 2 && base.down_weights.len() >= 2);
+    let ok_path = dir.join("valid.tt");
+    turn_table::write(&ok_path, &g, &id, &tp, &base, &serde_json::json!({})).unwrap();
+    turn_table::load(&ok_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
+
+    // 1. Non-monotonic up_node_first / down_node_first.
+    check_rejected("nonmono_up_node_first", &|c| {
+        let idx = (1..c.up_node_first.len() - 1).find(|&i| c.up_node_first[i] > 0).unwrap();
+        c.up_node_first[idx] = c.up_node_first[idx + 1] + 1;
+    });
+    check_rejected("nonmono_down_node_first", &|c| {
+        let idx = (1..c.down_node_first.len() - 1).find(|&i| c.down_node_first[i] > 0).unwrap();
+        c.down_node_first[idx] = c.down_node_first[idx + 1] + 1;
+    });
+
+    // 2. LONG_ARC with empty long table (up & down).
+    check_rejected("up_long_arc_empty_table", &|c| {
+        c.up_arc_len[0] = u8::MAX;
+        c.up_long.clear();
+    });
+    check_rejected("down_long_arc_empty_table", &|c| {
+        c.down_arc_len[0] = u8::MAX;
+        c.down_long.clear();
+    });
+
+    // 3. Unsorted / missing / under-length / unused long table entries.
+    check_rejected("up_long_unsorted", &|c| {
+        let a0 = 0usize;
+        let a1 = 1usize;
+        c.up_arc_len[a0] = u8::MAX;
+        c.up_arc_len[a1] = u8::MAX;
+        c.up_long = vec![[a1 as u32, 255], [a0 as u32, 255]];
+    });
+    check_rejected("up_long_missing_second", &|c| {
+        c.up_arc_len[0] = u8::MAX;
+        c.up_arc_len[1] = u8::MAX;
+        c.up_long = vec![[0, 255]];
+    });
+    check_rejected("up_long_len_under_255", &|c| {
+        c.up_arc_len[0] = u8::MAX;
+        c.up_long = vec![[0, 254]];
+    });
+    check_rejected("up_long_unused_entry", &|c| {
+        c.up_long = vec![[0, 255]];
+    });
+
+    // 4. WIDE_PORT with empty wide table (up & down), missing, unsorted, unused.
+    check_rejected("up_wide_port_empty_table", &|c| {
+        c.up_ports[0] = u8::MAX;
+        c.up_wide.clear();
+    });
+    check_rejected("down_wide_port_empty_table", &|c| {
+        c.down_ports[0] = u8::MAX;
+        c.down_wide.clear();
+    });
+    check_rejected("up_wide_missing_second", &|c| {
+        c.up_ports[0] = u8::MAX;
+        c.up_ports[1] = u8::MAX;
+        c.up_wide = vec![[0, 0]];
+    });
+    check_rejected("up_wide_unsorted", &|c| {
+        c.up_ports[0] = u8::MAX;
+        c.up_ports[1] = u8::MAX;
+        c.up_wide = vec![[1, 0], [0, 0]];
+    });
+    check_rejected("up_wide_unused_entry", &|c| {
+        c.up_wide = vec![[0, 0]];
+    });
+
+    // 5. Out-of-bounds inline ports, wide ports, and loop ports.
+    check_rejected("up_inline_port_oob", &|c| {
+        c.up_ports[0] = (14u8 << 4) | 14u8;
+    });
+    check_rejected("down_inline_port_oob", &|c| {
+        c.down_ports[0] = (14u8 << 4) | 14u8;
+    });
+    check_rejected("up_wide_port_oob", &|c| {
+        c.up_ports[0] = u8::MAX;
+        c.up_wide = vec![[0, 99u32 << 16]];
+    });
+    check_rejected("down_wide_port_oob", &|c| {
+        c.down_ports[0] = u8::MAX;
+        c.down_wide = vec![[0, 99u32]];
+    });
+    check_rejected("loop_port_oob", &|c| {
+        c.loop_entries[0].q = 99;
+    });
+
+    // 6. Unsorted/OOB loop_nodes, mismatched loop_bits, non-monotonic loop_first.
+    check_rejected("loop_nodes_unsorted", &|c| {
+        c.loop_nodes.swap(0, 1);
+    });
+    check_rejected("loop_nodes_oob", &|c| {
+        let last = c.loop_nodes.len() - 1;
+        c.loop_nodes[last] = g.n_nodes() as u32;
+    });
+    check_rejected("loop_bits_missing_bit", &|c| {
+        c.loop_bits[0] = 0;
+    });
+    check_rejected("loop_bits_extra_bit", &|c| {
+        c.loop_bits[0] ^= 1u32 << 31;
+    });
+    check_rejected("loop_first_nonmonotonic", &|c| {
+        c.loop_first[1] = c.loop_first[2] + 1;
+    });
+
+    // 7. NaN, +INF, and negative weights across up, down, and loops.
+    check_rejected("up_weight_nan", &|c| c.up_weights[0] = f32::NAN);
+    check_rejected("up_weight_inf", &|c| c.up_weights[0] = f32::INFINITY);
+    check_rejected("up_weight_neg", &|c| c.up_weights[0] = -0.01);
+    check_rejected("down_weight_nan", &|c| c.down_weights[0] = f32::NAN);
+    check_rejected("down_weight_neg", &|c| c.down_weights[0] = -1.0);
+    check_rejected("loop_weight_nan", &|c| c.loop_entries[0].w = f32::NAN);
+    check_rejected("loop_weight_neg", &|c| c.loop_entries[0].w = -0.5);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding #2: exact IEEE-754 `100_010.003` Phase-2 witness-pinning regression
+/// AND proof that `unpack_shortcut` / `unpack_turn_loop` reject suboptimal witnesses.
+#[test]
+fn phase2_witness_pinning_and_unpack_suboptimal_rejection() {
+    use sidewinder_core::hierarchy::TurnTable;
+    use std::sync::OnceLock;
+
+    // Graph with explicit ranks: s_in(0) < t_out(1) < z2(2) < z(3) < x(4) < y(5) < w(6).
+    // - x -> z (10.003) -> y (100_000.0) = 100_010.003_f64 -> rounds DOWN to 100_010.0_f32!
+    // - x -> w (5.0) -> z (5.0) gives M_perf(x -> z) = 10.000_f64 (strictly beating 10.003).
+    // - x -> z2 (10.0) -> y (100_000.0) has w1 + w2 = 100_010.0 <= bound_w, PLUS an 80 s left turn at z2!
+    let mut net = Network::new(&[
+        [-900_020_000, 380_000_000], // 0: s_in
+        [-900_010_000, 380_000_000], // 1: x
+        [-900_000_000, 380_000_000], // 2: z (collinear East)
+        [-899_990_000, 380_000_000], // 3: y (collinear East)
+        [-899_980_000, 380_000_000], // 4: t_out (collinear East)
+        [-900_005_000, 380_000_300], // 5: w (~3 deg offset -> 0 deg turn penalty)
+        [-900_000_000, 379_990_000], // 6: z2 (90 deg bend -> +80 s left turn)
+    ]);
+    let set_unit_speed = |s: &mut sidewinder_core::test_support::Street| {
+        s.way.bike_speed_fwd = 3.6; // 1.0 m/s => weight == edge_len
+        s.way.bike_speed_bwd = 3.6;
+        s.way.bike_priority = 1.0;
+    };
+    set_unit_speed(net.edge(0, 1)); // e0: s_in - x (len 1.0)
+    set_unit_speed(net.edge(1, 2)); // e1: x - z (len 10.003)
+    set_unit_speed(net.edge(2, 3)); // e2: z - y (len 100_000.0)
+    set_unit_speed(net.edge(3, 4)); // e3: y - t_out (len 1.0)
+    set_unit_speed(net.edge(1, 5)); // e4: x - w (len 5.0)
+    set_unit_speed(net.edge(5, 2)); // e5: w - z (len 5.0)
+    // Shape e6 (x -> z2) and e7 (z2 -> y) so turns at x and y are straight (0 s),
+    // while the turn at z2 is a sharp 90-degree turn (+80 s).
+    {
+        let (n1, n6) = (net.nodes[1], net.nodes[6]);
+        let s6 = net.edge(1, 6);
+        set_unit_speed(s6);
+        s6.shape = vec![n1, [-900_005_000, 380_000_000], [-900_000_000, 379_995_000], n6];
+    }
+    {
+        let (n6, n3) = (net.nodes[6], net.nodes[3]);
+        let s7 = net.edge(6, 3);
+        set_unit_speed(s7);
+        s7.shape = vec![n6, [-899_995_000, 379_990_000], [-899_995_000, 380_000_000], n3];
+    }
+    let mut g = net.build();
+    g.edge_len = keep(vec![1.0, 10.003, 100_000.0, 1.0, 5.0, 5.0, 10.0, 100_000.0]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let mut p = Params::builtin("direct", None).unwrap();
+    p.distance_influence = 0.0;
+    p.turns = true;
+    p.left = 80.0;
+    p.right = 80.0;
+    p.sharp_extra = 0.0;
+    p.u_turn = sidewinder_core::cost::INF;
+
+    // Calibrate edge lengths so weights hit the exact IEEE-754 counterexample:
+    // w(x->z) = 10.003_f32, w(z->y) = 100_000.0_f32, w(x->w) = 5.0_f32, w(w->z) = 5.0_f32,
+    // w(x->z2) = 10.0_f32, w(z2->y) = 100_000.0_f32.
+    {
+        let probe = Metric::lazy(&g, p.clone());
+        let per_m = probe.weight(2) / g.edge_len[1];
+        let mut lens = vec![
+            1.0 / per_m,
+            10.003 / per_m,
+            100_000.0 / per_m,
+            1.0 / per_m,
+            5.0 / per_m,
+            5.0 / per_m,
+            10.0 / per_m,
+            100_000.0 / per_m,
+        ];
+        // Snap `e2 (z->y)` and `e7 (z2->y)` to exact `100_000.0_f32` weight.
+        for edge in [2usize, 7] {
+            g.edge_len = keep(lens.clone());
+            while Metric::lazy(&g, p.clone()).weight((edge * 2) as u32) > 100_000.0 {
+                lens[edge] = lens[edge].next_down();
+                g.edge_len = keep(lens.clone());
+            }
+            while Metric::lazy(&g, p.clone()).weight((edge * 2) as u32) < 100_000.0 {
+                lens[edge] = lens[edge].next_up();
+                g.edge_len = keep(lens.clone());
+            }
+        }
+        g.edge_len = keep(lens);
+        g.graph_id = graph::compute_graph_id(&g);
+    }
+    let m_check = Metric::lazy(&g, p.clone());
+    assert!((m_check.weight(2) - 10.003).abs() < 1e-4, "w(x->z)={}", m_check.weight(2));
+    assert!((m_check.weight(4) - 100_000.0).abs() < 1e-2, "w(z->y)={}", m_check.weight(4));
+    assert_eq!(
+        (f64::from(m_check.weight(2)) + f64::from(m_check.weight(4))) as f32,
+        100_010.0_f32,
+        "10.003 + 100_000.0 must round down in f32 to 100_010.0"
+    );
+    assert!(
+        (m_check.weight(8) + m_check.weight(10) - 10.0).abs() < 1e-4,
+        "w(x->w->z)={}",
+        m_check.weight(8) + m_check.weight(10)
+    );
+    assert_eq!(m_check.turn(2, 4), 0.0, "x->z->y must be straight (0 turn)");
+    assert_eq!(m_check.turn(8, 10), 0.0, "x->w->z must be straight (0 turn)");
+    assert!(m_check.turn(12, 14) >= 75.0, "x->z2->y must pay +80 s turn at z2, got {}", m_check.turn(12, 14));
+    assert!(
+        (m_check.weight(12) + m_check.weight(14) - 100_010.0).abs() < 1e-2,
+        "w(x->z2) + w(z2->y) = {}",
+        m_check.weight(12) + m_check.weight(14)
+    );
+
+    let j = Junctions::of(&g);
+    // Explicit elimination order: s_in(0), t_out(1), z2(2), z(3), x(4), y(5), w(6).
+    let order = vec![0u32, 4, 6, 2, 1, 3, 5];
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = Arc::new(h.down());
+    let tp = turn_table::Profile::of(&g, "direct", &p).unwrap();
+
+    // Confirm Phase-2 witness pinning preserves `e1` on `x -> z` so `e3 (x -> y)` unpacks cleanly!
+    let c_pinned = turn_table::customize_with(&g, &h, &down, &tp, true, &|| false).unwrap();
+    let z_rank = h.rank[2];
+    let x_rank = h.rank[1];
+    let zx_arc = (h.up_first[z_rank as usize]..h.up_first[z_rank as usize + 1])
+        .find(|&a| h.up_head[a as usize] == x_rank)
+        .expect("z -> x arc");
+    assert!(
+        c_pinned.down_arc_len[zx_arc as usize] > 0,
+        "Phase-2 witness pinning must retain basic_down(x -> z) witness needed by x -> y"
+    );
+
+    let tt_pinned = Arc::new(TurnTable::from_customized(h.clone(), down.clone(), Arc::new(OnceLock::new()), c_pinned));
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(Some(tt_pinned));
+    let sa = at(&g, 0, 0.5);
+    let sb = at(&g, 3, 0.5);
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+    let want = s_astar.route(&g, &m_base, &sa, &sb).unwrap();
+    let got = s_tt.route(&g, &m_tt, &sa, &sb).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Used, "pinned witness must unpack directly without fallback");
+    close(f64::from(got.weight), f64::from(want.weight), "pinned IEEE-754 witness route cost");
+
+    // Now simulate a deleted `x -> z` witness: only `z2` (+80 s turn!) remains under `x -> y`.
+    // `step_unpack_shortcut` MUST reject the +80 s witness (Outcome::UnpackFallback) and fall back
+    // to A*, NEVER silently returning a suboptimal route!
+    let mut c_broken = turn_table::customize_with(&g, &h, &down, &tp, true, &|| false).unwrap();
+    let lo = c_broken.down_node_first[z_rank as usize] as usize;
+    let mut off = lo;
+    for a in h.up_first[z_rank as usize]..zx_arc {
+        off += usize::from(c_broken.down_arc_len[a as usize]);
+    }
+    let cnt = usize::from(c_broken.down_arc_len[zx_arc as usize]);
+    c_broken.down_ports.drain(off..off + cnt);
+    c_broken.down_weights.drain(off..off + cnt);
+    c_broken.down_arc_len[zx_arc as usize] = 0;
+    for nf in &mut c_broken.down_node_first[z_rank as usize + 1..] {
+        *nf -= cnt as u32;
+    }
+    let tt_broken = Arc::new(TurnTable::from_customized(h.clone(), down.clone(), Arc::new(OnceLock::new()), c_broken));
+    let m_broken = m_base.clone().with_turn_table(Some(tt_broken));
+    let got_broken = s_tt.route(&g, &m_broken, &sa, &sb).unwrap();
+    assert_eq!(
+        s_tt.last_turn_table,
+        Outcome::UnpackFallback,
+        "deleted witness with suboptimal z2 (+80 s) must trigger UnpackFallback, never silent wrong route"
+    );
+    close(f64::from(got_broken.weight), f64::from(want.weight), "fallback returns exact optimal route");
+
+    // Also confirm `step_unpack_turn_loop` rejects suboptimal loop witnesses when a loop excursion is deleted.
+    let mut pnet = Network::new(&[
+        [-900_010_000, 380_000_000], // 0: West
+        [-900_000_000, 380_000_000], // 1: Center (rank 5, P-turn)
+        [-900_000_000, 380_010_000], // 2: North
+        [-899_990_000, 380_000_000], // 3: East (fast loop)
+        [-899_990_000, 379_990_000], // 4: SE (fast loop)
+        [-900_000_000, 379_990_000], // 5: South
+        [-899_980_000, 379_980_000], // 6: Far SE (slow loop)
+    ]);
+    pnet.edge(0, 1); // e0: W-Center
+    pnet.edge(1, 2); // e1: Center-N
+    pnet.edge(1, 3); // e2: Center-E
+    pnet.edge(3, 4); // e3: E-SE (fast)
+    pnet.edge(4, 5); // e4: SE-S (fast)
+    pnet.edge(5, 1); // e5: S-Center
+    pnet.edge(3, 6); // e6: E-FarSE (slow)
+    pnet.edge(6, 5); // e7: FarSE-S (slow)
+    let mut pg = pnet.build();
+    let mut pflags = pg.node_flags.to_vec();
+    pflags[1] |= u32::from(N_TURN_BAN);
+    pg.node_flags = keep(pflags);
+    pg.turn_bans = keep(vec![[0, 2]]);
+    pg.graph_id = graph::compute_graph_id(&pg);
+
+    let pj = Junctions::of(&pg);
+    // Put node 1 (center) highest so its loop goes through lower nodes (3,4,5,6).
+    let porder = vec![4u32, 6, 3, 5, 0, 2, 1];
+    let ph = Arc::new(junction_hierarchy(&pj, &porder).unwrap());
+    let pdown = Arc::new(ph.down());
+    let pp = Params::builtin("direct", None).unwrap();
+    let ptp = turn_table::Profile::of(&pg, "direct", &pp).unwrap();
+    let mut pc = turn_table::customize_with(&pg, &ph, &pdown, &ptp, true, &|| false).unwrap();
+    assert!(!pc.loop_entries.is_empty(), "expected P-turn loop entry");
+    // Corrupt stored target_w downward (simulating a missing faster excursion witness)
+    // so the remaining loop excursion strictly exceeds target_w * (1 + 1e-5) + 1e-5.
+    for le in &mut pc.loop_entries {
+        le.w *= 0.5;
+    }
+    let ptt = Arc::new(TurnTable::from_customized(ph, pdown, Arc::new(OnceLock::new()), pc));
+    let pm_base = Metric::lazy(&pg, pp.clone());
+    let pm_tt = pm_base.clone().with_turn_table(Some(ptt));
+    let psa = at(&pg, 0, 0.2);
+    let psb = at(&pg, 1, 0.8);
+    let pwant = s_astar.route(&pg, &pm_base, &psa, &psb).unwrap();
+    let pgot = s_tt.route(&pg, &pm_tt, &psa, &psb).unwrap();
+    assert_eq!(
+        s_tt.last_turn_table,
+        Outcome::UnpackFallback,
+        "loop unpacking exceeding target_w bound must reject and trigger UnpackFallback"
+    );
+    close(f64::from(pgot.weight), f64::from(pwant.weight), "loop fallback optimal route");
+}
+
+/// Finding #2 determinism: Phase-2 witness pinning must produce bit-identical
+/// `.tt` bytes regardless of Rayon thread count.
+#[test]
+fn phase2_pinning_is_bit_deterministic_across_thread_counts() {
+    let g = adversarial_graph(404, 8);
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = junction_hierarchy(&j, &ord).unwrap();
+    let down = h.down();
+    let id = h.id();
+    let p = Params::builtin("safer", None).unwrap();
+    let tp = turn_table::Profile::of(&g, "safer", &p).unwrap();
+
+    let dir = scratch_dir("tt-det");
+    let build_bytes = |threads: usize, tag: &str| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let c = pool.install(|| turn_table::customize_with(&g, &h, &down, &tp, true, &|| false).unwrap());
+        let path = dir.join(format!("{tag}.tt"));
+        turn_table::write(&path, &g, &id, &tp, &c, &serde_json::json!({})).unwrap();
+        std::fs::read(&path).unwrap()
+    };
+    let b1 = build_bytes(1, "t1");
+    let b4 = build_bytes(4, "t4");
+    assert_eq!(b1, b4, "Phase-2 witness pinning must be bit-deterministic across thread counts");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Finding #3: negative `car_turn_extra`/`car_bend_extra`, `sides: true`,
+/// `car_turn_per_km > 0`, and negative `car_knobs` must be rejected everywhere.
+#[test]
+fn negative_car_turns_sides_and_turn_per_km_rejected() {
+    let mut net = Network::new(&[[-900_000_000, 380_000_000], [-899_990_000, 380_000_000], [-899_980_000, 380_000_000]]);
+    net.edge(0, 1);
+    net.edge(1, 2);
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        };
+        g.ways.len()
+    ]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    // 1. Profile::of and Metric::with_turn_table reject negative car turn params & turn_per_km > 0.
+    let mut p_neg_turn = Params::builtin("car", None).unwrap();
+    p_neg_turn.car_turn_extra = -2.0;
+    assert!(!p_neg_turn.nonnegative_turns());
+    assert!(turn_table::Profile::of(&g, "car", &p_neg_turn).is_none());
+
+    let mut p_neg_bend = Params::builtin("car", None).unwrap();
+    p_neg_bend.car_bend_extra = -1.0;
+    assert!(!p_neg_bend.nonnegative_turns());
+    assert!(turn_table::Profile::of(&g, "car", &p_neg_bend).is_none());
+
+    let mut p_per_km = Params::builtin("car", None).unwrap();
+    p_per_km.car_turn_per_km = 1.5;
+    assert!(turn_table::Profile::of(&g, "car", &p_per_km).is_none());
+
+    let mut p_per_km_nan = Params::builtin("car", None).unwrap();
+    p_per_km_nan.car_turn_per_km = f32::NAN;
+    assert!(turn_table::Profile::of(&g, "car", &p_per_km_nan).is_none());
+
+    // Build a valid car table and verify Metric::with_turn_table refuses attaching it to invalid params.
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 2,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+    let down = Arc::new(h.down());
+    let id = h.id();
+    let p_car = Params::builtin("car", None).unwrap();
+    let tp_car = turn_table::Profile::of(&g, "car", &p_car).unwrap();
+    let tc_car = turn_table::customize(&g, &h, &down, &tp_car);
+    let tt_arc = Arc::new(sidewinder_core::hierarchy::TurnTable::from_customized(
+        h.clone(),
+        down.clone(),
+        Arc::new(std::sync::OnceLock::new()),
+        tc_car,
+    ));
+    assert!(Metric::lazy(&g, p_neg_turn).with_turn_table(Some(tt_arc.clone())).turn_table.is_none());
+    assert!(Metric::lazy(&g, p_neg_bend).with_turn_table(Some(tt_arc.clone())).turn_table.is_none());
+    assert!(Metric::lazy(&g, p_per_km).with_turn_table(Some(tt_arc.clone())).turn_table.is_none());
+    assert!(Metric::lazy(&g, p_per_km_nan).with_turn_table(Some(tt_arc)).turn_table.is_none());
+
+    // 2. Pool::load refuses crafted `.tt` sidecars with `sides: true`, `car_turn_per_km > 0`,
+    //    negative `car_turn_extra`, or negative `car_knobs` in their metadata key.
+    let check_pool_refuses = |tag: &str, bad_profile: turn_table::Profile| {
+        let dir = scratch_dir(&format!("refuse-{tag}"));
+        let hier_path = dir.join("test.swmap.hier");
+        h.write(&hier_path, &serde_json::json!({ "graph": sidewinder_core::hierarchy::stamp_of(&g) }))
+            .unwrap();
+        let c = turn_table::customize(&g, &h, &down, &tp_car);
+        let tt_path = turn_table::path_for(&hier_path, &bad_profile);
+        turn_table::write(&tt_path, &g, &id, &bad_profile, &c, &serde_json::json!({})).unwrap();
+        let pool = Pool::load(&hier_path, &g).unwrap();
+        assert!(pool.turn_tables.is_empty(), "{tag}: invalid .tt must not load into pool.turn_tables");
+        assert_eq!(pool.refused.len(), 1, "{tag}: expected 1 refusal, got {:?}", pool.refused);
+        // Finding #9: refused `.tt` must not leave an initialized inverse rank table behind.
+        assert_eq!(pool.order_bytes(), 0, "{tag}: refused .tt must leave order_bytes == 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    };
+
+    let mut sided_walk = Params::builtin("walk-direct", None).unwrap();
+    sided_walk.sides = true;
+    check_pool_refuses(
+        "sides-true",
+        turn_table::Profile {
+            name: "walk-direct".into(),
+            params: sided_walk,
+            car_knobs: None,
+        },
+    );
+
+    let mut car_per_km = Params::builtin("car", None).unwrap();
+    car_per_km.car_turn_per_km = 2.0;
+    check_pool_refuses(
+        "car-turn-per-km",
+        turn_table::Profile {
+            name: "car".into(),
+            params: car_per_km,
+            car_knobs: Some(*sidewinder_core::car::knobs()),
+        },
+    );
+
+    let mut car_neg_extra = Params::builtin("car", None).unwrap();
+    car_neg_extra.car_turn_extra = -1.0;
+    check_pool_refuses(
+        "car-neg-extra",
+        turn_table::Profile {
+            name: "car".into(),
+            params: car_neg_extra,
+            car_knobs: Some(*sidewinder_core::car::knobs()),
+        },
+    );
+
+    let mut bad_knobs = *sidewinder_core::car::knobs();
+    bad_knobs.turn = -1.0;
+    check_pool_refuses(
+        "car-neg-knobs",
+        turn_table::Profile {
+            name: "car".into(),
+            params: p_car,
+            car_knobs: Some(bad_knobs),
+        },
+    );
+}
+
+/// Finding #5: `unpack_turn_loop` must not skip a strict lower-loop override
+/// whose saving over `raw_direct` is smaller than `1e-6` relative.
+#[test]
+fn unpack_turn_loop_does_not_skip_sub_1e6_strict_override() {
+    // 0 -- 1 -- 2 with a direct turn 0->1->2 costing ~100.0 s (left = 100.0)
+    // and a tiny self-loop/detour via lower node 3 costing 99.99995 s (< 100.0,
+    // within 5e-7 relative!). With the old 1e-6 skip threshold, `unpack_turn_loop`
+    // returned Ok(()) without emitting the loop edges, leaving direct turn (100.0).
+    let mut net = Network::new(&[
+        [-900_010_000, 380_000_000], // 0: West
+        [-900_000_000, 380_000_000], // 1: Center
+        [-900_000_000, 380_010_000], // 2: North (left turn from West = +100.0 s)
+    ]);
+    let set_unit = |s: &mut sidewinder_core::test_support::Street| {
+        s.way.bike_speed_fwd = 3.6;
+        s.way.bike_speed_bwd = 3.6;
+        s.way.bike_priority = 1.0;
+    };
+    set_unit(net.edge(0, 1)); // e0: W-Center
+    set_unit(net.edge(1, 2)); // e1: Center-N
+    // Self-loop at Center: leaves straight East (0 s turn from West), returns from South (0 s turn to North)!
+    {
+        let n1 = net.nodes[1];
+        let sl = net.edge(1, 1); // e2: self-loop
+        set_unit(sl);
+        sl.shape = vec![
+            n1,
+            [-899_995_000, 380_000_000], // leave East (straight from West -> 0 s turn)
+            [-899_995_000, 379_995_000],
+            [-900_000_000, 379_995_000], // return from South (straight to North -> 0 s turn)
+            n1,
+        ];
+    }
+    let mut g = net.build();
+    let mut p = Params::builtin("direct", None).unwrap();
+    p.distance_influence = 0.0;
+    p.turns = true;
+    p.left = 100.0;
+    p.right = 100.0;
+    p.sharp_extra = 0.0;
+
+    // Calibrate self-loop length so `weight(e2_fwd)` is strictly cheaper than
+    // `raw_turn = m.turn(0, 2)` by < 1e-6 relative (~2 ULPs).
+    let probe = Metric::lazy(&g, p.clone());
+    let raw_turn = probe.turn(0, 2);
+    assert!(raw_turn.is_finite() && raw_turn >= 50.0, "expected large left turn, got {raw_turn}");
+    let per_m = probe.weight(4) / g.edge_len[2];
+    let mut loop_len = raw_turn / per_m;
+    g.edge_len = keep(vec![10.0, 10.0, loop_len]);
+    while Metric::lazy(&g, p.clone()).weight(4) >= raw_turn {
+        loop_len = loop_len.next_down();
+        g.edge_len = keep(vec![10.0, 10.0, loop_len]);
+    }
+    let loop_w = Metric::lazy(&g, p.clone()).weight(4);
+    assert!(
+        loop_w < raw_turn && (f64::from(raw_turn) - f64::from(loop_w)) / f64::from(raw_turn) < 1e-6,
+        "loop_w={loop_w} raw_turn={raw_turn}"
+    );
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let j = Junctions::of(&g);
+    let h = Arc::new(junction_hierarchy(&j, &[0, 2, 1]).unwrap());
+    let down = Arc::new(h.down());
+    let tp = turn_table::Profile::of(&g, "direct", &p).unwrap();
+    let tc = turn_table::customize(&g, &h, &down, &tp);
+    let arcs_1 = g.out_arcs(1);
+    let p_in = arcs_1.iter().position(|&a| a == 1).unwrap() as u16;
+    let q_out = arcs_1.iter().position(|&a| a == 2).unwrap() as u16;
+    assert!(
+        tc.loop_entries.iter().any(|le| le.p == p_in && le.q == q_out && le.w < raw_turn),
+        "strict sub-1e-6 self-loop override for ({p_in}, {q_out}) must be recorded: {:?}",
+        tc.loop_entries
+    );
+    let tt = Arc::new(sidewinder_core::hierarchy::TurnTable::from_customized(
+        h,
+        down,
+        Arc::new(std::sync::OnceLock::new()),
+        tc,
+    ));
+
+    let m_base = Metric::lazy(&g, p);
+    let m_tt = m_base.clone().with_turn_table(Some(tt));
+    let sa = at(&g, 0, 0.5);
+    let sb = at(&g, 1, 0.5);
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+    let want = s_astar.route(&g, &m_base, &sa, &sb).unwrap();
+    let got = s_tt.route(&g, &m_tt, &sa, &sb).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Used);
+    assert!(want.des.iter().any(|&de| (de >> 1) == 2), "A* should take strict self-loop");
+    assert_eq!(got.des, want.des, "strict sub-1e-6 loop override must unpack the self-loop edge");
+}
+
+/// Finding #8: deep elimination tree (3,000+ levels) unpacks iteratively on a
+/// 512 KiB thread stack without stack overflow.
+#[test]
+fn deep_elimination_tree_unpacks_on_small_stack() {
+    use sidewinder_core::hierarchy::TurnTable;
+    use std::sync::OnceLock;
+
+    const N: usize = 3200;
+    let nodes: Vec<[i32; 2]> = (0..N).map(|i| [-900_000_000 + i as i32 * 100, 380_000_000]).collect();
+    let mut net = Network::new(&nodes);
+    for i in 0..N - 1 {
+        net.edge(i as u32, (i + 1) as u32);
+    }
+    let g = net.build();
+
+    // Sequential contraction order `0, 1, ..., N - 1` produces a path elimination tree
+    // of depth `N - 1 = 3,199` (a single shortcut from 0..N-1 unpacks 3,199 levels deep!).
+    let j = Junctions::of(&g);
+    let order: Vec<u32> = (0..N as u32).collect();
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = Arc::new(h.down());
+    let p = Params::builtin("direct", None).unwrap();
+    let tp = turn_table::Profile::of(&g, "direct", &p).unwrap();
+    let tc = turn_table::customize(&g, &h, &down, &tp);
+    let tt = Arc::new(TurnTable::from_customized(h, down, Arc::new(OnceLock::new()), tc));
+
+    let g_ref = Box::leak(Box::new(g));
+    let handle = std::thread::Builder::new()
+        .name("small-stack-unpack".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let m_base = Metric::lazy(g_ref, p);
+            let m_tt = m_base.clone().with_turn_table(Some(tt));
+            let sa = at(g_ref, 0, 0.2);
+            let sb = at(g_ref, (N - 2) as u32, 0.8);
+            let mut s_astar = Search::new(g_ref);
+            let mut s_tt = Search::new(g_ref);
+            let want = s_astar.route(g_ref, &m_base, &sa, &sb).unwrap();
+            let got = s_tt.route(g_ref, &m_tt, &sa, &sb).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used);
+            assert_eq!(got.des.len(), N - 1);
+            close(f64::from(got.weight), f64::from(want.weight), "deep chain cost");
+        })
+        .unwrap();
+    handle.join().expect("deep iterative unpack must not overflow 512 KiB stack");
+}
+
+/// Findings #6 & #9: compact `RankMap` query workspace memory & eager `pool.order`
+/// initialization with accurate `order_bytes()` / `bytes()` reporting.
+#[test]
+fn query_memory_compact_and_order_eagerly_loaded() {
+    let g = adversarial_graph(505, 10);
+    let dir = scratch_dir("mem-order");
+    let pool = build_pool_with_tt(&g, &dir, &["safer"], true);
+
+    // #9: `pool.order` must already be initialized right after `Pool::load`,
+    // and reported in `order_bytes()` / `bytes()`.
+    assert!(pool.order.get().is_some(), "pool.order must be eagerly initialized when .tt files load");
+    assert!(pool.order_bytes() >= g.n_nodes() * 4);
+    assert!(pool.bytes() >= pool.order_bytes() + pool.turn_tables[0].table.bytes());
+    assert_eq!(pool.turn_tables[0].table.order_bytes(), pool.order_bytes());
+
+    // #6: TT-CCH queries keep compact hash-table memory (~64-128 KiB, never megabytes of Pages).
+    let p = Params::builtin("safer", None).unwrap();
+    let tt = pool.turn_table_for(&g, &p).unwrap();
+    let m_tt = Metric::lazy(&g, p).with_turn_table(Some(tt));
+    let mut s = Search::new(&g);
+    let sa = at(&g, 0, 0.3);
+    let sb = at(&g, (g.n_edges() / 2) as u32, 0.7);
+    let _ = s.route(&g, &m_tt, &sa, &sb);
+    assert_eq!(s.last_turn_table, Outcome::Used);
+    assert!(
+        s.bytes() < 256 * 1024,
+        "compact TT-CCH Search should stay under 256 KiB, got {} bytes",
+        s.bytes()
+    );
+    s.trim();
+    assert!(s.bytes() < 256 * 1024);
+
+    // Without `.tt` files, `pool.order` stays unallocated (0 bytes).
+    let dir_no_tt = scratch_dir("no-tt-order");
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = junction_hierarchy(&j, &ord).unwrap();
+    let hier_path = dir_no_tt.join("test.swmap.hier");
+    h.write(&hier_path, &serde_json::json!({ "graph": sidewinder_core::hierarchy::stamp_of(&g) }))
+        .unwrap();
+    let pool_no_tt = Pool::load(&hier_path, &g).unwrap();
+    assert!(pool_no_tt.order.get().is_none());
+    assert_eq!(pool_no_tt.order_bytes(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_no_tt);
 }
