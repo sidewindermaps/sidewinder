@@ -366,24 +366,26 @@ impl Params {
     /// dropping one is a relaxation. Experimental CLI parameters may make
     /// one negative.
     pub fn nonnegative_turns(&self) -> bool {
-        [
-            self.right,
-            self.left,
-            self.sharp_extra,
-            self.u_turn,
-            self.left_across_busy,
-            self.left_across_busy_light,
-            self.enter_busy,
-            self.cross_busy,
-            self.cross_busy_light,
-            self.cross_moderate,
-            self.through_busy,
-            self.through_busy_light,
-            self.cross_stop_all_factor,
-            self.cross_stop_approach_factor,
-        ]
-        .into_iter()
-        .all(|price| price >= 0.0)
+        ((self.u_turn.is_finite() && self.u_turn >= 0.0) || self.u_turn == INF)
+            && [
+                self.right,
+                self.left,
+                self.sharp_extra,
+                self.left_across_busy,
+                self.left_across_busy_light,
+                self.enter_busy,
+                self.cross_busy,
+                self.cross_busy_light,
+                self.cross_moderate,
+                self.through_busy,
+                self.through_busy_light,
+                self.cross_stop_all_factor,
+                self.cross_stop_approach_factor,
+                self.car_turn_extra,
+                self.car_bend_extra,
+            ]
+            .into_iter()
+            .all(|price| price.is_finite() && price >= 0.0)
     }
 
     /// The model for a request: its mode, profile and rider's settings.
@@ -2002,9 +2004,9 @@ impl<'g> Metric<'g> {
     /// Exact turn-table CCH for direct queries (`hierarchy::Pool::turn_table_for`).
     pub fn with_turn_table(mut self, table: Option<Arc<crate::hierarchy::TurnTable>>) -> Self {
         if let Some(tt) = table
-            && self.p.nonnegative_turns()
+            && self.nonnegative_turns()
             && !self.sided()
-            && !(self.car && self.p.car_turn_per_km > 0.0)
+            && !(self.car && (!self.p.car_turn_per_km.is_finite() || self.p.car_turn_per_km > 0.0))
         {
             self.turn_table = Some(tt);
         }
@@ -2758,7 +2760,7 @@ impl<'g> Metric<'g> {
     /// Experimental CLI parameters may contain negative prices; retain their
     /// existing search behavior instead of applying the dominance shortcut.
     pub(crate) fn nonnegative_turns(&self) -> bool {
-        self.p.nonnegative_turns()
+        self.p.nonnegative_turns() && (!self.car || crate::car::knobs().nonnegative())
     }
 
     /// A conservative upper bound on any finite cost `turns_from_allowed` can
@@ -4306,6 +4308,26 @@ mod tests {
         let mut p = Params::builtin("safer", None).unwrap();
         p.cross_busy = f32::NAN;
         assert!(!Metric::lazy(&g, p).nonnegative_turns());
+        for bad in [
+            Params {
+                car_turn_extra: -1.0,
+                ..Params::builtin("car", None).unwrap()
+            },
+            Params {
+                car_bend_extra: -1.0,
+                ..Params::builtin("car", None).unwrap()
+            },
+            Params {
+                car_turn_extra: f32::INFINITY,
+                ..Params::builtin("car", None).unwrap()
+            },
+            Params {
+                car_bend_extra: f32::NAN,
+                ..Params::builtin("car", None).unwrap()
+            },
+        ] {
+            assert!(!Metric::lazy(&g, bad).nonnegative_turns());
+        }
     }
 
     #[test]

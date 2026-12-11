@@ -82,6 +82,47 @@ impl<T: Copy> PagedArena<T> {
     }
 }
 
+/// Bitset with 1 bit per Phase-1 `PagedArena` entry (~1.5% of arena RAM),
+/// read lock-free during Phase-2 batches and updated sequentially on commit.
+struct PinBits {
+    chunks: Vec<Vec<u64>>,
+}
+
+impl PinBits {
+    fn for_arena<T: Copy>(arena: &PagedArena<T>) -> Self {
+        Self {
+            chunks: arena.chunks.iter().map(|c| vec![0u64; c.len().div_ceil(64)]).collect(),
+        }
+    }
+
+    #[inline(always)]
+    fn is_pinned(&self, span: u64, idx: usize) -> bool {
+        debug_assert_ne!(span, 0);
+        debug_assert_eq!(span & SPAN_ALT_ARENA, 0);
+        let global_off = (span >> 16) as usize;
+        let chunk = global_off >> ARENA_CHUNK_BITS;
+        let pos = (global_off & ARENA_MASK) + idx;
+        (self.chunks[chunk][pos >> 6] & (1u64 << (pos & 63))) != 0
+    }
+
+    #[inline(always)]
+    fn pin(&mut self, span: u64, idx: usize) {
+        debug_assert_ne!(span, 0);
+        debug_assert_eq!(span & SPAN_ALT_ARENA, 0);
+        let global_off = (span >> 16) as usize;
+        let chunk = global_off >> ARENA_CHUNK_BITS;
+        let pos = (global_off & ARENA_MASK) + idx;
+        self.chunks[chunk][pos >> 6] |= 1u64 << (pos & 63);
+    }
+}
+
+/// Phase-2 witness match threshold: 1 ULP of `w` (always covers `f32` rounding
+/// of `e.w` plus `LoopEntry.w` and stays strictly within `unpack_shortcut`'s 2-ULP target).
+#[inline(always)]
+fn pin_thresh(w: f32) -> f64 {
+    f64::from(w) + f64::from(w.abs() * f32::EPSILON).max(1e-7)
+}
+
 /// Chunk size per parallel batch inside an elimination-tree level so wide leaf
 /// levels never materialize millions of temporary `NodeOut` buffers at once.
 const LEVEL_BATCH: usize = 4096;
@@ -224,6 +265,8 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
         let mut perf_down_arena = PagedArena::<Entry>::new();
         let mut perf_up_span = vec![0u64; num_arcs];
         let mut perf_down_span = vec![0u64; num_arcs];
+        let mut pin_up = PinBits::for_arena(&basic_up_arena);
+        let mut pin_down = PinBits::for_arena(&basic_down_arena);
 
         for l in (0..first.len() - 1).rev() {
             if stop() {
@@ -239,6 +282,7 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
                             &m,
                             &dir_weights,
                             h,
+                            down,
                             &junction,
                             &basic_up_arena,
                             &basic_down_arena,
@@ -250,6 +294,8 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
                             &perf_down_span,
                             &loop_arena,
                             &loop_span,
+                            &pin_up,
+                            &pin_down,
                             x,
                             sc,
                         )
@@ -262,6 +308,12 @@ pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, 
                     let du = h.up_first[x as usize + 1] as usize - lo;
                     pruned_entries += out.pruned_entries;
                     pruned_dirs += out.pruned_dirs;
+                    for (span, idx) in out.pins_up {
+                        pin_up.pin(span, idx as usize);
+                    }
+                    for (span, idx) in out.pins_down {
+                        pin_down.pin(span, idx as usize);
+                    }
                     if out.unchanged {
                         for i in 0..du {
                             perf_up_span[lo + i] = basic_up_span[lo + i] | SPAN_ALT_ARENA;
@@ -433,7 +485,10 @@ fn pack_dir(
             counts.multi_dirs += 1;
             counts.long_arcs += 1;
             arc_len.push(LONG_ARC);
-            long.push([arc_idx as u32, k as u32]);
+            long.push([
+                u32::try_from(arc_idx).expect("more than 4 G hierarchy arcs"),
+                u32::try_from(k).expect("more than 4 G entries on one arc"),
+            ]);
         }
     }
     for &e in entries {
@@ -441,7 +496,10 @@ fn pack_dir(
         let p = pack_ports(e.a, e.b);
         if p == WIDE_PORT {
             counts.wide_ports += 1;
-            wide.push([idx as u32, (u32::from(e.a) << 16) | u32::from(e.b)]);
+            wide.push([
+                u32::try_from(idx).expect("more than 4 G turn-table entries"),
+                (u32::from(e.a) << 16) | u32::from(e.b),
+            ]);
         }
         ports.push(p);
         weights.push(e.w);
@@ -510,6 +568,7 @@ struct BottomScratch {
 #[derive(Default)]
 struct PruneScratch {
     finite: Vec<(u16, u16, f64)>,
+    finite_bi: Vec<usize>,
     active_b: Vec<u16>,
     best_cost: Vec<f64>,
     best_a: Vec<u16>,
@@ -878,6 +937,8 @@ fn prune_local(mat: &[f64], d_u: usize, d_v: usize, t_u: &[f64], t_v: Option<&[f
     }
     sc.active_b.sort_unstable();
     let nb = sc.active_b.len();
+    sc.finite_bi.clear();
+    sc.finite_bi.extend(sc.finite.iter().map(|&(_, b, _)| sc.active_b.binary_search(&b).unwrap()));
 
     // Step A: `best_cost[p * nb + bi] = min_a (t_u[p, a] + W[a, b])`.
     sc.best_cost.clear();
@@ -889,12 +950,11 @@ fn prune_local(mat: &[f64], d_u: usize, d_v: usize, t_u: &[f64], t_v: Option<&[f
         let tu_row = &t_u[p * d_u..(p + 1) * d_u];
         let bc_row = &mut sc.best_cost[p * nb..(p + 1) * nb];
         let ba_row = &mut sc.best_a[p * nb..(p + 1) * nb];
-        for &(a, b, w) in &sc.finite {
+        for (&(a, _, w), &bi) in sc.finite.iter().zip(&sc.finite_bi) {
             let tu = tu_row[a as usize];
             if !tu.is_finite() {
                 continue;
             }
-            let bi = sc.active_b.iter().position(|&x| x == b).unwrap();
             let c = tu + w;
             if c < bc_row[bi] {
                 bc_row[bi] = c;
@@ -1179,6 +1239,85 @@ fn customize_node_bottom_up(
     }
 }
 
+#[derive(Clone, Copy)]
+struct NeedWitness {
+    a: u16,
+    b: u16,
+    pin_thresh: f64,
+}
+
+#[derive(Clone, Copy)]
+struct WitnessPick {
+    hit: bool,
+    cand: f64,
+    z: u32,
+    arc_down: u32,
+    idx_down: u16,
+    arc_up: u32,
+    idx_up: u16,
+}
+
+impl WitnessPick {
+    const NONE: Self = Self {
+        hit: false,
+        cand: f64::INFINITY,
+        z: 0,
+        arc_down: 0,
+        idx_down: 0,
+        arc_up: 0,
+        idx_up: 0,
+    };
+
+    #[inline(always)]
+    fn is_valid(&self) -> bool {
+        self.cand.is_finite()
+    }
+
+    /// Deterministic witness order matching `unpack_shortcut`'s reverse-`z` scan:
+    /// any `hit` (`cand <= pin_thresh`) beats a non-hit; among hits, higher `z`
+    /// wins (then smaller `(idx_down, idx_up)`); among non-hits, smaller `cand`
+    /// wins (then higher `z`, then smaller `(idx_down, idx_up)`).
+    #[inline]
+    fn prefer(self, other: Self) -> Self {
+        if !other.is_valid() {
+            return self;
+        }
+        if !self.is_valid() {
+            return other;
+        }
+        let tie_other_wins = (other.z, std::cmp::Reverse((other.idx_down, other.idx_up))) > (self.z, std::cmp::Reverse((self.idx_down, self.idx_up)));
+        match (self.hit, other.hit) {
+            (true, false) => self,
+            (false, true) => other,
+            (true, true) => {
+                if tie_other_wins {
+                    other
+                } else {
+                    self
+                }
+            }
+            (false, false) => match other.cand.total_cmp(&self.cand) {
+                std::cmp::Ordering::Less => other,
+                std::cmp::Ordering::Greater => self,
+                std::cmp::Ordering::Equal => {
+                    if tie_other_wins {
+                        other
+                    } else {
+                        self
+                    }
+                }
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LoopPinWit {
+    None,
+    SelfLoop,
+    Excursion { zx: u32, idx_down: u16, idx_up: u16 },
+}
+
 #[derive(Default)]
 struct TopScratch {
     turns: Vec<f32>,
@@ -1198,6 +1337,20 @@ struct TopScratch {
     a_pb: Vec<f64>,
     m_perf: Vec<f64>,
     prune_sc: PruneScratch,
+    // Witness-pinning scratch buffers.
+    need_up_off: Vec<usize>,
+    need_up: Vec<NeedWitness>,
+    need_down_off: Vec<usize>,
+    need_down: Vec<NeedWitness>,
+    best_up: Vec<WitnessPick>,
+    best_down: Vec<WitnessPick>,
+    rem_up: Vec<u32>,
+    rem_down: Vec<u32>,
+    loop_cost: Vec<f64>,
+    loop_wit: Vec<LoopPinWit>,
+    loop_dist: Vec<(f64, u32)>,
+    loop_prev: Vec<usize>,
+    loop_visited: Vec<bool>,
 }
 
 struct NodeTopOut {
@@ -1213,15 +1366,18 @@ struct NodeTopOut {
     kept_up_entries: Vec<Entry>,
     kept_down_off: Vec<u32>,
     kept_down_entries: Vec<Entry>,
+    pins_up: Vec<(u64, u16)>,
+    pins_down: Vec<(u64, u16)>,
 }
 
 /// Filters `basic` entries against exact `perf_mat` under `(t_u, t_v)` with
-/// strict tolerance `PERFECT_EPS_REL`, keeping every basic entry within
-/// `M_perf[p, q] + eps` for at least one `(p, q)` so no unpacking witness is
-/// ever dropped.
+/// strict tolerance `PERFECT_EPS_REL`, unconditionally retaining any entry
+/// pinned as a lower witness by a higher surviving shortcut or loop override.
 #[allow(clippy::too_many_arguments)]
 fn filter_basic_against_perfect(
     basic: &[Entry],
+    span: u64,
+    pins: &PinBits,
     perf_mat: &[f64],
     d_u: usize,
     d_v: usize,
@@ -1278,7 +1434,11 @@ fn filter_basic_against_perfect(
     }
 
     let before = out.len();
-    for &e in basic {
+    for (idx, &e) in basic.iter().enumerate() {
+        if pins.is_pinned(span, idx) {
+            out.push(e);
+            continue;
+        }
         let a = e.a as usize;
         let b = e.b as usize;
         let w = f64::from(e.w);
@@ -1430,12 +1590,559 @@ fn pull_upper_pair(
     }
 }
 
+/// Scans one lower neighbor `z` of `x` (arc `zx`) to update witness picks for
+/// surviving non-direct shortcuts on `x -> y` (`need_up`) and `y -> x` (`need_down`).
+#[allow(clippy::too_many_arguments)]
+fn scan_witness_neighbor(
+    g: &Graph,
+    m: &Metric,
+    dir_weights: &[f32],
+    h: &Hierarchy,
+    junction: &[u32],
+    basic_up_arena: &PagedArena<Entry>,
+    basic_down_arena: &PagedArena<Entry>,
+    basic_up_span: &[u64],
+    basic_down_span: &[u64],
+    loop_arena: &PagedArena<LoopEntry>,
+    loop_span: &[u64],
+    up: &[u32],
+    need_up_off: &[usize],
+    need_up: &[NeedWitness],
+    need_down_off: &[usize],
+    need_down: &[NeedWitness],
+    z: u32,
+    zx: u32,
+    best_up: &mut [WitnessPick],
+    best_down: &mut [WitnessPick],
+    mut rem: Option<(&mut [u32], &mut [u32], &mut usize)>,
+    t_z: &mut Vec<f64>,
+    turns: &mut Vec<f32>,
+) {
+    let w_xz = basic_down_arena.get(basic_down_span[zx as usize]);
+    let w_zx = basic_up_arena.get(basic_up_span[zx as usize]);
+    if w_xz.is_empty() && w_zx.is_empty() {
+        return;
+    }
+    let end = h.up_first[z as usize + 1] as usize;
+    let mut k = 0usize;
+    let mut t_z_ready = false;
+    let v_z = junction[z as usize];
+    let d_z = g.out_arcs(v_z).len();
+
+    for zy in zx as usize + 1..end {
+        let y = h.up_head[zy];
+        k += up[k..].partition_point(|&t| t < y);
+        if k >= up.len() || up[k] != y {
+            continue;
+        }
+        let u_lo = need_up_off[k];
+        let u_hi = need_up_off[k + 1];
+        let d_lo = need_down_off[k];
+        let d_hi = need_down_off[k + 1];
+        let want_u = u_lo < u_hi && !w_xz.is_empty() && rem.as_ref().is_none_or(|r| r.0[k] > 0);
+        let want_d = d_lo < d_hi && !w_zx.is_empty() && rem.as_ref().is_none_or(|r| r.1[k] > 0);
+        if !want_u && !want_d {
+            continue;
+        }
+        let w_zy = if want_u { basic_up_arena.get(basic_up_span[zy]) } else { &[] };
+        let w_yz = if want_d { basic_down_arena.get(basic_down_span[zy]) } else { &[] };
+        if w_zy.is_empty() && w_yz.is_empty() {
+            continue;
+        }
+        if !t_z_ready {
+            fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[z as usize]), v_z, t_z, turns);
+            t_z_ready = true;
+        }
+        if !w_zy.is_empty() {
+            for ni in u_lo..u_hi {
+                if best_up[ni].hit && best_up[ni].z >= z {
+                    continue;
+                }
+                let need = need_up[ni];
+                'pair_u: for (i1, &e1) in w_xz.iter().enumerate() {
+                    if e1.a != need.a {
+                        continue;
+                    }
+                    let w1 = f64::from(e1.w);
+                    if w1 > need.pin_thresh && w1 >= best_up[ni].cand {
+                        continue;
+                    }
+                    let row_t = &t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
+                    for (i2, &e2) in w_zy.iter().enumerate() {
+                        if e2.b != need.b {
+                            continue;
+                        }
+                        let sum_w = w1 + f64::from(e2.w);
+                        if sum_w > need.pin_thresh && sum_w >= best_up[ni].cand {
+                            continue;
+                        }
+                        let t = row_t[e2.a as usize];
+                        if !t.is_finite() {
+                            continue;
+                        }
+                        let cand = sum_w + t;
+                        let hit = cand <= need.pin_thresh;
+                        let pick = WitnessPick {
+                            hit,
+                            cand,
+                            z,
+                            arc_down: zx,
+                            idx_down: i1 as u16,
+                            arc_up: zy as u32,
+                            idx_up: i2 as u16,
+                        };
+                        let was_hit = best_up[ni].hit;
+                        best_up[ni] = best_up[ni].prefer(pick);
+                        if hit {
+                            if !was_hit && let Some(ref mut r) = rem {
+                                r.0[k] -= 1;
+                                *r.2 -= 1;
+                            }
+                            break 'pair_u;
+                        }
+                    }
+                }
+            }
+        }
+        if !w_yz.is_empty() {
+            for ni in d_lo..d_hi {
+                if best_down[ni].hit && best_down[ni].z >= z {
+                    continue;
+                }
+                let need = need_down[ni];
+                'pair_d: for (i1, &e1) in w_yz.iter().enumerate() {
+                    if e1.a != need.a {
+                        continue;
+                    }
+                    let w1 = f64::from(e1.w);
+                    if w1 > need.pin_thresh && w1 >= best_down[ni].cand {
+                        continue;
+                    }
+                    let row_t = &t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
+                    for (i2, &e2) in w_zx.iter().enumerate() {
+                        if e2.b != need.b {
+                            continue;
+                        }
+                        let sum_w = w1 + f64::from(e2.w);
+                        if sum_w > need.pin_thresh && sum_w >= best_down[ni].cand {
+                            continue;
+                        }
+                        let t = row_t[e2.a as usize];
+                        if !t.is_finite() {
+                            continue;
+                        }
+                        let cand = sum_w + t;
+                        let hit = cand <= need.pin_thresh;
+                        let pick = WitnessPick {
+                            hit,
+                            cand,
+                            z,
+                            arc_down: zy as u32,
+                            idx_down: i1 as u16,
+                            arc_up: zx,
+                            idx_up: i2 as u16,
+                        };
+                        let was_hit = best_down[ni].hit;
+                        best_down[ni] = best_down[ni].prefer(pick);
+                        if hit {
+                            if !was_hit && let Some(ref mut r) = rem {
+                                r.1[k] -= 1;
+                                *r.2 -= 1;
+                            }
+                            break 'pair_d;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pins one exact lower-triangle witness `(basic_down[zx], basic_up[zy])` for every
+/// surviving non-direct entry on `x`'s upward and downward arcs, guaranteeing Phase 2
+/// never deletes a lower witness required by `unpack_shortcut`.
+#[allow(clippy::too_many_arguments)]
+fn pin_shortcut_witnesses(
+    g: &Graph,
+    m: &Metric,
+    dir_weights: &[f32],
+    h: &Hierarchy,
+    down: &Down,
+    junction: &[u32],
+    basic_up_arena: &PagedArena<Entry>,
+    basic_down_arena: &PagedArena<Entry>,
+    basic_up_span: &[u64],
+    basic_down_span: &[u64],
+    loop_arena: &PagedArena<LoopEntry>,
+    loop_span: &[u64],
+    x: u32,
+    unchanged: bool,
+    kept_up_off: &[u32],
+    kept_up_entries: &[Entry],
+    kept_down_off: &[u32],
+    kept_down_entries: &[Entry],
+    sc: &mut TopScratch,
+    pins_up: &mut Vec<(u64, u16)>,
+    pins_down: &mut Vec<(u64, u16)>,
+) {
+    let up = h.up(x);
+    let du = up.len();
+    if du == 0 {
+        return;
+    }
+    let lo = h.up_first[x as usize] as usize;
+    let arcs_x = g.out_arcs(junction[x as usize]);
+
+    sc.need_up_off.clear();
+    sc.need_up.clear();
+    sc.need_down_off.clear();
+    sc.need_down.clear();
+    sc.rem_up.clear();
+    sc.rem_down.clear();
+    sc.need_up_off.reserve(du + 1);
+    sc.need_down_off.reserve(du + 1);
+
+    for (i, &u) in up.iter().enumerate() {
+        let arcs_u = g.out_arcs(junction[u as usize]);
+        sc.need_up_off.push(sc.need_up.len());
+        let u_slice = if unchanged {
+            basic_up_arena.get(basic_up_span[lo + i])
+        } else {
+            &kept_up_entries[kept_up_off[i] as usize..kept_up_off[i + 1] as usize]
+        };
+        let u_start = sc.need_up.len();
+        for &e in u_slice {
+            let thresh = pin_thresh(e.w);
+            let first_de = arcs_x[e.a as usize];
+            let last_de = arcs_u[e.b as usize] ^ 1;
+            if first_de == last_de && dir_weights[first_de as usize].is_finite() && f64::from(dir_weights[first_de as usize]) <= thresh {
+                continue;
+            }
+            sc.need_up.push(NeedWitness {
+                a: e.a,
+                b: e.b,
+                pin_thresh: thresh,
+            });
+        }
+        sc.rem_up.push((sc.need_up.len() - u_start) as u32);
+
+        sc.need_down_off.push(sc.need_down.len());
+        let d_slice = if unchanged {
+            basic_down_arena.get(basic_down_span[lo + i])
+        } else {
+            &kept_down_entries[kept_down_off[i] as usize..kept_down_off[i + 1] as usize]
+        };
+        let d_start = sc.need_down.len();
+        for &e in d_slice {
+            let thresh = pin_thresh(e.w);
+            let first_de = arcs_u[e.a as usize];
+            let last_de = arcs_x[e.b as usize] ^ 1;
+            if first_de == last_de && dir_weights[first_de as usize].is_finite() && f64::from(dir_weights[first_de as usize]) <= thresh {
+                continue;
+            }
+            sc.need_down.push(NeedWitness {
+                a: e.a,
+                b: e.b,
+                pin_thresh: thresh,
+            });
+        }
+        sc.rem_down.push((sc.need_down.len() - d_start) as u32);
+    }
+    sc.need_up_off.push(sc.need_up.len());
+    sc.need_down_off.push(sc.need_down.len());
+
+    let mut total_rem = sc.need_up.len() + sc.need_down.len();
+    if total_rem == 0 {
+        return;
+    }
+
+    let (dl, dh) = (down.first[x as usize] as usize, down.first[x as usize + 1] as usize);
+    let work: usize = if dh - dl < HEAVY_ARCS {
+        0
+    } else {
+        (dl..dh)
+            .map(|i| h.up_first[down.head[i] as usize + 1] as usize - down.arc[i] as usize - 1)
+            .sum()
+    };
+
+    if work >= HEAVY_TRIANGLES {
+        let nu = sc.need_up.len();
+        let nd = sc.need_down.len();
+        let need_up_off = &sc.need_up_off;
+        let need_up = &sc.need_up;
+        let need_down_off = &sc.need_down_off;
+        let need_down = &sc.need_down;
+        let (p_up, p_down) = (dl..dh)
+            .into_par_iter()
+            .with_min_len(16)
+            .fold(
+                || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd], Vec::new(), Vec::new()),
+                |(mut b_up, mut b_down, mut t_z, mut turns), di| {
+                    scan_witness_neighbor(
+                        g,
+                        m,
+                        dir_weights,
+                        h,
+                        junction,
+                        basic_up_arena,
+                        basic_down_arena,
+                        basic_up_span,
+                        basic_down_span,
+                        loop_arena,
+                        loop_span,
+                        up,
+                        need_up_off,
+                        need_up,
+                        need_down_off,
+                        need_down,
+                        down.head[di],
+                        down.arc[di],
+                        &mut b_up,
+                        &mut b_down,
+                        None,
+                        &mut t_z,
+                        &mut turns,
+                    );
+                    (b_up, b_down, t_z, turns)
+                },
+            )
+            .map(|(u, d, _, _)| (u, d))
+            .reduce(
+                || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd]),
+                |(mut au, mut ad), (bu, bd)| {
+                    for (a, b) in au.iter_mut().zip(bu) {
+                        *a = a.prefer(b);
+                    }
+                    for (a, b) in ad.iter_mut().zip(bd) {
+                        *a = a.prefer(b);
+                    }
+                    (au, ad)
+                },
+            );
+        for pick in p_up.into_iter().chain(p_down) {
+            debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
+            if pick.is_valid() {
+                pins_down.push((basic_down_span[pick.arc_down as usize], pick.idx_down));
+                pins_up.push((basic_up_span[pick.arc_up as usize], pick.idx_up));
+            }
+        }
+    } else {
+        sc.best_up.clear();
+        sc.best_up.resize(sc.need_up.len(), WitnessPick::NONE);
+        sc.best_down.clear();
+        sc.best_down.resize(sc.need_down.len(), WitnessPick::NONE);
+        for di in (dl..dh).rev() {
+            if total_rem == 0 {
+                break;
+            }
+            scan_witness_neighbor(
+                g,
+                m,
+                dir_weights,
+                h,
+                junction,
+                basic_up_arena,
+                basic_down_arena,
+                basic_up_span,
+                basic_down_span,
+                loop_arena,
+                loop_span,
+                up,
+                &sc.need_up_off,
+                &sc.need_up,
+                &sc.need_down_off,
+                &sc.need_down,
+                down.head[di],
+                down.arc[di],
+                &mut sc.best_up,
+                &mut sc.best_down,
+                Some((&mut sc.rem_up, &mut sc.rem_down, &mut total_rem)),
+                &mut sc.tmp_t,
+                &mut sc.turns,
+            );
+        }
+        for &pick in sc.best_up.iter().chain(&sc.best_down) {
+            debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
+            if pick.is_valid() {
+                pins_down.push((basic_down_span[pick.arc_down as usize], pick.idx_down));
+                pins_up.push((basic_up_span[pick.arc_up as usize], pick.idx_up));
+            }
+        }
+    }
+}
+
+/// Pins every lower excursion `(basic_down[zx], basic_up[zx])` used by the
+/// optimal loop path for each `LoopEntry` at `x`, preventing Phase 2 from
+/// deleting witnesses needed by `unpack_turn_loop`.
+#[allow(clippy::too_many_arguments)]
+fn pin_loop_witnesses(
+    g: &Graph,
+    m: &Metric,
+    dir_weights: &[f32],
+    down: &Down,
+    junction: &[u32],
+    basic_up_arena: &PagedArena<Entry>,
+    basic_down_arena: &PagedArena<Entry>,
+    basic_up_span: &[u64],
+    basic_down_span: &[u64],
+    loop_arena: &PagedArena<LoopEntry>,
+    loop_span: &[u64],
+    x: u32,
+    loops_x: &[LoopEntry],
+    sc: &mut TopScratch,
+    pins_up: &mut Vec<(u64, u16)>,
+    pins_down: &mut Vec<(u64, u16)>,
+) {
+    let v_x = junction[x as usize];
+    let arcs_x = g.out_arcs(v_x);
+    let d_x = arcs_x.len();
+    fill_raw_turns(g, m, dir_weights, v_x, &mut sc.t_x, &mut sc.turns);
+
+    sc.loop_cost.clear();
+    sc.loop_cost.resize(d_x * d_x, f64::INFINITY);
+    sc.loop_wit.clear();
+    sc.loop_wit.resize(d_x * d_x, LoopPinWit::None);
+
+    for (qi, &de) in arcs_x.iter().enumerate() {
+        if g.head(de) == v_x {
+            let w = dir_weights[de as usize];
+            if w.is_finite()
+                && let Some(pi) = arcs_x.iter().position(|&other| other == de ^ 1)
+            {
+                let idx = qi * d_x + pi;
+                if f64::from(w) < sc.loop_cost[idx] {
+                    sc.loop_cost[idx] = f64::from(w);
+                    sc.loop_wit[idx] = LoopPinWit::SelfLoop;
+                }
+            }
+        }
+    }
+
+    let (dl, dh) = (down.first[x as usize] as usize, down.first[x as usize + 1] as usize);
+    for di in dl..dh {
+        let z = down.head[di];
+        let zx = down.arc[di];
+        let w_xz = basic_down_arena.get(basic_down_span[zx as usize]);
+        let w_zx = basic_up_arena.get(basic_up_span[zx as usize]);
+        if w_xz.is_empty() || w_zx.is_empty() {
+            continue;
+        }
+        let v_z = junction[z as usize];
+        let d_z = g.out_arcs(v_z).len();
+        fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[z as usize]), v_z, &mut sc.tmp_t, &mut sc.turns);
+        for (i1, &e1) in w_xz.iter().enumerate() {
+            let row_t = &sc.tmp_t[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
+            let w1 = f64::from(e1.w);
+            let base = e1.a as usize * d_x;
+            for (i2, &e2) in w_zx.iter().enumerate() {
+                let t = row_t[e2.a as usize];
+                if !t.is_finite() {
+                    continue;
+                }
+                let cand = w1 + t + f64::from(e2.w);
+                let idx = base + e2.b as usize;
+                if cand < sc.loop_cost[idx] {
+                    sc.loop_cost[idx] = cand;
+                    sc.loop_wit[idx] = LoopPinWit::Excursion {
+                        zx,
+                        idx_down: i1 as u16,
+                        idx_up: i2 as u16,
+                    };
+                }
+            }
+        }
+    }
+
+    let nv = 2 * d_x;
+    let mut i = 0;
+    while i < loops_x.len() {
+        let p = loops_x[i].p as usize;
+        let mut j = i + 1;
+        while j < loops_x.len() && loops_x[j].p as usize == p {
+            j += 1;
+        }
+
+        sc.loop_dist.clear();
+        sc.loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
+        sc.loop_prev.clear();
+        sc.loop_prev.resize(nv, usize::MAX);
+        sc.loop_visited.clear();
+        sc.loop_visited.resize(nv, false);
+        sc.loop_dist[p] = (0.0, 0);
+
+        for _ in 0..nv {
+            let mut best_u = usize::MAX;
+            let mut best_d = (f64::INFINITY, u32::MAX);
+            for u in 0..nv {
+                if !sc.loop_visited[u] && (sc.loop_dist[u].0 < best_d.0 || (sc.loop_dist[u].0 == best_d.0 && sc.loop_dist[u].1 < best_d.1)) {
+                    best_d = sc.loop_dist[u];
+                    best_u = u;
+                }
+            }
+            if best_u == usize::MAX || !best_d.0.is_finite() {
+                break;
+            }
+            sc.loop_visited[best_u] = true;
+            if best_u < d_x {
+                let row = &sc.t_x[best_u * d_x..(best_u + 1) * d_x];
+                for (qi, &t) in row.iter().enumerate() {
+                    if !t.is_finite() {
+                        continue;
+                    }
+                    let cand = (best_d.0 + t, best_d.1 + 1);
+                    let dst_v = d_x + qi;
+                    if cand.0 < sc.loop_dist[dst_v].0 || (cand.0 == sc.loop_dist[dst_v].0 && cand.1 < sc.loop_dist[dst_v].1) {
+                        sc.loop_dist[dst_v] = cand;
+                        sc.loop_prev[dst_v] = best_u;
+                    }
+                }
+            } else {
+                let qi = best_u - d_x;
+                let row = &sc.loop_cost[qi * d_x..(qi + 1) * d_x];
+                for (pi, &l) in row.iter().enumerate() {
+                    if !l.is_finite() {
+                        continue;
+                    }
+                    let cand = (best_d.0 + l, best_d.1 + 1);
+                    if cand.0 < sc.loop_dist[pi].0 || (cand.0 == sc.loop_dist[pi].0 && cand.1 < sc.loop_dist[pi].1) {
+                        sc.loop_dist[pi] = cand;
+                        sc.loop_prev[pi] = best_u;
+                    }
+                }
+            }
+        }
+
+        for le in &loops_x[i..j] {
+            let mut cur = d_x + le.q as usize;
+            let mut hops = 0usize;
+            while cur != p && cur != usize::MAX && hops <= nv {
+                let prev = sc.loop_prev[cur];
+                if prev == usize::MAX {
+                    break;
+                }
+                if prev >= d_x && cur < d_x {
+                    let qi = prev - d_x;
+                    let pi = cur;
+                    if let LoopPinWit::Excursion { zx, idx_down, idx_up } = sc.loop_wit[qi * d_x + pi] {
+                        pins_down.push((basic_down_span[zx as usize], idx_down));
+                        pins_up.push((basic_up_span[zx as usize], idx_up));
+                    }
+                }
+                cur = prev;
+                hops += 1;
+            }
+        }
+        i = j;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn customize_node_top_down(
     g: &Graph,
     m: &Metric,
     dir_weights: &[f32],
     h: &Hierarchy,
+    down: &Down,
     junction: &[u32],
     basic_up_arena: &PagedArena<Entry>,
     basic_down_arena: &PagedArena<Entry>,
@@ -1447,12 +2154,64 @@ fn customize_node_top_down(
     perf_down_span: &[u64],
     loop_arena: &PagedArena<LoopEntry>,
     loop_span: &[u64],
+    pin_up: &PinBits,
+    pin_down: &PinBits,
     x: u32,
     sc: &mut TopScratch,
 ) -> NodeTopOut {
     let up = h.up(x);
     let du = up.len();
+    let has_lower = down.first[x as usize] < down.first[x as usize + 1];
+    let loops_x = loop_arena.get(loop_span[x as usize]);
+    let mut pins_up = Vec::new();
+    let mut pins_down = Vec::new();
+
     if du < 2 {
+        if has_lower {
+            pin_shortcut_witnesses(
+                g,
+                m,
+                dir_weights,
+                h,
+                down,
+                junction,
+                basic_up_arena,
+                basic_down_arena,
+                basic_up_span,
+                basic_down_span,
+                loop_arena,
+                loop_span,
+                x,
+                true,
+                &[],
+                &[],
+                &[],
+                &[],
+                sc,
+                &mut pins_up,
+                &mut pins_down,
+            );
+            if !loops_x.is_empty() {
+                pin_loop_witnesses(
+                    g,
+                    m,
+                    dir_weights,
+                    down,
+                    junction,
+                    basic_up_arena,
+                    basic_down_arena,
+                    basic_up_span,
+                    basic_down_span,
+                    loop_arena,
+                    loop_span,
+                    x,
+                    loops_x,
+                    sc,
+                    &mut pins_up,
+                    &mut pins_down,
+                );
+            }
+        }
         return NodeTopOut {
             x,
             unchanged: true,
@@ -1466,6 +2225,8 @@ fn customize_node_top_down(
             kept_up_entries: Vec::new(),
             kept_down_off: Vec::new(),
             kept_down_entries: Vec::new(),
+            pins_up,
+            pins_down,
         };
     }
 
@@ -1601,7 +2362,7 @@ fn customize_node_top_down(
         }
     }
 
-    fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[x as usize]), v_x, &mut sc.t_x, &mut sc.turns);
+    fill_closed_turns(g, m, dir_weights, loops_x, v_x, &mut sc.t_x, &mut sc.turns);
 
     let mut perf_up_off = Vec::with_capacity(du + 1);
     let mut perf_down_off = Vec::with_capacity(du + 1);
@@ -1629,10 +2390,36 @@ fn customize_node_top_down(
         prune_local(pu_mat, d_x, d_u, &sc.t_x, Some(t_u), &mut sc.prune_sc, &mut perf_up_entries);
         prune_local(pd_mat, d_u, d_x, t_u, Some(&sc.t_x), &mut sc.prune_sc, &mut perf_down_entries);
 
-        let bu = basic_up_arena.get(basic_up_span[lo + i]);
-        let bd = basic_down_arena.get(basic_down_span[lo + i]);
-        let (de_u, dd_u) = filter_basic_against_perfect(bu, pu_mat, d_x, d_u, &sc.t_x, t_u, &mut sc.a_pb, &mut sc.m_perf, &mut kept_up_entries);
-        let (de_d, dd_d) = filter_basic_against_perfect(bd, pd_mat, d_u, d_x, t_u, &sc.t_x, &mut sc.a_pb, &mut sc.m_perf, &mut kept_down_entries);
+        let bu_span = basic_up_span[lo + i];
+        let bd_span = basic_down_span[lo + i];
+        let bu = basic_up_arena.get(bu_span);
+        let bd = basic_down_arena.get(bd_span);
+        let (de_u, dd_u) = filter_basic_against_perfect(
+            bu,
+            bu_span,
+            pin_up,
+            pu_mat,
+            d_x,
+            d_u,
+            &sc.t_x,
+            t_u,
+            &mut sc.a_pb,
+            &mut sc.m_perf,
+            &mut kept_up_entries,
+        );
+        let (de_d, dd_d) = filter_basic_against_perfect(
+            bd,
+            bd_span,
+            pin_down,
+            pd_mat,
+            d_u,
+            d_x,
+            t_u,
+            &sc.t_x,
+            &mut sc.a_pb,
+            &mut sc.m_perf,
+            &mut kept_down_entries,
+        );
         pruned_entries += de_u + de_d;
         pruned_dirs += dd_u + dd_d;
 
@@ -1640,6 +2427,52 @@ fn customize_node_top_down(
         perf_down_off.push(perf_down_entries.len() as u32);
         kept_up_off.push(kept_up_entries.len() as u32);
         kept_down_off.push(kept_down_entries.len() as u32);
+    }
+
+    if has_lower {
+        pin_shortcut_witnesses(
+            g,
+            m,
+            dir_weights,
+            h,
+            down,
+            junction,
+            basic_up_arena,
+            basic_down_arena,
+            basic_up_span,
+            basic_down_span,
+            loop_arena,
+            loop_span,
+            x,
+            false,
+            &kept_up_off,
+            &kept_up_entries,
+            &kept_down_off,
+            &kept_down_entries,
+            sc,
+            &mut pins_up,
+            &mut pins_down,
+        );
+        if !loops_x.is_empty() {
+            pin_loop_witnesses(
+                g,
+                m,
+                dir_weights,
+                down,
+                junction,
+                basic_up_arena,
+                basic_down_arena,
+                basic_up_span,
+                basic_down_span,
+                loop_arena,
+                loop_span,
+                x,
+                loops_x,
+                sc,
+                &mut pins_up,
+                &mut pins_down,
+            );
+        }
     }
 
     NodeTopOut {
@@ -1655,5 +2488,7 @@ fn customize_node_top_down(
         kept_up_entries,
         kept_down_off,
         kept_down_entries,
+        pins_up,
+        pins_down,
     }
 }

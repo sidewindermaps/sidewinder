@@ -228,6 +228,15 @@ pub struct Knobs {
     pub oncoming: f32,
 }
 
+impl Knobs {
+    /// Whether all turn and wait delay knobs are finite and nonnegative.
+    pub fn nonnegative(&self) -> bool {
+        [self.signal, self.signal_cluster_m, self.stop, self.give_way, self.turn, self.oncoming]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
+    }
+}
+
 impl Default for Knobs {
     fn default() -> Self {
         Knobs {
@@ -324,5 +333,27 @@ mod tests {
         let good = parse_knobs(Some(r#"{"signal": 12.5}"#));
         assert_eq!(good.signal, 12.5);
         assert_eq!(good.turn, def.turn);
+    }
+
+    #[test]
+    fn knobs_nonnegative_rejects_negative_and_non_finite() {
+        let def = Knobs::default();
+        assert!(def.nonnegative());
+        for bad in [
+            Knobs { signal: -0.1, ..def },
+            Knobs { stop: -1.0, ..def },
+            Knobs { give_way: -1.0, ..def },
+            Knobs { turn: -0.5, ..def },
+            Knobs { oncoming: -0.5, ..def },
+            Knobs { signal_cluster_m: -1.0, ..def },
+            Knobs { signal: f32::NAN, ..def },
+            Knobs { turn: f32::INFINITY, ..def },
+            Knobs {
+                oncoming: f32::NEG_INFINITY,
+                ..def
+            },
+        ] {
+            assert!(!bad.nonnegative(), "{bad:?}");
+        }
     }
 }

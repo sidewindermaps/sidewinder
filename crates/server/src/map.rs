@@ -169,9 +169,10 @@ impl Map {
 
     /// The map's hierarchy and its profiles' weights (`hierarchy::Pool::load`):
     /// a model they bound searches under their potential, exactly. A pool
-    /// without profiles or turn tables is no hierarchy.
+    /// without profile weights is no hierarchy (turn-table sidecars are
+    /// additive beside `SWWGHT04` weights).
     pub fn with_hierarchy(mut self, pool: Option<Arc<Pool>>) -> Map {
-        self.hierarchy = pool.filter(|p| !p.profiles.is_empty() || !p.turn_tables.is_empty());
+        self.hierarchy = pool.filter(|p| !p.profiles.is_empty());
         self.metrics.get_mut().unwrap().clear();
         let retired = self.custom.lock().unwrap().take();
         drop(retired);
@@ -215,12 +216,7 @@ impl Map {
     /// (`search::MAX_SETTLED` a search, `car::REQUEST_WORK` a drive). Not
     /// on a map without a hierarchy, or whose pool has no car.
     pub fn drives_far(&self, p: &Params) -> bool {
-        p.is_car()
-            && self
-                .hierarchy
-                .as_ref()
-                .is_some_and(|pool| pool.profiles.iter().any(|x| x.params.is_car()) || pool.turn_tables.iter().any(|x| x.params.is_car()))
-            && (self.potential_for(p).is_some() || self.turn_table_for(p).is_some())
+        p.is_car() && self.hierarchy.as_ref().is_some_and(|pool| pool.profiles.iter().any(|x| x.params.is_car())) && self.potential_for(p).is_some()
     }
 
     /// The region's customizer's cache, when it's on.

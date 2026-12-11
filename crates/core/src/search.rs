@@ -591,6 +591,11 @@ impl Found {
     }
 }
 
+enum TurnTableAttempt {
+    Done(Option<Found>),
+    Fallback(usize),
+}
+
 pub struct Search {
     /// (cost so far, the direction it came from) per direction.
     state: Pages<(f32, u32)>,
@@ -668,6 +673,8 @@ impl Search {
             self.weight_memo.release();
             self.potential = potential::Query::default();
             self.blend = potential::Query::default();
+            self.turn_table = crate::hierarchy::turn_table::Query::default();
+        } else {
             self.turn_table.trim();
         }
     }
@@ -682,10 +689,11 @@ impl Search {
     }
 
     pub fn route(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
-        if let Some(res) = self.try_turn_table(g, m, src, dst) {
-            return res;
-        }
-        if m.is_car() {
+        let prior_settled = match self.try_turn_table(g, m, src, dst) {
+            TurnTableAttempt::Done(res) => return res,
+            TurnTableAttempt::Fallback(settled) => settled,
+        };
+        let mut found = if m.is_car() {
             self.drive::<false>(g, m, src, dst, 4)
         } else if m.sided() {
             self.route_with::<false, false, true>(g, m, src, dst, 4, |de| m.weight(de))
@@ -693,42 +701,54 @@ impl Search {
             self.route_with::<true, false, false>(g, m, src, dst, 4, |de| m.weight(de))
         } else {
             self.route_with::<false, false, false>(g, m, src, dst, 4, |de| m.weight(de))
+        };
+        if prior_settled > 0 {
+            self.settled += prior_settled;
+            if let Some(ref mut f) = found {
+                f.settled += prior_settled;
+            }
         }
+        found
     }
 
     /// Dispatches eligible single-leg queries to direct Turn-Table CCH (#273),
-    /// returning `Some(result)` when provably exact or `None` to fall back to A*.
-    fn try_turn_table(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Option<Found>> {
+    /// returning `Done(result)` when provably exact or `Fallback(settled)` to
+    /// fall back to A* while preserving the TT-CCH settle count in telemetry.
+    fn try_turn_table(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> TurnTableAttempt {
         use crate::hierarchy::turn_table::{Outcome, QueryResult};
         if self.disable_turn_tables {
             self.last_turn_table = Outcome::Ineligible;
-            return None;
+            return TurnTableAttempt::Fallback(0);
         }
         let Some(tt) = m.turn_table.as_deref() else {
             self.last_turn_table = Outcome::Ineligible;
-            return None;
+            return TurnTableAttempt::Fallback(0);
         };
         if m.has_overlay() || m.sided() || !m.nonnegative_turns() {
             self.last_turn_table = Outcome::Ineligible;
-            return None;
+            return TurnTableAttempt::Fallback(0);
         }
         if m.is_car() {
-            if m.p.car_turn_per_km > 0.0 || crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some() {
+            if !m.p.car_turn_per_km.is_finite()
+                || m.p.car_turn_per_km > 0.0
+                || crate::car::area_of(g, src.edge).is_some()
+                || crate::car::area_of(g, dst.edge).is_some()
+            {
                 self.last_turn_table = Outcome::Ineligible;
-                return None;
+                return TurnTableAttempt::Fallback(0);
             }
         } else if let Some(view) = m.rider_view()
             && (m.p.alleycat || view.is_everywhere() || !view.areas().is_empty())
         {
             self.last_turn_table = Outcome::Ineligible;
-            return None;
+            return TurnTableAttempt::Fallback(0);
         }
         if let Some(reason) = self.control.stop(0) {
             self.stopped = Some(reason);
             self.gave_up = reason == SearchStopped::Exhausted;
             self.settled = 0;
             self.last_turn_table = Outcome::Used;
-            return Some(None);
+            return TurnTableAttempt::Done(None);
         }
         self.gave_up = false;
         self.stopped = None;
@@ -737,27 +757,27 @@ impl Search {
             QueryResult::Found(found) => {
                 self.settled = found.settled;
                 self.last_turn_table = Outcome::Used;
-                Some(Some(found))
+                TurnTableAttempt::Done(Some(found))
             }
             QueryResult::NoRoute { settled } => {
                 if m.is_car() && !crate::car::Ends::of(m, src.edge, dst.edge).is_empty() {
                     self.last_turn_table = Outcome::NoPublicRoute;
-                    return None;
+                    return TurnTableAttempt::Fallback(settled);
                 }
                 self.settled = settled;
                 self.last_turn_table = Outcome::Used;
-                Some(None)
+                TurnTableAttempt::Done(None)
             }
             QueryResult::Stopped { reason, settled } => {
                 self.settled = settled;
                 self.stopped = Some(reason);
                 self.gave_up = reason == SearchStopped::Exhausted;
                 self.last_turn_table = Outcome::Used;
-                Some(None)
+                TurnTableAttempt::Done(None)
             }
-            QueryResult::Fallback(reason) => {
+            QueryResult::Fallback { reason, settled } => {
                 self.last_turn_table = reason;
-                None
+                TurnTableAttempt::Fallback(settled)
             }
         }
     }
