@@ -128,9 +128,9 @@ pub fn exact_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], he
 /// [`Hierarchy`]: the elimination-tree level CSR and the inverse rank map
 /// (`junction[rank] == junction_id`).
 pub struct TopologyPrep {
-    pub level_first: Vec<u32>,
-    pub level_items: Vec<u32>,
-    pub junction: Vec<u32>,
+    pub(crate) level_first: Vec<u32>,
+    pub(crate) level_items: Vec<u32>,
+    pub(crate) junction: Vec<u32>,
 }
 
 impl TopologyPrep {
@@ -149,7 +149,10 @@ impl TopologyPrep {
     pub fn with_order(h: &Hierarchy, order: Vec<u32>) -> Self {
         assert_eq!(order.len(), h.n_states(), "order length mismatch");
         debug_assert!(
-            order.iter().enumerate().all(|(r, &v)| h.rank[v as usize] == r as u32),
+            order
+                .iter()
+                .enumerate()
+                .all(|(r, &v)| (v as usize) < h.rank.len() && h.rank[v as usize] == r as u32),
             "order is not the inverse of h.rank"
         );
         let (level_first, level_items) = levels(h);

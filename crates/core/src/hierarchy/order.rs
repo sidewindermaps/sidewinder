@@ -438,6 +438,7 @@ fn cut_between(places: Places, cell: &Cell, role: &[u8]) -> Cut {
 /// the sources when it's done (the minimum cut's sources' side).
 fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
     let n = cell.n();
+    debug_assert_eq!(role.len(), n);
     let mut sources_count = 0usize;
     let mut boundary_sources: Vec<u32> = Vec::new();
     for v in 0..n {

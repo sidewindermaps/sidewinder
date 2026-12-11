@@ -770,9 +770,34 @@ impl Hierarchy {
     /// (`down`), avoiding a duplicate downward-topology allocation when callers
     /// already hold `self.down()`.
     pub fn write_with_down(&self, down: &Down, path: &Path, meta: &serde_json::Value) -> Result<u64> {
+        let n = self.n_states();
+        let a = self.n_arcs();
         ensure!(
-            down.first.len() == self.n_states() + 1 && down.head.len() == self.n_arcs() && down.arc.len() == self.n_arcs(),
+            down.first.len() == n + 1 && down.head.len() == a && down.arc.len() == a,
             "hierarchy downward lists of the wrong sizes"
+        );
+        ensure!(
+            down.first[0] == 0 && down.first[n] as usize == a,
+            "hierarchy downward CSR boundary offsets mismatch"
+        );
+        debug_assert!(
+            (0..n).all(|y| {
+                let lo = down.first[y] as usize;
+                let hi = down.first[y + 1] as usize;
+                lo <= hi
+                    && hi <= a
+                    && (lo..hi).all(|i| {
+                        let z = down.head[i] as usize;
+                        let arc = down.arc[i] as usize;
+                        z < y
+                            && (i == lo || down.head[i] > down.head[i - 1])
+                            && arc < a
+                            && arc >= self.up_first[z] as usize
+                            && arc < self.up_first[z + 1] as usize
+                            && self.up_head[arc] as usize == y
+                    })
+            }),
+            "hierarchy downward lists do not match upward arcs"
         );
         let graph_id = meta["graph"]["graph_id"]
             .as_str()
@@ -1123,6 +1148,15 @@ mod tests {
             arc: MappedSlice::from_vec(Vec::new()),
         };
         assert!(h.write_with_down(&bad_down, &p2, &meta).is_err());
+
+        let mut bad_bounds_first = down.first.to_vec();
+        bad_bounds_first[0] = 1;
+        let bad_bounds = Down {
+            first: MappedSlice::from_vec(bad_bounds_first),
+            head: MappedSlice::from_vec(down.head.to_vec()),
+            arc: MappedSlice::from_vec(down.arc.to_vec()),
+        };
+        assert!(h.write_with_down(&bad_bounds, &p2, &meta).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
