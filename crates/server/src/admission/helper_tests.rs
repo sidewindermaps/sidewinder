@@ -108,3 +108,19 @@ async fn a_waiting_request_gets_the_next_worker_before_any_helper() {
     drop((theirs, helper));
     assert_eq!(search.available_permits(), 2);
 }
+
+#[test]
+fn try_helpers_caps_at_available_and_returns_all_permits() {
+    let app = app(5);
+    let h = app.admission.try_helpers(3);
+    assert_eq!(h.len(), 3);
+    assert_eq!(app.admission.search.available_permits(), 2);
+    let h2 = app.admission.try_helpers(4);
+    assert_eq!(h2.len(), 2);
+    assert_eq!(app.admission.search.available_permits(), 0);
+    assert!(app.admission.try_helpers(2).is_empty());
+    drop(h);
+    assert_eq!(app.admission.search.available_permits(), 3);
+    drop(h2);
+    assert_eq!(app.admission.search.available_permits(), 5);
+}

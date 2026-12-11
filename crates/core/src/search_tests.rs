@@ -126,14 +126,14 @@ fn pool_trim_counts_heap_capacity_and_keeps_small_allocations() {
 
     let mut tree = Tree::new(&g);
     tree.forward_time(&g, &m, &src, 1800.0);
-    let page = tree.state.slots[0].data.as_ref().unwrap().as_ptr();
+    let page = tree.state.cost.slots[0].data.as_ref().unwrap().as_ptr();
     let turns = tree.turns.as_ptr();
     tree.trim();
     tree.forward_time(&g, &m, &src, 1800.0);
     assert_eq!(tree.turns.as_ptr(), turns);
-    assert_eq!(tree.state.slots[0].data.as_ref().unwrap().as_ptr(), page);
+    assert_eq!(tree.state.cost.slots[0].data.as_ref().unwrap().as_ptr(), page);
     let count = MAX_BYTES_KEPT / (PAGE * std::mem::size_of::<(f32, f32, f32)>()) + 1;
-    tree.state = Pages::new(count * PAGE, (INF, 0.0, 0.0));
+    tree.state = TreeState::new(count * PAGE);
     tree.state.reset();
     for p in 0..count {
         tree.state.set((p * PAGE) as u32, (1.0, 2.0, 3.0));
@@ -729,4 +729,124 @@ fn labelled_reach_pauses_before_a_targets_expensive_far_end() {
     assert_eq!(early.to_point_labelled(&g, &m, &targets[0]), full.to_point_labelled(&g, &m, &targets[0]));
     early.resume(&g, &m);
     assert_eq!(early.to_point_labelled(&g, &m, &targets[0]), full.to_point_labelled(&g, &m, &targets[0]));
+}
+
+#[test]
+fn tree_state_split_cost_meta_reset_and_parallel_timed_streets() {
+    // Build a 12x12 street grid (enough edges to trigger multi-chunk work and
+    // test both TreeState split pages and timed_streets_into_parallel parity).
+    let side = 12u32;
+    let mut nodes = Vec::with_capacity((side * side) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            nodes.push([-902_000_000 + (x as i32) * 1000, 386_000_000 + (y as i32) * 1000]);
+        }
+    }
+    let mut net = Network::new(&nodes);
+    for y in 0..side {
+        for x in 0..side {
+            let u = y * side + x;
+            if x + 1 < side {
+                let e = net.edge(u, u + 1);
+                if y == 5 {
+                    e.way.level = crate::kinds::BUSY;
+                }
+            }
+            if y + 1 < side {
+                net.edge(u, u + side);
+            }
+        }
+    }
+    let g = net.build();
+
+    // Verify TreeState split cost/meta pages across set, get, reset, and trim.
+    let mut st = TreeState::new(g.n_edges() * 2);
+    st.reset();
+    assert_eq!(st.cost(0), INF);
+    assert_eq!(st.get(0), (INF, 0.0, 0.0));
+    st.set(5, (12.5, 100.0, 22.0));
+    assert_eq!(st.cost(5), 12.5);
+    assert_eq!(st.meta_of(5), (100.0, 22.0));
+    assert_eq!(st.get(5), (12.5, 100.0, 22.0));
+    st.reset();
+    assert_eq!(st.cost(5), INF);
+    assert_eq!(st.get(5), (INF, 0.0, 0.0));
+    st.set(5, (3.0, 40.0, 8.0));
+    assert_eq!(st.get(5), (3.0, 40.0, 8.0));
+
+    // Verify timed_streets_into_parallel (4 threads) matches sequential timed_streets bit-for-bit.
+    let m = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
+    let d_metric = Metric::lazy(&g, crate::plan::direct_params(&m).unwrap());
+    let src = at(&g, 0, 0.5);
+    let seconds = 180.0;
+    let how = Sampling {
+        seconds,
+        step: 12.5,
+        top_speed: 6.0,
+        margin: 100.0,
+    };
+
+    let mut fwd = Tree::new(&g);
+    fwd.forward_time_capped(&g, &m, &src, seconds, 1.5, 10_000);
+
+    let mut aux_seq = Tree::new(&g);
+    let mut pts_seq = Vec::new();
+    let mut runs_seq = Vec::new();
+    let mut beside_seq = Vec::new();
+    let cap_seq = CapCheck {
+        direct: &d_metric,
+        tree: &mut aux_seq,
+        factor: 1.5,
+        budget: 10_000,
+    };
+    let s_seq = fwd
+        .timed_streets(
+            &g,
+            &m,
+            &src,
+            how,
+            Some(cap_seq),
+            |_, timed| {
+                runs_seq.push(pts_seq.len()..pts_seq.len() + timed.len());
+                pts_seq.extend(timed.iter().map(|t| (t.point, t.time)));
+            },
+            |late| beside_seq.extend_from_slice(late),
+        )
+        .unwrap();
+
+    let (_, earliest) = fwd.unsettled_bound(&g, &m, &src, seconds, None).unwrap();
+    let fastest = Fastest::new(&g, &m, &src, seconds, &fwd.control);
+    let mut aux_par = Tree::new(&g);
+    aux_par.forward_time_capped(&g, &d_metric, &src, seconds, 1.5, 10_000);
+    let mut pts_par = Vec::new();
+    let mut runs_par = Vec::new();
+    let mut beside_par = Vec::new();
+    let cap_par = CapCheck {
+        direct: &d_metric,
+        tree: &mut aux_par,
+        factor: 1.5,
+        budget: 10_000,
+    };
+    let hints = TimedHints {
+        earliest: Some(earliest),
+        fastest: Some(fastest),
+        direct_searched: true,
+    };
+    let s_par = fwd
+        .timed_streets_into_parallel(&g, &m, &src, how, Some(cap_par), hints, 4, &mut pts_par, &mut runs_par, &mut beside_par)
+        .unwrap();
+
+    assert_eq!(runs_seq, runs_par);
+    assert_eq!(pts_seq.len(), pts_par.len());
+    for (a, b) in pts_seq.iter().zip(&pts_par) {
+        assert_eq!(a.0[0].to_bits(), b.0[0].to_bits());
+        assert_eq!(a.0[1].to_bits(), b.0[1].to_bits());
+        assert_eq!(a.1.to_bits(), b.1.to_bits());
+    }
+    assert_eq!(beside_seq, beside_par);
+    assert_eq!(s_seq.bounded, s_par.bounded);
+    assert_eq!(s_seq.fastest, s_par.fastest);
+    assert_eq!(s_seq.unsettled, s_par.unsettled);
+    assert_eq!(s_seq.work, s_par.work);
+    assert_eq!(s_seq.settled, s_par.settled);
 }

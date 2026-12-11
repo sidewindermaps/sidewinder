@@ -31,8 +31,12 @@ fn carriageway(g: &Graph, a: u32) -> Option<f64> {
 /// 40 m or past its next junction. Degree ignores car-only arms except trunks;
 /// other directions a bike cannot ride still count. No allocations or graph scan.
 pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
+    let first_len = g.edge_len[(first >> 1) as usize];
+    if !first_len.is_finite() || first_len > 40.0 || g.way_of(first).level != BUSY {
+        return None;
+    }
     let u = g.tail(first);
-    if g.way_of(first).level != BUSY || g.out_arcs(u).iter().filter(|&&a| !(g.car_roads && g.way_of(a).is_car_only_non_trunk())).count() <= 2 {
+    if g.out_arcs(u).iter().filter(|&&a| !(g.car_roads && g.way_of(a).is_car_only_non_trunk())).count() <= 2 {
         return None;
     }
     let mut last = first;
@@ -95,7 +99,12 @@ pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
 pub(crate) fn is_entry(g: &Graph, incoming: u32, outgoing: u32) -> bool {
     // At an internal degree-two node, both busy stretches are in the same
     // chain. At an endpoint only the chain's own reverse is not an entry.
-    incoming >> 1 != outgoing >> 1 && !along_its_road(g, incoming, outgoing) && candidate(g, outgoing).is_some_and(|c| !c.through_road)
+    let len = g.edge_len[(outgoing >> 1) as usize];
+    incoming >> 1 != outgoing >> 1
+        && len.is_finite()
+        && len <= 40.0
+        && !along_its_road(g, incoming, outgoing)
+        && candidate(g, outgoing).is_some_and(|c| !c.through_road)
 }
 
 /// Riding on along a named busy road into a link of the same name: where two

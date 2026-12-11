@@ -210,6 +210,11 @@ impl Drop for Owner {
     }
 }
 
+/// Direct-mapped slots in each `PageReader` (1024 pages = 4M directions,
+/// 16 KiB total). Holds an entire regional isochrone's Hilbert pages with a
+/// single tag comparison per direction and near-zero conflict misses.
+const READER_SLOTS: usize = 1024;
+
 impl PagedWeights {
     pub fn new(pool: &Arc<WeightPool>) -> PagedWeights {
         PagedWeights {
@@ -217,6 +222,16 @@ impl PagedWeights {
                 pool: pool.clone(),
                 id: NEXT_ID.fetch_add(1, Relaxed),
             }),
+        }
+    }
+
+    /// A search-local reader over this metric's pool pages: direct-mapped with
+    /// no TLS lookup, RefCell borrow, or eviction sweep per direction. Dropped
+    /// when the search ends, releasing all held pages.
+    pub fn reader(&self) -> PageReader<'_> {
+        PageReader {
+            paged: self,
+            slots: vec![ReaderSlot::EMPTY; READER_SLOTS].into_boxed_slice(),
         }
     }
 
@@ -248,6 +263,59 @@ impl PagedWeights {
             // The thread is exiting, or the table is in use.
             _ => compute(),
         }
+    }
+}
+
+#[derive(Clone)]
+struct ReaderSlot {
+    id: u32,
+    page: Option<Arc<Page>>,
+}
+
+impl ReaderSlot {
+    const EMPTY: Self = Self { id: u32::MAX, page: None };
+}
+
+/// A single search's direct-mapped handle cache over one metric's `PagedWeights`.
+pub struct PageReader<'a> {
+    paged: &'a PagedWeights,
+    slots: Box<[ReaderSlot]>,
+}
+
+impl PageReader<'_> {
+    /// A direction's base `(weight, seconds)`: read from a cached page handle,
+    /// or loaded from the pool / computed on miss. Bit-for-bit identical to
+    /// `PagedWeights::get_or`.
+    #[inline(always)]
+    pub fn get_or(&mut self, de: u32, compute: impl FnOnce() -> (f32, f32)) -> (f32, f32) {
+        let p = de >> PAGE_SHIFT;
+        let idx = p as usize & (READER_SLOTS - 1);
+        let slot = &self.slots[idx];
+        let page: &Page = if slot.id == p { slot.page.as_deref().unwrap() } else { self.load(idx, p) };
+        let bits = page[de as usize & (PAGE - 1)].load(Relaxed);
+        if bits != EMPTY { unpack(bits) } else { self.fill(idx, de, compute) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load(&mut self, idx: usize, p: u32) -> &Page {
+        let page = self.paged.owner.pool.page((self.paged.owner.id, p));
+        let slot = &mut self.slots[idx];
+        slot.id = p;
+        slot.page.insert(page)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill(&mut self, idx: usize, de: u32, compute: impl FnOnce() -> (f32, f32)) -> (f32, f32) {
+        let pair = compute();
+        let bits = pack(pair);
+        if bits != EMPTY
+            && let Some(page) = &self.slots[idx].page
+        {
+            page[de as usize & (PAGE - 1)].store(bits, Relaxed);
+        }
+        pair
     }
 }
 
@@ -390,5 +458,38 @@ mod tests {
             }
         });
         assert!(pool.pages() <= 4);
+    }
+
+    #[test]
+    fn page_reader_matches_get_or_across_slot_evictions_and_threads() {
+        let pool = WeightPool::with_pages(32).unwrap();
+        let w = PagedWeights::new(&pool);
+        // Touch pages spaced by READER_SLOTS so direct-mapped slots collide and replace.
+        let colliding: Vec<u32> = [0u32, 1, READER_SLOTS as u32, READER_SLOTS as u32 + 1, 2 * READER_SLOTS as u32]
+            .into_iter()
+            .flat_map(|p| [p * PAGE as u32, p * PAGE as u32 + 7, p * PAGE as u32 + PAGE as u32 - 1])
+            .collect();
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let w = &w;
+                    let colliding = &colliding;
+                    s.spawn(move || {
+                        let mut reader = w.reader();
+                        for _ in 0..3 {
+                            for &de in colliding {
+                                let a = reader.get_or(de, || pure(7, de));
+                                let b = w.get_or(de, || pure(7, de));
+                                assert_eq!(pack(a), pack(b));
+                                assert_eq!(pack(a), pack(pure(7, de)));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }

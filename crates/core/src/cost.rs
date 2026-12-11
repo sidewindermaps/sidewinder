@@ -2738,6 +2738,51 @@ impl<'g> Metric<'g> {
         self.p.nonnegative_turns()
     }
 
+    /// A conservative upper bound on any finite cost `turns_from_allowed` can
+    /// produce for this metric, or `INF` when unbounded / cars / negative turns.
+    pub(crate) fn max_finite_turn(&self) -> f32 {
+        if self.car || !self.nonnegative_turns() {
+            return INF;
+        }
+        let t = &self.p;
+        let u = if t.u_turn.is_finite() { t.u_turn } else { 0.0 };
+        if !t.turns {
+            return u;
+        }
+        let sf = 1.0f32.max(t.cross_stop_all_factor).max(t.cross_stop_approach_factor);
+        let busy = |lit: f32, unlit: f32| lit.max(unlit * sf);
+        let non_u = busy(t.cross_busy_light, t.cross_busy)
+            + t.cross_moderate
+            + t.enter_busy
+            + t.right.max(t.left)
+            + t.sharp_extra
+            + busy(t.left_across_busy_light, t.left_across_busy)
+            + busy(t.cross_busy_light, t.cross_busy)
+            + busy(t.through_busy_light, t.through_busy);
+        let bound = non_u.max(u);
+        if bound.is_finite() { bound * (1.0 + 1e-5) } else { INF }
+    }
+
+    /// A search-local fast reader for `(weight, seconds)` on this metric.
+    /// When the metric uses a `WeightPool`, avoids TLS lookups and RefCell
+    /// borrows on every direction; otherwise falls back to the metric directly.
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) fn fast_reader<'a>(&'a self) -> MetricReader<'a, 'g> {
+        #[cfg(not(feature = "lazy-profile"))]
+        if let Some(paged) = &self.paged
+            && self.cache.is_none()
+            && !self.alleycat_view
+        {
+            return MetricReader::Paged {
+                m: self,
+                reader: paged.reader(),
+                has_ends: self.ends.is_some(),
+                has_overlay: self.overlay.is_some(),
+            };
+        }
+        MetricReader::Direct(self)
+    }
+
     /// The cost of turning from `de_in` onto each direction leaving its end,
     /// in `out_arcs` order: `turn` for all of them, reading each street at
     /// the junction once rather than once per turn.
@@ -2836,21 +2881,39 @@ impl<'g> Metric<'g> {
         }
         // The traffic we ride in, and the road's own, which a turn across it crosses.
         let w_in = g.way_of(de_in);
-        let protected_in = self.protected(de_in);
+        let protected_in = self.protected_on(w_in, de_in);
         let road_in = w_in.level;
         let lv_in = if protected_in { kinds::QUIET } else { road_in };
         let left_hand = w_in.has3(graph::W3_LEFT_HAND);
-        // Each street's heading off ours, how busy its road is, and the
-        // traffic we'd ride in on it.
+        // Each street's heading off ours, how busy its road is, and its WayInfo
+        // (read once per arm instead of re-indexing `edge_way`/`ways` below).
+        let crossing = arcs.len() > 2;
         let mut info = [(0.0f32, 0u8); 16];
-        for (i, &a) in arcs.iter().enumerate() {
-            info[i] = (bearing_delta(b_in, g.de_bearing[a as usize][0]), g.way_of(a).level);
+        let mut ways: [&graph::WayInfo; 16] = [w_in; 16];
+        let mut any_busy_arm = false;
+        if crossing {
+            for (i, &a) in arcs.iter().enumerate() {
+                let w = g.way_of(a);
+                ways[i] = w;
+                let lv = w.level;
+                if lv == kinds::BUSY {
+                    any_busy_arm = true;
+                }
+                info[i] = (bearing_delta(b_in, g.de_bearing[a as usize][0]), lv);
+            }
+        } else {
+            for (i, &a) in arcs.iter().enumerate() {
+                if allowed(i) && a != de_in ^ 1 {
+                    let w = g.way_of(a);
+                    ways[i] = w;
+                    info[i] = (bearing_delta(b_in, g.de_bearing[a as usize][0]), w.level);
+                }
+            }
         }
         let info = &info[..arcs.len()];
         // At a node of two streets, no other is crossed or passed: the scans
         // over a junction's other arms below would find none.
-        let crossing = arcs.len() > 2;
-        let bike_crossings = crossing && t.bike_crossings && !t.foot && lv_in != kinds::BUSY && info.iter().any(|&(_, lv)| lv == kinds::BUSY);
+        let bike_crossings = crossing && t.bike_crossings && !t.foot && lv_in != kinds::BUSY && any_busy_arm;
         let din = de_in >> 1;
         let at = Arrival {
             de_in,
@@ -2873,11 +2936,12 @@ impl<'g> Metric<'g> {
             // The movement's lights, read only where a price depends on them.
             let lit = std::cell::OnceCell::new();
             let signals = || *lit.get_or_init(|| self.turn_signals(v, de_in, a));
-            let protected_out = self.protected(a);
+            let w_out = ways[i];
+            let protected_out = self.protected_on(w_out, a);
             let (delta, road_out) = info[i];
             let lv_out = if protected_out { kinds::QUIET } else { road_out };
             if context_in.is_some() && g.street_context_id(a) == context_in {
-                out.push(self.median_crossing(de_in, a, signals) + self.busy_junction_at(&at, i, protected_out, lv_out, signals));
+                out.push(self.median_crossing_level(de_in, a, lv_out, signals) + self.busy_junction_at(&at, i, w_out, protected_out, lv_out, signals));
                 continue;
             }
             let abs = delta.abs();
@@ -2928,7 +2992,7 @@ impl<'g> Metric<'g> {
                     cost += t.cross_moderate;
                 }
             }
-            out.push(cost + self.median_crossing(de_in, a, signals) + self.busy_junction_at(&at, i, protected_out, lv_out, signals));
+            out.push(cost + self.median_crossing_level(de_in, a, lv_out, signals) + self.busy_junction_at(&at, i, w_out, protected_out, lv_out, signals));
         }
         self.ban_turns(de_in, v, arcs, out);
     }
@@ -3023,11 +3087,16 @@ impl<'g> Metric<'g> {
     /// straight-on rule already prices each carriageway it crosses.
     #[inline]
     fn median_crossing(&self, de_in: u32, de_out: u32, signals: impl FnOnce() -> bool) -> f32 {
+        self.median_crossing_level(de_in, de_out, self.riding_level(de_out), signals)
+    }
+
+    #[inline]
+    fn median_crossing_level(&self, de_in: u32, de_out: u32, lv_out: u8, signals: impl FnOnce() -> bool) -> f32 {
         let t = &self.p;
         if !t.foot
             && t.turns
             && (t.cross_busy != 0.0 || t.cross_busy_light != 0.0)
-            && self.riding_level(de_out) == kinds::BUSY
+            && lv_out == kinds::BUSY
             && crate::median_links::is_entry(self.g, de_in, de_out)
         {
             self.busy_price(self.g.head(de_in), signals(), t.cross_busy_light, t.cross_busy)
@@ -3087,13 +3156,13 @@ impl<'g> Metric<'g> {
     /// headings and levels already worked out, reading the lights only
     /// where it charges.
     #[inline]
-    fn busy_junction_at(&self, at: &Arrival, i: usize, protected_out: bool, lv_out: u8, signals: impl FnOnce() -> bool) -> f32 {
+    fn busy_junction_at(&self, at: &Arrival, i: usize, w_out: &graph::WayInfo, protected_out: bool, lv_out: u8, signals: impl FnOnce() -> bool) -> f32 {
         let (g, p) = (self.g, &self.p);
-        if p.foot || !p.turns || (p.through_busy == 0.0 && p.through_busy_light == 0.0) || at.protected_in || protected_out {
+        if at.arcs.len() <= 2 || p.foot || !p.turns || (p.through_busy == 0.0 && p.through_busy_light == 0.0) || at.protected_in || protected_out {
             return 0.0;
         }
         let outgoing = at.arcs[i];
-        if at.ring_in != g.way_of(outgoing).has(graph::W_ROUNDABOUT) {
+        if at.ring_in != w_out.has(graph::W_ROUNDABOUT) {
             return 0.0;
         }
         let ring = at.ring_in;
@@ -3885,6 +3954,81 @@ pub fn angle_delta(a: f64, b: f64) -> f32 {
     d as f32
 }
 
+/// A search-local fast reader for `(weight, seconds)` on one `Metric`.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum MetricReader<'a, 'g> {
+    #[cfg(not(feature = "lazy-profile"))]
+    Paged {
+        m: &'a Metric<'g>,
+        reader: crate::weight_cache::PageReader<'a>,
+        has_ends: bool,
+        has_overlay: bool,
+    },
+    Direct(&'a Metric<'g>),
+}
+
+impl<'a, 'g> MetricReader<'a, 'g> {
+    #[inline(always)]
+    pub(crate) fn is_paged(&self) -> bool {
+        #[cfg(not(feature = "lazy-profile"))]
+        {
+            matches!(self, MetricReader::Paged { .. })
+        }
+        #[cfg(feature = "lazy-profile")]
+        {
+            false
+        }
+    }
+
+    /// `(weight, seconds)` bit-for-bit identical to `Metric::weight_and_seconds`.
+    #[inline(always)]
+    pub(crate) fn weight_and_seconds(&mut self, de: u32) -> (f32, f32) {
+        match self {
+            #[cfg(not(feature = "lazy-profile"))]
+            MetricReader::Paged {
+                m,
+                reader,
+                has_ends,
+                has_overlay,
+            } => {
+                let (mut w, mut s) = reader.get_or(de, || m.compute(de));
+                if *has_ends && (w == INF || s == INF) {
+                    let opened = m.opened(de);
+                    if w == INF {
+                        w = opened.0;
+                    }
+                    if s == INF {
+                        s = opened.1;
+                    }
+                }
+                if *has_overlay && let Some(o) = &m.overlay {
+                    w += o.penalty(de >> 1);
+                }
+                (w, s)
+            }
+            MetricReader::Direct(m) => m.weight_and_seconds(de),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn usable(&mut self, de: u32) -> bool {
+        match self {
+            #[cfg(not(feature = "lazy-profile"))]
+            MetricReader::Paged { .. } => self.weight_and_seconds(de).0.is_finite(),
+            MetricReader::Direct(m) => m.usable(de),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn seconds(&mut self, de: u32) -> f32 {
+        match self {
+            #[cfg(not(feature = "lazy-profile"))]
+            MetricReader::Paged { .. } => self.weight_and_seconds(de).1,
+            MetricReader::Direct(m) => m.seconds(de),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4354,6 +4498,34 @@ mod tests {
         g.ways = Box::leak(vec![bad_way].into_boxed_slice());
         let m_neg_speed = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
         assert_eq!(m_neg_speed.weight_and_seconds(0), (INF, INF));
+    }
+
+    #[test]
+    fn max_finite_turn_bounds_every_finite_turn() {
+        // 4-way crossroads mixing busy, moderate, and quiet roads, both lit and unlit.
+        let mut n = crate::test_support::Network::new(&[[0, 0], [0, 1000], [1000, 0], [0, -1000], [-1000, 0]]);
+        n.edge(0, 1).way.level = kinds::BUSY;
+        n.edge(0, 3).way.level = kinds::BUSY;
+        n.edge(0, 2).way.level = kinds::QUIET;
+        n.edge(0, 4).way.level = kinds::MODERATE;
+        let base = n.build();
+        for flags in [0u32, u32::from(kinds::N_SIGNALS), u32::from(kinds::N_CROSSING)] {
+            let mut g = base.clone();
+            g.node_flags = Box::leak(vec![flags; g.n_nodes()].into_boxed_slice());
+            for name in ["direct", "safer", "explore", "walk-direct", "walk-chill", "walk-explore"] {
+                let m = Metric::lazy(&g, Params::builtin(name, None).unwrap());
+                let bound = m.max_finite_turn();
+                for de_in in 0..(g.n_edges() * 2) as u32 {
+                    let v = g.head(de_in);
+                    for &de_out in g.out_arcs(v) {
+                        let t = m.turn(de_in, de_out);
+                        if t.is_finite() {
+                            assert!(t <= bound + 1e-4, "{name} turn {de_in}->{de_out} = {t} > max_finite_turn {bound}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
