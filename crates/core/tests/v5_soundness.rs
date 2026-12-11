@@ -53,12 +53,12 @@ fn small_graph() -> Graph {
     n.edge(1, 3);
     let mut g = n.build();
     g.str_offsets = &[0, 0, 4, 10, 17];
-    g.str_bytes = b"MainGravelasphalt";
+    g.str_bytes = b"Maingravelasphalt";
     let mut ways: Vec<_> = g.ways_iter().collect();
     ways[0].name = 1;
     ways[0].surface = 3; // asphalt (smooth)
     ways[1].name = 1;
-    ways[1].surface = 2; // Gravel (Wait: lowercase "gravel" is rough; let's test lowercase too)
+    ways[1].surface = 2; // gravel (rough)
     ways[2].name = 0;
     g.set_v4_ways(ways.leak());
     g.graph_id = graph::compute_graph_id(&g);
@@ -391,7 +391,17 @@ fn v5_pinned_sections_exclude_cold_display_and_geometry() {
     ] {
         assert!(names.contains(hot), "v5 pinned_set must include hot section {hot}");
     }
-    for cold in ["ways_cold", "str_offsets", "str_bytes", "edge_geom", "geom", "geom_ele", "node_osm", "meta"] {
+    for cold in [
+        "ways_cold",
+        "car_signs",
+        "str_offsets",
+        "str_bytes",
+        "edge_geom",
+        "geom",
+        "geom_ele",
+        "node_osm",
+        "meta",
+    ] {
         assert!(!names.contains(cold), "v5 pinned_set must exclude cold section {cold}");
     }
 
@@ -419,11 +429,20 @@ fn v5_pinned_sections_exclude_cold_display_and_geometry() {
     .map(off)
     .max()
     .unwrap();
-    let min_cold = ["node_osm", "ways_cold", "edge_geom", "geom", "geom_ele", "str_offsets", "str_bytes"]
-        .into_iter()
-        .map(off)
-        .min()
-        .unwrap();
+    let min_cold = [
+        "node_osm",
+        "ways_cold",
+        "car_signs",
+        "edge_geom",
+        "geom",
+        "geom_ele",
+        "str_offsets",
+        "str_bytes",
+    ]
+    .into_iter()
+    .map(off)
+    .min()
+    .unwrap();
     assert!(
         max_hot_fixed < min_cold,
         "hot fixed sections ({max_hot_fixed}) must sit contiguously before cold sections ({min_cold})"
@@ -599,6 +618,190 @@ fn v5_synthetic_elevation_climb8_routing_parity() {
         let rel = (f4.weight - f5.weight).abs() / f4.weight.max(1e-6);
         assert!(rel < 0.002, "{model} {overrides:?}: route weight {} vs {}", f4.weight, f5.weight);
     }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn has_partial_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().contains(".partial."))
+}
+
+#[test]
+fn atomic_inplace_upgrade_and_restamp_areas_no_sigbus() {
+    let dir = scratch("inplace-atomic");
+    let g4_mem = small_graph();
+    let path = dir.join("map.swmap");
+    graph::save_v4(&g4_mem, &path).unwrap();
+    let g4 = graph::load_verified(&path).unwrap();
+    assert_eq!(g4.format(), 4);
+
+    let area_flags = vec![graph::AREA_PARK, graph::AREA_BUSY, graph::AREA_VIBRANT];
+    graph::save_areas(&path, &area_flags, &[], &json!({"source": "inplace"})).unwrap();
+    let areas = graph::areas_path(&path);
+
+    // Same-file in-place upgrade v4 -> v5 must succeed atomically without SIGBUS.
+    let up = graph::upgrade_v5(&path, &path).unwrap();
+    assert_eq!(up.old_graph_id, g4.graph_id);
+    assert_ne!(up.new_graph_id, up.old_graph_id);
+    assert!(!has_partial_files(&dir), "no leftover .partial files after upgrade_v5");
+
+    // Same-file in-place restamp_areas must succeed atomically without SIGBUS.
+    graph::restamp_areas(&areas, &up.old_graph_id, &areas, up.new_graph_id, up.n_edges, up.n_strings).unwrap();
+    assert!(!has_partial_files(&dir), "no leftover .partial files after restamp_areas");
+
+    let g5 = graph::load_verified(&path).unwrap();
+    assert_eq!(g5.format(), FORMAT_V5);
+    assert_eq!(g5.graph_id, up.new_graph_id);
+    assert_eq!(g5.area(0), graph::AREA_PARK);
+    assert_eq!(g5.area(1), graph::AREA_BUSY);
+    assert_eq!(g5.area(2), graph::AREA_VIBRANT);
+
+    // Repeated in-place v5 -> v5 upgrade is also atomic and idempotent.
+    let up2 = graph::upgrade_v5(&path, &path).unwrap();
+    assert_eq!(up2.old_graph_id, up.new_graph_id);
+    assert_eq!(up2.new_graph_id, up.new_graph_id);
+    assert!(!has_partial_files(&dir));
+
+    // Symlink alias targeting the same inode must also upgrade cleanly without SIGBUS.
+    #[cfg(unix)]
+    {
+        let v4_real = dir.join("real-v4.swmap");
+        graph::save_v4(&g4_mem, &v4_real).unwrap();
+        let link = dir.join("alias.swmap");
+        std::os::unix::fs::symlink(&v4_real, &link).unwrap();
+        let up_sym = graph::upgrade_v5(&link, &v4_real).unwrap();
+        assert_eq!(up_sym.new_graph_id, up.new_graph_id);
+        assert_eq!(graph::load_verified(&v4_real).unwrap().format(), FORMAT_V5);
+        assert_eq!(graph::load_verified(&link).unwrap().format(), FORMAT_V5);
+        assert!(!has_partial_files(&dir));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn crafted_v5_and_v4_way_invariants_rejected() {
+    let dir = scratch("crafted-ways");
+    let g = small_graph();
+
+    // Overflow-proof str_at on u32::MAX and empty slices.
+    assert_eq!(graph::str_at(&[0, 4], b"Main", u32::MAX), "");
+    assert_eq!(graph::str_at(&[], b"", u32::MAX), "");
+    assert_eq!(graph::str_at(&[0, 4], b"Main", 0), "Main");
+
+    // SWMAP005 HotWay validation rejections.
+    let v5_path = dir.join("valid-v5.swmap");
+    graph::save_v5(&g, &v5_path).unwrap();
+    let secs_v5 = sections::read(&v5_path, graph::MAGIC_V5).unwrap();
+    let base_wh: Vec<HotWay> = bytemuck::cast_slice(secs_v5["ways_hot"]).to_vec();
+    let write_v5 = |label: &str, wh: &[HotWay]| -> PathBuf {
+        let mut out: Vec<(&str, &[u8])> = secs_v5
+            .iter()
+            .filter(|(k, _)| k.as_str() != "ways_hot")
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        out.push(("ways_hot", bytemuck::cast_slice(wh)));
+        let p = dir.join(format!("v5-{label}.swmap"));
+        sections::write(&p, graph::MAGIC_V5, &out).unwrap();
+        p
+    };
+
+    type V5Case = (&'static str, usize, fn(&mut HotWay));
+    let cases_v5: [V5Case; 13] = [
+        ("level-3", 0, |w| w.rc_level_link = (w.rc_level_link & !0x60) | (3 << 5)),
+        ("infra-single-5", 0, |w| w.infra = 5),
+        ("infra-dir-fwd-5", 0, |w| w.infra = kinds::INFRA_BY_DIRECTION | 5),
+        ("infra-dir-bwd-5", 0, |w| w.infra = kinds::INFRA_BY_DIRECTION | (5 << 3)),
+        ("smooth-reserved-6", 0, |w| w.smooth_extra |= 0x40),
+        ("smooth-reserved-7", 0, |w| w.smooth_extra |= 0x80),
+        ("rough-false-pos", 0, |w| w.smooth_extra |= graph::HW_ROUGH),
+        ("rough-false-neg", 1, |w| w.smooth_extra &= !graph::HW_ROUGH),
+        ("has-name-false-neg", 0, |w| w.smooth_extra &= !graph::HW_HAS_NAME),
+        ("has-name-false-pos", 2, |w| w.smooth_extra |= graph::HW_HAS_NAME),
+        ("name-tag-zero-named", 0, |w| w.name_tag = 0),
+        ("name-tag-wrong-named", 0, |w| w.name_tag = if w.name_tag == 1 { 2 } else { 1 }),
+        ("name-tag-nonzero-unnamed", 2, |w| w.name_tag = 7),
+    ];
+    for (label, idx, mutate) in cases_v5 {
+        let mut wh = base_wh.clone();
+        mutate(&mut wh[idx]);
+        let p = write_v5(label, &wh);
+        assert!(graph::load_verified(&p).is_err(), "crafted v5 ({label}) must be rejected");
+    }
+
+    // SWMAP004 WayInfo level and infra rejections.
+    let v4_path = dir.join("valid-v4.swmap");
+    graph::save_v4(&g, &v4_path).unwrap();
+    let secs_v4 = sections::read(&v4_path, graph::MAGIC).unwrap();
+    let base_w4: Vec<WayInfo> = bytemuck::cast_slice(secs_v4["ways"]).to_vec();
+    let write_v4 = |label: &str, ways: &[WayInfo]| -> PathBuf {
+        let mut out: Vec<(&str, &[u8])> = secs_v4.iter().filter(|(k, _)| k.as_str() != "ways").map(|(k, v)| (k.as_str(), *v)).collect();
+        out.push(("ways", bytemuck::cast_slice(ways)));
+        let p = dir.join(format!("v4-{label}.swmap"));
+        sections::write(&p, graph::MAGIC, &out).unwrap();
+        p
+    };
+
+    type V4Case = (&'static str, fn(&mut WayInfo));
+    let cases_v4: [V4Case; 5] = [
+        ("level-3", |w| w.level = 3),
+        ("level-99", |w| w.level = 99),
+        ("infra-single-5", |w| w.infra = 5),
+        ("infra-dir-fwd-5", |w| w.infra = kinds::INFRA_BY_DIRECTION | 5),
+        ("infra-dir-bwd-5", |w| w.infra = kinds::INFRA_BY_DIRECTION | (5 << 3)),
+    ];
+    for (label, mutate) in cases_v4 {
+        let mut ways = base_w4.clone();
+        mutate(&mut ways[0]);
+        let p = write_v4(label, &ways);
+        assert!(graph::load_verified(&p).is_err(), "crafted v4 ({label}) must be rejected");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn upgrade_v5_rejects_corrupt_meta_and_invalid_sections() {
+    let dir = scratch("upgrade-reject");
+    let g = small_graph();
+    let v4_path = dir.join("valid-v4.swmap");
+    graph::save_v4(&g, &v4_path).unwrap();
+    let secs = sections::read(&v4_path, graph::MAGIC).unwrap();
+
+    let write_v4_with = |label: &str, sec: &str, bytes: &[u8]| -> PathBuf {
+        let mut out: Vec<(&str, &[u8])> = secs.iter().filter(|(k, _)| k.as_str() != sec).map(|(k, v)| (k.as_str(), *v)).collect();
+        out.push((sec, bytes));
+        let p = dir.join(format!("{label}.swmap"));
+        sections::write(&p, graph::MAGIC, &out).unwrap();
+        p
+    };
+
+    // Corrupt meta JSON (invalid syntax and non-object JSON).
+    let bad_json = write_v4_with("bad-meta-json", "meta", b"{not valid json");
+    let non_obj = write_v4_with("non-object-meta", "meta", b"[1, 2, 3]");
+    let dst = dir.join("existing-dst.swmap");
+    std::fs::write(&dst, b"sentinel").unwrap();
+    assert!(graph::upgrade_v5(&bad_json, &dst).is_err(), "corrupt meta JSON must fail");
+    assert!(graph::upgrade_v5(&non_obj, &dst).is_err(), "non-object meta JSON must fail");
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sentinel", "failed upgrade must not touch dst");
+    assert!(!has_partial_files(&dir));
+
+    // Corrupt v4 way string ID and level rejected by deep validation inside upgrade_v5.
+    let mut bad_str_ways: Vec<WayInfo> = bytemuck::cast_slice(secs["ways"]).to_vec();
+    bad_str_ways[0].surface = 999;
+    let bad_str = write_v4_with("bad-way-surface", "ways", bytemuck::cast_slice(&bad_str_ways));
+    assert!(graph::upgrade_v5(&bad_str, &dst).is_err());
+
+    let mut bad_lv_ways: Vec<WayInfo> = bytemuck::cast_slice(secs["ways"]).to_vec();
+    bad_lv_ways[0].level = 3;
+    let bad_lv = write_v4_with("bad-way-level", "ways", bytemuck::cast_slice(&bad_lv_ways));
+    assert!(graph::upgrade_v5(&bad_lv, &dst).is_err());
+
+    assert_eq!(std::fs::read(&dst).unwrap(), b"sentinel");
+    assert!(!has_partial_files(&dir));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

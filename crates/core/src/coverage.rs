@@ -110,7 +110,7 @@ fn cells_of(coords: &[[i32; 2]], side: i32) -> ([i32; 4], Vec<Row>) {
 /// A junction counts for coverage and elevation density when a rider can use an arm.
 pub fn rider_junction(g: &Graph, v: u32) -> bool {
     g.out_arcs(v).iter().any(|&a| {
-        let w = g.way_of(a);
+        let w = g.way_hot_of(a);
         w.has(crate::graph::W_BIKE | crate::graph::W_FOOT) || w.has3(crate::graph::W3_PRIVATE)
     })
 }

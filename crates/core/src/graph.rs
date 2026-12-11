@@ -15,7 +15,6 @@ use crate::sha256;
 use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -479,10 +478,10 @@ impl ColdWay {
 #[inline]
 pub fn str_at<'a>(str_offsets: &[u32], str_bytes: &'a [u8], id: u32) -> &'a str {
     let i = id as usize;
-    if i + 1 >= str_offsets.len() {
+    let Some(pair) = i.checked_add(2).and_then(|end| str_offsets.get(i..end)) else {
         return "";
-    }
-    let (a, b) = (str_offsets[i] as usize, str_offsets[i + 1] as usize);
+    };
+    let (a, b) = (pair[0] as usize, pair[1] as usize);
     str_bytes.get(a..b).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("")
 }
 
@@ -890,7 +889,7 @@ pub fn save_areas_for(
         ("sights", bytemuck::cast_slice(sights)),
         ("vibrance", vibrance),
     ];
-    sections::write(out, AREAS_MAGIC, &secs)
+    sections::write_atomic(out, AREAS_MAGIC, &secs)
 }
 
 /// Validates `.areas` sidecar invariants before leaking its mapping.
@@ -1228,33 +1227,68 @@ impl Graph {
         (Side::from_bits(byte), Side::from_bits(byte >> 2))
     }
 
-    /// Facts of the attached facility used in this direction, if mapped.
-    #[inline]
-    pub fn facility(&self, de: u32) -> Option<&FacilityFacts> {
+    /// Facts of the attached facility used in this direction when `way` and its
+    /// raw `infra` byte are already loaded.
+    #[inline(always)]
+    pub fn facility_of(&self, way: u32, infra: u8, de: u32) -> Option<&FacilityFacts> {
         if self.facility_facts.is_empty() {
             return None;
         }
-        let (he, hw) = self.edge_and_way_hot(de);
-        if !matches!(hw.infra_for(de & 1 == 1), crate::kinds::INFRA_PAINT | crate::kinds::INFRA_PROTECTED) {
+        let dir_infra = if infra & crate::kinds::INFRA_BY_DIRECTION == 0 {
+            infra
+        } else if de & 1 == 1 {
+            (infra >> 3) & 7
+        } else {
+            infra & 7
+        };
+        if !matches!(dir_infra, crate::kinds::INFRA_PAINT | crate::kinds::INFRA_PROTECTED) {
             return None;
         }
-        let key = (he.way, (de & 1) as u8);
+        let key = (way, (de & 1) as u8);
         self.facility_facts
             .binary_search_by_key(&key, |s| (s.way, s.against))
             .ok()
             .map(|i| &self.facility_facts[i])
     }
 
-    /// The speed of riding a normally pushed path, before hills.
-    pub fn riding_speed(&self, de: u32) -> f32 {
-        let (he, wi) = self.edge_and_way_hot(de);
-        let speed = self.riding_speeds.binary_search_by_key(&he.way, |s| s.way).ok().map(|i| &self.riding_speeds[i]);
+    /// Facts of the attached facility used in this direction, if mapped.
+    #[inline]
+    pub fn facility(&self, de: u32) -> Option<&FacilityFacts> {
+        if self.facility_facts.is_empty() {
+            return None;
+        }
+        let e = (de >> 1) as usize;
+        let (way, infra) = match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => {
+                let w = edges_hot[e].way;
+                (w, ways_hot[w as usize].infra)
+            }
+            GraphLayout::V4 { edge_way, ways, .. } => {
+                let w = edge_way[e];
+                (w, ways[w as usize].infra)
+            }
+        };
+        self.facility_of(way, infra, de)
+    }
+
+    /// The speed of riding a normally pushed path when `way`, `infra`, and
+    /// default bike speeds are already loaded.
+    #[inline]
+    pub fn riding_speed_of(&self, way: u32, infra: u8, speed_fwd: f32, speed_bwd: f32, de: u32) -> f32 {
+        let speed = self.riding_speeds.binary_search_by_key(&way, |s| s.way).ok().map(|i| &self.riding_speeds[i]);
         match (speed, de & 1 == 1) {
             (Some(s), true) => s.bwd,
             (Some(s), false) => s.fwd,
-            (None, true) => self.facility(de).map_or(wi.bike_speed_bwd, |f| f.speed),
-            (None, false) => self.facility(de).map_or(wi.bike_speed_fwd, |f| f.speed),
+            (None, true) => self.facility_of(way, infra, de).map_or(speed_bwd, |f| f.speed),
+            (None, false) => self.facility_of(way, infra, de).map_or(speed_fwd, |f| f.speed),
         }
+    }
+
+    /// The speed of riding a normally pushed path, before hills.
+    pub fn riding_speed(&self, de: u32) -> f32 {
+        let way = self.edge_way((de >> 1) as usize);
+        let wi = self.way_hot(way);
+        self.riding_speed_of(way, wi.infra, wi.bike_speed_fwd, wi.bike_speed_bwd, de)
     }
 
     /// A stretch's map areas (0 when the graph has none).
@@ -1346,6 +1380,35 @@ impl Graph {
             GraphLayout::V4 { edge_len, .. } => edge_len[e],
         }
     }
+    /// `(way, len)` for a stretch without touching `edge_from` or `edge_to` on v4.
+    #[inline(always)]
+    pub fn edge_way_len(&self, e: usize) -> (u32, f32) {
+        match self.layout {
+            GraphLayout::V5 { edges_hot, .. } => {
+                let he = edges_hot[e];
+                (he.way, he.len)
+            }
+            GraphLayout::V4 { edge_way, edge_len, .. } => (edge_way[e], edge_len[e]),
+        }
+    }
+    /// `(tail, head)` endpoints of a direction in a single layout branch.
+    #[inline(always)]
+    pub fn endpoints(&self, de: u32) -> (u32, u32) {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, .. } => {
+                let he = edges_hot[e];
+                if de & 1 == 0 { (he.from, he.to) } else { (he.to, he.from) }
+            }
+            GraphLayout::V4 { edge_from, edge_to, .. } => {
+                if de & 1 == 0 {
+                    (edge_from[e], edge_to[e])
+                } else {
+                    (edge_to[e], edge_from[e])
+                }
+            }
+        }
+    }
     #[inline(always)]
     pub fn edge_climb(&self, e: usize) -> Climb {
         match self.layout {
@@ -1406,6 +1469,184 @@ impl Graph {
         match self.layout {
             GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize],
             GraphLayout::V4 { edge_way, ways, .. } => HotWay::from_way_info_hot(&ways[edge_way[e] as usize]),
+        }
+    }
+    /// Traffic stress level for a way (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_level(&self, way: u32) -> u8 {
+        match self.layout {
+            GraphLayout::V5 { ways_hot, .. } => ways_hot[way as usize].level(),
+            GraphLayout::V4 { ways, .. } => ways[way as usize].level,
+        }
+    }
+    /// Traffic stress level for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_level_of(&self, de: u32) -> u8 {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].level(),
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].level,
+        }
+    }
+    /// Primary `flags` byte for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_flags_of(&self, de: u32) -> u8 {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].flags,
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].flags,
+        }
+    }
+    /// Secondary `flags2` byte for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_flags2_of(&self, de: u32) -> u8 {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].flags2,
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].flags2,
+        }
+    }
+    /// Tertiary `flags3` byte for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_flags3_of(&self, de: u32) -> u8 {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].flags3,
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].flags3,
+        }
+    }
+    /// Raw `infra` byte for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_infra_of(&self, de: u32) -> u8 {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].infra,
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].infra,
+        }
+    }
+    /// Road class for a way (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_rc(&self, way: u32) -> RoadClass {
+        match self.layout {
+            GraphLayout::V5 { ways_hot, .. } => ways_hot[way as usize].rc(),
+            GraphLayout::V4 { ways, .. } => ways[way as usize].rc(),
+        }
+    }
+    /// Road class for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_rc_of(&self, de: u32) -> RoadClass {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].rc(),
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].rc(),
+        }
+    }
+    /// Surface string ID for a way without constructing `ColdWay` on v4.
+    #[inline(always)]
+    pub fn way_surface(&self, way: u32) -> u32 {
+        match self.layout {
+            GraphLayout::V5 { ways_cold, .. } => ways_cold[way as usize].surface,
+            GraphLayout::V4 { ways, .. } => ways[way as usize].surface,
+        }
+    }
+    /// Tests a bit in `flags` for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_has_flag_of(&self, de: u32, flag: u8) -> bool {
+        self.way_flags_of(de) & flag != 0
+    }
+    /// Tests a bit in `flags2` for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_has2_of(&self, de: u32, flag: u8) -> bool {
+        self.way_flags2_of(de) & flag != 0
+    }
+    /// Tests a bit in `flags3` for a direction (zero `HotWay` packing on v4).
+    #[inline(always)]
+    pub fn way_has3_of(&self, de: u32, flag: u8) -> bool {
+        self.way_flags3_of(de) & flag != 0
+    }
+    /// Whether walking tracks left/right sides on this direction's way
+    /// (single layout branch, short-circuits on `level < MODERATE`).
+    #[inline(always)]
+    pub fn way_is_sided_of(&self, de: u32) -> bool {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => {
+                let w = &ways_hot[edges_hot[e].way as usize];
+                w.level() >= crate::kinds::MODERATE && !w.rc().is_path() && !w.has2(W2_CROSSING) && !w.has(W_FERRY)
+            }
+            GraphLayout::V4 { edge_way, ways, .. } => {
+                let w = &ways[edge_way[e] as usize];
+                w.level >= crate::kinds::MODERATE && !w.rc().is_path() && !w.has2(W2_CROSSING) && !w.has(W_FERRY)
+            }
+        }
+    }
+    /// Whether this direction's way is a closed non-trunk car-only road.
+    #[inline(always)]
+    pub fn way_is_car_only_non_trunk_of(&self, de: u32) -> bool {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => ways_hot[edges_hot[e].way as usize].is_car_only_non_trunk(),
+            GraphLayout::V4 { edge_way, ways, .. } => ways[edge_way[e] as usize].is_car_only_non_trunk(),
+        }
+    }
+    /// `(level, infra, flags, flags2)` for a junction arm in a single lookup.
+    #[inline(always)]
+    pub fn way_turn_arm_of(&self, de: u32) -> (u8, u8, u8, u8) {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => {
+                let w = &ways_hot[edges_hot[e].way as usize];
+                (w.level(), w.infra, w.flags, w.flags2)
+            }
+            GraphLayout::V4 { edge_way, ways, .. } => {
+                let w = &ways[edge_way[e] as usize];
+                (w.level, w.infra, w.flags, w.flags2)
+            }
+        }
+    }
+    /// `(level, infra, flags, flags2, flags3)` for an incoming junction arm.
+    #[inline(always)]
+    pub fn way_turn_in_of(&self, de: u32) -> (u8, u8, u8, u8, u8) {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => {
+                let w = &ways_hot[edges_hot[e].way as usize];
+                (w.level(), w.infra, w.flags, w.flags2, w.flags3)
+            }
+            GraphLayout::V4 { edge_way, ways, .. } => {
+                let w = &ways[edge_way[e] as usize];
+                (w.level, w.infra, w.flags, w.flags2, w.flags3)
+            }
+        }
+    }
+    /// `(road_class, level, flags2)` for walk crossing checks in a single lookup.
+    #[inline(always)]
+    pub fn way_walk_facts_of(&self, de: u32) -> (RoadClass, u8, u8) {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => {
+                let w = &ways_hot[edges_hot[e].way as usize];
+                (w.rc(), w.level(), w.flags2)
+            }
+            GraphLayout::V4 { edge_way, ways, .. } => {
+                let w = &ways[edge_way[e] as usize];
+                (w.rc(), w.level, w.flags2)
+            }
+        }
+    }
+    /// `(flags, flags3)` for car junction entry in a single lookup.
+    #[inline(always)]
+    pub fn way_car_turn_in_of(&self, de: u32) -> (u8, u8) {
+        let e = (de >> 1) as usize;
+        match self.layout {
+            GraphLayout::V5 { edges_hot, ways_hot, .. } => {
+                let w = &ways_hot[edges_hot[e].way as usize];
+                (w.flags, w.flags3)
+            }
+            GraphLayout::V4 { edge_way, ways, .. } => {
+                let w = &ways[edge_way[e] as usize];
+                (w.flags, w.flags3)
+            }
         }
     }
     /// Both `HotEdge` and `HotWay` for a direction in a single format branch.
@@ -1733,10 +1974,10 @@ pub const SECTION_NAMES_V5: &[&str] = &[
     "riding_speeds",
     "rider_ways",
     "car_ways",
-    "car_signs",
     // Cold fixed-size metadata, geometry, and strings
     "node_osm",
     "ways_cold",
+    "car_signs",
     "edge_geom",
     "geom",
     "geom_ele",
@@ -2146,9 +2387,9 @@ pub fn section_sizes(g: &Graph) -> Vec<(&'static str, usize)> {
             ("riding_speeds", std::mem::size_of_val(g.riding_speeds)),
             ("rider_ways", std::mem::size_of_val(g.rider_ways)),
             ("car_ways", std::mem::size_of_val(g.car_ways)),
-            ("car_signs", std::mem::size_of_val(g.car_signs)),
             ("node_osm", std::mem::size_of_val(g.node_osm)),
             ("ways_cold", std::mem::size_of_val(ways_cold)),
+            ("car_signs", std::mem::size_of_val(g.car_signs)),
             ("edge_geom", std::mem::size_of_val(g.edge_geom)),
             ("geom", std::mem::size_of_val(g.geom)),
             ("geom_ele", std::mem::size_of_val(g.geom_ele)),
@@ -2193,35 +2434,6 @@ fn startup_sections(g: &Graph) -> Vec<(&'static str, &'static [u8])> {
         ("rider_end_bits", bytemuck::cast_slice(g.rider_end_bits)),
         ("rider_islands", bytemuck::cast_slice(g.rider_islands)),
     ]
-}
-
-fn write_graph_file(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<u64> {
-    let header_len = 16 + secs.len() * 32;
-    let align = |x: usize| (x + 63) & !63;
-    let mut offset = align(header_len);
-    let mut table = Vec::with_capacity(secs.len());
-    for (name, bytes) in secs {
-        table.push((*name, offset, bytes.len()));
-        offset = align(offset + bytes.len());
-    }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-    f.write_all(magic)?;
-    f.write_all(&(secs.len() as u64).to_le_bytes())?;
-    for (name, off, len) in &table {
-        let mut n = [0u8; 16];
-        n[..name.len()].copy_from_slice(name.as_bytes());
-        f.write_all(&n)?;
-        f.write_all(&(*off as u64).to_le_bytes())?;
-        f.write_all(&(*len as u64).to_le_bytes())?;
-    }
-    let mut at = header_len;
-    for ((_, bytes), (_, off, _)) in secs.iter().zip(&table) {
-        f.write_all(&vec![0u8; off - at])?;
-        f.write_all(bytes)?;
-        at = off + bytes.len();
-    }
-    f.flush()?;
-    Ok(at as u64)
 }
 
 /// Saves a graph in its current format (`SWMAP004` or `SWMAP005`).
@@ -2415,7 +2627,7 @@ pub fn save_v4(g: &Graph, path: &Path) -> Result<u64> {
     ));
     secs.push(("graph_id", &graph_id));
     debug_assert_eq!(secs.iter().map(|s| s.0).collect::<Vec<_>>(), SECTION_NAMES);
-    write_graph_file(path, MAGIC, &secs)
+    sections::write_atomic(path, MAGIC, &secs)
 }
 
 /// Saves any loaded or in-memory graph in `SWMAP005` hot/cold format.
@@ -2503,9 +2715,9 @@ pub fn save_v5(g: &Graph, path: &Path) -> Result<u64> {
         ("riding_speeds", bytemuck::cast_slice(g.riding_speeds)),
         ("rider_ways", bytemuck::cast_slice(g.rider_ways)),
         ("car_ways", bytemuck::cast_slice(g.car_ways)),
-        ("car_signs", bytemuck::cast_slice(g.car_signs)),
         ("node_osm", bytemuck::cast_slice(g.node_osm)),
         ("ways_cold", bytemuck::cast_slice(ways_cold)),
+        ("car_signs", bytemuck::cast_slice(g.car_signs)),
         ("edge_geom", bytemuck::cast_slice(g.edge_geom)),
         ("geom", bytemuck::cast_slice(g.geom)),
         ("geom_ele", bytemuck::cast_slice(g.geom_ele)),
@@ -2585,146 +2797,154 @@ pub fn save_v5(g: &Graph, path: &Path) -> Result<u64> {
     ));
     secs.push(("graph_id", &graph_id));
     debug_assert_eq!(secs.iter().map(|s| s.0).collect::<Vec<_>>(), SECTION_NAMES_V5);
-    write_graph_file(path, MAGIC_V5, &secs)
+    sections::write_atomic(path, MAGIC_V5, &secs)
 }
 
 /// Converts an existing `SWMAP004` (or `SWMAP005`) file on disk to `SWMAP005`
 /// without recomputing geometry, elevation, snapping, crossings, or connectivity.
+///
+/// Writes to a unique sibling temp file, unmaps `src`, and atomically renames
+/// into `dst` so in-place replacement (`src` and `dst` on the same inode) is
+/// safe and free of `SIGBUS`.
 pub fn upgrade_v5(src: &Path, dst: &Path) -> Result<UpgradeResult> {
     let (secs, magic) = MappedSections::open_any(src, &[MAGIC, MAGIC_V5])?;
     let is_v5 = &magic == MAGIC_V5;
-    validate_mapped_sections(&secs, is_v5, true, false).with_context(|| format!("reading {}", src.display()))?;
+    validate_mapped_sections(&secs, is_v5, true, true).with_context(|| format!("reading {}", src.display()))?;
     let old_id: [u8; 16] = secs.get("graph_id").and_then(|b| b.try_into().ok()).context("graph has no graph_id")?;
-    let str_offsets: &[u32] = secs.get_pod("str_offsets")?;
-    let str_bytes: &[u8] = secs.get("str_bytes").context("graph has no str_bytes")?;
-    let n_strings = str_offsets.len().saturating_sub(1);
 
-    let owned: Option<OwnedV5> = if is_v5 {
-        None
-    } else {
-        let ef: &[u32] = secs.get_pod("edge_from")?;
-        let et: &[u32] = secs.get_pod("edge_to")?;
-        let ew: &[u32] = secs.get_pod("edge_way")?;
-        let el: &[f32] = secs.get_pod("edge_len")?;
-        let ec: &[Climb] = secs.get_pod("edge_climb")?;
-        let ways: &[WayInfo] = secs.get_pod("ways")?;
-        let ne = ef.len();
-        let nw = ways.len();
-        let edges_hot = (0..ne)
-            .map(|e| HotEdge {
-                from: ef[e],
-                to: et[e],
-                way: ew[e],
-                len: el[e],
+    let (staged, bytes, new_id, n_edges, n_strings) = {
+        let str_offsets: &[u32] = secs.get_pod("str_offsets")?;
+        let str_bytes: &[u8] = secs.get("str_bytes").context("graph has no str_bytes")?;
+        let n_strings = str_offsets.len().saturating_sub(1);
+
+        let owned: Option<OwnedV5> = if is_v5 {
+            None
+        } else {
+            let ef: &[u32] = secs.get_pod("edge_from")?;
+            let et: &[u32] = secs.get_pod("edge_to")?;
+            let ew: &[u32] = secs.get_pod("edge_way")?;
+            let el: &[f32] = secs.get_pod("edge_len")?;
+            let ec: &[Climb] = secs.get_pod("edge_climb")?;
+            let ways: &[WayInfo] = secs.get_pod("ways")?;
+            let ne = ef.len();
+            let nw = ways.len();
+            let edges_hot = (0..ne)
+                .map(|e| HotEdge {
+                    from: ef[e],
+                    to: et[e],
+                    way: ew[e],
+                    len: el[e],
+                })
+                .collect::<Vec<_>>();
+            let edge_climb_q = ec.iter().map(|&c| Climb8::from_climb(c)).collect::<Vec<_>>();
+            let mut ways_hot = Vec::with_capacity(nw);
+            let mut ways_cold = Vec::with_capacity(nw);
+            for w in ways {
+                let (h, c) = split_way(w, str_offsets, str_bytes);
+                ways_hot.push(h);
+                ways_cold.push(c);
+            }
+            Some(OwnedV5 {
+                edges_hot,
+                edge_climb_q,
+                ways_hot,
+                ways_cold,
             })
-            .collect::<Vec<_>>();
-        let edge_climb_q = ec.iter().map(|&c| Climb8::from_climb(c)).collect::<Vec<_>>();
-        let mut ways_hot = Vec::with_capacity(nw);
-        let mut ways_cold = Vec::with_capacity(nw);
-        for w in ways {
-            let (h, c) = split_way(w, str_offsets, str_bytes);
-            ways_hot.push(h);
-            ways_cold.push(c);
-        }
-        Some(OwnedV5 {
-            edges_hot,
-            edge_climb_q,
-            ways_hot,
-            ways_cold,
-        })
-    };
-    let (edges_hot, edge_climb_q, ways_hot, ways_cold) = match &owned {
-        Some(o) => (o.edges_hot.as_slice(), o.edge_climb_q.as_slice(), o.ways_hot.as_slice(), o.ways_cold.as_slice()),
-        None => (
-            secs.get_pod::<HotEdge>("edges_hot")?,
-            secs.get_pod::<Climb8>("edge_climb_q")?,
-            secs.get_pod::<HotWay>("ways_hot")?,
-            secs.get_pod::<ColdWay>("ways_cold")?,
-        ),
-    };
-    let n_edges = edges_hot.len();
-    let n_ways = ways_hot.len();
-
-    let mut meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("graph has no meta")?).unwrap_or_else(|_| serde_json::json!({}));
-    if !meta.is_object() {
-        meta = serde_json::json!({});
-    }
-    meta["format"] = serde_json::json!(FORMAT_V5);
-    let meta = serde_json::to_vec(&meta)?;
-
-    let zero_way_flags = if secs.get("way_flags").map_or(0, |b| b.len()) != n_ways * 4 {
-        vec![0u32; n_ways]
-    } else {
-        Vec::new()
-    };
-    let unknown_sides = if secs.get("way_sides").map_or(0, |b| b.len()) != n_ways {
-        vec![0u8; n_ways]
-    } else {
-        Vec::new()
-    };
-    let rider_words = n_edges.div_ceil(32) * 2;
-    let empty_bits = if secs.get("rider_end_bits").map_or(0, |b| b.len()) != rider_words * 4 {
-        vec![0u32; rider_words]
-    } else {
-        Vec::new()
-    };
-    let empty_islands = if secs.get("rider_islands").map_or(0, |b| b.len()) != rider_words * 4 {
-        vec![0u32; rider_words]
-    } else {
-        Vec::new()
-    };
-
-    let get_opt = |name: &str| secs.get(name).unwrap_or(&[]);
-    let mut out_secs: Vec<(&str, &[u8])> = Vec::with_capacity(SECTION_NAMES_V5.len());
-    for &name in SECTION_NAMES_V5 {
-        let bytes: &[u8] = match name {
-            "edges_hot" => bytemuck::cast_slice(edges_hot),
-            "edge_climb_q" => bytemuck::cast_slice(edge_climb_q),
-            "ways_hot" => bytemuck::cast_slice(ways_hot),
-            "ways_cold" => bytemuck::cast_slice(ways_cold),
-            "meta" => &meta,
-            "way_flags" => {
-                if !zero_way_flags.is_empty() {
-                    bytemuck::cast_slice(&zero_way_flags)
-                } else {
-                    get_opt(name)
-                }
-            }
-            "way_sides" => {
-                if !unknown_sides.is_empty() {
-                    &unknown_sides
-                } else {
-                    get_opt(name)
-                }
-            }
-            "rider_end_bits" => {
-                if !empty_bits.is_empty() {
-                    bytemuck::cast_slice(&empty_bits)
-                } else {
-                    get_opt(name)
-                }
-            }
-            "rider_islands" => {
-                if !empty_islands.is_empty() {
-                    bytemuck::cast_slice(&empty_islands)
-                } else {
-                    get_opt(name)
-                }
-            }
-            "graph_id" => &[],
-            _ => get_opt(name),
         };
-        out_secs.push((name, bytes));
-    }
-    let digest_parts: Vec<(&str, &[u8])> = CORE_DIGEST_V5
-        .iter()
-        .map(|&name| (name, out_secs.iter().find(|s| s.0 == name).unwrap().1))
-        .collect();
-    let new_id = compute_graph_id_from_parts(true, &digest_parts);
-    out_secs.last_mut().unwrap().1 = &new_id;
-    debug_assert_eq!(out_secs.iter().map(|s| s.0).collect::<Vec<_>>(), SECTION_NAMES_V5);
+        let (edges_hot, edge_climb_q, ways_hot, ways_cold) = match &owned {
+            Some(o) => (o.edges_hot.as_slice(), o.edge_climb_q.as_slice(), o.ways_hot.as_slice(), o.ways_cold.as_slice()),
+            None => (
+                secs.get_pod::<HotEdge>("edges_hot")?,
+                secs.get_pod::<Climb8>("edge_climb_q")?,
+                secs.get_pod::<HotWay>("ways_hot")?,
+                secs.get_pod::<ColdWay>("ways_cold")?,
+            ),
+        };
+        let n_edges = edges_hot.len();
+        let n_ways = ways_hot.len();
 
-    let bytes = write_graph_file(dst, MAGIC_V5, &out_secs)?;
+        let mut meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("graph has no meta")?).context("parsing source graph meta JSON")?;
+        ensure!(meta.is_object(), "source graph meta JSON must be an object");
+        meta["format"] = serde_json::json!(FORMAT_V5);
+        let meta = serde_json::to_vec(&meta)?;
+
+        let zero_way_flags = if secs.get("way_flags").map_or(0, |b| b.len()) != n_ways * 4 {
+            vec![0u32; n_ways]
+        } else {
+            Vec::new()
+        };
+        let unknown_sides = if secs.get("way_sides").map_or(0, |b| b.len()) != n_ways {
+            vec![0u8; n_ways]
+        } else {
+            Vec::new()
+        };
+        let rider_words = n_edges.div_ceil(32) * 2;
+        let empty_bits = if secs.get("rider_end_bits").map_or(0, |b| b.len()) != rider_words * 4 {
+            vec![0u32; rider_words]
+        } else {
+            Vec::new()
+        };
+        let empty_islands = if secs.get("rider_islands").map_or(0, |b| b.len()) != rider_words * 4 {
+            vec![0u32; rider_words]
+        } else {
+            Vec::new()
+        };
+
+        let get_opt = |name: &str| secs.get(name).unwrap_or(&[]);
+        let mut out_secs: Vec<(&str, &[u8])> = Vec::with_capacity(SECTION_NAMES_V5.len());
+        for &name in SECTION_NAMES_V5 {
+            let bytes: &[u8] = match name {
+                "edges_hot" => bytemuck::cast_slice(edges_hot),
+                "edge_climb_q" => bytemuck::cast_slice(edge_climb_q),
+                "ways_hot" => bytemuck::cast_slice(ways_hot),
+                "ways_cold" => bytemuck::cast_slice(ways_cold),
+                "meta" => &meta,
+                "way_flags" => {
+                    if !zero_way_flags.is_empty() {
+                        bytemuck::cast_slice(&zero_way_flags)
+                    } else {
+                        get_opt(name)
+                    }
+                }
+                "way_sides" => {
+                    if !unknown_sides.is_empty() {
+                        &unknown_sides
+                    } else {
+                        get_opt(name)
+                    }
+                }
+                "rider_end_bits" => {
+                    if !empty_bits.is_empty() {
+                        bytemuck::cast_slice(&empty_bits)
+                    } else {
+                        get_opt(name)
+                    }
+                }
+                "rider_islands" => {
+                    if !empty_islands.is_empty() {
+                        bytemuck::cast_slice(&empty_islands)
+                    } else {
+                        get_opt(name)
+                    }
+                }
+                "graph_id" => &[],
+                _ => get_opt(name),
+            };
+            out_secs.push((name, bytes));
+        }
+        let digest_parts: Vec<(&str, &[u8])> = CORE_DIGEST_V5
+            .iter()
+            .map(|&name| (name, out_secs.iter().find(|s| s.0 == name).unwrap().1))
+            .collect();
+        let new_id = compute_graph_id_from_parts(true, &digest_parts);
+        out_secs.last_mut().unwrap().1 = &new_id;
+        debug_assert_eq!(out_secs.iter().map(|s| s.0).collect::<Vec<_>>(), SECTION_NAMES_V5);
+
+        let (staged, bytes) = sections::write_staged(dst, MAGIC_V5, &out_secs)?;
+        (staged, bytes, new_id, n_edges, n_strings)
+    };
+    drop(secs);
+    staged.commit(dst)?;
     Ok(UpgradeResult {
         bytes,
         old_graph_id: old_id,
@@ -2737,25 +2957,34 @@ pub fn upgrade_v5(src: &Path, dst: &Path) -> Result<UpgradeResult> {
 /// Copies an `.areas` sidecar from a v4 graph to its upgraded v5 graph,
 /// validating against `src_graph_id` and re-stamping with `dst_graph_id`.
 /// Valid because v4 -> v5 upgrade preserves stretch and string numbering identically.
+///
+/// Writes to a unique sibling temp file, unmaps `src_areas`, and atomically
+/// renames into `dst_areas` so same-inode replacement is safe.
 pub fn restamp_areas(src_areas: &Path, src_graph_id: &[u8; 16], dst_areas: &Path, dst_graph_id: [u8; 16], n_edges: usize, n_str: usize) -> Result<u64> {
     let secs = MappedSections::open(src_areas, AREAS_MAGIC)?;
     validate_areas_sections(&secs, src_areas, src_graph_id, n_edges, n_str)?;
-    let mut meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("areas has no meta")?).context("reading areas meta")?;
-    if let Some(m) = meta.as_object_mut() {
-        m.insert("format".into(), AREAS_FORMAT.into());
-        m.insert("graph_id".into(), sha256::hex(&dst_graph_id).into());
-    }
-    let meta_bytes = serde_json::to_vec(&meta)?;
-    let out_secs: [(&str, &[u8]); 7] = [
-        ("graph_id", &dst_graph_id),
-        ("edge_area", secs.get("edge_area").unwrap_or(&[])),
-        ("path_names", secs.get("path_names").unwrap_or(&[])),
-        ("meta", &meta_bytes),
-        ("parks", secs.get("parks").unwrap_or(&[])),
-        ("sights", secs.get("sights").unwrap_or(&[])),
-        ("vibrance", secs.get("vibrance").unwrap_or(&[])),
-    ];
-    sections::write(dst_areas, AREAS_MAGIC, &out_secs)
+    let (staged, bytes) = {
+        let mut meta: serde_json::Value = serde_json::from_slice(secs.get("meta").context("areas has no meta")?).context("reading areas meta")?;
+        ensure!(meta.is_object(), "areas meta JSON must be an object");
+        if let Some(m) = meta.as_object_mut() {
+            m.insert("format".into(), AREAS_FORMAT.into());
+            m.insert("graph_id".into(), sha256::hex(&dst_graph_id).into());
+        }
+        let meta_bytes = serde_json::to_vec(&meta)?;
+        let out_secs: [(&str, &[u8]); 7] = [
+            ("graph_id", &dst_graph_id),
+            ("edge_area", secs.get("edge_area").unwrap_or(&[])),
+            ("path_names", secs.get("path_names").unwrap_or(&[])),
+            ("meta", &meta_bytes),
+            ("parks", secs.get("parks").unwrap_or(&[])),
+            ("sights", secs.get("sights").unwrap_or(&[])),
+            ("vibrance", secs.get("vibrance").unwrap_or(&[])),
+        ];
+        sections::write_staged(dst_areas, AREAS_MAGIC, &out_secs)?
+    };
+    drop(secs);
+    staged.commit(dst_areas)?;
+    Ok(bytes)
 }
 
 /// Maximum stretch count for automatic full O(N) element-by-element validation
@@ -2772,6 +3001,10 @@ pub fn load(path: &Path) -> Result<Graph> {
 
 /// Like `load`, but always runs full O(N) element-by-element cross-section
 /// verification regardless of graph size (faulting cold pages from disk).
+///
+/// Checks that `graph_id` is present and 16 bytes long, without recomputing
+/// the SHA-256 content digest across all sections; call [`compute_graph_id`]
+/// when full cryptographic digest verification is needed.
 pub fn load_verified(path: &Path) -> Result<Graph> {
     load_inner(path, true)
 }
@@ -3073,8 +3306,14 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, is_v5: bool, r
             }
             ensure!(edge_len.iter().all(|&l| nonneg_finite(l)), "edge_len must be finite and nonnegative");
             ensure!(
-                ways.iter().all(|w| nonneg_finite(w.bike_speed_fwd) && nonneg_finite(w.bike_speed_bwd)),
-                "way bike speed must be finite and nonnegative"
+                ways.iter().all(|w| {
+                    nonneg_finite(w.bike_speed_fwd)
+                        && nonneg_finite(w.bike_speed_bwd)
+                        && w.level <= crate::kinds::BUSY
+                        && w.infra_for(false) <= crate::kinds::INFRA_PATH
+                        && w.infra_for(true) <= crate::kinds::INFRA_PATH
+                }),
+                "way bike speed, level, or infra invalid"
             );
             ensure!(
                 ways.iter()
@@ -3108,15 +3347,32 @@ fn validate_sections<'a>(get: &impl Fn(&str) -> Option<&'a [u8]>, is_v5: bool, r
                 }
             }
             ensure!(
-                ways_hot.iter().all(|w| nonneg_finite(w.bike_speed_fwd) && nonneg_finite(w.bike_speed_bwd)),
-                "ways_hot bike speed must be finite and nonnegative"
-            );
-            ensure!(
                 ways_cold
                     .iter()
                     .all(|w| (w.name as usize) < n_strings && (w.ref_ as usize) < n_strings && (w.surface as usize) < n_strings),
                 "ways_cold string id out of range"
             );
+            for (i, (wh, wc)) in ways_hot.iter().zip(ways_cold).enumerate() {
+                ensure!(
+                    nonneg_finite(wh.bike_speed_fwd) && nonneg_finite(wh.bike_speed_bwd),
+                    "ways_hot[{i}] bike speed must be finite and nonnegative"
+                );
+                ensure!(wh.level() <= crate::kinds::BUSY, "ways_hot[{i}] level {} out of range", wh.level());
+                ensure!(
+                    wh.infra_for(false) <= crate::kinds::INFRA_PATH && wh.infra_for(true) <= crate::kinds::INFRA_PATH,
+                    "ways_hot[{i}] infra {:#x} out of range",
+                    wh.infra
+                );
+                ensure!(wh.smooth_extra & 0xc0 == 0, "ways_hot[{i}] reserved smooth_extra bits set");
+                let expected_rough = crate::kinds::is_rough(str_at(str_offsets, str_bytes, wc.surface));
+                ensure!(wh.is_rough() == expected_rough, "ways_hot[{i}] rough flag disagrees with surface");
+                let expected_named = !str_at(str_offsets, str_bytes, wc.name).is_empty();
+                let expected_tag = if expected_named { HotWay::compute_name_tag(wc.name) } else { 0 };
+                ensure!(
+                    wh.has_name() == expected_named && wh.name_tag == expected_tag,
+                    "ways_hot[{i}] name flag/tag disagrees with ways_cold"
+                );
+            }
         }
     }
 

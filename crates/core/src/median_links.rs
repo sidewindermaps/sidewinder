@@ -16,10 +16,10 @@ pub struct Candidate {
 /// against a one-way does not make it two-way). Use the departing tangent
 /// when riding out, and the arriving tangent of the reverse arc when riding in.
 fn carriageway(g: &Graph, a: u32) -> Option<f64> {
-    let w = g.way_hot_of(a);
-    let fwd = w.has(graph::W_BIKE_FWD);
-    let bwd = w.has(graph::W_BIKE_BWD);
-    if w.level() != BUSY || !w.has(graph::W_BIKE) || fwd == bwd {
+    let (lv, _, flags, _) = g.way_turn_arm_of(a);
+    let fwd = flags & graph::W_BIKE_FWD != 0;
+    let bwd = flags & graph::W_BIKE_BWD != 0;
+    if lv != BUSY || flags & graph::W_BIKE == 0 || fwd == bwd {
         return None;
     }
     let out = if a & 1 == 0 { fwd } else { bwd };
@@ -31,42 +31,30 @@ fn carriageway(g: &Graph, a: u32) -> Option<f64> {
 /// 40 m or past its next junction. Degree ignores car-only arms except trunks;
 /// other directions a bike cannot ride still count. No allocations or graph scan.
 pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
-    let (first_he, first_w) = g.edge_and_way_hot(first);
-    let first_len = first_he.len;
-    if !first_len.is_finite() || first_len > 40.0 || first_w.level() != BUSY {
+    let first_len = g.edge_len((first >> 1) as usize);
+    if !first_len.is_finite() || first_len > 40.0 || g.way_level_of(first) != BUSY {
         return None;
     }
-    let u = if first & 1 == 0 { first_he.from } else { first_he.to };
-    if g.out_arcs(u)
-        .iter()
-        .filter(|&&a| !(g.car_roads && g.way_hot_of(a).is_car_only_non_trunk()))
-        .count()
-        <= 2
-    {
+    let u = g.tail(first);
+    if g.out_arcs(u).iter().filter(|&&a| !(g.car_roads && g.way_is_car_only_non_trunk_of(a))).count() <= 2 {
         return None;
     }
     let mut last = first;
     let mut length = 0.0f64;
     loop {
-        let (he, w) = g.edge_and_way_hot(last);
-        if w.level() != BUSY {
+        if g.way_level_of(last) != BUSY {
             return None;
         }
-        length += f64::from(he.len);
+        length += f64::from(g.edge_len((last >> 1) as usize));
         if !length.is_finite() || length > 40.0 {
             return None;
         }
-        let v = if last & 1 == 0 { he.to } else { he.from };
+        let v = g.head(last);
         // Also terminates zero-length loops returning to the first junction.
         if v == u {
             return None;
         }
-        let arms = || {
-            g.out_arcs(v)
-                .iter()
-                .copied()
-                .filter(|&a| !(g.car_roads && g.way_hot_of(a).is_car_only_non_trunk()))
-        };
+        let arms = || g.out_arcs(v).iter().copied().filter(|&a| !(g.car_roads && g.way_is_car_only_non_trunk_of(a)));
         if arms().count() != 2 {
             break;
         }
@@ -96,9 +84,8 @@ pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
             if a == arriving ^ 1 {
                 return false;
             }
-            let w = g.way_hot_of(a);
-            !(g.car_roads && w.is_car_only_non_trunk())
-                && w.level() == BUSY
+            !(g.car_roads && g.way_is_car_only_non_trunk_of(a))
+                && g.way_level_of(a) == BUSY
                 && carriageway(g, a).is_none()
                 && angle_delta(g.bearing_in(arriving), g.bearing_out(a)).abs() <= 30.0
         })
@@ -130,5 +117,5 @@ pub(crate) fn is_entry(g: &Graph, incoming: u32, outgoing: u32) -> bool {
 fn along_its_road(g: &Graph, incoming: u32, outgoing: u32) -> bool {
     let wa = g.edge_way((incoming >> 1) as usize);
     let wb = g.edge_way((outgoing >> 1) as usize);
-    g.way_hot(wa).level() == BUSY && g.same_nonempty_name(wa, wb)
+    g.way_level(wa) == BUSY && g.same_nonempty_name(wa, wb)
 }

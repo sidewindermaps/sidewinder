@@ -1662,7 +1662,7 @@ pub fn way_info(w: &(impl Tags + ?Sized), osm_id: i64, string_id: &mut impl FnMu
     let mtb = w
         .tag("mtb:scale")
         .and_then(|v| v.trim_end_matches(['+', '-']).parse::<u8>().ok())
-        .map_or(0, |v| v + 1);
+        .map_or(0, |v| v.min(14) + 1);
     let info = WayInfo {
         osm_id,
         name: string_id(street_name(w)),
@@ -3375,5 +3375,16 @@ YY\turban\t35 MPH
         assert!(!w.has(W_BIKE) && w.has(W_FOOT));
         let tagged = [("highway", "trunk"), ("bicycle", "yes")];
         assert!(under(PARIS, &tagged).unwrap().has(W_BIKE));
+    }
+
+    #[test]
+    fn mtb_scale_clamps_without_overflow() {
+        for (raw, expected) in [("0", 1u8), ("1", 2), ("6", 7), ("14", 15), ("20", 15), ("255", 15), ("255+", 15)] {
+            let tags = [("highway", "path"), ("mtb:scale", raw)];
+            let w = under(Rules::default(), &tags).unwrap();
+            assert_eq!(w.mtb, expected, "mtb:scale={raw}");
+            let (hot, cold) = sidewinder_core::graph::split_way(&w, &[0, 0], b"");
+            assert_eq!(hot.to_way_info(cold).mtb, w.mtb, "lossless HotWay round-trip for mtb:scale={raw}");
+        }
     }
 }

@@ -32,9 +32,9 @@ impl Facts {
     }
 }
 
+#[inline(always)]
 pub fn sided(g: &Graph, de: u32) -> bool {
-    let w = g.way_hot_of(de);
-    w.level() >= kinds::MODERATE && !w.rc().is_path() && !w.has2(graph::W2_CROSSING) && !w.has(graph::W_FERRY)
+    g.way_is_sided_of(de)
 }
 pub(super) fn choices(g: &Graph, de: u32) -> &'static [u8] {
     if sided(g, de) { &[LEFT, RIGHT] } else { &[UNSIDED] }
@@ -116,7 +116,7 @@ fn movement(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, 
                 0.0
             } else if signals {
                 m.p.cross_busy_light
-            } else if g.way_hot_of(a).level() == kinds::BUSY {
+            } else if g.way_level_of(a) == kinds::BUSY {
                 m.p.cross_busy
             } else {
                 m.p.cross_moderate
@@ -295,7 +295,7 @@ impl Ring {
             let mut price = [0.0, 0.0];
             if m.p.turns && sided(g, a) {
                 price = [
-                    f64::from(if g.way_hot_of(a).level() == kinds::BUSY {
+                    f64::from(if g.way_level_of(a) == kinds::BUSY {
                         m.p.cross_busy
                     } else {
                         m.p.cross_moderate

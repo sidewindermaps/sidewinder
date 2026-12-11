@@ -743,11 +743,10 @@ impl Tree {
 
             for &e in e_slice {
                 self.control.request_result()?;
-                let (he, hw) = g.edge_and_way_hot(e * 2);
-                if hw.has(crate::graph::W_FERRY) {
+                if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
                     continue;
                 }
-                let el = he.len;
+                let el = g.edge_len(e as usize);
                 let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
                 let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
                 let usable_fwd = w_fwd.is_finite();
@@ -779,7 +778,7 @@ impl Tree {
                 let f_entries = fastest_ref.map(|f| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
                 let total_len = along(g, e, step, &mut samples, &mut space, &self.control)?;
                 let span = total_len.max(f64::from(el)) + 1.0;
-                let from_pt = samples.first().map_or_else(|| g.coord(he.from), |s| s.1);
+                let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
                 let edge_maybe_long = long && line_at_most(src.point, from_pt, cos_src) + span >= f64::from(m.p.long_leg_m);
                 let mut edge_dist: Option<(f64, f64)> = None;
                 let mut edge_direct: Option<EdgeDirect> = None;
@@ -945,11 +944,10 @@ impl Tree {
                     if ei < edges_ref.len() && edges_ref[ei] == e {
                         continue;
                     }
-                    let (he, hw) = g.edge_and_way_hot(e * 2);
-                    if hw.has(crate::graph::W_FERRY) {
+                    if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
                         continue;
                     }
-                    if !near(g.coord(he.from)) && !near(g.coord(he.to)) {
+                    if !near(g.coord(g.edge_from(e as usize))) && !near(g.coord(g.edge_to(e as usize))) {
                         continue;
                     }
                     along_points(g, e, step, &mut pts_buf, &mut space, &self.control)?;
@@ -1084,11 +1082,10 @@ impl Tree {
         let mut direct_reader = cap.as_ref().map(|c| c.direct.fast_reader());
         for &e in &edges {
             self.control.request_result()?;
-            let (he, hw) = g.edge_and_way_hot(e * 2);
-            if hw.has(crate::graph::W_FERRY) {
+            if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
                 continue;
             }
-            let el = he.len;
+            let el = g.edge_len(e as usize);
             let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
             let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
             let usable_fwd = w_fwd.is_finite();
@@ -1121,7 +1118,7 @@ impl Tree {
             let total_len = along(g, e, step, &mut samples, &mut space, &self.control)?;
             let span = total_len.max(f64::from(el)) + 1.0;
             // Lazy triangle-inequality bounds on haversine(src.point, point) along this edge.
-            let from_pt = samples.first().map_or_else(|| g.coord(he.from), |s| s.1);
+            let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
             let edge_maybe_long = long && line_at_most(src.point, from_pt, cos_src) + span >= f64::from(m.p.long_leg_m);
             let mut edge_dist: Option<(f64, f64)> = None;
             let mut edge_direct: Option<EdgeDirect> = None;
@@ -1322,11 +1319,10 @@ impl Tree {
             if ei < edges.len() && edges[ei] == e {
                 continue;
             }
-            let (he, hw) = g.edge_and_way_hot(e * 2);
-            if hw.has(crate::graph::W_FERRY) {
+            if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
                 continue;
             }
-            if !near(g.coord(he.from)) && !near(g.coord(he.to)) {
+            if !near(g.coord(g.edge_from(e as usize))) && !near(g.coord(g.edge_to(e as usize))) {
                 continue;
             }
             along_points(g, e, step, &mut points, &mut space, &self.control)?;
