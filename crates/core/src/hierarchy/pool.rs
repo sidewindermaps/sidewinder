@@ -726,4 +726,124 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn origin_gate_regimes_forced_widening_and_route_passing_stay_exact() {
+        let g = mixed_town(0x7711_3355, 11);
+        let safer = Params::builtin("safer", None).unwrap();
+        let dir = std::env::temp_dir().join(format!("sidewinder-regimes-{}", std::process::id()));
+        let pool = build_pool(&g, &dir, &[("safer", safer.clone())]);
+        let pots = pool.profiles[0].potentials.clone();
+
+        // Custom profile whose true costs are bounded by `safer / 1.5` (every
+        // divisor >= 1.5 is strictly admissible and <= 4.0 keeps bounded cutoffs).
+        let mut p = preferences::on(&safer, "Safer", r#"{"parks": 1.5}"#).unwrap();
+        p.custom = true;
+        let plain = Metric::cached(&g, p.clone());
+        let barrier = Arc::new(crate::cost::Overlay::new((0..g.n_edges() as u32).map(|e| (e, 5000.0)).collect()));
+        let plain_barrier = plain.clone().with_overlay(barrier.clone());
+
+        let est = |divide: f32| Estimate {
+            potentials: pots.clone(),
+            divide,
+            per_m: 0.0,
+            blend: None,
+        };
+        // Three explicit origin-gate regimes by controlled `b2(src) / b1(src)` ratio:
+        // - SkipSecondary: 1.5 / 3.0 = 0.50 (< 0.95)
+        // - Max:           1.6 / 1.5 = 1.07 (in [0.95, 1.25])
+        // - OnlySecondary: 3.0 / 1.5 = 2.00 (> 1.25, `widen_1 = INF`, finite `widen_2`)
+        let regimes = [
+            ("skip_secondary", est(1.5), est(3.0)),
+            ("max_both", est(1.6), est(1.5)),
+            ("only_secondary", est(3.0), est(1.5)),
+        ];
+
+        let mut rng = Rng(0x2468_ace1);
+        let pairs: Vec<(Snap, Snap)> = (0..12)
+            .map(|_| (snap_at(&g, rng.next(g.n_edges() as u32), 0.3), snap_at(&g, rng.next(g.n_edges() as u32), 0.7)))
+            .collect();
+
+        let mut search = Search::new(&g);
+        let mut q2 = Query::default();
+        let mut verified_only_secondary_widening = 0usize;
+
+        for (label, e1, e2) in &regimes {
+            let guided = plain.clone().with_potentials(Some((e1.clone(), Some(e2.clone()))));
+            let guided_barrier = plain_barrier.clone().with_potentials(Some((e1.clone(), Some(e2.clone()))));
+            assert!(guided.secondary_potential.is_some());
+
+            for (idx, (src, dst)) in pairs.iter().enumerate() {
+                for (tag, ref_m, test_m) in [("plain", &plain, &guided), ("barrier", &plain_barrier, &guided_barrier)] {
+                    let expected = search.route(&g, ref_m, src, dst);
+                    let got = search.route(&g, test_m, src, dst);
+                    assert_eq!(got.is_some(), expected.is_some(), "{label} {tag} pair {idx}");
+                    if let (Some(r), Some(m)) = (expected, got) {
+                        let tol = 1e-4 * f64::from(r.weight).max(1.0);
+                        assert!(
+                            (f64::from(m.weight) - f64::from(r.weight)).abs() <= tol,
+                            "{label} {tag} pair {idx}: got {} vs expected {}",
+                            m.weight,
+                            r.weight
+                        );
+                        // Confirm `OnlySecondary` actually triggered `widen_2` under the barrier.
+                        if *label == "only_secondary" && tag == "barrier" && src.edge != dst.edge {
+                            let et = dst.edge;
+                            let part = |de: u32, share: f64| {
+                                if ref_m.usable(de) {
+                                    (f64::from(ref_m.weight(de)) * share) as f32
+                                } else {
+                                    f32::INFINITY
+                                }
+                            };
+                            let seeds = [
+                                (g.edge_from(et as usize), part(et * 2, dst.frac)),
+                                (g.edge_to(et as usize), part(et * 2 + 1, 1.0 - dst.frac)),
+                            ];
+                            let from = [g.edge_from(src.edge as usize), g.edge_to(src.edge as usize)];
+                            q2.prepare_bounded(&e2.potentials, &from, &seeds, 2.0 * e2.divide, 600.0 * e2.divide);
+                            let widen_2 = q2.cutoff() / e2.divide * LOWER_BOUND_SCALE;
+                            if r.weight > widen_2 && widen_2.is_finite() {
+                                verified_only_secondary_widening += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            verified_only_secondary_widening > 0,
+            "expected OnlySecondary forced-widening barrier to exceed widen_2"
+        );
+
+        // Staged pass-by routing (`Search::route_passing`) across all three regimes.
+        let snapper = crate::snap::Snapper::new(&g);
+        let mid_a = g.coord(g.edge_from(g.n_edges() / 3));
+        let mid_b = g.coord(g.edge_from(2 * g.n_edges() / 3));
+        let pass_a = crate::pass::Pass::near(&snapper, &g, &plain, mid_a, 80.0);
+        let pass_b = crate::pass::Pass::near(&snapper, &g, &plain, mid_b, 80.0);
+        assert!(!pass_a.is_empty() && !pass_b.is_empty());
+
+        for points in [vec![pass_a.clone()], vec![pass_a, pass_b]] {
+            let passes = crate::pass::Passes::new(points);
+            for (label, e1, e2) in &regimes {
+                let guided = plain.clone().with_potentials(Some((e1.clone(), Some(e2.clone()))));
+                for (idx, (src, dst)) in pairs.iter().take(6).enumerate() {
+                    let expected = search.route_passing(&g, &plain, src, dst, &passes);
+                    let got = search.route_passing(&g, &guided, src, dst, &passes);
+                    assert_eq!(got.is_some(), expected.is_some(), "route_passing {label} pair {idx}");
+                    if let (Some(r), Some(m)) = (expected, got) {
+                        let tol = 1e-4 * f64::from(r.weight).max(1.0);
+                        assert!(
+                            (f64::from(m.weight) - f64::from(r.weight)).abs() <= tol,
+                            "route_passing {label} pair {idx}: got {} vs expected {}",
+                            m.weight,
+                            r.weight
+                        );
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

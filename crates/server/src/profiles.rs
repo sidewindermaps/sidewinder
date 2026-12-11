@@ -145,11 +145,17 @@ impl Map {
         m
     }
 
-    /// A cached profile searched under, as its own or as a primary bound, is
-    /// the last evicted.
+    /// A cached profile searched under, as its own or as a bound, is the
+    /// last evicted; touch the secondary bound first so the primary bound
+    /// stays strictly most-recently-used when both come from the cache.
     fn touch_cached_potentials(&self, m: &Metric<'static>) {
-        if let (Some(cache), Some(e)) = (&self.cache, &m.potential) {
-            cache.touch(&e.potentials);
+        if let Some(cache) = &self.cache {
+            if let Some(e2) = &m.secondary_potential {
+                cache.touch(&e2.potentials);
+            }
+            if let Some(e) = &m.potential {
+                cache.touch(&e.potentials);
+            }
         }
     }
 
