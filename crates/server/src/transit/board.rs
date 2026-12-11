@@ -149,12 +149,8 @@ impl App {
                 json!({"status":"unknown", "reason":"no_accessible_served_stops", "serviceDay":body.service_day, "attribution":[], "meta": self.meta(started, None, &[map])}),
             );
         };
-        let mut r = tr
-            .raptors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
-            .unwrap_or_else(|| Raptor::new(&tr.tt, plan::MAX_RIDES + 1));
+        let pooled = tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let mut r = pooled.unwrap_or_else(|| Raptor::new(&tr.tt, plan::MAX_RIDES));
         let mut answer = sidewinder_transit::last::assess(&tr.tt, &mut r, &access.stops, &egress.stops, date, zone, allowed, || {
             control.request_result().is_err()
         })

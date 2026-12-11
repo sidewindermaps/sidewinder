@@ -8,8 +8,15 @@
 
 use crate::tt::{NONE, Timetable};
 
-const LATE: i64 = i64::MAX;
+/// Unset label/best sentinel shared by forward and backward searches so one
+/// `State` serves both directions without re-filling untouched stops.
+const EMPTY: i64 = i64::MAX;
 const EARLY: i64 = i64::MIN;
+
+#[inline]
+fn backward_time(v: i64) -> i64 {
+    if v == EMPTY { EARLY } else { v }
+}
 
 /// Trip flags, set at build time.
 pub const RULES_FROM: u16 = 1;
@@ -141,13 +148,11 @@ pub struct State {
     marked: Vec<bool>,
     route_at: Vec<u32>,
     queued: Vec<u32>,
-    empty: i64,
     pub scanned_routes: usize,
 }
 
 pub struct Raptor {
     state: State,
-    other: State,
 }
 
 impl std::ops::Deref for Raptor {
@@ -163,14 +168,14 @@ impl std::ops::DerefMut for Raptor {
 }
 
 impl State {
-    fn new(tt: &Timetable, rounds: usize, empty: i64) -> State {
+    fn new(tt: &Timetable, rounds: usize) -> State {
         let n = tt.stops.len();
         State {
             rounds,
             n,
-            label: vec![empty; n * (rounds + 1)],
+            label: vec![EMPTY; n * (rounds + 1)],
             parent: vec![Parent::None; n * (rounds + 1)],
-            best: vec![empty; n],
+            best: vec![EMPTY; n],
             ride_at: vec![NONE; n * (rounds + 1)],
             rides: Vec::new(),
             end_secs: vec![None; n],
@@ -179,62 +184,52 @@ impl State {
             marked: vec![false; n],
             route_at: vec![NONE; tt.routes.len()],
             queued: Vec::new(),
-            empty,
             scanned_routes: 0,
         }
     }
 }
 impl Raptor {
     pub fn new(tt: &Timetable, rounds: usize) -> Self {
-        Self {
-            state: State::new(tt, rounds, LATE),
-            other: State::new(tt, rounds, EARLY),
-        }
+        Self { state: State::new(tt, rounds) }
     }
     pub fn bytes(&self) -> usize {
-        [&self.state, &self.other]
-            .iter()
-            .map(|s| {
-                s.label.len() * 8
-                    + s.parent.len() * std::mem::size_of::<Parent>()
-                    + s.ride_at.len() * 4
-                    + s.rides.capacity() * std::mem::size_of::<(i64, Parent)>()
-                    + s.n * 18
-            })
-            .sum()
+        let s = &self.state;
+        s.label.len() * 8
+            + s.parent.len() * std::mem::size_of::<Parent>()
+            + s.ride_at.len() * 4
+            + s.rides.capacity() * std::mem::size_of::<(i64, Parent)>()
+            + s.route_at.len() * 4
+            + s.n * 18
     }
-    fn prepare(&mut self, empty: i64) {
-        if self.empty != empty {
-            std::mem::swap(&mut self.state, &mut self.other);
-        }
+    fn prepare(&mut self) {
         let state = &mut self.state;
         state.rides.clear();
         for s in state.touched.drain(..) {
             let s = s as usize;
             for k in 0..=state.rounds {
-                state.label[k * state.n + s] = empty;
+                state.label[k * state.n + s] = EMPTY;
                 state.parent[k * state.n + s] = Parent::None;
                 state.ride_at[k * state.n + s] = NONE;
             }
-            state.best[s] = empty;
+            state.best[s] = EMPTY;
             state.is_touched[s] = false;
             state.marked[s] = false;
         }
     }
 
     pub fn forward(&mut self, tt: &Timetable, q: &Query) -> Vec<Journey> {
-        self.prepare(LATE);
+        self.prepare();
         self.state.forward(tt, q)
     }
     pub fn backward(&mut self, tt: &Timetable, q: &Query) -> Vec<Journey> {
-        self.prepare(EARLY);
+        self.prepare();
         self.state.backward(tt, q)
     }
     /// Backward search with a separate predicate on the first boarded ride
     /// `(trip, day, board_stop_index, access_seconds)`.
     /// Later rides remain unrestricted by it (including next-service-day transfers).
     pub fn backward_first(&mut self, tt: &Timetable, q: &Query, first: &dyn Fn(u32, i64, usize, u32) -> bool) -> Vec<Journey> {
-        self.prepare(EARLY);
+        self.prepare();
         self.state.backward_select(tt, q, Some(first))
     }
 }
@@ -415,7 +410,7 @@ impl State {
                             }
                         }
                     }
-                    if flags & crate::tt::BOARD == 0 || self.label[prev + p] == LATE {
+                    if flags & crate::tt::BOARD == 0 || self.label[prev + p] == EMPTY {
                         continue;
                     }
                     let arrived = self.label[prev + p];
@@ -564,7 +559,7 @@ impl State {
         for &(s, secs) in q.egress {
             let s = s as usize;
             let t = q.time - i64::from(secs);
-            if t > self.label[s] && t > target {
+            if t < EMPTY && t > backward_time(self.label[s]) && t > target {
                 self.touch(s);
                 self.label[s] = t;
                 self.best[s] = t;
@@ -665,7 +660,7 @@ impl State {
                         };
                         if let Some((trip, day, _)) = candidate {
                             let d = tt.at(trip, day, i).1;
-                            if d > self.best[p].max(target) {
+                            if d > backward_time(self.best[p]).max(target) {
                                 self.touch(p);
                                 self.label[cur + p] = d;
                                 self.best[p] = d;
@@ -681,7 +676,7 @@ impl State {
                             }
                         }
                     }
-                    if flags & crate::tt::ALIGHT == 0 || self.label[prev + p] == EARLY {
+                    if flags & crate::tt::ALIGHT == 0 || self.label[prev + p] == EMPTY {
                         continue;
                     }
                     let leaving = self.label[prev + p];
@@ -709,7 +704,7 @@ impl State {
                 for &[o, secs] in tt.foot_in(p as u32) {
                     let o = o as usize;
                     let t = d - i64::from(secs);
-                    if t > self.best[o].max(target) {
+                    if t > backward_time(self.best[o]).max(target) {
                         self.touch(o);
                         self.label[cur + o] = t;
                         self.best[o] = t;
@@ -862,17 +857,394 @@ mod review_tests {
     fn switching_directions_keeps_untouched_labels_and_resets_only_touched_stops() {
         let t = Tables {
             stops: vec![StopRec::default(); 1000],
+            stop_routes_at: vec![0; 1001],
             ..Default::default()
         };
-        let mut r = Raptor::new(&t.view(), 7);
+        let tt = t.view();
+        let mut r = Raptor::new(&tt, crate::plan::MAX_RIDES);
         r.state.label[999] = 123; // sentinel: no search touched this stop
         r.touch(1);
         r.state.label[1] = 456;
-        r.prepare(EARLY);
-        r.prepare(LATE);
+        r.state.best[1] = 456;
+        let q_bwd = Query {
+            access: &[(2, 0)],
+            egress: &[(3, 0)],
+            time: 1000,
+            rides: crate::plan::MAX_RIDES,
+            horizon: 0,
+            route_ok: &|_| true,
+            trip_ok: &|_, _, _, _| true,
+        };
+        assert!(r.backward(&tt, &q_bwd).is_empty());
         assert_eq!(r.label[999], 123);
-        assert_eq!(r.label[1], LATE);
-        assert_eq!(r.other.empty, EARLY);
+        assert_eq!(r.label[1], EMPTY);
+        assert_eq!(r.best[1], EMPTY);
+        assert_eq!(r.label[3], 1000);
+        let q_fwd = Query {
+            access: &[(4, 0)],
+            egress: &[(5, 0)],
+            time: 1000,
+            rides: crate::plan::MAX_RIDES,
+            horizon: 5000,
+            route_ok: &|_| true,
+            trip_ok: &|_, _, _, _| true,
+        };
+        assert!(r.forward(&tt, &q_fwd).is_empty());
+        assert_eq!(r.label[999], 123);
+        assert_eq!(r.label[3], EMPTY);
+        assert_eq!(r.best[3], EMPTY);
+        assert_eq!(r.label[4], 1000);
+    }
+
+    #[test]
+    fn single_state_bytes_cuts_workspace_below_half_of_old_allocation() {
+        let n = 10_000;
+        let routes = 2_000;
+        let t = Tables {
+            stops: vec![StopRec::default(); n],
+            routes: vec![crate::tt::RouteRec::default(); routes],
+            ..Default::default()
+        };
+        let tt = t.view();
+        let r = Raptor::new(&tt, crate::plan::MAX_RIDES);
+        let row_bytes = 8 + std::mem::size_of::<Parent>() + 4;
+        let want = n * ((crate::plan::MAX_RIDES + 1) * row_bytes + 18) + routes * 4;
+        assert_eq!(r.bytes(), want);
+        // Previous allocation held two States with MAX_RIDES + 2 (8) rows each.
+        let old_two_state_bytes = 2 * (n * ((crate::plan::MAX_RIDES + 2) * row_bytes + 18) + routes * 4);
+        assert!(r.bytes() * 2 < old_two_state_bytes, "new={} old={old_two_state_bytes}", r.bytes());
+    }
+
+    #[test]
+    fn interleaved_forward_backward_matches_fresh_across_edge_cases() {
+        use crate::tt::{ALIGHT, BOARD, FORMAT, LineRec, RouteRec};
+
+        // 10 stops:
+        // - 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7: 7-leg chain (tests MAX_RIDES=6 cap,
+        //   seated continuation on leg 2->3 via block `next`, and footpath 3->8).
+        // - 8 -> 6: shortcut route after footpath transfer.
+        // - 9: isolated unreachable stop.
+        let mut routes = Vec::new();
+        let mut route_stop = Vec::new();
+        let mut route_flags = Vec::new();
+        let mut route_maxdep = Vec::new();
+        let mut route_minarr = Vec::new();
+        let mut trips = Vec::new();
+        let mut profiles = Vec::new();
+
+        // Build 8 routes: 7 chain hops (0->1 .. 6->7) plus shortcut (8->6).
+        // Each route has daytime trips (08:00, 09:00) and an overnight trip (23:50 on day 0
+        // arriving past midnight into day 1, plus 00:30 on day 1).
+        let hops: &[(u32, u32, u32)] = &[
+            (0, 1, 0),
+            (1, 2, 600),
+            (2, 3, 1200),
+            (3, 4, 1800),
+            (4, 5, 2400),
+            (5, 6, 3000),
+            (6, 7, 3600),
+            (8, 6, 2100),
+        ];
+        for (ri, &(a, b, offset)) in hops.iter().enumerate() {
+            let stops_at = route_stop.len() as u32;
+            route_stop.extend_from_slice(&[a, b]);
+            route_flags.extend_from_slice(&[BOARD, ALIGHT]);
+            route_maxdep.extend_from_slice(&[0, 300]);
+            route_minarr.extend_from_slice(&[0, 300]);
+            let trips_at = trips.len() as u32;
+            let profile = profiles.len() as u32;
+            profiles.extend_from_slice(&[0, 0, 300, 300]);
+            let base_deps: [u32; 3] = [
+                8 * 3600 + offset,
+                9 * 3600 + offset,
+                23 * 3600 + 30 * 60 + offset, // crosses midnight into next UTC day
+            ];
+            for dep in base_deps {
+                let id = trips.len() as u32;
+                // Link leg 1->2 directly into leg 2->3 as a seated block continuation.
+                let next = if ri == 1 { id + 3 } else { NONE };
+                trips.push(TripRec {
+                    first_dep: dep,
+                    profile,
+                    days: 0,
+                    next,
+                    gtfs: id,
+                    ..Default::default()
+                });
+            }
+            routes.push(RouteRec {
+                stops_at,
+                n_stops: 2,
+                trips_at,
+                n_trips: 3,
+                line: 0,
+                days: 0,
+                shape: NONE,
+            });
+        }
+
+        // Build stop_routes adjacency.
+        let n_stops = 10usize;
+        let mut by_stop: Vec<Vec<[u32; 2]>> = vec![Vec::new(); n_stops];
+        for (ri, r) in routes.iter().enumerate() {
+            for pos in 0..r.n_stops {
+                let s = route_stop[(r.stops_at + pos) as usize] as usize;
+                by_stop[s].push([ri as u32, pos]);
+            }
+        }
+        let mut stop_routes_at = Vec::with_capacity(n_stops + 1);
+        let mut stop_routes = Vec::new();
+        for list in &by_stop {
+            stop_routes_at.push(stop_routes.len() as u32);
+            stop_routes.extend_from_slice(list);
+        }
+        stop_routes_at.push(stop_routes.len() as u32);
+
+        // Footpath transfer 3 -> 8 (120s).
+        let mut foot_out_at = vec![0u32; n_stops + 1];
+        let mut foot_out = Vec::new();
+        let mut foot_kind = Vec::new();
+        for (s, slot) in foot_out_at.iter_mut().enumerate().take(n_stops) {
+            *slot = foot_out.len() as u32;
+            if s == 3 {
+                foot_out.push([8, 120]);
+                foot_kind.push(1);
+            }
+        }
+        foot_out_at[n_stops] = foot_out.len() as u32;
+        let mut foot_in_at = vec![0u32; n_stops + 1];
+        let mut foot_in = Vec::new();
+        for (s, slot) in foot_in_at.iter_mut().enumerate().take(n_stops) {
+            *slot = foot_in.len() as u32;
+            if s == 8 {
+                foot_in.push([3, 120]);
+            }
+        }
+        foot_in_at[n_stops] = foot_in.len() as u32;
+
+        let t = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "feeds": [{"id": "synthetic"}],
+            }),
+            stops: vec![StopRec::default(); n_stops],
+            stop_change: vec![60; n_stops],
+            lines: vec![LineRec::default()],
+            routes,
+            route_stop,
+            route_flags,
+            route_maxdep,
+            route_minarr,
+            stop_routes_at,
+            stop_routes,
+            trips,
+            profiles,
+            day_sets: vec![[0b111, 0]], // days 0, 1, 2
+            foot_out_at,
+            foot_out,
+            foot_kind,
+            foot_in_at,
+            foot_in,
+            ..Default::default()
+        };
+        let tt = t.view();
+        let rounds = crate::plan::MAX_RIDES;
+        let mut reused = Raptor::new(&tt, rounds);
+        let legs_of = |js: Vec<Journey>| js.into_iter().map(|j| j.legs).collect::<Vec<_>>();
+        let first_even = |c: u32, _: i64, _: usize, _: u32| c.is_multiple_of(2);
+
+        struct Case<'a> {
+            name: &'a str,
+            access: &'a [(u32, u32)],
+            egress: &'a [(u32, u32)],
+            time: i64,
+            horizon: i64,
+            rides: usize,
+            dir: u8, // 0=fwd, 1=bwd, 2=bwd_first
+        }
+
+        let cases = [
+            // 6-ride exact chain with seated block continuation + footpath shortcut (0->6).
+            Case {
+                name: "fwd 6-ride + footpath + seated",
+                access: &[(0, 60)],
+                egress: &[(6, 60)],
+                time: 7 * 3600 + 50 * 60,
+                horizon: 12 * 3600,
+                rides: rounds,
+                dir: 0,
+            },
+            Case {
+                name: "bwd 6-ride + footpath + seated",
+                access: &[(0, 60)],
+                egress: &[(6, 60)],
+                time: 12 * 3600,
+                horizon: 7 * 3600,
+                rides: rounds,
+                dir: 1,
+            },
+            // 7-ride chain (0->7) via footpath shortcut uses 5 rides (<=6), while direct chain needs 7.
+            Case {
+                name: "fwd 7-hop via footpath",
+                access: &[(0, 0)],
+                egress: &[(7, 0)],
+                time: 7 * 3600 + 55 * 60,
+                horizon: 12 * 3600,
+                rides: rounds,
+                dir: 0,
+            },
+            Case {
+                name: "bwd_first 7-hop via footpath",
+                access: &[(0, 0)],
+                egress: &[(7, 0)],
+                time: 12 * 3600,
+                horizon: 7 * 3600,
+                rides: rounds,
+                dir: 2,
+            },
+            // Overnight crossing midnight (day 0 23:30 -> day 1 00:30+).
+            Case {
+                name: "fwd overnight",
+                access: &[(0, 30)],
+                egress: &[(6, 30)],
+                time: 23 * 3600 + 25 * 60,
+                horizon: 86_400 + 3 * 3600,
+                rides: rounds,
+                dir: 0,
+            },
+            Case {
+                name: "bwd overnight",
+                access: &[(0, 30)],
+                egress: &[(6, 30)],
+                time: 86_400 + 2 * 3600,
+                horizon: 22 * 3600,
+                rides: rounds,
+                dir: 1,
+            },
+            // Zero-ride query and unreachable stop.
+            Case {
+                name: "fwd zero rides",
+                access: &[(0, 0)],
+                egress: &[(6, 0)],
+                time: 8 * 3600,
+                horizon: 12 * 3600,
+                rides: 0,
+                dir: 0,
+            },
+            Case {
+                name: "bwd unreachable stop",
+                access: &[(0, 0)],
+                egress: &[(9, 0)],
+                time: 12 * 3600,
+                horizon: 6 * 3600,
+                rides: rounds,
+                dir: 1,
+            },
+            // Negative timestamps and extreme horizons (i64::MIN / i64::MAX).
+            Case {
+                name: "bwd negative time and i64::MIN horizon",
+                access: &[(0, 60)],
+                egress: &[(3, 60)],
+                time: -3600,
+                horizon: i64::MIN,
+                rides: rounds,
+                dir: 1,
+            },
+            Case {
+                name: "fwd negative time and i64::MAX horizon",
+                access: &[(0, 60)],
+                egress: &[(3, 60)],
+                time: -3600,
+                horizon: i64::MAX,
+                rides: rounds,
+                dir: 0,
+            },
+            Case {
+                name: "bwd day 2 with i64::MIN horizon",
+                access: &[(0, 60), (1, 120)],
+                egress: &[(5, 60), (6, 90)],
+                time: 2 * 86_400 + 11 * 3600,
+                horizon: i64::MIN,
+                rides: rounds,
+                dir: 1,
+            },
+            Case {
+                name: "fwd day 2 with i64::MAX horizon",
+                access: &[(0, 60), (1, 120)],
+                egress: &[(5, 60), (6, 90)],
+                time: 2 * 86_400 + 7 * 3600,
+                horizon: i64::MAX,
+                rides: rounds,
+                dir: 0,
+            },
+        ];
+
+        let mut non_empty = 0usize;
+        let mut saw_seated = false;
+        // Run forward, backward, and reversed order to exercise repeated direction flips.
+        for c in cases.iter().chain(cases.iter().rev()) {
+            let q = Query {
+                access: c.access,
+                egress: c.egress,
+                time: c.time,
+                rides: c.rides,
+                horizon: c.horizon,
+                route_ok: &|_| true,
+                trip_ok: &|_, _, _, _| true,
+            };
+            let mut fresh = Raptor::new(&tt, rounds);
+            let (got, want) = match c.dir {
+                0 => (reused.forward(&tt, &q), fresh.forward(&tt, &q)),
+                1 => (reused.backward(&tt, &q), fresh.backward(&tt, &q)),
+                _ => (reused.backward_first(&tt, &q, &first_even), fresh.backward_first(&tt, &q, &first_even)),
+            };
+            for j in &want {
+                if j.legs.iter().any(|l| matches!(l, Leg::Ride { seated: true, .. })) {
+                    saw_seated = true;
+                }
+            }
+            if !want.is_empty() {
+                non_empty += 1;
+            }
+            assert_eq!(legs_of(got), legs_of(want), "mismatch in case {}", c.name);
+        }
+        // Also verify direct 6-ride chain without shortcut reaches stop 6 in 6 rounds.
+        let no_shortcut = Query {
+            access: &[(0, 0)],
+            egress: &[(6, 0)],
+            time: 7 * 3600 + 55 * 60,
+            rides: rounds,
+            horizon: 12 * 3600,
+            route_ok: &|r| r != 7,
+            trip_ok: &|_, _, _, _| true,
+        };
+        let got_6 = reused.forward(&tt, &no_shortcut);
+        let want_6 = Raptor::new(&tt, rounds).forward(&tt, &no_shortcut);
+        assert_eq!(legs_of(got_6.clone()), legs_of(want_6));
+        assert!(got_6.iter().any(|j| j.legs.iter().filter(|l| matches!(l, Leg::Ride { .. })).count() == 6));
+        // And verify plan::leave_at + plan::arrive_by parity on reused vs fresh MAX_RIDES workspace.
+        let ask = crate::plan::Ask {
+            access: &[(0, 60)],
+            egress: &[(6, 60)],
+            take_train: true,
+            take_bus: true,
+            bike: false,
+            step_free: false,
+            rules: &[],
+            zones: &[chrono_tz::UTC],
+            options: 3,
+        };
+        let leave_reused = crate::plan::leave_at(&mut reused, &tt, &ask, 7 * 3600 + 50 * 60);
+        let leave_fresh = crate::plan::leave_at(&mut Raptor::new(&tt, rounds), &tt, &ask, 7 * 3600 + 50 * 60);
+        assert_eq!(legs_of(leave_reused.journeys), legs_of(leave_fresh.journeys));
+        let arr_reused = crate::plan::arrive_by(&mut reused, &tt, &ask, 11 * 3600);
+        let arr_fresh = crate::plan::arrive_by(&mut Raptor::new(&tt, rounds), &tt, &ask, 11 * 3600);
+        assert_eq!(legs_of(arr_reused.journeys), legs_of(arr_fresh.journeys));
+
+        assert!(non_empty >= 10);
+        assert!(saw_seated);
     }
     #[test]
     fn timed_rules_apply_at_their_stops_and_five_prevents_staying_seated() {
