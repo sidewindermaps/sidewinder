@@ -183,7 +183,7 @@ pub fn reuse(g: &Graph, r: &Route, start: &Snap, end: &Snap) -> f64 {
         let (mut count, mut previous) = (0, 0.0);
         for (at, delta) in events {
             if count > 1 {
-                repeated += (at - previous) * f64::from(g.edge_len[edge as usize]) * f64::from(count);
+                repeated += (at - previous) * f64::from(g.edge_len(edge as usize)) * f64::from(count);
             }
             count += delta;
             previous = at;
@@ -261,7 +261,7 @@ fn corridor(
             sum += l * (0.05 + strength * ((d - DEAD_BAND).max(0.0) / 200.0).powi(2));
             len += l;
         }
-        let cost = if len > 0.0 { sum / len * f64::from(g.edge_len[e as usize]) } else { sum } as f32;
+        let cost = if len > 0.0 { sum / len * f64::from(g.edge_len(e as usize)) } else { sum } as f32;
         cache.borrow_mut().insert(e, cost);
         cost + penalty
     };

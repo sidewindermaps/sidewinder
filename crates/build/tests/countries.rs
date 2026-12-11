@@ -21,8 +21,8 @@ fn london_is_read_under_its_own_rules() {
     assert_eq!(ex.countries.reread, kept);
     assert!(ex.countries.blobs >= 1);
     let (g, _) = sidewinder_build::build(ex, None).expect("build the fixture");
-    let way = |id: i64| -> &WayInfo { g.ways.iter().find(|w| w.osm_id == id).unwrap_or_else(|| panic!("way {id}")) };
-    assert!(g.ways.iter().all(|w| w.has3(W3_LEFT_HAND)), "all left-hand");
+    let way = |id: i64| -> WayInfo { g.ways_iter().find(|w| w.osm_id == id).unwrap_or_else(|| panic!("way {id}")) };
+    assert!(g.ways_iter().all(|w| w.has3(W3_LEFT_HAND)), "all left-hand");
     // Lonsdale Road: cycleway:left=lane carries traffic along the way, and
     // cycleway:right=lane against it.
     let left = way(3991911);

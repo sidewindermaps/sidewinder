@@ -60,7 +60,7 @@ fn side_qualified_sidewalks_change_stored_walking_priority_only() {
     for (value, plain) in [("yes", "both"), ("no", "no"), ("separate", "separate")] {
         let side = crossing(&[("highway", "secondary"), ("sidewalk:both", value)], false);
         let plain = crossing(&[("highway", "secondary"), ("sidewalk", plain)], false);
-        let wi = |g: &graph::Graph| *g.ways.iter().find(|w| w.osm_id == 10).unwrap();
+        let wi = |g: &graph::Graph| g.ways_iter().find(|w| w.osm_id == 10).unwrap();
         let (a, b) = (wi(&side), wi(&plain));
         assert_eq!(a.foot_priority, b.foot_priority);
         assert_eq!(

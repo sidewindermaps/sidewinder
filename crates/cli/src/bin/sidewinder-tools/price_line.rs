@@ -81,7 +81,7 @@ pub fn run(args: Args) -> Result<()> {
         for piece in &r.pieces {
             let wi = g.way_of(piece.de);
             let name = format!("{} '{}' net={} lv={}", wi.rc().name(), g.name(wi.name), wi.bike_net, wi.level);
-            let full = g.edge_len[(piece.de >> 1) as usize] as f64;
+            let full = g.edge_len((piece.de >> 1) as usize) as f64;
             let w = m.weight(piece.de) as f64 * if full > 0.0 { piece.len / full } else { 0.0 };
             match rows.last_mut() {
                 Some(last) if last.0 == name => {

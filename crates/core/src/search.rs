@@ -988,7 +988,8 @@ impl Search {
         let target = dst.point;
         let k = m.min_per_m;
         let (es, et) = (src.edge, dst.edge);
-        let (enter_f, enter_b) = (g.edge_from[et as usize], g.edge_to[et as usize]);
+        let he_t = g.hot_edge(et as usize);
+        let (enter_f, enter_b) = (he_t.from, he_t.to);
         let _ = active;
         let partial = |de, share| if m.usable(de) { portion(weight(de), share) } else { INF };
         // A customized junction hierarchy: the way on over stretches alone,
@@ -1009,7 +1010,8 @@ impl Search {
             let mut q = scratch.borrow_mut();
             match potential_margin(e, M::STAGED) {
                 Some((scale, extra)) => {
-                    q.prepare_bounded(&e.potentials, &[g.edge_from[es as usize], g.edge_to[es as usize]], seeds, scale, extra);
+                    let he_s = g.hot_edge(es as usize);
+                    q.prepare_bounded(&e.potentials, &[he_s.from, he_s.to], seeds, scale, extra);
                     widen_at = q.cutoff() / e.divide * LOWER_BOUND_SCALE;
                 }
                 None => q.prepare(&e.potentials, seeds),
@@ -1022,7 +1024,7 @@ impl Search {
         // A way on to the finish runs at least the straight line to it, less
         // the last stretch (whose share the potential's seeds already carry):
         // what an estimate's weight a metre is added for (`cost::bound`).
-        let last_m = f64::from(g.edge_len[et as usize]);
+        let last_m = f64::from(he_t.len);
         let cos_target = target[1].to_radians().cos();
         let h = |v: u32| {
             let at = g.coord(v);
@@ -2002,7 +2004,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         heap.clear();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let src = &seed.snap;
-            let el = g.edge_len[src.edge as usize];
+            let el = g.edge_len(src.edge as usize);
             for (de, share) in [(src.edge * 2, 1.0 - src.frac), (src.edge * 2 + 1, src.frac)] {
                 if m.usable(de) {
                     let choices = if SIDES {
@@ -2168,7 +2170,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     if !base_w.is_finite() {
                         continue;
                     }
-                    let el = g.edge_len[(arc >> 1) as usize];
+                    let el = g.edge_len((arc >> 1) as usize);
                     for &os in sides::choices(g, arc) {
                         let turn = ring.map_or_else(|| self.turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j));
                         if !turn.is_finite() {
@@ -2268,7 +2270,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             };
                             if within {
                                 Self::copy_label(&mut self.seeds, de, arc);
-                                self.state.set(arc, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
+                                self.state.set(arc, (nd, l + g.edge_len((arc >> 1) as usize), t + secs));
                                 heap.push(nd, arc);
                             }
                         }
@@ -2307,7 +2309,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             };
                             if within {
                                 Self::copy_label(&mut self.seeds, de, next);
-                                self.state.set(next, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
+                                self.state.set(next, (nd, l + g.edge_len((arc >> 1) as usize), t + secs));
                                 heap.push(nd, next);
                             }
                         }
@@ -2376,7 +2378,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         heap.clear();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let dst = &seed.snap;
-            let el = g.edge_len[dst.edge as usize];
+            let el = g.edge_len(dst.edge as usize);
             for (de, share) in [(dst.edge * 2, dst.frac), (dst.edge * 2 + 1, 1.0 - dst.frac)] {
                 if m.usable(de) {
                     let choices = if SIDES {
@@ -2508,7 +2510,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     };
                     if nd < self.state.cost(state) && within {
                         Self::copy_label(&mut self.seeds, de, state);
-                        self.state.set(state, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
+                        self.state.set(state, (nd, l + g.edge_len((arc >> 1) as usize), t + secs));
                         heap.push(nd, state);
                     }
                 }
@@ -2539,10 +2541,11 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             return self.sided_point(g, m, s, false);
         }
         let e = s.edge;
-        let el = g.edge_len[e as usize];
+        let he = g.hot_edge(e as usize);
+        let el = he.len;
         let mut best: Option<(f32, f32, f32)> = None;
         // Forward along it from edge_from, or back along it from edge_to.
-        for (node, de, share) in [(g.edge_from[e as usize], e * 2, s.frac), (g.edge_to[e as usize], e * 2 + 1, 1.0 - s.frac)] {
+        for (node, de, share) in [(he.from, e * 2, s.frac), (he.to, e * 2 + 1, 1.0 - s.frac)] {
             let w = m.weight(de);
             if !w.is_finite() {
                 continue;
@@ -2599,7 +2602,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             return self.sided_point(g, m, s, true);
         }
         let e = s.edge;
-        let el = g.edge_len[e as usize];
+        let el = g.edge_len(e as usize);
         let mut best: Option<(f32, f32, f32)> = None;
         for (de, before) in [(e * 2, s.frac), (e * 2 + 1, 1.0 - s.frac)] {
             let w = m.weight(de);

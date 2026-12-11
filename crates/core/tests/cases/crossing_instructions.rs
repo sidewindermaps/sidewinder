@@ -112,10 +112,10 @@ fn long_footways_and_crossings_of_different_roads_are_not_combined() {
 #[test]
 fn a_short_footway_turn_after_the_crosswalk_stays_separate() {
     let mut g = reforma(false, false);
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[7].road_class = RoadClass::Footway as u8;
     ways[7].name = 0;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let m = Metric::cached(&g, plain());
     let r = route(&g, &m);
     let steps = instructions(&g, &m, &r);
@@ -138,7 +138,7 @@ fn merged_crossings_ignore_only_car_only_non_trunk_names() {
             (RoadClass::Residential, W_FOOT, 0, false),
         ] {
             let mut g = reforma(false, true);
-            let mut ways = g.ways.to_vec();
+            let mut ways: Vec<_> = g.ways_iter().collect();
             ways[7].road_class = class as u8;
             ways[7].flags = flags;
             ways[7].flags3 = flags3;
@@ -146,7 +146,7 @@ fn merged_crossings_ignore_only_car_only_non_trunk_names() {
                 ways[8].name = 0;
                 ways[9].name = 0;
             }
-            g.ways = Box::leak(ways.into_boxed_slice());
+            g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
             let m = Metric::cached(&g, plain());
             let r = route(&g, &m);
             let steps = instructions(&g, &m, &r);

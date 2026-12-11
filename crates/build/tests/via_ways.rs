@@ -29,9 +29,9 @@ fn build(kind: &str, except: &str) -> Graph {
 }
 
 fn snap(g: &Graph, way: i64, frac: f64) -> Snap {
-    let e = g.edge_way.iter().position(|&w| g.ways[w as usize].osm_id == way).unwrap() as u32;
-    let a = g.coord(g.edge_from[e as usize]);
-    let b = g.coord(g.edge_to[e as usize]);
+    let e = (0..g.n_edges()).find(|&e| g.way_cold(g.edge_way(e)).osm_id() == way).unwrap() as u32;
+    let a = g.coord(g.edge_from(e as usize));
+    let b = g.coord(g.edge_to(e as usize));
     Snap {
         edge: e,
         frac,

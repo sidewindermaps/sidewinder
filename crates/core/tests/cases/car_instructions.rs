@@ -59,7 +59,7 @@ fn motorway() -> Graph {
                 bwd: 0,
                 ..CarWay::default()
             };
-            g.ways.len()
+            g.n_ways()
         ]
         .into_boxed_slice(),
     );
@@ -132,10 +132,10 @@ fn geometry_exit_must_have_been_passed_and_junction_ref_is_fallback() {
 #[test]
 fn signed_forks_keep_their_side_and_destination() {
     let mut g = motorway();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[0].link = 1;
     ways[3].link = 1;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
     let r = route(&g, &m, vec![0, 2, 4], 0.1);
     let s = instructions::instructions(&g, &m, &r);
@@ -186,12 +186,12 @@ fn roundabout_counts_only_car_exits() {
 #[test]
 fn motorway_ref_precedes_memorial_name_only_on_carriageways() {
     let mut g = motorway();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[0].name = 5; // A memorial name alongside the motorway ref.
     ways[1].name = 5; // A named ramp still prefers its name.
     ways[2].name = 5;
     ways[2].ref_ = 0; // A motorway without a ref falls back to its name.
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
     let r = route(&g, &m, vec![0, 2, 4], 0.1);
     let s = instructions::instructions(&g, &m, &r);
@@ -206,10 +206,10 @@ fn motorway_ref_precedes_memorial_name_only_on_carriageways() {
 fn destination_named_ramp_uses_toward_for_every_sign() {
     use instructions::*;
     let mut g = motorway();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[1].name = 0;
     ways[1].ref_ = 0;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
     let r = route(&g, &m, vec![2, 4], 0.1);
     let mut step = instructions::instructions(&g, &m, &r)[0].clone();
@@ -237,9 +237,9 @@ fn destination_named_ramp_uses_toward_for_every_sign() {
 #[test]
 fn ferry_steps_omit_car_signs_on_boarding_and_leaving() {
     let mut g = motorway();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[1].flags |= graph::W_FERRY;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
     let r = route(&g, &m, vec![0, 2, 4], 0.1);
     let steps = instructions::instructions(&g, &m, &r);

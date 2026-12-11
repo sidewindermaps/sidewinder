@@ -150,11 +150,11 @@ fn a_tree_network_cannot_be_returned_as_a_loop() {
 #[test]
 fn sided_loop_keeps_sides_and_prices_the_joined_line() {
     let mut g = grid();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     for w in &mut ways {
         w.level = sidewinder_core::kinds::BUSY;
     }
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     let mut p = Params::builtin("walk-explore", None).unwrap();
     p.sides = true;
     let m = Metric::cached(&g, p);
@@ -167,7 +167,7 @@ fn sided_loop_keeps_sides_and_prices_the_joined_line() {
     assert!(r.sides.iter().all(|&s| s < 2));
     let mut weight = 0.0;
     for (i, p) in r.pieces.iter().enumerate() {
-        weight += m.weight(p.de) * (p.len / f64::from(g.edge_len[(p.de >> 1) as usize])) as f32;
+        weight += m.weight(p.de) * (p.len / f64::from(g.edge_len((p.de >> 1) as usize))) as f32;
         if i > 0 {
             weight += sidewinder_core::search::sides::turn(&g, &m, r.pieces[i - 1].de, r.sides[i - 1], p.de, r.sides[i]);
         }

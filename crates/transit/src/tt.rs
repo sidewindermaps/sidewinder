@@ -1023,17 +1023,14 @@ mod v4_tests {
         assert!(Timetable::load(&no_id_path).is_err());
 
         // Check `check_graph` verifies stretches and LinkRec edge/seg bounds against real graph geometry.
-        let g_with_edge = Graph {
+        let mut g_with_edge = Graph {
             graph_id: [0xCC; 16],
-            edge_from: &[0],
-            edge_to: &[1],
-            edge_way: &[0],
-            edge_len: &[100.0],
             edge_geom: &[0, 2],
             geom: &[[0, 0], [10_000, 0]],
             node_coord: &[[0, 0], [10_000, 0]],
             ..Graph::empty()
         };
+        g_with_edge.set_v4_edges(&[0], &[1], &[0], &[100.0], &[]);
         let mut linked_tables = Tables {
             meta: serde_json::json!({
                 "format": FORMAT,

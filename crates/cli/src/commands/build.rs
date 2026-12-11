@@ -29,6 +29,9 @@ pub struct Args {
     /// Optional TSV file (CODE\tKIND\tSPEED) overriding built-in statutory national default speeds.
     #[arg(long)]
     default_speeds: Option<PathBuf>,
+    /// Binary graph format version (`4` = SWMAP004 default, `5` = SWMAP005 hot/cold layout).
+    #[arg(long, default_value_t = sidewinder_core::graph::FORMAT, value_parser = clap::value_parser!(u32).range(4..=5))]
+    format: u32,
     /// Output map file path.
     #[arg(long)]
     out: PathBuf,
@@ -42,6 +45,7 @@ pub fn run(args: Args) -> Result<()> {
         area,
         within,
         default_speeds,
+        format,
         out,
     } = args;
     if let Some(path) = &default_speeds {
@@ -138,7 +142,7 @@ pub fn run(args: Args) -> Result<()> {
     if let Some(region) = region {
         meta["region"] = json!(region);
     }
-    let (g, stats) = sidewinder_build::build::build_file_with_area(ex, dem.as_ref(), meta, &area, &within, &out)?;
+    let (g, stats) = sidewinder_build::build::build_file_with_format(ex, dem.as_ref(), meta, &area, &within, &out, format)?;
     let t_build = t2.elapsed();
     let bytes = std::fs::metadata(&out)?.len();
     eprintln!(

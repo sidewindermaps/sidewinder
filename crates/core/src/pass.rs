@@ -224,7 +224,7 @@ impl Passes {
 
 /// The junctions a route enters a point's stretches by, or leaves them by.
 fn ends<'a>(g: &'a Graph, pass: &'a Pass) -> impl Iterator<Item = u32> + 'a {
-    pass.edges.iter().flat_map(|&e| [g.edge_from[e as usize], g.edge_to[e as usize]])
+    pass.edges.iter().flat_map(|&e| [g.edge_from(e as usize), g.edge_to(e as usize)])
 }
 
 impl Machine for Passes {
@@ -302,7 +302,7 @@ impl Machine for Passes {
                 if e == dst.edge {
                     0.0
                 } else {
-                    h(g.edge_from[e as usize]).min(h(g.edge_to[e as usize]))
+                    h(g.edge_from(e as usize)).min(h(g.edge_to(e as usize)))
                 }
             })
             .fold(INF, f32::min);

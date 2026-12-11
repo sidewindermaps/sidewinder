@@ -1038,7 +1038,7 @@ fn verify_and_score_inner<const MEASURE: bool>(g: &Graph, m: &Metric, src: &Snap
     let p0 = portion(w0, s0);
     let mut acc = p0;
     let mut acc_f64 = f64::from(p0);
-    let mut dist = if MEASURE { portion(g.edge_len[(des[0] >> 1) as usize], s0) } else { 0.0 };
+    let mut dist = if MEASURE { portion(g.edge_len((des[0] >> 1) as usize), s0) } else { 0.0 };
     let mut secs = if MEASURE { portion(m.seconds(des[0]), s0) } else { 0.0 };
     let is_car = MEASURE && m.is_car();
     let last_idx = des.len() - 1;
@@ -1062,14 +1062,14 @@ fn verify_and_score_inner<const MEASURE: bool>(g: &Graph, m: &Metric, src: &Snap
             acc = acc + t + pk;
             acc_f64 += f64::from(t) + f64::from(pk);
             if MEASURE {
-                dist += portion(g.edge_len[(next >> 1) as usize], sk);
+                dist += portion(g.edge_len((next >> 1) as usize), sk);
                 secs += portion(m.seconds(next), sk);
             }
         } else {
             acc = acc + t + w;
             acc_f64 += f64::from(t) + f64::from(w);
             if MEASURE {
-                dist += g.edge_len[(next >> 1) as usize];
+                dist += g.edge_len((next >> 1) as usize);
                 secs += m.seconds(next);
             }
         }

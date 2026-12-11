@@ -310,7 +310,7 @@ enum Move {
 
 impl<'a> Ways<'a> {
     fn len(&self, de: u32) -> f64 {
-        f64::from(self.g.edge_len[(de >> 1) as usize])
+        f64::from(self.g.edge_len((de >> 1) as usize))
     }
 
     /// How much worse than the model's best a metre of this direction is
@@ -388,7 +388,7 @@ impl<'a> Ways<'a> {
                 let Some(wrong) = self.wrong(de) else {
                     continue;
                 };
-                let len = f64::from(g.edge_len[(de >> 1) as usize]);
+                let len = f64::from(g.edge_len((de >> 1) as usize));
                 let excess = self.excess(de);
                 let c = cost + len * (1.0 + if wrong { WRONG_WAY_PER_M * BETA_M } else { 0.0 } + MODEL_PRIOR * BETA_M * excess);
                 if c > bound {
@@ -572,7 +572,7 @@ pub fn match_line(
                     } else {
                         return None;
                     };
-                    let len = f64::from(g.edge_len[s.edge as usize]);
+                    let len = f64::from(g.edge_len(s.edge as usize));
                     let pos = if de & 1 == 0 { s.frac * len } else { (1.0 - s.frac) * len };
                     Some(State {
                         de,

@@ -28,13 +28,13 @@ impl Facts {
             return UNKNOWN;
         }
         let physical = side ^ (de & 1) as u8;
-        (self.ways[g.edge_way[(de >> 1) as usize] as usize] >> (2 * physical)) & 3
+        (self.ways[g.edge_way((de >> 1) as usize) as usize] >> (2 * physical)) & 3
     }
 }
 
+#[inline(always)]
 pub fn sided(g: &Graph, de: u32) -> bool {
-    let w = g.way_of(de);
-    w.level >= kinds::MODERATE && !w.rc().is_path() && !w.has2(graph::W2_CROSSING) && !w.has(graph::W_FERRY)
+    g.way_is_sided_of(de)
 }
 pub(super) fn choices(g: &Graph, de: u32) -> &'static [u8] {
     if sided(g, de) { &[LEFT, RIGHT] } else { &[UNSIDED] }
@@ -116,7 +116,7 @@ fn movement(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, 
                 0.0
             } else if signals {
                 m.p.cross_busy_light
-            } else if g.way_of(a).level == kinds::BUSY {
+            } else if g.way_level_of(a) == kinds::BUSY {
                 m.p.cross_busy
             } else {
                 m.p.cross_moderate
@@ -184,7 +184,7 @@ impl Source for MapFacts {
         if side == UNSIDED {
             return UNKNOWN;
         }
-        let (left, right) = g.way_sides(g.edge_way[(de >> 1) as usize]);
+        let (left, right) = g.way_sides(g.edge_way((de >> 1) as usize));
         match if side ^ (de & 1) as u8 == LEFT { left } else { right } {
             graph::Side::Attached => ATTACHED,
             graph::Side::Absent => ABSENT,
@@ -295,7 +295,7 @@ impl Ring {
             let mut price = [0.0, 0.0];
             if m.p.turns && sided(g, a) {
                 price = [
-                    f64::from(if g.way_of(a).level == kinds::BUSY {
+                    f64::from(if g.way_level_of(a) == kinds::BUSY {
                         m.p.cross_busy
                     } else {
                         m.p.cross_moderate
@@ -427,7 +427,7 @@ mod tests {
         Metric::new(g, Params::builtin("walk-chill", None).unwrap())
     }
     fn facts(g: &Graph) -> Facts {
-        Facts { ways: vec![0; g.ways.len()] }
+        Facts { ways: vec![0; g.n_ways()] }
     }
     fn cross(flags: u16) -> Graph {
         let mut n = Network::new(&[[0, 0], [-10000, 0], [10000, 0], [0, 10000], [0, -10000]]);
@@ -442,7 +442,7 @@ mod tests {
     fn the_maps_way_sides_section_reads_as_the_sidecar_does() {
         let mut g = cross(0);
         // Every combination of left and right, plus a future bit (unknown).
-        let bytes: Vec<u8> = (0..g.ways.len() as u8)
+        let bytes: Vec<u8> = (0..g.n_ways() as u8)
             .map(|i| [0b0110, 0b1001, 0b0001, 0b1000, 0b0001_0110][i as usize % 5])
             .collect();
         let sidecar = Facts {
@@ -759,9 +759,7 @@ mod tests {
         let mut checked = 0;
         for g in &graphs {
             for bits in [0u8, ABSENT | (ABSENT << 2), ATTACHED | (ABSENT << 2)] {
-                let f = Facts {
-                    ways: vec![bits; g.ways.len()],
-                };
+                let f = Facts { ways: vec![bits; g.n_ways()] };
                 for model in ["walk-chill", "walk-explore", "walk-direct", "walk-blank"] {
                     for absent in [1.0, 1.5, 3.5] {
                         let mut m = Metric::new(g, Params::builtin(model, None).unwrap()).with_side_source(std::sync::Arc::new(f.clone()));
@@ -821,7 +819,7 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                 vec![de]
             }
         };
-        let el = g.edge_len[s.edge as usize];
+        let el = g.edge_len(s.edge as usize);
         for de in [s.edge * 2, s.edge * 2 + 1] {
             if !m.usable(de) {
                 continue;
@@ -921,7 +919,7 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
     /// the tree's seed stretch, so test both subtraction and junction arrival.
     pub(super) fn sided_point(&self, g: &Graph, m: &Metric, s: &Snap, backward: bool) -> Option<(f32, f32, f32)> {
         let mut best: Option<(f32, f32, f32)> = None;
-        let el = g.edge_len[s.edge as usize];
+        let el = g.edge_len(s.edge as usize);
         let mut offer = |c: f32, l: f32, t: f32| {
             if c.is_finite() && c >= 0.0 && best.is_none_or(|b| c < b.0) {
                 best = Some((c, l.max(0.0), t.max(0.0)));
@@ -988,7 +986,7 @@ pub fn along_routes(g: &Graph, m: &Metric, routes: &[&crate::route::Route], src:
         for (i, p) in route.pieces.iter().enumerate() {
             let virtual_turn = i == 0 && des.last().is_some_and(|&a| a ^ 1 == p.de) && !p.tail_real;
             des.push(p.de);
-            portions.push((p.len / f64::from(g.edge_len[(p.de >> 1) as usize]).max(1e-12), virtual_turn));
+            portions.push((p.len / f64::from(g.edge_len((p.de >> 1) as usize)).max(1e-12), virtual_turn));
         }
     }
     if routes.len() == 1 {

@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// A section at a time, without keeping the whole file in memory.
@@ -115,6 +116,106 @@ pub fn write(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<u64
     Ok(at as u64)
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fully written and synced temporary sections file waiting for atomic
+/// promotion via [`commit`](Self::commit). Removed automatically on drop if
+/// not committed.
+pub struct StagedFile {
+    tmp: PathBuf,
+    committed: bool,
+}
+
+impl StagedFile {
+    /// Atomically replaces `dst` with this staged file.
+    pub fn commit(mut self, dst: &Path) -> Result<()> {
+        std::fs::rename(&self.tmp, dst).with_context(|| format!("renaming {} to {}", self.tmp.display(), dst.display()))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+fn create_sibling_temp(dst: &Path) -> Result<(std::fs::File, PathBuf)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut p = dst.as_os_str().to_os_string();
+        p.push(format!(".partial.{pid}.{seq}"));
+        let tmp = PathBuf::from(p);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating temp file {}", tmp.display())),
+        }
+    }
+    bail!("could not allocate unique temp file beside {}", dst.display())
+}
+
+/// Writes sections into a unique sibling temp file beside `dst` (`create_new`,
+/// buffered writes, `flush`, and `sync_all`) and returns a [`StagedFile`]
+/// guard plus the written byte length. Callers holding a live `Mmap` of `src`
+/// can explicitly drop that mapping before calling [`StagedFile::commit`].
+pub fn write_staged(dst: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<(StagedFile, u64)> {
+    let table_bytes = secs.len().checked_mul(32).context("too many sections")?;
+    let header_len = 16usize.checked_add(table_bytes).context("too many sections")?;
+    let align = |x: usize| -> Result<usize> { Ok(x.checked_add(63).context("file size overflow")? & !63) };
+    let mut offset = align(header_len)?;
+    let mut table = Vec::with_capacity(secs.len());
+    for (name, bytes) in secs {
+        if name.len() > 16 {
+            bail!("section name {name} is longer than 16 bytes");
+        }
+        if name.contains('\0') {
+            bail!("section name {name:?} contains NUL");
+        }
+        table.push((*name, offset, bytes.len()));
+        offset = align(offset.checked_add(bytes.len()).context("file size overflow")?)?;
+    }
+    let (file, tmp) = create_sibling_temp(dst)?;
+    let staged = StagedFile { tmp, committed: false };
+    let mut f = std::io::BufWriter::new(file);
+    f.write_all(magic)?;
+    f.write_all(&(secs.len() as u64).to_le_bytes())?;
+    for (name, off, len) in &table {
+        let mut n = [0u8; 16];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        f.write_all(&n)?;
+        f.write_all(&(*off as u64).to_le_bytes())?;
+        f.write_all(&(*len as u64).to_le_bytes())?;
+    }
+    let zeroes = [0u8; 64];
+    let mut at = header_len;
+    for ((_, bytes), (_, off, _)) in secs.iter().zip(&table) {
+        let pad = off - at;
+        debug_assert!(pad < zeroes.len());
+        if pad > 0 {
+            f.write_all(&zeroes[..pad])?;
+        }
+        f.write_all(bytes)?;
+        at = off + bytes.len();
+    }
+    f.flush()?;
+    let file = f.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    drop(file);
+    Ok((staged, at as u64))
+}
+
+/// Atomically writes a sections file via a synced sibling temp file and rename.
+pub fn write_atomic(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<u64> {
+    let (staged, bytes) = write_staged(path, magic, secs)?;
+    staged.commit(path)?;
+    Ok(bytes)
+}
+
 fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
@@ -205,6 +306,32 @@ impl MappedSections {
         let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?);
         let table = parse_table(&map[..], magic).with_context(|| format!("reading {}", path.display()))?;
         Ok(Self { map, table })
+    }
+
+    /// Opens, memory-maps, and validates a sections file matching any accepted
+    /// 8-byte magic header, returning the validated mapping and matched magic.
+    /// On any error the mapping is dropped without leaking.
+    pub fn open_any(path: &Path, magics: &[&[u8; 8]]) -> Result<(Self, [u8; 8])> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: Sidewinder treats mapped binary files as immutable snapshots
+        // written atomically via temp-file rename and never modified in place
+        // while mapped.
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?);
+        if map.len() < 8 {
+            bail!("reading {}: file too short for section header", path.display());
+        }
+        let header: [u8; 8] = map[..8].try_into().unwrap();
+        let matched = magics.iter().copied().find(|m| **m == header).with_context(|| {
+            let expected: Vec<_> = magics.iter().map(|m| String::from_utf8_lossy(*m).into_owned()).collect();
+            format!(
+                "reading {}: unsupported header ({}); expected one of {}",
+                path.display(),
+                String::from_utf8_lossy(&header),
+                expected.join(", ")
+            )
+        })?;
+        let table = parse_table(&map[..], matched).with_context(|| format!("reading {}", path.display()))?;
+        Ok((Self { map, table }, header))
     }
 
     pub fn get(&self, name: &str) -> Option<&[u8]> {
@@ -456,5 +583,30 @@ mod tests {
         buf.extend_from_slice(&(u64::MAX - 4).to_le_bytes());
         buf.extend_from_slice(&16u64.to_le_bytes());
         assert!(parse_table(&buf, b"SWMAP004").is_err());
+    }
+
+    #[test]
+    fn write_atomic_validates_and_cleans_up_temp_on_error() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-write-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Section name > 16 bytes is rejected before creating any temp file.
+        let ok_path = dir.join("ok.swmap");
+        assert!(write_atomic(&ok_path, b"SWMAP005", &[("name_longer_than_16", b"x")]).is_err());
+        assert!(!ok_path.exists());
+
+        // Rename onto an existing directory fails and drops the temp file cleanly.
+        let as_dir = dir.join("cannot-replace-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        assert!(write_atomic(&as_dir, b"SWMAP005", &[("meta", b"{}")]).is_err());
+
+        let has_partial = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".partial."));
+        assert!(!has_partial, "write_atomic must remove temp file on error");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

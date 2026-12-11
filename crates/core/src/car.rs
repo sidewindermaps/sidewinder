@@ -79,7 +79,7 @@ pub const NO_DRIVING: &str = "There's no driving map there yet.";
 /// A way's car facts, when the map has them.
 #[inline]
 pub fn way(g: &Graph, de: u32) -> Option<&'static CarWay> {
-    g.car_ways.get(g.edge_way[(de >> 1) as usize] as usize)
+    g.car_ways.get(g.edge_way((de >> 1) as usize) as usize)
 }
 
 /// A direction's stored car speed, km/h (0 where a car may not go). Ends-only

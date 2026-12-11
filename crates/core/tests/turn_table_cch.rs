@@ -917,7 +917,7 @@ fn phase2_witness_pinning_and_unpack_suboptimal_rejection() {
         s7.shape = vec![n6, [-899_995_000, 379_990_000], [-899_995_000, 380_000_000], n3];
     }
     let mut g = net.build();
-    g.edge_len = keep(vec![1.0, 10.003, 100_000.0, 1.0, 5.0, 5.0, 10.0, 100_000.0]);
+    g.set_v4_edge_len(keep(vec![1.0, 10.003, 100_000.0, 1.0, 5.0, 5.0, 10.0, 100_000.0]));
     g.graph_id = graph::compute_graph_id(&g);
 
     let mut p = Params::builtin("direct", None).unwrap();
@@ -933,7 +933,7 @@ fn phase2_witness_pinning_and_unpack_suboptimal_rejection() {
     // w(x->z2) = 10.0_f32, w(z2->y) = 100_000.0_f32.
     {
         let probe = Metric::lazy(&g, p.clone());
-        let per_m = probe.weight(2) / g.edge_len[1];
+        let per_m = probe.weight(2) / g.edge_len(1);
         let mut lens = vec![
             1.0 / per_m,
             10.003 / per_m,
@@ -946,17 +946,17 @@ fn phase2_witness_pinning_and_unpack_suboptimal_rejection() {
         ];
         // Snap `e2 (z->y)` and `e7 (z2->y)` to exact `100_000.0_f32` weight.
         for edge in [2usize, 7] {
-            g.edge_len = keep(lens.clone());
+            g.set_v4_edge_len(keep(lens.clone()));
             while Metric::lazy(&g, p.clone()).weight((edge * 2) as u32) > 100_000.0 {
                 lens[edge] = lens[edge].next_down();
-                g.edge_len = keep(lens.clone());
+                g.set_v4_edge_len(keep(lens.clone()));
             }
             while Metric::lazy(&g, p.clone()).weight((edge * 2) as u32) < 100_000.0 {
                 lens[edge] = lens[edge].next_up();
-                g.edge_len = keep(lens.clone());
+                g.set_v4_edge_len(keep(lens.clone()));
             }
         }
-        g.edge_len = keep(lens);
+        g.set_v4_edge_len(keep(lens));
         g.graph_id = graph::compute_graph_id(&g);
     }
     let m_check = Metric::lazy(&g, p.clone());
@@ -1140,7 +1140,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
             flags: 0,
             _pad: 0,
         };
-        g.ways.len()
+        g.n_ways()
     ]);
     g.graph_id = graph::compute_graph_id(&g);
 
@@ -1298,12 +1298,12 @@ fn unpack_turn_loop_does_not_skip_sub_1e6_strict_override() {
     let probe = Metric::lazy(&g, p.clone());
     let raw_turn = probe.turn(0, 2);
     assert!(raw_turn.is_finite() && raw_turn >= 50.0, "expected large left turn, got {raw_turn}");
-    let per_m = probe.weight(4) / g.edge_len[2];
+    let per_m = probe.weight(4) / g.edge_len(2);
     let mut loop_len = raw_turn / per_m;
-    g.edge_len = keep(vec![10.0, 10.0, loop_len]);
+    g.set_v4_edge_len(keep(vec![10.0, 10.0, loop_len]));
     while Metric::lazy(&g, p.clone()).weight(4) >= raw_turn {
         loop_len = loop_len.next_down();
-        g.edge_len = keep(vec![10.0, 10.0, loop_len]);
+        g.set_v4_edge_len(keep(vec![10.0, 10.0, loop_len]));
     }
     let loop_w = Metric::lazy(&g, p.clone()).weight(4);
     assert!(

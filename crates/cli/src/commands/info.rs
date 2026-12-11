@@ -14,11 +14,12 @@ pub fn run(args: Args) -> Result<()> {
     let Args { graph } = args;
     let g = graph::load(&graph)?;
     println!(
-        "{} junctions, {} stretches, {} line points, {} ways",
+        "{} junctions, {} stretches, {} line points, {} ways (format v{})",
         g.n_nodes(),
         g.n_edges(),
         g.geom.len(),
-        g.ways.len()
+        g.n_ways(),
+        g.format()
     );
     println!("graph_id: {}", g.graph_id_hex());
     println!("built from: {}", g.meta());

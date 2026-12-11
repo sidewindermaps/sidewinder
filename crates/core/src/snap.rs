@@ -113,7 +113,8 @@ fn islands(g: &Graph, can: fn(&Graph, u32) -> bool, blocks: u16) -> Vec<u32> {
     let usable = |e: usize| can(g, (e * 2) as u32) || can(g, (e * 2 + 1) as u32);
     let open = |v: u32| g.node_flags[v as usize] & u32::from(blocks) == 0;
     for e in 0..g.n_edges() {
-        let (a, b) = (g.edge_from[e], g.edge_to[e]);
+        let he = g.hot_edge(e);
+        let (a, b) = (he.from, he.to);
         if usable(e) && open(a) && open(b) {
             let (a, b) = (find(&mut parent, a), find(&mut parent, b));
             if a != b {
@@ -126,7 +127,8 @@ fn islands(g: &Graph, can: fn(&Graph, u32) -> bool, blocks: u16) -> Vec<u32> {
     const NONE: u32 = u32::MAX;
     let roots: Vec<u32> = (0..g.n_edges())
         .map(|e| {
-            let end = [g.edge_from[e], g.edge_to[e]].into_iter().find(|&v| open(v));
+            let he = g.hot_edge(e);
+            let end = [he.from, he.to].into_iter().find(|&v| open(v));
             match end {
                 Some(v) if usable(e) => find(&mut parent, v),
                 _ => NONE,
@@ -300,7 +302,7 @@ impl Snapper {
             // A drive starts and ends on a street: trunks are streets in much
             // of the world, but not motorways or their ramps, tunnels or
             // ferries; and never on a car island, so the next street is tried.
-            let wi = g.way_of(e * 2);
+            let wi = g.way_hot_of(e * 2);
             return (m.usable(e * 2) || m.usable(e * 2 + 1))
                 && !Self::on_car_island(g, e)
                 && wi.rc() != RoadClass::Motorway
@@ -320,7 +322,7 @@ impl Snapper {
         if self.islanded(g, m, e) || !usable {
             return false;
         }
-        let wi = g.way_of(e * 2);
+        let wi = g.way_hot_of(e * 2);
         !matches!(wi.rc(), RoadClass::Motorway | RoadClass::Trunk) && !wi.has(graph::W_TUNNEL) && !wi.has(graph::W_FERRY)
     }
 
@@ -467,7 +469,7 @@ impl Snapper {
                     if !(m.usable(e * 2) || m.usable(e * 2 + 1)) || self.islanded(g, m, e) {
                         continue;
                     }
-                    let wi = g.way_of(e * 2);
+                    let wi = g.way_hot_of(e * 2);
                     if wi.has(graph::W_TUNNEL) || wi.has(graph::W_FERRY) {
                         continue;
                     }
@@ -493,9 +495,9 @@ impl Snapper {
     /// returned projection must stay put when /route snaps it without a kind.
     /// In particular, a class filter cannot bypass the closed-gate heuristic.
     pub fn snap_kind(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, kind: Option<SnapKind>) -> Option<Snap> {
-        let snapped = self.snap_filtered(g, m, p, max_m, &|e| kind.is_none_or(|kind| kind.matches(g.way_of(e * 2).rc())))?;
+        let snapped = self.snap_filtered(g, m, p, max_m, &|e| kind.is_none_or(|kind| kind.matches(g.way_hot_of(e * 2).rc())))?;
         let routed = self.snap(g, m, snapped.point, crate::plan::SNAP_M)?;
-        if haversine(snapped.point, routed.point) > 0.01 || kind.is_some_and(|kind| !kind.matches(g.way_of(routed.edge * 2).rc())) {
+        if haversine(snapped.point, routed.point) > 0.01 || kind.is_some_and(|kind| !kind.matches(g.way_hot_of(routed.edge * 2).rc())) {
             return None;
         }
         Some(snapped)
@@ -647,7 +649,8 @@ pub fn island_of(g: &Graph, m: &Metric, e: u32) -> Option<HashSet<u32>> {
     let usable = |de: u32| m.usable(de) || m.usable(de ^ 1);
     let mut edges = HashSet::from([e]);
     let mut seen = HashSet::new();
-    let mut stack = vec![g.edge_from[e as usize], g.edge_to[e as usize]];
+    let he = g.hot_edge(e as usize);
+    let mut stack = vec![he.from, he.to];
     while let Some(v) = stack.pop() {
         if !seen.insert(v) || !m.passable(v) {
             continue;
@@ -711,12 +714,13 @@ fn surroundings(g: &Graph, m: &Metric, e: u32, reach_m: f64, barriers: bool) -> 
     let usable = |de: u32| m.usable(de) || m.usable(de ^ 1);
     let mut dist: HashMap<u32, f64> = HashMap::new();
     let mut heap = BinaryHeap::new();
-    for v in [g.edge_from[e as usize], g.edge_to[e as usize]] {
+    let he = g.hot_edge(e as usize);
+    for v in [he.from, he.to] {
         dist.insert(v, 0.0);
         heap.push(Item { d: 0.0, level: 0, idx: v });
     }
     let mut edges = HashSet::from([e]);
-    let mut length = f64::from(g.edge_len[e as usize]);
+    let mut length = f64::from(he.len);
     let mut barrier = false;
     while let Some(Item { d, idx: v, .. }) = heap.pop() {
         if d > dist.get(&v).copied().unwrap_or(f64::INFINITY) {
@@ -732,7 +736,7 @@ fn surroundings(g: &Graph, m: &Metric, e: u32, reach_m: f64, barriers: bool) -> 
             if !usable(de) {
                 continue;
             }
-            let len = f64::from(g.edge_len[(de >> 1) as usize]);
+            let len = f64::from(g.edge_len((de >> 1) as usize));
             if edges.insert(de >> 1) {
                 length += len;
             }

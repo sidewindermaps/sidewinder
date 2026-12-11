@@ -171,7 +171,7 @@ fn label(s: &str) -> Option<String> {
 }
 
 fn car_sign(g: &Graph, de: u32) -> CarStep {
-    let way = g.edge_way[(de >> 1) as usize];
+    let way = g.edge_way((de >> 1) as usize);
     let mut info = CarStep {
         ref_: label(g.name(g.way_of(de).ref_)),
         ..CarStep::default()
@@ -350,7 +350,7 @@ fn speed(g: &Graph, m: &Metric, de: u32) -> f64 {
     }
     let secs = m.seconds(de) as f64;
     if secs.is_finite() && secs > 0.0 {
-        g.edge_len[(de >> 1) as usize] as f64 / secs * 3.6
+        g.edge_len((de >> 1) as usize) as f64 / secs * 3.6
     } else {
         0.0
     }
@@ -563,7 +563,7 @@ fn merge_crossings(g: &Graph, r: &Route, raw: Vec<Instr>) -> Vec<Instr> {
                 (w.rc() == RoadClass::Footway || w.has2(graph::W2_CROSSING))
                     && !w.has(graph::W_FERRY | graph::W_ROUNDABOUT)
                     && w.name == 0
-                    && g.edge_len[(p.de >> 1) as usize] < 40.0
+                    && g.edge_len((p.de >> 1) as usize) < 40.0
             })
     };
     let tagged = |i: usize| pieces[i].clone().any(|k| g.way_of(r.pieces[k].de).has2(graph::W2_CROSSING));

@@ -140,20 +140,22 @@ impl Network {
         g.node_osm = keep((0..self.nodes.len() as i64).collect());
         g.node_coord = keep(self.nodes);
         g.node_flags = keep(self.flags.into_iter().map(u32::from).collect());
-        g.edge_from = keep(self.streets.iter().map(|s| s.from).collect());
-        g.edge_to = keep(self.streets.iter().map(|s| s.to).collect());
-        g.edge_way = keep((0..self.streets.len() as u32).collect());
-        g.edge_len = keep(length);
+        g.set_v4_edges(
+            keep(self.streets.iter().map(|s| s.from).collect()),
+            keep(self.streets.iter().map(|s| s.to).collect()),
+            keep((0..self.streets.len() as u32).collect()),
+            keep(length),
+            keep(self.streets.iter().map(|s| s.climb).collect()),
+        );
         g.edge_geom = keep(offsets);
         g.geom_ele = keep(vec![100; geom.len()]);
         g.geom = keep(geom);
         g.first_out = keep(first_out);
         g.arc_de = keep(arcs);
         g.de_bearing = keep(bearings);
-        g.ways = keep(ways);
+        g.set_v4_ways(keep(ways));
         g.way_flags = way_flags;
         g.ferries = keep(ferries);
-        g.edge_climb = keep(self.streets.iter().map(|s| s.climb).collect());
         g.edge_area = keep(edge_area);
         g.str_offsets = &[0, 0];
         g.meta = b"{}";

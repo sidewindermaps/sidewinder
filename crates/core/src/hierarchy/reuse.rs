@@ -393,7 +393,7 @@ pub fn place(j: &Junctions, m: Matched, saved: &Saved, p: &OrderParams) -> Resul
     let crossing: Vec<(u32, u32)> = (0..j.n_stretches())
         .into_par_iter()
         .filter_map(|e| {
-            let (a, b) = (j.edge_from[e], j.edge_to[e]);
+            let (a, b) = (j.edge_from(e), j.edge_to(e));
             let (ra, rb) = (rank[a as usize], rank[b as usize]);
             (ra != NONE && rb != NONE && !tree.related(ra, rb)).then_some((a, b))
         })

@@ -93,7 +93,7 @@ fn same_edge_candidate(src: &Snap, dst: &Snap, w_sf: f32, w_sb: f32) -> (f32, Op
 
 #[inline]
 fn same_edge_cell(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, de: u32, cost: f32) -> MatrixCell {
-    let el = g.edge_len[(de >> 1) as usize];
+    let el = g.edge_len((de >> 1) as usize);
     let secs = m.seconds(de);
     let (dist, time) = if de & 1 == 0 {
         let s0 = 1.0 - src.frac;

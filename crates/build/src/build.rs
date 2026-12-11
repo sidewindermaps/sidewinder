@@ -14,8 +14,8 @@ use crate::section_writer::GraphFile;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use sidewinder_core::geo::{bearing, haversine, point_along, to_deg};
-use sidewinder_core::graph::{self, FORMAT, Graph, NONE, WayInfo};
-use sidewinder_core::kinds::Climb;
+use sidewinder_core::graph::{self, ColdWay, FORMAT, FORMAT_V5, Graph, HotEdge, HotWay, NONE, WayInfo};
+use sidewinder_core::kinds::{Climb, Climb8};
 use sidewinder_core::snap;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -139,6 +139,8 @@ struct Run {
     ele: Vec<i16>,
     len: Vec<f32>,
     climb: Vec<Climb>,
+    climb_q: Vec<Climb8>,
+    hot_edges: Vec<HotEdge>,
     bearing: Vec<[u16; 2]>,
     fwd: Vec<[f64; 2]>,
     bwd: Vec<[f64; 2]>,
@@ -216,6 +218,25 @@ pub fn build_file_with_area(
     within: &[[i32; 3]],
     path: &Path,
 ) -> Result<(Graph, BuildStats)> {
+    build_file_with_format(ex, dem, meta, area, within, path, FORMAT)
+}
+
+/// Like `build_file_with_area`, selecting the output `.swmap` binary format
+/// (`4` for `SWMAP004`, `5` for `SWMAP005` hot/cold layout).
+pub fn build_file_with_format(
+    ex: Extract,
+    dem: Option<&Dem>,
+    meta: serde_json::Value,
+    area: &[[i32; 3]],
+    within: &[[i32; 3]],
+    path: &Path,
+    format: u32,
+) -> Result<(Graph, BuildStats)> {
+    anyhow::ensure!(
+        format == FORMAT || format == FORMAT_V5,
+        "unsupported graph format {format} (expected {FORMAT} or {FORMAT_V5})"
+    );
+    let is_v5 = format == FORMAT_V5;
     let mut previous = std::time::Instant::now();
     let mut timings = Vec::new();
     let mut mark = |name: &str| {
@@ -316,7 +337,7 @@ pub fn build_file_with_area(
     }
     let meta = {
         let mut m = meta;
-        m["format"] = serde_json::json!(FORMAT);
+        m["format"] = serde_json::json!(format);
         m["sidewinder"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
         m["osm_as_of"] = serde_json::json!(as_of);
         m["junctions"] = serde_json::json!(nt);
@@ -327,23 +348,17 @@ pub fn build_file_with_area(
         m["near_signals"] = serde_json::json!({"radius": sidewinder_core::cost::SIGNAL_RADIUS_M, "rules": sidewinder_core::cost::SIGNAL_RULES});
         serde_json::to_vec(&m).unwrap_or_default()
     };
-    let mut out = GraphFile::create(path)?;
+    let mut out = GraphFile::create_with_format(path, format)?;
     for (name, bytes) in [
         ("node_coord", nt * size_of::<[i32; 2]>()),
         ("node_flags", nt * size_of::<u32>()),
         ("node_osm", nt * size_of::<i64>()),
-        ("edge_from", ne * size_of::<u32>()),
-        ("edge_to", ne * size_of::<u32>()),
-        ("edge_way", ne * size_of::<u32>()),
-        ("edge_len", ne * size_of::<f32>()),
         ("edge_geom", (ne + 1) * size_of::<u32>()),
         ("geom", np * size_of::<[i32; 2]>()),
-        ("edge_climb", ne * size_of::<Climb>()),
         ("geom_ele", np * size_of::<i16>()),
         ("first_out", (nt + 1) * size_of::<u32>()),
         ("arc_de", ne * 2 * size_of::<u32>()),
         ("de_bearing", ne * 2 * size_of::<[u16; 2]>()),
-        ("ways", ways.len() * size_of::<WayInfo>()),
         ("way_flags", ways.len() * size_of::<u32>()),
         ("ferries", n_ferries * size_of::<graph::FerryInfo>()),
         ("way_sides", ways.len()),
@@ -357,6 +372,19 @@ pub fn build_file_with_area(
         ("rider_ways", rider_ways.len() * size_of::<sidewinder_core::rider_ends::RiderWay>()),
     ] {
         out.size(name, bytes)?;
+    }
+    if is_v5 {
+        out.size("edges_hot", ne * size_of::<HotEdge>())?;
+        out.size("edge_climb_q", ne * size_of::<Climb8>())?;
+        out.size("ways_hot", ways.len() * size_of::<HotWay>())?;
+        out.size("ways_cold", ways.len() * size_of::<ColdWay>())?;
+    } else {
+        out.size("edge_from", ne * size_of::<u32>())?;
+        out.size("edge_to", ne * size_of::<u32>())?;
+        out.size("edge_way", ne * size_of::<u32>())?;
+        out.size("edge_len", ne * size_of::<f32>())?;
+        out.size("edge_climb", ne * size_of::<Climb>())?;
+        out.size("ways", ways.len() * size_of::<WayInfo>())?;
     }
 
     // What the junctions need from the node lists, gathered now so that the
@@ -532,20 +560,22 @@ pub fn build_file_with_area(
     out.size("street_context", street_context.len() * size_of::<[u32; 3]>())?;
     out.size("context_geom", context_geom.len() * size_of::<[i32; 2]>())?;
 
-    let mut from = Vec::with_capacity(RUN);
-    let mut written = 0;
-    for a in 0..nt {
-        for _ in first[a]..first[a + 1] {
-            from.push(a as u32);
-            if from.len() == RUN {
-                out.write("edge_from", written, &from)?;
-                written += from.len();
-                from.clear();
+    if !is_v5 {
+        let mut from = Vec::with_capacity(RUN);
+        let mut written = 0;
+        for a in 0..nt {
+            for _ in first[a]..first[a + 1] {
+                from.push(a as u32);
+                if from.len() == RUN {
+                    out.write("edge_from", written, &from)?;
+                    written += from.len();
+                    from.clear();
+                }
             }
         }
+        out.write("edge_from", written, &from)?;
+        out.write("edge_to", 0, &edge_to)?;
     }
-    out.write("edge_from", written, &from)?;
-    out.write("edge_to", 0, &edge_to)?;
     out.write("edge_geom", 0, &edge_geom)?;
 
     mark("edges");
@@ -615,7 +645,28 @@ pub fn build_file_with_area(
     let remapped_cars: Vec<_> = way_order.iter().map(|&old| car_ways[old as usize]).collect();
     drop(car_ways);
     let car_ways = remapped_cars;
-    out.write("edge_way", 0, &edge_way)?;
+    if is_v5 {
+        let mut hot = Vec::with_capacity(RUN);
+        let mut written = 0;
+        for a in 0..nt {
+            for e in first[a] as usize..first[a + 1] as usize {
+                hot.push(HotEdge {
+                    from: a as u32,
+                    to: edge_to[e],
+                    way: edge_way[e],
+                    len: 0.0,
+                });
+                if hot.len() == RUN {
+                    out.write("edges_hot", written, &hot)?;
+                    written += hot.len();
+                    hot.clear();
+                }
+            }
+        }
+        out.write("edges_hot", written, &hot)?;
+    } else {
+        out.write("edge_way", 0, &edge_way)?;
+    }
     stats.restrictions = restrictions.stats;
     stats.restrictions.via = via.stats;
     out.size("turn_bans", turn_bans.len() * size_of::<[u32; 2]>())?;
@@ -750,8 +801,20 @@ pub fn build_file_with_area(
                 }));
                 out.write("geom", base, &r.geom)?;
                 out.write("geom_ele", base, &r.ele)?;
-                out.write("edge_len", e0, &r.len)?;
-                out.write("edge_climb", e0, &r.climb)?;
+                if is_v5 {
+                    r.hot_edges.resize(e1 - e0, HotEdge::default());
+                    out.read("edges_hot", e0, &mut r.hot_edges)?;
+                    for (he, &len) in r.hot_edges.iter_mut().zip(&r.len) {
+                        he.len = len;
+                    }
+                    out.write("edges_hot", e0, &r.hot_edges)?;
+                    r.climb_q.clear();
+                    r.climb_q.extend(r.climb.iter().map(|&c| Climb8::from_climb(c)));
+                    out.write("edge_climb_q", e0, &r.climb_q)?;
+                } else {
+                    out.write("edge_len", e0, &r.len)?;
+                    out.write("edge_climb", e0, &r.climb)?;
+                }
                 out.write("de_bearing", e0 * 2, &r.bearing)?;
                 Ok(())
             })?;
@@ -780,7 +843,19 @@ pub fn build_file_with_area(
                 w.bike_speed_bwd = 0.0;
             }
         }
-        out.write("ways", first, &clean)
+        if is_v5 {
+            let mut hot = Vec::with_capacity(clean.len());
+            let mut cold = Vec::with_capacity(clean.len());
+            for w in &clean {
+                let (h, c) = graph::split_way(w, &str_offsets, &str_bytes);
+                hot.push(h);
+                cold.push(c);
+            }
+            out.write("ways_hot", first, &hot)?;
+            out.write("ways_cold", first, &cold)
+        } else {
+            out.write("ways", first, &clean)
+        }
     })?;
     drop((ways, way_order));
     out.write("ferries", 0, &ferries)?;
@@ -1027,7 +1102,7 @@ mod tests {
                         down: whole.down * share,
                         ..whole
                     };
-                    assert_eq!(bytemuck::bytes_of(&g.edge_climb[e as usize]), bytemuck::bytes_of(&expected));
+                    assert_eq!(bytemuck::bytes_of(&g.edge_climb(e as usize)), bytemuck::bytes_of(&expected));
                 }
                 let bytes = std::fs::read(&path).unwrap();
                 if let Some(previous) = previous.replace(bytes.clone()) {
@@ -1136,7 +1211,7 @@ mod tests {
 
     fn snap(g: &Graph, way: i64, frac: f64) -> Snap {
         let e = (0..g.n_edges()).find(|&e| g.way_of(e as u32 * 2).osm_id == way).unwrap();
-        let (a, b) = (g.coord(g.edge_from[e]), g.coord(g.edge_to[e]));
+        let (a, b) = (g.coord(g.edge_from(e)), g.coord(g.edge_to(e)));
         Snap {
             edge: e as u32,
             frac,

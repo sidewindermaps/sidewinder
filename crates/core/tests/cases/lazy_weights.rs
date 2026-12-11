@@ -22,7 +22,7 @@ fn lazy_memo_matches_cached_routes_bits_sides_and_overlays() {
         let mut g = crate::varied_grid(seed);
         // Exercise known attached and absent sides as well as unknown.
         g.way_sides = Box::leak(
-            (0..g.ways.len())
+            (0..g.n_ways())
                 .map(|i| [0, 1 | (2 << 2), 2 | (1 << 2)][i % 3])
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),

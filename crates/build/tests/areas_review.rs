@@ -163,10 +163,10 @@ fn naming_probe(lng: f64, offset_m: f64, angle_deg: f64) -> (String, u32, String
     let name = names.iter().find(|n| n.edge == e as u32).unwrap();
     if name.beside != 0 {
         assert!(
-            (f64::from(name.beside_dm) / 10.0 - f64::from(g.edge_len[e])).abs() < 0.15,
+            (f64::from(name.beside_dm) / 10.0 - f64::from(g.edge_len(e))).abs() < 0.15,
             "fully credited path uses the graph's metres: {} dm vs {} m",
             name.beside_dm,
-            g.edge_len[e]
+            g.edge_len(e)
         );
     }
     (g.name(name.beside).to_string(), name.beside_dm, g.name(name.crosses).to_string())

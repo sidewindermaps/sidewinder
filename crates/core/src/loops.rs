@@ -90,7 +90,7 @@ pub fn reuse(g: &Graph, r: &Route, start: &Snap) -> f64 {
         let (mut count, mut previous) = (0, 0.0);
         for (at, delta) in events {
             if count > 1 {
-                repeated += (at - previous) * count as f64 * g.edge_len[e as usize] as f64;
+                repeated += (at - previous) * count as f64 * g.edge_len(e as usize) as f64;
             }
             count += delta;
             previous = at;
@@ -386,7 +386,7 @@ fn plan_inner(
             r.weight = r
                 .pieces
                 .iter()
-                .map(|p| m.weight(p.de) * (p.len / (g.edge_len[(p.de >> 1) as usize] as f64).max(1e-9)) as f32)
+                .map(|p| m.weight(p.de) * (p.len / (g.edge_len((p.de >> 1) as usize) as f64).max(1e-9)) as f32)
                 .sum::<f32>()
                 + r.pieces.windows(2).map(|p| m.turn(p[0].de, p[1].de)).sum::<f32>();
         }

@@ -67,7 +67,7 @@ pub fn explain_route(g: &graph::Graph, m: &cost::Metric, r: &route::Route) -> Va
             let de = piece.de;
             let e = (de >> 1) as usize;
             let wi = g.way_of(de);
-            let share = if g.edge_len[e] > 0.0 { piece.len / f64::from(g.edge_len[e]) } else { 0.0 };
+            let share = if g.edge_len(e) > 0.0 { piece.len / f64::from(g.edge_len(e)) } else { 0.0 };
             let turn = previous.map_or(0.0, |before| m.turn(before, de));
             previous = Some(de);
             let mut row = json!({
@@ -206,7 +206,7 @@ pub fn gh_shape(g: &graph::Graph, m: &cost::Metric, r: &route::Route, crossings:
     let untagged = (untagged * 10.0).round() / 10.0;
     // Metres on signed bike routes and walking routes (profiles.md section 4's `routes`).
     let on = |f: &dyn Fn(&graph::WayInfo) -> bool| -> f64 {
-        let m: f64 = r.pieces.iter().filter(|p| f(g.way_of(p.de))).map(|p| p.len).sum();
+        let m: f64 = r.pieces.iter().filter(|p| f(&g.way_of(p.de))).map(|p| p.len).sum();
         (m * 10.0).round() / 10.0
     };
     let signed = json!({"bike": on(&|w| w.bike_net != 0), "walk": on(&|w| w.foot_net != 0)});
@@ -241,7 +241,7 @@ pub fn gh_shape(g: &graph::Graph, m: &cost::Metric, r: &route::Route, crossings:
         .iter()
         .map(|p| {
             let (up, _, slope, _) = g.climb(p.de);
-            let el = f64::from(g.edge_len[(p.de >> 1) as usize]);
+            let el = f64::from(g.edge_len((p.de >> 1) as usize));
             if slope > 4.0 && el > 0.0 {
                 f64::from(up) * (p.len / el).min(1.0)
             } else {

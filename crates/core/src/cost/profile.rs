@@ -55,17 +55,32 @@ impl Metric<'_> {
             "memos": memos,
             "loop_ns": time(dirs, |de| de),
             "compute_ns": time(dirs, |de| self.compute(de)),
-            "access_ns": time(dirs, |de| if p.foot { (foot_priority(g, de), false) } else { bike_priority_at_least(g, de, if self.protected(de) { kinds::TRACK_PRIORITY } else { 0.0 }) }),
-            "rules_ns": time(dirs, |de| match p.rules.as_str() {
-                "safer" => calm_streets(de, g.way_of(de), self.protected(de)),
-                "gh-direct" => direct_streets(g.way_of(de), de),
-                "gh-fun" => explore_streets(g.way_of(de)),
-                "local-walk" => walk_calm_streets(g, de, p.quiet_unmarked_crossings),
-                _ => 1.0,
+            "access_ns": time(dirs, |de| if p.foot { (foot_priority(g, de), false) } else { bike_priority_at_least(g, de, if self.protected_infra(g.way_infra_of(de), de) { kinds::TRACK_PRIORITY } else { 0.0 }) }),
+            "rules_ns": time(dirs, |de| {
+                let w = g.way_hot_of(de);
+                match p.rules.as_str() {
+                    "safer" => calm_streets(de, &w, self.protected_on(&w, de)),
+                    "gh-direct" => direct_streets(&w, de),
+                    "gh-fun" => explore_streets(&w),
+                    "local-walk" => walk_calm_streets(g, de, &w, p.quiet_unmarked_crossings),
+                    _ => 1.0,
+                }
             }),
-            "settings_ns": time(dirs, |de| self.modifier_factors(de, g.way_of(de), self.protected(de), if p.foot { None } else { g.facility(de) })),
+            "settings_ns": time(dirs, |de| {
+                let (way, _) = g.edge_way_len((de >> 1) as usize);
+                let w = g.way_hot(way);
+                self.modifier_factors(de, way, &w, self.protected_on(&w, de), if p.foot { None } else { g.facility_of(way, w.infra, de) })
+            }),
             "traffic_areas_ns": time(dirs, |de| (self.riding_level(de), g.area((de >> 1) as usize))),
-            "speed_ns": time(dirs, |de| if p.foot { foot_speed(g, de, p.walk_slopes) } else { bike_speed(g, de, bike_priority(g, de).1, false, g.facility(de)) }),
+            "speed_ns": time(dirs, |de| {
+                let (way, len) = g.edge_way_len((de >> 1) as usize);
+                let w = g.way_hot(way);
+                if p.foot {
+                    foot_speed(g, de, way, len, &w, p.walk_slopes)
+                } else {
+                    bike_speed(g, de, way, len, &w, bike_priority(g, de).1, false, g.facility_of(way, w.infra, de))
+                }
+            }),
         })
     }
 }

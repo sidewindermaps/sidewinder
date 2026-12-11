@@ -145,11 +145,11 @@ fn a_protected_lane_crosses_a_busy_street_as_a_path_does() {
     // The east arm and the west street are both busy now; riding south on
     // the track, straight on, crosses that busy street.
     let mut g = crossroads(TRACK_BOTH, BUSY);
-    let mut ways = g.ways.to_vec();
-    let west = g.edge_way[0] as usize;
+    let mut ways: Vec<_> = g.ways_iter().collect();
+    let west = g.edge_way(0) as usize;
     ways[west].level = BUSY;
     ways[west].road_class = RoadClass::Secondary as u8;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let on = Metric::cached(&g, p.clone());
     turns_agree(&g, &on);
     assert_eq!(on.turn(3, 4), p.cross_busy, "north arm to south arm, across the busy street");

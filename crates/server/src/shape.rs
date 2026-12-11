@@ -234,7 +234,7 @@ fn path_street(g: &Graph, r: &Route, from: usize, to: usize, length: f64) -> (u3
         }
         let e = p.de >> 1;
         if let Some(pn) = g.path_name(e) {
-            let share = (p.len / f64::from(g.edge_len[e as usize]).max(1e-9)).min(1.0);
+            let share = (p.len / f64::from(g.edge_len(e as usize)).max(1e-9)).min(1.0);
             if pn.beside != 0 {
                 *by_name.entry(pn.beside).or_default() += f64::from(pn.beside_dm) / 10.0 * share;
             }
@@ -400,13 +400,13 @@ pub(crate) fn shape_legs_cued(
                 }
             }
         }
-        let rc = route::details(r, |p| class_name(g.way_of(p.de)).to_string());
+        let rc = route::details(r, |p| class_name(&g.way_of(p.de)).to_string());
         let lv = route::details(r, |p| LEVELS[traffic_level(g, m, p.de) as usize].to_string());
         let full = route::details(r, |p| {
             let w = g.way_of(p.de);
             let surface = g.name(w.surface);
             (
-                class_name(w).to_string(),
+                class_name(&w).to_string(),
                 LEVELS[traffic_level(g, m, p.de) as usize].to_string(),
                 if kinds::is_rough(surface) { surface.to_string() } else { String::new() },
             )

@@ -162,18 +162,18 @@ fn matrix_via_bans_and_rider_ends_match_tree() {
         flags[v as usize] |= u32::from(N_VIA_BAN);
     }
     let priv_e = 50u32;
-    flags[g.edge_from[priv_e as usize] as usize] |= u32::from(N_PRIVATE_BIKE);
+    flags[g.edge_from(priv_e as usize) as usize] |= u32::from(N_PRIVATE_BIKE);
     g.node_flags = keep(flags);
     g.via_states = keep(expanded.states);
     g.via_turns = keep(expanded.turns);
     g.via_back = keep(expanded.back);
     g.via_clones = keep(expanded.clones);
 
-    let mut ways = g.ways.to_vec();
-    let priv_way = g.edge_way[priv_e as usize];
+    let mut ways = g.v4_ways().unwrap().to_vec();
+    let priv_way = g.edge_way(priv_e as usize);
     ways[priv_way as usize].flags = 0;
     ways[priv_way as usize].foot = 0;
-    g.ways = keep(ways);
+    g.set_v4_ways(keep(ways));
     g.rider_ways = keep(vec![RiderWay {
         way: priv_way,
         bike_priority: 1.0,
@@ -430,11 +430,11 @@ fn blocked_and_huge_detour_targets_return_200_null_not_422() {
     let mut g = net.build();
 
     // Mark e_priv_bridge private (area 1) so SWWGHT04 opens it while public tree_m closes it.
-    let priv_way = g.edge_way[e_priv_bridge as usize];
-    let mut ways = g.ways.to_vec();
+    let priv_way = g.edge_way(e_priv_bridge as usize);
+    let mut ways = g.v4_ways().unwrap().to_vec();
     ways[priv_way as usize].flags = 0;
     ways[priv_way as usize].foot = 0;
-    g.ways = keep(ways);
+    g.set_v4_ways(keep(ways));
     g.rider_ways = keep(vec![RiderWay {
         way: priv_way,
         bike_priority: 1.0,

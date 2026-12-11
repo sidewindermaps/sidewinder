@@ -479,11 +479,11 @@ fn v4_spare_flags_and_ferries_section_round_trip() {
     assert_eq!(loaded.ferries.len(), 1);
     assert_eq!(loaded.ferries[0].way, 1);
     assert_eq!(loaded.ferries[0].duration_s, 900.0);
-    assert_eq!(loaded.ways[1].bike_speed_fwd, 0.0, "ferry speed fields stay un-overloaded");
-    assert_eq!(loaded.ways[1].bike_speed_bwd, 0.0);
+    assert_eq!(loaded.way_info(1).bike_speed_fwd, 0.0, "ferry speed fields stay un-overloaded");
+    assert_eq!(loaded.way_info(1).bike_speed_bwd, 0.0);
     let m = Metric::lazy(&loaded, Params::builtin("safer", None).unwrap());
     // 1500 m / 900 s = 6 km/h -> (6 / 1.4).round() = 4 km/h -> edge_len / (4 / 3.6).
-    let expected_s = loaded.edge_len[1] / (4.0 / 3.6);
+    let expected_s = loaded.edge_len(1) / (4.0 / 3.6);
     assert!(
         (m.seconds(2) - expected_s).abs() < 0.5,
         "ferry duration from ferries table: {} vs {expected_s}",

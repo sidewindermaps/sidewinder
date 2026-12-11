@@ -163,7 +163,7 @@ impl Tree {
             return;
         }
         let mut heap = BinaryHeap::new();
-        let el = g.edge_len[src.edge as usize];
+        let el = g.edge_len(src.edge as usize);
         for (de, share) in [(src.edge * 2, 1.0 - src.frac), (src.edge * 2 + 1, src.frac)] {
             if m.usable(de) {
                 let d = portion(m.weight(de), share);
@@ -228,7 +228,7 @@ impl Tree {
                 if next != NONE && nd < self.get(next) && within {
                     self.state.set(
                         next,
-                        (nd, l + g.edge_len[(arc >> 1) as usize], t + travel_time.unwrap_or_else(|| m.seconds(arc))),
+                        (nd, l + g.edge_len((arc >> 1) as usize), t + travel_time.unwrap_or_else(|| m.seconds(arc))),
                     );
                     heap.push(Item { key: nd, d: nd, de: next });
                 }

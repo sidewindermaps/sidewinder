@@ -4,7 +4,10 @@ use std::process::Command;
 
 /// Each command (with its primary name and aliases) and the core flags it exposes.
 const PRODUCTION: &[(&[&str], &[&str])] = &[
-    (&["build"], &["--pbf", "--dem", "--region", "--area", "--within", "--default-speeds", "--out"]),
+    (
+        &["build"],
+        &["--pbf", "--dem", "--region", "--area", "--within", "--default-speeds", "--format", "--out"],
+    ),
     (
         &["fetch-dem"],
         &["--bbox", "--pbf", "--graph", "--cells", "--out", "--resolution", "--jobs", "--dry-run"],
@@ -61,6 +64,7 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
     (&["clients", "list"], &["--file"]),
     (&["clients", "check"], &["--file"]),
     (&["usage"], &["--dir", "--day"]),
+    (&["upgrade"], &["--graph", "--out", "--no-areas"]),
 ];
 
 /// The commands `sidewinder --help` lists.
@@ -81,6 +85,7 @@ const LISTED: &[&str] = &[
     "route-trips",
     "clients",
     "usage",
+    "upgrade",
 ];
 
 fn help(bin: &str, args: &[&str]) -> String {

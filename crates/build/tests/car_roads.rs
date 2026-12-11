@@ -39,7 +39,7 @@ fn junction(tags: &[(&str, &str)], restriction: Option<&str>, signal: bool) -> p
     p
 }
 fn direction(g: &Graph, id: i64) -> u32 {
-    g.edge_way.iter().position(|&w| g.ways[w as usize].osm_id == id).unwrap() as u32 * 2
+    (0..g.n_edges()).find(|&e| g.way_cold(g.edge_way(e)).osm_id() == id).unwrap() as u32 * 2
 }
 #[test]
 fn only_turn_onto_a_ramp_does_not_bind_bikes_but_private_bans_bind_alleycat() {
@@ -69,7 +69,7 @@ fn busways_require_each_travellers_explicit_permission() {
             tags.push(p);
         }
         let (g, _) = build(&junction(&tags, None, false));
-        let w = g.ways.iter().find(|w| w.osm_id == 30);
+        let w = g.ways_iter().find(|w| w.osm_id == 30);
         assert_eq!(w.is_some(), bike || foot);
         if let Some(w) = w {
             assert_eq!(w.has(graph::W_BIKE), bike);
@@ -111,7 +111,7 @@ fn added_roads_are_closed_with_zero_priority_and_do_not_open_driveways() {
         None,
         false,
     ));
-    assert!(!g.ways.iter().any(|w| w.osm_id == 30));
+    assert!(!g.ways_iter().any(|w| w.osm_id == 30));
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn unmarked_english_map_keeps_the_old_median_crossing_price() {
     assert!(g.car_roads);
     assert_eq!(sidewinder_core::coverage::elevation_cells(&g).values().sum::<u64>(), 214);
     assert!(!sidewinder_core::elevation_holes::squares(&g).iter().any(|s| s.fails(2.2)));
-    assert!(g.ways.iter().find(|w| w.osm_id == 60).unwrap().is_car_only_non_trunk());
+    assert!(g.ways_iter().find(|w| w.osm_id == 60).unwrap().is_car_only_non_trunk());
     let incoming = direction(&g, 10);
     let outgoing = direction(&g, 20);
     let params = Params::builtin("safer", None).unwrap();
@@ -254,7 +254,7 @@ fn closed_ramps_retain_explicit_motor_direction_without_opening_to_riders() {
         let w = g.way_of(de);
         assert_eq!(w.flags3 & (graph::W3_WRONG_FWD | graph::W3_WRONG_BWD), flag);
         assert!(!w.has(graph::W_BIKE | graph::W_FOOT));
-        assert!(!sidewinder_core::cost::alleycat_opens_way(w));
+        assert!(!sidewinder_core::cost::alleycat_opens_way(&w));
         assert_eq!(w.level, sidewinder_core::kinds::BUSY);
         for model in ["safer", "explore", "direct", "walk-chill", "walk-direct", "walk-explore", "scofflaw"] {
             let m = Metric::lazy(&g, Params::builtin(model, None).unwrap());
@@ -278,7 +278,7 @@ fn motor_bits_never_reach_rider_access_or_liberties() {
         let de = direction(&g, 30);
         let w = g.way_of(de);
         assert_eq!(w.flags3 & (graph::W3_WRONG_FWD | graph::W3_WRONG_BWD), 0, "{values:?}");
-        assert!(!sidewinder_core::cost::alleycat_opens_way(w));
+        assert!(!sidewinder_core::cost::alleycat_opens_way(&w));
         if values.contains(&("oneway:bicycle", "no")) {
             for d in [de, de ^ 1] {
                 assert!(

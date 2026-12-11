@@ -396,7 +396,8 @@ struct EdgeDirect {
 impl EdgeDirect {
     fn new(tree: &Tree, g: &Graph, m: &Metric, reader: &mut MetricReader<'_, '_>, e: u32) -> EdgeDirect {
         let via = !m.p.foot && g.has_via_bans();
-        let el = g.edge_len[e as usize];
+        let he = g.hot_edge(e as usize);
+        let el = he.len;
         let mut build = |node: u32, de: u32| -> EdgeDirectDir {
             let w = reader.weight_and_seconds(de).0;
             if !w.is_finite() {
@@ -450,7 +451,7 @@ impl EdgeDirect {
         };
         EdgeDirect {
             el,
-            dirs: [build(g.edge_from[e as usize], e * 2), build(g.edge_to[e as usize], e * 2 + 1)],
+            dirs: [build(he.from, e * 2), build(he.to, e * 2 + 1)],
         }
     }
 
@@ -706,7 +707,7 @@ impl Tree {
 
         let Some(lo) = edges
             .iter()
-            .map(|&e| g.coord(g.edge_from[e as usize]))
+            .map(|&e| g.coord(g.edge_from(e as usize)))
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
         else {
             out.settled = out.work.iter().sum();
@@ -714,7 +715,7 @@ impl Tree {
         };
         let hi = edges
             .iter()
-            .map(|&e| g.coord(g.edge_from[e as usize]))
+            .map(|&e| g.coord(g.edge_from(e as usize)))
             .fold(lo, |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
         let (dy, dx) = (margin / 111_195.0, margin / (111_195.0 * lo[1].to_radians().cos().max(0.01)));
         let (x_lo, x_hi, y_lo, y_hi) = (lo[0] - dx, hi[0] + dx, lo[1] - dy, hi[1] + dy);
@@ -752,10 +753,10 @@ impl Tree {
 
             for &e in e_slice {
                 self.control.request_result()?;
-                if g.way_of(e * 2).has(crate::graph::W_FERRY) {
+                if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
                     continue;
                 }
-                let el = g.edge_len[e as usize];
+                let el = g.edge_len(e as usize);
                 let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
                 let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
                 let usable_fwd = w_fwd.is_finite();
@@ -787,7 +788,7 @@ impl Tree {
                 let f_entries = fastest_ref.map(|f| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
                 let total_len = along(g, e, step, &mut samples, &mut space, &self.control)?;
                 let span = total_len.max(f64::from(el)) + 1.0;
-                let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from[e as usize]), |s| s.1);
+                let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
                 let edge_maybe_long = long && line_at_most(src.point, from_pt, cos_src) + span >= f64::from(m.p.long_leg_m);
                 let mut edge_dist: Option<(f64, f64)> = None;
                 let mut edge_direct: Option<EdgeDirect> = None;
@@ -953,10 +954,13 @@ impl Tree {
                     while ei < edges_ref.len() && edges_ref[ei] < e {
                         ei += 1;
                     }
-                    if (ei < edges_ref.len() && edges_ref[ei] == e) || g.way_of(e * 2).has(crate::graph::W_FERRY) {
+                    if ei < edges_ref.len() && edges_ref[ei] == e {
                         continue;
                     }
-                    if !near(g.coord(g.edge_from[e as usize])) && !near(g.coord(g.edge_to[e as usize])) {
+                    if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
+                        continue;
+                    }
+                    if !near(g.coord(g.edge_from(e as usize))) && !near(g.coord(g.edge_to(e as usize))) {
                         continue;
                     }
                     along_points(g, e, step, &mut pts_buf, &mut space, &self.control)?;
@@ -1091,10 +1095,10 @@ impl Tree {
         let mut direct_reader: Option<MetricReader<'_, '_>> = None;
         for &e in &edges {
             self.control.request_result()?;
-            if g.way_of(e * 2).has(crate::graph::W_FERRY) {
+            if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
                 continue;
             }
-            let el = g.edge_len[e as usize];
+            let el = g.edge_len(e as usize);
             let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
             let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
             let usable_fwd = w_fwd.is_finite();
@@ -1127,7 +1131,7 @@ impl Tree {
             let total_len = along(g, e, step, &mut samples, &mut space, &self.control)?;
             let span = total_len.max(f64::from(el)) + 1.0;
             // Lazy triangle-inequality bounds on haversine(src.point, point) along this edge.
-            let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from[e as usize]), |s| s.1);
+            let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
             let edge_maybe_long = long && line_at_most(src.point, from_pt, cos_src) + span >= f64::from(m.p.long_leg_m);
             let mut edge_dist: Option<(f64, f64)> = None;
             let mut edge_direct: Option<EdgeDirect> = None;
@@ -1308,7 +1312,7 @@ impl Tree {
         // The streets beside those: reached, but with no way onto them in time.
         let Some(lo) = edges
             .iter()
-            .map(|&e| g.coord(g.edge_from[e as usize]))
+            .map(|&e| g.coord(g.edge_from(e as usize)))
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
         else {
             out.settled = out.work.iter().sum();
@@ -1316,7 +1320,7 @@ impl Tree {
         };
         let hi = edges
             .iter()
-            .map(|&e| g.coord(g.edge_from[e as usize]))
+            .map(|&e| g.coord(g.edge_from(e as usize)))
             .fold(lo, |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
         let (dy, dx) = (margin / 111_195.0, margin / (111_195.0 * lo[1].to_radians().cos().max(0.01)));
         let (x_lo, x_hi, y_lo, y_hi) = (lo[0] - dx, hi[0] + dx, lo[1] - dy, hi[1] + dy);
@@ -1328,10 +1332,13 @@ impl Tree {
             while ei < edges.len() && edges[ei] < e {
                 ei += 1;
             }
-            if (ei < edges.len() && edges[ei] == e) || g.way_of(e * 2).has(crate::graph::W_FERRY) {
+            if ei < edges.len() && edges[ei] == e {
                 continue;
             }
-            if !near(g.coord(g.edge_from[e as usize])) && !near(g.coord(g.edge_to[e as usize])) {
+            if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
+                continue;
+            }
+            if !near(g.coord(g.edge_from(e as usize))) && !near(g.coord(g.edge_to(e as usize))) {
                 continue;
             }
             along_points(g, e, step, &mut points, &mut space, &self.control)?;
@@ -1549,7 +1556,7 @@ mod tests {
         let snap_edge = |g: &Graph, edge: u32| Snap {
             edge,
             frac: 0.5,
-            point: g.coord(g.edge_from[edge as usize]),
+            point: g.coord(g.edge_from(edge as usize)),
             seg: 0,
             dist_m: 0.0,
             original: None,

@@ -131,7 +131,7 @@ pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) ->
         let first = i == 0;
         let last = i == n - 1;
         let (pts, ele) = partial(g, de, first.then_some(src), last.then_some(dst));
-        let full = g.edge_len[(de >> 1) as usize] as f64;
+        let full = g.edge_len((de >> 1) as usize) as f64;
         let len = if first || last { line_len(&pts) } else { full };
         let secs = m.seconds(de) as f64 * if full > 0.0 { len / full } else { 0.0 };
         pieces.push(Piece {
@@ -196,7 +196,7 @@ pub fn measure(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> 
     }
     if des.len() == 1 {
         let de = des[0];
-        let el = g.edge_len[(de >> 1) as usize];
+        let el = g.edge_len((de >> 1) as usize);
         let secs = m.seconds(de);
         let (dist, time) = if de & 1 == 0 {
             let s0 = 1.0 - src.frac;
@@ -215,7 +215,7 @@ pub fn measure(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> 
     }
     let last_idx = des.len() - 1;
     let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
-    let mut dist = (f64::from(g.edge_len[(des[0] >> 1) as usize]) * s0) as f32;
+    let mut dist = (f64::from(g.edge_len((des[0] >> 1) as usize)) * s0) as f32;
     let mut secs = (f64::from(m.seconds(des[0])) * s0) as f32;
     let is_car = m.is_car();
     for i in 0..last_idx {
@@ -225,10 +225,10 @@ pub fn measure(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> 
         }
         if i + 1 == last_idx {
             let sk = if next & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
-            dist += (f64::from(g.edge_len[(next >> 1) as usize]) * sk) as f32;
+            dist += (f64::from(g.edge_len((next >> 1) as usize)) * sk) as f32;
             secs += (f64::from(m.seconds(next)) * sk) as f32;
         } else {
-            dist += g.edge_len[(next >> 1) as usize];
+            dist += g.edge_len((next >> 1) as usize);
             secs += m.seconds(next);
         }
     }

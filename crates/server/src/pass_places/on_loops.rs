@@ -344,7 +344,7 @@ fn approach_allowance(g: &Graph, approaches: &[&Approach]) -> f64 {
     }
     edges.sort_unstable();
     edges.dedup();
-    let union_m: f64 = edges.iter().map(|&e| f64::from(g.edge_len[e as usize]).min(MAX_PLACE_BUSY_M)).sum();
+    let union_m: f64 = edges.iter().map(|&e| f64::from(g.edge_len(e as usize)).min(MAX_PLACE_BUSY_M)).sum();
     union_m.min(cap_sum).min(MAX_SET_BUSY_M)
 }
 
@@ -455,7 +455,7 @@ fn escape_busy(
             if !legal_turn.is_finite() {
                 continue;
             }
-            let len = f64::from(g.edge_len[(next >> 1) as usize]);
+            let len = f64::from(g.edge_len((next >> 1) as usize));
             let ndist = dist + len;
             if ndist > APPROACH_MAX_DIST_M {
                 continue;
@@ -504,7 +504,7 @@ fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64, 
     }
     let self_busy = |de: u32, busy: bool| -> f64 {
         if busy && (de >> 1) != start_edge {
-            f64::from(g.edge_len[(de >> 1) as usize])
+            f64::from(g.edge_len((de >> 1) as usize))
         } else {
             0.0
         }
@@ -537,7 +537,7 @@ fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64, 
             edges.extend(out_edges);
             edges.sort_unstable();
             edges.dedup();
-            let sum_m: f64 = edges.iter().map(|&e| f64::from(g.edge_len[e as usize])).sum();
+            let sum_m: f64 = edges.iter().map(|&e| f64::from(g.edge_len(e as usize))).sum();
             Ok(Approach {
                 edges,
                 capped_m: sum_m.min(cap),

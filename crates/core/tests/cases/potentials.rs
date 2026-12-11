@@ -152,8 +152,8 @@ fn seeds(g: &Graph, m: &Metric, dst: &Snap) -> [(u32, f32); 2] {
         }
     };
     [
-        (g.edge_from[et as usize], part(et * 2, dst.frac)),
-        (g.edge_to[et as usize], part(et * 2 + 1, 1.0 - dst.frac)),
+        (g.edge_from(et as usize), part(et * 2, dst.frac)),
+        (g.edge_to(et as usize), part(et * 2 + 1, 1.0 - dst.frac)),
     ]
 }
 
@@ -278,9 +278,9 @@ fn the_pools_estimate_keeps_the_best_route_for_every_request() {
                             if let Some((b, _)) = &est.blend {
                                 blend.prepare(b, &seeds);
                             }
-                            let last = f64::from(g.edge_len[dst.edge as usize]);
+                            let last = f64::from(g.edge_len(dst.edge as usize));
                             for e in 0..g.n_edges() as u32 {
-                                let v = g.edge_from[e as usize];
+                                let v = g.edge_from(e as usize);
                                 let metres = (sidewinder_core::graph::haversine(g.coord(v), dst.point) - last).max(0.0);
                                 let mut estimate = f64::from(query.get(&est.potentials, v) / est.divide) + f64::from(est.per_m) * metres;
                                 if let Some((b, share)) = &est.blend {
@@ -419,7 +419,7 @@ fn lambda_bounds_every_weight_and_turn_of_every_request() {
                             wt[de],
                             ws[de]
                         );
-                        let len = g.edge_len[de / 2];
+                        let len = g.edge_len(de / 2);
                         assert!(
                             wt[de] >= (ws[de] / divide + per_m * len) * (1.0 - 1e-5),
                             "seed {seed}, {name} for {label}: direction {de} {} under {} / {divide} + {per_m} x {len}",
@@ -604,9 +604,9 @@ fn every_rung_and_setting_keeps_the_best_route() {
                     if let Some((b, _)) = &e.blend {
                         blend.prepare(b, &seeds);
                     }
-                    let last = f64::from(g.edge_len[dst.edge as usize]);
+                    let last = f64::from(g.edge_len(dst.edge as usize));
                     for edge in 0..g.n_edges() as u32 {
-                        let v = g.edge_from[edge as usize];
+                        let v = g.edge_from(edge as usize);
                         let metres = (sidewinder_core::graph::haversine(g.coord(v), dst.point) - last).max(0.0);
                         let mut estimate = f64::from(query.get(&e.potentials, v) / e.divide) + f64::from(e.per_m) * metres;
                         if let Some((b, share)) = &e.blend {

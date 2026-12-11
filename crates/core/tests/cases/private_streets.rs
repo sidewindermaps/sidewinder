@@ -20,12 +20,12 @@ fn builtin(name: &str) -> Params {
 /// Close `streets` to riders as the build keeps a private street, with
 /// their opened facts beside, and set each mode's areas as given.
 pub(crate) fn private(g: &mut Graph, streets: &[u32], areas: &[[u32; 2]], modes: u8) {
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     let mut riders = Vec::new();
     let words = g.n_edges().div_ceil(32);
     let mut bits = vec![0u32; words * 2];
     for &e in streets {
-        let way = g.edge_way[e as usize];
+        let way = g.edge_way(e as usize);
         let w = &mut ways[way as usize];
         riders.push(RiderWay {
             way,
@@ -52,7 +52,7 @@ pub(crate) fn private(g: &mut Graph, streets: &[u32], areas: &[[u32; 2]], modes:
         }
     }
     riders.sort_by_key(|r| r.way);
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     g.rider_ways = riders.leak();
     let mut rows = areas.to_vec();
     rows.sort();
@@ -192,7 +192,7 @@ fn alleycat_through_two_private_gates_says_so() {
     // Listed, and priced as listed: dearer than the same street to Alleycat at home.
     for de in [2, 3, 4, 5] {
         assert!(leg.weight(de) > m.weight(de), "{de}: the liberty's price");
-        assert!(leg.min_per_m * g.edge_len[(de >> 1) as usize] <= leg.weight(de), "{de}: the bound holds");
+        assert!(leg.min_per_m * g.edge_len((de >> 1) as usize) <= leg.weight(de), "{de}: the bound holds");
     }
     assert_eq!(leg.weight(0), m.weight(0), "public streets outside are as they were");
     // A trip that ends behind the gates passes them as any route does.
@@ -232,7 +232,7 @@ fn alleycats_bound_holds_on_a_private_street_it_rides_but_would_push_at_home() {
     let through = m.with_rider_view(View::leg(&m, 0, 3));
     let home = m.with_rider_view(View::leg(&m, 4, 3));
     for de in [8, 9, 10, 11] {
-        let len = g.edge_len[(de >> 1) as usize];
+        let len = g.edge_len((de >> 1) as usize);
         for (name, view) in [("through", &through), ("home", &home)] {
             assert!(view.weight(de).is_finite(), "{name} {de}");
             assert!(

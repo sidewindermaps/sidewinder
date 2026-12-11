@@ -23,7 +23,7 @@ fn drivable(g: &mut Graph, kmh: u8) {
             flags: 0,
             _pad: 0,
         };
-        g.ways.len()
+        g.n_ways()
     ]
     .leak();
 }
@@ -69,7 +69,7 @@ fn a_drive_takes_its_stored_speed_and_counts_its_waits() {
         close(r.time, f64::from(found.weight), "time is the weight");
         r.time
     };
-    let len = f64::from(g.edge_len[0]) / 2.0 + f64::from(g.edge_len[1]) / 2.0;
+    let len = f64::from(g.edge_len(0)) / 2.0 + f64::from(g.edge_len(1)) / 2.0;
     // 36 km/h is 10 m/s, and straight on at a T costs a sliver of OSRM's sigmoid.
     let plain = time(&g);
     assert!(plain > len / 10.0 && plain < len / 10.0 + 0.2, "{plain} for {len} m");
@@ -84,7 +84,7 @@ fn a_drive_takes_its_stored_speed_and_counts_its_waits() {
     // Slower where the way says so; zero speed is closed.
     let mut g = tee();
     way(&mut g, 1, |c| CarWay { fwd: 18, bwd: 18, ..c });
-    assert!(time(&g) > plain + f64::from(g.edge_len[1]) / 2.0 / 10.0 * 0.99);
+    assert!(time(&g) > plain + f64::from(g.edge_len(1)) / 2.0 / 10.0 * 0.99);
     way(&mut g, 1, |c| CarWay { fwd: 0, bwd: 18, ..c });
     let m = Metric::cached(&g, car());
     assert!(Search::new(&g).route(&g, &m, &a, &b).is_none(), "one-way against");
@@ -101,11 +101,11 @@ fn turns_cost_osrms_delays_and_obey_barriers_and_the_cars_own_bans() {
     // Coming south down e2 and turning right, onto e0 westbound: away from oncoming traffic.
     about(m.turn(5, 1), 2.1, "a right");
     // Where traffic drives on the left, the same turns are mirrored.
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     for w in &mut ways {
         w.flags3 |= sidewinder_core::graph::W3_LEFT_HAND;
     }
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     let m = Metric::lazy(&g, car());
     about(m.turn(0, 4), 2.1, "a left where traffic drives on the left");
     about(m.turn(5, 1), 7.3, "a right there");
@@ -411,13 +411,13 @@ fn drives_are_capped_at_100_km_a_leg_and_need_car_facts() {
 #[test]
 fn car_styles_only_add_cost_and_keep_the_fastest_weights() {
     let mut g = grid();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     // Include both motorway mainline and ramps, and an unpenalized trunk.
     ways[0].road_class = RoadClass::Motorway as u8;
     ways[1].road_class = RoadClass::Motorway as u8;
     ways[1].link = 1;
     ways[2].road_class = RoadClass::Trunk as u8;
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     let fastest = Metric::cached(&g, car());
     let dir = std::env::temp_dir().join(format!("sidewinder-car-styles-{}", std::process::id()));
     let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &["car"]), &g).unwrap();
@@ -493,7 +493,7 @@ fn fewer_turns_takes_fewer_turns_for_a_little_more_time() {
     let mut g = grid();
     let ways: Vec<_> = (0..g.n_edges())
         .map(|e| {
-            let (u, v) = (g.edge_from[e], g.edge_to[e]);
+            let (u, v) = (g.edge_from(e), g.edge_to(e));
             let edge = [u % 4, v % 4] == [0, 0] || [u % 4, v % 4] == [3, 3] || [u / 4, v / 4] == [0, 0] || [u / 4, v / 4] == [3, 3];
             let kmh = if edge { 30 } else { 80 };
             CarWay {
