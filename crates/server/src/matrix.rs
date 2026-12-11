@@ -139,6 +139,60 @@ fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f
     }
 }
 
+/// Whether `SWWGHT04` potentials are tight enough on a continental graph
+/// (`> 2M` nodes, deep elimination tree) that 4-thread `PotentialAstar`
+/// beats single-threaded Turn-Table CCH on local radii (`< 10 km`).
+///
+/// Profiles with conditional crossing or stress penalties (`safer`, `explore`,
+/// `walk-chill`, `walk-explore`) leave a wider turn-cost gap in node-level
+/// `SWWGHT04` potentials, so TT-CCH wins even locally (`6.2 vs 6.9 ms` at 1×8
+/// and `28.9 vs 56.8 ms` at 1×50 on continental `safer`). Near-shortest-path
+/// profiles (`direct`, `scofflaw`, `walk-direct`) have tight node potentials,
+/// so parallel A* avoids the continental elimination-tree floor (`4.1 vs 7.9 ms`
+/// at 1×8 and `21.4 vs 29.4 ms` at 1×50 on continental `direct`).
+fn prefer_continental_local_astar(n_nodes: usize, p: &Params, max_straight: f64) -> bool {
+    n_nodes > 2_000_000
+        && max_straight < 10_000.0
+        && !p.is_car()
+        && p.detour_cap == 0.0
+        && !p.bike_crossings
+        && p.busy_factor >= 1.0
+        && p.park_factor <= 1.0
+        && p.sight_factor <= 1.0
+        && (!p.foot || (p.beside_busy_factor >= 1.0 && p.cross_busy <= 60.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_auto_engine(
+    n_nodes: usize,
+    p: &Params,
+    unique_targets: usize,
+    max_straight: f64,
+    max_time: f64,
+    has_tt: bool,
+    pot_ok: bool,
+    control: &SearchControl,
+) -> MatrixEngine {
+    // For dense nearby clusters, an outward `Tree` settles only a few hundred
+    // to a couple thousand directions (~0.5–2 ms), beating per-target unpacking
+    // and avoiding continental roots.
+    let dense_local = (max_straight < 1_500.0 && unique_targets >= 8) || (n_nodes > 2_000_000 && max_straight < 2_500.0 && unique_targets >= 32);
+    let pot_astar_ok = !dense_local && pot_ok && should_use_potential_astar(p, unique_targets, max_straight, max_time);
+    if pot_astar_ok && prefer_continental_local_astar(n_nodes, p, max_straight) {
+        MatrixEngine::PotentialAstar
+    } else if has_tt && !dense_local {
+        if should_use_tt_rphast(n_nodes, unique_targets, max_straight, control) {
+            MatrixEngine::TurnTableRphast
+        } else {
+            MatrixEngine::TurnTableShared
+        }
+    } else if pot_astar_ok {
+        MatrixEngine::PotentialAstar
+    } else {
+        MatrixEngine::Tree
+    }
+}
+
 /// Deduplication key for target snaps: identical edge + fraction (plus original
 /// coordinates on sided walks) produce identical routes.
 fn snap_key(s: &Snap, sided: bool) -> (u32, u64, Option<[u64; 2]>) {
@@ -300,24 +354,7 @@ impl App {
                     MatrixEngine::Tree
                 }
             }
-            MatrixEngine::Auto => {
-                // For dense nearby clusters, an outward `Tree` settles only a
-                // few hundred to a couple thousand directions (~0.5–2 ms),
-                // beating per-target unpacking and avoiding continental roots.
-                let dense_local =
-                    (max_straight < 1_500.0 && unique_snaps.len() >= 8) || (g.n_nodes() > 2_000_000 && max_straight < 2_500.0 && unique_snaps.len() >= 32);
-                if tt_opt.is_some() && !dense_local {
-                    if should_use_tt_rphast(g.n_nodes(), unique_snaps.len(), max_straight, control) {
-                        MatrixEngine::TurnTableRphast
-                    } else {
-                        MatrixEngine::TurnTableShared
-                    }
-                } else if !dense_local && pot_ok && should_use_potential_astar(&p, unique_snaps.len(), max_straight, max_time) {
-                    MatrixEngine::PotentialAstar
-                } else {
-                    MatrixEngine::Tree
-                }
-            }
+            MatrixEngine::Auto => choose_auto_engine(g.n_nodes(), &p, unique_snaps.len(), max_straight, max_time, tt_opt.is_some(), pot_ok, control),
         };
 
         let (tree, checks) = if chosen == MatrixEngine::Tree {
@@ -350,8 +387,9 @@ impl App {
                         self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, true, leg_cap, control, &mut settled)?
                     }
                     MatrixEngine::PotentialAstar => {
-                        let bypass_tt = engine == MatrixEngine::PotentialAstar;
-                        self.matrix_via_potential_astar(map, &tree_m, &src, &unique_snaps, bypass_tt, leg_cap, control, &mut settled)?
+                        // Bypass Turn-Table CCH inside per-target A* whenever `PotentialAstar`
+                        // was selected (explicitly or by `Auto` for continental local direct).
+                        self.matrix_via_potential_astar(map, &tree_m, &src, &unique_snaps, true, leg_cap, control, &mut settled)?
                     }
                     MatrixEngine::Auto | MatrixEngine::Tree => unreachable!(),
                 }
@@ -1067,5 +1105,71 @@ mod tests {
         assert!(should_use_tt_rphast(30_000_000, 16, 10_000.0, &req));
         assert!(!should_use_tt_rphast(30_000_000, 20, 3_000.0, &req));
         assert!(should_use_tt_rphast(30_000_000, 32, 3_000.0, &req));
+
+        // Continental local direct/walk-direct prefers 4-thread PotentialAstar over TT-CCH,
+        // while safer/explore/car and >= 10 km radii stay on TT-CCH.
+        let safer = Params::builtin("safer", None).unwrap();
+        let explore = Params::builtin("explore", None).unwrap();
+        let walk_direct = Params::builtin("walk-direct", None).unwrap();
+        let walk_chill = Params::builtin("walk-chill", None).unwrap();
+        let car = Params::builtin("car", None).unwrap();
+
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &walk_direct, 8, 3_000.0, 1800.0, true, true, &req),
+            MatrixEngine::PotentialAstar
+        );
+        // Without SWWGHT04 potentials, continental local direct still uses TT-CCH.
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, false, &req),
+            MatrixEngine::TurnTableShared
+        );
+        // Regional (>= 10 km) direct on continental graphs uses TT-CCH / RPHAST.
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 8, 15_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableShared
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 20, 15_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableRphast
+        );
+        // Dense local clusters stay on Tree.
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 50, 2_000.0, 1800.0, true, true, &req),
+            MatrixEngine::Tree
+        );
+        // Safer, explore, walk-chill, car stay on TT-CCH even locally on continental graphs.
+        assert_eq!(
+            choose_auto_engine(100_000_000, &safer, 8, 5_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableShared
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &safer, 50, 8_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableRphast
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &explore, 8, 5_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableShared
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &walk_chill, 8, 3_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableShared
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &car, 8, 5_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableShared
+        );
+        // Regional graphs (<= 2M nodes) keep TT-CCH even for local direct.
+        assert_eq!(
+            choose_auto_engine(500_000, &direct, 8, 5_000.0, 1800.0, true, true, &req),
+            MatrixEngine::TurnTableRphast
+        );
     }
 }

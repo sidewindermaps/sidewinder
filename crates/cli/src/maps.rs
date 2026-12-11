@@ -105,14 +105,24 @@ pub fn server_app_with(paths: &[PathBuf], lazy_weights: bool, transit: bool, hie
         }
         eprintln!("map {}: {}", map.region(), path.display());
         match map.hierarchy() {
-            Some(pool) => eprintln!(
-                "hierarchy {}: {}, {} profiles ({}); {}",
-                map.region(),
-                pool.path.display(),
-                pool.all_names().len(),
-                pool.all_names().join(", "),
-                map.estimate()
-            ),
+            Some(pool) => {
+                eprintln!(
+                    "hierarchy {}: {}, {} profiles ({}); {}",
+                    map.region(),
+                    pool.path.display(),
+                    pool.all_names().len(),
+                    pool.all_names().join(", "),
+                    map.estimate()
+                );
+                if !pool.turn_tables.is_empty() {
+                    eprintln!(
+                        "turn-tables {}: {} profiles ({})",
+                        map.region(),
+                        pool.turn_tables.len(),
+                        pool.turn_table_names().join(", "),
+                    );
+                }
+            }
             None if !hierarchy => eprintln!("hierarchy {}: off (--no-hierarchy); {}", map.region(), map.estimate()),
             None => eprintln!("hierarchy {}: none; {}", map.region(), map.estimate()),
         }

@@ -144,9 +144,12 @@ impl Pool {
         if pool.turn_tables.is_empty() {
             // Release any temporary inverse rank table built while validating a refused `.tt` file.
             pool.order = Arc::new(OnceLock::new());
-        } else {
-            // Eagerly initialized during `io::load`; guarantee populated before returning.
-            let _ = pool.turn_tables[0].table.order();
+        } else if let Err(e) = turn_table::io::ensure_order(&topology, &order) {
+            // Corrupt rank permutation in `.hier`: refuse loaded `.tt` sidecars rather than panicking on query.
+            for t in pool.turn_tables.drain(..) {
+                pool.refused.push(format!("{}: invalid hierarchy rank permutation: {e:#}", t.path.display()));
+            }
+            pool.order = Arc::new(OnceLock::new());
         }
         Ok(pool)
     }
@@ -382,6 +385,11 @@ impl Pool {
     /// `deploy/landmarks.py` checks against the region's pool.
     pub fn all_names(&self) -> Vec<&str> {
         self.profiles.iter().map(|x| x.name.as_str()).collect()
+    }
+
+    /// Turn-table CCH profiles loaded beside the hierarchy, in file order.
+    pub fn turn_table_names(&self) -> Vec<&str> {
+        self.turn_tables.iter().map(|x| x.name.as_str()).collect()
     }
 
     /// Heap bytes held by the shared inverse rank table (`order[rank] -> junction`),

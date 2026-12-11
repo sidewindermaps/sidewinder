@@ -63,8 +63,37 @@ pub struct Loaded {
     pub meta: Value,
 }
 
+/// Maximum junction count for automatic full O(N) entry-by-entry validation
+/// during `turn_table::load`. Larger regional/continental sidecars validate
+/// magic, graph_id, meta, section lengths, and CSR boundary offsets in O(1) so
+/// mmap startup stays lazy; call `load_verified` for full O(N) checks.
+const DEEP_VERIFY_NODE_LIMIT: usize = 1_000_000;
+
 /// Maps and validates a `SWTTCH01` sidecar against `g`, `hierarchy_id`, and `topology`.
+///
+/// Runs full O(N) entry validation automatically for graphs up to `1_000_000`
+/// junctions; larger graphs run O(1) structural checks so mmap startup stays lazy.
 pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
+    load_inner(path, g, hierarchy_id, topology, down, order, DEEP_VERIFY_NODE_LIMIT, false)
+}
+
+/// Like `load`, but always runs full O(N) arc, port, weight, escape-table, and
+/// lower-loop verification regardless of graph size (faulting cold pages).
+pub fn load_verified(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
+    load_inner(path, g, hierarchy_id, topology, down, order, DEEP_VERIFY_NODE_LIMIT, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_inner(
+    path: &Path,
+    g: &Graph,
+    hierarchy_id: &str,
+    topology: Arc<Hierarchy>,
+    down: Arc<Down>,
+    order: Arc<OnceLock<Vec<u32>>>,
+    deep_limit: usize,
+    force_deep: bool,
+) -> Result<Loaded> {
     let secs = MappedSections::open(path, MAGIC)?;
     let graph_id = secs.get("graph_id").context("no graph_id")?;
     ensure!(
@@ -130,151 +159,153 @@ pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>
         path.display()
     );
 
-    validate_long(&up_long, m, "up_long", path)?;
-    validate_long(&down_long, m, "down_long", path)?;
-    validate_wide(&up_wide, up_ports.len(), "up_wide", path)?;
-    validate_wide(&down_wide, down_ports.len(), "down_wide", path)?;
+    if force_deep || n <= deep_limit {
+        validate_long(&up_long, m, "up_long", path)?;
+        validate_long(&down_long, m, "down_long", path)?;
+        validate_wide(&up_wide, up_ports.len(), "up_wide", path)?;
+        validate_wide(&down_wide, down_ports.len(), "down_wide", path)?;
 
-    // Build/reuse validated inverse rank table `order[rank] -> junction`.
-    let ord = ensure_order(&topology, &order).with_context(|| format!("{}: invalid hierarchy rank permutation", path.display()))?;
+        // Build/reuse validated inverse rank table `order[rank] -> junction`.
+        let ord = ensure_order(&topology, &order).with_context(|| format!("{}: invalid hierarchy rank permutation", path.display()))?;
 
-    // Single linear pass verifying monotonic CSR offsets, exact escape-table
-    // coverage (rejecting LONG_ARC / WIDE_PORT even when the escape table is
-    // empty), port bounds against junction degrees, and finite non-negative weights.
-    let mut up_off = 0usize;
-    let mut dn_off = 0usize;
-    let mut up_long_i = 0usize;
-    let mut dn_long_i = 0usize;
-    let mut up_wide_i = 0usize;
-    let mut dn_wide_i = 0usize;
-    let mut prev_arc_hi = 0usize;
+        // Single linear pass verifying monotonic CSR offsets, exact escape-table
+        // coverage (rejecting LONG_ARC / WIDE_PORT even when the escape table is
+        // empty), port bounds against junction degrees, and finite non-negative weights.
+        let mut up_off = 0usize;
+        let mut dn_off = 0usize;
+        let mut up_long_i = 0usize;
+        let mut dn_long_i = 0usize;
+        let mut up_wide_i = 0usize;
+        let mut dn_wide_i = 0usize;
+        let mut prev_arc_hi = 0usize;
 
-    for x in 0..n {
-        let arc_lo = topology.up_first[x] as usize;
-        let arc_hi = topology.up_first[x + 1] as usize;
-        ensure!(
-            arc_lo == prev_arc_hi && arc_lo <= arc_hi && arc_hi <= m,
-            "{}: invalid topology up_first range [{arc_lo}..{arc_hi}] at rank {x}",
-            path.display()
-        );
-        prev_arc_hi = arc_hi;
-
-        ensure!(
-            up_node_first[x] as usize == up_off && down_node_first[x] as usize == dn_off,
-            "{}: node_first offset mismatch at rank {x}",
-            path.display()
-        );
-        let deg_x = g.out_arcs(ord[x]).len();
-
-        for arc_idx in arc_lo..arc_hi {
-            let y = topology.up_head[arc_idx] as usize;
+        for x in 0..n {
+            let arc_lo = topology.up_first[x] as usize;
+            let arc_hi = topology.up_first[x + 1] as usize;
             ensure!(
-                y > x && y < n,
-                "{}: topology up_head {y} out of range for rank {x} at arc {arc_idx}",
+                arc_lo == prev_arc_hi && arc_lo <= arc_hi && arc_hi <= m,
+                "{}: invalid topology up_first range [{arc_lo}..{arc_hi}] at rank {x}",
                 path.display()
             );
-            let deg_y = g.out_arcs(ord[y]).len();
+            prev_arc_hi = arc_hi;
 
-            // Upward arc x -> y: (out_port_x < deg_x, in_port_y < deg_y).
-            let u_cnt = decode_arc_len(up_arc_len[arc_idx], arc_idx, &up_long, &mut up_long_i, "up_long", path)?;
-            let u_end = up_off
-                .checked_add(u_cnt)
-                .filter(|&end| end <= up_ports.len())
-                .with_context(|| format!("{}: up entry count overflow at arc {arc_idx}", path.display()))?;
-            for e in up_off..u_end {
-                let (a, b) = decode_port_pair(up_ports[e], e, &up_wide, &mut up_wide_i, "up_wide", path)?;
+            ensure!(
+                up_node_first[x] as usize == up_off && down_node_first[x] as usize == dn_off,
+                "{}: node_first offset mismatch at rank {x}",
+                path.display()
+            );
+            let deg_x = g.out_arcs(ord[x]).len();
+
+            for arc_idx in arc_lo..arc_hi {
+                let y = topology.up_head[arc_idx] as usize;
                 ensure!(
-                    a < deg_x && b < deg_y,
-                    "{}: up port ({a}, {b}) out of bounds ({deg_x}, {deg_y}) at entry {e}",
+                    y > x && y < n,
+                    "{}: topology up_head {y} out of range for rank {x} at arc {arc_idx}",
                     path.display()
                 );
-                let w = up_weights[e];
-                ensure!(w.is_finite() && w >= 0.0, "{}: invalid up weight {w} at entry {e}", path.display());
-            }
-            up_off = u_end;
+                let deg_y = g.out_arcs(ord[y]).len();
 
-            // Downward arc y -> x: (out_port_y < deg_y, in_port_x < deg_x).
-            let d_cnt = decode_arc_len(down_arc_len[arc_idx], arc_idx, &down_long, &mut dn_long_i, "down_long", path)?;
-            let d_end = dn_off
-                .checked_add(d_cnt)
-                .filter(|&end| end <= down_ports.len())
-                .with_context(|| format!("{}: down entry count overflow at arc {arc_idx}", path.display()))?;
-            for e in dn_off..d_end {
-                let (a, b) = decode_port_pair(down_ports[e], e, &down_wide, &mut dn_wide_i, "down_wide", path)?;
+                // Upward arc x -> y: (out_port_x < deg_x, in_port_y < deg_y).
+                let u_cnt = decode_arc_len(up_arc_len[arc_idx], arc_idx, &up_long, &mut up_long_i, "up_long", path)?;
+                let u_end = up_off
+                    .checked_add(u_cnt)
+                    .filter(|&end| end <= up_ports.len())
+                    .with_context(|| format!("{}: up entry count overflow at arc {arc_idx}", path.display()))?;
+                for e in up_off..u_end {
+                    let (a, b) = decode_port_pair(up_ports[e], e, &up_wide, &mut up_wide_i, "up_wide", path)?;
+                    ensure!(
+                        a < deg_x && b < deg_y,
+                        "{}: up port ({a}, {b}) out of bounds ({deg_x}, {deg_y}) at entry {e}",
+                        path.display()
+                    );
+                    let w = up_weights[e];
+                    ensure!(w.is_finite() && w >= 0.0, "{}: invalid up weight {w} at entry {e}", path.display());
+                }
+                up_off = u_end;
+
+                // Downward arc y -> x: (out_port_y < deg_y, in_port_x < deg_x).
+                let d_cnt = decode_arc_len(down_arc_len[arc_idx], arc_idx, &down_long, &mut dn_long_i, "down_long", path)?;
+                let d_end = dn_off
+                    .checked_add(d_cnt)
+                    .filter(|&end| end <= down_ports.len())
+                    .with_context(|| format!("{}: down entry count overflow at arc {arc_idx}", path.display()))?;
+                for e in dn_off..d_end {
+                    let (a, b) = decode_port_pair(down_ports[e], e, &down_wide, &mut dn_wide_i, "down_wide", path)?;
+                    ensure!(
+                        a < deg_y && b < deg_x,
+                        "{}: down port ({a}, {b}) out of bounds ({deg_y}, {deg_x}) at entry {e}",
+                        path.display()
+                    );
+                    let w = down_weights[e];
+                    ensure!(w.is_finite() && w >= 0.0, "{}: invalid down weight {w} at entry {e}", path.display());
+                }
+                dn_off = d_end;
+            }
+        }
+        ensure!(
+            prev_arc_hi == m && up_off == up_ports.len() && dn_off == down_ports.len(),
+            "{}: trailing entries after final rank",
+            path.display()
+        );
+        ensure!(
+            up_long_i == up_long.len() && dn_long_i == down_long.len(),
+            "{}: unused long arc escape entry",
+            path.display()
+        );
+        ensure!(
+            up_wide_i == up_wide.len() && dn_wide_i == down_wide.len(),
+            "{}: unused wide port escape entry",
+            path.display()
+        );
+
+        // Validate loop_nodes (strictly sorted & < n), loop_first (monotonic),
+        // loop_entries (ports < deg_x, finite non-negative weights), and loop_bits exact match.
+        let mut prev_loop_node: Option<u32> = None;
+        for (i, &x) in loop_nodes.iter().enumerate() {
+            ensure!((x as usize) < n, "{}: loop_nodes[{i}] = {x} out of range", path.display());
+            if let Some(prev) = prev_loop_node {
+                ensure!(prev < x, "{}: loop_nodes is not strictly sorted", path.display());
+            }
+            prev_loop_node = Some(x);
+            let lo = loop_first[i] as usize;
+            let hi = loop_first[i + 1] as usize;
+            ensure!(
+                lo <= hi && hi <= loop_entries.len(),
+                "{}: invalid loop_first range [{lo}..{hi}] at index {i}",
+                path.display()
+            );
+            let deg_x = g.out_arcs(ord[x as usize]).len();
+            for (j, &le) in loop_entries[lo..hi].iter().enumerate() {
                 ensure!(
-                    a < deg_y && b < deg_x,
-                    "{}: down port ({a}, {b}) out of bounds ({deg_y}, {deg_x}) at entry {e}",
-                    path.display()
+                    (le.p as usize) < deg_x && (le.q as usize) < deg_x,
+                    "{}: loop entry ports ({}, {}) out of bounds ({deg_x}) at rank {x} entry {j}",
+                    path.display(),
+                    le.p,
+                    le.q
                 );
-                let w = down_weights[e];
-                ensure!(w.is_finite() && w >= 0.0, "{}: invalid down weight {w} at entry {e}", path.display());
+                ensure!(
+                    le.w.is_finite() && le.w >= 0.0,
+                    "{}: invalid loop entry weight {} at rank {x} entry {j}",
+                    path.display(),
+                    le.w
+                );
             }
-            dn_off = d_end;
         }
-    }
-    ensure!(
-        prev_arc_hi == m && up_off == up_ports.len() && dn_off == down_ports.len(),
-        "{}: trailing entries after final rank",
-        path.display()
-    );
-    ensure!(
-        up_long_i == up_long.len() && dn_long_i == down_long.len(),
-        "{}: unused long arc escape entry",
-        path.display()
-    );
-    ensure!(
-        up_wide_i == up_wide.len() && dn_wide_i == down_wide.len(),
-        "{}: unused wide port escape entry",
-        path.display()
-    );
-
-    // Validate loop_nodes (strictly sorted & < n), loop_first (monotonic),
-    // loop_entries (ports < deg_x, finite non-negative weights), and loop_bits exact match.
-    let mut prev_loop_node: Option<u32> = None;
-    for (i, &x) in loop_nodes.iter().enumerate() {
-        ensure!((x as usize) < n, "{}: loop_nodes[{i}] = {x} out of range", path.display());
-        if let Some(prev) = prev_loop_node {
-            ensure!(prev < x, "{}: loop_nodes is not strictly sorted", path.display());
-        }
-        prev_loop_node = Some(x);
-        let lo = loop_first[i] as usize;
-        let hi = loop_first[i + 1] as usize;
-        ensure!(
-            lo <= hi && hi <= loop_entries.len(),
-            "{}: invalid loop_first range [{lo}..{hi}] at index {i}",
-            path.display()
-        );
-        let deg_x = g.out_arcs(ord[x as usize]).len();
-        for (j, &le) in loop_entries[lo..hi].iter().enumerate() {
+        let mut li = 0usize;
+        for (w_idx, &bits) in loop_bits.iter().enumerate() {
+            let mut expected = 0u32;
+            while li < loop_nodes.len() && (loop_nodes[li] as usize >> 5) == w_idx {
+                expected |= 1u32 << (loop_nodes[li] & 31);
+                li += 1;
+            }
             ensure!(
-                (le.p as usize) < deg_x && (le.q as usize) < deg_x,
-                "{}: loop entry ports ({}, {}) out of bounds ({deg_x}) at rank {x} entry {j}",
-                path.display(),
-                le.p,
-                le.q
-            );
-            ensure!(
-                le.w.is_finite() && le.w >= 0.0,
-                "{}: invalid loop entry weight {} at rank {x} entry {j}",
-                path.display(),
-                le.w
+                bits == expected,
+                "{}: loop_bits mismatch at word {w_idx} (got {bits:#010x}, expected {expected:#010x})",
+                path.display()
             );
         }
+        ensure!(li == loop_nodes.len(), "{}: loop_nodes exceed loop_bits length", path.display());
     }
-    let mut li = 0usize;
-    for (w_idx, &bits) in loop_bits.iter().enumerate() {
-        let mut expected = 0u32;
-        while li < loop_nodes.len() && (loop_nodes[li] as usize >> 5) == w_idx {
-            expected |= 1u32 << (loop_nodes[li] & 31);
-            li += 1;
-        }
-        ensure!(
-            bits == expected,
-            "{}: loop_bits mismatch at word {w_idx} (got {bits:#010x}, expected {expected:#010x})",
-            path.display()
-        );
-    }
-    ensure!(li == loop_nodes.len(), "{}: loop_nodes exceed loop_bits length", path.display());
 
     let table = Arc::new(TurnTable {
         topology,
@@ -300,7 +331,7 @@ pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>
     Ok(Loaded { table, meta })
 }
 
-fn ensure_order<'a>(topology: &Hierarchy, order: &'a OnceLock<Vec<u32>>) -> Result<&'a [u32]> {
+pub(crate) fn ensure_order<'a>(topology: &Hierarchy, order: &'a OnceLock<Vec<u32>>) -> Result<&'a [u32]> {
     if let Some(existing) = order.get() {
         ensure!(existing.len() == topology.n_states(), "cached order length mismatch");
         return Ok(existing.as_slice());
@@ -375,5 +406,69 @@ fn decode_port_pair(code: u8, entry_idx: usize, wide: &[[u32; 2]], cursor: &mut 
         let packed = wide[*cursor][1];
         *cursor += 1;
         Ok(((packed >> 16) as usize, (packed & 0xFFFF) as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::Params;
+    use crate::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order, turn_table};
+    use crate::test_support::Network;
+    use serde_json::json;
+
+    #[test]
+    fn lazy_load_above_limit_skips_deep_scan_while_load_verified_catches_corruption() {
+        let nodes: Vec<[i32; 2]> = (0..5).map(|i| [i * 10_000, 0]).collect();
+        let mut net = Network::new(&nodes);
+        for i in 0..4u32 {
+            net.edge(i, i + 1);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let ord = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 2,
+                ..OrderParams::default()
+            },
+        );
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let down = Arc::new(h.down());
+        let id = h.id();
+        let p = Params::builtin("direct", None).unwrap();
+        let prof = turn_table::Profile::of(&g, "direct", &p).unwrap();
+        let mut c = turn_table::customize(&g, &h, &down, &prof);
+
+        let dir = std::env::temp_dir().join(format!("sw-tt-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Valid file: lazy path (deep_limit = 0) succeeds without populating `order`.
+        let valid_path = dir.join("valid.tt");
+        write(&valid_path, &g, &id, &prof, &c, &json!({})).unwrap();
+        let order_lazy = Arc::new(OnceLock::new());
+        load_inner(&valid_path, &g, &id, h.clone(), down.clone(), order_lazy.clone(), 0, false).unwrap();
+        assert!(order_lazy.get().is_none(), "lazy load > deep_limit must not scan topology.rank");
+        load_verified(&valid_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
+
+        // 2. Corrupt weight (NaN): lazy path skips O(N) weight loop, while load_verified rejects it.
+        assert!(!c.up_weights.is_empty(), "test graph must have upward entries");
+        c.up_weights[0] = f32::NAN;
+        let bad_w_path = dir.join("bad-weight.tt");
+        write(&bad_w_path, &g, &id, &prof, &c, &json!({})).unwrap();
+        load_inner(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()), 0, false).unwrap();
+        assert!(load_inner(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()), 0, true).is_err());
+        assert!(load_verified(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).is_err());
+
+        // 3. Structural O(1) corruption (bad boundary offset) is ALWAYS caught even on lazy path.
+        c.up_weights[0] = 1.0;
+        let n = h.n_states();
+        c.up_node_first[n] = c.up_node_first[n].wrapping_add(1);
+        let bad_hdr_path = dir.join("bad-boundary.tt");
+        write(&bad_hdr_path, &g, &id, &prof, &c, &json!({})).unwrap();
+        assert!(load_inner(&bad_hdr_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()), 0, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
