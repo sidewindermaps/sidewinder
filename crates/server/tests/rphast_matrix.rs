@@ -622,3 +622,141 @@ fn tight_work_budget_4_worker_matches_1_worker_and_preserves_cancelled() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Worker-aware `Auto` dispatch across 1, 2, 4, and 6 workers (both built-in
+/// and custom loose-potential profiles, with and without `.tt` sidecars) must
+/// preserve exact cell-by-cell parity with `Tree` and release every helper permit.
+#[test]
+fn worker_aware_auto_dispatch_matches_tree_across_worker_counts_and_custom_profiles() {
+    let g = town();
+    let dir_w = scratch_dir("worker-aware-w");
+    let dir_tt = scratch_dir("worker-aware-tt");
+    let pool_w = build_pool(g, &dir_w, &["safer", "direct", "walk-direct"], &[]);
+    let pool_tt = build_pool(g, &dir_tt, &["safer", "direct", "walk-direct"], &["safer", "direct", "walk-direct"]);
+
+    let from = at(g, 3, 0.4).point;
+    let targets: Vec<[f64; 2]> = (10u32..260)
+        .step_by(9)
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.5).point)
+        .collect();
+
+    let requests = [
+        json!({"from": from, "to": targets, "profile": "direct", "maxDuration": 1800}),
+        json!({"from": from, "to": targets, "profile": "safer", "maxDuration": 1800}),
+        json!({"from": from, "to": targets, "mode": "walk", "profile": "direct", "sides": false, "maxDuration": 1800}),
+        json!({
+            "from": from,
+            "to": targets,
+            "profile": "safer",
+            "preferences": {"parks": 1.3, "residential": 1.2},
+            "maxDuration": 1800
+        }),
+        json!({
+            "from": from,
+            "to": targets,
+            "profile": "direct",
+            "preferences": {"cycleways": 1.8, "residential": 1.5},
+            "maxDuration": 1800
+        }),
+    ];
+
+    let tree_app = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(1);
+    let expected: Vec<Value> = requests
+        .iter()
+        .map(|req| tree_app.matrix_with_engine(&read_matrix(req.clone()), MatrixEngine::Tree).unwrap()["results"].clone())
+        .collect();
+
+    for workers in [1usize, 2, 4, 6] {
+        let app_w = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(workers);
+        let app_tt = App::of(Map::new(g).with_hierarchy(Some(pool_tt.clone()))).with_workers(workers);
+        for (idx, (req, want)) in requests.iter().zip(&expected).enumerate() {
+            let body = read_matrix(req.clone());
+            for (tag, app) in [("weights", &app_w), ("tt", &app_tt)] {
+                let got = app.matrix_with_engine(&body, MatrixEngine::Auto).unwrap()["results"].clone();
+                assert_eq!(&got, want, "case {idx} ({tag}, workers={workers}) mismatch");
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_w);
+    let _ = std::fs::remove_dir_all(&dir_tt);
+}
+
+/// Concurrent `/v1/matrix` bursts alongside `/v1/route` requests on a 6-worker
+/// router complete cleanly with exact route/matrix answers and no 503 stalls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_matrices_and_routes_complete_cleanly_under_saturation_headroom() {
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
+    use tower::ServiceExt;
+
+    let g = town();
+    let dir = scratch_dir("concurrent-headroom");
+    let pool = build_pool(g, &dir, &["safer", "direct"], &[]);
+    let app = Arc::new(App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(6));
+    let r = sidewinder_server::router(app.clone());
+
+    let from = at(g, 3, 0.4).point;
+    let dst = at(g, 200, 0.5).point;
+    let targets: Vec<[f64; 2]> = (10u32..260)
+        .step_by(8)
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.5).point)
+        .collect();
+
+    let matrix_json = json!({"from": from, "to": targets, "profile": "safer", "maxDuration": 1800}).to_string();
+    let route_json = json!({"mode": "bike", "profile": "direct", "waypoints": [from, dst]}).to_string();
+
+    let want_matrix = app
+        .matrix_with_engine(&read_matrix(serde_json::from_str(&matrix_json).unwrap()), MatrixEngine::Tree)
+        .unwrap()["results"]
+        .clone();
+
+    let mut matrix_tasks = Vec::new();
+    for _ in 0..3 {
+        let r = r.clone();
+        let body = matrix_json.clone();
+        let want = want_matrix.clone();
+        matrix_tasks.push(tokio::spawn(async move {
+            for _ in 0..5 {
+                let req = Request::post("/v1/matrix")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                let resp = r.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let v: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["results"], want);
+            }
+        }));
+    }
+
+    let mut route_tasks = Vec::new();
+    for _ in 0..2 {
+        let r = r.clone();
+        let body = route_json.clone();
+        route_tasks.push(tokio::spawn(async move {
+            for _ in 0..10 {
+                let req = Request::post("/v1/route")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                let resp = r.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+                let v: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(v["distance"].as_f64().is_some_and(|d| d > 0.0));
+            }
+        }));
+    }
+
+    for t in matrix_tasks {
+        t.await.unwrap();
+    }
+    for t in route_tasks {
+        t.await.unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

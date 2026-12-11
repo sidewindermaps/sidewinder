@@ -21,9 +21,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub(crate) const DEFAULT_MAX_TIME_S: f64 = 1800.0;
 pub(crate) const MAX_TIME_S: f64 = 3600.0;
+
+/// Maximum helper search workers borrowed for parallel `PotentialAstar` matrix
+/// execution (4 threads total including the request's own worker).
+const MAX_MATRIX_HELPERS: usize = 3;
 
 /// Minimum number of unique near targets at which Turn-Table RPHAST's target
 /// selection + downward sweep beats lazy shared-forward-climb TT-CCH on `1 × N`
@@ -103,44 +108,139 @@ fn should_use_tt_rphast(n_nodes: usize, unique_targets: usize, max_straight: f64
     unique_targets >= min_targets
 }
 
+/// Typical real-world travel speed (m/s) used to estimate `Tree::forward_time`'s
+/// actual explored radius (rather than `top_speed`'s ferry upper bound).
+fn typical_speed(p: &Params) -> f64 {
+    if p.is_car() {
+        15.0
+    } else if p.foot {
+        1.4
+    } else {
+        4.8
+    }
+}
+
+/// Effective parallel throughput multiplier for per-target `PotentialAstar`
+/// relative to single-threaded execution.
+fn astar_thread_scale(available_threads: usize) -> f64 {
+    match available_threads {
+        0 | 1 => 1.0,
+        2 => 1.75,
+        3 => 2.4,
+        4 => 3.1,
+        5 => 3.6,
+        _ => 4.0,
+    }
+}
+
 /// Whether per-target `SWWGHT04` CCH-guided A* beats an unguided outward `Tree`
 /// Dijkstra search for `unique_targets` near points spread up to `max_straight`
-/// metres under `max_time` seconds.
-fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f64, max_time: f64) -> bool {
-    if unique_targets == 0 || max_time < 120.0 {
+/// metres under `max_time` seconds, given `available_threads` workers and
+/// potential `looseness`.
+fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f64, max_time: f64, available_threads: usize, looseness: f32) -> bool {
+    if unique_targets == 0 || max_time < 120.0 || !looseness.is_finite() || looseness > POTENTIAL_LOOSENESS_MAX {
         return false;
     }
-    let tree_radius = max_straight.min(top_speed(p) * max_time);
+    let reach_m = typical_speed(p) * max_time;
+    let tree_radius = max_straight.min(reach_m);
     if tree_radius < 500.0 {
         return false;
     }
+    // Loose custom potentials at regional distances routinely hit `leg_cap`
+    // and fall back to `Tree` after wasting per-target A* settles.
+    if looseness > 1.35 && tree_radius >= 12_000.0 {
+        return false;
+    }
     if unique_targets == 1 {
-        return true;
+        return looseness <= 1.2 || tree_radius < 12_000.0;
     }
     if max_time < 240.0 && unique_targets > 12 {
         return false;
     }
-    // Profiles with large cost-to-time spread (like Safer or Explore) inflate
-    // `Tree::forward_time`'s cost limit far beyond the time radius, settling
-    // 3-5x more directions than Direct.
-    let wide_tree = p.detour_cap > 0.0 || (!p.foot && p.distance_influence < 200.0);
-    if wide_tree {
-        if tree_radius >= 6_000.0 {
-            unique_targets <= 128
+
+    // Single-worker exact-potential (`looseness == 1.0`) crossover target
+    // count by profile family and effective `Tree` radius.
+    let mut cap_targets = usize::MAX;
+    let base_1w: f64 = if p.is_car() {
+        let base = if tree_radius >= 15_000.0 {
+            55.0
+        } else if tree_radius >= 8_000.0 {
+            24.0
+        } else if tree_radius >= 3_000.0 {
+            18.0
         } else {
-            unique_targets <= 64
+            6.0
+        };
+        if p.car_motorway_extra > 0.0 || p.car_trunk_extra > 0.0 || p.car_turn_per_km > 0.0 {
+            base * 0.5
+        } else {
+            base
         }
-    } else if tree_radius >= 6_000.0 {
-        unique_targets <= 128
-    } else if tree_radius >= 1_500.0 {
-        unique_targets <= 64
+    } else if p.foot {
+        let wide_walk = p.beside_busy_factor < 1.0 || p.park_factor > 1.0 || p.sight_factor > 1.0 || p.cross_busy > 60.0;
+        if tree_radius < 1_500.0 {
+            if wide_walk { 4.0 } else { 2.0 }
+        } else if tree_radius < 3_500.0 {
+            if wide_walk { 40.0 } else { 10.0 }
+        } else {
+            24.0
+        }
+    } else if p.detour_cap > 0.0 {
+        // Detour-capped profiles (Safer and Safer-based customs): when targets
+        // extend past realistic riding reach, slow-unproved points frequently
+        // trigger `needs_tree_tiebreak` and run `Tree` after A*, so cap A* to
+        // small batches regardless of helper count. Inside riding reach, A*
+        // scales strongly with worker count while keeping 1-worker batches
+        // below the `Tree` crossover so busy servers never invert latency.
+        if max_straight > reach_m * 0.88 {
+            cap_targets = if tree_radius >= 6_000.0 { 32 } else { 24 };
+            if tree_radius >= 6_000.0 { 25.0 } else { 8.0 }
+        } else if tree_radius >= 3_500.0 {
+            50.0
+        } else if tree_radius >= 1_500.0 {
+            36.0
+        } else {
+            10.0
+        }
     } else {
-        unique_targets <= 16
-    }
+        let tight_bike = !p.bike_crossings && p.busy_factor >= 1.0 && p.park_factor <= 1.0 && p.sight_factor <= 1.0 && p.distance_influence >= 80.0;
+        if tight_bike {
+            if tree_radius >= 12_000.0 {
+                120.0
+            } else if tree_radius >= 3_500.0 {
+                100.0
+            } else if tree_radius >= 1_500.0 {
+                55.0
+            } else {
+                12.0
+            }
+        } else if tree_radius >= 12_000.0 {
+            10.0
+        } else if tree_radius >= 6_000.0 {
+            24.0
+        } else if tree_radius >= 1_500.0 {
+            45.0
+        } else {
+            10.0
+        }
+    };
+
+    // Loose custom potentials expand A*'s search ellipse quadratically with
+    // distance, lowering the crossover where per-target A* beats one `Tree`.
+    let excess = f64::from((looseness - 1.0).max(0.0));
+    let looseness_divisor = if excess <= 0.02 {
+        1.0
+    } else {
+        let r_norm = tree_radius / 5_000.0;
+        1.0 + 2.2 * excess * (1.0 + r_norm * r_norm)
+    };
+
+    let max_targets = ((base_1w * astar_thread_scale(available_threads) / looseness_divisor).floor() as usize).min(cap_targets);
+    unique_targets <= max_targets
 }
 
 /// Whether `SWWGHT04` potentials are tight enough on a continental graph
-/// (`> 2M` nodes, deep elimination tree) that 4-thread `PotentialAstar`
+/// (`> 2M` nodes, deep elimination tree) that `available_threads` `PotentialAstar`
 /// beats single-threaded Turn-Table CCH on local radii (`< 10 km`).
 ///
 /// Profiles with conditional crossing or stress penalties (`safer`, `explore`,
@@ -149,17 +249,29 @@ fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f
 /// and `28.9 vs 56.8 ms` at 1×50 on continental `safer`). Near-shortest-path
 /// profiles (`direct`, `scofflaw`, `walk-direct`) have tight node potentials,
 /// so parallel A* avoids the continental elimination-tree floor (`4.1 vs 7.9 ms`
-/// at 1×8 and `21.4 vs 29.4 ms` at 1×50 on continental `direct`).
-fn prefer_continental_local_astar(n_nodes: usize, p: &Params, max_straight: f64) -> bool {
-    n_nodes > 2_000_000
+/// at 1×8 and `21.4 vs 29.4 ms` at 1×50 on continental `direct` at 4 threads),
+/// whereas at 1 thread TT-CCH already wins past tiny batches.
+fn prefer_continental_local_astar(n_nodes: usize, p: &Params, unique_targets: usize, max_straight: f64, available_threads: usize, looseness: f32) -> bool {
+    if !(n_nodes > 2_000_000
         && max_straight < 10_000.0
+        && looseness <= 1.05
         && !p.is_car()
         && p.detour_cap == 0.0
         && !p.bike_crossings
         && p.busy_factor >= 1.0
         && p.park_factor <= 1.0
         && p.sight_factor <= 1.0
-        && (!p.foot || (p.beside_busy_factor >= 1.0 && p.cross_busy <= 60.0))
+        && (!p.foot || (p.beside_busy_factor >= 1.0 && p.cross_busy <= 60.0)))
+    {
+        return false;
+    }
+    let max_targets = match available_threads {
+        0 | 1 => 4,
+        2 => 24,
+        3 => 48,
+        _ => 64,
+    };
+    unique_targets <= max_targets
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,14 +283,16 @@ fn choose_auto_engine(
     max_time: f64,
     has_tt: bool,
     pot_ok: bool,
+    looseness: f32,
+    available_threads: usize,
     control: &SearchControl,
 ) -> MatrixEngine {
     // For dense nearby clusters, an outward `Tree` settles only a few hundred
     // to a couple thousand directions (~0.5–2 ms), beating per-target unpacking
     // and avoiding continental roots.
     let dense_local = (max_straight < 1_500.0 && unique_targets >= 8) || (n_nodes > 2_000_000 && max_straight < 2_500.0 && unique_targets >= 32);
-    let pot_astar_ok = !dense_local && pot_ok && should_use_potential_astar(p, unique_targets, max_straight, max_time);
-    if pot_astar_ok && prefer_continental_local_astar(n_nodes, p, max_straight) {
+    let pot_astar_ok = !dense_local && pot_ok && should_use_potential_astar(p, unique_targets, max_straight, max_time, available_threads, looseness);
+    if pot_astar_ok && prefer_continental_local_astar(n_nodes, p, unique_targets, max_straight, available_threads, looseness) {
         MatrixEngine::PotentialAstar
     } else if has_tt && !dense_local {
         if should_use_tt_rphast(n_nodes, unique_targets, max_straight, control) {
@@ -327,37 +441,100 @@ impl App {
         }
 
         let tt_opt = turn_table::metric_eligible(&tree_m);
-        let pot_ok =
-            !tree_m.has_overlay() && tree_m.bounded_by_potential() && tree_m.potential.as_ref().is_some_and(|e| e.looseness() <= POTENTIAL_LOOSENESS_MAX);
+        let looseness = tree_m.potential.as_ref().map_or(f32::INFINITY, |e| e.looseness());
+        let pot_ok = !tree_m.has_overlay() && tree_m.bounded_by_potential() && looseness <= POTENTIAL_LOOSENESS_MAX;
         let leg_cap = astar_matrix_leg_cap(max_time);
+        let n_unique = unique_snaps.len();
+        // Borrow up to `MAX_MATRIX_HELPERS` idle search workers only when the
+        // shared work budget comfortably covers concurrent `WorkBatch`
+        // reservations without hoarding-induced exhaustion non-determinism, and
+        // stay single-threaded under tight per-search `max_settled` budgets.
+        let max_helpers = if n_unique >= 2 {
+            let min_parallel_budget = n_unique.min(4).saturating_mul(leg_cap).max(4 * WORK_CHUNK * 4);
+            if control.max_settled >= MAX_SETTLED && control.work.remaining() >= min_parallel_budget {
+                (n_unique - 1).min(MAX_MATRIX_HELPERS)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
-        let chosen = match engine {
-            MatrixEngine::Tree => MatrixEngine::Tree,
-            MatrixEngine::TurnTableShared => {
+        let (chosen, helpers) = match engine {
+            MatrixEngine::Tree => (MatrixEngine::Tree, Vec::new()),
+            MatrixEngine::TurnTableShared => (
                 if tt_opt.is_some() {
                     MatrixEngine::TurnTableShared
                 } else {
                     MatrixEngine::Tree
-                }
-            }
-            MatrixEngine::TurnTableRphast => {
+                },
+                Vec::new(),
+            ),
+            MatrixEngine::TurnTableRphast => (
                 if tt_opt.is_some() {
                     MatrixEngine::TurnTableRphast
                 } else {
                     MatrixEngine::Tree
-                }
-            }
+                },
+                Vec::new(),
+            ),
             MatrixEngine::PotentialAstar => {
                 if pot_ok {
-                    MatrixEngine::PotentialAstar
+                    let helpers = if max_helpers > 0 {
+                        self.admission.try_helpers(max_helpers)
+                    } else {
+                        Vec::new()
+                    };
+                    (MatrixEngine::PotentialAstar, helpers)
                 } else {
-                    MatrixEngine::Tree
+                    (MatrixEngine::Tree, Vec::new())
                 }
             }
-            MatrixEngine::Auto => choose_auto_engine(g.n_nodes(), &p, unique_snaps.len(), max_straight, max_time, tt_opt.is_some(), pot_ok, control),
+            MatrixEngine::Auto => {
+                // Only borrow helper permits when `PotentialAstar` could win at
+                // full helper parallelism; then re-evaluate with the exact
+                // granted worker count and immediately release permits if
+                // `Tree` or Turn-Table CCH beats `PotentialAstar`.
+                let optimistic = choose_auto_engine(
+                    g.n_nodes(),
+                    &p,
+                    n_unique,
+                    max_straight,
+                    max_time,
+                    tt_opt.is_some(),
+                    pot_ok,
+                    looseness,
+                    1 + max_helpers,
+                    control,
+                );
+                if optimistic == MatrixEngine::PotentialAstar && max_helpers > 0 {
+                    let helpers = self.admission.try_helpers(max_helpers);
+                    let chosen = choose_auto_engine(
+                        g.n_nodes(),
+                        &p,
+                        n_unique,
+                        max_straight,
+                        max_time,
+                        tt_opt.is_some(),
+                        pot_ok,
+                        looseness,
+                        1 + helpers.len(),
+                        control,
+                    );
+                    if chosen == MatrixEngine::PotentialAstar {
+                        (chosen, helpers)
+                    } else {
+                        drop(helpers);
+                        (chosen, Vec::new())
+                    }
+                } else {
+                    (optimistic, Vec::new())
+                }
+            }
         };
 
         let (tree, checks) = if chosen == MatrixEngine::Tree {
+            drop(helpers);
             self.matrix_via_tree(
                 map,
                 &tree_m,
@@ -374,6 +551,7 @@ impl App {
             )?
         } else {
             let batch = if unique_snaps.is_empty() {
+                drop(helpers);
                 if let Some(reason) = control.stop(0) {
                     return Err(stopped(reason));
                 }
@@ -381,15 +559,17 @@ impl App {
             } else {
                 match chosen {
                     MatrixEngine::TurnTableShared => {
+                        drop(helpers);
                         self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, false, leg_cap, control, &mut settled)?
                     }
                     MatrixEngine::TurnTableRphast => {
+                        drop(helpers);
                         self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, true, leg_cap, control, &mut settled)?
                     }
                     MatrixEngine::PotentialAstar => {
                         // Bypass Turn-Table CCH inside per-target A* whenever `PotentialAstar`
                         // was selected (explicitly or by `Auto` for continental local direct).
-                        self.matrix_via_potential_astar(map, &tree_m, &src, &unique_snaps, true, leg_cap, control, &mut settled)?
+                        self.matrix_via_potential_astar(map, &tree_m, &src, &unique_snaps, true, leg_cap, helpers, control, &mut settled)?
                     }
                     MatrixEngine::Auto | MatrixEngine::Tree => unreachable!(),
                 }
@@ -742,21 +922,12 @@ impl App {
         unique_snaps: &[Snap],
         bypass_tt: bool,
         leg_cap: usize,
+        helpers: Vec<OwnedSemaphorePermit>,
         control: &SearchControl,
         settled: &mut usize,
     ) -> Result<MatrixBatch, Problem> {
         let g = map.g;
         let n = unique_snaps.len();
-        // Borrow up to 3 idle search workers only when the shared work budget
-        // comfortably covers concurrent `WorkBatch` reservations without
-        // hoarding-induced exhaustion non-determinism, and stay single-threaded
-        // under tight per-search `max_settled` budgets.
-        let min_parallel_budget = n.min(4).saturating_mul(leg_cap).max(4 * WORK_CHUNK * 4);
-        let helpers = if n >= 2 && control.max_settled >= MAX_SETTLED && control.work.remaining() >= min_parallel_budget {
-            self.admission.try_helpers((n - 1).min(3))
-        } else {
-            Vec::new()
-        };
 
         if helpers.is_empty() {
             let mut search = map
@@ -1085,9 +1256,9 @@ mod tests {
     fn auto_dispatch_guards_local_and_continental_queries() {
         let direct = Params::builtin("direct", None).unwrap();
         // #4: Never dispatch PotentialAstar for tiny max_time or tiny radius, even for 1 target.
-        assert!(!should_use_potential_astar(&direct, 1, 2_000.0, 60.0));
-        assert!(!should_use_potential_astar(&direct, 1, 300.0, 1800.0));
-        assert!(should_use_potential_astar(&direct, 1, 2_000.0, 1800.0));
+        assert!(!should_use_potential_astar(&direct, 1, 2_000.0, 60.0, 4, 1.0));
+        assert!(!should_use_potential_astar(&direct, 1, 300.0, 1800.0, 4, 1.0));
+        assert!(should_use_potential_astar(&direct, 1, 2_000.0, 1800.0, 1, 1.0));
 
         // #5: RPHAST vs SharedForwardQuery scales with radius, graph size, and max_settled.
         let req = SearchControl::request();
@@ -1106,8 +1277,8 @@ mod tests {
         assert!(!should_use_tt_rphast(30_000_000, 20, 3_000.0, &req));
         assert!(should_use_tt_rphast(30_000_000, 32, 3_000.0, &req));
 
-        // Continental local direct/walk-direct prefers 4-thread PotentialAstar over TT-CCH,
-        // while safer/explore/car and >= 10 km radii stay on TT-CCH.
+        // Continental local direct/walk-direct prefers parallel PotentialAstar over TT-CCH,
+        // while safer/explore/car, >= 10 km radii, and busy 1-worker calls stay on TT-CCH.
         let safer = Params::builtin("safer", None).unwrap();
         let explore = Params::builtin("explore", None).unwrap();
         let walk_direct = Params::builtin("walk-direct", None).unwrap();
@@ -1115,61 +1286,160 @@ mod tests {
         let car = Params::builtin("car", None).unwrap();
 
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &walk_direct, 8, 3_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &walk_direct, 8, 3_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::PotentialAstar
+        );
+        // At 1 worker on continental graphs with TT-CCH, only tiny batches beat TT-CCH locally.
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 4, 5_000.0, 1800.0, true, true, 1.0, 1, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 1, &req),
+            MatrixEngine::TurnTableShared
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, 1.0, 1, &req),
+            MatrixEngine::TurnTableRphast
+        );
+        // At 2 workers, small local direct batches still beat TT-CCH while 50-target falls back to RPHAST.
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 2, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, 1.0, 2, &req),
+            MatrixEngine::TurnTableRphast
         );
         // Without SWWGHT04 potentials, continental local direct still uses TT-CCH.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, false, &req),
+            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, false, f32::INFINITY, 4, &req),
             MatrixEngine::TurnTableShared
         );
         // Regional (>= 10 km) direct on continental graphs uses TT-CCH / RPHAST.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 15_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &direct, 8, 15_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableShared
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 20, 15_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &direct, 20, 15_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableRphast
         );
         // Dense local clusters stay on Tree.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 50, 2_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &direct, 50, 2_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::Tree
         );
         // Safer, explore, walk-chill, car stay on TT-CCH even locally on continental graphs.
         assert_eq!(
-            choose_auto_engine(100_000_000, &safer, 8, 5_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &safer, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableShared
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &safer, 50, 8_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &safer, 50, 8_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableRphast
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &explore, 8, 5_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &explore, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableShared
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &walk_chill, 8, 3_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &walk_chill, 8, 3_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableShared
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &car, 8, 5_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(100_000_000, &car, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableShared
         );
         // Regional graphs (<= 2M nodes) keep TT-CCH even for local direct.
         assert_eq!(
-            choose_auto_engine(500_000, &direct, 8, 5_000.0, 1800.0, true, true, &req),
+            choose_auto_engine(500_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
             MatrixEngine::TurnTableRphast
         );
+
+        // Worker-aware & looseness-aware PotentialAstar vs Tree dispatch (no TT-CCH):
+        // 1-worker 65-target Safer urban falls back to Tree (no 1-worker inversion),
+        // while 4-worker 65-target and 128-target Safer urban use parallel PotentialAstar.
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 65, 5_000.0, 1800.0, false, true, 1.0, 1, &req),
+            MatrixEngine::Tree
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 65, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 128, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            MatrixEngine::PotentialAstar
+        );
+        // Detour-capped Safer beyond realistic riding reach avoids A* + Tree tiebreak past small batches.
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 8, 10_000.0, 1800.0, false, true, 1.0, 1, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 50, 10_000.0, 1800.0, false, true, 1.0, 4, &req),
+            MatrixEngine::Tree
+        );
+        // Loose custom potentials sharply cut the A* target ceiling, especially at 1 worker or regional radius.
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 25, 5_000.0, 1800.0, false, true, 1.65, 1, &req),
+            MatrixEngine::Tree
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 25, 5_000.0, 1800.0, false, true, 1.65, 4, &req),
+            MatrixEngine::PotentialAstar
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &safer, 8, 25_000.0, 3600.0, false, true, 1.65, 4, &req),
+            MatrixEngine::Tree
+        );
+        // Short-duration walks stay on Tree since actual walking reach is tiny.
+        assert_eq!(
+            choose_auto_engine(2_066_000, &walk_direct, 25, 5_000.0, 600.0, false, true, 1.0, 4, &req),
+            MatrixEngine::Tree
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &walk_direct, 25, 5_000.0, 1800.0, false, true, 1.0, 1, &req),
+            MatrixEngine::Tree
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &walk_direct, 25, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            MatrixEngine::PotentialAstar
+        );
+        // Car urban avoids 1-worker A* blowup while keeping 4-worker parallel speedup.
+        assert_eq!(
+            choose_auto_engine(2_066_000, &car, 50, 5_000.0, 1800.0, false, true, 1.0, 1, &req),
+            MatrixEngine::Tree
+        );
+        assert_eq!(
+            choose_auto_engine(2_066_000, &car, 50, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            MatrixEngine::PotentialAstar
+        );
+        // Monotonicity invariant: if 1 worker selects PotentialAstar, more workers never downgrade it.
+        for prof in [&direct, &safer, &explore, &walk_direct, &walk_chill, &car] {
+            for &r in &[1_000.0, 3_000.0, 5_000.0, 10_000.0, 25_000.0] {
+                for &n in &[1usize, 4, 8, 25, 50, 65, 128] {
+                    for &loose in &[1.0f32, 1.3, 1.7] {
+                        let mut saw_astar = false;
+                        for t in 1..=6 {
+                            let ok = should_use_potential_astar(prof, n, r, 1800.0, t, loose);
+                            if saw_astar {
+                                assert!(ok, "non-monotone should_use_potential_astar for {prof:?} n={n} r={r} loose={loose} t={t}");
+                            }
+                            saw_astar = ok;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

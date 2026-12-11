@@ -229,20 +229,42 @@ impl Admission {
         self.named(name).semaphore.clone().try_acquire_owned().ok()
     }
 
-    /// A search worker idle now, lent to a running request for part of its
-    /// own work (`App::join`) until the permit is dropped; None when every
-    /// worker is busy. Never waits, so no request waits on another's
-    /// helpers; and never takes a worker a request is waiting for: a worker
-    /// given back goes to the first request waiting, not to the pool.
-    pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
-        self.search.clone().try_acquire_owned().ok()
+    /// Idle search workers kept free for incoming primary requests rather than
+    /// lent as helpers. Small pools (`< 4` workers) keep 0 so 2–3 worker pools
+    /// can still lend helpers; larger pools reserve a third of their workers
+    /// (at least 1) so helper bursts never drain the last search slot and queue
+    /// short routes while an idle server can still lend full helper concurrency.
+    pub fn helper_reserve(&self) -> usize {
+        if self.workers < 4 { 0 } else { (self.workers / 3).max(1) }
     }
 
-    /// Up to `max` idle search workers right now, without waiting. Never takes
-    /// a worker a request is waiting for; drops all permits when returned.
+    /// A search worker idle now, lent to a running request for part of its
+    /// own work (`App::join`) until the permit is dropped; None when every
+    /// non-reserved worker is busy. Never waits, so no request waits on
+    /// another's helpers; and never takes a worker a request is waiting for: a
+    /// worker given back goes to the first request waiting, not to the pool.
+    pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
+        let reserve = self.helper_reserve();
+        if reserve == 0 {
+            return self.search.clone().try_acquire_owned().ok();
+        }
+        // Atomically verify at least `reserve + 1` permits are free before
+        // keeping one and returning the reserved permits immediately.
+        let need = u32::try_from(reserve + 1).ok()?;
+        let mut permit = self.search.clone().try_acquire_many_owned(need).ok()?;
+        let helper = permit.split(1).expect("acquired at least one permit");
+        drop(permit);
+        Some(helper)
+    }
+
+    /// Up to `max` idle search workers right now, without waiting, while
+    /// keeping `helper_reserve()` permits free for incoming primary requests.
+    /// Never takes a worker a request is waiting for; drops all permits when
+    /// returned.
     pub fn try_helpers(&self, max: usize) -> Vec<OwnedSemaphorePermit> {
-        let mut out = Vec::with_capacity(max);
-        for _ in 0..max {
+        let cap = max.min(self.workers);
+        let mut out = Vec::with_capacity(cap);
+        for _ in 0..cap {
             let Some(p) = self.try_helper() else { break };
             out.push(p);
         }
