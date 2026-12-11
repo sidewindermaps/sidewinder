@@ -156,8 +156,8 @@ pub struct SearchControl {
     pub max_settled: usize,
     pub cancelled: Arc<AtomicBool>,
     pub work: Arc<WorkBudget>,
-    /// Optional per-scope abort signal checked alongside `cancelled`, so a
-    /// speculative helper can stop early without mutating the caller's flag.
+    /// Optional per-scope abort signal (e.g. peer failure or speculative
+    /// helper) checked alongside `cancelled` without mutating the caller's flag.
     #[doc(hidden)]
     pub abort: Option<Arc<AtomicBool>>,
 }
@@ -172,6 +172,16 @@ impl Default for SearchControl {
     }
 }
 impl SearchControl {
+    /// Truly unbounded control (never stops on `max_settled` or `work`), for
+    /// internal uncontrolled convenience wrappers.
+    pub fn unlimited() -> Self {
+        Self {
+            max_settled: usize::MAX,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            abort: None,
+            work: Arc::new(WorkBudget::new(usize::MAX)),
+        }
+    }
     pub fn request() -> Self {
         Self {
             work: Arc::new(WorkBudget::new(64_000_000)),
@@ -278,7 +288,7 @@ impl SearchControl {
         }
         None
     }
-    fn stop(&self, settled: usize) -> Option<SearchStopped> {
+    pub fn stop(&self, settled: usize) -> Option<SearchStopped> {
         if self.is_cancelled() {
             Some(SearchStopped::Cancelled)
         } else if settled >= self.max_settled || self.work.exhausted() {
@@ -720,26 +730,11 @@ impl Search {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         }
-        let Some(tt) = m.turn_table.as_deref() else {
+        let Some(tt) = crate::hierarchy::turn_table::metric_eligible(m) else {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         };
-        if m.has_overlay() || m.sided() || !m.nonnegative_turns() {
-            self.last_turn_table = Outcome::Ineligible;
-            return TurnTableAttempt::Fallback(0);
-        }
-        if m.is_car() {
-            if !m.p.car_turn_per_km.is_finite()
-                || m.p.car_turn_per_km > 0.0
-                || crate::car::area_of(g, src.edge).is_some()
-                || crate::car::area_of(g, dst.edge).is_some()
-            {
-                self.last_turn_table = Outcome::Ineligible;
-                return TurnTableAttempt::Fallback(0);
-            }
-        } else if let Some(view) = m.rider_view()
-            && (m.p.alleycat || view.is_everywhere() || !view.areas().is_empty())
-        {
+        if m.is_car() && (crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some()) {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         }

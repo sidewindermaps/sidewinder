@@ -36,16 +36,16 @@ pub enum QueryResult {
 }
 
 #[derive(Clone, Copy)]
-struct FwdParent {
+pub(crate) struct FwdParent {
     /// `NONE` for a start seed (`from_out_port` holds 0/1 selecting `sf`/`sb`).
-    from_rank: u32,
-    w: f32,
-    from_in_port: u16,
-    from_out_port: u16,
+    pub(crate) from_rank: u32,
+    pub(crate) w: f32,
+    pub(crate) from_in_port: u16,
+    pub(crate) from_out_port: u16,
 }
 
 impl FwdParent {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         from_rank: NONE,
         w: 0.0,
         from_in_port: 0,
@@ -54,16 +54,16 @@ impl FwdParent {
 }
 
 #[derive(Clone, Copy)]
-struct BwdParent {
+pub(crate) struct BwdParent {
     /// `NONE` for an end seed (`to_in_port` holds 0/1 selecting `tf`/`tb`).
-    to_rank: u32,
-    w: f32,
-    to_in_port: u16,
-    to_out_port: u16,
+    pub(crate) to_rank: u32,
+    pub(crate) w: f32,
+    pub(crate) to_in_port: u16,
+    pub(crate) to_out_port: u16,
 }
 
 impl BwdParent {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         to_rank: NONE,
         w: 0.0,
         to_in_port: 0,
@@ -79,16 +79,16 @@ struct NodeSlot {
 }
 
 #[derive(Clone, Copy)]
-struct ShortcutStep {
-    u: u32,
-    v: u32,
-    out_port: u16,
-    in_port: u16,
-    w: f32,
+pub(crate) struct ShortcutStep {
+    pub(crate) u: u32,
+    pub(crate) v: u32,
+    pub(crate) out_port: u16,
+    pub(crate) in_port: u16,
+    pub(crate) w: f32,
     /// Incoming port at `u` before taking `out_port` (for unpacking `T^*_u`).
-    turn_in_u: u16,
+    pub(crate) turn_in_u: u16,
     /// Outgoing port at `v` after arriving on `in_port` (for unpacking `T^*_v`).
-    turn_out_v: u16,
+    pub(crate) turn_out_v: u16,
 }
 
 /// Initial power-of-2 capacity of `RankMap` (4,096 × 8 bytes = 32 KiB per
@@ -216,6 +216,10 @@ enum UnpackTask {
         z: u32,
         p: u16,
         q: u16,
+    },
+    FinishCache {
+        key: (u32, u32, u16, u16),
+        start_len: usize,
     },
 }
 
@@ -965,7 +969,7 @@ impl Query {
         }
         self.unpack.stack.reverse();
 
-        let unpack_ok = run_unpack(tt, g, m, order, &mut self.unpack, &mut des);
+        let unpack_ok = run_unpack(tt, g, m, order, &mut self.unpack, None, &mut des);
         if unpack_ok.is_err() {
             return QueryResult::Fallback {
                 reason: Outcome::UnpackFallback,
@@ -1020,7 +1024,9 @@ pub fn passes_via_bans(g: &Graph, is_car: bool, des: &[u32]) -> bool {
 
 /// Recomputes exact `f32` route cost matching `Search::route` and verifies every
 /// edge, junction continuity, turn cost, and `f64` agreement with `cch_cost`.
-fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<f32> {
+/// When `MEASURE` is true, also accumulates exact `(distance_m, duration_s)`
+/// matching `Tree::to_point` (plus `car_turn_seconds` for car profiles).
+fn verify_and_score_inner<const MEASURE: bool>(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<(f32, f64, f64)> {
     if des.len() < 2 || des[0] >> 1 != src.edge || *des.last()? >> 1 != dst.edge {
         return None;
     }
@@ -1032,6 +1038,9 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
     let p0 = portion(w0, s0);
     let mut acc = p0;
     let mut acc_f64 = f64::from(p0);
+    let mut dist = if MEASURE { portion(g.edge_len[(des[0] >> 1) as usize], s0) } else { 0.0 };
+    let mut secs = if MEASURE { portion(m.seconds(des[0]), s0) } else { 0.0 };
+    let is_car = MEASURE && m.is_car();
     let last_idx = des.len() - 1;
     for i in 0..last_idx {
         let prev = des[i];
@@ -1044,14 +1053,25 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
         if !t.is_finite() || !w.is_finite() {
             return None;
         }
+        if is_car {
+            secs += m.car_turn_seconds(prev, next);
+        }
         if i + 1 == last_idx {
             let sk = if next & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
             let pk = portion(w, sk);
             acc = acc + t + pk;
             acc_f64 += f64::from(t) + f64::from(pk);
+            if MEASURE {
+                dist += portion(g.edge_len[(next >> 1) as usize], sk);
+                secs += portion(m.seconds(next), sk);
+            }
         } else {
             acc = acc + t + w;
             acc_f64 += f64::from(t) + f64::from(w);
+            if MEASURE {
+                dist += g.edge_len[(next >> 1) as usize];
+                secs += m.seconds(next);
+            }
         }
     }
     if !acc.is_finite() || !acc_f64.is_finite() {
@@ -1061,7 +1081,17 @@ fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], 
     if (acc_f64 - f64::from(cch_cost)).abs() > tol {
         return None;
     }
-    Some(acc)
+    Some((acc, f64::from(dist), f64::from(secs)))
+}
+
+pub(crate) fn verify_score_and_measure(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<(f32, f64, f64)> {
+    verify_and_score_inner::<true>(g, m, src, dst, des, cch_cost)
+}
+
+/// Recomputes exact `f32` route cost matching `Search::route` and verifies every
+/// edge, junction continuity, turn cost, and agreement with the CCH cost `cch_cost`.
+fn verify_and_score(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<f32> {
+    verify_and_score_inner::<false>(g, m, src, dst, des, cch_cost).map(|(cost, _, _)| cost)
 }
 
 /// Evaluates `T^*_z[p, q]` for a single `(p, q)` pair at rank `z`.
@@ -1079,11 +1109,120 @@ fn closed_turn_entry(tt: &TurnTable, g: &Graph, m: &Metric, z: u32, node_z: u32,
     best
 }
 
-/// Runs the iterative heap-backed unpacker until `sc.stack` drains.
-fn run_unpack(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], sc: &mut UnpackScratch, out: &mut Vec<u32>) -> Result<(), ()> {
+/// Maximum `u32` edge IDs held in [`UnpackCache::arena`] (4 MiB).
+const MAX_CACHE_ARENA: usize = 1_048_576;
+/// Maximum cached shortcut keys in [`UnpackCache::index`].
+const MAX_CACHE_ENTRIES: usize = 32_768;
+/// Shortest unpacked slice worth caching (skips 1-edge direct leaves and tiny splits).
+const MIN_CACHE_SLICE: usize = 4;
+/// Longest unpacked slice cached (avoids superlinear `O(L * D)` arena blow-up).
+const MAX_CACHE_SLICE: usize = 4096;
+/// Hard cap on the explicit iterative unpacking work stack (handles > 80k-deep
+/// elimination trees on the heap without overflowing thread stacks).
+const MAX_UNPACK_STACK: usize = 262_144;
+
+/// Bounded per-query cache mapping `(u, v, a, b)` shortcuts to their unpacked
+/// directed edge slices in `arena`, amortizing repeated top-separator unpacking
+/// across `1 × N` and `M × N` matrix targets (#276).
+#[derive(Default)]
+pub(crate) struct UnpackCache {
+    index: std::collections::HashMap<(u32, u32, u16, u16), (u32, u32)>,
+    arena: Vec<u32>,
+    scratch: UnpackScratch,
+}
+
+impl UnpackCache {
+    pub(crate) fn clear(&mut self) {
+        self.index.clear();
+        self.arena.clear();
+        self.scratch.stack.clear();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn get(&self, key: (u32, u32, u16, u16)) -> Option<&[u32]> {
+        cache_get(&self.index, &self.arena, key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, key: (u32, u32, u16, u16), added: &[u32]) {
+        cache_insert(&mut self.index, &mut self.arena, key, added);
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.index.capacity() * std::mem::size_of::<((u32, u32, u16, u16), (u32, u32))>() + self.arena.capacity() * 4 + self.scratch.bytes()
+    }
+}
+
+struct CacheRef<'a> {
+    index: &'a mut std::collections::HashMap<(u32, u32, u16, u16), (u32, u32)>,
+    arena: &'a mut Vec<u32>,
+}
+
+#[inline]
+fn cache_get<'a>(index: &std::collections::HashMap<(u32, u32, u16, u16), (u32, u32)>, arena: &'a [u32], key: (u32, u32, u16, u16)) -> Option<&'a [u32]> {
+    let &(off, len) = index.get(&key)?;
+    let start = off as usize;
+    let end = start + len as usize;
+    Some(&arena[start..end])
+}
+
+#[inline]
+fn cache_insert(index: &mut std::collections::HashMap<(u32, u32, u16, u16), (u32, u32)>, arena: &mut Vec<u32>, key: (u32, u32, u16, u16), added: &[u32]) {
+    let len = added.len();
+    if !(MIN_CACHE_SLICE..=MAX_CACHE_SLICE).contains(&len) {
+        return;
+    }
+    if index.len() >= MAX_CACHE_ENTRIES || index.contains_key(&key) {
+        return;
+    }
+    let Some(new_len) = arena.len().checked_add(len) else {
+        return;
+    };
+    if new_len > MAX_CACHE_ARENA {
+        return;
+    }
+    let off = arena.len() as u32;
+    arena.extend_from_slice(added);
+    index.insert(key, (off, len as u32));
+}
+
+/// Runs the iterative heap-backed unpacker until `sc.stack` drains, enforcing
+/// strict witness cost upper bounds and safety caps without OS recursion.
+fn run_unpack(
+    tt: &TurnTable,
+    g: &Graph,
+    m: &Metric,
+    order: &[u32],
+    sc: &mut UnpackScratch,
+    mut cache: Option<CacheRef<'_>>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let max_edges = g.n_edges().saturating_mul(4).clamp(4096, 1_000_000);
+    let max_steps = max_edges.saturating_mul(8).min(8_000_000);
+    let mut steps = 0usize;
+
     while let Some(task) = sc.stack.pop() {
+        steps += 1;
+        if steps > max_steps || out.len() > max_edges || sc.stack.len() > MAX_UNPACK_STACK {
+            return Err(());
+        }
         match task {
-            UnpackTask::EmitEdge(de) => out.push(de),
+            UnpackTask::EmitEdge(de) => {
+                if out.len() >= max_edges {
+                    return Err(());
+                }
+                out.push(de);
+            }
+            UnpackTask::FinishCache { key, start_len } => {
+                if let Some(c) = cache.as_mut() {
+                    cache_insert(c.index, c.arena, key, &out[start_len..]);
+                }
+            }
             UnpackTask::Shortcut {
                 u,
                 v,
@@ -1091,7 +1230,18 @@ fn run_unpack(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], sc: &mut Unp
                 b,
                 expected_w,
                 upward,
-            } => step_unpack_shortcut(tt, g, m, order, u, v, a, b, expected_w, upward, sc, out)?,
+            } => {
+                if let Some(c) = cache.as_ref()
+                    && let Some(slice) = cache_get(c.index, c.arena, (u, v, a, b))
+                {
+                    if out.len().saturating_add(slice.len()) > max_edges {
+                        return Err(());
+                    }
+                    out.extend_from_slice(slice);
+                    continue;
+                }
+                step_unpack_shortcut(tt, g, m, order, u, v, a, b, expected_w, upward, cache.is_some(), max_edges, sc, out)?;
+            }
             UnpackTask::TurnLoop { z, p, q } => step_unpack_turn_loop(tt, g, m, order, z, p, q, sc)?,
         }
     }
@@ -1101,7 +1251,7 @@ fn run_unpack(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], sc: &mut Unp
 /// One non-recursive step unpacking shortcut `W_{u -> v}[a, b]` (with stored
 /// cost `expected_w`) into either a direct edge or lower-triangle subtasks.
 /// Enforces `best_cost <= bound_w` so missing witnesses never silently select
-/// a suboptimal path.
+/// a suboptimal path or poison `UnpackCache`.
 #[allow(clippy::too_many_arguments)]
 fn step_unpack_shortcut(
     tt: &TurnTable,
@@ -1114,13 +1264,19 @@ fn step_unpack_shortcut(
     b: u16,
     expected_w: f32,
     upward: bool,
+    with_cache: bool,
+    max_edges: usize,
     sc: &mut UnpackScratch,
     out: &mut Vec<u32>,
 ) -> Result<(), ()> {
+    if !expected_w.is_finite() || expected_w < 0.0 {
+        return Err(());
+    }
+    let start_len = out.len();
     let lo = if upward { u } else { v };
     let hi = if upward { v } else { u };
-    let target_thresh = f64::from(expected_w) + 2.0 * f64::from(expected_w.abs() * f32::EPSILON).max(1e-7);
     let bound_w = f64::from(expected_w) * (1.0 + 1e-5) + 1e-5;
+    let target_thresh = (f64::from(expected_w) + 2.0 * f64::from(expected_w.abs() * f32::EPSILON).max(1e-7)).min(bound_w);
 
     let u_node = order[u as usize];
     let v_node = order[v as usize];
@@ -1144,6 +1300,9 @@ fn step_unpack_shortcut(
                 best_cost = wf;
                 choice = Choice::Direct(first_de);
                 if best_cost <= target_thresh {
+                    if out.len() >= max_edges {
+                        return Err(());
+                    }
                     out.push(first_de);
                     return Ok(());
                 }
@@ -1235,11 +1394,18 @@ fn step_unpack_shortcut(
 
     match choice {
         Choice::Direct(de) => {
+            if out.len() >= max_edges {
+                return Err(());
+            }
             out.push(de);
             Ok(())
         }
         Choice::Split { z, p_z, q_z, w1, w2 } => {
-            // Push in reverse execution order: (u -> z), loop(z), (z -> v).
+            // Push in reverse execution order: (u -> z), loop(z), (z -> v),
+            // with `FinishCache` running only after all 3 children succeed.
+            if with_cache {
+                sc.stack.push(UnpackTask::FinishCache { key: (u, v, a, b), start_len });
+            }
             sc.stack.push(UnpackTask::Shortcut {
                 u: z,
                 v,
@@ -1274,6 +1440,9 @@ fn step_unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z
     let Some(LoopEntry { w: target_w, .. }) = tt.loops_at(z).iter().copied().find(|le| le.p == p && le.q == q) else {
         return Ok(());
     };
+    if !target_w.is_finite() || target_w < 0.0 {
+        return Err(());
+    }
     let node_z = order[z as usize];
     let arcs = g.out_arcs(node_z);
     let d = arcs.len();
@@ -1451,9 +1620,99 @@ fn step_unpack_turn_loop(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], z
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_shortcut_with_cache(
+    tt: &TurnTable,
+    g: &Graph,
+    m: &Metric,
+    order: &[u32],
+    u: u32,
+    v: u32,
+    a: u16,
+    b: u16,
+    expected_w: f32,
+    upward: bool,
+    cache: Option<&mut UnpackCache>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let initial = UnpackTask::Shortcut {
+        u,
+        v,
+        a,
+        b,
+        expected_w,
+        upward,
+    };
+    match cache {
+        Some(c) => {
+            c.scratch.stack.clear();
+            c.scratch.stack.push(initial);
+            run_unpack(
+                tt,
+                g,
+                m,
+                order,
+                &mut c.scratch,
+                Some(CacheRef {
+                    index: &mut c.index,
+                    arena: &mut c.arena,
+                }),
+                out,
+            )
+        }
+        None => {
+            let mut sc = UnpackScratch::default();
+            sc.stack.push(initial);
+            run_unpack(tt, g, m, order, &mut sc, None, out)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_turn_loop_with_cache(
+    tt: &TurnTable,
+    g: &Graph,
+    m: &Metric,
+    order: &[u32],
+    z: u32,
+    p: u16,
+    q: u16,
+    cache: Option<&mut UnpackCache>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let initial = UnpackTask::TurnLoop { z, p, q };
+    match cache {
+        Some(c) => {
+            c.scratch.stack.clear();
+            c.scratch.stack.push(initial);
+            run_unpack(
+                tt,
+                g,
+                m,
+                order,
+                &mut c.scratch,
+                Some(CacheRef {
+                    index: &mut c.index,
+                    arena: &mut c.arena,
+                }),
+                out,
+            )
+        }
+        None => {
+            let mut sc = UnpackScratch::default();
+            sc.stack.push(initial);
+            run_unpack(tt, g, m, order, &mut sc, None, out)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cost::{Metric, Params};
+    use crate::hierarchy::{Junctions, junction_hierarchy, turn_table};
+    use crate::test_support::{Network, at};
+    use std::sync::{Arc, OnceLock};
 
     #[test]
     fn rank_map_reuse_growth_clear_and_trim() {
@@ -1502,5 +1761,182 @@ mod tests {
         map.trim();
         assert_eq!(map.entries.len(), RANK_MAP_INITIAL_CAP);
         assert!(map.bytes() <= 64 * 1024);
+    }
+
+    #[test]
+    fn unpack_cache_enforces_bounds_and_slice_limits() {
+        let mut cache = UnpackCache::default();
+        // Slices shorter than MIN_CACHE_SLICE or longer than MAX_CACHE_SLICE are rejected.
+        cache.insert((0, 1, 0, 0), &[10]);
+        cache.insert((0, 2, 0, 0), &[10, 11, 12]);
+        assert!(cache.get((0, 1, 0, 0)).is_none());
+        assert!(cache.get((0, 2, 0, 0)).is_none());
+        let huge = vec![7u32; MAX_CACHE_SLICE + 1];
+        cache.insert((0, 3, 0, 0), &huge);
+        assert!(cache.get((0, 3, 0, 0)).is_none());
+        assert_eq!(cache.arena.len(), 0);
+
+        // Valid slice is cached and returned verbatim.
+        cache.insert((1, 2, 0, 1), &[1, 2, 3, 4]);
+        assert_eq!(cache.get((1, 2, 0, 1)), Some(&[1, 2, 3, 4][..]));
+
+        // Duplicate key does not duplicate arena storage.
+        let arena_before = cache.arena.len();
+        cache.insert((1, 2, 0, 1), &[9, 9, 9, 9]);
+        assert_eq!(cache.arena.len(), arena_before);
+        assert_eq!(cache.get((1, 2, 0, 1)), Some(&[1, 2, 3, 4][..]));
+
+        // Arena cap prevents OOM growth.
+        let chunk = vec![42u32; 512];
+        for k in 0..40_000u32 {
+            cache.insert((k, k + 1, 0, 0), &chunk);
+        }
+        assert!(cache.arena.len() <= MAX_CACHE_ARENA);
+        assert!(cache.index.len() <= MAX_CACHE_ENTRIES);
+
+        // Entry cap enforced independently of arena cap.
+        cache.clear();
+        let tiny = [1u32, 2, 3, 4];
+        for k in 0..(MAX_CACHE_ENTRIES as u32 + 100) {
+            cache.insert((k, k + 1, 0, 0), &tiny);
+        }
+        assert_eq!(cache.index.len(), MAX_CACHE_ENTRIES);
+        assert!(cache.arena.len() <= MAX_CACHE_ARENA);
+
+        cache.reset();
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn rejected_witness_does_not_poison_unpack_cache_and_tolerance_is_tight() {
+        // 8-node chain: 0 - 1 - 2 - 3 - 4 - 5 - 6 - 7, where nodes 1 and 6 have
+        // degree 2 (finite straight-through turns) and sit at the top of the order.
+        let nodes: Vec<[i32; 2]> = (0..8).map(|i| [i * 1000, 0]).collect();
+        let mut net = Network::new(&nodes);
+        for i in 0..7u32 {
+            net.edge(i, i + 1);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let order = vec![0, 7, 2, 3, 4, 5, 1, 6];
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let p = Params::builtin("direct", None).unwrap();
+        let prof = turn_table::Profile::of(&g, "direct", &p).unwrap();
+        let c = turn_table::customize_with(&g, &h, &down, &prof, true, &|| false).unwrap();
+        let tt = TurnTable::from_customized(h.clone(), down, Arc::new(OnceLock::new()), c);
+        let m = Metric::lazy(&g, p);
+
+        let r1 = h.rank[1];
+        let r6 = h.rank[6];
+        let arc_idx = h.up_first[r1 as usize] + h.up(r1).iter().position(|&y| y == r6).unwrap() as u32;
+        let entry = tt.arc_entries(r1, arc_idx, true).next().unwrap();
+
+        let mut cache = UnpackCache::default();
+        let mut out = Vec::new();
+        // Passing a too-small expected weight must fail and leave the cache clean.
+        assert!(
+            unpack_shortcut_with_cache(
+                &tt,
+                &g,
+                &m,
+                tt.order(),
+                r1,
+                r6,
+                entry.a,
+                entry.b,
+                entry.w * 0.5,
+                true,
+                Some(&mut cache),
+                &mut out
+            )
+            .is_err()
+        );
+        assert!(cache.get((r1, r6, entry.a, entry.b)).is_none(), "failed unpack must not poison cache");
+
+        // Now unpacking with the true stored weight succeeds and populates cache.
+        out.clear();
+        unpack_shortcut_with_cache(&tt, &g, &m, tt.order(), r1, r6, entry.a, entry.b, entry.w, true, Some(&mut cache), &mut out).unwrap();
+        assert_eq!(out, vec![2, 4, 6, 8, 10]);
+        assert_eq!(cache.get((r1, r6, entry.a, entry.b)), Some(&[2, 4, 6, 8, 10][..]));
+
+        // Verify tightened tolerance in `verify_score_and_measure`: 0.05% error is rejected.
+        let src = at(&g, 1, 0.25);
+        let dst = at(&g, 5, 0.75);
+        assert!(verify_score_and_measure(&g, &m, &src, &dst, &out, 0.0).is_none());
+        let mut astar = crate::search::Search::new(&g);
+        let found = astar.route(&g, &m, &src, &dst).unwrap();
+        assert!(verify_score_and_measure(&g, &m, &src, &dst, &out, found.weight).is_some());
+        assert!(
+            verify_score_and_measure(&g, &m, &src, &dst, &out, found.weight * 1.0005).is_none(),
+            "0.05% cost error must be rejected by tightened 1e-4 verification tolerance"
+        );
+    }
+
+    #[test]
+    fn iterative_unpack_handles_deep_5500_level_chain_on_small_thread_stack() {
+        // Comb elimination order on a 5,502-node chain (degree-2 endpoints 1 and
+        // 5,500 at top rank) produces a 5,498-level deep shortcut tree that would
+        // overflow a 2 MiB OS thread stack if recursive.
+        const N: usize = 5_502;
+        let nodes: Vec<[i32; 2]> = (0..N).map(|i| [i as i32 * 50, 0]).collect();
+        let mut net = Network::new(&nodes);
+        for i in 0..(N - 1) as u32 {
+            net.edge(i, i + 1);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let mut order: Vec<u32> = Vec::with_capacity(N);
+        order.push(0);
+        order.push((N - 1) as u32);
+        order.extend(2..(N - 2) as u32);
+        order.push(1);
+        order.push((N - 2) as u32);
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let p = Params::builtin("direct", None).unwrap();
+        let prof = turn_table::Profile::of(&g, "direct", &p).unwrap();
+        let c = turn_table::customize_with(&g, &h, &down, &prof, false, &|| false).unwrap();
+        let tt = Arc::new(TurnTable::from_customized(h.clone(), down, Arc::new(OnceLock::new()), c));
+        let g = Arc::new(g);
+
+        let r_start = h.rank[1];
+        let r_end = h.rank[N - 2];
+        let arc_idx = h.up_first[r_start as usize] + h.up(r_start).iter().position(|&y| y == r_end).unwrap() as u32;
+        let entry = tt.arc_entries(r_start, arc_idx, true).next().unwrap();
+
+        let tt_t = tt.clone();
+        let g_t = g.clone();
+        let handle = std::thread::Builder::new()
+            .name("deep-unpack-1mb".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let m = Metric::lazy(&g_t, Params::builtin("direct", None).unwrap());
+                let mut cache = UnpackCache::default();
+                let mut out = Vec::new();
+                unpack_shortcut_with_cache(
+                    &tt_t,
+                    &g_t,
+                    &m,
+                    tt_t.order(),
+                    r_start,
+                    r_end,
+                    entry.a,
+                    entry.b,
+                    entry.w,
+                    true,
+                    Some(&mut cache),
+                    &mut out,
+                )
+                .unwrap();
+                assert_eq!(out.len(), N - 3);
+                for (i, &de) in out.iter().enumerate() {
+                    assert_eq!(de, ((i + 1) as u32) * 2);
+                }
+                assert!(cache.arena.len() <= MAX_CACHE_ARENA);
+                assert!(cache.index.len() <= MAX_CACHE_ENTRIES);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

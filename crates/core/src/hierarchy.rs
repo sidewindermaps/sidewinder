@@ -44,11 +44,13 @@ pub mod customize;
 mod order;
 pub mod pool;
 pub mod reuse;
+pub mod rphast;
 pub mod turn_table;
 pub mod weights;
 pub use customize::{Estimate, Potentials};
 pub use order::{Lift, OrderParams, junction_order, order};
 pub use pool::Pool;
+pub use rphast::{NodeRphastQuery, NodeTargetSelection};
 pub use turn_table::TurnTable;
 
 /// The `.hier` file: `graph_id`, rank, the upward and downward arcs, the

@@ -22,10 +22,12 @@ use std::sync::{Arc, OnceLock};
 pub mod customize;
 pub mod io;
 pub mod query;
+pub mod rphast;
 
 pub use customize::{Customized, customize, customize_until, customize_with};
 pub use io::{Loaded, load, write};
 pub use query::{Outcome, Query, QueryResult};
+pub use rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, metric_eligible, trim_pair};
 
 /// The turn-table CCH sidecar magic (`<graph>.hier.<key_hash>.tt`).
 pub const MAGIC: &[u8; 8] = b"SWTTCH01";
