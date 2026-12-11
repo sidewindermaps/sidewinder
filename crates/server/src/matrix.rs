@@ -138,7 +138,13 @@ fn astar_thread_scale(available_threads: usize) -> f64 {
 /// metres under `max_time` seconds, given `available_threads` workers and
 /// potential `looseness`.
 fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f64, max_time: f64, available_threads: usize, looseness: f32) -> bool {
-    if unique_targets == 0 || max_time < 120.0 || !looseness.is_finite() || looseness > POTENTIAL_LOOSENESS_MAX {
+    if unique_targets == 0
+        || !max_time.is_finite()
+        || !max_straight.is_finite()
+        || !looseness.is_finite()
+        || max_time < 120.0
+        || looseness > POTENTIAL_LOOSENESS_MAX
+    {
         return false;
     }
     let reach_m = typical_speed(p) * max_time;
@@ -152,7 +158,7 @@ fn should_use_potential_astar(p: &Params, unique_targets: usize, max_straight: f
         return false;
     }
     if unique_targets == 1 {
-        return looseness <= 1.2 || tree_radius < 12_000.0;
+        return true;
     }
     if max_time < 240.0 && unique_targets > 12 {
         return false;
@@ -452,7 +458,7 @@ impl App {
         let max_helpers = if n_unique >= 2 {
             let min_parallel_budget = n_unique.min(4).saturating_mul(leg_cap).max(4 * WORK_CHUNK * 4);
             if control.max_settled >= MAX_SETTLED && control.work.remaining() >= min_parallel_budget {
-                (n_unique - 1).min(MAX_MATRIX_HELPERS)
+                (n_unique - 1).min(MAX_MATRIX_HELPERS).min(self.admission.workers().saturating_sub(1))
             } else {
                 0
             }
@@ -1424,18 +1430,38 @@ mod tests {
             choose_auto_engine(2_066_000, &car, 50, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
             MatrixEngine::PotentialAstar
         );
-        // Monotonicity invariant: if 1 worker selects PotentialAstar, more workers never downgrade it.
+        // Defensive non-finite guards for direct callers.
+        assert!(!should_use_potential_astar(&direct, 1, f64::NAN, 1800.0, 4, 1.0));
+        assert!(!should_use_potential_astar(&direct, 1, 5_000.0, f64::NAN, 4, 1.0));
+        assert!(!should_use_potential_astar(&direct, 1, 5_000.0, 1800.0, 4, f32::NAN));
+        assert!(!should_use_potential_astar(&direct, 1, f64::INFINITY, 1800.0, 4, 1.0));
+
+        // Monotonicity invariants:
+        // 1) Worker count: if `t` workers select PotentialAstar, `t + 1` never downgrades it.
+        // 2) Target count: if `n >= 1` targets fall back to Tree, `n + 1` never switches back to PotentialAstar.
         for prof in [&direct, &safer, &explore, &walk_direct, &walk_chill, &car] {
             for &r in &[1_000.0, 3_000.0, 5_000.0, 10_000.0, 25_000.0] {
-                for &n in &[1usize, 4, 8, 25, 50, 65, 128] {
-                    for &loose in &[1.0f32, 1.3, 1.7] {
-                        let mut saw_astar = false;
-                        for t in 1..=6 {
-                            let ok = should_use_potential_astar(prof, n, r, 1800.0, t, loose);
-                            if saw_astar {
-                                assert!(ok, "non-monotone should_use_potential_astar for {prof:?} n={n} r={r} loose={loose} t={t}");
+                for &max_t in &[180.0, 600.0, 1800.0, 3600.0] {
+                    for &loose in &[1.0f32, 1.25, 1.3, 1.7] {
+                        for &n in &[1usize, 2, 4, 8, 25, 50, 65, 128] {
+                            let mut saw_astar = false;
+                            for t in 1..=6 {
+                                let ok = should_use_potential_astar(prof, n, r, max_t, t, loose);
+                                if saw_astar {
+                                    assert!(ok, "non-monotone in threads for {prof:?} n={n} r={r} max_t={max_t} loose={loose} t={t}");
+                                }
+                                saw_astar = ok;
                             }
-                            saw_astar = ok;
+                        }
+                        for t in 1..=6 {
+                            let mut saw_tree = false;
+                            for n in 1..=256 {
+                                let ok = should_use_potential_astar(prof, n, r, max_t, t, loose);
+                                if saw_tree {
+                                    assert!(!ok, "non-monotone in targets for {prof:?} n={n} r={r} max_t={max_t} loose={loose} t={t}");
+                                }
+                                saw_tree = !ok;
+                            }
                         }
                     }
                 }

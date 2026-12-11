@@ -673,8 +673,28 @@ fn worker_aware_auto_dispatch_matches_tree_across_worker_counts_and_custom_profi
         for (idx, (req, want)) in requests.iter().zip(&expected).enumerate() {
             let body = read_matrix(req.clone());
             for (tag, app) in [("weights", &app_w), ("tt", &app_tt)] {
+                // Hold the request's own primary permit, matching production HTTP
+                // admission so `workers = 1, 2, 4, 6` genuinely exercise 1, 2, 3, 4 threads.
+                let primary = app.admission().search.clone().try_acquire_owned().expect("primary worker");
+                assert_eq!(app.admission().search.available_permits(), workers - 1);
                 let got = app.matrix_with_engine(&body, MatrixEngine::Auto).unwrap()["results"].clone();
                 assert_eq!(&got, want, "case {idx} ({tag}, workers={workers}) mismatch");
+                assert_eq!(
+                    app.admission().search.available_permits(),
+                    workers - 1,
+                    "case {idx} ({tag}, workers={workers}) leaked helper permits"
+                );
+                drop(primary);
+                assert_eq!(app.admission().search.available_permits(), workers);
+            }
+        }
+        // A direct call on a 1-worker app must never borrow its sole search permit as a helper.
+        if workers == 1 {
+            let body = read_matrix(requests[0].clone());
+            for eng in [MatrixEngine::Auto, MatrixEngine::PotentialAstar] {
+                let got = app_w.matrix_with_engine(&body, eng).unwrap()["results"].clone();
+                assert_eq!(got, expected[0]);
+                assert_eq!(app_w.admission().search.available_permits(), 1);
             }
         }
     }
@@ -758,5 +778,6 @@ async fn concurrent_matrices_and_routes_complete_cleanly_under_saturation_headro
     for t in route_tasks {
         t.await.unwrap();
     }
+    assert_eq!(app.admission().search.available_permits(), 6, "all search permits returned");
     let _ = std::fs::remove_dir_all(&dir);
 }

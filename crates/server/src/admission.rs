@@ -139,6 +139,10 @@ pub struct Admission {
     /// Isochrones at once: a third of the workers (`isochrone::slots`).
     pub isochrone: Arc<Semaphore>,
     workers: usize,
+    /// Serializes helper-borrowing bursts so concurrent `try_helper`/`try_helpers`
+    /// calls never transiently withdraw multiple reserve slices at once.
+    /// Primary `acquire_owned` requests never lock this mutex.
+    helper_gate: Mutex<()>,
     /// How long a request body may take to arrive, from the request's
     /// arrival (`UPLOAD_WAIT`; a test shortens it instead of waiting it out).
     pub(crate) upload_wait: Duration,
@@ -153,6 +157,7 @@ impl Admission {
             car: Arc::new(Semaphore::new(1)),
             isochrone: Arc::new(Semaphore::new(1)),
             workers: 1,
+            helper_gate: Mutex::new(()),
             upload_wait: UPLOAD_WAIT,
         };
         a.set_workers(workers);
@@ -244,17 +249,7 @@ impl Admission {
     /// another's helpers; and never takes a worker a request is waiting for: a
     /// worker given back goes to the first request waiting, not to the pool.
     pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
-        let reserve = self.helper_reserve();
-        if reserve == 0 {
-            return self.search.clone().try_acquire_owned().ok();
-        }
-        // Atomically verify at least `reserve + 1` permits are free before
-        // keeping one and returning the reserved permits immediately.
-        let need = u32::try_from(reserve + 1).ok()?;
-        let mut permit = self.search.clone().try_acquire_many_owned(need).ok()?;
-        let helper = permit.split(1).expect("acquired at least one permit");
-        drop(permit);
-        Some(helper)
+        self.try_helpers(1).pop()
     }
 
     /// Up to `max` idle search workers right now, without waiting, while
@@ -263,12 +258,40 @@ impl Admission {
     /// returned.
     pub fn try_helpers(&self, max: usize) -> Vec<OwnedSemaphorePermit> {
         let cap = max.min(self.workers);
-        let mut out = Vec::with_capacity(cap);
-        for _ in 0..cap {
-            let Some(p) = self.try_helper() else { break };
-            out.push(p);
+        if cap == 0 {
+            return Vec::new();
         }
-        out
+        let reserve = self.helper_reserve();
+        let _gate = self.helper_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let avail = self.search.available_permits();
+            let want = cap.min(avail.saturating_sub(reserve));
+            if want == 0 {
+                return Vec::new();
+            }
+            let Ok(need) = u32::try_from(want + reserve) else {
+                return Vec::new();
+            };
+            let Ok(mut permit) = self.search.clone().try_acquire_many_owned(need) else {
+                // A primary request acquired a permit between checking `avail`
+                // and acquiring `need`; retry with the updated permit count.
+                continue;
+            };
+            let mut out = Vec::with_capacity(want);
+            if reserve == 0 {
+                for _ in 1..want {
+                    out.push(permit.split(1).expect("acquired at least want permits"));
+                }
+                out.push(permit);
+            } else {
+                for _ in 0..want {
+                    out.push(permit.split(1).expect("acquired at least want permits"));
+                }
+                // Return the reserved permits in a single drop.
+                drop(permit);
+            }
+            return out;
+        }
     }
 }
 
