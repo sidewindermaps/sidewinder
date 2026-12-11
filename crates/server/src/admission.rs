@@ -272,10 +272,12 @@ impl Admission {
             let Ok(need) = u32::try_from(want + reserve) else {
                 return Vec::new();
             };
-            let Ok(mut permit) = self.search.clone().try_acquire_many_owned(need) else {
+            let mut permit = match self.search.clone().try_acquire_many_owned(need) {
+                Ok(permit) => permit,
                 // A primary request acquired a permit between checking `avail`
                 // and acquiring `need`; retry with the updated permit count.
-                continue;
+                Err(tokio::sync::TryAcquireError::NoPermits) => continue,
+                Err(tokio::sync::TryAcquireError::Closed) => return Vec::new(),
             };
             let mut out = Vec::with_capacity(want);
             if reserve == 0 {
