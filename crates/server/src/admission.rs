@@ -139,6 +139,10 @@ pub struct Admission {
     /// Isochrones at once: a third of the workers (`isochrone::slots`).
     pub isochrone: Arc<Semaphore>,
     workers: usize,
+    /// Serializes helper-borrowing bursts so concurrent `try_helper`/`try_helpers`
+    /// calls never transiently withdraw multiple reserve slices at once.
+    /// Primary `acquire_owned` requests never lock this mutex.
+    helper_gate: Mutex<()>,
     /// How long a request body may take to arrive, from the request's
     /// arrival (`UPLOAD_WAIT`; a test shortens it instead of waiting it out).
     pub(crate) upload_wait: Duration,
@@ -153,6 +157,7 @@ impl Admission {
             car: Arc::new(Semaphore::new(1)),
             isochrone: Arc::new(Semaphore::new(1)),
             workers: 1,
+            helper_gate: Mutex::new(()),
             upload_wait: UPLOAD_WAIT,
         };
         a.set_workers(workers);
@@ -229,24 +234,64 @@ impl Admission {
         self.named(name).semaphore.clone().try_acquire_owned().ok()
     }
 
-    /// A search worker idle now, lent to a running request for part of its
-    /// own work (`App::join`) until the permit is dropped; None when every
-    /// worker is busy. Never waits, so no request waits on another's
-    /// helpers; and never takes a worker a request is waiting for: a worker
-    /// given back goes to the first request waiting, not to the pool.
-    pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
-        self.search.clone().try_acquire_owned().ok()
+    /// Idle search workers kept free for incoming primary requests rather than
+    /// lent as helpers. Small pools (`< 4` workers) keep 0 so 2–3 worker pools
+    /// can still lend helpers; larger pools reserve a third of their workers
+    /// (at least 1) so helper bursts never drain the last search slot and queue
+    /// short routes while an idle server can still lend full helper concurrency.
+    pub fn helper_reserve(&self) -> usize {
+        if self.workers < 4 { 0 } else { (self.workers / 3).max(1) }
     }
 
-    /// Up to `max` idle search workers right now, without waiting. Never takes
-    /// a worker a request is waiting for; drops all permits when returned.
+    /// A search worker idle now, lent to a running request for part of its
+    /// own work (`App::join`) until the permit is dropped; None when every
+    /// non-reserved worker is busy. Never waits, so no request waits on
+    /// another's helpers; and never takes a worker a request is waiting for: a
+    /// worker given back goes to the first request waiting, not to the pool.
+    pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
+        self.try_helpers(1).pop()
+    }
+
+    /// Up to `max` idle search workers right now, without waiting, while
+    /// keeping `helper_reserve()` permits free for incoming primary requests.
+    /// Never takes a worker a request is waiting for; drops all permits when
+    /// returned.
     pub fn try_helpers(&self, max: usize) -> Vec<OwnedSemaphorePermit> {
-        let mut out = Vec::with_capacity(max);
-        for _ in 0..max {
-            let Some(p) = self.try_helper() else { break };
-            out.push(p);
+        let cap = max.min(self.workers);
+        if cap == 0 {
+            return Vec::new();
         }
-        out
+        let reserve = self.helper_reserve();
+        let _gate = self.helper_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let avail = self.search.available_permits();
+            let want = cap.min(avail.saturating_sub(reserve));
+            if want == 0 {
+                return Vec::new();
+            }
+            let Ok(need) = u32::try_from(want + reserve) else {
+                return Vec::new();
+            };
+            let Ok(mut permit) = self.search.clone().try_acquire_many_owned(need) else {
+                // A primary request acquired a permit between checking `avail`
+                // and acquiring `need`; retry with the updated permit count.
+                continue;
+            };
+            let mut out = Vec::with_capacity(want);
+            if reserve == 0 {
+                for _ in 1..want {
+                    out.push(permit.split(1).expect("acquired at least want permits"));
+                }
+                out.push(permit);
+            } else {
+                for _ in 0..want {
+                    out.push(permit.split(1).expect("acquired at least want permits"));
+                }
+                // Return the reserved permits in a single drop.
+                drop(permit);
+            }
+            return out;
+        }
     }
 }
 
