@@ -20,7 +20,7 @@ use axum::extract::State;
 use serde::Deserialize;
 use sidewinder_core::isochrone::{self, Shape};
 use sidewinder_core::plan;
-use sidewinder_core::search::{CapCheck, Sampled, Sampling};
+use sidewinder_core::search::{CapCheck, Earliest, Fastest, Sampled, Sampling, TimedHints, WORK_CHUNK};
 use sidewinder_core::search::{SearchControl, Snap, Tree};
 use std::ops::Range;
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -115,6 +115,41 @@ impl Timing {
     }
 }
 
+/// Whether `fwd`, `Fastest`, and `aux` can run concurrently on `control` with
+/// guaranteed identical results to sequential execution (none can run out of
+/// the shared work allowance either way).
+fn isochrone_trees_fit(control: &SearchControl, g: &Graph) -> bool {
+    let fastest_max = control.max_settled.min(g.n_edges() * 2);
+    // Include generous headroom for widening's `Earliest` scans too so running
+    // `aux` concurrently never starves `fwd` on tight synthetic budgets.
+    let need = WIDEN_UNTIL
+        .saturating_add(DIRECT_UNTIL)
+        .saturating_add(fastest_max.saturating_mul(5))
+        .saturating_add(4 * WORK_CHUNK);
+    control.max_settled >= WIDEN_UNTIL && control.work.remaining() >= need
+}
+
+/// Run the forward search and widening loop, reusing `Earliest`'s pages across
+/// iterations and returning the final `Earliest` table for `timed_streets`.
+fn search_and_widen(g: &Graph, m: &Metric, src: &Snap, longest: f32, fwd: &mut Tree) -> Result<(Vec<(usize, f64)>, Earliest), SearchStopped> {
+    fwd.forward_time_capped(g, m, src, longest, CAP, WIDEN_UNTIL);
+    let mut stages = Vec::new();
+    let mut last = f64::INFINITY;
+    let mut earliest: Option<Earliest> = None;
+    loop {
+        fwd.result()?;
+        let (share, bound) = fwd.unsettled_bound(g, m, src, longest, earliest.take())?;
+        earliest = Some(bound);
+        stages.push((fwd.settled, share));
+        if !(share > UNSETTLED && share <= FALLING * last && fwd.settled < WIDEN_UNTIL && fwd.widen(g, m, WIDEN, WIDEN_UNTIL)) {
+            break;
+        }
+        last = share;
+    }
+    fwd.result()?;
+    Ok((stages, earliest.expect("at least one stage")))
+}
+
 /// The isochrone's search and its points, as /v1/isochrone makes them:
 /// `fwd` searches `m` from `src` to `longest` seconds, and `aux` Direct's
 /// model for Calm's distance cap (`direct`, when `m` has the cap).
@@ -129,19 +164,52 @@ pub fn timed(
     fwd: &mut Tree,
     aux: &mut Tree,
 ) -> Result<Timing, SearchStopped> {
-    fwd.forward_time_capped(g, m, src, longest, CAP, WIDEN_UNTIL);
-    let mut stages = Vec::new();
-    let mut last = f64::INFINITY;
-    loop {
-        fwd.result()?;
-        let share = fwd.unsettled_share(g, m, src, longest)?;
-        stages.push((fwd.settled, share));
-        if !(share > UNSETTLED && share <= FALLING * last && fwd.settled < WIDEN_UNTIL && fwd.widen(g, m, WIDEN, WIDEN_UNTIL)) {
-            break;
-        }
-        last = share;
-    }
-    fwd.result()?;
+    timed_with(None, g, m, direct, src, longest, shape, fwd, aux)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn timed_with(
+    app: Option<&App>,
+    g: &Graph,
+    m: &Metric,
+    direct: Option<&Metric>,
+    src: &Snap,
+    longest: f32,
+    shape: &Shape,
+    fwd: &mut Tree,
+    aux: &mut Tree,
+) -> Result<Timing, SearchStopped> {
+    aux.control = fwd.control.clone();
+    let (stages, earliest, fastest, direct_searched) = if let Some(app) = app
+        && let Some(d_metric) = direct
+        && m.p.detour_cap > 0.0
+        && isochrone_trees_fit(&fwd.control, g)
+        && let Some(worker) = app.admission.try_helper()
+    {
+        let helper_control = fwd.control.clone();
+        let (main_res, helper_fastest) = std::thread::scope(|s| {
+            let helper = s.spawn(|| {
+                let _worker = worker;
+                let fastest = Fastest::new(g, m, src, longest, &helper_control);
+                if fastest.stopped.is_none() {
+                    aux.forward_time_capped(g, d_metric, src, longest, CAP, DIRECT_UNTIL);
+                }
+                fastest
+            });
+            let main_res = search_and_widen(g, m, src, longest, fwd);
+            let fastest = match helper.join() {
+                Ok(f) => f,
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+            (main_res, fastest)
+        });
+        let (stages, earliest) = main_res?;
+        let direct_searched = helper_fastest.stopped.is_none();
+        (stages, earliest, Some(helper_fastest), direct_searched)
+    } else {
+        let (stages, earliest) = search_and_widen(g, m, src, longest, fwd)?;
+        (stages, earliest, None, false)
+    };
     let mut points = vec![(src.point, 0.0)];
     let mut runs: Vec<Range<usize>> = Vec::new();
     runs.push(0..1);
@@ -152,25 +220,22 @@ pub fn timed(
         top_speed: top_speed(&m.p),
         margin: shape.buffer,
     };
-    aux.control = fwd.control.clone();
     let cap = direct.map(|direct| CapCheck {
         direct,
         tree: aux,
         factor: CAP,
         budget: DIRECT_UNTIL,
     });
-    let sampled = fwd.timed_streets(
-        g,
-        m,
-        src,
-        how,
-        cap,
-        |_, timed| {
-            runs.push(points.len()..points.len() + timed.len());
-            points.extend(timed.iter().map(|t| (t.point, t.time)));
-        },
-        |late| beside.extend_from_slice(late),
-    )?;
+    let hints = TimedHints {
+        earliest: Some(earliest),
+        fastest,
+        direct_searched,
+    };
+    let sampled = {
+        let helpers = app.map(|a| a.admission.try_helpers(3)).unwrap_or_default();
+        let threads = 1 + helpers.len();
+        fwd.timed_streets_into_parallel(g, m, src, how, cap, hints, threads, &mut points, &mut runs, &mut beside)?
+    };
     fwd.control.request_result()?;
     Ok(Timing {
         points,
@@ -224,13 +289,17 @@ impl App {
             .pop()
             .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
-        let timing = timed(g, &m, direct.as_ref(), &src, longest, &shape, &mut fwd, &mut aux);
+        let timing = timed_with(Some(self), g, &m, direct.as_ref(), &src, longest, &shape, &mut fwd, &mut aux);
         map.return_trees(fwd, aux);
         let timing = timing.map_err(stopped)?;
         let bands: Vec<f32> = body.bands.iter().map(|&b| b as f32).collect();
-        let areas = isochrone::areas_until(&timing.points, &timing.runs, &timing.beside, &bands, &shape, &|| {
-            control.cancelled.load(AtomicOrdering::Relaxed)
-        });
+        let areas = {
+            let helpers = self.admission.try_helpers(3);
+            let threads = 1 + helpers.len();
+            isochrone::areas_until_parallel(&timing.points, &timing.runs, &timing.beside, &bands, &shape, threads, &|| {
+                control.cancelled.load(AtomicOrdering::Relaxed)
+            })
+        };
         if control.cancelled.load(AtomicOrdering::Relaxed) {
             return Err(stopped(SearchStopped::Cancelled));
         }
@@ -351,5 +420,59 @@ mod tests {
             let shared = super::slots(workers).available_permits();
             assert_eq!(super::shared_pool_slots(workers).available_permits(), (shared / 2).max(1));
         }
+    }
+
+    /// Running with idle helpers, with all workers saturated (0 helpers), and
+    /// under concurrent contention all return bit-identical polygons and work
+    /// counts, and release every search permit cleanly.
+    #[test]
+    fn parallel_helpers_and_saturated_workers_match_bit_for_bit() {
+        let app = app();
+        let bodies: Vec<IsochroneBody> = [
+            json!({"from": [-90.2600, 38.6060], "mode": "bike", "profile": "safer", "bands": [120, 300, 600]}),
+            json!({"from": [-90.2600, 38.6060], "mode": "bike", "profile": "direct", "bands": [120, 300, 600]}),
+            json!({"from": [-90.2600, 38.6060], "mode": "walk", "profile": "chill", "bands": [120, 300, 600]}),
+        ]
+        .into_iter()
+        .map(|j| street::read(j).unwrap())
+        .collect();
+
+        let strip_ms = |mut v: Value| {
+            if let Some(meta) = v.get_mut("meta").and_then(Value::as_object_mut) {
+                meta.remove("ms");
+            }
+            v
+        };
+
+        let mut expected = Vec::new();
+        for body in &bodies {
+            let parallel = strip_ms(app.isochrone(body).unwrap());
+            assert_eq!(app.admission.search.available_permits(), 3);
+            let _busy = app.admission.search.clone().try_acquire_many_owned(3).unwrap();
+            let saturated = strip_ms(app.isochrone(body).unwrap());
+            drop(_busy);
+            assert_eq!(app.admission.search.available_permits(), 3);
+            assert_eq!(parallel, saturated, "parallel helper output diverged from saturated single-worker output");
+            expected.push(parallel);
+        }
+
+        // Concurrent requests saturating every worker must finish without deadlock and match.
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..6)
+                .map(|i| {
+                    let app = app.clone();
+                    let body = &bodies[i % bodies.len()];
+                    let want = &expected[i % expected.len()];
+                    s.spawn(move || {
+                        let got = strip_ms(app.isochrone(body).unwrap());
+                        assert_eq!(&got, want);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(app.admission.search.available_permits(), 3);
     }
 }

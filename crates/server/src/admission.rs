@@ -237,6 +237,17 @@ impl Admission {
     pub fn try_helper(&self) -> Option<OwnedSemaphorePermit> {
         self.search.clone().try_acquire_owned().ok()
     }
+
+    /// Up to `max` idle search workers right now, without waiting. Never takes
+    /// a worker a request is waiting for; drops all permits when returned.
+    pub fn try_helpers(&self, max: usize) -> Vec<OwnedSemaphorePermit> {
+        let mut out = Vec::with_capacity(max);
+        for _ in 0..max {
+            let Some(p) = self.try_helper() else { break };
+            out.push(p);
+        }
+        out
+    }
 }
 
 impl App {

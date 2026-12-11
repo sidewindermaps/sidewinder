@@ -28,7 +28,7 @@ pub mod bidirectional;
 mod heap;
 mod isochrone;
 pub mod potential;
-pub use isochrone::{CapCheck, Fastest, Sampled, Sampling, Timed};
+pub use isochrone::{CapCheck, Earliest, Fastest, Sampled, Sampling, Timed, TimedHints};
 #[cfg(feature = "lazy-profile")]
 pub mod lazy_profile;
 pub mod sides;
@@ -1265,15 +1265,123 @@ struct SeedData {
     seeds: Vec<Seed>,
 }
 
+type MetaPage = [(f32, f32); PAGE];
+
+/// Split per-direction tree state: hot `cost` (16 KiB/page, stamped per search)
+/// separate from warm `(metres, seconds)` pages (32 KiB/page, never refilled on
+/// search reset because only slots with finite current-search `cost` are read).
+struct TreeState {
+    cost: Pages<f32>,
+    meta: Vec<Option<Box<MetaPage>>>,
+    meta_held: usize,
+}
+
+impl TreeState {
+    fn new(n: usize) -> Self {
+        let n_pages = n.div_ceil(PAGE);
+        TreeState {
+            cost: Pages::new(n, INF),
+            meta: (0..n_pages).map(|_| None).collect(),
+            meta_held: 0,
+        }
+    }
+
+    fn ensure(&mut self, n: usize) {
+        self.cost.ensure(n);
+        let n_pages = n.div_ceil(PAGE);
+        if n_pages > self.meta.len() {
+            self.meta.resize_with(n_pages, || None);
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.bytes() > MAX_BYTES_KEPT {
+            self.release();
+        }
+        self.cost.reset();
+    }
+
+    fn release(&mut self) {
+        self.cost.release();
+        self.meta.iter_mut().for_each(|s| *s = None);
+        self.meta_held = 0;
+    }
+
+    fn bytes(&self) -> usize {
+        self.cost.bytes() + self.meta_held * PAGE * std::mem::size_of::<(f32, f32)>()
+    }
+
+    #[inline(always)]
+    fn cost(&self, de: u32) -> f32 {
+        self.cost.get(de)
+    }
+
+    /// `(metres, seconds)` for a direction known to have finite `cost` in this search.
+    #[inline(always)]
+    fn meta_of(&self, de: u32) -> (f32, f32) {
+        let p = (de >> PAGE_BITS) as usize;
+        self.meta[p].as_deref().unwrap()[de as usize & (PAGE - 1)]
+    }
+
+    #[inline(always)]
+    fn get(&self, de: u32) -> (f32, f32, f32) {
+        let c = self.cost.get(de);
+        if c < INF {
+            let (l, t) = self.meta_of(de);
+            (c, l, t)
+        } else {
+            (INF, 0.0, 0.0)
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, de: u32, (c, l, t): (f32, f32, f32)) {
+        self.cost.set(de, c);
+        let p = (de >> PAGE_BITS) as usize;
+        let off = de as usize & (PAGE - 1);
+        if let Some(page) = &mut self.meta[p] {
+            page[off] = (l, t);
+        } else {
+            self.meta_page(p)[off] = (l, t);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn meta_page(&mut self, p: usize) -> &mut MetaPage {
+        self.meta_held += 1;
+        let page: Box<MetaPage> = vec![(0.0, 0.0); PAGE].into_boxed_slice().try_into().expect("a page's length");
+        self.meta[p].insert(page)
+    }
+
+    fn reached(&self) -> impl Iterator<Item = (u32, (f32, f32, f32))> + '_ {
+        let cur = self.cost.cur;
+        self.cost.slots.iter().enumerate().filter(move |(_, s)| s.stamp == cur).flat_map(move |(p, s)| {
+            let cpage = s.data.as_deref().unwrap();
+            let mpage = self.meta[p].as_deref();
+            cpage.iter().enumerate().filter_map(move |(i, &c)| {
+                if c < INF {
+                    let (l, t) = mpage.unwrap()[i];
+                    Some((((p << PAGE_BITS) | i) as u32, (c, l, t)))
+                } else {
+                    None
+                }
+            })
+        })
+    }
+}
+
 /// Shared implementation; LABELS removes label work from ordinary trees.
 pub struct TreeSearch<const LABELS: bool> {
     seeds: Option<Box<SeedData>>,
-    /// (cost, metres, seconds) per direction.
-    state: Pages<(f32, f32, f32)>,
+    /// (cost, metres, seconds) per direction, split into hot cost + warm meta pages.
+    state: TreeState,
     turns: Vec<f32>,
     rings: sides::Rings,
     /// Each street's weight and seconds, worked out once a search.
     pairs: weights::Pairs,
+    /// Reusable queue for searches on this tree.
+    heap: Oct<u32>,
     pub settled: usize,
     pub control: SearchControl,
     stopped: Option<SearchStopped>,
@@ -1380,10 +1488,11 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     pub fn new(g: &Graph) -> Self {
         Self {
             seeds: None,
-            state: Pages::new(g.n_edges() * 2 + g.via_states.len(), (INF, 0.0, 0.0)),
+            state: TreeState::new(g.n_edges() * 2 + g.via_states.len()),
             turns: Vec::new(),
             rings: sides::Rings::default(),
             pairs: weights::Pairs::default(),
+            heap: Oct::new(),
             settled: 0,
             control: SearchControl::default(),
             stopped: None,
@@ -1433,13 +1542,17 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         }) + self.rings.bytes()
             + self.state.bytes()
             + self.pairs.bytes()
+            + self.heap.bytes()
             + self.turns.capacity() * std::mem::size_of::<f32>()
     }
 
     /// Discard oversized state after consuming the tree, before pooling it.
     /// Small city trees keep their pages for the next request.
     pub fn trim(&mut self) {
-        self.paused = None;
+        if let Some(paused) = self.paused.take() {
+            self.heap = paused.heap;
+            self.heap.clear();
+        }
         if self.bytes() > MAX_BYTES_KEPT {
             self.state.release();
             if LABELS {
@@ -1447,6 +1560,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             }
             self.rings = sides::Rings::default();
             self.pairs.release();
+            self.heap.clear();
+            self.heap.shrink_to_fit();
             self.turns.clear();
             self.turns.shrink_to_fit();
         }
@@ -1459,12 +1574,12 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
 
     /// Every search state the last search gave a cost, with (cost, metres, seconds).
     pub fn reached(&self) -> impl Iterator<Item = (u32, (f32, f32, f32))> + '_ {
-        self.state.written().filter(|(_, v)| v.0 < INF)
+        self.state.reached()
     }
 
     #[inline]
     fn get(&self, de: u32) -> f32 {
-        self.state.get(de).0
+        self.state.cost(de)
     }
 
     #[inline]
@@ -1741,7 +1856,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             return;
         }
         self.pairs.begin();
-        let mut heap = Oct::new();
+        let mut heap = std::mem::take(&mut self.heap);
+        heap.clear();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let src = &seed.snap;
             let el = g.edge_len[src.edge as usize];
@@ -1802,6 +1918,11 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let mut bounded_at = None;
         let control = self.control.clone();
         let mut work = control.batch();
+        let mut reader = m.fast_reader();
+        let paged = reader.is_paged();
+        let no_u_turn = !m.is_car() && !m.p.u_turn.is_finite();
+        let nonnegative_turns = m.nonnegative_turns();
+        let max_turn = m.max_finite_turn();
         loop {
             // Before each settle: pause once every near reach point is final.
             // Nothing below changes for it, so the search goes on (`resume`)
@@ -1826,20 +1947,26 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             let Some((key, de)) = heap.pop() else { break };
             if self.control.cancelled.load(AtomicOrdering::Relaxed) {
                 self.stopped = Some(SearchStopped::Cancelled);
+                heap.clear();
+                self.heap = heap;
                 return;
             }
             if key > limit {
                 bounded_at = Some(key);
                 break;
             }
-            if key > self.get(de) {
+            let d = self.state.cost(de);
+            if key > d {
                 continue;
             }
+            let (l, t) = self.state.meta_of(de);
             self.stopped = work.settle(self.settled);
             if self.stopped.is_some() {
                 if LABELS {
                     self.frontier = key;
                 }
+                heap.clear();
+                self.heap = heap;
                 return;
             }
             self.settled += 1;
@@ -1859,7 +1986,6 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     break;
                 }
             }
-            let (d, l, t) = self.state.get(de);
             if let ForwardBound::Time(seconds) = bound
                 && cap.at == INF
                 && cap.factor < INF
@@ -1878,62 +2004,179 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             {
                 continue;
             }
-            let (physical, side) = if SIDES {
-                sides::decode(g, de)
-            } else {
-                (g.physical::<VIA>(de), sides::UNSIDED)
-            };
-            let v = g.head(physical);
-            let arcs = g.out_arcs(v);
-            let ring = if SIDES && arcs.iter().any(|&a| sides::sided(g, a)) {
-                Some(self.rings.at(g, m, v))
-            } else {
-                None
-            };
-            let i = if SIDES { arcs.iter().position(|&a| a == physical ^ 1).unwrap() } else { 0 };
-            if !SIDES || ring.is_none() {
-                m.turns_from(physical, &mut self.turns);
-            }
-            for (j, &arc) in arcs.iter().enumerate() {
-                for &os in if SIDES { sides::choices(g, arc) } else { &[sides::UNSIDED] } {
-                    let turn = if SIDES {
-                        ring.map_or_else(|| self.turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j))
-                    } else {
-                        self.turns[j]
-                    };
-                    let (w, secs) = self.pairs.get(m, arc);
-                    let w = w * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
-                    if !w.is_finite() {
+            if SIDES {
+                let (physical, side) = sides::decode(g, de);
+                let v = g.head(physical);
+                let arcs = g.out_arcs(v);
+                let ring = if arcs.iter().any(|&a| sides::sided(g, a)) {
+                    Some(self.rings.at(g, m, v))
+                } else {
+                    None
+                };
+                let i = if ring.is_some() {
+                    arcs.iter().position(|&a| a == physical ^ 1).unwrap()
+                } else {
+                    0
+                };
+                if ring.is_none() {
+                    m.turns_from(physical, &mut self.turns);
+                }
+                for (j, &arc) in arcs.iter().enumerate() {
+                    let (base_w, secs) = if paged { reader.weight_and_seconds(arc) } else { self.pairs.get(m, arc) };
+                    if !base_w.is_finite() {
                         continue;
                     }
-                    let before = d + turn;
-                    let nd = before + w;
-                    if let ForwardBound::Time(seconds) = bound
-                        && t <= seconds
-                        && nd.is_finite()
-                    {
-                        // Every in-time route has an in-time prefix. Cover all
-                        // of the next street that fits, including its turn cost.
-                        // Its far end needn't fit: to_point takes back the rest.
-                        limit = limit.max(before + w * time_share(secs, seconds - t));
+                    let el = g.edge_len[(arc >> 1) as usize];
+                    for &os in sides::choices(g, arc) {
+                        let turn = ring.map_or_else(|| self.turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j));
+                        if !turn.is_finite() {
+                            continue;
+                        }
+                        let w = base_w * sides::factor(m, arc, os);
+                        if !w.is_finite() {
+                            continue;
+                        }
+                        let before = d + turn;
+                        let nd = before + w;
+                        if let ForwardBound::Time(seconds) = bound
+                            && t <= seconds
+                            && nd.is_finite()
+                        {
+                            limit = limit.max(before + w * time_share(secs, seconds - t));
+                        }
+                        let next = sides::id(g, arc, os);
+                        if nd < self.state.cost(next) {
+                            let within = match bound {
+                                ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                                ForwardBound::Time(_) => true,
+                            };
+                            if within {
+                                Self::copy_label(&mut self.seeds, de, next);
+                                self.state.set(next, (nd, l + el, t + secs));
+                                heap.push(nd, next);
+                            }
+                        }
                     }
-                    let within = match bound {
-                        ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
-                        // Keep these queued: a later in-time prefix may raise
-                        // the bound. Cheaper slow paths must still win on cost.
-                        ForwardBound::Time(_) => true,
+                }
+            } else {
+                let physical = g.physical::<VIA>(de);
+                let v = g.head(physical);
+                let arcs = g.out_arcs(v);
+                let via_turns = if VIA { g.via_turns_at(de, v) } else { &[] };
+                let time_bound = match bound {
+                    ForwardBound::Time(seconds) if t <= seconds => Some(seconds),
+                    _ => None,
+                };
+                let mut seen = [(0.0f32, 0.0f32, f32::NAN); 16];
+                m.turns_from_allowed(physical, &mut self.turns, |i, arc| {
+                    if no_u_turn && arc == physical ^ 1 {
+                        return false;
+                    }
+                    let (w, secs) = if paged { reader.weight_and_seconds(arc) } else { self.pairs.get(m, arc) };
+                    if !w.is_finite() {
+                        return false;
+                    }
+                    let label = if nonnegative_turns && via_turns.is_empty() {
+                        let label = self.state.cost(arc);
+                        if d + w >= label {
+                            let can_raise_limit = match time_bound {
+                                Some(seconds) => d + max_turn + w * time_share(secs, seconds - t) > limit,
+                                None => false,
+                            };
+                            if !can_raise_limit {
+                                return false;
+                            }
+                        }
+                        label
+                    } else {
+                        f32::NAN
                     };
-                    let next = if SIDES { sides::id(g, arc, os) } else { g.next_state::<VIA>(de, arc) };
-                    if next != NONE && nd < self.state.get(next).0 && within {
-                        Self::copy_label(&mut self.seeds, de, next);
-                        self.state.set(next, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
-                        heap.push(nd, next);
+                    if let Some(s) = seen.get_mut(i) {
+                        *s = (w, secs, label);
+                    }
+                    true
+                });
+                if via_turns.is_empty() {
+                    for (j, (&arc, &turn)) in arcs.iter().zip(&self.turns).enumerate() {
+                        if !turn.is_finite() {
+                            continue;
+                        }
+                        let (w, secs, label) = if let Some(&s) = seen.get(j) {
+                            s
+                        } else {
+                            let (w, secs) = if paged { reader.weight_and_seconds(arc) } else { self.pairs.get(m, arc) };
+                            (w, secs, f32::NAN)
+                        };
+                        if !w.is_finite() {
+                            continue;
+                        }
+                        let before = d + turn;
+                        let nd = before + w;
+                        if let ForwardBound::Time(seconds) = bound
+                            && t <= seconds
+                            && nd.is_finite()
+                        {
+                            limit = limit.max(before + w * time_share(secs, seconds - t));
+                        }
+                        let label = if label.is_nan() { self.state.cost(arc) } else { label };
+                        if nd < label {
+                            let within = match bound {
+                                ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                                ForwardBound::Time(_) => true,
+                            };
+                            if within {
+                                Self::copy_label(&mut self.seeds, de, arc);
+                                self.state.set(arc, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
+                                heap.push(nd, arc);
+                            }
+                        }
+                    }
+                } else {
+                    for (j, (&arc, &turn)) in arcs.iter().zip(&self.turns).enumerate() {
+                        if !turn.is_finite() {
+                            continue;
+                        }
+                        let next = via_turns.binary_search_by_key(&arc, |r| r[1]).map_or(arc, |idx| via_turns[idx][2]);
+                        if next == NONE {
+                            continue;
+                        }
+                        let (w, secs) = if let Some(&(w, secs, _)) = seen.get(j) {
+                            (w, secs)
+                        } else if paged {
+                            reader.weight_and_seconds(arc)
+                        } else {
+                            self.pairs.get(m, arc)
+                        };
+                        if !w.is_finite() {
+                            continue;
+                        }
+                        let before = d + turn;
+                        let nd = before + w;
+                        if let ForwardBound::Time(seconds) = bound
+                            && t <= seconds
+                            && nd.is_finite()
+                        {
+                            limit = limit.max(before + w * time_share(secs, seconds - t));
+                        }
+                        if nd < self.state.cost(next) {
+                            let within = match bound {
+                                ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                                ForwardBound::Time(_) => true,
+                            };
+                            if within {
+                                Self::copy_label(&mut self.seeds, de, next);
+                                self.state.set(next, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
+                                heap.push(nd, next);
+                            }
+                        }
                     }
                 }
             }
         }
         drop(work);
         self.frontier = bounded_at.unwrap_or_else(|| heap.peek_key().unwrap_or(INF));
+        heap.clear();
+        self.heap = heap;
     }
 
     /// Backward into `dst`: the cost from the start of each direction,
@@ -1987,7 +2230,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             return;
         }
         self.pairs.begin();
-        let mut heap = Oct::new();
+        let mut heap = std::mem::take(&mut self.heap);
+        heap.clear();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let dst = &seed.snap;
             let el = g.edge_len[dst.edge as usize];
@@ -2023,23 +2267,32 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 }
             }
         }
+        let control = self.control.clone();
+        let mut work = control.batch();
+        let mut reader = m.fast_reader();
+        let paged = reader.is_paged();
         while let Some((key, de)) = heap.pop() {
             if self.control.cancelled.load(AtomicOrdering::Relaxed) {
                 self.stopped = Some(SearchStopped::Cancelled);
+                heap.clear();
+                self.heap = heap;
                 return;
             }
             if key > limit || key > cap.at || self.settled >= cap.budget {
                 break;
             }
-            if key > self.get(de) {
+            let d = self.state.cost(de);
+            if key > d {
                 continue;
             }
-            self.stopped = self.control.settle(self.settled);
+            let (l, t) = self.state.meta_of(de);
+            self.stopped = work.settle(self.settled);
             if self.stopped.is_some() {
+                heap.clear();
+                self.heap = heap;
                 return;
             }
             self.settled += 1;
-            let (d, l, t) = self.state.get(de);
             if let ForwardBound::Time(seconds) = bound
                 && cap.at == INF
                 && cap.factor < INF
@@ -2070,15 +2323,26 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             } else {
                 None
             };
-            let j = if SIDES { arcs.iter().position(|&a| a == physical).unwrap() } else { 0 };
+            let j = if SIDES && ring.is_some() {
+                arcs.iter().position(|&a| a == physical).unwrap()
+            } else {
+                0
+            };
             // Every direction that arrives where this one starts.
             for state in g.predecessors::<VIA>(if SIDES { physical } else { de }) {
                 let arc = g.physical::<VIA>(state);
-                let i = if SIDES { arcs.iter().position(|&a| a == arc ^ 1).unwrap() } else { 0 };
+                let i = if SIDES && ring.is_some() {
+                    arcs.iter().position(|&a| a == arc ^ 1).unwrap()
+                } else {
+                    0
+                };
+                let (base_w, secs) = if paged { reader.weight_and_seconds(arc) } else { self.pairs.get(m, arc) };
+                if !base_w.is_finite() {
+                    continue;
+                }
                 for &os in if SIDES { sides::choices(g, arc) } else { &[sides::UNSIDED] } {
                     let state = if SIDES { sides::id(g, arc, os) } else { state };
-                    let (w, secs) = self.pairs.get(m, arc);
-                    let w = w * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
+                    let w = base_w * if SIDES { sides::factor(m, arc, os) } else { 1.0 };
                     if !w.is_finite() {
                         continue;
                     }
@@ -2100,7 +2364,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             true
                         }
                     };
-                    if nd < self.state.get(state).0 && within {
+                    if nd < self.state.cost(state) && within {
                         Self::copy_label(&mut self.seeds, de, state);
                         self.state.set(state, (nd, l + g.edge_len[(arc >> 1) as usize], t + secs));
                         heap.push(nd, state);
@@ -2108,6 +2372,9 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 }
             }
         }
+        drop(work);
+        heap.clear();
+        self.heap = heap;
     }
 
     /// From the forward tree: (cost, metres, seconds) to reach a point on an
@@ -2140,23 +2407,30 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             }
             // Through the point to de's end (from a start on this edge, or
             // ridden in from elsewhere): take back the part after the point.
+            let mut secs = f32::NAN;
             for state in g.states::<VIA>(de) {
-                let reached = self.get(state);
+                let (reached, len_s, time_s) = self.state.get(state);
                 let c = reached - portion(w, 1.0 - share);
                 if c.is_finite() && c >= 0.0 && best.is_none_or(|b| c < b.0) {
-                    let len = (self.len(state) - portion(el, 1.0 - share)).max(0.0);
-                    best = Some((c, len, (self.time(state) - portion(m.seconds(de), 1.0 - share)).max(0.0)));
+                    if secs.is_nan() {
+                        secs = m.seconds(de);
+                    }
+                    let len = (len_s - portion(el, 1.0 - share)).max(0.0);
+                    best = Some((c, len, (time_s - portion(secs, 1.0 - share)).max(0.0)));
                 }
             }
             for state in g.out_arcs(node).iter().flat_map(|&out| g.states::<VIA>(out ^ 1)) {
                 let arr = g.physical::<VIA>(state);
-                let d = self.get(state);
+                let (d, len_s, time_s) = self.state.get(state);
                 if !d.is_finite() || g.next_state::<VIA>(state, de) == NONE {
                     continue;
                 }
                 let c = d + m.turn(arr, de) + portion(w, share);
                 if c.is_finite() && best.is_none_or(|b| c < b.0) {
-                    best = Some((c, self.len(state) + portion(el, share), self.time(state) + portion(m.seconds(de), share)));
+                    if secs.is_nan() {
+                        secs = m.seconds(de);
+                    }
+                    best = Some((c, len_s + portion(el, share), time_s + portion(secs, share)));
                 }
             }
         }

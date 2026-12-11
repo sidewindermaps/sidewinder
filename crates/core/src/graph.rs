@@ -290,6 +290,9 @@ pub struct Graph {
     pub riding_speeds: &'static [RidingSpeed],
     /// Whole ordinary stretches split only to connect a private service road.
     pub street_context: &'static [[u32; 3]],
+    /// A bit per stretch present in `street_context`, built lazily on first lookup
+    /// so non-split stretches skip the binary search in O(1).
+    pub street_context_bits: OnceLock<Vec<u32>>,
     pub context_geom: &'static [[i32; 2]],
     pub str_offsets: &'static [u32],
     pub str_bytes: &'static [u8],
@@ -377,6 +380,7 @@ impl Clone for Graph {
             facility_facts: self.facility_facts,
             riding_speeds: self.riding_speeds,
             street_context: self.street_context,
+            street_context_bits: OnceLock::new(),
             context_geom: self.context_geom,
             str_offsets: self.str_offsets,
             str_bytes: self.str_bytes,
@@ -701,6 +705,7 @@ impl Graph {
             facility_facts: &[],
             riding_speeds: &[],
             street_context: &[],
+            street_context_bits: OnceLock::new(),
             context_geom: &[],
             str_offsets: &[],
             str_bytes: &[],
@@ -837,7 +842,25 @@ impl Graph {
         self.path_names.binary_search_by_key(&e, |p| p.edge).ok().map(|i| &self.path_names[i])
     }
 
+    #[inline]
     fn context(&self, edge: u32) -> Option<&[u32; 3]> {
+        if self.street_context.is_empty() {
+            return None;
+        }
+        if self.street_context.len() > 8 {
+            let bits = self.street_context_bits.get_or_init(|| {
+                let mut bits = vec![0u32; self.n_edges().div_ceil(32)];
+                for &[e, _, _] in self.street_context {
+                    if let Some(slot) = bits.get_mut((e as usize) >> 5) {
+                        *slot |= 1u32 << (e & 31);
+                    }
+                }
+                bits
+            });
+            if bits.get((edge as usize) >> 5).is_none_or(|&w| w & (1u32 << (edge & 31)) == 0) {
+                return None;
+            }
+        }
         self.street_context.binary_search_by_key(&edge, |c| c[0]).ok().map(|i| &self.street_context[i])
     }
 
@@ -1892,6 +1915,7 @@ fn build_from_map(found: &HashMap<String, &'static [u8]>, require_complete: bool
         facility_facts: cast(opt("facility_facts"), "facility_facts")?,
         riding_speeds: cast(opt("riding_speeds"), "riding_speeds")?,
         street_context: cast(opt("street_context"), "street_context")?,
+        street_context_bits: OnceLock::new(),
         context_geom: cast(opt("context_geom"), "context_geom")?,
         str_offsets: cast(get("str_offsets")?, "str_offsets")?,
         str_bytes: get("str_bytes")?,
@@ -1935,5 +1959,29 @@ mod tests {
         assert_eq!(super::iso8601(951_782_400), "2000-02-29T00:00:00Z", "a leap day");
         assert_eq!(super::iso8601(1_709_251_199), "2024-02-29T23:59:59Z");
         assert_eq!(super::iso8601(4_102_444_800), "2100-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn street_context_bitset_matches_linear_scan() {
+        // Use > 8 entries so the lazy `street_context_bits` path activates, covering
+        // u32 word boundaries (0, 31, 32, 63, 64, 95, 96).
+        let mut g = super::Graph::empty();
+        g.edge_from = Box::leak(vec![0u32; 120].into_boxed_slice());
+        g.edge_len = Box::leak(vec![10.0f32; 120].into_boxed_slice());
+        let entries: Vec<[u32; 3]> = [0u32, 1, 15, 31, 32, 33, 63, 64, 95, 96, 119]
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| [e, (i as u32 / 2) * 10, (i as u32 / 2) * 10 + 2])
+            .collect();
+        g.street_context = Box::leak(entries.clone().into_boxed_slice());
+        for e in 0..120u32 {
+            let expected = entries.iter().find(|c| c[0] == e).map(|c| c[1]);
+            assert_eq!(g.street_context_id(e * 2), expected, "edge {e} fwd");
+            assert_eq!(g.street_context_id(e * 2 + 1), expected, "edge {e} bwd");
+        }
+        assert!(g.same_street_context(0, 2));
+        assert!(!g.same_street_context(0, 4));
+        assert!(!g.same_street_context(0, 30));
+        assert!(g.street_context_bits.get().is_some());
     }
 }
