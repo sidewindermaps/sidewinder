@@ -22,6 +22,17 @@ pub struct Args {
     /// customizes Safer at its detour cap's 1600 rung.
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     customize: Vec<String>,
+    /// Built-in profiles to customize as direct Turn-Table CCH sidecars
+    /// (`<hier>.<key_hash>.tt`, `SWTTCH01`), comma-separated.
+    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    turn_tables: Vec<String>,
+    /// Skip top-down perfect customization pruning on `--turn-tables` (diagnostic).
+    #[arg(long)]
+    no_perfect_prune: bool,
+    /// Load an existing `.hier` topology instead of recomputing nested dissection
+    /// (writes customized sidecars beside `--out`, or beside `--from-hier` if omitted).
+    #[arg(long)]
+    from_hier: Option<PathBuf>,
     /// Store each direction a cheaper way through higher junctions beats as
     /// no way (perfect customization, #269): the same potentials and routes,
     /// for about 1.85 times the triangles' time.
@@ -73,6 +84,9 @@ pub fn run(args: Args) -> Result<()> {
         out,
         dry_run,
         customize,
+        turn_tables,
+        no_perfect_prune,
+        from_hier,
         prune_dominated,
         leaf,
         balance,
@@ -92,6 +106,9 @@ pub fn run(args: Args) -> Result<()> {
         out,
         dry_run,
         customize,
+        turn_tables,
+        perfect_prune_tt: !no_perfect_prune,
+        from_hier,
         prune_dominated,
         leaf,
         balance,

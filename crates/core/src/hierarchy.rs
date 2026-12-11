@@ -44,10 +44,12 @@ pub mod customize;
 mod order;
 pub mod pool;
 pub mod reuse;
+pub mod turn_table;
 pub mod weights;
 pub use customize::{Estimate, Potentials};
 pub use order::{Lift, OrderParams, junction_order, order};
 pub use pool::Pool;
+pub use turn_table::TurnTable;
 
 /// The `.hier` file: `graph_id`, rank, the upward and downward arcs, the
 /// elimination tree and a meta JSON, as named sections (`sections.rs`).

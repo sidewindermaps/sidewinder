@@ -93,7 +93,7 @@ pub fn capped<'g, R: Deref<Target = Metric<'g>>>(
     b: &Snap,
     metric_for: impl FnMut(Params) -> R,
 ) -> Option<(Route, Option<R>)> {
-    capped_with(search, g, m, a, b, metric_for, |search, m| search.route(g, m, a, b))
+    capped_inner(search, g, m, a, b, true, metric_for, |search, m| search.route(g, m, a, b))
 }
 
 /// `capped`, with each search (the model's, Direct's reference and every
@@ -107,6 +107,35 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
     m: &Metric<'g>,
     a: &Snap,
     b: &Snap,
+    metric_for: impl FnMut(Params) -> R,
+    find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
+) -> Option<(Route, Option<R>)> {
+    capped_inner(search, g, m, a, b, false, metric_for, find)
+}
+
+/// Like `capped_with`, when `find` calls `Search::route` directly (no pass-by
+/// stages), so Direct's Turn-Table CCH can bypass the slower Dijkstra distance
+/// lower-bound proof.
+pub fn capped_single_with<'g, R: Deref<Target = Metric<'g>>>(
+    search: &mut Search,
+    g: &'g Graph,
+    m: &Metric<'g>,
+    a: &Snap,
+    b: &Snap,
+    metric_for: impl FnMut(Params) -> R,
+    find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
+) -> Option<(Route, Option<R>)> {
+    capped_inner(search, g, m, a, b, true, metric_for, find)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
+    search: &mut Search,
+    g: &'g Graph,
+    m: &Metric<'g>,
+    a: &Snap,
+    b: &Snap,
+    single_leg: bool,
     mut metric_for: impl FnMut(Params) -> R,
     mut find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
 ) -> Option<(Route, Option<R>)> {
@@ -115,10 +144,24 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
     if m.p.detour_cap <= 0.0 || route.distance <= detour_limit(&m.p, haversine(a.point, b.point)) {
         return Some((route, None));
     }
+    let Some(direct) = direct_params(m) else {
+        return Some((route, None));
+    };
+    // When both `m` and Direct can be answered directly by Turn-Table CCH
+    // (~1-2 ms), skip the Dijkstra distance lower-bound proof (~15-20 ms on
+    // cross-state legs). Only ask `metric_for(direct)` ahead of the proof when
+    // `m` itself carries an eligible turn table, so maps without turn tables
+    // never construct a Direct metric when the proof rules out the cap.
+    let mut dm = if turn_table_eligible(m, single_leg, search.disable_turn_tables) {
+        Some(metric_for(direct.clone()))
+    } else {
+        None
+    };
+    let direct_fast = dm.as_deref().is_some_and(|dm| turn_table_eligible(dm, single_leg, search.disable_turn_tables));
     // Only the new absolute cap's extra checks need this proof. A large
     // detour already needing Direct under the old ratio takes its original
     // path (including LA's coast retry), with no added work.
-    if m.p.detour_extra_m > 0.0 && route.distance <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
+    if !direct_fast && m.p.detour_extra_m > 0.0 && route.distance <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
         let threshold = (route.distance / f64::from(m.p.detour_cap)).max(route.distance - f64::from(m.p.detour_extra_m));
         let (fits, settled) = distance::longer_than(g, a, b, threshold, &search.control);
         route.settled += settled;
@@ -126,10 +169,7 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
             return Some((route, None));
         }
     }
-    let Some(direct) = direct_params(m) else {
-        return Some((route, None));
-    };
-    let dm = metric_for(direct);
+    let dm = dm.take().unwrap_or_else(|| metric_for(direct));
     let Some(df) = find(search, &dm) else {
         route.cap_skipped = search.gave_up;
         return Some((route, None));
@@ -163,7 +203,11 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
     // no such order: the ladder is climbed.
     let bisect = steps.len() > 2
         && route.distance > NEAR_OVER * limit
-        && (exactly(&m.p, a, b) || steps.iter().zip(&mut rungs).all(|(&d, rung)| guided(rung.insert(retry(d)))));
+        && (exactly(&m.p, a, b)
+            || steps
+                .iter()
+                .zip(&mut rungs)
+                .all(|(&d, rung)| guided(rung.insert(retry(d)), single_leg, search.disable_turn_tables)));
     // The rungs below `lo` don't fit; `hi` and every rung above it do.
     let (mut lo, mut hi) = (0, steps.len());
     let mut fit = None;
@@ -201,10 +245,21 @@ fn exactly(p: &Params, a: &Snap, b: &Snap) -> bool {
     p.long_leg_weight <= 1.0 || haversine(a.point, b.point) < f64::from(p.long_leg_m)
 }
 
-/// Whether `m`'s searches are guided by its hierarchy potential, and so
-/// exact on a leg of any length (as `Search::route` takes the potential).
-fn guided(m: &Metric) -> bool {
-    m.potential.is_some() && m.bounded_by_potential()
+/// Whether `m` can be answered directly by Turn-Table CCH in `capped_inner`.
+fn turn_table_eligible(m: &Metric, single_leg: bool, disable_turn_tables: bool) -> bool {
+    single_leg
+        && !disable_turn_tables
+        && m.turn_table.is_some()
+        && !m.has_overlay()
+        && !m.sided()
+        && m.p.nonnegative_turns()
+        && m.rider_view().is_none_or(|v| !m.p.alleycat && !v.is_everywhere() && v.areas().is_empty())
+}
+
+/// Whether `m`'s searches are guided by its hierarchy potential or turn-table
+/// CCH, and so exact on a leg of any length.
+fn guided(m: &Metric, single_leg: bool, disable_turn_tables: bool) -> bool {
+    turn_table_eligible(m, single_leg, disable_turn_tables) || (m.potential.is_some() && m.bounded_by_potential())
 }
 
 pub struct Planner<'a> {
@@ -321,8 +376,9 @@ impl<'a> Planner<'a> {
                 None if same => m.potential.clone(),
                 None => None,
             };
+            let turn_table = pool.as_ref().and_then(|pool| pool.turn_table_for(g, &p));
             let r = Metric::lazy(g, p).with_overlay_from(m);
-            Box::new(r.with_potential(potential))
+            Box::new(r.with_potential(potential).with_turn_table(turn_table))
         });
         let (route, _) = found.with_context(|| self.no_route())?;
         self.leg = leg;

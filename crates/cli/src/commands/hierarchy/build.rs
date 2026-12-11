@@ -6,7 +6,7 @@
 //! `--expanded`, measures a turn-expanded hierarchy without writing files.
 use anyhow::{Context, Result};
 use serde_json::json;
-use sidewinder_core::hierarchy::{self, Hierarchy, Junctions, Lift, OrderParams, Union, customize, reuse, weights};
+use sidewinder_core::hierarchy::{self, Hierarchy, Junctions, Lift, OrderParams, Union, customize, reuse, turn_table, weights};
 use sidewinder_core::{cost, graph};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -32,6 +32,9 @@ pub struct Args {
     pub out: Option<PathBuf>,
     pub dry_run: bool,
     pub customize: Vec<String>,
+    pub turn_tables: Vec<String>,
+    pub perfect_prune_tt: bool,
+    pub from_hier: Option<PathBuf>,
     pub prune_dominated: bool,
     pub leaf: usize,
     pub balance: f64,
@@ -85,86 +88,120 @@ pub fn run(a: Args) -> Result<()> {
         ..OrderParams::default()
     };
     let profiles: Vec<(String, cost::Params)> = a.customize.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
+    let tt_profiles: Vec<(String, cost::Params)> = a.turn_tables.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(a.threads.unwrap_or(0)).build()?;
     let threads = pool.current_num_threads();
     let g = graph::load(&a.graph)?;
     let j = Junctions::of(&g);
     anyhow::ensure!(a.order_file.is_some() || !a.fresh_order, "--fresh-order goes with --order-file");
-    let built_at = g.meta()["built_at_unix"].as_i64();
-    let saved = reuse::load(a.order_file.as_deref(), a.fresh_order);
-    let made = pool.install(|| reuse::ordered(&j, g.node_osm, built_at, saved, &a.order_rules, &p))?;
-    let (order_s, contract_s) = (made.order_s, made.contract_s);
-    let r = &made.report;
-    if made.reused {
-        eprintln!(
-            "hierarchy: order reused (build {} since the fresh one, {:.1} days old): {} junctions known, {} new in {} pieces ({} joining cells), {} moved up, {} gone; {:+.2}% arcs a junction, tree {:+.2}% deeper than fresh; in {order_s:.1} s on {threads} threads",
-            made.reuses,
-            r["age_days"].as_f64().unwrap_or(0.0),
-            r["known"],
-            r["new"],
-            r["new_pieces"],
-            r["joining_pieces"],
-            r["moved"],
-            r["dropped"],
-            r["over_fresh"]["arcs_per_junction"].as_f64().unwrap_or(0.0) * 100.0,
-            r["over_fresh"]["depth"].as_f64().unwrap_or(0.0) * 100.0,
-        );
+    let (h, down, id, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
+        let loaded = hierarchy::load(existing, &g)?;
+        let id = loaded.id().to_string();
+        let out = a.out.clone().unwrap_or_else(|| existing.clone());
+        (
+            loaded.hierarchy,
+            loaded.down,
+            id,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            json!({"loaded_from": existing.display().to_string()}),
+            serde_json::Value::Null,
+            out,
+        )
     } else {
-        eprintln!(
-            "hierarchy: order fresh ({}): {} junctions in {order_s:.1} s on {threads} threads",
-            r["reason"].as_str().unwrap_or_default(),
-            made.order.len()
-        );
-    }
-    let h = &made.hierarchy;
-    let t = Instant::now();
-    let down = h.down();
-    let down_s = t.elapsed().as_secs_f64();
+        let built_at = g.meta()["built_at_unix"].as_i64();
+        let saved = reuse::load(a.order_file.as_deref(), a.fresh_order);
+        let made = pool.install(|| reuse::ordered(&j, g.node_osm, built_at, saved, &a.order_rules, &p))?;
+        let (order_s, contract_s) = (made.order_s, made.contract_s);
+        let r = &made.report;
+        if made.reused {
+            eprintln!(
+                "hierarchy: order reused (build {} since the fresh one, {:.1} days old): {} junctions known, {} new in {} pieces ({} joining cells), {} moved up, {} gone; {:+.2}% arcs a junction, tree {:+.2}% deeper than fresh; in {order_s:.1} s on {threads} threads",
+                made.reuses,
+                r["age_days"].as_f64().unwrap_or(0.0),
+                r["known"],
+                r["new"],
+                r["new_pieces"],
+                r["joining_pieces"],
+                r["moved"],
+                r["dropped"],
+                r["over_fresh"]["arcs_per_junction"].as_f64().unwrap_or(0.0) * 100.0,
+                r["over_fresh"]["depth"].as_f64().unwrap_or(0.0) * 100.0,
+            );
+        } else {
+            eprintln!(
+                "hierarchy: order fresh ({}): {} junctions in {order_s:.1} s on {threads} threads",
+                r["reason"].as_str().unwrap_or_default(),
+                made.order.len()
+            );
+        }
+        let t = Instant::now();
+        let down = made.hierarchy.down();
+        let down_s = t.elapsed().as_secs_f64();
+        let depth = made.hierarchy.depth();
+        let id = made.hierarchy.id();
+        let out = a.out.clone().unwrap_or_else(|| hierarchy::path_for(&a.graph));
+        let t = Instant::now();
+        let file_bytes = if a.dry_run {
+            None
+        } else {
+            let meta = json!({
+                "graph": hierarchy::stamp_of(&g),
+                "order": p.junction_meta(),
+                "tree_depth": {"max": depth.0, "mean": depth.1},
+                "seconds": {"order": order_s, "contract": contract_s},
+                "order_made": {"reused": made.reused, "reuses": made.reuses, "fresh": made.fresh},
+                "threads": threads,
+                "version": env!("CARGO_PKG_VERSION"),
+            });
+            let size = made.hierarchy.write(&out, &meta)?;
+            eprintln!("hierarchy: wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
+            Some(size)
+        };
+        let write_s = t.elapsed().as_secs_f64();
+        // The order, for the next build to start from. Losing it only costs the
+        // next build a fresh order, so a failure here warns and goes on.
+        let saved = match (&a.order_file, a.dry_run) {
+            (Some(path), false) => match reuse::write(path, g.node_osm, &made.order, &made.hierarchy.parent, &p, &made.fresh, made.reuses) {
+                Ok(bytes) => {
+                    eprintln!("hierarchy: order saved to {} ({:.1} MB)", path.display(), bytes as f64 / 1e6);
+                    json!({"file": path.display().to_string(), "bytes": bytes})
+                }
+                Err(e) => {
+                    eprintln!("hierarchy: warning: order not saved to {}: {e:#}; the next build orders afresh", path.display());
+                    json!({"file": path.display().to_string(), "error": format!("{e:#}")})
+                }
+            },
+            _ => serde_json::Value::Null,
+        };
+        (
+            made.hierarchy,
+            down,
+            id,
+            order_s,
+            contract_s,
+            down_s,
+            write_s,
+            file_bytes,
+            made.report,
+            saved,
+            out,
+        )
+    };
+    let h = &h;
     let (n, arcs) = (h.n_states(), h.n_arcs());
     let depth = h.depth();
     let levels = customize::levels(h).0.len() - 1;
     let lower_triangles = triangles(h);
-    let id = h.id();
     eprintln!(
         "hierarchy: {arcs} arcs ({:.2} a junction), tree depth {} (mean {:.0}), {levels} levels, {lower_triangles} lower triangles, in {contract_s:.2} s",
         arcs as f64 / n as f64,
         depth.0,
         depth.1
     );
-    let out = a.out.clone().unwrap_or_else(|| hierarchy::path_for(&a.graph));
-    let t = Instant::now();
-    let file_bytes = if a.dry_run {
-        None
-    } else {
-        let meta = json!({
-            "graph": hierarchy::stamp_of(&g),
-            "order": p.junction_meta(),
-            "tree_depth": {"max": depth.0, "mean": depth.1},
-            "seconds": {"order": order_s, "contract": contract_s},
-            "order_made": {"reused": made.reused, "reuses": made.reuses, "fresh": made.fresh},
-            "threads": threads,
-            "version": env!("CARGO_PKG_VERSION"),
-        });
-        let size = h.write(&out, &meta)?;
-        eprintln!("hierarchy: wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
-        Some(size)
-    };
-    let write_s = t.elapsed().as_secs_f64();
-    // The order, for the next build to start from. Losing it only costs the
-    // next build a fresh order, so a failure here warns and goes on.
-    let saved = match (&a.order_file, a.dry_run) {
-        (Some(path), false) => match reuse::write(path, g.node_osm, &made.order, &made.hierarchy.parent, &p, &made.fresh, made.reuses) {
-            Ok(bytes) => {
-                eprintln!("hierarchy: order saved to {} ({:.1} MB)", path.display(), bytes as f64 / 1e6);
-                json!({"file": path.display().to_string(), "bytes": bytes})
-            }
-            Err(e) => {
-                eprintln!("hierarchy: warning: order not saved to {}: {e:#}; the next build orders afresh", path.display());
-                json!({"file": path.display().to_string(), "error": format!("{e:#}")})
-            }
-        },
-        _ => serde_json::Value::Null,
-    };
     let mut pool_out = Vec::new();
     for (name, params) in &profiles {
         let profile = weights::Profile::of(&g, name, params);
@@ -211,12 +248,64 @@ pub fn run(a: Args) -> Result<()> {
             "codes_hash": codes_hash(&c.up, &c.down),
         }));
     }
+    let mut tt_out = Vec::new();
+    for (name, params) in &tt_profiles {
+        let Some(profile) = turn_table::Profile::of(&g, name, params) else {
+            anyhow::bail!("{name}: cannot build a fixed turn-table CCH for this profile");
+        };
+        let c = pool
+            .install(|| turn_table::customize_with(&g, h, &down, &profile, a.perfect_prune_tt, &|| false))
+            .expect("never stopped");
+        let path = turn_table::path_for(&out, &profile);
+        let t = Instant::now();
+        let bytes = if a.dry_run {
+            None
+        } else {
+            let meta = json!({
+                "seconds": {"weights": c.seconds[0], "bottom_up": c.seconds[1], "perfect": c.seconds[2], "pack": c.seconds[3]},
+                "perfect_pruned": a.perfect_prune_tt,
+                "threads": threads,
+                "version": env!("CARGO_PKG_VERSION"),
+            });
+            Some(turn_table::write(&path, &g, &id, &profile, &c, &meta)?)
+        };
+        let write_s = t.elapsed().as_secs_f64();
+        let dirs = 2.0 * arcs as f64;
+        let total_entries = c.counts.up_entries + c.counts.down_entries;
+        eprintln!(
+            "turn-table: {name} customized (perfect {}): weights {:.2} s, bottom-up {:.2} s, perfect {:.2} s, pack {:.2} s, write {write_s:.2} s; {:.2} entries/dir ({:.1}% empty, {:.1}% single, {:.1}% multi), {} loop nodes ({} entries), peak RSS {:.0} MB{}",
+            a.perfect_prune_tt,
+            c.seconds[0],
+            c.seconds[1],
+            c.seconds[2],
+            c.seconds[3],
+            total_entries as f64 / dirs,
+            c.counts.empty_dirs as f64 / dirs * 100.0,
+            c.counts.single_dirs as f64 / dirs * 100.0,
+            c.counts.multi_dirs as f64 / dirs * 100.0,
+            c.counts.loop_nodes,
+            c.counts.loop_entries,
+            peak_rss() as f64 / 1e6,
+            bytes.map_or(String::new(), |b| format!("; wrote {} ({:.1} MB)", path.display(), b as f64 / 1e6)),
+        );
+        tt_out.push(json!({
+            "profile": name,
+            "key_hash": profile.key_hash(),
+            "perfect_pruned": a.perfect_prune_tt,
+            "seconds": {"weights": c.seconds[0], "bottom_up": c.seconds[1], "perfect": c.seconds[2], "pack": c.seconds[3], "write": write_s},
+            "file": bytes.map(|_| path.display().to_string()),
+            "file_bytes": bytes,
+            "counts": c.counts,
+            "entries_per_dir": total_entries as f64 / dirs,
+            "peak_rss_bytes": peak_rss(),
+        }));
+    }
     let summary = json!({
         "graph": a.graph.display().to_string(),
         "junctions": n,
         "stretches": g.n_edges(),
         "order": p.junction_meta(),
-        "order_made": made.report,
+        "order_made": made_report,
         "order_saved": saved,
         "threads": threads,
         "hierarchy": {
@@ -233,6 +322,7 @@ pub fn run(a: Args) -> Result<()> {
         },
         "seconds": {"order": order_s, "contract": contract_s, "down": down_s, "write": write_s, "total": t0.elapsed().as_secs_f64()},
         "pool": pool_out,
+        "turn_tables": tt_out,
         "peak_rss_bytes": peak_rss(),
     });
     println!("{summary}");

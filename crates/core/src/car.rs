@@ -148,6 +148,12 @@ impl Ends {
         Ends { areas }
     }
 
+    /// Whether no ends-only areas were opened for this drive.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.areas.is_empty()
+    }
+
     /// Whether the drive may use this direction: any public one, and an
     /// ends-only one only in its start's or destination's areas.
     #[inline]

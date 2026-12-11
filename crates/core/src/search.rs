@@ -63,7 +63,7 @@ pub const LOWER_BOUND_SCALE: f32 = 1.0 - 1e-5;
 
 /// Keep a snap's share (and its complement near an endpoint) in f64 through
 /// the multiplication, then round to the search's f32 cost, length or time.
-fn portion(value: f32, share: f64) -> f32 {
+pub(crate) fn portion(value: f32, share: f64) -> f32 {
     (f64::from(value) * share) as f32
 }
 
@@ -323,7 +323,7 @@ const PAGE_BITS: u32 = 12;
 const PAGE: usize = 1 << PAGE_BITS;
 /// Retain at most 32 MiB of reusable state, heap and turn-buffer allocations.
 /// The fixed graph-sized page directory is separate from this budget.
-const MAX_BYTES_KEPT: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BYTES_KEPT: usize = 32 * 1024 * 1024;
 
 /// One page's slot in the directory: its stamp beside its storage, so a
 /// lookup reads one line. A slot stamped with the current search always
@@ -334,7 +334,7 @@ struct PageSlot<T> {
 }
 
 /// Per-direction state in pages, valid only for the current search.
-struct Pages<T: Copy> {
+pub(crate) struct Pages<T: Copy> {
     slots: Vec<PageSlot<T>>,
     /// Never 0: a slot stamped 0 holds nothing for any search.
     cur: u32,
@@ -343,7 +343,7 @@ struct Pages<T: Copy> {
 }
 
 impl<T: Copy> Pages<T> {
-    fn new(n: usize, empty: T) -> Self {
+    pub(crate) fn new(n: usize, empty: T) -> Self {
         let n_pages = n.div_ceil(PAGE);
         Pages {
             slots: (0..n_pages).map(|_| PageSlot { stamp: 0, data: None }).collect(),
@@ -353,7 +353,7 @@ impl<T: Copy> Pages<T> {
         }
     }
 
-    fn ensure(&mut self, n: usize) {
+    pub(crate) fn ensure(&mut self, n: usize) {
         let n = n.div_ceil(PAGE);
         if n > self.slots.len() {
             self.slots.resize_with(n, || PageSlot { stamp: 0, data: None });
@@ -376,13 +376,13 @@ impl<T: Copy> Pages<T> {
         self.cur += 1;
     }
 
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.slots.iter_mut().for_each(|s| *s = PageSlot { stamp: 0, data: None });
         self.held = 0;
     }
 
     #[inline(always)]
-    fn get(&self, de: u32) -> T {
+    pub(crate) fn get(&self, de: u32) -> T {
         let slot = &self.slots[(de >> PAGE_BITS) as usize];
         match &slot.data {
             Some(page) if slot.stamp == self.cur => page[de as usize & (PAGE - 1)],
@@ -391,7 +391,7 @@ impl<T: Copy> Pages<T> {
     }
 
     #[inline(always)]
-    fn set(&mut self, de: u32, v: T) {
+    pub(crate) fn set(&mut self, de: u32, v: T) {
         let p = (de >> PAGE_BITS) as usize;
         let cur = self.cur;
         let slot = &mut self.slots[p];
@@ -435,7 +435,7 @@ impl<T: Copy> Pages<T> {
     }
 
     /// Bytes of state held now.
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.held * PAGE * std::mem::size_of::<T>()
     }
 }
@@ -563,6 +563,12 @@ pub struct Search {
     pub potential: potential::Query,
     /// The blended profile's, when the estimate has one (#17).
     pub blend: potential::Query,
+    /// Scratch space for direct Turn-Table CCH queries (#273).
+    turn_table: crate::hierarchy::turn_table::Query,
+    /// Diagnostic toggle: when true, bypass Turn-Table CCH and run A* (for A/B tests).
+    pub disable_turn_tables: bool,
+    /// Outcome of the most recent `route` call's Turn-Table CCH check.
+    pub last_turn_table: crate::hierarchy::turn_table::Outcome,
     /// After a search past pass-by points (`route_passing`, #135): the most
     /// of them any way it explored had passed, in order. When it found no
     /// route, the next one is the first no way could pass.
@@ -583,6 +589,9 @@ impl Search {
             stopped: None,
             potential: potential::Query::default(),
             blend: potential::Query::default(),
+            turn_table: crate::hierarchy::turn_table::Query::default(),
+            disable_turn_tables: false,
+            last_turn_table: crate::hierarchy::turn_table::Outcome::Ineligible,
             stages_reached: 0,
         }
     }
@@ -596,6 +605,7 @@ impl Search {
             + self.weight_memo.bytes()
             + self.potential.bytes()
             + self.blend.bytes()
+            + self.turn_table.bytes()
     }
 
     /// Return an idle workspace to its retention budget. Call after consuming
@@ -611,6 +621,7 @@ impl Search {
             self.weight_memo.release();
             self.potential = potential::Query::default();
             self.blend = potential::Query::default();
+            self.turn_table.trim();
         }
     }
 
@@ -624,6 +635,9 @@ impl Search {
     }
 
     pub fn route(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
+        if let Some(res) = self.try_turn_table(g, m, src, dst) {
+            return res;
+        }
         if m.is_car() {
             self.drive::<false>(g, m, src, dst, 4)
         } else if m.sided() {
@@ -632,6 +646,72 @@ impl Search {
             self.route_with::<true, false, false>(g, m, src, dst, 4, |de| m.weight(de))
         } else {
             self.route_with::<false, false, false>(g, m, src, dst, 4, |de| m.weight(de))
+        }
+    }
+
+    /// Dispatches eligible single-leg queries to direct Turn-Table CCH (#273),
+    /// returning `Some(result)` when provably exact or `None` to fall back to A*.
+    fn try_turn_table(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Option<Found>> {
+        use crate::hierarchy::turn_table::{Outcome, QueryResult};
+        if self.disable_turn_tables {
+            self.last_turn_table = Outcome::Ineligible;
+            return None;
+        }
+        let Some(tt) = m.turn_table.as_deref() else {
+            self.last_turn_table = Outcome::Ineligible;
+            return None;
+        };
+        if m.has_overlay() || m.sided() || !m.nonnegative_turns() {
+            self.last_turn_table = Outcome::Ineligible;
+            return None;
+        }
+        if m.is_car() {
+            if m.p.car_turn_per_km > 0.0 || crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some() {
+                self.last_turn_table = Outcome::Ineligible;
+                return None;
+            }
+        } else if let Some(view) = m.rider_view()
+            && (m.p.alleycat || view.is_everywhere() || !view.areas().is_empty())
+        {
+            self.last_turn_table = Outcome::Ineligible;
+            return None;
+        }
+        if let Some(reason) = self.control.stop(0) {
+            self.stopped = Some(reason);
+            self.gave_up = reason == SearchStopped::Exhausted;
+            self.settled = 0;
+            self.last_turn_table = Outcome::Used;
+            return Some(None);
+        }
+        self.gave_up = false;
+        self.stopped = None;
+        self.stages_reached = 0;
+        match self.turn_table.route(tt, g, m, src, dst, &self.control) {
+            QueryResult::Found(found) => {
+                self.settled = found.settled;
+                self.last_turn_table = Outcome::Used;
+                Some(Some(found))
+            }
+            QueryResult::NoRoute { settled } => {
+                if m.is_car() && !crate::car::Ends::of(m, src.edge, dst.edge).is_empty() {
+                    self.last_turn_table = Outcome::NoPublicRoute;
+                    return None;
+                }
+                self.settled = settled;
+                self.last_turn_table = Outcome::Used;
+                Some(None)
+            }
+            QueryResult::Stopped { reason, settled } => {
+                self.settled = settled;
+                self.stopped = Some(reason);
+                self.gave_up = reason == SearchStopped::Exhausted;
+                self.last_turn_table = Outcome::Used;
+                Some(None)
+            }
+            QueryResult::Fallback(reason) => {
+                self.last_turn_table = reason;
+                None
+            }
         }
     }
 
