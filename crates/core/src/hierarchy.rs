@@ -33,7 +33,7 @@
 //! turn-expanded union, its order and completion stay as milestone 1's
 //! measurement (`sidewinder hierarchy --expanded`).
 
-use crate::graph::{Graph, NONE};
+use crate::graph::{Graph, GraphLayout, HotEdge, NONE};
 use crate::kinds::{N_CAR_BAN, N_VIA_BAN};
 use crate::sections::{MappedSections, MappedSlice};
 use anyhow::{Context, Result, bail, ensure};
@@ -65,6 +65,13 @@ pub fn path_for(graph: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Zero-copy stretch endpoint view for `Junctions`.
+#[derive(Clone, Copy)]
+pub enum JunctionEdges<'a> {
+    V4 { from: &'a [u32], to: &'a [u32] },
+    V5(&'a [HotEdge]),
+}
+
 /// The junction graph: what the order cuts and the node-based hierarchy is
 /// made of. Each stretch joins its two junctions; `arc_de` lists the
 /// directions leaving each junction, as `Graph::out_arcs`.
@@ -73,32 +80,64 @@ pub struct Junctions<'a> {
     pub coord: &'a [[i32; 2]],
     pub first_out: &'a [u32],
     pub arc_de: &'a [u32],
-    pub edge_from: &'a [u32],
-    pub edge_to: &'a [u32],
+    pub edges: JunctionEdges<'a>,
 }
 
 impl<'a> Junctions<'a> {
     pub fn of(g: &'a Graph) -> Junctions<'a> {
+        let edges = match g.layout {
+            GraphLayout::V4 { edge_from, edge_to, .. } => JunctionEdges::V4 { from: edge_from, to: edge_to },
+            GraphLayout::V5 { edges_hot, .. } => JunctionEdges::V5(edges_hot),
+        };
         Junctions {
             coord: g.node_coord,
             first_out: g.first_out,
             arc_de: g.arc_de,
-            edge_from: g.edge_from,
-            edge_to: g.edge_to,
+            edges,
         }
     }
     pub fn n_junctions(&self) -> usize {
         self.coord.len()
     }
     pub fn n_stretches(&self) -> usize {
-        self.edge_from.len()
+        match self.edges {
+            JunctionEdges::V4 { from, .. } => from.len(),
+            JunctionEdges::V5(hot) => hot.len(),
+        }
+    }
+    #[inline(always)]
+    pub fn edge_from(&self, e: usize) -> u32 {
+        match self.edges {
+            JunctionEdges::V4 { from, .. } => from[e],
+            JunctionEdges::V5(hot) => hot[e].from,
+        }
+    }
+    #[inline(always)]
+    pub fn edge_to(&self, e: usize) -> u32 {
+        match self.edges {
+            JunctionEdges::V4 { to, .. } => to[e],
+            JunctionEdges::V5(hot) => hot[e].to,
+        }
     }
     pub fn out_arcs(&self, v: u32) -> &'a [u32] {
         &self.arc_de[self.first_out[v as usize] as usize..self.first_out[v as usize + 1] as usize]
     }
+    #[inline(always)]
     pub fn head(&self, de: u32) -> u32 {
         let e = (de >> 1) as usize;
-        if de & 1 == 0 { self.edge_to[e] } else { self.edge_from[e] }
+        match self.edges {
+            JunctionEdges::V4 { from, to } => {
+                if de & 1 == 0 {
+                    to[e]
+                } else {
+                    from[e]
+                }
+            }
+            JunctionEdges::V5(hot) => {
+                let h = hot[e];
+                if de & 1 == 0 { h.to } else { h.from }
+            }
+        }
     }
 }
 
@@ -166,12 +205,19 @@ impl Union {
             succ.extend_from_slice(&buf);
             first_succ.push(u32::try_from(succ.len()).context("more than 4 G transitions")?);
         }
+        let (edge_from, edge_to) = match g.layout {
+            GraphLayout::V4 { edge_from, edge_to, .. } => (Cow::Borrowed(edge_from), Cow::Borrowed(edge_to)),
+            GraphLayout::V5 { edges_hot, .. } => (
+                Cow::Owned(edges_hot.iter().map(|h| h.from).collect()),
+                Cow::Owned(edges_hot.iter().map(|h| h.to).collect()),
+            ),
+        };
         Ok(Union {
             coord: Cow::Borrowed(g.node_coord),
             first_out: Cow::Borrowed(g.first_out),
             arc_de: Cow::Borrowed(g.arc_de),
-            edge_from: Cow::Borrowed(g.edge_from),
-            edge_to: Cow::Borrowed(g.edge_to),
+            edge_from,
+            edge_to,
             clone_of,
             bike_clones: nb,
             via_junctions: (0..g.n_nodes() as u32)
@@ -195,8 +241,10 @@ impl Union {
             coord: &self.coord,
             first_out: &self.first_out,
             arc_de: &self.arc_de,
-            edge_from: &self.edge_from,
-            edge_to: &self.edge_to,
+            edges: JunctionEdges::V4 {
+                from: &self.edge_from,
+                to: &self.edge_to,
+            },
         }
     }
     /// Directions: the first states.
@@ -845,7 +893,7 @@ fn load_inner(path: &Path, g: &Graph, force_deep: bool) -> Result<Loaded> {
         {
             use rayon::prelude::*;
             (0..g.n_edges()).into_par_iter().try_for_each(|e| -> Result<()> {
-                let (ra, rb) = (h.rank[g.edge_from[e] as usize], h.rank[g.edge_to[e] as usize]);
+                let (ra, rb) = (h.rank[g.edge_from(e) as usize], h.rank[g.edge_to(e) as usize]);
                 ensure!((ra as usize) < n && (rb as usize) < n, "{}: rank out of range at stretch {e}", path.display());
                 if ra != rb {
                     let (lo, hi) = (ra.min(rb) as usize, ra.max(rb));
@@ -928,7 +976,7 @@ pub fn junction_hierarchy(j: &Junctions, order: &[u32]) -> Result<Hierarchy> {
     }
     let pairs = |f: &mut dyn FnMut(u32, u32)| {
         for e in 0..j.n_stretches() {
-            let (a, b) = (j.edge_from[e], j.edge_to[e]);
+            let (a, b) = (j.edge_from(e), j.edge_to(e));
             if a != b {
                 f(rank[a as usize], rank[b as usize]);
             }

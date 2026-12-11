@@ -80,7 +80,7 @@ pub fn main_network(g: &Graph, usable: fn(&Graph, u32) -> bool) -> Vec<bool> {
         .collect();
     for (e, &usable) in ok.iter().enumerate() {
         if usable {
-            let (a, b) = (find(&mut parent, g.edge_from[e]), find(&mut parent, g.edge_to[e]));
+            let (a, b) = (find(&mut parent, g.edge_from(e)), find(&mut parent, g.edge_to(e)));
             if a != b {
                 parent[a as usize] = b;
             }
@@ -90,7 +90,7 @@ pub fn main_network(g: &Graph, usable: fn(&Graph, u32) -> bool) -> Vec<bool> {
     let roots: Vec<u32> = (0..g.n_edges())
         .map(|e| {
             if ok[e] {
-                let r = find(&mut parent, g.edge_from[e]);
+                let r = find(&mut parent, g.edge_from(e));
                 *size.entry(r).or_default() += 1;
                 r
             } else {

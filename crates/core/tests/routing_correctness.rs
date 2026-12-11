@@ -190,7 +190,7 @@ fn walking_bound_covers_ferries_on_walking_routes() {
                 for step_free in [false, true] {
                     let p = Params::for_request("foot", profile, false, false, hills, step_free, false).unwrap();
                     let m = Metric::lazy(&g, p);
-                    let actual = m.weight(0) / g.edge_len[0];
+                    let actual = m.weight(0) / g.edge_len(0);
                     assert!(
                         m.min_per_m <= actual + 1e-6,
                         "{profile} {hills} step_free={step_free} network={network}: bound {} exceeds {actual}",

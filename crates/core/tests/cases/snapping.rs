@@ -198,7 +198,7 @@ fn a_point_behind_a_gate_closed_to_bikes_snaps_to_the_street() {
         let foot = Metric::lazy(&g, Params::for_request("foot", "direct", false, false, "any", false, false).unwrap());
         let on = |m: &Metric| {
             let s = snapper.snap(&g, m, point, 500.0).unwrap();
-            let (a, b) = (g.edge_from[s.edge as usize], g.edge_to[s.edge as usize]);
+            let (a, b) = (g.edge_from(s.edge as usize), g.edge_to(s.edge as usize));
             a == yard || b == yard
         };
         assert_eq!(on(&bike), !gate, "by bike, gate {gate}");

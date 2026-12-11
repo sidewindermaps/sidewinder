@@ -15,14 +15,14 @@ fn build(path: &Path) -> Graph {
         .0
 }
 fn name(g: &Graph, id: i64) -> &str {
-    g.name(g.ways.iter().find(|w| w.osm_id == id).unwrap().name)
+    g.name(g.ways_iter().find(|w| w.osm_id == id).unwrap().name)
 }
 fn snap(g: &Graph, way: i64) -> Snap {
     let edge = (0..g.n_edges()).find(|&e| g.way_of(e as u32 * 2).osm_id == way).unwrap() as u32;
     Snap {
         edge,
         frac: 0.5,
-        point: sidewinder_core::geo::interpolate(g.coord(g.edge_from[edge as usize]), g.coord(g.edge_to[edge as usize]), 0.5),
+        point: sidewinder_core::geo::interpolate(g.coord(g.edge_from(edge as usize)), g.coord(g.edge_to(edge as usize)), 0.5),
         seg: 0,
         dist_m: 0.0,
         original: None,
@@ -44,10 +44,10 @@ fn outline_changes_only_the_bridge_name_and_its_instruction() {
         (r.distance, r.coords.clone(), instructions::instructions(g, &m, &r))
     };
     let (after_d, after_coords, after) = answer(&g);
-    let wi = g.ways.iter().position(|w| w.osm_id == 101).unwrap();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
+    let wi = ways.iter().position(|w| w.osm_id == 101).unwrap();
     ways[wi].name = 0;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let (before_d, before_coords, before) = answer(&g);
     assert_eq!(before_d, after_d);
     assert_eq!(before_coords, after_coords);

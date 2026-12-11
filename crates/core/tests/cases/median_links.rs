@@ -202,10 +202,10 @@ fn the_length_cutoff_is_inclusive_and_internal_branches_end_the_chain() {
     let p = Params::builtin("safer", None).unwrap();
     for (length, charged) in [(40.0, true), (40.001, false)] {
         let mut g = junction(30.0, false, false, None).build();
-        let mut lengths = g.edge_len.to_vec();
+        let mut lengths: Vec<f32> = (0..g.n_edges()).map(|e| g.edge_len(e)).collect();
         lengths[1] = length / 2.0;
         lengths[2] = length / 2.0;
-        g.edge_len = Box::leak(lengths.into_boxed_slice());
+        g.set_v4_edge_len(Box::leak(lengths.into_boxed_slice()));
         assert_eq!(Metric::lazy(&g, p.clone()).turn(0, 2), p.enter_busy + if charged { p.cross_busy } else { 0.0 });
         agree(&g, p.clone());
     }

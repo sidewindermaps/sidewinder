@@ -139,7 +139,7 @@ fn no_stretch_is_faster_than_the_top_speed() {
                 let m = Metric::lazy(g, p.clone());
                 for de in 0..g.n_edges() as u32 * 2 {
                     if m.usable(de) {
-                        let speed = f64::from(g.edge_len[(de >> 1) as usize]) / f64::from(m.seconds(de));
+                        let speed = f64::from(g.edge_len((de >> 1) as usize)) / f64::from(m.seconds(de));
                         assert!(speed <= top_speed(&p) * 1.0001, "{mode} {profile} {de}: {:.1} km/h", speed * 3.6);
                     }
                 }

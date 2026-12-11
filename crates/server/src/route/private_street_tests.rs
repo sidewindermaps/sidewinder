@@ -24,7 +24,7 @@ fn estate() -> (&'static Graph, u32) {
     n.edge(0, (side * side) as u32);
     let mut g = n.build();
     let e = g.n_edges() as u32 - 1;
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     let w = &mut ways[e as usize];
     let modifiers = RiderWay {
         way: e,
@@ -41,7 +41,7 @@ fn estate() -> (&'static Graph, u32) {
     w.bike_priority = 0.0;
     w.foot_priority = 0;
     w.flags3 = graph::W3_CLOSED;
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     g.rider_ways = vec![modifiers].leak();
     g.bike_ends = vec![[e, 1]].leak();
     g.foot_ends = vec![[e, 1]].leak();

@@ -31,9 +31,10 @@ fn builds_the_neighbourhood() {
         g.n_nodes(),
         g.n_edges()
     );
-    let mut seen = vec![false; g.ways.len()];
+    let mut seen = vec![false; g.n_ways()];
     let mut next = 0;
-    for &way in g.edge_way {
+    for e in 0..g.n_edges() {
+        let way = g.edge_way(e);
         if !seen[way as usize] {
             assert_eq!(way, next, "ways follow their first spatial stretch");
             seen[way as usize] = true;
@@ -144,7 +145,7 @@ fn round_trips_through_the_file() {
     sidewinder_core::graph::save(g, &path).unwrap();
     let back = sidewinder_core::graph::load(&path).unwrap();
     assert_eq!((back.n_nodes(), back.n_edges(), back.geom.len()), (g.n_nodes(), g.n_edges(), g.geom.len()));
-    assert_eq!(back.name(back.ways[10].name), g.name(g.ways[10].name));
+    assert_eq!(back.name(back.way_cold(10).name), g.name(g.way_cold(10).name));
     assert_eq!(back.turn_bans, g.turn_bans);
     assert_eq!(
         bytemuck::cast_slice::<_, u8>(back.riding_speeds),
@@ -488,7 +489,7 @@ fn map_areas_for_walks() {
     let near = |p: [f64; 2]| {
         (0..g.n_edges())
             .min_by(|&a, &b| {
-                let d = |e: usize| sidewinder_core::geo::haversine(g.coord(g.edge_from[e]), p);
+                let d = |e: usize| sidewinder_core::geo::haversine(g.coord(g.edge_from(e)), p);
                 d(a).partial_cmp(&d(b)).unwrap()
             })
             .unwrap()
@@ -504,13 +505,13 @@ fn stored_car_facts_follow_spatial_way_order_and_round_trip() {
     let g = fixture();
     assert_eq!(std::mem::size_of::<graph::WayInfo>(), 56);
     assert_eq!(std::mem::size_of::<car::CarWay>(), 4);
-    assert_eq!(g.car_ways.len(), g.ways.len());
+    assert_eq!(g.car_ways.len(), g.n_ways());
     assert_eq!(g.car_islands.len(), g.n_edges().div_ceil(32));
     assert!(g.car_ends.windows(2).all(|w| w[0][0] < w[1][0]));
     assert!(g.car_signs.windows(2).all(|w| w[0].way < w[1].way));
     assert!(g.car_exits.windows(2).all(|w| w[0].node < w[1].node));
     let raw = sidewinder_build::osm::read(&pbf()).unwrap();
-    for (w, c) in g.ways.iter().zip(g.car_ways) {
+    for (w, c) in g.ways_iter().zip(g.car_ways) {
         let tags = &raw.ways[raw.ways.binary_search_by_key(&w.osm_id, |w| w.id).unwrap()];
         if c.flags & car::CAR_FERRY == 0 {
             assert_eq!(*c, sidewinder_build::car::facts(tags).unwrap_or_default(), "way {}", w.osm_id);
@@ -547,7 +548,7 @@ fn one_labelled_seed_equals_the_existing_tree() {
             let snap = Snap {
                 edge,
                 frac,
-                point: g.coord(g.edge_from[edge as usize]),
+                point: g.coord(g.edge_from(edge as usize)),
                 seg: 0,
                 dist_m: 0.0,
                 original: None,
@@ -573,7 +574,7 @@ fn one_labelled_seed_equals_the_existing_tree() {
                     let target = Snap {
                         edge: target_edge,
                         frac: 0.61,
-                        point: g.coord(g.edge_from[target_edge as usize]),
+                        point: g.coord(g.edge_from(target_edge as usize)),
                         ..snap
                     };
                     let a = if backward {

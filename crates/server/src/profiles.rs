@@ -469,7 +469,7 @@ mod tests {
                 flags: 0,
                 _pad: 0,
             };
-            g.ways.len()
+            g.n_ways()
         ]
         .leak();
         let g: &'static Graph = Box::leak(Box::new(g));

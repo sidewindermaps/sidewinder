@@ -1081,14 +1081,13 @@ async fn detour_stop_counts_and_time_limits() {
 async fn a_handler_panic_is_a_fault_and_releases_its_worker() {
     // A damaged traffic level panics while shaping a route, after the search.
     // Detours don't shape turn instructions, so they can still use this graph.
-    let mut ways = graph().ways.to_vec();
+    let mut ways: Vec<_> = graph().ways_iter().collect();
     for way in &mut ways {
         way.level = u8::MAX;
     }
-    let damaged = Box::leak(Box::new(Graph {
-        ways: Box::leak(ways.into_boxed_slice()),
-        ..graph().clone()
-    }));
+    let mut damaged_graph = graph().clone();
+    damaged_graph.set_v4_ways(Box::leak(ways.into_boxed_slice()));
+    let damaged = Box::leak(Box::new(damaged_graph));
     let app = Arc::new(App::new(damaged).with_workers(1));
     for _ in 0..2 {
         let req = Request::post("/v1/route")
@@ -1226,7 +1225,7 @@ fn liberty_ranges_merge_across_stops_and_keep_simplified_indexes() {
     assert!(answer["geometry"]["coordinates"].as_array().unwrap().len() < legs.iter().map(|r| r.coords.len()).sum::<usize>() - 1);
     let last = answer["geometry"]["coordinates"].as_array().unwrap().len() - 1;
     assert_eq!(entries[3]["to"], last);
-    let expected = g.edge_len[0] as f64 * 0.8 + g.edge_len[1] as f64;
+    let expected = g.edge_len(0) as f64 * 0.8 + g.edge_len(1) as f64;
     assert!((foot[0]["distance"].as_f64().unwrap() - expected).abs() < 0.1);
     let empty = sidewinder_server::shape(&g, &m, &[], &sidewinder_core::crossings::Index::new(&g));
     assert_eq!(empty["liberties"], json!([]));

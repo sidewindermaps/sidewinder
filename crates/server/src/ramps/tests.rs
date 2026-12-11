@@ -38,9 +38,9 @@ fn network(marked: bool, direction: u8, own_ref: bool) -> Graph {
     }
     let mut g = n.build();
     // The two stretches are one OSM ramp way.
-    let mut edge_way = g.edge_way.to_vec();
+    let mut edge_way: Vec<u32> = (0..g.n_edges()).map(|e| g.edge_way(e)).collect();
     edge_way[3] = 2;
-    g.edge_way = edge_way.leak();
+    g.set_v4_edge_way(edge_way.leak());
     g.car_roads = marked;
     g.str_offsets = &[0, 0, 4, 9];
     g.str_bytes = b"I 64US 40";
@@ -131,11 +131,11 @@ fn ramp_refs_and_explicit_oneway_directions() {
 fn motorway_bridges_and_tunnels_are_not_ramp_crossings() {
     for flag in [graph::W_BRIDGE, graph::W_TUNNEL] {
         let mut g = network(true, 0, false);
-        let mut ways = g.ways.to_vec();
+        let mut ways: Vec<_> = g.ways_iter().collect();
         for w in &mut ways[2..5] {
             w.flags |= flag;
         }
-        g.ways = ways.leak();
+        g.set_v4_ways(ways.leak());
         let index = CrossingIndex::new(&g);
         assert!(index.ramp_crossings(&g, &[[-0.009, 0.0], [0.009, 0.0]], &[]).is_empty());
     }
@@ -161,16 +161,27 @@ fn ramp_crossings_audit() {
     let map = &app.maps[0];
     // Independent price audit: quiet every motorway arm without removing
     // its topology. Compare the actual scalar / sided movement prices.
-    let mut ways = g.ways.to_vec();
-    for w in &mut ways {
-        if w.rc() == RoadClass::Motorway {
-            w.level = tags::QUIET;
+    let mut muted = g.clone();
+    match &mut muted.layout {
+        graph::GraphLayout::V4 { ways, .. } => {
+            let mut copy = ways.to_vec();
+            for w in &mut copy {
+                if w.rc() == RoadClass::Motorway {
+                    w.level = tags::QUIET;
+                }
+            }
+            *ways = copy.leak();
+        }
+        graph::GraphLayout::V5 { ways_hot, .. } => {
+            let mut copy = ways_hot.to_vec();
+            for w in &mut copy {
+                if w.rc() == RoadClass::Motorway {
+                    w.rc_level_link = (w.rc_level_link & !(0x3 << 5)) | ((tags::QUIET & 0x3) << 5);
+                }
+            }
+            *ways_hot = copy.leak();
         }
     }
-    let muted = Graph {
-        ways: ways.leak(),
-        ..g.clone()
-    };
     let mut rows = Vec::new();
     for request in requests {
         let mut body: RouteBody = crate::street::read(request["body"].clone()).unwrap();

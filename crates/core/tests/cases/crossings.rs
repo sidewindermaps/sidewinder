@@ -90,10 +90,8 @@ fn saved_crossing_grids_match_scanned_for_bridges_lights_and_cell_boundaries() {
                 assert_eq!(rescanned.lists(), index.lists());
             }
             // Construction must not inspect edge facts, even for three empty grids.
-            let no_facts = Graph {
-                edge_way: &[],
-                ..mapped.clone()
-            };
+            let mut no_facts = mapped.clone();
+            no_facts.set_v4_edge_way(&[]);
             assert_eq!(Index::from_graph(&no_facts).entries(), index.entries());
             let straight = vec![point(-100.0, 0.0), point(100.0, 0.0)];
             let cross = index.crossings(&g, &straight);
@@ -129,11 +127,11 @@ fn saved_crossing_grids_match_scanned_for_bridges_lights_and_cell_boundaries() {
 #[test]
 fn a_car_only_viaduct_does_not_hide_a_street_level_crossing() {
     let mut g = network([0.0, 0.0], 9);
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     let bridge = ways.iter_mut().find(|w| w.has(graph::W_BRIDGE)).unwrap();
     bridge.flags = graph::W_BRIDGE;
     bridge.flags3 = graph::W3_CLOSED;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let line = [[-0.001, 0.0], [0.001, 0.0]];
     g.car_roads = false;
     let old = Index::new(&g);
@@ -148,22 +146,22 @@ fn a_car_only_viaduct_does_not_hide_a_street_level_crossing() {
     assert_eq!(Index::new(&g).crossings(&g, &line).len(), 1);
     assert_eq!(data(&g, [-1.0, -1.0, 1.0, 1.0])["bridges"].as_array().unwrap().len(), 0);
     // Alleycat's private bridges still suppress crossings.
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways.iter_mut().find(|w| w.has(graph::W_BRIDGE)).unwrap().flags3 = graph::W3_PRIVATE;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     assert!(Index::new(&g).crossings(&g, &line).is_empty());
 }
 
 #[test]
 fn ramp_crossings_do_not_borrow_lights_from_other_ways() {
     let mut g = network([0.0, 0.0], 10);
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     for w in &mut ways {
         w.road_class = RoadClass::Motorway as u8;
         w.link = 1;
         w.level = BUSY;
     }
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     let mut points = g.node_coord.to_vec();
     points[6] = [898, 2171]; // 10 m along, 24 m away: close only to the second hit.
     g.node_coord = points.leak();
@@ -176,11 +174,11 @@ fn ramp_crossings_do_not_borrow_lights_from_other_ways() {
 
 /// The crossed street's class, lanes and speed (a client 150).
 fn with_ways(mut g: Graph, edit: impl Fn(usize, &mut graph::WayInfo)) -> Graph {
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     for (i, w) in ways.iter_mut().enumerate() {
         edit(i, w);
     }
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     g
 }
 
@@ -306,7 +304,7 @@ fn with_cars(mut g: Graph, fwd: u8, bwd: u8) -> Graph {
             bwd,
             ..Default::default()
         };
-        g.ways.len()
+        g.n_ways()
     ];
     g.car_ways = Box::leak(cars.into_boxed_slice());
     g

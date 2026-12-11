@@ -89,11 +89,11 @@ fn the_built_network_routes_each_traveller_around_their_closure() {
         let ex = Extract::read_on(&path, &std::env::temp_dir(), Date::parse(date).unwrap()).unwrap();
         let g = sidewinder_build::build(ex, None).unwrap().0;
         let snap = |id| {
-            let edge = g.edge_way.iter().position(|&w| g.ways[w as usize].osm_id == id).unwrap() as u32;
+            let edge = (0..g.n_edges()).find(|&e| g.way_cold(g.edge_way(e)).osm_id() == id).unwrap() as u32;
             Snap {
                 edge,
                 frac: 0.5,
-                point: g.coord(g.edge_from[edge as usize]),
+                point: g.coord(g.edge_from(edge as usize)),
                 seg: 0,
                 dist_m: 0.0,
                 original: None,

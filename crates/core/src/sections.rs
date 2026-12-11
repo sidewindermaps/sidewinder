@@ -207,6 +207,32 @@ impl MappedSections {
         Ok(Self { map, table })
     }
 
+    /// Opens, memory-maps, and validates a sections file matching any accepted
+    /// 8-byte magic header, returning the validated mapping and matched magic.
+    /// On any error the mapping is dropped without leaking.
+    pub fn open_any(path: &Path, magics: &[&[u8; 8]]) -> Result<(Self, [u8; 8])> {
+        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: Sidewinder treats mapped binary files as immutable snapshots
+        // written atomically via temp-file rename and never modified in place
+        // while mapped.
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?);
+        if map.len() < 8 {
+            bail!("reading {}: file too short for section header", path.display());
+        }
+        let header: [u8; 8] = map[..8].try_into().unwrap();
+        let matched = magics.iter().copied().find(|m| **m == header).with_context(|| {
+            let expected: Vec<_> = magics.iter().map(|m| String::from_utf8_lossy(*m).into_owned()).collect();
+            format!(
+                "reading {}: unsupported header ({}); expected one of {}",
+                path.display(),
+                String::from_utf8_lossy(&header),
+                expected.join(", ")
+            )
+        })?;
+        let table = parse_table(&map[..], matched).with_context(|| format!("reading {}", path.display()))?;
+        Ok((Self { map, table }, header))
+    }
+
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.table.iter().find(|(n, _)| n == name).map(|(_, r)| &self.map[r.clone()])
     }

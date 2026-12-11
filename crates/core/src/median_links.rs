@@ -16,10 +16,10 @@ pub struct Candidate {
 /// against a one-way does not make it two-way). Use the departing tangent
 /// when riding out, and the arriving tangent of the reverse arc when riding in.
 fn carriageway(g: &Graph, a: u32) -> Option<f64> {
-    let w = g.way_of(a);
+    let w = g.way_hot_of(a);
     let fwd = w.has(graph::W_BIKE_FWD);
     let bwd = w.has(graph::W_BIKE_BWD);
-    if w.level != BUSY || !w.has(graph::W_BIKE) || fwd == bwd {
+    if w.level() != BUSY || !w.has(graph::W_BIKE) || fwd == bwd {
         return None;
     }
     let out = if a & 1 == 0 { fwd } else { bwd };
@@ -31,30 +31,42 @@ fn carriageway(g: &Graph, a: u32) -> Option<f64> {
 /// 40 m or past its next junction. Degree ignores car-only arms except trunks;
 /// other directions a bike cannot ride still count. No allocations or graph scan.
 pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
-    let first_len = g.edge_len[(first >> 1) as usize];
-    if !first_len.is_finite() || first_len > 40.0 || g.way_of(first).level != BUSY {
+    let (first_he, first_w) = g.edge_and_way_hot(first);
+    let first_len = first_he.len;
+    if !first_len.is_finite() || first_len > 40.0 || first_w.level() != BUSY {
         return None;
     }
-    let u = g.tail(first);
-    if g.out_arcs(u).iter().filter(|&&a| !(g.car_roads && g.way_of(a).is_car_only_non_trunk())).count() <= 2 {
+    let u = if first & 1 == 0 { first_he.from } else { first_he.to };
+    if g.out_arcs(u)
+        .iter()
+        .filter(|&&a| !(g.car_roads && g.way_hot_of(a).is_car_only_non_trunk()))
+        .count()
+        <= 2
+    {
         return None;
     }
     let mut last = first;
     let mut length = 0.0f64;
     loop {
-        if g.way_of(last).level != BUSY {
+        let (he, w) = g.edge_and_way_hot(last);
+        if w.level() != BUSY {
             return None;
         }
-        length += f64::from(g.edge_len[(last >> 1) as usize]);
+        length += f64::from(he.len);
         if !length.is_finite() || length > 40.0 {
             return None;
         }
-        let v = g.head(last);
+        let v = if last & 1 == 0 { he.to } else { he.from };
         // Also terminates zero-length loops returning to the first junction.
         if v == u {
             return None;
         }
-        let arms = || g.out_arcs(v).iter().copied().filter(|&a| !(g.car_roads && g.way_of(a).is_car_only_non_trunk()));
+        let arms = || {
+            g.out_arcs(v)
+                .iter()
+                .copied()
+                .filter(|&a| !(g.car_roads && g.way_hot_of(a).is_car_only_non_trunk()))
+        };
         if arms().count() != 2 {
             break;
         }
@@ -81,9 +93,12 @@ pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
     // (Delhi's 77885886, #43).
     let continues = |arriving: u32| {
         g.out_arcs(g.head(arriving)).iter().copied().any(|a| {
-            a != arriving ^ 1
-                && !(g.car_roads && g.way_of(a).is_car_only_non_trunk())
-                && g.way_of(a).level == BUSY
+            if a == arriving ^ 1 {
+                return false;
+            }
+            let w = g.way_hot_of(a);
+            !(g.car_roads && w.is_car_only_non_trunk())
+                && w.level() == BUSY
                 && carriageway(g, a).is_none()
                 && angle_delta(g.bearing_in(arriving), g.bearing_out(a)).abs() <= 30.0
         })
@@ -99,7 +114,7 @@ pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
 pub(crate) fn is_entry(g: &Graph, incoming: u32, outgoing: u32) -> bool {
     // At an internal degree-two node, both busy stretches are in the same
     // chain. At an endpoint only the chain's own reverse is not an entry.
-    let len = g.edge_len[(outgoing >> 1) as usize];
+    let len = g.edge_len((outgoing >> 1) as usize);
     incoming >> 1 != outgoing >> 1
         && len.is_finite()
         && len <= 40.0
@@ -113,6 +128,7 @@ pub(crate) fn is_entry(g: &Graph, incoming: u32, outgoing: u32) -> bool {
 /// link would. Its name distinguishes riding along that road from entering
 /// a median crossing. A through-junction charge is decided separately.
 fn along_its_road(g: &Graph, incoming: u32, outgoing: u32) -> bool {
-    let (from, to) = (g.way_of(incoming), g.way_of(outgoing));
-    from.level == BUSY && from.name == to.name && !g.name_is_empty(from.name)
+    let wa = g.edge_way((incoming >> 1) as usize);
+    let wb = g.edge_way((outgoing >> 1) as usize);
+    g.way_hot(wa).level() == BUSY && g.same_nonempty_name(wa, wb)
 }

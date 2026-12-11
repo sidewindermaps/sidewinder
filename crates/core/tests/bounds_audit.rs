@@ -172,7 +172,7 @@ fn api_settings_keep_baseline_stretch_costs_bounded() {
                             let m = Metric::lazy(&g, p);
                             for de in [0, 1] {
                                 let actual = m.weight(de);
-                                assert!(m.min_per_m * g.edge_len[0] <= actual + actual * 1e-6);
+                                assert!(m.min_per_m * g.edge_len(0) <= actual + actual * 1e-6);
                                 assert!(base.weight(de) / cost::modifier_factor_max(&m.p) <= actual + actual * 1e-6);
                             }
                         }

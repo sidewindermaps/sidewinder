@@ -54,9 +54,10 @@ fn tags_country_network_and_both_way_orders_store_dense_sides() {
             let ex = Extract::read_on(&source.0, &std::env::temp_dir(), Date::parse("2026-10-18").unwrap()).unwrap();
             assert_eq!(ex.countries.reread, if reread { cases.len() } else { 0 });
             let (g, _) = sidewinder_build::build(ex, None).unwrap();
-            assert_eq!(g.way_sides.len(), g.ways.len());
-            assert!(g.ways.windows(2).any(|w| w[0].osm_id > w[1].osm_id), "spatial reorder must run");
-            for (i, w) in g.ways.iter().enumerate() {
+            assert_eq!(g.way_sides.len(), g.n_ways());
+            let ways_vec: Vec<_> = g.ways_iter().collect();
+            assert!(ways_vec.windows(2).any(|w| w[0].osm_id > w[1].osm_id), "spatial reorder must run");
+            for (i, w) in ways_vec.iter().enumerate() {
                 assert_eq!(w.bike_net > 0, network);
                 assert_eq!(g.way_sides[i], cases[(w.osm_id - 100) as usize].1, "way {}", w.osm_id);
             }
@@ -77,8 +78,8 @@ fn country_reread_clears_sides_when_walking_becomes_forbidden() {
         let ex = Extract::read(&source.0, &std::env::temp_dir()).unwrap();
         assert_eq!(ex.countries.reread, 1);
         let (g, _) = sidewinder_build::build(ex, None).unwrap();
-        assert_eq!(g.ways.len(), 1);
-        assert_eq!(g.ways[0].foot, 0);
+        assert_eq!(g.n_ways(), 1);
+        assert_eq!(g.way_info(0).foot, 0);
         assert_eq!(g.way_sides, &[0]);
     }
 }
@@ -131,7 +132,7 @@ fn saves_dense_unknowns_and_loads_missing_malformed_and_future_facts() {
         }
         sections::write(&path, graph::MAGIC, &secs).unwrap();
         let mut old = graph::load(&path).unwrap();
-        assert_eq!(old.ways.len(), 1);
+        assert_eq!(old.n_ways(), 1);
         assert!(old.way_sides.is_empty());
         assert_eq!(old.way_sides(0), (Unknown, Unknown));
         let resaved = source.0.with_extension("resaved.swmap");

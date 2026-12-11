@@ -200,7 +200,7 @@ fn a_long_drive_answers_where_the_hierarchy_serves_the_car() {
             flags: 0,
             _pad: 0,
         };
-        g.ways.len()
+        g.n_ways()
     ]
     .leak();
     let g: &'static Graph = Box::leak(Box::new(g));

@@ -7,7 +7,7 @@ use sidewinder_core::{
 };
 
 fn usable(g: &Graph, de: u32) -> bool {
-    let c = g.car_ways[g.edge_way[(de / 2) as usize] as usize];
+    let c = g.car_ways[g.edge_way((de / 2) as usize) as usize];
     if de & 1 == 0 { c.fwd > 0 } else { c.bwd > 0 }
 }
 fn root(parent: &mut [u32], mut n: u32) -> u32 {
@@ -28,7 +28,7 @@ pub fn ends(g: &Graph) -> (Vec<[u32; 2]>, usize, usize) {
     let n = g.n_edges();
     let open = |e: usize| usable(g, e as u32 * 2) || usable(g, e as u32 * 2 + 1);
     let restricted = |e: usize| {
-        let c = g.car_ways[g.edge_way[e] as usize];
+        let c = g.car_ways[g.edge_way(e) as usize];
         c.flags & CAR_ENDS_ONLY != 0 || (c.fwd > 0 && c.flags & CAR_ENDS_FWD != 0) || (c.bwd > 0 && c.flags & CAR_ENDS_BWD != 0)
     };
     let mut parent: Big<u32> = Big::zeroed(n);

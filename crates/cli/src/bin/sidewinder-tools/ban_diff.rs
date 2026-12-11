@@ -54,7 +54,7 @@ fn ban_diff(base: &std::path::Path, car: &std::path::Path) -> Result<()> {
     }
     // What the new bans that name a way no bike may use are.
     let kind = |g: &graph::Graph, id: i64| {
-        g.ways.iter().find(|w| w.osm_id == id).map_or("?".to_string(), |w| {
+        g.ways_iter().find(|w| w.osm_id == id).map_or("?".to_string(), |w| {
             let who = if w.has(graph::W_BIKE) {
                 "bike"
             } else if w.has(graph::W_FOOT) {

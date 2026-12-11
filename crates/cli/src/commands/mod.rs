@@ -14,6 +14,7 @@ pub mod route;
 pub mod route_trips;
 pub mod serve;
 pub mod transit;
+pub mod upgrade;
 pub mod usage;
 
 /// Subcommands of `sidewinder`, ordered by the core build-to-serve workflow.
@@ -66,6 +67,9 @@ pub enum Command {
     /// Print daily and month-to-date request counts (without request or credential data).
     #[command(display_order = 16)]
     Usage(usage::Args),
+    /// Convert a v4 `.swmap` graph (and optional `.areas` sidecar) to the v5 hot/cold layout.
+    #[command(display_order = 17)]
+    Upgrade(upgrade::Args),
 }
 
 /// Runs one of `Command`'s subcommands.
@@ -86,5 +90,6 @@ pub fn run(cmd: Command) -> anyhow::Result<()> {
         Command::Bench(args) => route_trips::run(args),
         Command::Clients(args) => clients::run(args),
         Command::Usage(args) => usage::run(args),
+        Command::Upgrade(args) => upgrade::run(args),
     }
 }

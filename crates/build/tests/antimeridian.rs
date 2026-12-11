@@ -20,7 +20,7 @@ fn snap(g: &Graph, way: i64) -> Snap {
     Snap {
         edge,
         frac: 0.5,
-        point: interpolate(g.coord(g.edge_from[edge as usize]), g.coord(g.edge_to[edge as usize]), 0.5),
+        point: interpolate(g.coord(g.edge_from(edge as usize)), g.coord(g.edge_to(edge as usize)), 0.5),
         seg: 0,
         dist_m: 0.0,
         original: None,

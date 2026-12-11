@@ -39,9 +39,9 @@ fn liberties_pay_by_length_and_keep_riding_time() {
             assert_eq!(full.seconds(1), ordinary.seconds(1), "the permitted direction keeps its normal speed");
         }
         for de in [0, 2] {
-            close(full.seconds(de) as f64, g.edge_len[(de / 2) as usize] as f64 / (12.0 / 3.6), "riding time");
+            close(full.seconds(de) as f64, g.edge_len((de / 2) as usize) as f64 / (12.0 / 3.6), "riding time");
             assert_eq!(full.seconds(de), half.seconds(de));
-            let distance_cost = g.edge_len[(de / 2) as usize] * full.p.distance_influence / 1000.0;
+            let distance_cost = g.edge_len((de / 2) as usize) * full.p.distance_influence / 1000.0;
             close(
                 (half.weight(de) - distance_cost) as f64,
                 2.0 * (full.weight(de) - distance_cost) as f64,
@@ -123,7 +123,7 @@ fn alleycat_bounds_cover_large_factors_and_hills() {
         )
         .unwrap();
         for m in [Metric::lazy(&g, p.clone()), Metric::cached(&g, p)] {
-            assert!(m.min_per_m <= m.weight(0) / g.edge_len[0] + 1e-6);
+            assert!(m.min_per_m <= m.weight(0) / g.edge_len(0) + 1e-6);
             assert!(m.turn(0, 2).is_infinite());
             let mut turns = Vec::new();
             m.turns_from(0, &mut turns);

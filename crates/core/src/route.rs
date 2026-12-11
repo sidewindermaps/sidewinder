@@ -131,7 +131,7 @@ pub fn assemble(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) ->
         let first = i == 0;
         let last = i == n - 1;
         let (pts, ele) = partial(g, de, first.then_some(src), last.then_some(dst));
-        let full = g.edge_len[(de >> 1) as usize] as f64;
+        let full = g.edge_len((de >> 1) as usize) as f64;
         let len = if first || last { line_len(&pts) } else { full };
         let secs = m.seconds(de) as f64 * if full > 0.0 { len / full } else { 0.0 };
         pieces.push(Piece {

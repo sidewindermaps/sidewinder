@@ -22,9 +22,9 @@ fn line(way_tags: &[(&str, &str)], node_tags: &[(&str, &str)]) -> Graph {
 }
 
 fn snap(g: &Graph, id: i64) -> Snap {
-    let edge = g.edge_way.iter().position(|&w| g.ways[w as usize].osm_id == id).unwrap() as u32;
-    let a = g.coord(g.edge_from[edge as usize]);
-    let b = g.coord(g.edge_to[edge as usize]);
+    let edge = (0..g.n_edges()).find(|&e| g.way_cold(g.edge_way(e)).osm_id() == id).unwrap() as u32;
+    let a = g.coord(g.edge_from(edge as usize));
+    let b = g.coord(g.edge_to(edge as usize));
     Snap {
         edge,
         frac: 0.5,
@@ -82,7 +82,7 @@ fn legal_reverse_pushing_keeps_the_existing_speed_and_priority() {
                 ..Params::default()
             },
         );
-        let secs = g.edge_len[(de >> 1) as usize] / (6.0 / 3.6);
+        let secs = g.edge_len((de >> 1) as usize) / (6.0 / 3.6);
         let priority = wi.bike_priority * if highway == "cycleway" { 0.25 } else { 0.5 };
         assert!((m.seconds(de) - secs).abs() < 0.001);
         assert!((m.weight(de) - secs / priority).abs() < 0.001);
@@ -163,7 +163,7 @@ fn directional_walking_uses_general_access_and_oneway_only_as_fallbacks() {
 
 fn assert_modes(tags: &[(&str, &str)], expected: (bool, bool)) {
     let g = line(tags, &[]);
-    let wi = g.ways.iter().find(|w| w.osm_id == 20);
+    let wi = g.ways_iter().find(|w| w.osm_id == 20);
     assert_eq!(
         (wi.is_some_and(|w| w.has(graph::W_BIKE)), wi.is_some_and(|w| w.has(graph::W_FOOT))),
         expected,

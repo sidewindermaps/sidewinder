@@ -32,8 +32,7 @@ fn exports_routing_labels_and_client_shape() {
     let facts = |w: &Value| json!([w["name"], w["forward"], w["backward"], w["ride_forward"], w["ride_backward"]]);
     // The same labels routing reports in a route's `infra`.
     for &w in &ways {
-        let way = g.ways.iter().position(|i| i.osm_id == w["id"].as_i64().unwrap()).unwrap();
-        let info = &g.ways[way];
+        let info = g.ways_iter().find(|i| i.osm_id == w["id"].as_i64().unwrap()).unwrap();
         let name = |k: u8| match k {
             0 => Value::Null,
             k => json!(sidewinder_core::kinds::INFRA_NAMES[k as usize]),

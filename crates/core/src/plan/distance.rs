@@ -55,7 +55,7 @@ pub(super) fn longer_than(g: &Graph, a: &Snap, b: &Snap, threshold: f64, control
     let distance = |a, b| haversine(a, b) * SCALE;
     let mut heap = BinaryHeap::new();
     let mut distances = HashMap::new();
-    for node in [g.edge_from[a.edge as usize], g.edge_to[a.edge as usize]] {
+    for node in [g.edge_from(a.edge as usize), g.edge_to(a.edge as usize)] {
         let d = distance(a.point, g.coord(node));
         let bound = d + distance(g.coord(node), b.point);
         if !bound.is_finite() {
@@ -67,7 +67,7 @@ pub(super) fn longer_than(g: &Graph, a: &Snap, b: &Snap, threshold: f64, control
             heap.push(Item { bound, distance: d, node });
         }
     }
-    let targets = [g.edge_from[b.edge as usize], g.edge_to[b.edge as usize]];
+    let targets = [g.edge_from(b.edge as usize), g.edge_to(b.edge as usize)];
     let budget = MAX_SETTLED.min(control.max_settled);
     let mut settled = 0;
     let mut work = control.batch();
@@ -90,7 +90,7 @@ pub(super) fn longer_than(g: &Graph, a: &Snap, b: &Snap, threshold: f64, control
         settled += 1;
         for &de in g.out_arcs(node) {
             let to = g.head(de);
-            let next = d + f64::from(g.edge_len[(de >> 1) as usize]) * SCALE;
+            let next = d + f64::from(g.edge_len((de >> 1) as usize)) * SCALE;
             if !next.is_finite() {
                 return (false, settled);
             }

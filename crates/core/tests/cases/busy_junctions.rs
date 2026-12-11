@@ -112,12 +112,10 @@ fn ring_passes_two_arms_but_entry_exit_and_quiet_arms_add_nothing() {
     assert_eq!(added(&g, &p, 8, 0), 0.0, "entry");
     assert_eq!(added(&g, &p, 4, 14), 0.0, "exit");
     agree(&g, p.clone());
-    let mut ways = g.ways.to_vec();
+    let mut g = g;
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[5].level = QUIET;
-    let g = Graph {
-        ways: Box::leak(ways.into_boxed_slice()),
-        ..g
-    };
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     assert_eq!(added(&g, &p, 0, 2), 0.0);
     agree(&g, p);
 }

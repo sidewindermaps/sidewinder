@@ -74,7 +74,7 @@ fn grade_prices_each_severity_and_direction_but_not_protection_or_other_levels()
                             };
                             0.8_f32.powf(severity)
                         };
-                        let distance_cost = g.edge_len[0] * p.distance_influence / 1000.0;
+                        let distance_cost = g.edge_len(0) * p.distance_influence / 1000.0;
                         close(
                             new.weight(de) as f64,
                             ((old.weight(de) - distance_cost) / grade + distance_cost) as f64,

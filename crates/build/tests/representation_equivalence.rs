@@ -140,9 +140,9 @@ fn split_way_preserves_access_costs_instructions_and_api_crossings() {
             let (a, b) = (metric(&whole, model, cached), metric(&split, model, cached));
             for back in [false, true] {
                 let base = arc(&whole, 1, 4) ^ u32::from(back);
-                let per_m = a.weight(base) / whole.edge_len[(base >> 1) as usize];
-                for (e, w) in split.edge_way.iter().enumerate() {
-                    if ![10, 11].contains(&split.ways[*w as usize].osm_id) {
+                let per_m = a.weight(base) / whole.edge_len((base >> 1) as usize);
+                for e in 0..split.n_edges() {
+                    if ![10, 11].contains(&split.way_cold(split.edge_way(e)).osm_id()) {
                         continue;
                     }
                     let de = e as u32 * 2 + u32::from(back);
@@ -152,7 +152,7 @@ fn split_way_preserves_access_costs_instructions_and_api_crossings() {
                         cost::bike_usable(&split, de)
                     });
                     assert!(a.usable(base) && b.usable(de));
-                    close(f64::from(per_m), f64::from(b.weight(de) / split.edge_len[e]), 1e-6, model);
+                    close(f64::from(per_m), f64::from(b.weight(de) / split.edge_len(e)), 1e-6, model);
                 }
                 let (from, to) = if back { (5, 1) } else { (1, 5) };
                 let (ra, rb) = (trip(&whole, &a, from, to), trip(&split, &b, from, to));
@@ -225,14 +225,14 @@ fn attached_and_separate_track_preserve_direction_and_calm_preference() {
     assert_eq!(attached.way_of(road).infra_for(false), INFRA_PROTECTED);
     assert_eq!(attached.way_of(road).infra_for(true), INFRA_NONE);
     assert_eq!(separate.way_of(track).infra_for(false), INFRA_PATH);
-    for w in separate.ways.iter().filter(|w| w.osm_id == 10) {
+    for w in separate.ways_iter().filter(|w| w.osm_id == 10) {
         assert_eq!((w.infra_for(false), w.infra_for(true)), (INFRA_NONE, INFRA_NONE));
     }
     for cached in [false, true] {
         let (a, b) = (metric(&attached, "safer", cached), metric(&separate, "safer", cached));
         close(
-            f64::from(a.weight(road) / attached.edge_len[(road >> 1) as usize]),
-            f64::from(b.weight(track) / separate.edge_len[(track >> 1) as usize]),
+            f64::from(a.weight(road) / attached.edge_len((road >> 1) as usize)),
+            f64::from(b.weight(track) / separate.edge_len((track >> 1) as usize)),
             1e-6,
             "track cost per metre",
         );
@@ -553,8 +553,8 @@ fn translation_pair(lon: f64, compare_instructions: bool) {
                     assert!(a.usable(da) && b.usable(db));
                     assert_eq!(base.de_bearing[da as usize], moved.de_bearing[db as usize], "translated stored bearings");
                     close(
-                        f64::from(base.edge_len[(da >> 1) as usize]),
-                        f64::from(moved.edge_len[(db >> 1) as usize]),
+                        f64::from(base.edge_len((da >> 1) as usize)),
+                        f64::from(moved.edge_len((db >> 1) as usize)),
                         0.02,
                         "translated stretch metres",
                     );

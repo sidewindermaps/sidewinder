@@ -101,14 +101,37 @@ pub fn area_of(g: &Graph, e: u32, foot: bool) -> Option<u32> {
     rows.binary_search_by_key(&e, |r| r[0]).ok().map(|i| rows[i][1])
 }
 
-/// A direction's way as the mode sees it with its private access lifted,
-/// when the stretch is ends-only for the mode; None otherwise.
-pub fn opened(g: &Graph, de: u32, foot: bool) -> Option<WayInfo> {
-    let r = rider_way(g, g.edge_way[(de >> 1) as usize])?;
+/// A direction's hot way facts as the mode sees it with its private access
+/// lifted, when the stretch is ends-only for the mode; None otherwise.
+/// Never touches `ways_cold` on `SWMAP005`.
+pub fn opened_hot(g: &Graph, de: u32, foot: bool) -> Option<graph::HotWay> {
+    let (he, mut w) = g.edge_and_way_hot(de);
+    let r = rider_way(g, he.way)?;
     if r.modes & mode(foot) == 0 {
         return None;
     }
-    let mut w = *g.way_of(de);
+    if r.modes & RIDER_FOOT != 0 {
+        w.flags |= r.flags & graph::W_FOOT;
+        w.set_foot(r.foot);
+        w.foot_priority = r.foot_priority;
+    }
+    if !foot {
+        let bike = graph::W_BIKE | graph::W_BIKE_FWD | graph::W_BIKE_BWD;
+        w.flags = (w.flags & !bike) | (r.flags & bike);
+        w.bike_priority = r.bike_priority;
+        w.flags3 = r.flags3;
+    }
+    Some(w)
+}
+
+/// A direction's way as the mode sees it with its private access lifted,
+/// when the stretch is ends-only for the mode; None otherwise.
+pub fn opened(g: &Graph, de: u32, foot: bool) -> Option<WayInfo> {
+    let r = rider_way(g, g.edge_way((de >> 1) as usize))?;
+    if r.modes & mode(foot) == 0 {
+        return None;
+    }
+    let mut w = g.way_of(de);
     // A walker's facts: a walk's own, and a bike's too, which pushes against
     // a one-way where someone on foot may go (`foot=no` keeps it from it,
     // as on a public street).

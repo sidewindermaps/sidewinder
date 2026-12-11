@@ -99,13 +99,13 @@ fn leg_bound(q: &mut potential::Query, p: &Potentials, g: &graph::Graph, m: &Met
     q.prepare(
         p,
         &[
-            (g.edge_from[et as usize], part(et * 2, b.frac)),
-            (g.edge_to[et as usize], part(et * 2 + 1, 1.0 - b.frac)),
+            (g.edge_from(et as usize), part(et * 2, b.frac)),
+            (g.edge_to(et as usize), part(et * 2 + 1, 1.0 - b.frac)),
         ],
     );
     let backward_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let f = part(es * 2, 1.0 - a.frac) + q.get(p, g.edge_to[es as usize]);
-    let r = part(es * 2 + 1, a.frac) + q.get(p, g.edge_from[es as usize]);
+    let f = part(es * 2, 1.0 - a.frac) + q.get(p, g.edge_to(es as usize));
+    let r = part(es * 2 + 1, a.frac) + q.get(p, g.edge_from(es as usize));
     (f.min(r), backward_ms)
 }
 

@@ -62,15 +62,15 @@ pub fn records(g: &Graph) -> (Vec<Record<'_>>, Stats) {
     // By OSM id, as an OSM export lists ways; then by the graph's way, so two
     // records for one id stay apart.
     edges.par_sort_unstable_by_key(|&e| {
-        let way = g.edge_way[e as usize];
-        (g.ways[way as usize].osm_id, way, e)
+        let way = g.edge_way(e as usize);
+        (g.way_cold(way).osm_id(), way, e)
     });
-    let groups: Vec<&[u32]> = edges.chunk_by(|&a, &b| g.edge_way[a as usize] == g.edge_way[b as usize]).collect();
+    let groups: Vec<&[u32]> = edges.chunk_by(|&a, &b| g.edge_way(a as usize) == g.edge_way(b as usize)).collect();
     let per_way: Vec<(Vec<Record<'_>>, usize, usize)> = groups
         .par_iter()
         .map(|group| {
-            let way = g.edge_way[group[0] as usize];
-            let w = &g.ways[way as usize];
+            let way = g.edge_way(group[0] as usize);
+            let w = g.way_info(way);
             let pieces = trails(g, group);
             let label = |against: bool| match w.infra_for(against) {
                 INFRA_NONE => None,
@@ -167,8 +167,8 @@ fn push_deg(s: &mut String, v: i32) {
 /// arriving; any, for a closed way) finds one. Where the graph lacks part of
 /// the way, the walk breaks into the connected pieces left.
 pub fn trails(g: &Graph, group: &[u32]) -> Vec<Vec<u32>> {
-    let from = |e: u32| g.edge_from[e as usize];
-    let to = |e: u32| g.edge_to[e as usize];
+    let from = |e: u32| g.edge_from(e as usize);
+    let to = |e: u32| g.edge_to(e as usize);
     if group.len() == 1 {
         return vec![group.to_vec()];
     }
@@ -253,7 +253,9 @@ mod tests {
             n.edge(a, b).way.infra = INFRA_PATH;
         }
         let mut g = n.build();
-        g.edge_way = Box::leak(vec![0; stretches.len()].into_boxed_slice());
+        if let crate::graph::GraphLayout::V4 { edge_way, .. } = &mut g.layout {
+            *edge_way = Box::leak(vec![0; stretches.len()].into_boxed_slice());
+        }
         g
     }
 

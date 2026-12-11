@@ -21,9 +21,9 @@ fn line(node_tags: &[(&str, &str)], way_tags: &[(&str, &str)]) -> Graph {
     build(&p)
 }
 fn snap(g: &Graph, id: i64, frac: f64) -> Snap {
-    let edge = g.edge_way.iter().position(|&w| g.ways[w as usize].osm_id == id).unwrap() as u32;
-    let a = g.coord(g.edge_from[edge as usize]);
-    let b = g.coord(g.edge_to[edge as usize]);
+    let edge = (0..g.n_edges()).find(|&e| g.way_cold(g.edge_way(e)).osm_id() == id).unwrap() as u32;
+    let a = g.coord(g.edge_from(edge as usize));
+    let b = g.coord(g.edge_to(edge as usize));
     Snap {
         edge,
         frac,
@@ -126,11 +126,9 @@ fn ferry_duration_survives_a_connected_intermediate_node() {
     for model in ["direct", "walk-direct"] {
         let sum = |g: &Graph| {
             let m = Metric::lazy(g, Params::builtin(model, None).unwrap());
-            g.edge_way
-                .iter()
-                .enumerate()
-                .filter(|&(_, &w)| g.ways[w as usize].osm_id == 10)
-                .map(|(e, _)| m.seconds(e as u32 * 2) as f64)
+            (0..g.n_edges())
+                .filter(|&e| g.way_cold(g.edge_way(e)).osm_id() == 10)
+                .map(|e| m.seconds(e as u32 * 2) as f64)
                 .sum::<f64>()
         };
         let (a, b) = (sum(&whole), sum(&split));

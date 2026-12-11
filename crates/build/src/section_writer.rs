@@ -4,17 +4,19 @@
 
 use anyhow::{Context, Result, bail};
 use bytemuck::Pod;
-use sidewinder_core::graph::{self, FORMAT, Graph};
+use sidewinder_core::graph::{self, FORMAT, FORMAT_V5, Graph};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-/// What `graph::save` starts a file with.
-const MAGIC: &[u8; 8] = graph::MAGIC;
-const _: () = assert!(FORMAT == 4, "a new graph format: check MAGIC and this layout against graph::save");
+const _: () = assert!(
+    FORMAT == 4 && FORMAT_V5 == 5,
+    "a new graph format: check MAGIC and section layout against graph::save"
+);
 
 pub struct GraphFile {
     file: File,
+    magic: &'static [u8; 8],
     /// The sections in the file's order (core's), each with its length in
     /// bytes once that's known.
     sections: Vec<(&'static str, Option<u64>)>,
@@ -25,8 +27,13 @@ fn align(x: u64) -> u64 {
 }
 
 impl GraphFile {
-    pub fn create(path: &Path) -> Result<GraphFile> {
-        let sections = graph::SECTION_NAMES.iter().map(|&name| (name, None)).collect();
+    pub fn create_with_format(path: &Path, format: u32) -> Result<GraphFile> {
+        let (magic, names) = match format {
+            FORMAT => (graph::MAGIC, graph::SECTION_NAMES),
+            FORMAT_V5 => (graph::MAGIC_V5, graph::SECTION_NAMES_V5),
+            _ => bail!("unsupported graph format {format} (expected 4 or 5)"),
+        };
+        let sections = names.iter().map(|&name| (name, None)).collect();
         let file = File::options()
             .read(true)
             .write(true)
@@ -34,7 +41,7 @@ impl GraphFile {
             .truncate(true)
             .open(path)
             .with_context(|| format!("creating {}", path.display()))?;
-        Ok(GraphFile { file, sections })
+        Ok(GraphFile { file, magic, sections })
     }
 
     /// How long a section is, in bytes.
@@ -74,6 +81,19 @@ impl GraphFile {
         Ok(())
     }
 
+    /// Reads `data` from a section, `first` items in. Safe to call concurrently
+    /// with writes to disjoint ranges of the same section.
+    pub fn read<T: Pod>(&self, name: &str, first: usize, data: &mut [T]) -> Result<()> {
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(data);
+        let start = (first * size_of::<T>()) as u64;
+        let len = self.sections.iter().find(|s| s.0 == name).and_then(|s| s.1).unwrap_or(0);
+        if start + bytes.len() as u64 > len {
+            bail!("{name}: read of {} bytes at {start} runs past its {len}", bytes.len());
+        }
+        self.file.read_exact_at(bytes, self.offset(name)? + start)?;
+        Ok(())
+    }
+
     pub fn read_flag(&self, node: u32) -> Result<u32> {
         let mut bytes = [0; 4];
         self.file.read_exact_at(&mut bytes, self.offset("node_flags")? + node as u64 * 4)?;
@@ -84,7 +104,7 @@ impl GraphFile {
     /// and how long it is (0 while that isn't known).
     pub fn write_table(&self) -> Result<()> {
         let mut t = Vec::with_capacity(16 + 32 * self.sections.len());
-        t.extend_from_slice(MAGIC);
+        t.extend_from_slice(self.magic);
         t.extend_from_slice(&(self.sections.len() as u64).to_le_bytes());
         for &(name, len) in &self.sections {
             let mut n = [0u8; 16];

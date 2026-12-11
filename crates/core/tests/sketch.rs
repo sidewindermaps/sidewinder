@@ -326,7 +326,7 @@ fn closed_near_closed_and_open_loops_keep_partial_endpoints_without_reuse() {
     for profile in ["calm", "direct", "wander"] {
         let m = Metric::cached(&g, Params::for_request("bike", profile, false, false, "any", false, false).unwrap());
         for gap in [0.0, 15.0, 60.0] {
-            let end = support::at(&g, 0, start.frac - gap / f64::from(g.edge_len[0]));
+            let end = support::at(&g, 0, start.frac - gap / f64::from(g.edge_len(0)));
             let stroke = [start.point, g.coord(6), g.coord(6 * 21 + 6), g.coord(6 * 21), g.coord(0), end.point];
             assert_eq!(sketch::is_closed(&stroke), gap <= 50.0);
             let mut search = Search::new(&g);
@@ -461,11 +461,11 @@ fn finger_wobble_keeps_the_profiles_through_street_but_a_deliberate_bend_leaves_
 #[test]
 fn sided_open_and_closed_sketches_keep_continuous_sides() {
     let mut g = grid();
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     for w in &mut ways {
         w.level = sidewinder_core::kinds::BUSY;
     }
-    g.ways = ways.leak();
+    g.set_v4_ways(ways.leak());
     let mut p = Params::builtin("walk-explore", None).unwrap();
     p.sides = true;
     let m = Metric::cached(&g, p);

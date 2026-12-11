@@ -8,9 +8,9 @@ fn weights_keep_old_bounds_after_crossing_tuning() {
     use crate::support::{at, close, reference};
     use sidewinder_core::{cost, hierarchy::Pool, search::Search};
     let mut g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], false, None);
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[0].level = MODERATE;
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let p = Params::builtin("safer", None).unwrap();
     let old_no_crossings = Params {
         moderate_factor: 1.0,
@@ -209,10 +209,10 @@ fn moderate_cost_only_applies_between_quiet_ways_without_signals() {
     let p = Params::builtin("safer", None).unwrap();
     for light in [None, Some(20.0)] {
         let mut g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], false, light);
-        let mut ways = g.ways.to_vec();
+        let mut ways: Vec<_> = g.ways_iter().collect();
         ways[2].level = MODERATE;
         ways[3].level = MODERATE;
-        g.ways = Box::leak(ways.into_boxed_slice());
+        g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
         assert_turn(&g, p.clone(), if light.is_some() { 0.0 } else { p.cross_moderate });
     }
 }
@@ -293,7 +293,7 @@ fn walking_way_signals_apply_only_to_the_traversed_movement() {
                 flags[1] |= u32::from(N_SIGNALS);
             }
             g.node_flags = Box::leak(flags.into_boxed_slice());
-            let mut ways = g.ways.to_vec();
+            let mut ways: Vec<_> = g.ways_iter().collect();
             ways[2].level = level;
             ways[3].level = level;
             if let Some(i) = match source {
@@ -304,7 +304,7 @@ fn walking_way_signals_apply_only_to_the_traversed_movement() {
             } {
                 ways[i].flags2 |= W2_CROSSING | W2_CROSSING_SIGNALS;
             }
-            g.ways = Box::leak(ways.into_boxed_slice());
+            g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
             for model in ["walk-chill", "walk-direct", "walk-explore"] {
                 let p = Params::builtin(model, None).unwrap();
                 // A nonzero signalled price proves this selects the same
@@ -353,9 +353,9 @@ fn walking_potentials_bound_signalled_crossings() {
         let mut flags = g.node_flags.to_vec();
         flags[1] |= u32::from(N_CROSSING);
         g.node_flags = Box::leak(flags.into_boxed_slice());
-        let mut ways = g.ways.to_vec();
+        let mut ways: Vec<_> = g.ways_iter().collect();
         ways[1].flags2 |= W2_CROSSING_SIGNALS;
-        g.ways = Box::leak(ways.into_boxed_slice());
+        g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
         let p = Params::builtin(model, None).unwrap();
         let dir = std::env::temp_dir().join(format!("sidewinder-walk-potentials-{}-{model}", std::process::id()));
         let pool = Pool::load(&crate::potentials::write_pool(&g, &dir, &[model]), &g).unwrap();

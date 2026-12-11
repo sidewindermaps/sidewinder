@@ -67,7 +67,7 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
         let e = e as u32;
         *k = if public(e * 2) || public(e * 2 + 1) {
             PUBLIC
-        } else if rider_ends::rider_way(g, g.edge_way[e as usize]).is_some_and(|r| r.modes & bit != 0) && (opened(e * 2) || opened(e * 2 + 1)) {
+        } else if rider_ends::rider_way(g, g.edge_way(e as usize)).is_some_and(|r| r.modes & bit != 0) && (opened(e * 2) || opened(e * 2 + 1)) {
             ENDS_ONLY
         } else {
             UNUSABLE
@@ -215,7 +215,7 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
         *x = i as u32;
     }
     for e in 0..n {
-        let (a, b) = (g.edge_from[e], g.edge_to[e]);
+        let (a, b) = (g.edge_from(e), g.edge_to(e));
         if kind[e] != UNUSABLE && passes(a as usize) && passes(b as usize) {
             let (a, b) = (root(&mut nodes, a), root(&mut nodes, b));
             if a != b {
@@ -223,7 +223,7 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
             }
         }
     }
-    let island_of = |e: usize, nodes: &mut [u32]| [g.edge_from[e], g.edge_to[e]].into_iter().find(|&v| passes(v as usize)).map(|v| root(nodes, v));
+    let island_of = |e: usize, nodes: &mut [u32]| [g.edge_from(e), g.edge_to(e)].into_iter().find(|&v| passes(v as usize)).map(|v| root(nodes, v));
     let mut anchored: Big<u8> = Big::zeroed(g.n_nodes());
     for e in 0..n {
         if kind[e] == PUBLIC
@@ -264,7 +264,7 @@ mod tests {
     /// Keep `streets` as the build keeps a private street: closed to
     /// riders, its opened facts beside.
     fn private(g: &mut Graph, streets: &[u32]) {
-        let mut ways = g.ways.to_vec();
+        let mut ways: Vec<_> = g.ways_iter().collect();
         let mut riders = Vec::new();
         for &e in streets {
             let w = &mut ways[e as usize];
@@ -284,7 +284,7 @@ mod tests {
             w.foot_priority = 0;
             w.flags3 = W3_CLOSED;
         }
-        g.ways = ways.leak();
+        g.set_v4_ways(ways.leak());
         g.rider_ways = riders.leak();
     }
 

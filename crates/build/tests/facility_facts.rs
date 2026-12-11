@@ -165,10 +165,10 @@ fn pushing_against_oneway_keeps_road_facts() {
     assert!(g.facility(1).is_some());
     // Test a facility whose direction is present but access permits riding
     // only forward (classification and permissions are independent facts).
-    let mut ways = g.ways.to_vec();
+    let mut ways: Vec<_> = g.ways_iter().collect();
     ways[0].flags &= !graph::W_BIKE_BWD;
     ways[0].level = sidewinder_core::kinds::BUSY; // Alleycat falls back to pushing too.
-    g.ways = Box::leak(ways.into_boxed_slice());
+    g.set_v4_ways(Box::leak(ways.into_boxed_slice()));
     let facts = g.facility_facts;
     for model in ["safer", "scofflaw"] {
         g.facility_facts = facts;
@@ -215,7 +215,7 @@ fn encoding_roundtrip_and_missing_section() {
     let old = graph::load(&path).unwrap();
     assert!(old.facility_facts.is_empty());
     let m = Metric::lazy(&old, params("bike-blank", false));
-    assert_eq!(m.seconds(0), old.edge_len[0] / (18.0 / 3.6));
+    assert_eq!(m.seconds(0), old.edge_len(0) / (18.0 / 3.6));
     assert!(graph::SEARCH_SECTIONS.contains(&"facility_facts"));
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -238,8 +238,8 @@ fn smooth_track_beside_cobbles_can_be_faster_and_paint_can_be_protected() {
     assert_eq!(g.way_of(0).infra_for(false), sidewinder_core::kinds::INFRA_PROTECTED);
     assert_eq!(g.facility(0).unwrap().speed, 15.0);
     let m = Metric::lazy(&g, params("bike-blank", false));
-    assert_eq!(m.seconds(0), g.edge_len[0] / (15.0 / 3.6));
-    assert_eq!(m.seconds(1), g.edge_len[0] / (5.0 / 3.6));
+    assert_eq!(m.seconds(0), g.edge_len(0) / (15.0 / 3.6));
+    assert_eq!(m.seconds(1), g.edge_len(0) / (5.0 / 3.6));
 }
 
 #[test]
@@ -279,15 +279,16 @@ fn relation_speeds_alleycat_and_unsorted_input_keep_their_facility() {
         let g = sidewinder_build::build(ex, None).unwrap().0;
         assert_eq!(g.facility_facts.len(), 3);
         assert!(g.facility_facts.windows(2).all(|p| (p[0].way, p[0].against) < (p[1].way, p[1].against)));
-        for (e, &w) in g.edge_way.iter().enumerate() {
+        for e in 0..g.n_edges() {
+            let w = g.edge_way(e);
             let de = e as u32 * 2;
             let f = g.facility(de).unwrap();
-            if g.ways[w as usize].osm_id == 30 {
+            if g.way_cold(w).osm_id() == 30 {
                 assert_eq!(g.name(f.surface), "asphalt");
                 assert_eq!(f.speed, if network { 18.0 } else { 6.0 });
                 assert_eq!(g.riding_speed(de), if network { 18.0 } else { 12.0 });
                 let m = Metric::lazy(&g, params("scofflaw", false));
-                assert_eq!(m.seconds(de), g.edge_len[e] / (g.riding_speed(de) / 3.6));
+                assert_eq!(m.seconds(de), g.edge_len(e) / (g.riding_speed(de) / 3.6));
             } else {
                 assert_eq!(g.name(f.surface), "sett");
                 assert_eq!(f.speed, 12.0);
@@ -306,7 +307,7 @@ fn cargo_reads_width_and_roughness_independently_of_speed() {
         tags.extend([("cycleway:right", "lane"), own]);
         let mut g = line(&tags, false);
         let p = params("bike-blank", true);
-        let distance = g.edge_len[0] * p.distance_influence / 1000.0;
+        let distance = g.edge_len(0) * p.distance_influence / 1000.0;
         let m = Metric::lazy(&g, p.clone());
         let (weight, seconds) = (m.weight(0), m.seconds(0));
         g.facility_facts = &[];

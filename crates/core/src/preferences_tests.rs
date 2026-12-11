@@ -468,7 +468,7 @@ fn every_builtin_bounds_random_custom_profiles_where_it_says_so() {
                 bounded += 1;
                 for de in 0..g.n_edges() as u32 * 2 {
                     let (ws, wt) = (ms.weight(de), mt.weight(de));
-                    let len = g.edge_len[(de >> 1) as usize];
+                    let len = g.edge_len((de >> 1) as usize);
                     if ws.is_finite() && (wt * l < ws * (1.0 - 1e-5) || wt * (1.0 + 1e-5) < ws / divide + per_m * len) {
                         fails.push(format!("trial {trial}: {name} under {start} {} at {de}: {ws} {wt} λ {l}", prefs.echo()));
                         break;

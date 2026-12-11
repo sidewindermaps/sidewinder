@@ -190,7 +190,7 @@ async fn car_errors_and_unsupported_endpoints() {
     }
     // Retain car facts but close every car street: inside coverage, no snap within 500 m.
     let closed = Box::leak(Box::new(Graph {
-        car_ways: vec![sidewinder_core::car::CarWay::default(); tower_grove().ways.len()].leak(),
+        car_ways: vec![sidewinder_core::car::CarWay::default(); tower_grove().n_ways()].leak(),
         ..tower_grove().clone()
     }));
     let closed = Arc::new(App::new(closed).with_keys(vec!["internal".into()]));

@@ -251,7 +251,7 @@ fn arm(g: &Graph, m: &Metric, de: u32, heading: f64, at: [f64; 2]) -> Arm {
     let ride = w.has(if de & 1 == 1 { graph::W_BIKE_BWD } else { graph::W_BIKE_FWD });
     Arm {
         angle: delta(heading, orientation(at, arm_point(g, de))),
-        kind: Kind::of(w),
+        kind: Kind::of(&w),
         enter: m.usable(de) && (m.p.foot || ride),
         name: w.name,
     }
@@ -364,7 +364,7 @@ fn turn(g: &Graph, m: &Metric, r: &Route, before: &Instr, s: &Instr) -> Option<T
 /// A junction of three or more streets, alleys, service roads or paths:
 /// somewhere a rider could turn.
 fn is_corner(g: &Graph, node: u32) -> bool {
-    g.out_arcs(node).iter().filter(|&&a| Kind::of(g.way_of(a)).counts().is_some()).count() >= 3
+    g.out_arcs(node).iter().filter(|&&a| Kind::of(&g.way_of(a)).counts().is_some()).count() >= 3
 }
 
 /// Nearer straight on than this (radians) is the same street going on.
@@ -388,7 +388,7 @@ fn ahead(g: &Graph, node: u32, heading: f64, skip: [u32; 2]) -> Vec<[f64; 2]> {
             .filter(|&(_, d)| d < STRAIGHT)
             .min_by(|x, y| x.1.total_cmp(&y.1));
         let Some((a, _)) = next else { break };
-        walked += f64::from(g.edge_len[(a >> 1) as usize]);
+        walked += f64::from(g.edge_len((a >> 1) as usize));
         if walked > AHEAD_M {
             break;
         }

@@ -111,7 +111,7 @@ fn tagged_oneway(g: &Graph, de: u32) -> bool {
     let w = g.way_of(de);
     match crate::car::way(g, de) {
         Some(c) if !w.has(W_ROUNDABOUT) => (c.fwd == 0) != (c.bwd == 0),
-        _ => oneway_inferred(w),
+        _ => oneway_inferred(&w),
     }
 }
 
@@ -137,7 +137,7 @@ pub fn way_facts(g: &Graph, de: u32) -> Facts {
     Facts {
         class: class_name(w.rc(), w.link != 0),
         lanes,
-        maxspeed: posted(w).map(|v| (f64::from(v) * 10.0).round() / 10.0),
+        maxspeed: posted(&w).map(|v| (f64::from(v) * 10.0).round() / 10.0),
     }
 }
 
@@ -773,7 +773,7 @@ pub fn ramp_street(g: &Graph, e: usize) -> bool {
 
 fn ramp_group(g: &Graph, e: u32) -> String {
     // Names and inherited refs describe a ramp; they do not identify it.
-    format!("way:{}", g.edge_way[e as usize])
+    format!("way:{}", g.edge_way(e as usize))
 }
 
 fn motor_direction(w: &crate::graph::WayInfo) -> Option<bool> {
@@ -794,7 +794,7 @@ fn motor_direction(w: &crate::graph::WayInfo) -> Option<bool> {
 pub fn ramp_details(g: &Graph, de: u32) -> Ramp {
     let de = de & !1;
     let w = g.way_of(de);
-    let direction = motor_direction(w);
+    let direction = motor_direction(&w);
     let mut refs = Vec::new();
     let mut complete = true;
     let mut ends = Vec::new();
@@ -827,7 +827,7 @@ pub fn ramp_details(g: &Graph, de: u32) -> Ramp {
                         }
                         continue;
                     }
-                    match motor_direction(road) {
+                    match motor_direction(&road) {
                         Some(forward) if (a & 1 == 0) != (forward != upstream) => continue,
                         None => known = false,
                         _ => {}
@@ -862,7 +862,7 @@ pub fn ramp_details(g: &Graph, de: u32) -> Ramp {
         None
     };
     Ramp {
-        way: (w.osm_id, g.edge_way[(de >> 1) as usize]),
+        way: (w.osm_id, g.edge_way((de >> 1) as usize)),
         road: if w.link != 0 { "ramp" } else { "motorway" },
         ref_,
         ramp,

@@ -56,7 +56,7 @@ fn only_turn_bans_do_not_store_closed_departures() {
     let g = build(&p);
     for &[a, b] in g.car_turn_bans {
         for de in [a, b] {
-            let c = g.car_ways[g.edge_way[(de / 2) as usize] as usize];
+            let c = g.car_ways[g.edge_way((de / 2) as usize) as usize];
             assert!(if de & 1 == 0 { c.fwd > 0 } else { c.bwd > 0 });
         }
     }
@@ -168,7 +168,7 @@ fn via_rows_only_reference_drivable_directions() {
             } else {
                 g.car_via_states[state as usize - g.n_edges() * 2]
             };
-            let c = g.car_ways[g.edge_way[(de / 2) as usize] as usize];
+            let c = g.car_ways[g.edge_way((de / 2) as usize) as usize];
             assert!(if de & 1 == 0 { c.fwd > 0 } else { c.bwd > 0 }, "closed direction {de}");
         }
     }

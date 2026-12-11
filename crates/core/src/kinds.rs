@@ -224,13 +224,109 @@ pub const N_STOP_ALL: u16 = 2048;
 /// Climbing along a stretch: metres up and down, the average slope (percent,
 /// in the stretch's direction) and the steepest 30 m each way.
 #[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Climb {
     pub up: f32,
     pub down: f32,
     pub avg_slope: f32,
     pub max_up_fwd: f32,
     pub max_up_bwd: f32,
+}
+
+/// Compact 8-byte climbing summary for a stretch in `SWMAP005` graphs
+/// (2.5× smaller than v4's 20-byte `Climb`).
+///
+/// - `up_dm`, `down_dm`: metres up and down in decimetres (0.1 m, saturating at
+///   6553.5 m; max quantization error ±0.05 m).
+/// - `avg_slope_q`: average slope in 1/256 percent (0.00390625%, clamped to
+///   ±127.996%; max error ±0.002%, exact at every integer threshold and
+///   symmetric under negation).
+/// - `max_up_fwd_q`, `max_up_bwd_q`: steepest 30 m uphill slope each way in
+///   quarter-percent (0.25%, clamped to [0%, 63.75%]; max error ±0.125%,
+///   exact at 10.0%).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Climb8 {
+    pub up_dm: u16,
+    pub down_dm: u16,
+    pub avg_slope_q: i16,
+    pub max_up_fwd_q: u8,
+    pub max_up_bwd_q: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<Climb8>() == 8);
+const _: () = assert!(std::mem::align_of::<Climb8>() == 2);
+
+impl Climb8 {
+    /// Quantize a `Climb` into its 8-byte `SWMAP005` representation.
+    #[inline]
+    pub fn from_climb(c: Climb) -> Self {
+        let dm = |m: f32| -> u16 {
+            if !m.is_finite() || m <= 0.0 {
+                0
+            } else {
+                (m * 10.0).round().clamp(0.0, 65535.0) as u16
+            }
+        };
+        let avg_slope_q = if !c.avg_slope.is_finite() {
+            0
+        } else {
+            (c.avg_slope * 256.0).round().clamp(-32767.0, 32767.0) as i16
+        };
+        let max_q = |s: f32| -> u8 {
+            if !s.is_finite() || s <= 0.0 {
+                0
+            } else {
+                (s * 4.0).round().clamp(0.0, 255.0) as u8
+            }
+        };
+        Self {
+            up_dm: dm(c.up),
+            down_dm: dm(c.down),
+            avg_slope_q,
+            max_up_fwd_q: max_q(c.max_up_fwd),
+            max_up_bwd_q: max_q(c.max_up_bwd),
+        }
+    }
+
+    /// Expand back to a `Climb`.
+    #[inline(always)]
+    pub fn to_climb(self) -> Climb {
+        Climb {
+            up: f32::from(self.up_dm) / 10.0,
+            down: f32::from(self.down_dm) / 10.0,
+            avg_slope: self.avg_slope(),
+            max_up_fwd: f32::from(self.max_up_fwd_q) * 0.25,
+            max_up_bwd: f32::from(self.max_up_bwd_q) * 0.25,
+        }
+    }
+
+    /// Average slope in percent along the stretch's drawn direction.
+    #[inline(always)]
+    pub fn avg_slope(self) -> f32 {
+        f32::from(self.avg_slope_q) * (1.0 / 256.0)
+    }
+
+    /// Directional climb `(up, down, avg_slope, steepest_30m)`.
+    #[inline(always)]
+    pub fn climb_dir(self, backward: bool) -> (f32, f32, f32, f32) {
+        let avg = self.avg_slope();
+        if !backward {
+            (
+                f32::from(self.up_dm) / 10.0,
+                f32::from(self.down_dm) / 10.0,
+                avg,
+                f32::from(self.max_up_fwd_q) * 0.25,
+            )
+        } else {
+            (
+                f32::from(self.down_dm) / 10.0,
+                f32::from(self.up_dm) / 10.0,
+                -avg,
+                f32::from(self.max_up_bwd_q) * 0.25,
+            )
+        }
+    }
 }
 
 /// Car-only barrier and restriction hints. Riders ignore these bits.
