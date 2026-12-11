@@ -25,6 +25,9 @@ pub const DEFAULT_REGION: &str = "north-america";
 
 type MetricCell = Arc<OnceLock<Arc<Metric<'static>>>>;
 
+/// One measured single-leg search result: `(cost, distance_m, duration_s)`.
+pub(crate) type MeasuredLeg = (f32, f64, f64);
+
 /// One region's map, and what serving it keeps: the graph, its snapping and
 /// crossing indexes, its models, its landmarks, and where it has streets.
 pub struct Map {
@@ -390,22 +393,24 @@ impl Map {
     // idle pool must not retain the high-water state of a long request.
     pub(crate) fn return_search(&self, mut search: Search) {
         search.trim();
-        self.searches.lock().unwrap().push(search);
+        self.searches.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(search);
     }
 
     pub(crate) fn return_trees(&self, mut fwd: Tree, mut bwd: Tree) {
         fwd.trim();
         bwd.trim();
-        self.trees.lock().unwrap().push((fwd, bwd));
+        self.trees.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((fwd, bwd));
     }
 
     pub(crate) fn return_tt_matrix(&self, mut shared: SharedForwardQuery, mut rphast: TurnTableRphastQuery) {
-        shared.trim();
-        rphast.trim();
-        self.tt_matrices.lock().unwrap().push((shared, rphast));
+        sidewinder_core::hierarchy::turn_table::trim_pair(&mut shared, &mut rphast);
+        self.tt_matrices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((shared, rphast));
     }
 
-    /// Runs a single-leg search and returns `(cost, distance_m, duration_s, settled)`
+    /// Runs a single-leg search and returns `(Option<(cost, distance_m, duration_s)>, settled)`
     /// without assembling polyline geometry (`route::measure`). When
     /// `bypass_turn_tables` is true, goes directly to A* (used after a
     /// Turn-Table CCH via-ban fallback or for diagnostic A/B comparisons).
@@ -416,8 +421,13 @@ impl Map {
         b: &Snap,
         control: &SearchControl,
         bypass_turn_tables: bool,
-    ) -> Result<Option<(f32, f64, f64, usize)>, SearchStopped> {
-        let mut search = self.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(self.g));
+    ) -> Result<(Option<MeasuredLeg>, usize), SearchStopped> {
+        let mut search = self
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(self.g));
         search.control = control.clone();
         search.disable_turn_tables = bypass_turn_tables;
         if search.control.max_settled >= sidewinder_core::search::MAX_SETTLED {
@@ -429,16 +439,19 @@ impl Map {
         let stopped = search.stopped;
         search.disable_turn_tables = false;
         self.return_search(search);
-        if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) || stopped == Some(SearchStopped::Cancelled) {
+        if control.is_cancelled() || stopped == Some(SearchStopped::Cancelled) {
             return Err(SearchStopped::Cancelled);
         }
         if found.is_none() && (gave_up || stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
             return Err(SearchStopped::Exhausted);
         }
-        Ok(found.map(|f| {
-            let (d, t) = route::measure(self.g, m, &f, a, b);
-            (f.weight, d, t, settled)
-        }))
+        Ok((
+            found.map(|f| {
+                let (d, t) = route::measure(self.g, m, &f, a, b);
+                (f.weight, d, t)
+            }),
+            settled,
+        ))
     }
 
     /// On a map with a hierarchy, a long leg with no close estimate (none from
@@ -455,7 +468,12 @@ impl Map {
     }
 
     pub(crate) fn search(&self, m: &Metric, a: &Snap, b: &Snap, control: &SearchControl) -> Result<Route, Problem> {
-        let mut search = self.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(self.g));
+        let mut search = self
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(self.g));
         search.control = control.clone();
         self.loose_leg_budget(&mut search.control, m, a, b);
         let found = search.route(self.g, m, a, b);
@@ -499,7 +517,12 @@ impl Map {
         passes: Option<&sidewinder_core::pass::Passes>,
         most: usize,
     ) -> (Result<(Route, Arc<Metric<'static>>), Problem>, Ladder) {
-        let mut search = self.searches.lock().unwrap().pop().unwrap_or_else(|| Search::new(self.g));
+        let mut search = self
+            .searches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(self.g));
         search.control = control.clone();
         self.loose_leg_budget(&mut search.control, m, a, b);
         search.control.max_settled = search.control.max_settled.min(most);

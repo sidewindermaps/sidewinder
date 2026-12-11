@@ -18,17 +18,16 @@
 //! and check multi-edge via-bans in `O(edges)` with automatic per-cell fallback
 //! signaling (`MatrixCell::Fallback`) when a via-ban is hit.
 
-use super::super::rphast::RankMap;
+use super::super::rphast::{RankMap, ScratchRankMap};
 use super::query::{
     BwdParent, FwdParent, Outcome, ShortcutStep, UnpackCache, passes_via_bans, unpack_shortcut_with_cache, unpack_turn_loop_with_cache,
     verify_score_and_measure,
 };
-use super::{TurnTable, arc_count, public_weight, unpack_ports};
+use super::{TurnTable, WIDE_PORT, arc_count, public_weight, unpack_ports};
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
-use crate::search::{MAX_BYTES_KEPT, Pages, SearchControl, SearchStopped, Snap, WorkBatch, portion};
+use crate::search::{MAX_BYTES_KEPT, SearchControl, SearchStopped, Snap, WorkBatch, portion};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 
 /// One cell of an exact turn-aware matrix query.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,13 +93,22 @@ fn same_edge_candidate(src: &Snap, dst: &Snap, w_sf: f32, w_sb: f32) -> (f32, Op
 
 #[inline]
 fn same_edge_cell(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, de: u32, cost: f32) -> MatrixCell {
-    let share = (dst.frac - src.frac).abs();
     let el = g.edge_len[(de >> 1) as usize];
     let secs = m.seconds(de);
+    let (dist, time) = if de & 1 == 0 {
+        let s0 = 1.0 - src.frac;
+        let s1 = 1.0 - dst.frac;
+        ((portion(el, s0) - portion(el, s1)).max(0.0), (portion(secs, s0) - portion(secs, s1)).max(0.0))
+    } else {
+        (
+            (portion(el, src.frac) - portion(el, dst.frac)).max(0.0),
+            (portion(secs, src.frac) - portion(secs, dst.frac)).max(0.0),
+        )
+    };
     MatrixCell::Reached {
         cost,
-        distance: f64::from(portion(el, share)),
-        duration: f64::from(portion(secs, share)),
+        distance: f64::from(dist),
+        duration: f64::from(time),
     }
 }
 
@@ -185,7 +193,6 @@ fn unpack_and_verify(
 
 #[derive(Clone, Copy)]
 struct SharedFwdNode {
-    rank: u32,
     off: u32,
     min_dist: f32,
     min_out: f32,
@@ -193,7 +200,6 @@ struct SharedFwdNode {
 
 #[derive(Clone, Copy)]
 struct SharedBwdNode {
-    rank: u32,
     dist_off: u32,
     min_dist: f32,
     counted: bool,
@@ -202,8 +208,8 @@ struct SharedBwdNode {
 /// Reusable scratch space for lazy shared-forward-climb `1 × N` Turn-Table CCH
 /// queries.
 pub struct SharedForwardQuery {
-    slot_f: Pages<u32>,
-    slot_b: Pages<u32>,
+    slot_f: ScratchRankMap,
+    slot_b: ScratchRankMap,
     nodes_f: Vec<SharedFwdNode>,
     nodes_b: Vec<SharedBwdNode>,
     dist_f: Vec<f32>,
@@ -227,8 +233,8 @@ pub struct SharedForwardQuery {
 impl Default for SharedForwardQuery {
     fn default() -> Self {
         Self {
-            slot_f: Pages::new(0, NONE),
-            slot_b: Pages::new(0, NONE),
+            slot_f: ScratchRankMap::default(),
+            slot_b: ScratchRankMap::default(),
             nodes_f: Vec::new(),
             nodes_b: Vec::new(),
             dist_f: Vec::new(),
@@ -267,24 +273,19 @@ impl SharedForwardQuery {
     }
 
     pub fn trim(&mut self) {
+        self.unpack_cache.reset();
         if self.bytes() > MAX_BYTES_KEPT {
             *self = Self::default();
         }
     }
 
-    fn reset_forward(&mut self, n: usize) {
-        self.slot_f.ensure(n);
-        self.slot_b.ensure(n);
+    fn reset_forward(&mut self) {
         if self.slot_f.bytes() + self.slot_b.bytes() > MAX_BYTES_KEPT {
-            self.slot_f.release();
-            self.slot_b.release();
+            self.slot_f = ScratchRankMap::default();
+            self.slot_b = ScratchRankMap::default();
         } else {
-            for s in &self.nodes_f {
-                self.slot_f.set(s.rank, NONE);
-            }
-            for s in &self.nodes_b {
-                self.slot_b.set(s.rank, NONE);
-            }
+            self.slot_f.clear();
+            self.slot_b.clear();
         }
         self.nodes_f.clear();
         self.nodes_b.clear();
@@ -300,8 +301,10 @@ impl SharedForwardQuery {
     }
 
     fn reset_backward(&mut self) {
-        for s in &self.nodes_b {
-            self.slot_b.set(s.rank, NONE);
+        if self.slot_b.bytes() > MAX_BYTES_KEPT {
+            self.slot_b = ScratchRankMap::default();
+        } else {
+            self.slot_b.clear();
         }
         self.nodes_b.clear();
         self.dist_b.clear();
@@ -316,9 +319,8 @@ impl SharedForwardQuery {
         }
         let id = self.nodes_f.len();
         let off = self.dist_f.len() as u32;
-        self.slot_f.set(r, id as u32);
+        self.slot_f.insert(r, id as u32);
         self.nodes_f.push(SharedFwdNode {
-            rank: r,
             off,
             min_dist: INF,
             min_out: INF,
@@ -342,9 +344,8 @@ impl SharedForwardQuery {
         }
         let id = self.nodes_b.len();
         let dist_off = self.dist_b.len() as u32;
-        self.slot_b.set(r, id as u32);
+        self.slot_b.insert(r, id as u32);
         self.nodes_b.push(SharedBwdNode {
-            rank: r,
             dist_off,
             min_dist: INF,
             counted: false,
@@ -523,6 +524,22 @@ impl SharedForwardQuery {
         control: &SearchControl,
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
+        let res = self.one_to_many_inner(tt, g, m, src, dsts, control, out);
+        self.unpack_cache.clear();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn one_to_many_inner(
+        &mut self,
+        tt: &TurnTable,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dsts: &[Snap],
+        control: &SearchControl,
+        out: &mut [MatrixCell],
+    ) -> Result<usize, SearchStopped> {
         assert_eq!(dsts.len(), out.len());
         if let Some(reason) = control.stop(0) {
             return Err(reason);
@@ -537,7 +554,7 @@ impl SharedForwardQuery {
 
         let h = &*tt.topology;
         let order = tt.order();
-        self.reset_forward(h.n_states());
+        self.reset_forward();
         self.unpack_cache.clear();
         let use_cache = dsts.len() >= 4;
 
@@ -737,10 +754,15 @@ impl SharedForwardQuery {
                         let dn_ports = &*tt.down_ports;
                         let dn_wide = &*tt.down_wide;
                         let mut p_mask = 0u16;
-                        let use_mask = d <= 16 && dn_wide.is_empty();
+                        let use_mask = d <= 16;
                         if use_mask {
-                            for &code in &dn_ports[dn_lo..dn_hi] {
-                                p_mask |= 1u16 << (code & 0x0F);
+                            for (idx, &code) in (dn_lo..dn_hi).zip(&dn_ports[dn_lo..dn_hi]) {
+                                let b = if code != WIDE_PORT {
+                                    usize::from(code & 0x0F)
+                                } else {
+                                    unpack_ports(code, idx, dn_wide).1 as usize
+                                };
+                                p_mask |= 1u16 << b;
                             }
                         }
                         for p in 0..d {
@@ -993,16 +1015,21 @@ pub struct TurnTableTargetSelection {
     turn_weight: Vec<f32>,
     /// Per-target finishing descriptors (len `N`).
     targets: Vec<TargetSpec>,
+    /// Settled work units charged to `control` while constructing this selection.
+    setup_work: usize,
 }
 
 impl TurnTableTargetSelection {
     /// Builds the restricted downward subgraph and pruned closed turn tables
-    /// for target snaps `dsts`.
-    pub fn new(tt: &TurnTable, g: &Graph, m: &Metric, dsts: &[Snap]) -> Self {
+    /// for target snaps `dsts`, honouring cancellation and work limits in `control`.
+    pub fn new(tt: &TurnTable, g: &Graph, m: &Metric, dsts: &[Snap], control: &SearchControl) -> Result<Self, SearchStopped> {
+        if let Some(reason) = control.stop(0) {
+            return Err(reason);
+        }
         let h = &*tt.topology;
         let order = tt.order();
         if dsts.is_empty() {
-            return Self {
+            return Ok(Self {
                 ranks: Vec::new(),
                 rank_pos: RankMap::with_capacity(0),
                 port_off: vec![0],
@@ -1016,8 +1043,12 @@ impl TurnTableTargetSelection {
                 turn_out_port: Vec::new(),
                 turn_weight: Vec::new(),
                 targets: Vec::new(),
-            };
+                setup_work: 0,
+            });
         }
+
+        let mut settled = 0usize;
+        let mut work = control.batch();
 
         // Collect all finite target entry ranks and their elimination-tree ancestors.
         let mut seen = HashSet::with_capacity(dsts.len().saturating_mul(24).min(h.n_states()));
@@ -1031,15 +1062,10 @@ impl TurnTableTargetSelection {
         }
         let mut raw_targets: Vec<(Snap, bool, Option<RawEnd>, Option<RawEnd>)> = Vec::with_capacity(dsts.len());
 
-        let mut add_ancestors = |r: u32| {
-            let mut x = r;
-            while x != NONE && seen.insert(x) {
-                ranks.push(x);
-                x = h.parent[x as usize];
-            }
-        };
-
         for &dst in dsts {
+            if control.is_cancelled() {
+                return Err(SearchStopped::Cancelled);
+            }
             let eligible = snap_eligible(g, m, &dst);
             if !eligible {
                 raw_targets.push((dst, false, None, None));
@@ -1047,27 +1073,41 @@ impl TurnTableTargetSelection {
             }
             let et = dst.edge;
             let (tf, tb) = (et * 2, et * 2 + 1);
-            let mut resolve_end = |de: u32, share: f64| -> Option<RawEnd> {
+            let mut resolve_end = |de: u32, share: f64| -> Result<Option<RawEnd>, SearchStopped> {
                 let w = public_weight(g, m, de);
                 if !w.is_finite() {
-                    return None;
+                    return Ok(None);
                 }
                 let v = g.tail(de);
-                let port = g.out_arcs(v).iter().position(|&a| a == de)? as u16;
+                let Some(port) = g.out_arcs(v).iter().position(|&a| a == de) else {
+                    return Ok(None);
+                };
                 let r = h.rank[v as usize];
-                add_ancestors(r);
-                Some(RawEnd {
+                let mut x = r;
+                while x != NONE && seen.insert(x) {
+                    if let Some(reason) = work.settle(settled) {
+                        return Err(reason);
+                    }
+                    settled += 1;
+                    ranks.push(x);
+                    x = h.parent[x as usize];
+                }
+                Ok(Some(RawEnd {
                     rank: r,
-                    local_port: port,
+                    local_port: port as u16,
                     de,
                     cost: portion(w, share),
-                })
+                }))
             };
-            let fwd = resolve_end(tf, dst.frac);
-            let bwd = resolve_end(tb, 1.0 - dst.frac);
+            let fwd = resolve_end(tf, dst.frac)?;
+            let bwd = resolve_end(tb, 1.0 - dst.frac)?;
             raw_targets.push((dst, true, fwd, bwd));
         }
         drop(seen);
+
+        if control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
 
         ranks.sort_unstable_by(|a, b| b.cmp(a));
         let k = ranks.len();
@@ -1124,6 +1164,10 @@ impl TurnTableTargetSelection {
             let dn_lo = tt.down_node_first[x as usize] as usize;
             let dn_hi = tt.down_node_first[x as usize + 1] as usize;
             if dn_lo < dn_hi {
+                if let Some(reason) = work.settle(settled) {
+                    return Err(reason);
+                }
+                settled += 1;
                 let dst_base = port_off[i];
                 let arc_lo = h.up_first[x as usize] as usize;
                 let ups = h.up(x);
@@ -1144,6 +1188,12 @@ impl TurnTableTargetSelection {
                     let src_base = port_off[from_node as usize];
                     for off in 0..cnt {
                         let idx = e_idx + off;
+                        if (idx - dn_lo) & 63 == 63 {
+                            if let Some(reason) = work.settle(settled) {
+                                return Err(reason);
+                            }
+                            settled += 1;
+                        }
                         let (a, b) = if dn_wide.is_empty() {
                             let c = dn_ports[idx];
                             (u32::from(c >> 4), u32::from(c & 0x0F))
@@ -1160,6 +1210,8 @@ impl TurnTableTargetSelection {
                     }
                     e_idx += cnt;
                 }
+            } else if i & 63 == 0 && control.is_cancelled() {
+                return Err(SearchStopped::Cancelled);
             }
             first_edge.push(edge_src_port.len() as u32);
         }
@@ -1179,6 +1231,10 @@ impl TurnTableTargetSelection {
             let p_hi = port_off[i + 1] as usize;
             let d = p_hi - p_lo;
             if needed_out[p_lo..p_hi].iter().any(|&need| need) {
+                if let Some(reason) = work.settle(settled) {
+                    return Err(reason);
+                }
+                settled += 1;
                 let v = order[x as usize];
                 let arcs = g.out_arcs(v);
                 let loops = tt.loops_at(x);
@@ -1226,11 +1282,14 @@ impl TurnTableTargetSelection {
                         }
                     }
                 }
+            } else if i & 63 == 0 && control.is_cancelled() {
+                return Err(SearchStopped::Cancelled);
             }
             first_turn.push(turn_in_port.len() as u32);
         }
 
-        Self {
+        drop(work);
+        Ok(Self {
             ranks,
             rank_pos,
             port_off,
@@ -1244,7 +1303,18 @@ impl TurnTableTargetSelection {
             turn_out_port,
             turn_weight,
             targets,
-        }
+            setup_work: settled,
+        })
+    }
+
+    /// Unbounded convenience wrapper around [`Self::new`] for offline tools and tests.
+    pub fn new_uncontrolled(tt: &TurnTable, g: &Graph, m: &Metric, dsts: &[Snap]) -> Self {
+        Self::new(tt, g, m, dsts, &SearchControl::unlimited()).expect("uncontrolled target selection never stops")
+    }
+
+    /// Work units charged while building this selection.
+    pub fn setup_work(&self) -> usize {
+        self.setup_work
     }
 
     pub fn n_targets(&self) -> usize {
@@ -1282,8 +1352,9 @@ struct RphastFwdNode {
 }
 
 /// Reusable scratch space for Turn-Table RPHAST one-to-many and many-to-many queries.
+#[derive(Default)]
 pub struct TurnTableRphastQuery {
-    slot_f: Pages<u32>,
+    slot_f: ScratchRankMap,
     nodes_f: Vec<RphastFwdNode>,
     dist_f: Vec<f32>,
     parent_f: Vec<FwdParent>,
@@ -1299,29 +1370,6 @@ pub struct TurnTableRphastQuery {
     bwd_chain: Vec<ShortcutStep>,
     unpack_cache: UnpackCache,
     des: Vec<u32>,
-}
-
-impl Default for TurnTableRphastQuery {
-    fn default() -> Self {
-        Self {
-            slot_f: Pages::new(0, NONE),
-            nodes_f: Vec::new(),
-            dist_f: Vec::new(),
-            parent_f: Vec::new(),
-            out_f_tmp: Vec::new(),
-            best_in_tmp: Vec::new(),
-            turns: Vec::new(),
-            dist_in: Vec::new(),
-            dist_out: Vec::new(),
-            down_parent_edge: Vec::new(),
-            best_in_port: Vec::new(),
-            node_seeded: Vec::new(),
-            fwd_chain: Vec::new(),
-            bwd_chain: Vec::new(),
-            unpack_cache: UnpackCache::default(),
-            des: Vec::new(),
-        }
-    }
 }
 
 impl TurnTableRphastQuery {
@@ -1345,19 +1393,17 @@ impl TurnTableRphastQuery {
     }
 
     pub fn trim(&mut self) {
+        self.unpack_cache.reset();
         if self.bytes() > MAX_BYTES_KEPT {
             *self = Self::default();
         }
     }
 
-    fn reset_forward(&mut self, n: usize) {
-        self.slot_f.ensure(n);
+    fn reset_forward(&mut self) {
         if self.slot_f.bytes() > MAX_BYTES_KEPT {
-            self.slot_f.release();
+            self.slot_f = ScratchRankMap::default();
         } else {
-            for s in &self.nodes_f {
-                self.slot_f.set(s.rank, NONE);
-            }
+            self.slot_f.clear();
         }
         self.nodes_f.clear();
         self.dist_f.clear();
@@ -1372,7 +1418,7 @@ impl TurnTableRphastQuery {
         }
         let id = self.nodes_f.len();
         let dist_off = self.dist_f.len() as u32;
-        self.slot_f.set(r, id as u32);
+        self.slot_f.insert(r, id as u32);
         self.nodes_f.push(RphastFwdNode { rank: r, dist_off });
         self.dist_f.resize(self.dist_f.len() + deg, INF);
         if TRACK_PARENTS {
@@ -1395,7 +1441,7 @@ impl TurnTableRphastQuery {
         settled: &mut usize,
     ) -> Result<(f32, f32), SearchStopped> {
         let h = &*tt.topology;
-        self.reset_forward(h.n_states());
+        self.reset_forward();
 
         let es = src.edge;
         let (sf, sb) = (es * 2, es * 2 + 1);
@@ -1483,10 +1529,15 @@ impl TurnTableRphastQuery {
             }
 
             let mut q_mask = 0u16;
-            let use_q_mask = d <= 16 && up_wide.is_empty();
+            let use_q_mask = d <= 16;
             if use_q_mask {
-                for &code in &up_ports[up_lo..up_hi] {
-                    q_mask |= 1u16 << (code >> 4);
+                for (idx, &code) in (up_lo..up_hi).zip(&up_ports[up_lo..up_hi]) {
+                    let a = if code != WIDE_PORT {
+                        usize::from(code >> 4)
+                    } else {
+                        unpack_ports(code, idx, up_wide).0 as usize
+                    };
+                    q_mask |= 1u16 << a;
                 }
             }
 
@@ -1703,16 +1754,22 @@ impl TurnTableRphastQuery {
         Ok(())
     }
 
-    /// Computes exact 1-junction-turn shortest-path costs from `src` to all
-    /// targets in `sel` without unpacking paths (for fast cost-only `M × N`
-    /// tables; does not check multi-edge via-bans).
+    /// Computes exact public-network 1-junction-turn shortest-path costs from
+    /// `src` to all targets in `sel` without unpacking paths.
+    ///
+    /// Strictly public-network only: does not evaluate multi-edge via-bans or
+    /// car ends-only areas, returning `INF` for any ineligible ends-only snap.
     pub fn one_to_many_costs(&mut self, tt: &TurnTable, g: &Graph, m: &Metric, sel: &TurnTableTargetSelection, src: &Snap, out: &mut [f32]) {
         assert_eq!(out.len(), sel.n_targets());
         if sel.targets.is_empty() {
             return;
         }
+        if !snap_eligible(g, m, src) {
+            out.fill(INF);
+            return;
+        }
         let order = tt.order();
-        let control = SearchControl::default();
+        let control = SearchControl::unlimited();
         let mut work = control.batch();
         let mut settled = 0usize;
         let (w_sf, w_sb) = self
@@ -1722,6 +1779,10 @@ impl TurnTableRphastQuery {
         drop(work);
 
         for (spec, cell) in sel.targets.iter().zip(out.iter_mut()) {
+            if !spec.eligible {
+                *cell = INF;
+                continue;
+            }
             let (mut best, _) = same_edge_candidate(src, &spec.snap, w_sf, w_sb);
             if let Some(end) = spec.fwd {
                 let d = self.dist_out[end.flat_port as usize];
@@ -1739,8 +1800,9 @@ impl TurnTableRphastQuery {
         }
     }
 
-    /// Computes the row-major `M × N` exact 1-junction-turn cost matrix from
-    /// `srcs` to `sel` without unpacking paths.
+    /// Computes the row-major `M × N` exact public-network 1-junction-turn cost
+    /// matrix from `srcs` to `sel` without unpacking paths (returns `INF` for
+    /// ineligible ends-only car snaps).
     pub fn many_to_many_costs(&mut self, tt: &TurnTable, g: &Graph, m: &Metric, sel: &TurnTableTargetSelection, srcs: &[Snap]) -> Vec<f32> {
         let n = sel.n_targets();
         let mut out = vec![INF; srcs.len() * n];
@@ -1768,7 +1830,9 @@ impl TurnTableRphastQuery {
     ) -> Result<usize, SearchStopped> {
         self.unpack_cache.clear();
         let use_cache = sel.targets.len() >= 4;
-        self.one_to_many_inner(tt, g, m, sel, src, control, use_cache, out)
+        let res = self.one_to_many_inner(tt, g, m, sel, src, control, use_cache, out);
+        self.unpack_cache.clear();
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1804,7 +1868,7 @@ impl TurnTableRphastQuery {
         drop(work);
 
         for (spec, cell) in sel.targets.iter().zip(out.iter_mut()) {
-            if control.cancelled.load(Ordering::Relaxed) {
+            if control.is_cancelled() {
                 return Err(SearchStopped::Cancelled);
             }
             if !spec.eligible {
@@ -1928,6 +1992,9 @@ impl TurnTableRphastQuery {
         srcs: &[Snap],
         control: &SearchControl,
     ) -> Result<(Vec<MatrixCell>, usize), SearchStopped> {
+        if let Some(reason) = control.stop(0) {
+            return Err(reason);
+        }
         let n = sel.n_targets();
         let mut out = vec![MatrixCell::Unreachable; srcs.len() * n];
         let mut total_settled = 0usize;
@@ -1936,9 +2003,28 @@ impl TurnTableRphastQuery {
         }
         self.unpack_cache.clear();
         let use_cache = srcs.len().saturating_mul(n) >= 4;
-        for (row, src) in srcs.iter().enumerate() {
-            total_settled += self.one_to_many_inner(tt, g, m, sel, src, control, use_cache, &mut out[row * n..(row + 1) * n])?;
-        }
-        Ok((out, total_settled))
+        let res = (|| {
+            for (row, src) in srcs.iter().enumerate() {
+                let mut row_control = control.clone();
+                if row_control.max_settled < crate::search::MAX_SETTLED {
+                    row_control.max_settled = row_control.max_settled.saturating_sub(total_settled);
+                }
+                total_settled += self.one_to_many_inner(tt, g, m, sel, src, &row_control, use_cache, &mut out[row * n..(row + 1) * n])?;
+            }
+            Ok((out, total_settled))
+        })();
+        self.unpack_cache.clear();
+        res
+    }
+}
+
+/// Trims a pooled `(SharedForwardQuery, TurnTableRphastQuery)` pair so its
+/// combined retained scratch stays within `MAX_BYTES_KEPT`.
+pub fn trim_pair(shared: &mut SharedForwardQuery, rphast: &mut TurnTableRphastQuery) {
+    shared.trim();
+    rphast.trim();
+    if shared.bytes() + rphast.bytes() > MAX_BYTES_KEPT {
+        *shared = SharedForwardQuery::default();
+        *rphast = TurnTableRphastQuery::default();
     }
 }

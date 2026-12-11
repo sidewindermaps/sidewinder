@@ -1,4 +1,4 @@
-use sidewinder_core::car::{CAR_ENDS_ONLY, CarWay};
+use sidewinder_core::car::{CAR_ENDS_FWD, CAR_ENDS_ONLY, CarWay};
 use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::graph::{Graph, W_BIKE, W_BIKE_BWD, W_BIKE_FWD, W_FOOT};
 use sidewinder_core::hierarchy::customize::{Encoding, Potentials, direction_weights, exact, pruned_with};
@@ -9,7 +9,7 @@ use sidewinder_core::kinds::{BUSY, MODERATE, N_BLOCKS_BIKE, N_BLOCKS_CAR, N_CAR_
 use sidewinder_core::rider_ends::{RIDER_BIKE, RiderWay, View};
 use sidewinder_core::route;
 use sidewinder_core::search::potential;
-use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree};
+use sidewinder_core::search::{Search, SearchControl, SearchStopped, Snap, Tree, WorkBudget};
 use sidewinder_core::test_support::{Network, at, close};
 use sidewinder_core::via_bans;
 use std::cmp::Ordering;
@@ -403,7 +403,7 @@ fn turn_table_rphast_and_shared_match_exact_search_and_tree() {
         let m = Metric::lazy(&g, p).with_turn_table(Some(tt.clone()));
         assert!(turn_table::metric_eligible(&m).is_some());
 
-        let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts);
+        let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts, &control).unwrap();
         let (m2m_cells, _) = rphast_q.many_to_many(&tt, &g, &m, &sel, &srcs, &control).unwrap();
         let m2m_costs = rphast_q.many_to_many_costs(&tt, &g, &m, &sel, &srcs);
         assert_eq!(m2m_cells.len(), srcs.len() * dsts.len());
@@ -546,8 +546,8 @@ fn turn_table_rphast_via_bans_eligibility_and_controls() {
 
     let mut shared = SharedForwardQuery::default();
     let mut rphast = TurnTableRphastQuery::default();
-    let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts);
     let control = SearchControl::default();
+    let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts, &control).unwrap();
 
     let mut out_shared = [MatrixCell::Unreachable; 2];
     let mut out_rphast = [MatrixCell::Unreachable; 2];
@@ -619,10 +619,244 @@ fn turn_table_rphast_via_bans_eligibility_and_controls() {
     let car_tt = build_turn_table(&g, h, down, "car", &car_p, true);
     let car_m = Metric::lazy(&g, car_p).with_turn_table(Some(car_tt.clone()));
     let car_dsts = [at(&g, 4, 0.5), at(&g, 1, 0.5)];
-    let car_sel = TurnTableTargetSelection::new(&car_tt, &g, &car_m, &car_dsts);
+    let car_sel = TurnTableTargetSelection::new(&car_tt, &g, &car_m, &car_dsts, &control).unwrap();
     let mut car_out = [MatrixCell::Unreachable; 2];
     rphast.one_to_many(&car_tt, &g, &car_m, &car_sel, &src, &control, &mut car_out).unwrap();
     assert_eq!(car_out[0], MatrixCell::Fallback(Outcome::Ineligible));
     assert!(matches!(car_out[1], MatrixCell::Reached { .. }));
     let _ = close;
+}
+
+/// Regression for #8: a junction with degree >= 16 populates `up_wide` /
+/// `down_wide`; port-mask filtering on `d <= 16` junctions in the same graph
+/// must stay active and decode `WIDE_PORT` entries without error.
+#[test]
+fn wide_port_hub_and_neighboring_low_degree_junctions_match_exact_search() {
+    // Central hub (node 0) with 20 spokes (nodes 1..=20), outer ring connecting
+    // spokes (degree 3 each), plus an attached 4x4 grid off spoke 1 so the
+    // graph mixes degree-20 and degree <= 16 junctions.
+    let mut nodes: Vec<[i32; 2]> = Vec::new();
+    nodes.push([0, 0]);
+    for i in 0..20 {
+        let ang = (i as f64) * std::f64::consts::TAU / 20.0;
+        nodes.push([(ang.cos() * 4000.0) as i32, (ang.sin() * 4000.0) as i32]);
+    }
+    let grid_base = nodes.len() as u32;
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            nodes.push([5000 + x * 1500, -2000 + y * 1500]);
+        }
+    }
+
+    let mut net = Network::new(&nodes);
+    for i in 1..=20u32 {
+        net.edge(0, i);
+    }
+    for i in 0..20u32 {
+        net.edge(1 + i, 1 + ((i + 1) % 20));
+    }
+    net.edge(1, grid_base);
+    net.edge(2, grid_base + 12);
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let a = grid_base + y * 4 + x;
+            if x + 1 < 4 {
+                net.edge(a, a + 1);
+            }
+            if y + 1 < 4 {
+                net.edge(a, a + 4);
+            }
+        }
+    }
+    let g = net.build();
+    assert_eq!(g.out_arcs(0).len(), 20);
+
+    let j = Junctions::of(&g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = Arc::new(h.down());
+    let p = Params::builtin("safer", None).unwrap();
+    let tt = build_turn_table(&g, h, down, "safer", &p, true);
+    assert!(
+        !tt.up_wide.is_empty() || !tt.down_wide.is_empty(),
+        "20-spoke hub must exercise WIDE_PORT escapes"
+    );
+    let m = Metric::lazy(&g, p).with_turn_table(Some(tt.clone()));
+
+    let mut rng = Rng(0x571D_E016);
+    let ne = g.n_edges() as u32;
+    let srcs: Vec<Snap> = (0..6).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+    let mut dsts: Vec<Snap> = (0..20).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+    // Explicitly include spokes 15..19 and grid edges.
+    for e in [15u32, 16, 17, 18, 19, ne - 1, ne - 2] {
+        dsts.push(at(&g, e, 0.5));
+    }
+
+    let control = SearchControl::default();
+    let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts, &control).unwrap();
+    let mut shared = SharedForwardQuery::default();
+    let mut rphast = TurnTableRphastQuery::default();
+    let mut astar = Search::new(&g);
+    astar.disable_turn_tables = true;
+
+    let (m2m, _) = rphast.many_to_many(&tt, &g, &m, &sel, &srcs, &control).unwrap();
+    let m2m_costs = rphast.many_to_many_costs(&tt, &g, &m, &sel, &srcs);
+
+    let mut shared_row = vec![MatrixCell::Unreachable; dsts.len()];
+    let mut rphast_row = vec![MatrixCell::Unreachable; dsts.len()];
+    for (si, src) in srcs.iter().enumerate() {
+        shared.one_to_many(&tt, &g, &m, src, &dsts, &control, &mut shared_row).unwrap();
+        rphast.one_to_many(&tt, &g, &m, &sel, src, &control, &mut rphast_row).unwrap();
+        for (di, dst) in dsts.iter().enumerate() {
+            let found = astar.route(&g, &m, src, dst).unwrap();
+            let tol = (found.weight.abs() * 1e-4).max(1e-3);
+            let cost_only = m2m_costs[si * dsts.len() + di];
+            assert!(
+                (cost_only - found.weight).abs() <= tol,
+                "cost-only wide mismatch: {cost_only} vs {}",
+                found.weight
+            );
+            for (label, cell) in [
+                ("shared", shared_row[di]),
+                ("rphast_1xN", rphast_row[di]),
+                ("rphast_MxN", m2m[si * dsts.len() + di]),
+            ] {
+                let MatrixCell::Reached { cost, .. } = cell else {
+                    panic!("{label} unexpected cell {cell:?} on wide-port graph");
+                };
+                assert!((cost - found.weight).abs() <= tol, "{label} wide mismatch: {cost} vs {}", found.weight);
+            }
+        }
+    }
+    turn_table::trim_pair(&mut shared, &mut rphast);
+}
+
+/// Regression for #5 (core), #6 (`with_abort`), #9, #10, #12, and #17:
+/// - `TurnTableTargetSelection::new` honours cancellation, `max_settled`, and `WorkBudget`.
+/// - `NodeRphastQuery::many_to_many_seeds_controlled` enforces `max_settled` & `WorkBudget`
+///   and keeps compact scratch via `ScratchRankMap`.
+/// - `TurnTableRphastQuery::one_to_many_costs` returns `INF` on car ends-only stretches
+///   (including same-edge snaps on `CAR_ENDS_FWD` / `CAR_ENDS_ONLY`).
+/// - `SearchControl::with_abort` cancels searches without mutating parent `cancelled`.
+#[test]
+fn selection_node_rphast_budgets_abort_and_car_costs_eligibility() {
+    let mut g = adversarial_graph(0xB0D6_E727, 8);
+    // Mark edge 0 as CAR_ENDS_FWD (one direction ends-only, reverse public) in car area 1.
+    let mut car_ways = g.car_ways.to_vec();
+    car_ways[0].fwd = 40;
+    car_ways[0].bwd = 40;
+    car_ways[0].flags = CAR_ENDS_FWD;
+    g.car_ways = keep(car_ways);
+    g.car_ends = keep(vec![[0, 1]]);
+    g.car_roads = true;
+
+    let j = Junctions::of(&g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = Arc::new(h.down());
+
+    // 1. NodeRphastQuery work budget & max_settled enforcement (#10 & #17).
+    let bike_m = Metric::lazy(&g, Params::builtin("direct", None).unwrap());
+    let pot = Potentials::customize(h.clone(), &j, &direction_weights(&bike_m, true), Encoding::F32);
+    let node_targets: Vec<u32> = (0..12).collect();
+    let node_sel = NodeTargetSelection::new(&pot, &node_targets);
+    let mut nq = NodeRphastQuery::default();
+
+    let zero_ctrl = SearchControl {
+        max_settled: 0,
+        ..SearchControl::default()
+    };
+    assert_eq!(
+        nq.many_to_many_seeds_controlled(&pot, &node_sel, &[&[(0, 0.0)]], &zero_ctrl).unwrap_err(),
+        SearchStopped::Exhausted
+    );
+
+    let tight_work = SearchControl {
+        work: Arc::new(WorkBudget::new(3)),
+        ..SearchControl::default()
+    };
+    assert_eq!(
+        nq.many_to_many_seeds_controlled(&pot, &node_sel, &[&[(0, 0.0)], &[(1, 0.0)], &[(2, 0.0)], &[(3, 0.0)]], &tight_work)
+            .unwrap_err(),
+        SearchStopped::Exhausted
+    );
+    assert_eq!(tight_work.work.used(), 3);
+
+    // Run uncontrolled and confirm compact ScratchRankMap footprint (far below a single 32 KiB page per rank block).
+    let _ = nq.many_to_many(&pot, &node_sel, &[0, 1, 2, 3, 4]);
+    assert!(nq.bytes() < 64 * 1024, "NodeRphastQuery scratch unexpectedly large: {} bytes", nq.bytes());
+
+    // 2. TurnTableTargetSelection::new cancellation, max_settled, WorkBudget, and with_abort (#5 & #6).
+    let bike_p = Params::builtin("direct", None).unwrap();
+    let bike_tt = build_turn_table(&g, h.clone(), down.clone(), "direct", &bike_p, true);
+    let dsts: Vec<Snap> = (1..12u32).map(|e| at(&g, e, 0.5)).collect();
+
+    let cancelled = SearchControl::default();
+    cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        TurnTableTargetSelection::new(&bike_tt, &g, &bike_m, &dsts, &cancelled).err(),
+        Some(SearchStopped::Cancelled)
+    );
+
+    let parent = SearchControl::default();
+    let abort = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let aborted = parent.with_abort(abort);
+    assert_eq!(
+        TurnTableTargetSelection::new(&bike_tt, &g, &bike_m, &dsts, &aborted).err(),
+        Some(SearchStopped::Cancelled)
+    );
+    assert!(
+        !parent.cancelled.load(std::sync::atomic::Ordering::Relaxed),
+        "with_abort must never mutate parent cancelled flag"
+    );
+
+    let tight_sel_budget = SearchControl {
+        work: Arc::new(WorkBudget::new(2)),
+        ..SearchControl::default()
+    };
+    assert_eq!(
+        TurnTableTargetSelection::new(&bike_tt, &g, &bike_m, &dsts, &tight_sel_budget).err(),
+        Some(SearchStopped::Exhausted)
+    );
+    assert_eq!(tight_sel_budget.work.used(), 2);
+
+    let full_ctrl = SearchControl::request();
+    let sel = TurnTableTargetSelection::new(&bike_tt, &g, &bike_m, &dsts, &full_ctrl).unwrap();
+    assert!(sel.setup_work() > 0);
+    assert_eq!(full_ctrl.work.used(), sel.setup_work());
+
+    // 3. TurnTableRphastQuery::one_to_many_costs car ends-only eligibility (#12).
+    let car_p = Params::builtin("car", None).unwrap();
+    let car_tt = build_turn_table(&g, h, down, "car", &car_p, true);
+    let car_m = Metric::lazy(&g, car_p).with_turn_table(Some(car_tt.clone()));
+    let ends_src = at(&g, 0, 0.8);
+    let ends_dst_same_edge_rev = at(&g, 0, 0.2); // reverse direction is public, but edge 0 is in car_ends!
+    let pub_dst = at(&g, 2, 0.5);
+    let car_dsts = [ends_dst_same_edge_rev, pub_dst];
+    let car_sel = TurnTableTargetSelection::new(&car_tt, &g, &car_m, &car_dsts, &SearchControl::unlimited()).unwrap();
+    let mut rphast = TurnTableRphastQuery::default();
+    let mut costs = [0.0f32; 2];
+
+    // Ineligible src (on CAR_ENDS_FWD edge 0) -> ALL costs must be INF, even same-edge reverse!
+    rphast.one_to_many_costs(&car_tt, &g, &car_m, &car_sel, &ends_src, &mut costs);
+    assert!(!costs[0].is_finite(), "ineligible src same-edge must return INF, got {}", costs[0]);
+    assert!(!costs[1].is_finite(), "ineligible src must return INF, got {}", costs[1]);
+
+    // Eligible src -> ineligible dst returns INF, eligible dst returns finite cost.
+    let pub_src = at(&g, 1, 0.5);
+    rphast.one_to_many_costs(&car_tt, &g, &car_m, &car_sel, &pub_src, &mut costs);
+    assert!(!costs[0].is_finite(), "ineligible dst must return INF, got {}", costs[0]);
+    assert!(costs[1].is_finite(), "eligible public pair must return finite cost");
 }

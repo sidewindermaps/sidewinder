@@ -196,10 +196,22 @@ pub fn measure(g: &Graph, m: &Metric, found: &Found, src: &Snap, dst: &Snap) -> 
     }
     if des.len() == 1 {
         let de = des[0];
-        let share = (dst.frac - src.frac).abs();
         let el = g.edge_len[(de >> 1) as usize];
         let secs = m.seconds(de);
-        return (f64::from((f64::from(el) * share) as f32), f64::from((f64::from(secs) * share) as f32));
+        let (dist, time) = if de & 1 == 0 {
+            let s0 = 1.0 - src.frac;
+            let s1 = 1.0 - dst.frac;
+            (
+                ((f64::from(el) * s0) as f32 - (f64::from(el) * s1) as f32).max(0.0),
+                ((f64::from(secs) * s0) as f32 - (f64::from(secs) * s1) as f32).max(0.0),
+            )
+        } else {
+            (
+                ((f64::from(el) * src.frac) as f32 - (f64::from(el) * dst.frac) as f32).max(0.0),
+                ((f64::from(secs) * src.frac) as f32 - (f64::from(secs) * dst.frac) as f32).max(0.0),
+            )
+        };
+        return (f64::from(dist), f64::from(time));
     }
     let last_idx = des.len() - 1;
     let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };

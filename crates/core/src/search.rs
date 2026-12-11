@@ -126,6 +126,9 @@ impl WorkBudget {
 pub struct SearchControl {
     pub max_settled: usize,
     pub cancelled: Arc<AtomicBool>,
+    /// Optional secondary abort signal (e.g. peer failure in a parallel batch)
+    /// checked alongside `cancelled` without mutating the caller's flag.
+    pub abort: Option<Arc<AtomicBool>>,
     pub work: Arc<WorkBudget>,
 }
 impl Default for SearchControl {
@@ -133,16 +136,39 @@ impl Default for SearchControl {
         Self {
             max_settled: max_settled(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            abort: None,
             work: Arc::new(WorkBudget::new(usize::MAX)),
         }
     }
 }
 impl SearchControl {
+    /// Truly unbounded control (never stops on `max_settled` or `work`), for
+    /// internal uncontrolled convenience wrappers.
+    pub fn unlimited() -> Self {
+        Self {
+            max_settled: usize::MAX,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            abort: None,
+            work: Arc::new(WorkBudget::new(usize::MAX)),
+        }
+    }
     pub fn request() -> Self {
         Self {
             work: Arc::new(WorkBudget::new(64_000_000)),
             ..Self::default()
         }
+    }
+    /// A clone that also stops when `abort` is set, without mutating `cancelled`.
+    pub fn with_abort(&self, abort: Arc<AtomicBool>) -> Self {
+        Self {
+            abort: Some(abort),
+            ..self.clone()
+        }
+    }
+    /// Whether this control's cancellation flag or secondary batch abort flag is set.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Relaxed) || self.abort.as_ref().is_some_and(|a| a.load(AtomicOrdering::Relaxed))
     }
     /// A fresh leg allowance, retaining cancellation and request work telemetry.
     pub fn for_leg(&self) -> Self {
@@ -198,7 +224,7 @@ impl SearchControl {
         }
     }
     pub fn request_result(&self) -> Result<(), SearchStopped> {
-        if self.cancelled.load(AtomicOrdering::Relaxed) {
+        if self.is_cancelled() {
             Err(SearchStopped::Cancelled)
         } else if self.work.exhausted() {
             Err(SearchStopped::Exhausted)
@@ -231,8 +257,8 @@ impl SearchControl {
         }
         None
     }
-    pub(crate) fn stop(&self, settled: usize) -> Option<SearchStopped> {
-        if self.cancelled.load(AtomicOrdering::Relaxed) {
+    pub fn stop(&self, settled: usize) -> Option<SearchStopped> {
+        if self.is_cancelled() {
             Some(SearchStopped::Cancelled)
         } else if settled >= self.max_settled || self.work.exhausted() {
             Some(SearchStopped::Exhausted)
@@ -264,7 +290,7 @@ impl WorkBatch<'_> {
     /// `SearchControl::settle`, for the search this batch belongs to.
     #[inline]
     pub fn settle(&mut self, settled: usize) -> Option<SearchStopped> {
-        if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+        if self.control.is_cancelled() {
             return Some(SearchStopped::Cancelled);
         }
         if settled >= self.control.max_settled {
@@ -1091,7 +1117,7 @@ impl Search {
         let mut work = control.batch();
         while let Some((_, item)) = heap.pop() {
             let (key, d, de, stage) = M::S::parts(item);
-            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 self.turns = turns;
                 return None;
@@ -2014,7 +2040,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 return;
             }
             let Some((key, de)) = heap.pop() else { break };
-            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 heap.clear();
                 self.heap = heap;
@@ -2341,7 +2367,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let mut reader = m.fast_reader();
         let paged = reader.is_paged();
         while let Some((key, de)) = heap.pop() {
-            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 heap.clear();
                 self.heap = heap;

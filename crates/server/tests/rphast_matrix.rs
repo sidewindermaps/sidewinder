@@ -10,11 +10,13 @@ use sidewinder_core::graph::{self, Graph, W_BIKE, W_BIKE_BWD, W_BIKE_FWD};
 use sidewinder_core::hierarchy::{Junctions, OrderParams, Pool, junction_hierarchy, junction_order, turn_table, weights};
 use sidewinder_core::kinds::{N_PRIVATE_BIKE, N_VIA_BAN};
 use sidewinder_core::rider_ends::{RIDER_BIKE, RiderWay};
-use sidewinder_core::search::SearchControl;
+use sidewinder_core::search::{SearchControl, WORK_CHUNK, WorkBudget};
+use sidewinder_core::test_support::Network;
 use sidewinder_core::via_bans;
 use sidewinder_server::{App, Map, MatrixBody, MatrixEngine, street};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use support::at;
 use town::town;
 
@@ -227,4 +229,396 @@ impl MatrixControlExt for App {
             .code
             .to_string()
     }
+}
+
+/// Regression for #1, #11, and #14:
+/// - Targets in the `out_of_reach` slack band (`top_speed * max_time < straight
+///   <= top_speed * max_time * 1.001 + 1.0`) must NOT inflate `definite_yes`
+///   past `REACH_CAP_CHECKS` and suppress capped search on near targets.
+/// - `unique_snaps.is_empty()` must still check `control.stop(0)` when
+///   `max_settled == 0`, matching `Tree`.
+#[test]
+fn slack_band_detour_cap_parity_and_empty_near_max_settled_zero() {
+    // Start from `shortcut_network(2000.0)` so `near` provably triggers Safer's
+    // detour cap (~1100 m capped vs ~5100 m uncapped detour). Then add a
+    // slack-band target placed at straight distance ~5003 m from `from`
+    // (dead center in bike maxDuration=600 slack band (5000.0, 5006.0]), reached
+    // only via a huge ~14 km quiet detour whose cost exceeds `Tree::limit`.
+    let mut net = sidewinder_core::test_support::shortcut_network(2000.0);
+    // Attach a 200-edge tail west of node 0 so the component meets Snapper's
+    // MIN_NETWORK_EDGES = 200 threshold.
+    let mut prev = 0u32;
+    for k in 0..200i32 {
+        let mut pt = net.nodes[0];
+        pt[0] -= (k + 1) * 100;
+        let next = net.nodes.len() as u32;
+        net.nodes.push(pt);
+        net.flags.push(0);
+        net.edge(prev, next);
+        prev = next;
+    }
+    // `from` will be midpoint of edge 0 (`node 0` -> `node 1`), at lon ≈ -50 m.
+    // Place `slack` ~5003 m east of `from` (at `shortcut_network`'s latitude).
+    let p_from_approx = [(net.nodes[0][0] + net.nodes[1][0]) / 2, (net.nodes[0][1] + net.nodes[1][1]) / 2];
+    let lat_rad = (p_from_approx[1] as f64 * 1e-7).to_radians();
+    let deg_lon_m = 6_371_000.0 * std::f64::consts::PI / 180.0 * lat_rad.cos();
+    let dlon_e7 = ((5003.0 / deg_lon_m) * 1e7).round() as i32;
+    let p_slack = [p_from_approx[0] + dlon_e7, p_from_approx[1]];
+    let p_south_a = [net.nodes[0][0], net.nodes[0][1] - 2_000_000];
+    let p_south_b = [p_slack[0], p_slack[1] - 2_000_000];
+    let n_sa = net.nodes.len() as u32;
+    net.nodes.push(p_south_a);
+    net.flags.push(0);
+    let n_sb = net.nodes.len() as u32;
+    net.nodes.push(p_south_b);
+    net.flags.push(0);
+    let n_slack = net.nodes.len() as u32;
+    net.nodes.push(p_slack);
+    net.flags.push(0);
+    net.edge(0, n_sa);
+    net.edge(n_sa, n_sb);
+    let e_slack = net.streets.len() as u32;
+    net.edge(n_sb, n_slack);
+
+    let g: &'static Graph = Box::leak(Box::new(net.build()));
+    let dir = scratch_dir("slack-band");
+    let pool = build_pool(g, &dir, &["safer", "direct"], &["safer", "direct"]);
+    let app = App::of(Map::new(g).with_hierarchy(Some(pool)));
+
+    let from = at(g, 0, 0.5).point;
+    let near = at(g, 2, 0.5).point;
+    let slack = at(g, e_slack, 0.9999).point;
+
+    let straight_slack = graph::haversine(from, slack);
+    assert!(
+        straight_slack > 5000.0 && straight_slack <= 5006.0,
+        "slack target must lie in (5000, 5006] m, got {straight_slack}"
+    );
+
+    // 1 near target needing cap + 8 copies of the slack-band target = 9 total
+    // (> REACH_CAP_CHECKS = 8 if slack targets wrongly count as definite_yes!).
+    let mut to = vec![near];
+    to.extend(std::iter::repeat_n(slack, 8));
+    let body = read_matrix(json!({"from": from, "to": to, "profile": "safer", "maxDuration": 600}));
+
+    let want = app.matrix_with_engine(&body, MatrixEngine::Tree).unwrap()["results"].clone();
+    // Confirm Tree applied the capped search on `near` (shorter ~1100 m route, not ~5100 m detour)
+    // and returned null for every slack-band target.
+    let near_dist = want[0]["distance"].as_f64().expect("near target must be reached");
+    assert!(near_dist < 2000.0, "Tree should have capped near target: {want}");
+    for i in 1..=8 {
+        assert!(want[i].is_null(), "slack target {i} must be null: {want}");
+    }
+
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+        MatrixEngine::PotentialAstar,
+    ] {
+        let got = app.matrix_with_engine(&body, eng).unwrap()["results"].clone();
+        assert_eq!(got, want, "slack-band >8 parity mismatch for {eng:?}:\ngot:  {got}\nwant: {want}");
+    }
+
+    // Single slack-band target (<= REACH_CAP_CHECKS) also matches Tree identically.
+    let body_one = read_matrix(json!({"from": from, "to": [near, slack], "profile": "safer", "maxDuration": 600}));
+    let want_one = app.matrix_with_engine(&body_one, MatrixEngine::Tree).unwrap()["results"].clone();
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+        MatrixEngine::PotentialAstar,
+    ] {
+        let got = app.matrix_with_engine(&body_one, eng).unwrap()["results"].clone();
+        assert_eq!(got, want_one, "slack-band 1-target parity mismatch for {eng:?}");
+    }
+
+    // #14: `unique_snaps.is_empty()` (only an off-map point) with `max_settled == 0`
+    // must fail with `search_exhausted` on EVERY engine, matching `Tree`.
+    let empty_near_body = read_matrix(json!({"from": from, "to": [[0.0, 10.0]], "profile": "direct", "maxDuration": 600}));
+    let zero_ctrl = SearchControl {
+        max_settled: 0,
+        ..SearchControl::default()
+    };
+    for eng in [
+        MatrixEngine::Tree,
+        MatrixEngine::Auto,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+        MatrixEngine::PotentialAstar,
+    ] {
+        let err = app.matrix_with_engine_controlled(&empty_near_body, &zero_ctrl, eng).unwrap_err();
+        assert_eq!(err.code, "search_exhausted", "empty near max_settled=0 failed for {eng:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for #4: unbounded A* in `PotentialAstar` and `search_measured`
+/// fallback (via-ban / private-street / huge-detour / `avoid` trap) must fall
+/// back cleanly to `Tree` and return `200 OK` (`null` for the blocked target),
+/// never `422 search_exhausted`.
+#[test]
+fn blocked_and_huge_detour_targets_return_200_null_not_422() {
+    // Build a 10x10 grid plus a 140-edge winding corridor connecting (0,0) to a
+    // nearby trapped node B (~300 m straight line from start). Add a private
+    // bridge (opened in SWWGHT04!) from the grid to B so SWWGHT04 gives a finite
+    // short potential, while the public route must walk the 140-edge corridor.
+    // Also add a 3-edge via-banned shortcut to node C whose only unbanned path
+    // goes down the same 140-edge corridor so Turn-Table CCH triggers
+    // `ViaBanFallback` -> `search_measured`.
+    let mut nodes: Vec<[i32; 2]> = Vec::new();
+    for y in 0..10i32 {
+        for x in 0..10i32 {
+            nodes.push([x * 900, y * 900]); // ~100 m spacing
+        }
+    }
+    let corridor_start = nodes.len() as u32;
+    const CORRIDOR_LEN: usize = 240;
+    for k in 0..CORRIDOR_LEN {
+        let x = 9000 + (k as i32 % 2) * 800;
+        let y = (k as i32) * 700;
+        nodes.push([x, y]);
+    }
+    let node_b = nodes.len() as u32;
+    nodes.push([2700, -500]); // ~310 m from (0,0), well within maxDuration=180 top_speed*t=1500m!
+    let node_b_stub = nodes.len() as u32;
+    nodes.push([2900, -500]);
+
+    let node_c_mid1 = nodes.len() as u32;
+    nodes.push([0, -600]);
+    let node_c_mid2 = nodes.len() as u32;
+    nodes.push([0, -1200]);
+    let node_c = nodes.len() as u32;
+    nodes.push([0, -1800]); // ~200 m south of (0,0)
+
+    let mut net = Network::new(&nodes);
+    for y in 0..10u32 {
+        for x in 0..10u32 {
+            let a = y * 10 + x;
+            if x + 1 < 10 {
+                net.edge(a, a + 1);
+            }
+            if y + 1 < 10 {
+                net.edge(a, a + 10);
+            }
+        }
+    }
+    // Winding 140-edge corridor from (9,9) to B and C.
+    net.edge(99, corridor_start);
+    for k in 0..(CORRIDOR_LEN - 1) as u32 {
+        net.edge(corridor_start + k, corridor_start + k + 1);
+    }
+    let corridor_end = corridor_start + (CORRIDOR_LEN as u32) - 1;
+    net.edge(corridor_end, node_b);
+    let e_b_stub = net.streets.len() as u32;
+    net.edge(node_b, node_b_stub);
+    net.edge(corridor_end, node_c);
+
+    // Private bridge directly from (3,0) -> node_b (opened in SWWGHT04, closed in tree_m!).
+    let e_priv_bridge = net.streets.len() as u32;
+    net.edge(3, node_b);
+
+    // 3-edge chain 0 -> node_c_mid1 -> node_c_mid2 -> node_c (banned by via-ban!).
+    let e_c0 = net.streets.len() as u32;
+    net.edge(0, node_c_mid1);
+    let e_c1 = net.streets.len() as u32;
+    net.edge(node_c_mid1, node_c_mid2);
+    let e_c2 = net.streets.len() as u32;
+    net.edge(node_c_mid2, node_c);
+
+    let mut g = net.build();
+
+    // Mark e_priv_bridge private (area 1) so SWWGHT04 opens it while public tree_m closes it.
+    let priv_way = g.edge_way[e_priv_bridge as usize];
+    let mut ways = g.ways.to_vec();
+    ways[priv_way as usize].flags = 0;
+    ways[priv_way as usize].foot = 0;
+    g.ways = keep(ways);
+    g.rider_ways = keep(vec![RiderWay {
+        way: priv_way,
+        bike_priority: 1.0,
+        modes: RIDER_BIKE,
+        flags: W_BIKE | W_BIKE_FWD | W_BIKE_BWD,
+        foot: 0,
+        foot_priority: 0,
+        flags3: 0,
+        _pad: [0; 3],
+    }]);
+    g.bike_ends = keep(vec![[e_priv_bridge, 1]]);
+    let mut bits = vec![0u32; g.n_edges().div_ceil(32)];
+    bits[e_priv_bridge as usize / 32] |= 1 << (e_priv_bridge as usize % 32);
+    g.rider_end_bits = keep(bits);
+
+    // Add via-ban forbidding 0 -> node_c_mid1 -> node_c_mid2 -> node_c.
+    let expanded = via_bans::expand(
+        &[vec![e_c0 * 2, e_c1 * 2, e_c2 * 2]],
+        g.n_edges() * 2,
+        |de| g.head(de),
+        |de| g.out_arcs(g.head(de)).to_vec(),
+    );
+    let mut flags = g.node_flags.to_vec();
+    flags[3] |= u32::from(N_PRIVATE_BIKE);
+    for &v in &expanded.junctions {
+        flags[v as usize] |= u32::from(N_VIA_BAN);
+    }
+    g.node_flags = keep(flags);
+    g.via_states = keep(expanded.states);
+    g.via_turns = keep(expanded.turns);
+    g.via_back = keep(expanded.back);
+    g.via_clones = keep(expanded.clones);
+    g.graph_id = graph::compute_graph_id(&g);
+    let g: &'static Graph = Box::leak(Box::new(g));
+
+    let dir = scratch_dir("blocked-detour");
+    let pool = build_pool(g, &dir, &["direct"], &["direct"]);
+    let app = App::of(Map::new(g).with_rider_ends(true).with_hierarchy(Some(pool))).with_workers(4);
+
+    let from = at(g, 0, 0.1).point; // near (0,0)
+    let near_ok = at(g, 2, 0.5).point; // ~200 m away, easily reachable in < 40 s
+    let trapped_b = at(g, e_b_stub, 0.5).point; // only reachable via 140-edge corridor
+    let trapped_c = at(g, e_c2, 0.8).point; // via-ban traps direct path; detour is 140 edges
+
+    // Tight maxDuration = 60 s: Tree settles only nearby edges and returns
+    // 200 OK with `[valid, null, null]`. Pick `max_settled` slightly above
+    // Tree's own work so unbounded A* for trapped_b / trapped_c (which must
+    // explore the whole 10x10 grid + 240-edge corridor, > 400 directions)
+    // exhausts `max_settled` and must fall back cleanly to Tree instead of 422!
+    let body = read_matrix(json!({
+        "from": from,
+        "to": [near_ok, trapped_b, trapped_c],
+        "profile": "direct",
+        "maxDuration": 60
+    }));
+    let probe_tree = SearchControl::request();
+    let tree_resp = app.matrix_with_engine_controlled(&body, &probe_tree, MatrixEngine::Tree).unwrap();
+    let tree_work = probe_tree.work.used();
+    let want = tree_resp["results"].clone();
+    assert!(want[0].is_object(), "near target must be reached: {want}");
+    assert!(want[1].is_null(), "trapped B must be null at 60 s: {want}");
+    assert!(want[2].is_null(), "via-banned C must be null at 60 s: {want}");
+
+    // Confirm unbounded A* to trapped_b needs strictly more than `cap`.
+    let cap = tree_work + 25;
+    assert!(cap < 400, "Tree should settle well under corridor length, got tree_work={tree_work}");
+    let ctrl = SearchControl {
+        max_settled: cap,
+        ..SearchControl::request()
+    };
+
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::PotentialAstar,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+    ] {
+        let got = app
+            .matrix_with_engine_controlled(&body, &ctrl, eng)
+            .unwrap_or_else(|e| panic!("{eng:?} returned {e:?} instead of 200 OK"))["results"]
+            .clone();
+        assert_eq!(got, want, "blocked-target parity mismatch for {eng:?}:\ngot:  {got}\nwant: {want}");
+        assert!(!ctrl.cancelled.load(Ordering::Relaxed), "caller cancelled flag must remain false");
+    }
+
+    // Avoid-overlay blocking a target on Auto & PotentialAstar must also return
+    // 200 OK matching Tree (and Auto must not dispatch overlays to PotentialAstar).
+    let hazard = at(g, 1, 0.5).point;
+    let avoid_body = read_matrix(json!({
+        "from": from,
+        "to": [near_ok, trapped_b],
+        "profile": "direct",
+        "avoid": [{"id": "blk", "point": hazard, "radius": 30, "penalty": 3600}],
+        "maxDuration": 60
+    }));
+    let probe_avoid = SearchControl::request();
+    let want_avoid = app.matrix_with_engine_controlled(&avoid_body, &probe_avoid, MatrixEngine::Tree).unwrap()["results"].clone();
+    let avoid_ctrl = SearchControl {
+        max_settled: probe_avoid.work.used() + 25,
+        ..SearchControl::request()
+    };
+    for eng in [MatrixEngine::Auto, MatrixEngine::PotentialAstar] {
+        let got = app.matrix_with_engine_controlled(&avoid_body, &avoid_ctrl, eng).unwrap()["results"].clone();
+        assert_eq!(got, want_avoid, "avoid-overlay parity mismatch for {eng:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression for #6: 4-worker `PotentialAstar` under a tight `WorkBudget` must
+/// match 1-worker deterministically (no `WorkBatch` hoarding exhaustion), and
+/// parallel failure/fallback must not mutate the caller's `control.cancelled`.
+#[test]
+fn tight_work_budget_4_worker_matches_1_worker_and_preserves_cancelled() {
+    let g = town();
+    let dir = scratch_dir("tight-budget");
+    let pool = build_pool(g, &dir, &["direct"], &[]);
+    let app_1 = App::of(Map::new(g).with_hierarchy(Some(pool.clone()))).with_workers(1);
+    let app_4 = App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(4);
+
+    let from = at(g, 3, 0.4).point;
+    let targets: Vec<[f64; 2]> = [15u32, 55, 110, 175, 220, 275]
+        .into_iter()
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.5).point)
+        .collect();
+    let body = read_matrix(json!({"from": from, "to": targets, "profile": "direct", "maxDuration": 3600}));
+
+    // Measure exact work needed by 1-worker PotentialAstar.
+    let probe = SearchControl::request();
+    let want = app_1.matrix_with_engine_controlled(&body, &probe, MatrixEngine::PotentialAstar).unwrap()["results"].clone();
+    let exact_work = probe.work.used();
+    assert!(
+        exact_work > 10 && exact_work < 4 * WORK_CHUNK * 4,
+        "expected modest exact work for tight-budget test, got {exact_work}"
+    );
+
+    // At the exact tight passing budget (`exact_work + 1`, since `WorkBudget::exhausted()`
+    // is `used >= limit`), both 1-worker and 4-worker MUST succeed identically.
+    let ctrl_1 = SearchControl {
+        work: Arc::new(WorkBudget::new(exact_work + 1)),
+        ..SearchControl::default()
+    };
+    let ctrl_4 = SearchControl {
+        work: Arc::new(WorkBudget::new(exact_work + 1)),
+        ..SearchControl::default()
+    };
+    let res_1 = app_1.matrix_with_engine_controlled(&body, &ctrl_1, MatrixEngine::PotentialAstar).unwrap()["results"].clone();
+    let res_4 = app_4.matrix_with_engine_controlled(&body, &ctrl_4, MatrixEngine::PotentialAstar).unwrap()["results"].clone();
+    assert_eq!(res_1, want);
+    assert_eq!(res_4, want);
+    assert_eq!(ctrl_1.work.used(), ctrl_4.work.used());
+
+    // At half the required budget, both 1-worker and 4-worker deterministically
+    // fail with `search_exhausted` and leave `cancelled == false`.
+    let half_1 = SearchControl {
+        work: Arc::new(WorkBudget::new(exact_work / 2)),
+        ..SearchControl::default()
+    };
+    let half_4 = SearchControl {
+        work: Arc::new(WorkBudget::new(exact_work / 2)),
+        ..SearchControl::default()
+    };
+    assert_eq!(
+        app_1
+            .matrix_with_engine_controlled(&body, &half_1, MatrixEngine::PotentialAstar)
+            .unwrap_err()
+            .code,
+        "search_exhausted"
+    );
+    assert_eq!(
+        app_4
+            .matrix_with_engine_controlled(&body, &half_4, MatrixEngine::PotentialAstar)
+            .unwrap_err()
+            .code,
+        "search_exhausted"
+    );
+    assert!(!half_4.cancelled.load(Ordering::Relaxed));
+
+    // With full request budget (4 workers active concurrently), verify exact parity.
+    let full_4 = SearchControl::request();
+    let par_4 = app_4.matrix_with_engine_controlled(&body, &full_4, MatrixEngine::PotentialAstar).unwrap()["results"].clone();
+    assert_eq!(par_4, want);
+    assert!(!full_4.cancelled.load(Ordering::Relaxed));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
