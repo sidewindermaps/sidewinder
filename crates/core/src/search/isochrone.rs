@@ -60,16 +60,15 @@ fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, spac
         let dlo = longitude_delta(p0[0], p1[0]);
         let dla = p1[1] - p0[1];
         let simple = p0[0] > -180.0 && p0[0] <= 180.0 && (p0[0] + dlo) > -180.0 && (p0[0] + dlo) <= 180.0;
-        let inv_n = 1.0 / n as f64;
         out.reserve(n + 1);
         for k in 0..=n {
             if k % 4096 == 0 {
                 control.request_result()?;
             }
-            let at = total * k as f64 * inv_n;
+            let at = total * k as f64 / n as f64;
             let t = if total <= 0.0 { 0.0 } else { (at / total).clamp(0.0, 1.0) };
             let point = if simple { [p0[0] + dlo * t, p0[1] + dla * t] } else { interpolate(p0, p1, t) };
-            out.push((if total > 0.0 { at / total } else { 0.0 }, point, 0));
+            out.push((t, point, 0));
         }
         return Ok(total);
     }
@@ -105,7 +104,7 @@ fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, spac
         } else {
             interpolate(points[seg], points[seg + 1], t)
         };
-        out.push((if total > 0.0 { at / total } else { 0.0 }, point, seg as u32));
+        out.push((if total > 0.0 { (at / total).clamp(0.0, 1.0) } else { 0.0 }, point, seg as u32));
     }
     Ok(total)
 }
@@ -132,13 +131,12 @@ fn along_points(g: &Graph, e: u32, step: f64, out: &mut Vec<[f64; 2]>, space: &m
         let dlo = longitude_delta(p0[0], p1[0]);
         let dla = p1[1] - p0[1];
         let simple = p0[0] > -180.0 && p0[0] <= 180.0 && (p0[0] + dlo) > -180.0 && (p0[0] + dlo) <= 180.0;
-        let inv_n = 1.0 / n as f64;
         out.reserve(n + 1);
         for k in 0..=n {
             if k % 4096 == 0 {
                 control.request_result()?;
             }
-            let at = total * k as f64 * inv_n;
+            let at = total * k as f64 / n as f64;
             let t = if total <= 0.0 { 0.0 } else { (at / total).clamp(0.0, 1.0) };
             let point = if simple { [p0[0] + dlo * t, p0[1] + dla * t] } else { interpolate(p0, p1, t) };
             out.push(point);
@@ -225,6 +223,17 @@ pub struct TimedHints {
     pub fastest: Option<Fastest>,
     /// Whether `CapCheck::tree` was already searched with `forward_time_capped`.
     pub direct_searched: bool,
+}
+
+impl TimedHints {
+    /// Whether `timed_streets_into_parallel` has every auxiliary tree it needs
+    /// to fan out across worker threads instead of falling back to
+    /// single-threaded `timed_streets_with_hints`.
+    pub fn can_parallel(&self, m: &Metric, how: Sampling, has_cap: bool) -> bool {
+        let calm = m.p.detour_cap > 0.0 && has_cap;
+        let long = how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
+        (!calm || self.direct_searched) && (!long || self.fastest.is_some())
+    }
 }
 
 /// The least riding time from a start to anywhere, with turn rules aside: no
@@ -497,6 +506,7 @@ impl Tree {
             ));
         }
         let earliest = pages.get_or_insert_with(|| Pages::new(g.n_edges() * 2, INF));
+        earliest.ensure(g.n_edges() * 2);
         earliest.reset();
         heap.clear();
         let sided = m.sided();
@@ -649,7 +659,7 @@ impl Tree {
     ) -> Result<Sampled, SearchStopped> {
         let calm = m.p.detour_cap > 0.0 && cap.is_some();
         let long = how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
-        let can_parallel = threads > 1 && (!calm || hints.direct_searched) && (!long || hints.fastest.is_some());
+        let can_parallel = threads > 1 && hints.can_parallel(m, how, cap.is_some());
         if !can_parallel {
             return self.timed_streets_with_hints(
                 g,
@@ -728,7 +738,7 @@ impl Tree {
 
         let run_chunk = |e_slice: &[u32], o_slice: &[u32]| -> Result<ChunkOut, SearchStopped> {
             let mut reader = m.fast_reader();
-            let mut direct_reader = cap_ref.map(|(dm, _)| dm.fast_reader());
+            let mut direct_reader: Option<MetricReader<'_, '_>> = None;
             let mut entries: Vec<(u32, f32, f32, f32, f32, bool, f32)> = Vec::new();
             let mut samples = Vec::new();
             let mut space = Along::default();
@@ -906,7 +916,10 @@ impl Tree {
                                             };
                                             dtree.to_point(g, dm, &here).map(|(cost, d, _)| (cost, d))
                                         } else {
-                                            let ed = edge_direct.get_or_insert_with(|| EdgeDirect::new(dtree, g, dm, direct_reader.as_mut().unwrap(), e));
+                                            let ed = edge_direct.get_or_insert_with(|| {
+                                                let dr = direct_reader.get_or_insert_with(|| dm.fast_reader());
+                                                EdgeDirect::new(dtree, g, dm, dr, e)
+                                            });
                                             ed.at(frac)
                                         };
                                         found.filter(|&(cost, _)| cost < dtree.frontier()).map_or(0.0, |(_, d)| f64::from(d))
@@ -1075,7 +1088,7 @@ impl Tree {
         let mut space = Along::default();
         let mut timed: Vec<Timed> = Vec::new();
         let cos_src = src.point[1].to_radians().cos();
-        let mut direct_reader = cap.as_ref().map(|c| c.direct.fast_reader());
+        let mut direct_reader: Option<MetricReader<'_, '_>> = None;
         for &e in &edges {
             self.control.request_result()?;
             if g.way_of(e * 2).has(crate::graph::W_FERRY) {
@@ -1264,7 +1277,10 @@ impl Tree {
                                         };
                                         c.tree.to_point(g, c.direct, &here).map(|(cost, d, _)| (cost, d))
                                     } else {
-                                        let ed = edge_direct.get_or_insert_with(|| EdgeDirect::new(c.tree, g, c.direct, direct_reader.as_mut().unwrap(), e));
+                                        let ed = edge_direct.get_or_insert_with(|| {
+                                            let dr = direct_reader.get_or_insert_with(|| c.direct.fast_reader());
+                                            EdgeDirect::new(c.tree, g, c.direct, dr, e)
+                                        });
                                         ed.at(frac)
                                     };
                                     found.filter(|&(cost, _)| cost < c.tree.frontier()).map_or(0.0, |(_, d)| f64::from(d))
@@ -1430,5 +1446,213 @@ impl Tree {
             edges = merged;
         }
         (edges, others)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::Params;
+    use crate::graph::{FOOT_FWD, W_BIKE_FWD};
+    use crate::test_support::Network;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn along_two_point_matches_multi_segment_and_reverse_oneway_start() {
+        let cases = [
+            ([-902_000_000, 386_000_000], [-902_000_000, 386_004_498], 12.5),
+            ([-902_000_000, 386_000_000], [-902_000_000, 386_001_800], 5.0),
+        ];
+        let control = SearchControl::default();
+        for (p0, p1, step) in cases {
+            let mut n2 = Network::new(&[p0, p1]);
+            // Reverse-only one-way street: forward unusable, backward usable.
+            let e2 = n2.edge(0, 1);
+            e2.way.flags &= !W_BIKE_FWD;
+            e2.way.foot &= !FOOT_FWD;
+            let g2 = n2.build();
+
+            let mut n3 = Network::new(&[p0, p1]);
+            let e3 = n3.edge(0, 1);
+            e3.way.flags &= !W_BIKE_FWD;
+            e3.way.foot &= !FOOT_FWD;
+            e3.shape = vec![p0, p0, p1];
+            let g3 = n3.build();
+
+            let (mut out2, mut out3) = (Vec::new(), Vec::new());
+            let (mut sp2, mut sp3) = (Along::default(), Along::default());
+            let len2 = along(&g2, 0, step, &mut out2, &mut sp2, &control).unwrap();
+            let len3 = along(&g3, 0, step, &mut out3, &mut sp3, &control).unwrap();
+            assert_eq!(len2.to_bits(), len3.to_bits());
+            assert_eq!(out2.len(), out3.len());
+            for (a, b) in out2.iter().zip(&out3) {
+                assert!((0.0..=1.0).contains(&a.0), "frac out of range: {}", a.0);
+                assert_eq!(a.0.to_bits(), b.0.to_bits(), "frac mismatch");
+                assert_eq!(a.1[0].to_bits(), b.1[0].to_bits(), "lon mismatch");
+                assert_eq!(a.1[1].to_bits(), b.1[1].to_bits(), "lat mismatch");
+            }
+            let last_frac = out2.last().unwrap().0;
+            assert_eq!(last_frac, 1.0);
+
+            let (mut pts2, mut pts3) = (Vec::new(), Vec::new());
+            along_points(&g2, 0, step, &mut pts2, &mut sp2, &control).unwrap();
+            along_points(&g3, 0, step, &mut pts3, &mut sp3, &control).unwrap();
+            assert_eq!(pts2.len(), pts3.len());
+            for (a, b) in pts2.iter().zip(&pts3) {
+                assert_eq!(a[0].to_bits(), b[0].to_bits());
+                assert_eq!(a[1].to_bits(), b[1].to_bits());
+            }
+
+            // Start at `src.frac == 1.0` on the reverse-only one-way stretch: the last sample
+            // (`k == n`, `frac == 1.0`) is the start point itself and must time to 0.0 s.
+            let m = Metric::lazy(&g2, Params::builtin("safer", None).unwrap());
+            let src = Snap {
+                edge: 0,
+                frac: 1.0,
+                point: [to_deg(p1[0]), to_deg(p1[1])],
+                seg: 0,
+                dist_m: 0.0,
+                original: None,
+            };
+            let fastest = Fastest::new(&g2, &m, &src, 600.0, &control);
+            assert!(!m.usable(0));
+            assert!(m.usable(1));
+            let t = fastest.at_edge(0, last_frac, false, INF, INF, true, m.seconds(1), INF);
+            assert_eq!(t, 0.0);
+        }
+    }
+
+    #[test]
+    fn unsettled_bound_reuses_earliest_across_growing_graphs() {
+        let grid = |side: usize| {
+            let mut nodes = Vec::with_capacity(side * side);
+            for y in 0..side {
+                for x in 0..side {
+                    nodes.push([-902_000_000 + (x as i32) * 500, 386_000_000 + (y as i32) * 500]);
+                }
+            }
+            let mut net = Network::new(&nodes);
+            for y in 0..side {
+                for x in 0..side {
+                    let u = (y * side + x) as u32;
+                    if x + 1 < side {
+                        net.edge(u, u + 1);
+                    }
+                    if y + 1 < side {
+                        net.edge(u, u + side as u32);
+                    }
+                }
+            }
+            net.build()
+        };
+        let snap_edge = |g: &Graph, edge: u32| Snap {
+            edge,
+            frac: 0.5,
+            point: g.coord(g.edge_from[edge as usize]),
+            seg: 0,
+            dist_m: 0.0,
+            original: None,
+        };
+
+        // Small graph: 1 page of `Pages<f32>` (`n_edges * 2 < 4096`).
+        let g_small = grid(4);
+        assert!(g_small.n_edges() * 2 < 4096);
+        let m_small = Metric::lazy(&g_small, Params::builtin("safer", None).unwrap());
+        let src_small = snap_edge(&g_small, 0);
+        let mut fwd_small = Tree::new(&g_small);
+        fwd_small.forward_time_capped(&g_small, &m_small, &src_small, 600.0, 1.5, 2);
+        assert!(!fwd_small.finished());
+        let (_, earliest_small) = fwd_small.unsettled_bound(&g_small, &m_small, &src_small, 600.0, None).unwrap();
+
+        // Larger graph: > 4096 directed edges (needs page index >= 1).
+        let g_large = grid(36);
+        assert!(g_large.n_edges() * 2 > 4096);
+        let m_large = Metric::lazy(&g_large, Params::builtin("safer", None).unwrap());
+        let high_edge = (g_large.n_edges() - 1) as u32;
+        assert!(high_edge * 2 >= 4096);
+        let src_large = snap_edge(&g_large, high_edge);
+        let mut fwd_large = Tree::new(&g_large);
+        fwd_large.forward_time_capped(&g_large, &m_large, &src_large, 600.0, 1.5, 4);
+        assert!(!fwd_large.finished());
+
+        let (share_fresh, fresh) = fwd_large.unsettled_bound(&g_large, &m_large, &src_large, 600.0, None).unwrap();
+        let (share_reused, reused) = fwd_large.unsettled_bound(&g_large, &m_large, &src_large, 600.0, Some(earliest_small)).unwrap();
+        assert_eq!(share_reused.to_bits(), share_fresh.to_bits());
+        assert_eq!(reused.entered, fresh.entered);
+        assert!(reused.entered > 0);
+    }
+
+    #[test]
+    fn timed_hints_can_parallel_and_search_control_with_abort() {
+        let mut net = Network::new(&[[-902_000_000, 386_000_000], [-902_000_000, 386_010_000], [-901_990_000, 386_010_000]]);
+        net.edge(0, 1);
+        net.edge(1, 2);
+        let g = net.build();
+        let safer = Metric::lazy(&g, Params::builtin("safer", None).unwrap());
+        let direct = Metric::lazy(&g, Params::builtin("direct", None).unwrap());
+        let src = Snap {
+            edge: 0,
+            frac: 0.5,
+            point: [-90.2, 38.6005],
+            seg: 0,
+            dist_m: 0.0,
+            original: None,
+        };
+        let short_how = Sampling {
+            seconds: 60.0,
+            step: 12.5,
+            top_speed: 6.0,
+            margin: 100.0,
+        };
+        let long_how = Sampling {
+            seconds: 3600.0,
+            step: 12.5,
+            top_speed: 8.0,
+            margin: 100.0,
+        };
+
+        let empty = TimedHints::default();
+        assert!(!empty.can_parallel(&safer, short_how, true), "calm without direct_searched");
+        assert!(empty.can_parallel(&direct, short_how, false), "non-calm short");
+        assert!(!empty.can_parallel(&direct, long_how, false), "long without fastest");
+
+        let f = Fastest::new(&g, &direct, &src, 60.0, &SearchControl::default());
+        let ready_long = TimedHints {
+            fastest: Some(f),
+            ..TimedHints::default()
+        };
+        assert!(ready_long.can_parallel(&direct, long_how, false));
+        let ready_calm = TimedHints {
+            direct_searched: true,
+            ..TimedHints::default()
+        };
+        assert!(ready_calm.can_parallel(&safer, short_how, true));
+
+        // `with_abort` stops `Fastest` and `Tree` without mutating caller's `cancelled`,
+        // while still honoring caller cancellation.
+        let parent = SearchControl::request();
+        let abort = Arc::new(AtomicBool::new(false));
+        let child = parent.with_abort(abort.clone());
+        assert!(!child.is_cancelled());
+
+        abort.store(true, Ordering::Relaxed);
+        assert!(child.is_cancelled());
+        assert!(!parent.cancelled.load(Ordering::Relaxed));
+        assert!(!parent.is_cancelled());
+        let stopped_fast = Fastest::new(&g, &safer, &src, 600.0, &child);
+        assert_eq!(stopped_fast.stopped, Some(SearchStopped::Cancelled));
+        assert_eq!(stopped_fast.settled, 0);
+        let mut t = Tree::new(&g);
+        t.control = child;
+        t.forward_time_capped(&g, &direct, &src, 600.0, 1.5, 100);
+        assert_eq!(t.result(), Err(SearchStopped::Cancelled));
+        assert_eq!(t.settled, 0);
+        assert!(!parent.cancelled.load(Ordering::Relaxed));
+
+        let abort2 = Arc::new(AtomicBool::new(false));
+        let child2 = parent.with_abort(abort2);
+        parent.cancelled.store(true, Ordering::Relaxed);
+        assert!(child2.is_cancelled());
     }
 }

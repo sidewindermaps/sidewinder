@@ -326,6 +326,10 @@ impl Bounds {
             }
             let slice = &points[run.clone()];
             if slice.len() == 1 {
+                step_count += 1;
+                if step_count.is_multiple_of(4096) && stop() {
+                    return None;
+                }
                 let (p, t) = slice[0];
                 if t.is_nan() {
                     has_nan = true;
@@ -440,6 +444,9 @@ fn areas_impl(
                 exceeded = true;
                 break;
             };
+            if stop() {
+                return vec![Vec::new(); bands.len()];
+            }
             for (k, polygons) in view_polys.into_iter().enumerate() {
                 found[k].extend(polygons);
             }
@@ -2509,7 +2516,7 @@ impl Outline {
             a: Point,
             b: Point,
         }
-        let pad = near.ceil() as i64;
+        let pad = near.max(0.0).ceil() as i64;
         let near2 = near * near;
         // 1D X-sweep-line sorted by `x0`: for `s < t`, `s.x0 <= t.x0`, so the X
         // intervals are within `pad` iff `t.x0 <= s.x1_pad`; every candidate pair
@@ -3236,5 +3243,88 @@ mod tests {
             nested(&par[0], &par[1]);
             nested(&par[1], &par[2]);
         }
+    }
+
+    #[test]
+    fn antimeridian_cancel_during_second_view_returns_empty_bands() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let east = |x: f64| [179.9998 + x / M_PER_DEG, 0.0];
+        let street: Vec<([f64; 2], f32)> = (0..=40).map(|k| (east(f64::from(k) * 5.0 - 100.0), 0.0)).collect();
+        let run = 0..street.len();
+        let runs = std::slice::from_ref(&run);
+        let bands = [30.0f32, 60.0];
+
+        // Count every `stop()` poll across the 2-view antimeridian draw, and verify
+        // the uncancelled run produces pieces on both sides of the antimeridian.
+        let total_polls = AtomicUsize::new(0);
+        let full = areas_until(&street, runs, &[], &bands, &SHAPE, &|| {
+            total_polls.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert!(full[0].len() >= 2 && full[1].len() >= 2, "expected 2-view antimeridian polygons");
+        let n_polls = total_polls.load(Ordering::Relaxed);
+        assert!(n_polls >= 4, "expected polls across both views, got {n_polls}");
+
+        // Flipping `stop()` at ANY poll (including inside view 1's `all_rings` / `view_areas`)
+        // must return empty bands rather than a half-isochrone from view 0.
+        for trigger in 1..=n_polls {
+            let calls = AtomicUsize::new(0);
+            let tripped = AtomicBool::new(false);
+            let stop = || {
+                if tripped.load(Ordering::Relaxed) || calls.fetch_add(1, Ordering::Relaxed) + 1 >= trigger {
+                    tripped.store(true, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            };
+            let seq = areas_until(&street, runs, &[], &bands, &SHAPE, &stop);
+            assert!(
+                seq.iter().all(Vec::is_empty),
+                "sequential trigger={trigger}/{n_polls} leaked partial antimeridian bands: {:?}",
+                seq.iter().map(Vec::len).collect::<Vec<_>>()
+            );
+
+            calls.store(0, Ordering::Relaxed);
+            tripped.store(false, Ordering::Relaxed);
+            let par = areas_until_parallel(&street, runs, &[], &bands, &SHAPE, 2, &stop);
+            assert!(
+                par.iter().all(Vec::is_empty),
+                "parallel trigger={trigger}/{n_polls} leaked partial antimeridian bands: {:?}",
+                par.iter().map(Vec::len).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn bounds_compute_honors_stop_on_single_point_runs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let points: Vec<([f64; 2], f32)> = (0..10_000).map(|i| ([-90.2 + f64::from(i) * 1e-6, 38.6], 10.0)).collect();
+        let runs: Vec<Range<usize>> = (0..points.len()).map(|i| i..i + 1).collect();
+        let polls = AtomicUsize::new(0);
+        let res = Bounds::compute(&points, &runs, 60.0, &|| {
+            polls.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(res.is_none());
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn crossing_served_clamps_negative_near() {
+        let outline = |rings: Vec<Vec<Point>>| Outline {
+            drawn: rings.clone(),
+            now: rings.clone(),
+            closed: vec![true; rings.len()],
+            rings: vec![(0..rings.len()).map(|k| vec![k]).collect()],
+        };
+        let a: Vec<Point> = vec![[0, 0], [10, 0], [10, 10], [0, 10]];
+        let b: Vec<Point> = vec![[5, 5], [15, 5], [15, 15], [5, 15]];
+        assert_eq!(outline(vec![a.clone(), b]).crossing(&|p| p, -100.0), vec![0, 1]);
+        // Non-crossing nearby chains stay clean when `near <= 0.0`.
+        let c: Vec<Point> = vec![[11, 0], [20, 0], [20, 10], [11, 10]];
+        assert!(outline(vec![a, c]).crossing(&|p| p, -10.0).is_empty());
     }
 }

@@ -211,7 +211,7 @@ impl Drop for Owner {
 }
 
 /// Direct-mapped slots in each `PageReader` (1024 pages = 4M directions,
-/// 16 KiB total). Holds an entire regional isochrone's Hilbert pages with a
+/// 24 KiB total). Holds an entire regional isochrone's Hilbert pages with a
 /// single tag comparison per direction and near-zero conflict misses.
 const READER_SLOTS: usize = 1024;
 
@@ -231,6 +231,7 @@ impl PagedWeights {
     pub fn reader(&self) -> PageReader<'_> {
         PageReader {
             paged: self,
+            forgotten_seen: FORGOTTEN.load(Relaxed),
             slots: vec![ReaderSlot::EMPTY; READER_SLOTS].into_boxed_slice(),
         }
     }
@@ -279,6 +280,7 @@ impl ReaderSlot {
 /// A single search's direct-mapped handle cache over one metric's `PagedWeights`.
 pub struct PageReader<'a> {
     paged: &'a PagedWeights,
+    forgotten_seen: u64,
     slots: Box<[ReaderSlot]>,
 }
 
@@ -300,6 +302,11 @@ impl PageReader<'_> {
     #[inline(never)]
     fn load(&mut self, idx: usize, p: u32) -> &Page {
         let page = self.paged.owner.pool.page((self.paged.owner.id, p));
+        let now = FORGOTTEN.load(Relaxed);
+        if now != self.forgotten_seen {
+            self.forgotten_seen = now;
+            self.slots.fill(ReaderSlot::EMPTY);
+        }
         let slot = &mut self.slots[idx];
         slot.id = p;
         slot.page.insert(page)
@@ -491,5 +498,41 @@ mod tests {
                 h.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn page_reader_drops_evicted_pages_when_forgotten_advances() {
+        let pool = WeightPool::with_pages(2).unwrap();
+        let w = PagedWeights::new(&pool);
+        let mut reader = w.reader();
+
+        // Populate two distinct pages in `reader`.
+        let _ = reader.get_or(0, || pure(1, 0));
+        let _ = reader.get_or(PAGE as u32, || pure(1, PAGE as u32));
+        let weak0 = Arc::downgrade(reader.slots[0].page.as_ref().unwrap());
+        let weak1 = Arc::downgrade(reader.slots[1].page.as_ref().unwrap());
+
+        // Evict `w`'s pages from the 2-page pool via another metric, then drop it to
+        // guarantee `FORGOTTEN` advances.
+        let other = PagedWeights::new(&pool);
+        for p in 0..8u32 {
+            let de = p * PAGE as u32;
+            let _ = other.get_or(de, || pure(2, de));
+        }
+        drop(other);
+
+        // Before `reader` misses again, only `reader` itself still pins pages 0 and 1.
+        assert_eq!(weak0.strong_count(), 1);
+        assert_eq!(weak1.strong_count(), 1);
+
+        // Next miss enters `load()`, observes `FORGOTTEN` advanced, and clears old slots.
+        let de2 = 2 * PAGE as u32;
+        assert_eq!(pack(reader.get_or(de2, || pure(1, de2))), pack(pure(1, de2)));
+        assert_eq!(weak0.strong_count(), 0, "evicted page 0 remained pinned");
+        assert_eq!(weak1.strong_count(), 0, "evicted page 1 remained pinned");
+        assert_eq!(reader.slots.iter().filter(|s| s.page.is_some()).count(), 1);
+
+        // Subsequent reads reload cleanly with exact values.
+        assert_eq!(pack(reader.get_or(0, || pure(1, 0))), pack(pure(1, 0)));
     }
 }

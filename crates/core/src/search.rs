@@ -119,6 +119,35 @@ impl WorkBudget {
     pub fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.used())
     }
+    /// Charge `n` already-settled directions against this allowance (and any
+    /// parent total), capping at `limit` and returning `Err(Exhausted)` if the
+    /// allowance could not cover all `n`.
+    pub fn charge(&self, n: usize) -> Result<(), SearchStopped> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut used = self.used.load(AtomicOrdering::Relaxed);
+        let (charged, exhausted) = loop {
+            let rem = self.limit.saturating_sub(used);
+            let take = n.min(rem);
+            if take == 0 {
+                break (0, true);
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, used + take, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+            {
+                Ok(_) => break (take, take < n),
+                Err(actual) => used = actual,
+            }
+        };
+        if charged > 0
+            && let Some(total) = &self.total
+        {
+            total.used.fetch_add(charged, AtomicOrdering::Relaxed);
+        }
+        if exhausted { Err(SearchStopped::Exhausted) } else { Ok(()) }
+    }
 }
 
 /// Per-search work and request lifetime, shared by point and tree searches.
@@ -127,6 +156,10 @@ pub struct SearchControl {
     pub max_settled: usize,
     pub cancelled: Arc<AtomicBool>,
     pub work: Arc<WorkBudget>,
+    /// Optional per-scope abort signal checked alongside `cancelled`, so a
+    /// speculative helper can stop early without mutating the caller's flag.
+    #[doc(hidden)]
+    pub abort: Option<Arc<AtomicBool>>,
 }
 impl Default for SearchControl {
     fn default() -> Self {
@@ -134,6 +167,7 @@ impl Default for SearchControl {
             max_settled: max_settled(),
             cancelled: Arc::new(AtomicBool::new(false)),
             work: Arc::new(WorkBudget::new(usize::MAX)),
+            abort: None,
         }
     }
 }
@@ -197,8 +231,21 @@ impl SearchControl {
             None => self.for_leg(),
         }
     }
+    /// Whether this search has been cancelled or its scope aborted.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Relaxed) || self.abort.as_ref().is_some_and(|a| a.load(AtomicOrdering::Relaxed))
+    }
+    /// A copy of this control that also stops when `abort` becomes `true`,
+    /// leaving the caller's `cancelled` untouched.
+    pub fn with_abort(&self, abort: Arc<AtomicBool>) -> Self {
+        Self {
+            abort: Some(abort),
+            ..self.clone()
+        }
+    }
     pub fn request_result(&self) -> Result<(), SearchStopped> {
-        if self.cancelled.load(AtomicOrdering::Relaxed) {
+        if self.is_cancelled() {
             Err(SearchStopped::Cancelled)
         } else if self.work.exhausted() {
             Err(SearchStopped::Exhausted)
@@ -232,7 +279,7 @@ impl SearchControl {
         None
     }
     fn stop(&self, settled: usize) -> Option<SearchStopped> {
-        if self.cancelled.load(AtomicOrdering::Relaxed) {
+        if self.is_cancelled() {
             Some(SearchStopped::Cancelled)
         } else if settled >= self.max_settled || self.work.exhausted() {
             Some(SearchStopped::Exhausted)
@@ -264,7 +311,7 @@ impl WorkBatch<'_> {
     /// `SearchControl::settle`, for the search this batch belongs to.
     #[inline]
     pub fn settle(&mut self, settled: usize) -> Option<SearchStopped> {
-        if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+        if self.control.is_cancelled() {
             return Some(SearchStopped::Cancelled);
         }
         if settled >= self.control.max_settled {
@@ -1102,7 +1149,7 @@ impl Search {
         let mut work = control.batch();
         while let Some((_, item)) = heap.pop() {
             let (key, d, de, stage) = M::S::parts(item);
-            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 self.turns = turns;
                 return None;
@@ -2025,7 +2072,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 return;
             }
             let Some((key, de)) = heap.pop() else { break };
-            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 heap.clear();
                 self.heap = heap;
@@ -2352,7 +2399,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let mut reader = m.fast_reader();
         let paged = reader.is_paged();
         while let Some((key, de)) = heap.pop() {
-            if self.control.cancelled.load(AtomicOrdering::Relaxed) {
+            if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 heap.clear();
                 self.heap = heap;

@@ -4046,7 +4046,10 @@ impl<'a, 'g> MetricReader<'a, 'g> {
     pub(crate) fn seconds(&mut self, de: u32) -> f32 {
         match self {
             #[cfg(not(feature = "lazy-profile"))]
-            MetricReader::Paged { .. } => self.weight_and_seconds(de).1,
+            MetricReader::Paged { m, reader, has_ends, .. } => {
+                let s = reader.get_or(de, || m.compute(de)).1;
+                if *has_ends && s == INF { m.opened(de).1 } else { s }
+            }
             MetricReader::Direct(m) => m.seconds(de),
         }
     }
@@ -4548,6 +4551,26 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn metric_reader_paged_seconds_matches_metric_with_overlay() {
+        let mut n = crate::test_support::Network::new(&[[0, 0], [0, 1000], [1000, 1000]]);
+        n.edge(0, 1);
+        n.edge(1, 2);
+        let g = n.build();
+        let pool = crate::weight_cache::WeightPool::with_pages(4).unwrap();
+        let base = Metric::lazy(&g, Params::builtin("safer", None).unwrap())
+            .with_weight_pool(&pool)
+            .with_overlay(Arc::new(Overlay::new(vec![(0, 1000.0), (1, 500.0)])));
+        let mut reader = base.fast_reader();
+        assert!(reader.is_paged());
+        for de in 0..(g.n_edges() * 2) as u32 {
+            assert_eq!(reader.seconds(de).to_bits(), base.seconds(de).to_bits());
+            assert_eq!(reader.weight_and_seconds(de).0.to_bits(), base.weight_and_seconds(de).0.to_bits());
+            assert_eq!(reader.weight_and_seconds(de).1.to_bits(), base.weight_and_seconds(de).1.to_bits());
+            assert_eq!(reader.usable(de), base.usable(de));
         }
     }
 }

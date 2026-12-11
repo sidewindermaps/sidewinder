@@ -20,10 +20,10 @@ use axum::extract::State;
 use serde::Deserialize;
 use sidewinder_core::isochrone::{self, Shape};
 use sidewinder_core::plan;
-use sidewinder_core::search::{CapCheck, Earliest, Fastest, Sampled, Sampling, TimedHints, WORK_CHUNK};
+use sidewinder_core::search::{CapCheck, Earliest, Fastest, Sampled, Sampling, TimedHints, WorkBudget};
 use sidewinder_core::search::{SearchControl, Snap, Tree};
 use std::ops::Range;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use tokio::sync::Semaphore;
 
 /// The most bands a call can ask for, and the longest.
@@ -115,18 +115,19 @@ impl Timing {
     }
 }
 
-/// Whether `fwd`, `Fastest`, and `aux` can run concurrently on `control` with
-/// guaranteed identical results to sequential execution (none can run out of
-/// the shared work allowance either way).
-fn isochrone_trees_fit(control: &SearchControl, g: &Graph) -> bool {
-    let fastest_max = control.max_settled.min(g.n_edges() * 2);
-    // Include generous headroom for widening's `Earliest` scans too so running
-    // `aux` concurrently never starves `fwd` on tight synthetic budgets.
-    let need = WIDEN_UNTIL
-        .saturating_add(DIRECT_UNTIL)
-        .saturating_add(fastest_max.saturating_mul(5))
-        .saturating_add(4 * WORK_CHUNK);
-    control.max_settled >= WIDEN_UNTIL && control.work.remaining() >= need
+/// Aborts a speculative helper scope if the main search fails or unwinds,
+/// without touching the caller's `SearchControl::cancelled` flag.
+struct AbortGuard<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for AbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, AtomicOrdering::Relaxed);
+        }
+    }
 }
 
 /// Run the forward search and widening loop, reusing `Earliest`'s pages across
@@ -183,33 +184,70 @@ fn timed_with(
     let (stages, earliest, fastest, direct_searched) = if let Some(app) = app
         && let Some(d_metric) = direct
         && m.p.detour_cap > 0.0
-        && isochrone_trees_fit(&fwd.control, g)
+        && !fwd.control.is_cancelled()
+        && fwd.control.max_settled > 0
+        && fwd.control.work.remaining() > 0
         && let Some(worker) = app.admission.try_helper()
     {
-        let helper_control = fwd.control.clone();
-        let (main_res, helper_fastest) = std::thread::scope(|s| {
+        // Run `Fastest` and speculative `aux` on isolated work budgets sharing
+        // cancellation and a per-scope abort flag, then charge `fwd.control`
+        // deterministically after join so unused `aux` work and `WorkBatch`
+        // chunks can never starve `fwd`/`Earliest` on tight budgets.
+        let scope_abort = Arc::new(AtomicBool::new(false));
+        let initial_remaining = fwd.control.work.remaining();
+        let fastest_control = SearchControl {
+            work: Arc::new(WorkBudget::new(initial_remaining)),
+            ..fwd.control.with_abort(scope_abort.clone())
+        };
+        let aux_base = fwd.control.with_abort(scope_abort.clone());
+        let (main_res, helper_fastest, helper_ran_aux) = std::thread::scope(|s| {
             let helper = s.spawn(|| {
                 let _worker = worker;
-                let fastest = Fastest::new(g, m, src, longest, &helper_control);
-                if fastest.stopped.is_none() {
-                    aux.forward_time_capped(g, d_metric, src, longest, CAP, DIRECT_UNTIL);
+                let fastest = Fastest::new(g, m, src, longest, &fastest_control);
+                let mut ran_aux = false;
+                if fastest.stopped.is_none() && !aux_base.is_cancelled() {
+                    let aux_limit = DIRECT_UNTIL.min(initial_remaining.saturating_sub(fastest.settled));
+                    if aux_limit > 0 {
+                        aux.control = SearchControl {
+                            work: Arc::new(WorkBudget::new(aux_limit)),
+                            ..aux_base
+                        };
+                        aux.forward_time_capped(g, d_metric, src, longest, CAP, DIRECT_UNTIL);
+                        ran_aux = true;
+                    }
                 }
-                fastest
+                (fastest, ran_aux)
             });
+            let mut abort_guard = AbortGuard {
+                flag: &scope_abort,
+                armed: true,
+            };
             let main_res = search_and_widen(g, m, src, longest, fwd);
-            let fastest = match helper.join() {
-                Ok(f) => f,
+            if main_res.is_ok() {
+                abort_guard.armed = false;
+            }
+            drop(abort_guard);
+            let (fastest, ran_aux) = match helper.join() {
+                Ok(r) => r,
                 Err(panic) => std::panic::resume_unwind(panic),
             };
-            (main_res, fastest)
+            (main_res, fastest, ran_aux)
         });
+        aux.control = fwd.control.clone();
         let (stages, earliest) = main_res?;
-        let direct_searched = helper_fastest.stopped.is_none();
-        (stages, earliest, Some(helper_fastest), direct_searched)
+        if helper_fastest.stopped == Some(SearchStopped::Cancelled) || fwd.control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
+        fwd.control.work.charge(helper_fastest.settled)?;
+        if let Some(reason) = helper_fastest.stopped {
+            return Err(reason);
+        }
+        (stages, earliest, Some(helper_fastest), helper_ran_aux)
     } else {
         let (stages, earliest) = search_and_widen(g, m, src, longest, fwd)?;
         (stages, earliest, None, false)
     };
+    fwd.control.request_result()?;
     let mut points = vec![(src.point, 0.0)];
     let mut runs: Vec<Range<usize>> = Vec::new();
     runs.push(0..1);
@@ -232,9 +270,27 @@ fn timed_with(
         direct_searched,
     };
     let sampled = {
-        let helpers = app.map(|a| a.admission.try_helpers(3)).unwrap_or_default();
+        let helpers = if hints.can_parallel(m, how, cap.is_some()) {
+            app.map(|a| a.admission.try_helpers(3)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let threads = 1 + helpers.len();
-        fwd.timed_streets_into_parallel(g, m, src, how, cap, hints, threads, &mut points, &mut runs, &mut beside)?
+        fwd.timed_streets_into_parallel(g, m, src, how, cap, hints, threads, &mut points, &mut runs, &mut beside)
+    };
+    let sampled = match sampled {
+        Ok(s) => {
+            if direct_searched && s.work[1] > 0 {
+                fwd.control.work.charge(s.work[1])?;
+            }
+            s
+        }
+        Err(e) => {
+            if direct_searched && e == SearchStopped::Exhausted && aux.result() == Err(SearchStopped::Exhausted) {
+                let _ = fwd.control.work.charge(aux.settled);
+            }
+            return Err(e);
+        }
     };
     fwd.control.request_result()?;
     Ok(Timing {
@@ -474,5 +530,158 @@ mod tests {
             }
         });
         assert_eq!(app.admission.search.available_permits(), 3);
+    }
+
+    /// Parallel speculative `aux` runs on its own work budget so tight `work.limit`
+    /// budgets match sequential execution identically both when `direct_used == false`
+    /// (speculative `aux` must not trigger `Exhausted`) and when `direct_used == true`.
+    #[test]
+    fn tight_budget_parallel_matches_sequential_with_and_without_direct_cap() {
+        let app = app();
+        let map = &app.maps[0];
+        let g = map.g;
+        let m = map.metric(&Params::builtin("safer", None).unwrap());
+        let direct = map.metric(&plan::direct_params(&m).unwrap());
+        let src = map.snap(&m, [-90.2600, 38.6060]).unwrap();
+
+        // Short band (30 s): every safer route stays within the straight-line detour
+        // limit so `direct_used == false` (`sampled.work[1] == 0`), even though
+        // speculative `aux` settles dozens of directions.
+        // Long band (600 s): detour cap consults `aux` (`direct_used == true`).
+        let mut saw_unused = false;
+        let mut saw_used = false;
+        for longest in [30.0f32, 600.0] {
+            let mut probe_aux = Tree::new(g);
+            probe_aux.forward_time_capped(g, &direct, &src, longest, CAP, DIRECT_UNTIL);
+            assert!(probe_aux.settled > 0, "expected speculative aux to settle > 0 at {longest}s");
+
+            // Measure exact sequential work with an unbounded budget.
+            let seq_ctrl = SearchControl::request();
+            let (mut fwd_s, mut aux_s) = (Tree::new(g), Tree::new(g));
+            fwd_s.control = seq_ctrl.clone();
+            let seq = timed(g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_s, &mut aux_s).unwrap();
+            let w_seq = seq_ctrl.work.used();
+            assert!(w_seq > 0);
+            if seq.sampled.work[1] == 0 {
+                saw_unused = true;
+            } else {
+                saw_used = true;
+            }
+
+            // Tight budget: just enough for sequential (`w_seq + 1`), far below `w_seq + probe_aux.settled`
+            // when `direct_used == false`. Both sequential and parallel must succeed identically.
+            let tight_ok = w_seq + 1;
+            if seq.sampled.work[1] == 0 {
+                assert!(
+                    w_seq + probe_aux.settled > tight_ok,
+                    "test requires speculative aux ({}) to exceed remaining tight budget (1)",
+                    probe_aux.settled
+                );
+            }
+            let par_ctrl = SearchControl {
+                work: Arc::new(WorkBudget::new(tight_ok)),
+                ..SearchControl::default()
+            };
+            let (mut fwd_p, mut aux_p) = (Tree::new(g), Tree::new(g));
+            fwd_p.control = par_ctrl.clone();
+            let par = timed_with(Some(&app), g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_p, &mut aux_p).unwrap();
+            assert_eq!(par_ctrl.work.used(), w_seq, "parallel work.used diverged at {longest}s");
+            assert_eq!(par.settled, seq.settled);
+            assert_eq!(par.sampled.work, seq.sampled.work);
+            assert_eq!(par.runs, seq.runs);
+            assert_eq!(par.points.len(), seq.points.len());
+            for (a, b) in par.points.iter().zip(&seq.points) {
+                assert_eq!(a.0[0].to_bits(), b.0[0].to_bits());
+                assert_eq!(a.0[1].to_bits(), b.0[1].to_bits());
+                assert_eq!(a.1.to_bits(), b.1.to_bits());
+            }
+            assert_eq!(par.beside, seq.beside);
+            assert_eq!(app.admission.search.available_permits(), 3);
+
+            // One unit below sequential's required work: both sequential and parallel must fail
+            // identically with `Exhausted` and exact `work.used() == w_seq - 1`.
+            let tight_fail = w_seq - 1;
+            let seq_fail_ctrl = SearchControl {
+                work: Arc::new(WorkBudget::new(tight_fail)),
+                ..SearchControl::default()
+            };
+            let (mut fwd_sf, mut aux_sf) = (Tree::new(g), Tree::new(g));
+            fwd_sf.control = seq_fail_ctrl.clone();
+            assert_eq!(
+                timed(g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_sf, &mut aux_sf).err(),
+                Some(SearchStopped::Exhausted)
+            );
+            let par_fail_ctrl = SearchControl {
+                work: Arc::new(WorkBudget::new(tight_fail)),
+                ..SearchControl::default()
+            };
+            let (mut fwd_pf, mut aux_pf) = (Tree::new(g), Tree::new(g));
+            fwd_pf.control = par_fail_ctrl.clone();
+            assert_eq!(
+                timed_with(Some(&app), g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_pf, &mut aux_pf).err(),
+                Some(SearchStopped::Exhausted)
+            );
+            assert_eq!(par_fail_ctrl.work.used(), seq_fail_ctrl.work.used());
+            assert_eq!(app.admission.search.available_permits(), 3);
+        }
+        assert!(saw_unused, "expected a band with direct_used == false");
+        assert!(saw_used, "expected a band with direct_used == true");
+    }
+
+    /// `timed_with` never acquires sampling helpers when `!can_parallel` (e.g. a long
+    /// non-calm trip without precomputed `Fastest`), and aborts its speculative helper
+    /// promptly on `search_and_widen` failure without mutating caller `control.cancelled`.
+    #[test]
+    fn timed_with_skips_helpers_when_not_can_parallel_and_aborts_on_main_err() {
+        let app = app();
+        let map = &app.maps[0];
+        let g = map.g;
+        let direct = map.metric(&Params::builtin("direct", None).unwrap());
+        let safer = map.metric(&Params::builtin("safer", None).unwrap());
+        let src = map.snap(&direct, [-90.2600, 38.6060]).unwrap();
+
+        // #4: `direct` (detour_cap == 0) + 3600s band triggers `long == true` with
+        // `fastest == None`, so `can_parallel == false`: permits must stay at 3 throughout.
+        assert!(top_speed(&direct.p) * 3600.0 >= f64::from(direct.p.long_leg_m));
+        let done = AtomicBool::new(false);
+        let min_permits = std::sync::atomic::AtomicUsize::new(3);
+        let (mut fwd, mut aux) = (Tree::new(g), Tree::new(g));
+        fwd.control = SearchControl::request();
+        let res = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                while !done.load(AtomicOrdering::Relaxed) {
+                    min_permits.fetch_min(app.admission.search.available_permits(), AtomicOrdering::Relaxed);
+                    std::thread::yield_now();
+                }
+            });
+            let res = timed_with(Some(&app), g, &direct, None, &src, 3600.0, &BIKE, &mut fwd, &mut aux);
+            done.store(true, AtomicOrdering::Relaxed);
+            watcher.join().unwrap();
+            res
+        });
+        assert!(res.is_ok());
+        assert_eq!(min_permits.load(AtomicOrdering::Relaxed), 3, "acquired helpers during single-threaded fallback");
+        assert_eq!(app.admission.search.available_permits(), 3);
+
+        // #5: When `search_and_widen` fails with `Exhausted`, helper aborts via its
+        // per-scope flag without mutating caller's `control.cancelled`, and work/permits match.
+        for control in [
+            SearchControl {
+                max_settled: 15,
+                ..SearchControl::request()
+            },
+            SearchControl {
+                work: Arc::new(WorkBudget::new(15)),
+                ..SearchControl::request()
+            },
+        ] {
+            let (mut fwd, mut aux) = (Tree::new(g), Tree::new(g));
+            fwd.control = control.clone();
+            let err = timed_with(Some(&app), g, &safer, Some(&direct), &src, 600.0, &BIKE, &mut fwd, &mut aux).err();
+            assert_eq!(err, Some(SearchStopped::Exhausted));
+            assert!(!control.cancelled.load(AtomicOrdering::Relaxed), "caller cancelled flag was mutated");
+            assert_eq!(control.work.used(), 15);
+            assert_eq!(app.admission.search.available_permits(), 3);
+        }
     }
 }

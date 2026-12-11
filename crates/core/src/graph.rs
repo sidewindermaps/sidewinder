@@ -292,6 +292,7 @@ pub struct Graph {
     pub street_context: &'static [[u32; 3]],
     /// A bit per stretch present in `street_context`, built lazily on first lookup
     /// so non-split stretches skip the binary search in O(1).
+    #[doc(hidden)]
     pub street_context_bits: OnceLock<Vec<u32>>,
     pub context_geom: &'static [[i32; 2]],
     pub str_offsets: &'static [u32],
@@ -849,11 +850,11 @@ impl Graph {
         }
         if self.street_context.len() > 8 {
             let bits = self.street_context_bits.get_or_init(|| {
-                let mut bits = vec![0u32; self.n_edges().div_ceil(32)];
+                let max_word = self.street_context.iter().map(|c| (c[0] as usize) >> 5).max().unwrap_or(0);
+                let words = self.n_edges().div_ceil(32).max(max_word + 1);
+                let mut bits = vec![0u32; words];
                 for &[e, _, _] in self.street_context {
-                    if let Some(slot) = bits.get_mut((e as usize) >> 5) {
-                        *slot |= 1u32 << (e & 31);
-                    }
+                    bits[(e as usize) >> 5] |= 1u32 << (e & 31);
                 }
                 bits
             });
@@ -1983,5 +1984,22 @@ mod tests {
         assert!(!g.same_street_context(0, 4));
         assert!(!g.same_street_context(0, 30));
         assert!(g.street_context_bits.get().is_some());
+    }
+
+    #[test]
+    fn street_context_bitset_handles_empty_edge_from() {
+        let mut g = super::Graph::empty();
+        let entries: Vec<[u32; 3]> = [0u32, 3, 17, 31, 32, 48, 63, 64, 95, 96, 128]
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| [e, i as u32 * 10, i as u32 * 10 + 2])
+            .collect();
+        g.street_context = Box::leak(entries.clone().into_boxed_slice());
+        assert_eq!(g.n_edges(), 0);
+        for &[e, id, _] in &entries {
+            assert_eq!(g.street_context_id(e * 2), Some(id));
+        }
+        assert_eq!(g.street_context_id(2 * 2), None);
+        assert_eq!(g.street_context_id(200 * 2), None);
     }
 }
