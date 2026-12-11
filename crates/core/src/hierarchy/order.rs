@@ -342,18 +342,48 @@ struct Cut {
     larger: usize,
 }
 
+/// Assigns the `q` smallest keys as `SOURCE` and the `q` largest as `SINK`
+/// (`SINK` winning any overlap when `2 * q > n`), breaking ties by vertex id.
+/// Bit-identical to sorting `0..n` by `(key[x], x)` and marking `[..q]` then
+/// `[n - q..]`, in linear time via `select_nth_unstable_by`.
+fn partition_roles(key: &[f64], q: usize) -> Vec<u8> {
+    let n = key.len();
+    let mut role = vec![0u8; n];
+    if n == 0 || q == 0 {
+        return role;
+    }
+    if q >= n {
+        role.fill(SINK);
+        return role;
+    }
+    let cmp = |&x: &u32, &y: &u32| key[x as usize].total_cmp(&key[y as usize]).then(x.cmp(&y));
+    let mut by: Vec<u32> = (0..n as u32).collect();
+    if q >= n - q {
+        let split = n - q;
+        by.select_nth_unstable_by(split, cmp);
+        for &v in &by[..split] {
+            role[v as usize] = SOURCE;
+        }
+        for &v in &by[split..] {
+            role[v as usize] = SINK;
+        }
+    } else {
+        by.select_nth_unstable_by(q, cmp);
+        for &v in &by[..q] {
+            role[v as usize] = SOURCE;
+        }
+        by[q..].select_nth_unstable_by(n - 2 * q, cmp);
+        for &v in &by[n - q..] {
+            role[v as usize] = SINK;
+        }
+    }
+    role
+}
+
 fn best_cut(j: &Junctions, places: Places, cell: &Cell, p: &OrderParams) -> Cut {
     let n = cell.n();
     let lat = cell.ids.iter().map(|&v| f64::from(j.coord[v as usize][1])).sum::<f64>() / n as f64 * 1e-7;
     let k = lat.to_radians().cos();
-    let xy: Vec<[f64; 2]> = cell
-        .ids
-        .iter()
-        .map(|&v| {
-            let c = j.coord[v as usize];
-            [f64::from(c[0]) * k, f64::from(c[1])]
-        })
-        .collect();
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let directions = [[1.0, 0.0], [0.0, 1.0], [d, d], [d, -d]];
     let q = ((n as f64 * p.balance) as usize).max(1);
@@ -361,16 +391,16 @@ fn best_cut(j: &Junctions, places: Places, cell: &Cell, p: &OrderParams) -> Cut 
         .into_par_iter()
         .map(|i| {
             let [a, b] = directions[i];
-            let key: Vec<f64> = xy.iter().map(|c| c[0] * a + c[1] * b).collect();
-            let mut by: Vec<u32> = (0..n as u32).collect();
-            by.sort_unstable_by(|&x, &y| key[x as usize].total_cmp(&key[y as usize]).then(x.cmp(&y)));
-            let mut role = vec![0u8; n];
-            for &v in &by[..q] {
-                role[v as usize] = SOURCE;
-            }
-            for &v in &by[n - q..] {
-                role[v as usize] = SINK;
-            }
+            let key: Vec<f64> = cell
+                .ids
+                .iter()
+                .map(|&v| {
+                    let c = j.coord[v as usize];
+                    (f64::from(c[0]) * k) * a + f64::from(c[1]) * b
+                })
+                .collect();
+            let role = partition_roles(&key, q);
+            drop(key);
             cut_between(places, cell, &role)
         })
         .collect();
@@ -408,20 +438,35 @@ fn cut_between(places: Places, cell: &Cell, role: &[u8]) -> Cut {
 /// the sources when it's done (the minimum cut's sources' side).
 fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
     let n = cell.n();
+    let mut sources_count = 0usize;
+    let mut boundary_sources: Vec<u32> = Vec::new();
+    for v in 0..n {
+        if role[v] == SOURCE {
+            sources_count += 1;
+            if cell.entries(v).any(|i| role[cell.adj[i] as usize] != SOURCE) {
+                boundary_sources.push(v as u32);
+            }
+        }
+    }
+    if boundary_sources.is_empty() {
+        return role.iter().map(|&r| r == SOURCE).collect();
+    }
+    let interior_sources = sources_count - boundary_sources.len();
     let mut flow = vec![0i8; cell.adj.len()];
     let mut level = vec![NONE; n];
     let mut next = vec![0u32; n];
-    let mut queue: Vec<u32> = Vec::with_capacity(n);
-    let sources: Vec<u32> = (0..n as u32).filter(|&v| role[v as usize] == SOURCE).collect();
+    let mut queue: Vec<u32> = Vec::with_capacity(n - interior_sources);
     let mut path: Vec<u32> = Vec::new();
     loop {
         // Levels by breadth-first search over what can still carry flow.
-        level.fill(NONE);
-        queue.clear();
-        for &s in &sources {
-            level[s as usize] = 0;
-            queue.push(s);
+        // Mark every SOURCE at level 0 so interior sources stay reachable in
+        // the final cut and never accept incoming relaxations; only boundary
+        // sources can reach non-SOURCE vertices.
+        for (l, &r) in level.iter_mut().zip(role) {
+            *l = if r == SOURCE { 0 } else { NONE };
         }
+        queue.clear();
+        queue.extend_from_slice(&boundary_sources);
         let mut sink = NONE;
         let mut at = 0;
         while at < queue.len() {
@@ -444,9 +489,11 @@ fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
         if sink == NONE {
             return level.iter().map(|&l| l != NONE).collect();
         }
-        // A blocking flow along the levels, by depth-first search.
+        // A blocking flow along the levels, by depth-first search. Interior
+        // sources have only level-0 neighbours, so they have no outgoing
+        // level-1 edges and cannot participate in DFS.
         next.copy_from_slice(&cell.first[..n]);
-        for &s in &sources {
+        for &s in &boundary_sources {
             let mut v = s as usize;
             path.clear();
             loop {
@@ -794,4 +841,352 @@ fn eliminate(k: usize, outside: usize, pairs: &[(u32, u32)], groups: &[Range<usi
         touched.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::JunctionEdges;
+    use super::*;
+
+    fn reference_sort_roles(key: &[f64], q: usize) -> Vec<u8> {
+        let n = key.len();
+        let mut by: Vec<u32> = (0..n as u32).collect();
+        by.sort_unstable_by(|&x, &y| key[x as usize].total_cmp(&key[y as usize]).then(x.cmp(&y)));
+        let mut role = vec![0u8; n];
+        let q = q.min(n);
+        for &v in &by[..q] {
+            role[v as usize] = SOURCE;
+        }
+        for &v in &by[n - q..] {
+            role[v as usize] = SINK;
+        }
+        role
+    }
+
+    fn reference_source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
+        let n = cell.n();
+        let mut flow = vec![0i8; cell.adj.len()];
+        let mut level = vec![NONE; n];
+        let mut next = vec![0u32; n];
+        let mut queue: Vec<u32> = Vec::with_capacity(n);
+        let sources: Vec<u32> = (0..n as u32).filter(|&v| role[v as usize] == SOURCE).collect();
+        let mut path: Vec<u32> = Vec::new();
+        loop {
+            level.fill(NONE);
+            queue.clear();
+            for &s in &sources {
+                level[s as usize] = 0;
+                queue.push(s);
+            }
+            let mut sink = NONE;
+            let mut at = 0;
+            while at < queue.len() {
+                let v = queue[at] as usize;
+                at += 1;
+                if level[v] >= sink {
+                    break;
+                }
+                for i in cell.entries(v) {
+                    let w = cell.adj[i] as usize;
+                    if flow[i] < 1 && level[w] == NONE {
+                        level[w] = level[v] + 1;
+                        if role[w] == SINK {
+                            sink = sink.min(level[w]);
+                        }
+                        queue.push(w as u32);
+                    }
+                }
+            }
+            if sink == NONE {
+                return level.iter().map(|&l| l != NONE).collect();
+            }
+            next.copy_from_slice(&cell.first[..n]);
+            for &s in &sources {
+                let mut v = s as usize;
+                path.clear();
+                loop {
+                    if role[v] == SINK {
+                        for &i in &path {
+                            flow[i as usize] += 1;
+                            flow[cell.twin[i as usize] as usize] -= 1;
+                        }
+                        path.clear();
+                        v = s as usize;
+                        continue;
+                    }
+                    let end = cell.first[v + 1];
+                    let mut onward = false;
+                    while next[v] < end {
+                        let i = next[v] as usize;
+                        let w = cell.adj[i] as usize;
+                        if flow[i] < 1 && level[w] == level[v] + 1 && level[w] <= sink {
+                            path.push(i as u32);
+                            v = w;
+                            onward = true;
+                            break;
+                        }
+                        next[v] += 1;
+                    }
+                    if !onward {
+                        level[v] = NONE;
+                        match path.pop() {
+                            None => break,
+                            Some(i) => {
+                                v = cell.adj[cell.twin[i as usize] as usize] as usize;
+                                next[v] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_graph(coords: &[[i32; 2]], edges: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+        let n = coords.len();
+        let edge_from: Vec<u32> = edges.iter().map(|&(a, _)| a).collect();
+        let edge_to: Vec<u32> = edges.iter().map(|&(_, b)| b).collect();
+        let mut lists = vec![Vec::new(); n];
+        for (e, &(a, b)) in edges.iter().enumerate() {
+            lists[a as usize].push((e as u32) * 2);
+            lists[b as usize].push((e as u32) * 2 + 1);
+        }
+        let mut first_out = Vec::with_capacity(n + 1);
+        let mut arc_de = Vec::with_capacity(edges.len() * 2);
+        first_out.push(0u32);
+        for l in lists {
+            arc_de.extend(l);
+            first_out.push(arc_de.len() as u32);
+        }
+        (first_out, arc_de, edge_from, edge_to)
+    }
+
+    fn grid_graph(w: usize, h: usize) -> (Vec<[i32; 2]>, Vec<(u32, u32)>) {
+        let mut coords = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                coords.push([(x as i32) * 1000, (y as i32) * 1000]);
+            }
+        }
+        let mut edges = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let v = (y * w + x) as u32;
+                if x + 1 < w {
+                    edges.push((v, v + 1));
+                }
+                if y + 1 < h {
+                    edges.push((v, v + w as u32));
+                }
+            }
+        }
+        (coords, edges)
+    }
+
+    #[test]
+    fn partition_roles_matches_full_sort_across_edge_cases() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // Exhaustive small sizes n = 0..=20 and every q in 0..=n+1.
+        for n in 0..=20 {
+            let distinct: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % n.max(1)) as f64 - 5.0).collect();
+            let all_equal = vec![1.5f64; n];
+            let signed_zero: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { -0.0 } else { 0.0 }).collect();
+            let ties: Vec<f64> = (0..n).map(|_| (next_u64() % 4) as f64 - 1.0).collect();
+            for key in [&distinct, &all_equal, &signed_zero, &ties] {
+                for q in 0..=n + 1 {
+                    let got = partition_roles(key, q);
+                    let want = reference_sort_roles(key, q);
+                    assert_eq!(got, want, "mismatch for n={n} q={q} key={key:?}");
+                }
+            }
+        }
+
+        // Larger sizes with ties and duplicates.
+        for n in [64usize, 127, 256, 513] {
+            let key: Vec<f64> = (0..n).map(|_| (next_u64() % 37) as f64 * 0.25 - 4.0).collect();
+            for q in [0, 1, 2, n / 4, n / 2, n / 2 + 1, n - 1, n] {
+                assert_eq!(partition_roles(&key, q), reference_sort_roles(&key, q), "n={n} q={q}");
+            }
+        }
+    }
+
+    #[test]
+    fn source_side_matches_all_sources_reference() {
+        // 1. 2D grids of multiple shapes and balance shares.
+        for (w, h) in [(5, 5), (12, 8), (16, 16)] {
+            let (coords, edges) = grid_graph(w, h);
+            let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+            let j = Junctions {
+                coord: &coords,
+                first_out: &first_out,
+                arc_de: &arc_de,
+                edges: JunctionEdges::V4 {
+                    from: &edge_from,
+                    to: &edge_to,
+                },
+            };
+            let cell = Cell::whole(&j);
+            let n = cell.n();
+            for dir in [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, -1.0]] {
+                let key: Vec<f64> = coords.iter().map(|c| f64::from(c[0]) * dir[0] + f64::from(c[1]) * dir[1]).collect();
+                for q in [1, n / 4, n / 2] {
+                    let role = partition_roles(&key, q);
+                    assert_eq!(source_side(&cell, &role), reference_source_side(&cell, &role), "grid {w}x{h} q={q}");
+                }
+            }
+        }
+
+        // 2. Disconnected components, isolated nodes, parallel edges, and self-loops.
+        let coords = vec![[0, 0]; 12];
+        let edges = vec![
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (0, 1), // parallel edge
+            (0, 0), // self-loop on source
+            (4, 5),
+            (5, 6), // second component
+            (7, 8), // third component
+            (9, 10),
+        ]; // node 11 isolated
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let cell = Cell::whole(&j);
+        let roles = [
+            vec![0u8; 12],    // no sources or sinks
+            vec![SOURCE; 12], // all sources (all interior)
+            vec![SINK; 12],   // all sinks
+            vec![SOURCE, SOURCE, 0, SINK, SOURCE, SOURCE, SOURCE, 0, SINK, SOURCE, SINK, SOURCE],
+            vec![SOURCE, SOURCE, SOURCE, 0, 0, 0, 0, 0, 0, 0, 0, 0], // sources with no sinks
+        ];
+        for (idx, role) in roles.iter().enumerate() {
+            assert_eq!(source_side(&cell, role), reference_source_side(&cell, role), "edge case {idx}");
+        }
+    }
+
+    #[test]
+    fn best_cut_and_order_are_bit_identical_to_reference() {
+        // Two grids bridged by a few edges plus a disconnected component.
+        let (mut coords, mut edges) = grid_graph(12, 10);
+        let base = coords.len() as u32;
+        let (coords2, edges2) = grid_graph(8, 8);
+        for c in coords2 {
+            coords.push([c[0] + 15_000, c[1] + 2_000]);
+        }
+        for (a, b) in edges2 {
+            edges.push((a + base, b + base));
+        }
+        // Bridge edges between the two grids.
+        edges.push((11, base));
+        edges.push((11 + 12 * 4, base + 8 * 4));
+        // Add a disconnected 4x4 island.
+        let base3 = coords.len() as u32;
+        let (coords3, edges3) = grid_graph(4, 4);
+        for c in coords3 {
+            coords.push([c[0] + 40_000, c[1]]);
+        }
+        for (a, b) in edges3 {
+            edges.push((a + base3, b + base3));
+        }
+
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let p = OrderParams {
+            leaf: 8,
+            balance: 0.25,
+            ..OrderParams::default()
+        };
+
+        // Compare `best_cut` on the main connected component against reference sort + all-source Dinic.
+        let cell = Cell::whole(&j);
+        let (comp, count) = cell.components();
+        assert_eq!(count, 2);
+        let main_cell = cell.split(&comp, count).into_iter().next().unwrap();
+        let got_cut = best_cut(&j, Places::Junctions, &main_cell, &p);
+
+        let n = main_cell.n();
+        let lat = main_cell.ids.iter().map(|&v| f64::from(j.coord[v as usize][1])).sum::<f64>() / n as f64 * 1e-7;
+        let k = lat.to_radians().cos();
+        let xy: Vec<[f64; 2]> = main_cell
+            .ids
+            .iter()
+            .map(|&v| {
+                let c = j.coord[v as usize];
+                [f64::from(c[0]) * k, f64::from(c[1])]
+            })
+            .collect();
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        let directions = [[1.0, 0.0], [0.0, 1.0], [d, d], [d, -d]];
+        let q = ((n as f64 * p.balance) as usize).max(1);
+        let want_cut = directions
+            .iter()
+            .map(|&[a, b]| {
+                let key: Vec<f64> = xy.iter().map(|c| c[0] * a + c[1] * b).collect();
+                let role = reference_sort_roles(&key, q);
+                let source = reference_source_side(&main_cell, &role);
+                let mut entries = Vec::new();
+                for v in 0..main_cell.n() {
+                    if source[v] {
+                        entries.extend(main_cell.entries(v).filter(|&i| !source[main_cell.adj[i] as usize]).map(|i| i as u32));
+                    }
+                }
+                let sa = source.iter().filter(|&&s| s).count();
+                let (cover, cost) = lightest_cover(&main_cell, &entries, |_| 1);
+                Cut {
+                    larger: sa.max(main_cell.n() - sa),
+                    source,
+                    entries,
+                    cover,
+                    cost,
+                }
+            })
+            .min_by_key(|c| (c.cost, c.larger))
+            .unwrap();
+
+        assert_eq!(got_cut.cost, want_cut.cost);
+        assert_eq!(got_cut.larger, want_cut.larger);
+        assert_eq!(got_cut.source, want_cut.source);
+        assert_eq!(got_cut.entries, want_cut.entries);
+        assert_eq!(got_cut.cover, want_cut.cover);
+
+        // Full order is a valid permutation and deterministic across thread pools.
+        let o1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| junction_order(&j, &p));
+        let o4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| junction_order(&j, &p));
+        assert_eq!(o1, o4);
+        assert_eq!(o1.len(), coords.len());
+        let mut sorted = o1;
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..coords.len() as u32).collect::<Vec<_>>());
+    }
 }

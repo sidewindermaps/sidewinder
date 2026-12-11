@@ -175,19 +175,22 @@ fn rounded(p: [i32; 2]) -> Point {
 /// them (no `_link` slip lanes or ramps), moderate or busy, not an area.
 /// Maps store the grids this picks: bump GRIDS when it changes.
 fn street(g: &Graph, e: usize) -> bool {
-    let w = g.way_of((e * 2) as u32);
-    matches!(w.rc(), RoadClass::Trunk | RoadClass::Primary | RoadClass::Secondary | RoadClass::Tertiary)
-        && w.level != QUIET
-        && w.link == 0
-        && !w.has2(W2_AREA)
-        && !w.has(W_BRIDGE | W_TUNNEL)
+    let de = (e * 2) as u32;
+    matches!(
+        g.way_rc_of(de),
+        RoadClass::Trunk | RoadClass::Primary | RoadClass::Secondary | RoadClass::Tertiary
+    ) && {
+        let w = g.way_hot_of(de);
+        w.level() != QUIET && w.link() == 0 && !w.has2(W2_AREA) && !w.has(W_BRIDGE | W_TUNNEL)
+    }
 }
 
 /// A bridge can suppress a rider's crossing only if some rider can use it.
 /// Unmarked maps retain the original selection, including closed bridges.
 fn bridge(g: &Graph, e: usize) -> bool {
-    let w = g.way_of((e * 2) as u32);
-    w.has(W_BRIDGE) && (!g.car_roads || w.has(crate::graph::W_BIKE | crate::graph::W_FOOT) || w.has3(crate::graph::W3_PRIVATE))
+    let de = (e * 2) as u32;
+    g.way_has_flag_of(de, W_BRIDGE)
+        && (!g.car_roads || g.way_has_flag_of(de, crate::graph::W_BIKE | crate::graph::W_FOOT) || g.way_has3_of(de, crate::graph::W3_PRIVATE))
 }
 
 fn name(g: &Graph, e: u32) -> &str {
@@ -409,7 +412,7 @@ fn stop_grid(g: &Graph) -> Grid {
             }
             let all = f & u32::from(N_STOP_ALL) != 0;
             let arcs = g.out_arcs(v as u32);
-            let on_busy = !arcs.is_empty() && arcs.iter().all(|&a| street(g, (a >> 1) as usize) && g.way_of(a).level == BUSY);
+            let on_busy = !arcs.is_empty() && arcs.iter().all(|&a| street(g, (a >> 1) as usize) && g.way_level_of(a) == BUSY);
             (all || on_busy).then(|| {
                 let p = rounded(g.node_coord[v]);
                 Piece {
@@ -568,7 +571,7 @@ impl Index {
             Box::new(Index {
                 streets: Grid::new(g, |e| ramp_street(g, e)),
                 // The ramp ruler excludes every highway bridge, including car decks.
-                bridges: Grid::new(g, |e| g.way_of((e * 2) as u32).has(W_BRIDGE)),
+                bridges: Grid::new(g, |e| g.way_has_flag_of((e * 2) as u32, W_BRIDGE)),
                 lights: Grid {
                     list: self.lights.list.clone(),
                 },
@@ -767,8 +770,11 @@ impl Seg {
 
 /// Motorways and motorway links at grade, only on maps carrying car roads.
 pub fn ramp_street(g: &Graph, e: usize) -> bool {
-    let w = g.way_of((e * 2) as u32);
-    g.car_roads && w.rc() == RoadClass::Motorway && !w.has(W_BRIDGE | W_TUNNEL) && !w.has2(W2_AREA)
+    if !g.car_roads {
+        return false;
+    }
+    let de = (e * 2) as u32;
+    g.way_rc_of(de) == RoadClass::Motorway && !g.way_has_flag_of(de, W_BRIDGE | W_TUNNEL) && !g.way_has2_of(de, W2_AREA)
 }
 
 fn ramp_group(g: &Graph, e: u32) -> String {
@@ -866,5 +872,135 @@ pub fn ramp_details(g: &Graph, de: u32) -> Ramp {
         road: if w.link != 0 { "ramp" } else { "motorway" },
         ref_,
         ramp,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{self, W_BIKE, W_FOOT, W3_PRIVATE};
+    use crate::kinds::{MODERATE, N_STOP};
+    use crate::test_support::Network;
+
+    #[test]
+    fn hot_way_ramp_and_grid_predicates_match_way_of_on_v4_and_v5() {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-899_970_000, 380_000_000],
+            [-899_960_000, 380_000_000],
+            [-899_950_000, 380_000_000],
+            [-899_940_000, 380_000_000],
+            [-899_930_000, 380_000_000],
+            [-899_920_000, 380_000_000],
+        ]);
+        // 0: motorway at grade (ramp_street = true)
+        {
+            let e = net.edge(0, 1);
+            e.way.road_class = RoadClass::Motorway as u8;
+            e.way.level = BUSY;
+            e.way.flags = 0;
+        }
+        // 1: motorway link at grade (ramp_street = true)
+        {
+            let e = net.edge(1, 2);
+            e.way.road_class = RoadClass::Motorway as u8;
+            e.way.link = 1;
+            e.way.level = BUSY;
+            e.way.flags = 0;
+        }
+        // 2: motorway bridge (ramp_street = false, ramp bridge = true, ordinary bridge = false when car_roads)
+        {
+            let e = net.edge(2, 3);
+            e.way.road_class = RoadClass::Motorway as u8;
+            e.way.level = BUSY;
+            e.way.flags = W_BRIDGE;
+        }
+        // 3: motorway tunnel (ramp_street = false)
+        {
+            let e = net.edge(3, 4);
+            e.way.road_class = RoadClass::Motorway as u8;
+            e.way.level = BUSY;
+            e.way.flags = W_TUNNEL;
+        }
+        // 4: motorway area (ramp_street = false)
+        {
+            let e = net.edge(4, 5);
+            e.way.road_class = RoadClass::Motorway as u8;
+            e.way.level = BUSY;
+            e.way.flags = 0;
+            e.way.flags2 = W2_AREA;
+        }
+        // 5: busy primary street at grade (street = true)
+        {
+            let e = net.edge(5, 6);
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = BUSY;
+            e.way.flags = W_BIKE | W_FOOT;
+        }
+        // 6: bike+foot bridge on secondary (bridge = true, ramp bridge = true)
+        {
+            let e = net.edge(6, 7);
+            e.way.road_class = RoadClass::Secondary as u8;
+            e.way.level = MODERATE;
+            e.way.flags = W_BRIDGE | W_BIKE | W_FOOT;
+        }
+        // 7: private bridge (bridge = true, ramp bridge = true)
+        {
+            let e = net.edge(7, 8);
+            e.way.road_class = RoadClass::Tertiary as u8;
+            e.way.level = QUIET;
+            e.way.flags = W_BRIDGE;
+            e.way.flags3 = W3_PRIVATE;
+        }
+        net.flags[5] = N_STOP;
+        let mut g4_mem = net.build();
+        g4_mem.car_roads = true;
+        g4_mem.graph_id = graph::compute_graph_id(&g4_mem);
+
+        let dir = std::env::temp_dir().join(format!("sw-crossings-v5-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v4_path = dir.join("g4.swmap");
+        let v5_path = dir.join("g5.swmap");
+        graph::save(&g4_mem, &v4_path).unwrap();
+        graph::upgrade_v5(&v4_path, &v5_path).unwrap();
+        let g4 = graph::load(&v4_path).unwrap();
+        let g5 = graph::load(&v5_path).unwrap();
+        assert_eq!(g4.format(), 4);
+        assert_eq!(g5.format(), 5);
+
+        for g in [&g4, &g5] {
+            for e in 0..g.n_edges() {
+                let w = g.way_of((e * 2) as u32);
+                let ref_ramp_street = g.car_roads && w.rc() == RoadClass::Motorway && !w.has(W_BRIDGE | W_TUNNEL) && !w.has2(W2_AREA);
+                let ref_ramp_bridge = w.has(W_BRIDGE);
+                let ref_street = matches!(w.rc(), RoadClass::Trunk | RoadClass::Primary | RoadClass::Secondary | RoadClass::Tertiary)
+                    && w.level != QUIET
+                    && w.link == 0
+                    && !w.has2(W2_AREA)
+                    && !w.has(W_BRIDGE | W_TUNNEL);
+                let ref_bridge = w.has(W_BRIDGE) && (!g.car_roads || w.has(W_BIKE | W_FOOT) || w.has3(W3_PRIVATE));
+                assert_eq!(ramp_street(g, e), ref_ramp_street, "ramp_street edge {e}");
+                assert_eq!(g.way_has_flag_of((e * 2) as u32, W_BRIDGE), ref_ramp_bridge, "ramp_bridge edge {e}");
+                assert_eq!(street(g, e), ref_street, "street edge {e}");
+                assert_eq!(bridge(g, e), ref_bridge, "bridge edge {e}");
+            }
+        }
+
+        let idx4 = Index::new(&g4);
+        idx4.prepare_ramps(&g4);
+        let idx5 = Index::new(&g5);
+        idx5.prepare_ramps(&g5);
+        assert_eq!(idx4.lists(), idx5.lists());
+        assert_eq!(idx4.stops(), idx5.stops());
+        let r4 = idx4.ramps.get().unwrap();
+        let r5 = idx5.ramps.get().unwrap();
+        assert_eq!(r4.lists(), r5.lists());
+        assert!(!r5.streets.list.is_empty());
+        assert!(!r5.bridges.list.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

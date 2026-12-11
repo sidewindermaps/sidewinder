@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use sidewinder_core::cost;
 use sidewinder_core::graph;
 use sidewinder_core::hierarchy;
-use sidewinder_core::hierarchy::weights::ArcWeights;
-use std::path::PathBuf;
+use sidewinder_core::hierarchy::weights::{self, ArcWeights};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(clap::Args)]
@@ -121,28 +121,129 @@ fn read_in(s: &[u8]) -> usize {
     s.len()
 }
 
+/// A weights file beside `hier`: `<hier>.<16 hex digits>` (never `.tt`).
+fn is_weights_file(hier: &Path, file: &Path) -> bool {
+    let (Some(stem), Some(name)) = (hier.file_name().and_then(|n| n.to_str()), file.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    name.strip_prefix(stem)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Validates weights metadata under the same admissibility rules as `Pool`,
+/// returning `(params, least_turn, key_hash, key)` if usable.
+fn check_weights_meta(meta: &serde_json::Value) -> Result<(cost::Params, bool, String, serde_json::Value)> {
+    let key = &meta["key"];
+    let params: cost::Params = serde_json::from_value(key["params"].clone()).context("weights key has no parameters")?;
+    let least_turn = key["least_turn"].as_bool().context("weights key has no least_turn")?;
+    let opened = key["opened"].as_bool().context("weights key has no opened")?;
+    if !params.is_car() {
+        anyhow::ensure!(opened, "customized with private streets closed");
+        anyhow::ensure!(
+            meta["rider_ends"]["rules"].as_u64() == Some(sidewinder_core::rider_ends::RULES),
+            "customized under another private-street rule"
+        );
+    }
+    anyhow::ensure!(!least_turn || params.nonnegative_turns(), "least turns folded in under a negative turn price");
+    let name = meta["profile"].as_str().unwrap_or_default().to_string();
+    let decoded = weights::Profile {
+        name,
+        params: params.clone(),
+        least_turn,
+        opened,
+    };
+    Ok((params, least_turn, decoded.key_hash(), decoded.key()))
+}
+
+/// Loads Safer's (or the best-bounding / first valid) `.hier.<hash>` weights
+/// sidecar without opening any `.tt` files or constructing an inverse rank table.
+fn load_weights_to_warm(hier: &Path, g: &graph::Graph, id: &str, arcs: usize) -> Result<weights::Loaded> {
+    let safer = cost::Params::builtin("safer", None)?;
+    let safer_profile = weights::Profile::of(g, "safer", &safer);
+    let safer_hash = safer_profile.key_hash();
+    let safer_key = safer_profile.key();
+    let safer_path = weights::path_for(hier, &safer_profile);
+    if let Ok(loaded) = weights::load(&safer_path, g, id, arcs)
+        && let Ok((_, _, hash, key)) = check_weights_meta(&loaded.meta)
+        && hash == safer_hash
+        && key == safer_key
+    {
+        return Ok(loaded);
+    }
+    let dir = match hier.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .with_context(|| format!("listing {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_weights_file(hier, p))
+        .collect();
+    files.sort();
+    let mut first: Option<weights::Loaded> = None;
+    let mut best: Option<((f32, f32), weights::Loaded)> = None;
+    for file in files {
+        let Ok(loaded) = weights::load(&file, g, id, arcs) else {
+            continue;
+        };
+        let Ok((params, least_turn, hash, key)) = check_weights_meta(&loaded.meta) else {
+            continue;
+        };
+        if hash == safer_hash && key == safer_key {
+            return Ok(loaded);
+        }
+        if let Some(b) = cost::bound(&params, &safer, least_turn) {
+            let better = best
+                .as_ref()
+                .is_none_or(|(prev, _)| b.0.total_cmp(&prev.0).then(b.1.total_cmp(&prev.1)).is_lt());
+            if better {
+                best = Some((b, loaded));
+                continue;
+            }
+        }
+        if first.is_none() {
+            first = Some(loaded);
+        }
+    }
+    best.map(|(_, w)| w)
+        .or(first)
+        .with_context(|| format!("{}: no profile weights to warm", hier.display()))
+}
+
 /// Warm the map's hierarchy topology and Safer's weights (the ones most trips
 /// use) into the page cache. The caller treats errors as best effort so graph
 /// locks stay alive.
-fn warm_hierarchy(path: &std::path::Path) -> Result<(usize, &'static str)> {
+fn warm_hierarchy(path: &Path) -> Result<(usize, &'static str)> {
     let g = graph::load(path)?;
     let hier = hierarchy::path_for(path);
-    let pool = hierarchy::Pool::load(&hier, &g)?;
-    let topo = pool.topology();
+    let loaded = hierarchy::load(&hier, &g)?;
+    let topo = &loaded.hierarchy;
     let mut bytes = 0usize;
     for slice in [topo.rank.as_bytes(), topo.up_first.as_bytes(), topo.up_head.as_bytes(), topo.parent.as_bytes()] {
         bytes += read_in(slice);
     }
-    let safer = cost::Params::builtin("safer", None)?;
-    let picked = pool
-        .potential_for(&g, &safer)
-        .map(|e| e.potentials)
-        .or_else(|| pool.profiles.first().map(|p| p.potentials.clone()))
-        .with_context(|| format!("{}: no profile weights to warm", hier.display()))?;
+    let picked = load_weights_to_warm(&hier, &g, loaded.id(), topo.n_arcs())?;
     for w in [&picked.up, &picked.down] {
         if let ArcWeights::U16(slice) = w {
             bytes += read_in(slice.as_bytes());
         }
     }
     Ok((bytes, "SWHIER04"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_weights_file_excludes_turn_tables_and_other_sidecars() {
+        let hier = Path::new("/data/region.swmap.hier");
+        assert!(is_weights_file(hier, Path::new("/data/region.swmap.hier.52555668fec1f44a")));
+        assert!(!is_weights_file(hier, Path::new("/data/region.swmap.hier.52555668fec1f44a.tt")));
+        assert!(!is_weights_file(hier, Path::new("/data/region.swmap.hier")));
+        assert!(!is_weights_file(hier, Path::new("/data/region.swmap.hier.partial")));
+        assert!(!is_weights_file(hier, Path::new("/data/region.swmap.hier.52555668fec1f44g")));
+        assert!(!is_weights_file(hier, Path::new("/data/other.swmap.hier.52555668fec1f44a")));
+    }
 }

@@ -94,13 +94,14 @@ pub fn run(a: Args) -> Result<()> {
     let g = graph::load(&a.graph)?;
     let j = Junctions::of(&g);
     anyhow::ensure!(a.order_file.is_some() || !a.fresh_order, "--fresh-order goes with --order-file");
-    let (h, down, id, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
+    let (h, down, order, id, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
         let loaded = hierarchy::load(existing, &g)?;
         let id = loaded.id().to_string();
         let out = a.out.clone().unwrap_or_else(|| existing.clone());
         (
             loaded.hierarchy,
             loaded.down,
+            None,
             id,
             0.0,
             0.0,
@@ -157,7 +158,7 @@ pub fn run(a: Args) -> Result<()> {
                 "threads": threads,
                 "version": env!("CARGO_PKG_VERSION"),
             });
-            let size = made.hierarchy.write(&out, &meta)?;
+            let size = made.hierarchy.write_with_down(&down, &out, &meta)?;
             eprintln!("hierarchy: wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
             Some(size)
         };
@@ -180,6 +181,7 @@ pub fn run(a: Args) -> Result<()> {
         (
             made.hierarchy,
             down,
+            Some(made.order),
             id,
             order_s,
             contract_s,
@@ -194,7 +196,19 @@ pub fn run(a: Args) -> Result<()> {
     let h = &h;
     let (n, arcs) = (h.n_states(), h.n_arcs());
     let depth = h.depth();
-    let levels = customize::levels(h).0.len() - 1;
+    let prep = if !profiles.is_empty() || !tt_profiles.is_empty() {
+        Some(match order {
+            Some(order) => customize::TopologyPrep::with_order(h, order),
+            None => customize::TopologyPrep::new(h),
+        })
+    } else {
+        drop(order);
+        None
+    };
+    let levels = match &prep {
+        Some(prep) => prep.n_levels(),
+        None => customize::levels(h).0.len() - 1,
+    };
     let lower_triangles = triangles(h);
     eprintln!(
         "hierarchy: {arcs} arcs ({:.2} a junction), tree depth {} (mean {:.0}), {levels} levels, {lower_triangles} lower triangles, in {contract_s:.2} s",
@@ -205,8 +219,9 @@ pub fn run(a: Args) -> Result<()> {
     let mut pool_out = Vec::new();
     for (name, params) in &profiles {
         let profile = weights::Profile::of(&g, name, params);
+        let prep = prep.as_ref().expect("prep initialized for profiles");
         let c = pool
-            .install(|| weights::customize_with(&g, h, &down, &profile, a.prune_dominated, &|| false))
+            .install(|| weights::customize_with_prep(&g, h, &down, &profile, a.prune_dominated, prep, &|| false))
             .expect("never stopped");
         let path = weights::path_for(&out, &profile);
         let t = Instant::now();
@@ -253,8 +268,9 @@ pub fn run(a: Args) -> Result<()> {
         let Some(profile) = turn_table::Profile::of(&g, name, params) else {
             anyhow::bail!("{name}: cannot build a fixed turn-table CCH for this profile");
         };
+        let prep = prep.as_ref().expect("prep initialized for turn-table profiles");
         let c = pool
-            .install(|| turn_table::customize_with(&g, h, &down, &profile, a.perfect_prune_tt, &|| false))
+            .install(|| turn_table::customize::customize_with_prep(&g, h, &down, &profile, a.perfect_prune_tt, prep, &|| false))
             .expect("never stopped");
         let path = turn_table::path_for(&out, &profile);
         let t = Instant::now();

@@ -101,29 +101,31 @@ pub struct Counts {
 }
 
 /// Every arc's `[up, down]` from `customize::exact` (or `pruned_until`),
-/// rounded down to u16.
+/// rounded down to u16 in a single parallel pass without extra scratch buffers.
 pub fn encode_all(w: &[[f64; 2]]) -> (Vec<u16>, Vec<u16>, Counts) {
-    // The codes, then the counts in a second pass: no wider scratch beside
-    // the f64 weights (an eighth of North America's arcs' bytes again).
-    let one = |i: usize| {
-        let codes: Vec<u16> = w.par_iter().map(|a| encode(a[i]).0).collect();
-        let counts = Counts {
-            none: codes.par_iter().filter(|&&c| c == NO_WAY).count() as u64,
-            saturated: w.par_iter().filter(|a| encode(a[i]).1).count() as u64,
-            pruned: 0,
-        };
-        (codes, counts)
-    };
-    let ((up, a), (down, b)) = rayon::join(|| one(0), || one(1));
-    (
-        up,
-        down,
-        Counts {
-            none: a.none + b.none,
-            saturated: a.saturated + b.saturated,
-            pruned: 0,
-        },
-    )
+    const CHUNK: usize = 16_384;
+    let n = w.len();
+    let mut up = vec![0u16; n];
+    let mut down = vec![0u16; n];
+    let (none, saturated) = w
+        .par_chunks(CHUNK)
+        .zip(up.par_chunks_mut(CHUNK))
+        .zip(down.par_chunks_mut(CHUNK))
+        .map(|((ws, us), ds)| {
+            let mut none = 0u64;
+            let mut saturated = 0u64;
+            for ((a, u), d) in ws.iter().zip(us.iter_mut()).zip(ds.iter_mut()) {
+                let (cu, su) = encode(a[0]);
+                let (cd, sd) = encode(a[1]);
+                *u = cu;
+                *d = cd;
+                none += u64::from(cu == NO_WAY) + u64::from(cd == NO_WAY);
+                saturated += u64::from(su) + u64::from(sd);
+            }
+            (none, saturated)
+        })
+        .reduce(|| (0, 0), |(n1, s1), (n2, s2)| (n1 + n2, s1 + s2));
+    (up, down, Counts { none, saturated, pruned: 0 })
 }
 
 /// One direction of every arc's weights.
@@ -283,15 +285,51 @@ pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile,
 /// worked out, in cache), so a direction stored as no way saves only an
 /// add and a compare. What it is for: a format that leaves dropped arcs out.
 pub fn customize_with(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, prune: bool, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
+    customize_inner(g, h, down, profile, prune, None, stop)
+}
+
+/// `customize_with`, reusing precomputed [`customize::TopologyPrep`] across
+/// multiple profiles on the same hierarchy.
+pub fn customize_with_prep(
+    g: &Graph,
+    h: &Hierarchy,
+    down: &Down,
+    profile: &Profile,
+    prune: bool,
+    prep: &customize::TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Customized> {
+    customize_inner(g, h, down, profile, prune, Some(prep), stop)
+}
+
+fn customize_inner(
+    g: &Graph,
+    h: &Hierarchy,
+    down: &Down,
+    profile: &Profile,
+    prune: bool,
+    prep: Option<&customize::TopologyPrep>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Customized> {
     let t = Instant::now();
     let w = direction_weights(&profile.metric(g), profile.least_turn);
     let weights_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let j = Junctions::of(g);
-    let (exact, pruned) = if prune {
-        customize::pruned_until(h, down, &j, &w, customize::HEAVY_TRIANGLES, stop)?
-    } else {
-        (customize::exact_until(h, down, &j, &w, customize::HEAVY_TRIANGLES, stop)?, 0)
+    let (exact, pruned) = {
+        let owned_prep;
+        let prep = match prep {
+            Some(p) => p,
+            None => {
+                owned_prep = customize::TopologyPrep::new(h);
+                &owned_prep
+            }
+        };
+        if prune {
+            customize::pruned_until_with_prep(h, down, &j, &w, customize::HEAVY_TRIANGLES, prep, stop)?
+        } else {
+            (customize::exact_until_with_prep(h, down, &j, &w, customize::HEAVY_TRIANGLES, prep, stop)?, 0)
+        }
     };
     drop(w);
     let triangles_s = t.elapsed().as_secs_f64();
@@ -445,5 +483,41 @@ mod tests {
         for c in 0..=u16::MAX {
             assert_eq!(decode_select(c).to_bits(), decode(c).to_bits(), "{c}");
         }
+    }
+
+    #[test]
+    fn encode_all_matches_scalar_reference() {
+        // Empty input.
+        let (up, down, counts) = encode_all(&[]);
+        assert!(up.is_empty() && down.is_empty());
+        assert_eq!(counts, Counts::default());
+
+        // Multi-chunk input spanning zero, sub-2, normal, MAX, saturated, and INF.
+        let samples = [0.0, 1e-9, 0.5, 1.9999, 2.0, 42.75, 1e6, 4.29e9, 1e10, f64::INFINITY];
+        let n = 16_384 * 2 + 777;
+        let w: Vec<[f64; 2]> = (0..n).map(|i| [samples[i % samples.len()], samples[(i * 3 + 1) % samples.len()]]).collect();
+        let (up, down, counts) = encode_all(&w);
+        let mut ref_up = Vec::with_capacity(n);
+        let mut ref_down = Vec::with_capacity(n);
+        let mut ref_none = 0u64;
+        let mut ref_sat = 0u64;
+        for a in &w {
+            let (cu, su) = encode(a[0]);
+            let (cd, sd) = encode(a[1]);
+            ref_up.push(cu);
+            ref_down.push(cd);
+            ref_none += u64::from(cu == NO_WAY) + u64::from(cd == NO_WAY);
+            ref_sat += u64::from(su) + u64::from(sd);
+        }
+        assert_eq!(up, ref_up);
+        assert_eq!(down, ref_down);
+        assert_eq!(
+            counts,
+            Counts {
+                none: ref_none,
+                saturated: ref_sat,
+                pruned: 0,
+            }
+        );
     }
 }

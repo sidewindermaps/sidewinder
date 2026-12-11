@@ -762,7 +762,18 @@ impl Hierarchy {
     /// Writes a junction hierarchy's `.hier`, `meta` with its id, format and
     /// counts added; returns its size in bytes.
     pub fn write(&self, path: &Path, meta: &serde_json::Value) -> Result<u64> {
-        let (down_first, down_head, down_arc) = self.down_lists();
+        let down = self.down();
+        self.write_with_down(&down, path, meta)
+    }
+
+    /// Writes a junction hierarchy's `.hier` reusing precomputed downward lists
+    /// (`down`), avoiding a duplicate downward-topology allocation when callers
+    /// already hold `self.down()`.
+    pub fn write_with_down(&self, down: &Down, path: &Path, meta: &serde_json::Value) -> Result<u64> {
+        ensure!(
+            down.first.len() == self.n_states() + 1 && down.head.len() == self.n_arcs() && down.arc.len() == self.n_arcs(),
+            "hierarchy downward lists of the wrong sizes"
+        );
         let graph_id = meta["graph"]["graph_id"]
             .as_str()
             .and_then(crate::graph::parse_graph_id_hex)
@@ -782,9 +793,9 @@ impl Hierarchy {
             ("rank", cast(&self.rank)),
             ("up_first", cast(&self.up_first)),
             ("up_head", cast(&self.up_head)),
-            ("down_first", cast(&down_first)),
-            ("down_head", cast(&down_head)),
-            ("down_arc", cast(&down_arc)),
+            ("down_first", cast(&down.first)),
+            ("down_head", cast(&down.head)),
+            ("down_arc", cast(&down.arc)),
             ("parent", cast(&self.parent)),
             ("meta", &meta),
         ];
@@ -1068,4 +1079,50 @@ fn complete(n: usize, pairs: impl Fn(&mut dyn FnMut(u32, u32))) -> Result<Comple
         up_first.push(u32::try_from(up_head.len()).context("more than 4 G hierarchy arcs")?);
     }
     Ok((up_first, up_head, parent, original_arcs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_with_down_is_byte_identical_to_write() {
+        // 4-node cycle with a diagonal: 0-1-2-3-0 and 0-2.
+        let coord = [[0, 0], [1000, 0], [1000, 1000], [0, 1000]];
+        let edge_from = [0u32, 1, 2, 3, 0];
+        let edge_to = [1u32, 2, 3, 0, 2];
+        let first_out = [0u32, 3, 5, 8, 10];
+        let arc_de = [0u32, 7, 8, 1, 2, 3, 4, 9, 5, 6];
+        let j = Junctions {
+            coord: &coord,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let order = junction_order(&j, &OrderParams::default());
+        let h = junction_hierarchy(&j, &order).unwrap();
+        let down = h.down();
+        let dir = std::env::temp_dir().join(format!("sw-hier-write-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.hier");
+        let p2 = dir.join("b.hier");
+        let meta = serde_json::json!({
+            "graph": { "graph_id": "0123456789abcdef0123456789abcdef" }
+        });
+        let s1 = h.write(&p1, &meta).unwrap();
+        let s2 = h.write_with_down(&down, &p2, &meta).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(std::fs::read(&p1).unwrap(), std::fs::read(&p2).unwrap());
+
+        let bad_down = Down {
+            first: MappedSlice::from_vec(vec![0u32; 2]),
+            head: MappedSlice::from_vec(Vec::new()),
+            arc: MappedSlice::from_vec(Vec::new()),
+        };
+        assert!(h.write_with_down(&bad_down, &p2, &meta).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
