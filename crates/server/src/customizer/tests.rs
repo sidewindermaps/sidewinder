@@ -862,3 +862,63 @@ fn customizer_refuses_serving_hier_without_downward_topology() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// With two regions enabled in customizer settings — one backed by a stripped
+/// (`--no-down`) hierarchy and one backed by a full hierarchy — `with_customizer`
+/// keeps the runner alive, disables only the stripped region's cache, enables
+/// the full region's cache, and serves `/v1/health` cleanly.
+#[tokio::test]
+async fn mixed_regions_customizer_skips_stripped_and_serves_full() {
+    use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, weights};
+
+    let dir = scratch("mixed-no-down");
+    let g = town();
+    let stripped_dir = dir.join("map-a");
+    std::fs::create_dir_all(&stripped_dir).unwrap();
+    let j = Junctions::of(g);
+    let order = hierarchy::junction_order(
+        &j,
+        &OrderParams {
+            leaf: 8,
+            ..OrderParams::default()
+        },
+    );
+    let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+    let hier_a = stripped_dir.join("town.swmap.hier");
+    h.write_serving(&hier_a, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
+    let (down, id) = (h.down(), h.id());
+    for name in ["safer", "direct"] {
+        let profile = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
+        let c = weights::customize(g, &h, &down, &profile);
+        weights::write(&weights::path_for(&hier_a, &profile), g, &id, &profile, &c, &json!({})).unwrap();
+    }
+    let pool_a = Arc::new(Pool::load(&hier_a, g).unwrap());
+    assert!(!pool_a.has_down());
+    let pool_b = write_pool(g, &dir.join("map-b"), &["safer", "direct"]);
+    assert!(pool_b.has_down());
+
+    let map_a = Map::new(g).with_region("region-a").with_hierarchy(Some(pool_a));
+    let map_b = Map::new(g).with_region("region-b").with_hierarchy(Some(pool_b));
+    let settings = Settings {
+        dir: dir.join("potentials"),
+        files: [("region-a".to_string(), 2), ("region-b".to_string(), 2)].into_iter().collect(),
+        keep_free: 0,
+        threads: 1,
+        per_hour: usize::MAX,
+        lock_file: None,
+        memory_margin: 0,
+        after_settled: customizer::AFTER_SETTLED,
+    };
+    let app = Arc::new(App::of(map_a).with_map(map_b).with_customizer(&settings).unwrap());
+    assert!(app.customizer.is_some());
+    assert!(app.maps[0].cache.is_none(), "stripped region must have customizer off");
+    assert!(app.maps[1].cache.is_some(), "full region must have customizer on");
+
+    let h_json = health(&app).await;
+    assert_eq!(h_json["maps"].as_array().map(Vec::len), Some(2));
+    assert_eq!(h_json["maps"][0]["region"], "region-a");
+    assert_eq!(h_json["maps"][1]["region"], "region-b");
+
+    runner(&app).shutdown(Duration::from_secs(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

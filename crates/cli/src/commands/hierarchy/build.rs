@@ -79,6 +79,12 @@ pub fn run(a: Args) -> Result<()> {
         anyhow::ensure!(!a.no_down, "--no-down writes the junction hierarchy: drop --expanded");
         return expanded(a);
     }
+    let summary = run_junction(a)?;
+    println!("{summary}");
+    Ok(())
+}
+
+fn run_junction(a: Args) -> Result<serde_json::Value> {
     anyhow::ensure!(
         a.within.is_none() && !a.collapse,
         "--within and --collapse measure the turn-expanded hierarchy: add --expanded"
@@ -396,8 +402,7 @@ pub fn run(a: Args) -> Result<()> {
         "turn_tables": tt_out,
         "peak_rss_bytes": peak_rss(),
     });
-    println!("{summary}");
-    Ok(())
+    Ok(summary)
 }
 
 /// What one turn-expanded hierarchy came to.
@@ -689,12 +694,16 @@ mod tests {
         let err = run(a).unwrap_err().to_string();
         assert!(err.contains("--no-down") && err.contains("--expanded"), "{err}");
 
-        // 4. --no-down without --customize writes 6-section serving .hier with has_down=false.
+        // 4. --no-down without --customize writes 6-section serving .hier with has_down=false and skips down build.
         let bare_hier = dir.join("bare.hier");
         let mut a = base_args(&map_path);
         a.no_down = true;
         a.out = Some(bare_hier.clone());
-        run(a).unwrap();
+        let bare_summary = run_junction(a).unwrap();
+        assert_eq!(bare_summary["hierarchy"]["has_down"], json!(false));
+        assert_eq!(bare_summary["hierarchy"]["bytes"]["down"], json!(0));
+        assert!(bare_summary["hierarchy"]["bytes"]["query"].as_u64().unwrap() > 0);
+        assert_eq!(bare_summary["seconds"]["down"], json!(0.0));
         let g = graph::load(&map_path).unwrap();
         let l_bare = hierarchy::load(&bare_hier, &g).unwrap();
         assert!(!l_bare.has_down());
@@ -707,11 +716,39 @@ mod tests {
         let err = run(a).unwrap_err().to_string();
         assert!(err.contains("no downward topology") && err.contains("--no-down"), "{err}");
 
+        // 5b. --from-hier + --dry-run on stripped .hier succeeds without writing files (both bare and with --customize).
+        let dry_out = dir.join("dry-out.hier");
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(bare_hier.clone());
+        a.out = Some(dry_out.clone());
+        a.dry_run = true;
+        let dry_bare = run_junction(a).unwrap();
+        assert_eq!(dry_bare["hierarchy"]["has_down"], json!(false));
+        assert_eq!(dry_bare["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(dry_bare["seconds"]["down"], json!(0.0));
+        assert_eq!(dry_bare["hierarchy"]["file_bytes"], json!(null));
+        assert!(!dry_out.exists());
+
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(bare_hier.clone());
+        a.out = Some(dry_out.clone());
+        a.dry_run = true;
+        a.customize = vec!["safer".into()];
+        let dry_cust = run_junction(a).unwrap();
+        assert_eq!(dry_cust["hierarchy"]["has_down"], json!(false));
+        assert_eq!(dry_cust["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(dry_cust["pool"][0]["file"], json!(null));
+        assert_eq!(dry_cust["pool"][0]["file_bytes"], json!(null));
+        let safer_prof = weights::Profile::of(&g, "safer", &cost::Params::builtin("safer", None).unwrap());
+        assert!(!weights::path_for(&dry_out, &safer_prof).exists());
+
         // 6. --from-hier on stripped .hier with --customize reconstructs down in RAM and writes weights.
         let mut a = base_args(&map_path);
         a.from_hier = Some(bare_hier.clone());
         a.customize = vec!["safer".into()];
-        run(a).unwrap();
+        let from_summary = run_junction(a).unwrap();
+        assert_eq!(from_summary["hierarchy"]["has_down"], json!(false));
+        assert_eq!(from_summary["hierarchy"]["bytes"]["down"], json!(0));
         let pool_from = hierarchy::Pool::load(&bare_hier, &g).unwrap();
         assert!(!pool_from.has_down());
         assert_eq!(pool_from.profiles.len(), 1);
@@ -727,13 +764,18 @@ mod tests {
         let mut a_full = base_args(&map_path);
         a_full.out = Some(full_hier.clone());
         a_full.customize = vec!["safer".into(), "direct".into()];
-        run(a_full).unwrap();
+        let full_summary = run_junction(a_full).unwrap();
+        assert_eq!(full_summary["hierarchy"]["has_down"], json!(true));
+        assert!(full_summary["hierarchy"]["bytes"]["down"].as_u64().unwrap() > 0);
 
         let mut a_serv = base_args(&map_path);
         a_serv.no_down = true;
         a_serv.out = Some(serv_hier.clone());
         a_serv.customize = vec!["safer".into(), "direct".into()];
-        run(a_serv).unwrap();
+        let serv_summary = run_junction(a_serv).unwrap();
+        assert_eq!(serv_summary["hierarchy"]["has_down"], json!(false));
+        assert_eq!(serv_summary["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(serv_summary["hierarchy"]["bytes"]["query"], full_summary["hierarchy"]["bytes"]["query"]);
 
         assert!(std::fs::metadata(&serv_hier).unwrap().len() < std::fs::metadata(&full_hier).unwrap().len());
         let p_full = hierarchy::Pool::load(&full_hier, &g).unwrap();

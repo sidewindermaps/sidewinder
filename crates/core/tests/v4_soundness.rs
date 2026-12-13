@@ -1061,19 +1061,35 @@ fn serving_hier_soundness_and_partial_down_rejection() {
         p
     };
 
-    let mut claim_true: serde_json::Value = serde_json::from_slice(serv_secs["meta"]).unwrap();
-    claim_true["has_down"] = json!(true);
-    let claim_true_bytes = serde_json::to_vec(&claim_true).unwrap();
-    assert!(hierarchy::load(&mutate_serv("claim-true", "meta", &claim_true_bytes), &g).is_err());
-
-    let mut claim_false: serde_json::Value = serde_json::from_slice(full_secs["meta"]).unwrap();
-    claim_false["has_down"] = json!(false);
-    let claim_false_bytes = serde_json::to_vec(&claim_false).unwrap();
-    let mut full_false_out: Vec<(&str, &[u8])> = full_secs.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
-    full_false_out.push(("meta", &claim_false_bytes));
-    let full_false_path = dir.join("full-claim-false.hier");
-    sections::write(&full_false_path, hierarchy::MAGIC, &full_false_out).unwrap();
-    assert!(hierarchy::load(&full_false_path, &g).is_err());
+    let write_meta_case = |base: &std::collections::HashMap<String, &[u8]>, label: &str, val: Option<serde_json::Value>| -> PathBuf {
+        let mut m: serde_json::Value = serde_json::from_slice(base["meta"]).unwrap();
+        match val {
+            Some(v) => m["has_down"] = v,
+            None => {
+                m.as_object_mut().unwrap().remove("has_down");
+            }
+        }
+        let m_bytes = serde_json::to_vec(&m).unwrap();
+        let mut out: Vec<(&str, &[u8])> = base.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
+        out.push(("meta", &m_bytes));
+        let p = dir.join(format!("{label}.hier"));
+        sections::write(&p, hierarchy::MAGIC, &out).unwrap();
+        p
+    };
+    for p in [
+        write_meta_case(&serv_secs, "claim-true", Some(json!(true))),
+        write_meta_case(&full_secs, "full-claim-false", Some(json!(false))),
+        write_meta_case(&serv_secs, "serv-omitted-has-down", None),
+        write_meta_case(&serv_secs, "serv-null-has-down", Some(serde_json::Value::Null)),
+        write_meta_case(&full_secs, "full-null-has-down", Some(serde_json::Value::Null)),
+        write_meta_case(&serv_secs, "serv-zero-has-down", Some(json!(0))),
+        write_meta_case(&full_secs, "full-zero-has-down", Some(json!(0))),
+        write_meta_case(&serv_secs, "serv-str-false-has-down", Some(json!("false"))),
+        write_meta_case(&full_secs, "full-str-false-has-down", Some(json!("false"))),
+    ] {
+        assert!(hierarchy::load(&p, &g).is_err(), "{} must fail closed on load", p.display());
+        assert!(hierarchy::load_verified(&p, &g).is_err(), "{} must fail closed on load_verified", p.display());
+    }
 
     // Deep verification on serving .hier still enforces rank, parent, up_first, meta id, chordality, and stretch-completeness.
     let dup_rank = vec![0u32; h.n_states()];

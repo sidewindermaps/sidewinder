@@ -922,7 +922,7 @@ fn load_inner(path: &Path, g: &Graph, deep_limit: usize, force_deep: bool) -> Re
         bail!("{} was made for another map; run `sidewinder hierarchy` again", path.display());
     }
     let meta_has_down = match meta.get("has_down") {
-        None | Some(serde_json::Value::Null) => None,
+        None => None,
         Some(serde_json::Value::Bool(b)) => Some(*b),
         Some(other) => bail!("{}: invalid meta has_down: {other}", path.display()),
     };
@@ -944,8 +944,8 @@ fn load_inner(path: &Path, g: &Graph, deep_limit: usize, force_deep: bool) -> Re
         }
         (false, false, false) => {
             ensure!(
-                meta_has_down != Some(true),
-                "{}: meta has_down is true but downward sections are missing",
+                meta_has_down == Some(false),
+                "{}: downward sections are missing without meta has_down = false",
                 path.display()
             );
             None
@@ -1318,10 +1318,15 @@ mod tests {
             }
         }
 
-        // Contradictory meta["has_down"] (true without down, false with down, non-bool) must fail closed.
-        let write_with_meta = |base: &std::collections::HashMap<String, &[u8]>, label: &str, val: serde_json::Value| -> PathBuf {
+        // Contradictory, null, non-bool, or missing (on 6-section) meta["has_down"] must fail closed.
+        let write_with_meta = |base: &std::collections::HashMap<String, &[u8]>, label: &str, val: Option<serde_json::Value>| -> PathBuf {
             let mut m: serde_json::Value = serde_json::from_slice(base["meta"]).unwrap();
-            m["has_down"] = val;
+            match val {
+                Some(v) => m["has_down"] = v,
+                None => {
+                    m.as_object_mut().unwrap().remove("has_down");
+                }
+            }
             let m_bytes = serde_json::to_vec(&m).unwrap();
             let mut out: Vec<(&str, &[u8])> = base.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
             out.push(("meta", &m_bytes));
@@ -1329,10 +1334,18 @@ mod tests {
             crate::sections::write(&p, MAGIC, &out).unwrap();
             p
         };
-        let p_claim_true = write_with_meta(&secs, "claim-true", serde_json::json!(true));
-        let p_claim_false = write_with_meta(&full_secs, "claim-false", serde_json::json!(false));
-        let p_bad_type = write_with_meta(&secs, "bad-type", serde_json::json!("no"));
-        for p in [&p_claim_true, &p_claim_false, &p_bad_type] {
+        let bad_cases = [
+            write_with_meta(&secs, "claim-true", Some(serde_json::json!(true))),
+            write_with_meta(&full_secs, "claim-false", Some(serde_json::json!(false))),
+            write_with_meta(&secs, "serv-omitted", None),
+            write_with_meta(&secs, "serv-null", Some(serde_json::Value::Null)),
+            write_with_meta(&full_secs, "full-null", Some(serde_json::Value::Null)),
+            write_with_meta(&secs, "serv-zero", Some(serde_json::json!(0))),
+            write_with_meta(&full_secs, "full-zero", Some(serde_json::json!(0))),
+            write_with_meta(&secs, "serv-str-false", Some(serde_json::json!("false"))),
+            write_with_meta(&full_secs, "full-str-false", Some(serde_json::json!("false"))),
+        ];
+        for p in &bad_cases {
             for force_deep in [false, true] {
                 assert!(
                     load_inner(p, &g, 0, force_deep).is_err(),
