@@ -124,6 +124,9 @@ pub fn server_app_with(paths: &[PathBuf], lazy_weights: bool, transit: bool, hie
                         pool.turn_table_names().join(", "),
                     );
                 }
+                if let Some(dist) = &pool.distance {
+                    eprintln!("distance {}: {}", map.region(), dist.scope.as_str());
+                }
             }
             None if !hierarchy => eprintln!("hierarchy {}: off (--no-hierarchy); {}", map.region(), map.estimate()),
             None => eprintln!("hierarchy {}: none; {}", map.region(), map.estimate()),

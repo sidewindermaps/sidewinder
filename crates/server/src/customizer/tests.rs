@@ -1462,7 +1462,7 @@ fn public_origin_persists_across_cache_reopen() {
     let runner4 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
     let (legacy, _) = customizer::Cache::open(&region, &legacy_dir, 2, g, pool.clone(), runner4.clone(), Default::default()).unwrap();
     let prof = sidewinder_core::hierarchy::weights::Profile::of(g, "custom", &int_p);
-    let cust = sidewinder_core::hierarchy::weights::customize(g, pool.topology(), &pool.down, &prof);
+    let cust = sidewinder_core::hierarchy::weights::customize(g, pool.topology(), pool.down.as_deref().unwrap(), &prof);
     let legacy_path = legacy.dir().join(format!("{}.w", prof.key_hash()));
     sidewinder_core::hierarchy::weights::write(&legacy_path, g, &pool.id, &prof, &cust, &json!({"by": "server"})).unwrap();
     drop(legacy);
@@ -1738,7 +1738,7 @@ fn corrupt_or_non_string_origin_metadata_defaults_to_internal() {
         let mut p = wide();
         p.park_factor += (i as f32 + 1.0) * 0.05;
         let prof = sidewinder_core::hierarchy::weights::Profile::of(g, "custom", &p);
-        let cust = sidewinder_core::hierarchy::weights::customize(g, pool.topology(), &pool.down, &prof);
+        let cust = sidewinder_core::hierarchy::weights::customize(g, pool.topology(), pool.down.as_deref().unwrap(), &prof);
         let k = prof.key_hash();
         let path = cache_dir.join(format!("{k}.w"));
         sidewinder_core::hierarchy::weights::write(&path, g, &pool.id, &prof, &cust, &json!({"by": "server", "origin": bad})).unwrap();

@@ -79,6 +79,10 @@ fn codes_hash(up: &[u16], down: &[u16]) -> String {
 pub fn run(a: Args) -> Result<()> {
     if a.expanded {
         anyhow::ensure!(!a.no_down, "--no-down writes the junction hierarchy: drop --expanded");
+        anyhow::ensure!(
+            !a.distance && a.distance_scope.is_none(),
+            "--distance goes with the junction hierarchy: drop --expanded"
+        );
         return expanded(a);
     }
     let summary = run_junction(a)?;
@@ -131,7 +135,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         let out = a.out.clone().unwrap_or_else(|| existing.clone());
         let (down, down_s) = match loaded.down {
             Some(d) => (Some(d), 0.0),
-            None if !profiles.is_empty() => {
+            None if !profiles.is_empty() || a.distance => {
                 let t = Instant::now();
                 let d = loaded.hierarchy.down();
                 (Some(d), t.elapsed().as_secs_f64())
@@ -203,7 +207,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
                 Some(size)
             };
             let write_s = t.elapsed().as_secs_f64();
-            let (down, down_s) = if !profiles.is_empty() {
+            let (down, down_s) = if !profiles.is_empty() || a.distance {
                 let t = Instant::now();
                 let d = made.hierarchy.down();
                 (Some(d), t.elapsed().as_secs_f64())
@@ -384,8 +388,9 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
     }
     let distance_out = if a.distance {
         let prep = prep.as_ref().expect("prep initialized for distance");
+        let down = down.as_ref().expect("down initialized for distance");
         let c = pool
-            .install(|| distance::customize_with_prep(&g, h, &down, prep, dist_scope, &|| false))
+            .install(|| distance::customize_with_prep(&g, h, down, prep, dist_scope, &|| false))
             .expect("never stopped");
         let path = distance::path_for(&out);
         let t = Instant::now();
@@ -706,6 +711,8 @@ mod tests {
             customize: Vec::new(),
             turn_tables: Vec::new(),
             perfect_prune_tt: true,
+            distance: false,
+            distance_scope: None,
             from_hier: None,
             prune_dominated: false,
             leaf: 64,
@@ -794,18 +801,21 @@ mod tests {
         let safer_prof = weights::Profile::of(&g, "safer", &cost::Params::builtin("safer", None).unwrap());
         assert!(!weights::path_for(&dry_out, &safer_prof).exists());
 
-        // 6. --from-hier on stripped .hier with --customize reconstructs down in RAM and writes weights.
+        // 6. --from-hier on stripped .hier with --customize and --distance reconstructs down in RAM.
         let mut a = base_args(&map_path);
         a.from_hier = Some(bare_hier.clone());
         a.customize = vec!["safer".into()];
+        a.distance = true;
         let from_summary = run_junction(a).unwrap();
         assert_eq!(from_summary["hierarchy"]["has_down"], json!(false));
         assert_eq!(from_summary["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(from_summary["distance"]["scope"], json!("rider"));
         let pool_from = hierarchy::Pool::load(&bare_hier, &g).unwrap();
         assert!(!pool_from.has_down());
         assert_eq!(pool_from.profiles.len(), 1);
+        assert!(pool_from.distance.is_some());
 
-        // 7. Full build vs --no-down build with --customize produce identical hierarchy id and weight codes.
+        // 7. Full build vs --no-down build with --customize and --distance produce identical hierarchy id, weight codes, and distance sidecar.
         let full_dir = dir.join("full");
         let serv_dir = dir.join("serv");
         std::fs::create_dir_all(&full_dir).unwrap();
@@ -816,6 +826,7 @@ mod tests {
         let mut a_full = base_args(&map_path);
         a_full.out = Some(full_hier.clone());
         a_full.customize = vec!["safer".into(), "direct".into()];
+        a_full.distance = true;
         let full_summary = run_junction(a_full).unwrap();
         assert_eq!(full_summary["hierarchy"]["has_down"], json!(true));
         assert!(full_summary["hierarchy"]["bytes"]["down"].as_u64().unwrap() > 0);
@@ -824,10 +835,12 @@ mod tests {
         a_serv.no_down = true;
         a_serv.out = Some(serv_hier.clone());
         a_serv.customize = vec!["safer".into(), "direct".into()];
+        a_serv.distance = true;
         let serv_summary = run_junction(a_serv).unwrap();
         assert_eq!(serv_summary["hierarchy"]["has_down"], json!(false));
         assert_eq!(serv_summary["hierarchy"]["bytes"]["down"], json!(0));
         assert_eq!(serv_summary["hierarchy"]["bytes"]["query"], full_summary["hierarchy"]["bytes"]["query"]);
+        assert_eq!(serv_summary["distance"]["scope"], json!("rider"));
 
         assert!(std::fs::metadata(&serv_hier).unwrap().len() < std::fs::metadata(&full_hier).unwrap().len());
         let p_full = hierarchy::Pool::load(&full_hier, &g).unwrap();
@@ -836,6 +849,8 @@ mod tests {
         assert_eq!(p_full.id, p_serv.id);
         assert_eq!(p_full.profiles.len(), 2);
         assert_eq!(p_serv.profiles.len(), 2);
+        assert!(p_full.distance.is_some() && p_serv.distance.is_some());
+        assert_eq!(p_full.distance.as_ref().unwrap().bytes(), p_serv.distance.as_ref().unwrap().bytes());
         for name in ["safer", "direct"] {
             let prof = weights::Profile::of(&g, name, &cost::Params::builtin(name, None).unwrap());
             let w_full = weights::load(&weights::path_for(&full_hier, &prof), &g, &p_full.id, p_full.topology().n_arcs()).unwrap();

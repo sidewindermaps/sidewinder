@@ -722,7 +722,12 @@ mod tests {
         let _ = write_pool(g, &dir.0, &["safer", "direct"]);
         let hier = dir.0.join("town.swmap.hier");
         let loaded = sidewinder_core::hierarchy::load(&hier, g).unwrap();
-        let dc = sidewinder_core::hierarchy::distance::customize(g, &loaded.hierarchy, &loaded.down, sidewinder_core::hierarchy::distance::Scope::Rider);
+        let dc = sidewinder_core::hierarchy::distance::customize(
+            g,
+            &loaded.hierarchy,
+            loaded.down.as_ref().unwrap(),
+            sidewinder_core::hierarchy::distance::Scope::Rider,
+        );
         sidewinder_core::hierarchy::distance::write(&sidewinder_core::hierarchy::distance::path_for(&hier), g, loaded.id(), &dc, &json!({})).unwrap();
         let pool = Arc::new(Pool::load(&hier, g).unwrap());
         assert!(pool.distance.is_some());
