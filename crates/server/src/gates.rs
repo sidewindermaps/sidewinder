@@ -40,6 +40,7 @@ impl Capability {
     pub const MODIFIERS: Capability = Capability("modifiers");
     pub const LONG_TRIPS: Capability = Capability("long_trips");
     pub const DRIVING: Capability = Capability("driving");
+    pub const CUSTOMIZE: Capability = Capability("customize");
 }
 
 /// A size a request asks for that a plan may cap below the engine's own
@@ -201,5 +202,11 @@ mod tests {
         assert_eq!(street_uses_in(&json!({"detours": {"modifiers": {}, "preferences": {}}}), &["detours"]), [p, m]);
         assert_eq!(street_uses(&json!({"preferences": {}, "walk": {"preferences": {}}})), [p]);
         assert_eq!(street_uses(&json!([1, 2])), []);
+    }
+
+    #[test]
+    fn customize_capability_has_stable_id() {
+        assert_eq!(Capability::CUSTOMIZE, Capability("customize"));
+        assert_eq!(Capability::CUSTOMIZE.0, "customize");
     }
 }

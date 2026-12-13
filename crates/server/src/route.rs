@@ -3,6 +3,7 @@
 
 use crate::admission::{before_search, queue_started, run_within_limits};
 use crate::cues::{Cue, Cues};
+use crate::customizer::CustomizeAccess;
 use crate::gates::Capability;
 use crate::shape::{Leg, shape_legs_cued};
 use crate::{
@@ -51,11 +52,11 @@ pub struct RouteBody {
     /// The street choice, resolved (`street::read`).
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
-    /// Whether a long leg with no close estimate may ask the region's
-    /// customizer for its profile's own weights (#87, milestone 6): internal
-    /// keys only; never read from a request's JSON.
+    /// Whether a long leg may ask the region's customizer for its profile's
+    /// own weights (#87, milestone 6), and under which isolation class; never
+    /// read from a request's JSON.
     #[serde(skip)]
-    pub customize: bool,
+    pub customize: CustomizeAccess,
 }
 
 crate::street_request! { RouteBody => Route }
@@ -156,6 +157,9 @@ impl App {
         let mut leg_controls = Vec::with_capacity(plan.len());
         let mut leg_metrics = Vec::with_capacity(plan.len());
         let mut searched = Vec::with_capacity(plan.len());
+        // At most one public hit per request per map, so multi-leg routes or
+        // legs that are both wide and costly cannot amplify hit counts.
+        let mut public_hit_recorded: Vec<*const Map> = Vec::new();
         for i in 0..plan.len() {
             let (map, m) = (plan[i], &metrics[i]);
             let mut leg = control.leg_of(drive.as_ref());
@@ -165,8 +169,18 @@ impl App {
                 // Its own weights, made in the background where the
                 // region's customizer is on and the key may ask; this
                 // leg goes on as it is.
-                if body.customize {
-                    map.prepare(&m.p);
+                match body.customize {
+                    CustomizeAccess::Off => {}
+                    CustomizeAccess::Internal => {
+                        map.prepare(&m.p);
+                    }
+                    CustomizeAccess::Public => {
+                        let ptr = map as *const Map;
+                        if !public_hit_recorded.contains(&ptr) {
+                            public_hit_recorded.push(ptr);
+                            map.record_public_hit(&m.p);
+                        }
+                    }
                 }
             }
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
@@ -202,8 +216,20 @@ impl App {
             // (#84), so the next one like it is searched exactly; this one
             // has its answer already, or ran out, or its client went away.
             // Costly by its first search, the one its own weights speed up.
-            if body.customize && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
-                map.prepare(&m.p);
+            if body.customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
+                match body.customize {
+                    CustomizeAccess::Off => {}
+                    CustomizeAccess::Internal => {
+                        map.prepare(&m.p);
+                    }
+                    CustomizeAccess::Public => {
+                        let ptr = map as *const Map;
+                        if !public_hit_recorded.contains(&ptr) {
+                            public_hit_recorded.push(ptr);
+                            map.record_public_hit(&m.p);
+                        }
+                    }
+                }
             }
             profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
             searched.push(found?);
@@ -372,7 +398,17 @@ pub(crate) async fn route_handler(
     if let Err(r) = gates::check(&app, &grant, &uses) {
         return *r;
     }
-    body.customize = access == clients::Access::Internal;
+    body.customize = match access {
+        clients::Access::Internal => CustomizeAccess::Internal,
+        clients::Access::Public => {
+            let enabled = app.customizer.as_ref().is_some_and(|r| r.public_enabled());
+            let allowed = grant
+                .identity
+                .as_ref()
+                .is_some_and(|who| app.keys.refuse(who, &[Capability::CUSTOMIZE]).is_none());
+            if enabled && allowed { CustomizeAccess::Public } else { CustomizeAccess::Off }
+        }
+    };
     let what = street::log_line("route", &street, body.waypoints.len());
     run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.route_for_client(&body, control, car).map(|mut out| {

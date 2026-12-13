@@ -271,6 +271,21 @@ impl Map {
         }
     }
 
+    /// Records a qualifying public hit for custom profile `p` on this map.
+    /// Once rolling hits within `customizer::PUBLIC_HIT_WINDOW` reach
+    /// `public_hits`, enqueues a public customization job.
+    pub fn record_public_hit(&self, p: &Params) -> bool {
+        let Some(cache) = &self.cache else { return false };
+        if !p.custom || !cache.public_enabled() {
+            return false;
+        }
+        match self.bound_of(p) {
+            "own" => true,
+            "preparing" => cache.record_public_hit(&weights_key(self.g, p), p, false),
+            _ => cache.record_public_hit(&weights_key(self.g, p), p, true),
+        }
+    }
+
     /// `p`'s estimate as prepare answers it: `estimate_of`, but `preparing`
     /// while its own weights are queued or being made, even where its long
     /// legs are bounded within λ 3 meanwhile (which routes still say as
@@ -290,8 +305,9 @@ impl Map {
 /// `none`.
 ///
 /// Only an internal key queues anything; any other gets the estimate as it
-/// stands, as if the customizer were off for it. Enqueueing runs off the async
-/// runtime without taking a routing search worker permit.
+/// stands, as if the customizer were off for it (public keys earn background
+/// customization strictly through per-region `/v1/route` hits). Enqueueing
+/// runs off the async runtime without taking a routing search worker permit.
 pub(super) async fn prepare_handler(
     State(app): State<Arc<App>>,
     Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
