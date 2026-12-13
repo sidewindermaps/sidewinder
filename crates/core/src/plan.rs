@@ -147,6 +147,20 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     let Some(direct) = direct_params(m) else {
         return Some((route, None));
     };
+    let ratio_threshold = route.distance / f64::from(m.p.detour_cap);
+    let threshold = if m.p.detour_extra_m > 0.0 {
+        ratio_threshold.max(route.distance - f64::from(m.p.detour_extra_m))
+    } else {
+        ratio_threshold
+    };
+    let dist_for_direct = m.dist_potential.as_deref().filter(|d| d.admits_params(&direct));
+    if let Some(dist) = dist_for_direct {
+        let (fits, settled) = distance::longer_than(g, Some(dist), a, b, threshold, &search.control);
+        route.settled += settled;
+        if fits {
+            return Some((route, None));
+        }
+    }
     // When both `m` and Direct can be answered directly by Turn-Table CCH
     // (~1-2 ms), skip the unguided Dijkstra distance lower-bound proof (~15-20 ms
     // on cross-state legs) provided Direct either has no via-bans (cannot fall
@@ -160,12 +174,11 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     let direct_fast = dm.as_deref().is_some_and(|dm| {
         turn_table_eligible(dm, single_leg, search.disable_turn_tables) && (!dm.has_via_bans() || (dm.potential.is_some() && dm.bounded_by_potential()))
     });
-    // Only the new absolute cap's extra checks need this proof. A large
-    // detour already needing Direct under the old ratio takes its original
-    // path (including LA's coast retry), with no added work.
-    if !direct_fast && m.p.detour_extra_m > 0.0 && route.distance <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
-        let threshold = (route.distance / f64::from(m.p.detour_cap)).max(route.distance - f64::from(m.p.detour_extra_m));
-        let (fits, settled) = distance::longer_than(g, a, b, threshold, &search.control);
+    // Only the new absolute cap's extra checks need this proof when no
+    // physical-distance hierarchy is loaded. A large detour already needing
+    // Direct under the old ratio takes its original path, with no added work.
+    if dist_for_direct.is_none() && !direct_fast && m.p.detour_extra_m > 0.0 && route.distance <= f64::from(m.p.detour_cap) * haversine(a.point, b.point) {
+        let (fits, settled) = distance::longer_than(g, None, a, b, threshold, &search.control);
         route.settled += settled;
         if fits {
             return Some((route, None));
@@ -382,8 +395,9 @@ impl<'a> Planner<'a> {
                 None => None,
             };
             let turn_table = pool.as_ref().and_then(|pool| pool.turn_table_for(g, &p));
+            let dist_potential = pool.as_ref().and_then(|pool| pool.distance_for(&p)).or_else(|| m.dist_potential.clone());
             let r = Metric::lazy(g, p).with_overlay_from(m);
-            Box::new(r.with_potential(potential).with_turn_table(turn_table))
+            Box::new(r.with_potential(potential).with_turn_table(turn_table).with_dist_potential(dist_potential))
         });
         let (route, _) = found.with_context(|| self.no_route())?;
         self.leg = leg;
