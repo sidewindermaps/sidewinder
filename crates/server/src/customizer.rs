@@ -17,9 +17,10 @@
 //!   queue (`QUEUE`), one entry per region and weights key: a key already
 //!   queued or running isn't queued again. At most `per_hour` new ones an
 //!   hour on the whole server. By default (`public_hits == 0`), only internal
-//!   keys ask for them; when `public_hits > 0`, eligible public keys may also
-//!   promote repeated profiles or call `prepare` within isolated public
-//!   hourly, queue, priority, and cache-eviction limits.
+//!   keys ask for them; when `public_hits > 0`, eligible public keys may
+//!   promote repeated profiles via qualifying `/v1/route` hits within isolated
+//!   public hourly, mild, queue, priority, and cache-eviction limits.
+//!   `POST /v1/profiles/prepare` remains internal-only for queueing.
 //! - **Cancellation:** a shutdown (a map swap is a restart) stops what's
 //!   running at its next level of the elimination tree; a panic marks its
 //!   key failed.
@@ -88,17 +89,35 @@ pub fn mild_per_hour(per_hour: usize) -> usize {
 }
 /// Effective hourly customization budget for public callers.
 ///
-/// Disabled (`0`) when `public_hits == 0` or `per_hour == 0`. When
-/// `configured == 0`, defaults to `(per_hour / 3).max(1)`. Whenever
-/// `per_hour >= 2`, clamped to `<= per_hour - 1` so internal callers always
-/// retain guaranteed hourly customization capacity.
-pub fn public_per_hour(per_hour: usize, public_hits: usize, configured: usize) -> usize {
-    if public_hits == 0 || per_hour == 0 {
+/// Disabled (`0`) when `public_hits == 0` or `per_hour <= 1`, so internal
+/// callers always retain at least one guaranteed slot per hour whenever
+/// `per_hour >= 1`.
+/// - `configured == None`: automatic `(per_hour / 3).max(1)` for `per_hour >= 2`.
+/// - `configured == Some(0)`: explicitly disabled (`0`).
+/// - `configured == Some(n)`: clamped to `<= per_hour - 1`.
+pub fn public_per_hour(per_hour: usize, public_hits: usize, configured: Option<usize>) -> usize {
+    if public_hits == 0 || per_hour <= 1 {
         return 0;
     }
-    let raw = if configured == 0 { (per_hour / 3).max(1) } else { configured };
-    let cap = if per_hour >= 2 { per_hour - 1 } else { per_hour };
-    raw.min(cap)
+    let raw = match configured {
+        None => (per_hour / 3).max(1),
+        Some(n) => n,
+    };
+    raw.min(per_hour - 1)
+}
+
+/// Maximum mild customizations per hour that public callers may take.
+///
+/// Returns `0` when `public_limit == 0` or `mild_per_hour(per_hour) <= 1`, and
+/// otherwise `(public_limit / 2).max(1).min(mild_per_hour(per_hour) - 1)` so
+/// internal mild profiles always retain dedicated hourly capacity whenever
+/// `mild_per_hour(per_hour) >= 1`.
+pub fn public_mild_per_hour(per_hour: usize, public_limit: usize) -> usize {
+    let mild_limit = mild_per_hour(per_hour);
+    if public_limit == 0 || mild_limit <= 1 {
+        return 0;
+    }
+    (public_limit / 2).max(1).min(mild_limit - 1)
 }
 
 /// Who initiated an on-demand customization: governs queue priority, hourly
@@ -157,13 +176,14 @@ pub struct Settings {
     /// directions asks for its own weights, whatever its λ
     /// (`AFTER_SETTLED` by default).
     pub after_settled: usize,
-    /// Qualifying hits within `PUBLIC_HIT_WINDOW` required before a public
-    /// caller's custom profile enqueues customization; `0` (default) disables
-    /// public promotion and public `/v1/profiles/prepare` queueing.
+    /// Qualifying route hits within `PUBLIC_HIT_WINDOW` required before a
+    /// public caller's custom profile enqueues customization; `0` (default)
+    /// disables public promotion.
     pub public_hits: usize,
-    /// Maximum new public customizations per hour across the server; `0`
-    /// selects `public_per_hour(per_hour, public_hits, 0)` automatically.
-    pub public_per_hour: usize,
+    /// Maximum new public customizations per hour across the server; `None`
+    /// selects `public_per_hour(per_hour, public_hits, None)` automatically,
+    /// `Some(0)` disables public customization explicitly.
+    pub public_per_hour: Option<usize>,
 }
 
 impl Settings {
@@ -314,6 +334,7 @@ pub struct Runner {
     per_hour: usize,
     public_hits: usize,
     public_per_hour: usize,
+    public_mild_per_hour: usize,
     public_tracker: Mutex<PublicHits>,
     /// `Settings::after_settled`.
     after_settled: AtomicUsize,
@@ -349,7 +370,7 @@ fn lower_priority() {
 impl Runner {
     /// The runner and its thread, idle until a job comes.
     pub fn start(threads: usize, keep_free: u64, per_hour: usize) -> Result<Arc<Runner>> {
-        Self::start_with(threads, keep_free, per_hour, None, 6_000_000_000, 0, 0)
+        Self::start_with(threads, keep_free, per_hour, None, 6_000_000_000, 0, None)
     }
 
     pub(crate) fn start_with(
@@ -359,7 +380,7 @@ impl Runner {
         lock_file: Option<PathBuf>,
         margin: u64,
         public_hits: usize,
-        configured_public_per_hour: usize,
+        configured_public_per_hour: Option<usize>,
     ) -> Result<Arc<Runner>> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
@@ -367,6 +388,7 @@ impl Runner {
             .start_handler(|_| lower_priority())
             .build()?;
         let public_budget = public_per_hour(per_hour, public_hits, configured_public_per_hour);
+        let public_mild_budget = public_mild_per_hour(per_hour, public_budget);
         let runner = Arc::new(Runner {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
@@ -376,6 +398,7 @@ impl Runner {
             per_hour,
             public_hits,
             public_per_hour: public_budget,
+            public_mild_per_hour: public_mild_budget,
             public_tracker: Mutex::new(PublicHits::default()),
             after_settled: AtomicUsize::new(AFTER_SETTLED),
             probe: Mutex::new(Arc::new(move |arcs| {
@@ -393,7 +416,7 @@ impl Runner {
         Ok(runner)
     }
 
-    /// Whether public callers may promote or prepare custom profiles on this runner.
+    /// Whether public callers may promote custom profiles on this runner.
     pub fn public_enabled(&self) -> bool {
         self.public_hits > 0 && self.public_per_hour > 0
     }
@@ -406,6 +429,11 @@ impl Runner {
     /// Effective hourly budget cap for public customizations.
     pub fn public_per_hour(&self) -> usize {
         self.public_per_hour
+    }
+
+    /// Effective hourly budget cap for public mild customizations.
+    pub fn public_mild_per_hour(&self) -> usize {
+        self.public_mild_per_hour
     }
 
     /// Number of distinct `(region, key_hash)` entries currently in the
@@ -426,6 +454,64 @@ impl Runner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .record_at(region, key, now, self.public_hits)
+    }
+
+    /// Returns the effective `(origin, mild)` of the currently running job if
+    /// it matches `(region, key)`, incorporating any in-flight promotion.
+    fn running_effective(&self, region: &str, key: &str, origin: Origin, mild: bool) -> (Origin, bool) {
+        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        match &q.running {
+            Some(r) if r.region == region && r.key == key => (
+                if r.promoted_internal { Origin::Internal } else { origin },
+                if r.promoted_wide { false } else { mild },
+            ),
+            _ => (origin, mild),
+        }
+    }
+
+    /// Atomically checks whether `(region, key)` is currently running or queued
+    /// under `self.queue`.
+    /// - `Some(true)`: exact `profile_key` is running or queued (upgrading it
+    ///   in place when `origin == Origin::Internal` or `!mild`).
+    /// - `Some(false)`: a different profile currently occupies this hash in the
+    ///   runner (collision).
+    /// - `None`: `(region, key)` is neither running nor queued.
+    fn try_upgrade_preparing(&self, region: &str, key: &str, profile_key: &Value, mild: bool, origin: Origin) -> Option<bool> {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = q.running.as_mut()
+            && r.region == region
+            && r.key == key
+        {
+            if r.profile_key != *profile_key {
+                return Some(false);
+            }
+            if origin == Origin::Internal {
+                r.promoted_internal = true;
+            }
+            if !mild {
+                r.promoted_wide = true;
+            }
+            return Some(true);
+        }
+        if let Some(pos) = q.jobs.iter().position(|j| j.cache.region == region && j.key == key) {
+            if weights::Profile::of(q.jobs[pos].cache.g, "", &q.jobs[pos].params).key() != *profile_key {
+                return Some(false);
+            }
+            let upgrade_origin = origin == Origin::Internal && q.jobs[pos].origin == Origin::Public;
+            let upgrade_wide = !mild && q.jobs[pos].mild;
+            if upgrade_origin || upgrade_wide {
+                let mut job = q.jobs.remove(pos).unwrap();
+                if upgrade_origin {
+                    job.origin = Origin::Internal;
+                }
+                if upgrade_wide {
+                    job.mild = false;
+                }
+                Self::insert_job(&mut q.jobs, job);
+            }
+            return Some(true);
+        }
+        None
     }
 
     fn insert_job(jobs: &mut VecDeque<Job>, job: Job) {
@@ -476,7 +562,7 @@ impl Runner {
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.pool.install(|| {
                     if job.queued.elapsed() >= MAX_DEFER {
-                        return Made::Refused("deferral expired before start".into());
+                        return Made::Refused(job.origin, "deferral expired before start".into());
                     }
                     let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner).clone();
                     match probe(job.cache.pool.topology().n_arcs() as u64) {
@@ -489,36 +575,107 @@ impl Runner {
                 job.cache.discard(&job.key);
                 Made::Failed("panicked".into())
             });
-            let (promoted_internal, promoted_wide) = {
-                let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                q.running.as_ref().map_or((false, false), |r| (r.promoted_internal, r.promoted_wide))
-            };
-            if let Made::Deferred(why) = made {
-                job.cache.deferred(&why);
-                if job.queued.elapsed() < MAX_DEFER && !self.stop.load(Ordering::Relaxed) {
-                    let mut job = job;
-                    if promoted_internal {
-                        job.origin = Origin::Internal;
+            match made {
+                Made::Deferred(why) => {
+                    job.cache.deferred(&why);
+                    if job.queued.elapsed() < MAX_DEFER && !self.stop.load(Ordering::Relaxed) {
+                        // Read in-flight promotion flags and clear `q.running` atomically
+                        // under the same mutex so no promotion can be lost on re-queue.
+                        let mut job = job;
+                        job.ready = (Instant::now() + DEFER_FOR).min(job.queued + MAX_DEFER);
+                        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(r) = q.running.take() {
+                            if r.promoted_internal {
+                                job.origin = Origin::Internal;
+                            }
+                            if r.promoted_wide {
+                                job.mild = false;
+                            }
+                        }
+                        Self::insert_job(&mut q.jobs, job);
+                    } else {
+                        // Record refusal under `job.origin` so a public deferral expiry
+                        // never poisons internal `s.tried`.
+                        job.cache
+                            .finished(&job.key, job.origin, Made::Refused(job.origin, format!("deferral expired: {why}")));
+                        self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
                     }
-                    if promoted_wide {
-                        job.mild = false;
-                    }
-                    job.ready = (Instant::now() + DEFER_FOR).min(job.queued + MAX_DEFER);
+                }
+                Made::Refused(Origin::Public, why) => {
+                    // Never poison internal `s.tried` with a public-only refusal.
+                    // If an internal caller promoted this running public job mid-flight,
+                    // atomically re-queue it once as `Origin::Internal` instead.
                     let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    q.running = None;
-                    Self::insert_job(&mut q.jobs, job);
-                } else {
-                    let origin = if promoted_internal { Origin::Internal } else { job.origin };
-                    job.cache.finished(&job.key, origin, Made::Refused(format!("deferral expired: {why}")));
+                    if q.running.as_ref().is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
+                        let mut upgraded = job;
+                        if let Some(r) = q.running.take()
+                            && r.promoted_wide
+                        {
+                            upgraded.mild = false;
+                        }
+                        let now = Instant::now();
+                        upgraded.origin = Origin::Internal;
+                        upgraded.queued = now;
+                        upgraded.ready = now;
+                        Self::insert_job(&mut q.jobs, upgraded);
+                    } else {
+                        drop(q);
+                        job.cache.finished(&job.key, Origin::Public, Made::Refused(Origin::Public, why));
+                        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        if q.running.as_ref().is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
+                            let mut upgraded = job;
+                            if let Some(r) = q.running.take()
+                                && r.promoted_wide
+                            {
+                                upgraded.mild = false;
+                            }
+                            let now = Instant::now();
+                            upgraded.origin = Origin::Internal;
+                            upgraded.queued = now;
+                            upgraded.ready = now;
+                            Self::insert_job(&mut q.jobs, upgraded);
+                        } else {
+                            q.running = None;
+                        }
+                    }
+                }
+                Made::Done { seconds, bytes, origin } => {
+                    let (promoted_internal, promoted_wide) = {
+                        let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        q.running.as_ref().map_or((false, false), |r| (r.promoted_internal, r.promoted_wide))
+                    };
+                    let final_origin = if promoted_internal { Origin::Internal } else { origin };
+                    if promoted_internal || promoted_wide {
+                        job.cache.promote_entry(&job.key, promoted_internal, promoted_wide);
+                    }
+                    job.cache.finished(
+                        &job.key,
+                        final_origin,
+                        Made::Done {
+                            seconds,
+                            bytes,
+                            origin: final_origin,
+                        },
+                    );
+                    // Catch any promotion that landed between `finished()` and clearing `q.running`.
+                    let late = {
+                        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        q.running.take().map(|r| (r.promoted_internal, r.promoted_wide))
+                    };
+                    if let Some((pi, pw)) = late
+                        && (pi || pw)
+                    {
+                        job.cache.promote_entry(&job.key, pi, pw);
+                    }
+                }
+                other => {
+                    let origin = match &other {
+                        Made::Refused(o, _) => *o,
+                        _ => job.origin,
+                    };
+                    job.cache.finished(&job.key, origin, other);
                     self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
                 }
-            } else {
-                let origin = if promoted_internal { Origin::Internal } else { job.origin };
-                if matches!(made, Made::Done { .. }) && (promoted_internal || promoted_wide) {
-                    job.cache.promote_entry(&job.key, promoted_internal, promoted_wide);
-                }
-                job.cache.finished(&job.key, origin, made);
-                self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
             }
             self.wake.notify_all();
         }
@@ -528,7 +685,7 @@ impl Runner {
     /// or the hour's customizations all made. A key queued or running already
     /// counts as queued (and upgrades priority if an internal or wide caller
     /// asks for an already-queued public or mild job).
-    fn enqueue(&self, cache: &Arc<Cache>, key: &str, params: &Params, mild: bool, origin: Origin) -> Result<(), &'static str> {
+    fn enqueue(&self, cache: &Arc<Cache>, key: &str, params: &Params, profile_key: &Value, mild: bool, origin: Origin) -> Result<(), &'static str> {
         if self.stop.load(Ordering::Relaxed) {
             return Err("stopping");
         }
@@ -536,9 +693,8 @@ impl Runner {
             return Err("public customization is disabled");
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let profile_key = weights::Profile::of(cache.g, "", params).key();
         if Self::holds(&q, &cache.region, key) {
-            if !Self::holds_profile(&q, &cache.region, key, &profile_key) {
+            if !Self::holds_profile(&q, &cache.region, key, profile_key) {
                 return Err("another profile occupies this queued hash");
             }
             if let Some(r) = q.running.as_mut()
@@ -584,6 +740,9 @@ impl Runner {
         }
         if origin == Origin::Public && q.accepted.iter().filter(|a| a.origin == Origin::Public).count() >= self.public_per_hour {
             return Err("this hour's public customizations are made");
+        }
+        if origin == Origin::Public && mild && q.accepted.iter().filter(|a| a.origin == Origin::Public && a.mild).count() >= self.public_mild_per_hour {
+            return Err("this hour's public customizations for mild profiles are made");
         }
         if mild && q.accepted.iter().filter(|a| a.mild).count() >= mild_per_hour(self.per_hour) {
             return Err("this hour's customizations for mild profiles are made; the rest are kept for wide ones");
@@ -652,15 +811,16 @@ impl Runner {
 
 /// How a customization ended.
 pub(crate) enum Made {
-    /// The file is in the cache.
+    /// The file is in the cache, recorded under `origin`.
     Done {
         seconds: f64,
         bytes: u64,
+        origin: Origin,
     },
     /// Cached already, or stopped: nothing to say.
     Nothing,
-    /// The disk would go below what's kept free.
-    Refused(String),
+    /// Refused under `Origin` (disk, cache isolation, or expiry).
+    Refused(Origin, String),
     Failed(String),
     Deferred(String),
 }
@@ -959,13 +1119,16 @@ impl Cache {
     }
 
     pub fn has_profile(&self, hash: &str, p: &Params) -> bool {
-        let key = weights::Profile::of(self.g, "", p).key();
+        self.has_profile_key(hash, &weights::Profile::of(self.g, "", p).key())
+    }
+
+    fn has_profile_key(&self, hash: &str, key: &Value) -> bool {
         self.entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .list
             .iter()
-            .any(|e| e.pooled.key_hash == hash && e.pooled.key == key)
+            .any(|e| e.pooled.key_hash == hash && e.pooled.key == *key)
     }
 
     /// A cached profile was searched under, as its own estimate or another's
@@ -1119,7 +1282,8 @@ impl Cache {
         if origin == Origin::Public && !self.public_enabled() {
             return false;
         }
-        if self.has_profile(key, p) {
+        let profile_key = weights::Profile::of(self.g, "", p).key();
+        if self.has_profile_key(key, &profile_key) {
             if origin == Origin::Internal {
                 self.promote_entry(key, true, !mild);
             }
@@ -1128,27 +1292,32 @@ impl Cache {
         if self.has(key) {
             return false; // A different complete key occupies this hash.
         }
+        if let Some(same_profile) = self.runner.try_upgrade_preparing(&self.region, key, &profile_key, mild, origin) {
+            return same_profile;
+        }
+        // Re-check cache in case the running job published right before
+        // `try_upgrade_preparing` acquired the queue mutex.
+        if self.has_profile_key(key, &profile_key) {
+            if origin == Origin::Internal {
+                self.promote_entry(key, true, !mild);
+            }
+            return true;
+        }
+        if self.has(key) {
+            return false;
+        }
         if self.is_tried(key, origin) {
             return false;
         }
-        if self.runner.preparing(&self.region, key) {
-            if self.preparing_profile(key, p) {
-                if origin == Origin::Internal || !mild {
-                    let _ = self.runner.enqueue(self, key, p, mild, origin);
-                }
-                return true;
-            }
-            return false;
-        }
         if let Err(why) = self.room(mild, origin) {
-            eprintln!("customizer {}: refused {key} ({}): {why}", self.region, origin.as_str());
+            eprintln!("customizer {}: refused {key}: ({}) {why}", self.region, origin.as_str());
             self.refuse(key, origin, RETRY_AFTER, false);
             return false;
         }
-        match self.runner.enqueue(self, key, p, mild, origin) {
+        match self.runner.enqueue(self, key, p, &profile_key, mild, origin) {
             Ok(()) => true,
             Err(why) => {
-                eprintln!("customizer {}: refused {key} ({}): {why}", self.region, origin.as_str());
+                eprintln!("customizer {}: refused {key}: ({}) {why}", self.region, origin.as_str());
                 self.refuse(key, origin, RETRY_AFTER, false);
                 false
             }
@@ -1162,7 +1331,17 @@ impl Cache {
         if !self.public_enabled() {
             return false;
         }
-        if self.has_profile(key, p) {
+        let profile_key = weights::Profile::of(self.g, "", p).key();
+        if self.has_profile_key(key, &profile_key) {
+            return true;
+        }
+        if self.has(key) {
+            return false;
+        }
+        if let Some(same_profile) = self.runner.try_upgrade_preparing(&self.region, key, &profile_key, mild, Origin::Public) {
+            return same_profile;
+        }
+        if self.has_profile_key(key, &profile_key) {
             return true;
         }
         if self.has(key) {
@@ -1170,9 +1349,6 @@ impl Cache {
         }
         if self.is_tried(key, Origin::Public) {
             return false;
-        }
-        if self.runner.preparing(&self.region, key) {
-            return self.preparing_profile(key, p);
         }
         if !self.runner.record_public_hit(&self.region, key) {
             return false;
@@ -1182,11 +1358,13 @@ impl Cache {
 
     /// Makes `key`'s file (on the runner's pool): Done, or why not.
     fn make(&self, key: &str, params: &Params, mild: bool, origin: Origin, keep_free: u64, stop: &(dyn Fn() -> bool + Sync)) -> Made {
+        // Pick up any promotion that landed after dequeue and before room/eviction checks.
+        let (origin, mild) = self.runner.running_effective(&self.region, key, origin, mild);
         if self.has_profile(key, params) {
             return Made::Nothing;
         }
         if self.has(key) {
-            return Made::Refused("a different profile occupies this hash".into());
+            return Made::Refused(origin, "a different profile occupies this hash".into());
         }
         let started = Instant::now();
         let profile = weights::Profile::of(self.g, "custom", params);
@@ -1199,7 +1377,7 @@ impl Cache {
         // is full, and its bytes count as free; none used lately goes.
         let evict = match self.room(mild, origin) {
             Ok(e) => e,
-            Err(why) => return Made::Refused(why),
+            Err(why) => return Made::Refused(origin, why),
         };
         let free = match free_bytes(&self.dir) {
             Ok(f) => f,
@@ -1207,17 +1385,17 @@ impl Cache {
         };
         let potential_free = evict.as_ref().map_or(0, |e| e.1);
         if free.saturating_add(potential_free) < need.saturating_add(keep_free) {
-            return Made::Refused("not enough disk after customization and reserve".into());
+            return Made::Refused(origin, "not enough disk after customization and reserve".into());
         }
         if let Some((old, _)) = evict
             && let Err(why) = self.evict(&old, origin, mild)
         {
-            return Made::Refused(why);
+            return Made::Refused(origin, why);
         }
         // Only the filesystem knows whether the unlinked mapping freed disk.
         match free_bytes(&self.dir) {
             Ok(free) if free >= need.saturating_add(keep_free) => {}
-            Ok(_) => return Made::Refused("not enough disk actually freed after eviction".into()),
+            Ok(_) => return Made::Refused(origin, "not enough disk actually freed after eviction".into()),
             Err(e) => return Made::Failed(format!("{e:#}")),
         }
         let Some(c) = weights::customize_until(self.g, &topology, &self.pool.down, &profile, stop) else {
@@ -1226,6 +1404,9 @@ impl Cache {
         if stop() {
             return Made::Nothing;
         }
+        // Re-read running promotion flags before persisting metadata so an
+        // in-flight promotion to `Internal` survives restarts on disk too.
+        let (origin, mild) = self.runner.running_effective(&self.region, key, origin, mild);
         let path = self.dir.join(file_name(key));
         let meta = json!({
             "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2]},
@@ -1277,6 +1458,7 @@ impl Cache {
         Made::Done {
             seconds: started.elapsed().as_secs_f64(),
             bytes,
+            origin,
         }
     }
 
@@ -1338,17 +1520,21 @@ impl Cache {
     /// Records and logs how a customization ended.
     fn finished(&self, key: &str, origin: Origin, made: Made) {
         match made {
-            Made::Done { seconds, bytes } => {
+            Made::Done {
+                seconds,
+                bytes,
+                origin: done_origin,
+            } => {
                 let mut s = self.status.lock().unwrap_or_else(PoisonError::into_inner);
                 s.made += 1;
-                if origin == Origin::Public {
+                if done_origin == Origin::Public {
                     s.public_made += 1;
                 }
                 drop(s);
                 eprintln!(
                     "customizer {}: made {key} ({}) in {seconds:.1} s ({:.1} MB); {} of {} files",
                     self.region,
-                    origin.as_str(),
+                    done_origin.as_str(),
                     bytes as f64 / 1e6,
                     self.len(),
                     self.files
@@ -1356,13 +1542,13 @@ impl Cache {
             }
             Made::Nothing => {}
             Made::Deferred(why) => self.deferred(&why),
-            Made::Refused(why) => {
-                self.refuse(key, origin, RETRY_AFTER, false);
-                eprintln!("customizer {}: refused {key} ({}): {why}", self.region, origin.as_str());
+            Made::Refused(refused_origin, why) => {
+                self.refuse(key, refused_origin, RETRY_AFTER, false);
+                eprintln!("customizer {}: refused {key}: ({}) {why}", self.region, refused_origin.as_str());
             }
             Made::Failed(why) => {
                 self.refuse(key, origin, RETRY_FAILED, true);
-                eprintln!("customizer {}: failed {key} ({}): {why}", self.region, origin.as_str());
+                eprintln!("customizer {}: failed {key}: ({}) {why}", self.region, origin.as_str());
             }
         }
     }
@@ -1465,7 +1651,7 @@ mod review_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let g = town();
         let pool = write_pool(g, &dir.join("map"), &["safer", "direct"]);
-        let runner = Runner::start_with(1, 0, usize::MAX, None, 0, 0, 0).unwrap();
+        let runner = Runner::start_with(1, 0, usize::MAX, None, 0, 0, None).unwrap();
         *runner.probe.lock().unwrap() = Arc::new(|_| Ok(()));
         let (cache, _) = Cache::open("review", &dir.join("cache"), 1, g, pool, runner, Default::default()).unwrap();
         cache.set_in_use(Duration::ZERO);

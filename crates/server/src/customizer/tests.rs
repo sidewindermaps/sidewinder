@@ -37,10 +37,10 @@ fn served(dir: &Path, files: usize, keep_free: u64) -> Arc<App> {
 /// `standard-secret` (not). Files used lately may be evicted (tests set
 /// `IN_USE` themselves).
 fn served_with(dir: &Path, files: usize, keep_free: u64, per_hour: usize, keyed: bool) -> Arc<App> {
-    served_public(dir, files, keep_free, per_hour, keyed, 0, 0)
+    served_public(dir, files, keep_free, per_hour, keyed, 0, None)
 }
 
-fn served_public(dir: &Path, files: usize, keep_free: u64, per_hour: usize, keyed: bool, public_hits: usize, public_per_hour: usize) -> Arc<App> {
+fn served_public(dir: &Path, files: usize, keep_free: u64, per_hour: usize, keyed: bool, public_hits: usize, public_per_hour: Option<usize>) -> Arc<App> {
     served_graph_public(town(), dir, files, keep_free, per_hour, keyed, (public_hits, public_per_hour))
 }
 
@@ -51,7 +51,7 @@ fn served_graph_public(
     keep_free: u64,
     per_hour: usize,
     keyed: bool,
-    (public_hits, public_per_hour): (usize, usize),
+    (public_hits, public_per_hour): (usize, Option<usize>),
 ) -> Arc<App> {
     let pool = write_pool(g, &dir.join("map"), POOL);
     let map = Map::new(g).with_hierarchy(Some(pool));
@@ -888,35 +888,47 @@ fn read_meta_origin(path: &Path) -> Option<String> {
 
 #[test]
 fn public_per_hour_budget_math_preserves_internal_capacity() {
-    use customizer::public_per_hour;
-    // Disabled when public_hits == 0 or per_hour == 0.
-    assert_eq!(public_per_hour(6, 0, 0), 0);
-    assert_eq!(public_per_hour(6, 0, 4), 0);
-    assert_eq!(public_per_hour(0, 3, 0), 0);
-    assert_eq!(public_per_hour(0, 3, 2), 0);
-    // Auto mode (configured == 0): (per_hour / 3).max(1), clamped below per_hour when per_hour >= 2.
-    assert_eq!(public_per_hour(1, 3, 0), 1);
-    assert_eq!(public_per_hour(2, 3, 0), 1);
-    assert_eq!(public_per_hour(3, 3, 0), 1);
-    assert_eq!(public_per_hour(6, 3, 0), 2);
-    assert_eq!(public_per_hour(9, 3, 0), 3);
+    use customizer::{public_mild_per_hour, public_per_hour};
+    // Disabled when public_hits == 0, per_hour <= 1, or configured == Some(0).
+    assert_eq!(public_per_hour(6, 0, None), 0);
+    assert_eq!(public_per_hour(6, 0, Some(4)), 0);
+    assert_eq!(public_per_hour(6, 3, Some(0)), 0);
+    assert_eq!(public_per_hour(0, 3, None), 0);
+    assert_eq!(public_per_hour(0, 3, Some(2)), 0);
+    assert_eq!(public_per_hour(1, 3, None), 0);
+    assert_eq!(public_per_hour(1, 3, Some(5)), 0);
+    // Auto mode (configured == None): (per_hour / 3).max(1) for per_hour >= 2, clamped <= per_hour - 1.
+    assert_eq!(public_per_hour(2, 3, None), 1);
+    assert_eq!(public_per_hour(3, 3, None), 1);
+    assert_eq!(public_per_hour(6, 3, None), 2);
+    assert_eq!(public_per_hour(9, 3, None), 3);
     // Explicit override still clamped <= per_hour - 1 whenever per_hour >= 2.
-    assert_eq!(public_per_hour(1, 3, 5), 1);
-    assert_eq!(public_per_hour(2, 3, 2), 1);
-    assert_eq!(public_per_hour(6, 3, 4), 4);
-    assert_eq!(public_per_hour(6, 3, 6), 5);
-    assert_eq!(public_per_hour(6, 3, 99), 5);
-    assert_eq!(public_per_hour(usize::MAX, 3, usize::MAX), usize::MAX - 1);
+    assert_eq!(public_per_hour(2, 3, Some(2)), 1);
+    assert_eq!(public_per_hour(6, 3, Some(4)), 4);
+    assert_eq!(public_per_hour(6, 3, Some(6)), 5);
+    assert_eq!(public_per_hour(6, 3, Some(99)), 5);
+    assert_eq!(public_per_hour(usize::MAX, 3, Some(usize::MAX)), usize::MAX - 1);
+
+    // Public mild cap always preserves at least 1 dedicated internal mild slot
+    // whenever mild_per_hour(per_hour) >= 1.
+    assert_eq!(public_mild_per_hour(0, 0), 0);
+    assert_eq!(public_mild_per_hour(2, 1), 0);
+    assert_eq!(public_mild_per_hour(3, 1), 0);
+    assert_eq!(public_mild_per_hour(4, 1), 1);
+    assert_eq!(public_mild_per_hour(6, 2), 1);
+    assert_eq!(public_mild_per_hour(6, 5), 2);
+    assert_eq!(public_mild_per_hour(6, 0), 0);
+    assert_eq!(public_mild_per_hour(12, 4), 2);
 }
 
-/// Backward compatibility: with `public_hits == 0` (the default), public keys
-/// never trigger customization via long legs or `/v1/profiles/prepare`, even if
-/// `public_per_hour` is set non-zero.
+/// Backward compatibility: with `public_hits == 0` (the default) OR explicit
+/// `public_per_hour == Some(0)`, public keys never trigger customization via
+/// long legs or `/v1/profiles/prepare`.
 #[tokio::test]
 async fn public_disabled_by_default_never_enqueues() {
     let dir = scratch("pub-disabled");
     let g = wide_town();
-    let app = served_graph_public(g, &dir, 4, 0, 6, true, (0, 3));
+    let app = served_graph_public(g, &dir, 4, 0, 6, true, (0, Some(3)));
     assert!(!runner(&app).public_enabled());
     assert_eq!(runner(&app).public_per_hour(), 0);
     let region = app.maps[0].region().to_string();
@@ -934,9 +946,16 @@ async fn public_disabled_by_default_never_enqueues() {
     assert_eq!((status, out["estimate"].clone()), (202, json!("none")));
     assert_eq!(runner(&app).preparing_count(&region), 0);
     assert!(cache(&app).is_empty());
-    assert!(!app.maps[0].prepare_public(&wide()));
     assert!(!app.maps[0].record_public_hit(&wide()));
     std::fs::remove_dir_all(&dir).unwrap();
+
+    // Explicit `public_per_hour = Some(0)` also disables public customization even when `public_hits > 0`.
+    let dir_zero = scratch("pub-zero-budget");
+    let app_zero = served_graph_public(g, &dir_zero, 4, 0, 6, true, (1, Some(0)));
+    assert!(!runner(&app_zero).public_enabled());
+    assert_eq!(runner(&app_zero).public_per_hour(), 0);
+    assert!(!app_zero.maps[0].record_public_hit(&wide()));
+    std::fs::remove_dir_all(&dir_zero).unwrap();
 }
 
 /// With `public_hits = 3`, hits 1 and 2 do not enqueue, hit 3 enqueues and
@@ -947,7 +966,7 @@ async fn public_disabled_by_default_never_enqueues() {
 async fn public_hit_threshold_promotes_on_third_hit_and_deduplicates_per_request() {
     let dir = scratch("pub-hits");
     let g = wide_town();
-    let app = served_graph_public(g, &dir, 4, 0, 6, true, (3, 0));
+    let app = served_graph_public(g, &dir, 4, 0, 6, true, (3, None));
     let region = app.maps[0].region().to_string();
     let wide_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}});
     let (a, b) = (at(g, 0, 0.2).point, at(g, g.n_edges() as u32 - 1, 0.8).point);
@@ -1034,8 +1053,10 @@ async fn public_hit_threshold_promotes_on_third_hit_and_deduplicates_per_request
 }
 
 /// A public key whose `Keys::refuse` refuses `Capability::CUSTOMIZE` never
-/// triggers customization on routes or `/v1/profiles/prepare`, while an allowed
-/// public key can both auto-promote and call `/v1/profiles/prepare`.
+/// triggers customization on routes, and `POST /v1/profiles/prepare` remains
+/// strictly internal-only for queueing (even for public keys allowed
+/// `Capability::CUSTOMIZE`). An allowed public key earns customization strictly
+/// through per-region `/v1/route` hits reaching `public_hits`.
 #[tokio::test]
 async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_ones() {
     let dir = scratch("pub-cap");
@@ -1053,7 +1074,7 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
         memory_margin: 0,
         after_settled: customizer::AFTER_SETTLED,
         public_hits: 3,
-        public_per_hour: 0,
+        public_per_hour: None,
     };
     let mut store = clients::Store::defaults();
     for (id, plan, key) in [
@@ -1102,10 +1123,24 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
     assert_eq!(runner(&app).preparing_count(&region), 0);
     assert!(cache(&app).is_empty());
 
-    // Allowed public key: `/v1/profiles/prepare` queues immediately as Origin::Public.
+    // Even an allowed public key CANNOT queue via `/v1/profiles/prepare` (internal-only!).
+    for _ in 0..4 {
+        let (status, out) = call_as(&app, paths::PREPARE, wide_body.clone(), Some("allowed-secret")).await;
+        assert_eq!((status, out["estimate"].clone()), (202, json!("none")));
+    }
+    assert_eq!(runner(&app).preparing_count(&region), 0);
+    assert_eq!(runner(&app).public_tracked_count(), 0);
+    assert!(cache(&app).is_empty());
+
+    // Allowed public key earns customization strictly via 3 qualifying `/v1/route` hits.
+    for _ in 0..2 {
+        let (status, out) = call_as(&app, paths::ROUTE, route.clone(), Some("allowed-secret")).await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(runner(&app).preparing_count(&region), 0);
+    }
     let (go, entered) = hold(&app);
-    let (status, out) = call_as(&app, paths::PREPARE, wide_body.clone(), Some("allowed-secret")).await;
-    assert_eq!((status, out["estimate"].clone()), (202, json!("preparing")));
+    let (status, out) = call_as(&app, paths::ROUTE, route.clone(), Some("allowed-secret")).await;
+    assert_eq!(status, 200, "{out}");
     entered.recv_timeout(Duration::from_secs(30)).unwrap();
     release(&app);
     drop(go);
@@ -1113,19 +1148,29 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
     let k = key(&app, &wide());
     assert!(cache(&app).has(&k));
     assert_eq!(cache(&app).origin_of(&k), Some(Origin::Public));
+    // Once built, prepare reports `own` to any key.
     let (status, out) = call_as(&app, paths::PREPARE, wide_body, Some("allowed-secret")).await;
     assert_eq!((status, out["estimate"].clone()), (202, json!("own")));
+
+    // Internal key still queues immediately via `/v1/profiles/prepare`.
+    let other_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 4}});
+    let (status, out) = call_as(&app, paths::PREPARE, other_body, Some("internal-secret")).await;
+    assert_eq!(status, 202);
+    assert!(matches!(out["estimate"].as_str(), Some("preparing" | "own")), "{out}");
+    settle(&app);
+    let other_k = key(&app, &custom(json!({"parks": 5, "vibrant": 4})));
+    assert_eq!(cache(&app).origin_of(&other_k), Some(Origin::Internal));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Flooding 500 unique custom profiles stays strictly bounded (`<= MAX_PUBLIC_TRACKED`)
-/// and enqueues 0 jobs; flooding refused public prepares also keeps the public
+/// and enqueues 0 jobs; flooding refused public requests also keeps the public
 /// refusal table bounded and never blocks internal callers on the same key.
 #[test]
 fn public_spam_flood_stays_bounded_and_enqueues_zero_jobs() {
     let dir = scratch("pub-flood");
-    let app = served_public(&dir, 4, 0, 6, false, 3, 1);
+    let app = served_public(&dir, 4, 0, 6, false, 3, Some(1));
     let region = app.maps[0].region().to_string();
     let c = cache(&app);
 
@@ -1172,7 +1217,7 @@ fn public_spam_flood_stays_bounded_and_enqueues_zero_jobs() {
 fn public_hourly_quota_is_isolated_from_internal_budget() {
     let dir = scratch("pub-quota");
     // per_hour = 6, auto public_per_hour = 6 / 3 = 2 -> internal retains 4 guaranteed slots.
-    let app = served_public(&dir, 8, 0, 6, false, 1, 0);
+    let app = served_public(&dir, 8, 0, 6, false, 1, None);
     assert_eq!(runner(&app).public_per_hour(), 2);
     let c = cache(&app);
     let prof = |i: usize| {
@@ -1214,7 +1259,7 @@ fn public_hourly_quota_is_isolated_from_internal_budget() {
 #[test]
 fn queue_reserves_half_for_internal_and_orders_by_priority() {
     let dir = scratch("pub-queue");
-    let app = served_public(&dir, customizer::MAX_FILES, 0, usize::MAX, false, 1, 0);
+    let app = served_public(&dir, customizer::MAX_FILES, 0, usize::MAX, false, 1, None);
     let c = cache(&app);
     let (go, entered) = hold(&app);
 
@@ -1311,7 +1356,7 @@ fn queue_reserves_half_for_internal_and_orders_by_priority() {
 #[test]
 fn cache_eviction_protects_internal_from_public_and_evicts_public_first() {
     let dir = scratch("pub-evict");
-    let app = served_public(&dir, 2, 0, usize::MAX, false, 1, 0);
+    let app = served_public(&dir, 2, 0, usize::MAX, false, 1, None);
     let c = cache(&app);
     let [i1, i2, p1, p2, p3, i3] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].map(|l| {
         let mut p = wide();
@@ -1363,7 +1408,7 @@ fn cache_eviction_protects_internal_from_public_and_evicts_public_first() {
 #[test]
 fn public_origin_persists_across_cache_reopen() {
     let dir = scratch("pub-restart");
-    let app = served_public(&dir, 2, 0, usize::MAX, false, 1, 0);
+    let app = served_public(&dir, 2, 0, usize::MAX, false, 1, None);
     let region = app.maps[0].region().to_string();
     let pool = app.maps[0].hierarchy().unwrap().clone();
     let g = town();
@@ -1385,7 +1430,7 @@ fn public_origin_persists_across_cache_reopen() {
     runner(&app).shutdown(Duration::from_secs(5));
 
     // Reopen cache with files = 2 and public enabled: both origins must survive reload!
-    let runner2 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, 0).unwrap();
+    let runner2 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
     let (reopened, _) = customizer::Cache::open(&region, &dir.join("potentials"), 2, g, pool.clone(), runner2.clone(), Default::default()).unwrap();
     reopened.set_in_use(Duration::ZERO);
     assert_eq!(reopened.len(), 2);
@@ -1405,7 +1450,7 @@ fn public_origin_persists_across_cache_reopen() {
     runner2.shutdown(Duration::from_secs(5));
 
     // Reopen with files = 1: trimming drops the public file and keeps the internal file.
-    let runner3 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, 0).unwrap();
+    let runner3 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
     let (trimmed, removed) = customizer::Cache::open(&region, &dir.join("potentials"), 1, g, pool.clone(), runner3.clone(), Default::default()).unwrap();
     assert_eq!(trimmed.len(), 1);
     assert!(trimmed.has(&k_int) && !trimmed.has(&k_new));
@@ -1414,7 +1459,7 @@ fn public_origin_persists_across_cache_reopen() {
 
     // Legacy file without `"origin"` in meta loads as Origin::Internal.
     let legacy_dir = dir.join("legacy");
-    let runner4 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, 0).unwrap();
+    let runner4 = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
     let (legacy, _) = customizer::Cache::open(&region, &legacy_dir, 2, g, pool.clone(), runner4.clone(), Default::default()).unwrap();
     let prof = sidewinder_core::hierarchy::weights::Profile::of(g, "custom", &int_p);
     let cust = sidewinder_core::hierarchy::weights::customize(g, pool.topology(), &pool.down, &prof);
@@ -1425,5 +1470,287 @@ fn public_origin_persists_across_cache_reopen() {
     assert_eq!(legacy_reloaded.origin_of(&prof.key_hash()), Some(Origin::Internal));
     runner4.shutdown(Duration::from_secs(5));
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Public mild jobs have their own hourly cap strictly below `mild_per_hour`,
+/// so public mild jobs can never starve internal mild jobs even at small
+/// `per_hour` values (`per_hour == 2` and `per_hour == 6`).
+#[test]
+fn public_mild_quota_never_starves_internal_mild_jobs() {
+    // Case 1: per_hour = 2 -> mild_per_hour = 1, public_per_hour = 1, public_mild_per_hour = 0.
+    // Public mild is refused while public wide and internal mild both succeed.
+    let dir2 = scratch("pub-mild-2");
+    let app2 = served_public(&dir2, 4, 0, 2, false, 1, None);
+    assert_eq!(runner(&app2).public_per_hour(), 1);
+    assert_eq!(runner(&app2).public_mild_per_hour(), 0);
+    let c2 = cache(&app2);
+    let m1 = custom(json!({"busy": 0.2}));
+    let m2 = custom(json!({"busy": 0.25}));
+    let w1 = wide();
+    assert!(
+        !c2.request_with_origin(&key(&app2, &m1), &m1, true, Origin::Public),
+        "public mild must yield when mild_per_hour == 1"
+    );
+    assert!(
+        c2.request_with_origin(&key(&app2, &w1), &w1, false, Origin::Public),
+        "public wide still allowed"
+    );
+    assert!(c2.request_as(&key(&app2, &m2), &m2, true), "internal mild retains its dedicated slot");
+    settle(&app2);
+    assert!(c2.has(&key(&app2, &w1)) && c2.has(&key(&app2, &m2)) && !c2.has(&key(&app2, &m1)));
+    std::fs::remove_dir_all(&dir2).unwrap();
+
+    // Case 2: per_hour = 6 -> mild_per_hour = 3, public_per_hour = 2, public_mild_per_hour = 1.
+    // Public takes at most 1 mild (and 1 wide); internal still takes 2 mild slots.
+    let dir6 = scratch("pub-mild-6");
+    let app6 = served_public(&dir6, 8, 0, 6, false, 1, None);
+    assert_eq!(runner(&app6).public_per_hour(), 2);
+    assert_eq!(runner(&app6).public_mild_per_hour(), 1);
+    let c6 = cache(&app6);
+    let [pm1, pm2, im1, im2] = [0.2, 0.25, 0.3, 0.35].map(|b| custom(json!({"busy": b})));
+    assert!(c6.request_with_origin(&key(&app6, &pm1), &pm1, true, Origin::Public));
+    assert!(
+        !c6.request_with_origin(&key(&app6, &pm2), &pm2, true, Origin::Public),
+        "second public mild must be refused at public_mild_per_hour == 1"
+    );
+    assert!(
+        c6.request_with_origin(&key(&app6, &w1), &w1, false, Origin::Public),
+        "public wide takes 2nd public slot"
+    );
+    assert!(c6.request_as(&key(&app6, &im1), &im1, true), "internal mild 1");
+    assert!(c6.request_as(&key(&app6, &im2), &im2, true), "internal mild 2");
+    settle(&app6);
+    assert!(c6.has(&key(&app6, &pm1)) && !c6.has(&key(&app6, &pm2)));
+    assert!(c6.has(&key(&app6, &im1)) && c6.has(&key(&app6, &im2)));
+    std::fs::remove_dir_all(&dir6).unwrap();
+}
+
+/// A public job queued while a cache slot is free, whose slot is then taken by
+/// internal files before `make()` executes, refuses cleanly without evicting
+/// any internal file and without poisoning internal `s.tried`.
+#[test]
+fn queued_public_job_refuses_cleanly_when_cache_fills_with_internal_before_make() {
+    let dir = scratch("pub-race-fill");
+    let app = served_public(&dir, 2, 0, usize::MAX, false, 1, None);
+    let c = cache(&app);
+    let [i1, i2, p1] = [1.0, 2.0, 3.0].map(|l| {
+        let mut p = wide();
+        p.park_factor += l * 0.05;
+        p
+    });
+    let (ki1, ki2, kp1) = (key(&app, &i1), key(&app, &i2), key(&app, &p1));
+
+    // Slot 1 filled by i1; slot 2 still free.
+    assert!(c.request(&ki1, &i1));
+    settle(&app);
+    assert_eq!(c.len(), 1);
+
+    // Hold i2 while running; slot 2 is still free so p1 (Public) enqueues!
+    let (go, entered) = hold(&app);
+    assert!(c.request(&ki2, &i2));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(c.request_with_origin(&kp1, &p1, false, Origin::Public), "slot 2 still free at enqueue time");
+
+    // Release i2: i2 fills slot 2 -> cache is now [i1 (Internal), i2 (Internal)].
+    // Next, p1 runs `make()` and must refuse cleanly without touching i1 or i2!
+    release(&app);
+    drop(go);
+    settle(&app);
+    assert!(c.has(&ki1) && c.has(&ki2) && !c.has(&kp1));
+    assert_eq!(c.health()["publicRefused"], 1);
+    assert!(!c.status.lock().unwrap().tried.contains_key(&kp1), "internal cooldown must not be poisoned");
+    assert!(c.status.lock().unwrap().public_tried.contains_key(&kp1));
+
+    // Internal caller immediately asking for kp1 succeeds (not poisoned by public refusal).
+    assert!(c.request(&kp1, &p1));
+    settle(&app);
+    assert!(c.has(&kp1));
+    assert_eq!(c.origin_of(&kp1), Some(Origin::Internal));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// In-flight promotion of a running public job to internal:
+/// 1. `Made::Done`: writes `"origin": "internal"` to disk so it survives `Cache::open`.
+/// 2. `Made::Deferred`: retains `Origin::Internal` atomically across re-queue.
+/// 3. `Made::Refused`: never poisons internal `s.tried` and re-runs as `Origin::Internal`.
+#[test]
+fn running_public_job_promoted_to_internal_persists_defers_and_never_poisons_internal_cooldown() {
+    let dir = scratch("pub-inflight-promo");
+    let app = served_public(&dir, 2, 0, usize::MAX, false, 1, None);
+    let region = app.maps[0].region().to_string();
+    let pool = app.maps[0].hierarchy().unwrap().clone();
+    let g = town();
+    let c = cache(&app);
+
+    // 1. Made::Done: hold running Public job at_level, promote to Internal, verify disk persistence!
+    let p_done = wide();
+    let k_done = key(&app, &p_done);
+    let (go, entered) = hold(&app);
+    assert!(c.request_with_origin(&k_done, &p_done, false, Origin::Public));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(c.request(&k_done, &p_done), "internal promotes running public job");
+    release(&app);
+    drop(go);
+    settle(&app);
+    assert_eq!(c.origin_of(&k_done), Some(Origin::Internal));
+    assert_eq!(
+        read_meta_origin(&c.dir().join(format!("{k_done}.w"))).as_deref(),
+        Some("internal"),
+        "in-flight promotion must persist as internal on disk"
+    );
+    // Verify it reloads as Origin::Internal after restart.
+    let check_runner = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
+    let (reopened, _) = customizer::Cache::open(&region, &dir.join("potentials"), 2, g, pool.clone(), check_runner.clone(), Default::default()).unwrap();
+    assert_eq!(reopened.origin_of(&k_done), Some(Origin::Internal));
+    check_runner.shutdown(Duration::from_secs(5));
+
+    // 2. Made::Deferred: pause inside probe while Public mild job is running,
+    //    promote to Internal wide, let probe return Err (Deferred), and verify
+    //    the re-queued job retains Origin::Internal and mild == false atomically!
+    let p_def = custom(json!({"busy": 0.2}));
+    let k_def = key(&app, &p_def);
+    let (probe_in_tx, probe_in_rx) = mpsc::channel::<()>();
+    let (probe_go_tx, probe_go_rx) = mpsc::channel::<()>();
+    let probe_go_rx = Mutex::new(probe_go_rx);
+    *runner(&app).probe.lock().unwrap() = Arc::new(move |_| {
+        let _ = probe_in_tx.send(());
+        let _ = probe_go_rx.lock().unwrap().recv();
+        Err("test deferral".into())
+    });
+    assert!(c.request_with_origin(&k_def, &p_def, true, Origin::Public));
+    probe_in_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Promote while running inside probe!
+    assert!(c.request(&k_def, &p_def));
+    probe_go_tx.send(()).unwrap();
+    let t = Instant::now();
+    loop {
+        let q = runner(&app).queue.lock().unwrap();
+        if q.running.is_none() && q.jobs.iter().any(|j| j.key == k_def) {
+            let job = q.jobs.iter().find(|j| j.key == k_def).unwrap();
+            assert_eq!(job.origin, Origin::Internal, "deferred job must retain Internal promotion");
+            assert!(!job.mild, "deferred job must retain wide promotion");
+            break;
+        }
+        drop(q);
+        assert!(t.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Restore probe and wake deferred job: completes and persists as Internal.
+    *runner(&app).probe.lock().unwrap() = Arc::new(|_| Ok(()));
+    {
+        let mut q = runner(&app).queue.lock().unwrap();
+        for j in &mut q.jobs {
+            j.ready = Instant::now();
+        }
+        runner(&app).wake.notify_all();
+    }
+    settle(&app);
+    assert!(c.has(&k_def));
+    assert_eq!(c.origin_of(&k_def), Some(Origin::Internal));
+    assert_eq!(read_meta_origin(&c.dir().join(format!("{k_def}.w"))).as_deref(), Some("internal"));
+
+    // 3. Made::Refused on a running Public job never poisons internal `s.tried`,
+    //    and promoting a running Public job while cache fills with internal files
+    //    lets it succeed as `Origin::Internal` instead of failing under public eviction rules.
+    let mut p_ref = wide();
+    p_ref.park_factor += 0.25;
+    let k_ref = key(&app, &p_ref);
+    assert!(c.evict(&k_def, Origin::Internal, false).is_ok());
+    let (p2_in_tx, p2_in_rx) = mpsc::channel::<()>();
+    let (p2_go_tx, p2_go_rx) = mpsc::channel::<()>();
+    let p2_go_rx = Mutex::new(p2_go_rx);
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    *runner(&app).probe.lock().unwrap() = Arc::new(move |_| {
+        if !fired.swap(true, Ordering::SeqCst) {
+            let _ = p2_in_tx.send(());
+            let _ = p2_go_rx.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    assert!(c.request_with_origin(&k_ref, &p_ref, false, Origin::Public));
+    p2_in_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Promote `k_ref` while running inside `probe`, then release: `make()` picks up
+    // `Origin::Internal` via `running_effective` and persists `"origin": "internal"`.
+    assert!(c.request(&k_ref, &p_ref), "internal promotes running public job");
+    p2_go_tx.send(()).unwrap();
+    settle(&app);
+    assert!(c.has(&k_ref));
+    assert_eq!(c.origin_of(&k_ref), Some(Origin::Internal));
+    assert_eq!(read_meta_origin(&c.dir().join(format!("{k_ref}.w"))).as_deref(), Some("internal"));
+    assert!(!c.status.lock().unwrap().tried.contains_key(&k_ref));
+
+    // Also verify an expired Public job (`Made::Refused(Origin::Public, ...)`) never
+    // poisons internal `s.tried`, so an internal caller immediately succeeds on the same key.
+    let mut p_exp = wide();
+    p_exp.park_factor += 0.55;
+    let k_exp = key(&app, &p_exp);
+    *runner(&app).probe.lock().unwrap() = Arc::new(|_| Ok(()));
+    let (go3, entered3) = hold(&app);
+    let mut blocker = wide();
+    blocker.park_factor += 0.45;
+    assert!(c.request(&key(&app, &blocker), &blocker));
+    entered3.recv_timeout(Duration::from_secs(10)).unwrap();
+    {
+        let mut q = runner(&app).queue.lock().unwrap();
+        q.jobs.push_back(customizer::Job {
+            cache: c.clone(),
+            mild: false,
+            origin: Origin::Public,
+            key: k_exp.clone(),
+            params: p_exp.clone(),
+            queued: Instant::now() - Duration::from_secs(7200),
+            ready: Instant::now(),
+        });
+    }
+    release(&app);
+    drop(go3);
+    settle(&app);
+    assert!(!c.has(&k_exp));
+    assert!(
+        !c.status.lock().unwrap().tried.contains_key(&k_exp),
+        "expired public job must never poison internal s.tried"
+    );
+    assert!(c.status.lock().unwrap().public_tried.contains_key(&k_exp));
+    assert!(c.request(&k_exp, &p_exp), "internal caller succeeds immediately after public refusal");
+    settle(&app);
+    assert!(c.has(&k_exp));
+    assert_eq!(c.origin_of(&k_exp), Some(Origin::Internal));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Corrupt or non-string `"origin"` metadata values in `.w` files default safely
+/// to `Origin::Internal` on `Cache::open`.
+#[test]
+fn corrupt_or_non_string_origin_metadata_defaults_to_internal() {
+    let dir = scratch("pub-corrupt-meta");
+    let g = town();
+    let pool = write_pool(g, &dir.join("map"), POOL);
+    let runner = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
+    let (init_cache, _) = customizer::Cache::open("corrupt", &dir.join("potentials"), 8, g, pool.clone(), runner.clone(), Default::default()).unwrap();
+    let cache_dir = init_cache.dir().to_path_buf();
+    drop(init_cache);
+
+    let bad_origins = [json!(123), json!(true), json!({"nested": "public"}), json!(null), json!("unknown")];
+    let mut keys = Vec::new();
+    for (i, bad) in bad_origins.iter().enumerate() {
+        let mut p = wide();
+        p.park_factor += (i as f32 + 1.0) * 0.05;
+        let prof = sidewinder_core::hierarchy::weights::Profile::of(g, "custom", &p);
+        let cust = sidewinder_core::hierarchy::weights::customize(g, pool.topology(), &pool.down, &prof);
+        let k = prof.key_hash();
+        let path = cache_dir.join(format!("{k}.w"));
+        sidewinder_core::hierarchy::weights::write(&path, g, &pool.id, &prof, &cust, &json!({"by": "server", "origin": bad})).unwrap();
+        keys.push(k);
+    }
+
+    let (reopened, _) = customizer::Cache::open("corrupt", &dir.join("potentials"), 8, g, pool, runner.clone(), Default::default()).unwrap();
+    assert_eq!(reopened.len(), keys.len());
+    assert_eq!(reopened.public_len(), 0);
+    for k in &keys {
+        assert_eq!(reopened.origin_of(k), Some(Origin::Internal), "bad origin for {k} must default to Internal");
+    }
+    runner.shutdown(Duration::from_secs(5));
     std::fs::remove_dir_all(&dir).unwrap();
 }

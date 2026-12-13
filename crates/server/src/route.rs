@@ -405,7 +405,7 @@ pub(crate) async fn route_handler(
             let allowed = grant
                 .identity
                 .as_ref()
-                .is_none_or(|who| app.keys.refuse(who, &[Capability::CUSTOMIZE]).is_none());
+                .is_some_and(|who| app.keys.refuse(who, &[Capability::CUSTOMIZE]).is_none());
             if enabled && allowed { CustomizeAccess::Public } else { CustomizeAccess::Off }
         }
     };

@@ -77,7 +77,7 @@ pub fn customizer_settings(
         per_hour: serve::customizer::PER_HOUR,
         after_settled: serve::customizer::AFTER_SETTLED,
         public_hits: 0,
-        public_per_hour: 0,
+        public_per_hour: None,
     })
 }
 
