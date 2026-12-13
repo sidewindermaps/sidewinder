@@ -372,7 +372,8 @@ fn the_file_reads_back() {
     assert_eq!(l.meta["format"], hierarchy::FORMAT);
     assert_eq!(l.id(), h.id());
     assert_eq!(r.id(), h.id());
-    let d = &l.down;
+    assert!(l.has_down());
+    let d = l.down.as_ref().expect("full hierarchy carries downward lists");
     for y in 0..h.n_states() {
         for i in d.first[y] as usize..d.first[y + 1] as usize {
             let (x, a) = (d.head[i], d.arc[i] as usize);

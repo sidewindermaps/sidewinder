@@ -118,7 +118,8 @@ pub fn run(a: Args) -> Result<()> {
         Some(path) => {
             let l = hierarchy::load(path, &g).with_context(|| format!("reading {}", path.display()))?;
             let id = l.id().to_string();
-            (Arc::new(l.hierarchy), l.down, id, path.display().to_string())
+            let down = l.down.unwrap_or_else(|| l.hierarchy.down());
+            (Arc::new(l.hierarchy), down, id, path.display().to_string())
         }
         None => {
             let order = pool.install(|| hierarchy::junction_order(&j, &OrderParams::default()));

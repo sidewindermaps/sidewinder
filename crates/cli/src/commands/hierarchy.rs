@@ -16,6 +16,11 @@ pub struct Args {
     /// Measure only: write nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Omit downward topology (`down_first`/`down_head`/`down_arc`) from the
+    /// written `.hier` file to save ~47% disk/memory on serving regions without
+    /// on-demand customization or turn-table CCH sidecars.
+    #[arg(long)]
+    no_down: bool,
     /// Built-in profiles to customize (their models), comma-separated: e.g.
     /// `safer,direct,explore,walk-direct,car`. The old names (`calm`,
     /// `alleycat`, `walk-local`, `car-no-motorways`) still work. `safer-at-1600`
@@ -83,6 +88,7 @@ pub fn run(args: Args) -> Result<()> {
         graph,
         out,
         dry_run,
+        no_down,
         customize,
         turn_tables,
         no_perfect_prune,
@@ -105,6 +111,7 @@ pub fn run(args: Args) -> Result<()> {
         graph,
         out,
         dry_run,
+        no_down,
         customize,
         turn_tables,
         perfect_prune_tt: !no_perfect_prune,

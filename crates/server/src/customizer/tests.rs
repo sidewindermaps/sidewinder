@@ -798,3 +798,67 @@ fn a_float_json_rounds_still_matches_its_file() {
     assert!(cache(&app).has(&key(&app, &p)), "made and kept, not refused on read-back");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// On-demand customization requires downward topology in `.hier`: `Cache::open`
+/// refuses a stripped (`--no-down`) hierarchy with a clear error, and
+/// `App::with_customizer` leaves the customizer off while serving normally.
+#[test]
+fn customizer_refuses_serving_hier_without_downward_topology() {
+    use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, weights};
+
+    let dir = scratch("no-down");
+    let g = town();
+    let map_dir = dir.join("map");
+    std::fs::create_dir_all(&map_dir).unwrap();
+    let j = Junctions::of(g);
+    let order = hierarchy::junction_order(
+        &j,
+        &OrderParams {
+            leaf: 8,
+            ..OrderParams::default()
+        },
+    );
+    let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+    let hier = map_dir.join("town.swmap.hier");
+    h.write_serving(&hier, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
+    let (down, id) = (h.down(), h.id());
+    for name in ["safer", "direct"] {
+        let profile = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
+        let c = weights::customize(g, &h, &down, &profile);
+        weights::write(&weights::path_for(&hier, &profile), g, &id, &profile, &c, &json!({})).unwrap();
+    }
+    let pool = Arc::new(Pool::load(&hier, g).unwrap());
+    assert!(!pool.has_down());
+    assert_eq!(pool.profiles.len(), 2);
+
+    // Direct Cache::open fails with a clear message pointing at --no-down.
+    let runner = Runner::start(1, 0, usize::MAX).unwrap();
+    let err = match customizer::Cache::open("town", &dir.join("cache"), 2, g, pool.clone(), runner.clone(), Default::default()) {
+        Ok(_) => panic!("Cache::open must reject a serving .hier without downward topology"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(err.contains("downward topology") && err.contains("--no-down"), "unexpected error: {err}");
+    runner.shutdown(Duration::from_secs(2));
+
+    // App::with_customizer leaves customizer off on that region while routing stays intact.
+    let map = Map::new(g).with_hierarchy(Some(pool));
+    let region = map.region().to_string();
+    let settings = Settings {
+        dir: dir.join("potentials"),
+        files: [(region, 2)].into_iter().collect(),
+        keep_free: 0,
+        threads: 1,
+        per_hour: usize::MAX,
+        lock_file: None,
+        memory_margin: 0,
+        after_settled: customizer::AFTER_SETTLED,
+    };
+    let app = App::of(map).with_customizer(&settings).unwrap();
+    assert!(app.maps[0].cache.is_none());
+    assert!(app.customizer.is_none());
+    let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    let body: RouteBody = crate::street::read(json!({"waypoints": [a, b], "mode": "bike"})).unwrap();
+    assert!(app.route(&body).is_ok());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

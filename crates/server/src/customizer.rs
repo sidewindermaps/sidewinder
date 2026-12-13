@@ -492,6 +492,9 @@ impl Cache {
             "a region id of letters, digits and dashes, not {region:?}"
         );
         anyhow::ensure!(!pool.profiles.is_empty(), "a hierarchy without profiles");
+        if pool.down.is_none() {
+            anyhow::bail!("region {region}: customizer requires downward topology in .hier (rebuild without --no-down)");
+        }
         let build = format!("{}-{}-{}", g.meta()["built_at_unix"].as_i64().unwrap_or(0), pool.id, env!("CARGO_PKG_VERSION"));
         let region_dir = root.join(region);
         std::fs::create_dir_all(&region_dir).with_context(|| format!("making {}", region_dir.display()))?;
@@ -780,7 +783,13 @@ impl Cache {
             Ok(_) => return Made::Refused("not enough disk actually freed after eviction".into()),
             Err(e) => return Made::Failed(format!("{e:#}")),
         }
-        let Some(c) = weights::customize_until(self.g, &topology, &self.pool.down, &profile, stop) else {
+        let Some(down) = self.pool.down.as_deref() else {
+            return Made::Failed(format!(
+                "region {}: customizer requires downward topology in .hier (rebuild without --no-down)",
+                self.region
+            ));
+        };
+        let Some(c) = weights::customize_until(self.g, &topology, down, &profile, stop) else {
             return Made::Nothing;
         };
         if stop() {

@@ -31,6 +31,7 @@ pub struct Args {
     pub graph: PathBuf,
     pub out: Option<PathBuf>,
     pub dry_run: bool,
+    pub no_down: bool,
     pub customize: Vec<String>,
     pub turn_tables: Vec<String>,
     pub perfect_prune_tt: bool,
@@ -75,11 +76,20 @@ fn codes_hash(up: &[u16], down: &[u16]) -> String {
 
 pub fn run(a: Args) -> Result<()> {
     if a.expanded {
+        anyhow::ensure!(!a.no_down, "--no-down writes the junction hierarchy: drop --expanded");
         return expanded(a);
     }
     anyhow::ensure!(
         a.within.is_none() && !a.collapse,
         "--within and --collapse measure the turn-expanded hierarchy: add --expanded"
+    );
+    anyhow::ensure!(
+        !(a.no_down && !a.turn_tables.is_empty()),
+        "--no-down cannot be combined with --turn-tables (turn-table sidecars require downward topology in .hier)"
+    );
+    anyhow::ensure!(
+        !(a.no_down && a.from_hier.is_some()),
+        "--no-down cannot be combined with --from-hier (--from-hier reuses an existing .hier without rewriting it)"
     );
     let t0 = Instant::now();
     let p = OrderParams {
@@ -94,18 +104,34 @@ pub fn run(a: Args) -> Result<()> {
     let g = graph::load(&a.graph)?;
     let j = Junctions::of(&g);
     anyhow::ensure!(a.order_file.is_some() || !a.fresh_order, "--fresh-order goes with --order-file");
-    let (h, down, order, id, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
+    let (h, down, order, id, has_down, order_s, contract_s, down_s, write_s, file_bytes, made_report, saved, out) = if let Some(ref existing) = a.from_hier {
         let loaded = hierarchy::load(existing, &g)?;
+        let has_down = loaded.has_down();
+        anyhow::ensure!(
+            tt_profiles.is_empty() || has_down,
+            "{}: hierarchy has no downward topology; rebuild without --no-down before building --turn-tables",
+            existing.display()
+        );
         let id = loaded.id().to_string();
         let out = a.out.clone().unwrap_or_else(|| existing.clone());
+        let (down, down_s) = match loaded.down {
+            Some(d) => (Some(d), 0.0),
+            None if !profiles.is_empty() => {
+                let t = Instant::now();
+                let d = loaded.hierarchy.down();
+                (Some(d), t.elapsed().as_secs_f64())
+            }
+            None => (None, 0.0),
+        };
         (
             loaded.hierarchy,
-            loaded.down,
+            down,
             None,
             id,
+            has_down,
             0.0,
             0.0,
-            0.0,
+            down_s,
             0.0,
             None,
             json!({"loaded_from": existing.display().to_string()}),
@@ -139,30 +165,52 @@ pub fn run(a: Args) -> Result<()> {
                 made.order.len()
             );
         }
-        let t = Instant::now();
-        let down = made.hierarchy.down();
-        let down_s = t.elapsed().as_secs_f64();
+        let has_down = !a.no_down;
         let depth = made.hierarchy.depth();
         let id = made.hierarchy.id();
         let out = a.out.clone().unwrap_or_else(|| hierarchy::path_for(&a.graph));
-        let t = Instant::now();
-        let file_bytes = if a.dry_run {
-            None
+        let meta = json!({
+            "graph": hierarchy::stamp_of(&g),
+            "order": p.junction_meta(),
+            "tree_depth": {"max": depth.0, "mean": depth.1},
+            "seconds": {"order": order_s, "contract": contract_s},
+            "order_made": {"reused": made.reused, "reuses": made.reuses, "fresh": made.fresh},
+            "threads": threads,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        let (down, down_s, file_bytes, write_s) = if a.no_down {
+            let t = Instant::now();
+            let file_bytes = if a.dry_run {
+                None
+            } else {
+                let size = made.hierarchy.write_serving(&out, &meta)?;
+                eprintln!("hierarchy: wrote {} ({:.1} MB, serving/--no-down)", out.display(), size as f64 / 1e6);
+                Some(size)
+            };
+            let write_s = t.elapsed().as_secs_f64();
+            let (down, down_s) = if !profiles.is_empty() {
+                let t = Instant::now();
+                let d = made.hierarchy.down();
+                (Some(d), t.elapsed().as_secs_f64())
+            } else {
+                (None, 0.0)
+            };
+            (down, down_s, file_bytes, write_s)
         } else {
-            let meta = json!({
-                "graph": hierarchy::stamp_of(&g),
-                "order": p.junction_meta(),
-                "tree_depth": {"max": depth.0, "mean": depth.1},
-                "seconds": {"order": order_s, "contract": contract_s},
-                "order_made": {"reused": made.reused, "reuses": made.reuses, "fresh": made.fresh},
-                "threads": threads,
-                "version": env!("CARGO_PKG_VERSION"),
-            });
-            let size = made.hierarchy.write_with_down(&down, &out, &meta)?;
-            eprintln!("hierarchy: wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
-            Some(size)
+            let t = Instant::now();
+            let d = made.hierarchy.down();
+            let down_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let file_bytes = if a.dry_run {
+                None
+            } else {
+                let size = made.hierarchy.write_with_down(&d, &out, &meta)?;
+                eprintln!("hierarchy: wrote {} ({:.1} MB)", out.display(), size as f64 / 1e6);
+                Some(size)
+            };
+            let write_s = t.elapsed().as_secs_f64();
+            (Some(d), down_s, file_bytes, write_s)
         };
-        let write_s = t.elapsed().as_secs_f64();
         // The order, for the next build to start from. Losing it only costs the
         // next build a fresh order, so a failure here warns and goes on.
         let saved = match (&a.order_file, a.dry_run) {
@@ -183,6 +231,7 @@ pub fn run(a: Args) -> Result<()> {
             down,
             Some(made.order),
             id,
+            has_down,
             order_s,
             contract_s,
             down_s,
@@ -220,8 +269,9 @@ pub fn run(a: Args) -> Result<()> {
     for (name, params) in &profiles {
         let profile = weights::Profile::of(&g, name, params);
         let prep = prep.as_ref().expect("prep initialized for profiles");
+        let down = down.as_ref().expect("down initialized for profiles");
         let c = pool
-            .install(|| weights::customize_with_prep(&g, h, &down, &profile, a.prune_dominated, prep, &|| false))
+            .install(|| weights::customize_with_prep(&g, h, down, &profile, a.prune_dominated, prep, &|| false))
             .expect("never stopped");
         let path = weights::path_for(&out, &profile);
         let t = Instant::now();
@@ -269,8 +319,9 @@ pub fn run(a: Args) -> Result<()> {
             anyhow::bail!("{name}: cannot build a fixed turn-table CCH for this profile");
         };
         let prep = prep.as_ref().expect("prep initialized for turn-table profiles");
+        let down = down.as_ref().expect("down initialized for turn-table profiles");
         let c = pool
-            .install(|| turn_table::customize::customize_with_prep(&g, h, &down, &profile, a.perfect_prune_tt, prep, &|| false))
+            .install(|| turn_table::customize::customize_with_prep(&g, h, down, &profile, a.perfect_prune_tt, prep, &|| false))
             .expect("never stopped");
         let path = turn_table::path_for(&out, &profile);
         let t = Instant::now();
@@ -326,6 +377,7 @@ pub fn run(a: Args) -> Result<()> {
         "threads": threads,
         "hierarchy": {
             "id": id,
+            "has_down": has_down,
             "arcs": arcs,
             "arcs_per_junction": arcs as f64 / n as f64,
             "tree_depth": {"max": depth.0, "mean": depth.1},
@@ -333,7 +385,10 @@ pub fn run(a: Args) -> Result<()> {
             "lower_triangles": lower_triangles,
             // What a query reads (rank, upward arcs, parent), and the
             // downward lists customization reads, as the file lays them out.
-            "bytes": {"query": 12 * n as u64 + 4 * arcs as u64, "down": 4 * n as u64 + 8 * arcs as u64},
+            "bytes": {
+                "query": 12 * n as u64 + 4 * arcs as u64,
+                "down": if has_down { 4 * n as u64 + 8 * arcs as u64 } else { 0 },
+            },
             "file_bytes": file_bytes,
         },
         "seconds": {"order": order_s, "contract": contract_s, "down": down_s, "write": write_s, "total": t0.elapsed().as_secs_f64()},
@@ -559,4 +614,148 @@ fn expanded(a: Args) -> Result<()> {
     summary["peak_rss_bytes_with_collapse"] = json!(peak_rss());
     println!("{summary}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    fn fixture(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "sidewinder-hier-build-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pbf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tower-grove.osm.pbf");
+        let extract = sidewinder_build::osm::Extract::read(&pbf, &dir).unwrap();
+        let (g, _) = sidewinder_build::build(extract, None).unwrap();
+        let map_path = dir.join("map.swmap");
+        graph::save(&g, &map_path).unwrap();
+        (dir, map_path)
+    }
+
+    fn base_args(graph: &Path) -> Args {
+        Args {
+            graph: graph.to_path_buf(),
+            out: None,
+            dry_run: false,
+            no_down: false,
+            customize: Vec::new(),
+            turn_tables: Vec::new(),
+            perfect_prune_tt: true,
+            from_hier: None,
+            prune_dominated: false,
+            leaf: 64,
+            balance: 0.25,
+            threads: Some(1),
+            order_file: None,
+            fresh_order: false,
+            order_rules: reuse::Rules::default(),
+            expanded: false,
+            lift: "stretch".to_string(),
+            collapse: false,
+            within: None,
+        }
+    }
+
+    #[test]
+    fn no_down_flag_combinations_and_from_hier_behaviour() {
+        let (dir, map_path) = fixture("no-down");
+
+        // 1. --no-down + --turn-tables fails fast.
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.turn_tables = vec!["safer".into()];
+        let err = run(a).unwrap_err().to_string();
+        assert!(err.contains("--no-down") && err.contains("--turn-tables"), "{err}");
+
+        // 2. --no-down + --from-hier fails fast.
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.from_hier = Some(dir.join("any.hier"));
+        let err = run(a).unwrap_err().to_string();
+        assert!(err.contains("--no-down") && err.contains("--from-hier"), "{err}");
+
+        // 3. --no-down + --expanded fails fast.
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.expanded = true;
+        let err = run(a).unwrap_err().to_string();
+        assert!(err.contains("--no-down") && err.contains("--expanded"), "{err}");
+
+        // 4. --no-down without --customize writes 6-section serving .hier with has_down=false.
+        let bare_hier = dir.join("bare.hier");
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.out = Some(bare_hier.clone());
+        run(a).unwrap();
+        let g = graph::load(&map_path).unwrap();
+        let l_bare = hierarchy::load(&bare_hier, &g).unwrap();
+        assert!(!l_bare.has_down());
+        assert_eq!(l_bare.meta["has_down"], json!(false));
+
+        // 5. --from-hier on stripped .hier with --turn-tables fails fast.
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(bare_hier.clone());
+        a.turn_tables = vec!["safer".into()];
+        let err = run(a).unwrap_err().to_string();
+        assert!(err.contains("no downward topology") && err.contains("--no-down"), "{err}");
+
+        // 6. --from-hier on stripped .hier with --customize reconstructs down in RAM and writes weights.
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(bare_hier.clone());
+        a.customize = vec!["safer".into()];
+        run(a).unwrap();
+        let pool_from = hierarchy::Pool::load(&bare_hier, &g).unwrap();
+        assert!(!pool_from.has_down());
+        assert_eq!(pool_from.profiles.len(), 1);
+
+        // 7. Full build vs --no-down build with --customize produce identical hierarchy id and weight codes.
+        let full_dir = dir.join("full");
+        let serv_dir = dir.join("serv");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&serv_dir).unwrap();
+        let full_hier = full_dir.join("map.swmap.hier");
+        let serv_hier = serv_dir.join("map.swmap.hier");
+
+        let mut a_full = base_args(&map_path);
+        a_full.out = Some(full_hier.clone());
+        a_full.customize = vec!["safer".into(), "direct".into()];
+        run(a_full).unwrap();
+
+        let mut a_serv = base_args(&map_path);
+        a_serv.no_down = true;
+        a_serv.out = Some(serv_hier.clone());
+        a_serv.customize = vec!["safer".into(), "direct".into()];
+        run(a_serv).unwrap();
+
+        assert!(std::fs::metadata(&serv_hier).unwrap().len() < std::fs::metadata(&full_hier).unwrap().len());
+        let p_full = hierarchy::Pool::load(&full_hier, &g).unwrap();
+        let p_serv = hierarchy::Pool::load(&serv_hier, &g).unwrap();
+        assert!(p_full.has_down() && !p_serv.has_down());
+        assert_eq!(p_full.id, p_serv.id);
+        assert_eq!(p_full.profiles.len(), 2);
+        assert_eq!(p_serv.profiles.len(), 2);
+        for name in ["safer", "direct"] {
+            let prof = weights::Profile::of(&g, name, &cost::Params::builtin(name, None).unwrap());
+            let w_full = weights::load(&weights::path_for(&full_hier, &prof), &g, &p_full.id, p_full.topology().n_arcs()).unwrap();
+            let w_serv = weights::load(&weights::path_for(&serv_hier, &prof), &g, &p_serv.id, p_serv.topology().n_arcs()).unwrap();
+            let (weights::ArcWeights::U16(fu), weights::ArcWeights::U16(fd)) = (&w_full.up, &w_full.down) else {
+                panic!("expected u16 weights");
+            };
+            let (weights::ArcWeights::U16(su), weights::ArcWeights::U16(sd)) = (&w_serv.up, &w_serv.down) else {
+                panic!("expected u16 weights");
+            };
+            assert_eq!(fu.as_slice(), su.as_slice());
+            assert_eq!(fd.as_slice(), sd.as_slice());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

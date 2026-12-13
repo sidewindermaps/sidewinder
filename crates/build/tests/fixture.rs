@@ -420,7 +420,7 @@ fn hierarchy_potentials_change_the_work_not_the_routes() {
     h.write(&hier, &serde_json::json!({"graph": hierarchy::stamp_of(g)})).unwrap();
     let loaded = hierarchy::load(&hier, g).unwrap();
     let profile = weights::Profile::of(g, "safer", &p);
-    let c = weights::customize(g, &loaded.hierarchy, &loaded.down, &profile);
+    let c = weights::customize(g, &loaded.hierarchy, loaded.down.as_ref().unwrap(), &profile);
     weights::write(&weights::path_for(&hier, &profile), g, loaded.id(), &profile, &c, &serde_json::json!({})).unwrap();
     let pool = Pool::load(&hier, g).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();

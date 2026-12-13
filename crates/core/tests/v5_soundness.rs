@@ -509,7 +509,7 @@ fn v5_upgrade_areas_hierarchy_weights_and_turn_table_round_trip() {
     for name in ["safer", "direct", "walk-chill"] {
         let p = Params::builtin(name, None).unwrap();
         let prof = weights::Profile::of(&g5, name, &p);
-        let c = weights::customize(&g5, &loaded_h.hierarchy, &loaded_h.down, &prof);
+        let c = weights::customize(&g5, &loaded_h.hierarchy, loaded_h.down.as_ref().unwrap(), &prof);
         let w_path = weights::path_for(&hier_path, &prof);
         weights::write(&w_path, &g5, loaded_h.id(), &prof, &c, &json!({})).unwrap();
     }
@@ -531,7 +531,7 @@ fn v5_upgrade_areas_hierarchy_weights_and_turn_table_round_trip() {
     // Turn-table CCH build and load on v5 (and automatic discovery by Pool::load).
     let tt_prof = hierarchy::turn_table::Profile::of(&g5, "safer", &p).unwrap();
     let tt_path = hierarchy::turn_table::path_for(&hier_path, &tt_prof);
-    let tt_built = hierarchy::turn_table::customize(&g5, &loaded_h.hierarchy, &loaded_h.down, &tt_prof);
+    let tt_built = hierarchy::turn_table::customize(&g5, &loaded_h.hierarchy, loaded_h.down.as_ref().unwrap(), &tt_prof);
     hierarchy::turn_table::write(&tt_path, &g5, loaded_h.id(), &tt_prof, &tt_built, &json!({})).unwrap();
     let pool_with_tt = Pool::load(&hier_path, &g5).unwrap();
     assert!(pool_with_tt.refused.is_empty(), "{:?}", pool_with_tt.refused);

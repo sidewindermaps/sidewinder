@@ -60,9 +60,10 @@ pub struct Pool {
     /// on load when turn-table sidecars are present.
     #[doc(hidden)]
     pub order: Arc<OnceLock<Vec<u32>>>,
-    /// The downward lists, as mapped: what a customization on the server
-    /// reads; queries never touch them.
-    pub down: Arc<Down>,
+    /// The downward lists, as mapped: what a customization on the server or a
+    /// turn-table CCH query reads; ordinary potential queries never touch them.
+    /// `None` when `.hier` was built with `--no-down`.
+    pub down: Option<Arc<Down>>,
     /// Weights files left out, each with its reason, for the log.
     pub refused: Vec<String>,
 }
@@ -111,7 +112,7 @@ impl Pool {
         files.sort();
         let mut tt_files: Vec<PathBuf> = entries.into_iter().filter(|p| is_turn_table(hier, p)).collect();
         tt_files.sort();
-        let down = Arc::new(down);
+        let down = down.map(Arc::new);
         let order = Arc::new(OnceLock::new());
         let mut pool = Pool {
             id,
@@ -132,13 +133,22 @@ impl Pool {
                 Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
             }
         }
-        for path in tt_files {
-            match Self::turn_table_profile(&path, g, &pool.id, &topology, &down, &order) {
-                Ok(p) if pool.turn_tables.iter().any(|q| q.key == p.key) => {
-                    pool.refused.push(format!("{}: the same turn-table profile as another file", path.display()));
+        if let Some(ref down) = down {
+            for path in tt_files {
+                match Self::turn_table_profile(&path, g, &pool.id, &topology, down, &order) {
+                    Ok(p) if pool.turn_tables.iter().any(|q| q.key == p.key) => {
+                        pool.refused.push(format!("{}: the same turn-table profile as another file", path.display()));
+                    }
+                    Ok(p) => pool.turn_tables.push(p),
+                    Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
                 }
-                Ok(p) => pool.turn_tables.push(p),
-                Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
+            }
+        } else {
+            for path in tt_files {
+                pool.refused.push(format!(
+                    "{}: hierarchy has no downward topology; rebuild without --no-down for turn-table sidecars",
+                    path.display()
+                ));
             }
         }
         if pool.turn_tables.is_empty() {
@@ -249,6 +259,12 @@ impl Pool {
     /// The hierarchy shared by every profile (safe even on an empty pool).
     pub fn topology(&self) -> &Arc<Hierarchy> {
         &self.topology
+    }
+
+    /// Whether this pool's `.hier` carries downward topology (`down_first`,
+    /// `down_head`, `down_arc`).
+    pub fn has_down(&self) -> bool {
+        self.down.is_some()
     }
 
     /// A weights file anywhere (the server's cache of customized profiles),
@@ -458,13 +474,13 @@ impl Pool {
         self.order.get().map_or(0, |o| o.capacity() * std::mem::size_of::<u32>())
     }
 
-    /// Total mapped and heap bytes held by this pool: topology, downward lists,
-    /// shared inverse rank table, profile weights, and turn-table sidecars.
+    /// Total mapped and heap bytes held by this pool: topology, downward lists
+    /// (if present), shared inverse rank table, profile weights, and turn-table
+    /// sidecars.
     pub fn bytes(&self) -> usize {
         let h = &*self.topology;
-        let d = &*self.down;
         let topo = 4 * (h.rank.len() + h.up_first.len() + h.up_head.len() + h.parent.len());
-        let down = 4 * (d.first.len() + d.head.len() + d.arc.len());
+        let down = self.down.as_deref().map_or(0, |d| 4 * (d.first.len() + d.head.len() + d.arc.len()));
         let weights: usize = self.profiles.iter().map(|p| p.potentials.up.bytes() + p.potentials.down.bytes()).sum();
         let tables: usize = self.turn_tables.iter().map(|t| t.table.bytes()).sum();
         topo + down + self.order_bytes() + weights + tables
@@ -841,6 +857,96 @@ mod tests {
                             r.weight
                         );
                     }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serving_hier_pool_loads_weights_refuses_tt_and_counts_zero_down_bytes() {
+        let g = mixed_town(0x51de_9876, 9);
+        let safer = Params::builtin("safer", None).unwrap();
+        let direct = Params::builtin("direct", None).unwrap();
+        let dir = std::env::temp_dir().join(format!("sidewinder-serving-pool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let full_dir = dir.join("full");
+        let serv_dir = dir.join("serving");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&serv_dir).unwrap();
+
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let id = h.id();
+        let meta = serde_json::json!({"graph": stamp_of(&g)});
+
+        let full_hier = full_dir.join("town.swmap.hier");
+        let serv_hier = serv_dir.join("town.swmap.hier");
+        h.write_with_down(&down, &full_hier, &meta).unwrap();
+        h.write_serving(&serv_hier, &meta).unwrap();
+
+        for (name, p) in [("safer", &safer), ("direct", &direct)] {
+            let prof = weights::Profile::of(&g, name, p);
+            let c = weights::customize(&g, &h, &down, &prof);
+            weights::write(&weights::path_for(&full_hier, &prof), &g, &id, &prof, &c, &serde_json::json!({})).unwrap();
+            weights::write(&weights::path_for(&serv_hier, &prof), &g, &id, &prof, &c, &serde_json::json!({})).unwrap();
+        }
+
+        // Before adding .tt sidecars, compare pool.bytes(): serving pool has exact 0 down bytes.
+        let full_no_tt = Pool::load(&full_hier, &g).unwrap();
+        let serv_no_tt = Pool::load(&serv_hier, &g).unwrap();
+        assert!(full_no_tt.has_down());
+        assert!(!serv_no_tt.has_down());
+        assert!(serv_no_tt.down.is_none());
+        assert_eq!(serv_no_tt.id, full_no_tt.id);
+        assert_eq!(serv_no_tt.profiles.len(), 2);
+        assert!(serv_no_tt.refused.is_empty(), "{:?}", serv_no_tt.refused);
+        let down_bytes = 4 * (down.first.len() + down.head.len() + down.arc.len());
+        assert_eq!(full_no_tt.bytes() - serv_no_tt.bytes(), down_bytes);
+
+        // Add a turn-table sidecar beside both hierarchies.
+        let tt_prof = turn_table::Profile::of(&g, "safer", &safer).unwrap();
+        let tt_c = turn_table::customize(&g, &h, &down, &tt_prof);
+        turn_table::write(&turn_table::path_for(&full_hier, &tt_prof), &g, &id, &tt_prof, &tt_c, &serde_json::json!({})).unwrap();
+        turn_table::write(&turn_table::path_for(&serv_hier, &tt_prof), &g, &id, &tt_prof, &tt_c, &serde_json::json!({})).unwrap();
+
+        let full_with_tt = Pool::load(&full_hier, &g).unwrap();
+        assert_eq!(full_with_tt.turn_tables.len(), 1);
+        assert!(full_with_tt.refused.is_empty(), "{:?}", full_with_tt.refused);
+
+        // Serving pool refuses `.tt` cleanly without panicking and without building `order`.
+        let serv_with_tt = Pool::load(&serv_hier, &g).unwrap();
+        assert!(!serv_with_tt.has_down());
+        assert_eq!(serv_with_tt.profiles.len(), 2);
+        assert!(serv_with_tt.turn_tables.is_empty());
+        assert!(serv_with_tt.order.get().is_none());
+        assert_eq!(serv_with_tt.order_bytes(), 0);
+        assert_eq!(serv_with_tt.refused.len(), 1);
+        assert!(
+            serv_with_tt.refused[0].contains("no downward topology") && serv_with_tt.refused[0].contains("--no-down"),
+            "unexpected refusal: {:?}",
+            serv_with_tt.refused
+        );
+        assert_eq!(serv_with_tt.bytes(), serv_no_tt.bytes());
+
+        // Routing answers with serving pool potentials are bit-identical to full pool potentials.
+        let mut rng = Rng(0x1357_9bdf);
+        let mut search = Search::new(&g);
+        for p in [&safer, &direct] {
+            let m_full = Metric::cached(&g, p.clone()).with_potential(full_no_tt.potential_for(&g, p));
+            let m_serv = Metric::cached(&g, p.clone()).with_potential(serv_with_tt.potential_for(&g, p));
+            assert!(m_full.potential.is_some() && m_serv.potential.is_some());
+            for _ in 0..16 {
+                let src = snap_at(&g, rng.next(g.n_edges() as u32), 0.25);
+                let dst = snap_at(&g, rng.next(g.n_edges() as u32), 0.75);
+                let r1 = search.route(&g, &m_full, &src, &dst);
+                let r2 = search.route(&g, &m_serv, &src, &dst);
+                assert_eq!(r1.is_some(), r2.is_some());
+                if let (Some(a), Some(b)) = (r1, r2) {
+                    assert_eq!(a.des, b.des);
+                    assert_eq!(a.weight.to_bits(), b.weight.to_bits());
                 }
             }
         }

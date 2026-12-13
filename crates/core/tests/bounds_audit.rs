@@ -21,7 +21,7 @@ fn build_pool(g: &graph::Graph, p: Params, label: &str) -> (std::path::PathBuf, 
     h.write(&hier, &serde_json::json!({"graph": hierarchy::stamp_of(g)})).unwrap();
     let loaded = hierarchy::load(&hier, g).unwrap();
     let profile = weights::Profile::of(g, label, &p);
-    let c = weights::customize(g, &loaded.hierarchy, &loaded.down, &profile);
+    let c = weights::customize(g, &loaded.hierarchy, loaded.down.as_ref().unwrap(), &profile);
     weights::write(&weights::path_for(&hier, &profile), g, loaded.id(), &profile, &c, &serde_json::json!({})).unwrap();
     let pool = Pool::load(&hier, g).unwrap();
     (dir, pool)

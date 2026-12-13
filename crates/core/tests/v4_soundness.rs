@@ -342,7 +342,7 @@ fn corrupt_hier_and_weights_and_empty_pool_topology() {
     let loaded = hierarchy::load(&hier_path, &g).unwrap();
     let safer = Params::builtin("safer", None).unwrap();
     let profile = weights::Profile::of(&g, "safer", &safer);
-    let c = weights::customize(&g, &loaded.hierarchy, &loaded.down, &profile);
+    let c = weights::customize(&g, &loaded.hierarchy, loaded.down.as_ref().unwrap(), &profile);
     let w_path = weights::path_for(&hier_path, &profile);
     weights::write(&w_path, &g, loaded.id(), &profile, &c, &json!({})).unwrap();
     assert_eq!(&std::fs::read(&w_path).unwrap()[..8], weights::MAGIC);
@@ -982,6 +982,137 @@ fn hier_chordal_meta_id_and_missing_stretch_validation() {
     let ms_path = dir.join("missing-stretch.hier");
     missing_stretch.write(&ms_path, &json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
     assert!(hierarchy::load(&ms_path, &g).is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn serving_hier_soundness_and_partial_down_rejection() {
+    let dir = scratch("serving-hier");
+    let mut n = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_985_000, 380_010_000],
+    ]);
+    n.edge(0, 1);
+    n.edge(0, 2);
+    n.edge(1, 3);
+    n.edge(2, 3);
+    let g = n.build();
+    let g_path = dir.join("g.swmap");
+    graph::save(&g, &g_path).unwrap();
+    let g = graph::load(&g_path).unwrap();
+    let j = Junctions::of(&g);
+    let h = hierarchy::junction_hierarchy(&j, &[0, 1, 2, 3]).unwrap();
+
+    let full_path = dir.join("full.hier");
+    let serving_path = dir.join("serving.hier");
+    let stamp = json!({"graph": hierarchy::stamp_of(&g)});
+    h.write(&full_path, &stamp).unwrap();
+    h.write_serving(&serving_path, &stamp).unwrap();
+
+    // Valid serving .hier loads via both load and load_verified with identical id.
+    let l_serv = hierarchy::load(&serving_path, &g).unwrap();
+    assert!(!l_serv.has_down());
+    assert!(l_serv.down.is_none());
+    assert_eq!(l_serv.meta["has_down"], json!(false));
+    assert_eq!(l_serv.id(), h.id());
+    let l_serv_v = hierarchy::load_verified(&serving_path, &g).unwrap();
+    assert!(!l_serv_v.has_down());
+    assert_eq!(l_serv_v.id(), h.id());
+
+    // Legacy full .hier without `meta["has_down"]` stays readable.
+    let full_secs = sections::read(&full_path, hierarchy::MAGIC).unwrap();
+    let mut legacy_meta: serde_json::Value = serde_json::from_slice(full_secs["meta"]).unwrap();
+    legacy_meta.as_object_mut().unwrap().remove("has_down");
+    let legacy_meta_bytes = serde_json::to_vec(&legacy_meta).unwrap();
+    let mut legacy_out: Vec<(&str, &[u8])> = full_secs.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
+    legacy_out.push(("meta", &legacy_meta_bytes));
+    let legacy_path = dir.join("legacy.hier");
+    sections::write(&legacy_path, hierarchy::MAGIC, &legacy_out).unwrap();
+    assert!(hierarchy::load(&legacy_path, &g).unwrap().has_down());
+
+    // Any partial subset of downward sections (1 or 2 of 3) must fail closed.
+    let down_secs = ["down_first", "down_head", "down_arc"];
+    for mask in 1u8..7u8 {
+        let keep = |k: &str| match down_secs.iter().position(|&d| d == k) {
+            Some(bit) => (mask & (1 << bit)) != 0,
+            None => true,
+        };
+        let out: Vec<(&str, &[u8])> = full_secs.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (k.as_str(), *v)).collect();
+        let p = dir.join(format!("partial-{mask}.hier"));
+        sections::write(&p, hierarchy::MAGIC, &out).unwrap();
+        assert!(hierarchy::load(&p, &g).is_err(), "partial mask {mask:#05b} must be rejected");
+        assert!(hierarchy::load_verified(&p, &g).is_err(), "partial mask {mask:#05b} must be rejected");
+    }
+
+    // Mismatched meta["has_down"] flags must fail closed.
+    let serv_secs = sections::read(&serving_path, hierarchy::MAGIC).unwrap();
+    let mutate_serv = |name: &str, replace_sec: &str, bytes: &[u8]| -> PathBuf {
+        let mut out: Vec<(&str, &[u8])> = serv_secs
+            .iter()
+            .filter(|(k, _)| k.as_str() != replace_sec)
+            .map(|(k, v)| (k.as_str(), *v))
+            .collect();
+        out.push((replace_sec, bytes));
+        let p = dir.join(format!("{name}.hier"));
+        sections::write(&p, hierarchy::MAGIC, &out).unwrap();
+        p
+    };
+
+    let mut claim_true: serde_json::Value = serde_json::from_slice(serv_secs["meta"]).unwrap();
+    claim_true["has_down"] = json!(true);
+    let claim_true_bytes = serde_json::to_vec(&claim_true).unwrap();
+    assert!(hierarchy::load(&mutate_serv("claim-true", "meta", &claim_true_bytes), &g).is_err());
+
+    let mut claim_false: serde_json::Value = serde_json::from_slice(full_secs["meta"]).unwrap();
+    claim_false["has_down"] = json!(false);
+    let claim_false_bytes = serde_json::to_vec(&claim_false).unwrap();
+    let mut full_false_out: Vec<(&str, &[u8])> = full_secs.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
+    full_false_out.push(("meta", &claim_false_bytes));
+    let full_false_path = dir.join("full-claim-false.hier");
+    sections::write(&full_false_path, hierarchy::MAGIC, &full_false_out).unwrap();
+    assert!(hierarchy::load(&full_false_path, &g).is_err());
+
+    // Deep verification on serving .hier still enforces rank, parent, up_first, meta id, chordality, and stretch-completeness.
+    let dup_rank = vec![0u32; h.n_states()];
+    assert!(hierarchy::load_verified(&mutate_serv("serv-dup-rank", "rank", bytemuck::cast_slice(&dup_rank)), &g).is_err());
+
+    let mut bad_parent = h.parent.as_slice().to_vec();
+    bad_parent[0] = 0;
+    assert!(hierarchy::load_verified(&mutate_serv("serv-cycle-parent", "parent", bytemuck::cast_slice(&bad_parent)), &g).is_err());
+
+    let mut bad_up = h.up_first.as_slice().to_vec();
+    bad_up[1] = bad_up.last().copied().unwrap() + 1;
+    assert!(hierarchy::load_verified(&mutate_serv("serv-bad-up", "up_first", bytemuck::cast_slice(&bad_up)), &g).is_err());
+
+    let mut bad_id: serde_json::Value = serde_json::from_slice(serv_secs["meta"]).unwrap();
+    bad_id["id"] = json!("0000000000000000");
+    let bad_id_bytes = serde_json::to_vec(&bad_id).unwrap();
+    assert!(hierarchy::load_verified(&mutate_serv("serv-bad-id", "meta", &bad_id_bytes), &g).is_err());
+
+    let non_chordal = hierarchy::Hierarchy {
+        rank: vec![0u32, 1, 2, 3].into(),
+        up_first: vec![0u32, 2, 3, 4, 4].into(),
+        up_head: vec![1u32, 2, 3, 3].into(),
+        parent: vec![1u32, 3, 3, graph::NONE].into(),
+        original_arcs: 0,
+    };
+    let nc_serv = dir.join("serv-non-chordal.hier");
+    non_chordal.write_serving(&nc_serv, &stamp).unwrap();
+    assert!(hierarchy::load_verified(&nc_serv, &g).is_err());
+
+    let missing_stretch = hierarchy::Hierarchy {
+        rank: vec![0u32, 1, 2, 3].into(),
+        up_first: vec![0u32, 1, 2, 3, 3].into(),
+        up_head: vec![1u32, 3, 3].into(),
+        parent: vec![1u32, 3, 3, graph::NONE].into(),
+        original_arcs: 0,
+    };
+    let ms_serv = dir.join("serv-missing-stretch.hier");
+    missing_stretch.write_serving(&ms_serv, &stamp).unwrap();
+    assert!(hierarchy::load_verified(&ms_serv, &g).is_err());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

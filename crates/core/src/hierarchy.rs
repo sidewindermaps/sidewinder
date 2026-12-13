@@ -53,8 +53,9 @@ pub use pool::Pool;
 pub use rphast::{NodeRphastQuery, NodeTargetSelection};
 pub use turn_table::TurnTable;
 
-/// The `.hier` file: `graph_id`, rank, the upward and downward arcs, the
-/// elimination tree and a meta JSON, as named sections (`sections.rs`).
+/// The `.hier` file: `graph_id`, rank, the upward arcs, optional downward
+/// arcs (`down_first`, `down_head`, `down_arc`), the elimination tree and a
+/// meta JSON, as named sections (`sections.rs`).
 pub const MAGIC: &[u8; 8] = b"SWHIER04";
 /// Bump when a section changes shape or meaning; a reader refuses another
 /// format.
@@ -599,20 +600,16 @@ impl Hierarchy {
         }
     }
 
-    /// Validates every structural invariant on `self` and `down`:
-    /// `rank` is a valid permutation of `0..n`, `up_first`/`down.first` are
-    /// monotone CSR offsets ending at `a`, `up_head` lists are strictly
-    /// ascending above `x` and `< n`, `parent` matches `up(x).first()`
-    /// (guaranteeing acyclicity), and `down` is the exact transpose of `up`.
-    pub fn validate(&self, down: &Down) -> Result<()> {
+    /// Validates every upward structural invariant on `self`:
+    /// `rank` is a valid permutation of `0..n`, `up_first` holds monotone CSR
+    /// offsets ending at `a`, `up_head` lists are strictly ascending above `x`
+    /// and `< n`, `parent` matches `up(x).first()` (guaranteeing acyclicity),
+    /// and the upward graph is chordally complete.
+    pub fn validate_topology(&self) -> Result<()> {
         let n = self.rank.len();
         let a = self.up_head.len();
-        ensure!(
-            self.up_first.len() == n + 1 && down.first.len() == n + 1 && self.parent.len() == n && down.head.len() == a && down.arc.len() == a,
-            "hierarchy sections of the wrong sizes"
-        );
+        ensure!(self.up_first.len() == n + 1 && self.parent.len() == n, "hierarchy sections of the wrong sizes");
         ensure!(self.up_first[0] == 0 && self.up_first[n] as usize == a, "hierarchy up_first bounds mismatch");
-        ensure!(down.first[0] == 0 && down.first[n] as usize == a, "hierarchy down_first bounds mismatch");
         let mut seen = vec![false; n];
         for &r in self.rank.iter() {
             let ri = r as usize;
@@ -633,6 +630,36 @@ impl Hierarchy {
             let expected_parent = if lo < hi { self.up_head[lo] } else { NONE };
             ensure!(self.parent[x] == expected_parent, "hierarchy parent mismatch or cycle at {x}");
         }
+        // Chordal completion invariant: for every vertex z with upward neighbours,
+        // every higher neighbour y above z's lowest upward neighbour (parent) p
+        // must also be an upward neighbour of p. Since all z in 0..n are
+        // checked, this is equivalent to the full all-pairs clique condition.
+        for z in 0..n {
+            let nz = self.up(z as u32);
+            let Some((&p, rest)) = nz.split_first() else { continue };
+            let np = self.up(p);
+            let mut k = 0;
+            for &y in rest {
+                k += np[k..].partition_point(|&w| w < y);
+                ensure!(np.get(k) == Some(&y), "hierarchy not chordally complete at {z}: {y} not above parent {p}");
+                k += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates every structural invariant on `self` and `down`:
+    /// all upward invariants ([`Self::validate_topology`]) plus that `down` is
+    /// the exact transpose of `up`.
+    pub fn validate(&self, down: &Down) -> Result<()> {
+        self.validate_topology()?;
+        let n = self.rank.len();
+        let a = self.up_head.len();
+        ensure!(
+            down.first.len() == n + 1 && down.head.len() == a && down.arc.len() == a,
+            "hierarchy downward sections of the wrong sizes"
+        );
+        ensure!(down.first[0] == 0 && down.first[n] as usize == a, "hierarchy down_first bounds mismatch");
         for y in 0..n {
             let lo = down.first[y] as usize;
             let hi = down.first[y + 1] as usize;
@@ -652,21 +679,6 @@ impl Hierarchy {
                     arc >= zlo && arc < zhi && self.up_head[arc] as usize == y,
                     "hierarchy down_arc disagrees with up_head at {y}"
                 );
-            }
-        }
-        // Chordal completion invariant: for every vertex z with upward neighbours,
-        // every higher neighbour y above z's lowest upward neighbour (parent) p
-        // must also be an upward neighbour of p. Since all z in 0..n are
-        // checked, this is equivalent to the full all-pairs clique condition.
-        for z in 0..n {
-            let nz = self.up(z as u32);
-            let Some((&p, rest)) = nz.split_first() else { continue };
-            let np = self.up(p);
-            let mut k = 0;
-            for &y in rest {
-                k += np[k..].partition_point(|&w| w < y);
-                ensure!(np.get(k) == Some(&y), "hierarchy not chordally complete at {z}: {y} not above parent {p}");
-                k += 1;
             }
         }
         Ok(())
@@ -766,6 +778,15 @@ impl Hierarchy {
         self.write_with_down(&down, path, meta)
     }
 
+    /// Writes a serving-only junction hierarchy `.hier` (6 sections: `graph_id`,
+    /// `rank`, `up_first`, `up_head`, `parent`, `meta`, omitting downward lists
+    /// `down_first`/`down_head`/`down_arc`) with `meta["has_down"] = false`.
+    /// Ordinary potential queries never touch downward lists, and `self.id()` is
+    /// unchanged. Returns its size in bytes.
+    pub fn write_serving(&self, path: &Path, meta: &serde_json::Value) -> Result<u64> {
+        self.write_inner(None, path, meta)
+    }
+
     /// Writes a junction hierarchy's `.hier` reusing precomputed downward lists
     /// (`down`), avoiding a duplicate downward-topology allocation when callers
     /// already hold `self.down()`.
@@ -799,6 +820,10 @@ impl Hierarchy {
             }),
             "hierarchy downward lists do not match upward arcs"
         );
+        self.write_inner(Some(down), path, meta)
+    }
+
+    fn write_inner(&self, down: Option<&Down>, path: &Path, meta: &serde_json::Value) -> Result<u64> {
         let graph_id = meta["graph"]["graph_id"]
             .as_str()
             .and_then(crate::graph::parse_graph_id_hex)
@@ -809,21 +834,23 @@ impl Hierarchy {
         meta["id"] = self.id().into();
         meta["junctions"] = self.n_states().into();
         meta["arcs"] = self.n_arcs().into();
+        meta["has_down"] = down.is_some().into();
         let meta = serde_json::to_vec(&meta)?;
         fn cast(v: &[u32]) -> &[u8] {
             bytemuck::cast_slice(v)
         }
-        let secs: [(&str, &[u8]); 9] = [
-            ("graph_id", &graph_id),
-            ("rank", cast(&self.rank)),
-            ("up_first", cast(&self.up_first)),
-            ("up_head", cast(&self.up_head)),
-            ("down_first", cast(&down.first)),
-            ("down_head", cast(&down.head)),
-            ("down_arc", cast(&down.arc)),
-            ("parent", cast(&self.parent)),
-            ("meta", &meta),
-        ];
+        let mut secs: Vec<(&str, &[u8])> = Vec::with_capacity(if down.is_some() { 9 } else { 6 });
+        secs.push(("graph_id", &graph_id));
+        secs.push(("rank", cast(&self.rank)));
+        secs.push(("up_first", cast(&self.up_first)));
+        secs.push(("up_head", cast(&self.up_head)));
+        if let Some(d) = down {
+            secs.push(("down_first", cast(&d.first)));
+            secs.push(("down_head", cast(&d.head)));
+            secs.push(("down_arc", cast(&d.arc)));
+        }
+        secs.push(("parent", cast(&self.parent)));
+        secs.push(("meta", &meta));
         // A section at a time, so the file never doubles in memory.
         let tmp = path.with_extension("hier.partial");
         let _ = std::fs::remove_file(&tmp);
@@ -837,10 +864,10 @@ impl Hierarchy {
     }
 }
 
-/// A `.hier` file, mapped: the hierarchy, its downward lists and its meta.
+/// A `.hier` file, mapped: the hierarchy, its optional downward lists and its meta.
 pub struct Loaded {
     pub hierarchy: Hierarchy,
-    pub down: Down,
+    pub down: Option<Down>,
     pub meta: serde_json::Value,
 }
 
@@ -848,6 +875,12 @@ impl Loaded {
     /// The hierarchy's id, as its file records it.
     pub fn id(&self) -> &str {
         self.meta["id"].as_str().unwrap_or_default()
+    }
+
+    /// Whether the `.hier` file carries downward topology (`down_first`,
+    /// `down_head`, `down_arc`).
+    pub fn has_down(&self) -> bool {
+        self.down.is_some()
     }
 }
 
@@ -860,16 +893,16 @@ const DEEP_VERIFY_NODE_LIMIT: usize = 1_000_000;
 /// Reads a junction hierarchy's `.hier` made for `g`, mapped in place;
 /// refuses one of another format, made for another map, or failing invariant checks.
 pub fn load(path: &Path, g: &Graph) -> Result<Loaded> {
-    load_inner(path, g, false)
+    load_inner(path, g, DEEP_VERIFY_NODE_LIMIT, false)
 }
 
 /// Like `load`, but always runs full O(N) chordality, stretch-completeness, and
 /// topology-hash verification regardless of hierarchy size.
 pub fn load_verified(path: &Path, g: &Graph) -> Result<Loaded> {
-    load_inner(path, g, true)
+    load_inner(path, g, DEEP_VERIFY_NODE_LIMIT, true)
 }
 
-fn load_inner(path: &Path, g: &Graph, force_deep: bool) -> Result<Loaded> {
+fn load_inner(path: &Path, g: &Graph, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
     let secs = MappedSections::open(path, MAGIC)?;
     let graph_id = secs.get("graph_id").context("no graph_id")?;
     ensure!(
@@ -888,6 +921,42 @@ fn load_inner(path: &Path, g: &Graph, force_deep: bool) -> Result<Loaded> {
     if meta["graph"] != stamp_of(g) {
         bail!("{} was made for another map; run `sidewinder hierarchy` again", path.display());
     }
+    let meta_has_down = match meta.get("has_down") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(other) => bail!("{}: invalid meta has_down: {other}", path.display()),
+    };
+    let has_down_first = secs.get("down_first").is_some();
+    let has_down_head = secs.get("down_head").is_some();
+    let has_down_arc = secs.get("down_arc").is_some();
+    let down = match (has_down_first, has_down_head, has_down_arc) {
+        (true, true, true) => {
+            ensure!(
+                meta_has_down != Some(false),
+                "{}: meta has_down is false but downward sections are present",
+                path.display()
+            );
+            Some(Down {
+                first: secs.slice("down_first")?,
+                head: secs.slice("down_head")?,
+                arc: secs.slice("down_arc")?,
+            })
+        }
+        (false, false, false) => {
+            ensure!(
+                meta_has_down != Some(true),
+                "{}: meta has_down is true but downward sections are missing",
+                path.display()
+            );
+            None
+        }
+        _ => {
+            bail!(
+                "{}: partial downward topology sections (down_first={has_down_first}, down_head={has_down_head}, down_arc={has_down_arc}); corrupt .hier",
+                path.display()
+            );
+        }
+    };
     let l = Loaded {
         hierarchy: Hierarchy {
             rank: secs.slice("rank")?,
@@ -896,38 +965,40 @@ fn load_inner(path: &Path, g: &Graph, force_deep: bool) -> Result<Loaded> {
             parent: secs.slice("parent")?,
             original_arcs: 0,
         },
-        down: Down {
-            first: secs.slice("down_first")?,
-            head: secs.slice("down_head")?,
-            arc: secs.slice("down_arc")?,
-        },
+        down,
         meta,
     };
-    let (h, d) = (&l.hierarchy, &l.down);
+    let h = &l.hierarchy;
     let n = g.n_nodes();
     let a = h.up_head.len();
     ensure!(
-        h.rank.len() == n
-            && h.up_first.len() == n + 1
-            && d.first.len() == n + 1
-            && h.parent.len() == n
-            && d.head.len() == a
-            && d.arc.len() == a
-            && l.meta["arcs"] == a,
+        h.rank.len() == n && h.up_first.len() == n + 1 && h.parent.len() == n && l.meta["arcs"] == a,
         "{}: sections of the wrong sizes",
         path.display()
     );
     ensure!(
-        h.up_first[0] == 0 && h.up_first[n] as usize == a && d.first[0] == 0 && d.first[n] as usize == a,
+        h.up_first[0] == 0 && h.up_first[n] as usize == a,
         "{}: invalid CSR boundary offsets",
         path.display()
     );
+    if let Some(d) = &l.down {
+        ensure!(
+            d.first.len() == n + 1 && d.head.len() == a && d.arc.len() == a,
+            "{}: downward sections of the wrong sizes",
+            path.display()
+        );
+        ensure!(
+            d.first[0] == 0 && d.first[n] as usize == a,
+            "{}: invalid downward CSR boundary offsets",
+            path.display()
+        );
+    }
     ensure!(
         l.meta["id"].as_str().is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())),
         "{}: invalid hierarchy meta id",
         path.display()
     );
-    if force_deep || n <= DEEP_VERIFY_NODE_LIMIT {
+    if force_deep || n <= deep_limit {
         {
             use rayon::prelude::*;
             (0..g.n_edges()).into_par_iter().try_for_each(|e| -> Result<()> {
@@ -945,7 +1016,12 @@ fn load_inner(path: &Path, g: &Graph, force_deep: bool) -> Result<Loaded> {
                 Ok(())
             })?;
         }
-        h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?;
+        match &l.down {
+            Some(d) => h.validate(d).with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?,
+            None => h
+                .validate_topology()
+                .with_context(|| format!("{}: invalid hierarchy invariants", path.display()))?,
+        }
         ensure!(
             l.meta["id"].as_str() == Some(h.id().as_str()),
             "{}: hierarchy meta id does not match topology",
@@ -1157,6 +1233,115 @@ mod tests {
             arc: MappedSlice::from_vec(down.arc.to_vec()),
         };
         assert!(h.write_with_down(&bad_bounds, &p2, &meta).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_serving_and_lazy_deep_load_validation() {
+        let mut n = crate::test_support::Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-899_985_000, 380_010_000],
+        ]);
+        n.edge(0, 1);
+        n.edge(0, 2);
+        n.edge(1, 3);
+        n.edge(2, 3);
+        let g = n.build();
+        let j = Junctions::of(&g);
+        let order = junction_order(&j, &OrderParams::default());
+        let h = junction_hierarchy(&j, &order).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("sw-hier-serving-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let full_path = dir.join("full.hier");
+        let serving_path = dir.join("serving.hier");
+        let meta = serde_json::json!({"graph": stamp_of(&g)});
+
+        let full_bytes = h.write(&full_path, &meta).unwrap();
+        let serving_bytes = h.write_serving(&serving_path, &meta).unwrap();
+        assert!(serving_bytes < full_bytes, "serving .hier must be smaller than full .hier");
+
+        // Verify exact 6 sections on serving .hier.
+        let secs = crate::sections::read(&serving_path, MAGIC).unwrap();
+        let mut names: Vec<&str> = secs.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["graph_id", "meta", "parent", "rank", "up_first", "up_head"]);
+
+        // Both lazy (deep_limit = 0, force_deep = false) and deep (force_deep = true) paths work.
+        for force_deep in [false, true] {
+            let l_full = load_inner(&full_path, &g, 0, force_deep).unwrap();
+            assert!(l_full.has_down());
+            assert!(l_full.down.is_some());
+            assert_eq!(l_full.meta["has_down"], serde_json::json!(true));
+
+            let l_serv = load_inner(&serving_path, &g, 0, force_deep).unwrap();
+            assert!(!l_serv.has_down());
+            assert!(l_serv.down.is_none());
+            assert_eq!(l_serv.meta["has_down"], serde_json::json!(false));
+            assert_eq!(l_serv.id(), l_full.id());
+            assert_eq!(l_serv.hierarchy.id(), h.id());
+        }
+
+        // Legacy full .hier without `meta["has_down"]` stays 100% readable on both paths.
+        let full_secs = crate::sections::read(&full_path, MAGIC).unwrap();
+        let mut legacy_meta: serde_json::Value = serde_json::from_slice(full_secs["meta"]).unwrap();
+        legacy_meta.as_object_mut().unwrap().remove("has_down");
+        let legacy_meta_bytes = serde_json::to_vec(&legacy_meta).unwrap();
+        let mut legacy_out: Vec<(&str, &[u8])> = full_secs.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
+        legacy_out.push(("meta", &legacy_meta_bytes));
+        let legacy_path = dir.join("legacy.hier");
+        crate::sections::write(&legacy_path, MAGIC, &legacy_out).unwrap();
+        for force_deep in [false, true] {
+            let l_leg = load_inner(&legacy_path, &g, 0, force_deep).unwrap();
+            assert!(l_leg.has_down());
+            assert_eq!(l_leg.id(), h.id());
+        }
+
+        // Partial downward section subsets (1 or 2 of 3) must fail closed on both lazy and deep paths.
+        let down_names = ["down_first", "down_head", "down_arc"];
+        for mask in 1u8..7u8 {
+            let keep = |k: &str| match down_names.iter().position(|&d| d == k) {
+                Some(bit) => (mask & (1 << bit)) != 0,
+                None => true,
+            };
+            let partial_secs: Vec<(&str, &[u8])> = full_secs.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (k.as_str(), *v)).collect();
+            let p = dir.join(format!("partial-{mask}.hier"));
+            crate::sections::write(&p, MAGIC, &partial_secs).unwrap();
+            for force_deep in [false, true] {
+                assert!(
+                    load_inner(&p, &g, 0, force_deep).is_err(),
+                    "partial mask {mask:#05b} (force_deep={force_deep}) must fail closed"
+                );
+            }
+        }
+
+        // Contradictory meta["has_down"] (true without down, false with down, non-bool) must fail closed.
+        let write_with_meta = |base: &std::collections::HashMap<String, &[u8]>, label: &str, val: serde_json::Value| -> PathBuf {
+            let mut m: serde_json::Value = serde_json::from_slice(base["meta"]).unwrap();
+            m["has_down"] = val;
+            let m_bytes = serde_json::to_vec(&m).unwrap();
+            let mut out: Vec<(&str, &[u8])> = base.iter().filter(|(k, _)| k.as_str() != "meta").map(|(k, v)| (k.as_str(), *v)).collect();
+            out.push(("meta", &m_bytes));
+            let p = dir.join(format!("{label}.hier"));
+            crate::sections::write(&p, MAGIC, &out).unwrap();
+            p
+        };
+        let p_claim_true = write_with_meta(&secs, "claim-true", serde_json::json!(true));
+        let p_claim_false = write_with_meta(&full_secs, "claim-false", serde_json::json!(false));
+        let p_bad_type = write_with_meta(&secs, "bad-type", serde_json::json!("no"));
+        for p in [&p_claim_true, &p_claim_false, &p_bad_type] {
+            for force_deep in [false, true] {
+                assert!(
+                    load_inner(p, &g, 0, force_deep).is_err(),
+                    "{} (force_deep={force_deep}) must fail closed",
+                    p.display()
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
