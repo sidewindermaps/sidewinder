@@ -6,6 +6,7 @@
 //! Calm already fits. Otherwise leave Direct and the retry ladder unchanged.
 use crate::{
     graph::{Graph, haversine},
+    hierarchy::distance::{self, DistancePotentials},
     search::{SearchControl, Snap},
 };
 use std::{
@@ -47,10 +48,21 @@ impl Ord for Item {
 /// True proves every route is longer than `threshold`; false is inconclusive.
 /// The count includes the relaxed junctions expanded, even on an inconclusive
 /// proof, so route telemetry continues to account for all search work.
-pub(super) fn longer_than(g: &Graph, a: &Snap, b: &Snap, threshold: f64, control: &SearchControl) -> (bool, usize) {
+///
+/// When `dist` (`SWDIST01`, `<hier>.dist`) is present and admissible for the
+/// reference profile, answers in microseconds via bidirectional elimination-tree
+/// search without running the 100k-node Dijkstra.
+pub(super) fn longer_than(g: &Graph, dist: Option<&DistancePotentials>, a: &Snap, b: &Snap, threshold: f64, control: &SearchControl) -> (bool, usize) {
     // A same-stretch route need not visit either endpoint junction.
     if a.edge == b.edge || !threshold.is_finite() {
         return (false, 0);
+    }
+    if let Some(d) = dist {
+        let (bound, settled) = distance::lower_bound(d, g, a, b, Some(control));
+        return match bound {
+            Some(b_m) => (b_m > threshold, settled),
+            None => (false, settled),
+        };
     }
     let distance = |a, b| haversine(a, b) * SCALE;
     let mut heap = BinaryHeap::new();

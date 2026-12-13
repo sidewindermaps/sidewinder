@@ -1064,6 +1064,9 @@ pub struct Metric<'g> {
     pub secondary_potential: Option<crate::hierarchy::Estimate>,
     /// Exact public-network turn-table CCH for direct sub-millisecond queries (#273).
     pub turn_table: Option<Arc<crate::hierarchy::TurnTable>>,
+    /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`) providing
+    /// true network-distance lower bounds for custom profiles and detour-cap proofs.
+    pub dist_potential: Option<Arc<crate::hierarchy::distance::DistancePotentials>>,
     /// The car model (`Params::is_car`), decided once.
     car: bool,
     /// Private streets open to this view (#92, `rider_ends`): a request's
@@ -1254,6 +1257,62 @@ pub fn opened_foot_usable(g: &Graph, de: u32) -> bool {
 /// Whether someone on foot may use this direction at all (GraphHopper's foot profile).
 pub fn foot_usable(g: &Graph, de: u32) -> bool {
     foot_priority(g, de) > 0.0
+}
+
+/// Whether Alleycat's own rules (`courier_own_priority_of`) could yield a positive
+/// priority for `w` in direction `de` under some positive alleycat liberty factors.
+#[inline]
+fn courier_own_possible<W: WayView>(w: W, de: u32) -> bool {
+    if w.has3(graph::W3_CLOSED) || w.rc() == RoadClass::Motorway || w.mtb() > 2 || w.sac() > 1 {
+        return false;
+    }
+    if w.rc() == RoadClass::Steps {
+        return bike_priority_of(w, de, 0.0).0 > 0.0;
+    }
+    if wrong_way(w, de) && (w.level() != kinds::QUIET || w.rc() == RoadClass::Cycleway || w.infra_best() == kinds::INFRA_PATH) {
+        return false;
+    }
+    let opened = alleycat_opens_view(w);
+    if !w.has(graph::W_BIKE) && !opened {
+        return false;
+    }
+    if w.has(graph::W_BIKE) && !w.has(graph::W_BIKE_FWD | graph::W_BIKE_BWD) && !opened {
+        return false;
+    }
+    directional_priority(w, de & 1 == 1) > 0.0
+}
+
+/// Whether any non-car profile (bike, walk, scofflaw/alleycat, or opened private
+/// streets, under any valid `Params`) can ever assign a finite weight to stretch `e`
+/// in either direction.
+///
+/// Every stretch returning `false` is provably unusable by every bike and walk
+/// metric (`!p.is_car()`), regardless of preferences, modifiers, sides, overlays,
+/// or `rider_ends` views.
+pub fn rider_stretch_possible(g: &Graph, e: usize) -> bool {
+    let base = (e as u32) * 2;
+    for de in [base, base + 1] {
+        let own = g.way_hot_of(de);
+        if foot_priority_of(&own, de) > 0.0 {
+            return true;
+        }
+        let back = de & 1 == 1;
+        let floor = if own.infra_for(back) == kinds::INFRA_PROTECTED {
+            kinds::TRACK_PRIORITY
+        } else {
+            0.0
+        };
+        if bike_priority_of(&own, de, floor).0 > 0.0 || courier_own_possible(&own, de) {
+            return true;
+        }
+        if crate::rider_ends::opened_hot(g, de, true).is_some_and(|wi| foot_priority_of(&wi, de) > 0.0) {
+            return true;
+        }
+        if crate::rider_ends::opened_hot(g, de, false).is_some_and(|wi| bike_priority_of(&wi, de, floor).0 > 0.0 || courier_own_possible(&wi, de)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// GraphHopper's bike speed after its hills rules (bike_elevation.json), km/h.
@@ -2247,6 +2306,7 @@ impl<'g> Metric<'g> {
             potential: None,
             secondary_potential: None,
             turn_table: None,
+            dist_potential: None,
             ends: None,
             opened_min_per_m: f32::INFINITY,
             alleycat_view: false,
@@ -2346,6 +2406,20 @@ impl<'g> Metric<'g> {
             Some((primary, secondary)) => self.with_potential(Some(primary)).with_secondary_potential(secondary),
             None => self,
         }
+    }
+
+    /// Attach a symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`)
+    /// when its scope strictly admits this metric and turn/side relaxation holds.
+    /// A `rider`-scoped distance hierarchy is never attached to a car metric.
+    pub fn with_dist_potential(mut self, dist: Option<Arc<crate::hierarchy::distance::DistancePotentials>>) -> Self {
+        if let Some(d) = dist
+            && d.admits_metric(&self)
+            && self.nonnegative_turns()
+            && (!self.sided() || self.p.absent_side_factor >= 1.0)
+        {
+            self.dist_potential = Some(d);
+        }
+        self
     }
 
     /// Whether a potential worked out with turns left out (or their least

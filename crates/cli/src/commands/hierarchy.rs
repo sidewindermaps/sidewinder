@@ -26,6 +26,12 @@ pub struct Args {
     /// (`<hier>.<key_hash>.tt`, `SWTTCH01`), comma-separated.
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     turn_tables: Vec<String>,
+    /// Build the symmetric physical-distance CCH sidecar (`<hier>.dist`, `SWDIST01`).
+    #[arg(long)]
+    distance: bool,
+    /// Scope for `--distance` (`all` or `rider`).
+    #[arg(long)]
+    distance_scope: Option<String>,
     /// Skip top-down perfect customization pruning on `--turn-tables` (diagnostic).
     #[arg(long)]
     no_perfect_prune: bool,
@@ -85,6 +91,8 @@ pub fn run(args: Args) -> Result<()> {
         dry_run,
         customize,
         turn_tables,
+        distance,
+        distance_scope,
         no_perfect_prune,
         from_hier,
         prune_dominated,
@@ -107,6 +115,8 @@ pub fn run(args: Args) -> Result<()> {
         dry_run,
         customize,
         turn_tables,
+        distance,
+        distance_scope,
         perfect_prune_tt: !no_perfect_prune,
         from_hier,
         prune_dominated,

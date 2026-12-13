@@ -258,6 +258,12 @@ impl Map {
         self.hierarchy.as_ref()?.turn_table_for(self.g, p)
     }
 
+    /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`)
+    /// admissible for `p` on this map, when loaded.
+    pub fn dist_potential_for(&self, p: &Params) -> Option<Arc<sidewinder_core::hierarchy::distance::DistancePotentials>> {
+        self.hierarchy.as_ref()?.distance_for(p)
+    }
+
     /// Whether a drive's leg over `car::LEG_MAX_M` may be searched here
     /// (#87 7f, #91): the map's hierarchy carries the car's weights, so the
     /// car (and its styles, which never price below it) has an exact
@@ -423,7 +429,10 @@ impl Map {
             } else {
                 Metric::lazy(self.g, p.clone())
             };
-            let mut m = m.with_potential(self.potential_for(p)).with_turn_table(self.turn_table_for(p));
+            let mut m = m
+                .with_potential(self.potential_for(p))
+                .with_turn_table(self.turn_table_for(p))
+                .with_dist_potential(self.dist_potential_for(p));
             if let Some(pool) = &self.weight_pool {
                 m = m.with_weight_pool(pool);
             }
@@ -585,10 +594,12 @@ impl Map {
             }
             let potentials = self.potentials_for(&p);
             let turn_table = self.turn_table_for(&p);
+            let dist_potential = self.dist_potential_for(&p);
             Arc::new(
                 Metric::lazy(self.g, p)
                     .with_potentials(potentials)
                     .with_turn_table(turn_table)
+                    .with_dist_potential(dist_potential)
                     .with_overlay_from(m),
             )
         };

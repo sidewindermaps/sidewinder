@@ -10,6 +10,7 @@
 //! with a negative turn price.
 
 use super::customize::{Estimate, Potentials};
+use super::distance::{self, DistancePotentials};
 use super::turn_table::{self, TurnTable};
 use super::weights::{self, ArcWeights, Profile};
 use super::{Down, Hierarchy, Loaded};
@@ -56,6 +57,8 @@ pub struct Pool {
     pub profiles: Vec<Pooled>,
     /// Turn-table CCH profiles loaded from `<hier>.<hash>.tt` sidecars.
     pub turn_tables: Vec<PooledTurnTable>,
+    /// Optional symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`).
+    pub distance: Option<Arc<DistancePotentials>>,
     /// Shared inverse rank table (`order[rank] -> junction`), populated eagerly
     /// on load when turn-table sidecars are present.
     #[doc(hidden)]
@@ -119,6 +122,7 @@ impl Pool {
             topology: topology.clone(),
             profiles: Vec::new(),
             turn_tables: Vec::new(),
+            distance: None,
             order: order.clone(),
             down: down.clone(),
             refused: Vec::new(),
@@ -139,6 +143,13 @@ impl Pool {
                 }
                 Ok(p) => pool.turn_tables.push(p),
                 Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
+            }
+        }
+        let dist_path = distance::path_for(hier);
+        if dist_path.exists() {
+            match distance::load(&dist_path, g, &pool.id, topology.clone()) {
+                Ok(loaded) => pool.distance = Some(loaded.distance),
+                Err(e) => pool.refused.push(format!("{}: {e:#}", dist_path.display())),
             }
         }
         if pool.turn_tables.is_empty() {
@@ -418,6 +429,20 @@ impl Pool {
         self.turn_tables.iter().find(|x| x.key_hash == hash && x.key == key).map(|x| x.table.clone())
     }
 
+    /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`) when
+    /// loaded and strictly admissible for `p`.
+    pub fn distance_for(&self, p: &Params) -> Option<Arc<DistancePotentials>> {
+        let d = self.distance.as_ref()?;
+        if !p.nonnegative_turns()
+            || (p.is_car() && !crate::car::knobs().nonnegative())
+            || (p.sides && (p.absent_side_factor.is_nan() || p.absent_side_factor < 1.0))
+            || !d.admits_params(p)
+        {
+            return None;
+        }
+        Some(d.clone())
+    }
+
     /// Which profile `potential_for` takes for `p`, with its divisor and
     /// weight a metre: for logs, health and benches.
     pub fn which(&self, g: &Graph, p: &Params) -> Option<(&str, f32, f32)> {
@@ -467,7 +492,8 @@ impl Pool {
         let down = 4 * (d.first.len() + d.head.len() + d.arc.len());
         let weights: usize = self.profiles.iter().map(|p| p.potentials.up.bytes() + p.potentials.down.bytes()).sum();
         let tables: usize = self.turn_tables.iter().map(|t| t.table.bytes()).sum();
-        topo + down + self.order_bytes() + weights + tables
+        let distance = self.distance.as_ref().map_or(0, |d| d.bytes());
+        topo + down + self.order_bytes() + weights + tables + distance
     }
 }
 

@@ -6,7 +6,7 @@
 //! `--expanded`, measures a turn-expanded hierarchy without writing files.
 use anyhow::{Context, Result};
 use serde_json::json;
-use sidewinder_core::hierarchy::{self, Hierarchy, Junctions, Lift, OrderParams, Union, customize, reuse, turn_table, weights};
+use sidewinder_core::hierarchy::{self, Hierarchy, Junctions, Lift, OrderParams, Union, customize, distance, reuse, turn_table, weights};
 use sidewinder_core::{cost, graph};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -33,6 +33,8 @@ pub struct Args {
     pub dry_run: bool,
     pub customize: Vec<String>,
     pub turn_tables: Vec<String>,
+    pub distance: bool,
+    pub distance_scope: Option<String>,
     pub perfect_prune_tt: bool,
     pub from_hier: Option<PathBuf>,
     pub prune_dominated: bool,
@@ -89,6 +91,13 @@ pub fn run(a: Args) -> Result<()> {
     };
     let profiles: Vec<(String, cost::Params)> = a.customize.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
     let tt_profiles: Vec<(String, cost::Params)> = a.turn_tables.iter().map(|name| Ok((name.clone(), pool_params(name)?))).collect::<Result<_>>()?;
+    let dist_scope = match &a.distance_scope {
+        Some(s) => {
+            anyhow::ensure!(a.distance, "--distance-scope goes with --distance");
+            distance::Scope::parse(s)?
+        }
+        None => distance::Scope::DEFAULT,
+    };
     let pool = rayon::ThreadPoolBuilder::new().num_threads(a.threads.unwrap_or(0)).build()?;
     let threads = pool.current_num_threads();
     let g = graph::load(&a.graph)?;
@@ -196,7 +205,7 @@ pub fn run(a: Args) -> Result<()> {
     let h = &h;
     let (n, arcs) = (h.n_states(), h.n_arcs());
     let depth = h.depth();
-    let prep = if !profiles.is_empty() || !tt_profiles.is_empty() {
+    let prep = if !profiles.is_empty() || !tt_profiles.is_empty() || a.distance {
         Some(match order {
             Some(order) => customize::TopologyPrep::with_order(h, order),
             None => customize::TopologyPrep::new(h),
@@ -316,6 +325,45 @@ pub fn run(a: Args) -> Result<()> {
             "peak_rss_bytes": peak_rss(),
         }));
     }
+    let distance_out = if a.distance {
+        let prep = prep.as_ref().expect("prep initialized for distance");
+        let c = pool
+            .install(|| distance::customize_with_prep(&g, h, &down, prep, dist_scope, &|| false))
+            .expect("never stopped");
+        let path = distance::path_for(&out);
+        let t = Instant::now();
+        let bytes = if a.dry_run {
+            None
+        } else {
+            let meta = json!({
+                "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2]},
+                "threads": threads,
+                "version": env!("CARGO_PKG_VERSION"),
+            });
+            Some(distance::write(&path, &g, &id, &c, &meta)?)
+        };
+        let write_s = t.elapsed().as_secs_f64();
+        eprintln!(
+            "hierarchy: distance customized (scope {}): weights {:.2} s, triangles {:.2} s, rounding {:.2} s, write {write_s:.2} s; {} excluded stretches, {:.4}% saturated, {:.2}% no way{}",
+            c.scope.as_str(),
+            c.seconds[0],
+            c.seconds[1],
+            c.seconds[2],
+            c.counts.excluded_stretches,
+            c.counts.saturated as f64 / arcs.max(1) as f64 * 100.0,
+            c.counts.none as f64 / arcs.max(1) as f64 * 100.0,
+            bytes.map_or(String::new(), |b| format!("; wrote {} ({:.1} MB)", path.display(), b as f64 / 1e6)),
+        );
+        json!({
+            "file": bytes.map(|_| path.display().to_string()),
+            "file_bytes": bytes,
+            "scope": c.scope.as_str(),
+            "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2], "write": write_s},
+            "counts": c.counts,
+        })
+    } else {
+        serde_json::Value::Null
+    };
     let summary = json!({
         "graph": a.graph.display().to_string(),
         "junctions": n,
@@ -339,6 +387,7 @@ pub fn run(a: Args) -> Result<()> {
         "seconds": {"order": order_s, "contract": contract_s, "down": down_s, "write": write_s, "total": t0.elapsed().as_secs_f64()},
         "pool": pool_out,
         "turn_tables": tt_out,
+        "distance": distance_out,
         "peak_rss_bytes": peak_rss(),
     });
     println!("{summary}");
@@ -448,7 +497,10 @@ fn report(m: &Measured) -> serde_json::Value {
 fn expanded(a: Args) -> Result<()> {
     let t0 = Instant::now();
     let lift = Lift::parse(&a.lift).context("--lift is stretch or junction")?;
-    anyhow::ensure!(a.customize.is_empty(), "--customize customizes the junction hierarchy: drop --expanded");
+    anyhow::ensure!(
+        a.customize.is_empty() && !a.distance,
+        "--customize and --distance customize the junction hierarchy: drop --expanded"
+    );
     let p = OrderParams {
         lift,
         leaf: a.leaf,

@@ -41,6 +41,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub mod customize;
+pub mod distance;
 mod order;
 pub mod pool;
 pub mod reuse;

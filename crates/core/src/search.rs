@@ -625,6 +625,9 @@ pub struct Search {
     pub potential: potential::Query,
     /// The blended profile's, when the estimate has one (#17).
     pub blend: potential::Query,
+    /// Lazy scratch for the physical-distance hierarchy (`SWDIST01`), only
+    /// allocated when both `secondary` and `dist` run simultaneously.
+    pub dist: potential::Query,
     /// Scratch space for direct Turn-Table CCH queries (#273).
     turn_table: crate::hierarchy::turn_table::Query,
     /// Diagnostic toggle: when true, bypass Turn-Table CCH and run A* (for A/B tests).
@@ -651,6 +654,7 @@ impl Search {
             stopped: None,
             potential: potential::Query::default(),
             blend: potential::Query::default(),
+            dist: potential::Query::default(),
             turn_table: crate::hierarchy::turn_table::Query::default(),
             disable_turn_tables: false,
             last_turn_table: crate::hierarchy::turn_table::Outcome::Ineligible,
@@ -667,6 +671,7 @@ impl Search {
             + self.weight_memo.bytes()
             + self.potential.bytes()
             + self.blend.bytes()
+            + self.dist.bytes()
             + self.turn_table.bytes()
     }
 
@@ -683,6 +688,7 @@ impl Search {
             self.weight_memo.release();
             self.potential = potential::Query::default();
             self.blend = potential::Query::default();
+            self.dist = potential::Query::default();
             self.turn_table = crate::hierarchy::turn_table::Query::default();
         } else {
             self.turn_table.trim();
@@ -868,15 +874,30 @@ impl Search {
     ) -> Option<Found> {
         let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
+        let dist = std::cell::RefCell::new(std::mem::take(&mut self.dist));
         self.trim();
         let mut labels = std::mem::replace(&mut self.state, Pages::new(0, (INF, NONE)));
         let mut heap = std::mem::take(&mut self.heap.0);
-        let found =
-            self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(g, m, src, dst, active, skip_memo, weight, &scratch, &blend, &Plain, &mut labels, &mut heap);
+        let found = self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(
+            g,
+            m,
+            src,
+            dst,
+            active,
+            skip_memo,
+            weight,
+            &scratch,
+            &blend,
+            &dist,
+            &Plain,
+            &mut labels,
+            &mut heap,
+        );
         self.state = labels;
         self.heap.0 = heap;
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
+        self.dist = dist.into_inner();
         found
     }
 
@@ -939,13 +960,28 @@ impl Search {
     ) -> Option<Found> {
         let scratch = std::cell::RefCell::new(std::mem::take(&mut self.potential));
         let blend = std::cell::RefCell::new(std::mem::take(&mut self.blend));
+        let dist = std::cell::RefCell::new(std::mem::take(&mut self.dist));
         self.trim();
         let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
         let mut heap = Oct::new();
-        let found =
-            self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(g, m, src, dst, 4, false, weight, &scratch, &blend, passes, &mut labels, &mut heap);
+        let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(
+            g,
+            m,
+            src,
+            dst,
+            4,
+            false,
+            weight,
+            &scratch,
+            &blend,
+            &dist,
+            passes,
+            &mut labels,
+            &mut heap,
+        );
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
+        self.dist = dist.into_inner();
         found
     }
 
@@ -961,6 +997,7 @@ impl Search {
         weight: impl Fn(u32) -> f32,
         scratch: &std::cell::RefCell<potential::Query>,
         blend_scratch: &std::cell::RefCell<potential::Query>,
+        dist_scratch: &std::cell::RefCell<potential::Query>,
         machine: &M,
         labels: &mut L,
         heap: &mut Oct<<M::S as Stage>::Entry>,
@@ -1001,6 +1038,7 @@ impl Search {
         let target = dst.point;
         let k = m.min_per_m;
         let (es, et) = (src.edge, dst.edge);
+        let (tf, tb) = (et * 2, et * 2 + 1);
         let he_t = g.hot_edge(et as usize);
         let (enter_f, enter_b) = (he_t.from, he_t.to);
         let _ = active;
@@ -1010,6 +1048,13 @@ impl Search {
         // crossings are left out, or only their least, so it's used only where
         // none costs less than nothing.
         let pot = if TIGHT || !m.bounded_by_potential() { None } else { m.potential.as_ref() };
+        // Symmetric physical-distance hierarchy (`SWDIST01`): exact network
+        // distance lower bounds for loose custom profiles and un-pooled profiles.
+        let dist_pot = if TIGHT || !m.bounded_by_potential() || !m.nonnegative_turns() {
+            None
+        } else {
+            m.dist_potential.as_deref().filter(|d| d.admits_metric(m))
+        };
         // A blend of two profiles' potentials (`hierarchy::Pool`'s `blend`):
         // the second seeded as the first, so the two parts' shares of the last
         // stretch add up to its weight.
@@ -1093,11 +1138,127 @@ impl Search {
                 }
             }
         }
-        let mut widen_at = widen_1.min(widen_2);
         let active_pot = if use_primary { pot } else { None };
         let active_secondary = if use_secondary { secondary } else { None };
         let need_per_m = active_pot.is_some_and(|e| e.per_m > 0.0) || active_secondary.is_some_and(|e| e.per_m > 0.0);
+        // Tight built-in profiles (`divide <= 1.05 && per_m == 0`) and blends
+        // skip the distance hierarchy completely at zero per-query overhead.
+        let dist_eligible = dist_pot.is_some()
+            && blend.is_none()
+            && (k > 0.0 || need_per_m)
+            && match (active_pot, active_secondary) {
+                (None, None) => true,
+                (Some(e), None) => e.divide > 1.05 || e.per_m > 0.0,
+                (None, Some(e2)) => e2.divide > 1.05 || e2.per_m > 0.0,
+                (Some(e1), Some(e2)) => e1.divide > 1.05 || e1.per_m > 0.0 || e2.divide > 1.05 || e2.per_m > 0.0,
+            };
+        // Reuse `blend_scratch` whenever neither `blend` nor `secondary` is active;
+        // allocate `dist_scratch` only when both `secondary` and `dist` run together.
+        let dist_q: &std::cell::RefCell<potential::Query> = if blend.is_none() && !use_secondary { blend_scratch } else { dist_scratch };
+        let (uf, ub) = if dist_eligible { (m.usable(tf), m.usable(tb)) } else { (false, false) };
+        let d_seeds = [(enter_f, if uf { 0.0f32 } else { INF }), (enter_b, if ub { 0.0f32 } else { INF })];
+        let min_last_m = if dist_eligible {
+            let sf_share = dst.frac.clamp(0.0, 1.0);
+            let sb_share = (1.0 - dst.frac).clamp(0.0, 1.0);
+            match (uf, ub) {
+                (true, true) => crate::hierarchy::customize::f32_down(last_m * sf_share.min(sb_share)),
+                (true, false) => crate::hierarchy::customize::f32_down(last_m * sf_share),
+                (false, true) => crate::hierarchy::customize::f32_down(last_m * sb_share),
+                (false, false) => INF,
+            }
+        } else {
+            0.0
+        };
+        let mut widen_d = INF;
+        let mut use_dist = false;
+        if dist_eligible && let Some(dp) = dist_pot {
+            let he_s = g.hot_edge(es as usize);
+            let from = [he_s.from, he_s.to];
+            let mut qd = dist_q.borrow_mut();
+            let unbounded_dist = M::STAGED || active_pot.is_some_and(|e| e.divide > 4.0) || active_secondary.is_some_and(|e| e.divide > 4.0);
+            if unbounded_dist {
+                qd.prepare(&dp.potentials, &d_seeds);
+            } else {
+                qd.prepare_bounded(&dp.potentials, &from, &d_seeds, 4.0, 4_000.0);
+                let cutoff = qd.cutoff();
+                let coeff = k.max(active_pot.map_or(0.0, |e| e.per_m)).max(active_secondary.map_or(0.0, |e| e.per_m));
+                if cutoff.is_finite() && coeff > 0.0 {
+                    widen_d = cutoff * coeff * (LOWER_BOUND_SCALE * 0.9999);
+                }
+            }
+            drop(qd);
+            let (mut cur_src, mut new_src) = (INF, INF);
+            for (de, v) in [(es * 2, he_s.to), (es * 2 + 1, he_s.from)] {
+                if !m.usable(de) {
+                    continue;
+                }
+                let hav_m = haversine(g.coord(v), target);
+                let hav_rem = (hav_m - last_m).max(0.0) as f32;
+                let p1 = active_pot.map(|e| scratch.borrow_mut().get(&e.potentials, v) / e.divide);
+                let p2 = active_secondary.map(|e2| blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide);
+                let cur_b1 = match (active_pot, p1) {
+                    (Some(e), Some(v1)) => v1 + e.per_m * hav_rem,
+                    _ => 0.0,
+                };
+                let cur_b2 = match (active_secondary, p2) {
+                    (Some(e2), Some(v2)) => v2 + e2.per_m * hav_rem,
+                    _ => 0.0,
+                };
+                let cur = (hav_m as f32 * k).max(cur_b1).max(cur_b2);
+                let d_ends = dist_q.borrow_mut().get(&dp.potentials, v);
+                let new = if !d_ends.is_finite() {
+                    INF
+                } else {
+                    let new_b1 = match (active_pot, p1) {
+                        (Some(e), Some(v1)) => v1 + e.per_m * d_ends,
+                        _ => 0.0,
+                    };
+                    let new_b2 = match (active_secondary, p2) {
+                        (Some(e2), Some(v2)) => v2 + e2.per_m * d_ends,
+                        _ => 0.0,
+                    };
+                    ((d_ends + min_last_m) * k).max(new_b1).max(new_b2)
+                };
+                cur_src = cur_src.min(cur);
+                new_src = new_src.min(new);
+            }
+            let min_gain = if (active_pot.is_none() && active_secondary.is_none()) || need_per_m {
+                1.02
+            } else {
+                1.05
+            };
+            if !new_src.is_finite() || (cur_src.is_finite() && new_src >= cur_src * min_gain) || (cur_src == 0.0 && new_src > 0.0) {
+                use_dist = true;
+            } else {
+                widen_d = INF;
+            }
+        }
+        let mut widen_at = widen_1.min(widen_2).min(widen_d);
+        let active_dist = if use_dist { dist_pot } else { None };
         let h = |v: u32| {
+            if let Some(dp) = active_dist {
+                let d_ends = dist_q.borrow_mut().get(&dp.potentials, v);
+                if !d_ends.is_finite() {
+                    return INF;
+                }
+                let dist_k = (d_ends + min_last_m) * k;
+                return match (active_pot, active_secondary) {
+                    (Some(e1), Some(e2)) => {
+                        let b1 = scratch.borrow_mut().get(&e1.potentials, v) / e1.divide + e1.per_m * d_ends;
+                        let b2 = blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide + e2.per_m * d_ends;
+                        dist_k.max(b1.max(b2))
+                    }
+                    (Some(e), None) => {
+                        let b1 = scratch.borrow_mut().get(&e.potentials, v) / e.divide + e.per_m * d_ends;
+                        dist_k.max(b1)
+                    }
+                    (None, Some(e2)) => {
+                        let b2 = blend_scratch.borrow_mut().get(&e2.potentials, v) / e2.divide + e2.per_m * d_ends;
+                        dist_k.max(b2)
+                    }
+                    (None, None) => dist_k,
+                };
+            }
             let at = g.coord(v);
             match (active_pot, active_secondary) {
                 (Some(e), None) if e.per_m > 0.0 => {
@@ -1187,7 +1348,6 @@ impl Search {
         let mut best = INF;
         let mut best_end: Option<(u32, M::S, u32)> = None;
         let (sf, sb) = (es * 2, es * 2 + 1);
-        let (tf, tb) = (et * 2, et * 2 + 1);
         let target_sides = if SIDES {
             [
                 sides::snap_sides(g, dst, dst.original.unwrap_or(dst.point), tf),
@@ -1292,7 +1452,13 @@ impl Search {
                         blend_scratch.borrow_mut().prepare(&e2.potentials, seeds);
                     }
                 }
-                widen_at = widen_1.min(widen_2);
+                if key >= widen_d {
+                    widen_d = INF;
+                    if let Some(dp) = active_dist {
+                        dist_q.borrow_mut().prepare(&dp.potentials, &d_seeds);
+                    }
+                }
+                widen_at = widen_1.min(widen_2).min(widen_d);
                 push(heap, item);
                 heap.rekey(|_, item| {
                     let (_, d, de, stage) = M::S::parts(item);

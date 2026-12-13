@@ -124,7 +124,8 @@ impl Map {
         };
         let mut built = Metric::lazy(self.g, p.clone())
             .with_potentials(self.potentials_for(p))
-            .with_turn_table(self.turn_table_for(p));
+            .with_turn_table(self.turn_table_for(p))
+            .with_dist_potential(self.dist_potential_for(p));
         if let Some(pool) = &self.custom_weight_pool {
             built = built.with_weight_pool(pool);
         }
@@ -696,5 +697,31 @@ mod tests {
         let _retired = lru.take();
         assert_ne!(lru.generation(), gen0);
         assert!(lru.is_empty());
+    }
+
+    #[test]
+    fn map_attaches_dist_potential_with_scope_enforcement() {
+        let g = town();
+        let dir = crate::test_util::Temp::new();
+        let _ = write_pool(g, &dir.0, &["safer", "direct"]);
+        let hier = dir.0.join("town.swmap.hier");
+        let loaded = sidewinder_core::hierarchy::load(&hier, g).unwrap();
+        let dc = sidewinder_core::hierarchy::distance::customize(g, &loaded.hierarchy, &loaded.down, sidewinder_core::hierarchy::distance::Scope::Rider);
+        sidewinder_core::hierarchy::distance::write(&sidewinder_core::hierarchy::distance::path_for(&hier), g, loaded.id(), &dc, &json!({})).unwrap();
+        let pool = Arc::new(Pool::load(&hier, g).unwrap());
+        assert!(pool.distance.is_some());
+        let map = Map::new(g).with_hierarchy(Some(pool));
+
+        let p_builtin = Params::builtin("safer", None).unwrap();
+        assert!(map.metric(&p_builtin).dist_potential.is_some());
+
+        let p_custom = crate::street::model("bike", "safer", json!({"parks": 1.8, "detour": 0.25}), json!({}));
+        assert!(map.metric(&p_custom).dist_potential.is_some());
+
+        let p_car = Params::builtin("car", None).unwrap();
+        assert!(
+            map.metric(&p_car).dist_potential.is_none(),
+            "rider-scoped distance hierarchy must never attach to car metrics"
+        );
     }
 }
