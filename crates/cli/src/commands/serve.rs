@@ -85,6 +85,16 @@ pub struct Args {
     /// triggers on-demand customization when permitted.
     #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 28)]
     pub customize_after_settled: usize,
+    /// Qualifying hits within one hour before a public key's custom profile
+    /// queues on-demand customization; 0 disables public auto-promotion and
+    /// public `/v1/profiles/prepare` queueing.
+    #[arg(long, default_value_t = 0, display_order = 28)]
+    pub customize_public_hits: usize,
+    /// Maximum new public on-demand customizations per hour across the server;
+    /// omitted or 0 defaults to max(1, per_hour / 3), capped below per_hour
+    /// when per_hour >= 2.
+    #[arg(long, display_order = 28)]
+    pub customize_public_per_hour: Option<usize>,
     /// GeoJSON FeatureCollection of places (docs/API.md, "A places file"):
     /// powers `passPlaces`, corner `cues`, and `ref` stops. Validated once at
     /// startup; a malformed file prevents the server from starting.
@@ -123,6 +133,10 @@ pub fn app(args: &Args) -> Result<App> {
     customizer.lock_file = args.customize_lock_file.clone();
     customizer.per_hour = args.customize_per_hour;
     customizer.after_settled = args.customize_after_settled;
+    customizer.public_hits = args.customize_public_hits;
+    if let Some(n) = args.customize_public_per_hour {
+        customizer.public_per_hour = n;
+    }
     // Keys callers must send (Authorization: Bearer <key>), comma-separated.
     let keys = api_keys()?;
     let mut app = server_app_with(&args.graph, args.lazy_weights, args.transit, !args.no_hierarchy)?
@@ -214,5 +228,37 @@ mod environment_tests {
             }
             assert!(child.status().unwrap().success());
         }
+    }
+
+    #[test]
+    fn customize_public_flags_default_disabled_and_parse_overrides() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        let defaults = Wrapper::try_parse_from(["serve", "--graph", "region.swmap"]).unwrap().args;
+        assert_eq!(defaults.customize_public_hits, 0);
+        assert_eq!(defaults.customize_public_per_hour, None);
+
+        let custom = Wrapper::try_parse_from([
+            "serve",
+            "--graph",
+            "region.swmap",
+            "--customize",
+            "na=4",
+            "--customize-per-hour",
+            "6",
+            "--customize-public-hits",
+            "3",
+            "--customize-public-per-hour",
+            "2",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(custom.customize_public_hits, 3);
+        assert_eq!(custom.customize_public_per_hour, Some(2));
+        assert_eq!(custom.customize_per_hour, 6);
     }
 }
