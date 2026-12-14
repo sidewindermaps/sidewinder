@@ -660,7 +660,7 @@ fn legs_of<'a>(trip: &Trip<'a>, routes: &'a [(Route, Arc<Metric<'static>>)]) -> 
 }
 
 fn shaped(trip: &Trip, routes: &[(Route, Arc<Metric<'static>>)]) -> Value {
-    shape_legs_kept(trip.p, &legs_of(trip, routes), trip.ramp_crossings, false, |_, _| {}).0
+    shape_legs_kept(trip.p, &legs_of(trip, routes), trip.ramp_crossings).0
 }
 
 fn time(routes: &[(Route, Arc<Metric<'static>>)]) -> f64 {
@@ -1139,11 +1139,23 @@ impl Outcome {
     /// The answer's `passPlaces`, on its line as answered (`out`'s
     /// `geometry`, before park names add points; they move `index` after).
     pub(crate) fn answer(&self, out: &Value, within: f64) -> Value {
-        let m = measure(out);
+        let line: Vec<[f64; 2]> = out["geometry"]["coordinates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| [c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0)])
+            .collect();
+        self.answer_on(&line, within)
+    }
+
+    /// The answer's `passPlaces` directly on the simplified `[lng, lat]` line
+    /// (works regardless of output `geometry` encoding or omitted audit arrays).
+    pub(crate) fn answer_on(&self, line: &[[f64; 2]], within: f64) -> Value {
+        let cum = cumulative(line);
         let mut places = Vec::new();
         let mut dropped = self.dropped.clone();
         for n in &self.named {
-            let (at, off, left) = Fitter::new(n.point, n.outline.as_deref()).on_line(&m.line, &m.cum);
+            let (at, off, left) = Fitter::new(n.point, n.outline.as_deref()).on_line(line, &cum);
             if off > within + 0.5 {
                 // The search passes it on its own measure; the answer's
                 // simplified line doesn't, by a metre or so.
@@ -1155,10 +1167,10 @@ impl Outcome {
             row["at"] = json!(at.max(0.0).round() as i64);
             row["off"] = json!(off.max(0.0).round() as i64);
             row["side"] = json!(if left { "left" } else { "right" });
-            let k = m.cum.partition_point(|&c| c < at);
-            let index = [k.saturating_sub(1), k.min(m.cum.len().saturating_sub(1))]
+            let k = cum.partition_point(|&c| c < at);
+            let index = [k.saturating_sub(1), k.min(cum.len().saturating_sub(1))]
                 .into_iter()
-                .min_by(|&x, &y| (m.cum[x] - at).abs().total_cmp(&(m.cum[y] - at).abs()))
+                .min_by(|&x, &y| (cum[x] - at).abs().total_cmp(&(cum[y] - at).abs()))
                 .unwrap_or(0);
             row["index"] = json!(index);
             row["planned"] = json!(n.planned);

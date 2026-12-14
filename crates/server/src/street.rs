@@ -94,16 +94,13 @@ pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, 
     let mut top = Vec::new();
     if let Value::Object(o) = &v {
         top = o.keys().cloned().collect();
-        for key in o.keys() {
-            if preferences::is_name(key) {
-                return Err(Problem::bad(format!(
-                    "{key} is a preference: send it in preferences, like {{\"preferences\": {{\"{key}\": 2}}}}."
-                )));
-            }
-            if matches!(key.as_str(), "newRider" | "cargo" | "stepFree") {
-                return Err(Problem::bad(format!(
-                    "{key} is a modifier: send it in modifiers, like {{\"modifiers\": {{\"{key}\": true}}}}."
-                )));
+        if request == "route" {
+            for key in ["steps", "crossings"] {
+                if o.get(key).is_some_and(Value::is_number) {
+                    return Err(Problem::bad(format!(
+                        "{key} is true or false; to send the {key} preference, put it in preferences, like {{\"preferences\": {{\"{key}\": 2}}}}."
+                    )));
+                }
             }
         }
     }
@@ -118,6 +115,16 @@ pub(crate) fn unreadable_field(e: &str, request: &str, top: &[String]) -> Proble
         && let Some(name) = rest.split('`').next()
         && top.iter().any(|k| k == name)
     {
+        if preferences::is_name(name) {
+            return Problem::bad(format!(
+                "{name} is a preference: send it in preferences, like {{\"preferences\": {{\"{name}\": 2}}}}."
+            ));
+        }
+        if matches!(name, "newRider" | "cargo" | "stepFree") {
+            return Problem::bad(format!(
+                "{name} is a modifier: send it in modifiers, like {{\"modifiers\": {{\"{name}\": true}}}}."
+            ));
+        }
         let a = if request.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
         return Problem::bad(format!("There's no field called {name} in {a} {request} request."));
     }

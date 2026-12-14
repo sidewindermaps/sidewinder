@@ -52,11 +52,12 @@ pub mod gates;
 mod http_timeout;
 mod map;
 mod metric_key;
+mod polyline;
 mod shape;
 pub use admission::{AllowedMethod, Endpoint, QueueKind};
 pub use family::{Family, Mount};
 pub use map::{DEFAULT_REGION, Map};
-pub use shape::{Leg, shape, shape_legs, shape_with_cues};
+pub use shape::{GeometryFormat, Leg, shape, shape_legs, shape_with_cues};
 
 // The endpoints, a family a module: each its request, checks, handler and answer.
 mod annotate;
@@ -550,6 +551,36 @@ impl App {
         }
         out
     }
+
+    /// Typed equivalent of `meta` for zero-DOM `/v1/route` serialization.
+    pub(crate) fn meta_typed<'a>(&self, started: Instant, work: Option<usize>, maps: &[&'a Map]) -> shape::ShapedMeta<'a> {
+        let mut used: Vec<&'a Map> = Vec::new();
+        for &m in maps {
+            if !used.iter().any(|&u| std::ptr::eq(u, m)) {
+                used.push(m);
+            }
+        }
+        let stamps = (!used.is_empty()).then(|| {
+            used.iter()
+                .map(|m| shape::MapStamp {
+                    region: &m.region,
+                    built_at: m.built_at.as_deref(),
+                    osm_as_of: &m.osm_as_of,
+                })
+                .collect()
+        });
+        shape::ShapedMeta {
+            engine: "sidewinder",
+            version: env!("CARGO_PKG_VERSION"),
+            ms: (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+            work,
+            maps: stamps,
+            detour_cap_skipped: None,
+            places: None,
+            places_error: None,
+            extra: serde_json::Map::new(),
+        }
+    }
 }
 
 fn stopped(reason: SearchStopped) -> Problem {
@@ -586,6 +617,18 @@ fn answer(r: Result<Value, Problem>) -> Response {
     }
 }
 
+pub(crate) fn answer_bytes(r: Result<Vec<u8>, Problem>) -> Response {
+    match r {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"))],
+            bytes,
+        )
+            .into_response(),
+        Err(p) => answer(Err(p)),
+    }
+}
+
 fn busy() -> Problem {
     Problem::new(503, "busy", "Routing is busy right now. Try again in a minute.").with_reason(Problem::REASON_QUEUE)
 }
@@ -610,10 +653,14 @@ pub(crate) fn map_has_elevation(map: &Map) -> bool {
 /// Map attribution for endpoints that report elevation: credits Copernicus DEM
 /// only when at least one consulted map carries elevation data.
 pub(crate) fn elevation_attribution(maps: &[&Map]) -> Value {
+    elevation_attribution_ref(maps).clone()
+}
+
+pub(crate) fn elevation_attribution_ref(maps: &[&Map]) -> &'static Value {
     if maps.iter().any(|m| map_has_elevation(m)) {
-        sidewinder_core::credit::ELEVATION.clone()
+        &sidewinder_core::credit::ELEVATION
     } else {
-        sidewinder_core::credit::MAP.clone()
+        &sidewinder_core::credit::MAP
     }
 }
 

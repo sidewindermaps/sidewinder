@@ -3,16 +3,17 @@
 //! infrastructure, crossings and liberties told along it. `/v1/route` and
 //! every endpoint that answers with a route shape theirs here.
 
-use crate::cues::{Corner, Cues};
-use crate::{CrossingIndex, parks, ramps};
-use serde_json::{Value, json};
+use crate::avoid::AvoidAnswer;
+use crate::cues::{Corner, Cues, ShapedLandmark};
+use crate::{CrossingIndex, parks, polyline, ramps};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::cues as turn_cues;
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::instructions::{self, CONTINUE_ON_STREET, FINISH, U_TURN_UNKNOWN};
 use sidewinder_core::kinds;
 use sidewinder_core::route::{self, Route};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Alleycat's liberties shorter than this aren't listed (a client's route facts skip them too).
@@ -20,6 +21,44 @@ const LIBERTY_MIN_M: f64 = 25.0;
 
 /// Ramer-Douglas-Peucker simplification tolerance for route geometry, metres.
 const SIMPLIFY_M: f64 = 1.0;
+
+/// Requested route geometry encoding (`POST /v1/route`).
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GeometryFormat {
+    #[default]
+    Geojson,
+    Polyline,
+    Polyline6,
+}
+
+/// Controls which optional geometry/audit sections `shape_legs_typed` computes and emits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapeOptions {
+    pub geometry: GeometryFormat,
+    pub steps: bool,
+    pub classes: bool,
+    pub infra: bool,
+    pub crossings: bool,
+    pub ramp_crossings: bool,
+    pub park_names: bool,
+    pub cues: Cues,
+}
+
+impl Default for ShapeOptions {
+    fn default() -> Self {
+        Self {
+            geometry: GeometryFormat::Geojson,
+            steps: true,
+            classes: true,
+            infra: true,
+            crossings: true,
+            ramp_crossings: false,
+            park_names: false,
+            cues: Cues::NONE,
+        }
+    }
+}
 
 /// One answer's leg: the map it was routed on, the model, and the route.
 pub struct Leg<'a> {
@@ -31,22 +70,44 @@ pub struct Leg<'a> {
 
 const LEVELS: [&str; 3] = ["quiet", "moderate", "busy"];
 
-/// The value covering most of the distance between coordinate indices a and b.
-fn dominant<T: PartialEq + Clone>(spans: &[(usize, usize, T)], cum: &[f64], a: usize, b: usize) -> Option<T> {
-    let mut totals: Vec<(T, f64)> = Vec::new();
-    for (s, e, v) in spans {
-        let (lo, hi) = ((*s).max(a), (*e).min(b));
+/// The value covering most of the distance between coordinate indices `a` and `b`.
+/// `spans` is sorted and contiguous by `(s, e)`.
+fn dominant<T: PartialEq + Copy>(spans: &[(usize, usize, T)], cum: &[f64], a: usize, b: usize) -> Option<T> {
+    if a > b {
+        return None;
+    }
+    let start = spans.partition_point(|x| x.1 < a);
+    let first = spans.get(start)?;
+    let mut stack: [(T, f64); 16] = [(first.2, 0.0); 16];
+    let mut stack_len = 0usize;
+    let mut overflow: Vec<(T, f64)> = Vec::new();
+    for &(s, e, v) in &spans[start..] {
+        if s > b || (a < b && s >= b) {
+            break;
+        }
+        let (lo, hi) = (s.max(a), e.min(b));
         if hi > lo {
             let d = cum[hi] - cum[lo];
-            match totals.iter_mut().find(|t| t.0 == *v) {
-                Some(t) => t.1 += d,
-                None => totals.push((v.clone(), d)),
+            if let Some(t) = stack[..stack_len].iter_mut().find(|t| t.0 == v) {
+                t.1 += d;
+            } else if let Some(t) = overflow.iter_mut().find(|t| t.0 == v) {
+                t.1 += d;
+            } else if stack_len < stack.len() {
+                stack[stack_len] = (v, d);
+                stack_len += 1;
+            } else {
+                overflow.push((v, d));
             }
-        } else if a == b && *s <= a && a <= *e {
-            return Some(v.clone());
+        } else if a == b && s <= a && a <= e {
+            return Some(v);
         }
     }
-    totals.into_iter().max_by(|x, y| x.1.total_cmp(&y.1)).map(|t| t.0)
+    stack[..stack_len]
+        .iter()
+        .chain(overflow.iter())
+        .copied()
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+        .map(|t| t.0)
 }
 
 pub(crate) struct Crossing {
@@ -110,11 +171,6 @@ fn left_crossings(g: &Graph, r: &Route, index: &CrossingIndex) -> Vec<Crossing> 
     out
 }
 
-/// An answer's object from its fields.
-fn object<const N: usize>(fields: [(&str, Value); N]) -> serde_json::Map<String, Value> {
-    fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
-}
-
 pub(crate) fn round5(x: f64) -> f64 {
     (x * 1e5).round() / 1e5
 }
@@ -126,6 +182,9 @@ pub(crate) fn round5(x: f64) -> f64 {
 /// read as a climb; ascent and descent already pass over holes. A line with
 /// no elevation anywhere is left as it is.
 fn fill_elevation_holes(pts: &mut [[f64; 3]]) {
+    if pts.iter().all(|p| p[2].is_finite()) {
+        return;
+    }
     let known: Vec<usize> = (0..pts.len()).filter(|&i| pts[i][2].is_finite()).collect();
     let (Some(&first), Some(&last)) = (known.first(), known.last()) else {
         return;
@@ -160,30 +219,43 @@ fn fill_elevation_holes(pts: &mut [[f64; 3]]) {
 /// points that must stay, the fewest points that keep the line within `tol`
 /// metres of where it was. Marks the points kept.
 fn simplify(pts: &[[f64; 3]], keep: &mut [bool], tol: f64) {
-    let anchors: Vec<usize> = (0..pts.len()).filter(|&i| keep[i]).collect();
-    let mut stack: Vec<(usize, usize)> = anchors.windows(2).map(|w| (w[0], w[1])).collect();
-    while let Some((a, b)) = stack.pop() {
-        if b <= a + 1 {
-            continue;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut prev: Option<usize> = None;
+    for (i, &k) in keep.iter().enumerate().take(pts.len()) {
+        if k {
+            if let Some(a) = prev
+                && i > a + 1
+            {
+                stack.push((a, i));
+            }
+            prev = Some(i);
         }
+    }
+    let tol2 = tol * tol;
+    while let Some((a, b)) = stack.pop() {
         let kx = pts[a][1].to_radians().cos() * 111_320.0;
         let ky = 110_540.0;
         let xy = |p: &[f64; 3]| (sidewinder_core::geo::longitude_delta(pts[a][0], p[0]) * kx, (p[1] - pts[a][1]) * ky);
         let (bx, by) = xy(&pts[b]);
         let l2 = bx * bx + by * by;
-        let (mut far, mut far_d) = (a, 0.0);
+        let (mut far, mut far_d2) = (a, 0.0);
         for (i, p) in pts.iter().enumerate().take(b).skip(a + 1) {
             let (px, py) = xy(p);
             let t = if l2 > 0.0 { ((px * bx + py * by) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            let d = (px - t * bx).hypot(py - t * by);
-            if d > far_d {
-                (far, far_d) = (i, d);
+            let (dx, dy) = (px - t * bx, py - t * by);
+            let d2 = dx * dx + dy * dy;
+            if d2 > far_d2 {
+                (far, far_d2) = (i, d2);
             }
         }
-        if far_d > tol {
+        if far_d2 > tol2 {
             keep[far] = true;
-            stack.push((a, far));
-            stack.push((far, b));
+            if far > a + 1 {
+                stack.push((a, far));
+            }
+            if b > far + 1 {
+                stack.push((far, b));
+            }
         }
     }
 }
@@ -192,8 +264,8 @@ struct Step {
     distance: f64,
     time: f64,
     street: String,
-    road_class: String,
-    traffic: String,
+    road_class: &'static str,
+    traffic: &'static str,
     sign: i32,
     text: String,
     from: usize,
@@ -224,19 +296,42 @@ fn path_street(g: &Graph, r: &Route, from: usize, to: usize, length: f64) -> (u3
     };
     let head = usize::from(!std::ptr::eq(first, &r.pieces[0]));
     let tail = usize::from(!std::ptr::eq(last, &r.pieces[r.pieces.len() - 1]));
-    let mut by_name: HashMap<u32, f64> = HashMap::new();
+    let end = r.pieces.len() - tail;
+    // `r.piece_first` is monotonically non-decreasing, and each piece ends at
+    // `piece_first[k] + pts.len().saturating_sub(1)`, which is also monotonic.
+    let mut lo = head;
+    let mut hi = end;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let b = r.piece_first[mid] + r.pieces[mid].pts.len().saturating_sub(1);
+        if b <= from {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut by_name: Vec<(u32, f64)> = Vec::new();
     let mut crosses = 0;
-    for k in head..r.pieces.len() - tail {
+    for k in lo..end {
+        let a = r.piece_first[k];
+        if a >= to {
+            break;
+        }
         let p = &r.pieces[k];
-        let (a, b) = (r.piece_first[k], r.piece_first[k] + p.pts.len().saturating_sub(1));
-        if b <= from || a >= to {
+        let b = a + p.pts.len().saturating_sub(1);
+        if b <= from {
             continue;
         }
         let e = p.de >> 1;
         if let Some(pn) = g.path_name(e) {
             let share = (p.len / f64::from(g.edge_len(e as usize)).max(1e-9)).min(1.0);
             if pn.beside != 0 {
-                *by_name.entry(pn.beside).or_default() += f64::from(pn.beside_dm) / 10.0 * share;
+                let d = f64::from(pn.beside_dm) / 10.0 * share;
+                if let Some(entry) = by_name.iter_mut().find(|x| x.0 == pn.beside) {
+                    entry.1 += d;
+                } else {
+                    by_name.push((pn.beside, d));
+                }
             }
             if crosses == 0 {
                 crosses = pn.crosses;
@@ -261,14 +356,352 @@ fn path_street(g: &Graph, r: &Route, from: usize, to: usize, length: f64) -> (u3
 /// road, so bikes read the way's own level.
 pub(crate) fn traffic_level(g: &Graph, m: &Metric, de: u32) -> u8 {
     let w = g.way_of(de);
+    traffic_level_of(g, m, &w, de)
+}
+
+#[inline]
+fn traffic_level_of(g: &Graph, m: &Metric, w: &graph::WayInfo, de: u32) -> u8 {
     let beside =
         m.p.foot && (w.rc().is_path() || w.has2(graph::W2_SIDEWALK)) && !w.has2(graph::W2_CROSSING) && g.area((de >> 1) as usize) & graph::AREA_BUSY != 0;
     if beside { kinds::BUSY.max(w.level) } else { w.level }
 }
 
 /// A stretch's road class in the answer; a ferry says so (it has no highway tag).
+#[inline]
 fn class_name(w: &graph::WayInfo) -> &'static str {
     if w.has(graph::W_FERRY) { "ferry" } else { w.rc().name() }
+}
+
+// ---------------------------------------------------------------- typed JSON response
+// Struct fields are ordered in ASCII key order so direct `serde_json::to_writer`
+// output is byte-for-byte identical to `serde_json::Value`'s BTreeMap ordering.
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum RouteGeometry {
+    GeoJson {
+        coordinates: Vec<(f64, f64, i64)>,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    },
+    Polyline(String),
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShapedOrdinal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    pub counts: &'static str,
+    pub n: u8,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShapedStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crosses: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub distance: f64,
+    pub duration: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    pub from: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landmark: Option<ShapedLandmark>,
+    pub maneuver: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordinal: Option<ShapedOrdinal>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub ref_: Option<String>,
+    pub road_class: &'static str,
+    pub street: String,
+    pub text: String,
+    pub to: usize,
+    pub traffic: &'static str,
+}
+
+pub(crate) struct ShapedClass<'a> {
+    pub from: usize,
+    pub to: usize,
+    pub road_class: &'static str,
+    pub traffic: &'static str,
+    pub rough: &'a str,
+}
+
+impl Serialize for ShapedClass<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let len = if self.rough.is_empty() { 4 } else { 5 };
+        let mut seq = s.serialize_seq(Some(len))?;
+        seq.serialize_element(&self.from)?;
+        seq.serialize_element(&self.to)?;
+        seq.serialize_element(self.road_class)?;
+        seq.serialize_element(self.traffic)?;
+        if !self.rough.is_empty() {
+            seq.serialize_element(self.rough)?;
+        }
+        seq.end()
+    }
+}
+
+pub(crate) struct ShapedInfra<'a> {
+    pub from: usize,
+    pub to: usize,
+    pub kind: &'static str,
+    pub name: &'a str,
+}
+
+impl Serialize for ShapedInfra<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(4))?;
+        seq.serialize_element(&self.from)?;
+        seq.serialize_element(&self.to)?;
+        seq.serialize_element(self.kind)?;
+        seq.serialize_element(self.name)?;
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShapedCrossing {
+    pub class: &'static str,
+    pub coord: [f64; 2],
+    pub index: usize,
+    pub kind: &'static str,
+    pub lanes: Option<u16>,
+    pub light: bool,
+    pub maxspeed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<&'static str>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub ref_: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub road: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<&'static str>,
+    pub street: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShapedAreas {
+    pub busy: f64,
+    pub lively: f64,
+    pub park: f64,
+    pub vibrant: f64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ShapedLiberty {
+    pub distance: f64,
+    pub from: usize,
+    pub kind: sidewinder_core::cost::Liberty,
+    pub street: String,
+    pub to: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MapStamp<'a> {
+    pub built_at: Option<&'a str>,
+    pub osm_as_of: &'a Value,
+    pub region: &'a str,
+}
+
+pub(crate) struct ShapedMeta<'a> {
+    pub engine: &'static str,
+    pub version: &'static str,
+    pub ms: f64,
+    pub work: Option<usize>,
+    pub maps: Option<Vec<MapStamp<'a>>>,
+    pub detour_cap_skipped: Option<bool>,
+    pub places: Option<Vec<Value>>,
+    pub places_error: Option<&'static str>,
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl Serialize for ShapedMeta<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(None)?;
+        if self.extra.is_empty() {
+            // Fast path: emit fields in exact ASCII key order.
+            if let Some(skipped) = self.detour_cap_skipped {
+                map.serialize_entry("detourCapSkipped", &skipped)?;
+            }
+            map.serialize_entry("engine", self.engine)?;
+            if let Some(maps) = &self.maps {
+                map.serialize_entry("maps", maps)?;
+            }
+            map.serialize_entry("ms", &self.ms)?;
+            if let Some(places) = &self.places {
+                map.serialize_entry("places", places)?;
+            }
+            if let Some(err) = self.places_error {
+                map.serialize_entry("placesError", err)?;
+            }
+            map.serialize_entry("version", self.version)?;
+            if let Some(work) = self.work {
+                map.serialize_entry("work", &work)?;
+            }
+            return map.end();
+        }
+        // Merge-emit sorted with `self.extra` (BTreeMap) when `refs` added metadata.
+        let mut extra = self.extra.iter().peekable();
+        macro_rules! flush_before {
+            ($key:expr) => {
+                while let Some(&(k, v)) = extra.peek() {
+                    if k.as_str() < $key {
+                        map.serialize_entry(k, v)?;
+                        extra.next();
+                    } else {
+                        break;
+                    }
+                }
+            };
+        }
+        if let Some(skipped) = self.detour_cap_skipped {
+            flush_before!("detourCapSkipped");
+            if !self.extra.contains_key("detourCapSkipped") {
+                map.serialize_entry("detourCapSkipped", &skipped)?;
+            }
+        }
+        flush_before!("engine");
+        if !self.extra.contains_key("engine") {
+            map.serialize_entry("engine", self.engine)?;
+        }
+        if let Some(maps) = &self.maps {
+            flush_before!("maps");
+            if !self.extra.contains_key("maps") {
+                map.serialize_entry("maps", maps)?;
+            }
+        }
+        flush_before!("ms");
+        if !self.extra.contains_key("ms") {
+            map.serialize_entry("ms", &self.ms)?;
+        }
+        if let Some(places) = &self.places {
+            flush_before!("places");
+            if !self.extra.contains_key("places") {
+                map.serialize_entry("places", places)?;
+            }
+        }
+        if let Some(err) = self.places_error {
+            flush_before!("placesError");
+            if !self.extra.contains_key("placesError") {
+                map.serialize_entry("placesError", err)?;
+            }
+        }
+        flush_before!("version");
+        if !self.extra.contains_key("version") {
+            map.serialize_entry("version", self.version)?;
+        }
+        if let Some(work) = self.work {
+            flush_before!("work");
+            if !self.extra.contains_key("work") {
+                map.serialize_entry("work", &work)?;
+            }
+        }
+        for (k, v) in extra {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+pub(crate) enum Attribution {
+    Static(&'static Value),
+    Owned(Vec<Value>),
+}
+
+impl Attribution {
+    pub(crate) fn merge(&mut self, credits: &[Value]) {
+        if credits.is_empty() {
+            return;
+        }
+        let owned = match self {
+            Attribution::Static(v) => {
+                let mut vec = v.as_array().cloned().unwrap_or_default();
+                sidewinder_core::credit::merge(&mut vec, credits);
+                vec
+            }
+            Attribution::Owned(vec) => {
+                sidewinder_core::credit::merge(vec, credits);
+                return;
+            }
+        };
+        *self = Attribution::Owned(owned);
+    }
+}
+
+impl Serialize for Attribution {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Attribution::Static(v) => v.serialize(s),
+            Attribution::Owned(v) => v.serialize(s),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RouteAnswer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub areas: Option<ShapedAreas>,
+    pub ascent: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<Attribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avoid: Option<AvoidAnswer<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<ShapedClass<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossings: Option<Vec<ShapedCrossing>>,
+    pub descent: i64,
+    pub distance: i64,
+    pub duration: i64,
+    pub geometry: RouteGeometry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub infra: Option<Vec<ShapedInfra<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liberties: Option<Vec<ShapedLiberty>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ShapedMeta<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parks: Option<Vec<(usize, usize, String)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_places: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passes: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refs: Option<&'a [Value]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<ShapedStep>>,
+}
+
+impl RouteAnswer<'_> {
+    /// Conservative pre-size estimate for direct JSON byte serialization so
+    /// `serde_json::to_writer` avoids repeated buffer reallocations.
+    pub(crate) fn estimated_json_bytes(&self) -> usize {
+        let geom = match &self.geometry {
+            RouteGeometry::GeoJson { coordinates, .. } => coordinates.len() * 32 + 64,
+            RouteGeometry::Polyline(s) => s.len() + 32,
+        };
+        let steps = self.steps.as_ref().map_or(0, |v| v.len() * 180);
+        let classes = self.classes.as_ref().map_or(0, |v| v.len() * 36);
+        let infra = self.infra.as_ref().map_or(0, |v| v.len() * 44);
+        let crossings = self.crossings.as_ref().map_or(0, |v| v.len() * 170);
+        geom + steps + classes + infra + crossings + 2048
+    }
+
+    pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut buf = Vec::with_capacity(self.estimated_json_bytes());
+        serde_json::to_writer(&mut buf, self)?;
+        Ok(buf)
+    }
 }
 
 /// The legs of a trip, joined into one answer in the route response shape,
@@ -302,49 +735,64 @@ pub fn shape_with_cues(
 /// be picked for (`App::landmarks`).
 pub(crate) fn shape_cued(g: &Graph, m: &Metric, legs: &[Route], crossings: &CrossingIndex, cues: Cues) -> (Value, Vec<Corner>) {
     let legs: Vec<Leg> = legs.iter().map(|route| Leg { g, m, crossings, route }).collect();
-    let (out, _, corners) = shape_legs_cued(&m.p, &legs, false, false, cues, |_, _| {});
-    (out, corners)
+    let opts = ShapeOptions {
+        cues,
+        ..ShapeOptions::default()
+    };
+    let (answer, _, corners, _) = shape_legs_typed(&m.p, &legs, opts, false, |_, _, _| {});
+    (serde_json::to_value(&answer).expect("shaped route"), corners)
 }
 
 /// The answer for a trip's legs under the parameters `p`, each leg routed on
 /// its own map (one map, for almost every trip).
 pub fn shape_legs(p: &Params, legs: &[Leg]) -> Value {
-    shape_legs_kept(p, legs, false, false, |_, _| {}).0
+    shape_legs_kept(p, legs, false).0
 }
 
-/// As `shape_legs`, with the point of the legs' joined line each answer
-/// coordinate is (the legs' points in order, a shared stop once). `add`
-/// adds to the answer before park names insert their points, given the same
-/// points, so its indexes into `coords` are moved with every other's.
-pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, park_names: bool, add: impl FnOnce(&mut Value, &[usize])) -> (Value, Vec<usize>) {
-    let (out, kept, _) = shape_legs_cued(p, legs, ramp_crossings, park_names, Cues::NONE, add);
-    (out, kept)
+/// As `shape_legs`, with the index into the legs' joined line of each kept
+/// answer coordinate (the legs' points in order, a shared stop once).
+pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool) -> (Value, Vec<usize>) {
+    let opts = ShapeOptions {
+        ramp_crossings,
+        ..ShapeOptions::default()
+    };
+    let (answer, kept, _, _) = shape_legs_typed(p, legs, opts, false, |_, _, _| {});
+    (serde_json::to_value(&answer).expect("shaped route"), kept)
 }
 
-/// As `shape_legs_kept`, with the turn steps' `cues`: an `ordinal` where
-/// one is sure (and the words for it where the street has no name), and,
-/// with `cues.landmark`, the corners a landmark can be picked for.
-pub(crate) fn shape_legs_cued(
+/// Core typed route shaper used by `/v1/route` (direct JSON serialization) and
+/// all `Value`-returning helpers.
+///
+/// Returns `(answer, kept, corners, line)` where `line` is populated whenever
+/// `opts.cues.landmark` (or `need_line_for_add` / `opts.park_names` /
+/// crossings) requested it, including any park boundary points inserted when
+/// `opts.park_names` is true.
+pub(crate) fn shape_legs_typed<'a>(
     p: &Params,
-    legs: &[Leg],
-    ramp_crossings: bool,
-    park_names: bool,
-    cues: Cues,
-    add: impl FnOnce(&mut Value, &[usize]),
-) -> (Value, Vec<usize>, Vec<Corner>) {
+    legs: &[Leg<'a>],
+    opts: ShapeOptions,
+    need_line_for_add: bool,
+    add: impl FnOnce(&mut RouteAnswer<'a>, &[usize], &[[f64; 2]]),
+) -> (RouteAnswer<'a>, Vec<usize>, Vec<Corner>, Vec<[f64; 2]>) {
+    let total_pts: usize = legs.iter().map(|l| l.route.coords.len()).sum();
     let mut corners: Vec<Corner> = Vec::new();
-    let mut pts: Vec<[f64; 3]> = Vec::new();
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(total_pts);
     let mut steps: Vec<Step> = Vec::new();
-    let mut instruction_points = Vec::new();
-    let mut classes: Vec<(usize, usize, (String, String, String))> = Vec::new();
-    let mut infra: Vec<(usize, usize, &str, String)> = Vec::new();
+    let mut instruction_points: Vec<usize> = Vec::new();
+    let mut classes: Vec<ShapedClass<'a>> = Vec::new();
+    let mut infra: Vec<ShapedInfra<'a>> = Vec::new();
     let mut cross: Vec<Crossing> = Vec::new();
     // Per-leg spans, so signals cannot leak across maps or repeated visits.
     let mut signal_spans: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut liberties: Vec<(sidewinder_core::cost::Liberty, usize, usize, f64, String)> = Vec::new();
     let (mut distance, mut time, mut ascent, mut descent) = (0.0, 0.0, 0.0, 0.0);
     // Where each leg starts and ends on the line.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(legs.len());
+
+    let need_signals = !p.is_car() && opts.crossings;
+    let need_infra = !p.is_car() && opts.infra;
+    let need_piece_scan = need_signals || opts.steps || opts.classes || need_infra;
+
     for (li, leg) in legs.iter().enumerate() {
         let (g, m, r) = (leg.g, leg.m, leg.route);
         let same_point = pts.last().zip(r.coords.first()).is_some_and(|(a, b)| a[0] == b[0] && a[1] == b[1]);
@@ -368,16 +816,7 @@ pub(crate) fn shape_legs_cued(
         for (c, z) in r.coords.iter().zip(&r.ele).skip(skip) {
             pts.push([c[0], c[1], f64::from(*z)]);
         }
-        signal_spans.push(
-            route::details(r, |piece| piece.len > 0.0 && g.way_of(piece.de).has2(graph::W2_CROSSING_SIGNALS))
-                .into_iter()
-                .filter_map(|(a, b, signals)| (signals && a < b).then_some((a + offset, b + offset)))
-                .collect(),
-        );
-        let mut cum = vec![0.0];
-        for w in r.coords.windows(2) {
-            cum.push(cum.last().unwrap() + graph::haversine(w[0], w[1]));
-        }
+
         if m.p.alleycat {
             for (i, piece) in r.pieces.iter().enumerate().filter(|(_, p)| p.len > 0.0) {
                 let from = offset + r.piece_first[i];
@@ -400,43 +839,139 @@ pub(crate) fn shape_legs_cued(
                 }
             }
         }
-        let rc = route::details(r, |p| class_name(&g.way_of(p.de)).to_string());
-        let lv = route::details(r, |p| LEVELS[traffic_level(g, m, p.de) as usize].to_string());
-        let full = route::details(r, |p| {
-            let w = g.way_of(p.de);
-            let surface = g.name(w.surface);
-            (
-                class_name(&w).to_string(),
-                LEVELS[traffic_level(g, m, p.de) as usize].to_string(),
-                if kinds::is_rough(surface) { surface.to_string() } else { String::new() },
-            )
-        });
-        for (a, b, v) in full {
-            match classes.last_mut() {
-                Some(last) if last.2 == v && last.1 == a + offset => last.1 = b + offset,
-                _ => classes.push((a + offset, b + offset, v)),
-            }
-        }
-        if gap.is_some()
-            && let Some(first) = classes.get_mut(classes_before)
-        {
-            first.0 = offset - 1;
-        }
-        if !p.is_car() {
-            for (a, b, kind) in route::details(r, |p| {
-                let w = g.way_of(p.de);
-                (w.infra_for(p.de & 1 == 1), w.name)
-            }) {
-                if kind.0 != kinds::INFRA_NONE {
-                    infra.push((a + offset, b + offset, kinds::INFRA_NAMES[kind.0 as usize], g.name(kind.1).to_string()));
+
+        // Single fused pass over the leg's pieces: extracts signal spans,
+        // road-class and traffic-level spans for step dominance, full class
+        // spans, and bike infrastructure spans with zero heap String allocs.
+        let mut leg_signals: Vec<(usize, usize)> = Vec::new();
+        let mut cur_sig: Option<(usize, usize)> = None;
+        let mut rc: Vec<(usize, usize, &'static str)> = Vec::new();
+        let mut lv: Vec<(usize, usize, u8)> = Vec::new();
+        let mut cur_infra: Option<(usize, usize, u8, u32)> = None;
+        if need_piece_scan {
+            for (i, piece) in r.pieces.iter().enumerate() {
+                let a = r.piece_first[i];
+                let b = a + piece.pts.len() - 1;
+                let w = g.way_of(piece.de);
+                if need_signals {
+                    let sig = piece.len > 0.0 && w.has2(graph::W2_CROSSING_SIGNALS);
+                    if sig {
+                        match cur_sig {
+                            Some((_, ref mut end)) if *end == a => *end = b,
+                            Some((sa, sb)) => {
+                                if sa < sb {
+                                    leg_signals.push((sa + offset, sb + offset));
+                                }
+                                cur_sig = Some((a, b));
+                            }
+                            None => cur_sig = Some((a, b)),
+                        }
+                    } else if let Some((sa, sb)) = cur_sig.take()
+                        && sa < sb
+                    {
+                        leg_signals.push((sa + offset, sb + offset));
+                    }
+                }
+                if opts.steps || opts.classes {
+                    let c = class_name(&w);
+                    let level = traffic_level_of(g, m, &w, piece.de);
+                    if opts.steps {
+                        if let Some(last) = rc.last_mut()
+                            && last.2 == c
+                            && last.1 == a
+                        {
+                            last.1 = b;
+                        } else {
+                            rc.push((a, b, c));
+                        }
+                        if let Some(last) = lv.last_mut()
+                            && last.2 == level
+                            && last.1 == a
+                        {
+                            last.1 = b;
+                        } else {
+                            lv.push((a, b, level));
+                        }
+                    }
+                    if opts.classes {
+                        let rough = if w.surface == 0 {
+                            ""
+                        } else {
+                            let s = g.name(w.surface);
+                            if kinds::is_rough(s) { s } else { "" }
+                        };
+                        let traffic = LEVELS[level as usize];
+                        let (oa, ob) = (a + offset, b + offset);
+                        if let Some(last) = classes.last_mut()
+                            && last.road_class == c
+                            && last.traffic == traffic
+                            && last.rough == rough
+                            && last.to == oa
+                        {
+                            last.to = ob;
+                        } else {
+                            classes.push(ShapedClass {
+                                from: oa,
+                                to: ob,
+                                road_class: c,
+                                traffic,
+                                rough,
+                            });
+                        }
+                    }
+                }
+                if need_infra {
+                    let kind = w.infra_for(piece.de & 1 == 1);
+                    let name_id = w.name;
+                    match cur_infra {
+                        Some((_, ref mut end, k, n)) if k == kind && n == name_id && *end == a => *end = b,
+                        Some((ia, ib, k, n)) => {
+                            if k != kinds::INFRA_NONE {
+                                infra.push(ShapedInfra {
+                                    from: ia + offset,
+                                    to: ib + offset,
+                                    kind: kinds::INFRA_NAMES[k as usize],
+                                    name: g.name(n),
+                                });
+                            }
+                            cur_infra = Some((a, b, kind, name_id));
+                        }
+                        None => cur_infra = Some((a, b, kind, name_id)),
+                    }
                 }
             }
+            if let Some((sa, sb)) = cur_sig
+                && sa < sb
+            {
+                leg_signals.push((sa + offset, sb + offset));
+            }
+            if let Some((ia, ib, k, n)) = cur_infra
+                && k != kinds::INFRA_NONE
+            {
+                infra.push(ShapedInfra {
+                    from: ia + offset,
+                    to: ib + offset,
+                    kind: kinds::INFRA_NAMES[k as usize],
+                    name: g.name(n),
+                });
+            }
+        }
+        if need_signals {
+            signal_spans.push(leg_signals);
+        }
+        if opts.classes
+            && gap.is_some()
+            && let Some(first) = classes.get_mut(classes_before)
+        {
+            first.from = offset - 1;
+        }
+        if need_signals {
             cross.extend(
                 left_crossings(g, r, leg.crossings)
                     .into_iter()
                     .map(|c| Crossing { index: c.index + offset, ..c }),
             );
-            if ramp_crossings && g.car_roads {
+            if opts.ramp_crossings && g.car_roads {
                 cross.extend(
                     ramps::junctions(g, m, r, leg.crossings)
                         .into_iter()
@@ -444,84 +979,95 @@ pub(crate) fn shape_legs_cued(
                 );
             }
         }
-        let mut ins = instructions::instructions(g, m, r);
-        // A leg that sets off back the way the last one came turns around at the stop.
-        let back = li > 0
-            && std::ptr::eq(legs[li - 1].g, g)
-            && route::told_ends(legs[li - 1].route)
-                .zip(route::told_ends(r))
-                .is_some_and(|((_, p), (q, _))| p.de ^ 1 == q.de);
-        if back && ins[0].sign == CONTINUE_ON_STREET {
-            ins[0].sign = U_TURN_UNKNOWN;
-        }
-        let turns = if cues.any() { turn_cues::turns(g, m, r, &ins) } else { Vec::new() };
-        for (i, ins) in ins.into_iter().enumerate() {
-            instruction_points.extend(ins.via.iter().map(|&i| i + offset));
-            if ins.sign == FINISH && li + 1 < legs.len() {
-                // An intermediate waypoint stop on the route.
+        if opts.steps {
+            let mut cum = Vec::with_capacity(r.coords.len());
+            cum.push(0.0);
+            let mut acc = 0.0;
+            for w in r.coords.windows(2) {
+                acc += graph::haversine(w[0], w[1]);
+                cum.push(acc);
+            }
+            let mut ins = instructions::instructions(g, m, r);
+            // A leg that sets off back the way the last one came turns around at the stop.
+            let back = li > 0
+                && std::ptr::eq(legs[li - 1].g, g)
+                && route::told_ends(legs[li - 1].route)
+                    .zip(route::told_ends(r))
+                    .is_some_and(|((_, p), (q, _))| p.de ^ 1 == q.de);
+            if back && ins[0].sign == CONTINUE_ON_STREET {
+                ins[0].sign = U_TURN_UNKNOWN;
+            }
+            let turns = if opts.cues.any() { turn_cues::turns(g, m, r, &ins) } else { Vec::new() };
+            for (i, ins) in ins.into_iter().enumerate() {
+                instruction_points.extend(ins.via.iter().map(|&i| i + offset));
+                if ins.sign == FINISH && li + 1 < legs.len() {
+                    // An intermediate waypoint stop on the route.
+                    steps.push(Step {
+                        distance: 0.0,
+                        time: 0.0,
+                        street: String::new(),
+                        road_class: "",
+                        traffic: "quiet",
+                        sign: 5,
+                        text: format!("Waypoint {}", li + 1),
+                        from: ins.from + offset,
+                        to: ins.from + offset,
+                        crosses: None,
+                        car: None,
+                        ordinal: None,
+                    });
+                    continue;
+                }
+                let road_class = dominant(&rc, &cum, ins.from, ins.to).unwrap_or("");
+                let mut ins = ins;
+                let mut crosses = ins.crossing.then(|| ins.name.clone());
+                // An unnamed sidewalk takes its street's name; a crosswalk says what it crosses.
+                if !p.is_car() && ins.name.is_empty() && ins.to > ins.from && PATH_CLASSES.contains(&road_class) {
+                    match path_street(g, r, ins.from, ins.to, ins.distance) {
+                        (street, 0) if street != 0 => ins.name = g.name(street).to_string(),
+                        (0, crossed) if crossed != 0 => crosses = Some(g.name(crossed).to_string()),
+                        _ => {}
+                    }
+                }
+                let (extra_m, extra_s, from) = match gap.take() {
+                    Some((metres, seconds)) => (metres, seconds, offset - 1),
+                    None => (0.0, 0.0, ins.from + offset),
+                };
+                // Cues (#41): a turn's ordinal, and its words where its way has no name.
+                let mut text = ins.text();
+                let mut ordinal = None;
+                if let Some(turn) = turns.get(i).and_then(Option::as_ref) {
+                    let unnamed = ins.name.is_empty() && crosses.is_none();
+                    ordinal = opts
+                        .cues
+                        .ordinal
+                        .then(|| turn_cues::ordinal(turn))
+                        .flatten()
+                        .map(|o| (o, o.after.map_or(String::new(), |n| g.name(n).to_string())));
+                    let plain = text.clone();
+                    if unnamed && let Some((o, after)) = &ordinal {
+                        text = turn_cues::text(ins.sign, &plain, Some(o), after, None).unwrap_or(text);
+                    }
+                    if opts.cues.landmark {
+                        corners.push(Corner::of(steps.len(), ins.sign, plain, unnamed, ordinal.clone(), turn));
+                    }
+                }
+                let traffic = dominant(&lv, &cum, ins.from, ins.to).map_or("quiet", |l| LEVELS[l as usize]);
                 steps.push(Step {
-                    distance: 0.0,
-                    time: 0.0,
-                    street: String::new(),
-                    road_class: String::new(),
-                    traffic: "quiet".into(),
-                    sign: 5,
-                    text: format!("Waypoint {}", li + 1),
-                    from: ins.from + offset,
-                    to: ins.from + offset,
-                    crosses: None,
-                    car: None,
-                    ordinal: None,
+                    distance: ins.distance + extra_m,
+                    time: ins.time + extra_s,
+                    road_class,
+                    traffic,
+                    sign: ins.sign,
+                    text,
+                    from,
+                    to: ins.to + offset,
+                    street: ins.name,
+                    crosses,
+                    car: ins.car,
+                    ordinal,
                 });
-                continue;
             }
-            let road_class = dominant(&rc, &cum, ins.from, ins.to).unwrap_or_default();
-            let mut ins = ins;
-            let mut crosses = ins.crossing.then(|| ins.name.clone());
-            // An unnamed sidewalk takes its street's name; a crosswalk says what it crosses.
-            if !p.is_car() && ins.name.is_empty() && ins.to > ins.from && PATH_CLASSES.contains(&road_class.as_str()) {
-                match path_street(g, r, ins.from, ins.to, ins.distance) {
-                    (street, 0) if street != 0 => ins.name = g.name(street).to_string(),
-                    (0, crossed) if crossed != 0 => crosses = Some(g.name(crossed).to_string()),
-                    _ => {}
-                }
-            }
-            let (extra_m, extra_s, from) = match gap.take() {
-                Some((metres, seconds)) => (metres, seconds, offset - 1),
-                None => (0.0, 0.0, ins.from + offset),
-            };
-            // Cues (#41): a turn's ordinal, and its words where its way has no name.
-            let mut text = ins.text();
-            let mut ordinal = None;
-            if let Some(turn) = turns.get(i).and_then(Option::as_ref) {
-                let unnamed = ins.name.is_empty() && crosses.is_none();
-                ordinal = cues
-                    .ordinal
-                    .then(|| turn_cues::ordinal(turn))
-                    .flatten()
-                    .map(|o| (o, o.after.map_or(String::new(), |n| g.name(n).to_string())));
-                let plain = text.clone();
-                if unnamed && let Some((o, after)) = &ordinal {
-                    text = turn_cues::text(ins.sign, &plain, Some(o), after, None).unwrap_or(text);
-                }
-                if cues.landmark {
-                    corners.push(Corner::of(steps.len(), ins.sign, plain, unnamed, ordinal.clone(), turn));
-                }
-            }
-            steps.push(Step {
-                distance: ins.distance + extra_m,
-                time: ins.time + extra_s,
-                road_class,
-                traffic: dominant(&lv, &cum, ins.from, ins.to).unwrap_or_else(|| "quiet".into()),
-                sign: ins.sign,
-                text,
-                from,
-                to: ins.to + offset,
-                street: ins.name.clone(),
-                crosses,
-                car: ins.car.clone(),
-                ordinal,
-            });
         }
         distance += r.distance;
         time += r.time;
@@ -530,7 +1076,7 @@ pub(crate) fn shape_legs_cued(
         spans.push((offset, pts.len().saturating_sub(1)));
     }
 
-    if p.is_car() {
+    if opts.steps && p.is_car() {
         // Round cumulative time, preserving the trip total across legs.
         let mut elapsed = 0.0_f64;
         for step in &mut steps {
@@ -549,17 +1095,30 @@ pub(crate) fn shape_legs_cued(
     if let Some(last) = pts.len().checked_sub(1) {
         (keep[0], keep[last]) = (true, true);
     }
+    if !opts.steps {
+        // Without step endpoints, explicitly pin every leg/map boundary so
+        // simplification cannot collapse a leg span before crossings or park
+        // boundary annotation slice `line[at[a]..=at[b]]`.
+        for &(a, b) in &spans {
+            if a < keep.len() {
+                keep[a] = true;
+            }
+            if b < keep.len() {
+                keep[b] = true;
+            }
+        }
+    }
     for i in instruction_points {
         keep[i] = true;
     }
     for s in &steps {
         (keep[s.from], keep[s.to]) = (true, true);
     }
-    for (a, b, _) in &classes {
-        (keep[*a], keep[*b]) = (true, true);
+    for c in &classes {
+        (keep[c.from], keep[c.to]) = (true, true);
     }
-    for (a, b, _, _) in &infra {
-        (keep[*a], keep[*b]) = (true, true);
+    for inf in &infra {
+        (keep[inf.from], keep[inf.to]) = (true, true);
     }
     for c in &cross {
         if c.ramp.is_none() {
@@ -569,235 +1128,334 @@ pub(crate) fn shape_legs_cued(
     for (_, from, to, _, _) in &liberties {
         (keep[*from], keep[*to]) = (true, true);
     }
-    fill_elevation_holes(&mut pts);
+    if opts.geometry == GeometryFormat::Geojson {
+        fill_elevation_holes(&mut pts);
+    }
     simplify(&pts, &mut keep, SIMPLIFY_M);
+
     let mut at = vec![0usize; pts.len()];
     let count = keep.iter().filter(|&&k| k).count();
-    let mut coords = Vec::with_capacity(count);
-    let mut line = Vec::with_capacity(count);
+    let need_line = need_signals || opts.park_names || opts.cues.landmark || need_line_for_add;
+    let is_geojson = opts.geometry == GeometryFormat::Geojson;
+
     let mut kept = Vec::with_capacity(count);
+    let mut line = if need_line { Vec::with_capacity(count) } else { Vec::new() };
+    let mut coords = if is_geojson && !opts.park_names {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut ele = if is_geojson && opts.park_names {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+    let mut raw_pts = if !is_geojson && opts.park_names {
+        Vec::with_capacity(count)
+    } else {
+        Vec::new()
+    };
+
     for (i, p) in pts.iter().enumerate() {
         if !keep[i] {
-            at[i] = coords.len().saturating_sub(1);
+            at[i] = kept.len().saturating_sub(1);
             continue;
         }
-        at[i] = coords.len();
+        at[i] = kept.len();
         kept.push(i);
-        line.push([round5(p[0]), round5(p[1])]);
-        coords.push(json!([round5(p[0]), round5(p[1]), if p[2].is_finite() { p[2].round() as i64 } else { 0 }]));
+        if need_line {
+            line.push([round5(p[0]), round5(p[1])]);
+        }
+        if is_geojson {
+            let z = if p[2].is_finite() { p[2].round() as i64 } else { 0 };
+            if opts.park_names {
+                ele.push(z);
+            } else {
+                coords.push((round5(p[0]), round5(p[1]), z));
+            }
+        } else if opts.park_names {
+            raw_pts.push([p[0], p[1]]);
+        }
     }
 
-    for c in &mut cross {
-        c.index = at[c.index];
-        if c.ramp.is_some() && c.index + 1 < line.len() && graph::haversine(c.coord, line[c.index + 1]) < graph::haversine(c.coord, line[c.index]) {
-            c.index += 1;
-        }
-    }
-    // The streets a line crosses, from each map's own index along the legs
-    // routed on it.
-    let mut k = 0;
-    while !p.is_car() && k < legs.len() {
-        let mut end = k;
-        while end + 1 < legs.len() && std::ptr::eq(legs[end + 1].g, legs[k].g) {
-            end += 1;
-        }
-        let (a, b) = (at[spans[k].0], at[spans[end].1]);
-        if b < line.len() {
-            // Locate each original way boundary along the existing
-            // simplified line. Retaining extra points here would change
-            // geometric crossing detection, even for already-lit nodes.
-            let kx = (line[a..=b].iter().map(|p| p[1]).sum::<f64>() / (b - a + 1) as f64).to_radians().cos() * 111320.0;
-            let position = |i: usize| {
-                let j = at[i];
-                if keep[i] || j >= b {
-                    return (j - a) as f64;
-                }
-                let (start, end) = (line[j], line[j + 1]);
-                let (dx, dy) = (sidewinder_core::geo::longitude_delta(start[0], end[0]) * kx, (end[1] - start[1]) * 110540.0);
-                let (x, y) = (
-                    sidewinder_core::geo::longitude_delta(start[0], round5(pts[i][0])) * kx,
-                    (round5(pts[i][1]) - start[1]) * 110540.0,
-                );
-                let length2 = dx * dx + dy * dy;
-                let frac = if length2 > 0.0 { ((x * dx + y * dy) / length2).clamp(0.0, 1.0) } else { 0.0 };
-                (j - a) as f64 + frac
-            };
-            let signals: Vec<_> = signal_spans[k..=end]
-                .iter()
-                .flatten()
-                .map(|&(from, to)| (position(from), position(to)))
-                .collect();
-            if ramp_crossings {
-                cross.extend(
-                    legs[k]
-                        .crossings
-                        .ramp_crossings(legs[k].g, &line[a..=b], &signals)
-                        .into_iter()
-                        .map(|c| Crossing {
-                            index: c.index + a,
-                            coord: c.coord,
-                            street: c.street,
-                            light: c.light,
-                            stop: c.stop,
-                            kind: "cross",
-                            facts: c.facts,
-                            ramp: c.ramp,
-                            ramp_junction: false,
-                        }),
-                );
+    if need_signals {
+        for c in &mut cross {
+            c.index = at[c.index];
+            if c.ramp.is_some() && c.index + 1 < line.len() && graph::haversine(c.coord, line[c.index + 1]) < graph::haversine(c.coord, line[c.index]) {
+                c.index += 1;
             }
-            cross.extend(legs[k].crossings.crossings_on(legs[k].g, &line[a..=b], &signals).into_iter().map(|c| Crossing {
-                index: c.index + a,
-                coord: c.coord,
-                street: c.street,
-                light: c.light,
-                stop: c.stop,
-                kind: "cross",
-                facts: c.facts,
-                ramp: c.ramp,
-                ramp_junction: false,
-            }));
         }
-        k = end + 1;
-    }
-    cross.sort_by_key(|c| c.index);
-    if ramp_crossings {
-        cross = ramps::group(cross, &line);
+        // The streets a line crosses, from each map's own index along the legs
+        // routed on it.
+        let mut k = 0;
+        while k < legs.len() {
+            let mut end = k;
+            while end + 1 < legs.len() && std::ptr::eq(legs[end + 1].g, legs[k].g) {
+                end += 1;
+            }
+            let (a, b) = (at[spans[k].0], at[spans[end].1]);
+            if b < line.len() {
+                // Locate each original way boundary along the existing
+                // simplified line. Retaining extra points here would change
+                // geometric crossing detection, even for already-lit nodes.
+                let kx = (line[a..=b].iter().map(|p| p[1]).sum::<f64>() / (b - a + 1) as f64).to_radians().cos() * 111320.0;
+                let position = |i: usize| {
+                    let j = at[i];
+                    if keep[i] || j >= b {
+                        return (j - a) as f64;
+                    }
+                    let (start, end) = (line[j], line[j + 1]);
+                    let (dx, dy) = (sidewinder_core::geo::longitude_delta(start[0], end[0]) * kx, (end[1] - start[1]) * 110540.0);
+                    let (x, y) = (
+                        sidewinder_core::geo::longitude_delta(start[0], round5(pts[i][0])) * kx,
+                        (round5(pts[i][1]) - start[1]) * 110540.0,
+                    );
+                    let length2 = dx * dx + dy * dy;
+                    let frac = if length2 > 0.0 { ((x * dx + y * dy) / length2).clamp(0.0, 1.0) } else { 0.0 };
+                    (j - a) as f64 + frac
+                };
+                let signals: Vec<_> = signal_spans[k..=end]
+                    .iter()
+                    .flatten()
+                    .map(|&(from, to)| (position(from), position(to)))
+                    .collect();
+                if opts.ramp_crossings {
+                    cross.extend(
+                        legs[k]
+                            .crossings
+                            .ramp_crossings(legs[k].g, &line[a..=b], &signals)
+                            .into_iter()
+                            .map(|c| Crossing {
+                                index: c.index + a,
+                                coord: c.coord,
+                                street: c.street,
+                                light: c.light,
+                                stop: c.stop,
+                                kind: "cross",
+                                facts: c.facts,
+                                ramp: c.ramp,
+                                ramp_junction: false,
+                            }),
+                    );
+                }
+                cross.extend(legs[k].crossings.crossings_on(legs[k].g, &line[a..=b], &signals).into_iter().map(|c| Crossing {
+                    index: c.index + a,
+                    coord: c.coord,
+                    street: c.street,
+                    light: c.light,
+                    stop: c.stop,
+                    kind: "cross",
+                    facts: c.facts,
+                    ramp: c.ramp,
+                    ramp_junction: false,
+                }));
+            }
+            k = end + 1;
+        }
+        cross.sort_by_key(|c| c.index);
+        if opts.ramp_crossings {
+            cross = ramps::group(cross, &line);
+        }
     }
 
-    // The answer's arrays are moved into it, not copied (as `json!` would):
-    // their numbers are written as before, by `json!`.
-    let steps: Vec<Value> = steps
-        .into_iter()
-        .map(|s| {
-            let mut v = object([
-                ("distance", json!((s.distance * 10.0).round() / 10.0)),
-                ("duration", json!(s.time.round() as i64)),
-                ("street", Value::String(s.street)),
-                ("roadClass", Value::String(s.road_class)),
-                ("traffic", Value::String(s.traffic)),
-                ("maneuver", json!(instructions::maneuver(s.sign))),
-                ("text", Value::String(s.text)),
-                ("from", json!(at[s.from])),
-                ("to", json!(at[s.to])),
-            ]);
-            if let Some(car) = &s.car {
-                let Value::Object(car) = serde_json::to_value(car).unwrap() else {
-                    unreachable!("a car step is an object")
+    let shaped_steps = opts.steps.then(|| {
+        steps
+            .into_iter()
+            .map(|s| {
+                let (ref_, destination, exit) = match s.car {
+                    Some(instructions::CarStep {
+                        ref_,
+                        destination,
+                        exit,
+                        leaving: _,
+                        merge: _,
+                    }) => (ref_, destination, exit),
+                    None => (None, None, None),
                 };
-                v.extend(car);
-            }
-            if let Some(c) = s.crosses {
-                v.insert("crosses".into(), Value::String(c));
-            }
-            if let Some((o, after)) = s.ordinal {
-                let mut ordinal = object([("n", json!(o.n)), ("counts", json!(o.counts.name()))]);
-                if o.after.is_some() {
-                    ordinal.insert("after".into(), Value::String(after));
+                let ordinal = s.ordinal.map(|(o, after)| ShapedOrdinal {
+                    n: o.n,
+                    counts: o.counts.name(),
+                    after: o.after.map(|_| after),
+                });
+                ShapedStep {
+                    distance: (s.distance * 10.0).round() / 10.0,
+                    duration: s.time.round() as i64,
+                    street: s.street,
+                    road_class: s.road_class,
+                    traffic: s.traffic,
+                    maneuver: instructions::maneuver(s.sign),
+                    text: s.text,
+                    from: at[s.from],
+                    to: at[s.to],
+                    ref_,
+                    destination,
+                    exit,
+                    crosses: s.crosses,
+                    ordinal,
+                    landmark: None,
                 }
-                v.insert("ordinal".into(), Value::Object(ordinal));
-            }
-            Value::Object(v)
-        })
-        .collect();
-    let classes: Vec<Value> = classes
-        .into_iter()
-        .map(|(a, b, (rc, lv, rough))| {
-            let mut v = vec![json!(at[a]), json!(at[b]), Value::String(rc), Value::String(lv)];
-            if !rough.is_empty() {
-                v.push(Value::String(rough));
-            }
-            Value::Array(v)
-        })
-        .collect();
-    let infra: Vec<Value> = infra
-        .into_iter()
-        .map(|(a, b, kind, name)| Value::Array(vec![json!(at[a]), json!(at[b]), json!(kind), Value::String(name)]))
-        .collect();
-    let crossings: Vec<Value> = cross
-        .into_iter()
-        .map(|c| {
-            let mut v = object([
-                ("index", json!(c.index)),
-                ("coord", json!(if c.kind == "cross" { c.coord } else { c.coord.map(round5) })),
-                ("street", Value::String(c.street)),
-                ("light", json!(c.light)),
-                ("kind", json!(c.kind)),
-                ("class", json!(c.facts.class)),
-                ("lanes", json!(c.facts.lanes)),
-                ("maxspeed", json!(c.facts.maxspeed)),
-            ]);
-            if let Some(ramp) = &c.ramp {
-                let Value::Object(ramp) = serde_json::to_value(ramp).unwrap() else {
-                    unreachable!("a ramp is an object")
+            })
+            .collect()
+    });
+
+    let shaped_classes = opts.classes.then(|| {
+        for c in &mut classes {
+            c.from = at[c.from];
+            c.to = at[c.to];
+        }
+        classes
+    });
+
+    let shaped_infra = opts.infra.then(|| {
+        for inf in &mut infra {
+            inf.from = at[inf.from];
+            inf.to = at[inf.to];
+        }
+        infra
+    });
+
+    let shaped_crossings = opts.crossings.then(|| {
+        cross
+            .into_iter()
+            .map(|c| {
+                let (road, ref_, ramp) = match c.ramp {
+                    Some(sidewinder_core::crossings::Ramp { way: _, road, ref_, ramp }) => (Some(road), ref_, ramp),
+                    None => (None, None, None),
                 };
-                v.extend(ramp);
+                ShapedCrossing {
+                    index: c.index,
+                    coord: if c.kind == "cross" { c.coord } else { c.coord.map(round5) },
+                    street: c.street,
+                    light: c.light,
+                    kind: c.kind,
+                    class: c.facts.class,
+                    lanes: c.facts.lanes,
+                    maxspeed: c.facts.maxspeed,
+                    road,
+                    ref_,
+                    ramp,
+                    stop: c.stop,
+                }
+            })
+            .collect()
+    });
+
+    let areas = if p.foot && !legs.is_empty() && legs.iter().all(|l| !l.g.edge_area.is_empty()) {
+        let (mut busy, mut park, mut vibrant) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for l in legs {
+            for piece in &l.route.pieces {
+                let a = l.g.area((piece.de >> 1) as usize);
+                if a & graph::AREA_BUSY != 0 {
+                    busy += piece.len;
+                }
+                if a & graph::AREA_PARK != 0 {
+                    park += piece.len;
+                }
+                if a & graph::AREA_VIBRANT != 0 {
+                    vibrant += piece.len;
+                }
             }
-            if let Some(stop) = c.stop {
-                v.insert("stop".into(), json!(stop));
-            }
-            Value::Object(v)
-        })
-        .collect();
-    let mut out = Value::Object(object([
-        ("distance", json!(distance.round() as i64)),
-        ("duration", json!(time.round() as i64)),
-        ("ascent", json!(ascent.round() as i64)),
-        ("descent", json!(descent.round() as i64)),
-        (
-            "geometry",
-            Value::Object(object([("type", json!("LineString")), ("coordinates", Value::Array(coords))])),
-        ),
-        ("steps", Value::Array(steps)),
-        ("classes", Value::Array(classes)),
-        ("infra", Value::Array(infra)),
-        ("crossings", Value::Array(crossings)),
-    ]));
-    if p.foot && !legs.is_empty() && legs.iter().all(|l| !l.g.edge_area.is_empty()) {
-        let metres = |flag| {
-            let length: f64 = legs
-                .iter()
-                .flat_map(|l| l.route.pieces.iter().map(move |p| (l.g, p)))
-                .filter(|(g, p)| g.area((p.de >> 1) as usize) & flag != 0)
-                .map(|(_, p)| p.len)
-                .sum();
-            // An empty sum is -0.0; + 0.0 keeps "-0.0" out of the answer.
-            (length * 10.0).round() / 10.0 + 0.0
-        };
-        let vibrant = metres(graph::AREA_VIBRANT);
+        }
+        // An empty sum is -0.0; + 0.0 keeps "-0.0" out of the answer.
+        let tenth = |x: f64| (x * 10.0).round() / 10.0 + 0.0;
+        let v = tenth(vibrant);
         // `lively`, vibrant's name before 1.2.0, beside it until clients switch (#150).
-        out["areas"] = json!({"busy": metres(graph::AREA_BUSY), "park": metres(graph::AREA_PARK), "vibrant": vibrant, "lively": vibrant});
-    }
-    if p.alleycat {
+        Some(ShapedAreas {
+            busy: tenth(busy),
+            park: tenth(park),
+            vibrant: v,
+            lively: v,
+        })
+    } else {
+        None
+    };
+
+    let shaped_liberties = p.alleycat.then(|| {
         // A few metres of corner sidewalk or one-way aren't worth telling a
         // rider about; a private road or a stair always is.
         liberties.retain(|l| l.3 >= LIBERTY_MIN_M || matches!(l.0, sidewinder_core::cost::Liberty::Private | sidewinder_core::cost::Liberty::Stairs));
         liberties.sort_by_key(|l| l.1);
-        out["liberties"] = Value::Array(
-            liberties
-                .into_iter()
-                .map(|(kind, from, to, distance, street)| {
-                    Value::Object(object([
-                        ("kind", json!(kind)),
-                        ("from", json!(at[from])),
-                        ("to", json!(at[to])),
-                        ("distance", json!((distance * 10.0).round() / 10.0)),
-                        ("street", Value::String(street)),
-                    ]))
-                })
-                .collect(),
-        );
-    }
-    add(&mut out, &kept);
-    if park_names {
+        liberties
+            .into_iter()
+            .map(|(kind, from, to, dist, street)| ShapedLiberty {
+                kind,
+                from: at[from],
+                to: at[to],
+                distance: (dist * 10.0).round() / 10.0,
+                street,
+            })
+            .collect()
+    });
+
+    // Placeholder geometry; finalized after `add` and optional `park_names` boundary insertion.
+    let mut answer = RouteAnswer {
+        distance: distance.round() as i64,
+        duration: time.round() as i64,
+        ascent: ascent.round() as i64,
+        descent: descent.round() as i64,
+        geometry: RouteGeometry::Polyline(String::new()),
+        steps: shaped_steps,
+        classes: shaped_classes,
+        infra: shaped_infra,
+        crossings: shaped_crossings,
+        areas,
+        liberties: shaped_liberties,
+        parks: None,
+        passes: None,
+        pass_places: None,
+        avoid: None,
+        refs: None,
+        attribution: None,
+        meta: None,
+        profile: None,
+    };
+
+    add(&mut answer, &kept, &line);
+
+    if opts.park_names {
         let maps: Vec<_> = legs
             .iter()
             .zip(&spans)
             .filter_map(|(leg, &(a, b))| leg.g.parks.as_deref().map(|parks| (parks, at[a], at[b])))
             .collect();
-        parks::annotate(&mut out, &maps);
+        let mut target = parks::AnnotateTarget {
+            line: &mut line,
+            raw_pts: (!is_geojson).then_some(&mut raw_pts),
+            ele: is_geojson.then_some(&mut ele),
+            steps: answer.steps.as_deref_mut(),
+            liberties: answer.liberties.as_deref_mut(),
+            classes: answer.classes.as_deref_mut(),
+            infra: answer.infra.as_deref_mut(),
+            crossings: answer.crossings.as_deref_mut(),
+            passes: answer.passes.as_mut(),
+            pass_places: answer.pass_places.as_mut(),
+        };
+        let park_spans = parks::annotate_typed(&mut target, &maps);
+        answer.parks = Some(park_spans);
     }
-    (out, kept, corners)
+
+    answer.geometry = match opts.geometry {
+        GeometryFormat::Geojson => {
+            if opts.park_names {
+                coords = line.iter().zip(ele).map(|(p, z)| (p[0], p[1], z)).collect();
+            }
+            RouteGeometry::GeoJson {
+                kind: "LineString",
+                coordinates: coords,
+            }
+        }
+        GeometryFormat::Polyline | GeometryFormat::Polyline6 => {
+            let prec = if opts.geometry == GeometryFormat::Polyline6 { 6 } else { 5 };
+            let encoded = if opts.park_names {
+                polyline::encode(raw_pts.iter().copied(), prec)
+            } else {
+                polyline::encode(kept.iter().map(|&i| [pts[i][0], pts[i][1]]), prec)
+            };
+            RouteGeometry::Polyline(encoded)
+        }
+    };
+
+    (answer, kept, corners, line)
 }
 
 #[cfg(test)]
@@ -850,5 +1508,127 @@ mod tests {
         let mut flat = vec![[-90.25, 38.6, nan], [-90.24, 38.6, nan]];
         fill_elevation_holes(&mut flat);
         assert!(flat.iter().all(|p| p[2].is_nan()));
+    }
+
+    #[test]
+    fn dominant_matches_linear_scan_including_zero_length_and_boundaries() {
+        let spans = vec![
+            (0usize, 3usize, "residential"),
+            (3, 5, "primary"),
+            (5, 8, "residential"),
+            (8, 8, "service"),
+            (8, 12, "footway"),
+        ];
+        let cum: Vec<f64> = (0..=12).map(|i| i as f64 * 10.0).collect();
+        let linear = |a: usize, b: usize| -> Option<&'static str> {
+            let mut totals: Vec<(&'static str, f64)> = Vec::new();
+            for &(s, e, v) in &spans {
+                let (lo, hi) = (s.max(a), e.min(b));
+                if hi > lo {
+                    let d = cum[hi] - cum[lo];
+                    match totals.iter_mut().find(|t| t.0 == v) {
+                        Some(t) => t.1 += d,
+                        None => totals.push((v, d)),
+                    }
+                } else if a == b && s <= a && a <= e {
+                    return Some(v);
+                }
+            }
+            totals.into_iter().max_by(|x, y| x.1.total_cmp(&y.1)).map(|t| t.0)
+        };
+        for a in 0..=13 {
+            for b in 0..=13 {
+                assert_eq!(dominant(&spans, &cum, a, b), linear(a, b), "a={a} b={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn cross_map_straight_route_pins_leg_boundaries_when_steps_omitted() {
+        use sidewinder_core::parks::{Park, Parks};
+        use sidewinder_core::search::Search;
+
+        // Leg 0 on Graph A: straight west->mid residential street (0.0 -> 0.01 E)
+        // crossed by a busy primary road at x = 0.005, plus a named park over x in [0.002, 0.004].
+        let mut net_a = crate::support::Network::new(&[[0, 0], [100_000, 0], [50_000, -50_000], [50_000, 50_000]]);
+        net_a.edge(0, 1);
+        let cross_way = net_a.edge(2, 3);
+        cross_way.way.road_class = kinds::RoadClass::Primary as u8;
+        cross_way.way.level = kinds::BUSY;
+        cross_way.way.lanes = 4;
+        cross_way.way.maxspeed_fwd = 60.0;
+        cross_way.way.maxspeed_bwd = 60.0;
+        let mut g_a = net_a.build();
+        g_a.parks = Some(Arc::new(Parks::new(vec![Park {
+            name: "West Park".into(),
+            outer: vec![[0.002, -0.002], [0.004, -0.002], [0.004, 0.002], [0.002, 0.002], [0.002, -0.002]],
+            holes: vec![],
+        }])));
+        let idx_a = CrossingIndex::new(&g_a);
+
+        // Leg 1 on Graph B (distinct graph pointer): collinear continuation mid->east (0.01 -> 0.02 E).
+        let mut net_b = crate::support::Network::new(&[[100_000, 0], [200_000, 0]]);
+        net_b.edge(0, 1);
+        let g_b = net_b.build();
+        let idx_b = CrossingIndex::new(&g_b);
+
+        let p = Params::builtin("safer", None).unwrap();
+        let m_a = Metric::new(&g_a, p.clone());
+        let m_b = Metric::new(&g_b, p.clone());
+        let (sa, ea) = (crate::support::at(&g_a, 0, 0.0), crate::support::at(&g_a, 0, 1.0));
+        let (sb, eb) = (crate::support::at(&g_b, 0, 0.0), crate::support::at(&g_b, 0, 1.0));
+        let found_a = Search::new(&g_a).route(&g_a, &m_a, &sa, &ea).unwrap();
+        let found_b = Search::new(&g_b).route(&g_b, &m_b, &sb, &eb).unwrap();
+        let r_a = route::assemble(&g_a, &m_a, &found_a, &sa, &ea);
+        let r_b = route::assemble(&g_b, &m_b, &found_b, &sb, &eb);
+        let legs = [
+            Leg {
+                g: &g_a,
+                m: &m_a,
+                crossings: &idx_a,
+                route: &r_a,
+            },
+            Leg {
+                g: &g_b,
+                m: &m_b,
+                crossings: &idx_b,
+                route: &r_b,
+            },
+        ];
+
+        let with_steps = shape_legs_typed(
+            &p,
+            &legs,
+            ShapeOptions {
+                park_names: true,
+                ..ShapeOptions::default()
+            },
+            false,
+            |_, _, _| {},
+        )
+        .0;
+        let without_steps = shape_legs_typed(
+            &p,
+            &legs,
+            ShapeOptions {
+                steps: false,
+                classes: false,
+                infra: false,
+                crossings: true,
+                park_names: true,
+                ..ShapeOptions::default()
+            },
+            false,
+            |_, _, _| {},
+        )
+        .0;
+
+        let cross_full = with_steps.crossings.as_ref().unwrap();
+        let cross_slim = without_steps.crossings.as_ref().unwrap();
+        assert!(!cross_full.is_empty(), "fixture must produce a crossing on leg 0");
+        assert_eq!(cross_slim.len(), cross_full.len(), "leg 0 crossing must not be dropped");
+        assert_eq!(cross_slim[0].coord, cross_full[0].coord);
+        assert_eq!(without_steps.parks, with_steps.parks, "leg 0 park span must not be dropped");
+        assert!(!without_steps.parks.as_ref().unwrap().is_empty());
     }
 }

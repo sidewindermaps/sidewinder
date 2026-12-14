@@ -177,8 +177,8 @@ fn shops(answer: &Value) -> Vec<(String, [f64; 2])> {
     out
 }
 
-#[test]
-fn landmarks_from_a_places_file() {
+#[tokio::test]
+async fn landmarks_from_a_places_file() {
     let (a, b) = TRIPS[0];
     let body = json!({"waypoints": [a, b], "mode": "bike", "profile": "safer", "cues": ["ordinal", "landmark"]});
     // Without a places source: no landmark, and no places read.
@@ -231,4 +231,50 @@ fn landmarks_from_a_places_file() {
     assert!(named > 0, "no landmark at {} corners", placed.len());
     let credits = v["attribution"].as_array().unwrap();
     assert!(credits.iter().any(|c| c["source"] == "shops"), "{credits:?}");
+
+    // Landmarks work identically when geometry is an encoded polyline (over HTTP too),
+    // and also when crossings, classes, and infra are omitted.
+    let app = Arc::new(app);
+    for fmt in ["polyline", "polyline6"] {
+        let mut body = json!({"waypoints": [a, b], "mode": "bike", "profile": "safer", "cues": ["ordinal", "landmark"]});
+        body["geometry"] = json!(fmt);
+        let req = Request::post("/v1/route")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = router(app.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{fmt}");
+        let p: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert!(p["geometry"].is_string(), "{fmt}");
+        assert_eq!(p["steps"], v["steps"], "{fmt}: landmarks and step text must match GeoJSON");
+        assert_eq!(p["meta"]["places"], v["meta"]["places"], "{fmt}");
+        assert_eq!(p["attribution"], v["attribution"], "{fmt}");
+    }
+    let slim_landmark = json!({
+        "waypoints": [a, b],
+        "mode": "bike",
+        "profile": "safer",
+        "geometry": "polyline",
+        "cues": ["landmark"],
+        "crossings": false,
+        "classes": false,
+        "infra": false
+    });
+    let req = Request::post("/v1/route")
+        .header("content-type", "application/json")
+        .body(Body::from(slim_landmark.to_string()))
+        .unwrap();
+    let res = router(app.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let slim: Value = serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert!(slim["geometry"].is_string());
+    for omitted in ["crossings", "classes", "infra"] {
+        assert!(slim.get(omitted).is_none(), "expected {omitted} to be omitted");
+    }
+    let slim_landmarks: Vec<_> = slim["steps"].as_array().unwrap().iter().filter_map(|s| s.get("landmark")).collect();
+    let full_landmarks: Vec<_> = v["steps"].as_array().unwrap().iter().filter_map(|s| s.get("landmark")).collect();
+    assert!(!slim_landmarks.is_empty());
+    assert_eq!(slim_landmarks, full_landmarks);
+    assert_eq!(slim["meta"]["places"], v["meta"]["places"]);
+    assert_eq!(slim["attribution"], v["attribution"]);
 }

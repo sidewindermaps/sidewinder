@@ -384,6 +384,22 @@ fn cumulative(line: &[[f64; 2]]) -> Vec<f64> {
     out
 }
 
+/// A picked corner landmark, serialized directly on a turn step.
+/// Fields are in alphabetical JSON key order for byte-identical output.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShapedLandmark {
+    pub category: Value,
+    pub category_label: Value,
+    pub chain: bool,
+    pub corner: &'static str,
+    pub distance: i64,
+    pub id: String,
+    pub name: String,
+    pub point: [f64; 2],
+    pub side: &'static str,
+}
+
 /// What the landmarks' read came to.
 #[derive(Default)]
 pub(crate) struct Landmarks {
@@ -414,6 +430,20 @@ impl Landmarks {
             sidewinder_core::credit::merge(credits, &self.credits);
         }
     }
+
+    /// Into a typed route answer's `meta` and `attribution`.
+    pub(crate) fn apply(self, meta: &mut crate::shape::ShapedMeta<'_>, attribution: &mut crate::shape::Attribution) {
+        let places = meta.places.get_or_insert_with(Vec::new);
+        if let Some(s) = self.snapshot
+            && !places.contains(&s)
+        {
+            places.push(s);
+        }
+        if let Some(e) = self.error {
+            meta.places_error = Some(e);
+        }
+        attribution.merge(&self.credits);
+    }
 }
 
 impl App {
@@ -427,24 +457,31 @@ impl App {
             None => Landmarks::default(),
         }
     }
+
+    /// Typed equivalent of `landmarks`, operating directly on the in-memory
+    /// simplified `[lng, lat]` line and typed steps (works for polyline and
+    /// GeoJSON geometry alike).
+    pub(crate) fn landmarks_typed(&self, line: &[[f64; 2]], steps: &mut [crate::shape::ShapedStep], corners: &[Corner]) -> Landmarks {
+        match &self.place_source {
+            Some(source) => landmarks_typed(source.as_ref(), line, steps, corners),
+            None => Landmarks::default(),
+        }
+    }
 }
 
-/// `App::landmarks` from any places source.
-pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Corner]) -> Landmarks {
+/// Core landmark selection shared by typed route answers and `Value`-based callers.
+fn pick_landmarks(
+    source: &dyn PlaceSource,
+    line: &[[f64; 2]],
+    step_from: impl Fn(usize) -> usize,
+    corners: &[Corner],
+) -> (Vec<(usize, ShapedLandmark, Option<String>)>, Landmarks) {
     let mut done = Landmarks::default();
-    if corners.is_empty() {
-        return done;
+    let mut picked = Vec::new();
+    if corners.is_empty() || line.len() < 2 {
+        return (picked, done);
     }
-    let line: Vec<[f64; 2]> = out["geometry"]["coordinates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|c| [c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0)])
-        .collect();
-    if line.len() < 2 {
-        return done;
-    }
-    let cum = cumulative(&line);
+    let cum = cumulative(line);
     let length = cum[cum.len() - 1];
     let every = PlaceFilter::default();
     let limit = ((length / READ_EVERY_M) as usize).clamp(MIN_READ, MAX_READ);
@@ -455,12 +492,12 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
         exclude: &[],
         only: None,
     };
-    let along = match source.along(&line, &ask) {
+    let along = match source.along(line, &ask) {
         Ok(Some(a)) => a,
-        Ok(None) => return done,
+        Ok(None) => return (picked, done),
         Err(code) => {
             done.error = Some(code);
-            return done;
+            return (picked, done);
         }
     };
     done.snapshot = Some(along.stamp);
@@ -468,14 +505,14 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
         Ok(found) => found,
         Err(code) => {
             done.error = Some(code);
-            return done;
+            return (picked, done);
         }
     };
     // Every place in the corridor is read (a sign is a sign whatever its
     // scores); the quality floor is the landmarks' own, where there's quality.
     let capped = limit < MAX_READ && found.places.len() >= limit;
     let cands: Vec<Cand> = found.places.iter().filter(|p| good_enough(p)).map(Cand::new).collect();
-    let step_at = |out: &Value, i: usize| cum[(out["steps"][i]["from"].as_u64().unwrap_or(0) as usize).min(cum.len() - 1)];
+    let step_at = |i: usize| cum[step_from(i).min(cum.len() - 1)];
     enum Uncapped {
         Unread,
         Places(Vec<Passed>),
@@ -485,14 +522,14 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
     let mut uncapped = Uncapped::Unread;
     let mut sources = 0u64;
     for c in corners {
-        let (start_at, junction_at) = (if c.step > 0 { step_at(out, c.step - 1) } else { 0.0 }, step_at(out, c.step));
+        let (start_at, junction_at) = (if c.step > 0 { step_at(c.step - 1) } else { 0.0 }, step_at(c.step));
         let Some(mut p) = pick(c, &cands, None, junction_at, start_at) else {
             continue;
         };
         if capped {
             if matches!(uncapped, Uncapped::Unread) {
                 let full_ask = AlongAsk { limit: MAX_READ, ..ask };
-                uncapped = match source.along(&line, &full_ask) {
+                uncapped = match source.along(line, &full_ask) {
                     Ok(Some(a)) => match a.found {
                         Ok(full_found) => Uncapped::Places(full_found.places.iter().filter(|p| good_enough(p)).map(Passed::of).collect()),
                         Err(code) => {
@@ -520,25 +557,64 @@ pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Co
         }
         let cand = &cands[p.i];
         let row = &cand.p.row;
-        let step = &mut out["steps"][c.step];
-        step["landmark"] = json!({
-            "id": cand.p.id, "name": cand.p.name, "category": row["category"], "categoryLabel": row["categoryLabel"],
-            "chain": cand.chain, "point": [cand.p.point[0], cand.p.point[1]],
-            "distance": p.distance.round() as i64,
-            "side": if p.left { "left" } else { "right" },
-            "corner": if p.before { "before" } else { "after" },
-        });
-        if c.unnamed {
+        let landmark = ShapedLandmark {
+            id: cand.p.id.clone(),
+            name: cand.p.name.clone(),
+            category: row["category"].clone(),
+            category_label: row["categoryLabel"].clone(),
+            chain: cand.chain,
+            point: [cand.p.point[0], cand.p.point[1]],
+            distance: p.distance.round() as i64,
+            side: if p.left { "left" } else { "right" },
+            corner: if p.before { "before" } else { "after" },
+        };
+        let text = if c.unnamed {
             let ordinal = c.ordinal.as_ref();
             let after = ordinal.map_or("", |o| o.1.as_str());
-            if let Some(text) = cues::text(c.sign, &c.plain, ordinal.map(|o| &o.0), after, Some(&cand.p.name)) {
-                step["text"] = json!(text);
-            }
-        }
+            cues::text(c.sign, &c.plain, ordinal.map(|o| &o.0), after, Some(&cand.p.name))
+        } else {
+            None
+        };
+        picked.push((c.step, landmark, text));
         sources |= cand.p.sources;
     }
     if sources != 0 {
         done.credits = (found.credits)(sources);
+    }
+    (picked, done)
+}
+
+/// Typed landmark attachment: writes picked landmarks directly onto `steps`.
+pub(crate) fn landmarks_typed(source: &dyn PlaceSource, line: &[[f64; 2]], steps: &mut [crate::shape::ShapedStep], corners: &[Corner]) -> Landmarks {
+    let (picked, done) = pick_landmarks(source, line, |i| steps.get(i).map_or(0, |s| s.from), corners);
+    for (step_idx, landmark, text) in picked {
+        let step = &mut steps[step_idx];
+        step.landmark = Some(landmark);
+        if let Some(text) = text {
+            step.text = text;
+        }
+    }
+    done
+}
+
+/// `App::landmarks` from any places source.
+pub(crate) fn landmarks(source: &dyn PlaceSource, out: &mut Value, corners: &[Corner]) -> Landmarks {
+    if corners.is_empty() {
+        return Landmarks::default();
+    }
+    let line: Vec<[f64; 2]> = out["geometry"]["coordinates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| [c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0)])
+        .collect();
+    let (picked, done) = pick_landmarks(source, &line, |i| out["steps"][i]["from"].as_u64().unwrap_or(0) as usize, corners);
+    for (step_idx, landmark, text) in picked {
+        let step = &mut out["steps"][step_idx];
+        step["landmark"] = serde_json::to_value(landmark).expect("landmark");
+        if let Some(text) = text {
+            step["text"] = json!(text);
+        }
     }
     done
 }
