@@ -112,7 +112,7 @@ impl App {
                     route: &run.route,
                 })
                 .collect();
-            let (shaped, kept) = shape_legs_kept(&p, &legs, body.ramp_crossings, false, |_, _| {});
+            let (shaped, kept) = shape_legs_kept(&p, &legs, body.ramp_crossings);
             let joined = Joined::new(group);
             let index = onto_input(group, &joined, &shaped, &kept, &points);
             for item in shaped["infra"].as_array().into_iter().flatten() {

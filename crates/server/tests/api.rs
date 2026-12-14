@@ -2126,6 +2126,18 @@ async fn route_new_options_validation_errors() {
     let (status, ans) = post("/v1/route", &ok.to_string()).await;
     assert_eq!(status, StatusCode::OK, "{ans}");
 
+    // Numeric top-level `steps` and `crossings` on /v1/route give a helpful preference hint.
+    for (field, val) in [("steps", json!(0.5)), ("crossings", json!(2))] {
+        let mut req = base.clone();
+        req[field] = val;
+        let (status, ans) = post("/v1/route", &req.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(ans["code"], "bad_request");
+        let msg = ans["message"].as_str().unwrap();
+        assert!(msg.contains("is true or false"), "{field}: {msg}");
+        assert!(msg.contains("put it in preferences"), "{field}: {msg}");
+    }
+
     // On other endpoints (e.g. /v1/loop), top-level `crossings` still reports the preference hint.
     let (status, ans) = post("/v1/loop", &json!({"from": PARK_MIDDLE, "distance": 2000, "crossings": 2}).to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2205,7 +2217,7 @@ async fn route_polyline_works_with_park_names_cues_and_pass_by() {
     let dec_pb = decode_polyline(pbp["geometry"].as_str().unwrap(), 5);
     assert!((pbp["passes"][0]["index"].as_u64().unwrap() as usize) < dec_pb.len());
 
-    // geometry: "polyline" + passPlaces + parkNames: true + crossings: false
+    // geometry: "polyline" + passPlaces + parkNames: true (with and without crossings)
     let dir = std::env::temp_dir().join(format!("sidewinder-api-pass-places-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let places_path = dir.join("places.geojson");
@@ -2234,6 +2246,7 @@ async fn route_polyline_works_with_park_names_cues_and_pass_by() {
     );
     let pp_geo = json!({"waypoints": [GRAND_ARSENAL, PARK_WEST], "mode": "bike", "parkNames": true, "passPlaces": {"within": 80}});
     let pp_poly = json!({"waypoints": [GRAND_ARSENAL, PARK_WEST], "mode": "bike", "parkNames": true, "passPlaces": {"within": 80}, "geometry": "polyline"});
+    let pp_poly_nc = json!({"waypoints": [GRAND_ARSENAL, PARK_WEST], "mode": "bike", "parkNames": true, "passPlaces": {"within": 80}, "geometry": "polyline", "crossings": false});
     let (s1, gpp) = call_on(
         with_places.clone(),
         Request::post("/v1/route")
@@ -2250,12 +2263,107 @@ async fn route_polyline_works_with_park_names_cues_and_pass_by() {
             .unwrap(),
     )
     .await;
-    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+    let (s3, ppp_nc) = call_on(
+        with_places.clone(),
+        Request::post("/v1/route")
+            .header("content-type", "application/json")
+            .body(Body::from(pp_poly_nc.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!((s1, s2, s3), (StatusCode::OK, StatusCode::OK, StatusCode::OK));
     assert_eq!(ppp["passPlaces"], gpp["passPlaces"]);
     assert_eq!(ppp["parks"], gpp["parks"]);
     assert!(!ppp["passPlaces"]["places"].as_array().unwrap().is_empty());
     let dec_pp = decode_polyline(ppp["geometry"].as_str().unwrap(), 5);
     let idx = ppp["passPlaces"]["places"][0]["index"].as_u64().unwrap() as usize;
     assert!(idx < dec_pp.len());
+    assert!(ppp_nc.get("crossings").is_none());
+    assert!(!ppp_nc["passPlaces"]["places"].as_array().unwrap().is_empty());
+    assert!(!ppp_nc["parks"].as_array().unwrap().is_empty());
+    let dec_nc = decode_polyline(ppp_nc["geometry"].as_str().unwrap(), 5);
+    assert!((ppp_nc["passPlaces"]["places"][0]["index"].as_u64().unwrap() as usize) < dec_nc.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn route_car_mode_supports_polyline_and_opt_outs() {
+    let base = json!({"waypoints": [GRAND_ARSENAL, [-90.2432, 38.6005]], "mode": "car"});
+    let (s, geo) = post("/v1/route", &base.to_string()).await;
+    assert_eq!(s, StatusCode::OK, "{geo}");
+    let coords = geo["geometry"]["coordinates"].as_array().unwrap();
+
+    // Car with polyline preserves all default fields and exact points.
+    let mut poly_req = base.clone();
+    poly_req["geometry"] = json!("polyline");
+    let (s, poly) = post("/v1/route", &poly_req.to_string()).await;
+    assert_eq!(s, StatusCode::OK, "{poly}");
+    let dec = decode_polyline(poly["geometry"].as_str().unwrap(), 5);
+    assert_eq!(dec.len(), coords.len());
+    assert_eq!(poly["steps"], geo["steps"]);
+    assert_eq!(poly["infra"], json!([]));
+    assert_eq!(poly["crossings"], json!([]));
+
+    // Car slim: polyline6 + all four opt-outs.
+    let slim = json!({
+        "waypoints": [GRAND_ARSENAL, [-90.2432, 38.6005]],
+        "mode": "car",
+        "geometry": "polyline6",
+        "steps": false,
+        "classes": false,
+        "infra": false,
+        "crossings": false
+    });
+    let (s, ans) = post("/v1/route", &slim.to_string()).await;
+    assert_eq!(s, StatusCode::OK, "{ans}");
+    assert!(ans["geometry"].is_string());
+    assert!(decode_polyline(ans["geometry"].as_str().unwrap(), 6).len() >= 2);
+    for omitted in ["steps", "classes", "infra", "crossings"] {
+        assert!(ans.get(omitted).is_none(), "car slim must omit {omitted}");
+    }
+    for kept in ["distance", "duration", "ascent", "descent"] {
+        assert_eq!(ans[kept], geo[kept], "car slim changed {kept}");
+    }
+}
+
+#[tokio::test]
+async fn route_http_escapes_backslash_in_encoded_polyline() {
+    // Delta -15 at 1e5 (-0.00015 deg = -1500 in 1e-7 graph units) encodes to
+    // zigzag 29 -> 29 + 63 = 92 = ASCII '\\'. Attach a 200-edge chain so the
+    // component meets `MIN_NETWORK_EDGES` for normal snapping.
+    let mut net = sidewinder_core::test_support::Network::new(&[[-902_500_000, 386_000_000], [-902_501_500, 385_998_500]]);
+    net.edge(0, 1);
+    let mut prev = 0_u32;
+    for k in 1..=200 {
+        let next = net.nodes.len() as u32;
+        net.nodes.push([-902_500_000 + k * 1_000, 386_000_000]);
+        net.flags.push(0);
+        net.edge(prev, next);
+        prev = next;
+    }
+    let g = Box::leak(Box::new(net.build()));
+    let app = Arc::new(App::new(g));
+    let body = json!({
+        "waypoints": [[-90.25, 38.6], [-90.25015, 38.59985]],
+        "mode": "bike",
+        "geometry": "polyline",
+        "steps": false,
+        "classes": false,
+        "infra": false,
+        "crossings": false
+    });
+    let req = Request::post("/v1/route")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = router(app).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let raw = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let raw_str = std::str::from_utf8(&raw).unwrap();
+    assert!(raw_str.contains("\\\\"), "HTTP JSON must escape backslash: {raw_str}");
+    let parsed: Value = serde_json::from_slice(&raw).unwrap();
+    let encoded = parsed["geometry"].as_str().unwrap();
+    assert!(encoded.contains('\\'), "decoded JSON string must contain raw backslash: {encoded:?}");
+    let pts = decode_polyline(encoded, 5);
+    assert_eq!(pts, vec![[-90.25, 38.6], [-90.25015, 38.59985]]);
 }

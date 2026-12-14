@@ -660,7 +660,7 @@ fn legs_of<'a>(trip: &Trip<'a>, routes: &'a [(Route, Arc<Metric<'static>>)]) -> 
 }
 
 fn shaped(trip: &Trip, routes: &[(Route, Arc<Metric<'static>>)]) -> Value {
-    shape_legs_kept(trip.p, &legs_of(trip, routes), trip.ramp_crossings, false, |_, _| {}).0
+    shape_legs_kept(trip.p, &legs_of(trip, routes), trip.ramp_crossings).0
 }
 
 fn time(routes: &[(Route, Arc<Metric<'static>>)]) -> f64 {

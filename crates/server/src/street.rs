@@ -91,10 +91,19 @@ pub(crate) fn read_tuned<B: Request>(body: Value, walk: Option<&HashMap<String, 
 /// The rest of a request, read strictly: an unknown field named in a rider's
 /// words (a preference or modifier sent on its own is told where it goes).
 pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, Problem> {
-    let top: Vec<String> = match &v {
-        Value::Object(o) => o.keys().cloned().collect(),
-        _ => Vec::new(),
-    };
+    let mut top = Vec::new();
+    if let Value::Object(o) = &v {
+        top = o.keys().cloned().collect();
+        if request == "route" {
+            for key in ["steps", "crossings"] {
+                if o.get(key).is_some_and(Value::is_number) {
+                    return Err(Problem::bad(format!(
+                        "{key} is true or false; to send the {key} preference, put it in preferences, like {{\"preferences\": {{\"{key}\": 2}}}}."
+                    )));
+                }
+            }
+        }
+    }
     serde_json::from_value(v).map_err(|e| unreadable_field(&e.to_string(), request, &top))
 }
 

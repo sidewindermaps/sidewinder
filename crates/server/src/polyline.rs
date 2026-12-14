@@ -19,10 +19,14 @@ where
     let mut out = Vec::with_capacity(iter.len() * 10);
     let (mut prev_lat, mut prev_lon) = (0_i64, 0_i64);
     for [lon, lat] in iter {
+        debug_assert!(lat.is_finite() && lon.is_finite(), "polyline coordinates must be finite");
+        if !lat.is_finite() || !lon.is_finite() {
+            continue;
+        }
         let lat_i = (lat * scale).round() as i64;
         let lon_i = (lon * scale).round() as i64;
-        encode_signed(lat_i - prev_lat, &mut out);
-        encode_signed(lon_i - prev_lon, &mut out);
+        encode_signed(lat_i.saturating_sub(prev_lat), &mut out);
+        encode_signed(lon_i.saturating_sub(prev_lon), &mut out);
         prev_lat = lat_i;
         prev_lon = lon_i;
     }
@@ -129,5 +133,20 @@ mod tests {
         let single = [[-90.25, 38.6]];
         assert_eq!(decode(&encode(single, 5), 5), single);
         assert_eq!(decode(&encode(single, 6), 6), single);
+    }
+
+    #[test]
+    fn backslash_escapes_cleanly_through_json_round_trip() {
+        // Delta -15 -> zigzag u = 29 -> 29 + 63 = 92 = ASCII '\\'.
+        let pts = [[0.0, 0.0], [-0.00015, -0.00015]];
+        let enc = encode(pts, 5);
+        assert!(enc.contains('\\'), "expected backslash in encoded polyline: {enc:?}");
+        let raw_json = serde_json::to_vec(&serde_json::json!({"geometry": enc})).unwrap();
+        let raw_str = std::str::from_utf8(&raw_json).unwrap();
+        assert!(raw_str.contains("\\\\"), "JSON must escape backslash: {raw_str}");
+        let parsed: serde_json::Value = serde_json::from_slice(&raw_json).unwrap();
+        let round_tripped = parsed["geometry"].as_str().unwrap();
+        assert_eq!(round_tripped, enc);
+        assert_eq!(decode(round_tripped, 5), pts);
     }
 }

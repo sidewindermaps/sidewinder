@@ -746,23 +746,18 @@ pub(crate) fn shape_cued(g: &Graph, m: &Metric, legs: &[Route], crossings: &Cros
 /// The answer for a trip's legs under the parameters `p`, each leg routed on
 /// its own map (one map, for almost every trip).
 pub fn shape_legs(p: &Params, legs: &[Leg]) -> Value {
-    shape_legs_kept(p, legs, false, false, |_, _| {}).0
+    shape_legs_kept(p, legs, false).0
 }
 
-/// As `shape_legs`, with the point of the legs' joined line each answer
-/// coordinate is (the legs' points in order, a shared stop once). `add`
-/// adds to the answer before park names insert their points, given the same
-/// points, so its indexes into `coords` are moved with every other's.
-pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool, park_names: bool, add: impl FnOnce(&mut Value, &[usize])) -> (Value, Vec<usize>) {
+/// As `shape_legs`, with the index into the legs' joined line of each kept
+/// answer coordinate (the legs' points in order, a shared stop once).
+pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool) -> (Value, Vec<usize>) {
     let opts = ShapeOptions {
         ramp_crossings,
-        park_names,
         ..ShapeOptions::default()
     };
     let (answer, kept, _, _) = shape_legs_typed(p, legs, opts, false, |_, _, _| {});
-    let mut out = serde_json::to_value(&answer).expect("shaped route");
-    add(&mut out, &kept);
-    (out, kept)
+    (serde_json::to_value(&answer).expect("shaped route"), kept)
 }
 
 /// Core typed route shaper used by `/v1/route` (direct JSON serialization) and
@@ -1100,6 +1095,19 @@ pub(crate) fn shape_legs_typed<'a>(
     if let Some(last) = pts.len().checked_sub(1) {
         (keep[0], keep[last]) = (true, true);
     }
+    if !opts.steps {
+        // Without step endpoints, explicitly pin every leg/map boundary so
+        // simplification cannot collapse a leg span before crossings or park
+        // boundary annotation slice `line[at[a]..=at[b]]`.
+        for &(a, b) in &spans {
+            if a < keep.len() {
+                keep[a] = true;
+            }
+            if b < keep.len() {
+                keep[b] = true;
+            }
+        }
+    }
     for i in instruction_points {
         keep[i] = true;
     }
@@ -1255,7 +1263,13 @@ pub(crate) fn shape_legs_typed<'a>(
             .into_iter()
             .map(|s| {
                 let (ref_, destination, exit) = match s.car {
-                    Some(car) => (car.ref_, car.destination, car.exit),
+                    Some(instructions::CarStep {
+                        ref_,
+                        destination,
+                        exit,
+                        leaving: _,
+                        merge: _,
+                    }) => (ref_, destination, exit),
                     None => (None, None, None),
                 };
                 let ordinal = s.ordinal.map(|(o, after)| ShapedOrdinal {
@@ -1305,7 +1319,7 @@ pub(crate) fn shape_legs_typed<'a>(
             .into_iter()
             .map(|c| {
                 let (road, ref_, ramp) = match c.ramp {
-                    Some(r) => (Some(r.road), r.ref_, r.ramp),
+                    Some(sidewinder_core::crossings::Ramp { way: _, road, ref_, ramp }) => (Some(road), ref_, ramp),
                     None => (None, None, None),
                 };
                 ShapedCrossing {
@@ -1527,5 +1541,94 @@ mod tests {
                 assert_eq!(dominant(&spans, &cum, a, b), linear(a, b), "a={a} b={b}");
             }
         }
+    }
+
+    #[test]
+    fn cross_map_straight_route_pins_leg_boundaries_when_steps_omitted() {
+        use sidewinder_core::parks::{Park, Parks};
+        use sidewinder_core::search::Search;
+
+        // Leg 0 on Graph A: straight west->mid residential street (0.0 -> 0.01 E)
+        // crossed by a busy primary road at x = 0.005, plus a named park over x in [0.002, 0.004].
+        let mut net_a = crate::support::Network::new(&[[0, 0], [100_000, 0], [50_000, -50_000], [50_000, 50_000]]);
+        net_a.edge(0, 1);
+        let cross_way = net_a.edge(2, 3);
+        cross_way.way.road_class = kinds::RoadClass::Primary as u8;
+        cross_way.way.level = kinds::BUSY;
+        cross_way.way.lanes = 4;
+        cross_way.way.maxspeed_fwd = 60.0;
+        cross_way.way.maxspeed_bwd = 60.0;
+        let mut g_a = net_a.build();
+        g_a.parks = Some(Arc::new(Parks::new(vec![Park {
+            name: "West Park".into(),
+            outer: vec![[0.002, -0.002], [0.004, -0.002], [0.004, 0.002], [0.002, 0.002], [0.002, -0.002]],
+            holes: vec![],
+        }])));
+        let idx_a = CrossingIndex::new(&g_a);
+
+        // Leg 1 on Graph B (distinct graph pointer): collinear continuation mid->east (0.01 -> 0.02 E).
+        let mut net_b = crate::support::Network::new(&[[100_000, 0], [200_000, 0]]);
+        net_b.edge(0, 1);
+        let g_b = net_b.build();
+        let idx_b = CrossingIndex::new(&g_b);
+
+        let p = Params::builtin("safer", None).unwrap();
+        let m_a = Metric::new(&g_a, p.clone());
+        let m_b = Metric::new(&g_b, p.clone());
+        let (sa, ea) = (crate::support::at(&g_a, 0, 0.0), crate::support::at(&g_a, 0, 1.0));
+        let (sb, eb) = (crate::support::at(&g_b, 0, 0.0), crate::support::at(&g_b, 0, 1.0));
+        let found_a = Search::new(&g_a).route(&g_a, &m_a, &sa, &ea).unwrap();
+        let found_b = Search::new(&g_b).route(&g_b, &m_b, &sb, &eb).unwrap();
+        let r_a = route::assemble(&g_a, &m_a, &found_a, &sa, &ea);
+        let r_b = route::assemble(&g_b, &m_b, &found_b, &sb, &eb);
+        let legs = [
+            Leg {
+                g: &g_a,
+                m: &m_a,
+                crossings: &idx_a,
+                route: &r_a,
+            },
+            Leg {
+                g: &g_b,
+                m: &m_b,
+                crossings: &idx_b,
+                route: &r_b,
+            },
+        ];
+
+        let with_steps = shape_legs_typed(
+            &p,
+            &legs,
+            ShapeOptions {
+                park_names: true,
+                ..ShapeOptions::default()
+            },
+            false,
+            |_, _, _| {},
+        )
+        .0;
+        let without_steps = shape_legs_typed(
+            &p,
+            &legs,
+            ShapeOptions {
+                steps: false,
+                classes: false,
+                infra: false,
+                crossings: true,
+                park_names: true,
+                ..ShapeOptions::default()
+            },
+            false,
+            |_, _, _| {},
+        )
+        .0;
+
+        let cross_full = with_steps.crossings.as_ref().unwrap();
+        let cross_slim = without_steps.crossings.as_ref().unwrap();
+        assert!(!cross_full.is_empty(), "fixture must produce a crossing on leg 0");
+        assert_eq!(cross_slim.len(), cross_full.len(), "leg 0 crossing must not be dropped");
+        assert_eq!(cross_slim[0].coord, cross_full[0].coord);
+        assert_eq!(without_steps.parks, with_steps.parks, "leg 0 park span must not be dropped");
+        assert!(!without_steps.parks.as_ref().unwrap().is_empty());
     }
 }
