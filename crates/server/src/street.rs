@@ -91,22 +91,10 @@ pub(crate) fn read_tuned<B: Request>(body: Value, walk: Option<&HashMap<String, 
 /// The rest of a request, read strictly: an unknown field named in a rider's
 /// words (a preference or modifier sent on its own is told where it goes).
 pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, Problem> {
-    let mut top = Vec::new();
-    if let Value::Object(o) = &v {
-        top = o.keys().cloned().collect();
-        for key in o.keys() {
-            if preferences::is_name(key) {
-                return Err(Problem::bad(format!(
-                    "{key} is a preference: send it in preferences, like {{\"preferences\": {{\"{key}\": 2}}}}."
-                )));
-            }
-            if matches!(key.as_str(), "newRider" | "cargo" | "stepFree") {
-                return Err(Problem::bad(format!(
-                    "{key} is a modifier: send it in modifiers, like {{\"modifiers\": {{\"{key}\": true}}}}."
-                )));
-            }
-        }
-    }
+    let top: Vec<String> = match &v {
+        Value::Object(o) => o.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
     serde_json::from_value(v).map_err(|e| unreadable_field(&e.to_string(), request, &top))
 }
 
@@ -118,6 +106,16 @@ pub(crate) fn unreadable_field(e: &str, request: &str, top: &[String]) -> Proble
         && let Some(name) = rest.split('`').next()
         && top.iter().any(|k| k == name)
     {
+        if preferences::is_name(name) {
+            return Problem::bad(format!(
+                "{name} is a preference: send it in preferences, like {{\"preferences\": {{\"{name}\": 2}}}}."
+            ));
+        }
+        if matches!(name, "newRider" | "cargo" | "stepFree") {
+            return Problem::bad(format!(
+                "{name} is a modifier: send it in modifiers, like {{\"modifiers\": {{\"{name}\": true}}}}."
+            ));
+        }
         let a = if request.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
         return Problem::bad(format!("There's no field called {name} in {a} {request} request."));
     }

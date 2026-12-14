@@ -1,11 +1,11 @@
 //! `POST /v1/route`: a trip through its stops, past its pass-by points and
 //! the places worth seeing it asks for, on each leg's map.
 
-use crate::admission::{before_search, queue_started, run_within_limits};
+use crate::admission::{JsonBytes, before_search, queue_started, run_within_limits_bytes};
 use crate::cues::{Cue, Cues};
 use crate::customizer::CustomizeAccess;
 use crate::gates::Capability;
-use crate::shape::{Leg, shape_legs_cued};
+use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, shape_legs_typed};
 use crate::{
     App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, clients, cues, gates, pass_by, pass_places, profiles, read_body, refs,
     street,
@@ -15,7 +15,7 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::Response;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sidewinder_core::cost::Metric;
 use sidewinder_core::graph;
 use sidewinder_core::plan;
@@ -27,6 +27,10 @@ use std::time::Instant;
 
 pub(crate) const MAX_POINTS: usize = 30;
 
+fn default_true() -> bool {
+    true
+}
+
 /// A route (`POST /v1/route`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -35,6 +39,21 @@ pub struct RouteBody {
     pub park_names: bool,
     #[serde(default)]
     pub ramp_crossings: bool,
+    /// Output geometry format: `"geojson"` (default), `"polyline"`, or `"polyline6"`.
+    #[serde(default)]
+    pub geometry: GeometryFormat,
+    /// Include turn-by-turn steps (default `true`).
+    #[serde(default = "default_true")]
+    pub steps: bool,
+    /// Include street-class and traffic spans (default `true`).
+    #[serde(default = "default_true")]
+    pub classes: bool,
+    /// Include bike infrastructure spans (default `true`).
+    #[serde(default = "default_true")]
+    pub infra: bool,
+    /// Include busy crossings and turns across busy traffic (default `true`).
+    #[serde(default = "default_true")]
+    pub crossings: bool,
     /// [lng, lat] each, a stop (anything after the first two numbers is
     /// ignored); or an object, a stop or a pass-by point (`pass_by`, #135).
     pub waypoints: Vec<Waypoint>,
@@ -76,6 +95,40 @@ impl App {
     }
 
     pub(crate) fn route_with_cost(&self, body: &RouteBody, control: &SearchControl) -> Result<(Value, f64), Problem> {
+        self.route_run(body, control, None, None, |answer, cost| {
+            Ok((serde_json::to_value(answer).expect("route answer"), cost))
+        })
+    }
+
+    /// Hot HTTP `/v1/route` path: builds the typed `RouteAnswer` and serializes
+    /// directly into JSON bytes without constructing a `serde_json::Value` DOM.
+    pub(crate) fn route_bytes(
+        &self,
+        body: &RouteBody,
+        control: &SearchControl,
+        refs: Option<&refs::Refs>,
+        street: &sidewinder_core::preferences::Resolved,
+    ) -> Result<JsonBytes, Problem> {
+        self.route_run(body, control, refs, Some(street), |answer, _| {
+            let bytes = answer
+                .to_json_bytes()
+                .map_err(|_| Problem::new(500, "internal", "Couldn't get a route. Try again in a moment."))?;
+            Ok(JsonBytes {
+                bytes,
+                distance: Some(answer.distance),
+                work: answer.meta.as_ref().and_then(|m| m.work),
+            })
+        })
+    }
+
+    fn route_run<T>(
+        &self,
+        body: &RouteBody,
+        control: &SearchControl,
+        refs: Option<&refs::Refs>,
+        street: Option<&sidewinder_core::preferences::Resolved>,
+        finish: impl FnOnce(&RouteAnswer<'_>, f64) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
         let started = Instant::now();
         // The stops make the legs; pass-by points ride on them (#135).
         let (points, mut pass_bys) = pass_by::read(&body.waypoints, MAX_POINTS)?;
@@ -97,6 +150,12 @@ impl App {
         pass_by::refuse_drive(&pass_bys, p.is_car())?;
         let cues = Cues::of(&body.cues);
         cues::refuse(p.is_car(), cues)?;
+        if !body.steps && !body.cues.is_empty() {
+            return Err(Problem::bad("cues requires steps: true."));
+        }
+        if !body.crossings && body.ramp_crossings {
+            return Err(Problem::bad("rampCrossings requires crossings: true."));
+        }
         // A pass-by point sent with a place (#136) is passed at its outline's
         // edge, where the places index has one.
         if let Some(source) = &self.place_source {
@@ -285,38 +344,66 @@ impl App {
                 route,
             })
             .collect();
-        let (mut out, _, corners) = shape_legs_cued(&p, &legs, body.ramp_crossings, body.park_names, cues, |out, kept| {
+        let opts = ShapeOptions {
+            geometry: body.geometry,
+            steps: body.steps,
+            classes: body.classes,
+            infra: body.infra,
+            crossings: body.crossings,
+            ramp_crossings: body.ramp_crossings,
+            park_names: body.park_names,
+            cues,
+        };
+        let (mut answer, _, corners, line) = shape_legs_typed(&p, &legs, opts, passed_places.is_some(), |answer, kept, line| {
             if !pass_bys.is_empty() {
-                out["passes"] = pass_by::answer(&pass_bys, &outcomes, &routes, kept);
+                answer.passes = Some(pass_by::answer(&pass_bys, &outcomes, &routes, kept));
             }
             if let Some((ask, outcome)) = &passed_places {
-                out["passPlaces"] = outcome.answer(out, ask.within());
+                answer.pass_places = Some(outcome.answer_on(line, ask.within()));
             }
         });
         // Landmarks at the turns' corners (#41): one read of the places along the line.
-        let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
-        out["attribution"] = crate::elevation_attribution(&plan);
-        out["meta"] = self.meta(started, Some(settled), &plan);
+        let landmarks = cues.landmark.then(|| {
+            let steps = answer.steps.as_deref_mut().unwrap_or(&mut []);
+            self.landmarks_typed(&line, steps, &corners)
+        });
+        let mut attribution = Attribution::Static(crate::elevation_attribution_ref(&plan));
+        let mut meta = self.meta_typed(started, Some(settled), &plan);
         if routes.iter().any(|r| r.cap_skipped) {
             // A leg's detour cap went unchecked or unmet for want of work.
-            out["meta"]["detourCapSkipped"] = json!(true);
+            meta.detour_cap_skipped = Some(true);
         }
         if let Some((_, outcome)) = &passed_places {
             // The places index consulted, as places answers say it, and the
             // credits of the places named, each credit once (OpenStreetMap's,
             // in the one shape, is the map's already).
-            out["meta"]["places"] = json!(outcome.snapshot.iter().collect::<Vec<_>>());
-            sidewinder_core::credit::merge(out["attribution"].as_array_mut().expect("credits"), &outcome.credits);
+            meta.places = Some(outcome.snapshot.iter().cloned().collect());
+            attribution.merge(&outcome.credits);
         }
         if let Some(landmarks) = landmarks {
-            landmarks.answer(&mut out);
+            landmarks.apply(&mut meta, &mut attribution);
         }
-        body.avoid.respond(
-            &mut out,
-            &resolved.iter().zip(&routes).map(|(r, route)| (*r, Some(route))).collect::<Vec<_>>(),
-            true,
-        );
-        Ok((out, routes.iter().map(|r| f64::from(r.weight)).sum()))
+        answer.attribution = Some(attribution);
+        answer.meta = Some(meta);
+        answer.avoid = body
+            .avoid
+            .response(&resolved.iter().zip(&routes).map(|(r, route)| (*r, Some(route))).collect::<Vec<_>>(), true);
+        if let Some(refs) = refs {
+            refs.apply(&mut answer);
+        }
+        if let Some(street) = street {
+            let regions: Vec<String> = answer
+                .meta
+                .as_ref()
+                .and_then(|m| m.maps.as_ref())
+                .into_iter()
+                .flatten()
+                .map(|m| m.region.to_string())
+                .collect();
+            answer.profile = Some(street::echo(self, street, &regions));
+        }
+        let cost = routes.iter().map(|r| f64::from(r.weight)).sum();
+        finish(&answer, cost)
     }
 }
 
@@ -410,13 +497,8 @@ pub(crate) async fn route_handler(
         }
     };
     let what = street::log_line("route", &street, body.waypoints.len());
-    run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
-        app.route_for_client(&body, control, car).map(|mut out| {
-            if let Some(refs) = &refs {
-                refs.answer(&mut out);
-            }
-            street::with_profile(app, out, &street)
-        })
+    run_within_limits_bytes(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
+        app.route_bytes(&body, control, refs.as_ref(), &street)
     })
     .await
 }
@@ -430,6 +512,7 @@ mod private_street_tests;
 mod tests {
     use super::*;
     use crate::test_util::fixture_app;
+    use serde_json::json;
     use sidewinder_core::cost::{Metric, Params};
     use sidewinder_core::search::{Fastest, Sampling, Search, SearchControl, SearchStopped, Tree, WorkBudget};
     use std::sync::Barrier;

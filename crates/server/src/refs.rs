@@ -281,22 +281,36 @@ impl App {
 impl Refs {
     /// `refs`, in waypoint order; what was read, in `meta`; the credits;
     /// and the time taken, in `meta.ms`.
-    pub(crate) fn answer(&self, out: &mut Value) {
-        out["refs"] = Value::Array(self.entries.clone());
-        let meta = &mut out["meta"];
-        for (k, v) in &self.meta {
-            match (meta.get_mut(k), v) {
-                (Some(Value::Array(have)), Value::Array(more)) => sidewinder_core::credit::merge(have, more),
-                _ => meta[k] = v.clone(),
+    pub(crate) fn apply<'a>(&'a self, answer: &mut crate::shape::RouteAnswer<'a>) {
+        answer.refs = Some(&self.entries);
+        if let Some(meta) = &mut answer.meta {
+            for (k, v) in &self.meta {
+                if k == "places"
+                    && let (Some(have), Value::Array(more)) = (&mut meta.places, v)
+                {
+                    sidewinder_core::credit::merge(have, more);
+                } else if k == "places"
+                    && let Value::Array(more) = v
+                    && meta.places.is_none()
+                    && !meta.extra.contains_key("places")
+                {
+                    meta.places = Some(more.clone());
+                } else {
+                    match (meta.extra.get_mut(k), v) {
+                        (Some(Value::Array(have)), Value::Array(more)) => sidewinder_core::credit::merge(have, more),
+                        _ => {
+                            meta.extra.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
             }
+            meta.ms = tenth(meta.ms + self.ms);
         }
-        if let Some(ms) = meta.get("ms").and_then(Value::as_f64) {
-            meta["ms"] = json!(tenth(ms + self.ms));
-        }
-        match out.get_mut("attribution") {
-            Some(Value::Array(credits)) => sidewinder_core::credit::merge(credits, &self.credits),
-            _ if !self.credits.is_empty() => out["attribution"] = Value::Array(self.credits.clone()),
-            _ => {}
+        if !self.credits.is_empty() {
+            match &mut answer.attribution {
+                Some(attribution) => attribution.merge(&self.credits),
+                None => answer.attribution = Some(crate::shape::Attribution::Owned(self.credits.clone())),
+            }
         }
     }
 }

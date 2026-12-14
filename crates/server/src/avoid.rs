@@ -75,6 +75,13 @@ pub(super) struct Resolved {
     edges: Vec<Vec<u32>>,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct AvoidAnswer<'a> {
+    pub matched: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<Vec<&'a str>>,
+}
+
 impl Avoid {
     pub(super) fn resolve(&self, map: &Map, p: &Params) -> Resolved {
         self.resolve_with(map, p, false)
@@ -125,25 +132,31 @@ impl Avoid {
         Resolved { metric, edges }
     }
 
-    pub(super) fn respond(&self, out: &mut Value, maps: &[(&Resolved, Option<&Route>)], include_used: bool) {
-        let Some(entries) = &self.0 else { return };
+    pub(crate) fn response<'a>(&'a self, maps: &[(&Resolved, Option<&Route>)], include_used: bool) -> Option<AvoidAnswer<'a>> {
+        let entries = self.0.as_ref()?;
         let mut matched = Vec::new();
         let mut used = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
             if maps.iter().any(|(r, _)| !r.edges[i].is_empty()) {
-                matched.push(&entry.id);
+                matched.push(entry.id.as_str());
             }
             if include_used
                 && maps
                     .iter()
                     .any(|(r, route)| route.is_some_and(|route| route.pieces.iter().any(|p| p.len > 0.0 && r.edges[i].binary_search(&(p.de >> 1)).is_ok())))
             {
-                used.push(&entry.id);
+                used.push(entry.id.as_str());
             }
         }
-        out["avoid"] = json!({"matched": matched});
-        if include_used {
-            out["avoid"]["used"] = json!(used);
+        Some(AvoidAnswer {
+            matched,
+            used: include_used.then_some(used),
+        })
+    }
+
+    pub(super) fn respond(&self, out: &mut Value, maps: &[(&Resolved, Option<&Route>)], include_used: bool) {
+        if let Some(answer) = self.response(maps, include_used) {
+            out["avoid"] = serde_json::to_value(answer).expect("avoid answer");
         }
     }
 }

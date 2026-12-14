@@ -1029,6 +1029,27 @@ components:
               items: { type: string, enum: [ordinal, landmark] }
             parkNames: { type: boolean, default: false }
             rampCrossings: { type: boolean, default: false }
+            geometry:
+              type: string
+              enum: [geojson, polyline, polyline6]
+              default: geojson
+              description: "Geometry format: GeoJSON LineString with elevation (`geojson`), or Google Encoded Polyline string at 5 (`polyline`) or 6 (`polyline6`) decimals."
+            steps:
+              type: boolean
+              default: true
+              description: "Include turn-by-turn `steps`. Must be `true` when `cues` is non-empty."
+            classes:
+              type: boolean
+              default: true
+              description: "Include street class and traffic `classes` spans."
+            infra:
+              type: boolean
+              default: true
+              description: "Include bike infrastructure `infra` spans."
+            crossings:
+              type: boolean
+              default: true
+              description: "Include busy `crossings`. Must be `true` when `rampCrossings` is `true`."
 
     SnapRequest:
       allOf:
@@ -1346,17 +1367,35 @@ components:
 
     RouteResponse:
       type: object
-      required: [distance, duration, ascent, descent, geometry, steps, classes, infra, crossings, profile, attribution, meta]
+      required: [distance, duration, ascent, descent, geometry, profile, attribution, meta]
       properties:
         distance: { type: number }
         duration: { type: number }
         ascent: { type: number }
         descent: { type: number }
-        geometry: { $ref: "#/components/schemas/GeoJsonLineString" }
-        steps: { type: array, items: { $ref: "#/components/schemas/Step" } }
-        classes: { type: array, items: { type: array } }
-        infra: { type: array, items: { type: array } }
-        crossings: { type: array, items: { $ref: "#/components/schemas/Crossing" } }
+        geometry:
+          oneOf:
+            - $ref: "#/components/schemas/GeoJsonLineString"
+            - type: string
+              description: "Google Encoded Polyline string when `geometry` is `polyline` (1e5) or `polyline6` (1e6)."
+        steps:
+          type: array
+          description: "Present by default; omitted when `steps: false`."
+          items: { $ref: "#/components/schemas/Step" }
+        classes:
+          type: array
+          description: "Present by default; omitted when `classes: false`."
+          items: { type: array }
+        infra:
+          type: array
+          description: "Present by default; omitted when `infra: false`."
+          items: { type: array }
+        crossings:
+          type: array
+          description: "Present by default; omitted when `crossings: false`."
+          items: { $ref: "#/components/schemas/Crossing" }
+        areas: { type: object }
+        parks: { type: array, items: { type: array } }
         liberties: { type: array, items: { type: object } }
         passes: { type: array, items: { type: object } }
         passPlaces: { type: object }

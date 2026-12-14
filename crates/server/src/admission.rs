@@ -348,6 +348,14 @@ pub(crate) async fn run_within(
     run_within_limits(app, what, started, wait, false, f).await
 }
 
+/// Pre-serialized JSON bytes built inside a blocking search worker, keeping
+/// large response serialization off Tokio's async reactor.
+pub(crate) struct JsonBytes {
+    pub bytes: Vec<u8>,
+    pub distance: Option<i64>,
+    pub work: Option<usize>,
+}
+
 pub(crate) async fn run_within_limits(
     app: Arc<App>,
     what: String,
@@ -359,25 +367,53 @@ pub(crate) async fn run_within_limits(
     answer(search_within_limits(app, what, started, wait, car, f).await)
 }
 
-/// `run_within_limits`' answer before it's a response, for extension families
-/// that run routing searches within the server's search pools.
-#[doc(hidden)]
-pub async fn search_within_limits(
+pub(crate) async fn run_within_limits_bytes(
     app: Arc<App>,
     what: String,
     started: Instant,
     wait: Duration,
     car: bool,
-    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
-) -> Result<Value, Problem> {
+    f: impl FnOnce(&App, &SearchControl) -> Result<JsonBytes, Problem> + Send + 'static,
+) -> Response {
+    let ms = |t: Instant| (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    let outcome = execute_within_limits(app, &what, started, wait, car, f).await;
+    let r = match outcome {
+        Executed::Admitted(r, work) => {
+            match &r {
+                Ok(jb) if let Some(d) = jb.distance => eprintln!("{what}: {d} m in {} ms", ms(started)),
+                Ok(jb) if let Some(w) = jb.work => eprintln!("{what}: {w} settled in {} ms", ms(started)),
+                Ok(_) => eprintln!("{what}: ok in {} ms", ms(started)),
+                Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
+            }
+            eprintln!("request work: {} settled", work.used());
+            r.map(|jb| jb.bytes)
+        }
+        Executed::Busy(p) => Err(p),
+    };
+    crate::answer_bytes(r)
+}
+
+enum Executed<T> {
+    Admitted(Result<T, Problem>, Arc<sidewinder_core::search::WorkBudget>),
+    Busy(Problem),
+}
+
+async fn execute_within_limits<T: Send + 'static>(
+    app: Arc<App>,
+    what: &str,
+    started: Instant,
+    wait: Duration,
+    car: bool,
+    f: impl FnOnce(&App, &SearchControl) -> Result<T, Problem> + Send + 'static,
+) -> Executed<T> {
     if started.elapsed() >= wait {
-        return Err(busy());
+        return Executed::Busy(busy());
     }
     let ms = |t: Instant| (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
     let car_permit = if car {
         let Ok(Ok(permit)) = tokio::time::timeout_at((started + wait).into(), app.admission.car.clone().acquire_owned()).await else {
             eprintln!("{what}: busy after {} ms", ms(started));
-            return Err(busy());
+            return Executed::Busy(busy());
         };
         Some(permit)
     } else {
@@ -385,10 +421,10 @@ pub async fn search_within_limits(
     };
     let Ok(Ok(permit)) = tokio::time::timeout_at((started + wait).into(), app.admission.search.clone().acquire_owned()).await else {
         eprintln!("{what}: busy after {} ms", ms(started));
-        return Err(busy());
+        return Executed::Busy(busy());
     };
     if started.elapsed() >= wait {
-        return Err(busy());
+        return Executed::Busy(busy());
     }
     // The request's routing queue place goes back now it has a worker: the
     // queue bounds requests waiting, not running. A family's own queue place
@@ -428,13 +464,33 @@ pub async fn search_within_limits(
     })
     .await
     .unwrap_or_else(|_| Err(Problem::new(500, "internal", "Couldn't get a route. Try again in a moment.")));
-    match &r {
-        Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms", v["distance"], ms(started)),
-        Ok(v) => eprintln!("{what}: {} settled in {} ms", v["meta"]["work"], ms(started)),
-        Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
+    Executed::Admitted(r, work)
+}
+
+/// `run_within_limits`' answer before it's a response, for extension families
+/// that run routing searches within the server's search pools.
+#[doc(hidden)]
+pub async fn search_within_limits(
+    app: Arc<App>,
+    what: String,
+    started: Instant,
+    wait: Duration,
+    car: bool,
+    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
+) -> Result<Value, Problem> {
+    let ms = |t: Instant| (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    match execute_within_limits(app, &what, started, wait, car, f).await {
+        Executed::Admitted(r, work) => {
+            match &r {
+                Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms", v["distance"], ms(started)),
+                Ok(v) => eprintln!("{what}: {} settled in {} ms", v["meta"]["work"], ms(started)),
+                Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
+            }
+            eprintln!("request work: {} settled", work.used());
+            r
+        }
+        Executed::Busy(p) => Err(p),
     }
-    eprintln!("request work: {} settled", work.used());
-    r
 }
 
 // New keys have 256 random bits: SHA-256 is appropriate, and
