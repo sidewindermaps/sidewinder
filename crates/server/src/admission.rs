@@ -380,8 +380,8 @@ pub(crate) async fn run_within_limits_bytes(
     let r = match outcome {
         Executed::Admitted(r, work) => {
             match &r {
-                Ok(jb) if let Some(d) = jb.distance => eprintln!("{what}: {d} m in {} ms", ms(started)),
-                Ok(jb) if let Some(w) = jb.work => eprintln!("{what}: {w} settled in {} ms", ms(started)),
+                Ok(JsonBytes { distance: Some(d), .. }) => eprintln!("{what}: {d} m in {} ms", ms(started)),
+                Ok(JsonBytes { work: Some(w), .. }) => eprintln!("{what}: {w} settled in {} ms", ms(started)),
                 Ok(_) => eprintln!("{what}: ok in {} ms", ms(started)),
                 Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
             }
