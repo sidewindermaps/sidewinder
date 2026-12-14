@@ -106,6 +106,7 @@ const PACK_OVERFLOW: u32 = 1 << 31;
 
 #[inline(always)]
 fn pack_node_ref(id: usize, dist_off: u32) -> u32 {
+    debug_assert!(id < (PACK_OVERFLOW as usize - 1));
     if id < PACK_ID_LIMIT && dist_off <= PACK_OFF_MASK {
         ((id as u32) << PACK_OFF_BITS) | dist_off
     } else {
@@ -344,6 +345,7 @@ impl<P: Copy> DirState<P> {
     fn alloc(&mut self, r: u32, empty_parent: P, g: &Graph, order: &[u32]) -> (usize, usize) {
         let deg = g.out_arcs(order[r as usize]).len();
         let id = self.nodes.len();
+        debug_assert!(self.dist.len() <= u32::MAX as usize);
         let dist_off = self.dist.len() as u32;
         self.slot.insert(r, pack_node_ref(id, dist_off));
         self.nodes.push(NodeSlot {
@@ -1993,9 +1995,18 @@ fn step_unpack_shortcut(
             let arcs_z = g.out_arcs(order[z as usize]);
             let left_last_de = arcs_z[p_z as usize] ^ 1;
             let right_first_de = arcs_z[q_z as usize];
-            let raw_t = m.turn(left_last_de, right_first_de);
-            if raw_t.is_finite() {
-                let cand = sum_w + f64::from(raw_t);
+            let mut best_t = m.turn(left_last_de, right_first_de);
+            let mut used_loop = false;
+            if tt.has_loop(z) {
+                for &le in tt.loops_at(z) {
+                    if le.p == p_z && le.q == q_z && le.w < best_t {
+                        best_t = le.w;
+                        used_loop = true;
+                    }
+                }
+            }
+            if best_t.is_finite() {
+                let cand = sum_w + f64::from(best_t);
                 if cand < best_cost && cand <= bound_w {
                     best_cost = cand;
                     choice = Choice::Split {
@@ -2006,39 +2017,10 @@ fn step_unpack_shortcut(
                         right_first_de,
                         w1,
                         w2,
-                        used_loop: false,
+                        used_loop,
                     };
                     if best_cost <= target_thresh {
                         break 'scan;
-                    }
-                }
-            }
-            if tt.has_loop(z) {
-                let mut best_loop = raw_t;
-                let mut hit_loop = false;
-                for &le in tt.loops_at(z) {
-                    if le.p == p_z && le.q == q_z && le.w < best_loop {
-                        best_loop = le.w;
-                        hit_loop = true;
-                    }
-                }
-                if hit_loop && best_loop.is_finite() {
-                    let cand = sum_w + f64::from(best_loop);
-                    if cand < best_cost && cand <= bound_w {
-                        best_cost = cand;
-                        choice = Choice::Split {
-                            z,
-                            p_z,
-                            q_z,
-                            left_last_de,
-                            right_first_de,
-                            w1,
-                            w2,
-                            used_loop: true,
-                        };
-                        if best_cost <= target_thresh {
-                            break 'scan;
-                        }
                     }
                 }
             }
@@ -2109,6 +2091,7 @@ fn step_unpack_shortcut(
 
         let node_z = order[z as usize];
         let arcs_z = g.out_arcs(node_z);
+        let z_has_loop = tt.has_loop(z);
         let mut loops_z: Option<&[LoopEntry]> = None;
         for &(p_z, w1) in &sc.left {
             for &(q_z, w2) in &sc.right {
@@ -2119,9 +2102,19 @@ fn step_unpack_shortcut(
                 }
                 let left_last_de = arcs_z[p_z as usize] ^ 1;
                 let right_first_de = arcs_z[q_z as usize];
-                let raw_t = m.turn(left_last_de, right_first_de);
-                if raw_t.is_finite() {
-                    let cand = sum_w + f64::from(raw_t);
+                let mut best_t = m.turn(left_last_de, right_first_de);
+                let mut used_loop = false;
+                if z_has_loop {
+                    let lz = *loops_z.get_or_insert_with(|| tt.loops_at(z));
+                    for &le in lz {
+                        if le.p == p_z && le.q == q_z && le.w < best_t {
+                            best_t = le.w;
+                            used_loop = true;
+                        }
+                    }
+                }
+                if best_t.is_finite() {
+                    let cand = sum_w + f64::from(best_t);
                     if cand < best_cost && cand <= bound_w {
                         best_cost = cand;
                         choice = Choice::Split {
@@ -2132,42 +2125,10 @@ fn step_unpack_shortcut(
                             right_first_de,
                             w1,
                             w2,
-                            used_loop: false,
+                            used_loop,
                         };
                         if best_cost <= target_thresh {
                             break 'scan;
-                        }
-                    }
-                }
-                // Only inspect lower-loop overrides if the direct turn did not already
-                // match `target_thresh` (avoids 2.5 MB `loop_nodes` binary searches on 99.9% of splits).
-                if tt.has_loop(z) {
-                    let lz = *loops_z.get_or_insert_with(|| tt.loops_at(z));
-                    let mut best_loop = raw_t;
-                    let mut hit_loop = false;
-                    for &le in lz {
-                        if le.p == p_z && le.q == q_z && le.w < best_loop {
-                            best_loop = le.w;
-                            hit_loop = true;
-                        }
-                    }
-                    if hit_loop && best_loop.is_finite() {
-                        let cand = sum_w + f64::from(best_loop);
-                        if cand < best_cost && cand <= bound_w {
-                            best_cost = cand;
-                            choice = Choice::Split {
-                                z,
-                                p_z,
-                                q_z,
-                                left_last_de,
-                                right_first_de,
-                                w1,
-                                w2,
-                                used_loop: true,
-                            };
-                            if best_cost <= target_thresh {
-                                break 'scan;
-                            }
                         }
                     }
                 }
@@ -2850,6 +2811,126 @@ mod tests {
         let mut cursor = 0usize;
         for x in 0..h.n_states() as u32 {
             assert_eq!(loops_at_cursor(&tt, x, &mut cursor), tt.loops_at(x), "mismatch at rank {x}");
+        }
+    }
+
+    #[test]
+    fn step_unpack_shortcut_prefers_sub_eps_loop_over_direct_turn() {
+        // Exercises both the `single_fast` (`len_u == 1 && len_v == 1`) and general
+        // (`len_u > 1`) paths in `step_unpack_shortcut` when a lower-loop excursion at
+        // witness `z` strictly beats a finite direct turn by less than
+        // `2 * expected_w * f32::EPSILON` (so `sum_w + raw_t <= target_thresh`).
+        for add_parallel in [false, true] {
+            let mut net = Network::new(&[
+                [-900_010_000, 380_000_000], // 0: West
+                [-900_000_000, 380_000_000], // 1: Center (contracted before 0 and 2 -> witness z)
+                [-900_000_000, 380_010_000], // 2: North (left turn from West = +100.0 s)
+                [-900_020_000, 380_000_000], // 3: Far West (feeder so node 0 has straight-through turn)
+                [-900_000_000, 380_020_000], // 4: Far North (exit so node 2 has straight-through turn)
+            ]);
+            let set_unit = |s: &mut crate::test_support::Street| {
+                s.way.bike_speed_fwd = 3.6;
+                s.way.bike_speed_bwd = 3.6;
+                s.way.bike_priority = 1.0;
+            };
+            set_unit(net.edge(0, 1)); // e0: de 0 (0->1), 1 (1->0)
+            set_unit(net.edge(1, 2)); // e1: de 2 (1->2), 3 (2->1)
+            {
+                let n1 = net.nodes[1];
+                let sl = net.edge(1, 1); // e2: de 4 (fwd self-loop), 5 (bwd)
+                set_unit(sl);
+                sl.shape = vec![
+                    n1,
+                    [-899_995_000, 380_000_000], // leave straight East (0 s turn from West)
+                    [-899_995_000, 379_995_000],
+                    [-900_000_000, 379_995_000], // return straight from South (0 s turn to North)
+                    n1,
+                ];
+            }
+            set_unit(net.edge(3, 0)); // e3: feeder into 0
+            set_unit(net.edge(2, 4)); // e4: exit out of 2
+            if add_parallel {
+                let (n0, n1) = (net.nodes[0], net.nodes[1]);
+                let alt = net.edge(0, 1); // e5: parallel 0->1 forces `len_u >= 2` (general path)
+                set_unit(alt);
+                alt.shape = vec![n0, [-900_005_000, 380_003_000], n1];
+            }
+
+            let mut g = net.build();
+            let mut p = Params::builtin("direct", None).unwrap();
+            p.distance_influence = 0.0;
+            p.turns = true;
+            p.left = 100.0;
+            p.right = 100.0;
+            p.sharp_extra = 0.0;
+
+            let probe = Metric::lazy(&g, p.clone());
+            let raw_t = probe.turn(0, 2);
+            assert!(raw_t.is_finite() && raw_t >= 50.0, "expected large left turn, got {raw_t}");
+            let per_m = probe.weight(4) / g.edge_len(2);
+            // Make the self-loop beat `raw_t` by ~0.04 s, well inside `2 * 400_100 * f32::EPSILON` (~0.095 s).
+            let loop_len = (raw_t - 0.04) / per_m;
+            let mut lens = vec![200_000.0f32, 200_000.0, loop_len, 10.0, 10.0];
+            if add_parallel {
+                lens.push(205_000.0);
+            }
+            g.set_v4_edge_len(Box::leak(lens.into_boxed_slice()));
+            g.graph_id = crate::graph::compute_graph_id(&g);
+
+            let m = Metric::lazy(&g, p.clone());
+            let w1 = m.weight(0);
+            let w2 = m.weight(2);
+            let loop_w = m.weight(4);
+            assert!(loop_w < raw_t, "loop_w={loop_w} must strictly beat raw_t={raw_t}");
+
+            let j = Junctions::of(&g);
+            let order = vec![3, 4, 1, 0, 2]; // rank(1)=2 contracted before 0 (3) and 2 (4)
+            let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+            let down = Arc::new(h.down());
+            let prof = turn_table::Profile::of(&g, "direct", &p).unwrap();
+            let c = turn_table::customize_with(&g, &h, &down, &prof, false, &|| false).unwrap();
+            let tt = TurnTable::from_customized(h.clone(), down, Arc::new(OnceLock::new()), c);
+
+            let r_u = h.rank[0];
+            let r_v = h.rank[2];
+            let z = h.rank[1];
+            assert!(z < r_u && r_u < r_v);
+            assert!(tt.has_loop(z), "witness z must carry the self-loop override");
+
+            // Verify we hit the intended code path (`single_fast` vs general).
+            let z_u_arc = h.up_first[z as usize] + h.up(z).iter().position(|&y| y == r_u).unwrap() as u32;
+            let z_v_arc = h.up_first[z as usize] + h.up(z).iter().position(|&y| y == r_v).unwrap() as u32;
+            if add_parallel {
+                assert!(tt.down_arc_len[z_u_arc as usize] >= 2, "expected general path with len_u >= 2");
+            } else {
+                assert_eq!(tt.down_arc_len[z_u_arc as usize], 1, "expected single_fast len_u == 1");
+                assert_eq!(tt.up_arc_len[z_v_arc as usize], 1, "expected single_fast len_v == 1");
+            }
+
+            let a = g.out_arcs(0).iter().position(|&de| de == 0).unwrap() as u16;
+            let b = g.out_arcs(2).iter().position(|&de| de == 3).unwrap() as u16;
+            let uv_arc = h.up_first[r_u as usize] + h.up(r_u).iter().position(|&y| y == r_v).unwrap() as u32;
+            let entry = tt
+                .arc_entries(r_u, uv_arc, true)
+                .find(|e| e.a == a && e.b == b)
+                .expect("shortcut (0->2)[a, b] present");
+
+            // Confirm `w1 + w2 + raw_t` falls inside `target_thresh`, which is the exact
+            // condition where breaking on `raw_t` before checking loops drops the loop.
+            let bound_w = f64::from(entry.w) * (1.0 + 1e-5) + 1e-5;
+            let target_thresh = (f64::from(entry.w) + 2.0 * f64::from(entry.w.abs() * f32::EPSILON).max(1e-7)).min(bound_w);
+            assert!(
+                f64::from(w1) + f64::from(w2) + f64::from(raw_t) <= target_thresh,
+                "expected direct turn inside target_thresh (add_parallel={add_parallel})"
+            );
+
+            let mut out = Vec::new();
+            unpack_shortcut_with_cache(&tt, &g, &m, tt.order(), r_u, r_v, a, b, entry.w, true, None, &mut out).unwrap();
+            assert_eq!(
+                out,
+                vec![0, 4, 2],
+                "shortcut must unpack the strictly cheaper self-loop excursion (add_parallel={add_parallel})"
+            );
         }
     }
 }
