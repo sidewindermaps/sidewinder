@@ -7,8 +7,7 @@ members = ["crates/build", "crates/cli", "crates/core", "crates/osm", "crates/se
 version = "3.1.2"
 edition = "2024"
 rust-version = "1.88"
-# Licence is pending; once finalised, set `license` here and `license.workspace = true`
-# in each crate, and add the licence text at the repository root.
+license = "AGPL-3.0-only"
 repository = "https://github.com/sidewindermaps/sidewinder"
 homepage = "https://sidewinder.city"
 readme = "README.md"

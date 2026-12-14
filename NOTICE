@@ -1,8 +1,10 @@
 Sidewinder: third-party notices
 
-Sidewinder's own licence hasn't been chosen yet. The third-party code and data
-below keep their own terms, whatever it turns out to be. This file lists them;
-it doesn't replace their terms or grant any rights beyond them.
+Sidewinder is dual-licensed under the GNU Affero General Public License v3.0
+(LICENSE) and commercial licenses from Sidewinder Maps LLC
+(LICENSE-COMMERCIAL.md). The third-party code and data below keep their own
+terms; this file lists them and does not replace their terms or grant rights
+beyond them.
 
 
 GraphHopper 11.1

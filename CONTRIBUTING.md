@@ -8,6 +8,12 @@ Thank you for your interest in contributing to Sidewinder!
 - **Small bug fixes, documentation fixes, and test additions** are welcome directly as pull requests.
 - **Self-hosting support is best-effort.** Please check [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/FILES.md](docs/FILES.md), and existing issues before filing operational questions.
 
+## Contributor License Agreement (CLA)
+
+Sidewinder is dual-licensed under the GNU Affero General Public License v3.0 ([LICENSE](LICENSE)) and commercial licenses from Sidewinder Maps LLC ([LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)).
+
+To allow Sidewinder Maps LLC to continue offering both AGPL-3.0 and commercial licenses without legal ambiguity, external pull requests require signing a short Contributor License Agreement before merge. You retain copyright in your contributions and grant Sidewinder Maps LLC a perpetual, worldwide, non-exclusive license to distribute and sublicense them under both open-source and commercial terms.
+
 ## AI-Assisted Contributions
 
 If you used an AI coding assistant or LLM to generate or substantially edit your pull request:

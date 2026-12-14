@@ -10,30 +10,49 @@ Sidewinder compiles any OpenStreetMap `.osm.pbf` extract (plus optional Copernic
 
 ## Why another routing engine?
 
-General-purpose engines optimize primarily for driving time; cycling and walking are usually layered on top as edge multipliers. Sidewinder was built from the ground up for getting around cities without a car, while still handling driving when needed:
+Most OSM routers force a trade-off: either fast fixed-profile contraction hierarchies with basic road costs, or slower dynamic search when you want rich street comfort, custom profiles, or turn-aware routing. Sidewinder was built from the ground up for getting around cities without a car — and engineered in Rust so rich street-level routing, per-request custom profiles, and driving all run at contraction-hierarchy speed:
 
 | Capability | Sidewinder | OSRM | Valhalla | GraphHopper | BRouter |
 |---|---|---|---|---|---|
 | **Direction-aware bike infrastructure** (contraflow, one-side tracks, buffers, separation) | Native (6-rule OSM parser) | Basic tags | Moderate | Moderate | Profile scripts |
 | **Busy crossings & traffic lights** (priced in search + returned with street lanes/speed) | Native + returned in API | Turn penalties | Crossing penalties | Turn/node costs | Node costs |
 | **Walking-side modeling** (stays on one side of busy roads; pays to cross without a light) | Native state-expanded | No | No | No | No |
-| **Live custom profiles at continental scale** | CCH potentials + on-demand background customization | Rebuild CH / MLD | Dynamic costing (slower long legs) | LM / custom models | Dynamic A* (slow long legs) |
+| **Exact turn-aware CH & live custom profiles** | Turn-Table CCH (`.tt`) + CCH potentials + `.hier.dist` + on-demand customizer | Fixed CH / MLD | Dynamic costing (slower long legs) | Fixed CH or slower LM custom models | Dynamic A* (slow long legs) |
 | **Turn cues** ("Take the 2nd left", "Turn left at Coffee Shop") | Native ordinal + `--place-list` landmark cues | No | No | No | No |
 | **GTFS transit + bike/walk access** | Built-in RAPTOR on rider's exact street profile | External | Separate transit tiles | External / PT module | No |
-| **Deployment footprint** | 1 static Rust binary + mmap `.swmap` | C++ toolchain + RAM | C++ tiles + toolchain | JVM + heap | JVM |
+| **Deployment footprint** | 1 static Rust binary + hot/cold mmap `.swmap` | C++ toolchain + RAM | C++ tiles + toolchain | JVM + heap | JVM |
 
 ---
 
 ## Scale & Benchmarks
 
-Maps are flat little-endian arrays laid out along a Hilbert curve and memory-mapped at startup. Loading is instantaneous, and the server pages in only the tiles touched by active requests.
+Graphs are laid out along a Hilbert curve in a hot/cold memory-mapped format (`SWMAP005`). Loading is instantaneous, and the server pages in only the regions touched by active requests.
 
-| Region (Geofabrik `.osm.pbf`) | Junctions | Build / Order (10 cores) | Customize 1 profile | Query Hierarchy + 1 Profile | Typical Query Latency |
+### Clean-room competitor comparison (Missouri, 6-CPU Linux `arm64`, warm HTTP p50)
+
+All engines built from the same Geofabrik `missouri-latest.osm.pbf` (`190 MB`, `2.07 M` junctions, no DEM) and benchmarked over persistent loopback HTTP/1.1 (`127.0.0.1`). Sidewinder slim requests use `geometry: "polyline"` with `steps: true` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); default responses also include GeoJSON, street busyness classes, bike infrastructure, and named crossings.
+
+| Workload | Sidewinder `3.1.2` *(slim / default)* | OSRM `v26.11` CH | OSRM `v26.11` MLD | GraphHopper `11.1` CH | GraphHopper `11.1` LM | Valhalla `3.9.1` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Car, 5 km / 60 km / 467 km** (`car.tt`) | **`0.39` / `0.65` / `1.55 ms`** *(`0.40` / `0.72` / `1.75`)* | `0.44` / `1.01` / `2.24 ms` | `0.40` / `1.04` / `2.85 ms` | `1.19` / `2.23` / `3.39 ms` | `1.97` / `23.4` / `24.5 ms` | `5.88` / `10.4` / `17.1 ms` |
+| **Bike direct, 8 km / 124 km / 508 km** (`direct.tt`) | **`0.71` / `1.46` / `3.29 ms`** *(`0.76` / `2.00` / `5.63`)* | `0.62` / `2.29` / `5.75 ms` | `1.35` / `3.60` / `7.85 ms` | `1.43` / `2.88` / `6.19 ms` | `4.72` / `6.22` / `53.6 ms` | `10.8` / `113` / `424 ms` |
+| **Bike safety, 8.5 km** (`safer.tt`) | **`0.72 ms`** *(full comfort + crossings)* | — | — | — | — | `10.4 ms` |
+| **Bike custom per-request, 8 / 124 / 508 km** | **`1.84` / `66.0` / `146 ms`** | — | — | — | `7.86` / `96.8` / `403 ms` | `11.0` / `103 ms` / — |
+| **City walk, 2.5 km** | **`0.39` / `0.41 ms`** | — | — | — | `1.78 ms` | `3.83 ms` |
+| **Bike matrix `1×8` / `1×20`** (`direct`, no `.tt`) | **`1.16–1.34` / `2.36–2.71 ms`** | `1.43` / `3.36 ms` | `3.65` / `6.34 ms` | — | — | `21.3` / `27.6 ms` |
+| **20-min bike isochrone (3 bands)** | `48–54 ms` *(barrier-aware)* | — | — | — | `232 ms` | **`21.7 ms`** *(coarse grid)* |
+| **Build time (6 CPUs) & warm RSS** | **`21.7 s` (`721 MiB`)** *(`37.9 s`, `905 MiB` + 2 `.tt`)* | `283 s` (`1.20 GiB`, 1 prof) | `93.7 s` (`1.24 GiB`, 1 prof) | `97–338 s` (`2.7–3.0 GiB`) | *(same)* | `61.5 s` (`4.66 GiB`) |
+
+*Trade-offs and caveats:* Turn-Table CCH (`.tt`) accelerates configured built-in profiles and requires additional disk space (`~76–129 MB` per profile on Missouri, `~4.0–7.2 GB` on North America); profiles without `.tt` use CCH potentials (`2–23 ms` on Missouri). OSRM CH remains faster for very large `N×N` many-to-many matrices, Valhalla's coarser contour grid is faster for isochrones, and Sidewinder does not model live traffic feeds or commercial truck/VRP fleet dispatch.
+
+### Regional & continental footprint
+
+| Region (Geofabrik `.osm.pbf`) | Junctions | Build / Order | Customize 1 profile | Graph Footprint | Typical Query Latency |
 |---|---:|---:|---:|---:|---:|
 | **Tower Grove fixture** (bundled) | ~6.8 k | <0.2 s | <0.01 s | <1 MB | <1 ms |
-| **Missouri** (US state) | 2.07 M | 9.8 s (order + contract) | ~1.0 s | 55 MB + ~30 MB | 2–15 ms (urban) |
-| **California** (large state) | 6.52 M | 43 s (order + contract) | ~3.7 s | 191 MB + ~112 MB | <450 ms exact (330–560 km) |
-| **North America** (20.5 GB PBF) | ~105 M | ~43 min build (32 GB peak RSS) | ~5 min | ~19 GB `.swmap` | ~20 ms p50 (urban) |
+| **Missouri** (US state, 6 CPUs) | 2.07 M | 21.7 s (full build + 8 CCH) | ~0.7 s | 735 MB (all modes + 8 CCH) | 0.4–3.3 ms (with `.tt`) |
+| **California** (large state, 10 CPUs) | 6.52 M | 43 s (order + contract) | ~3.7 s | 191 MB `.hier` + ~112 MB/prof | <450 ms exact (330–560 km) |
+| **North America** (20.5 GB PBF, 12 threads) | ~105 M | ~43 min build (32 GB peak RSS) | ~22 s (weights) / ~4–7 min (`.tt`) | ~20.1 GiB `.swmap` (`SWMAP005`) | ~13–16 ms p50 (30 US metros, before `.tt`) |
 
 *Transit (RAPTOR):* full-country Netherlands GTFS (744 k trips, 75 k stops) compiles into a 35.7 MB timetable in ~7 s; end-to-end transit queries with street access/egress run in ~110 ms median on foot.
 
@@ -202,6 +221,11 @@ The test suite includes the routing guard (`crates/cli/tests/guard.rs`), which c
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md).
 
-## Licence
+## License
 
-Licensing for this repository is being finalized prior to public release. See [NOTICE](NOTICE) for third-party code and dataset attributions and terms.
+Sidewinder is dual-licensed:
+
+- **Open source:** GNU Affero General Public License v3.0 (`AGPL-3.0-only`) — see [LICENSE](LICENSE).
+- **Commercial:** Commercial licenses for proprietary embedding or self-hosted services without AGPL-3.0 obligations are available from Sidewinder Maps LLC — see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) or contact `hello@sidewinder.city`.
+
+Third-party code and open dataset attributions and terms are listed in [NOTICE](NOTICE).
