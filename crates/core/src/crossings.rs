@@ -13,6 +13,10 @@ use std::sync::OnceLock;
 const CROSS_M: f64 = 40.0;
 const CLEAR_M: f64 = 12.0;
 const MIN_ANGLE: f64 = 25.0;
+/// Guard band around `sin^2(MIN_ANGLE)` (0.178606195...) to avoid `atan2`
+/// except within ~0.001 degrees of the 25-degree threshold.
+const SIN2_MIN_ANGLE_LO: f64 = 0.17859;
+const SIN2_MIN_ANGLE_HI: f64 = 0.17862;
 const SAME_CROSSING_M: f64 = 60.0;
 const LIGHT_M: f64 = 25.0;
 /// A stop that halts the busy street's traffic this close controls a
@@ -25,6 +29,13 @@ const CELL_M: f64 = 60.0;
 /// The permanent grid only finds candidates; the route's plane decides the tests.
 /// Changing it changes the grids maps store: bump GRIDS.
 const CELL_DEG: f64 = 0.001;
+const INV_M_PER_DEG_LAT: f64 = 1.0 / 110540.0;
+/// Tight-query degree epsilon (~1 cm) so points on a `CELL_DEG` grid boundary
+/// always include both adjoining cells regardless of floating-point rounding.
+const CELL_QUERY_EPS_DEG: f64 = 1e-7;
+/// Plane-space bbox rejection epsilon (1 micrometre) so floating-point
+/// boundary intersections or distance hits are never pruned before exact tests.
+const BBOX_EPS_M: f64 = 1e-6;
 
 /// The grids a map stores and the rules baked into them (`street`,
 /// `CELL_DEG`, `rounded`, `key`, `stop_grid`), recorded in its meta as
@@ -143,9 +154,10 @@ pub fn way_facts(g: &Graph, de: u32) -> Facts {
 
 /// The facts of a crossing's group of hits (the crossed stretches): the
 /// busiest way's, by highest class, then lanes, then speed.
-fn group_facts(g: &Graph, hits: &[u32]) -> Facts {
-    hits.iter()
-        .map(|&e| (g.way_of(e * 2).rc() as u8, way_facts(g, e * 2)))
+#[inline(never)]
+fn group_facts(g: &Graph, hits: impl IntoIterator<Item = u32>) -> Facts {
+    hits.into_iter()
+        .map(|e| (g.way_rc_of(e * 2) as u8, way_facts(g, e * 2)))
         .min_by(|a, b| {
             a.0.cmp(&b.0)
                 .then(b.1.lanes.unwrap_or(0).cmp(&a.1.lanes.unwrap_or(0)))
@@ -268,6 +280,8 @@ fn longitude_cell(x: i32) -> i32 {
 struct Grid {
     /// Cell, graph stretch, segment. Lights use a node and segment zero.
     list: Cow<'static, [Piece]>,
+    /// Lazily built O(1) longitude-column bucket directory (zero startup cost).
+    buckets: OnceLock<ColumnBuckets>,
 }
 
 fn entries(a: Point, b: Point, owner: u32, segment: u32) -> impl Iterator<Item = Piece> {
@@ -282,6 +296,13 @@ fn entries(a: Point, b: Point, owner: u32, segment: u32) -> impl Iterator<Item =
 }
 
 impl Grid {
+    fn from_list(list: Cow<'static, [Piece]>) -> Self {
+        Self {
+            list,
+            buckets: OnceLock::new(),
+        }
+    }
+
     fn new(g: &Graph, keep: impl Fn(usize) -> bool + Sync) -> Self {
         // Count small edge runs first, then fill disjoint shares of one exact
         // allocation. An unindexed parallel collect can retain its chunks and
@@ -322,71 +343,383 @@ impl Grid {
             }
         });
         list.par_sort_unstable();
-        Self { list: Cow::Owned(list) }
+        Self::from_list(Cow::Owned(list))
     }
 
-    /// The segments near a to b, in the order Python's grid visits them, in
-    /// `near`'s buffers (kept for the next query).
-    #[allow(clippy::too_many_arguments)]
-    fn near<'n>(&self, g: &Graph, plane: Plane, a: Point, b: Point, pad: f64, lights: bool, near: &'n mut Near) -> impl Iterator<Item = &'n Seg> {
-        let lo = [
-            (a[0].min(b[0]) - pad).div_euclid(CELL_M) as i32,
-            (a[1].min(b[1]) - pad).div_euclid(CELL_M) as i32,
-        ];
-        let hi = [
-            (a[0].max(b[0]) + pad).div_euclid(CELL_M) as i32,
-            (a[1].max(b[1]) + pad).div_euclid(CELL_M) as i32,
-        ];
-        // Include the whole Python cell, including pieces outside the query's box.
-        let west = cell(lo[0] as f64 * CELL_M / (plane.0 * 111320.0) - 1e-9);
-        let east = cell((hi[0] + 1) as f64 * CELL_M / (plane.0 * 111320.0) + 1e-9);
-        let south = cell(lo[1] as f64 * CELL_M / 110540.0 - 1e-9);
-        let north = cell((hi[1] + 1) as f64 * CELL_M / 110540.0 + 1e-9);
-        let Near { pieces, segs } = near;
-        pieces.clear();
-        segs.clear();
-        // Unsigned cell keys wrap at the equator.
-        let (ranges, count) = if south < 0 && north >= 0 {
-            ([(south, -1), (0, north)], 2)
+    /// Acquire a borrow of the grid's pieces and lazily built bucket directory
+    /// once per route query so hot loops avoid repeated `OnceLock` checks.
+    #[inline]
+    fn view(&self) -> GridView<'_> {
+        let list = &self.list;
+        let buckets = if list.len() >= BUCKET_MIN_LEN && list.len() <= u32::MAX as usize {
+            Some(self.buckets.get_or_init(|| ColumnBuckets::build(list)))
         } else {
-            ([(south, north), (0, 0)], 1)
+            None
         };
-        for x in west..=east {
-            let x = longitude_cell(x);
-            for &(s, n) in &ranges[..count] {
-                let from = self.list.partition_point(|p| p.key < key(x, s));
-                let to = from + self.list[from..].partition_point(|p| p.key <= key(x, n));
-                pieces.extend(self.list[from..to].iter().map(|p| (p.owner, p.segment)));
-            }
-        }
-        pieces.sort_unstable();
-        pieces.dedup();
-        for &(owner, i) in pieces.iter() {
-            let (a, b) = if lights {
-                let p = plane.at(rounded(g.node_coord[owner as usize]));
-                (p, p)
-            } else {
-                let pts = g.edge_points(owner as usize);
-                (plane.at(rounded(pts[i as usize])), plane.at(rounded(pts[i as usize + 1])))
-            };
-            let x = lo[0].max((a[0].min(b[0]) / CELL_M).floor() as i32);
-            let y = lo[1].max((a[1].min(b[1]) / CELL_M).floor() as i32);
-            if x <= hi[0].min((a[0].max(b[0]) / CELL_M).floor() as i32) && y <= hi[1].min((a[1].max(b[1]) / CELL_M).floor() as i32) {
-                segs.push(((x, y, owner, i), Seg { a, b, owner }));
-            }
-        }
-        // Python visits cells x then y, and pieces in their input order.
-        // Keep that order even for coincident hits: sorting hits is stable.
-        segs.sort_unstable_by_key(|s| s.0);
-        segs.iter().map(|s| &s.1)
+        GridView { list, buckets }
     }
 }
 
-/// `Grid::near`'s working buffers, reused query to query.
+#[derive(Clone, Copy)]
+struct GridView<'a> {
+    list: &'a [Piece],
+    buckets: Option<&'a ColumnBuckets>,
+}
+impl<'a> GridView<'a> {
+    /// Return the slice of pieces in column `x` covering latitude cells `s..=n`,
+    /// using `cursor`'s recent column ranges, O(1) longitude buckets, and
+    /// branchless/exponential search to exploit spatial locality along a route.
+    #[inline]
+    fn column_slice(self, x: i32, s: i32, n: i32, cursor: &mut GridCursor) -> &'a [Piece] {
+        let list = self.list;
+        if list.is_empty() {
+            return &[];
+        }
+        let slot = &mut cursor.hints[(x as usize) & (GRID_HINTS - 1)];
+        if slot.x == x {
+            if slot.s == s && slot.n == n {
+                return &list[slot.from..slot.to];
+            }
+            if slot.from == slot.to && s >= slot.s && n <= slot.n {
+                return &[];
+            }
+            let from = if slot.s == s {
+                slot.from
+            } else {
+                lower_bound_hint(list, slot.from, key(x, s))
+            };
+            let to = upper_bound_gallop(list, from, key(x, n));
+            *slot = ColHint { x, s, n, from, to };
+            return &list[from..to];
+        }
+        let lo_key = key(x, s);
+        let hi_key = key(x, n);
+        let (from, to) = if let Some(buckets) = self.buckets {
+            let (lo, hi) = buckets.bounds(x);
+            if lo == hi {
+                *slot = ColHint {
+                    x,
+                    s: i32::MIN,
+                    n: i32::MAX,
+                    from: lo,
+                    to: lo,
+                };
+                return &[];
+            }
+            let from = lo + branchless_lower_bound(&list[lo..hi], lo_key);
+            let to = upper_bound_gallop(&list[..hi], from, hi_key);
+            (from, to)
+        } else {
+            let from = branchless_lower_bound(list, lo_key);
+            let to = upper_bound_gallop(list, from, hi_key);
+            (from, to)
+        };
+        *slot = ColHint { x, s, n, from, to };
+        &list[from..to]
+    }
+}
+
+const GRID_HINTS: usize = 8;
+const BUCKET_MIN_LEN: usize = 1024;
+const MAX_BUCKETS_PER_HALF: usize = 8192;
+
+struct HalfBuckets {
+    min_x: u32,
+    max_x: u32,
+    shift: u32,
+    starts: Box<[u32]>,
+}
+impl HalfBuckets {
+    fn build(list: &[Piece], base: usize, end: usize) -> HalfRange {
+        let len = end - base;
+        if len == 0 {
+            return HalfRange::Empty(base);
+        }
+        if len < BUCKET_MIN_LEN {
+            return HalfRange::Full(base, end);
+        }
+        let min_x = (list[base].key >> 32) as u32;
+        let max_x = (list[end - 1].key >> 32) as u32;
+        let span = (max_x - min_x) as usize + 1;
+        let mut shift = 0u32;
+        while span.div_ceil(1usize << shift) > MAX_BUCKETS_PER_HALF {
+            shift += 1;
+        }
+        let n_buckets = span.div_ceil(1usize << shift);
+        let mut starts = vec![0u32; n_buckets + 1];
+        starts[0] = base as u32;
+        starts[n_buckets] = end as u32;
+        let mut prev = base;
+        let half = &list[..end];
+        for (b, slot) in starts.iter_mut().enumerate().take(n_buckets).skip(1) {
+            let bucket_x = min_x + ((b as u32) << shift);
+            let target = u64::from(bucket_x) << 32;
+            prev = lower_bound_hint(half, prev, target);
+            *slot = prev as u32;
+        }
+        HalfRange::Bucketed(Self {
+            min_x,
+            max_x,
+            shift,
+            starts: starts.into_boxed_slice(),
+        })
+    }
+
+    #[inline]
+    fn bounds(&self, x_u32: u32) -> (usize, usize) {
+        if x_u32 < self.min_x {
+            let base = self.starts[0] as usize;
+            return (base, base);
+        }
+        if x_u32 > self.max_x {
+            let end = self.starts[self.starts.len() - 1] as usize;
+            return (end, end);
+        }
+        let b = ((x_u32 - self.min_x) >> self.shift) as usize;
+        (self.starts[b] as usize, self.starts[b + 1] as usize)
+    }
+}
+
+enum HalfRange {
+    Empty(usize),
+    Full(usize, usize),
+    Bucketed(HalfBuckets),
+}
+impl HalfRange {
+    #[inline]
+    fn bounds(&self, x_u32: u32) -> (usize, usize) {
+        match self {
+            HalfRange::Empty(at) => (*at, *at),
+            HalfRange::Full(lo, hi) => (*lo, *hi),
+            HalfRange::Bucketed(h) => h.bounds(x_u32),
+        }
+    }
+}
+
+/// Direct-indexed longitude-column bucket directory split at the prime meridian
+/// (where `x as u32` wraps between non-negative and negative cells).
+struct ColumnBuckets {
+    pos: HalfRange,
+    neg: HalfRange,
+}
+impl ColumnBuckets {
+    #[cold]
+    #[inline(never)]
+    fn build(list: &[Piece]) -> Self {
+        let neg_start = list.partition_point(|p| (p.key >> 32) < 0x8000_0000);
+        Self {
+            pos: HalfBuckets::build(list, 0, neg_start),
+            neg: HalfBuckets::build(list, neg_start, list.len()),
+        }
+    }
+
+    #[inline]
+    fn bounds(&self, x: i32) -> (usize, usize) {
+        let x_u32 = x as u32;
+        if x >= 0 { self.pos.bounds(x_u32) } else { self.neg.bounds(x_u32) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColHint {
+    x: i32,
+    s: i32,
+    n: i32,
+    from: usize,
+    to: usize,
+}
+impl Default for ColHint {
+    fn default() -> Self {
+        Self {
+            x: i32::MIN,
+            s: 0,
+            n: -1,
+            from: 0,
+            to: 0,
+        }
+    }
+}
+
+/// Per-grid spatial lookup cache reused across consecutive queries along a route.
 #[derive(Default)]
-struct Near {
-    pieces: Vec<(u32, u32)>,
-    segs: Vec<((i32, i32, u32, u32), Seg)>,
+struct GridCursor {
+    hints: [ColHint; GRID_HINTS],
+}
+
+/// Exact `slice.partition_point(|p| p.key < target)` implemented branchlessly
+/// so LLVM emits conditional selects instead of unpredictable branches.
+#[inline]
+fn branchless_lower_bound(slice: &[Piece], target: u64) -> usize {
+    let mut base = 0usize;
+    let mut len = slice.len();
+    if len == 0 {
+        return 0;
+    }
+    while len > 1 {
+        let half = len >> 1;
+        let mid = base + half;
+        base = if slice[mid].key < target { mid } else { base };
+        len -= half;
+    }
+    base + usize::from(slice[base].key < target)
+}
+
+/// Exact `slice.partition_point(|p| p.key <= target)` implemented branchlessly.
+#[inline]
+fn branchless_upper_bound(slice: &[Piece], target: u64) -> usize {
+    let mut base = 0usize;
+    let mut len = slice.len();
+    if len == 0 {
+        return 0;
+    }
+    while len > 1 {
+        let half = len >> 1;
+        let mid = base + half;
+        base = if slice[mid].key <= target { mid } else { base };
+        len -= half;
+    }
+    base + usize::from(slice[base].key <= target)
+}
+
+/// Exact `list.partition_point(|p| p.key < target)` accelerated by bidirectional
+/// exponential (galloping) search starting from `hint`.
+#[inline]
+fn lower_bound_hint(list: &[Piece], hint: usize, target: u64) -> usize {
+    let n = list.len();
+    if n == 0 {
+        return 0;
+    }
+    let pos = hint.min(n - 1);
+    if list[pos].key < target {
+        let mut lo = pos;
+        let mut step = 1usize;
+        let mut hi = pos + 1;
+        while hi < n && list[hi].key < target {
+            lo = hi;
+            step <<= 1;
+            hi = pos.saturating_add(step);
+        }
+        let hi = hi.min(n);
+        lo + 1 + branchless_lower_bound(&list[lo + 1..hi], target)
+    } else {
+        if pos == 0 || list[pos - 1].key < target {
+            return pos;
+        }
+        let mut hi = pos;
+        let mut step = 1usize;
+        let mut lo = pos - 1;
+        while lo > 0 && list[lo].key >= target {
+            hi = lo;
+            step <<= 1;
+            lo = pos.saturating_sub(step);
+        }
+        if list[lo].key >= target {
+            0
+        } else {
+            lo + 1 + branchless_lower_bound(&list[lo + 1..hi], target)
+        }
+    }
+}
+
+/// Exact `from + list[from..].partition_point(|p| p.key <= hi_key)` accelerated
+/// by a short cache-line scan then forward galloping (typical spans are 0–5 pieces).
+#[inline]
+fn upper_bound_gallop(list: &[Piece], from: usize, hi_key: u64) -> usize {
+    let n = list.len();
+    let mut p = from;
+    let fast_end = (from + 4).min(n);
+    while p < fast_end {
+        if list[p].key > hi_key {
+            return p;
+        }
+        p += 1;
+    }
+    if p >= n || list[p].key > hi_key {
+        return p;
+    }
+    let mut lo = p;
+    let mut step = 4usize;
+    let mut hi = p.saturating_add(step);
+    while hi < n && list[hi].key <= hi_key {
+        lo = hi;
+        step <<= 1;
+        hi = p.saturating_add(step);
+    }
+    let hi = hi.min(n);
+    lo + 1 + branchless_upper_bound(&list[lo + 1..hi], hi_key)
+}
+
+/// Conservative `[i32; 2]` microdegree bounds for rejecting distant segments
+/// before `rounded()` and `Plane::at()`. Disabled near the antimeridian.
+#[derive(Clone, Copy)]
+struct IntBBox {
+    lon_lo: i32,
+    lon_hi: i32,
+    lat_lo: i32,
+    lat_hi: i32,
+}
+impl IntBBox {
+    #[inline]
+    fn from_deg(origin_lon: f64, min_lon: f64, max_lon: f64, min_lat: f64, max_lat: f64) -> Option<Self> {
+        if !(min_lon > -179.0 && max_lon < 179.0 && min_lon - origin_lon > -179.0 && max_lon - origin_lon < 179.0 && min_lat > -90.5 && max_lat < 90.5) {
+            return None;
+        }
+        // `rounded()` moves each coordinate by at most 50 units (0.5e-5 deg);
+        // 200 units (2e-5 deg ~ 2 m) leaves ample safety margin.
+        const MARGIN: i32 = 200;
+        Some(Self {
+            lon_lo: (min_lon * 1e7).floor() as i32 - MARGIN,
+            lon_hi: (max_lon * 1e7).ceil() as i32 + MARGIN,
+            lat_lo: (min_lat * 1e7).floor() as i32 - MARGIN,
+            lat_hi: (max_lat * 1e7).ceil() as i32 + MARGIN,
+        })
+    }
+    #[inline]
+    fn from_plane(plane: Plane, x0: f64, x1: f64, y0: f64, y1: f64) -> Option<Self> {
+        Self::from_deg(
+            plane.origin_lon,
+            x0 * plane.inv_kx,
+            x1 * plane.inv_kx,
+            y0 * INV_M_PER_DEG_LAT,
+            y1 * INV_M_PER_DEG_LAT,
+        )
+    }
+    #[inline(always)]
+    fn overlaps_seg(self, p0: [i32; 2], p1: [i32; 2]) -> bool {
+        p0[0].max(p1[0]) >= self.lon_lo && p0[0].min(p1[0]) <= self.lon_hi && p0[1].max(p1[1]) >= self.lat_lo && p0[1].min(p1[1]) <= self.lat_hi
+    }
+    #[inline(always)]
+    fn contains_point(self, p: [i32; 2]) -> bool {
+        p[0] >= self.lon_lo && p[0] <= self.lon_hi && p[1] >= self.lat_lo && p[1] <= self.lat_hi
+    }
+}
+
+/// Tight grid cell window covering plane box `[x0, x1] x [y0, y1]`, split at
+/// the equator because `key(x, y)` stores `y as u32`.
+#[inline]
+fn cell_box(plane: Plane, x0: f64, x1: f64, y0: f64, y1: f64) -> (i32, i32, [(i32, i32); 2], usize) {
+    let west = cell(x0 * plane.inv_kx - CELL_QUERY_EPS_DEG);
+    let east = cell(x1 * plane.inv_kx + CELL_QUERY_EPS_DEG);
+    let south = cell(y0 * INV_M_PER_DEG_LAT - CELL_QUERY_EPS_DEG);
+    let north = cell(y1 * INV_M_PER_DEG_LAT + CELL_QUERY_EPS_DEG);
+    if south < 0 && north >= 0 {
+        (west, east, [(south, -1), (0, north)], 2)
+    } else {
+        (west, east, [(south, north), (0, 0)], 1)
+    }
+}
+
+/// Exact Python `CELL_M` overlap check and first-visited cell `(x, y)` for
+/// tie-breaking coincident hits.
+#[inline]
+fn cell_m_overlap(a: Point, b: Point, pad: f64, sa: Point, sb: Point) -> Option<(i32, i32)> {
+    let lo0 = (a[0].min(b[0]) - pad).div_euclid(CELL_M) as i32;
+    let lo1 = (a[1].min(b[1]) - pad).div_euclid(CELL_M) as i32;
+    let hi0 = (a[0].max(b[0]) + pad).div_euclid(CELL_M) as i32;
+    let hi1 = (a[1].max(b[1]) + pad).div_euclid(CELL_M) as i32;
+    let x = lo0.max((sa[0].min(sb[0]) / CELL_M).floor() as i32);
+    let y = lo1.max((sa[1].min(sb[1]) / CELL_M).floor() as i32);
+    (x <= hi0.min((sa[0].max(sb[0]) / CELL_M).floor() as i32) && y <= hi1.min((sa[1].max(sb[1]) / CELL_M).floor() as i32)).then_some((x, y))
 }
 
 #[derive(Default)]
@@ -425,7 +758,7 @@ fn stop_grid(g: &Graph) -> Grid {
         .collect();
     list.sort_unstable();
     list.shrink_to_fit();
-    Grid { list: Cow::Owned(list) }
+    Grid::from_list(Cow::Owned(list))
 }
 
 impl Index {
@@ -445,7 +778,7 @@ impl Index {
         }
         list.sort_unstable();
         list.shrink_to_fit();
-        let lights = Grid { list: Cow::Owned(list) };
+        let lights = Grid::from_list(Cow::Owned(list));
         Self {
             streets,
             bridges,
@@ -468,20 +801,12 @@ impl Index {
             return Self::new(g);
         }
         Self {
-            streets: Grid {
-                list: Cow::Borrowed(g.cross_streets),
-            },
-            bridges: Grid {
-                list: Cow::Borrowed(g.cross_bridges),
-            },
-            lights: Grid {
-                list: Cow::Borrowed(g.cross_lights),
-            },
+            streets: Grid::from_list(Cow::Borrowed(g.cross_streets)),
+            bridges: Grid::from_list(Cow::Borrowed(g.cross_bridges)),
+            lights: Grid::from_list(Cow::Borrowed(g.cross_lights)),
             ramps: OnceLock::new(),
             stops: if version >= 2 {
-                Grid {
-                    list: Cow::Borrowed(g.cross_stops),
-                }
+                Grid::from_list(Cow::Borrowed(g.cross_stops))
             } else {
                 stop_grid(g)
             },
@@ -490,16 +815,44 @@ impl Index {
 
     /// What stops the busy traffic near these points (in the plane), if
     /// anything (#37): "all" wins over "approach".
-    fn stop_near(&self, g: &Graph, plane: Plane, points: &[Point], near: &mut Near) -> Option<&'static str> {
+    #[inline(never)]
+    fn stop_near(&self, g: &Graph, plane: Plane, points: impl IntoIterator<Item = Point>, cursor: &mut GridCursor) -> Option<&'static str> {
+        if self.stops.list.is_empty() {
+            return None;
+        }
+        let stops = self.stops.view();
         let mut found = None;
-        for &p in points {
-            for s in self.stops.near(g, plane, p, p, STOP_M, true, near) {
-                let d = (s.a[0] - p[0]).hypot(s.a[1] - p[1]);
-                if d <= STOP_M && g.node_flags[s.owner as usize] & u32::from(N_STOP_ALL) != 0 {
-                    return Some("all");
-                }
-                if (STOP_OWN_M..=STOP_M).contains(&d) && g.node_flags[s.owner as usize] & u32::from(N_STOP_ALL) == 0 {
-                    found = Some("approach");
+        for p in points {
+            let (x0, x1, y0, y1) = (p[0] - STOP_M, p[0] + STOP_M, p[1] - STOP_M, p[1] + STOP_M);
+            let ibbox = IntBBox::from_plane(plane, x0, x1, y0, y1);
+            let (west, east, ranges, count) = cell_box(plane, x0, x1, y0, y1);
+            for x in west..=east {
+                let x = longitude_cell(x);
+                for &(s, n) in &ranges[..count] {
+                    for &piece in stops.column_slice(x, s, n, cursor) {
+                        let raw = g.node_coord[piece.owner as usize];
+                        if let Some(bb) = ibbox
+                            && !bb.contains_point(raw)
+                        {
+                            continue;
+                        }
+                        let q = plane.at(rounded(raw));
+                        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                        if dx.abs() > STOP_M || dy.abs() > STOP_M {
+                            continue;
+                        }
+                        let d = dx.hypot(dy);
+                        if d > STOP_M {
+                            continue;
+                        }
+                        let all = g.node_flags[piece.owner as usize] & u32::from(N_STOP_ALL) != 0;
+                        if all && cell_m_overlap(p, p, STOP_M, q, q).is_some() {
+                            return Some("all");
+                        }
+                        if !all && d >= STOP_OWN_M && cell_m_overlap(p, p, STOP_M, q, q).is_some() {
+                            found = Some("approach");
+                        }
+                    }
                 }
             }
         }
@@ -509,8 +862,8 @@ impl Index {
     /// The same at a junction, for a turn across busy traffic.
     pub fn stop_at(&self, g: &Graph, v: u32) -> Option<&'static str> {
         let p = rounded(g.node_coord[v as usize]);
-        let plane = Plane(p[1].to_radians().cos(), p[0]);
-        self.stop_near(g, plane, &[plane.at(p)], &mut Near::default())
+        let plane = Plane::new(p[1].to_radians().cos(), p[0]);
+        self.stop_near(g, plane, [plane.at(p)], &mut GridCursor::default())
     }
 
     pub fn lists(&self) -> [&[Piece]; 3] {
@@ -572,10 +925,8 @@ impl Index {
                 streets: Grid::new(g, |e| ramp_street(g, e)),
                 // The ramp ruler excludes every highway bridge, including car decks.
                 bridges: Grid::new(g, |e| g.way_has_flag_of((e * 2) as u32, W_BRIDGE)),
-                lights: Grid {
-                    list: self.lights.list.clone(),
-                },
-                stops: Grid { list: self.stops.list.clone() },
+                lights: Grid::from_list(self.lights.list.clone()),
+                stops: Grid::from_list(self.stops.list.clone()),
                 ..Index::default()
             })
         });
@@ -594,22 +945,332 @@ impl Index {
         self.ramps.get().map_or((0, 0), |i| (i.streets.list.len() + i.bridges.list.len(), i.bytes()))
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn on_bridge(&self, g: &Graph, plane: Plane, p: Point, a: Point, b: Point, rx: f64, ry: f64, r_len2: f64, cursor: &mut GridCursor) -> bool {
+        if self.bridges.list.is_empty() {
+            return false;
+        }
+        let bridges = self.bridges.view();
+        let (x0, x1, y0, y1) = (p[0] - ON_BRIDGE_M, p[0] + ON_BRIDGE_M, p[1] - ON_BRIDGE_M, p[1] + ON_BRIDGE_M);
+        let ibbox = IntBBox::from_plane(plane, x0, x1, y0, y1);
+        let (west, east, ranges, count) = cell_box(plane, x0, x1, y0, y1);
+        for x in west..=east {
+            let x = longitude_cell(x);
+            for &(s, n) in &ranges[..count] {
+                for &piece in bridges.column_slice(x, s, n, cursor) {
+                    let epts = g.edge_points(piece.owner as usize);
+                    let (p0, p1) = (epts[piece.segment as usize], epts[piece.segment as usize + 1]);
+                    if let Some(bb) = ibbox
+                        && !bb.overlaps_seg(p0, p1)
+                    {
+                        continue;
+                    }
+                    let (sa, sb) = (plane.at(rounded(p0)), plane.at(rounded(p1)));
+                    if sa[0].max(sb[0]) < x0 - BBOX_EPS_M
+                        || sa[0].min(sb[0]) > x1 + BBOX_EPS_M
+                        || sa[1].max(sb[1]) < y0 - BBOX_EPS_M
+                        || sa[1].min(sb[1]) > y1 + BBOX_EPS_M
+                    {
+                        continue;
+                    }
+                    let seg = Seg {
+                        a: sa,
+                        b: sb,
+                        owner: piece.owner,
+                    };
+                    if seg.distance(p) <= ON_BRIDGE_M && seg.angle_lt_min(a, b, rx, ry, r_len2) && cell_m_overlap(p, p, ON_BRIDGE_M, sa, sb).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn clear_of(&self, g: &Graph, plane: Plane, p: Point, street: &str, owner: u32, owner_way: u32, ramps: bool, cursor: &mut GridCursor) -> bool {
+        let streets = self.streets.view();
+        let (x0, x1, y0, y1) = (p[0] - CLEAR_M, p[0] + CLEAR_M, p[1] - CLEAR_M, p[1] + CLEAR_M);
+        let ibbox = IntBBox::from_plane(plane, x0, x1, y0, y1);
+        let (west, east, ranges, count) = cell_box(plane, x0, x1, y0, y1);
+        for x in west..=east {
+            let x = longitude_cell(x);
+            for &(s, n) in &ranges[..count] {
+                for &piece in streets.column_slice(x, s, n, cursor) {
+                    let same_owner = piece.owner == owner;
+                    if !same_owner {
+                        if ramps {
+                            if g.edge_way(piece.owner as usize) != owner_way {
+                                continue;
+                            }
+                        } else if street.is_empty() {
+                            continue;
+                        }
+                    }
+                    let epts = g.edge_points(piece.owner as usize);
+                    let (p0, p1) = (epts[piece.segment as usize], epts[piece.segment as usize + 1]);
+                    if let Some(bb) = ibbox
+                        && !bb.overlaps_seg(p0, p1)
+                    {
+                        continue;
+                    }
+                    if !same_owner && !ramps && g.edge_way(piece.owner as usize) != owner_way && name(g, piece.owner) != street {
+                        continue;
+                    }
+                    let (sa, sb) = (plane.at(rounded(p0)), plane.at(rounded(p1)));
+                    if sa[0].max(sb[0]) < x0 - BBOX_EPS_M
+                        || sa[0].min(sb[0]) > x1 + BBOX_EPS_M
+                        || sa[1].max(sb[1]) < y0 - BBOX_EPS_M
+                        || sa[1].min(sb[1]) > y1 + BBOX_EPS_M
+                    {
+                        continue;
+                    }
+                    let seg = Seg {
+                        a: sa,
+                        b: sb,
+                        owner: piece.owner,
+                    };
+                    if seg.distance(p) < CLEAR_M && cell_m_overlap(p, p, CLEAR_M, sa, sb).is_some() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn light_near(&self, g: &Graph, plane: Plane, p: Point, cursor: &mut GridCursor) -> bool {
+        if self.lights.list.is_empty() {
+            return false;
+        }
+        let lights = self.lights.view();
+        let (x0, x1, y0, y1) = (p[0] - LIGHT_M, p[0] + LIGHT_M, p[1] - LIGHT_M, p[1] + LIGHT_M);
+        let ibbox = IntBBox::from_plane(plane, x0, x1, y0, y1);
+        let (west, east, ranges, count) = cell_box(plane, x0, x1, y0, y1);
+        for x in west..=east {
+            let x = longitude_cell(x);
+            for &(s, n) in &ranges[..count] {
+                for &piece in lights.column_slice(x, s, n, cursor) {
+                    let raw = g.node_coord[piece.owner as usize];
+                    if let Some(bb) = ibbox
+                        && !bb.contains_point(raw)
+                    {
+                        continue;
+                    }
+                    let q = plane.at(rounded(raw));
+                    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                    if dx.abs() <= LIGHT_M && dy.abs() <= LIGHT_M && dx.hypot(dy) <= LIGHT_M && cell_m_overlap(p, p, LIGHT_M, q, q).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn collect_hits(&self, g: &Graph, plane: Plane, pts: &[Point], cum: &[f64]) -> Vec<Hit> {
+        let streets = self.streets.view();
+        let mut street_cursor = GridCursor::default();
+        let mut bridge_cursor = GridCursor::default();
+        let mut hits = Vec::new();
+        let mut seg_hits: Vec<((i32, i32, u32, u32), Hit)> = Vec::new();
+
+        let kx_1e7 = plane.kx * 1e-7;
+        const KY_1E7: f64 = 110540.0 * 1e-7;
+        // Max angle shift from `rounded()` (+-0.5e-5 deg per coord -> <= 1.57 m)
+        // on a >= 10 m segment is <= arcsin(1.57 / 10) = 9.03 deg; 13.94 + 9.03
+        // = 22.97 deg < MIN_ANGLE (25 deg), leaving > 2 deg of margin.
+        const INT_PAR_MIN_LEN2: f64 = 100.0;
+        const INT_PAR_SIN2: f64 = 0.058;
+
+        for (i, w) in pts.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            let length = cum[i + 1] - cum[i];
+            if length <= 0.0 {
+                continue;
+            }
+            let lon_a = a[0] * plane.inv_kx;
+            let lon_b = b[0] * plane.inv_kx;
+            let lat_a = a[1] * INV_M_PER_DEG_LAT;
+            let lat_b = b[1] * INV_M_PER_DEG_LAT;
+            let (min_lon, max_lon) = (lon_a.min(lon_b), lon_a.max(lon_b));
+            let (min_lat, max_lat) = (lat_a.min(lat_b), lat_a.max(lat_b));
+            let west = cell(min_lon - CELL_QUERY_EPS_DEG);
+            let east = cell(max_lon + CELL_QUERY_EPS_DEG);
+            let south = cell(min_lat - CELL_QUERY_EPS_DEG);
+            let north = cell(max_lat + CELL_QUERY_EPS_DEG);
+
+            let single_slice = if west == east && south == north {
+                let slice = streets.column_slice(longitude_cell(west), south, north, &mut street_cursor);
+                if slice.is_empty() {
+                    continue;
+                }
+                Some(slice)
+            } else {
+                None
+            };
+
+            let (ax0, ax1) = (a[0].min(b[0]), a[0].max(b[0]));
+            let (ay0, ay1) = (a[1].min(b[1]), a[1].max(b[1]));
+            let (rx, ry) = (b[0] - a[0], b[1] - a[1]);
+            let r_len2 = rx * rx + ry * ry;
+            let ibbox = IntBBox::from_deg(plane.origin_lon, min_lon, max_lon, min_lat, max_lat);
+            let multi_cell = single_slice.is_none();
+            seg_hits.clear();
+
+            let mut scan_slice = |slice: &[Piece]| {
+                for &piece in slice {
+                    let epts = g.edge_points(piece.owner as usize);
+                    let (p0, p1) = (epts[piece.segment as usize], epts[piece.segment as usize + 1]);
+                    if let Some(bb) = ibbox {
+                        if !bb.overlaps_seg(p0, p1) {
+                            continue;
+                        }
+                        let dx_i = i64::from(p1[0]) - i64::from(p0[0]);
+                        if dx_i.abs() < 1_000_000_000 {
+                            let sx_e = dx_i as f64 * kx_1e7;
+                            let sy_e = (i64::from(p1[1]) - i64::from(p0[1])) as f64 * KY_1E7;
+                            let s_len2 = sx_e * sx_e + sy_e * sy_e;
+                            if s_len2 >= INT_PAR_MIN_LEN2 {
+                                let d = rx * sy_e - ry * sx_e;
+                                if d * d < INT_PAR_SIN2 * r_len2 * s_len2 {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let (sa, sb) = (plane.at(rounded(p0)), plane.at(rounded(p1)));
+                    if sa[0].max(sb[0]) < ax0 - BBOX_EPS_M
+                        || sa[0].min(sb[0]) > ax1 + BBOX_EPS_M
+                        || sa[1].max(sb[1]) < ay0 - BBOX_EPS_M
+                        || sa[1].min(sb[1]) > ay1 + BBOX_EPS_M
+                    {
+                        continue;
+                    }
+                    let (sx, sy) = (sb[0] - sa[0], sb[1] - sa[1]);
+                    let denom = rx * sy - ry * sx;
+                    if denom.abs() < 1e-9 {
+                        continue;
+                    }
+                    let cross2 = denom * denom;
+                    let len2_prod = r_len2 * (sx * sx + sy * sy);
+                    let angle_ok = if len2_prod.is_normal() {
+                        if cross2 < SIN2_MIN_ANGLE_LO * len2_prod {
+                            continue;
+                        }
+                        cross2 > SIN2_MIN_ANGLE_HI * len2_prod
+                    } else {
+                        false
+                    };
+                    let (qx, qy) = (sa[0] - a[0], sa[1] - a[1]);
+                    let t = (qx * sy - qy * sx) / denom;
+                    if !(0.0..=1.0).contains(&t) {
+                        continue;
+                    }
+                    let u = (qx * ry - qy * rx) / denom;
+                    if !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let seg = Seg {
+                        a: sa,
+                        b: sb,
+                        owner: piece.owner,
+                    };
+                    if !angle_ok && seg.angle(a, b) < MIN_ANGLE {
+                        continue;
+                    }
+                    let Some((cx, cy)) = cell_m_overlap(a, b, 0.0, sa, sb) else {
+                        continue;
+                    };
+                    if multi_cell && seg_hits.iter().any(|h| h.0.2 == piece.owner && h.0.3 == piece.segment) {
+                        continue;
+                    }
+                    let p = [a[0] + t * rx, a[1] + t * ry];
+                    if !self.on_bridge(g, plane, p, a, b, rx, ry, r_len2, &mut bridge_cursor) {
+                        seg_hits.push((
+                            (cx, cy, piece.owner, piece.segment),
+                            Hit {
+                                along: cum[i] + t * length,
+                                position: i as f64 + t,
+                                index: if t < 0.5 { i } else { i + 1 },
+                                p,
+                                seg,
+                            },
+                        ));
+                    }
+                }
+            };
+
+            if let Some(slice) = single_slice {
+                scan_slice(slice);
+            } else {
+                let dlon = lon_b - lon_a;
+                let dlat = lat_b - lat_a;
+                // For diagonal segments spanning multiple columns and rows, narrow
+                // each column's latitude band to the cells the segment actually crosses.
+                let clamp_y = west < east && south < north && dlon.abs() > 1e-6;
+                let inv_dlon = if clamp_y { 1.0 / dlon } else { 0.0 };
+                for x_raw in west..=east {
+                    let (col_south, col_north) = if clamp_y {
+                        let x_lo = x_raw as f64 * CELL_DEG - CELL_QUERY_EPS_DEG;
+                        let x_hi = (x_raw + 1) as f64 * CELL_DEG + CELL_QUERY_EPS_DEG;
+                        let (t0, t1) = if dlon > 0.0 {
+                            (((x_lo - lon_a) * inv_dlon).clamp(0.0, 1.0), ((x_hi - lon_a) * inv_dlon).clamp(0.0, 1.0))
+                        } else {
+                            (((x_hi - lon_a) * inv_dlon).clamp(0.0, 1.0), ((x_lo - lon_a) * inv_dlon).clamp(0.0, 1.0))
+                        };
+                        let l0 = lat_a + t0 * dlat;
+                        let l1 = lat_a + t1 * dlat;
+                        (
+                            cell(l0.min(l1) - CELL_QUERY_EPS_DEG).max(south),
+                            cell(l0.max(l1) + CELL_QUERY_EPS_DEG).min(north),
+                        )
+                    } else {
+                        (south, north)
+                    };
+                    let x = longitude_cell(x_raw);
+                    if col_south < 0 && col_north >= 0 {
+                        scan_slice(streets.column_slice(x, col_south, -1, &mut street_cursor));
+                        scan_slice(streets.column_slice(x, 0, col_north, &mut street_cursor));
+                    } else {
+                        scan_slice(streets.column_slice(x, col_south, col_north, &mut street_cursor));
+                    }
+                }
+            }
+
+            if seg_hits.len() > 1 {
+                // Python visits cells x then y, and pieces in their input order.
+                // Keep that order even for coincident hits: sorting hits is stable.
+                seg_hits.sort_unstable_by_key(|h| h.0);
+            }
+            hits.extend(seg_hits.drain(..).map(|h| h.1));
+        }
+        hits
+    }
+
     fn find(&self, g: &Graph, coords: &[Point], signals: &[(f64, f64)], ramps: bool) -> Vec<Crossing> {
-        let name = |g: &Graph, e: u32| -> String { if ramps { ramp_group(g, e) } else { crate::crossings::name(g, e).into() } };
         if coords.len() < 2 || self.streets.list.is_empty() {
             return Vec::new();
         }
-        let plane = Plane(
+        let plane = Plane::new(
             (coords.iter().map(|p| p[1]).sum::<f64>() / coords.len() as f64).to_radians().cos(),
             coords[0][0],
         );
         let pts: Vec<_> = coords.iter().map(|&p| plane.at(p)).collect();
-        let mut cum = vec![0.0];
+        let mut cum = Vec::with_capacity(pts.len());
+        let mut acc = 0.0;
+        cum.push(0.0);
         for w in pts.windows(2) {
-            cum.push(cum.last().unwrap() + (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]));
+            acc += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            cum.push(acc);
         }
+        let total_len = acc;
         let at = |s: f64| {
-            let s = s.clamp(0.0, *cum.last().unwrap());
+            let s = s.clamp(0.0, total_len);
             let (mut lo, mut hi) = (0, cum.len() - 1);
             while lo < hi - 1 {
                 let mid = (lo + hi) / 2;
@@ -623,85 +1284,70 @@ impl Index {
             let f = (s - cum[lo]) / if span == 0.0 { 1.0 } else { span };
             [pts[lo][0] + f * (pts[hi][0] - pts[lo][0]), pts[lo][1] + f * (pts[hi][1] - pts[lo][1])]
         };
-        // One set of buffers for the line's segments, one for the queries
-        // made about each hit.
-        let (mut outer, mut inner) = (Near::default(), Near::default());
-        let clear_of = |p, street: &str, owner, near: &mut Near| {
-            !self
-                .streets
-                .near(g, plane, p, p, CLEAR_M, false, near)
-                .any(|s| (s.owner == owner || (!street.is_empty() && name(g, s.owner) == street)) && s.distance(p) < CLEAR_M)
-        };
-        let mut hits = Vec::new();
-        for (i, w) in pts.windows(2).enumerate() {
-            let (a, b) = (w[0], w[1]);
-            let length = cum[i + 1] - cum[i];
-            if length <= 0.0 {
-                continue;
-            }
-            for seg in self.streets.near(g, plane, a, b, 0.0, false, &mut outer) {
-                let Some(t) = seg.intersect(a, b) else {
-                    continue;
-                };
-                if seg.angle(a, b) < MIN_ANGLE {
-                    continue;
-                }
-                let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
-                let on_bridge = self
-                    .bridges
-                    .near(g, plane, p, p, ON_BRIDGE_M, false, &mut inner)
-                    .any(|s| s.distance(p) <= ON_BRIDGE_M && s.angle(a, b) < MIN_ANGLE);
-                if !on_bridge {
-                    hits.push(Hit {
-                        along: cum[i] + t * length,
-                        position: i as f64 + t,
-                        index: if t < 0.5 { i } else { i + 1 },
-                        p,
-                        seg: *seg,
-                    });
-                }
-            }
-        }
+
+        let mut hits = self.collect_hits(g, plane, &pts, &cum);
+        let mut clear_cursor = GridCursor::default();
+        let mut light_cursor = GridCursor::default();
+        let mut stop_cursor = GridCursor::default();
+
         hits.sort_by(|a, b| a.along.total_cmp(&b.along));
+        let same_crossing_m = if ramps { 2.0 } else { SAME_CROSSING_M };
         let mut out = Vec::new();
         let mut start = 0;
         while start < hits.len() {
             let mut end = start + 1;
-            while end < hits.len()
-                && name(g, hits[end - 1].seg.owner) == name(g, hits[end].seg.owner)
-                && hits[end].along - hits[end - 1].along <= if ramps { 2.0 } else { SAME_CROSSING_M }
-            {
-                end += 1;
+            let first_owner = hits[start].seg.owner;
+            if ramps {
+                let first_way = g.edge_way(first_owner as usize);
+                while end < hits.len() && hits[end].along - hits[end - 1].along <= same_crossing_m && g.edge_way(hits[end].seg.owner as usize) == first_way {
+                    end += 1;
+                }
+            } else {
+                let first_name = name(g, first_owner);
+                while end < hits.len() && hits[end].along - hits[end - 1].along <= same_crossing_m && name(g, hits[end].seg.owner) == first_name {
+                    end += 1;
+                }
             }
             let group = &hits[start..end];
             start = end;
-            let (first, last) = (&group[0], &group[group.len() - 1]);
-            let street = name(g, first.seg.owner);
-            let (before, after) = (at(first.along - CROSS_M), at(last.along + CROSS_M));
-            if !(clear_of(before, &street, first.seg.owner, &mut inner) && clear_of(after, &street, last.seg.owner, &mut inner)) {
+            if !group.iter().any(|h| g.way_level_of(h.seg.owner * 2) == BUSY) {
                 continue;
             }
+            let (first, last) = (&group[0], &group[group.len() - 1]);
+            let (before, after) = (at(first.along - CROSS_M), at(last.along + CROSS_M));
             if first.seg.side(before) == first.seg.side(after) {
                 continue;
             }
-            if !group.iter().any(|h| g.way_of(h.seg.owner * 2).level == BUSY) {
+            let first_way = g.edge_way(first.seg.owner as usize);
+            let last_way = if first.seg.owner == last.seg.owner {
+                first_way
+            } else {
+                g.edge_way(last.seg.owner as usize)
+            };
+            let street = if ramps { "" } else { name(g, first.seg.owner) };
+            if !(self.clear_of(g, plane, before, street, first.seg.owner, first_way, ramps, &mut clear_cursor)
+                && self.clear_of(g, plane, after, street, last.seg.owner, last_way, ramps, &mut clear_cursor))
+            {
                 continue;
             }
             let light = group.iter().any(|h| {
-                signals.iter().any(|&(a, b)| a < b && h.position >= a - 1e-9 && h.position <= b + 1e-9)
-                    || self
-                        .lights
-                        .near(g, plane, h.p, h.p, LIGHT_M, true, &mut inner)
-                        .any(|s| (s.a[0] - h.p[0]).hypot(s.a[1] - h.p[1]) <= LIGHT_M)
+                signals.iter().any(|&(a, b)| a < b && h.position >= a - 1e-9 && h.position <= b + 1e-9) || self.light_near(g, plane, h.p, &mut light_cursor)
             });
-            let points: Vec<Point> = group.iter().map(|h| h.p).collect();
             out.push(Crossing {
                 index: first.index,
                 coord: plane.back(first.p),
-                street: if ramps { g.name(g.way_of(first.seg.owner * 2).name).into() } else { street },
+                street: if ramps {
+                    g.name(g.way_of(first.seg.owner * 2).name).into()
+                } else {
+                    street.into()
+                },
                 light,
-                stop: if light { None } else { self.stop_near(g, plane, &points, &mut inner) },
-                facts: group_facts(g, &group.iter().map(|h| h.seg.owner).collect::<Vec<_>>()),
+                stop: if light {
+                    None
+                } else {
+                    self.stop_near(g, plane, group.iter().map(|h| h.p), &mut stop_cursor)
+                },
+                facts: group_facts(g, group.iter().map(|h| h.seg.owner)),
                 ramp: if ramps { Some(ramp_details(g, first.seg.owner * 2)) } else { None },
             });
         }
@@ -710,14 +1356,31 @@ impl Index {
 }
 
 #[derive(Clone, Copy)]
-struct Plane(f64, f64);
+struct Plane {
+    cos_lat: f64,
+    origin_lon: f64,
+    kx: f64,
+    inv_kx: f64,
+}
 impl Plane {
-    fn at(self, p: Point) -> Point {
-        let lon = crate::geo::unwrap_longitude(self.1, p[0]);
-        [lon * self.0 * 111320.0, p[1] * 110540.0]
+    #[inline]
+    fn new(cos_lat: f64, origin_lon: f64) -> Self {
+        let kx = cos_lat * 111320.0;
+        Self {
+            cos_lat,
+            origin_lon,
+            kx,
+            inv_kx: 1.0 / kx,
+        }
     }
+    #[inline]
+    fn at(self, p: Point) -> Point {
+        let lon = crate::geo::unwrap_longitude(self.origin_lon, p[0]);
+        [lon * self.cos_lat * 111320.0, p[1] * 110540.0]
+    }
+    #[inline]
     fn back(self, p: Point) -> Point {
-        [crate::geo::wrap_longitude(p[0] / (self.0 * 111320.0)), p[1] / 110540.0].map(|x| {
+        [crate::geo::wrap_longitude(p[0] / self.kx), p[1] / 110540.0].map(|x| {
             let r = (x * 1e5).round() / 1e5;
             if r == 0.0 { 0.0 } else { r }
         })
@@ -738,18 +1401,6 @@ struct Seg {
     owner: u32,
 }
 impl Seg {
-    fn intersect(&self, a: Point, b: Point) -> Option<f64> {
-        let (rx, ry) = (b[0] - a[0], b[1] - a[1]);
-        let (sx, sy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
-        let denom = rx * sy - ry * sx;
-        if denom.abs() < 1e-9 {
-            return None;
-        }
-        let (qx, qy) = (self.a[0] - a[0], self.a[1] - a[1]);
-        let t = (qx * sy - qy * sx) / denom;
-        let u = (qx * ry - qy * rx) / denom;
-        ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
-    }
     fn angle(&self, a: Point, b: Point) -> f64 {
         let d = ((b[1] - a[1]).atan2(b[0] - a[0]) - (self.b[1] - self.a[1]).atan2(self.b[0] - self.a[0]))
             .to_degrees()
@@ -757,9 +1408,27 @@ impl Seg {
             % 180.0;
         d.min(180.0 - d)
     }
+    #[inline]
+    fn angle_lt_min(&self, a: Point, b: Point, rx: f64, ry: f64, r_len2: f64) -> bool {
+        let (sx, sy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
+        let denom = rx * sy - ry * sx;
+        let cross2 = denom * denom;
+        let len2_prod = r_len2 * (sx * sx + sy * sy);
+        if len2_prod.is_normal() {
+            if cross2 < SIN2_MIN_ANGLE_LO * len2_prod {
+                return true;
+            }
+            if cross2 > SIN2_MIN_ANGLE_HI * len2_prod {
+                return false;
+            }
+        }
+        self.angle(a, b) < MIN_ANGLE
+    }
+    #[inline]
     fn side(&self, p: Point) -> bool {
         (self.b[0] - self.a[0]) * (p[1] - self.a[1]) - (self.b[1] - self.a[1]) * (p[0] - self.a[0]) > 0.0
     }
+    #[inline]
     fn distance(&self, p: Point) -> f64 {
         let (sx, sy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
         let length2 = sx * sx + sy * sy;
@@ -775,11 +1444,6 @@ pub fn ramp_street(g: &Graph, e: usize) -> bool {
     }
     let de = (e * 2) as u32;
     g.way_rc_of(de) == RoadClass::Motorway && !g.way_has_flag_of(de, W_BRIDGE | W_TUNNEL) && !g.way_has2_of(de, W2_AREA)
-}
-
-fn ramp_group(g: &Graph, e: u32) -> String {
-    // Names and inherited refs describe a ramp; they do not identify it.
-    format!("way:{}", g.edge_way(e as usize))
 }
 
 fn motor_direction(w: &crate::graph::WayInfo) -> Option<bool> {
@@ -1002,5 +1666,182 @@ mod tests {
         assert!(!r5.bridges.list.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_helpers_match_partition_point_across_sizes_and_hints() {
+        for len in (0..=64).chain([127, 128, 129, 1023, 1024, 1025]) {
+            let list: Vec<Piece> = (0..len)
+                .map(|i| Piece {
+                    // Include runs of duplicate keys and gaps.
+                    key: ((i / 3) as u64) * 5 + 10,
+                    owner: i as u32,
+                    segment: 0,
+                })
+                .collect();
+            let mut targets = vec![0u64, 9, 10, 11, 14, 15, 16, u64::MAX];
+            if let Some(last) = list.last() {
+                targets.push(last.key - 1);
+                targets.push(last.key);
+                targets.push(last.key + 1);
+            }
+            if len > 4 {
+                targets.push(list[len / 2].key);
+                targets.push(list[len / 2].key + 1);
+            }
+            let hints = [0, 1, len / 4, len / 2, len.saturating_sub(1), len, len + 10];
+            for &target in &targets {
+                let exp_lo = list.partition_point(|p| p.key < target);
+                let exp_hi = list.partition_point(|p| p.key <= target);
+                assert_eq!(branchless_lower_bound(&list, target), exp_lo, "len={len} target={target}");
+                assert_eq!(branchless_upper_bound(&list, target), exp_hi, "len={len} target={target}");
+                for &hint in &hints {
+                    assert_eq!(lower_bound_hint(&list, hint, target), exp_lo, "len={len} hint={hint} target={target}");
+                    let exp_from = hint.min(len) + list[hint.min(len)..].partition_point(|p| p.key <= target);
+                    assert_eq!(
+                        upper_bound_gallop(&list, hint.min(len), target),
+                        exp_from,
+                        "upper_bound_gallop len={len} from={} target={target}",
+                        hint.min(len)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_buckets_and_cursor_match_partition_point_across_hemispheres_and_gaps() {
+        let check_grid = |mut list: Vec<Piece>, queries: &[(i32, i32, i32)]| {
+            list.sort_unstable();
+            let grid = Grid::from_list(Cow::Owned(list));
+            let view = grid.view();
+            let mut cursor = GridCursor::default();
+            for &(x, s, n) in queries {
+                let exp_from = grid.list.partition_point(|p| p.key < key(x, s));
+                let exp_to = exp_from + grid.list[exp_from..].partition_point(|p| p.key <= key(x, n));
+                let actual = view.column_slice(x, s, n, &mut cursor);
+                assert_eq!(actual, &grid.list[exp_from..exp_to], "query x={x} s={s} n={n}");
+            }
+        };
+
+        // 1. Negative-only columns (western hemisphere) with interior gaps.
+        let mut neg = Vec::new();
+        for x in (-90600..-90000).step_by(2) {
+            for y in [38500, 38501, 38505, 38510] {
+                neg.push(Piece {
+                    key: key(x, y),
+                    owner: (x + 100_000) as u32,
+                    segment: y as u32,
+                });
+            }
+        }
+        assert!(neg.len() >= BUCKET_MIN_LEN);
+        check_grid(
+            neg,
+            &[
+                // Out-of-bounds west and east, repeated with changing s and n (exercises empty sentinel).
+                (-91000, 38500, 38500),
+                (-91000, 38500, 38510),
+                (-91000, 38505, 38515),
+                (-89000, 38500, 38500),
+                (-89000, 38500, 38510),
+                (-89000, 38501, 38520),
+                // Positive x against negative-only grid.
+                (100, 0, 10),
+                (100, 0, 20),
+                // Empty interior gap column repeated with expanding n.
+                (-90499, 38500, 38500),
+                (-90499, 38500, 38510),
+                (-90499, 38499, 38511),
+                // Populated column with cache hit, empty sub-range, same s expanding n, shifted s.
+                (-90500, 38500, 38501),
+                (-90500, 38500, 38501),
+                (-90500, 38502, 38504),
+                (-90500, 38503, 38503),
+                (-90500, 38500, 38510),
+                (-90500, 38505, 38510),
+                (-90002, 38500, 38510),
+            ],
+        );
+
+        // 2. Prime-meridian + equator straddling + wide span forcing shift > 0.
+        let mut mixed = Vec::new();
+        for x in (-12000..=12000).step_by(12) {
+            for y in [-5, -1, 0, 1, 5] {
+                mixed.push(Piece {
+                    key: key(x, y),
+                    owner: (x + 20_000) as u32,
+                    segment: (y + 10) as u32,
+                });
+            }
+        }
+        assert!(mixed.len() >= BUCKET_MIN_LEN);
+        check_grid(
+            mixed,
+            &[
+                (-15000, -10, -1),
+                (-15000, 0, 10),
+                (-12000, -5, -1),
+                (-12000, 0, 5),
+                (-12, -5, -1),
+                (-12, 0, 5),
+                (-1, -5, -1),
+                (-1, 0, 5),
+                (0, -5, -1),
+                (0, 0, 5),
+                (12, -5, -1),
+                (12, 0, 5),
+                (12000, -5, -1),
+                (12000, 0, 5),
+                (15000, -5, -1),
+                (15000, 0, 5),
+                (15000, 0, 20),
+            ],
+        );
+    }
+
+    #[test]
+    fn diagonal_multi_cell_segments_and_angle_boundaries_match_rules() {
+        // Place a vertical busy street at lon = -90.25000 spanning several cells,
+        // crossed by a long multi-cell diagonal route and near-25-degree routes.
+        let origin = [-90.25_f64, 38.6_f64];
+        let kx = origin[1].to_radians().cos() * 111320.0;
+        let pt_i32 = |x_m: f64, y_m: f64| -> [i32; 2] {
+            [
+                ((origin[0] + x_m / kx) * 1e7).round() as i32,
+                ((origin[1] + y_m / 110540.0) * 1e7).round() as i32,
+            ]
+        };
+        let pt_deg = |x_m: f64, y_m: f64| -> Point { [origin[0] + x_m / kx, origin[1] + y_m / 110540.0] };
+        let mut net = Network::new(&[pt_i32(0.0, -600.0), pt_i32(0.0, 600.0), pt_i32(0.0, -5.0), pt_i32(0.0, 5.0)]);
+        {
+            let e = net.edge(0, 1);
+            e.way.name = 1;
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = BUSY;
+        }
+        let mut g = net.build();
+        g.str_offsets = &[0, 0, 4];
+        g.str_bytes = b"Main";
+        let index = Index::new(&g);
+
+        // Long diagonal spanning > 10 x 10 grid cells (~1 km each way).
+        let diag = [pt_deg(-500.0, -500.0), pt_deg(500.0, 500.0)];
+        let hits = index.crossings(&g, &diag);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].street, "Main");
+
+        // Reversed diagonal (dlon < 0).
+        let rev = [pt_deg(500.0, -500.0), pt_deg(-500.0, 500.0)];
+        let rev_hits = index.crossings(&g, &rev);
+        assert_eq!(rev_hits.len(), 1);
+
+        // Tight angle boundary around MIN_ANGLE (25 degrees), including inside
+        // the [24.999, 25.001] fallback band.
+        for (deg, expected) in [(24.5_f64, 0), (24.9995, 0), (25.0005, 1), (25.5, 1)] {
+            let (dx, dy) = (300.0 * deg.to_radians().sin(), 300.0 * deg.to_radians().cos());
+            let line = [pt_deg(-dx, -dy), pt_deg(dx, dy)];
+            assert_eq!(index.crossings(&g, &line).len(), expected, "angle {deg}");
+        }
     }
 }
