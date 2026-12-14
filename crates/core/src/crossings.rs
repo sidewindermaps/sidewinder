@@ -376,7 +376,7 @@ impl<'a> GridView<'a> {
             return &[];
         }
         let slot = &mut cursor.hints[(x as usize) & (GRID_HINTS - 1)];
-        if slot.x == x {
+        if slot.x == x && slot.s <= slot.n {
             if slot.s == s && slot.n == n {
                 return &list[slot.from..slot.to];
             }
@@ -661,7 +661,7 @@ struct IntBBox {
 impl IntBBox {
     #[inline]
     fn from_deg(origin_lon: f64, min_lon: f64, max_lon: f64, min_lat: f64, max_lat: f64) -> Option<Self> {
-        if !(min_lon > -179.0 && max_lon < 179.0 && min_lon - origin_lon > -179.0 && max_lon - origin_lon < 179.0 && min_lat > -90.5 && max_lat < 90.5) {
+        if !(min_lon > -179.0 && max_lon < 179.0 && min_lon - origin_lon > -79.0 && max_lon - origin_lon < 79.0 && min_lat > -90.5 && max_lat < 90.5) {
             return None;
         }
         // `rounded()` moves each coordinate by at most 50 units (0.5e-5 deg);
@@ -686,7 +686,15 @@ impl IntBBox {
     }
     #[inline(always)]
     fn overlaps_seg(self, p0: [i32; 2], p1: [i32; 2]) -> bool {
-        p0[0].max(p1[0]) >= self.lon_lo && p0[0].min(p1[0]) <= self.lon_hi && p0[1].max(p1[1]) >= self.lat_lo && p0[1].min(p1[1]) <= self.lat_hi
+        if p0[1].max(p1[1]) < self.lat_lo || p0[1].min(p1[1]) > self.lat_hi {
+            return false;
+        }
+        // Antimeridian-wrapping segments bypass raw longitude bounds and fall
+        // through to exact `Plane::at` projection.
+        if (i64::from(p1[0]) - i64::from(p0[0])).abs() >= 1_000_000_000 {
+            return true;
+        }
+        p0[0].max(p1[0]) >= self.lon_lo && p0[0].min(p1[0]) <= self.lon_hi
     }
     #[inline(always)]
     fn contains_point(self, p: [i32; 2]) -> bool {
@@ -838,19 +846,17 @@ impl Index {
                         }
                         let q = plane.at(rounded(raw));
                         let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
-                        if dx.abs() > STOP_M || dy.abs() > STOP_M {
-                            continue;
-                        }
-                        let d = dx.hypot(dy);
-                        if d > STOP_M {
-                            continue;
-                        }
-                        let all = g.node_flags[piece.owner as usize] & u32::from(N_STOP_ALL) != 0;
-                        if all && cell_m_overlap(p, p, STOP_M, q, q).is_some() {
-                            return Some("all");
-                        }
-                        if !all && d >= STOP_OWN_M && cell_m_overlap(p, p, STOP_M, q, q).is_some() {
-                            found = Some("approach");
+                        if dx.abs() <= STOP_M && dy.abs() <= STOP_M {
+                            let d = dx.hypot(dy);
+                            if d <= STOP_M {
+                                let all = g.node_flags[piece.owner as usize] & u32::from(N_STOP_ALL) != 0;
+                                if all && cell_m_overlap(p, p, STOP_M, q, q).is_some() {
+                                    return Some("all");
+                                }
+                                if !all && d >= STOP_OWN_M && cell_m_overlap(p, p, STOP_M, q, q).is_some() {
+                                    found = Some("approach");
+                                }
+                            }
                         }
                     }
                 }
@@ -1119,7 +1125,6 @@ impl Index {
             let (rx, ry) = (b[0] - a[0], b[1] - a[1]);
             let r_len2 = rx * rx + ry * ry;
             let ibbox = IntBBox::from_deg(plane.origin_lon, min_lon, max_lon, min_lat, max_lat);
-            let multi_cell = single_slice.is_none();
             seg_hits.clear();
 
             let mut scan_slice = |slice: &[Piece]| {
@@ -1186,7 +1191,7 @@ impl Index {
                     let Some((cx, cy)) = cell_m_overlap(a, b, 0.0, sa, sb) else {
                         continue;
                     };
-                    if multi_cell && seg_hits.iter().any(|h| h.0.2 == piece.owner && h.0.3 == piece.segment) {
+                    if seg_hits.iter().any(|h| h.0.2 == piece.owner && h.0.3 == piece.segment) {
                         continue;
                     }
                     let p = [a[0] + t * rx, a[1] + t * ry];
@@ -1739,6 +1744,8 @@ mod tests {
         check_grid(
             neg,
             &[
+                // Sentinel value against fresh default cursor.
+                (i32::MIN, 0, 10),
                 // Out-of-bounds west and east, repeated with changing s and n (exercises empty sentinel).
                 (-91000, 38500, 38500),
                 (-91000, 38500, 38510),
@@ -1843,5 +1850,52 @@ mod tests {
             let line = [pt_deg(-dx, -dy), pt_deg(dx, dy)];
             assert_eq!(index.crossings(&g, &line).len(), expected, "angle {deg}");
         }
+    }
+
+    #[test]
+    fn antimeridian_wrapping_street_crossed_below_179_deg_is_detected() {
+        // A busy street whose short arc crosses +/-180 (178.90 -> -179.95)
+        // crossed perpendicularly at 178.95, where `IntBBox::from_deg` is active
+        // (`< 179.0`). `IntBBox::overlaps_seg` must not reject the wrapping edge.
+        let mut net = Network::new(&[[1_789_000_000, 0], [-1_799_500_000, 0]]);
+        {
+            let e = net.edge(0, 1);
+            e.way.name = 1;
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = BUSY;
+        }
+        let mut g = net.build();
+        g.str_offsets = &[0, 0, 4];
+        g.str_bytes = b"Seam";
+        let index = Index::new(&g);
+        let hits = index.crossings(&g, &[[178.95, -0.001], [178.95, 0.001]]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].street, "Seam");
+        assert!((hits[0].coord[0] - 178.95).abs() < 1e-5);
+        assert_eq!(hits[0].coord[1], 0.0);
+    }
+
+    #[test]
+    fn route_far_from_origin_lon_detects_crossings_accurately() {
+        // Route starts at -90.0 deg and crosses a busy north-south street at
+        // +10.0 deg (`|lon - origin_lon| = 100 deg > 79 deg`, disabling `IntBBox`).
+        let mut net = Network::new(&[[100_000_000, -10_000], [100_000_000, 10_000]]);
+        {
+            let e = net.edge(0, 1);
+            e.way.name = 1;
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = BUSY;
+        }
+        let mut g = net.build();
+        g.str_offsets = &[0, 0, 3];
+        g.str_bytes = b"Far";
+        let index = Index::new(&g);
+        let local = index.crossings(&g, &[[9.999, 0.0], [10.001, 0.0]]);
+        let far_origin = index.crossings(&g, &[[-90.0, 0.0], [9.999, 0.0], [10.001, 0.0]]);
+        assert_eq!(local.len(), 1);
+        assert_eq!(far_origin.len(), 1);
+        assert_eq!(far_origin[0].street, local[0].street);
+        assert_eq!(far_origin[0].coord, local[0].coord);
+        assert_eq!(far_origin[0].facts, local[0].facts);
     }
 }
