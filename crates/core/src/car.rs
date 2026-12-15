@@ -120,12 +120,41 @@ pub const SHUT_IN: usize = 1_000;
 /// The ends-only areas one drive may use: its start's and its destination's,
 /// looked up once per search. Checked where the search relaxes a stretch,
 /// never in a metric's weights, which every request on a map shares.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ends {
     areas: Vec<u32>,
 }
 
 impl Ends {
+    /// No ends-only areas opened: public car roads only.
+    pub fn empty() -> Ends {
+        Ends { areas: Vec::new() }
+    }
+
+    /// The ends-only areas a drive starting on `from` may leave through:
+    /// `from`'s own area and any area bounding a forward shut-in from `from`.
+    pub fn from(m: &Metric, from: u32) -> Ends {
+        let g = m.g;
+        let cap = SHUT_IN.min((g.n_edges() / 2).max(2));
+        let mut areas: Vec<u32> = area_of(g, from).into_iter().collect();
+        areas.extend(shut_in_capped(m, from, crate::graph::NONE, true, cap));
+        areas.sort_unstable();
+        areas.dedup();
+        Ends { areas }
+    }
+
+    /// The ends-only areas a drive ending on `to` may enter through:
+    /// `to`'s own area and any area bounding a backward shut-in into `to`.
+    pub fn to(m: &Metric, to: u32) -> Ends {
+        let g = m.g;
+        let cap = SHUT_IN.min((g.n_edges() / 2).max(2));
+        let mut areas: Vec<u32> = area_of(g, to).into_iter().collect();
+        areas.extend(shut_in_capped(m, to, crate::graph::NONE, false, cap));
+        areas.sort_unstable();
+        areas.dedup();
+        Ends { areas }
+    }
+
     /// The areas of the stretches a drive starts and ends on, and those an
     /// end is shut in by: a public one-way in whose only ways out (or, at the
     /// destination, in) are private, which the build's areas, judged without
@@ -154,6 +183,12 @@ impl Ends {
         self.areas.is_empty()
     }
 
+    /// Whether ends-only area `area` is opened by this drive.
+    #[inline]
+    pub fn contains(&self, area: u32) -> bool {
+        self.areas.contains(&area)
+    }
+
     /// Whether the drive may use this direction: any public one, and an
     /// ends-only one only in its start's or destination's areas.
     #[inline]
@@ -172,6 +207,11 @@ impl Ends {
 /// stretch; none otherwise. Turns and car barriers count; via-way bans don't
 /// (a relaxation: it can only find an end less shut in than it is).
 fn shut_in(m: &Metric, e: u32, other: u32, forward: bool) -> Vec<u32> {
+    let cap = SHUT_IN.min((m.g.n_edges() / 2).max(2));
+    shut_in_capped(m, e, other, forward, cap)
+}
+
+fn shut_in_capped(m: &Metric, e: u32, other: u32, forward: bool, cap: usize) -> Vec<u32> {
     let g = m.g;
     if e == other {
         return Vec::new();
@@ -200,7 +240,7 @@ fn shut_in(m: &Metric, e: u32, other: u32, forward: bool) -> Vec<u32> {
                 continue;
             }
             // Public roads join the two ends: nothing private is needed.
-            if next >> 1 == other || queue.len() >= SHUT_IN {
+            if next >> 1 == other || queue.len() >= cap {
                 return Vec::new();
             }
             seen.insert(next);

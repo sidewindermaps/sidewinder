@@ -3,10 +3,10 @@
 //! available, with automatic `Tree` fallback and Calm's distance cap checked
 //! point by point.
 
-use crate::admission::run;
+use crate::admission::{queue_started, run_within_limits};
 use crate::detours::{MAX_STOPS, STOP_SNAP_M};
 use crate::map::Map;
-use crate::{App, Avoid, Problem, off_map, point, stopped, street};
+use crate::{App, Avoid, Problem, QUEUE_WAIT, off_map, point, stopped, street};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -370,6 +370,13 @@ impl App {
             .find(|m| m.owns(from) && m.holds(from))
             .or_else(|| self.maps.iter().find(|m| m.holds(from)))
             .ok_or_else(off_map)?;
+        if p.is_car() && map.g.car_ways.is_empty() {
+            return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
+        }
+        let drive = p
+            .is_car()
+            .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
+        let control = drive.as_ref().unwrap_or(control);
         let g = map.g;
         // Points are placed, and private streets opened at the ends, as
         // `/v1/route` does them (#86, #92).
@@ -391,8 +398,25 @@ impl App {
         // another area takes its route's own search instead, as its leg
         // opens that area too: a route to it never passes through another.
         let tree_m = map.leg_metric(&m, &src, &src);
+        let per_pair_turns = p.is_car() && p.car_turn_per_km > 0.0;
+        let src_car_ends = p.is_car().then(|| sidewinder_core::car::Ends::from(&m, src.edge));
+        let src_car_area = p.is_car().then(|| sidewinder_core::car::area_of(g, src.edge)).flatten();
         let view = |e: u32| map.rider_ends.then(|| sidewinder_core::rider_ends::View::for_leg(&m, src.edge, e)).flatten();
-        let own: Vec<bool> = snaps.iter().map(|s| s.is_some_and(|s| view(s.edge) != view(src.edge))).collect();
+        let own: Vec<bool> = if p.is_car() {
+            if per_pair_turns {
+                // `fewer-turns` routes every near target per-pair via `matrix_via_potential_astar`,
+                // where `Search::drive` computes both `for_drive_leg` and `car::Ends::of`.
+                vec![false; snaps.len()]
+            } else {
+                let ends = src_car_ends.as_ref().unwrap();
+                snaps
+                    .iter()
+                    .map(|s| s.is_some_and(|s| sidewinder_core::car::area_of(g, s.edge).is_some_and(|a| !ends.contains(a))))
+                    .collect()
+            }
+        } else {
+            snaps.iter().map(|s| s.is_some_and(|s| view(s.edge) != view(src.edge))).collect()
+        };
         // A point a straight line at the mode's top speed can't reach in
         // time is null on any route, the tree's and the capped search's alike.
         // The search pauses once every other point's answer is final.
@@ -408,14 +432,26 @@ impl App {
         let mut own_rows: Vec<Option<Option<(f64, f64)>>> = vec![None; snaps.len()];
         for (i, s) in snaps.iter().enumerate() {
             let Some(s) = s.filter(|_| own[i] && !far[i]) else { continue };
-            own_rows[i] = Some(match map.search(&map.leg_metric(&m, &src, &s), &src, &s, control) {
-                Ok(r) => {
-                    settled += r.settled;
-                    Some((r.distance, r.time))
+            own_rows[i] = Some(if p.is_car() {
+                match map.search_measured(&m, &src, &s, control, false) {
+                    Ok((found, s_work)) => {
+                        settled += s_work;
+                        found.map(|(_, d, t)| (d, t))
+                    }
+                    Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
+                    Err(SearchStopped::Exhausted) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
+                    Err(SearchStopped::Exhausted) => None,
                 }
-                Err(_) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
-                Err(e) if e.code == "no_route" || e.code == "search_exhausted" => None,
-                Err(e) => return Err(e),
+            } else {
+                match map.search(&map.leg_metric(&m, &src, &s), &src, &s, control) {
+                    Ok(r) => {
+                        settled += r.settled;
+                        Some((r.distance, r.time))
+                    }
+                    Err(_) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
+                    Err(e) if e.code == "no_route" || e.code == "search_exhausted" => None,
+                    Err(e) => return Err(e),
+                }
             });
         }
 
@@ -466,75 +502,88 @@ impl App {
             0
         };
 
-        let (chosen, helpers) = match engine {
-            MatrixEngine::Tree => (MatrixEngine::Tree, Vec::new()),
-            MatrixEngine::TurnTableShared => (
-                if tt_opt.is_some() {
-                    MatrixEngine::TurnTableShared
-                } else {
-                    MatrixEngine::Tree
-                },
-                Vec::new(),
-            ),
-            MatrixEngine::TurnTableRphast => (
-                if tt_opt.is_some() {
-                    MatrixEngine::TurnTableRphast
-                } else {
-                    MatrixEngine::Tree
-                },
-                Vec::new(),
-            ),
-            MatrixEngine::PotentialAstar => {
-                if pot_ok {
-                    let helpers = if max_helpers > 0 {
-                        self.admission.try_helpers(max_helpers)
+        let (chosen, helpers) = if per_pair_turns {
+            // `car-fewer-turns` prices turns by each pair's straight-line distance
+            // (`for_drive_leg`), so every target must be routed per-pair rather than
+            // sharing one outward `Tree` with `car_turn_extra == 0`.
+            let helpers = if max_helpers > 0 {
+                self.admission.try_helpers(max_helpers)
+            } else {
+                Vec::new()
+            };
+            (MatrixEngine::PotentialAstar, helpers)
+        } else {
+            match engine {
+                MatrixEngine::Tree => (MatrixEngine::Tree, Vec::new()),
+                MatrixEngine::TurnTableShared => (
+                    if tt_opt.is_some() {
+                        MatrixEngine::TurnTableShared
                     } else {
-                        Vec::new()
-                    };
-                    (MatrixEngine::PotentialAstar, helpers)
-                } else {
-                    (MatrixEngine::Tree, Vec::new())
+                        MatrixEngine::Tree
+                    },
+                    Vec::new(),
+                ),
+                MatrixEngine::TurnTableRphast => (
+                    if tt_opt.is_some() {
+                        MatrixEngine::TurnTableRphast
+                    } else {
+                        MatrixEngine::Tree
+                    },
+                    Vec::new(),
+                ),
+                MatrixEngine::PotentialAstar => {
+                    if pot_ok {
+                        let helpers = if max_helpers > 0 {
+                            self.admission.try_helpers(max_helpers)
+                        } else {
+                            Vec::new()
+                        };
+                        (MatrixEngine::PotentialAstar, helpers)
+                    } else {
+                        (MatrixEngine::Tree, Vec::new())
+                    }
                 }
-            }
-            MatrixEngine::Auto => {
-                // Only borrow helper permits when `PotentialAstar` could win at
-                // full helper parallelism; then re-evaluate with the exact
-                // granted worker count and immediately release permits if
-                // `Tree` or Turn-Table CCH beats `PotentialAstar`.
-                let optimistic = choose_auto_engine(
-                    g.n_nodes(),
-                    &p,
-                    n_unique,
-                    max_straight,
-                    max_time,
-                    tt_opt.is_some(),
-                    pot_ok,
-                    looseness,
-                    1 + max_helpers,
-                    control,
-                );
-                if optimistic == MatrixEngine::PotentialAstar && max_helpers > 0 {
-                    let helpers = self.admission.try_helpers(max_helpers);
-                    let chosen = choose_auto_engine(
+                MatrixEngine::Auto => {
+                    let tt_auto = tt_opt.is_some() && !(p.is_car() && src_car_area.is_some());
+                    // Only borrow helper permits when `PotentialAstar` could win at
+                    // full helper parallelism; then re-evaluate with the exact
+                    // granted worker count and immediately release permits if
+                    // `Tree` or Turn-Table CCH beats `PotentialAstar`.
+                    let optimistic = choose_auto_engine(
                         g.n_nodes(),
                         &p,
                         n_unique,
                         max_straight,
                         max_time,
-                        tt_opt.is_some(),
+                        tt_auto,
                         pot_ok,
                         looseness,
-                        1 + helpers.len(),
+                        1 + max_helpers,
                         control,
                     );
-                    if chosen == MatrixEngine::PotentialAstar {
-                        (chosen, helpers)
+                    if optimistic == MatrixEngine::PotentialAstar && max_helpers > 0 {
+                        let helpers = self.admission.try_helpers(max_helpers);
+                        let chosen = choose_auto_engine(
+                            g.n_nodes(),
+                            &p,
+                            n_unique,
+                            max_straight,
+                            max_time,
+                            tt_auto,
+                            pot_ok,
+                            looseness,
+                            1 + helpers.len(),
+                            control,
+                        );
+                        if chosen == MatrixEngine::PotentialAstar {
+                            (chosen, helpers)
+                        } else {
+                            drop(helpers);
+                            (chosen, Vec::new())
+                        }
                     } else {
-                        drop(helpers);
-                        (chosen, Vec::new())
+                        (optimistic, Vec::new())
                     }
-                } else {
-                    (optimistic, Vec::new())
                 }
             }
         };
@@ -546,6 +595,7 @@ impl App {
                 &tree_m,
                 &p,
                 &src,
+                src_car_ends.as_ref(),
                 &snaps,
                 &straights,
                 &far,
@@ -575,7 +625,19 @@ impl App {
                     MatrixEngine::PotentialAstar => {
                         // Bypass Turn-Table CCH inside per-target A* whenever `PotentialAstar`
                         // was selected (explicitly or by `Auto` for continental local direct).
-                        self.matrix_via_potential_astar(map, &tree_m, &src, &unique_snaps, true, leg_cap, helpers, control, &mut settled)?
+                        self.matrix_via_potential_astar(
+                            map,
+                            &tree_m,
+                            &src,
+                            &unique_snaps,
+                            true,
+                            per_pair_turns,
+                            max_time,
+                            leg_cap,
+                            helpers,
+                            control,
+                            &mut settled,
+                        )?
                     }
                     MatrixEngine::Auto | MatrixEngine::Tree => unreachable!(),
                 }
@@ -587,6 +649,7 @@ impl App {
                     &tree_m,
                     &p,
                     &src,
+                    src_car_ends.as_ref(),
                     &snaps,
                     &straights,
                     &far,
@@ -680,6 +743,7 @@ impl App {
                             &tree_m,
                             &p,
                             &src,
+                            src_car_ends.as_ref(),
                             &snaps,
                             &straights,
                             &far,
@@ -746,6 +810,7 @@ impl App {
         tree_m: &Metric<'static>,
         p: &Params,
         src: &Snap,
+        src_car_ends: Option<&sidewinder_core::car::Ends>,
         snaps: &[Option<Snap>],
         straights: &[f64],
         far: &[bool],
@@ -773,6 +838,9 @@ impl App {
             .pop()
             .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
+        if let Some(ends) = src_car_ends {
+            fwd.set_car_ends(ends.clone());
+        }
         let mut paused = fwd.forward_time_reach(g, tree_m, src, max_time as f32, &near, &beyond);
         let answers = |fwd: &Tree, paused: bool| -> ReachRows {
             let tree: Vec<Option<(f64, f64)>> = snaps
@@ -823,6 +891,30 @@ impl App {
         }
         *settled += fwd.settled;
         map.return_trees(fwd, bwd);
+        // A car destination on a public edge shut in backward by a private lot
+        // needs that lot opened (matching TurnTable's `NoPublicRoute` fallback
+        // and `/v1/route`). Only checked when the tree did not reach `s`.
+        if p.is_car()
+            && !g.car_ends.is_empty()
+            && let Some(src_ends) = src_car_ends
+        {
+            for (i, s) in snaps.iter().enumerate() {
+                let Some(s) = s.filter(|_| !far[i] && !own[i] && tree[i].is_none()) else {
+                    continue;
+                };
+                if sidewinder_core::car::Ends::of(tree_m, src.edge, s.edge) != *src_ends {
+                    match map.search_measured(tree_m, src, &s, control, false) {
+                        Ok((found, s_work)) => {
+                            *settled += s_work;
+                            tree[i] = found.map(|(_, d, t)| (d, t));
+                        }
+                        Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
+                        Err(SearchStopped::Exhausted) if control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
+                        Err(SearchStopped::Exhausted) => {}
+                    }
+                }
+            }
+        }
         Ok((tree, checks))
     }
 
@@ -927,6 +1019,8 @@ impl App {
         src: &Snap,
         unique_snaps: &[Snap],
         bypass_tt: bool,
+        per_pair_turns: bool,
+        max_time: f64,
         leg_cap: usize,
         helpers: Vec<OwnedSemaphorePermit>,
         control: &SearchControl,
@@ -934,6 +1028,19 @@ impl App {
     ) -> Result<MatrixBatch, Problem> {
         let g = map.g;
         let n = unique_snaps.len();
+        // Time-bounded single-target `Tree` fallback for `fewer-turns` when A*
+        // hits `leg_cap` (unreachable or far-detour target on a graph without
+        // potentials): uses the exact per-pair `for_drive_leg` metric and ends.
+        let single_leg_tree = |dst: &Snap, tree_control: &SearchControl| -> Result<(MatrixRow, usize), SearchStopped> {
+            let leg_m = tree_m.for_drive_leg(graph::haversine(src.point, dst.point));
+            let mut tree = Tree::new(g);
+            tree.control = tree_control.clone();
+            tree.set_car_ends(sidewinder_core::car::Ends::of(&leg_m, src.edge, dst.edge));
+            tree.forward_time_to(g, &leg_m, src, max_time as f32, std::slice::from_ref(dst));
+            tree.result()?;
+            let row = tree.to_point(g, &leg_m, dst).map(|(c, d, t)| (c, f64::from(d), f64::from(t)));
+            Ok((row, tree.settled))
+        };
 
         if helpers.is_empty() {
             let mut search = map
@@ -952,7 +1059,8 @@ impl App {
                     if leg_control.max_settled < MAX_SETTLED {
                         leg_control.max_settled = leg_control.max_settled.saturating_sub(batch_settled);
                     }
-                    leg_control.max_settled = leg_control.max_settled.min(leg_cap);
+                    let caller_cap = leg_control.max_settled;
+                    leg_control.max_settled = caller_cap.min(leg_cap);
                     search.control = leg_control;
                     let found = search.route(g, tree_m, src, dst);
                     batch_settled += search.settled;
@@ -962,6 +1070,19 @@ impl App {
                     if found.is_none() && (search.gave_up || search.stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
                         if control.work.exhausted() {
                             return Err(SearchStopped::Exhausted);
+                        }
+                        if per_pair_turns {
+                            if caller_cap <= leg_cap {
+                                return Err(SearchStopped::Exhausted);
+                            }
+                            let mut tree_ctrl = control.clone();
+                            if tree_ctrl.max_settled < MAX_SETTLED {
+                                tree_ctrl.max_settled = tree_ctrl.max_settled.saturating_sub(batch_settled);
+                            }
+                            let (row, s) = single_leg_tree(dst, &tree_ctrl)?;
+                            batch_settled += s;
+                            rows.push(row);
+                            continue;
                         }
                         fallback = true;
                         return Ok(());
@@ -987,8 +1108,9 @@ impl App {
         let batch_cancel = Arc::new(AtomicBool::new(false));
         let need_tree_fallback = AtomicBool::new(false);
         let slots: Vec<std::sync::Mutex<Option<MatrixRow>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let worker_base_control = control.with_abort(batch_cancel.clone());
         let worker_control = {
-            let mut c = control.with_abort(batch_cancel.clone());
+            let mut c = worker_base_control.clone();
             c.max_settled = c.max_settled.min(leg_cap);
             c
         };
@@ -1022,18 +1144,38 @@ impl App {
                         // Peer worker tripped `batch_cancel` after exhaustion or fallback.
                         return Ok(());
                     }
-                    if found.is_none() && (search.gave_up || search.stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
-                        batch_cancel.store(true, Ordering::Relaxed);
+                    let val = if found.is_none() && (search.gave_up || search.stopped == Some(SearchStopped::Exhausted) || control.work.exhausted()) {
                         if control.work.exhausted() {
+                            batch_cancel.store(true, Ordering::Relaxed);
                             return Err(SearchStopped::Exhausted);
                         }
-                        need_tree_fallback.store(true, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    let val = found.map(|f| {
-                        let (d, t) = sidewinder_core::route::measure(g, tree_m, &f, src, dst);
-                        (f.weight, d, t)
-                    });
+                        if per_pair_turns {
+                            if control.max_settled <= leg_cap {
+                                batch_cancel.store(true, Ordering::Relaxed);
+                                return Err(SearchStopped::Exhausted);
+                            }
+                            match single_leg_tree(dst, &worker_base_control) {
+                                Ok((row, s)) => {
+                                    local_settled += s;
+                                    row
+                                }
+                                Err(SearchStopped::Cancelled) if !control.is_cancelled() => return Ok(()),
+                                Err(e) => {
+                                    batch_cancel.store(true, Ordering::Relaxed);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            batch_cancel.store(true, Ordering::Relaxed);
+                            need_tree_fallback.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                    } else {
+                        found.map(|f| {
+                            let (d, t) = sidewinder_core::route::measure(g, tree_m, &f, src, dst);
+                            (f.weight, d, t)
+                        })
+                    };
                     *slots[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(val);
                 }
             })();
@@ -1125,11 +1267,18 @@ pub(crate) fn reach_needs_capped_search(p: &Params, tree_distance: Option<f64>, 
     }
 }
 
-/// The fastest a traveller can go on any stretch, metres a second: a ferry's
-/// 30 km/h by bike and 15 on foot (bikes ride 18 km/h at most, 10% faster
-/// downhill; walkers 5). A test holds every profile's stretches to it.
+/// The fastest a traveller can go on any stretch, metres a second: 150 km/h
+/// by car (`car::MAX_KMH`), or a ferry's 30 km/h by bike and 15 on foot (bikes
+/// ride 18 km/h at most, 10% faster downhill; walkers 5). A test holds every
+/// profile's stretches to it.
 pub fn top_speed(p: &Params) -> f64 {
-    if p.foot { 15.0 / 3.6 } else { 30.0 / 3.6 }
+    if p.is_car() {
+        f64::from(sidewinder_core::car::MAX_KMH) / 3.6
+    } else if p.foot {
+        15.0 / 3.6
+    } else {
+        30.0 / 3.6
+    }
 }
 
 /// Whether a point `straight` metres from the start, as the crow flies, is
@@ -1145,10 +1294,21 @@ pub(crate) async fn matrix_handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body: MatrixBody = match crate::read_gated(&app, &grant, body) {
+    let (body, mut uses): (MatrixBody, Vec<crate::gates::Capability>) = match crate::read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
+    let street = body.street().clone();
+    let car = street.mode == "car";
+    if car {
+        match crate::gates::driving(&app, &grant) {
+            Ok(driving) => uses.extend(driving),
+            Err(r) => return *r,
+        }
+    }
+    if let Err(r) = crate::gates::check(&app, &grant, &uses) {
+        return *r;
+    }
     // A plan's own most points, before any search; the engine's own limit
     // (`MAX_STOPS`) is checked with the rest of the request.
     if let Err(r) = crate::gates::size(&app, &grant, crate::gates::Size::MATRIX_POINTS, body.to.len(), |most| {
@@ -1156,9 +1316,8 @@ pub(crate) async fn matrix_handler(
     }) {
         return *r;
     }
-    let street = body.street().clone();
     let what = street::log_line("matrix", &street, body.to.len());
-    run(app, what, move |app, control| {
+    run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.matrix_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })
     .await

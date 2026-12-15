@@ -55,7 +55,15 @@ impl Endpoint {
 
     /// Whether drives are planned here (for keys whose plan drives).
     fn drives(self) -> bool {
-        matches!(self, Endpoint::Route | Endpoint::Snap | Endpoint::Prepare)
+        matches!(
+            self,
+            Endpoint::Route
+                | Endpoint::Snap
+                | Endpoint::Matrix
+                | Endpoint::Isochrone
+                | Endpoint::Detours
+                | Endpoint::Prepare
+        )
     }
 }
 

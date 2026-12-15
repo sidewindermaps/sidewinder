@@ -73,6 +73,8 @@ impl Graph {
                 g: self,
                 states: self.car_via_states,
                 turns: self.car_via_turns,
+                back: self.car_via_back,
+                clones: self.car_via_clones,
                 flag: u32::from(N_CAR_BAN),
             }
         } else {
@@ -80,6 +82,8 @@ impl Graph {
                 g: self,
                 states: self.via_states,
                 turns: self.via_turns,
+                back: self.via_back,
+                clones: self.via_clones,
                 flag: u32::from(N_VIA_BAN),
             }
         }
@@ -87,16 +91,19 @@ impl Graph {
 }
 
 /// One traveller's via-way automaton over a graph: `Graph::physical`,
-/// `next_state` and `via_turns_at`, over the bike's tables or the car's.
+/// `next_state`, `via_turns_at`, `states` and `predecessors`, over the bike's
+/// tables or the car's.
 #[derive(Clone, Copy)]
 pub struct ViaTables<'g> {
     g: &'g Graph,
     states: &'g [u32],
     turns: &'g [[u32; 3]],
+    back: &'g [[u32; 2]],
+    clones: &'g [[u32; 2]],
     flag: u32,
 }
 
-impl ViaTables<'_> {
+impl<'g> ViaTables<'g> {
     /// Directions and extra states together: what a search's state holds.
     pub fn len(&self) -> usize {
         self.g.n_edges() * 2 + self.states.len()
@@ -132,6 +139,36 @@ impl ViaTables<'_> {
         let first = self.turns.partition_point(|r| r[0] < state);
         let end = first + self.turns[first..].partition_point(|r| r[0] == state);
         &self.turns[first..end]
+    }
+
+    /// All expanded search states for direction `de` under this traveller's via-way table.
+    pub fn states<const VIA: bool>(&self, de: u32) -> impl Iterator<Item = u32> + 'g {
+        let extra = if VIA && self.g.node_flags[self.g.head(de) as usize] & self.flag != 0 {
+            let first = self.clones.partition_point(|r| r[0] < de);
+            &self.clones[first..]
+        } else {
+            &[]
+        };
+        std::iter::once(de).chain(extra.iter().take_while(move |r| r[0] == de).map(|r| r[1]))
+    }
+
+    /// Incoming states in the expanded graph, for backward tree searches.
+    pub fn predecessors<const VIA: bool>(&self, state: u32) -> impl Iterator<Item = u32> + 'g {
+        let via = *self;
+        let de = via.physical::<VIA>(state);
+        let ordinary = via
+            .g
+            .out_arcs(via.g.tail(de))
+            .iter()
+            .map(|&a| a ^ 1)
+            .filter(move |&a| via.next_state::<VIA>(a, de) == state);
+        let extra = if VIA {
+            let first = via.back.partition_point(|r| r[0] < state);
+            &via.back[first..]
+        } else {
+            &[]
+        };
+        ordinary.chain(extra.iter().take_while(move |r| r[0] == state).map(|r| r[1]))
     }
 }
 

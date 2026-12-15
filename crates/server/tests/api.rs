@@ -913,17 +913,13 @@ async fn unknown_settings_are_rejected() {
             body[field] = value;
             problem(post(path, &body.to_string()).await, 400, "bad_request", message);
         }
-        if path != "/v1/route" {
-            let mut body = valid_body(path);
-            body["mode"] = json!("car");
-            let msg = if path == "/v1/matrix" {
-                "There's no car mode for matrix."
-            } else {
-                "There's no car mode for detours."
-            };
-            problem(post(path, &body.to_string()).await, 400, "bad_request", msg);
-        }
     }
+    problem(
+        post("/v1/loop", &json!({"from": GRAND_ARSENAL, "distance": 2000, "mode": "car"}).to_string()).await,
+        400,
+        "bad_request",
+        "There's no car mode for loop.",
+    );
 }
 
 #[tokio::test]

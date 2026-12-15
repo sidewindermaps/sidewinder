@@ -231,7 +231,7 @@ impl TimedHints {
     /// single-threaded `timed_streets_with_hints`.
     pub fn can_parallel(&self, m: &Metric, how: Sampling, has_cap: bool) -> bool {
         let calm = m.p.detour_cap > 0.0 && has_cap;
-        let long = how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
+        let long = m.p.long_leg_weight > 1.0 && how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
         (!calm || self.direct_searched) && (!long || self.fastest.is_some())
     }
 }
@@ -251,18 +251,29 @@ pub struct Fastest {
 impl Fastest {
     /// Every direction a traveller could enter within `bound` seconds of `src`.
     pub fn new(g: &Graph, m: &Metric, src: &Snap, bound: f32, control: &SearchControl) -> Fastest {
+        let own_ends = m.is_car().then(|| crate::car::Ends::from(m, src.edge));
+        Self::new_with_ends(g, m, src, bound, own_ends.as_ref(), control)
+    }
+
+    /// `new`, using an already-computed `car::Ends` set for car metrics.
+    pub fn new_with_ends(g: &Graph, m: &Metric, src: &Snap, bound: f32, car_ends: Option<&crate::car::Ends>, control: &SearchControl) -> Fastest {
+        let car = m.is_car();
         let mut entry = Pages::new(g.n_edges() * 2, INF);
         entry.reset();
         let mut heap = Oct::new();
         let mut reader = m.fast_reader();
+        let admits = |de: u32| !car || car_ends.is_none_or(|ends| ends.admits(g, de));
         let e = src.edge;
         for (de, share) in [(e * 2, 1.0 - src.frac), (e * 2 + 1, src.frac)] {
+            if !admits(de) {
+                continue;
+            }
             let (w, secs) = reader.weight_and_seconds(de);
             if w.is_finite() {
                 let at = portion(secs, share);
                 if at <= bound {
                     for &o in g.out_arcs(g.head(de)) {
-                        if at < entry.get(o) && reader.usable(o) {
+                        if at < entry.get(o) && admits(o) && reader.usable(o) {
                             entry.set(o, at);
                             heap.push(at, o);
                         }
@@ -285,7 +296,7 @@ impl Fastest {
             let out = t + reader.seconds(de);
             if out <= bound {
                 for &o in g.out_arcs(g.head(de)) {
-                    if out < entry.get(o) && reader.usable(o) {
+                    if out < entry.get(o) && admits(o) && reader.usable(o) {
                         entry.set(o, out);
                         heap.push(out, o);
                     }
@@ -395,7 +406,8 @@ struct EdgeDirect {
 
 impl EdgeDirect {
     fn new(tree: &Tree, g: &Graph, m: &Metric, reader: &mut MetricReader<'_, '_>, e: u32) -> EdgeDirect {
-        let via = !m.p.foot && g.has_via_bans();
+        let via = m.has_via_bans();
+        let via_tables = g.via_tables(m.is_car());
         let he = g.hot_edge(e as usize);
         let el = he.len;
         let mut build = |node: u32, de: u32| -> EdgeDirectDir {
@@ -409,7 +421,7 @@ impl EdgeDirect {
             }
             let mut through = Vec::with_capacity(2);
             if via {
-                for state in g.states::<true>(de) {
+                for state in via_tables.states::<true>(de) {
                     let (reached, len_s, _) = tree.state.get(state);
                     if reached.is_finite() {
                         through.push((reached, len_s));
@@ -425,10 +437,10 @@ impl EdgeDirect {
             for &out in g.out_arcs(node) {
                 let arr_base = out ^ 1;
                 if via {
-                    for state in g.states::<true>(arr_base) {
-                        let arr = g.physical::<true>(state);
+                    for state in via_tables.states::<true>(arr_base) {
+                        let arr = via_tables.physical::<true>(state);
                         let (d, len_s, _) = tree.state.get(state);
-                        if !d.is_finite() || g.next_state::<true>(state, de) == NONE {
+                        if !d.is_finite() || via_tables.next_state::<true>(state, de) == NONE {
                             continue;
                         }
                         let entry = d + m.turn(arr, de);
@@ -511,7 +523,10 @@ impl Tree {
         earliest.reset();
         heap.clear();
         let sided = m.sided();
-        let via = !sided && !m.p.foot && g.has_via_bans();
+        let car = m.is_car();
+        let car_ends = self.active_car_ends();
+        let via = !sided && m.has_via_bans();
+        let via_tables = g.via_tables(car);
         let blocked = |de: u32| -> bool {
             if sided {
                 sides::choices(g, de).iter().all(|&side| self.get(sides::id(g, de, side)) < next)
@@ -519,7 +534,7 @@ impl Tree {
                 if self.get(de) >= next {
                     return false;
                 }
-                g.states::<true>(de).all(|s| self.get(s) < next)
+                via_tables.states::<true>(de).all(|s| self.get(s) < next)
             } else {
                 self.get(de) < next
             }
@@ -542,13 +557,13 @@ impl Tree {
             let arc = if sided {
                 sides::decode(g, id).0
             } else if via {
-                g.physical::<true>(id)
+                via_tables.physical::<true>(id)
             } else {
                 id
             };
             if is_settled || arc >> 1 == src.edge {
                 for &o in g.out_arcs(g.head(arc)) {
-                    if !blocked(o) {
+                    if !blocked(o) && (!car || car_ends.admits(g, o)) {
                         let prev = earliest.get(o);
                         if t < prev && reader.usable(o) {
                             if !prev.is_finite() {
@@ -574,7 +589,7 @@ impl Tree {
             let out = t + reader.seconds(de);
             if out <= seconds {
                 for &o in g.out_arcs(g.head(de)) {
-                    if !blocked(o) {
+                    if !blocked(o) && (!car || car_ends.admits(g, o)) {
                         let prev = earliest.get(o);
                         if out < prev && reader.usable(o) {
                             if !prev.is_finite() {
@@ -659,7 +674,7 @@ impl Tree {
         beside: &mut Vec<[f64; 2]>,
     ) -> Result<Sampled, SearchStopped> {
         let calm = m.p.detour_cap > 0.0 && cap.is_some();
-        let long = how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
+        let long = m.p.long_leg_weight > 1.0 && how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
         let can_parallel = threads > 1 && hints.can_parallel(m, how, cap.is_some());
         if !can_parallel {
             return self.timed_streets_with_hints(
@@ -684,7 +699,10 @@ impl Tree {
             margin,
         } = how;
         let sided = m.sided();
-        let via = !sided && !m.p.foot && g.has_via_bans();
+        let car = m.is_car();
+        let car_ends = self.active_car_ends();
+        let via = !sided && m.has_via_bans();
+        let via_tables = g.via_tables(car);
         let next = self.frontier;
         let below = next - next.abs() * 1e-6;
         let earliest = match hints.earliest {
@@ -696,7 +714,7 @@ impl Tree {
         let fastest = if let Some(f) = hints.fastest {
             Some(f)
         } else {
-            calm.then(|| Fastest::new(g, m, src, seconds, &self.control))
+            calm.then(|| Fastest::new_with_ends(g, m, src, seconds, car.then_some(car_ends), &self.control))
         };
         if let Some(reason) = fastest.as_ref().and_then(|f| f.stopped) {
             return Err(reason);
@@ -759,8 +777,8 @@ impl Tree {
                 let el = g.edge_len(e as usize);
                 let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
                 let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
-                let usable_fwd = w_fwd.is_finite();
-                let usable_bwd = w_bwd.is_finite();
+                let usable_fwd = w_fwd.is_finite() && (!car || car_ends.admits(g, e * 2));
+                let usable_bwd = w_bwd.is_finite() && (!car || car_ends.admits(g, e * 2 + 1));
                 entries.clear();
                 for (de, w, secs, usable) in [(e * 2, w_fwd, secs_fwd, usable_fwd), (e * 2 + 1, w_bwd, secs_bwd, usable_bwd)] {
                     if !usable {
@@ -774,7 +792,7 @@ impl Tree {
                             entries.push((de, c - sw, t - secs, sw, secs, c < next, l - el));
                         }
                     } else if via {
-                        for s in g.states::<true>(de) {
+                        for s in via_tables.states::<true>(de) {
                             let (c, l, t) = self.state.get(s);
                             entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
                         }
@@ -1057,7 +1075,10 @@ impl Tree {
             margin,
         } = how;
         let sided = m.sided();
-        let via = !sided && !m.p.foot && g.has_via_bans();
+        let car = m.is_car();
+        let car_ends = self.active_car_ends();
+        let via = !sided && m.has_via_bans();
+        let via_tables = g.via_tables(car);
         let next = self.frontier;
         let below = next - next.abs() * 1e-6;
         let earliest = match hints.earliest {
@@ -1071,11 +1092,11 @@ impl Tree {
         // Where another route than the tree's could be quicker: Calm's cap,
         // and trips long enough in a straight line for a weighted search.
         let calm = m.p.detour_cap > 0.0 && cap.is_some();
-        let long = top_speed * f64::from(seconds) >= f64::from(m.p.long_leg_m);
+        let long = m.p.long_leg_weight > 1.0 && top_speed * f64::from(seconds) >= f64::from(m.p.long_leg_m);
         let mut fastest = if let Some(f) = hints.fastest {
             Some(f)
         } else {
-            calm.then(|| Fastest::new(g, m, src, seconds, &self.control))
+            calm.then(|| Fastest::new_with_ends(g, m, src, seconds, car.then_some(car_ends), &self.control))
         };
         if let Some(reason) = fastest.as_ref().and_then(|f| f.stopped) {
             return Err(reason);
@@ -1101,8 +1122,8 @@ impl Tree {
             let el = g.edge_len(e as usize);
             let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
             let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
-            let usable_fwd = w_fwd.is_finite();
-            let usable_bwd = w_bwd.is_finite();
+            let usable_fwd = w_fwd.is_finite() && (!car || car_ends.admits(g, e * 2));
+            let usable_bwd = w_bwd.is_finite() && (!car || car_ends.admits(g, e * 2 + 1));
             entries.clear();
             for (de, w, secs, usable) in [(e * 2, w_fwd, secs_fwd, usable_fwd), (e * 2 + 1, w_bwd, secs_bwd, usable_bwd)] {
                 if !usable {
@@ -1116,7 +1137,7 @@ impl Tree {
                         entries.push((de, c - sw, t - secs, sw, secs, c < next, l - el));
                     }
                 } else if via {
-                    for s in g.states::<true>(de) {
+                    for s in via_tables.states::<true>(de) {
                         let (c, l, t) = self.state.get(s);
                         entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
                     }
@@ -1225,7 +1246,7 @@ impl Tree {
                 let settled_answer = exact;
                 if calm || long_trip {
                     let f = fastest.get_or_insert_with(|| {
-                        let f = Fastest::new(g, m, src, seconds, &self.control);
+                        let f = Fastest::new_with_ends(g, m, src, seconds, car.then_some(car_ends), &self.control);
                         out.work[0] += f.settled;
                         f
                     });
@@ -1362,6 +1383,7 @@ impl Tree {
         earliest: &Earliest,
         fastest: Option<&Fastest>,
     ) -> (Vec<u32>, Vec<u32>) {
+        let via_tables = g.via_tables(m.is_car());
         let mut reader = m.fast_reader();
         let mut edges: Vec<u32> = Vec::new();
         let mut others: Vec<u32> = Vec::new();
@@ -1373,7 +1395,7 @@ impl Tree {
             let de = if sided {
                 sides::decode(g, id).0
             } else if via {
-                g.physical::<true>(id)
+                via_tables.physical::<true>(id)
             } else {
                 id
             };
@@ -1661,5 +1683,207 @@ mod tests {
         let child2 = parent.with_abort(abort2);
         parent.cancelled.store(true, Ordering::Relaxed);
         assert!(child2.is_cancelled());
+    }
+
+    #[test]
+    fn car_isochrone_via_bans_and_car_turn_time_match_route() {
+        use crate::car::CarWay;
+        use crate::kinds::{N_CAR_BAN, N_SIGNALS, N_VIA_BAN};
+        use crate::route::measure;
+        use crate::search::Search;
+        use crate::test_support::at;
+
+        // 0 -e0- 1 -e1- 2 -e2- 3 eastward, plus detour 1 -e3- 4 -e4- 2 and extra branches
+        // so car has more via-states than bike (both when bike has 0 and when bike has 1).
+        for with_bike_ban in [false, true] {
+            let mut net = Network::new(&[
+                [-902_000_000, 386_000_000],
+                [-901_990_000, 386_000_000],
+                [-901_980_000, 386_000_000],
+                [-901_970_000, 386_000_000],
+                [-901_985_000, 386_008_000],
+                [-901_985_000, 385_992_000],
+            ]);
+            for &(a, b) in &[(0, 1), (1, 2), (2, 3), (1, 4), (4, 2), (1, 5), (5, 2)] {
+                net.edge(a, b);
+            }
+            let mut g = net.build();
+            g.car_ways = vec![
+                CarWay {
+                    fwd: 50,
+                    bwd: 50,
+                    flags: 0,
+                    _pad: 0,
+                };
+                g.n_ways()
+            ]
+            .leak();
+            let mut flags = g.node_flags.to_vec();
+            flags[1] |= u32::from(N_SIGNALS);
+            flags[2] |= u32::from(N_SIGNALS);
+            // Car has two distinct via-way bans (2+ car_via_states): e0->e1->e2 and e0->e5->e6.
+            let car_ex = crate::via_bans::expand(
+                &[vec![0, 2, 4], vec![0, 10, 12]],
+                g.n_edges() * 2,
+                |de| g.head(de),
+                |de| g.out_arcs(g.head(de)).to_vec(),
+            );
+            assert!(car_ex.states.len() >= 2);
+            for v in car_ex.junctions {
+                flags[v as usize] |= u32::from(N_CAR_BAN);
+            }
+            g.car_via_states = car_ex.states.leak();
+            g.car_via_turns = car_ex.turns.leak();
+            g.car_via_back = car_ex.back.leak();
+            g.car_via_clones = car_ex.clones.leak();
+
+            if with_bike_ban {
+                // Bike has strictly fewer via-states than car.
+                let bike_ex = crate::via_bans::expand(&[vec![0, 6, 8]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+                assert!(bike_ex.states.len() < g.car_via_states.len());
+                for v in bike_ex.junctions {
+                    flags[v as usize] |= u32::from(N_VIA_BAN);
+                }
+                g.via_states = bike_ex.states.leak();
+                g.via_turns = bike_ex.turns.leak();
+                g.via_back = bike_ex.back.leak();
+                g.via_clones = bike_ex.clones.leak();
+            }
+            g.node_flags = flags.leak();
+
+            let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
+            let src = at(&g, 0, 0.5);
+            let dst = at(&g, 2, 0.5);
+
+            // Both paused (`budget = 3`, exercising `earliest_with` over car via-states)
+            // and completed trees must never panic OOB and must match `route::measure`.
+            let mut paused = Tree::new(&g);
+            paused.forward_time_capped(&g, &m, &src, 600.0, 1.5, 3);
+            assert!(!paused.finished());
+            let (_, earliest) = paused.unsettled_bound(&g, &m, &src, 600.0, None).unwrap();
+            let how = Sampling {
+                seconds: 600.0,
+                step: 50.0,
+                top_speed: f64::from(crate::car::MAX_KMH) / 3.6,
+                margin: 200.0,
+            };
+            let mut pts = Vec::new();
+            let mut runs = Vec::new();
+            let mut beside = Vec::new();
+            paused
+                .timed_streets_into_parallel(
+                    &g,
+                    &m,
+                    &src,
+                    how,
+                    None,
+                    TimedHints {
+                        earliest: Some(earliest),
+                        ..TimedHints::default()
+                    },
+                    2,
+                    &mut pts,
+                    &mut runs,
+                    &mut beside,
+                )
+                .unwrap();
+            assert!(!pts.is_empty());
+
+            // Full tree: timed_streets and to_point must match Search::route + route::measure.
+            let mut full = Tree::new(&g);
+            full.forward_time(&g, &m, &src, 600.0);
+            let (_, len_t, time_t) = full.to_point(&g, &m, &dst).unwrap();
+            let mut search = Search::new(&g);
+            let found = search.route(&g, &m, &src, &dst).unwrap();
+            let (len_r, time_r) = measure(&g, &m, &found, &src, &dst);
+            assert!((f64::from(len_t) - len_r).abs() < 1e-2, "{len_t} vs {len_r}");
+            assert!((f64::from(time_t) - time_r).abs() < 1e-2, "{time_t} vs {time_r}");
+
+            let mut e2_mid_time = None;
+            full.timed_streets(
+                &g,
+                &m,
+                &src,
+                how,
+                None,
+                |e, timed| {
+                    if e == 2 {
+                        for pt in timed {
+                            if (pt.frac - 0.5).abs() < 0.05 {
+                                e2_mid_time = Some((pt.time, pt.exact));
+                            }
+                        }
+                    }
+                },
+                |_| {},
+            )
+            .unwrap();
+            let (sampled_t, exact) = e2_mid_time.expect("edge 2 sampled");
+            assert!(exact);
+            assert!((f64::from(sampled_t) - time_r).abs() < 1.0, "{sampled_t} vs {time_r}");
+        }
+    }
+
+    #[test]
+    fn car_tree_earliest_and_fastest_enforce_car_ends() {
+        use crate::car::{CAR_ENDS_ONLY, CarWay, Ends};
+        use crate::test_support::at;
+
+        // Public ring 0 -e0- 1 -e1- 2 -e2- 3 (long), private shortcut 1 -e3- 2 (area 7),
+        // and private origin branch 4 -e4- 0 (area 9).
+        let mut net = Network::new(&[
+            [-902_000_000, 386_000_000],
+            [-901_990_000, 386_000_000],
+            [-901_980_000, 386_000_000],
+            [-901_970_000, 386_000_000],
+            [-902_010_000, 386_000_000],
+            [-901_985_000, 386_015_000],
+        ]);
+        net.edge(0, 1); // e0: public
+        net.edge(1, 5); // e1: public detour
+        net.edge(5, 2); // e2: public detour
+        net.edge(2, 3); // e3: public
+        net.edge(1, 2); // e4: private shortcut (area 7)
+        net.edge(4, 0); // e5: private origin lot (area 9)
+        let mut g = net.build();
+        let mut car_ways = vec![
+            CarWay {
+                fwd: 50,
+                bwd: 50,
+                flags: 0,
+                _pad: 0,
+            };
+            g.n_ways()
+        ];
+        car_ways[g.edge_way(4) as usize].flags = CAR_ENDS_ONLY;
+        car_ways[g.edge_way(5) as usize].flags = CAR_ENDS_ONLY;
+        g.car_ways = car_ways.leak();
+        g.car_ends = vec![[4, 7], [5, 9]].leak();
+
+        let m = Metric::lazy(&g, Params::builtin("car", None).unwrap());
+        let src_priv = at(&g, 5, 0.5);
+        let dst_pub = at(&g, 3, 0.5);
+        let shortcut_mid = at(&g, 4, 0.5);
+
+        // Starting in private area 9: can exit area 9 onto public roads and reach dst_pub,
+        // but MUST NOT cut through private area 7 (edge 4).
+        let mut tree = Tree::new(&g);
+        tree.set_car_ends(Ends::from(&m, src_priv.edge));
+        tree.forward_time(&g, &m, &src_priv, 600.0);
+        assert!(tree.to_point(&g, &m, &dst_pub).is_some(), "must exit own private lot");
+        assert!(tree.to_point(&g, &m, &shortcut_mid).is_none(), "must not enter other private lot");
+        let (_, len, _) = tree.to_point(&g, &m, &dst_pub).unwrap();
+        let detour_len = 0.5 * g.edge_len(5) + g.edge_len(0) + g.edge_len(1) + g.edge_len(2) + 0.5 * g.edge_len(3);
+        assert!((len - detour_len).abs() < 1e-2, "must take public detour ({len} vs {detour_len})");
+
+        // Fastest and Earliest must also never enter private area 7.
+        let fastest = Fastest::new(&g, &m, &src_priv, 600.0, &SearchControl::default());
+        assert!(fastest.reached().all(|de| de >> 1 != 4), "Fastest entered private shortcut");
+
+        let mut capped = Tree::new(&g);
+        capped.set_car_ends(Ends::from(&m, src_priv.edge));
+        capped.forward_time_capped(&g, &m, &src_priv, 600.0, 1.5, 2);
+        let (_, earliest) = capped.unsettled_bound(&g, &m, &src_priv, 600.0, None).unwrap();
+        assert!(earliest.reached().all(|de| de >> 1 != 4), "Earliest entered private shortcut");
     }
 }

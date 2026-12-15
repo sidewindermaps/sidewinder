@@ -15,7 +15,7 @@
 //! contoured per band (`sidewinder_core::isochrone`).
 
 use super::*;
-use crate::admission::{queue_started, run_within};
+use crate::admission::{queue_started, run_within_limits};
 use axum::extract::State;
 use serde::Deserialize;
 use sidewinder_core::isochrone::{self, Shape};
@@ -65,6 +65,16 @@ pub const FOOT: Shape = Shape {
     tolerance: 10.0,
     max_vertices: 2000,
     min_hole: 2_500.0,
+};
+/// By car: a 120 m grid, streets widened by up to 300 m at urban driving pace
+/// (54 km/h), outlines simplified to 60 m, holes under 5 hectares filled.
+pub const CAR: Shape = Shape {
+    cell: 120.0,
+    buffer: 300.0,
+    speed: 15.0,
+    tolerance: 60.0,
+    max_vertices: 2000,
+    min_hole: 50_000.0,
 };
 
 #[derive(Deserialize)]
@@ -200,10 +210,11 @@ fn timed_with(
             ..fwd.control.with_abort(scope_abort.clone())
         };
         let aux_base = fwd.control.with_abort(scope_abort.clone());
+        let car_ends = m.is_car().then(|| sidewinder_core::car::Ends::from(m, src.edge));
         let (main_res, helper_fastest, helper_ran_aux) = std::thread::scope(|s| {
             let helper = s.spawn(|| {
                 let _worker = worker;
-                let fastest = Fastest::new(g, m, src, longest, &fastest_control);
+                let fastest = Fastest::new_with_ends(g, m, src, longest, car_ends.as_ref(), &fastest_control);
                 let mut ran_aux = false;
                 if fastest.stopped.is_none() && !aux_base.is_cancelled() {
                     let aux_limit = DIRECT_UNTIL.min(initial_remaining.saturating_sub(fastest.settled));
@@ -327,12 +338,30 @@ impl App {
             .find(|m| m.owns(from) && m.holds(from))
             .or_else(|| self.maps.iter().find(|m| m.holds(from)))
             .ok_or_else(off_map)?;
+        if p.is_car() && map.g.car_ways.is_empty() {
+            return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
+        }
+        let drive = p
+            .is_car()
+            .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
+        let control = drive.as_ref().unwrap_or(control);
         let g = map.g;
         let resolved = body.avoid.resolve(map, &p);
         let m = resolved.metric.clone();
         let src = map.snap(&m, from)?;
         let longest = body.bands.iter().cloned().fold(0.0, f64::max) as f32;
-        let shape = if p.foot { FOOT } else { BIKE };
+        let m = if m.p.car_turn_per_km > 0.0 {
+            Arc::new(m.for_drive_leg(f64::from(longest) * 15.0))
+        } else {
+            m
+        };
+        let shape = if p.is_car() {
+            CAR
+        } else if p.foot {
+            FOOT
+        } else {
+            BIKE
+        };
         // Calm's distance cap measures a route against Direct's, as /v1/route does.
         let direct = (m.p.detour_cap > 0.0)
             .then(|| plan::direct_params(&m))
@@ -345,6 +374,9 @@ impl App {
             .pop()
             .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
+        if p.is_car() {
+            fwd.set_car_ends(sidewinder_core::car::Ends::from(&m, src.edge));
+        }
         let timing = timed_with(Some(self), g, &m, direct.as_ref(), &src, longest, &shape, &mut fwd, &mut aux);
         map.return_trees(fwd, aux);
         let timing = timing.map_err(stopped)?;
@@ -392,26 +424,37 @@ pub(super) async fn handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body: IsochroneBody = match crate::read_gated(&app, &grant, body) {
+    let (body, mut uses): (IsochroneBody, Vec<gates::Capability>) = match read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
+    let street = body.street().clone();
+    if street.mode == "car" {
+        match gates::driving(&app, &grant) {
+            Ok(driving) => uses.extend(driving),
+            Err(r) => return *r,
+        }
+    }
+    if let Err(r) = gates::check(&app, &grant, &uses) {
+        return *r;
+    }
     serve(app, body, queue_started(), QUEUE_WAIT).await
 }
 
-/// One deadline, `wait` from `started`, covers both the isochrone slot and
-/// the search after it: a busy server answers 503 within `wait` of arrival.
+/// One deadline, `wait` from `started`, covers the isochrone slot, any car
+/// slot, and the search after them: a busy server answers 503 within `wait` of arrival.
 async fn serve(app: Arc<App>, body: IsochroneBody, started: Instant, wait: Duration) -> Response {
     if started.elapsed() >= wait {
         return answer(Err(busy()));
     }
     let street = body.street().clone();
+    let car = street.mode == "car";
     let what = street::log_line("isochrone", &street, body.bands.len());
     let Ok(Ok(slot)) = tokio::time::timeout_at((started + wait).into(), app.admission.isochrone.clone().acquire_owned()).await else {
         eprintln!("{what}: busy after {} ms", (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0);
         return answer(Err(busy()));
     };
-    run_within(app, what, started, wait, move |app, control| {
+    run_within_limits(app, what, started, wait, car, move |app, control| {
         let _slot = slot;
         app.isochrone_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })

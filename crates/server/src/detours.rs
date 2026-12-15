@@ -1,13 +1,14 @@
 //! `POST /v1/detours`: how much each of a list of stops adds to a trip.
 
-use crate::admission::run;
-use crate::{App, Avoid, Problem, point, stopped, street, too_far};
+use crate::admission::{queue_started, run_within_limits};
+use crate::{App, Avoid, Problem, QUEUE_WAIT, point, stopped, street, too_far};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sidewinder_core::cost::Params;
 use sidewinder_core::graph;
 use sidewinder_core::search::{SearchControl, SearchStopped, Tree};
 use std::sync::Arc;
@@ -58,6 +59,28 @@ pub(crate) fn default_max_extra() -> f64 {
     DEFAULT_MAX_EXTRA_S
 }
 
+/// Safe upper bound on model cost per second of travel along a detour leg.
+/// For plain `fastest` driving, stretch and turn costs equal travel seconds (`1.0`);
+/// penalized car styles (`no-highways`, distance influence, or lowered class dials)
+/// scale above `1.0` so pruning stays tight without dropping valid detours.
+pub(crate) fn detour_cost_per_s(p: &Params) -> f64 {
+    if !p.is_car() {
+        return f64::from(DETOUR_COST_PER_S);
+    }
+    let road_extra = f64::from(p.car_motorway_extra.max(p.car_trunk_extra).max(0.0));
+    let dist_per_s = f64::from(sidewinder_core::car::MAX_KMH) / 3.6 * f64::from(p.distance_influence.max(0.0)) / 1000.0;
+    let min_dial = p.class_dials.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(1.0f32, f32::min);
+    let dial_scale = (1.0 / f64::from(min_dial)).min(5.0);
+    (1.0 + road_extra + dist_per_s) * dial_scale
+}
+
+fn detour_cost_turns(p: &Params) -> f32 {
+    if !p.is_car() {
+        return DETOUR_COST_TURNS;
+    }
+    10.0f32.max(6.0 * p.car_turn_extra.max(0.0) + 6.0 * p.car_bend_extra.max(0.0))
+}
+
 impl App {
     /// POST /v1/detours: how much each stop adds to the trip from `from` to
     /// `to`, in two searches (out from the start, back from the finish)
@@ -87,15 +110,34 @@ impl App {
         if let Some(sides) = body.sides {
             p.sides = sides;
         }
-        let map = self.plan(&[a, b])?[0];
+        let far = p.is_car() && sidewinder_core::plan::car_leg_too_far(a, b);
+        let map = match self.plan(&[a, b]) {
+            Err(_) if far => return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR)),
+            plan => plan?[0],
+        };
+        if far && !map.drives_far(&p) {
+            return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
+        }
+        if p.is_car() && map.g.car_ways.is_empty() {
+            return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
+        }
+        let drive = p
+            .is_car()
+            .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
+        let control = drive.as_ref().unwrap_or(control);
         let g = map.g;
         let resolved = body.avoid.resolve(map, &p);
         let m = resolved.metric.clone();
         let (sa, sb) = (map.snap(&m, a)?, map.snap(&m, b)?);
+        let m = if m.p.car_turn_per_km > 0.0 {
+            Arc::new(m.for_drive_leg(graph::haversine(sa.point, sb.point)))
+        } else {
+            m
+        };
         let base = map
             .search(&m, &sa, &sb, control)
             .map_err(|e| if control.work.exhausted() { stopped(SearchStopped::Exhausted) } else { e })?;
-        let limit = base.weight + DETOUR_COST_PER_S * max_extra as f32 + DETOUR_COST_TURNS;
+        let limit = base.weight + (detour_cost_per_s(&m.p) * max_extra) as f32 + detour_cost_turns(&m.p);
         let (mut fwd, mut bwd) = map
             .trees
             .lock()
@@ -104,6 +146,11 @@ impl App {
             .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
         bwd.control = control.clone();
+        if m.is_car() {
+            let ends = sidewinder_core::car::Ends::of(&m, sa.edge, sb.edge);
+            fwd.set_car_ends(ends.clone());
+            bwd.set_car_ends(ends);
+        }
         fwd.forward(g, &m, &sa, sb.point, limit);
         if fwd.result().is_ok() {
             bwd.backward(g, &m, &sb, sa.point, limit);
@@ -153,13 +200,23 @@ pub(crate) async fn detours_handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body: DetoursBody = match crate::read_gated(&app, &grant, body) {
+    let (body, mut uses): (DetoursBody, Vec<crate::gates::Capability>) = match crate::read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
     let street = body.street().clone();
+    let car = street.mode == "car";
+    if car {
+        match crate::gates::driving(&app, &grant) {
+            Ok(driving) => uses.extend(driving),
+            Err(r) => return *r,
+        }
+    }
+    if let Err(r) = crate::gates::check(&app, &grant, &uses) {
+        return *r;
+    }
     let what = street::log_line("detours", &street, body.stops.len());
-    run(app, what, move |app, control| {
+    run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.detours_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })
     .await
