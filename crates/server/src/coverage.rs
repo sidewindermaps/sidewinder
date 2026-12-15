@@ -1,10 +1,11 @@
 //! `GET /v1/coverage`: keyed, unmetered, audience-filtered coverage lookup for
 //! a point (`?at=lng,lat`), the world (no query), or one region (`?region=…`).
 //!
-//! Routing and transit fragments are precomputed once per audience when the
-//! server initializes (`CoverageCache`); mounted families contribute their
-//! latest published coverage blocks in memory (`Family::coverage_point` and
-//! `Family::coverage_regions`), with no worker wait and no disk I/O.
+//! Routing and transit fragments are precomputed once per audience and driving
+//! grant when the server initializes (`CoverageCache`); mounted families
+//! contribute their latest published coverage blocks in memory
+//! (`Family::coverage_point` and `Family::coverage_regions`), with no worker
+//! wait and no disk I/O.
 
 use crate::clients::Access;
 use crate::{App, Map, Problem};
@@ -19,8 +20,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 const UNAVAILABLE: &[u8] = br#"{"available":false}"#;
-const PROFILES: [&str; 2] = ["bike", "foot"];
+const PROFILES: &[&str] = &["bike", "foot"];
+const PROFILES_WITH_CAR: &[&str] = &["bike", "foot", "car"];
 const CACHE_CONTROL: &str = "private, max-age=300";
+
+fn profiles(drives: bool, has_car: bool) -> &'static [&'static str] {
+    if drives && has_car { PROFILES_WITH_CAR } else { PROFILES }
+}
 
 fn audience_idx(access: Access) -> usize {
     match access {
@@ -93,7 +99,8 @@ impl CoverageRegions {
 
 /// Precomputed point fragments for one loaded `Map` (indexed parallel to `App::maps`).
 struct MapPointCache {
-    routing_point: Vec<u8>,
+    /// Indexed by `usize::from(drives)`.
+    routing_point: [Vec<u8>; 2],
     /// Indexed by `audience_idx(access)`.
     transit_point: [Vec<u8>; 2],
 }
@@ -102,18 +109,18 @@ struct MapPointCache {
 struct RegionCache {
     region: String,
     /// `{"routing":<routing>,"transit":<transit>` without the closing `}`,
-    /// indexed by `[audience_idx(access)][usize::from(rows)]`.
-    region_base: [[Vec<u8>; 2]; 2],
+    /// indexed by `[audience_idx(access)][usize::from(drives)][usize::from(rows)]`.
+    region_base: [[[Vec<u8>; 2]; 2]; 2],
 }
 
-/// Immutable per-audience JSON fragments prepared once when maps load.
+/// Immutable per-audience and per-driving JSON fragments prepared once when maps load.
 pub(crate) struct CoverageCache {
     maps: Vec<MapPointCache>,
     regions: Vec<RegionCache>,
     region_index: HashMap<String, usize>,
     /// Complete world responses when no mounted family contributes blocks,
-    /// indexed by `[audience_idx(access)][usize::from(rows)]`.
-    world_only: [[Bytes; 2]; 2],
+    /// indexed by `[audience_idx(access)][usize::from(drives)][usize::from(rows)]`.
+    world_only: [[[Bytes; 2]; 2]; 2],
     /// `,"engine":{"name":"sidewinder","version":"..."}}`.
     engine_suffix: Vec<u8>,
 }
@@ -130,33 +137,38 @@ impl CoverageCache {
 
         for m in maps {
             let routing_available = !m.coverage.is_empty();
-            let routing_point = if routing_available {
-                serde_json::to_vec(&json!({
-                    "available": true,
-                    "region": m.region,
-                    "profiles": PROFILES,
-                    "builtAt": m.built_at,
-                    "osmAsOf": m.osm_as_of,
-                }))
-                .expect("routing point coverage")
-            } else {
-                UNAVAILABLE.to_vec()
-            };
-            let routing_region = if routing_available {
-                serde_json::to_vec(&json!({
-                    "available": true,
-                    "profiles": PROFILES,
-                    "builtAt": m.built_at,
-                    "osmAsOf": m.osm_as_of,
-                    "bbox": m.coverage.bbox(),
-                }))
-                .expect("routing region coverage")
-            } else {
-                UNAVAILABLE.to_vec()
-            };
+            let has_car = !m.g.car_ways.is_empty();
+            let routing_point = [false, true].map(|drives| {
+                if routing_available {
+                    serde_json::to_vec(&json!({
+                        "available": true,
+                        "region": m.region,
+                        "profiles": profiles(drives, has_car),
+                        "builtAt": m.built_at,
+                        "osmAsOf": m.osm_as_of,
+                    }))
+                    .expect("routing point coverage")
+                } else {
+                    UNAVAILABLE.to_vec()
+                }
+            });
+            let routing_region = [false, true].map(|drives| {
+                if routing_available {
+                    serde_json::to_vec(&json!({
+                        "available": true,
+                        "profiles": profiles(drives, has_car),
+                        "builtAt": m.built_at,
+                        "osmAsOf": m.osm_as_of,
+                        "bbox": m.coverage.bbox(),
+                    }))
+                    .expect("routing region coverage")
+                } else {
+                    UNAVAILABLE.to_vec()
+                }
+            });
 
             let mut transit_point = [Vec::new(), Vec::new()];
-            let mut region_base = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+            let mut region_base: [[[Vec<u8>; 2]; 2]; 2] = Default::default();
             for access in [Access::Public, Access::Internal] {
                 let a = audience_idx(access);
                 let tr_view = transit.then_some(m.transit.as_deref()).flatten().map(|t| (t, t.audience(access)));
@@ -205,12 +217,14 @@ impl CoverageCache {
                         UNAVAILABLE.to_vec()
                     };
 
-                    let mut prefix = Vec::with_capacity(24 + routing_region.len() + transit_region.len());
-                    prefix.extend_from_slice(br#"{"routing":"#);
-                    prefix.extend_from_slice(&routing_region);
-                    prefix.extend_from_slice(br#","transit":"#);
-                    prefix.extend_from_slice(&transit_region);
-                    region_base[a][r] = prefix;
+                    for d in [0, 1] {
+                        let mut prefix = Vec::with_capacity(24 + routing_region[d].len() + transit_region.len());
+                        prefix.extend_from_slice(br#"{"routing":"#);
+                        prefix.extend_from_slice(&routing_region[d]);
+                        prefix.extend_from_slice(br#","transit":"#);
+                        prefix.extend_from_slice(&transit_region);
+                        region_base[a][d][r] = prefix;
+                    }
                 }
             }
 
@@ -227,18 +241,20 @@ impl CoverageCache {
 
         let empty = CoverageRegions::default();
         let world_only = [0, 1].map(|a| {
-            [0, 1].map(|r| {
-                let mut out = Vec::new();
-                out.extend_from_slice(br#"{"regions":{"#);
-                for (i, entry) in regions.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
+            [0, 1].map(|d| {
+                [0, 1].map(|r| {
+                    let mut out = Vec::new();
+                    out.extend_from_slice(br#"{"regions":{"#);
+                    for (i, entry) in regions.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        write_region(&mut out, &entry.region, Some(&entry.region_base[a][d][r]), &empty);
                     }
-                    write_region(&mut out, &entry.region, Some(&entry.region_base[a][r]), &empty);
-                }
-                out.push(b'}');
-                out.extend_from_slice(&engine_suffix);
-                Bytes::from(out)
+                    out.push(b'}');
+                    out.extend_from_slice(&engine_suffix);
+                    Bytes::from(out)
+                })
             })
         });
 
@@ -251,7 +267,7 @@ impl CoverageCache {
         }
     }
 
-    pub(crate) fn point(&self, app: &App, access: Access, at: [f64; 2]) -> Bytes {
+    pub(crate) fn point(&self, app: &App, access: Access, drives: bool, at: [f64; 2]) -> Bytes {
         let routing_idx = app
             .maps
             .iter()
@@ -279,8 +295,8 @@ impl CoverageCache {
             f.family.coverage_point(access, at, &mut extra);
         }
 
-        let a = audience_idx(access);
-        let routing_bytes = routing_idx.map_or(UNAVAILABLE, |i| self.maps[i].routing_point.as_slice());
+        let (a, d) = (audience_idx(access), usize::from(drives));
+        let routing_bytes = routing_idx.map_or(UNAVAILABLE, |i| self.maps[i].routing_point[d].as_slice());
         let transit_bytes = transit_idx.map_or(UNAVAILABLE, |i| self.maps[i].transit_point[a].as_slice());
 
         let mut out = Vec::with_capacity(128 + routing_bytes.len() + transit_bytes.len() + self.engine_suffix.len());
@@ -300,19 +316,19 @@ impl CoverageCache {
         out.into()
     }
 
-    pub(crate) fn world(&self, app: &App, access: Access, rows: bool) -> Bytes {
-        let (a, r) = (audience_idx(access), usize::from(rows));
+    pub(crate) fn world(&self, app: &App, access: Access, drives: bool, rows: bool) -> Bytes {
+        let (a, d, r) = (audience_idx(access), usize::from(drives), usize::from(rows));
         if app.families.is_empty() {
-            return self.world_only[a][r].clone();
+            return self.world_only[a][d][r].clone();
         }
         let mut extra = CoverageRegions::default();
         for f in &app.families {
             f.family.coverage_regions(access, None, &mut extra);
         }
         if extra.is_empty() {
-            return self.world_only[a][r].clone();
+            return self.world_only[a][d][r].clone();
         }
-        let mut out = Vec::with_capacity(self.world_only[a][r].len() + (self.regions.len() + extra.regions.len()) * 128);
+        let mut out = Vec::with_capacity(self.world_only[a][d][r].len() + (self.regions.len() + extra.regions.len()) * 128);
         out.extend_from_slice(br#"{"regions":{"#);
         let mut first = true;
         for entry in &self.regions {
@@ -320,7 +336,7 @@ impl CoverageCache {
                 out.push(b',');
             }
             first = false;
-            write_region(&mut out, &entry.region, Some(&entry.region_base[a][r]), &extra);
+            write_region(&mut out, &entry.region, Some(&entry.region_base[a][d][r]), &extra);
         }
         for region in extra.regions.keys() {
             if self.region_index.contains_key(region) {
@@ -337,8 +353,8 @@ impl CoverageCache {
         out.into()
     }
 
-    pub(crate) fn region(&self, app: &App, access: Access, region: &str, rows: bool) -> Option<Bytes> {
-        let (a, r) = (audience_idx(access), usize::from(rows));
+    pub(crate) fn region(&self, app: &App, access: Access, drives: bool, region: &str, rows: bool) -> Option<Bytes> {
+        let (a, d, r) = (audience_idx(access), usize::from(drives), usize::from(rows));
         let map_entry = self.region_index.get(region).map(|&i| &self.regions[i]);
         let mut extra = CoverageRegions::default();
         for f in &app.families {
@@ -347,7 +363,7 @@ impl CoverageCache {
         if map_entry.is_none() && !extra.regions.contains_key(region) {
             return None;
         }
-        let base = map_entry.map(|e| e.region_base[a][r].as_slice());
+        let base = map_entry.map(|e| e.region_base[a][d][r].as_slice());
         let mut out = Vec::with_capacity(base.map_or(96, <[u8]>::len) + self.engine_suffix.len() + 128);
         out.extend_from_slice(br#"{"regions":{"#);
         write_region(&mut out, region, base, &extra);
@@ -455,7 +471,7 @@ fn ok_response(bytes: Bytes) -> Response {
 
 pub(crate) async fn coverage_handler(
     State(app): State<Arc<App>>,
-    Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
+    Extension(crate::gates::Grant { access, drives, .. }): Extension<crate::gates::Grant>,
     q: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
     let Query(params) = match q {
@@ -468,9 +484,9 @@ pub(crate) async fn coverage_handler(
     };
     let cache = app.coverage_cache();
     match query {
-        CoverageQuery::Point(at) => ok_response(cache.point(&app, access, at)),
-        CoverageQuery::World { rows } => ok_response(cache.world(&app, access, rows)),
-        CoverageQuery::Region { name, rows } => match cache.region(&app, access, &name, rows) {
+        CoverageQuery::Point(at) => ok_response(cache.point(&app, access, drives, at)),
+        CoverageQuery::World { rows } => ok_response(cache.world(&app, access, drives, rows)),
+        CoverageQuery::Region { name, rows } => match cache.region(&app, access, drives, &name, rows) {
             Some(bytes) => ok_response(bytes),
             None => crate::answer(Err(Problem::new(404, "not_found", "There's no such region."))),
         },
@@ -588,6 +604,11 @@ mod tests {
         assert_eq!(body["places"]["audience"], "public");
         assert_eq!(body["engine"], json!({"name": "sidewinder", "version": env!("CARGO_PKG_VERSION")}));
 
+        // Point inside covered region with internal (driving) key includes "car".
+        let (status, _, body) = get_json(&r, "/v1/coverage?at=-90.25,38.60", Some("int-key")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["routing"]["profiles"], json!(["bike", "foot", "car"]));
+
         // Point outside covered region: all blocks return available: false.
         let (status, _, body) = get_json(&r, "/v1/coverage?at=10.0,10.0", Some("int-key")).await;
         assert_eq!(status, StatusCode::OK);
@@ -599,13 +620,20 @@ mod tests {
         let (status, _, world) = get_json(&r, "/v1/coverage", Some("int-key")).await;
         assert_eq!(status, StatusCode::OK, "{world}");
         assert_eq!(world["regions"]["north-america"]["routing"]["available"], true);
+        assert_eq!(world["regions"]["north-america"]["routing"]["profiles"], json!(["bike", "foot", "car"]));
         assert_eq!(world["regions"]["north-america"]["places"]["available"], true);
         assert_eq!(world["regions"]["north-america"]["places"]["audience"], "internal");
         assert_eq!(world["regions"]["europe"]["routing"]["available"], true);
+        assert_eq!(world["regions"]["europe"]["routing"]["profiles"], json!(["bike", "foot", "car"]));
         assert_eq!(world["regions"]["europe"]["places"], json!({"available": false}));
         assert_eq!(world["regions"]["family-only"]["routing"], json!({"available": false}));
         assert_eq!(world["regions"]["family-only"]["transit"], json!({"available": false}));
         assert_eq!(world["regions"]["family-only"]["places"]["available"], true);
+
+        let (status, _, pub_world) = get_json(&r, "/v1/coverage", Some("pub-key")).await;
+        assert_eq!(status, StatusCode::OK, "{pub_world}");
+        assert_eq!(pub_world["regions"]["north-america"]["routing"]["profiles"], json!(["bike", "foot"]));
+        assert_eq!(pub_world["regions"]["europe"]["routing"]["profiles"], json!(["bike", "foot"]));
 
         // Single-region query for family-only region returns 200; unknown region returns 404 (not created by declare).
         let (status, _, fam) = get_json(&r, "/v1/coverage?region=family-only", Some("pub-key")).await;

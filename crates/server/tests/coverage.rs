@@ -9,6 +9,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use serde_json::{Value, json};
 use sidewinder_core::coverage::Coverage;
+use sidewinder_core::graph::Graph;
 use sidewinder_server::clients::{Access, Plan, Store, hash};
 use sidewinder_server::{App, Map, Transit, admission, router, usage};
 use std::path::Path;
@@ -145,7 +146,7 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     assert_eq!(int_pub_cell["at"], json!([-90.25, 38.6]));
     assert_eq!(int_pub_cell["routing"]["available"], true);
     assert_eq!(int_pub_cell["routing"]["region"], "fixture");
-    assert_eq!(int_pub_cell["routing"]["profiles"], json!(["bike", "foot"]));
+    assert_eq!(int_pub_cell["routing"]["profiles"], json!(["bike", "foot", "car"]));
     assert_eq!(int_pub_cell["transit"]["available"], true);
     assert_eq!(int_pub_cell["transit"]["region"], "fixture");
     assert_eq!(int_pub_cell["transit"]["validUntil"], "2026-11-10");
@@ -155,6 +156,7 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
 
     let (s, _, _, pub_pub_cell) = call(&r, get("/v1/coverage?at=-90.25,38.60", Some("pub-key"))).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(pub_pub_cell["routing"]["profiles"], json!(["bike", "foot"]));
     assert_eq!(pub_pub_cell["transit"]["available"], true);
     assert_eq!(pub_pub_cell["transit"]["validUntil"], "2026-12-20");
 
@@ -187,16 +189,19 @@ async fn audience_tables_match_build_coverage_and_filter_sources_and_coverage() 
     assert!(int_tr["bbox"].is_array());
     assert!(int_tr.get("rows").is_none());
     assert!(int_world["regions"]["fixture"]["routing"]["bbox"].is_array());
+    assert_eq!(int_world["regions"]["fixture"]["routing"]["profiles"], json!(["bike", "foot", "car"]));
     assert!(int_world["regions"]["fixture"]["routing"].get("rows").is_none());
 
     let (s, _, _, int_rows) = call(&r, get("/v1/coverage?rows=1", Some("int-key"))).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(int_rows["regions"]["fixture"]["routing"]["profiles"], json!(["bike", "foot", "car"]));
     assert_eq!(int_rows["regions"]["fixture"]["transit"]["cell"], 0.1);
     assert_eq!(int_rows["regions"]["fixture"]["transit"]["rows"], json!([[386, -903, -903], [386, -901, -901]]));
     assert!(int_rows["regions"]["fixture"]["routing"].get("rows").is_none(), "street cells stay in health");
 
     let (s, _, _, pub_rows) = call(&r, get("/v1/coverage?region=fixture&rows=1", Some("pub-key"))).await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(pub_rows["regions"]["fixture"]["routing"]["profiles"], json!(["bike", "foot"]));
     assert_eq!(pub_rows["regions"]["fixture"]["transit"]["validUntil"], "2026-12-20");
     assert_eq!(pub_rows["regions"]["fixture"]["transit"]["feeds"], json!(["synthetic-metro"]));
     assert_eq!(pub_rows["regions"]["fixture"]["transit"]["cell"], 0.1);
@@ -350,7 +355,7 @@ async fn coverage_is_keyed_unmetered_worker_free_and_supports_browser_cors() {
 }
 
 #[tokio::test]
-async fn overlapping_regions_prefer_owning_region_and_never_list_car_profile() {
+async fn overlapping_regions_prefer_owning_region_and_advertise_car_profile() {
     // Two maps with identical street coverage, where "east" owns cell (-903, 386)
     // and "west" owns cell (-904, 386).
     let west = Map::new(tower_grove())
@@ -365,7 +370,7 @@ async fn overlapping_regions_prefer_owning_region_and_never_list_car_profile() {
     let (s, _, _, v) = call(&r, get("/v1/coverage?at=-90.25,38.60", None)).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["routing"]["region"], "east");
-    assert_eq!(v["routing"]["profiles"], json!(["bike", "foot"]));
+    assert_eq!(v["routing"]["profiles"], json!(["bike", "foot", "car"]));
 
     // Measure warm point lookup latency over 200 calls (assert fast in-memory path).
     let mut times_us = Vec::with_capacity(200);
@@ -380,4 +385,151 @@ async fn overlapping_regions_prefer_owning_region_and_never_list_car_profile() {
         "GET /v1/coverage?at= p50 {:.1} us, p99 {:.1} us (200 in-process calls)",
         times_us[100], times_us[197]
     );
+}
+
+#[tokio::test]
+async fn car_profile_advertisement_tracks_driving_grant_and_car_ways() {
+    let with_car = tower_grove();
+    assert!(!with_car.car_ways.is_empty());
+    let without_car: &'static Graph = Box::leak(Box::new(Graph {
+        car_ways: &[],
+        ..with_car.clone()
+    }));
+
+    let t = Temp::new("cov-car-profiles");
+    let mut store = Store::defaults();
+    store.plans.insert(
+        "driver".into(),
+        Plan {
+            requests_per_second: Some(10),
+            burst: Some(20),
+            daily_requests: Some(50_000),
+            monthly_requests: None,
+            concurrent: Some(4),
+            internal: false,
+            driving: true,
+            over_monthly: None,
+        },
+    );
+    store.add("int".into(), "Internal".into(), "internal".into()).unwrap();
+    store.add_hash("int", hash("int-key")).unwrap();
+    store.add("driver".into(), "Public Driver".into(), "driver".into()).unwrap();
+    store.add_hash("driver", hash("driver-key")).unwrap();
+    store.add("rider".into(), "Public Rider".into(), "standard".into()).unwrap();
+    store.add_hash("rider", hash("rider-key")).unwrap();
+    store.write(&t.store()).unwrap();
+
+    let tt_path = build_split_audience_timetable(&t.0, false);
+
+    // 1. Keyless server (drives = true) on a graph with car_ways vs without car_ways.
+    for (g, expected) in [(with_car, json!(["bike", "foot", "car"])), (without_car, json!(["bike", "foot"]))] {
+        let r = router(Arc::new(App::of(Map::new(g).with_region("fixture"))));
+        for uri in [
+            "/v1/coverage?at=-90.25,38.60",
+            "/v1/coverage",
+            "/v1/coverage?rows=1",
+            "/v1/coverage?region=fixture",
+            "/v1/coverage?region=fixture&rows=1",
+        ] {
+            let (s, _, _, v) = call(&r, get(uri, None)).await;
+            assert_eq!(s, StatusCode::OK, "{uri}");
+            let profiles = if uri.contains("at=") {
+                &v["routing"]["profiles"]
+            } else {
+                &v["regions"]["fixture"]["routing"]["profiles"]
+            };
+            assert_eq!(profiles, &expected, "keyless {uri}");
+        }
+    }
+
+    // 2. Keyed server with split transit audiences and two regions:
+    //    "car-region" (has car_ways + split transit) and "bike-only" (empty car_ways).
+    let car_map = Map::new(with_car)
+        .with_region("car-region")
+        .with_area(Coverage::from_rows(0.1, &[[386, -903, -903]]))
+        .with_transit(Transit::load(&tt_path, with_car).unwrap());
+    let bike_map = Map::new(without_car)
+        .with_region("bike-only")
+        .with_area(Coverage::from_rows(0.1, &[[386, -904, -904]]));
+    let r = router(Arc::new(App::of(car_map).with_map(bike_map).with_transit().with_clients(t.store()).unwrap()));
+
+    let car_profiles = json!(["bike", "foot", "car"]);
+    let base_profiles = json!(["bike", "foot"]);
+
+    // Verify all combinations:
+    // - int-key:    Access::Internal, drives = true
+    // - driver-key: Access::Public,   drives = true
+    // - rider-key:  Access::Public,   drives = false
+    for (key, is_internal, drives) in [("int-key", true, true), ("driver-key", false, true), ("rider-key", false, false)] {
+        let want_car_region = if drives { &car_profiles } else { &base_profiles };
+        let want_valid_until = if is_internal { "2026-11-10" } else { "2026-12-20" };
+        let want_rows = if is_internal {
+            json!([[386, -903, -903], [386, -901, -901]])
+        } else {
+            json!([[386, -903, -903]])
+        };
+
+        // Point inside car-region
+        let (s, _, _, pt) = call(&r, get("/v1/coverage?at=-90.25,38.60", Some(key))).await;
+        assert_eq!(s, StatusCode::OK, "{key} point");
+        assert_eq!(pt["routing"]["region"], "car-region");
+        assert_eq!(&pt["routing"]["profiles"], want_car_region, "{key} point car-region");
+        assert_eq!(pt["transit"]["validUntil"], want_valid_until, "{key} point audience");
+
+        // World (default and rows=1)
+        for (uri, expect_rows) in [("/v1/coverage", false), ("/v1/coverage?rows=1", true)] {
+            let (s, _, _, world) = call(&r, get(uri, Some(key))).await;
+            assert_eq!(s, StatusCode::OK, "{key} {uri}");
+            assert_eq!(&world["regions"]["car-region"]["routing"]["profiles"], want_car_region, "{key} {uri}");
+            assert_eq!(&world["regions"]["bike-only"]["routing"]["profiles"], &base_profiles, "{key} {uri}");
+            assert_eq!(world["regions"]["car-region"]["transit"]["validUntil"], want_valid_until, "{key} {uri}");
+            if expect_rows {
+                assert_eq!(world["regions"]["car-region"]["transit"]["rows"], want_rows, "{key} {uri}");
+            } else {
+                assert!(world["regions"]["car-region"]["transit"].get("rows").is_none(), "{key} {uri}");
+            }
+        }
+
+        // Single region (default and rows=1) for both car-region and bike-only
+        for (region, want_profiles) in [("car-region", want_car_region), ("bike-only", &base_profiles)] {
+            for (suffix, expect_rows) in [("", false), ("&rows=1", true)] {
+                let uri = format!("/v1/coverage?region={region}{suffix}");
+                let (s, _, _, reg) = call(&r, get(&uri, Some(key))).await;
+                assert_eq!(s, StatusCode::OK, "{key} {uri}");
+                assert_eq!(&reg["regions"][region]["routing"]["profiles"], want_profiles, "{key} {uri}");
+                if region == "car-region" {
+                    assert_eq!(reg["regions"][region]["transit"]["validUntil"], want_valid_until, "{key} {uri}");
+                    if expect_rows {
+                        assert_eq!(reg["regions"][region]["transit"]["rows"], want_rows, "{key} {uri}");
+                    } else {
+                        assert!(reg["regions"][region]["transit"].get("rows").is_none(), "{key} {uri}");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Keyed server with only a non-car graph: driving-enabled and driving-disabled
+    //    keys both receive ["bike", "foot"] across point, world, and region views.
+    let no_car_router = router(Arc::new(
+        App::of(Map::new(without_car).with_region("bike-only")).with_clients(t.store()).unwrap(),
+    ));
+    for key in ["int-key", "driver-key", "rider-key"] {
+        for uri in [
+            "/v1/coverage?at=-90.25,38.60",
+            "/v1/coverage",
+            "/v1/coverage?rows=1",
+            "/v1/coverage?region=bike-only",
+            "/v1/coverage?region=bike-only&rows=1",
+        ] {
+            let (s, _, _, v) = call(&no_car_router, get(uri, Some(key))).await;
+            assert_eq!(s, StatusCode::OK, "{key} {uri}");
+            let profiles = if uri.contains("at=") {
+                &v["routing"]["profiles"]
+            } else {
+                &v["regions"]["bike-only"]["routing"]["profiles"]
+            };
+            assert_eq!(profiles, &base_profiles, "no-car {key} {uri}");
+        }
+    }
 }
