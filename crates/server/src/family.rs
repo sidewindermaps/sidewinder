@@ -63,7 +63,19 @@ pub async fn search(
     wait: Duration,
     f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
 ) -> Result<Value, Problem> {
-    crate::admission::search_within_limits(app, what, started, wait, false, f).await
+    search_for(app, what, started, wait, false, f).await
+}
+
+/// A search within the server's pools, taking the car pool when `car` is true.
+pub async fn search_for(
+    app: Arc<App>,
+    what: String,
+    started: Instant,
+    wait: Duration,
+    car: bool,
+    f: impl FnOnce(&App, &SearchControl) -> Result<Value, Problem> + Send + 'static,
+) -> Result<Value, Problem> {
+    crate::admission::search_within_limits(app, what, started, wait, car, f).await
 }
 
 /// How long a search waits for the server's pools.

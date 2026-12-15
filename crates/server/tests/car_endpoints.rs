@@ -986,6 +986,26 @@ async fn car_gates_missing_car_graph_exhaustion_and_admission() {
         assert_eq!(adm_app.admission().car.available_permits(), 1);
         assert_eq!(adm_app.admission().search.available_permits(), 4);
     }
+
+    // 6. Lock order check: when `admission.car` is full and a car isochrone is queued waiting for it,
+    //    the queued car isochrone does NOT hold an `admission.isochrone` slot, so a bike isochrone runs immediately.
+    let iso_app = Arc::new(App::new(tower_grove()).with_workers(3).with_car_workers(1));
+    assert_eq!(iso_app.admission().isochrone.available_permits(), 1);
+    let held_car = iso_app.admission().car.clone().acquire_owned().await.unwrap();
+    let car_iso_app = iso_app.clone();
+    let queued_car_iso = tokio::spawn(async move { post(&car_iso_app, "isochrone", None, json!({"mode": "car", "from": A, "bands": [180]})).await });
+    tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+    assert!(!queued_car_iso.is_finished(), "car isochrone must wait for admission.car");
+    assert_eq!(
+        iso_app.admission().isochrone.available_permits(),
+        1,
+        "queued car isochrone must not hold the isochrone slot while waiting for admission.car"
+    );
+    let (st_bike_iso, bike_iso) = post(&iso_app, "isochrone", None, json!({"mode": "bike", "from": A, "bands": [180]})).await;
+    assert_eq!(st_bike_iso, 200, "bike isochrone must run immediately: {bike_iso}");
+    drop(held_car);
+    let (st_car_iso, car_iso) = queued_car_iso.await.unwrap();
+    assert_eq!(st_car_iso, 200, "queued car isochrone must finish once car permit frees: {car_iso}");
 }
 
 #[tokio::test]

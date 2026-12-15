@@ -441,8 +441,10 @@ pub(super) async fn handler(
     serve(app, body, queue_started(), QUEUE_WAIT).await
 }
 
-/// One deadline, `wait` from `started`, covers the isochrone slot, any car
-/// slot, and the search after them: a busy server answers 503 within `wait` of arrival.
+/// One deadline, `wait` from `started`, covers any car slot, the isochrone
+/// slot, and the search after them: a busy server answers 503 within `wait` of
+/// arrival. Taking the car slot before the isochrone slot ensures queued car
+/// isochrones never hold bike/walk isochrone slots while waiting on `car`.
 async fn serve(app: Arc<App>, body: IsochroneBody, started: Instant, wait: Duration) -> Response {
     if started.elapsed() >= wait {
         return answer(Err(busy()));
@@ -450,11 +452,22 @@ async fn serve(app: Arc<App>, body: IsochroneBody, started: Instant, wait: Durat
     let street = body.street().clone();
     let car = street.mode == "car";
     let what = street::log_line("isochrone", &street, body.bands.len());
-    let Ok(Ok(slot)) = tokio::time::timeout_at((started + wait).into(), app.admission.isochrone.clone().acquire_owned()).await else {
+    let deadline: tokio::time::Instant = (started + wait).into();
+    let car_permit = if car {
+        let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, app.admission.car.clone().acquire_owned()).await else {
+            eprintln!("{what}: busy after {} ms", (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0);
+            return answer(Err(busy()));
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    let Ok(Ok(slot)) = tokio::time::timeout_at(deadline, app.admission.isochrone.clone().acquire_owned()).await else {
         eprintln!("{what}: busy after {} ms", (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0);
         return answer(Err(busy()));
     };
-    run_within_limits(app, what, started, wait, car, move |app, control| {
+    run_within_limits(app, what, started, wait, false, move |app, control| {
+        let _car_permit = car_permit;
         let _slot = slot;
         app.isochrone_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })

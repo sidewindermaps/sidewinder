@@ -891,15 +891,18 @@ impl App {
         }
         *settled += fwd.settled;
         map.return_trees(fwd, bwd);
-        // A car destination on a public edge shut in backward by a private lot
-        // needs that lot opened (matching TurnTable's `NoPublicRoute` fallback
-        // and `/v1/route`). Only checked when the tree did not reach `s`.
+        // Reconcile per-pair `car::Ends` whenever a destination differs from
+        // `src_ends`: either a backward shut-in target the tree couldn't reach,
+        // or (when `src` itself opened shut-in escape lots) a reached target
+        // inside `src`'s own public area where `/v1/route` wouldn't cut through
+        // those lots. Zero overhead when `src_ends` is empty and `tree[i]` hit.
         if p.is_car()
             && !g.car_ends.is_empty()
             && let Some(src_ends) = src_car_ends
         {
+            let src_has_ends = !src_ends.is_empty();
             for (i, s) in snaps.iter().enumerate() {
-                let Some(s) = s.filter(|_| !far[i] && !own[i] && tree[i].is_none()) else {
+                let Some(s) = s.filter(|_| !far[i] && !own[i] && (tree[i].is_none() || src_has_ends)) else {
                     continue;
                 };
                 if sidewinder_core::car::Ends::of(tree_m, src.edge, s.edge) != *src_ends {

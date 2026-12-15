@@ -59,24 +59,30 @@ pub(crate) fn default_max_extra() -> f64 {
     DEFAULT_MAX_EXTRA_S
 }
 
-/// Safe upper bound on model cost per second of travel along a detour leg.
+/// Bounded upper estimate on model cost per second of travel along a detour leg.
 /// For plain `fastest` driving, stretch and turn costs equal travel seconds (`1.0`);
-/// penalized car styles (`no-highways`, distance influence, or lowered class dials)
-/// scale above `1.0` so pruning stays tight without dropping valid detours.
+/// penalized car styles (`no-highways`, distance influence, or lowered class/toll/ferry
+/// priorities) scale up to 5× so pruning stays tight without blowing search budgets
+/// (just like `DETOUR_COST_PER_S` for bike `safer`: stops only reachable along heavily
+/// avoided stretches such as toll roads under `avoidTolls` may be omitted as `null`).
 pub(crate) fn detour_cost_per_s(p: &Params) -> f64 {
     if !p.is_car() {
         return f64::from(DETOUR_COST_PER_S);
     }
     let road_extra = f64::from(p.car_motorway_extra.max(p.car_trunk_extra).max(0.0));
     let dist_per_s = f64::from(sidewinder_core::car::MAX_KMH) / 3.6 * f64::from(p.distance_influence.max(0.0)) / 1000.0;
-    let min_dial = p
-        .class_dials
-        .iter()
-        .copied()
-        .chain([p.car_toll_priority, p.car_ferry_priority])
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .fold(1.0f32, f32::min);
-    let dial_scale = (1.0 / f64::from(min_dial)).min(5.0);
+    let min_class = p.class_dials.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(1.0f32, f32::min);
+    let toll = if p.car_toll_priority.is_finite() && p.car_toll_priority > 0.0 {
+        p.car_toll_priority.min(1.0)
+    } else {
+        1.0
+    };
+    let ferry = if p.car_ferry_priority.is_finite() && p.car_ferry_priority > 0.0 {
+        p.car_ferry_priority.min(1.0)
+    } else {
+        1.0
+    };
+    let dial_scale = (1.0 / (f64::from(min_class) * f64::from(toll) * f64::from(ferry))).min(5.0);
     (1.0 + road_extra) * dial_scale + dist_per_s
 }
 
