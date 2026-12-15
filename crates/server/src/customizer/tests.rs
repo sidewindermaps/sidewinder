@@ -251,7 +251,7 @@ async fn prepare_checks_its_fields_and_answers_own_once_made() {
             "There's no field called waypoints in a prepare request.",
         ),
         (json!({"profile": "bike"}), "profile is the kind of route"),
-        (json!({"mode": "car", "profile": "fastest"}), "There's no car mode for prepare."),
+        (json!({"mode": "car", "profile": "safer"}), "There's no profile called safer for drives."),
         (json!({"profile": "safer", "parks": 2}), "parks is a preference"),
         (json!({"profile": "safer", "preferences": {"parks": 9}}), "parks"),
         (json!({"vibe": "calm"}), "There's no field called vibe in a prepare request."),
@@ -260,6 +260,9 @@ async fn prepare_checks_its_fields_and_answers_own_once_made() {
         assert_eq!(status, 400, "{body}: {out}");
         assert!(out["message"].as_str().unwrap().contains(says), "{body}: {out}");
     }
+    let (status, car_out) = call(&app, paths::PREPARE, json!({"mode": "car", "profile": "fastest"})).await;
+    assert_eq!((status, car_out["estimate"].clone()), (202, json!("none")));
+    assert!(car_out["id"].as_str().unwrap().starts_with("p2-"));
     let (status, out) = call(&app, paths::PREPARE, json!({"mode": "bike", "profile": "safer"})).await;
     assert_eq!((status, out["estimate"].clone()), (202, json!("own")));
     assert!(out["id"].as_str().unwrap().starts_with("p2-"));

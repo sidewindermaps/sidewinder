@@ -164,6 +164,7 @@ fn capped_times_bound_completed_routes_with_ferries_and_rider_settings() {
                             new_rider: !walk && switches & 1 != 0,
                             cargo: !walk && switches & 2 != 0,
                             step_free: walk && switches & 4 != 0,
+                            ..Default::default()
                         };
                         let p = sidewinder_core::preferences::resolve(mode, Some(profile), Some(&serde_json::Value::Object(prefs)), modifiers)
                             .unwrap()

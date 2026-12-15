@@ -224,13 +224,48 @@ async fn refusals_speak_a_riders_words() {
         ),
         (
             "route",
+            json!({"waypoints": [A, B], "modifiers": {"avoidTolls": true}}),
+            "avoidTolls is a driving modifier.",
+        ),
+        (
+            "route",
+            json!({"waypoints": [A, B], "mode": "walk", "modifiers": {"avoidFerries": true}}),
+            "avoidFerries is a driving modifier.",
+        ),
+        (
+            "route",
+            json!({"waypoints": [A, B], "mode": "car", "modifiers": {"cargo": true}}),
+            "cargo is a bike modifier.",
+        ),
+        (
+            "route",
+            json!({"waypoints": [A, B], "mode": "car", "modifiers": {"stepFree": true}}),
+            "stepFree is a walking modifier.",
+        ),
+        (
+            "route",
             json!({"waypoints": [A, B], "hills": 2}),
             "hills is a preference: send it in preferences",
         ),
         (
             "route",
+            json!({"waypoints": [A, B], "mode": "car", "tolls": 0.5}),
+            "tolls is a preference: send it in preferences",
+        ),
+        (
+            "route",
             json!({"waypoints": [A, B], "cargo": true}),
             "cargo is a modifier: send it in modifiers",
+        ),
+        (
+            "route",
+            json!({"waypoints": [A, B], "mode": "car", "avoidTolls": true}),
+            "avoidTolls is a modifier: send it in modifiers",
+        ),
+        (
+            "route",
+            json!({"waypoints": [A, B], "mode": "car", "avoidFerries": true}),
+            "avoidFerries is a modifier: send it in modifiers",
         ),
         (
             "matrix",
@@ -269,6 +304,12 @@ async fn health_lists_the_modes() {
     );
     assert_eq!(h["modes"]["bike"]["renamed"], json!({"lively": "vibrant"}));
     assert!(h["modes"].get("car").is_some(), "keyless local server drives on a map with car ways");
+    assert_eq!(h["modes"]["car"]["profiles"], json!(["fastest", "no-highways", "fewer-turns", "blank"]));
+    assert_eq!(h["modes"]["car"]["preferences"].as_array().unwrap().len(), 11);
+    assert_eq!(h["modes"]["car"]["takes"]["blank"].as_array().unwrap().len(), 11);
+    assert_eq!(h["modes"]["car"]["takes"]["fastest"].as_array().unwrap().len(), 9);
+    assert_eq!(h["modes"]["car"]["takes"]["fewer-turns"].as_array().unwrap().len(), 10);
+    assert_eq!(h["modes"]["car"]["renamed"], json!({}));
     let keyed = Arc::new(App::new(tower_grove()).with_keys(vec!["k".into()]));
     let (_, kh) = get(&keyed, "/v1/health").await;
     assert!(

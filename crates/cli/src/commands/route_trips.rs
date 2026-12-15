@@ -82,7 +82,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut p = cost::Params::builtin(&model, params.as_deref())?;
     let preferred = preferences
         .as_deref()
-        .map(|json| sidewinder_core::preferences::Preferences::parse(p.foot, json))
+        .map(|json| sidewinder_core::preferences::Preferences::parse(sidewinder_core::preferences::Mode::of(&p), json))
         .transpose()?;
     anyhow::ensure!(!exact || preferred.is_some(), "--exact goes with --preferences");
     if exact {

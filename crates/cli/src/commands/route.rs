@@ -25,17 +25,18 @@ pub struct Args {
     /// How you travel: bike, walk or car (foot works too).
     #[arg(long)]
     mode: Option<String>,
-    /// A built-in profile of the mode: bike safer, direct, explore or
-    /// scofflaw; walk chill, direct or explore; car fastest, no-highways or
-    /// fewer-turns. The old ids (calm, wander, alleycat, no-motorways) work.
+    /// A built-in profile of the mode: bike safer, direct, explore, scofflaw
+    /// or blank; walk chill, direct, explore or blank; car fastest,
+    /// no-highways, fewer-turns or blank. The old ids (calm, wander, alleycat,
+    /// no-motorways) work.
     #[arg(long)]
     profile: Option<String>,
-    /// The profile's preferences, as JSON: '{"parks": 1.5}' (bike and walk;
-    /// see `route-trips --preferences`).
+    /// The profile's preferences, as JSON: '{"parks": 1.5}' (see
+    /// `route-trips --preferences`).
     #[arg(long, alias = "tune")]
     preferences: Option<String>,
-    /// Facts about this rider, as JSON: '{"newRider": true, "cargo": false,
-    /// "stepFree": false}' (bike and walk).
+    /// Facts about this rider or drive, as JSON: '{"newRider": true, "cargo":
+    /// false, "stepFree": false, "avoidTolls": false, "avoidFerries": false}'.
     #[arg(long)]
     modifiers: Option<String>,
     /// Start coordinate as `lon,lat` in decimal degrees.
@@ -126,7 +127,7 @@ pub fn run(args: Args) -> Result<()> {
 /// the preferences. The modifiers are the rider's and the trip's facts, which
 /// are never saved in a profile.
 fn model_from_words(mode: &str, profile: Option<&str>, modifiers: Option<&str>, preferences: Option<&str>) -> Result<cost::Params> {
-    let (mut new_rider, mut cargo, mut step_free) = (false, false, false);
+    let mut parsed_modifiers = sidewinder_core::preferences::Modifiers::default();
     if let Some(json) = modifiers {
         let v: serde_json::Value = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("Couldn't read those modifiers: {e}"))?;
         let object = v
@@ -135,15 +136,14 @@ fn model_from_words(mode: &str, profile: Option<&str>, modifiers: Option<&str>, 
         for (key, value) in object {
             let flag = value.as_bool().ok_or_else(|| anyhow::anyhow!("The modifier {key} is true or false."))?;
             match key.as_str() {
-                "newRider" => new_rider = flag,
-                "cargo" => cargo = flag,
-                "stepFree" => step_free = flag,
-                other => anyhow::bail!("There's no modifier called {other}: newRider, cargo or stepFree."),
+                "newRider" => parsed_modifiers.new_rider = flag,
+                "cargo" => parsed_modifiers.cargo = flag,
+                "stepFree" => parsed_modifiers.step_free = flag,
+                "avoidTolls" => parsed_modifiers.avoid_tolls = flag,
+                "avoidFerries" => parsed_modifiers.avoid_ferries = flag,
+                other => anyhow::bail!("There's no modifier called {other}: newRider, cargo, stepFree, avoidTolls or avoidFerries."),
             }
         }
-    }
-    if mode == "car" {
-        anyhow::ensure!(modifiers.is_none() && preferences.is_none(), "a drive takes no modifiers or preferences yet");
     }
     // v1's names for the same modes and profiles still work here.
     let mode = match mode {
@@ -167,12 +167,12 @@ fn model_from_words(mode: &str, profile: Option<&str>, modifiers: Option<&str>, 
         }
     };
     let (mode, start, base) = sidewinder_core::preferences::start(mode, profile).map_err(words)?;
+    let pref_mode = sidewinder_core::preferences::Mode::from_name(mode).expect("start returns a known mode");
     let prefs = match preferences {
-        Some(json) => sidewinder_core::preferences::Preferences::parse(mode == "walk", json)?,
-        None => sidewinder_core::preferences::Preferences::none(mode == "walk"),
+        Some(json) => sidewinder_core::preferences::Preferences::parse(pref_mode, json)?,
+        None => sidewinder_core::preferences::Preferences::none(pref_mode),
     };
-    let modifiers = sidewinder_core::preferences::Modifiers { new_rider, cargo, step_free };
-    Ok(sidewinder_core::preferences::finish(mode, start, &base, prefs, modifiers)
+    Ok(sidewinder_core::preferences::finish(mode, start, &base, prefs, parsed_modifiers)
         .map_err(words)?
         .params)
 }

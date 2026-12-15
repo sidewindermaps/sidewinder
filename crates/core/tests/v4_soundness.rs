@@ -416,7 +416,7 @@ fn params_builtin_overrides_skip_serializing_if_fields_and_drops_lively() {
     assert!(overridden.quiet_unmarked_crossings);
 
     // Deprecated `lively` alias is accepted on input as `vibrant` and never echoed back.
-    let prefs = Preferences::from_value(true, &json!({"lively": 0.6})).unwrap();
+    let prefs = Preferences::from_value(sidewinder_core::preferences::Mode::Walk, &json!({"lively": 0.6})).unwrap();
     let echoed = prefs.echo();
     assert!(echoed.get("vibrant").is_some(), "{echoed}");
     assert!(echoed.get("lively").is_none(), "deprecated lively must not be echoed: {echoed}");

@@ -51,6 +51,13 @@ fn route_takes_a_models_name_or_a_requests_words() {
     assert!(preferred.is_ok(), "{preferred:?}");
     let modified = route(&path, &["--mode", "bike", "--modifiers", r#"{"newRider":true,"cargo":true}"#]);
     assert!(modified.is_ok(), "{modified:?}");
+    let car_pref = route(
+        &path,
+        &["--mode", "car", "--profile", "blank", "--preferences", r#"{"motorways":0.2,"turns":0.5}"#],
+    );
+    assert!(car_pref.is_ok(), "{car_pref:?}");
+    let car_mod = route(&path, &["--mode", "car", "--modifiers", r#"{"avoidTolls":true,"avoidFerries":true}"#]);
+    assert!(car_mod.is_ok(), "{car_mod:?}");
 
     for (words, said) in [
         (&["--model", "safer", "--mode", "bike"][..], "names a model whole"),

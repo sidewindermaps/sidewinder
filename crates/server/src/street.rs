@@ -55,7 +55,7 @@ impl Endpoint {
 
     /// Whether drives are planned here (for keys whose plan drives).
     fn drives(self) -> bool {
-        matches!(self, Endpoint::Route | Endpoint::Snap)
+        matches!(self, Endpoint::Route | Endpoint::Snap | Endpoint::Prepare)
     }
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn unreadable_field(e: &str, request: &str, top: &[String]) -> Proble
                 "{name} is a preference: send it in preferences, like {{\"preferences\": {{\"{name}\": 2}}}}."
             ));
         }
-        if matches!(name, "newRider" | "cargo" | "stepFree") {
+        if matches!(name, "newRider" | "cargo" | "stepFree" | "avoidTolls" | "avoidFerries") {
             return Problem::bad(format!(
                 "{name} is a modifier: send it in modifiers, like {{\"modifiers\": {{\"{name}\": true}}}}."
             ));
@@ -204,13 +204,28 @@ pub(crate) fn resolve(
     endpoint: Endpoint,
     walk: Option<&HashMap<String, Params>>,
 ) -> Result<Resolved, Problem> {
-    // A modifier for the other mode would do nothing: refuse it.
+    // A modifier for another mode would do nothing: refuse it.
     if mode == "bike" && modifiers.step_free {
         return Err(Problem::bad("stepFree is a walking modifier."));
+    }
+    if mode == "bike" && (modifiers.avoid_tolls || modifiers.avoid_ferries) {
+        let which = if modifiers.avoid_tolls { "avoidTolls" } else { "avoidFerries" };
+        return Err(Problem::bad(format!("{which} is a driving modifier.")));
     }
     if mode == "walk" && (modifiers.new_rider || modifiers.cargo) {
         let which = if modifiers.new_rider { "newRider" } else { "cargo" };
         return Err(Problem::bad(format!("{which} is a bike modifier.")));
+    }
+    if mode == "walk" && (modifiers.avoid_tolls || modifiers.avoid_ferries) {
+        let which = if modifiers.avoid_tolls { "avoidTolls" } else { "avoidFerries" };
+        return Err(Problem::bad(format!("{which} is a driving modifier.")));
+    }
+    if mode == "car" && (modifiers.new_rider || modifiers.cargo) {
+        let which = if modifiers.new_rider { "newRider" } else { "cargo" };
+        return Err(Problem::bad(format!("{which} is a bike modifier.")));
+    }
+    if mode == "car" && modifiers.step_free {
+        return Err(Problem::bad("stepFree is a walking modifier."));
     }
     let (mode, start, mut base) = preferences::start(mode, Some(profile)).map_err(Problem::bad)?;
     if start == "scofflaw" && matches!(endpoint, Endpoint::Loop | Endpoint::Sketch) {
@@ -225,14 +240,15 @@ pub(crate) fn resolve(
     {
         walk_tuning::apply(&mut base, start, changes);
     }
+    let pref_mode = preferences::Mode::from_name(mode).expect("start returns a known mode");
     let prefs = match &raw_preferences {
-        None | Some(Value::Null) => Preferences::none(mode == "walk"),
-        Some(p) => Preferences::from_value(mode == "walk", p).map_err(Problem::bad)?,
+        None | Some(Value::Null) => Preferences::none(pref_mode),
+        Some(p) => Preferences::from_value(pref_mode, p).map_err(Problem::bad)?,
     };
     preferences::finish(mode, start, &base, prefs, modifiers).map_err(Problem::bad)
 }
 
-/// The modifiers: newRider, cargo and stepFree, each true or false.
+/// The modifiers: newRider, cargo, stepFree, avoidTolls and avoidFerries, each true or false.
 pub(crate) fn modifiers(v: Option<Value>) -> Result<preferences::Modifiers, Problem> {
     let mut out = preferences::Modifiers::default();
     let object = match v {
@@ -245,9 +261,11 @@ pub(crate) fn modifiers(v: Option<Value>) -> Result<preferences::Modifiers, Prob
             "newRider" => &mut out.new_rider,
             "cargo" => &mut out.cargo,
             "stepFree" => &mut out.step_free,
+            "avoidTolls" => &mut out.avoid_tolls,
+            "avoidFerries" => &mut out.avoid_ferries,
             other => {
                 return Err(Problem::bad(format!(
-                    "There's no modifier called {}: newRider, cargo or stepFree.",
+                    "There's no modifier called {}: newRider, cargo, stepFree, avoidTolls or avoidFerries.",
                     sanitize_field(other)
                 )));
             }

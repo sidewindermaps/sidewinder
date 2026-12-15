@@ -10,7 +10,7 @@ use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
 /// The scalar parameters, in `Params`' order.
-const SCALARS: usize = 60;
+const SCALARS: usize = 62;
 
 /// A model's parameters as compared: borrowed, so a lookup copies nothing.
 #[derive(Hash, PartialEq, Eq)]
@@ -32,6 +32,8 @@ impl View<'_> {
             car_turn_per_km,
             car_turn_max,
             car_bend_extra,
+            car_toll_priority,
+            car_ferry_priority,
             new_rider,
             alleycat,
             alleycat_wrong_way,
@@ -99,6 +101,8 @@ impl View<'_> {
                 f(car_turn_per_km),
                 f(car_turn_max),
                 f(car_bend_extra),
+                f(car_toll_priority),
+                f(car_ferry_priority),
                 b(new_rider),
                 b(alleycat),
                 f(alleycat_wrong_way),
@@ -241,7 +245,9 @@ mod tests {
             "walk-direct",
             "walk-explore",
             "car",
+            "car-no-highways",
             "car-fewer-turns",
+            "car-blank",
         ];
         let models: Vec<Params> = names.iter().map(|n| Params::builtin(n, None).unwrap()).collect();
         for a in &models {
@@ -260,6 +266,14 @@ mod tests {
         let mut changed = base.clone();
         changed.quiet_unmarked_crossings = true;
         assert!(View::of(&base) != View::of(&changed));
+        let mut changed = base.clone();
+        changed.car_toll_priority = 0.05;
+        assert!(View::of(&base) != View::of(&changed));
+        assert_ne!(json(&base), json(&changed));
+        let mut changed = base.clone();
+        changed.car_ferry_priority = 0.05;
+        assert!(View::of(&base) != View::of(&changed));
+        assert_ne!(json(&base), json(&changed));
         // `custom` isn't in the JSON, so it isn't in the key.
         let mut custom = base.clone();
         custom.custom = true;

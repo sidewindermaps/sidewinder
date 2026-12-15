@@ -34,10 +34,50 @@ pub fn current_name(name: &str) -> &str {
     OLD_NAMES.iter().find(|(old, _)| *old == name).map_or(name, |(_, now)| now)
 }
 
-/// Whether a key names a preference of either mode, by any of its names.
+/// The travel mode a set of preferences belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    Bike,
+    Walk,
+    Car,
+}
+
+impl Mode {
+    /// The mode's wire name (`"bike"`, `"walk"`, `"car"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Bike => "bike",
+            Mode::Walk => "walk",
+            Mode::Car => "car",
+        }
+    }
+
+    /// The mode for a wire name (`"bike"`, `"walk"`, `"car"`).
+    pub fn from_name(mode: &str) -> Option<Mode> {
+        match mode {
+            "bike" => Some(Mode::Bike),
+            "walk" => Some(Mode::Walk),
+            "car" => Some(Mode::Car),
+            _ => None,
+        }
+    }
+
+    /// The mode a model belongs to.
+    pub fn of(p: &Params) -> Mode {
+        if p.is_car() {
+            Mode::Car
+        } else if p.foot {
+            Mode::Walk
+        } else {
+            Mode::Bike
+        }
+    }
+}
+
+/// Whether a key names a preference of any mode, by any of its names.
 pub fn is_name(name: &str) -> bool {
     let name = current_name(name);
-    BIKE.contains(&name) || WALK.contains(&name)
+    BIKE.contains(&name) || WALK.contains(&name) || CAR.contains(&name)
 }
 
 /// By bike, in the order health and the echo give them.
@@ -82,20 +122,45 @@ pub const WALK: [&str; 16] = [
     "hills",
 ];
 
+/// By car, in the order health and the echo give them.
+pub const CAR: [&str; 11] = [
+    "motorways",
+    "trunks",
+    "primary",
+    "secondary",
+    "tertiary",
+    "residential",
+    "service",
+    "tolls",
+    "ferries",
+    "turns",
+    "detour",
+];
+
+/// Priority multiplier for the `avoidTolls` driving modifier (20× cost; never
+/// bans a toll-only bridge).
+pub const AVOID_TOLLS_FACTOR: f32 = 0.05;
+/// Priority multiplier for the `avoidFerries` driving modifier (20× cost; never
+/// bans a ferry-only island).
+pub const AVOID_FERRIES_FACTOR: f32 = 0.05;
+
 /// The road classes each road-type preference scales, by mode.
-fn classes(name: &str, walk: bool) -> &'static [RoadClass] {
+fn classes(name: &str, mode: Mode) -> &'static [RoadClass] {
     use RoadClass::*;
-    match (name, walk) {
+    match (name, mode) {
+        ("motorways", Mode::Car) => &[Motorway],
+        ("trunks", Mode::Car) => &[Trunk],
+        ("primary", Mode::Car) => &[Primary],
         ("primary", _) => &[Primary, Trunk],
         ("secondary", _) => &[Secondary],
         ("tertiary", _) => &[Tertiary],
         ("residential", _) => &[Residential, Unclassified, LivingStreet, Road],
         ("service", _) => &[Service],
-        ("cycleways", false) => &[Cycleway],
-        ("paths", false) => &[Footway, Path, Pedestrian, Track, Bridleway],
+        ("cycleways", Mode::Bike) => &[Cycleway],
+        ("paths", Mode::Bike) => &[Footway, Path, Pedestrian, Track, Bridleway],
         // A cycleway is a path to a walker.
-        ("paths", true) => &[Footway, Path, Pedestrian, Cycleway, Track, Bridleway, Corridor],
-        ("steps", _) => &[Steps],
+        ("paths", Mode::Walk) => &[Footway, Path, Pedestrian, Cycleway, Track, Bridleway, Corridor],
+        ("steps", Mode::Bike | Mode::Walk) => &[Steps],
         _ => &[],
     }
 }
@@ -117,33 +182,37 @@ pub fn step_of(v: f64) -> Option<i32> {
 /// A mode's preferences, each as its step (0 is the start's own).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
-    pub walk: bool,
+    pub mode: Mode,
     steps: Vec<i32>,
 }
 
 impl Preferences {
     /// None set: the start exactly.
-    pub fn none(walk: bool) -> Preferences {
+    pub fn none(mode: Mode) -> Preferences {
         Preferences {
-            walk,
-            steps: vec![0; Self::names_of(walk).len()],
+            mode,
+            steps: vec![0; Self::names_of(mode).len()],
         }
     }
 
-    fn names_of(walk: bool) -> &'static [&'static str] {
-        if walk { &WALK } else { &BIKE }
+    fn names_of(mode: Mode) -> &'static [&'static str] {
+        match mode {
+            Mode::Bike => &BIKE,
+            Mode::Walk => &WALK,
+            Mode::Car => &CAR,
+        }
     }
 
     /// This mode's preference names, in order.
     pub fn names(&self) -> &'static [&'static str] {
-        Self::names_of(self.walk)
+        Self::names_of(self.mode)
     }
 
     /// Preferences as a request sends them: an object of numbers. Refused in
     /// a rider's words: an unknown name, another mode's, or a value that
     /// isn't a number from 0.2 to 5. Rounding to a step isn't an error.
-    pub fn from_value(walk: bool, v: &Value) -> Result<Preferences, String> {
-        let mut out = Preferences::none(walk);
+    pub fn from_value(mode: Mode, v: &Value) -> Result<Preferences, String> {
+        let mut out = Preferences::none(mode);
         let object = match v {
             Value::Null => return Ok(out),
             Value::Object(o) => o,
@@ -160,10 +229,15 @@ impl Preferences {
                 ));
             }
             let Some(i) = out.names().iter().position(|n| *n == name) else {
-                return Err(if Self::names_of(!walk).contains(&name) {
-                    format!("{sent} is a {} preference.", if walk { "bike" } else { "walking" })
-                } else {
-                    format!("There's no preference called {sent}.")
+                let owner: Vec<&str> = [(Mode::Bike, "bike"), (Mode::Walk, "walking"), (Mode::Car, "driving")]
+                    .into_iter()
+                    .filter(|(m, _)| *m != mode && Self::names_of(*m).contains(&name))
+                    .map(|(_, label)| label)
+                    .collect();
+                return Err(match owner.as_slice() {
+                    [only] => format!("{sent} is a {only} preference."),
+                    [a, b] => format!("{sent} is a {a} and {b} preference."),
+                    _ => format!("There's no preference called {sent}."),
                 });
             };
             let k = value.as_f64().and_then(step_of).ok_or_else(|| format!("{sent} is a number from 0.2 to 5."))?;
@@ -173,9 +247,9 @@ impl Preferences {
     }
 
     /// The same from JSON text (the CLI's and bench's `--preferences`).
-    pub fn parse(walk: bool, json: &str) -> anyhow::Result<Preferences> {
+    pub fn parse(mode: Mode, json: &str) -> anyhow::Result<Preferences> {
         let v: Value = serde_json::from_str(json).map_err(|e| anyhow::anyhow!("Couldn't read those preferences: {e}"))?;
-        Preferences::from_value(walk, &v).map_err(|e| anyhow::anyhow!(e))
+        Preferences::from_value(mode, &v).map_err(|e| anyhow::anyhow!(e))
     }
 
     /// Whether every preference is the start's.
@@ -221,7 +295,7 @@ impl Preferences {
     /// map's builtAt: `p2-` and FNV-1a over the mode, the start and every
     /// preference's step. A built-in with none has one too.
     pub fn id(&self, start: &str) -> String {
-        let mut text = format!("p2|{}|{start}", if self.walk { "walk" } else { "bike" });
+        let mut text = format!("p2|{}|{start}", self.mode.as_str());
         for (name, k) in self.names().iter().zip(&self.steps) {
             // Hashed under its name before #150, so a profile keeps its id.
             let name = if *name == "vibrant" { "lively" } else { name };
@@ -238,15 +312,47 @@ impl Preferences {
     /// The preferences on a start's model (a built-in, or a blank; no
     /// modifiers yet). `label` names the start for a rider ("Direct").
     /// Refused: a preference the start doesn't price (Direct's crossings,
-    /// Explore's turns), or any on Scofflaw.
+    /// Fastest's turns/detour), or any on Scofflaw besides hills and alleys.
     pub fn apply(&self, start: &Params, label: &str) -> Result<Params, String> {
-        if start.foot != self.walk {
+        if Mode::of(start) != self.mode {
             return Err("Those preferences are for another mode.".into());
         }
         if self.is_empty() {
             return Ok(start.clone());
         }
         let f = |name: &str| self.get(name) as f32;
+        let unpriced = |name: &str| format!("{label} doesn't price {name}, so there's nothing to turn up or down. Start from blank to set {name}.");
+        if self.mode == Mode::Car {
+            let mut p = start.clone();
+            for name in ["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service"] {
+                for &c in classes(name, Mode::Car) {
+                    p.class_dials[c as usize] *= f(name);
+                }
+            }
+            p.car_toll_priority *= f("tolls");
+            p.car_ferry_priority *= f("ferries");
+            // More turns: turn prices down.
+            let turns = f("turns");
+            if turns != 1.0 {
+                if [p.car_turn_extra, p.car_turn_per_km, p.car_bend_extra].iter().all(|&c| c == 0.0) {
+                    return Err(unpriced("turns"));
+                }
+                p.car_turn_extra /= turns;
+                p.car_turn_per_km /= turns;
+                p.car_turn_max /= turns;
+                p.car_bend_extra /= turns;
+            }
+            // More detour: distance influence down.
+            let detour = f("detour");
+            if detour != 1.0 {
+                if p.distance_influence == 0.0 {
+                    return Err(unpriced("detour"));
+                }
+                p.distance_influence /= detour;
+            }
+            p.custom = true;
+            return Ok(p);
+        }
         // Scofflaw takes hills and alleys (its alley price), as v1 let
         // Alleycat's riders set them; nothing else yet.
         if start.alleycat {
@@ -263,11 +369,10 @@ impl Preferences {
             p.custom = true;
             return Ok(p);
         }
-        let walk = self.walk;
+        let walk = self.mode == Mode::Walk;
         let mut p = start.clone();
-        let unpriced = |name: &str| format!("{label} doesn't price {name}, so there's nothing to turn up or down. Start from blank to set {name}.");
         for name in ["primary", "secondary", "tertiary", "residential", "service", "cycleways", "paths", "steps"] {
-            for &c in classes(name, walk) {
+            for &c in classes(name, self.mode) {
                 p.class_dials[c as usize] *= f(name);
             }
         }
@@ -355,7 +460,7 @@ impl Preferences {
 /// `--preferences`): parsed for the model's mode and applied, `label`
 /// naming it.
 pub fn on(base: &Params, label: &str, json: &str) -> anyhow::Result<Params> {
-    Preferences::parse(base.foot, json)?.apply(base, label).map_err(|e| anyhow::anyhow!(e))
+    Preferences::parse(Mode::of(base), json)?.apply(base, label).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Safer's detour cap, for a bike profile without one that's tightened.
@@ -397,18 +502,21 @@ pub fn builtin_ids(mode: &str) -> &'static [(&'static str, &'static str, &'stati
             ("fastest", "car", "Fastest"),
             ("no-highways", "car-no-highways", "Avoid highways"),
             ("fewer-turns", "car-fewer-turns", "Fewer turns"),
+            ("blank", "car-blank", "Blank"),
         ],
         _ => &[],
     }
 }
 
-/// The facts about this rider on v2 (profiles.md section 5): sent with every
-/// request, never saved in a profile.
+/// The facts about this rider or drive on v2 (profiles.md section 5): sent
+/// with every request, never saved in a profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Modifiers {
     pub new_rider: bool,
     pub cargo: bool,
     pub step_free: bool,
+    pub avoid_tolls: bool,
+    pub avoid_ferries: bool,
 }
 
 /// A request's mode, profile, preferences and modifiers, resolved.
@@ -425,13 +533,11 @@ pub struct Resolved {
 impl Resolved {
     /// What the answer echoes, without its estimate.
     pub fn echo(&self) -> Value {
-        let mut out = json!({"start": self.start, "id": self.preferences.id(self.start)});
-        if self.mode != "car" {
-            out["preferences"] = self.preferences.echo();
-        } else {
-            out["preferences"] = json!({});
-        }
-        out
+        json!({
+            "start": self.start,
+            "id": self.preferences.id(self.start),
+            "preferences": self.preferences.echo(),
+        })
     }
 }
 
@@ -462,21 +568,27 @@ pub fn start(mode: &str, profile: Option<&str>) -> Result<(&'static str, &'stati
 /// The rest of a request's model from its start's: the preferences, then
 /// the modifiers. A new rider's rule shapes Safer and every custom profile
 /// (built-in Direct and Explore keep their own secondary roads, as on v1);
-/// cargo is a bike's, Scofflaw aside; step-free a walker's. Drives take
-/// neither preferences nor modifiers yet.
+/// cargo is a bike's, Scofflaw aside; step-free a walker's; avoidTolls and
+/// avoidFerries a drive's.
 pub fn finish(mode: &'static str, start: &'static str, base: &Params, preferences: Preferences, modifiers: Modifiers) -> Result<Resolved, String> {
+    let label = builtin_ids(mode).iter().find(|(id, _, _)| *id == start).map_or(start, |(_, _, label)| label);
     if mode == "car" {
-        if !preferences.is_empty() {
-            return Err("Drives take no preferences yet.".into());
+        let custom = start == "blank" || !preferences.is_empty();
+        let mut p = if custom { preferences.apply(base, label)? } else { base.clone() };
+        if modifiers.avoid_tolls {
+            p.car_toll_priority *= AVOID_TOLLS_FACTOR;
         }
+        if modifiers.avoid_ferries {
+            p.car_ferry_priority *= AVOID_FERRIES_FACTOR;
+        }
+        p.custom = custom;
         return Ok(Resolved {
             mode,
             start,
             preferences,
-            params: base.clone(),
+            params: p,
         });
     }
-    let label = builtin_ids(mode).iter().find(|(id, _, _)| *id == start).map_or(start, |(_, _, label)| label);
     // A built-in with only `hills` set is the built-in with a hill setting,
     // resolved and searched exactly as before custom profiles: the same
     // estimates and the same work limits (one-api.md 2.4).
@@ -508,9 +620,10 @@ pub fn finish(mode: &'static str, start: &'static str, base: &Params, preference
 /// `start` and `finish` together, for the CLI and tests.
 pub fn resolve(mode: &str, profile: Option<&str>, preferences: Option<&Value>, modifiers: Modifiers) -> Result<Resolved, String> {
     let (mode, start, base) = self::start(mode, profile)?;
+    let m = Mode::from_name(mode).expect("start returns a known mode");
     let prefs = match preferences {
-        Some(v) => Preferences::from_value(mode == "walk", v)?,
-        None => Preferences::none(mode == "walk"),
+        Some(v) => Preferences::from_value(m, v)?,
+        None => Preferences::none(m),
     };
     finish(mode, start, &base, prefs, modifiers)
 }

@@ -90,6 +90,16 @@ pub struct Params {
     pub car_turn_max: f32,
     /// Preference seconds for a slight bend (0.2 to 0.8 radians) at a junction.
     pub car_bend_extra: f32,
+    /// Car priority multiplier on toll roads (`CAR_TOLL`). 1 is neutral; below
+    /// 1 avoids tolls. Omitted from serialized JSON at 1.0 so existing profile
+    /// hashes stay unchanged.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub car_toll_priority: f32,
+    /// Car priority multiplier on car ferries (`CAR_FERRY`). 1 is neutral; below
+    /// 1 avoids ferries. Omitted from serialized JSON at 1.0 so existing profile
+    /// hashes stay unchanged.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub car_ferry_priority: f32,
     /// The rider's settings, stacked on the profile's rules: a new rider
     /// (Safer only), a cargo bike, and hills avoided ("avoid"), sought ("seek")
     /// or neither ("any").
@@ -495,6 +505,14 @@ fn fast_road<W: WayView>(wi: W, de: u32) -> bool {
     wi.maxspeed(de & 1 == 1).is_some_and(|s| s >= 64.0) || wi.lanes() >= 4
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
 /// An f32, or `null` for infinity: JSON has no infinity, and serde_json
 /// writes it as null.
 fn f32_or_never<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
@@ -512,6 +530,8 @@ impl Default for Params {
             car_turn_per_km: 0.0,
             car_turn_max: 0.0,
             car_bend_extra: 0.0,
+            car_toll_priority: 1.0,
+            car_ferry_priority: 1.0,
             new_rider: false,
             alleycat: false,
             alleycat_wrong_way: 0.5,
@@ -884,8 +904,16 @@ impl Params {
                 car_turn_max: 300.0,
                 ..Params::builtin("car", None)?
             },
+            // Blank by car: neutral road classes, tolls and ferries, with
+            // modest baseline turn and distance prices so every car preference
+            // turns cleanly up and down.
+            "car-blank" => Params {
+                car_turn_extra: 10.0,
+                distance_influence: 20.0,
+                ..Params::builtin("car", None)?
+            },
             other => anyhow::bail!(
-                "no model called {other}: safer, direct, scofflaw, explore, bike-blank, walk-chill, walk-direct, walk-explore, walk-blank, car, car-no-highways, car-fewer-turns (calm, alleycat, walk-local and car-no-motorways are the old names of four of them)"
+                "no model called {other}: safer, direct, scofflaw, explore, bike-blank, walk-chill, walk-direct, walk-explore, walk-blank, car, car-no-highways, car-fewer-turns, car-blank (calm, alleycat, walk-local and car-no-motorways are the old names of four of them)"
             ),
         };
         let Some(o) = overrides else {
@@ -897,7 +925,7 @@ impl Params {
         let o: serde_json::Value = serde_json::from_str(o)?;
         for (k, x) in o.as_object().ok_or_else(|| anyhow::anyhow!("--params must be a JSON object"))? {
             let k = PARAM_ALIASES.iter().find(|(old, _)| old == k).map_or(k.as_str(), |(_, canon)| canon);
-            if v.get(k).is_none() {
+            if v.get(k).is_none() && !matches!(k, "car_toll_priority" | "car_ferry_priority") {
                 anyhow::bail!("no parameter called {k}");
             }
             v[k] = x.clone();
@@ -910,13 +938,15 @@ impl Params {
     /// Normalizes `-0.0` to `0.0` across all float parameters and verifies that
     /// every parameter satisfies finiteness and domain bounds.
     fn normalize_and_validate(&mut self) -> anyhow::Result<()> {
-        let mut scalars: [(&str, &mut f32); 46] = [
+        let mut scalars: [(&str, &mut f32); 48] = [
             ("car_motorway_extra", &mut self.car_motorway_extra),
             ("car_trunk_extra", &mut self.car_trunk_extra),
             ("car_turn_extra", &mut self.car_turn_extra),
             ("car_turn_per_km", &mut self.car_turn_per_km),
             ("car_turn_max", &mut self.car_turn_max),
             ("car_bend_extra", &mut self.car_bend_extra),
+            ("car_toll_priority", &mut self.car_toll_priority),
+            ("car_ferry_priority", &mut self.car_ferry_priority),
             ("alleycat_wrong_way", &mut self.alleycat_wrong_way),
             ("alleycat_footway", &mut self.alleycat_footway),
             ("alleycat_alley", &mut self.alleycat_alley),
@@ -987,6 +1017,8 @@ impl Params {
             .all(|v| v >= 0.0),
             "Car preference costs must be finite and nonnegative"
         );
+        anyhow::ensure!(self.car_toll_priority > 0.0, "car_toll_priority must be finite and more than 0");
+        anyhow::ensure!(self.car_ferry_priority > 0.0, "car_ferry_priority must be finite and more than 0");
         for factor in [
             self.alleycat_wrong_way,
             self.alleycat_footway,
@@ -2921,47 +2953,71 @@ impl<'g> Metric<'g> {
     }
 
     /// (weight, seconds) for a direction by car: its length at the way's
-    /// stored speed (a ferry's comes from its duration). Ends-only
-    /// directions keep their weight: the search admits them only in a
-    /// drive's own areas (`car::Ends`), never in the shared weights.
+    /// stored speed (a ferry's comes from its duration), scaled by road extras,
+    /// road-class dials, and toll/ferry priorities. Ends-only directions keep
+    /// their weight: the search admits them only in a drive's own areas
+    /// (`car::Ends`), never in the shared weights.
     fn compute_car(&self, de: u32) -> (f32, f32) {
         let e = (de >> 1) as usize;
         let has_extra = self.p.car_motorway_extra != 0.0 || self.p.car_trunk_extra != 0.0;
-        let (v, len, rc) = match self.g.layout {
+        let has_priority = self.decided.class_dials || self.p.car_toll_priority != 1.0 || self.p.car_ferry_priority != 1.0;
+        let need_rc = has_extra || self.decided.class_dials;
+        let (v, flags, len, rc) = match self.g.layout {
             graph::GraphLayout::V5 { edges_hot, ways_hot, .. } => {
                 let he = edges_hot[e];
-                let v = match self.g.car_ways.get(he.way as usize) {
-                    Some(c) if de & 1 == 0 => c.fwd,
-                    Some(c) => c.bwd,
-                    None => 0,
+                let Some(c) = self.g.car_ways.get(he.way as usize) else {
+                    return (INF, INF);
                 };
+                let v = if de & 1 == 0 { c.fwd } else { c.bwd };
                 if v == 0 {
                     return (INF, INF);
                 }
-                let rc = if has_extra { ways_hot[he.way as usize].rc() } else { RoadClass::Other };
-                (v, he.len, rc)
+                let rc = if need_rc { ways_hot[he.way as usize].rc() } else { RoadClass::Other };
+                (v, c.flags, he.len, rc)
             }
             graph::GraphLayout::V4 { edge_way, edge_len, ways, .. } => {
                 let way = edge_way[e];
-                let v = match self.g.car_ways.get(way as usize) {
-                    Some(c) if de & 1 == 0 => c.fwd,
-                    Some(c) => c.bwd,
-                    None => 0,
+                let Some(c) = self.g.car_ways.get(way as usize) else {
+                    return (INF, INF);
                 };
+                let v = if de & 1 == 0 { c.fwd } else { c.bwd };
                 if v == 0 {
                     return (INF, INF);
                 }
-                let rc = if has_extra { ways[way as usize].rc() } else { RoadClass::Other };
-                (v, edge_len[e], rc)
+                let rc = if need_rc { ways[way as usize].rc() } else { RoadClass::Other };
+                (v, c.flags, edge_len[e], rc)
             }
         };
         let secs = len / (f32::from(v) / 3.6);
-        let extra = match rc {
-            RoadClass::Motorway => self.p.car_motorway_extra,
-            RoadClass::Trunk => self.p.car_trunk_extra,
-            _ => 0.0,
+        let extra = if has_extra {
+            match rc {
+                RoadClass::Motorway => self.p.car_motorway_extra,
+                RoadClass::Trunk => self.p.car_trunk_extra,
+                _ => 0.0,
+            }
+        } else {
+            0.0
         };
-        (secs + secs * extra + len * self.p.distance_influence / 1000.0, secs)
+        if !has_priority {
+            return (secs + secs * extra + len * self.p.distance_influence / 1000.0, secs);
+        }
+        let mut pr = if self.decided.class_dials { self.p.class_dials[rc as usize] } else { 1.0 };
+        if flags & crate::car::CAR_TOLL != 0 {
+            pr *= self.p.car_toll_priority;
+        }
+        if flags & crate::car::CAR_FERRY != 0 {
+            pr *= self.p.car_ferry_priority;
+        }
+        if pr <= 0.0 {
+            return (INF, INF);
+        }
+        let base = if extra != 0.0 { secs + secs * extra } else { secs };
+        let w = base / pr + len * self.p.distance_influence / 1000.0;
+        if w.is_finite() && w >= 0.0 && secs.is_finite() && secs >= 0.0 {
+            (w, secs)
+        } else {
+            (INF, INF)
+        }
     }
 
     /// A turn by car, seconds (docs/DRIVING.md section 2). Closed at a car
@@ -4031,6 +4087,8 @@ impl Params {
             car_turn_per_km,
             car_turn_max,
             car_bend_extra,
+            car_toll_priority,
+            car_ferry_priority,
             new_rider,
             alleycat,
             alleycat_wrong_way,
@@ -4097,6 +4155,8 @@ impl Params {
             car_turn_per_km: o_car_turn_per_km,
             car_turn_max: o_car_turn_max,
             car_bend_extra: o_car_bend_extra,
+            car_toll_priority: o_car_toll_priority,
+            car_ferry_priority: o_car_ferry_priority,
             new_rider: o_new_rider,
             alleycat: o_alleycat,
             alleycat_wrong_way: o_alleycat_wrong_way,
@@ -4163,6 +4223,8 @@ impl Params {
             && finite_f32_eq(*car_turn_per_km, *o_car_turn_per_km)
             && finite_f32_eq(*car_turn_max, *o_car_turn_max)
             && finite_f32_eq(*car_bend_extra, *o_car_bend_extra)
+            && finite_f32_eq(*car_toll_priority, *o_car_toll_priority)
+            && finite_f32_eq(*car_ferry_priority, *o_car_ferry_priority)
             && new_rider == o_new_rider
             && alleycat == o_alleycat
             && finite_f32_eq(*alleycat_wrong_way, *o_alleycat_wrong_way)
@@ -4223,6 +4285,19 @@ impl Params {
 }
 
 fn lowering_parts(s: &Params, t: &Params, turns: bool) -> Option<Lowering> {
+    if s.is_car() || t.is_car() {
+        if !s.is_car() || !t.is_car() {
+            return None;
+        }
+        let (rise, stretch, turn) = car_lowering_parts(s, t, turns, true, !turns)?;
+        let lambda = stretch.max(turn);
+        let priority = rise.max(turn);
+        return (lambda.is_finite() && lambda >= 1.0 && priority.is_finite() && priority >= 1.0).then_some(Lowering {
+            lambda,
+            priority,
+            per_m: (s.distance_influence / 1000.0, t.distance_influence / 1000.0),
+        });
+    }
     if !s.car_motorway_extra.is_finite()
         || !t.car_motorway_extra.is_finite()
         || !s.car_trunk_extra.is_finite()
@@ -4299,6 +4374,8 @@ fn same_comparable(
         car_turn_per_km,
         car_turn_max,
         car_bend_extra,
+        car_toll_priority,
+        car_ferry_priority,
         new_rider: _,
         alleycat,
         alleycat_wrong_way,
@@ -4365,6 +4442,8 @@ fn same_comparable(
         car_turn_per_km: t_car_turn_per_km,
         car_turn_max: t_car_turn_max,
         car_bend_extra: t_car_bend_extra,
+        car_toll_priority: t_car_toll_priority,
+        car_ferry_priority: t_car_ferry_priority,
         new_rider: _,
         alleycat: t_alleycat,
         alleycat_wrong_way: t_alleycat_wrong_way,
@@ -4425,6 +4504,8 @@ fn same_comparable(
     } = t;
 
     (ignore_car_road_extras || (finite_f32_eq(*car_motorway_extra, *t_car_motorway_extra) && finite_f32_eq(*car_trunk_extra, *t_car_trunk_extra)))
+        && finite_f32_eq(*car_toll_priority, *t_car_toll_priority)
+        && finite_f32_eq(*car_ferry_priority, *t_car_ferry_priority)
         && (ignore_car_turns
             || (finite_f32_eq(*car_turn_extra, *t_car_turn_extra)
                 && finite_f32_eq(*car_turn_per_km, *t_car_turn_per_km)
@@ -4487,6 +4568,133 @@ fn profile_lowering_parts(s: &Params, t: &Params, with_turns: bool) -> Option<(f
     profile_lowering_parts_with(s, t, with_turns, false, false, false)
 }
 
+#[inline]
+fn car_road_extra(p: &Params, rc: usize) -> f32 {
+    if rc == RoadClass::Motorway as usize {
+        p.car_motorway_extra
+    } else if rc == RoadClass::Trunk as usize {
+        p.car_trunk_extra
+    } else {
+        0.0
+    }
+}
+
+/// The highest effective priority multiplier any car stretch can reach under `p`.
+fn car_priority_max(p: &Params) -> f32 {
+    let mut best_class = 1.0f32;
+    for rc in 0..20usize {
+        let extra = car_road_extra(p, rc).max(0.0);
+        best_class = best_class.max(p.class_dials[rc] / (1.0 + extra));
+    }
+    best_class * p.car_toll_priority.max(1.0) * p.car_ferry_priority.max(1.0)
+}
+
+/// Car half of `lowering_parts` / `profile_lowering_parts_with`: exact
+/// certified `(lp, stretch, turn)` between two car models.
+fn car_lowering_parts(s: &Params, t: &Params, with_turns: bool, allow_extra_change: bool, ignore_car_turns: bool) -> Option<(f32, f32, f32)> {
+    if !s.is_car() || !t.is_car() || s.foot || t.foot {
+        return None;
+    }
+    for v in [
+        s.car_motorway_extra,
+        t.car_motorway_extra,
+        s.car_trunk_extra,
+        t.car_trunk_extra,
+        s.car_turn_extra,
+        t.car_turn_extra,
+        s.car_bend_extra,
+        t.car_bend_extra,
+        s.car_turn_per_km,
+        t.car_turn_per_km,
+        s.car_turn_max,
+        t.car_turn_max,
+    ] {
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+    }
+    if !allow_extra_change {
+        if !finite_f32_eq(s.car_motorway_extra, t.car_motorway_extra) || !finite_f32_eq(s.car_trunk_extra, t.car_trunk_extra) {
+            return None;
+        }
+    } else if !t.custom && (t.car_motorway_extra < s.car_motorway_extra || t.car_trunk_extra < s.car_trunk_extra) {
+        return None;
+    }
+    if !s.class_dials[ALLEY].is_finite() || !t.class_dials[ALLEY].is_finite() {
+        return None;
+    }
+    let mut class_rise = 1.0f32;
+    for rc in 0..20usize {
+        let (ds, dt) = (s.class_dials[rc], t.class_dials[rc]);
+        if !(ds.is_finite() && dt.is_finite() && ds > 0.0 && dt >= 0.0) {
+            return None;
+        }
+        let (es, et) = (car_road_extra(s, rc), car_road_extra(t, rc));
+        if es == et {
+            if dt > ds {
+                class_rise = class_rise.max(dt / ds);
+            }
+        } else if dt > ds || et < es {
+            // Effective priority on `rc` is `d / (1 + extra)`. When `dt > ds`
+            // partially cancels `et > es`, guard against 1-ULP f32 rounding.
+            let r = (f64::from(dt) / f64::from(ds)) * ((1.0 + f64::from(es)) / (1.0 + f64::from(et)));
+            if r > 0.99999 {
+                class_rise = class_rise.max((r.max(1.0) * (1.0 + 1e-6)) as f32);
+            }
+        }
+    }
+    let rise = |a: f32, b: f32| (a.is_finite() && b.is_finite() && a > 0.0 && b >= 0.0).then(|| (b / a).max(1.0));
+    let lp = class_rise * rise(s.car_toll_priority, t.car_toll_priority)? * rise(s.car_ferry_priority, t.car_ferry_priority)?;
+    let (bs, bt) = (s.distance_influence / 1000.0, t.distance_influence / 1000.0);
+    if !(bs.is_finite() && bt.is_finite() && bs >= 0.0 && bt >= 0.0) {
+        return None;
+    }
+    let stretch = if bt * lp >= bs {
+        lp
+    } else {
+        let a = min_secs_per_m(s) * (1.0 - 1e-4);
+        if a <= 0.0 && bt <= 0.0 {
+            return None;
+        }
+        lp.max((a + bs) / (a / lp + bt))
+    };
+    let mut turn = 1.0f32;
+    if with_turns {
+        if s.u_turn.is_nan() || t.u_turn.is_nan() || s.u_turn < 0.0 || t.u_turn < 0.0 {
+            return None;
+        }
+        if t.u_turn < s.u_turn {
+            if t.u_turn <= 0.0 || !s.u_turn.is_finite() {
+                return None;
+            }
+            turn = turn.max(s.u_turn / t.u_turn);
+        }
+        if !ignore_car_turns {
+            for (a, b) in [
+                (s.car_turn_extra, t.car_turn_extra),
+                (s.car_bend_extra, t.car_bend_extra),
+                (s.car_turn_per_km, t.car_turn_per_km),
+            ] {
+                if b < a {
+                    if b <= 0.0 {
+                        return None;
+                    }
+                    turn = turn.max(a / b);
+                }
+            }
+            if s.car_turn_per_km > 0.0 && t.car_turn_max > 0.0 {
+                if s.car_turn_max == 0.0 {
+                    return None;
+                }
+                if t.car_turn_max < s.car_turn_max {
+                    turn = turn.max(s.car_turn_max / t.car_turn_max);
+                }
+            }
+        }
+    }
+    Some((lp, stretch, turn))
+}
+
 fn profile_lowering_parts_with(
     s: &Params,
     t: &Params,
@@ -4495,6 +4703,9 @@ fn profile_lowering_parts_with(
     ignore_car_road_extras: bool,
     ignore_car_turns: bool,
 ) -> Option<(f32, f32, f32)> {
+    if s.is_car() || t.is_car() {
+        return car_lowering_parts(s, t, with_turns, ignore_car_road_extras, ignore_car_turns);
+    }
     // Any pair (#84) for a custom profile; a built-in's model is bounded only
     // by its own table and vibrant count, as before v2, so v1's estimates,
     // and its answers' work, stay exactly as they were.
@@ -4773,8 +4984,9 @@ pub fn min_secs_per_m(p: &Params) -> f32 {
 /// highest priority any stretch can reach, at its highest travel speed.
 fn min_weight_per_m(p: &Params) -> f32 {
     if p.is_car() {
-        // The fastest a car's stored speed can be.
-        return 1.0 / (crate::car::MAX_KMH / 3.6) + p.distance_influence / 1000.0;
+        // The fastest a car's stored speed can be, divided by the highest
+        // effective priority any stretch can reach.
+        return 1.0 / (crate::car::MAX_KMH / 3.6 * car_priority_max(p)) + p.distance_influence / 1000.0;
     }
     if p.foot {
         // PREFER at most, 5 km/h and 5% faster downhill, and the walking model's best.
@@ -5531,6 +5743,7 @@ mod tests {
             "car",
             "car-no-highways",
             "car-fewer-turns",
+            "car-blank",
         ];
         let models: Vec<Params> = names.iter().map(|n| Params::builtin(n, None).unwrap()).collect();
         for a in &models {

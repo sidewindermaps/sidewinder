@@ -345,7 +345,19 @@ impl Pool {
             if p.custom {
                 candidates.push((x, divide, per_m));
             }
-            if best.is_none_or(|(_, bd, bp)| divide.total_cmp(&bd).then(per_m.total_cmp(&bp)).is_lt()) {
+            if best.is_none_or(|(bx, bd, bp)| {
+                divide
+                    .total_cmp(&bd)
+                    .then(per_m.total_cmp(&bp))
+                    .then_with(|| {
+                        if p.is_car() {
+                            (bx.params.car_motorway_extra + bx.params.car_trunk_extra).total_cmp(&(x.params.car_motorway_extra + x.params.car_trunk_extra))
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .is_lt()
+            }) {
                 best = Some((x, divide, per_m));
             }
         }

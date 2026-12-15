@@ -302,7 +302,7 @@ impl Map {
     /// here now: whether they're cached, queued or being made now.
     pub fn prepare(&self, p: &Params) -> bool {
         let Some(cache) = &self.cache else { return false };
-        if !p.custom {
+        if !p.custom || (p.is_car() && self.g.car_ways.is_empty()) {
             return false;
         }
         match self.bound_of(p) {
@@ -320,7 +320,7 @@ impl Map {
     /// `public_hits`, enqueues a public customization job.
     pub fn record_public_hit(&self, p: &Params) -> bool {
         let Some(cache) = &self.cache else { return false };
-        if !p.custom || !cache.public_enabled() {
+        if !p.custom || !cache.public_enabled() || (p.is_car() && self.g.car_ways.is_empty()) {
             return false;
         }
         match self.bound_of(p) {
@@ -366,18 +366,31 @@ pub(super) async fn prepare_handler(
     Extension(grant): Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let body: Prepare = match read_gated(&app, &grant, body) {
+    let (body, mut uses): (Prepare, Vec<crate::gates::Capability>) = match read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
     let resolved = street::of(&body.street).clone();
+    if resolved.mode == "car" {
+        match crate::gates::driving(&app, &grant) {
+            Ok(driving) => uses.extend(driving),
+            Err(r) => return *r,
+        }
+    }
+    if let Err(r) = crate::gates::check(&app, &grant, &uses) {
+        return *r;
+    }
     let may = grant.access == crate::clients::Access::Internal;
     let what = street::log_line("prepare", &resolved, 1);
     let started = Instant::now();
     let worker = app.clone();
     let out = before_search(move || {
         let p = &resolved.params;
-        let on: Vec<&Map> = worker.maps.iter().filter(|m| m.cache.is_some()).collect();
+        let on: Vec<&Map> = worker
+            .maps
+            .iter()
+            .filter(|m| m.cache.is_some() && (!p.is_car() || !m.g.car_ways.is_empty()))
+            .collect();
         let estimate = on
             .iter()
             .map(|m| {
@@ -444,23 +457,23 @@ pub fn modes(car: bool) -> Value {
         }
         let ids = preferences::builtin_ids(mode);
         let profiles: Vec<&str> = ids.iter().map(|(id, _, _)| *id).collect();
-        if mode == "car" {
-            out[mode] = json!({"profiles": profiles, "preferences": []});
-            continue;
-        }
-        let walk = mode == "walk";
-        let names = Preferences::none(walk).names();
+        let m = preferences::Mode::from_name(mode).expect("known mode");
+        let names = Preferences::none(m).names();
         let mut takes = json!({});
         for &(id, model, label) in ids {
             let Ok(base) = Params::builtin(model, None) else { continue };
             let took: Vec<&str> = names
                 .iter()
                 .copied()
-                .filter(|n| Preferences::none(walk).with_step(n, preferences::STEPS).apply(&base, label).is_ok())
+                .filter(|n| Preferences::none(m).with_step(n, preferences::STEPS).apply(&base, label).is_ok())
                 .collect();
             takes[id] = json!(with_old_names(&took));
         }
-        let renamed: serde_json::Map<String, Value> = preferences::OLD_NAMES.iter().map(|(old, now)| (old.to_string(), json!(now))).collect();
+        let renamed: serde_json::Map<String, Value> = preferences::OLD_NAMES
+            .iter()
+            .filter(|(_, now)| names.contains(now))
+            .map(|(old, now)| (old.to_string(), json!(now)))
+            .collect();
         out[mode] = json!({"profiles": profiles, "preferences": with_old_names(names), "takes": takes, "renamed": renamed});
     }
     out
