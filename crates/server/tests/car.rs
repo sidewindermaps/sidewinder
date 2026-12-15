@@ -236,10 +236,7 @@ async fn car_errors_and_unsupported_endpoints() {
     for (endpoint, mut body) in [
         ("loop", json!({"from":A,"distance":2000})),
         ("sketch", json!({"line":[A,B]})),
-        ("detours", json!({"from":A,"to":B,"stops":[B]})),
-        ("matrix", json!({"from":A,"to":[B]})),
         ("annotate", json!({"line":[A,B]})),
-        ("isochrone", json!({"from":A,"bands":[600]})),
     ] {
         body["mode"] = json!("car");
         let (status, answer) = post(&app, endpoint, Some("internal"), body).await;
@@ -254,9 +251,12 @@ async fn car_errors_and_unsupported_endpoints() {
     for (endpoint, body) in [
         ("route", json!({"mode":"car","waypoints":[A,B]})),
         ("snap", json!({"mode":"car","point":A,"maxDistance":50})),
+        ("matrix", json!({"mode":"car","from":A,"to":[B]})),
+        ("isochrone", json!({"mode":"car","from":A,"bands":[600]})),
+        ("detours", json!({"mode":"car","from":A,"to":B,"stops":[B]})),
     ] {
         let (status, answer) = post(&old, endpoint, Some("internal"), body).await;
-        assert_eq!(status, 422, "{answer}");
+        assert_eq!(status, 422, "{endpoint}: {answer}");
         assert_eq!(answer["code"], "off_map");
     }
     // Retain car facts but close every car street: inside coverage, no snap within 500 m.

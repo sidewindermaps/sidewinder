@@ -987,3 +987,64 @@ async fn car_gates_missing_car_graph_exhaustion_and_admission() {
         assert_eq!(adm_app.admission().search.available_permits(), 4);
     }
 }
+
+#[tokio::test]
+async fn car_endpoints_with_avoid_tolls_ferries_preferences_and_blank() {
+    let tg = Arc::new(App::new(tower_grove()));
+    let cases = [
+        ("avoidTolls", json!({"mode": "car", "modifiers": {"avoidTolls": true}})),
+        ("avoidFerries", json!({"mode": "car", "modifiers": {"avoidFerries": true}})),
+        ("bothModifiers", json!({"mode": "car", "modifiers": {"avoidTolls": true, "avoidFerries": true}})),
+        ("lowMotorways", json!({"mode": "car", "preferences": {"motorways": 0.2, "residential": 0.5}})),
+        ("highMotorways", json!({"mode": "car", "preferences": {"motorways": 2.0, "primary": 1.5}})),
+        (
+            "blankWithTurnsDetour",
+            json!({"mode": "car", "profile": "blank", "preferences": {"turns": 0.5, "detour": 0.5, "tolls": 0.2}}),
+        ),
+    ];
+
+    for (label, base) in cases {
+        // Route baseline for parity.
+        let mut r_req = base.clone();
+        r_req["waypoints"] = json!([A, B]);
+        let (st_r, route) = post(&tg, "route", None, r_req).await;
+        assert_eq!(st_r, 200, "{label} route: {route}");
+
+        // Matrix must match /v1/route duration & distance.
+        let mut m_req = base.clone();
+        m_req["from"] = json!(A);
+        m_req["to"] = json!([B]);
+        m_req["maxDuration"] = json!(3600);
+        let (st_m, mat) = post(&tg, "matrix", None, m_req).await;
+        assert_eq!(st_m, 200, "{label} matrix: {mat}");
+        let cell = &mat["results"][0];
+        assert!(cell.is_object(), "{label} matrix cell null: {mat}");
+        assert_eq!(cell["duration"].as_f64(), route["duration"].as_f64(), "{label} matrix duration mismatch");
+        assert_eq!(cell["distance"].as_f64(), route["distance"].as_f64(), "{label} matrix distance mismatch");
+
+        // Isochrone succeeds and completes cleanly.
+        let mut i_req = base.clone();
+        i_req["from"] = json!(A);
+        i_req["bands"] = json!([180]);
+        let (st_i, iso) = post(&tg, "isochrone", None, i_req).await;
+        assert_eq!(st_i, 200, "{label} isochrone: {iso}");
+        assert_eq!(iso["complete"], true, "{label} isochrone incomplete: {iso}");
+        assert!(point_in_multipolygon(A, &iso["bands"][0]["area"]), "{label} origin missing from isochrone");
+
+        // Detours succeeds and matches route base duration/distance, with 0 extra on an on-route stop.
+        let on_route = [
+            route["geometry"]["coordinates"][1][0].as_f64().unwrap(),
+            route["geometry"]["coordinates"][1][1].as_f64().unwrap(),
+        ];
+        let mut d_req = base.clone();
+        d_req["from"] = json!(A);
+        d_req["to"] = json!(B);
+        d_req["stops"] = json!([on_route]);
+        d_req["maxExtraDuration"] = json!(600);
+        let (st_d, det) = post(&tg, "detours", None, d_req).await;
+        assert_eq!(st_d, 200, "{label} detours: {det}");
+        assert_eq!(det["duration"].as_f64(), route["duration"].as_f64(), "{label} detours base duration");
+        assert_eq!(det["distance"].as_f64(), route["distance"].as_f64(), "{label} detours base distance");
+        assert_eq!(det["stops"][0]["extraDuration"], json!(0.0), "{label} on-route stop: {det}");
+    }
+}

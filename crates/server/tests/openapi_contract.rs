@@ -5,7 +5,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use sidewinder_core::graph::Graph;
-use sidewinder_server::{App, router};
+use sidewinder_server::{App, clients, router};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tower::ServiceExt;
@@ -234,4 +234,224 @@ async fn openapi_matches_live_snap_matrix_isochrone_and_health_contracts() {
     let health_path = path_block(&yaml, "/v1/health");
     assert!(health_path.contains("Cache-Control:"), "{health_path}");
     assert!(health_path.contains("Vary:"), "{health_path}");
+}
+
+async fn get_json(app: &Arc<App>, uri: &str, key: Option<&str>) -> (StatusCode, Value) {
+    let mut req = Request::get(uri);
+    if let Some(k) = key {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {k}"));
+    }
+    let res = router(app.clone()).oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = to_bytes(res.into_body(), 16 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn openapi_matches_live_car_endpoints_modifiers_preferences_and_coverage_contracts() {
+    let yaml = openapi();
+    let app = Arc::new(App::new(graph()));
+    let version = env!("CARGO_PKG_VERSION");
+
+    // `info.version` in `docs/openapi.yaml` matches the crate version and live `/v1/health`.
+    assert!(
+        yaml.contains(&format!("  version: {version}\n")),
+        "docs/openapi.yaml info.version must match {version}"
+    );
+
+    // `StreetChoice` schema declares car endpoints, car preferences, and driving modifiers.
+    let street_schema = schema_block(&yaml, "StreetChoice");
+    for needle in [
+        "/v1/route",
+        "/v1/snap",
+        "/v1/matrix",
+        "/v1/isochrone",
+        "/v1/detours",
+        "/v1/profiles/prepare",
+        "avoidTolls:",
+        "avoidFerries:",
+        "motorways",
+        "tolls",
+        "ferries",
+    ] {
+        assert!(street_schema.contains(needle), "StreetChoice missing `{needle}`:\n{street_schema}");
+    }
+    assert!(
+        !street_schema.contains("only accepted on `/v1/route` and `/v1/snap`"),
+        "StreetChoice still restricts car to route and snap:\n{street_schema}"
+    );
+
+    // Live car `/v1/route` with `blank`, car preferences, and `avoidTolls` / `avoidFerries`.
+    let car_prefs = [
+        "motorways",
+        "trunks",
+        "primary",
+        "secondary",
+        "tertiary",
+        "residential",
+        "service",
+        "tolls",
+        "ferries",
+        "turns",
+        "detour",
+    ];
+    let (status, car_route) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, B],
+            "mode": "car",
+            "profile": "blank",
+            "preferences": {"motorways": 0.5, "tolls": 0.5, "ferries": 0.5, "turns": 0.5, "detour": 0.5},
+            "modifiers": {"avoidTolls": true, "avoidFerries": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{car_route}");
+    assert_eq!(car_route["profile"]["start"], "blank");
+    let echoed = car_route["profile"]["preferences"].as_object().expect("car profile preferences");
+    assert_eq!(echoed.len(), car_prefs.len(), "{echoed:?}");
+    for pref in car_prefs {
+        assert!(echoed.get(pref).and_then(Value::as_f64).is_some(), "missing car pref `{pref}`: {echoed:?}");
+    }
+
+    // Live car `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`.
+    let on_street = json!([car_route["geometry"]["coordinates"][0][0], car_route["geometry"]["coordinates"][0][1]]);
+    let (status, car_snap) = post_json(
+        &app,
+        "/v1/snap",
+        json!({"point": on_street, "maxDistance": 50, "mode": "car", "modifiers": {"avoidTolls": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{car_snap}");
+
+    let (status, car_matrix) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({
+            "from": A,
+            "to": [B],
+            "mode": "car",
+            "profile": "fewer-turns",
+            "preferences": {"turns": 0.5},
+            "modifiers": {"avoidTolls": true, "avoidFerries": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{car_matrix}");
+    assert!(car_matrix["results"].is_array(), "{car_matrix}");
+    assert_eq!(car_matrix["profile"]["start"], "fewer-turns");
+
+    let (status, car_iso) = post_json(
+        &app,
+        "/v1/isochrone",
+        json!({
+            "from": A,
+            "bands": [300],
+            "mode": "car",
+            "profile": "no-highways",
+            "modifiers": {"avoidTolls": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{car_iso}");
+    assert!(car_iso["bands"].is_array() && car_iso["complete"].is_boolean(), "{car_iso}");
+
+    let (status, car_detours) = post_json(
+        &app,
+        "/v1/detours",
+        json!({
+            "from": A,
+            "to": B,
+            "stops": [[-90.253, 38.606]],
+            "mode": "car",
+            "modifiers": {"avoidFerries": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{car_detours}");
+    assert!(car_detours["stops"].is_array(), "{car_detours}");
+
+    let (status, car_prepare) = post_json(
+        &app,
+        "/v1/profiles/prepare",
+        json!({
+            "mode": "car",
+            "profile": "blank",
+            "preferences": {"tolls": 0.5, "turns": 0.5},
+            "modifiers": {"avoidTolls": true}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{car_prepare}");
+    assert!(car_prepare["id"].is_string() && car_prepare["estimate"].is_string(), "{car_prepare}");
+
+    // Refused car endpoints and cross-mode modifiers / unpriced car preferences.
+    for (path, body) in [
+        ("/v1/loop", json!({"from": A, "distance": 5000, "mode": "car"})),
+        ("/v1/sketch", json!({"line": [A, B], "mode": "car"})),
+        ("/v1/annotate", json!({"line": [A, B], "mode": "car"})),
+        ("/v1/route", json!({"waypoints": [A, B], "mode": "bike", "modifiers": {"avoidTolls": true}})),
+        ("/v1/route", json!({"waypoints": [A, B], "mode": "walk", "modifiers": {"avoidFerries": true}})),
+        ("/v1/route", json!({"waypoints": [A, B], "mode": "car", "modifiers": {"newRider": true}})),
+        (
+            "/v1/route",
+            json!({"waypoints": [A, B], "mode": "car", "profile": "fastest", "preferences": {"turns": 0.5}}),
+        ),
+    ] {
+        let (status, err) = post_json(&app, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {err}");
+        assert_eq!(err["code"], "bad_request", "{path}: {err}");
+    }
+
+    // Live `/v1/health` advertises `version` and `modes.car` (`profiles`, `preferences`, `takes`, `renamed`).
+    let (status, health) = get_json(&app, "/v1/health", None).await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["version"], version);
+    let car_mode = &health["modes"]["car"];
+    assert_eq!(car_mode["profiles"], json!(["fastest", "no-highways", "fewer-turns", "blank"]));
+    assert_eq!(car_mode["preferences"], json!(car_prefs));
+    assert_eq!(car_mode["takes"]["fastest"], json!(&car_prefs[..9]));
+    assert_eq!(car_mode["takes"]["no-highways"], json!(&car_prefs[..9]));
+    assert_eq!(car_mode["takes"]["fewer-turns"], json!(&car_prefs[..10]));
+    assert_eq!(car_mode["takes"]["blank"], json!(car_prefs));
+    assert_eq!(car_mode["renamed"], json!({}));
+
+    // `/v1/coverage` schemas advertise `enum: [bike, foot, car]` and match live point/world views.
+    for schema in ["CoverageRoutingPoint", "CoverageRoutingRegion"] {
+        let block = schema_block(&yaml, schema);
+        assert!(block.contains("enum: [bike, foot, car]"), "{schema} missing car enum:\n{block}");
+    }
+
+    let (status, cov_pt) = get_json(&app, &format!("/v1/coverage?at={},{}", A[0], A[1]), None).await;
+    assert_eq!(status, StatusCode::OK, "{cov_pt}");
+    assert_eq!(cov_pt["routing"]["profiles"], json!(["bike", "foot", "car"]));
+    assert_eq!(cov_pt["engine"]["version"], version);
+
+    let (status, cov_world) = get_json(&app, "/v1/coverage", None).await;
+    assert_eq!(status, StatusCode::OK, "{cov_world}");
+    let regions = cov_world["regions"].as_object().expect("coverage regions");
+    assert!(!regions.is_empty());
+    for entry in regions.values() {
+        assert_eq!(entry["routing"]["profiles"], json!(["bike", "foot", "car"]));
+    }
+
+    // Non-driving key sees `["bike", "foot"]` on `/v1/coverage` while internal key sees `["bike", "foot", "car"]`.
+    let tmp = std::env::temp_dir().join(format!("sidewinder-openapi-contract-{}.json", std::process::id()));
+    let mut store = clients::Store::defaults();
+    store.add("pub".into(), "Public".into(), "standard".into()).unwrap();
+    store.add_hash("pub", clients::hash("pub-key")).unwrap();
+    store.add("int".into(), "Internal".into(), "internal".into()).unwrap();
+    store.add_hash("int", clients::hash("int-key")).unwrap();
+    store.write(&tmp).unwrap();
+    let keyed = Arc::new(App::new(graph()).with_clients(tmp.clone()).unwrap());
+    let _ = std::fs::remove_file(&tmp);
+
+    let (status, pub_pt) = get_json(&keyed, &format!("/v1/coverage?at={},{}", A[0], A[1]), Some("pub-key")).await;
+    assert_eq!(status, StatusCode::OK, "{pub_pt}");
+    assert_eq!(pub_pt["routing"]["profiles"], json!(["bike", "foot"]));
+
+    let (status, int_pt) = get_json(&keyed, &format!("/v1/coverage?at={},{}", A[0], A[1]), Some("int-key")).await;
+    assert_eq!(status, StatusCode::OK, "{int_pt}");
+    assert_eq!(int_pt["routing"]["profiles"], json!(["bike", "foot", "car"]));
 }

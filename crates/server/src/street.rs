@@ -57,12 +57,7 @@ impl Endpoint {
     fn drives(self) -> bool {
         matches!(
             self,
-            Endpoint::Route
-                | Endpoint::Snap
-                | Endpoint::Matrix
-                | Endpoint::Isochrone
-                | Endpoint::Detours
-                | Endpoint::Prepare
+            Endpoint::Route | Endpoint::Snap | Endpoint::Matrix | Endpoint::Isochrone | Endpoint::Detours | Endpoint::Prepare
         )
     }
 }

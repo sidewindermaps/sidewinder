@@ -2,7 +2,7 @@
 
 Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and car routing. Every routing endpoint shares the same street-choice fields (**`mode`**, **`profile`**, **`preferences`**, **`modifiers`**) and response envelope (`meta`, `attribution`, `profile`, and GeoJSON `geometry`). A machine-readable OpenAPI 3.1 schema lives in [openapi.yaml](openapi.yaml), and release history is in [CHANGELOG.md](../CHANGELOG.md).
 
-**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.1.1`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
+**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.2.0`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
 
 ## The basics
 
@@ -26,7 +26,7 @@ Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and c
 | Status | Code | Means |
 |---|---|---|
 | 400 | `bad_request` | The request can't be planned as asked: a field missing, of the wrong type, out of range, or unknown; an unknown mode, profile, preference or modifier |
-| 400 | `too_far` | Longer than the endpoint plans: detours' ends over 90 miles apart, a loop over its cap, a sketch over 150 km, a line to annotate or places along over 300 km, a drive's leg over 100 km where its map can't search it |
+| 400 | `too_far` | Longer than the endpoint plans: detours' ends over 90 miles apart, a loop over its cap, a sketch over 150 km, a line to annotate or places along over 300 km, a drive's leg over 100 km on `/v1/route` or `/v1/detours` where its map can't search it |
 | 401 | `unauthorized` | No key, a wrong one, or two Authorization headers |
 | 403 | `origin_not_allowed` | A browser key was used without a matching `Origin` header (or with multiple or malformed `Origin` headers) |
 | 403 | `not_in_plan` | The key's plan doesn't include a feature the request uses; `feature` is its id (`isochrone`, `pass_by`, ...). Retrying won't help |
@@ -58,10 +58,10 @@ Every endpoint that plans on streets (route, snap, loop, sketch, detours, matrix
 
 | Field | Means |
 |---|---|
-| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on route and snap only. |
+| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on `/v1/route`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`. |
 | `profile` | A built-in's id or `blank`, by mode (below). Absent: `safer` by bike, `chill` on foot, `fastest` by car, `explore` for a loop. |
-| `preferences` | Optional. An object of numbers, each from 0.2 to 5 (below). Absent, `null` or `{}`: the profile exactly. Drives take none. |
-| `modifiers` | Optional. `newRider`, `cargo`, `stepFree`, each `true` or `false` (below). Drives ignore them. |
+| `preferences` | Optional. An object of numbers, each from 0.2 to 5 (below). Absent, `null` or `{}`: the profile exactly. |
+| `modifiers` | Optional. `newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`, each `true` or `false` (below). |
 
 Most also take `sides` (walking sides) and `avoid` (heads-ups), below.
 
@@ -90,11 +90,12 @@ The layers: **mode → profile → modifiers.** A *profile* is a named set of ro
 | walk | `direct` | Direct | The quick walk |
 | walk | `explore` | Explore | Parks, vibrant blocks and sights |
 | walk | `blank` | the client's words | |
-| car | `fastest` | Fastest | |
+| car | `fastest` | Fastest | Fastest drive on empty roads |
 | car | `no-highways` | Avoid highways | Keeps off motorways and their ramps (below) |
-| car | `fewer-turns` | Fewer turns | |
+| car | `fewer-turns` | Fewer turns | Trades a little time for fewer junction turns |
+| car | `blank` | the client's words | Neutral road classes, tolls and ferries, with baseline turn and distance prices |
 
-**Blank** is a reasonable route to build from, and every preference does something on it. By bike: the bike profile's own sense of streets (cycleways and quiet streets a little ahead, main roads behind, steps walked), Direct's detour price and 5 s a turn, crossings at half Safer's prices (an unlit busy crossing 40 s, at a light 6 s), protected lanes ridden as the cycleways they are, and Safer's detour cap (at most twice Direct's distance and 25 km more). It looks like Direct, a block out of its way for a cycleway or a light. On foot: Direct's walk without its street table (60 s for an unlit busy crossing, one side of a busy street at a time, a side without a sidewalk half again).
+**Blank** is a reasonable route to build from, and every preference does something on it. By bike: the bike profile's own sense of streets (cycleways and quiet streets a little ahead, main roads behind, steps walked), Direct's detour price and 5 s a turn, crossings at half Safer's prices (an unlit busy crossing 40 s, at a light 6 s), protected lanes ridden as the cycleways they are, and Safer's detour cap (at most twice Direct's distance and 25 km more). It looks like Direct, a block out of its way for a cycleway or a light. On foot: Direct's walk without its street table (60 s for an unlit busy crossing, one side of a busy street at a time, a side without a sidewalk half again). By car (`car-blank`): neutral road classes, tolls and ferries, with a 10 s baseline turn price and modest distance influence so every car preference turns cleanly up and down.
 
 ### Preferences
 
@@ -127,11 +128,27 @@ Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 
 
 **On foot, 16:** `primary`, `secondary`, `tertiary`, `residential`, `service`, `alleys`, `paths` (cycleways included: a cycleway is a path to a walker), `steps`, `parks`, `vibrant`, `sights`, `busy` (walking beside a busy street; one on a vibrant block at half strength), `crossings` (unlit busy and moderate crossings), `detour`, `sidewalks` (up keeps off a side of the street mapped without one: 0.2 nearly ignores it, 5 makes it cost 3.5 times), `hills`. No `turns`, `fastRoads` or `cycleways`.
 
+**By car, 11:**
+
+| Preference | What it scales |
+|---|---|
+| `motorways` | motorways and motorway links |
+| `trunks` | trunk roads and trunk links |
+| `primary` | primary roads and primary links |
+| `secondary` | secondary roads and secondary links |
+| `tertiary` | tertiary roads and tertiary links |
+| `residential` | residential and unclassified streets, living streets, `road` |
+| `service` | service roads |
+| `tolls` | OSM toll ways (`toll=yes`) |
+| `ferries` | car ferries |
+| `turns` | junction turn and bend penalties (on `fewer-turns` and `blank`) |
+| `detour` | distance influence (on `blank`) |
+
 **`lively` (deprecated):** `vibrant`'s name until 1.2.0. A request may still send `lively`: it sets `vibrant`. Sending both is fine when they round to the same step; when they don't, the answer is a 400 that says so. Answers carry `lively` beside `vibrant`, with the same value, wherever they carry the name: the profile's `preferences` echo, health's `preferences` and `takes` lists (right after `vibrant`; health's `modes.<mode>.renamed` maps `{"lively": "vibrant"}` so an editor can skip it) and a walk's `areas`. A profile's `id` is the same under either name. `lively` goes once the clients that send it have moved to `vibrant`; that will be announced first.
 
 **`hills`:** 0.2 keeps off climbs at the bike's full strength (strength 2), 0.45 is the gentler setting walks use (strength 1), 5 seeks them, 1 is neither. **A built-in with only `hills` set stays a built-in**: it's searched exactly as the built-in with a hill setting, with the built-in's estimates and work limits; any other preference makes a custom profile. A rider-level "avoid hills" setting is the client's to send as a default `hills` with every profile that doesn't set one.
 
-**Which preferences a profile takes:** every one on `blank` and Safer; Direct takes no `crossings` (there's nothing to scale); Scofflaw takes `hills` and `alleys` only. Health's `modes.<mode>.takes` lists them per profile; an editor should hide the others on that template. On Direct, `crossings` at 1 is fine and any other value is refused; the same for the others on Scofflaw. Explore has taken `turns` since 1.5.0, when its turns gained a price.
+**Which preferences a profile takes:** every one on `blank` and Safer; Direct takes no `crossings` (there's nothing to scale); Scofflaw takes `hills` and `alleys` only. By car, `blank` takes all 11; `fewer-turns` takes every one but `detour`; `fastest` and `no-highways` take every one but `turns` and `detour`. Health's `modes.<mode>.takes` lists them per profile; an editor should hide the others on that template. On Direct, `crossings` at 1 is fine and any other value is refused; the same for unpriced preferences on Scofflaw and car built-ins. Explore has taken `turns` since 1.5.0, when its turns gained a price.
 
 ### Modifiers
 
@@ -140,8 +157,10 @@ Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 
 | `newRider` | By bike: keeps off secondary roads, on Safer and on every custom profile. Built-in Direct and Explore ignore it. |
 | `cargo` | By bike: keeps off main roads, steep streets, rough surfaces, steps and narrow ways, and slows on climbs. Scofflaw ignores it. |
 | `stepFree` | On foot: keeps off steps, steep ramps, rough ground and narrow ways. |
+| `avoidTolls` | By car: strong soft penalty (20× cost) on OSM toll ways (`toll=yes`). Never bans a toll-only bridge or tunnel, and preserves realistic driving durations. |
+| `avoidFerries` | By car: strong soft penalty (20× cost) on car ferries. Never bans a ferry-only island, and preserves realistic driving durations. |
 
-A modifier for the other mode is refused when `true` (`stepFree` by bike, `newRider` or `cargo` on foot); `false` is always fine. A journey takes all three: each applies to its own mode's legs.
+A modifier for another mode is refused when `true` (`stepFree`, `avoidTolls` or `avoidFerries` by bike; `newRider`, `cargo`, `avoidTolls` or `avoidFerries` on foot; `newRider`, `cargo` or `stepFree` by car); `false` is always fine. A journey takes the three bike and walk modifiers (`newRider`, `cargo`, `stepFree`): each applies to its own mode's legs.
 
 ### Refusals
 
@@ -151,25 +170,25 @@ A modifier for the other mode is refused when `true` (`stepFree` by bike, `newRi
 |---|---|
 | `profile` is a mode (`bike`, `walk`, `foot`, `car`) | profile is the kind of route (safer, direct, explore, scofflaw, chill, fastest, or blank) and mode is bike, walk or car. Send mode: "bike". |
 | another mode | There's no foot mode. |
-| `mode: "car"` from a keyed plan without driving (`driving: false` in `clients.json` or an admission extension that gates driving) | `400 bad_request` ("There's no car mode.") or `403 not_in_plan` with `feature: "driving"`. Keyless local servers allow `mode: "car"` on `/v1/route` and `/v1/snap`. |
-| `mode: "car"` on another endpoint than route or snap | There's no car mode for loop. |
+| `mode: "car"` from a keyed plan without driving (`driving: false` in `clients.json` or an admission extension that gates driving) | `400 bad_request` ("There's no car mode.") or `403 not_in_plan` with `feature: "driving"`. Keyless local servers allow `mode: "car"` on `/v1/route`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`. |
+| `mode: "car"` on `/v1/loop`, `/v1/sketch`, `/v1/annotate`, or `/v1/transit` | There's no car mode for loop. |
 | an unknown profile | There's no profile called calm for bikes. (or "for walks", "for drives") |
 | Scofflaw on a loop or sketch | Loops can be safer, direct, explore or blank. (Sketches ...) |
 | an unknown preference | There's no preference called park. |
-| another mode's preference | sidewalks is a walking preference. / turns is a bike preference. |
+| another mode's preference | sidewalks is a walking preference. / motorways is a driving preference. / turns is a bike and driving preference. |
 | a value out of range, or not a number | parks is a number from 0.2 to 5. |
 | `preferences` not an object | preferences is an object of numbers, like {"parks": 2}. |
-| a preference the template doesn't price | Direct doesn't price crossings, so there's nothing to turn up or down. Start from blank to set crossings. |
+| a preference the template doesn't price | Direct doesn't price crossings, so there's nothing to turn up or down. Start from blank to set crossings. (or "Fastest doesn't price turns, ...") |
 | other preferences on Scofflaw | Scofflaw takes only hills and alleys. |
-| preferences on a drive | Drives take no preferences yet. |
-| an unknown modifier | There's no modifier called wheels: newRider, cargo or stepFree. |
+| an unknown modifier | There's no modifier called wheels: newRider, cargo, stepFree, avoidTolls or avoidFerries. |
 | a modifier that isn't `true` or `false` | The modifier cargo is true or false. |
 | `modifiers` not an object | modifiers is an object, like {"newRider": true}. |
 | a field the endpoint doesn't take | There's no field called vibe in a route request. |
 | a preference sent at the top | hills is a preference: send it in preferences, like {"preferences": {"hills": 2}}. |
 | a modifier sent at the top | cargo is a modifier: send it in modifiers, like {"modifiers": {"cargo": true}}. |
-| `stepFree: true` by bike | stepFree is a walking modifier. |
-| `newRider` or `cargo` `true` on foot | newRider is a bike modifier. / cargo is a bike modifier. |
+| `stepFree: true` by bike or car | stepFree is a walking modifier. |
+| `newRider` or `cargo` `true` on foot or by car | newRider is a bike modifier. / cargo is a bike modifier. |
+| `avoidTolls` or `avoidFerries` `true` by bike or on foot | avoidTolls is a driving modifier. / avoidFerries is a driving modifier. |
 
 ## Every answer
 
@@ -220,8 +239,8 @@ Every successful answer has, beside its own fields:
 | Field | Means |
 |---|---|
 | `start` | The profile asked for: a built-in's id or `blank`. |
-| `preferences` | Every preference of the mode, as used, rounded to three decimals (an object, in no set order), with the deprecated `lively` beside `vibrant`. `{}` for a drive. |
-| `id` | `p2-` and 16 hex digits: FNV-1a over the mode, the start and each preference's step. The same profile always has the same id; a built-in with none has one too. |
+| `preferences` | Every preference of the mode, as used, rounded to three decimals (an object, in no set order), with the deprecated `lively` beside `vibrant` for bikes and walks. |
+| `id` | `p2-` and 16 hex digits: FNV-1a over the mode (`bike`, `walk`, or `car`), the start and each preference's step. The same profile always has the same id; a built-in with none has one too. |
 | `estimate` | How a long leg (25 km or more) was bounded on the answer's maps, the worst of them: `own`, `shared`, `preparing` or `none` ("Long trips and `estimate`", below). It never changes the route, only how fast a long one is found. |
 
 A journey's is **`profiles`**: `{"walk": {...}, "bike": {...}}`.
@@ -230,24 +249,25 @@ A journey's is **`profiles`**: `{"walk": {...}, "bike": {...}}`.
 
 ### Driving
 
-`POST /v1/route` and `POST /v1/snap` take `mode: "car"` on a keyless local server and for any key whose plan permits driving (`driving: true` in `clients.json`, the internal plan, or an admission extension granting the `driving` capability). A drive is counted and limited like any other route or snap, and shares its plan's search capacity. Times are for empty roads, with the model's waits at lights and junctions: there's no live traffic.
+`POST /v1/route`, `POST /v1/snap`, `POST /v1/matrix`, `POST /v1/isochrone`, `POST /v1/detours`, and `POST /v1/profiles/prepare` take `mode: "car"` on a keyless local server and for any key whose plan permits driving (`driving: true` in `clients.json`, the internal plan, or an admission extension granting the `driving` capability). A drive is counted and limited like any other request on those endpoints, shares its plan's search capacity and the server's `admission.car` concurrency pool, and caps search work at 16,000,000 settled directions per request (`car::REQUEST_WORK`). Times are for empty roads, with the model's waits at lights and junctions: there's no live traffic.
 
-Where a keyed plan doesn't permit driving: an admission plan without `driving` answers 403 `not_in_plan` with `feature: "driving"`; a store or environment key without driving gets 400 `bad_request`, "There's no car mode." Every other endpoint refuses `mode: "car"` with `"There's no car mode for loop."` (and the equivalent for other endpoints).
+Where a keyed plan doesn't permit driving: an admission plan without `driving` answers 403 `not_in_plan` with `feature: "driving"`; a store or environment key without driving gets 400 `bad_request`, "There's no car mode." Every other street endpoint (`/v1/loop`, `/v1/sketch`, `/v1/annotate`, `/v1/transit`) refuses `mode: "car"` with `"There's no car mode for loop."` (and the equivalent for other endpoints).
 
-**How far:** a drive's legs have no length limit where the region's long-trip hierarchy carries the car (North America and Europe today); elsewhere a leg is at most 100 km in a straight line (below).
+**How far:** a drive's legs on `/v1/route` and `/v1/detours` have no length limit where the region's long-trip hierarchy carries the car (North America and Europe today); elsewhere a leg is at most 100 km in a straight line (400 `too_far`).
 
-**Where drives route:** health lists `modes.car` while driving is offered (below, "Health"). Internal health (a key on an internal plan) also adds `driving: true` to each `maps[]` entry whose map has car facts. A map without them answers drives with 422 `off_map`, "There's no driving map there yet."
+**Where drives route:** `/v1/health` lists `modes.car` while driving is offered (below, "Health"), and `/v1/coverage` includes `"car"` in `routing.profiles` whenever the caller's grant permits driving and the loaded graph carries car ways. Internal health (a key on an internal plan) also adds `driving: true` to each `maps[]` entry whose map has car facts. A map without them answers drives with 422 `off_map`, "There's no driving map there yet."
 
-**Profiles:** `fastest` (the default), and two opt-in:
+**Profiles:** `fastest` (the default), `no-highways`, `fewer-turns`, and `blank`:
 
 - `no-highways` keeps off motorways and their ramps, like a map app's "avoid highways": a drive uses one only where there's no way round, or the way round takes at least three times as long as the motorway (a river crossing on a motorway bridge, say). Trunk roads are not avoided.
 - `fewer-turns` trades a little time for fewer left, right, sharp and U-turns at junctions: about a third fewer for 2-4% more time on the median drive, and at most about 19% more on our test drives (nothing caps it: a drive that saves several turns can pay more).
+- `blank` (`car-blank`) starts from neutral road classes, tolls, and ferries with a 10 s baseline turn price and modest distance influence, so all 11 car preferences can be scaled up or down.
 
-Both report the drive's real time, waits included; the profiles' preferences never enter `duration` or a step's. Drives take no `preferences` (400) and ignore `modifiers`. `sides` is refused on a drive (400 "Sides is a walking setting." when `true`). Heads-ups work as for bikes: one with `mode: "car"` matches only drives, a bike or walk heads-up does not affect a car, and one without `mode` applies to any.
+**Preferences and modifiers:** drives accept 11 `preferences` (`motorways`, `trunks`, `primary`, `secondary`, `tertiary`, `residential`, `service`, `tolls`, `ferries`, `turns`, `detour`, with `turns` unpriced on `fastest`/`no-highways` and `detour` unpriced on `fastest`/`no-highways`/`fewer-turns`) and two `modifiers` (`avoidTolls` and `avoidFerries`, each applying a 20× soft cost penalty on OSM toll ways or car ferries without banning toll-only bridges or ferry-only islands). All car profiles and modifiers report the drive's real empty-road time, waits included; preference and modifier penalties never inflate reported `duration` or step durations. `sides` is refused on a drive (400 "Sides is a walking setting." when `true`). Heads-ups work as for bikes: one with `mode: "car"` matches only drives, a bike or walk heads-up does not affect a car, and one without `mode` applies to any.
 
 A drive has the bike answer's shape. `infra` and `crossings` are empty. Steps add `ref`, `destination` and `exit` where mapped, omitting empty fields; ferry steps omit them. Integer step durations sum to the route's integer `duration`, including trips with stops. Time means empty-road travel plus the model's waits, not live traffic.
 
-A leg over 100 km in a straight line returns 400 `too_far` before snapping, unless its map's long-trip hierarchy carries the car (North America and Europe today): there a drive's legs have no length limit and run out only on the search limits, with 422 `search_exhausted`. A route point without a usable car street within 500 m returns 422 `not_near`. Snap keeps its required `maxDistance` (greater than zero, at most 50 m) and optional `kind`; it returns `not_near` when no car street meets that tighter bound. Other validation, search limits and errors follow the bike contract.
+A leg over 100 km in a straight line on `/v1/route` or `/v1/detours` returns 400 `too_far` before snapping, unless its map's long-trip hierarchy carries the car (North America and Europe today): there a drive's legs have no length limit and run out only on the search limits, with 422 `search_exhausted`. A route point without a usable car street within 500 m returns 422 `not_near`. Snap keeps its required `maxDistance` (greater than zero, at most 50 m) and optional `kind`; it returns `not_near` when no car street meets that tighter bound. Car support on `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare` is detailed under each endpoint below. Other validation, search limits and errors follow the bike contract.
 
 ### Walking sides
 
@@ -460,7 +480,7 @@ A point the route can only pass by riding a street both ways (down a street and 
 - The first and last waypoints must be stops.
 - At most 10 pass-by points in a request, within its 30 waypoints.
 - An object's unknown field, or a field of the wrong type, is refused (400). `within`, `maxExtraDuration` and `id` on a stop are refused too, and so is `place` ("place is for pass-by points: send it with pass: true."), or a `place` empty or over 128 characters ("A pass-by point's place is a places id of at most 128 characters.").
-- Not for drives (`profile: "car"`): 400.
+- Not for drives (`mode: "car"`): 400.
 
 The answer, when the request has any pass-by point, gains `passes`, one entry per pass-by point in request order:
 
@@ -507,7 +527,7 @@ route in place, without proving that it meets the detour cap.
   "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
   "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
   "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1039,7 +1059,7 @@ that answer's `infra` and `crossings` on the same map.
   "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
   "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
   "unmatched": [[88, 97]],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1281,14 +1301,15 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 {
   "distance": 6982, "duration": 1519,
   "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
 - `distance` and `duration` are for the trip without stops. `stops` come back in the order they were sent.
 - A stop's extra covers riding to where it meets the street, then on to the finish, against the trip without it. It uses the same street choice, and is never below 0.
 - A stop is `null` when it's off the map or more than 200 m from a street, or when it adds more than `maxExtraDuration` seconds. The default is 360 (six minutes); more than 1800 counts as 1800.
-- The street choice (Scofflaw included), `sides`, `avoid` and the errors are as for `/v1/route`.
+- The street choice (Scofflaw and `mode: "car"` included), `sides`, `avoid` and the errors are as for `/v1/route`.
+- **Car mode:** enforces the `driving` gate (`403 not_in_plan` / `400 bad_request`), returns `422 off_map` on graphs without car ways, enforces the 100 km straight-line leg cap (`400 too_far`) when the region has no car hierarchy, shares `admission.car` and the 16M car work budget, and matches `/v1/route` physical car turn delays and private-access `car::Ends`.
 
 
 ## POST /v1/matrix
@@ -1307,7 +1328,7 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 ```json
 {
   "results": [{"duration": 412, "distance": 1580}, null],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
 }
 ```
 
@@ -1315,9 +1336,10 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 - A point is `null` when it's off every map, more than 200 m from a street or path the traveller can use, or more than `maxDuration` seconds away. A point that can't be read (not a `[lng, lat]` pair, or outside -180 to 180 and -90 to 90) is refused, as `/v1/route` refuses one: 400 `bad_request`, "A point is off the map." Before 1.6.0 it was `null`.
 - `maxDuration` is seconds, 1800 by default and at most 3600. A larger value counts as 3600.
 - `from` must be on the map and near a street, or the answer is the usual error: 422 `off_map` or `not_near`.
-- The street choice (Scofflaw included) is as for `/v1/route`, as are keys and the other errors.
-- One call shares an outward search from `from`. It stops once every point's answer is final, or at the time bound. A point partway along a street is final once both ways onto the street are, so a point on a busy road Safer avoids doesn't wait for the far end of that road.
-- A point that even a straight line at the profile's top speed can't reach in time (a ferry's 30 km/h by bike, 15 km/h on foot) is null at once: the search doesn't look for it. A call whose points are all that far away costs no search at all.
+- The street choice (Scofflaw and `mode: "car"` included) is as for `/v1/route`, as are keys and the other errors.
+- One call shares an outward search from `from` (or uses Turn-Table CCH / RPHAST or CCH-guided A* when available). It stops once every point's answer is final, or at the time bound. A point partway along a street is final once both ways onto the street are, so a point on a busy road Safer avoids doesn't wait for the far end of that road.
+- A point that even a straight line at the profile's top speed can't reach in time (150 km/h by car, a ferry's 30 km/h by bike, 15 km/h on foot) is null at once: the search doesn't look for it. A call whose points are all that far away costs no search at all.
+- **Car mode:** enforces the `driving` gate, returns `422 off_map` on graphs without car ways, uses `admission.car` and the 16M car work budget, includes physical car turn delays and private-access `car::Ends` (routing targets in unrelated private areas per pair), routes `fewer-turns` per pair for exact parity with `/v1/route`, and preserves Turn-Table RPHAST acceleration for plain `fastest`.
 - Since 2026-10-23 a call whose points are all final early can answer where it used to run out of work and answer 422 `search_exhausted`; the points it answers are the same as before. Points' times and distances never changed.
 - Where Safer's distance cap could change a point's answer (its route there is more than twice the straight line, or the search didn't reach it but a straight line at 30 km/h could make it in time), and there are at most 8 such points, each gets `/v1/route`'s capped answer, one extra search each. With more (a chaser far behind), every point keeps the outward search's answer, so the call costs one search and its points answer by one rule. A point out of straight-line reach still counts towards the 8 when its route is more than twice the straight line; in the rare call where that could tip the count, the search goes on to find out. `/v1/detours` deliberately keeps its uncapped base. Design for one call per chaser every 30-60 s.
 - Outward and backward searches have the same 8-million-direction work limit as a route search. An exhausted tree returns 422 `search_exhausted`, rather than an incomplete list of null points or stops. Dropping a request cancels its search and frees the worker when the loop next checks.
@@ -1344,13 +1366,14 @@ Where a traveller can get from a point within a few times: an area per band, as 
     {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
   ],
   "complete": true,
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
 - `bands` are 1 to 3 times in seconds, each more than 0 and at most 3600; 600, 1200 and 1800 when left out. Anything else answers 400 `bad_request`. The answer's bands are in the order sent.
-- `from`, the street choice (Scofflaw included), `sides` and `avoid` are as for `/v1/matrix`, and so are keys and errors: 422 `off_map` or `not_near` for the start, 422 `search_exhausted`, 503 `busy`.
-- **What's shaded:** the streets and paths the traveller can use, as far along each as the route Sidewinder would give them gets in time (the same search and times as `/v1/matrix`; a street reached partway counts up to where the time runs out), and the ground round them. Round a street the area reaches up to 100 m by bike (50 m on foot), less near the band's edge: as far as there's time left to go at riding pace, 18 km/h (walking pace, 5 km/h), and never onto ground nearer a street nobody reaches in time. Blocks fill in; water, rail yards, parks without paths and anything else past that stay out, as holes. Holes under a hectare (a quarter on foot) are filled. A ferry's water isn't shaded; the streets past it are, when the crossing fits in time.
+- `from`, the street choice (Scofflaw and `mode: "car"` included), `sides` and `avoid` are as for `/v1/matrix`, and so are keys and errors: 422 `off_map` or `not_near` for the start, 422 `search_exhausted`, 503 `busy`.
+- **What's shaded:** the streets and paths the traveller can use, as far along each as the route Sidewinder would give them gets in time (the same search and times as `/v1/matrix`; a street reached partway counts up to where the time runs out), and the ground round them. Round a street the area reaches up to 100 m by bike (50 m on foot, 300 m by car), less near the band's edge: as far as there's time left to go at riding pace, 18 km/h (walking pace, 5 km/h; urban driving pace, 54 km/h), and never onto ground nearer a street nobody reaches in time. Blocks fill in; water, rail yards, parks without paths and anything else past that stay out, as holes. Holes under a hectare (a quarter on foot, 5 hectares by car) are filled. A ferry's water isn't shaded; the streets past it are, when the crossing fits in time.
+- **Car mode:** enforces the `driving` gate, returns `422 off_map` on graphs without car ways, shares `admission.car` and the 16M car work budget, enforces `car::Ends`, and scales `fewer-turns` turn penalties to the longest band's driving horizon.
 - **Nothing reachable is left out:** a street point `/v1/route` or `/v1/matrix` answers within a band's time is inside that band's area. Two things take care:
   - Finding every place's own route would mean searching a whole city (Safer prices a long busy road far above its quiet streets), so the search stops once little of what could be in time is left unsettled, or once settling more stops helping, and at 1 million directions settled wherever it stands. What it leaves unsettled gets the earliest time any route could get there: shaded generously, never less.
   - Safer's distance cap: where Safer's own route to a place runs more than twice the straight line and twice Direct's route there, `/v1/route` (and the matrix, for a few points) gives it a more direct route instead. Those places, and places the search didn't settle under Safer, take the fastest time any route could get there when that's earlier. So does a place 25 km or more away in a straight line (only a ferry gets that far in an hour), where `/v1/route`'s search is weighted.
@@ -1358,7 +1381,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
 - **What's shaded too much:** the edge runs a little past where time runs out along each street (a cell of the grid and the simplification), and the bounds above shade some places whose own route is later. Over random street points, for every profile, 5.7% of those inside a band were late (by a median of 7 s, nine in ten within 18 s). Safer by bike shades more where its cap applies, mostly near rivers with a busy bridge: the fastest time stands in for the more direct route `/v1/route` would give, which can be slower.
 - **Walking sides:** a street's points take the earlier of its two sides' times, so the far side of a street can be shaded a crossing early. The checks above include walks with sides; none put a point outside its band.
 - **Shape:** each band's area holds the shorter bands' (they're simplified together). Rings are closed, outer rings anticlockwise and holes clockwise (RFC 7946), and no ring crosses another. Coordinates are on a lattice of 1e-5 degrees (about a metre), and outlines are checked for crossing, or coming within 3 steps of each other, on that lattice, so rounding can't break the nesting. The start (snapped to its street) is in every band, so even a band of a few seconds is a small area round it. An area that crosses the antimeridian comes in two pieces, cut at 180 degrees, each in ordinary longitudes; one at a pole stops at 90 degrees.
-- **Size:** outlines are simplified to within 20 m by bike (10 m on foot), on a 25 m grid (10 m). A band of more than 2,000 points is drawn again on bigger cells, so a band is at most about 2,000 points (roughly 45 KB). Three bands of 30 minutes by bike come to 28-57 KB in dense cities, on foot 19-28 KB.
+- **Size:** outlines are simplified to within 20 m by bike (10 m on foot, 60 m by car), on a 25 m grid (10 m on foot, 120 m by car). A band of more than 2,000 points is drawn again on bigger cells, so a band is at most about 2,000 points (roughly 45 KB). Three bands of 30 minutes by bike come to 28-57 KB in dense cities, on foot 19-28 KB.
 - **Cost:** the search settles at most 1 million directions, and Safer by bike up to about a million more for its cap (the fastest times and Direct's routes). Three bands of 30 minutes by bike typically take 0.3–0.8 s locally, on foot 0.05–0.3 s. At most a third of the server's search workers run isochrones concurrently; more wait, then answer 503 `busy` (5 s after upload, parsing, slot and search together). Dropping the request cancels the search and polygon extraction.
 - **Calling and caching:** ask when the overlay is turned on, and again when the rider has moved well away from the last answer's point (a few hundred metres). Round `from` to about 100 m first (three decimals of latitude, and of longitude at mid-latitudes), and key the cache on the rounded point, `mode`, `profile`, `preferences`, `modifiers`, `sides`, `avoid`, `bands`, the answer's `meta.version` and the region's `builtAt` (the answer's `meta.maps[].builtAt`, or `/v1/health`). The answer is the same for the same request on the same build. Draw the longest band first and the shortest on top.
 
@@ -1383,7 +1406,7 @@ A **custom profile's first long leg** can be slow once. `POST /v1/profiles/prepa
 
 ## POST /v1/profiles/prepare
 
-A rider saved a custom profile: make its long-trip data now, so its first long trip is fast. Send what you'd route with, `mode`, `profile`, `preferences` and `modifiers` (each combination of preferences and modifiers is its own profile here), checked as a route's are: any other field, a v1 name or a value out of range is 400 with the same messages, and `mode: "car"` is refused (There's no car mode for prepare.). Keyed, counted and admitted like a route (a 429 or 503 `busy` as a route would get). **Only a key on an internal plan makes anything**; any other key gets the estimate as it stands, and a long leg it asks for queues nothing either. It answers at once, 202:
+A rider or driver saved a custom profile: make its long-trip data now, so its first long trip is fast. Send what you'd route with, `mode`, `profile`, `preferences` and `modifiers` (each combination of preferences and modifiers is its own profile here), checked as a route's are: any other field or a value out of range is 400 with the same messages. `mode: "car"` is accepted for keys whose plan permits driving (enforcing the `driving` gate; regions whose graphs lack car ways are skipped). Keyed, counted and admitted like a route (a 429 or 503 `busy` as a route would get). **Only a key on an internal plan makes anything**; any other key gets the estimate as it stands, and a long leg it asks for queues nothing either. It answers at once, 202:
 
 ```json
 {"id": "p2-1e6a360d01227905", "estimate": "preparing"}
@@ -1470,7 +1493,7 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
     {"source": "copernicus-dem", "credit": "Elevation: Copernicus DEM", "licence": "Copernicus-DEM", "url": "...", "notice": "..."},
     {"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}
   ],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
 }
 ```
 
@@ -1507,7 +1530,7 @@ Returns the upcoming departures (within 24 hours of `time`) for lines serving st
     }
   ],
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 1.4, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 1.4, "maps": []}
 }
 ```
 
@@ -1537,7 +1560,7 @@ Lists each loaded region's transit timetable build window and feed credits/licen
       ]
     }
   ],
-  "meta": {"engine": "sidewinder", "version": "3.1.1", "ms": 0.2, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.2.0", "ms": 0.2, "maps": []}
 }
 ```
 
@@ -1658,21 +1681,30 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.1.1",
+  "ok": true, "engine": "sidewinder", "version": "3.2.0",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
-      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "cycleways", "paths", "steps", "fastRoads", "parks", "vibrant", "sights", "busy", "crossings", "turns", "detour", "hills"],
-      "takes": {"safer": ["primary", "...", "hills"], "direct": ["...every one but crossings"], "explore": ["...every one"], "scofflaw": ["alleys", "hills"], "blank": ["...every one"]}
+      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "cycleways", "paths", "steps", "fastRoads", "parks", "vibrant", "lively", "sights", "busy", "crossings", "turns", "detour", "hills"],
+      "takes": {"safer": ["primary", "...", "hills"], "direct": ["...every one but crossings"], "explore": ["...every one"], "scofflaw": ["alleys", "hills"], "blank": ["...every one"]},
+      "renamed": {"lively": "vibrant"}
     },
     "walk": {
       "profiles": ["chill", "direct", "explore", "blank"],
-      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "paths", "steps", "parks", "vibrant", "sights", "busy", "crossings", "detour", "sidewalks", "hills"],
-      "takes": {"chill": ["..."], "direct": ["..."], "explore": ["..."], "blank": ["..."]}
+      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "paths", "steps", "parks", "vibrant", "lively", "sights", "busy", "crossings", "detour", "sidewalks", "hills"],
+      "takes": {"chill": ["..."], "direct": ["..."], "explore": ["..."], "blank": ["..."]},
+      "renamed": {"lively": "vibrant"}
     },
     "car": {
-      "profiles": ["fastest", "no-highways", "fewer-turns"],
-      "preferences": []
+      "profiles": ["fastest", "no-highways", "fewer-turns", "blank"],
+      "preferences": ["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service", "tolls", "ferries", "turns", "detour"],
+      "takes": {
+        "fastest": ["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service", "tolls", "ferries"],
+        "no-highways": ["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service", "tolls", "ferries"],
+        "fewer-turns": ["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service", "tolls", "ferries", "turns"],
+        "blank": ["motorways", "trunks", "primary", "secondary", "tertiary", "residential", "service", "tolls", "ferries", "turns", "detour"]
+      },
+      "renamed": {}
     }
   },
   "maps": [
@@ -1745,7 +1777,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
   "routing": {
     "available": true,
     "region": "north-america",
-    "profiles": ["bike", "foot"],
+    "profiles": ["bike", "foot", "car"],
     "builtAt": "2026-11-04T05:38:30Z",
     "osmAsOf": "2026-11-02T21:21:26Z"
   },
@@ -1755,13 +1787,13 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
     "validUntil": "2026-11-18",
     "builtAt": "2026-11-05T05:21:00Z"
   },
-  "engine": {"name": "sidewinder", "version": "3.1.1"}
+  "engine": {"name": "sidewinder", "version": "3.2.0"}
 }
 ```
 
 - Each block names its own `region` (since regional graphs overlap across borders; overlaps prefer the owning region).
 - When nothing serves that point for a block, it is `{"available": false}` with no extra fields.
-- `routing.profiles` always lists `["bike", "foot"]` (driving availability varies independently by key plan).
+- `routing.profiles` lists `["bike", "foot", "car"]` whenever the caller's grant permits driving (including keyless local servers) and the loaded graph carries car ways, and `["bike", "foot"]` otherwise.
 - `transit` reflects only feeds visible to the caller's key: for a public key, a cell served only by internal feeds returns `{"available": false}`, identical to an unserved cell.
 - Mounted extension families (when enabled) splice their own top-level blocks alongside `routing` and `transit`.
 
@@ -1773,7 +1805,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
     "north-america": {
       "routing": {
         "available": true,
-        "profiles": ["bike", "foot"],
+        "profiles": ["bike", "foot", "car"],
         "builtAt": "2026-11-04T05:38:30Z",
         "osmAsOf": "2026-11-02T21:21:26Z",
         "bbox": [-168.0, 14.5, -52.6, 71.5]
@@ -1789,7 +1821,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
       }
     }
   },
-  "engine": {"name": "sidewinder", "version": "3.1.1"}
+  "engine": {"name": "sidewinder", "version": "3.2.0"}
 }
 ```
 
