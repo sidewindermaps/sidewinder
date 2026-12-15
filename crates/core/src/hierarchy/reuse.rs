@@ -228,14 +228,8 @@ pub fn write(path: &Path, osm: &[i64], order: &[u32], parent: &[u32], p: &OrderP
         "version": env!("CARGO_PKG_VERSION"),
     });
     let meta = serde_json::to_vec(&meta)?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".partial");
-    let tmp = std::path::PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
     let secs: [(&str, &[u8]); 3] = [("osm", bytemuck::cast_slice(&ids)), ("parent", bytemuck::cast_slice(parent)), ("meta", &meta)];
-    let size = crate::sections::write(&tmp, MAGIC, &secs)?;
-    std::fs::rename(&tmp, path).with_context(|| format!("moving {} into place", path.display()))?;
-    Ok(size)
+    crate::sections::write_atomic(path, MAGIC, &secs)
 }
 
 /// The saved order's elimination tree, by rank: who is whose ancestor (by

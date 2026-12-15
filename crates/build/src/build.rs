@@ -1011,6 +1011,7 @@ pub fn build_file_with_format(
     out.write("graph_id", 0, &graph_id)?;
     out.reach_end()?;
     out.write_table()?;
+    out.finish()?;
     let g = graph::load(path)?;
     mark("crossings");
     eprintln!("build steps: {}", timings.join("; "));

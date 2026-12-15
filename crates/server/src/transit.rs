@@ -296,6 +296,43 @@ fn no_transit() -> Problem {
     Problem::new(422, "no_transit", NO_TRANSIT)
 }
 
+/// Selects the map serving transit at `at` for `access`, preferring maps whose
+/// own area holds `at` (`m.owns(at)`) before falling back to any covering map.
+/// When `fallback_any_audience` is true and no map covers `at` for `access`,
+/// falls back to any map whose timetable covers `at` (again preferring `owns`)
+/// so board / last-departure keep their empty / unknown response when all feeds
+/// in the only covering region are held internal.
+pub(super) fn pick_transit_point(maps: &[Map], access: crate::clients::Access, at: [f64; 2], fallback_any_audience: bool) -> Option<&Map> {
+    let by = |pred: &dyn Fn(&Map) -> bool| maps.iter().find(|&m| pred(m) && m.owns(at)).or_else(|| maps.iter().find(|&m| pred(m)));
+    by(&|m| m.holds(at) && m.transit.as_ref().is_some_and(|t| t.holds_for(access, at))).or_else(|| {
+        if fallback_any_audience {
+            by(&|m| m.holds(at) && m.transit.as_ref().is_some_and(|t| t.holds(at)))
+        } else {
+            None
+        }
+    })
+}
+
+/// Selects the map serving transit between `a` and `b` for `access`, preferring
+/// maps owning `a`, then maps owning `b`, before falling back to any covering
+/// map. When `fallback_any_audience` is true and no map covers either endpoint
+/// for `access`, falls back to any map whose timetable covers either endpoint.
+pub(super) fn pick_transit_pair(maps: &[Map], access: crate::clients::Access, a: [f64; 2], b: [f64; 2], fallback_any_audience: bool) -> Option<&Map> {
+    let by = |pred: &dyn Fn(&Map) -> bool| {
+        maps.iter()
+            .find(|&m| pred(m) && m.owns(a))
+            .or_else(|| maps.iter().find(|&m| pred(m) && m.owns(b)))
+            .or_else(|| maps.iter().find(|&m| pred(m)))
+    };
+    by(&|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds_for(access, a) || t.holds_for(access, b))).or_else(|| {
+        if fallback_any_audience {
+            by(&|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds(a) || t.holds(b)))
+        } else {
+            None
+        }
+    })
+}
+
 /// The credits for these feeds (indexes into the timetable's feeds), in the
 /// one shape (`credit::item`): `source` `transit:<feed>`, and `feed`, which
 /// marks a timetable's credit. `notice`, and `url`, where its credit links,
@@ -354,6 +391,7 @@ pub(crate) fn routes(keyed: crate::Routes) -> crate::Routes {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoardQuery {
     pub at: String,
     pub time: Option<String>,

@@ -1117,9 +1117,11 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
     assert_eq!(runner(&app).public_tracked_count(), 0);
     assert!(cache(&app).is_empty());
 
-    // Blocked from PREFERENCES: prepare returns 202 without queueing.
+    // Blocked from PREFERENCES: prepare is refused with 403 not_in_plan without queueing.
     let (status, out) = call_as(&app, paths::PREPARE, wide_body.clone(), Some("blocked-prefs-secret")).await;
-    assert_eq!((status, out["estimate"].clone()), (202, json!("none")));
+    assert_eq!(status, 403, "{out}");
+    assert_eq!(out["code"], "not_in_plan");
+    assert_eq!(out["feature"], "preferences");
     assert_eq!(runner(&app).preparing_count(&region), 0);
     assert!(cache(&app).is_empty());
 

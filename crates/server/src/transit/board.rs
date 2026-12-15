@@ -11,11 +11,12 @@ impl App {
     }
 
     pub(super) fn transit_board_for<const PUBLIC: bool>(&self, at: [f64; 2], time: Option<&str>, radius: f64) -> Result<Value, Problem> {
-        let map = self
-            .maps
-            .iter()
-            .find(|m| m.holds(at) && m.transit.as_ref().is_some_and(|t| t.holds(at)))
-            .ok_or_else(no_transit)?;
+        let audience = if PUBLIC {
+            crate::clients::Access::Public
+        } else {
+            crate::clients::Access::Internal
+        };
+        let map = pick_transit_point(&self.maps, audience, at, true).ok_or_else(no_transit)?;
         let tr = map.transit.as_ref().unwrap();
         let tt = &tr.tt;
         let when = match time {
@@ -129,11 +130,12 @@ impl App {
         if !(1970..=2100).contains(&chrono::Datelike::year(&date)) {
             return Err(Problem::bad("serviceDay is between 1970 and 2100."));
         }
-        let map = self
-            .maps
-            .iter()
-            .find(|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds(a) || t.holds(b)))
-            .ok_or_else(no_transit)?;
+        let audience = if PUBLIC {
+            crate::clients::Access::Public
+        } else {
+            crate::clients::Access::Internal
+        };
+        let map = pick_transit_pair(&self.maps, audience, a, b, true).ok_or_else(no_transit)?;
         let tr = map.transit.as_ref().unwrap();
         let allowed = |route: u32| !PUBLIC || tr.public_routes[route as usize];
         let p = self.builtin("walk", "direct");
@@ -226,4 +228,107 @@ pub(super) async fn transit_sources_handler(
     let mut out = app.transit_sources_for(access);
     out["meta"] = app.meta(started, None, &[]);
     crate::answer(Ok(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    fn build_fixture_transit(dir: &crate::test_util::Temp, g: &'static Graph, all_internal: bool, name: &str) -> Transit {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let ledger = sidewinder_transit::ledger::Ledger::read(&fixtures.join("transit/feeds.json")).unwrap();
+        let mut t = sidewinder_transit::build::region(
+            &ledger,
+            "fixture",
+            &fixtures.join("transit"),
+            g,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            false,
+        )
+        .unwrap();
+        if all_internal {
+            for f in t.meta["feeds"].as_array_mut().unwrap() {
+                f["clients"] = json!("internal");
+            }
+        }
+        let path = dir.0.join(format!("{name}.transit"));
+        t.write(&path).unwrap();
+        Transit::load(&path, g).unwrap()
+    }
+
+    #[test]
+    fn public_transit_selection_skips_shadowing_internal_only_region_and_prefers_owner() {
+        let dir = crate::test_util::Temp::new();
+        let g = crate::test_util::fixture_graph();
+        let tr_internal = build_fixture_transit(&dir, g, true, "internal");
+        let tr_public = build_fixture_transit(&dir, g, false, "public");
+        let at = [-90.2436, 38.5960];
+        let a = [-90.2436, 38.5905];
+        let b = [-90.2440, 38.6175];
+
+        // Map 0 has internal-only transit and owns the area; Map 1 has public transit.
+        // Public callers must not be shadowed by Map 0 on trips, boards, or last-departure.
+        let app = App::of(Map::new(g).with_region("region-internal").with_transit(tr_internal))
+            .with_map(Map::new(g).with_region("region-public").with_transit(tr_public))
+            .with_transit();
+
+        assert_eq!(app.transit_map::<true>(a, b).unwrap().region(), "region-public");
+        assert_eq!(app.transit_map::<false>(a, b).unwrap().region(), "region-internal");
+
+        let time = Some("2026-11-02T07:00:00-06:00");
+        let public_board = app.transit_board_for::<true>(at, time, 200.0).unwrap();
+        assert!(!public_board["lines"].as_array().unwrap().is_empty(), "{public_board}");
+        assert!(!public_board["attribution"].as_array().unwrap().is_empty(), "{public_board}");
+
+        let body = LastDepartureBody {
+            from: a.to_vec(),
+            to: b.to_vec(),
+            service_day: "2026-11-02".into(),
+        };
+        let pub_last = app.last_departure::<true>(&body, &SearchControl::request()).unwrap();
+        assert_eq!(pub_last["meta"]["maps"][0]["region"], "region-public");
+        assert!(!pub_last["attribution"].as_array().unwrap().is_empty(), "{pub_last}");
+        let int_last = app.last_departure::<false>(&body, &SearchControl::request()).unwrap();
+        assert_eq!(int_last["meta"]["maps"][0]["region"], "region-internal");
+
+        // Overlapping regions both carrying public transit: owning region wins over band.
+        let tr_band = build_fixture_transit(&dir, g, false, "band");
+        let tr_owner = build_fixture_transit(&dir, g, false, "owner");
+        let band = Map::new(g)
+            .with_region("band")
+            .with_area(Coverage::from_rows(0.1, &[[385, -904, -904]]))
+            .with_transit(tr_band);
+        let owner = Map::new(g)
+            .with_region("owner")
+            .with_area(Coverage::from_rows(0.1, &[[385, -903, -903], [386, -903, -903]]))
+            .with_transit(tr_owner);
+        let overlap = App::of(band).with_map(owner).with_transit();
+        assert_eq!(overlap.transit_map::<true>(a, b).unwrap().region(), "owner");
+        assert_eq!(overlap.transit_map::<false>(a, b).unwrap().region(), "owner");
+        assert_eq!(
+            pick_transit_point(&overlap.maps, crate::clients::Access::Public, at, true).unwrap().region(),
+            "owner"
+        );
+        let overlap_last = overlap.last_departure::<true>(&body, &SearchControl::request()).unwrap();
+        assert_eq!(overlap_last["meta"]["maps"][0]["region"], "owner");
+    }
+
+    #[tokio::test]
+    async fn transit_board_rejects_unknown_query_parameters() {
+        let dir = crate::test_util::Temp::new();
+        let g = crate::test_util::fixture_graph();
+        let tr = build_fixture_transit(&dir, g, false, "query-strict");
+        let app = Arc::new(App::of(Map::new(g).with_transit(tr)).with_transit());
+        let res = crate::router(app)
+            .oneshot(Request::get("/v1/transit/board?at=-90.2436,38.5960&bogus=1").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "bad_request");
+    }
 }

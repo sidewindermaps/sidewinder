@@ -90,17 +90,18 @@ pub fn parse_speed(v: &str, highway: &str) -> Option<f32> {
     if v.eq_ignore_ascii_case("walk") {
         return Some(6.0);
     }
-    let num: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let n: f32 = num.parse().ok()?;
+    let num_len = v.bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+    let n: f32 = v[..num_len].parse().ok()?;
     if !n.is_finite() {
         return None;
     }
-    let rest = v[num.len()..].trim().to_ascii_lowercase();
-    let kmh = if rest.starts_with("mph") {
+    let rest = v[num_len..].trim();
+    let starts_ci = |prefix: &str| rest.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix));
+    let kmh = if starts_ci("mph") {
         n * 1.609344
-    } else if rest.starts_with("knots") {
+    } else if starts_ci("knots") {
         n * 1.852
-    } else if rest.is_empty() || rest.starts_with("km") {
+    } else if rest.is_empty() || starts_ci("km") {
         n
     } else {
         return None;
@@ -406,26 +407,63 @@ pub fn default_speed(v: &str, w: &(impl Tags + ?Sized), backward: bool) -> Optio
     }
 }
 
+fn upper_code_into<'a>(buf: &'a mut [u8; 32], c: &str, sub: Option<&str>) -> std::borrow::Cow<'a, str> {
+    let total = c.len() + sub.map_or(0, |s| 1 + s.len());
+    if c.is_ascii() && sub.is_none_or(str::is_ascii) && total <= buf.len() {
+        for (dst, &src) in buf[..c.len()].iter_mut().zip(c.as_bytes()) {
+            *dst = src.to_ascii_uppercase();
+        }
+        if let Some(s) = sub {
+            buf[c.len()] = b'-';
+            for (dst, &src) in buf[c.len() + 1..total].iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+        }
+        std::borrow::Cow::Borrowed(std::str::from_utf8(&buf[..total]).unwrap())
+    } else if let Some(s) = sub {
+        std::borrow::Cow::Owned(format!("{}-{}", c.to_ascii_uppercase(), s.to_ascii_uppercase()))
+    } else {
+        std::borrow::Cow::Owned(c.to_ascii_uppercase())
+    }
+}
+
+fn lower_into<'a>(buf: &'a mut [u8; 64], prefix: &str, s: &str) -> std::borrow::Cow<'a, str> {
+    let total = prefix.len() + s.len();
+    if s.is_ascii() && prefix.is_ascii() && total <= buf.len() {
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        for (dst, &src) in buf[prefix.len()..total].iter_mut().zip(s.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::borrow::Cow::Borrowed(std::str::from_utf8(&buf[..total]).unwrap())
+    } else if prefix.is_empty() {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Owned(format!("{prefix}{}", s.to_ascii_lowercase()))
+    }
+}
+
 /// As [`default_speed`], checking an explicit custom `DefaultSpeeds` table before
 /// falling back to the built-in statutory defaults.
 pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, custom: Option<&DefaultSpeeds>) -> Option<f32> {
     let highway = w.tag("highway").unwrap_or("");
     let v = v.split(';').next().unwrap_or("").trim();
-    let parts: Vec<&str> = v.split(':').map(str::trim).collect();
-    let (code, kind) = match parts.as_slice() {
-        [c, k] => (c.to_ascii_uppercase(), k.to_ascii_lowercase()),
-        [c, z, n] if z.eq_ignore_ascii_case("zone") => (c.to_ascii_uppercase(), format!("zone{}", n.to_ascii_lowercase())),
-        [c, s, k] if s.len() <= 3 && s.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
-            (format!("{}-{}", c.to_ascii_uppercase(), s.to_ascii_uppercase()), k.to_ascii_lowercase())
+    let mut it = v.split(':').map(str::trim);
+    let mut code_buf = [0u8; 32];
+    let mut kind_buf = [0u8; 64];
+    let (code, kind) = match (it.next(), it.next(), it.next(), it.next()) {
+        (Some(c), Some(k), None, None) => (upper_code_into(&mut code_buf, c, None), lower_into(&mut kind_buf, "", k)),
+        (Some(c), Some(z), Some(n), None) if z.eq_ignore_ascii_case("zone") => (upper_code_into(&mut code_buf, c, None), lower_into(&mut kind_buf, "zone", n)),
+        (Some(c), Some(s), Some(k), None) if s.len() <= 3 && s.chars().all(|ch| ch.is_ascii_alphanumeric()) => {
+            (upper_code_into(&mut code_buf, c, Some(s)), lower_into(&mut kind_buf, "", k))
         }
         _ => return None,
     };
     if code.chars().take(2).filter(char::is_ascii_alphabetic).count() < 2 {
         return None;
     }
-    let country = code.split('-').next().unwrap_or(&code);
+    let country = code.split('-').next().unwrap_or(code.as_ref());
     if let Some(table) = custom {
-        let names: &[&str] = match kind.as_str() {
+        let names: &[&str] = match kind.as_ref() {
             "urban" => &["urban"],
             "rural" | "nsl_single" => &["rural", "nsl_single", "other"],
             "nsl_dual" => &["nsl_dual", "dual carriageway", "rural dual carriageway"],
@@ -439,13 +477,14 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
             "school" | "school_zone" => &["school", "school_zone", "school zone"],
             _ => &[],
         };
+        let mut colon_buf = [0u8; 64];
         let speed = if !names.is_empty() {
             table.lookup(&code, country, names)
         } else if let Some(digits) = kind.strip_prefix("zone").filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
-            let colon = format!("zone:{digits}");
-            table.lookup(&code, country, &[kind.as_str(), colon.as_str()])
+            let colon = lower_into(&mut colon_buf, "zone:", digits);
+            table.lookup(&code, country, &[kind.as_ref(), colon.as_ref()])
         } else {
-            table.lookup(&code, country, &[kind.as_str()])
+            table.lookup(&code, country, &[kind.as_ref()])
         };
         if let Some(parsed) = speed.and_then(|s| parse_speed(s, highway)) {
             return Some(parsed);
@@ -456,7 +495,7 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
     }
     // A zone's or a code's own number, in the country's units: DE:zone30 is
     // 30 km/h, GB:zone20 20 mph.
-    let digits = kind.strip_prefix("zone").unwrap_or(&kind);
+    let digits = kind.strip_prefix("zone").unwrap_or(kind.as_ref());
     if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
         let mph = custom.and_then(|t| t.uses_mph(&code, country)).unwrap_or_else(|| {
             statutory_entry(&code)
@@ -464,12 +503,14 @@ pub fn default_speed_with(v: &str, w: &(impl Tags + ?Sized), backward: bool, cus
                 .map(|e| e.mph)
                 .unwrap_or_else(|| MPH_COUNTRIES.contains(&country))
         });
-        return parse_speed(&if mph { format!("{digits} mph") } else { digits.to_string() }, highway);
+        let n: f32 = digits.parse().ok()?;
+        let kmh = if mph { n * 1.609344 } else { n };
+        return (kmh.is_finite() && kmh > 0.0).then_some(kmh.min(150.0));
     }
     if kind == "walk" {
         return Some(6.0);
     }
-    [code.as_str(), country]
+    [code.as_ref(), country]
         .iter()
         .find_map(|c| statutory_entry(c).and_then(|entry| entry.get(&kind)))
         .and_then(|s| parse_speed(s, highway))
@@ -499,9 +540,9 @@ fn spanish_urban_speed(w: &(impl Tags + ?Sized), backward: bool) -> f32 {
 
 /// The lane count, when it's tagged (the total, both ways).
 pub fn lanes(w: &(impl Tags + ?Sized)) -> Option<u8> {
-    let v = w.tag("lanes")?;
-    let n: String = v.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
-    n.parse::<u8>().ok().filter(|&n| n > 0)
+    let t = w.tag("lanes")?.trim();
+    let len = t.bytes().take_while(u8::is_ascii_digit).count();
+    t[..len].parse::<u8>().ok().filter(|&n| n > 0)
 }
 
 /// The lanes for a street's traffic level, which counts them as on a two-way
@@ -601,7 +642,7 @@ pub fn bike_directions(w: &(impl Tags + ?Sized)) -> (bool, bool) {
     // street; neither is what the tags say (docs/TAGS.md, Differences).
     let opp = &["opposite", "opposite_lane", "opposite_track", "opposite_share_busway"];
     let flow_back = is(w, "oneway", "-1") || is(w, "oneway:bicycle", "-1");
-    let contraflow = |side: &str| match side_oneway(w, side) {
+    let contraflow = |side: Side| match side_oneway(w, side) {
         Some("no") => true,
         Some("-1") => !flow_back,
         Some(v) => flow_back && ONEWAYS.contains(&v),
@@ -609,8 +650,8 @@ pub fn bike_directions(w: &(impl Tags + ?Sized)) -> (bool, bool) {
     };
     let lifted = is(w, "oneway:bicycle", "no")
         || ["cycleway", "cycleway:both", "cycleway:left", "cycleway:right"].iter().any(|k| has(w, k, opp))
-        || ["left", "right"]
-            .iter()
+        || [Side::Left, Side::Right]
+            .into_iter()
             .any(|side| !matches!(side_value(w, side), "" | "no" | "separate") && contraflow(side));
     if (oneway || is_roundabout(w)) && !lifted {
         let backward = flow_back || has(w, "vehicle:forward", r) || has(w, "bicycle:forward", r);
@@ -718,26 +759,51 @@ pub fn foot_access(w: &(impl Tags + ?Sized)) -> Option<(bool, bool)> {
     (forward || backward).then_some((forward, backward))
 }
 
+/// Stack-allocated weight -> priority-code map (at most a handful of distinct weights).
+struct PriorityMap {
+    entries: [(u32, i32); 8],
+    len: usize,
+}
+
+impl PriorityMap {
+    fn new() -> Self {
+        let mut entries = [(0, 0); 8];
+        entries[0] = (0, UNCHANGED);
+        Self { entries, len: 1 }
+    }
+
+    fn put(&mut self, k: u32, c: i32) {
+        if let Some(e) = self.entries[..self.len].iter_mut().find(|e| e.0 == k) {
+            e.1 = c;
+            return;
+        }
+        assert!(self.len < self.entries.len(), "PriorityMap capacity exceeded");
+        self.entries[self.len] = (k, c);
+        self.len += 1;
+        self.entries[..self.len].sort_by_key(|e| e.0);
+    }
+
+    fn last(&self) -> i32 {
+        self.entries[self.len - 1].1
+    }
+
+    fn get_mut(&mut self, k: u32) -> Option<&mut (u32, i32)> {
+        self.entries[..self.len].iter_mut().find(|e| e.0 == k)
+    }
+}
+
 /// GraphHopper's foot_priority (FootPriorityParser) as its code, for the way
 /// off any walking route. On one, GraphHopper makes it UNCHANGED whatever
 /// this says, which the cost model applies.
 pub fn foot_priority(w: &(impl Tags + ?Sized)) -> u8 {
     let hw = w.tag("highway").unwrap_or("");
     // weight → code; the highest weight wins, a later put overwrites.
-    let mut map: Vec<(u32, i32)> = vec![(0, UNCHANGED)];
-    let put = |m: &mut Vec<(u32, i32)>, k: u32, c: i32| {
-        if let Some(e) = m.iter_mut().find(|e| e.0 == k) {
-            e.1 = c;
-        } else {
-            m.push((k, c));
-            m.sort_by_key(|e| e.0);
-        }
-    };
+    let mut map = PriorityMap::new();
     if is(w, "foot", "designated") {
-        put(&mut map, 100, PREFER);
+        map.put(100, PREFER);
     }
     if is(w, "foot", "use_sidepath") {
-        put(&mut map, 100, VERY_BAD);
+        map.put(100, VERY_BAD);
     }
     let ms = match (maxspeed(w, false), maxspeed(w, true)) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -756,23 +822,23 @@ pub fn foot_priority(w: &(impl Tags + ?Sized)) -> u8 {
     let sides = sidewalks(w);
     let no_sidewalk = !sides.contains(&Sidewalk::OnRoad) && sides.iter().any(|s| matches!(s, Sidewalk::Absent | Sidewalk::Separate));
     if safe || ms.is_some_and(|s| s <= 20.0) {
-        put(&mut map, 40, PREFER);
+        map.put(40, PREFER);
         if has(w, "tunnel", INTENDED) {
-            put(&mut map, 40, if no_sidewalk { AVOID } else { UNCHANGED });
+            map.put(40, if no_sidewalk { AVOID } else { UNCHANGED });
         }
     } else if ms.is_some_and(|s| s > 50.0) || avoid.is_some() {
         if no_sidewalk {
-            put(&mut map, 40, avoid.unwrap_or(BAD));
+            map.put(40, avoid.unwrap_or(BAD));
         } else {
-            put(&mut map, 40, avoid.map_or(AVOID, |c| better(better(c))));
+            map.put(40, avoid.map_or(AVOID, |c| better(better(c))));
         }
     } else if no_sidewalk {
-        put(&mut map, 40, AVOID);
+        map.put(40, AVOID);
     }
     if has(w, "bicycle", &["official", "designated"]) {
-        put(&mut map, 44, SLIGHT_AVOID);
+        map.put(44, SLIGHT_AVOID);
     }
-    map.last().unwrap().1 as u8
+    map.last() as u8
 }
 
 /// A length as GraphHopper reads one (OSMValueExtractor.stringToMeter): "2.5",
@@ -884,23 +950,14 @@ fn class_value(v: &str) -> i32 {
 pub fn bike_priority(w: &(impl Tags + ?Sized)) -> f32 {
     let hw = w.tag("highway").unwrap_or("");
     // weight → code; the highest weight wins, a later put overwrites.
-    let mut map: Vec<(u32, i32)> = vec![(0, UNCHANGED)];
-    let put = |m: &mut Vec<(u32, i32)>, k: u32, c: i32| {
-        if let Some(e) = m.iter_mut().find(|e| e.0 == k) {
-            e.1 = c;
-        } else {
-            m.push((k, c));
-            m.sort_by_key(|e| e.0);
-        }
-    };
-    let last = |m: &Vec<(u32, i32)>| m.last().unwrap().1;
+    let mut map = PriorityMap::new();
     let designated = is_bike_designated(w);
     if designated {
         let good_surface = is(w, "tracktype", "grade1") || has(w, "surface", &["paved", "asphalt", "concrete"]);
         if hw == "path" || (hw == "track" && good_surface) {
-            put(&mut map, 100, VERY_NICE);
+            map.put(100, VERY_NICE);
         } else {
-            put(&mut map, 100, PREFER);
+            map.put(100, PREFER);
         }
     }
     let ms = match (maxspeed(w, false), maxspeed(w, true)) {
@@ -918,42 +975,39 @@ pub fn bike_priority(w: &(impl Tags + ?Sized)) -> f32 {
     let tunnel = has(w, "tunnel", INTENDED);
     if hw == "cycleway" {
         if has(w, "foot", INTENDED) && !is(w, "segregated", "yes") {
-            put(&mut map, 100, PREFER);
+            map.put(100, PREFER);
         } else {
-            put(&mut map, 100, VERY_NICE);
+            map.put(100, VERY_NICE);
         }
     } else if prefer || ms.is_some_and(|s| s <= 30.0) {
         if !high_speed {
-            put(&mut map, 40, if tunnel { UNCHANGED } else { SLIGHT_PREFER });
+            map.put(40, if tunnel { UNCHANGED } else { SLIGHT_PREFER });
         }
     } else if avoid.is_some() || (high_speed && hw != "track") {
         let code = avoid.unwrap_or(AVOID);
         if tunnel {
             let wc = worse(worse(code));
-            put(&mut map, 50, if wc == 0 { REACH_DESTINATION } else { wc });
+            map.put(50, if wc == 0 { REACH_DESTINATION } else { wc });
         } else {
-            put(&mut map, 50, code);
+            map.put(50, code);
         }
     }
     if is(w, "bicycle", "use_sidepath") {
-        put(&mut map, 100, REACH_DESTINATION);
+        map.put(100, REACH_DESTINATION);
     } else if is(w, "bicycle", "optional_sidepath") {
-        put(&mut map, 100, AVOID);
+        map.put(100, AVOID);
     }
-    let cw: Vec<&str> = ["cycleway", "cycleway:left", "cycleway:both", "cycleway:right"]
-        .iter()
-        .filter_map(|k| w.tag(k))
-        .collect();
+    let cw = ["cycleway", "cycleway:left", "cycleway:both", "cycleway:right"].map(|k| w.tag(k));
     let pushing = matches!(hw, "footway" | "pedestrian" | "steps" | "platform" | "path") || is(w, "service", "parking_aisle");
-    if cw.contains(&"track") {
-        put(&mut map, 100, VERY_NICE);
+    if cw.contains(&Some("track")) {
+        map.put(100, VERY_NICE);
     } else if ["lane", "opposite_track", "shared_lane", "share_busway", "shoulder"]
         .iter()
-        .any(|v| cw.contains(v))
+        .any(|v| cw.contains(&Some(*v)))
     {
-        let current = last(&map);
+        let current = map.last();
         if current < PREFER {
-            put(&mut map, 100, better(current));
+            map.put(100, better(current));
         }
     } else if pushing {
         let mut p = SLIGHT_AVOID;
@@ -967,20 +1021,20 @@ pub fn bike_priority(w: &(impl Tags + ?Sized)) -> f32 {
         if is(w, "foot", "yes") && !is(w, "segregated", "yes") {
             p = worse(p);
         }
-        put(&mut map, 100, p);
+        map.put(100, p);
     }
     if is(w, "railway", "tram") {
-        put(&mut map, 50, AVOID_MORE);
+        map.put(50, AVOID_MORE);
     }
     if let Some(v) = w.tag("class:bicycle:touring").or_else(|| w.tag("class:bicycle")) {
         let p = class_value(v);
-        match map.iter_mut().find(|e| e.0 == 100) {
+        match map.get_mut(100) {
             Some(e) if e.1 >= p => {}
             Some(e) => e.1 = p,
-            None => put(&mut map, 100, p),
+            None => map.put(100, p),
         }
     }
-    last(&map) as f32 / 10.0
+    map.last() as f32 / 10.0
 }
 
 // ---------------------------------------------------------------- GraphHopper's bike speed
@@ -1131,7 +1185,7 @@ pub fn bike_infra_directions(w: &(impl Tags + ?Sized)) -> (u8, u8) {
         return (INFRA_PATH, INFRA_PATH);
     }
     let (mut along, mut against) = (INFRA_NONE, INFRA_NONE);
-    for side in ["right", "left"] {
+    for side in [Side::Right, Side::Left] {
         let Some(kind) = side_infra(w, side) else { continue };
         let (fwd, back) = serves(w, side);
         if fwd {
@@ -1154,7 +1208,7 @@ pub fn bike_infra_directions(w: &(impl Tags + ?Sized)) -> (u8, u8) {
 /// GraphHopper's priority credits) carry: (along, against), by `serves`.
 fn track_directions(w: &(impl Tags + ?Sized)) -> (bool, bool) {
     let mut out = (false, false);
-    for side in ["right", "left"] {
+    for side in [Side::Right, Side::Left] {
         if side_value(w, side) == "track" {
             let (fwd, back) = serves(w, side);
             out = (out.0 || fwd, out.1 || back);
@@ -1208,9 +1262,52 @@ pub fn stored_bike_priority(w: &(impl Tags + ?Sized)) -> f32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    const fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    const fn cycleway(self) -> &'static str {
+        match self {
+            Self::Left => "cycleway:left",
+            Self::Right => "cycleway:right",
+        }
+    }
+
+    const fn oneway(self) -> &'static str {
+        match self {
+            Self::Left => "cycleway:left:oneway",
+            Self::Right => "cycleway:right:oneway",
+        }
+    }
+
+    const fn lane(self) -> &'static str {
+        match self {
+            Self::Left => "cycleway:left:lane",
+            Self::Right => "cycleway:right:lane",
+        }
+    }
+}
+
 /// The most specific facility direction, shared by classification and access.
-fn side_oneway<'a>(w: &'a (impl Tags + ?Sized), side: &str) -> Option<&'a str> {
-    w.tag(&format!("cycleway:{side}:oneway"))
+fn side_oneway(w: &(impl Tags + ?Sized), side: Side) -> Option<&str> {
+    w.tag(side.oneway())
         .or_else(|| w.tag("cycleway:both:oneway"))
         .or_else(|| w.tag("cycleway:oneway"))
 }
@@ -1222,7 +1319,7 @@ fn side_oneway<'a>(w: &'a (impl Tags + ?Sized), side: &str) -> Option<&'a str> {
 /// and a lone track where bikes may ride both ways: by country habit, that
 /// track carries its side's direction or both.
 /// A side's explicit `:oneway` wins; `no` means both directions.
-fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
+fn serves(w: &(impl Tags + ?Sized), side: Side) -> (bool, bool) {
     const ONEWAY: &[&str] = &["yes", "1", "true"];
     match side_oneway(w, side) {
         Some("no") => return (true, true),
@@ -1243,11 +1340,11 @@ fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
         // carries the traffic beside it. A cycleway drawn as its own way
         // opposite (`separate`) counts as a facility on that side too.
         const OPPOSITE: &[&str] = &["track", "opposite_track", "lane", "opposite_lane", "buffered_lane", "separate"];
-        let other = if side == "right" { "left" } else { "right" };
+        let other = side.other();
         if side_value(w, side) == "track" && !OPPOSITE.contains(&side_value(w, other)) {
             return (true, true);
         }
-        let near = if w.drives_on_left() { "left" } else { "right" };
+        let near = if w.drives_on_left() { Side::Left } else { Side::Right };
         return if side == near { (true, false) } else { (false, true) };
     };
     // Lone tracks on streets open to bikes both ways follow the local
@@ -1263,12 +1360,12 @@ fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
         "share_busway",
         "opposite_share_busway",
     ];
-    let other = if side == "right" { "left" } else { "right" };
+    let other = side.other();
     if side_value(w, side) == "track" && !OPPOSITE.contains(&side_value(w, other)) && bike_directions(w) == (true, true) {
         if w.one_way_tracks() == TrackHabit::TwoWay {
             return (true, true);
         }
-        let near = if w.drives_on_left() != flow.1 { "left" } else { "right" };
+        let near = if w.drives_on_left() != flow.1 { Side::Left } else { Side::Right };
         return if side == near { flow } else { (flow.1, flow.0) };
     }
     if side_value(w, side).starts_with("opposite") {
@@ -1279,28 +1376,20 @@ fn serves(w: &(impl Tags + ?Sized), side: &str) -> (bool, bool) {
 }
 
 /// What one side of the street has: its own key, else `both`, else the plain key.
-fn side_value<'a>(w: &'a (impl Tags + ?Sized), side: &str) -> &'a str {
-    w.tag(&format!("cycleway:{side}"))
+fn side_value(w: &(impl Tags + ?Sized), side: Side) -> &str {
+    w.tag(side.cycleway())
         .or_else(|| w.tag("cycleway:both"))
         .or_else(|| w.tag("cycleway"))
         .unwrap_or("")
 }
 
 /// What one side of the street has: its own key, else `both`, else the plain key.
-fn side_infra(w: &(impl Tags + ?Sized), side: &str) -> Option<u8> {
-    let value = w
-        .tag(&format!("cycleway:{side}"))
-        .or_else(|| w.tag("cycleway:both"))
-        .or_else(|| w.tag("cycleway"))
-        .unwrap_or("");
-    match value {
+fn side_infra(w: &(impl Tags + ?Sized), side: Side) -> Option<u8> {
+    match side_value(w, side) {
         "track" | "opposite_track" => Some(INFRA_PROTECTED),
         "lane" | "opposite_lane" | "buffered_lane" => {
             // The side's own marking, else both sides', else the plain key's.
-            let marking = w
-                .tag(&format!("cycleway:{side}:lane"))
-                .or_else(|| w.tag("cycleway:both:lane"))
-                .or_else(|| w.tag("cycleway:lane"));
+            let marking = w.tag(side.lane()).or_else(|| w.tag("cycleway:both:lane")).or_else(|| w.tag("cycleway:lane"));
             Some(if marking == Some("pictogram") {
                 INFRA_SHARROW
             } else if separated(w, side) {
@@ -1316,7 +1405,7 @@ fn side_infra(w: &(impl Tags + ?Sized), side: &str) -> Option<u8> {
 
 /// Something physical between that side's lane and the traffic, however the
 /// separation is tagged. Paint, a buffer or studs don't count.
-fn separated(w: &(impl Tags + ?Sized), side: &str) -> bool {
+fn separated(w: &(impl Tags + ?Sized), side: Side) -> bool {
     const BARRIERS: &[&str] = &[
         "kerb",
         "separation_kerb",
@@ -1343,12 +1432,16 @@ fn separated(w: &(impl Tags + ?Sized), side: &str) -> bool {
     // name no side: a side's `separation=no` isn't overruled by a general one.
     let (mut own, mut both, mut all) = (None, None, None);
     w.each(&mut |k, v| {
-        let parts: Vec<&str> = k.split(':').collect();
-        if parts[0] != "cycleway" || !parts.contains(&"separation") {
+        let mut parts = k.split(':');
+        if parts.next() != Some("cycleway") {
             return;
         }
-        let place = match parts[1] {
-            p if p == side => &mut own,
+        let Some(second) = parts.next() else { return };
+        if second != "separation" && !parts.any(|p| p == "separation") {
+            return;
+        }
+        let place = match second {
+            p if p == side.as_str() => &mut own,
             "both" => &mut both,
             "right" | "left" => return,
             _ => &mut all,
@@ -1932,7 +2025,7 @@ impl<'a, W: Tags + ?Sized> Implied<'a, W> {
             Defaults::TrunkClosed => {
                 let trunk = matches!(hw, "trunk" | "trunk_link") && untagged("access");
                 // A lane or a sidewalk says the road isn't an expressway, for that traveller.
-                let lane = side_infra(w, "right").is_some() || side_infra(w, "left").is_some();
+                let lane = side_infra(w, Side::Right).is_some() || side_infra(w, Side::Left).is_some();
                 let sidewalk = sidewalks(w).contains(&Sidewalk::OnRoad);
                 ((trunk && !lane).then_some("no"), (trunk && !sidewalk).then_some("no"))
             }
@@ -2017,11 +2110,30 @@ pub(crate) struct BuildFacility {
     pub riding: [f32; 2],
 }
 
+#[derive(Clone, Copy)]
+enum FacilityFact {
+    Surface,
+    Smoothness,
+    Width,
+}
+
+impl FacilityFact {
+    const fn keys(self, side: Side) -> (&'static str, &'static str, &'static str) {
+        match (side, self) {
+            (Side::Left, Self::Surface) => ("cycleway:left:surface", "cycleway:both:surface", "cycleway:surface"),
+            (Side::Right, Self::Surface) => ("cycleway:right:surface", "cycleway:both:surface", "cycleway:surface"),
+            (Side::Left, Self::Smoothness) => ("cycleway:left:smoothness", "cycleway:both:smoothness", "cycleway:smoothness"),
+            (Side::Right, Self::Smoothness) => ("cycleway:right:smoothness", "cycleway:both:smoothness", "cycleway:smoothness"),
+            (Side::Left, Self::Width) => ("cycleway:left:width", "cycleway:both:width", "cycleway:width"),
+            (Side::Right, Self::Width) => ("cycleway:right:width", "cycleway:both:width", "cycleway:width"),
+        }
+    }
+}
+
 /// A facility's own key, else both sides', else the plain cycleway key.
-fn side_fact<'a>(w: &'a (impl Tags + ?Sized), side: &str, fact: &str) -> Option<&'a str> {
-    w.tag(&format!("cycleway:{side}:{fact}"))
-        .or_else(|| w.tag(&format!("cycleway:both:{fact}")))
-        .or_else(|| w.tag(&format!("cycleway:{fact}")))
+fn side_fact(w: &(impl Tags + ?Sized), side: Side, fact: FacilityFact) -> Option<&str> {
+    let (own, both, plain) = fact.keys(side);
+    w.tag(own).or_else(|| w.tag(both)).or_else(|| w.tag(plain))
 }
 
 /// Replace only mapped facility facts. A width replaces the road's entire
@@ -2085,15 +2197,15 @@ pub(crate) fn facility_facts_in(
         }
         // Among equally classified facilities, use the kerb on the rider's
         // traffic side first. Never borrow facts from a lesser or unused side.
-        let near = if rules.left_hand != (direction == 1) { "left" } else { "right" };
-        let far = if near == "right" { "left" } else { "right" };
-        let side = [near, far].into_iter().find(|side| {
+        let near = if rules.left_hand != (direction == 1) { Side::Left } else { Side::Right };
+        let far = near.other();
+        let side = [near, far].into_iter().find(|&side| {
             let serves = serves(&implied, side);
             side_infra(&implied, side) == Some(best) && if direction == 0 { serves.0 } else { serves.1 }
         })?;
-        let surface = side_fact(w, side, "surface");
-        let smoothness = side_fact(w, side, "smoothness");
-        let width = side_fact(w, side, "width");
+        let surface = side_fact(w, side, FacilityFact::Surface);
+        let smoothness = side_fact(w, side, FacilityFact::Smoothness);
+        let width = side_fact(w, side, FacilityFact::Width);
         if surface.is_none() && smoothness.is_none() && width.is_none() {
             return None;
         }
@@ -2950,8 +3062,8 @@ YY\turban\t35 MPH
             ("-1", false, (false, true), (true, false)),
             ("-1", true, (true, false), (false, true)),
         ] {
-            for (side, by_side) in [("left", left), ("right", right)] {
-                let key = format!("cycleway:{side}");
+            for (side, by_side) in [(Side::Left, left), (Side::Right, right)] {
+                let key = format!("cycleway:{}", side.as_str());
                 let tags = [("highway", "secondary"), ("oneway", oneway), ("oneway:bicycle", "no"), (&key, "track")];
                 for habit in [TrackHabit::BySide, TrackHabit::TwoWay] {
                     let rules = Rules {
@@ -2962,7 +3074,7 @@ YY\turban\t35 MPH
                     let raw = way(&tags);
                     let w = Implied::new(&raw, rules);
                     let want = if habit == TrackHabit::TwoWay { (true, true) } else { by_side };
-                    assert_eq!(serves(&w, side), want, "{oneway}, {left_hand}, {side}, {habit:?}");
+                    assert_eq!(serves(&w, side), want, "{oneway}, {left_hand}, {side:?}, {habit:?}");
                     assert_eq!(track_directions(&w), want);
                     assert_eq!(track_held(&w), habit == TrackHabit::BySide);
                     assert_eq!(
@@ -2974,7 +3086,7 @@ YY\turban\t35 MPH
                     );
                     assert_eq!(WithoutTracks(&w).one_way_tracks(), habit);
                     assert_eq!(OpenBike(&w).one_way_tracks(), habit);
-                    let direction_key = format!("cycleway:{side}:oneway");
+                    let direction_key = format!("cycleway:{}:oneway", side.as_str());
                     for (own, explicit) in [("yes", (true, false)), ("-1", (false, true)), ("no", (true, true))] {
                         let explicit_tags = [&tags[..], &[(&direction_key, own)]].concat();
                         let raw = way(&explicit_tags);
@@ -2998,7 +3110,7 @@ YY\turban\t35 MPH
                 one_way_tracks: habit,
                 ..Rules::default()
             };
-            let serves_left = |tags: &[(&str, &str)]| serves(&Implied::new(&way(tags), rules), "left");
+            let serves_left = |tags: &[(&str, &str)]| serves(&Implied::new(&way(tags), rules), Side::Left);
             for key in ["cycleway:left:oneway", "cycleway:both:oneway", "cycleway:oneway"] {
                 for (value, want) in [
                     ("yes", (true, false)),

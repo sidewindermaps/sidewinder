@@ -7,7 +7,7 @@ use crate::graph::{Graph, NONE};
 use crate::sections::MappedSections;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 /// Writes a customized turn-table CCH sidecar atomically; returns file bytes.
@@ -22,13 +22,7 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
     meta["arcs"] = c.up_arc_len.len().into();
     meta["counts"] = serde_json::to_value(c.counts)?;
     let meta = serde_json::to_vec(&meta)?;
-
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".partial");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-
-    let secs: [(&str, &[u8]); 17] = [
+    let secs: [(&str, &[u8]); 18] = [
         ("graph_id", &g.graph_id),
         ("up_node_first", bytemuck::cast_slice(&c.up_node_first)),
         ("down_node_first", bytemuck::cast_slice(&c.down_node_first)),
@@ -46,15 +40,9 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
         ("loop_nodes", bytemuck::cast_slice(&c.loop_nodes)),
         ("loop_first", bytemuck::cast_slice(&c.loop_first)),
         ("loop_entries", bytemuck::cast_slice(&c.loop_entries)),
+        ("meta", &meta),
     ];
-    let mut w = crate::sections::Writer::new(&tmp, MAGIC, secs.len() + 1)?;
-    for (name, bytes) in secs {
-        w.write(name, bytes)?;
-    }
-    w.write("meta", &meta)?;
-    let size = w.finish()?;
-    std::fs::rename(&tmp, path).with_context(|| format!("moving {} into place", path.display()))?;
-    Ok(size)
+    crate::sections::write_atomic(path, MAGIC, &secs)
 }
 
 /// A mapped turn-table CCH file with its validated metadata.

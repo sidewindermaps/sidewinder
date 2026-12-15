@@ -520,6 +520,27 @@ impl Runner {
         jobs.insert(pos, job);
     }
 
+    /// If `job` is a public job promoted to internal while running (and the
+    /// runner is not stopping), re-queues it as `Origin::Internal` and returns
+    /// `None`; otherwise returns `Some(job)` unchanged.
+    fn try_requeue_promoted_internal(&self, q: &mut Queue, mut job: Job, defer: bool) -> Option<Job> {
+        if job.origin == Origin::Public && q.running.as_ref().is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
+            if let Some(r) = q.running.take()
+                && r.promoted_wide
+            {
+                job.mild = false;
+            }
+            let now = Instant::now();
+            job.origin = Origin::Internal;
+            job.queued = now;
+            job.ready = if defer { now + DEFER_FOR } else { now };
+            Self::insert_job(&mut q.jobs, job);
+            None
+        } else {
+            Some(job)
+        }
+    }
+
     fn work(self: Arc<Self>) {
         loop {
             let job = {
@@ -593,9 +614,20 @@ impl Runner {
                             }
                         }
                         Self::insert_job(&mut q.jobs, job);
+                    } else if job.origin == Origin::Public {
+                        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(job) = self.try_requeue_promoted_internal(&mut q, job, true) {
+                            drop(q);
+                            // Record refusal under `Origin::Public` so a public deferral expiry
+                            // never poisons internal `s.tried`.
+                            job.cache
+                                .finished(&job.key, Origin::Public, Made::Refused(Origin::Public, format!("deferral expired: {why}")));
+                            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            if self.try_requeue_promoted_internal(&mut q, job, true).is_some() {
+                                q.running = None;
+                            }
+                        }
                     } else {
-                        // Record refusal under `job.origin` so a public deferral expiry
-                        // never poisons internal `s.tried`.
                         job.cache
                             .finished(&job.key, job.origin, Made::Refused(job.origin, format!("deferral expired: {why}")));
                         self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
@@ -606,35 +638,11 @@ impl Runner {
                     // If an internal caller promoted this running public job mid-flight,
                     // atomically re-queue it once as `Origin::Internal` instead.
                     let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    if q.running.as_ref().is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
-                        let mut upgraded = job;
-                        if let Some(r) = q.running.take()
-                            && r.promoted_wide
-                        {
-                            upgraded.mild = false;
-                        }
-                        let now = Instant::now();
-                        upgraded.origin = Origin::Internal;
-                        upgraded.queued = now;
-                        upgraded.ready = now;
-                        Self::insert_job(&mut q.jobs, upgraded);
-                    } else {
+                    if let Some(job) = self.try_requeue_promoted_internal(&mut q, job, false) {
                         drop(q);
                         job.cache.finished(&job.key, Origin::Public, Made::Refused(Origin::Public, why));
                         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        if q.running.as_ref().is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
-                            let mut upgraded = job;
-                            if let Some(r) = q.running.take()
-                                && r.promoted_wide
-                            {
-                                upgraded.mild = false;
-                            }
-                            let now = Instant::now();
-                            upgraded.origin = Origin::Internal;
-                            upgraded.queued = now;
-                            upgraded.ready = now;
-                            Self::insert_job(&mut q.jobs, upgraded);
-                        } else {
+                        if self.try_requeue_promoted_internal(&mut q, job, false).is_some() {
                             q.running = None;
                         }
                     }
@@ -1379,8 +1387,11 @@ impl Cache {
         };
         let topology = self.pool.topology().clone();
         let need = 4 * topology.n_arcs() as u64 + (1 << 20);
-        // Room first: the least recently used eligible file goes if the cache
-        // is full, and its bytes count as free; none used lately goes.
+        let required = need.saturating_add(keep_free);
+        // Room and disk check first so a doomed build doesn't burn CPU. Only
+        // pre-evict before customization when disk space actually requires
+        // reclaiming the victim up front; otherwise keep warm files intact
+        // until customization completes and is ready to write.
         let evict = match self.room(mild, origin) {
             Ok(e) => e,
             Err(why) => return Made::Refused(origin, why),
@@ -1390,19 +1401,21 @@ impl Cache {
             Err(e) => return Made::Failed(format!("{e:#}")),
         };
         let potential_free = evict.as_ref().map_or(0, |e| e.1);
-        if free.saturating_add(potential_free) < need.saturating_add(keep_free) {
+        if free.saturating_add(potential_free) < required {
             return Made::Refused(origin, "not enough disk after customization and reserve".into());
         }
-        if let Some((old, _)) = evict
-            && let Err(why) = self.evict(&old, origin, mild)
-        {
-            return Made::Refused(origin, why);
-        }
-        // Only the filesystem knows whether the unlinked mapping freed disk.
-        match free_bytes(&self.dir) {
-            Ok(free) if free >= need.saturating_add(keep_free) => {}
-            Ok(_) => return Made::Refused(origin, "not enough disk actually freed after eviction".into()),
-            Err(e) => return Made::Failed(format!("{e:#}")),
+        if free < required {
+            if let Some((old, _)) = evict
+                && let Err(why) = self.evict(&old, origin, mild)
+            {
+                return Made::Refused(origin, why);
+            }
+            // Only the filesystem knows whether the unlinked mapping freed disk.
+            match free_bytes(&self.dir) {
+                Ok(free) if free >= required => {}
+                Ok(_) => return Made::Refused(origin, "not enough disk actually freed after eviction".into()),
+                Err(e) => return Made::Failed(format!("{e:#}")),
+            }
         }
         let Some(c) = weights::customize_until(self.g, &topology, down, &profile, stop) else {
             return Made::Nothing;
@@ -1410,9 +1423,32 @@ impl Cache {
         if stop() {
             return Made::Nothing;
         }
-        // Re-read running promotion flags before persisting metadata so an
-        // in-flight promotion to `Internal` survives restarts on disk too.
+        // Re-read running promotion flags before eviction and persisting
+        // metadata so an in-flight promotion to `Internal` applies to both.
         let (origin, mild) = self.runner.running_effective(&self.region, key, origin, mild);
+        let evict = match self.room(mild, origin) {
+            Ok(e) => e,
+            Err(why) => return Made::Refused(origin, why),
+        };
+        let free = match free_bytes(&self.dir) {
+            Ok(f) => f,
+            Err(e) => return Made::Failed(format!("{e:#}")),
+        };
+        let potential_free = evict.as_ref().map_or(0, |e| e.1);
+        if free.saturating_add(potential_free) < required {
+            return Made::Refused(origin, "not enough disk after customization and reserve".into());
+        }
+        if let Some((old, _)) = evict {
+            if let Err(why) = self.evict(&old, origin, mild) {
+                return Made::Refused(origin, why);
+            }
+            // Only the filesystem knows whether the unlinked mapping freed disk.
+            match free_bytes(&self.dir) {
+                Ok(free) if free >= required => {}
+                Ok(_) => return Made::Refused(origin, "not enough disk actually freed after eviction".into()),
+                Err(e) => return Made::Failed(format!("{e:#}")),
+            }
+        }
         let path = self.dir.join(file_name(key));
         let meta = json!({
             "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2]},
@@ -1727,7 +1763,7 @@ mod review_tests {
     fn admission_is_checked_when_worker_starts_not_when_queued() {
         let (cache, dir) = fixture("start-time");
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let go_rx = Mutex::new(go_rx);
         *cache.runner.at_level.lock().unwrap() = Some(Arc::new(move || {
             entered_tx.send(()).unwrap();
@@ -1840,6 +1876,130 @@ mod review_tests {
         assert!(mapping.upgrade().is_some(), "retirement still owns the mapping");
         drop(retired);
         assert!(mapping.upgrade().is_none(), "last mapping drops after mutex release");
+        cache.runner.shutdown(Duration::from_secs(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_or_panicked_customization_preserves_existing_cached_file() {
+        let (cache, dir) = fixture("deferred-evict");
+        let a = wide();
+        let hash_a = Profile::of(cache.g, "", &a).key_hash();
+        let path_a = cache.dir.join(file_name(&hash_a));
+        assert!(cache.request(&hash_a, &a));
+        wait_for(|| !cache.preparing(&hash_a));
+        assert!(cache.has_profile(&hash_a, &a));
+        assert!(path_a.exists());
+
+        // 1. A panic during customize_until on a full 1-slot cache must leave A cached and on disk.
+        let mut b = wide();
+        b.vibrant_factor *= 1.1;
+        let hash_b = Profile::of(cache.g, "", &b).key_hash();
+        cache.runner.panic_next.store(true, Ordering::Relaxed);
+        assert!(cache.request(&hash_b, &b));
+        wait_for(|| !cache.preparing(&hash_b));
+        assert_eq!(cache.health()["failed"], 1);
+        assert!(cache.has_profile(&hash_a, &a), "panicked build must not evict warm profile");
+        assert!(path_a.exists(), "panicked build must keep existing .w file on disk");
+        assert!(!cache.has(&hash_b));
+
+        // 2. Shutdown cancellation during customize_until on a full 1-slot cache must also keep A intact.
+        let mut c = wide();
+        c.vibrant_factor *= 1.2;
+        let hash_c = Profile::of(cache.g, "", &c).key_hash();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        *cache.runner.at_level.lock().unwrap() = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = go_rx.lock().unwrap().recv();
+        }));
+        assert!(cache.request(&hash_c, &c));
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(cache.has_profile(&hash_a, &a), "warm profile stays cached while replacement builds");
+        assert!(path_a.exists(), "warm .w file stays on disk while replacement builds");
+
+        let r = cache.runner.clone();
+        let stopping = std::thread::spawn(move || r.shutdown(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        *cache.runner.at_level.lock().unwrap() = None;
+        drop(go_tx);
+        stopping.join().unwrap();
+
+        assert!(cache.has_profile(&hash_a, &a), "cancelled build must not evict warm profile");
+        assert!(path_a.exists(), "cancelled build must keep existing .w file on disk");
+        assert!(!cache.has(&hash_c));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expired_deferred_public_job_promoted_to_internal_requeues_instead_of_expiring() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-m6-review-defer-promo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = town();
+        let pool = write_pool(g, &dir.join("map"), &["safer", "direct"]);
+        let runner = Runner::start_with(1, 0, usize::MAX, None, 0, 1, None).unwrap();
+        let (probe_in_tx, probe_in_rx) = std::sync::mpsc::channel();
+        let (probe_go_tx, probe_go_rx) = std::sync::mpsc::channel();
+        let probe_go_rx = Mutex::new(probe_go_rx);
+        let first_probe = std::sync::atomic::AtomicBool::new(true);
+        *runner.probe.lock().unwrap() = Arc::new(move |_| {
+            if first_probe.swap(false, Ordering::SeqCst) {
+                let _ = probe_in_tx.send(());
+                let _ = probe_go_rx.lock().unwrap().recv();
+                return Err("transient pressure".into());
+            }
+            Ok(())
+        });
+        let (cache, _) = Cache::open("review", &dir.join("cache"), 2, g, pool, runner, Default::default()).unwrap();
+        cache.set_in_use(Duration::ZERO);
+
+        let p = wide();
+        let hash = Profile::of(cache.g, "", &p).key_hash();
+        // Queue a public job whose deferral window expires while paused inside the probe.
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(250);
+        {
+            let mut q = cache.runner.queue.lock().unwrap();
+            q.jobs.push_back(Job {
+                cache: cache.clone(),
+                mild: true,
+                origin: Origin::Public,
+                key: hash.clone(),
+                params: p.clone(),
+                queued: deadline - MAX_DEFER,
+                ready: now,
+            });
+            cache.runner.wake.notify_all();
+        }
+        probe_in_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Wait for MAX_DEFER to elapse, then promote the running public job to internal wide.
+        if let Some(rem) = (deadline + Duration::from_millis(10)).checked_duration_since(Instant::now()) {
+            std::thread::sleep(rem);
+        }
+        assert!(cache.request(&hash, &p), "internal caller promotes running public job");
+        probe_go_tx.send(()).unwrap();
+
+        // Must re-queue as Origin::Internal (wide) instead of expiring!
+        wait_for(|| {
+            let q = cache.runner.queue.lock().unwrap();
+            q.running.is_none() && q.jobs.iter().any(|j| j.key == hash)
+        });
+        {
+            let mut q = cache.runner.queue.lock().unwrap();
+            let job = q.jobs.iter_mut().find(|j| j.key == hash).unwrap();
+            assert_eq!(job.origin, Origin::Internal);
+            assert!(!job.mild);
+            job.ready = Instant::now();
+            cache.runner.wake.notify_all();
+        }
+        wait_for(|| !cache.preparing(&hash));
+        assert!(cache.has_profile(&hash, &p));
+        assert_eq!(cache.origin_of(&hash), Some(Origin::Internal));
+        assert_eq!(cache.health()["refused"], 0);
+        assert_eq!(cache.health()["publicRefused"], 0);
+
         cache.runner.shutdown(Duration::from_secs(2));
         std::fs::remove_dir_all(dir).unwrap();
     }

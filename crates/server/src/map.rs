@@ -442,6 +442,20 @@ impl Map {
         .clone()
     }
 
+    /// Look up `p`'s cached metric without inserting on miss, bumping LRU
+    /// recency, or touching customizer `.w` files.
+    pub(crate) fn peek_metric(&self, p: &Params) -> Option<Arc<Metric<'static>>> {
+        if p.custom {
+            self.custom.lock().unwrap_or_else(PoisonError::into_inner).peek(p)
+        } else {
+            self.metrics
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(p as &dyn metric_key::Keyed)
+                .and_then(|cell| cell.get().cloned())
+        }
+    }
+
     pub(crate) fn snap(&self, m: &Metric, p: [f64; 2]) -> Result<Snap, Problem> {
         self.snapper.snap(self.g, m, p, SNAP_M).ok_or_else(|| Problem::new(422, "not_near", NOT_NEAR))
     }

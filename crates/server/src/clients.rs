@@ -534,12 +534,20 @@ impl Registry {
     pub fn last_good(&self) -> bool {
         self.current.read().unwrap_or_else(PoisonError::into_inner).last_good
     }
-    pub fn identify(&self, digest: &str, from_env: bool) -> Option<Identity> {
+    pub fn identify_who(&self, digest: &str, from_env: bool) -> Who {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
         match current.keys.get(digest) {
-            Some(client) => client.clone(), // Includes revoked: never fall back.
-            None if from_env => Some(Identity::new("env", current.env_plan.clone())),
-            None => None,
+            // A revoked store key is refused here: never looked up elsewhere.
+            Some(Some(client)) => Who::Key(client.clone()),
+            Some(None) => Who::Refused,
+            None if from_env => Who::Key(Identity::new("env", current.env_plan.clone())),
+            None => Who::Unknown,
+        }
+    }
+    pub fn identify(&self, digest: &str, from_env: bool) -> Option<Identity> {
+        match self.identify_who(digest, from_env) {
+            Who::Key(client) => Some(client),
+            Who::Refused | Who::Unknown => None,
         }
     }
     pub fn contains(&self, digest: &str) -> bool {
@@ -629,10 +637,7 @@ impl Keys for ClientKeys {
     fn identify(&self, key: &Presented) -> Who {
         let from_env = self.env_hashes.contains(key.digest);
         if let Some(store) = &self.clients {
-            if store.contains(key.digest) || from_env {
-                // A revoked store key is refused here: never looked up elsewhere.
-                return store.identify(key.digest, from_env).map_or(Who::Refused, Who::Key);
-            }
+            return store.identify_who(key.digest, from_env);
         } else if self.valid(key.key) {
             return Who::Key(Identity::new("env", Plan::internal()));
         }
@@ -755,5 +760,66 @@ mod tests {
         assert!(nested_store.exists());
         assert!(t.0.join(last_good.file_name().unwrap()).exists());
         assert!(t.0.join(plans.file_name().unwrap()).exists());
+    }
+
+    #[test]
+    fn identify_who_classifies_atomically_across_concurrent_removals() {
+        let t = Temp::new();
+        let mut s = Store::defaults();
+        s.add("active".into(), "Active".into(), "standard".into()).unwrap();
+        s.add_hash("active", hash("active-secret")).unwrap();
+        s.add("revoked".into(), "Revoked".into(), "standard".into()).unwrap();
+        s.add_hash("revoked", hash("revoked-secret")).unwrap();
+        s.revoke("revoked", "k1").unwrap();
+        s.write(&t.store()).unwrap();
+
+        let keys = ClientKeys::default()
+            .with_env(&["env-secret".into(), "revoked-secret".into()])
+            .with_store(t.store())
+            .unwrap();
+        let check = |secret: &str| {
+            let digest = hash(secret);
+            keys.identify(&Presented { key: secret, digest: &digest })
+        };
+        assert!(matches!(check("active-secret"), Who::Key(id) if id.id == "active"));
+        assert!(matches!(check("revoked-secret"), Who::Refused), "revoked store key must shadow env key");
+        assert!(matches!(check("env-secret"), Who::Key(id) if id.id == "env"));
+        assert!(matches!(check("unknown-secret"), Who::Unknown));
+
+        // Concurrently toggle a non-revoked key in and out of the store: single-lock
+        // identify_who must observe either Who::Key or Who::Unknown, never Who::Refused.
+        let store_path = t.store();
+        let with_key = s.clone();
+        let mut without_key = s;
+        without_key.clients.retain(|c| c.id != "active");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let keys_ref = &keys;
+            let done_ref = &done;
+            let reader = scope.spawn(move || {
+                let digest = hash("active-secret");
+                let presented = Presented {
+                    key: "active-secret",
+                    digest: &digest,
+                };
+                while !done_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert!(
+                        !matches!(keys_ref.identify(&presented), Who::Refused),
+                        "concurrently removed active key must never misclassify as Refused"
+                    );
+                }
+            });
+            let registry = keys.clients().unwrap();
+            for i in 0..40 {
+                if i % 2 == 0 {
+                    without_key.write(&store_path).unwrap();
+                } else {
+                    with_key.write(&store_path).unwrap();
+                }
+                let _ = registry.reload();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            reader.join().unwrap();
+        });
     }
 }

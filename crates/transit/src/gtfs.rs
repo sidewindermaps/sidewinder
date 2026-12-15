@@ -410,6 +410,11 @@ pub struct Options {
     pub exclude: HashSet<String>,
 }
 
+/// Whether `(lat, lon)` is finite and within WGS84 degree bounds.
+pub(crate) fn valid_wgs84(lat: f64, lon: f64) -> bool {
+    lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
+}
+
 pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     let mut z = Archive::open(path)?;
     let ex = &opts.exclude;
@@ -456,8 +461,9 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     let mut zero = 0;
     table(&mut z, "stops.txt", ex, |c, r| {
         let sid = field(r, c.get("stop_id")).to_string();
-        let lat: f64 = field(r, c.get("stop_lat")).parse().unwrap_or(0.0);
-        let lon: f64 = field(r, c.get("stop_lon")).parse().unwrap_or(0.0);
+        let raw_lat: f64 = field(r, c.get("stop_lat")).parse().unwrap_or(0.0);
+        let raw_lon: f64 = field(r, c.get("stop_lon")).parse().unwrap_or(0.0);
+        let (lat, lon) = if valid_wgs84(raw_lat, raw_lon) { (raw_lat, raw_lon) } else { (0.0, 0.0) };
         if lat.abs() < 1e-6 && lon.abs() < 1e-6 {
             zero += 1;
         }
@@ -699,8 +705,15 @@ pub fn shapes(path: &Path, wanted: &HashSet<&str>, exclude: &HashSet<String>) ->
             return Ok(());
         }
         let seq: u32 = field(r, c.get("shape_pt_sequence")).parse().unwrap_or(0);
-        let lat: f64 = field(r, c.get("shape_pt_lat")).parse().unwrap_or(0.0);
-        let lon: f64 = field(r, c.get("shape_pt_lon")).parse().unwrap_or(0.0);
+        let Ok(lat) = field(r, c.get("shape_pt_lat")).parse::<f64>() else {
+            return Ok(());
+        };
+        let Ok(lon) = field(r, c.get("shape_pt_lon")).parse::<f64>() else {
+            return Ok(());
+        };
+        if !valid_wgs84(lat, lon) {
+            return Ok(());
+        }
         match rows.get_mut(sid.as_ref()) {
             Some(v) => v.push((seq, [lon, lat])),
             None => {
@@ -928,6 +941,94 @@ mod tests {
         )
         .unwrap();
         assert!(load(&dir, "freq", &opts).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_finite_and_out_of_range_stop_and_shape_coords_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("gtfs-bad-coords-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agency.txt"),
+            "agency_id,agency_name,agency_url,agency_timezone\nA,Test,https://example.org,UTC\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("stops.txt"),
+            concat!(
+                "stop_id,stop_name,stop_lat,stop_lon\n",
+                "GOOD1,Good One,45.5,-122.6\n",
+                "GOOD2,Good Edge,-90.0,180.0\n",
+                "BAD_NAN,Nan,NaN,-122.6\n",
+                "BAD_INF,Inf,inf,-122.6\n",
+                "BAD_NEGINF,NegInf,45.5,-inf\n",
+                "BAD_RANGE_LAT,HighLat,999.0,-122.6\n",
+                "BAD_RANGE_LON,HighLon,45.5,999.0\n",
+                "BAD_LOW_LAT,LowLat,-90.1,0.0\n",
+                "BAD_LOW_LON,LowLon,0.0,-180.1\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("routes.txt"), "route_id,agency_id,route_short_name,route_type\nR1,A,1,3\n").unwrap();
+        std::fs::write(dir.join("trips.txt"), "route_id,service_id,trip_id,shape_id\nR1,SVC,T1,SHP1\n").unwrap();
+        std::fs::write(
+            dir.join("stop_times.txt"),
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,GOOD1,1\nT1,08:10:00,08:10:00,GOOD2,2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("calendar.txt"),
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nSVC,1,1,1,1,1,1,1,20261101,20261110\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shapes.txt"),
+            concat!(
+                "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n",
+                "SHP1,45.5,-122.6,1\n",
+                "SHP1,NaN,-122.6,2\n",
+                "SHP1,inf,-122.6,3\n",
+                "SHP1,45.5,-inf,4\n",
+                "SHP1,999.0,-122.6,5\n",
+                "SHP1,45.5,999.0,6\n",
+                "SHP1,45.6,-122.5,7\n",
+                "SHP_ALL_BAD,NaN,inf,1\n",
+                "SHP_ALL_BAD,999.0,-inf,2\n",
+            ),
+        )
+        .unwrap();
+
+        let opts = Options {
+            first: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            last: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+            exclude: HashSet::new(),
+        };
+        let feed = load(&dir, "coords", &opts).unwrap();
+        assert_eq!(feed.warnings.get("stops at 0,0 (not boardable)"), Some(&7));
+        let stop = |id: &str| {
+            let idx = feed.stop_index[id] as usize;
+            (feed.stops[idx].lat, feed.stops[idx].lon)
+        };
+        assert_eq!(stop("GOOD1"), (45.5, -122.6));
+        assert_eq!(stop("GOOD2"), (-90.0, 180.0));
+        for bad in [
+            "BAD_NAN",
+            "BAD_INF",
+            "BAD_NEGINF",
+            "BAD_RANGE_LAT",
+            "BAD_RANGE_LON",
+            "BAD_LOW_LAT",
+            "BAD_LOW_LON",
+        ] {
+            assert_eq!(stop(bad), (0.0, 0.0), "{bad}");
+        }
+
+        let wanted = HashSet::from(["SHP1", "SHP_ALL_BAD"]);
+        let loaded_shapes = shapes(&dir, &wanted, &HashSet::new()).unwrap();
+        assert_eq!(loaded_shapes.get("SHP1").unwrap(), &[[-122.6, 45.5], [-122.5, 45.6]]);
+        assert!(!loaded_shapes.contains_key("SHP_ALL_BAD"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

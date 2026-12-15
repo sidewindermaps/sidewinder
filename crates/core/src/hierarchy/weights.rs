@@ -365,18 +365,16 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
     meta["arcs"] = c.up.len().into();
     meta["counts"] = serde_json::to_value(c.counts)?;
     let meta = serde_json::to_vec(&meta)?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".partial");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let mut w = crate::sections::Writer::new(&tmp, MAGIC, 4)?;
-    w.write("graph_id", &g.graph_id)?;
-    w.write("up", bytemuck::cast_slice(&c.up))?;
-    w.write("down", bytemuck::cast_slice(&c.down))?;
-    w.write("meta", &meta)?;
-    let size = w.finish()?;
-    std::fs::rename(&tmp, path).with_context(|| format!("moving {} into place", path.display()))?;
-    Ok(size)
+    crate::sections::write_atomic(
+        path,
+        MAGIC,
+        &[
+            ("graph_id", &g.graph_id),
+            ("up", bytemuck::cast_slice(&c.up)),
+            ("down", bytemuck::cast_slice(&c.down)),
+            ("meta", &meta),
+        ],
+    )
 }
 
 /// A weights file, safely mapped (each `ArcWeights` owns its `Arc<Mmap>`).

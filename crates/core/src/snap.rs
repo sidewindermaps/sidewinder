@@ -326,22 +326,20 @@ impl Snapper {
         !matches!(wi.rc(), RoadClass::Motorway | RoadClass::Trunk) && !wi.has(graph::W_TUNNEL) && !wi.has(graph::W_FERRY)
     }
 
-    /// Every model-usable stretch whose geometry passes within `radius`
-    /// metres. Unlike endpoint snapping, this includes tunnels, ferries,
-    /// small islands and Alleycat-only ways. No access or snap rules change.
-    pub fn within_radius(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<u32> {
+    /// Shared box-tree traversal for radius queries: calls `visit(edge, qx, qy, kx, ky)`
+    /// for every edge in every leaf box within `radius` metres of `p`.
+    fn visit_within(&self, p: [f64; 2], radius: f64, mut visit: impl FnMut(u32, f64, f64, f64, f64)) {
         if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
-            return Vec::new();
+            return;
         }
         let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
         let ky = 110_540.0 * 1e-7;
         let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
         if !qx.is_finite() || !qy.is_finite() {
-            return Vec::new();
+            return;
         }
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
-        let mut found = Vec::new();
         while let Some((level, idx)) = pending.pop() {
             let b = &self.levels[level][idx];
             let gap = |x: f64| (b[0] as f64 - x).max(x - b[2] as f64).max(0.0);
@@ -359,15 +357,24 @@ impl Snapper {
             }
             if level == 0 {
                 for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
-                    let e = e as u32;
-                    if (m.usable(e * 2) || m.usable(e * 2 + 1)) && nearest_segment(g, e, qx, qy, kx, ky).is_some_and(|(d, _, _)| d <= radius) {
-                        found.push(e);
-                    }
+                    visit(e as u32, qx, qy, kx, ky);
                 }
             } else {
                 pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
             }
         }
+    }
+
+    /// Every model-usable stretch whose geometry passes within `radius`
+    /// metres. Unlike endpoint snapping, this includes tunnels, ferries,
+    /// small islands and Alleycat-only ways. No access or snap rules change.
+    pub fn within_radius(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<u32> {
+        let mut found = Vec::new();
+        self.visit_within(p, radius, |e, qx, qy, kx, ky| {
+            if (m.usable(e * 2) || m.usable(e * 2 + 1)) && nearest_segment(g, e, qx, qy, kx, ky).is_some_and(|(d, _, _)| d <= radius) {
+                found.push(e);
+            }
+        });
         found.sort_unstable();
         found
     }
@@ -378,44 +385,15 @@ impl Snapper {
     /// islands: for laying a line onto the graph (`matching`), not choosing
     /// where a route starts.
     pub fn near(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<Candidate> {
-        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
-            return Vec::new();
-        }
-        let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
-        let ky = 110_540.0 * 1e-7;
-        let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
-        if !qx.is_finite() || !qy.is_finite() {
-            return Vec::new();
-        }
-        let top = self.levels.len() - 1;
-        let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         let mut found: Vec<(f64, u32, u32, f64)> = Vec::new();
-        while let Some((level, idx)) = pending.pop() {
-            let b = &self.levels[level][idx];
-            let gap = |x: f64| (b[0] as f64 - x).max(x - b[2] as f64).max(0.0);
-            let dx = if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
-                0.0
-            } else {
-                gap(qx).min(gap(qx - 3.6e9)).min(gap(qx + 3.6e9)) * kx
-            };
-            let dy = (b[1] as f64 - qy).max(qy - b[3] as f64).max(0.0) * ky;
-            if dx.hypot(dy) > radius {
-                continue;
+        self.visit_within(p, radius, |e, qx, qy, kx, ky| {
+            if let Some((d, seg, t)) = nearest_segment(g, e, qx, qy, kx, ky)
+                && d <= radius
+                && (m.usable(e * 2) || m.usable(e * 2 + 1))
+            {
+                found.push((d, e, seg, t));
             }
-            if level == 0 {
-                for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
-                    let e = e as u32;
-                    if let Some((d, seg, t)) = nearest_segment(g, e, qx, qy, kx, ky)
-                        && d <= radius
-                        && (m.usable(e * 2) || m.usable(e * 2 + 1))
-                    {
-                        found.push((d, e, seg, t));
-                    }
-                }
-            } else {
-                pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
-            }
-        }
+        });
         found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         found
             .into_iter()
@@ -437,51 +415,20 @@ impl Snapper {
     /// where a rider can't see the point, nor a small island no route
     /// reaches (the islands snapping keeps off).
     pub fn passing(&self, g: &Graph, m: &Metric, p: [f64; 2], radius: f64) -> Vec<(u32, Vec<(f64, f64)>)> {
-        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
-            return Vec::new();
-        }
-        let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
-        let ky = 110_540.0 * 1e-7;
-        let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
-        if !qx.is_finite() || !qy.is_finite() {
-            return Vec::new();
-        }
-        let top = self.levels.len() - 1;
-        let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         let mut found = Vec::new();
-        while let Some((level, idx)) = pending.pop() {
-            let b = &self.levels[level][idx];
-            let gap = |x: f64| (b[0] as f64 - x).max(x - b[2] as f64).max(0.0);
-            // As `within_radius`: a box spanning more than half the world
-            // can't prune longitude.
-            let dx = if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
-                0.0
-            } else {
-                gap(qx).min(gap(qx - 3.6e9)).min(gap(qx + 3.6e9)) * kx
-            };
-            let dy = (b[1] as f64 - qy).max(qy - b[3] as f64).max(0.0) * ky;
-            if dx.hypot(dy) > radius {
-                continue;
+        self.visit_within(p, radius, |e, qx, qy, kx, ky| {
+            if !(m.usable(e * 2) || m.usable(e * 2 + 1)) || self.islanded(g, m, e) {
+                return;
             }
-            if level == 0 {
-                for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
-                    let e = e as u32;
-                    if !(m.usable(e * 2) || m.usable(e * 2 + 1)) || self.islanded(g, m, e) {
-                        continue;
-                    }
-                    let wi = g.way_hot_of(e * 2);
-                    if wi.has(graph::W_TUNNEL) || wi.has(graph::W_FERRY) {
-                        continue;
-                    }
-                    let spans = spans_within(g, e, qx, qy, kx, ky, radius);
-                    if !spans.is_empty() {
-                        found.push((e, spans));
-                    }
-                }
-            } else {
-                pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
+            let wi = g.way_hot_of(e * 2);
+            if wi.has(graph::W_TUNNEL) || wi.has(graph::W_FERRY) {
+                return;
             }
-        }
+            let spans = spans_within(g, e, qx, qy, kx, ky, radius);
+            if !spans.is_empty() {
+                found.push((e, spans));
+            }
+        });
         found.sort_unstable_by_key(|x| x.0);
         found
     }

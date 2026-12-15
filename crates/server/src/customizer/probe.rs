@@ -10,6 +10,14 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))
 }
 
+fn read_optional(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+    }
+}
+
 fn field(text: &str, name: &str) -> Result<u64, String> {
     text.lines()
         .find_map(|line| {
@@ -31,14 +39,33 @@ fn check_at(lock_file: Option<&Path>, need: u64, proc: &Path, cgroups: &Path, li
             if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
                 return Err("invalid cgroup path".into());
             }
-            let dir = cgroups.join(relative);
-            let max = read(&dir.join("memory.max"))?;
-            if max.trim() != "max" {
-                let max: u64 = max.trim().parse().map_err(|_| "invalid cgroup memory.max")?;
-                let anon = field(&read(&dir.join("memory.stat"))?, "anon")?;
-                if max.saturating_sub(anon) < need {
-                    return Err(format!("cgroup memory.max {max} minus anon {anon} bytes, need {need}"));
+            let mut tightest: Option<(u64, u64)> = None;
+            for ancestor in relative.ancestors() {
+                let dir = if ancestor.as_os_str().is_empty() {
+                    cgroups.to_path_buf()
+                } else {
+                    cgroups.join(ancestor)
+                };
+                let Some(max) = read_optional(&dir.join("memory.max"))? else {
+                    continue;
+                };
+                if max.trim() == "max" {
+                    continue;
                 }
+                let max: u64 = max.trim().parse().map_err(|_| "invalid cgroup memory.max")?;
+                let anon = match read_optional(&dir.join("memory.stat"))? {
+                    Some(stat) => field(&stat, "anon")?,
+                    None => 0,
+                };
+                let avail = max.saturating_sub(anon);
+                if tightest.is_none_or(|(best_max, best_anon)| avail < best_max.saturating_sub(best_anon)) {
+                    tightest = Some((max, anon));
+                }
+            }
+            if let Some((max, anon)) = tightest
+                && max.saturating_sub(anon) < need
+            {
+                return Err(format!("cgroup memory.max {max} minus anon {anon} bytes, need {need}"));
             }
         } else {
             // A v1 hierarchy does not expose the v2 probes; no v2 limit.
@@ -124,6 +151,74 @@ mod tests {
         drop(lock);
         std::fs::write(&stat, "file 123\n").unwrap();
         assert!(probe(1).unwrap_err().contains("anon"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn host_root_cgroup_without_memory_max_uses_mem_available() {
+        let root = std::env::temp_dir().join(format!("sidewinder-probe-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        let groups = root.join("cgroups");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        std::fs::create_dir_all(&groups).unwrap();
+        std::fs::write(proc.join("meminfo"), "MemAvailable: 100 kB\n").unwrap();
+        std::fs::write(proc.join("self/cgroup"), "0::/\n").unwrap();
+        // Host root cgroup v2 has no memory.max file.
+        assert!(check_at(None, 100 * 1024, &proc, &groups, true).is_ok());
+        assert!(check_at(None, 100 * 1024 + 1, &proc, &groups, true).unwrap_err().contains("MemAvailable"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn container_root_cgroup_with_memory_max_enforces_limit() {
+        let root = std::env::temp_dir().join(format!("sidewinder-probe-container-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        let groups = root.join("cgroups");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        std::fs::create_dir_all(&groups).unwrap();
+        std::fs::write(proc.join("meminfo"), "MemAvailable: 100000 kB\n").unwrap();
+        std::fs::write(proc.join("self/cgroup"), "0::/\n").unwrap();
+        // Private cgroup namespace (container): 0::/ with /sys/fs/cgroup/memory.max present.
+        std::fs::write(groups.join("memory.max"), "8192\n").unwrap();
+        std::fs::write(groups.join("memory.stat"), "file 4096\nanon 2048\n").unwrap();
+        assert!(check_at(None, 6144, &proc, &groups, true).is_ok());
+        assert!(check_at(None, 6145, &proc, &groups, true).unwrap_err().contains("minus anon"));
+        // Without memory.stat, memory.max is still enforced with anon = 0.
+        std::fs::remove_file(groups.join("memory.stat")).unwrap();
+        assert!(check_at(None, 8192, &proc, &groups, true).is_ok());
+        assert!(check_at(None, 8193, &proc, &groups, true).unwrap_err().contains("minus anon"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn child_cgroup_enforces_tightest_parent_slice_limit() {
+        let root = std::env::temp_dir().join(format!("sidewinder-probe-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        let groups = root.join("cgroups");
+        let slice = groups.join("system.slice");
+        let service = slice.join("sidewinder.service");
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(proc.join("meminfo"), "MemAvailable: 100000 kB\n").unwrap();
+        std::fs::write(proc.join("self/cgroup"), "0::/system.slice/sidewinder.service\n").unwrap();
+        // Child has unlimited memory.max = max; parent slice has a tight numeric limit.
+        std::fs::write(service.join("memory.max"), "max\n").unwrap();
+        std::fs::write(service.join("memory.stat"), "anon 512\n").unwrap();
+        std::fs::write(slice.join("memory.max"), "4096\n").unwrap();
+        std::fs::write(slice.join("memory.stat"), "anon 1024\n").unwrap();
+        assert!(check_at(None, 3072, &proc, &groups, true).is_ok());
+        assert!(check_at(None, 3073, &proc, &groups, true).unwrap_err().contains("minus anon"));
+        // Child with a looser numeric limit still yields to the tighter parent slice limit.
+        std::fs::write(service.join("memory.max"), "16384\n").unwrap();
+        assert!(check_at(None, 3072, &proc, &groups, true).is_ok());
+        assert!(check_at(None, 3073, &proc, &groups, true).unwrap_err().contains("4096 minus anon 1024"));
+        // Child with an even tighter limit wins over parent slice.
+        std::fs::write(service.join("memory.max"), "2048\n").unwrap();
+        assert!(check_at(None, 1536, &proc, &groups, true).is_ok());
+        assert!(check_at(None, 1537, &proc, &groups, true).unwrap_err().contains("2048 minus anon 512"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

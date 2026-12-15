@@ -501,7 +501,7 @@ impl PlacesAreas {
         meta["sights"] = self.sights.len().into();
         meta[PLACES_AREAS_VIBRANT] = self.vibrant.len().into();
         let meta = serde_json::to_vec(&meta)?;
-        sidewinder_core::sections::write(
+        sidewinder_core::sections::write_atomic(
             path,
             PLACES_AREAS_MAGIC,
             &[

@@ -4539,12 +4539,13 @@ fn profile_lowering_parts_with(
     if s.foot {
         lp *= rise(s.beside_busy_factor, t.beside_busy_factor)?.max(rise(s.vibrant_busy_factor, t.vibrant_busy_factor)?);
         // A sidewalk's factor, and an unmarked crosswalk over a quiet street
-        // spared the walking rules' 0.4 (each on its own stretches).
-        lp *= rise(s.sidewalk_factor, t.sidewalk_factor)?.max(if t.quiet_unmarked_crossings && !s.quiet_unmarked_crossings {
+        // spared the walking rules' 0.4 (both flags can co-occur on one way).
+        let quiet_cross = if t.quiet_unmarked_crossings && !s.quiet_unmarked_crossings {
             1.0 / 0.4
         } else {
             1.0
-        });
+        };
+        lp *= rise(s.sidewalk_factor, t.sidewalk_factor)? * quiet_cross;
     } else {
         // A stretch is ridden in busy, moderate or quiet traffic: one factor
         // at most (a custom profile's; a built-in's takes both, as before v2).

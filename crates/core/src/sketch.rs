@@ -276,6 +276,9 @@ fn sections(stroke: &[[f64; 2]], count: usize, length: f64) -> Vec<Vec<[f64; 2]>
     let mut along = 0.0;
     for w in stroke.windows(2) {
         let len = haversine(w[0], w[1]);
+        if len <= 0.0 {
+            continue;
+        }
         while out.len() < count && length * out.len() as f64 / count as f64 <= along + len {
             let t = (length * out.len() as f64 / count as f64 - along) / len;
             let point = crate::geo::interpolate(w[0], w[1], t);
@@ -303,12 +306,15 @@ pub fn fit(g: &Graph, m: &Metric, snapper: &Snapper, search: &mut Search, stroke
     if stroke.len() < 2 {
         return Ok(None);
     }
+    let length: f64 = stroke.windows(2).map(|w| haversine(w[0], w[1])).sum();
+    if length <= 0.0 {
+        return Ok(None);
+    }
     let closed = is_closed(stroke);
     let end = if closed { start } else { end };
     let plane = Plane::new(stroke[0]);
     let points: Vec<_> = stroke.iter().map(|&p| plane.xy(p)).collect();
     let line = Line::new(densify(&points, STEP));
-    let length: f64 = stroke.windows(2).map(|w| haversine(w[0], w[1])).sum();
     let original = search.control.clone();
     let check = |route: Route| -> Result<Option<Fit>, SearchStopped> {
         // A tiny route cannot stand in for a closed drawing even if the
@@ -437,4 +443,61 @@ pub fn ordered_controlled(stroke: &[[f64; 2]], route: &[[f64; 2]], radius: f64, 
     let stroke: Vec<_> = stroke.iter().map(|&p| plane.xy(p)).collect();
     let route: Vec<_> = route.iter().map(|&p| plane.xy(p)).collect();
     Line::new(densify(&stroke, STEP)).ordered(&densify(&route, STEP), radius, control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support as support;
+
+    #[test]
+    fn sections_skips_zero_length_segments_on_boundary() {
+        let a = [0.0, 0.0];
+        let b = [0.0078125, 0.0];
+        let c = [0.015625, 0.0];
+        let stroke = [a, b, b, c];
+        let length: f64 = stroke.windows(2).map(|w| haversine(w[0], w[1])).sum();
+        let parts = sections(&stroke, 2, length);
+        assert_eq!(parts.len(), 2);
+        for part in &parts {
+            assert!(part.len() >= 2);
+            for p in part {
+                assert!(p[0].is_finite() && p[1].is_finite(), "non-finite point: {p:?}");
+            }
+        }
+        assert_eq!(parts[0].first(), Some(&a));
+        assert_eq!(parts[1].last(), Some(&c));
+        let split = *parts[0].last().unwrap();
+        assert!((split[0] - b[0]).abs() < 1e-9 && (split[1] - b[1]).abs() < 1e-9);
+        assert_eq!(parts[1].first(), Some(&split));
+
+        // Direct call on a wholly zero-length stroke produces finite points without NaN.
+        let zero = sections(&[a, a], 2, 0.0);
+        assert!(!zero.is_empty());
+        for part in &zero {
+            for p in part {
+                assert!(p[0].is_finite() && p[1].is_finite(), "non-finite point: {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fit_rejects_zero_length_stroke() {
+        let mut net = support::Network::new(&[[-900_000_000, 380_000_000], [-899_900_000, 380_000_000]]);
+        net.edge(0, 1);
+        let g = net.build();
+        let m = Metric::lazy(&g, support::plain());
+        let snapper = Snapper::new(&g);
+        let mut search = Search::new(&g);
+        let start = support::at(&g, 0, 0.2);
+        let end = support::at(&g, 0, 0.8);
+        assert!(matches!(
+            fit(&g, &m, &snapper, &mut search, &[start.point, start.point], &start, &end),
+            Ok(None)
+        ));
+        assert!(matches!(
+            fit(&g, &m, &snapper, &mut search, &[start.point, start.point], &start, &start),
+            Ok(None)
+        ));
+    }
 }

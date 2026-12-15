@@ -385,6 +385,9 @@ impl Builder {
         let parents: HashMap<&str, u8> = f.stops.iter().filter(|s| s.location_type == 1).map(|s| (s.id.as_str(), s.wheelchair)).collect();
         let mut stop_of = HashMap::new();
         for (si, s) in f.stops.iter().enumerate() {
+            if !gtfs::valid_wgs84(s.lat, s.lon) {
+                continue;
+            }
             if s.location_type == 2 && !s.parent.is_empty() && (s.lat.abs() > 1e-6 || s.lon.abs() > 1e-6) {
                 self.entrances.entry(format!("{}/{}", e.id, s.parent)).or_default().push([s.lon, s.lat]);
             }
@@ -861,18 +864,33 @@ impl Builder {
             }
             members.sort_by_key(|&i| (self.variants[i].first_dep, self.variants[i].gtfs));
             let overlap = |a: &Days, b: &Days| a.iter().zip(b).any(|(x, y)| x & y != 0);
-            let mut chains: Vec<Vec<usize>> = Vec::new();
+            // Each chain stores trips alongside `prefix_max_last_arr[j]`, the
+            // maximum end time (`first_dep + max(profile)`) among `0..=j`.
+            // Scanning backwards stops once `prefix_max_last_arr[j] <= v.first_dep`:
+            // every earlier trip finished before `v` departs and cannot be overtaken.
+            let mut chains: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
             for &m in &members {
                 let v = &self.variants[m];
-                let passes = |c: &Vec<usize>| {
-                    c.iter().rev().take(64).any(|&o| {
+                let passes = |(c, prefix_max_last_arr): &(Vec<usize>, Vec<u32>)| {
+                    for (&o, &max_end) in c.iter().zip(prefix_max_last_arr).rev() {
+                        if max_end <= v.first_dep {
+                            break;
+                        }
                         let w = &self.variants[o];
-                        overlap(&w.days, &v.days) && w.profile.iter().zip(&v.profile).any(|(a, b)| v.first_dep + b < w.first_dep + a)
-                    })
+                        if overlap(&w.days, &v.days) && w.profile.iter().zip(&v.profile).any(|(a, b)| v.first_dep + b < w.first_dep + a) {
+                            return true;
+                        }
+                    }
+                    false
                 };
-                match chains.iter_mut().find(|c| !passes(c)) {
-                    Some(c) => c.push(m),
-                    None => chains.push(vec![m]),
+                let v_end = v.first_dep.saturating_add(v.profile.iter().copied().max().unwrap_or(0));
+                match chains.iter_mut().find(|entry| !passes(entry)) {
+                    Some((c, prefix_max_last_arr)) => {
+                        let prev = prefix_max_last_arr.last().copied().unwrap_or(0);
+                        c.push(m);
+                        prefix_max_last_arr.push(prev.max(v_end));
+                    }
+                    None => chains.push((vec![m], vec![v_end])),
                 }
             }
             split += chains.len() - 1;
@@ -897,7 +915,7 @@ impl Builder {
                 }
                 _ => (NONE, vec![0; seq.len()]),
             };
-            for chain in chains {
+            for (chain, _) in chains {
                 let stops_at = tables.route_stop.len() as u32;
                 let mut seen: HashMap<&[u32], u32> = HashMap::new();
                 let trips_at = tables.trips.len() as u32;
@@ -1468,5 +1486,242 @@ mod source_tests {
         assert!(err.to_string().contains("changed while reading"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overtaking_pairs_separated_by_more_than_64_interleaved_trips_split_into_routes() {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let mut builder = Builder::new(date).unwrap();
+        for (i, (lon, lat)) in [(1.0, 1.0), (1.01, 1.0)].into_iter().enumerate() {
+            let name = builder.strings.get(&format!("Stop {i}"));
+            let gtfs = builder.strings.get(&format!("S{i}"));
+            builder.stops.push(RawStop {
+                lon,
+                lat,
+                name,
+                gtfs,
+                feed: 0,
+                tz: 0,
+                wheelchair: 0,
+                parent: String::new(),
+                norm: format!("stop {i}"),
+            });
+        }
+        builder.lines.push(LineRec::default());
+        builder.patterns.push(Pattern {
+            line: 0,
+            stops: vec![(0, tt::BOARD | tt::ALIGHT), (1, tt::BOARD | tt::ALIGHT)],
+            shape: None,
+        });
+
+        let day_a: Days = [1, 0];
+        let day_b: Days = [2, 0];
+        let mut next_gtfs = 0u32;
+        let mut push_variant = |first_dep: u32, dur: u32, days: Days| {
+            builder.variants.push(Variant {
+                pattern: 0,
+                provenance: tt::Provenance::default(),
+                first_dep,
+                profile: vec![0, 0, dur, dur],
+                days,
+                bikes: 0,
+                wheelchair: 0,
+                headsign: 0,
+                gtfs: next_gtfs,
+            });
+            next_gtfs += 1;
+        };
+
+        // Slow trip on day_a: departs 1000, arrives 6000.
+        push_variant(1000, 5000, day_a);
+        // 70 fast trips (> 64) on disjoint day_b, all departing between 1010 and 1700.
+        for i in 0..70u32 {
+            push_variant(1010 + i * 10, 100, day_b);
+        }
+        // Fast trip on day_a departing at 2000 and arriving at 2100: overtakes the
+        // slow trip from >64 slots earlier, so it must split into a second route.
+        push_variant(2000, 100, day_a);
+        // Trip on day_a departing at 6000 (after slow trip finished): no overtaking,
+        // stays in the first route.
+        push_variant(6000, 100, day_a);
+
+        let (tables, _) = builder.finish("test", date).unwrap();
+        assert_eq!(tables.routes.len(), 2);
+        assert_eq!(tables.meta["stats"]["routesSplitForOvertaking"], 1);
+
+        // Verify exact FIFO monotonicity on every route across overlapping days.
+        for route in &tables.routes {
+            let trips = &tables.trips[route.trips_at as usize..(route.trips_at + route.n_trips) as usize];
+            for (i, w) in trips.iter().enumerate() {
+                let wd = tables.day_sets[w.days as usize];
+                let wp = &tables.profiles[w.profile as usize..w.profile as usize + (route.n_stops as usize) * 2];
+                for v in &trips[i + 1..] {
+                    let vd = tables.day_sets[v.days as usize];
+                    if wd.iter().zip(&vd).any(|(a, b)| a & b != 0) {
+                        let vp = &tables.profiles[v.profile as usize..v.profile as usize + (route.n_stops as usize) * 2];
+                        for (&a, &b) in wp.iter().zip(vp) {
+                            assert!(v.first_dep + b >= w.first_dep + a, "FIFO violated in route");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_feed_skips_non_finite_and_out_of_range_stop_coords() {
+        let date = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let mut builder = Builder::new(date).unwrap();
+        let entry = Entry::local("bad-coords", "test");
+        let rules = bikes::FeedRules::compile(&entry.bikes).unwrap();
+        let mut feed = Feed {
+            id: "bad-coords".into(),
+            agencies: vec![gtfs::Agency {
+                id: "A".into(),
+                name: "Agency".into(),
+                tz: chrono_tz::UTC,
+            }],
+            stops: vec![
+                gtfs::Stop {
+                    id: "S_OK1".into(),
+                    name: "Ok 1".into(),
+                    lat: 45.5,
+                    lon: -122.6,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+                gtfs::Stop {
+                    id: "S_OK2".into(),
+                    name: "Ok 2".into(),
+                    lat: 45.51,
+                    lon: -122.61,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+                gtfs::Stop {
+                    id: "S_NAN".into(),
+                    name: "Nan".into(),
+                    lat: f64::NAN,
+                    lon: -122.6,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+                gtfs::Stop {
+                    id: "S_INF".into(),
+                    name: "Inf".into(),
+                    lat: f64::INFINITY,
+                    lon: -122.6,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+                gtfs::Stop {
+                    id: "S_NEGINF".into(),
+                    name: "NegInf".into(),
+                    lat: 45.5,
+                    lon: f64::NEG_INFINITY,
+                    location_type: 0,
+                    wheelchair: 0,
+                    parent: String::new(),
+                    tz: None,
+                },
+                gtfs::Stop {
+                    id: "S_OOR".into(),
+                    name: "OutOfRange".into(),
+                    lat: 999.0,
+                    lon: -122.6,
+                    location_type: 2,
+                    wheelchair: 0,
+                    parent: "STN".into(),
+                    tz: None,
+                },
+            ],
+            stop_index: HashMap::from([
+                ("S_OK1".into(), 0),
+                ("S_OK2".into(), 1),
+                ("S_NAN".into(), 2),
+                ("S_INF".into(), 3),
+                ("S_NEGINF".into(), 4),
+                ("S_OOR".into(), 5),
+            ]),
+            routes: vec![gtfs::Route {
+                id: "R1".into(),
+                agency: 0,
+                short: "1".into(),
+                long: String::new(),
+                rtype: 3,
+                color: String::new(),
+                text_color: String::new(),
+            }],
+            trips: vec![gtfs::Trip {
+                id: "T1".into(),
+                route: 0,
+                service: 0,
+                headsign: String::new(),
+                bikes: 0,
+                wheelchair: 0,
+                block: 0,
+                shape: 0,
+            }],
+            services: vec![vec![date]],
+            stop_times: vec![
+                gtfs::StopTime {
+                    trip: 0,
+                    seq: 1,
+                    stop: 0,
+                    arr: 3600,
+                    dep: 3600,
+                    headsign: 0,
+                    pickup: 0,
+                    drop: 0,
+                },
+                gtfs::StopTime {
+                    trip: 0,
+                    seq: 2,
+                    stop: 2,
+                    arr: 3900,
+                    dep: 3900,
+                    headsign: 0,
+                    pickup: 0,
+                    drop: 0,
+                },
+                gtfs::StopTime {
+                    trip: 0,
+                    seq: 3,
+                    stop: 1,
+                    arr: 4200,
+                    dep: 4200,
+                    headsign: 0,
+                    pickup: 0,
+                    drop: 0,
+                },
+            ],
+            headsigns: vec![String::new()],
+            blocks: vec![String::new()],
+            shape_ids: vec![String::new()],
+            transfers: Vec::new(),
+            frequencies: Vec::new(),
+            last_date: Some(date),
+            first_date: Some(date),
+            warnings: Default::default(),
+        };
+        builder.add_feed(&mut feed, 0, &entry, &rules).unwrap();
+        assert_eq!(builder.stops.len(), 2);
+        assert!(builder.entrances.is_empty());
+        let (tables, _) = builder.finish("test", date).unwrap();
+        assert_eq!(tables.stops.len(), 2);
+        for s in &tables.stops {
+            assert_ne!(s.lat, 0);
+            assert_ne!(s.lon, 0);
+            assert!((-900_000_000..=900_000_000).contains(&s.lat));
+            assert!((-1_800_000_000..=1_800_000_000).contains(&s.lon));
+        }
     }
 }

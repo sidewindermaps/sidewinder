@@ -50,6 +50,11 @@ impl Lru {
         None
     }
 
+    /// Look up `p` without bumping its recency tick or mutating the cache.
+    pub fn peek(&self, p: &Params) -> Option<Arc<Metric<'static>>> {
+        self.entries.get(p as &dyn metric_key::Keyed).map(|(m, _)| m.clone())
+    }
+
     /// Current invalidation generation (bumped by `take`).
     pub fn generation(&self) -> u64 {
         self.generation
@@ -203,6 +208,44 @@ impl Map {
         }
         if !p.custom { "none" } else { "preparing" }
     }
+
+    /// Like `bound_of`, without inserting `p` into `self.custom` / `self.metrics`
+    /// or calling `cache.touch()` on customizer `.w` files.
+    fn peek_bound_of(&self, p: &Params) -> &'static str {
+        let existing = self.peek_metric(p);
+        let (divide, params) = match &existing {
+            Some(m) => (m.potential.as_ref().map(|e| e.divide), &m.p),
+            None => {
+                let model = self.model(p);
+                let divide = Metric::lazy(self.g, model.clone())
+                    .with_potential(self.potential_for(&model))
+                    .potential
+                    .map(|e| e.divide);
+                (divide, p)
+            }
+        };
+        if let Some(divide) = divide {
+            if self.hierarchy.as_ref().is_some_and(|h| own_key(h, self.g, params))
+                || self.cache.as_ref().is_some_and(|c| c.has_profile(&weights_key(self.g, params), params))
+            {
+                return "own";
+            }
+            return if !p.custom || divide <= POTENTIAL_LAMBDA_MAX { "shared" } else { "preparing" };
+        }
+        if !p.custom { "none" } else { "preparing" }
+    }
+
+    /// Read-only `estimate_of`: reports `own` / `shared` / `preparing` / `none`
+    /// without mutating `self.custom` or calling `cache.touch()`.
+    pub fn peek_estimate_of(&self, p: &Params) -> &'static str {
+        match self.peek_bound_of(p) {
+            "preparing" => match &self.cache {
+                Some(cache) if cache.preparing_profile(&weights_key(self.g, p), p) => "preparing",
+                _ => "none",
+            },
+            bound => bound,
+        }
+    }
 }
 
 /// The key of `p`'s own weights on `g` (`weights::Profile::key_hash`).
@@ -297,6 +340,15 @@ impl Map {
             e => e,
         }
     }
+
+    /// Read-only `prepare_estimate`: like `prepare_estimate`, without inserting
+    /// `p` into `self.custom` or touching customizer `.w` files.
+    pub fn peek_prepare_estimate(&self, p: &Params) -> &'static str {
+        match self.peek_estimate_of(p) {
+            "shared" if p.custom && self.cache.as_ref().is_some_and(|c| c.preparing_profile(&weights_key(self.g, p), p)) => "preparing",
+            e => e,
+        }
+    }
 }
 
 /// `POST /v1/profiles/prepare`: queues background customization for a custom
@@ -311,19 +363,15 @@ impl Map {
 /// runs off the async runtime without taking a routing search worker permit.
 pub(super) async fn prepare_handler(
     State(app): State<Arc<App>>,
-    Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
+    Extension(grant): Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let Json(body) = match body {
+    let body: Prepare = match read_gated(&app, &grant, body) {
         Ok(b) => b,
-        Err(e) => return unreadable(e),
-    };
-    let body: Prepare = match street::read_tuned(body, app.walk_params.as_ref()) {
-        Ok(b) => b,
-        Err(p) => return answer(Err(p)),
+        Err(r) => return *r,
     };
     let resolved = street::of(&body.street).clone();
-    let may = access == crate::clients::Access::Internal;
+    let may = grant.access == crate::clients::Access::Internal;
     let what = street::log_line("prepare", &resolved, 1);
     let started = Instant::now();
     let worker = app.clone();
@@ -335,8 +383,10 @@ pub(super) async fn prepare_handler(
             .map(|m| {
                 if may {
                     m.prepare(p);
+                    m.prepare_estimate(p)
+                } else {
+                    m.peek_prepare_estimate(p)
                 }
-                m.prepare_estimate(p)
             })
             .max_by_key(|e| street::estimate_rank(e))
             .unwrap_or("none");
@@ -744,5 +794,107 @@ mod tests {
             map.metric(&p_car).dist_potential.is_none(),
             "rider-scoped distance hierarchy must never attach to car metrics"
         );
+    }
+
+    #[tokio::test]
+    async fn public_prepare_enforces_street_gates_and_never_populates_custom_lru() {
+        struct GatedKeys {
+            inner: Arc<crate::clients::ClientKeys>,
+            refused: HashMap<String, Vec<crate::gates::Capability>>,
+        }
+
+        impl crate::admission::Keys for GatedKeys {
+            fn identify(&self, key: &crate::admission::Presented) -> crate::admission::Who {
+                self.inner.identify(key)
+            }
+            fn open(&self) -> bool {
+                self.inner.open()
+            }
+            fn refuse(&self, who: &crate::clients::Identity, uses: &[crate::gates::Capability]) -> Option<crate::admission::Refusal> {
+                let denied = self.refused.get(&who.id)?;
+                uses.iter().find(|c| denied.contains(c)).map(|&capability| crate::admission::Refusal {
+                    capability,
+                    name: capability.0.to_string(),
+                })
+            }
+        }
+
+        let g = town();
+        let dir = crate::test_util::Temp::new();
+        let pool = write_pool(g, &dir.0.join("pool"), &["safer", "direct"]);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let region = map.region().to_string();
+        let settings = crate::customizer::Settings {
+            dir: dir.0.join("potentials"),
+            files: [(region, 4)].into_iter().collect(),
+            keep_free: 0,
+            threads: 1,
+            per_hour: 6,
+            lock_file: None,
+            memory_margin: 0,
+            after_settled: crate::customizer::AFTER_SETTLED,
+            public_hits: 0,
+            public_per_hour: None,
+        };
+        let mut store = crate::clients::Store::defaults();
+        for (id, key) in [("pub-ok", "pub-ok-key"), ("no-prefs", "no-prefs-key"), ("no-mods", "no-mods-key")] {
+            store.add(id.into(), id.into(), "standard".into()).unwrap();
+            store.add_hash(id, crate::clients::hash(key)).unwrap();
+        }
+        store.write(&dir.store()).unwrap();
+
+        let mut app = App::of(map).with_clients(dir.store()).unwrap().with_customizer(&settings).unwrap();
+        let inner = app.client_keys().clone();
+        let refused = HashMap::from([
+            ("no-prefs".to_string(), vec![crate::gates::Capability::PREFERENCES]),
+            ("no-mods".to_string(), vec![crate::gates::Capability::MODIFIERS]),
+        ]);
+        app = app.with_key_source(Arc::new(GatedKeys { inner, refused }));
+        let app = Arc::new(app);
+        let r = crate::router(app.clone());
+
+        let send = |key: &str, body: Value| {
+            let r = r.clone();
+            let key = key.to_string();
+            async move {
+                let req = Request::post(crate::paths::PREPARE)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let res = r.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // Public key with allowed preferences: read-only estimate without mutating Map::custom LRU.
+        assert_eq!(app.maps[0].custom_metrics(), 0);
+        for step in [1.5, 2.0, 2.5, 5.0] {
+            let (status, out) = send("pub-ok-key", json!({"profile": "safer", "preferences": {"parks": step}})).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+            assert!(matches!(out["estimate"].as_str(), Some("shared" | "none")), "{out}");
+        }
+        assert_eq!(app.maps[0].custom_metrics(), 0, "!may prepare must never insert into Map::custom");
+
+        // PREFERENCES gate enforced on /v1/profiles/prepare.
+        let (status, out) = send("no-prefs-key", json!({"profile": "safer", "preferences": {"parks": 2}})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        assert_eq!(out["code"], "not_in_plan");
+        assert_eq!(out["feature"], "preferences");
+        assert_eq!(app.maps[0].custom_metrics(), 0);
+
+        // MODIFIERS gate enforced on /v1/profiles/prepare.
+        let (status, out) = send("no-mods-key", json!({"profile": "safer", "modifiers": {"cargo": true}})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+        assert_eq!(out["code"], "not_in_plan");
+        assert_eq!(out["feature"], "modifiers");
+        assert_eq!(app.maps[0].custom_metrics(), 0);
+
+        // Without preferences/modifiers, gated keys still get 202 for built-in profiles.
+        let (status, out) = send("no-prefs-key", json!({"profile": "safer"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{out}");
+        assert_eq!(out["estimate"], "own");
     }
 }

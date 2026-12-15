@@ -852,16 +852,8 @@ impl Hierarchy {
         }
         secs.push(("parent", cast(&self.parent)));
         secs.push(("meta", &meta));
-        // A section at a time, so the file never doubles in memory.
-        let tmp = path.with_extension("hier.partial");
-        let _ = std::fs::remove_file(&tmp);
-        let mut w = crate::sections::Writer::new(&tmp, MAGIC, secs.len())?;
-        for (name, bytes) in secs {
-            w.write(name, bytes)?;
-        }
-        let size = w.finish()?;
-        std::fs::rename(&tmp, path).with_context(|| format!("moving {} into place", path.display()))?;
-        Ok(size)
+        // A section at a time into a unique sibling temp file, synced and renamed into place.
+        crate::sections::write_atomic(path, MAGIC, &secs)
     }
 }
 

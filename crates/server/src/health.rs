@@ -366,7 +366,15 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
         let drives = app.keys.open() || app.keys.offers(crate::gates::Capability::DRIVING);
         app.health_blocks(false).render(health.public_body(coverage, drives))
     };
-    let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, no-cache"),
+            (header::VARY, "Authorization"),
+        ],
+        bytes,
+    )
+        .into_response();
     if let Some(origin) = &cors_origin {
         crate::origins::attach_cors(&mut response, origin);
     } else if !headers.contains_key(header::AUTHORIZATION) && matches!(req_origin, crate::origins::RequestOrigin::Valid(_)) {
@@ -519,5 +527,63 @@ mod tests {
         reader.join().unwrap();
         assert!(response.is_ok(), "a request can read the previous answer during mincore");
         assert_eq!(resident(&health, true), 0.456);
+    }
+
+    #[tokio::test]
+    async fn health_sets_private_cache_control_and_vary_authorization_with_cors_merge() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let t = crate::test_util::Temp::new();
+        let mut store = crate::clients::Store::defaults();
+        store.add("internal".into(), "Internal".into(), "internal".into()).unwrap();
+        store.add_hash("internal", crate::clients::hash("int-key")).unwrap();
+        store.add("web".into(), "Web".into(), "standard".into()).unwrap();
+        store
+            .add_hash_with_origins("web", crate::clients::hash("web-key"), vec!["https://app.example.com".into()])
+            .unwrap();
+        store.write(&t.store()).unwrap();
+
+        let app = Arc::new(App::new(crate::test_util::fixture_graph()).with_clients(t.store()).unwrap());
+        let r = crate::router(app);
+
+        for req in [
+            Request::get("/v1/health").body(Body::empty()).unwrap(),
+            Request::get("/v1/health")
+                .header(header::AUTHORIZATION, "Bearer int-key")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let res = r.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-cache");
+            assert_eq!(res.headers()[header::VARY], "Authorization");
+        }
+
+        let res = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/health")
+                    .header(header::AUTHORIZATION, "Bearer web-key")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-cache");
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.com");
+        let vary_tokens: Vec<String> = res
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        assert!(vary_tokens.contains(&"authorization".to_string()), "{vary_tokens:?}");
+        assert!(vary_tokens.contains(&"origin".to_string()), "{vary_tokens:?}");
     }
 }

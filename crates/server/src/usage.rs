@@ -342,6 +342,7 @@ impl State {
 pub struct Label(pub &'static str);
 pub struct Meter {
     flushing: Mutex<()>,
+    migrating: Mutex<()>,
     active: Arc<AtomicU64>,
     dir: Option<PathBuf>,
     max_tracked_daily_ids: AtomicUsize,
@@ -353,12 +354,28 @@ pub struct Meter {
     #[cfg(test)]
     pub(crate) month_lookups: AtomicU64,
 }
+struct TicketState {
+    endpoint: String,
+    legs: u64,
+    settled: u64,
+    engine_ms: u64,
+}
+impl TicketState {
+    fn new(endpoint: &str) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            endpoint: endpoint.into(),
+            legs: 0,
+            settled: 0,
+            engine_ms: 0,
+        }))
+    }
+}
 #[derive(Clone)]
 pub struct Ticket {
     meter: Arc<Meter>,
     day: String,
     client: String,
-    endpoint: String,
+    shared: Arc<Mutex<TicketState>>,
     admitted: bool,
     rate_charge: Option<(u32, u32)>,
     tracked: bool,
@@ -415,6 +432,7 @@ impl Meter {
         };
         Ok(Arc::new(Self {
             flushing: Mutex::new(()),
+            migrating: Mutex::new(()),
             active: Arc::new(AtomicU64::new(0)),
             dir,
             max_tracked_daily_ids: AtomicUsize::new(DEFAULT_MAX_TRACKED_DAILY_IDS),
@@ -561,46 +579,56 @@ impl Meter {
         if self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).is_some() {
             return;
         }
-        let inserted = {
+        let _migrating = self.migrating.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.managed_predicate.read().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return;
+        }
+        {
             let mut known = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(prev_day) = known.get_mut(id) {
                 if day > prev_day.as_str() {
                     *prev_day = day.to_string();
                 }
-                false
-            } else {
-                let cap = self.max_tracked_daily_ids();
-                Self::evict_known_managed(&mut known, cap.saturating_sub(1), day);
-                if cap > 0 {
-                    known.insert(id.to_string(), day.to_string()).is_none()
-                } else {
-                    false
-                }
+                return;
             }
-        };
-        if !inserted || self.dir.is_none() {
-            return;
+            if self.max_tracked_daily_ids() == 0 {
+                return;
+            }
         }
-        let (moved_days, moved_closed) = {
-            let mut primary = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut days = Vec::new();
-            for (d, daily) in &mut primary.days {
-                if let Some(endpoints) = daily.clients.remove(id) {
-                    days.push((d.clone(), endpoints));
+        if self.dir.is_some() {
+            let (moved_days, moved_closed) = {
+                let mut primary = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut days = Vec::new();
+                for (d, daily) in &mut primary.days {
+                    if let Some(endpoints) = daily.clients.remove(id) {
+                        days.push((d.clone(), endpoints));
+                    }
+                }
+                let closed = primary.month.closed.remove(id);
+                (days, closed)
+            };
+            if !moved_days.is_empty() || moved_closed.is_some() {
+                let mut managed = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
+                for (d, endpoints) in moved_days {
+                    let target = managed.days.entry(d.clone()).or_insert_with(|| Daily::empty(d));
+                    merge_endpoints(target.clients.entry(id.to_string()).or_default(), endpoints);
+                }
+                if let Some(n) = moved_closed {
+                    let total = managed.month.closed.entry(id.to_string()).or_default();
+                    *total = total.saturating_add(n);
                 }
             }
-            let closed = primary.month.closed.remove(id);
-            (days, closed)
-        };
-        if !moved_days.is_empty() || moved_closed.is_some() {
-            let mut managed = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
-            for (d, endpoints) in moved_days {
-                let target = managed.days.entry(d.clone()).or_insert_with(|| Daily::empty(d));
-                merge_endpoints(target.clients.entry(id.to_string()).or_default(), endpoints);
+        }
+        let mut known = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prev_day) = known.get_mut(id) {
+            if day > prev_day.as_str() {
+                *prev_day = day.to_string();
             }
-            if let Some(n) = moved_closed {
-                let total = managed.month.closed.entry(id.to_string()).or_default();
-                *total = total.saturating_add(n);
+        } else {
+            let cap = self.max_tracked_daily_ids();
+            Self::evict_known_managed(&mut known, cap.saturating_sub(1), day);
+            if cap > 0 {
+                known.insert(id.to_string(), day.to_string());
             }
         }
     }
@@ -744,7 +772,7 @@ impl Meter {
                     meter: self.clone(),
                     day,
                     client: identity.id.clone(),
-                    endpoint: endpoint.into(),
+                    shared: TicketState::new(endpoint),
                     admitted: false,
                     rate_charge: None,
                     tracked: false,
@@ -865,14 +893,14 @@ impl Meter {
             meter: self.clone(),
             day,
             client: identity.id.clone(),
-            endpoint: endpoint.into(),
+            shared: TicketState::new(endpoint),
             admitted: permit.is_ok(),
             rate_charge: p.requests_per_second.zip(p.burst),
             tracked: true,
             managed: identity.managed,
             search,
         };
-        let count = ticket.counts(&mut state);
+        let count = ticket.counts_for(&mut state, endpoint);
         count.requests = count.requests.saturating_add(1);
         if ticket.admitted {
             count.admitted = count.admitted.saturating_add(1);
@@ -912,14 +940,14 @@ impl Meter {
             meter: self.clone(),
             day,
             client: identity.id.clone(),
-            endpoint: endpoint.into(),
+            shared: TicketState::new(endpoint),
             admitted: false,
             rate_charge: None,
             tracked: true,
             managed: identity.managed,
             search: kind == QueueKind::Search,
         };
-        let c = ticket.counts(&mut state);
+        let c = ticket.counts_for(&mut state, endpoint);
         c.requests = c.requests.saturating_add(1);
         drop(state);
         ticket.answer(403, Some(code));
@@ -933,7 +961,7 @@ impl Meter {
             meter: self.clone(),
             day: day(unix),
             client: "_unauthenticated".into(),
-            endpoint: "all".into(),
+            shared: TicketState::new("all"),
             admitted: false,
             rate_charge: None,
             tracked: true,
@@ -941,7 +969,7 @@ impl Meter {
             search: false,
         };
         let mut state = self.lock_with_day(false, &ticket.day);
-        let c = ticket.counts(&mut state);
+        let c = ticket.counts_for(&mut state, "all");
         c.requests = c.requests.saturating_add(1);
         drop(state);
         ticket.answer(401, Some("auth"));
@@ -1016,11 +1044,10 @@ impl Meter {
                 state.month.dirty = false;
             }
             for day in &dirty {
-                snapshots
-                    .entry(day.clone())
-                    .or_insert_with(|| Daily::empty(day.clone()))
-                    .clients
-                    .extend(state.days[day].clients.clone());
+                let target = &mut snapshots.entry(day.clone()).or_insert_with(|| Daily::empty(day.clone())).clients;
+                for (id, endpoints) in &state.days[day].clients {
+                    merge_endpoints(target.entry(id.clone()).or_default(), endpoints.clone());
+                }
                 state.dirty.remove(day);
             }
         }
@@ -1043,7 +1070,12 @@ impl Meter {
         // After the day files: it records them as they now are.
         if let [(current, ordinary), (managed_current, managed)] = &months[..] {
             let result = if current == managed_current {
-                MonthFile::write(dir, current, ordinary.iter().chain(managed).map(|(id, n)| (id.clone(), *n)).collect())
+                let mut combined = BTreeMap::<String, u64>::new();
+                for (id, &n) in ordinary.iter().chain(managed) {
+                    let total = combined.entry(id.clone()).or_default();
+                    *total = total.saturating_add(n);
+                }
+                MonthFile::write(dir, current, combined)
             } else {
                 // A request rolled one half past midnight between the snapshots: next time.
                 Ok(())
@@ -1095,7 +1127,7 @@ fn merge_endpoints(into: &mut BTreeMap<String, Counts>, from: BTreeMap<String, C
     }
 }
 impl Ticket {
-    fn counts<'a>(&self, state: &'a mut State) -> &'a mut Counts {
+    fn counts_for<'a>(&self, state: &'a mut State, endpoint: &str) -> &'a mut Counts {
         state.dirty.insert(self.day.clone());
         state
             .days
@@ -1104,7 +1136,7 @@ impl Ticket {
             .clients
             .entry(self.client.clone())
             .or_default()
-            .entry(self.endpoint.clone())
+            .entry(endpoint.into())
             .or_default()
     }
     pub fn answer(&self, status: u16, code: Option<&str>) {
@@ -1112,7 +1144,8 @@ impl Ticket {
             return;
         }
         let mut state = self.meter.lock_with_day(self.managed, &self.day);
-        let c = self.counts(&mut state);
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = self.counts_for(&mut state, &shared.endpoint);
         // A request gate's or a size gate's refusal gives the count back as a 429 does.
         let gated = status == 403 && matches!(code, Some("not_in_plan" | "plan_limit"));
         if self.admitted && (status == 429 || (status == 503 && code == Some("busy")) || gated) {
@@ -1129,7 +1162,7 @@ impl Ticket {
         {
             bucket.tokens = (bucket.tokens + 1.0).min(f64::from(burst));
         }
-        let c = self.counts(&mut state);
+        let c = self.counts_for(&mut state, &shared.endpoint);
         let key = if status >= 500 {
             "5xx".into()
         } else if status >= 400 {
@@ -1161,33 +1194,48 @@ impl Ticket {
     /// has answered. Its bucket stays the one it began in, and the daily
     /// count is unchanged; an entry it leaves empty goes.
     pub(crate) fn relabel(&mut self, endpoint: &str) {
-        if !self.tracked || self.endpoint == endpoint {
-            self.endpoint = endpoint.into();
+        if !self.tracked {
+            self.shared.lock().unwrap_or_else(PoisonError::into_inner).endpoint = endpoint.into();
             return;
         }
         let mut state = self.meter.lock_with_day(self.managed, &self.day);
-        let c = self.counts(&mut state);
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.endpoint == endpoint {
+            return;
+        }
+        let old_endpoint = std::mem::replace(&mut shared.endpoint, endpoint.into());
+        let (legs, settled, engine_ms) = (shared.legs, shared.settled, shared.engine_ms);
+        let c = self.counts_for(&mut state, &old_endpoint);
         c.requests = c.requests.saturating_sub(1);
         if self.admitted {
             c.admitted = c.admitted.saturating_sub(1);
         }
+        c.legs = c.legs.saturating_sub(legs);
+        c.settled = c.settled.saturating_sub(settled);
+        c.engine_ms = c.engine_ms.saturating_sub(engine_ms);
         let empty = c.requests == 0 && c.admitted == 0 && c.answers.is_empty() && c.rejections.is_empty() && c.legs == 0 && c.settled == 0 && c.engine_ms == 0;
         if empty && let Some(endpoints) = state.days.get_mut(&self.day).and_then(|d| d.clients.get_mut(&self.client)) {
-            endpoints.remove(&self.endpoint);
+            endpoints.remove(&old_endpoint);
         }
-        self.endpoint = endpoint.into();
-        let c = self.counts(&mut state);
+        let c = self.counts_for(&mut state, &shared.endpoint);
         c.requests = c.requests.saturating_add(1);
         if self.admitted {
             c.admitted = c.admitted.saturating_add(1);
         }
+        c.legs = c.legs.saturating_add(legs);
+        c.settled = c.settled.saturating_add(settled);
+        c.engine_ms = c.engine_ms.saturating_add(engine_ms);
     }
     pub fn work(&self, legs: u64, settled: u64, ms: u64) {
         if !self.tracked {
             return;
         }
         let mut state = self.meter.lock_with_day(self.managed, &self.day);
-        let c = self.counts(&mut state);
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.legs = shared.legs.saturating_add(legs);
+        shared.settled = shared.settled.saturating_add(settled);
+        shared.engine_ms = shared.engine_ms.saturating_add(ms);
+        let c = self.counts_for(&mut state, &shared.endpoint);
         c.legs = c.legs.saturating_add(legs);
         c.settled = c.settled.saturating_add(settled);
         c.engine_ms = c.engine_ms.saturating_add(ms);
@@ -1713,6 +1761,186 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), crate::drain_usage(&meter, Duration::from_secs(10)))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn flush_merges_duplicate_client_ids_across_shards_in_daily_and_month_files() {
+        let t = Temp::new();
+        let unix = 1_794_787_200; // 2026-11-16 00:00:00 UTC
+        let day_str = day(unix);
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+        let ordinary = Identity::new("shared_id", Plan::internal());
+        let managed = Identity::new("shared_id", Plan::internal()).with_managed(true);
+
+        // Record activity for the same client ID in both shards on the same day.
+        let (t1, l1) = meter.begin(&ordinary, "/v1/route", QueueKind::Routing, unix, Instant::now());
+        drop(l1.ok().unwrap());
+        t1.work(1, 100, 10);
+        t1.answer(200, None);
+
+        // Seed managed shard directly alongside ordinary shard to exercise flush merge
+        // on both overlapping and distinct endpoints as well as closed monthly totals.
+        {
+            let mut m = meter.managed.lock().unwrap();
+            let ep = m.days.get_mut(&day_str).unwrap().clients.entry(managed.id.clone()).or_default();
+            let route = ep.entry("/v1/route".into()).or_default();
+            route.requests = 2;
+            route.admitted = 2;
+            route.legs = 3;
+            route.settled = 250;
+            route.engine_ms = 25;
+            route.answers.insert("200".into(), 2);
+            let iso = ep.entry("/v1/reach".into()).or_default();
+            iso.requests = 1;
+            iso.admitted = 1;
+            iso.answers.insert("200".into(), 1);
+            m.dirty.insert(day_str.clone());
+            m.month.closed.insert(managed.id.clone(), 5);
+            m.month.dirty = true;
+        }
+        {
+            let mut s = meter.state.lock().unwrap();
+            s.month.closed.insert(ordinary.id.clone(), 4);
+            s.month.dirty = true;
+        }
+
+        // Flush past midnight so both the merged day file and merged month file are written.
+        meter.flush_at(unix + 86400 + 10).unwrap();
+
+        let daily = Daily::read(&t.0, &day_str).unwrap();
+        let route = &daily.clients["shared_id"]["/v1/route"];
+        assert_eq!(route.requests, 3);
+        assert_eq!(route.admitted, 3);
+        assert_eq!(route.legs, 4);
+        assert_eq!(route.settled, 350);
+        assert_eq!(route.engine_ms, 35);
+        assert_eq!(route.answers["200"], 3);
+        assert_eq!(daily.clients["shared_id"]["/v1/reach"].admitted, 1);
+
+        // Closed month total must sum both shards (4 + 5 from prior closed + 1 + 3 from day_str = 13).
+        let month = MonthFile::read(&t.0, &day(unix + 86400)).expect("valid month file");
+        assert_eq!(month.clients.get("shared_id"), Some(&13));
+    }
+
+    #[test]
+    fn managed_migration_is_atomic_under_concurrent_first_requests() {
+        let t = Temp::new();
+        let unix = 1_794_787_200; // 2026-11-16 00:00:00 UTC
+        let capped = Identity::new(
+            "m_atomic",
+            Plan {
+                daily_requests: Some(2),
+                ..Plan::internal()
+            },
+        )
+        .with_managed(true);
+
+        // Persist 2 admitted requests (exhausting the daily quota) and close the meter.
+        {
+            let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+            for _ in 0..2 {
+                let (ticket, lease) = meter.begin(&capped, "/v1/route", QueueKind::Routing, unix, Instant::now());
+                drop(lease.ok().unwrap());
+                ticket.answer(200, None);
+            }
+            meter.flush_at(unix).unwrap();
+        }
+
+        // Reopen without managed_predicate: persisted counts start in `state` until migration.
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+        let state_guard = meter.state.lock().unwrap();
+        let second_done = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let m1 = &meter;
+            let id1 = &capped;
+            let first = scope.spawn(move || m1.begin(id1, "/v1/route", QueueKind::Routing, unix, Instant::now()).1.is_ok());
+
+            // Wait until `first` holds `migrating` and is blocked on `state_guard`.
+            let start = Instant::now();
+            while meter.migrating.try_lock().is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !meter.known_managed.lock().unwrap().contains_key("m_atomic"),
+                "known_managed must not record id before migration finishes"
+            );
+
+            // A concurrent request for the same ID must wait on `migrating` rather than
+            // observing an empty managed shard and bypassing the persisted daily cap.
+            let m2 = &meter;
+            let id2 = &capped;
+            let second_done_ref = &second_done;
+            let second = scope.spawn(move || {
+                let admitted = m2.begin(id2, "/v1/route", QueueKind::Routing, unix, Instant::now()).1.is_ok();
+                second_done_ref.store(true, Ordering::SeqCst);
+                admitted
+            });
+
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!second_done.load(Ordering::SeqCst), "second request must wait for migration");
+
+            drop(state_guard);
+            assert!(!first.join().unwrap(), "first request must see migrated daily quota");
+            assert!(!second.join().unwrap(), "second request must see migrated daily quota");
+        });
+
+        assert!(meter.known_managed.lock().unwrap().contains_key("m_atomic"));
+        assert!(!meter.state.lock().unwrap().days[&day(unix)].clients.contains_key("m_atomic"));
+        assert_eq!(meter.managed.lock().unwrap().days[&day(unix)].clients["m_atomic"]["/v1/route"].admitted, 2);
+    }
+
+    #[test]
+    fn relabel_moves_recorded_work_and_clears_empty_original_endpoint() {
+        let t = Temp::new();
+        let unix = 1_794_787_200;
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+        let who = client();
+
+        // Simulate run_keyed + WorkRecord: work runs on a cloned Ticket before relabel.
+        let (mut ticket, lease) = meter.begin(&who, "/v1/route", QueueKind::Routing, unix, Instant::now());
+        let worker_ticket = ticket.clone();
+        worker_ticket.work(2, 400, 15);
+        worker_ticket.work(1, 100, 5);
+        drop(lease.ok().unwrap());
+        ticket.relabel("/v1/route:walk");
+        // Late work recorded on the clone after relabel lands on the new label too.
+        worker_ticket.work(1, 50, 3);
+        ticket.answer(200, None);
+        meter.flush_at(unix).unwrap();
+
+        let daily = Daily::read(&t.0, &day(unix)).unwrap();
+        let eps = &daily.clients["test"];
+        assert!(!eps.contains_key("/v1/route"), "empty original endpoint must be removed");
+        let walked = &eps["/v1/route:walk"];
+        assert_eq!(walked.requests, 1);
+        assert_eq!(walked.admitted, 1);
+        assert_eq!(walked.legs, 4);
+        assert_eq!(walked.settled, 550);
+        assert_eq!(walked.engine_ms, 23);
+        assert_eq!(walked.answers["200"], 1);
+
+        // When another request remains on the original endpoint, relabel subtracts only
+        // this ticket's counts and preserves the other request's counts intact.
+        let (keep, keep_lease) = meter.begin(&who, "/v1/route", QueueKind::Routing, unix, Instant::now());
+        keep.work(1, 75, 4);
+        drop(keep_lease.ok().unwrap());
+        keep.answer(200, None);
+
+        let (mut moved, moved_lease) = meter.begin(&who, "/v1/route", QueueKind::Routing, unix, Instant::now());
+        let moved_clone = moved.clone();
+        moved_clone.work(3, 300, 12);
+        drop(moved_lease.ok().unwrap());
+        moved.relabel("/v1/route:car");
+        moved.answer(200, None);
+        meter.flush_at(unix).unwrap();
+
+        let daily = Daily::read(&t.0, &day(unix)).unwrap();
+        let kept = &daily.clients["test"]["/v1/route"];
+        assert_eq!((kept.requests, kept.admitted, kept.legs, kept.settled, kept.engine_ms), (1, 1, 1, 75, 4));
+        let car = &daily.clients["test"]["/v1/route:car"];
+        assert_eq!((car.requests, car.admitted, car.legs, car.settled, car.engine_ms), (1, 1, 3, 300, 12));
     }
 }
 

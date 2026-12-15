@@ -109,14 +109,16 @@ impl App {
         self.transit_with_share::<PUBLIC>(body, control, None)
     }
 
-    pub(super) fn transit_map(&self, a: [f64; 2], b: [f64; 2]) -> Result<&Map, Problem> {
+    pub(super) fn transit_map<const PUBLIC: bool>(&self, a: [f64; 2], b: [f64; 2]) -> Result<&Map, Problem> {
         if !self.maps.iter().any(|m| m.holds(a) && m.holds(b)) {
             return Err(off_map());
         }
-        self.maps
-            .iter()
-            .find(|m| m.holds(a) && m.holds(b) && m.transit.as_ref().is_some_and(|t| t.holds(a) || t.holds(b)))
-            .ok_or_else(no_transit)
+        let audience = if PUBLIC {
+            crate::clients::Access::Public
+        } else {
+            crate::clients::Access::Internal
+        };
+        pick_transit_pair(&self.maps, audience, a, b, false).ok_or_else(no_transit)
     }
 
     pub(crate) fn transit_with_share<const PUBLIC: bool>(
@@ -182,7 +184,7 @@ impl App {
         let pace = pace(bike, body.speed);
         let nominal = if bike { 18.0 / 3.6 } else { 5.0 / 3.6 };
         let buffer = if bike { BUFFER_BIKE_S } else { BUFFER_FOOT_S };
-        let map = self.transit_map(a, b)?;
+        let map = self.transit_map::<PUBLIC>(a, b)?;
         let tr = map.transit.as_ref().unwrap();
         let tt = &tr.tt;
         let arriving_by = body.arrive_by.is_some();

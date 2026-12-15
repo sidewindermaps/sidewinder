@@ -107,6 +107,33 @@ pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, 
     serde_json::from_value(v).map_err(|e| unreadable_field(&e.to_string(), request, &top))
 }
 
+/// Sanitizes a caller-supplied field name before echoing it in a 400 error:
+/// keeps only printable ASCII (`0x20..=0x7E`), caps at 64 characters (with
+/// `"..."` when truncated), and substitutes `"<invalid>"` if nothing remains.
+pub(crate) fn sanitize_field(name: &str) -> String {
+    const MAX_LEN: usize = 64;
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in name.chars() {
+        if !ch.is_ascii_graphic() && ch != ' ' {
+            continue;
+        }
+        if out.len() >= MAX_LEN {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "<invalid>".to_string()
+    } else {
+        if truncated {
+            out.push_str("...");
+        }
+        out
+    }
+}
+
 /// serde's error as a message: an unknown field at the top of the request
 /// (`top`, its keys) by its name; one inside a heads-up or a waypoint as
 /// serde says it.
@@ -126,7 +153,7 @@ pub(crate) fn unreadable_field(e: &str, request: &str, top: &[String]) -> Proble
             ));
         }
         let a = if request.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
-        return Problem::bad(format!("There's no field called {name} in {a} {request} request."));
+        return Problem::bad(format!("There's no field called {} in {a} {request} request.", sanitize_field(name)));
     }
     Problem::bad(format!("Couldn't read that request: {e}"))
 }
@@ -218,7 +245,12 @@ pub(crate) fn modifiers(v: Option<Value>) -> Result<preferences::Modifiers, Prob
             "newRider" => &mut out.new_rider,
             "cargo" => &mut out.cargo,
             "stepFree" => &mut out.step_free,
-            other => return Err(Problem::bad(format!("There's no modifier called {other}: newRider, cargo or stepFree."))),
+            other => {
+                return Err(Problem::bad(format!(
+                    "There's no modifier called {}: newRider, cargo or stepFree.",
+                    sanitize_field(other)
+                )));
+            }
         };
         *flag = value.as_bool().ok_or_else(|| Problem::bad(format!("The modifier {key} is true or false.")))?;
     }
@@ -277,3 +309,28 @@ pub(crate) fn with_profile(app: &App, mut out: Value, street: &Resolved) -> Valu
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_field_truncates_and_strips_control_chars() {
+        assert_eq!(sanitize_field("bogus"), "bogus");
+        let exact = "a".repeat(64);
+        assert_eq!(sanitize_field(&exact), exact);
+        let huge = "x".repeat(200);
+        assert_eq!(sanitize_field(&huge), format!("{}...", "x".repeat(64)));
+        assert_eq!(sanitize_field("bad\r\n\x1b[31mfield\0"), "bad[31mfield");
+        assert_eq!(sanitize_field("\r\n\t\0"), "<invalid>");
+        assert_eq!(sanitize_field(""), "<invalid>");
+
+        let err = unreadable_field(&format!("unknown field `{huge}`, expected ..."), "route", std::slice::from_ref(&huge));
+        assert!(err.message.len() < 160, "{}", err.message);
+        assert!(err.message.contains(&format!("{}...", "x".repeat(64))));
+
+        let err = modifiers(Some(json!({ "foo\r\nbar": true }))).unwrap_err();
+        assert!(!err.message.contains('\r') && !err.message.contains('\n'), "{}", err.message);
+        assert!(err.message.contains("foobar"), "{}", err.message);
+    }
+}

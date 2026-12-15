@@ -16,6 +16,16 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+fn validate_section_name(name: &str) -> Result<()> {
+    if name.len() > 16 {
+        bail!("section name {name} is longer than 16 bytes");
+    }
+    if name.bytes().any(|b| b == 0) {
+        bail!("section name {name:?} contains NUL");
+    }
+    Ok(())
+}
+
 /// A section at a time, without keeping the whole file in memory.
 pub struct Writer {
     file: std::fs::File,
@@ -27,6 +37,7 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(path: &Path, magic: &[u8; 8], sections: usize) -> Result<Self> {
+        ensure!(sections <= MAX_SECTIONS, "too many sections: {sections} (limit {MAX_SECTIONS})");
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
         let table_bytes = (sections as u64).checked_mul(32).context("too many sections")?;
         let end = 16u64.checked_add(table_bytes).context("too many sections")?;
@@ -41,8 +52,12 @@ impl Writer {
 
     /// Reserve a section for writing in place; its start is cache-line aligned.
     pub fn reserve(&mut self, name: &str, len: u64) -> Result<u64> {
-        if name.len() > 16 || self.table.len() == self.capacity || self.table.iter().any(|s| s.0 == name) {
-            bail!("invalid or excess section {name}");
+        validate_section_name(name)?;
+        if self.table.len() == self.capacity {
+            bail!("excess section {name}");
+        }
+        if self.table.iter().any(|s| s.0 == name) {
+            bail!("duplicate section name: {name}");
         }
         let off = self.end.checked_add(63).context("section offset overflow")? & !63;
         self.end = off.checked_add(len).context("section too large")?;
@@ -82,53 +97,61 @@ impl Writer {
     }
 }
 
-/// Writes the sections; returns the file's size.
+/// Atomically writes the sections via a synced sibling temp file and rename;
+/// returns the file's size.
 pub fn write(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<u64> {
-    let table_bytes = secs.len().checked_mul(32).context("too many sections")?;
-    let header_len = 16usize.checked_add(table_bytes).context("too many sections")?;
-    let align = |x: usize| -> Result<usize> { Ok(x.checked_add(63).context("file size overflow")? & !63) };
-    let mut offset = align(header_len)?;
-    let mut table = Vec::with_capacity(secs.len());
-    for (name, bytes) in secs {
-        if name.len() > 16 {
-            bail!("section name {name} is longer than 16 bytes");
-        }
-        table.push((*name, offset, bytes.len()));
-        offset = align(offset.checked_add(bytes.len()).context("file size overflow")?)?;
-    }
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?);
-    f.write_all(magic)?;
-    f.write_all(&(secs.len() as u64).to_le_bytes())?;
-    for (name, off, len) in &table {
-        let mut n = [0u8; 16];
-        n[..name.len()].copy_from_slice(name.as_bytes());
-        f.write_all(&n)?;
-        f.write_all(&(*off as u64).to_le_bytes())?;
-        f.write_all(&(*len as u64).to_le_bytes())?;
-    }
-    let mut at = header_len;
-    for ((_, bytes), (_, off, _)) in secs.iter().zip(&table) {
-        f.write_all(&vec![0u8; off - at])?;
-        f.write_all(bytes)?;
-        at = off + bytes.len();
-    }
-    f.flush()?;
-    Ok(at as u64)
+    write_atomic(path, magic, secs)
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// A fully written and synced temporary sections file waiting for atomic
-/// promotion via [`commit`](Self::commit). Removed automatically on drop if
-/// not committed.
+/// A temporary file staged beside its destination waiting for atomic promotion
+/// via [`commit`](Self::commit). Removed automatically on drop if not
+/// committed.
 pub struct StagedFile {
+    file: Option<std::fs::File>,
     tmp: PathBuf,
     committed: bool,
 }
 
 impl StagedFile {
-    /// Atomically replaces `dst` with this staged file.
+    /// Creates a unique read/write sibling temp file beside `dst` (`create_new`)
+    /// for streaming writers. Call [`commit`](Self::commit) to sync and
+    /// atomically move it into place.
+    pub fn create(dst: &Path) -> Result<Self> {
+        let (file, tmp) = create_sibling_temp(dst, true)?;
+        Ok(Self {
+            file: Some(file),
+            tmp,
+            committed: false,
+        })
+    }
+
+    /// Returns a shared reference to the open staged file, if created via
+    /// [`create`](Self::create). Supports positional I/O (`FileExt`) and
+    /// short-lived memory maps.
+    pub fn file(&self) -> Option<&std::fs::File> {
+        self.file.as_ref()
+    }
+
+    /// Returns a mutable reference to the open staged file, if created via
+    /// [`create`](Self::create).
+    pub fn file_mut(&mut self) -> Option<&mut std::fs::File> {
+        self.file.as_mut()
+    }
+
+    /// Path of the temporary staging file.
+    pub fn path(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Syncs and closes any open file handle, then atomically replaces `dst`
+    /// with this staged file.
     pub fn commit(mut self, dst: &Path) -> Result<()> {
+        if let Some(file) = self.file.take() {
+            file.sync_all().with_context(|| format!("syncing {}", self.tmp.display()))?;
+            drop(file);
+        }
         std::fs::rename(&self.tmp, dst).with_context(|| format!("renaming {} to {}", self.tmp.display(), dst.display()))?;
         self.committed = true;
         Ok(())
@@ -137,20 +160,21 @@ impl StagedFile {
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
+        self.file = None;
         if !self.committed {
             let _ = std::fs::remove_file(&self.tmp);
         }
     }
 }
 
-fn create_sibling_temp(dst: &Path) -> Result<(std::fs::File, PathBuf)> {
+fn create_sibling_temp(dst: &Path, read: bool) -> Result<(std::fs::File, PathBuf)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut p = dst.as_os_str().to_os_string();
         p.push(format!(".partial.{pid}.{seq}"));
         let tmp = PathBuf::from(p);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match std::fs::OpenOptions::new().read(read).write(true).create_new(true).open(&tmp) {
             Ok(f) => return Ok((f, tmp)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e).with_context(|| format!("creating temp file {}", tmp.display())),
@@ -164,23 +188,25 @@ fn create_sibling_temp(dst: &Path) -> Result<(std::fs::File, PathBuf)> {
 /// guard plus the written byte length. Callers holding a live `Mmap` of `src`
 /// can explicitly drop that mapping before calling [`StagedFile::commit`].
 pub fn write_staged(dst: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Result<(StagedFile, u64)> {
+    ensure!(secs.len() <= MAX_SECTIONS, "too many sections: {} (limit {MAX_SECTIONS})", secs.len());
     let table_bytes = secs.len().checked_mul(32).context("too many sections")?;
     let header_len = 16usize.checked_add(table_bytes).context("too many sections")?;
     let align = |x: usize| -> Result<usize> { Ok(x.checked_add(63).context("file size overflow")? & !63) };
     let mut offset = align(header_len)?;
+    let mut seen = HashSet::with_capacity(secs.len());
     let mut table = Vec::with_capacity(secs.len());
     for (name, bytes) in secs {
-        if name.len() > 16 {
-            bail!("section name {name} is longer than 16 bytes");
-        }
-        if name.contains('\0') {
-            bail!("section name {name:?} contains NUL");
-        }
+        validate_section_name(name)?;
+        ensure!(seen.insert(*name), "duplicate section name: {name}");
         table.push((*name, offset, bytes.len()));
         offset = align(offset.checked_add(bytes.len()).context("file size overflow")?)?;
     }
-    let (file, tmp) = create_sibling_temp(dst)?;
-    let staged = StagedFile { tmp, committed: false };
+    let (file, tmp) = create_sibling_temp(dst, false)?;
+    let staged = StagedFile {
+        file: None,
+        tmp,
+        committed: false,
+    };
     let mut f = std::io::BufWriter::new(file);
     f.write_all(magic)?;
     f.write_all(&(secs.len() as u64).to_le_bytes())?;
@@ -552,7 +578,24 @@ mod tests {
     #[test]
     fn duplicate_section_refuses() {
         let path = std::env::temp_dir().join(format!("sidewinder-duplicate-sections-{}", std::process::id()));
-        write(&path, b"SWTRNS04", &[("meta", b"approved"), ("meta", b"unrestricted")]).unwrap();
+        // Craft a raw sections file with two "meta" rows to verify reader validation
+        // independently of writer validation.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"SWTRNS04");
+        raw.extend_from_slice(&2u64.to_le_bytes());
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"meta");
+        raw.extend_from_slice(&name);
+        raw.extend_from_slice(&128u64.to_le_bytes());
+        raw.extend_from_slice(&8u64.to_le_bytes());
+        raw.extend_from_slice(&name);
+        raw.extend_from_slice(&192u64.to_le_bytes());
+        raw.extend_from_slice(&12u64.to_le_bytes());
+        raw.resize(128, 0);
+        raw.extend_from_slice(b"approved");
+        raw.resize(192, 0);
+        raw.extend_from_slice(b"unrestricted");
+        std::fs::write(&path, &raw).unwrap();
         let error = MappedSections::open(&path, b"SWTRNS04").err().unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(format!("{error:#}").contains("duplicate section"));
@@ -606,6 +649,134 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".partial."));
         assert!(!has_partial, "write_atomic must remove temp file on error");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_replace_preserves_live_mapping() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-atomic-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("live.swmap");
+
+        let v1_payload = vec![0x5Au8; 8192];
+        write_atomic(&path, b"SWMAP005", &[("meta", b"v1"), ("data", &v1_payload)]).unwrap();
+        let old_map = MappedSections::open(&path, b"SWMAP005").unwrap();
+        let old_slice = old_map.bytes_slice("data").unwrap();
+
+        // Replace with a much shorter file via write_atomic: in-place truncation would SIGBUS old_slice.
+        write_atomic(&path, b"SWMAP005", &[("meta", b"v2"), ("data", b"short")]).unwrap();
+        assert_eq!(old_map.get("meta"), Some(b"v1".as_slice()));
+        assert_eq!(old_slice.as_slice(), v1_payload.as_slice());
+
+        let v2_map = MappedSections::open(&path, b"SWMAP005").unwrap();
+        assert_eq!(v2_map.get("meta"), Some(b"v2".as_slice()));
+        assert_eq!(v2_map.get("data"), Some(b"short".as_slice()));
+
+        // Replace again via StagedFile::create while both v1 and v2 remain mapped.
+        let v3_seed = dir.join("v3-seed.swmap");
+        write_atomic(&v3_seed, b"SWMAP005", &[("meta", b"v3"), ("data", b"staged")]).unwrap();
+        let v3_bytes = std::fs::read(&v3_seed).unwrap();
+        let mut staged = StagedFile::create(&path).unwrap();
+        staged.file_mut().unwrap().write_all(&v3_bytes).unwrap();
+        staged.commit(&path).unwrap();
+
+        assert_eq!(old_map.get("meta"), Some(b"v1".as_slice()));
+        assert_eq!(old_slice.as_slice(), v1_payload.as_slice());
+        assert_eq!(v2_map.get("meta"), Some(b"v2".as_slice()));
+        assert_eq!(v2_map.get("data"), Some(b"short".as_slice()));
+
+        let v3_map = MappedSections::open(&path, b"SWMAP005").unwrap();
+        assert_eq!(v3_map.get("meta"), Some(b"v3".as_slice()));
+        assert_eq!(v3_map.get("data"), Some(b"staged".as_slice()));
+
+        let has_partial = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".partial."));
+        assert!(!has_partial, "committed staged files must leave no partial files behind");
+
+        drop((v3_map, v2_map, old_slice, old_map));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_file_drops_temp_without_touching_destination() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-staged-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dst = dir.join("existing.swmap");
+        std::fs::write(&dst, b"original-bytes").unwrap();
+
+        let tmp_path = {
+            let mut staged = StagedFile::create(&dst).unwrap();
+            let tmp = staged.path().to_path_buf();
+            assert!(tmp.exists());
+            staged.file_mut().unwrap().write_all(b"partial-uncommitted").unwrap();
+            tmp
+        };
+
+        assert!(!tmp_path.exists(), "dropping uncommitted StagedFile must remove temp file");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original-bytes");
+
+        // Failing commit (destination is a directory) also removes the staged temp file.
+        let as_dir = dir.join("dir-target");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let mut staged = StagedFile::create(&as_dir).unwrap();
+        let failed_tmp = staged.path().to_path_buf();
+        staged.file_mut().unwrap().write_all(b"cannot-commit").unwrap();
+        assert!(staged.commit(&as_dir).is_err());
+        assert!(!failed_tmp.exists(), "failed commit must remove temp file");
+        assert!(as_dir.is_dir());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writers_reject_duplicate_and_nul_section_names() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-writer-validate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dst = dir.join("bad.swmap");
+        let dup_err = write_atomic(&dst, b"SWMAP005", &[("meta", b"1"), ("meta", b"2")]).unwrap_err();
+        assert!(format!("{dup_err:#}").contains("duplicate section"));
+        assert!(write_staged(&dst, b"SWMAP005", &[("meta", b"1"), ("meta", b"2")]).is_err());
+        assert!(write(&dst, b"SWMAP005", &[("meta", b"1"), ("meta", b"2")]).is_err());
+
+        let nul_err = write_atomic(&dst, b"SWMAP005", &[("me\0ta", b"1")]).unwrap_err();
+        assert!(format!("{nul_err:#}").contains("NUL"));
+        assert!(write_atomic(&dst, b"SWMAP005", &[("meta\0", b"1")]).is_err());
+        assert!(write_staged(&dst, b"SWMAP005", &[("me\0ta", b"1")]).is_err());
+        assert!(write(&dst, b"SWMAP005", &[("meta\0", b"1")]).is_err());
+        assert!(!dst.exists());
+
+        // Exceeding MAX_SECTIONS is rejected.
+        let too_many_names: Vec<String> = (0..=MAX_SECTIONS).map(|i| format!("s{i}")).collect();
+        let too_many: Vec<(&str, &[u8])> = too_many_names.iter().map(|s| (s.as_str(), b"".as_slice())).collect();
+        assert!(write_atomic(&dst, b"SWMAP005", &too_many).is_err());
+
+        // Streaming Writer rejects NUL bytes, duplicate names, >16-byte names, and excess sections.
+        let writer_path = dir.join("stream.swmap");
+        assert!(Writer::new(&writer_path, b"SWMAP005", MAX_SECTIONS + 1).is_err());
+        let mut w = Writer::new(&writer_path, b"SWMAP005", 2).unwrap();
+        assert!(w.reserve("me\0ta", 4).is_err());
+        assert!(w.reserve("meta\0", 4).is_err());
+        assert!(w.reserve("name_longer_than_16", 4).is_err());
+        w.write("meta", b"ok").unwrap();
+        let dup_stream_err = w.reserve("meta", 4).unwrap_err();
+        assert!(format!("{dup_stream_err:#}").contains("duplicate section"));
+        w.write("other", b"ok").unwrap();
+        assert!(w.reserve("third", 4).is_err());
+        w.finish().unwrap();
+
+        let has_partial = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".partial."));
+        assert!(!has_partial);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

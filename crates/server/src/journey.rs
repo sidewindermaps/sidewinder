@@ -95,7 +95,8 @@ pub(crate) fn read(body: Value, tuned: Option<&std::collections::HashMap<String,
                 let prefs = o.remove("preferences");
                 if let Some(k) = o.keys().next() {
                     return Err(Problem::bad(format!(
-                        "There's no field called {k} in a journey's {mode}: profile or preferences."
+                        "There's no field called {} in a journey's {mode}: profile or preferences.",
+                        crate::street::sanitize_field(k)
                     )));
                 }
                 (profile, prefs)
@@ -119,6 +120,7 @@ pub(crate) fn read(body: Value, tuned: Option<&std::collections::HashMap<String,
     Ok(body)
 }
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Excluded {
     #[serde(default)]
     empty: Vec<String>,
@@ -617,4 +619,27 @@ pub(crate) async fn handler(
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::*;
+
+    #[test]
+    fn excluded_docks_rejects_unknown_fields() {
+        let ok = read(
+            json!({"from": [0.0, 0.0], "to": [0.01, 0.0], "modes": ["share"], "docks": {"empty": ["a"], "full": ["b"]}}),
+            None,
+        );
+        assert!(ok.is_ok());
+
+        let err = read(
+            json!({"from": [0.0, 0.0], "to": [0.01, 0.0], "modes": ["share"], "docks": {"empty": ["a"], "bogus": ["b"]}}),
+            None,
+        )
+        .err()
+        .expect("unknown field in docks must fail");
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "bad_request");
+    }
 }

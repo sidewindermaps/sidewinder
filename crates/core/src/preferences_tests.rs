@@ -214,11 +214,14 @@ fn hills_map_to_the_setting() {
     assert!((s - 1.0).abs() < 1e-5);
 }
 
-/// Streets of every class, level, speed, lanes, priority and area mix the
-/// preferences touch, from a fixed pseudo-random sequence.
+/// Streets of every class, level, speed, lanes, priority, flags, climb and
+/// area mix the preferences touch, from a fixed pseudo-random sequence.
 fn mixed_streets() -> crate::graph::Graph {
-    use crate::graph::{AREA_BUSY, AREA_PARK, AREA_VIBRANT, W3_ALLEY};
-    use crate::kinds::{BUSY, INFRA_PROTECTED, MODERATE, QUIET};
+    use crate::graph::{
+        AREA_BUSY, AREA_PARK, AREA_VIBRANT, NO_WIDTH, W_BIKE, W_BIKE_BWD, W_BIKE_FWD, W_BRIDGE, W_FERRY, W_ROUNDABOUT, W_TUNNEL, W2_AREA, W2_CROSSING,
+        W2_CROSSING_MARKED, W2_CROSSING_SIGNALS, W2_CROSSING_UNMARKED, W2_LIT, W2_SIDEWALK, W3_ALLEY, W3_FOOTWAY, W3_LEFT_HAND, W3_PEDESTRIAN,
+    };
+    use crate::kinds::{BUSY, Climb, INFRA_NONE, INFRA_PROTECTED, MODERATE, N_CROSSING_UNMARKED, N_SIGNALS, QUIET};
     let n = 600usize;
     let nodes: Vec<[i32; 2]> = (0..=n as i32).map(|i| [i * 900 + (i % 7) * 130, (i % 11) * 410]).collect();
     let mut net = crate::test_support::Network::new(&nodes);
@@ -258,11 +261,64 @@ fn mixed_streets() -> crate::graph::Graph {
         s.way.bike_net = [0, 2, 3][next(3) as usize];
         s.way.foot_net = next(2) as u8;
         s.way.foot_priority = [6, 10, 12, 15][next(4) as usize];
+        s.way.smoothness = [0, 1, 2, 4][next(4) as usize];
+        s.way.mtb = [0, 1, 2][next(3) as usize];
+        s.way.max_width = [NO_WIDTH, 12, 25][next(3) as usize];
         if s.way.road_class == RoadClass::Service as u8 && next(2) == 0 {
             s.way.flags3 |= W3_ALLEY;
         }
+        if s.way.road_class == RoadClass::Footway as u8 && next(2) == 0 {
+            s.way.flags3 |= W3_FOOTWAY;
+        }
+        if s.way.road_class == RoadClass::Pedestrian as u8 && next(2) == 0 {
+            s.way.flags3 |= W3_PEDESTRIAN;
+        }
+        if next(6) == 0 {
+            s.way.flags3 |= W3_LEFT_HAND;
+        }
         if next(8) == 0 {
             s.way.infra = INFRA_PROTECTED;
+        }
+        if next(24) == 0 {
+            s.way.road_class = RoadClass::Other as u8;
+            s.way.level = QUIET;
+            s.way.infra = INFRA_NONE;
+            s.way.bike_priority = 0.8;
+            s.way.foot_priority = 10;
+            s.way.bike_net = 0;
+            s.way.bike_speed_fwd = if next(2) == 0 { f32::NAN } else { 60.0 };
+            s.way.bike_speed_bwd = 0.0;
+            s.way.flags |= W_FERRY;
+        } else {
+            if next(10) == 0 {
+                s.way.flags |= W_TUNNEL;
+            }
+            if next(10) == 0 {
+                s.way.flags |= W_BRIDGE;
+            }
+            if next(12) == 0 {
+                s.way.flags |= W_ROUNDABOUT;
+            }
+            let slope = [-16.0f32, -5.0, 0.0, 3.0, 5.0, 7.0, 10.0, 16.0][next(8) as usize];
+            s.climb = Climb {
+                up: slope.max(0.0),
+                down: (-slope).max(0.0),
+                avg_slope: slope,
+                max_up_fwd: [0.0, 6.0, 12.0][next(3) as usize],
+                max_up_bwd: [0.0, 6.0, 12.0][next(3) as usize],
+            };
+        }
+        s.way.flags2 = [
+            0,
+            W2_SIDEWALK,
+            W2_CROSSING | W2_CROSSING_MARKED,
+            W2_CROSSING | W2_CROSSING_UNMARKED,
+            W2_CROSSING | W2_CROSSING_SIGNALS,
+            W2_SIDEWALK | W2_CROSSING | W2_CROSSING_UNMARKED,
+            W2_AREA,
+        ][next(7) as usize];
+        if next(5) == 0 {
+            s.way.flags2 |= W2_LIT;
         }
         s.area = [
             0,
@@ -273,7 +329,33 @@ fn mixed_streets() -> crate::graph::Graph {
             AREA_VIBRANT | AREA_BUSY,
             AREA_PARK | AREA_BUSY,
         ][next(7) as usize];
+        if i > 4 && next(10) == 0 {
+            net.flags[i as usize] |= N_CROSSING_UNMARKED;
+        }
+        if i > 4 && next(12) == 0 {
+            net.flags[i as usize] |= N_SIGNALS;
+        }
     }
+    // Guarantee at least one co-occurring sidewalk + unmarked crossing flanked
+    // by quiet streets so `quiet_unmarked_crossings` spares the 0.4 cut there.
+    for idx in [1usize, 3] {
+        let w = &mut net.streets[idx].way;
+        w.road_class = RoadClass::Residential as u8;
+        w.level = QUIET;
+        w.flags = W_BIKE | W_BIKE_FWD | W_BIKE_BWD;
+        w.flags2 = 0;
+        w.infra = INFRA_NONE;
+    }
+    {
+        let w = &mut net.streets[2].way;
+        w.road_class = RoadClass::Footway as u8;
+        w.level = QUIET;
+        w.flags = W_BIKE | W_BIKE_FWD | W_BIKE_BWD;
+        w.flags2 = W2_SIDEWALK | W2_CROSSING | W2_CROSSING_UNMARKED;
+        w.infra = INFRA_NONE;
+    }
+    net.flags[2] = 0;
+    net.flags[3] = 0;
     net.build()
 }
 
@@ -539,4 +621,62 @@ fn the_new_names_resolve_to_v1s_models() {
         }
     }
     assert_eq!(checked, 7 * 3 * 8);
+}
+
+/// Both `W2_SIDEWALK` and `W2_CROSSING | W2_CROSSING_UNMARKED` can co-occur on
+/// one way (`footway=sidewalk` + `crossing=unmarked`), so `cost::lowering` must
+/// multiply the sidewalk rise and the quiet-unmarked-crossing sparing rather
+/// than taking their max.
+#[test]
+fn lowering_bounds_cooccurring_sidewalk_and_unmarked_crossing() {
+    use crate::graph::{W2_CROSSING, W2_CROSSING_UNMARKED, W2_SIDEWALK};
+    use crate::kinds::QUIET;
+
+    let mut net = crate::test_support::Network::new(&[[0, 0], [1000, 0], [2000, 0], [3000, 0]]);
+    for i in 0..3 {
+        let e = net.edge(i, i + 1);
+        e.way.level = QUIET;
+        e.way.road_class = RoadClass::Residential as u8;
+    }
+    net.streets[1].way.road_class = RoadClass::Footway as u8;
+    net.streets[1].way.flags2 = W2_SIDEWALK | W2_CROSSING | W2_CROSSING_UNMARKED;
+    let g = net.build();
+
+    let s = Params {
+        rules: "local-walk".into(),
+        foot: true,
+        distance_influence: 0.0,
+        sidewalk_factor: 1.0,
+        quiet_unmarked_crossings: false,
+        ..Params::default()
+    };
+    let t = Params {
+        sidewalk_factor: 2.0,
+        quiet_unmarked_crossings: true,
+        custom: true,
+        ..s.clone()
+    };
+    let l = cost::lowering(&s, &t, false).unwrap();
+    // Sidewalk rise (2.0) * spared 0.4 unmarked-crossing cut (2.5) = 5.0.
+    assert!((l - 5.0).abs() < 1e-5, "expected combined λ = 5.0, got {l}");
+    assert_eq!(cost::lowering(&s, &t, true), Some(l));
+
+    let (ms, mt) = (Metric::lazy(&g, s), Metric::lazy(&g, t));
+    for de in 0..g.n_edges() as u32 * 2 {
+        let (ws, wt) = (ms.weight(de), mt.weight(de));
+        assert!(wt * l >= ws * (1.0 - 1e-5), "de {de}: ws={ws} wt={wt} λ={l}");
+    }
+    assert!((ms.weight(2) / mt.weight(2) - 5.0).abs() < 1e-4);
+
+    let wd = builtin("walk-direct");
+    let wc = Params {
+        custom: true,
+        ..builtin("walk-chill")
+    };
+    let l_cross = cost::lowering(&wd, &wc, true).unwrap();
+    let (mwd, mwc) = (Metric::lazy(&g, wd), Metric::lazy(&g, wc));
+    for de in 0..g.n_edges() as u32 * 2 {
+        let (ws, wt) = (mwd.weight(de), mwc.weight(de));
+        assert!(wt * l_cross >= ws * (1.0 - 1e-5), "cross de {de}: ws={ws} wt={wt} λ={l_cross}");
+    }
 }
