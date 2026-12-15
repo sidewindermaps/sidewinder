@@ -14,7 +14,7 @@
 //! the blocks holding each kind by a binary search, so each pass unpacks
 //! only those; [`check_order`] confirms the ids rise.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::fs::File;
@@ -388,11 +388,21 @@ impl<'a> Block<'a> {
     }
     #[inline]
     fn lon(&self, raw: i64) -> Result<i32> {
-        Self::coord(self.lon_offset, self.granularity, raw)
+        let v = Self::coord(self.lon_offset, self.granularity, raw)?;
+        ensure!(
+            (-crate::nodes::MAX_LON..=crate::nodes::MAX_LON).contains(&v),
+            "node longitude {v} out of WGS84 range"
+        );
+        Ok(v)
     }
     #[inline]
     fn lat(&self, raw: i64) -> Result<i32> {
-        Self::coord(self.lat_offset, self.granularity, raw)
+        let v = Self::coord(self.lat_offset, self.granularity, raw)?;
+        ensure!(
+            (-crate::nodes::MAX_LAT..=crate::nodes::MAX_LAT).contains(&v),
+            "node latitude {v} out of WGS84 range"
+        );
+        Ok(v)
     }
 
     /// Each node: id, lon, lat (1e-7 degrees) and its tags.
@@ -1060,5 +1070,60 @@ mod tests {
         let pbf = Pbf::open(&f.0).unwrap();
         let err = pbf.with_block(0, |b| b.nodes(|_, _, _, _| Ok(())));
         assert!(err.is_err(), "i64 delta overflow must return Err");
+    }
+
+    #[test]
+    fn out_of_wgs84_node_coordinates_return_err_and_boundaries_succeed() {
+        let zigzag_u64 = |v: i64| -> u64 { ((v << 1) ^ (v >> 63)) as u64 };
+        let run_dense = |lon: i64, lat: i64| -> Result<Vec<(i64, i32, i32)>> {
+            let mut dense = field(1, &varint(zigzag_u64(1)));
+            dense.extend(field(8, &varint(zigzag_u64(lat))));
+            dense.extend(field(9, &varint(zigzag_u64(lon))));
+            let mut block = field(1, &field(1, b""));
+            block.extend(field(2, &field(2, &dense)));
+            let f = file(&[("OSMHeader", header(&["OsmSchema-V0.6", "DenseNodes"])), ("OSMData", block)]);
+            let pbf = Pbf::open(&f.0)?;
+            pbf.with_block(0, |b| {
+                let mut out = Vec::new();
+                b.nodes(|id, lo, la, _| {
+                    out.push((id, lo, la));
+                    Ok(())
+                })?;
+                Ok(out)
+            })
+        };
+        let run_plain = |lon: i64, lat: i64| -> Result<Vec<(i64, i32, i32)>> {
+            let mut node = number(1, zigzag_u64(1));
+            node.extend(number(8, zigzag_u64(lat)));
+            node.extend(number(9, zigzag_u64(lon)));
+            let mut block = field(1, &field(1, b""));
+            block.extend(field(2, &field(1, &node)));
+            let f = file(&[("OSMHeader", header(&["OsmSchema-V0.6"])), ("OSMData", block)]);
+            let pbf = Pbf::open(&f.0)?;
+            pbf.with_block(0, |b| {
+                let mut out = Vec::new();
+                b.nodes(|id, lo, la, _| {
+                    out.push((id, lo, la));
+                    Ok(())
+                })?;
+                Ok(out)
+            })
+        };
+
+        for &(lon, lat) in &[
+            (i64::from(i32::MIN), 0),
+            (1_800_000_001, 0),
+            (-1_800_000_001, 0),
+            (0, 900_000_001),
+            (0, -900_000_001),
+        ] {
+            assert!(run_dense(lon, lat).is_err(), "dense ({lon}, {lat}) must err");
+            assert!(run_plain(lon, lat).is_err(), "plain ({lon}, {lat}) must err");
+        }
+
+        for &(lon, lat) in &[(-1_800_000_000, -900_000_000), (1_800_000_000, 900_000_000), (0, 0)] {
+            assert_eq!(run_dense(lon, lat).unwrap(), vec![(1, lon as i32, lat as i32)]);
+            assert_eq!(run_plain(lon, lat).unwrap(), vec![(1, lon as i32, lat as i32)]);
+        }
     }
 }

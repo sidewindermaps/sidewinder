@@ -765,7 +765,7 @@ pub fn grade_of_score(score: f32) -> u8 {
     if score.is_nan() || score < SIGHT_MIN_SCORE {
         return 0;
     }
-    ((score - SIGHT_MIN_SCORE).floor() as u8 + 1).min(SIGHT_GRADES)
+    ((score - SIGHT_MIN_SCORE).floor() as u8).saturating_add(1).min(SIGHT_GRADES)
 }
 
 /// A sight in the areas file: 12 bytes.
@@ -3690,5 +3690,21 @@ mod tests {
         }
         assert_eq!(g.street_context_id(2 * 2), None);
         assert_eq!(g.street_context_id(200 * 2), None);
+    }
+
+    #[test]
+    fn grade_of_score_bounds_and_saturation() {
+        assert_eq!(super::grade_of_score(f32::NAN), 0);
+        assert_eq!(super::grade_of_score(f32::NEG_INFINITY), 0);
+        assert_eq!(super::grade_of_score(-1.0), 0);
+        assert_eq!(super::grade_of_score(3.9), 0);
+        assert_eq!(super::grade_of_score(4.0), 1);
+        assert_eq!(super::grade_of_score(4.9), 1);
+        assert_eq!(super::grade_of_score(5.0), 2);
+        assert_eq!(super::grade_of_score(10.0), super::SIGHT_GRADES);
+        assert_eq!(super::grade_of_score(258.9), super::SIGHT_GRADES);
+        assert_eq!(super::grade_of_score(259.0), super::SIGHT_GRADES);
+        assert_eq!(super::grade_of_score(1000.0), super::SIGHT_GRADES);
+        assert_eq!(super::grade_of_score(f32::INFINITY), super::SIGHT_GRADES);
     }
 }

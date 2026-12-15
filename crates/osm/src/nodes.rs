@@ -17,6 +17,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// zero-mapped bitset at 8 GiB virtual memory against malformed PBF inputs).
 pub const MAX_NODE_ID: i64 = 1i64 << 36;
 
+/// Maximum valid WGS84 longitude magnitude in 1e-7 degrees (180.0 degrees).
+pub const MAX_LON: i32 = 1_800_000_000;
+/// Maximum valid WGS84 latitude magnitude in 1e-7 degrees (90.0 degrees).
+pub const MAX_LAT: i32 = 900_000_000;
+
+/// Whether `[lon, lat]` (in 1e-7 degrees) lies within valid WGS84 bounds.
+#[inline]
+pub fn valid_coord(lon: i32, lat: i32) -> bool {
+    (-MAX_LON..=MAX_LON).contains(&lon) && (-MAX_LAT..=MAX_LAT).contains(&lat)
+}
+
 pub struct Nodes {
     bits: Vec<AtomicU64>,
     rank: Vec<u64>,
@@ -38,6 +49,7 @@ fn zeroed_atomics(n: usize) -> Vec<AtomicU64> {
 }
 
 fn pack(lon: i32, lat: i32) -> u64 {
+    debug_assert!(valid_coord(lon, lat), "out-of-WGS84 coordinate ({lon}, {lat})");
     ((i64::from(lon) + (1i64 << 31)) as u64) << 32 | u64::from(lat as u32)
 }
 
@@ -102,10 +114,16 @@ impl Nodes {
         Some(r as usize)
     }
 
-    /// A wanted node's location (1e-7 degrees); others are ignored.
+    /// A wanted node's location (1e-7 degrees); others and out-of-WGS84
+    /// coordinates are ignored.
     pub fn put(&self, id: i64, lon: i32, lat: i32) {
+        if !valid_coord(lon, lat) {
+            return;
+        }
         if let Some(i) = self.index(id) {
-            self.locs[i].store(pack(lon, lat), Ordering::Relaxed);
+            let packed = pack(lon, lat);
+            debug_assert_ne!(packed, 0);
+            self.locs[i].store(packed, Ordering::Relaxed);
         }
     }
 
@@ -178,5 +196,38 @@ mod tests {
         assert!(Nodes::try_new(i64::MAX).is_err());
         assert!(Nodes::try_new(0).is_ok());
         assert!(Nodes::try_new(-1).is_ok());
+    }
+
+    #[test]
+    fn out_of_wgs84_coordinates_are_rejected_and_boundaries_keep() {
+        let mut n = Nodes::new(20);
+        for id in 0..=8 {
+            n.want(id);
+        }
+        n.seal();
+
+        // Out-of-WGS84 coordinates (including `(i32::MIN, 0)` which would pack to the `0u64` sentinel).
+        n.put(0, i32::MIN, 0);
+        n.put(1, 1_800_000_001, 0);
+        n.put(2, -1_800_000_001, 0);
+        n.put(3, 0, 900_000_001);
+        n.put(4, 0, -900_000_001);
+        assert_eq!(n.found(), 0);
+        for id in 0..=4 {
+            assert_eq!(n.get(id), None, "node {id} must not store out-of-WGS84 coord");
+        }
+
+        // Valid WGS84 boundary coordinates and (0, 0).
+        n.put(5, -1_800_000_000, -900_000_000);
+        n.put(6, 1_800_000_000, 900_000_000);
+        n.put(7, 0, 0);
+        // Out-of-bounds put does not overwrite an existing valid coordinate.
+        n.put(7, i32::MIN, 0);
+
+        assert_eq!(n.get(5), Some([-1_800_000_000, -900_000_000]));
+        assert_eq!(n.get(6), Some([1_800_000_000, 900_000_000]));
+        assert_eq!(n.get(7), Some([0, 0]));
+        assert_eq!(n.get(8), None);
+        assert_eq!(n.found(), 3);
     }
 }

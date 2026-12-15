@@ -1578,9 +1578,13 @@ pub fn parse_duration(v: &str) -> Option<u32> {
     if let Some(rest) = v.strip_prefix('P') {
         // Days, then hours, minutes and seconds after the T.
         let (days, time) = rest.split_once('T').unwrap_or((rest, ""));
-        let mut secs = 0.0;
+        let mut secs = 0.0_f64;
         if let Some(n) = days.strip_suffix('D') {
-            secs += n.parse::<f64>().ok()? * 86_400.0;
+            let d = n.parse::<f64>().ok()?;
+            if !d.is_finite() || d < 0.0 {
+                return None;
+            }
+            secs += d * 86_400.0;
         } else if !days.is_empty() {
             return None;
         }
@@ -1599,13 +1603,25 @@ pub fn parse_duration(v: &str) -> Option<u32> {
             };
             num.clear();
         }
+        if !secs.is_finite() || secs < 0.0 || secs > f64::from(u32::MAX) {
+            return None;
+        }
         return Some(secs as u32);
     }
     let parts: Vec<&str> = v.split(':').collect();
     match parts.as_slice() {
-        [m] => Some(m.parse::<u32>().ok()? * 60),
-        [h, m] => Some(h.parse::<u32>().ok()? * 3600 + m.parse::<u32>().ok()? * 60),
-        [h, m, s] => Some(h.parse::<u32>().ok()? * 3600 + m.parse::<u32>().ok()? * 60 + s.get(..2.min(s.len()))?.parse::<u32>().ok()?),
+        [m] => m.parse::<u32>().ok()?.checked_mul(60),
+        [h, m] => {
+            let hs = h.parse::<u32>().ok()?.checked_mul(3600)?;
+            let ms = m.parse::<u32>().ok()?.checked_mul(60)?;
+            hs.checked_add(ms)
+        }
+        [h, m, s] => {
+            let hs = h.parse::<u32>().ok()?.checked_mul(3600)?;
+            let ms = m.parse::<u32>().ok()?.checked_mul(60)?;
+            let secs = s.get(..2.min(s.len()))?.parse::<u32>().ok()?;
+            hs.checked_add(ms)?.checked_add(secs)
+        }
         _ => None,
     }
 }
@@ -2594,11 +2610,22 @@ mod tests {
     fn durations_like_graphhopper() {
         assert_eq!(parse_duration("45"), Some(2700));
         assert_eq!(parse_duration("1:30"), Some(5400));
+        assert_eq!(parse_duration("00:15:00"), Some(900));
         assert_eq!(parse_duration("00:20:30"), Some(1230));
         assert_eq!(parse_duration("PT1H30M"), Some(5400));
         assert_eq!(parse_duration("PT20M"), Some(1200));
         assert_eq!(parse_duration("P1DT1H"), Some(90000));
         assert_eq!(parse_duration("soon"), None);
+        // Overflowing or malformed durations return None cleanly instead of wrapping or panicking.
+        assert_eq!(parse_duration("99999999:00:00"), None);
+        assert_eq!(parse_duration("100000000:00"), None);
+        assert_eq!(parse_duration("PT99999999H"), None);
+        assert_eq!(parse_duration("P999999D"), None);
+        assert_eq!(parse_duration("P-1D"), None);
+        assert_eq!(parse_duration("4294967295"), None);
+        assert_eq!(parse_duration("1193046:28:15"), Some(u32::MAX));
+        assert_eq!(parse_duration("1193046:28:16"), None);
+        assert_eq!(parse_duration("1193046:29:00"), None);
     }
 
     #[test]

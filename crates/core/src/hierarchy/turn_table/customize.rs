@@ -194,6 +194,36 @@ pub fn customize_with_prep(
     customize_inner(g, h, down, profile, perfect_prune, Some(prep), stop)
 }
 
+/// Shared read-only graph, hierarchy, and Phase-1 arena context for per-node
+/// customization and witness pinning.
+#[derive(Clone, Copy)]
+struct CustomizeCtx<'a, 'g> {
+    g: &'g Graph,
+    m: &'a Metric<'g>,
+    dir_weights: &'a [f32],
+    h: &'a Hierarchy,
+    down: &'a Down,
+    junction: &'a [u32],
+    basic_up_arena: &'a PagedArena<Entry>,
+    basic_down_arena: &'a PagedArena<Entry>,
+    basic_up_span: &'a [u64],
+    basic_down_span: &'a [u64],
+    loop_arena: &'a PagedArena<LoopEntry>,
+    loop_span: &'a [u64],
+}
+
+/// Shared read-only context for Phase-2 top-down perfect customization.
+#[derive(Clone, Copy)]
+struct TopDownCtx<'a, 'g> {
+    base: CustomizeCtx<'a, 'g>,
+    perf_up_arena: &'a PagedArena<Entry>,
+    perf_down_arena: &'a PagedArena<Entry>,
+    perf_up_span: &'a [u64],
+    perf_down_span: &'a [u64],
+    pin_up: &'a PinBits,
+    pin_down: &'a PinBits,
+}
+
 fn customize_inner(
     g: &Graph,
     h: &Hierarchy,
@@ -262,27 +292,26 @@ fn customize_inner(
             }
             let level = &items[first[l] as usize..first[l + 1] as usize];
             for batch in level.chunks(LEVEL_BATCH) {
-                let level_out: Vec<NodeBottomOut> = batch
-                    .par_iter()
-                    .map_init(BottomScratch::default, |sc, &x| {
-                        customize_node_bottom_up(
-                            g,
-                            &m,
-                            &dir_weights,
-                            h,
-                            down,
-                            junction,
-                            &basic_up_arena,
-                            &basic_down_arena,
-                            &basic_up_span,
-                            &basic_down_span,
-                            &loop_arena,
-                            &loop_span,
-                            x,
-                            sc,
-                        )
-                    })
-                    .collect();
+                let level_out: Vec<NodeBottomOut> = {
+                    let ctx = CustomizeCtx {
+                        g,
+                        m: &m,
+                        dir_weights: &dir_weights,
+                        h,
+                        down,
+                        junction,
+                        basic_up_arena: &basic_up_arena,
+                        basic_down_arena: &basic_down_arena,
+                        basic_up_span: &basic_up_span,
+                        basic_down_span: &basic_down_span,
+                        loop_arena: &loop_arena,
+                        loop_span: &loop_span,
+                    };
+                    batch
+                        .par_iter()
+                        .map_init(BottomScratch::default, |sc, &x| ctx.customize_node_bottom_up(x, sc))
+                        .collect()
+                };
 
                 for out in level_out {
                     let x = out.x;
@@ -328,33 +357,34 @@ fn customize_inner(
                 }
                 let level = &items[first[l] as usize..first[l + 1] as usize];
                 for batch in level.chunks(LEVEL_BATCH) {
-                    let level_out: Vec<NodeTopOut> = batch
-                        .par_iter()
-                        .map_init(TopScratch::default, |sc, &x| {
-                            customize_node_top_down(
+                    let level_out: Vec<NodeTopOut> = {
+                        let ctx = TopDownCtx {
+                            base: CustomizeCtx {
                                 g,
-                                &m,
-                                &dir_weights,
+                                m: &m,
+                                dir_weights: &dir_weights,
                                 h,
                                 down,
                                 junction,
-                                &basic_up_arena,
-                                &basic_down_arena,
-                                &basic_up_span,
-                                &basic_down_span,
-                                &perf_up_arena,
-                                &perf_down_arena,
-                                &perf_up_span,
-                                &perf_down_span,
-                                &loop_arena,
-                                &loop_span,
-                                &pin_up,
-                                &pin_down,
-                                x,
-                                sc,
-                            )
-                        })
-                        .collect();
+                                basic_up_arena: &basic_up_arena,
+                                basic_down_arena: &basic_down_arena,
+                                basic_up_span: &basic_up_span,
+                                basic_down_span: &basic_down_span,
+                                loop_arena: &loop_arena,
+                                loop_span: &loop_span,
+                            },
+                            perf_up_arena: &perf_up_arena,
+                            perf_down_arena: &perf_down_arena,
+                            perf_up_span: &perf_up_span,
+                            perf_down_span: &perf_down_span,
+                            pin_up: &pin_up,
+                            pin_down: &pin_down,
+                        };
+                        batch
+                            .par_iter()
+                            .map_init(TopScratch::default, |sc, &x| ctx.customize_node_top_down(x, sc))
+                            .collect()
+                    };
 
                     for out in level_out {
                         let x = out.x;
@@ -438,16 +468,8 @@ fn customize_inner(
 
     let mut up_node_first = Vec::with_capacity(n + 1);
     let mut down_node_first = Vec::with_capacity(n + 1);
-    let mut up_arc_len = Vec::with_capacity(num_arcs);
-    let mut down_arc_len = Vec::with_capacity(num_arcs);
-    let mut up_ports = Vec::with_capacity(num_arcs);
-    let mut up_weights = Vec::with_capacity(num_arcs);
-    let mut down_ports = Vec::with_capacity(num_arcs);
-    let mut down_weights = Vec::with_capacity(num_arcs);
-    let mut up_long = Vec::new();
-    let mut down_long = Vec::new();
-    let mut up_wide = Vec::new();
-    let mut down_wide = Vec::new();
+    let mut packed_up = PackedDirs::with_capacity(num_arcs);
+    let mut packed_down = PackedDirs::with_capacity(num_arcs);
 
     up_node_first.push(0u32);
     down_node_first.push(0u32);
@@ -459,20 +481,11 @@ fn customize_inner(
             let ue = get_span(&basic_up_arena, &final_up_arena, basic_up_span[a]);
             let de = get_span(&basic_down_arena, &final_down_arena, basic_down_span[a]);
 
-            pack_dir(a, ue, &mut up_arc_len, &mut up_ports, &mut up_weights, &mut up_long, &mut up_wide, &mut counts);
-            pack_dir(
-                a,
-                de,
-                &mut down_arc_len,
-                &mut down_ports,
-                &mut down_weights,
-                &mut down_long,
-                &mut down_wide,
-                &mut counts,
-            );
+            packed_up.push(a, ue, &mut counts);
+            packed_down.push(a, de, &mut counts);
         }
-        up_node_first.push(u32::try_from(up_weights.len()).expect("more than 4 G upward turn-table entries"));
-        down_node_first.push(u32::try_from(down_weights.len()).expect("more than 4 G downward turn-table entries"));
+        up_node_first.push(u32::try_from(packed_up.weights.len()).expect("more than 4 G upward turn-table entries"));
+        down_node_first.push(u32::try_from(packed_down.weights.len()).expect("more than 4 G downward turn-table entries"));
     }
     drop((
         basic_up_arena,
@@ -482,8 +495,8 @@ fn customize_inner(
         basic_up_span,
         basic_down_span,
     ));
-    counts.up_entries = up_weights.len() as u64;
-    counts.down_entries = down_weights.len() as u64;
+    counts.up_entries = packed_up.weights.len() as u64;
+    counts.down_entries = packed_down.weights.len() as u64;
 
     let mut loop_bits = vec![0u32; n.div_ceil(32)];
     let mut loop_nodes = Vec::new();
@@ -505,16 +518,16 @@ fn customize_inner(
     Some(Customized {
         up_node_first,
         down_node_first,
-        up_arc_len,
-        down_arc_len,
-        up_ports,
-        up_weights,
-        down_ports,
-        down_weights,
-        up_long,
-        down_long,
-        up_wide,
-        down_wide,
+        up_arc_len: packed_up.arc_len,
+        down_arc_len: packed_down.arc_len,
+        up_ports: packed_up.ports,
+        up_weights: packed_up.weights,
+        down_ports: packed_down.ports,
+        down_weights: packed_down.weights,
+        up_long: packed_up.long,
+        down_long: packed_down.long,
+        up_wide: packed_up.wide,
+        down_wide: packed_down.wide,
         loop_bits,
         loop_nodes,
         loop_first,
@@ -524,52 +537,62 @@ fn customize_inner(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pack_dir(
-    arc_idx: usize,
-    entries: &[Entry],
-    arc_len: &mut Vec<u8>,
-    ports: &mut Vec<u8>,
-    weights: &mut Vec<f32>,
-    long: &mut Vec<[u32; 2]>,
-    wide: &mut Vec<[u32; 2]>,
-    counts: &mut Counts,
-) {
-    match entries.len() {
-        0 => {
-            counts.empty_dirs += 1;
-            arc_len.push(0);
-        }
-        1 => {
-            counts.single_dirs += 1;
-            arc_len.push(1);
-        }
-        k if k < LONG_ARC as usize => {
-            counts.multi_dirs += 1;
-            arc_len.push(k as u8);
-        }
-        k => {
-            counts.multi_dirs += 1;
-            counts.long_arcs += 1;
-            arc_len.push(LONG_ARC);
-            long.push([
-                u32::try_from(arc_idx).expect("more than 4 G hierarchy arcs"),
-                u32::try_from(k).expect("more than 4 G entries on one arc"),
-            ]);
+struct PackedDirs {
+    arc_len: Vec<u8>,
+    ports: Vec<u8>,
+    weights: Vec<f32>,
+    long: Vec<[u32; 2]>,
+    wide: Vec<[u32; 2]>,
+}
+
+impl PackedDirs {
+    fn with_capacity(num_arcs: usize) -> Self {
+        Self {
+            arc_len: Vec::with_capacity(num_arcs),
+            ports: Vec::with_capacity(num_arcs),
+            weights: Vec::with_capacity(num_arcs),
+            long: Vec::new(),
+            wide: Vec::new(),
         }
     }
-    for &e in entries {
-        let idx = weights.len();
-        let p = pack_ports(e.a, e.b);
-        if p == WIDE_PORT {
-            counts.wide_ports += 1;
-            wide.push([
-                u32::try_from(idx).expect("more than 4 G turn-table entries"),
-                (u32::from(e.a) << 16) | u32::from(e.b),
-            ]);
+
+    fn push(&mut self, arc_idx: usize, entries: &[Entry], counts: &mut Counts) {
+        match entries.len() {
+            0 => {
+                counts.empty_dirs += 1;
+                self.arc_len.push(0);
+            }
+            1 => {
+                counts.single_dirs += 1;
+                self.arc_len.push(1);
+            }
+            k if k < LONG_ARC as usize => {
+                counts.multi_dirs += 1;
+                self.arc_len.push(k as u8);
+            }
+            k => {
+                counts.multi_dirs += 1;
+                counts.long_arcs += 1;
+                self.arc_len.push(LONG_ARC);
+                self.long.push([
+                    u32::try_from(arc_idx).expect("more than 4 G hierarchy arcs"),
+                    u32::try_from(k).expect("more than 4 G entries on one arc"),
+                ]);
+            }
         }
-        ports.push(p);
-        weights.push(e.w);
+        for &e in entries {
+            let idx = self.weights.len();
+            let p = pack_ports(e.a, e.b);
+            if p == WIDE_PORT {
+                counts.wide_ports += 1;
+                self.wide.push([
+                    u32::try_from(idx).expect("more than 4 G turn-table entries"),
+                    (u32::from(e.a) << 16) | u32::from(e.b),
+                ]);
+            }
+            self.ports.push(p);
+            self.weights.push(e.w);
+        }
     }
 }
 
@@ -781,104 +804,99 @@ fn compose_with_turn(w_xz: &[Entry], w_zx: &[Entry], t_z: &[f64], d_z: usize, d_
     }
 }
 
-/// Pulls all lower triangles through one lower neighbor `z` of `x` (arc `zx`),
-/// and updates `loop_ex` for the excursion `x -> z -> x`.
-#[allow(clippy::too_many_arguments)]
-fn pull_lower_neighbor(
-    g: &Graph,
-    m: &Metric,
-    dir_weights: &[f32],
-    h: &Hierarchy,
-    junction: &[u32],
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    basic_up_span: &[u64],
-    basic_down_span: &[u64],
-    loop_arena: &PagedArena<LoopEntry>,
-    loop_span: &[u64],
-    up: &[u32],
-    d_x: usize,
-    arc_off: &[usize],
-    z: u32,
-    zx: u32,
-    own_up: &mut [f64],
-    own_down: &mut [f64],
-    loop_ex: &mut [f64],
-    t_z: &mut Vec<f64>,
-    turns: &mut Vec<f32>,
-    x_to_z_out: &mut Vec<Composed>,
-    z_in_to_x: &mut Vec<Composed>,
-) {
-    let w_xz = basic_down_arena.get(basic_down_span[zx as usize]);
-    let w_zx = basic_up_arena.get(basic_up_span[zx as usize]);
-    if w_xz.is_empty() && w_zx.is_empty() {
-        return;
-    }
-    let v_z = junction[z as usize];
-    let d_z = g.out_arcs(v_z).len();
-    fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[z as usize]), v_z, t_z, turns);
-    compose_with_turn(w_xz, w_zx, t_z, d_z, d_x, x_to_z_out, z_in_to_x);
+struct LowerPullBufs<'a> {
+    own_up: &'a mut [f64],
+    own_down: &'a mut [f64],
+    loop_ex: &'a mut [f64],
+    t_z: &'a mut Vec<f64>,
+    turns: &'a mut Vec<f32>,
+    x_to_z_out: &'a mut Vec<Composed>,
+    z_in_to_x: &'a mut Vec<Composed>,
+}
 
-    // Lower excursion `x -> z -> x`: `(q', q_z) in x_to_z_out` + `(q_z, p') in w_zx`.
-    if !x_to_z_out.is_empty() && !w_zx.is_empty() {
-        for &c in x_to_z_out.iter() {
-            let base = c.outer as usize * d_x;
-            for &e in w_zx {
-                if e.a == c.mid {
-                    let cand = c.w + f64::from(e.w);
-                    let idx = base + e.b as usize;
-                    if cand < loop_ex[idx] {
-                        loop_ex[idx] = cand;
-                    }
-                }
-            }
+impl CustomizeCtx<'_, '_> {
+    /// Pulls all lower triangles through one lower neighbor `z` of `x` (arc `zx`),
+    /// and updates `loop_ex` for the excursion `x -> z -> x`.
+    fn pull_lower_neighbor(&self, up: &[u32], d_x: usize, arc_off: &[usize], z: u32, zx: u32, bufs: &mut LowerPullBufs<'_>) {
+        let w_xz = self.basic_down_arena.get(self.basic_down_span[zx as usize]);
+        let w_zx = self.basic_up_arena.get(self.basic_up_span[zx as usize]);
+        if w_xz.is_empty() && w_zx.is_empty() {
+            return;
         }
-    }
+        let v_z = self.junction[z as usize];
+        let d_z = self.g.out_arcs(v_z).len();
+        fill_closed_turns(
+            self.g,
+            self.m,
+            self.dir_weights,
+            self.loop_arena.get(self.loop_span[z as usize]),
+            v_z,
+            bufs.t_z,
+            bufs.turns,
+        );
+        compose_with_turn(w_xz, w_zx, bufs.t_z, d_z, d_x, bufs.x_to_z_out, bufs.z_in_to_x);
 
-    if x_to_z_out.is_empty() && z_in_to_x.is_empty() {
-        return;
-    }
-    let end = h.up_first[z as usize + 1] as usize;
-    let mut k = 0usize;
-    for zy in zx as usize + 1..end {
-        let y = h.up_head[zy];
-        k += up[k..].partition_point(|&t| t < y);
-        if k >= up.len() || up[k] != y {
-            continue;
-        }
-        let d_y = g.out_arcs(junction[y as usize]).len();
-        let off = arc_off[k];
-        if !x_to_z_out.is_empty() {
-            let w_zy = basic_up_arena.get(basic_up_span[zy]);
-            if !w_zy.is_empty() {
-                let dst = &mut own_up[off..off + d_x * d_y];
-                for &c in x_to_z_out.iter() {
-                    let base = c.outer as usize * d_y;
-                    for &e in w_zy {
-                        if e.a == c.mid {
-                            let cand = c.w + f64::from(e.w);
-                            let idx = base + e.b as usize;
-                            if cand < dst[idx] {
-                                dst[idx] = cand;
-                            }
+        // Lower excursion `x -> z -> x`: `(q', q_z) in x_to_z_out` + `(q_z, p') in w_zx`.
+        if !bufs.x_to_z_out.is_empty() && !w_zx.is_empty() {
+            for &c in bufs.x_to_z_out.iter() {
+                let base = c.outer as usize * d_x;
+                for &e in w_zx {
+                    if e.a == c.mid {
+                        let cand = c.w + f64::from(e.w);
+                        let idx = base + e.b as usize;
+                        if cand < bufs.loop_ex[idx] {
+                            bufs.loop_ex[idx] = cand;
                         }
                     }
                 }
             }
         }
-        if !z_in_to_x.is_empty() {
-            let w_yz = basic_down_arena.get(basic_down_span[zy]);
-            if !w_yz.is_empty() {
-                let dst = &mut own_down[off..off + d_y * d_x];
-                for &e in w_yz {
-                    let base = e.a as usize * d_x;
-                    let w1 = f64::from(e.w);
-                    for &c in z_in_to_x.iter() {
-                        if c.mid == e.b {
-                            let cand = w1 + c.w;
-                            let idx = base + c.outer as usize;
-                            if cand < dst[idx] {
-                                dst[idx] = cand;
+
+        if bufs.x_to_z_out.is_empty() && bufs.z_in_to_x.is_empty() {
+            return;
+        }
+        let end = self.h.up_first[z as usize + 1] as usize;
+        let mut k = 0usize;
+        for zy in zx as usize + 1..end {
+            let y = self.h.up_head[zy];
+            k += up[k..].partition_point(|&t| t < y);
+            if k >= up.len() || up[k] != y {
+                continue;
+            }
+            let d_y = self.g.out_arcs(self.junction[y as usize]).len();
+            let off = arc_off[k];
+            if !bufs.x_to_z_out.is_empty() {
+                let w_zy = self.basic_up_arena.get(self.basic_up_span[zy]);
+                if !w_zy.is_empty() {
+                    let dst = &mut bufs.own_up[off..off + d_x * d_y];
+                    for &c in bufs.x_to_z_out.iter() {
+                        let base = c.outer as usize * d_y;
+                        for &e in w_zy {
+                            if e.a == c.mid {
+                                let cand = c.w + f64::from(e.w);
+                                let idx = base + e.b as usize;
+                                if cand < dst[idx] {
+                                    dst[idx] = cand;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !bufs.z_in_to_x.is_empty() {
+                let w_yz = self.basic_down_arena.get(self.basic_down_span[zy]);
+                if !w_yz.is_empty() {
+                    let dst = &mut bufs.own_down[off..off + d_y * d_x];
+                    for &e in w_yz {
+                        let base = e.a as usize * d_x;
+                        let w1 = f64::from(e.w);
+                        for &c in bufs.z_in_to_x.iter() {
+                            if c.mid == e.b {
+                                let cand = w1 + c.w;
+                                let idx = base + c.outer as usize;
+                                if cand < dst[idx] {
+                                    dst[idx] = cand;
+                                }
                             }
                         }
                     }
@@ -965,7 +983,6 @@ fn close_turn_table(t_raw: &[f64], loop_ex: &[f64], d: usize, t_star: &mut Vec<f
 ///
 /// When `mat` has at most 1 finite entry, `t_v` may be empty (`&[]`); only `t_u`
 /// reachability is checked to skip computing `T_y` for 1-entry arcs.
-#[allow(clippy::too_many_arguments)]
 fn prune_local(mat: &[f64], d_u: usize, d_v: usize, t_u: &[f64], t_v: Option<&[f64]>, sc: &mut PruneScratch, out: &mut Vec<Entry>) {
     sc.finite.clear();
     for a in 0..d_u {
@@ -1069,240 +1086,197 @@ fn prune_local(mat: &[f64], d_u: usize, d_v: usize, t_u: &[f64], t_v: Option<&[f
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn customize_node_bottom_up(
-    g: &Graph,
-    m: &Metric,
-    dir_weights: &[f32],
-    h: &Hierarchy,
-    down: &Down,
-    junction: &[u32],
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    basic_up_span: &[u64],
-    basic_down_span: &[u64],
-    loop_arena: &PagedArena<LoopEntry>,
-    loop_span: &[u64],
-    x: u32,
-    sc: &mut BottomScratch,
-) -> NodeBottomOut {
-    let v_x = junction[x as usize];
-    let arcs_x = g.out_arcs(v_x);
-    let d_x = arcs_x.len();
-    let up = h.up(x);
-    let du = up.len();
+impl CustomizeCtx<'_, '_> {
+    fn customize_node_bottom_up(&self, x: u32, sc: &mut BottomScratch) -> NodeBottomOut {
+        let v_x = self.junction[x as usize];
+        let arcs_x = self.g.out_arcs(v_x);
+        let d_x = arcs_x.len();
+        let up = self.h.up(x);
+        let du = up.len();
 
-    sc.arc_off.clear();
-    sc.arc_off.reserve(du + 1);
-    let mut total_cells = 0usize;
-    for &y in up {
+        sc.arc_off.clear();
+        sc.arc_off.reserve(du + 1);
+        let mut total_cells = 0usize;
+        for &y in up {
+            sc.arc_off.push(total_cells);
+            total_cells += d_x * self.g.out_arcs(self.junction[y as usize]).len();
+        }
         sc.arc_off.push(total_cells);
-        total_cells += d_x * g.out_arcs(junction[y as usize]).len();
-    }
-    sc.arc_off.push(total_cells);
 
-    sc.own_up.clear();
-    sc.own_up.resize(total_cells, f64::INFINITY);
-    sc.own_down.clear();
-    sc.own_down.resize(total_cells, f64::INFINITY);
-    sc.loop_ex.clear();
-    sc.loop_ex.resize(d_x * d_x, f64::INFINITY);
+        sc.own_up.clear();
+        sc.own_up.resize(total_cells, f64::INFINITY);
+        sc.own_down.clear();
+        sc.own_down.resize(total_cells, f64::INFINITY);
+        sc.loop_ex.clear();
+        sc.loop_ex.resize(d_x * d_x, f64::INFINITY);
 
-    // Seed original stretches from `v_x` (to higher junctions or self-loops).
-    for (a, &de) in arcs_x.iter().enumerate() {
-        let head_v = g.head(de);
-        if head_v == v_x {
-            let w = dir_weights[de as usize];
-            if w.is_finite() {
-                // Self-loop stretch `de` leaves on port `a` and arrives on port `p` where `arcs_x[p] == de ^ 1`.
-                if let Some(p) = arcs_x.iter().position(|&other| other == de ^ 1) {
-                    let idx = a * d_x + p;
-                    sc.loop_ex[idx] = sc.loop_ex[idx].min(f64::from(w));
+        // Seed original stretches from `v_x` (to higher junctions or self-loops).
+        for (a, &de) in arcs_x.iter().enumerate() {
+            let head_v = self.g.head(de);
+            if head_v == v_x {
+                let w = self.dir_weights[de as usize];
+                if w.is_finite() {
+                    // Self-loop stretch `de` leaves on port `a` and arrives on port `p` where `arcs_x[p] == de ^ 1`.
+                    if let Some(p) = arcs_x.iter().position(|&other| other == de ^ 1) {
+                        let idx = a * d_x + p;
+                        sc.loop_ex[idx] = sc.loop_ex[idx].min(f64::from(w));
+                    }
+                }
+                continue;
+            }
+            let r = self.h.rank[head_v as usize];
+            if r > x {
+                let i = up.binary_search(&r).expect("stretch missing from hierarchy");
+                let arcs_y = self.g.out_arcs(head_v);
+                let d_y = arcs_y.len();
+                let b = arcs_y.iter().position(|&other| other == de ^ 1).expect("reverse arc missing");
+                let off = sc.arc_off[i];
+                let wf = self.dir_weights[de as usize];
+                if wf.is_finite() {
+                    let idx = off + a * d_y + b;
+                    sc.own_up[idx] = sc.own_up[idx].min(f64::from(wf));
+                }
+                let wb = self.dir_weights[(de ^ 1) as usize];
+                if wb.is_finite() {
+                    let idx = off + b * d_x + a;
+                    sc.own_down[idx] = sc.own_down[idx].min(f64::from(wb));
                 }
             }
-            continue;
         }
-        let r = h.rank[head_v as usize];
-        if r > x {
-            let i = up.binary_search(&r).expect("stretch missing from hierarchy");
-            let arcs_y = g.out_arcs(head_v);
-            let d_y = arcs_y.len();
-            let b = arcs_y.iter().position(|&other| other == de ^ 1).expect("reverse arc missing");
+
+        // Pull lower triangles `x -> z -> y`, `y -> z -> x`, and excursions `x -> z -> x`.
+        let (dl, dh) = (self.down.first[x as usize] as usize, self.down.first[x as usize + 1] as usize);
+        let work: usize = if dh - dl < HEAVY_ARCS {
+            0
+        } else {
+            (dl..dh)
+                .map(|i| self.h.up_first[self.down.head[i] as usize + 1] as usize - self.down.arc[i] as usize - 1)
+                .sum()
+        };
+
+        if dh > dl && work >= HEAVY_TRIANGLES {
+            let arc_off = &sc.arc_off;
+            let (p_up, p_down, p_loop) = (dl..dh)
+                .into_par_iter()
+                .with_min_len(16)
+                .fold(
+                    || {
+                        (
+                            vec![f64::INFINITY; total_cells],
+                            vec![f64::INFINITY; total_cells],
+                            vec![f64::INFINITY; d_x * d_x],
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    },
+                    |(mut o_up, mut o_down, mut l_ex, mut t_z, mut turns, mut xz_out, mut zx_in), i| {
+                        let mut bufs = LowerPullBufs {
+                            own_up: &mut o_up,
+                            own_down: &mut o_down,
+                            loop_ex: &mut l_ex,
+                            t_z: &mut t_z,
+                            turns: &mut turns,
+                            x_to_z_out: &mut xz_out,
+                            z_in_to_x: &mut zx_in,
+                        };
+                        self.pull_lower_neighbor(up, d_x, arc_off, self.down.head[i], self.down.arc[i], &mut bufs);
+                        (o_up, o_down, l_ex, t_z, turns, xz_out, zx_in)
+                    },
+                )
+                .map(|(u, d, l, _, _, _, _)| (u, d, l))
+                .reduce(
+                    || {
+                        (
+                            vec![f64::INFINITY; total_cells],
+                            vec![f64::INFINITY; total_cells],
+                            vec![f64::INFINITY; d_x * d_x],
+                        )
+                    },
+                    |(mut au, mut ad, mut al), (bu, bd, bl)| {
+                        for (a, b) in au.iter_mut().zip(&bu) {
+                            *a = a.min(*b);
+                        }
+                        for (a, b) in ad.iter_mut().zip(&bd) {
+                            *a = a.min(*b);
+                        }
+                        for (a, b) in al.iter_mut().zip(&bl) {
+                            *a = a.min(*b);
+                        }
+                        (au, ad, al)
+                    },
+                );
+            for (a, b) in sc.own_up.iter_mut().zip(&p_up) {
+                *a = a.min(*b);
+            }
+            for (a, b) in sc.own_down.iter_mut().zip(&p_down) {
+                *a = a.min(*b);
+            }
+            for (a, b) in sc.loop_ex.iter_mut().zip(&p_loop) {
+                *a = a.min(*b);
+            }
+        } else {
+            let arc_off = &sc.arc_off;
+            let mut bufs = LowerPullBufs {
+                own_up: &mut sc.own_up,
+                own_down: &mut sc.own_down,
+                loop_ex: &mut sc.loop_ex,
+                t_z: &mut sc.t_z,
+                turns: &mut sc.turns,
+                x_to_z_out: &mut sc.x_to_z_out,
+                z_in_to_x: &mut sc.z_in_to_x,
+            };
+            for i in dl..dh {
+                self.pull_lower_neighbor(up, d_x, arc_off, self.down.head[i], self.down.arc[i], &mut bufs);
+            }
+        }
+
+        // Compute raw `T_x` and close it with `loop_ex` into `T^*_x`.
+        fill_raw_turns(self.g, self.m, self.dir_weights, v_x, &mut sc.t_x_raw, &mut sc.turns);
+        let loops = close_turn_table(&sc.t_x_raw, &sc.loop_ex, d_x, &mut sc.t_x_star, &mut sc.step_mat);
+
+        // Locally dominance-prune each arc direction.
+        let mut up_off = Vec::with_capacity(du + 1);
+        let mut down_off = Vec::with_capacity(du + 1);
+        let mut up_entries = Vec::with_capacity(du * 2);
+        let mut down_entries = Vec::with_capacity(du * 2);
+        up_off.push(0u32);
+        down_off.push(0u32);
+
+        for (i, &y) in up.iter().enumerate() {
+            let v_y = self.junction[y as usize];
+            let d_y = self.g.out_arcs(v_y).len();
             let off = sc.arc_off[i];
-            let wf = dir_weights[de as usize];
-            if wf.is_finite() {
-                let idx = off + a * d_y + b;
-                sc.own_up[idx] = sc.own_up[idx].min(f64::from(wf));
+            let up_mat = &sc.own_up[off..off + d_x * d_y];
+            let down_mat = &sc.own_down[off..off + d_y * d_x];
+
+            let up_fin = up_mat.iter().filter(|w| w.is_finite()).count();
+            let down_fin = down_mat.iter().filter(|w| w.is_finite()).count();
+            let need_ty = up_fin >= 2 || down_fin >= 1;
+            if need_ty {
+                fill_raw_turns(self.g, self.m, self.dir_weights, v_y, &mut sc.t_y, &mut sc.turns);
             }
-            let wb = dir_weights[(de ^ 1) as usize];
-            if wb.is_finite() {
-                let idx = off + b * d_x + a;
-                sc.own_down[idx] = sc.own_down[idx].min(f64::from(wb));
+            let ty_opt = need_ty.then_some(sc.t_y.as_slice());
+
+            if up_fin > 0 {
+                prune_local(up_mat, d_x, d_y, &sc.t_x_star, ty_opt, &mut sc.prune_sc, &mut up_entries);
             }
+            if down_fin > 0 {
+                prune_local(down_mat, d_y, d_x, sc.t_y.as_slice(), Some(&sc.t_x_star), &mut sc.prune_sc, &mut down_entries);
+            }
+            up_off.push(up_entries.len() as u32);
+            down_off.push(down_entries.len() as u32);
         }
-    }
 
-    // Pull lower triangles `x -> z -> y`, `y -> z -> x`, and excursions `x -> z -> x`.
-    let (dl, dh) = (down.first[x as usize] as usize, down.first[x as usize + 1] as usize);
-    let work: usize = if dh - dl < HEAVY_ARCS {
-        0
-    } else {
-        (dl..dh)
-            .map(|i| h.up_first[down.head[i] as usize + 1] as usize - down.arc[i] as usize - 1)
-            .sum()
-    };
-
-    if dh > dl && work >= HEAVY_TRIANGLES {
-        let arc_off = &sc.arc_off;
-        let (p_up, p_down, p_loop) = (dl..dh)
-            .into_par_iter()
-            .with_min_len(16)
-            .fold(
-                || {
-                    (
-                        vec![f64::INFINITY; total_cells],
-                        vec![f64::INFINITY; total_cells],
-                        vec![f64::INFINITY; d_x * d_x],
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                },
-                |(mut o_up, mut o_down, mut l_ex, mut t_z, mut turns, mut xz_out, mut zx_in), i| {
-                    pull_lower_neighbor(
-                        g,
-                        m,
-                        dir_weights,
-                        h,
-                        junction,
-                        basic_up_arena,
-                        basic_down_arena,
-                        basic_up_span,
-                        basic_down_span,
-                        loop_arena,
-                        loop_span,
-                        up,
-                        d_x,
-                        arc_off,
-                        down.head[i],
-                        down.arc[i],
-                        &mut o_up,
-                        &mut o_down,
-                        &mut l_ex,
-                        &mut t_z,
-                        &mut turns,
-                        &mut xz_out,
-                        &mut zx_in,
-                    );
-                    (o_up, o_down, l_ex, t_z, turns, xz_out, zx_in)
-                },
-            )
-            .map(|(u, d, l, _, _, _, _)| (u, d, l))
-            .reduce(
-                || {
-                    (
-                        vec![f64::INFINITY; total_cells],
-                        vec![f64::INFINITY; total_cells],
-                        vec![f64::INFINITY; d_x * d_x],
-                    )
-                },
-                |(mut au, mut ad, mut al), (bu, bd, bl)| {
-                    for (a, b) in au.iter_mut().zip(&bu) {
-                        *a = a.min(*b);
-                    }
-                    for (a, b) in ad.iter_mut().zip(&bd) {
-                        *a = a.min(*b);
-                    }
-                    for (a, b) in al.iter_mut().zip(&bl) {
-                        *a = a.min(*b);
-                    }
-                    (au, ad, al)
-                },
-            );
-        for (a, b) in sc.own_up.iter_mut().zip(&p_up) {
-            *a = a.min(*b);
+        NodeBottomOut {
+            x,
+            loops,
+            up_off,
+            up_entries,
+            down_off,
+            down_entries,
         }
-        for (a, b) in sc.own_down.iter_mut().zip(&p_down) {
-            *a = a.min(*b);
-        }
-        for (a, b) in sc.loop_ex.iter_mut().zip(&p_loop) {
-            *a = a.min(*b);
-        }
-    } else {
-        for i in dl..dh {
-            pull_lower_neighbor(
-                g,
-                m,
-                dir_weights,
-                h,
-                junction,
-                basic_up_arena,
-                basic_down_arena,
-                basic_up_span,
-                basic_down_span,
-                loop_arena,
-                loop_span,
-                up,
-                d_x,
-                &sc.arc_off,
-                down.head[i],
-                down.arc[i],
-                &mut sc.own_up,
-                &mut sc.own_down,
-                &mut sc.loop_ex,
-                &mut sc.t_z,
-                &mut sc.turns,
-                &mut sc.x_to_z_out,
-                &mut sc.z_in_to_x,
-            );
-        }
-    }
-
-    // Compute raw `T_x` and close it with `loop_ex` into `T^*_x`.
-    fill_raw_turns(g, m, dir_weights, v_x, &mut sc.t_x_raw, &mut sc.turns);
-    let loops = close_turn_table(&sc.t_x_raw, &sc.loop_ex, d_x, &mut sc.t_x_star, &mut sc.step_mat);
-
-    // Locally dominance-prune each arc direction.
-    let mut up_off = Vec::with_capacity(du + 1);
-    let mut down_off = Vec::with_capacity(du + 1);
-    let mut up_entries = Vec::with_capacity(du * 2);
-    let mut down_entries = Vec::with_capacity(du * 2);
-    up_off.push(0u32);
-    down_off.push(0u32);
-
-    for (i, &y) in up.iter().enumerate() {
-        let v_y = junction[y as usize];
-        let d_y = g.out_arcs(v_y).len();
-        let off = sc.arc_off[i];
-        let up_mat = &sc.own_up[off..off + d_x * d_y];
-        let down_mat = &sc.own_down[off..off + d_y * d_x];
-
-        let up_fin = up_mat.iter().filter(|w| w.is_finite()).count();
-        let down_fin = down_mat.iter().filter(|w| w.is_finite()).count();
-        let need_ty = up_fin >= 2 || down_fin >= 1;
-        if need_ty {
-            fill_raw_turns(g, m, dir_weights, v_y, &mut sc.t_y, &mut sc.turns);
-        }
-        let ty_opt = need_ty.then_some(sc.t_y.as_slice());
-
-        if up_fin > 0 {
-            prune_local(up_mat, d_x, d_y, &sc.t_x_star, ty_opt, &mut sc.prune_sc, &mut up_entries);
-        }
-        if down_fin > 0 {
-            prune_local(down_mat, d_y, d_x, sc.t_y.as_slice(), Some(&sc.t_x_star), &mut sc.prune_sc, &mut down_entries);
-        }
-        up_off.push(up_entries.len() as u32);
-        down_off.push(down_entries.len() as u32);
-    }
-
-    NodeBottomOut {
-        x,
-        loops,
-        up_off,
-        up_entries,
-        down_off,
-        down_entries,
     }
 }
 
@@ -1437,19 +1411,22 @@ struct NodeTopOut {
     pins_down: Vec<(u64, u16)>,
 }
 
-/// Filters `basic` entries against exact `perf_mat` under `(t_u, t_v)` with
+struct PerfectMat<'a> {
+    mat: &'a [f64],
+    d_u: usize,
+    d_v: usize,
+    t_u: &'a [f64],
+    t_v: &'a [f64],
+}
+
+/// Filters `basic` entries against exact `perf.mat` under `(perf.t_u, perf.t_v)` with
 /// strict tolerance `PERFECT_EPS_REL`, unconditionally retaining any entry
 /// pinned as a lower witness by a higher surviving shortcut or loop override.
-#[allow(clippy::too_many_arguments)]
 fn filter_basic_against_perfect(
     basic: &[Entry],
     span: u64,
     pins: &PinBits,
-    perf_mat: &[f64],
-    d_u: usize,
-    d_v: usize,
-    t_u: &[f64],
-    t_v: &[f64],
+    perf: &PerfectMat<'_>,
     a_pb: &mut Vec<f64>,
     m_perf: &mut Vec<f64>,
     out: &mut Vec<Entry>,
@@ -1457,14 +1434,15 @@ fn filter_basic_against_perfect(
     if basic.is_empty() {
         return (0, 0);
     }
-    // Compute `M_perf[p, q] = min_{a, b} (t_u[p, a] + perf_mat[a, b] + t_v[b, q])`.
+    let (d_u, d_v, t_u, t_v) = (perf.d_u, perf.d_v, perf.t_u, perf.t_v);
+    // Compute `M_perf[p, q] = min_{a, b} (t_u[p, a] + perf.mat[a, b] + t_v[b, q])`.
     m_perf.clear();
     m_perf.resize(d_u * d_v, f64::INFINITY);
-    // Factor via `A[p, b] = min_a (t_u[p, a] + perf_mat[a, b])`.
+    // Factor via `A[p, b] = min_a (t_u[p, a] + perf.mat[a, b])`.
     a_pb.clear();
     a_pb.resize(d_u * d_v, f64::INFINITY);
     for a in 0..d_u {
-        let p_row = &perf_mat[a * d_v..(a + 1) * d_v];
+        let p_row = &perf.mat[a * d_v..(a + 1) * d_v];
         for (b, &w) in p_row.iter().enumerate() {
             if !w.is_finite() {
                 continue;
@@ -1540,115 +1518,104 @@ fn filter_basic_against_perfect(
     (dropped_entries, dropped_dir)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pull_upper_pair(
-    h: &Hierarchy,
-    junction: &[u32],
-    g: &Graph,
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    perf_up_arena: &PagedArena<Entry>,
-    perf_down_arena: &PagedArena<Entry>,
-    perf_up_span: &[u64],
-    perf_down_span: &[u64],
-    up: &[u32],
-    d_x: usize,
-    arc_off: &[usize],
-    x_to_u_off: &[usize],
-    x_to_u_out: &[Composed],
-    u_in_to_x_off: &[usize],
-    u_in_to_x: &[Composed],
-    i: usize,
-    perf_up: &mut [f64],
-    perf_down: &mut [f64],
-) {
-    let u = up[i];
-    let d_u = g.out_arcs(junction[u as usize]).len();
-    let xu_out = &x_to_u_out[x_to_u_off[i]..x_to_u_off[i + 1]];
-    let ux_in = &u_in_to_x[u_in_to_x_off[i]..u_in_to_x_off[i + 1]];
-    let off_i = arc_off[i];
+struct UpperComposed<'a> {
+    arc_off: &'a [usize],
+    x_to_u_off: &'a [usize],
+    x_to_u_out: &'a [Composed],
+    u_in_to_x_off: &'a [usize],
+    u_in_to_x: &'a [Composed],
+}
 
-    let ups_u = h.up(u);
-    let lo_u = h.up_first[u as usize] as usize;
-    let mut k = 0usize;
+impl TopDownCtx<'_, '_> {
+    fn pull_upper_pair(&self, up: &[u32], d_x: usize, comp: &UpperComposed<'_>, i: usize, perf_up: &mut [f64], perf_down: &mut [f64]) {
+        let u = up[i];
+        let d_u = self.base.g.out_arcs(self.base.junction[u as usize]).len();
+        let xu_out = &comp.x_to_u_out[comp.x_to_u_off[i]..comp.x_to_u_off[i + 1]];
+        let ux_in = &comp.u_in_to_x[comp.u_in_to_x_off[i]..comp.u_in_to_x_off[i + 1]];
+        let off_i = comp.arc_off[i];
 
-    for (j, &v) in up.iter().enumerate().skip(i + 1) {
-        let xv_out = &x_to_u_out[x_to_u_off[j]..x_to_u_off[j + 1]];
-        let vx_in = &u_in_to_x[u_in_to_x_off[j]..u_in_to_x_off[j + 1]];
-        if xu_out.is_empty() && ux_in.is_empty() && xv_out.is_empty() && vx_in.is_empty() {
-            continue;
-        }
-        k += ups_u[k..].partition_point(|&t| t < v);
-        if k >= ups_u.len() || ups_u[k] != v {
-            continue;
-        }
-        let uv = lo_u + k;
-        let w_uv = get_span(perf_up_arena, basic_up_arena, perf_up_span[uv]);
-        let w_vu = get_span(perf_down_arena, basic_down_arena, perf_down_span[uv]);
-        let d_v = g.out_arcs(junction[v as usize]).len();
-        let off_j = arc_off[j];
+        let ups_u = self.base.h.up(u);
+        let lo_u = self.base.h.up_first[u as usize] as usize;
+        let mut k = 0usize;
 
-        // 1. x -> u -> v into perf_up[j]
-        if !xu_out.is_empty() && !w_uv.is_empty() {
-            let dst = &mut perf_up[off_j..off_j + d_x * d_v];
-            for &c in xu_out {
-                let base = c.outer as usize * d_v;
-                for &e in w_uv {
-                    if e.a == c.mid {
-                        let cand = c.w + f64::from(e.w);
-                        let idx = base + e.b as usize;
-                        if cand < dst[idx] {
-                            dst[idx] = cand;
+        for (j, &v) in up.iter().enumerate().skip(i + 1) {
+            let xv_out = &comp.x_to_u_out[comp.x_to_u_off[j]..comp.x_to_u_off[j + 1]];
+            let vx_in = &comp.u_in_to_x[comp.u_in_to_x_off[j]..comp.u_in_to_x_off[j + 1]];
+            if xu_out.is_empty() && ux_in.is_empty() && xv_out.is_empty() && vx_in.is_empty() {
+                continue;
+            }
+            k += ups_u[k..].partition_point(|&t| t < v);
+            if k >= ups_u.len() || ups_u[k] != v {
+                continue;
+            }
+            let uv = lo_u + k;
+            let w_uv = get_span(self.perf_up_arena, self.base.basic_up_arena, self.perf_up_span[uv]);
+            let w_vu = get_span(self.perf_down_arena, self.base.basic_down_arena, self.perf_down_span[uv]);
+            let d_v = self.base.g.out_arcs(self.base.junction[v as usize]).len();
+            let off_j = comp.arc_off[j];
+
+            // 1. x -> u -> v into perf_up[j]
+            if !xu_out.is_empty() && !w_uv.is_empty() {
+                let dst = &mut perf_up[off_j..off_j + d_x * d_v];
+                for &c in xu_out {
+                    let base = c.outer as usize * d_v;
+                    for &e in w_uv {
+                        if e.a == c.mid {
+                            let cand = c.w + f64::from(e.w);
+                            let idx = base + e.b as usize;
+                            if cand < dst[idx] {
+                                dst[idx] = cand;
+                            }
                         }
                     }
                 }
             }
-        }
-        // 2. v -> u -> x into perf_down[j]
-        if !w_vu.is_empty() && !ux_in.is_empty() {
-            let dst = &mut perf_down[off_j..off_j + d_v * d_x];
-            for &e in w_vu {
-                let base = e.a as usize * d_x;
-                let w1 = f64::from(e.w);
-                for &c in ux_in {
-                    if c.mid == e.b {
-                        let cand = w1 + c.w;
-                        let idx = base + c.outer as usize;
-                        if cand < dst[idx] {
-                            dst[idx] = cand;
-                        }
-                    }
-                }
-            }
-        }
-        // 3. x -> v -> u into perf_up[i]
-        if !xv_out.is_empty() && !w_vu.is_empty() {
-            let dst = &mut perf_up[off_i..off_i + d_x * d_u];
-            for &c in xv_out {
-                let base = c.outer as usize * d_u;
+            // 2. v -> u -> x into perf_down[j]
+            if !w_vu.is_empty() && !ux_in.is_empty() {
+                let dst = &mut perf_down[off_j..off_j + d_v * d_x];
                 for &e in w_vu {
-                    if e.a == c.mid {
-                        let cand = c.w + f64::from(e.w);
-                        let idx = base + e.b as usize;
-                        if cand < dst[idx] {
-                            dst[idx] = cand;
+                    let base = e.a as usize * d_x;
+                    let w1 = f64::from(e.w);
+                    for &c in ux_in {
+                        if c.mid == e.b {
+                            let cand = w1 + c.w;
+                            let idx = base + c.outer as usize;
+                            if cand < dst[idx] {
+                                dst[idx] = cand;
+                            }
                         }
                     }
                 }
             }
-        }
-        // 4. u -> v -> x into perf_down[i]
-        if !w_uv.is_empty() && !vx_in.is_empty() {
-            let dst = &mut perf_down[off_i..off_i + d_u * d_x];
-            for &e in w_uv {
-                let base = e.a as usize * d_x;
-                let w1 = f64::from(e.w);
-                for &c in vx_in {
-                    if c.mid == e.b {
-                        let cand = w1 + c.w;
-                        let idx = base + c.outer as usize;
-                        if cand < dst[idx] {
-                            dst[idx] = cand;
+            // 3. x -> v -> u into perf_up[i]
+            if !xv_out.is_empty() && !w_vu.is_empty() {
+                let dst = &mut perf_up[off_i..off_i + d_x * d_u];
+                for &c in xv_out {
+                    let base = c.outer as usize * d_u;
+                    for &e in w_vu {
+                        if e.a == c.mid {
+                            let cand = c.w + f64::from(e.w);
+                            let idx = base + e.b as usize;
+                            if cand < dst[idx] {
+                                dst[idx] = cand;
+                            }
+                        }
+                    }
+                }
+            }
+            // 4. u -> v -> x into perf_down[i]
+            if !w_uv.is_empty() && !vx_in.is_empty() {
+                let dst = &mut perf_down[off_i..off_i + d_u * d_x];
+                for &e in w_uv {
+                    let base = e.a as usize * d_x;
+                    let w1 = f64::from(e.w);
+                    for &c in vx_in {
+                        if c.mid == e.b {
+                            let cand = w1 + c.w;
+                            let idx = base + c.outer as usize;
+                            if cand < dst[idx] {
+                                dst[idx] = cand;
+                            }
                         }
                     }
                 }
@@ -1657,906 +1624,740 @@ fn pull_upper_pair(
     }
 }
 
-/// Scans one lower neighbor `z` of `x` (arc `zx`) to update witness picks for
-/// surviving non-direct shortcuts on `x -> y` (`need_up`) and `y -> x` (`need_down`).
-#[allow(clippy::too_many_arguments)]
-fn scan_witness_neighbor(
-    g: &Graph,
-    m: &Metric,
-    dir_weights: &[f32],
-    h: &Hierarchy,
-    junction: &[u32],
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    basic_up_span: &[u64],
-    basic_down_span: &[u64],
-    loop_arena: &PagedArena<LoopEntry>,
-    loop_span: &[u64],
-    up: &[u32],
-    need_up_off: &[usize],
-    need_up: &[NeedWitness],
-    need_down_off: &[usize],
-    need_down: &[NeedWitness],
-    z: u32,
-    zx: u32,
-    best_up: &mut [WitnessPick],
-    best_down: &mut [WitnessPick],
-    mut rem: Option<(&mut [u32], &mut [u32], &mut usize)>,
-    t_z: &mut Vec<f64>,
-    turns: &mut Vec<f32>,
-) {
-    let w_xz = basic_down_arena.get(basic_down_span[zx as usize]);
-    let w_zx = basic_up_arena.get(basic_up_span[zx as usize]);
-    if w_xz.is_empty() && w_zx.is_empty() {
-        return;
-    }
-    let end = h.up_first[z as usize + 1] as usize;
-    let mut k = 0usize;
-    let mut t_z_ready = false;
-    let v_z = junction[z as usize];
-    let d_z = g.out_arcs(v_z).len();
-
-    for zy in zx as usize + 1..end {
-        let y = h.up_head[zy];
-        k += up[k..].partition_point(|&t| t < y);
-        if k >= up.len() || up[k] != y {
-            continue;
-        }
-        let u_lo = need_up_off[k];
-        let u_hi = need_up_off[k + 1];
-        let d_lo = need_down_off[k];
-        let d_hi = need_down_off[k + 1];
-        let want_u = u_lo < u_hi && !w_xz.is_empty() && rem.as_ref().is_none_or(|r| r.0[k] > 0);
-        let want_d = d_lo < d_hi && !w_zx.is_empty() && rem.as_ref().is_none_or(|r| r.1[k] > 0);
-        if !want_u && !want_d {
-            continue;
-        }
-        let w_zy = if want_u { basic_up_arena.get(basic_up_span[zy]) } else { &[] };
-        let w_yz = if want_d { basic_down_arena.get(basic_down_span[zy]) } else { &[] };
-        if w_zy.is_empty() && w_yz.is_empty() {
-            continue;
-        }
-        if !t_z_ready {
-            fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[z as usize]), v_z, t_z, turns);
-            t_z_ready = true;
-        }
-        if !w_zy.is_empty() {
-            for ni in u_lo..u_hi {
-                if best_up[ni].hit && best_up[ni].z >= z {
-                    continue;
-                }
-                let need = need_up[ni];
-                'pair_u: for (i1, &e1) in w_xz.iter().enumerate() {
-                    if e1.a != need.a {
-                        continue;
-                    }
-                    let w1 = f64::from(e1.w);
-                    if w1 > need.pin_thresh && w1 >= best_up[ni].cand {
-                        continue;
-                    }
-                    let row_t = &t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
-                    for (i2, &e2) in w_zy.iter().enumerate() {
-                        if e2.b != need.b {
-                            continue;
-                        }
-                        let sum_w = w1 + f64::from(e2.w);
-                        if sum_w > need.pin_thresh && sum_w >= best_up[ni].cand {
-                            continue;
-                        }
-                        let t = row_t[e2.a as usize];
-                        if !t.is_finite() {
-                            continue;
-                        }
-                        let cand = sum_w + t;
-                        let hit = cand <= need.pin_thresh;
-                        let pick = WitnessPick {
-                            hit,
-                            cand,
-                            z,
-                            arc_down: zx,
-                            idx_down: i1 as u16,
-                            arc_up: zy as u32,
-                            idx_up: i2 as u16,
-                        };
-                        let was_hit = best_up[ni].hit;
-                        best_up[ni] = best_up[ni].prefer(pick);
-                        if hit {
-                            if !was_hit && let Some(ref mut r) = rem {
-                                r.0[k] -= 1;
-                                *r.2 -= 1;
-                            }
-                            break 'pair_u;
-                        }
-                    }
-                }
-            }
-        }
-        if !w_yz.is_empty() {
-            for ni in d_lo..d_hi {
-                if best_down[ni].hit && best_down[ni].z >= z {
-                    continue;
-                }
-                let need = need_down[ni];
-                'pair_d: for (i1, &e1) in w_yz.iter().enumerate() {
-                    if e1.a != need.a {
-                        continue;
-                    }
-                    let w1 = f64::from(e1.w);
-                    if w1 > need.pin_thresh && w1 >= best_down[ni].cand {
-                        continue;
-                    }
-                    let row_t = &t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
-                    for (i2, &e2) in w_zx.iter().enumerate() {
-                        if e2.b != need.b {
-                            continue;
-                        }
-                        let sum_w = w1 + f64::from(e2.w);
-                        if sum_w > need.pin_thresh && sum_w >= best_down[ni].cand {
-                            continue;
-                        }
-                        let t = row_t[e2.a as usize];
-                        if !t.is_finite() {
-                            continue;
-                        }
-                        let cand = sum_w + t;
-                        let hit = cand <= need.pin_thresh;
-                        let pick = WitnessPick {
-                            hit,
-                            cand,
-                            z,
-                            arc_down: zy as u32,
-                            idx_down: i1 as u16,
-                            arc_up: zx,
-                            idx_up: i2 as u16,
-                        };
-                        let was_hit = best_down[ni].hit;
-                        best_down[ni] = best_down[ni].prefer(pick);
-                        if hit {
-                            if !was_hit && let Some(ref mut r) = rem {
-                                r.1[k] -= 1;
-                                *r.2 -= 1;
-                            }
-                            break 'pair_d;
-                        }
-                    }
-                }
-            }
-        }
-    }
+struct WitnessNeeds<'a> {
+    up: &'a [u32],
+    up_off: &'a [usize],
+    up_items: &'a [NeedWitness],
+    down_off: &'a [usize],
+    down_items: &'a [NeedWitness],
 }
 
-/// Pins one exact lower-triangle witness `(basic_down[zx], basic_up[zy])` for every
-/// surviving non-direct entry on `x`'s upward and downward arcs, guaranteeing Phase 2
-/// never deletes a lower witness required by `unpack_shortcut`.
-#[allow(clippy::too_many_arguments)]
-fn pin_shortcut_witnesses(
-    g: &Graph,
-    m: &Metric,
-    dir_weights: &[f32],
-    h: &Hierarchy,
-    down: &Down,
-    junction: &[u32],
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    basic_up_span: &[u64],
-    basic_down_span: &[u64],
-    loop_arena: &PagedArena<LoopEntry>,
-    loop_span: &[u64],
-    x: u32,
-    unchanged: bool,
-    kept_up_off: &[u32],
-    kept_up_entries: &[Entry],
-    kept_down_off: &[u32],
-    kept_down_entries: &[Entry],
-    sc: &mut TopScratch,
-    pins_up: &mut Vec<(u64, u16)>,
-    pins_down: &mut Vec<(u64, u16)>,
-) {
-    let up = h.up(x);
-    let du = up.len();
-    if du == 0 {
-        return;
+struct WitnessScanBufs<'a> {
+    best_up: &'a mut [WitnessPick],
+    best_down: &'a mut [WitnessPick],
+    rem: Option<(&'a mut [u32], &'a mut [u32], &'a mut usize)>,
+    t_z: &'a mut Vec<f64>,
+    turns: &'a mut Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct KeptArcEntries<'a> {
+    up_off: &'a [u32],
+    up_entries: &'a [Entry],
+    down_off: &'a [u32],
+    down_entries: &'a [Entry],
+}
+
+impl CustomizeCtx<'_, '_> {
+    /// Scans one lower neighbor `z` of `x` (arc `zx`) to update witness picks for
+    /// surviving non-direct shortcuts on `x -> y` (`need_up`) and `y -> x` (`need_down`).
+    fn scan_witness_neighbor(&self, needs: &WitnessNeeds<'_>, z: u32, zx: u32, bufs: &mut WitnessScanBufs<'_>) {
+        let w_xz = self.basic_down_arena.get(self.basic_down_span[zx as usize]);
+        let w_zx = self.basic_up_arena.get(self.basic_up_span[zx as usize]);
+        if w_xz.is_empty() && w_zx.is_empty() {
+            return;
+        }
+        let end = self.h.up_first[z as usize + 1] as usize;
+        let mut k = 0usize;
+        let mut t_z_ready = false;
+        let v_z = self.junction[z as usize];
+        let d_z = self.g.out_arcs(v_z).len();
+
+        for zy in zx as usize + 1..end {
+            let y = self.h.up_head[zy];
+            k += needs.up[k..].partition_point(|&t| t < y);
+            if k >= needs.up.len() || needs.up[k] != y {
+                continue;
+            }
+            let u_lo = needs.up_off[k];
+            let u_hi = needs.up_off[k + 1];
+            let d_lo = needs.down_off[k];
+            let d_hi = needs.down_off[k + 1];
+            let want_u = u_lo < u_hi && !w_xz.is_empty() && bufs.rem.as_ref().is_none_or(|r| r.0[k] > 0);
+            let want_d = d_lo < d_hi && !w_zx.is_empty() && bufs.rem.as_ref().is_none_or(|r| r.1[k] > 0);
+            if !want_u && !want_d {
+                continue;
+            }
+            let w_zy = if want_u { self.basic_up_arena.get(self.basic_up_span[zy]) } else { &[] };
+            let w_yz = if want_d { self.basic_down_arena.get(self.basic_down_span[zy]) } else { &[] };
+            if w_zy.is_empty() && w_yz.is_empty() {
+                continue;
+            }
+            if !t_z_ready {
+                fill_closed_turns(
+                    self.g,
+                    self.m,
+                    self.dir_weights,
+                    self.loop_arena.get(self.loop_span[z as usize]),
+                    v_z,
+                    bufs.t_z,
+                    bufs.turns,
+                );
+                t_z_ready = true;
+            }
+            if !w_zy.is_empty() {
+                for ni in u_lo..u_hi {
+                    if bufs.best_up[ni].hit && bufs.best_up[ni].z >= z {
+                        continue;
+                    }
+                    let need = needs.up_items[ni];
+                    'pair_u: for (i1, &e1) in w_xz.iter().enumerate() {
+                        if e1.a != need.a {
+                            continue;
+                        }
+                        let w1 = f64::from(e1.w);
+                        if w1 > need.pin_thresh && w1 >= bufs.best_up[ni].cand {
+                            continue;
+                        }
+                        let row_t = &bufs.t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
+                        for (i2, &e2) in w_zy.iter().enumerate() {
+                            if e2.b != need.b {
+                                continue;
+                            }
+                            let sum_w = w1 + f64::from(e2.w);
+                            if sum_w > need.pin_thresh && sum_w >= bufs.best_up[ni].cand {
+                                continue;
+                            }
+                            let t = row_t[e2.a as usize];
+                            if !t.is_finite() {
+                                continue;
+                            }
+                            let cand = sum_w + t;
+                            let hit = cand <= need.pin_thresh;
+                            let pick = WitnessPick {
+                                hit,
+                                cand,
+                                z,
+                                arc_down: zx,
+                                idx_down: i1 as u16,
+                                arc_up: zy as u32,
+                                idx_up: i2 as u16,
+                            };
+                            let was_hit = bufs.best_up[ni].hit;
+                            bufs.best_up[ni] = bufs.best_up[ni].prefer(pick);
+                            if hit {
+                                if !was_hit && let Some(ref mut r) = bufs.rem {
+                                    r.0[k] -= 1;
+                                    *r.2 -= 1;
+                                }
+                                break 'pair_u;
+                            }
+                        }
+                    }
+                }
+            }
+            if !w_yz.is_empty() {
+                for ni in d_lo..d_hi {
+                    if bufs.best_down[ni].hit && bufs.best_down[ni].z >= z {
+                        continue;
+                    }
+                    let need = needs.down_items[ni];
+                    'pair_d: for (i1, &e1) in w_yz.iter().enumerate() {
+                        if e1.a != need.a {
+                            continue;
+                        }
+                        let w1 = f64::from(e1.w);
+                        if w1 > need.pin_thresh && w1 >= bufs.best_down[ni].cand {
+                            continue;
+                        }
+                        let row_t = &bufs.t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
+                        for (i2, &e2) in w_zx.iter().enumerate() {
+                            if e2.b != need.b {
+                                continue;
+                            }
+                            let sum_w = w1 + f64::from(e2.w);
+                            if sum_w > need.pin_thresh && sum_w >= bufs.best_down[ni].cand {
+                                continue;
+                            }
+                            let t = row_t[e2.a as usize];
+                            if !t.is_finite() {
+                                continue;
+                            }
+                            let cand = sum_w + t;
+                            let hit = cand <= need.pin_thresh;
+                            let pick = WitnessPick {
+                                hit,
+                                cand,
+                                z,
+                                arc_down: zy as u32,
+                                idx_down: i1 as u16,
+                                arc_up: zx,
+                                idx_up: i2 as u16,
+                            };
+                            let was_hit = bufs.best_down[ni].hit;
+                            bufs.best_down[ni] = bufs.best_down[ni].prefer(pick);
+                            if hit {
+                                if !was_hit && let Some(ref mut r) = bufs.rem {
+                                    r.1[k] -= 1;
+                                    *r.2 -= 1;
+                                }
+                                break 'pair_d;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let lo = h.up_first[x as usize] as usize;
-    let arcs_x = g.out_arcs(junction[x as usize]);
 
-    sc.need_up_off.clear();
-    sc.need_up.clear();
-    sc.need_down_off.clear();
-    sc.need_down.clear();
-    sc.rem_up.clear();
-    sc.rem_down.clear();
-    sc.need_up_off.reserve(du + 1);
-    sc.need_down_off.reserve(du + 1);
+    /// Pins one exact lower-triangle witness `(basic_down[zx], basic_up[zy])` for every
+    /// surviving non-direct entry on `x`'s upward and downward arcs, guaranteeing Phase 2
+    /// never deletes a lower witness required by `unpack_shortcut`. `kept == None` reads
+    /// the unchanged Phase-1 basic slices directly.
+    fn pin_shortcut_witnesses(
+        &self,
+        x: u32,
+        kept: Option<KeptArcEntries<'_>>,
+        sc: &mut TopScratch,
+        pins_up: &mut Vec<(u64, u16)>,
+        pins_down: &mut Vec<(u64, u16)>,
+    ) {
+        let up = self.h.up(x);
+        let du = up.len();
+        if du == 0 {
+            return;
+        }
+        let lo = self.h.up_first[x as usize] as usize;
+        let arcs_x = self.g.out_arcs(self.junction[x as usize]);
 
-    for (i, &u) in up.iter().enumerate() {
-        let arcs_u = g.out_arcs(junction[u as usize]);
+        sc.need_up_off.clear();
+        sc.need_up.clear();
+        sc.need_down_off.clear();
+        sc.need_down.clear();
+        sc.rem_up.clear();
+        sc.rem_down.clear();
+        sc.need_up_off.reserve(du + 1);
+        sc.need_down_off.reserve(du + 1);
+
+        for (i, &u) in up.iter().enumerate() {
+            let arcs_u = self.g.out_arcs(self.junction[u as usize]);
+            sc.need_up_off.push(sc.need_up.len());
+            let u_slice = match kept {
+                None => self.basic_up_arena.get(self.basic_up_span[lo + i]),
+                Some(k) => &k.up_entries[k.up_off[i] as usize..k.up_off[i + 1] as usize],
+            };
+            let u_start = sc.need_up.len();
+            for &e in u_slice {
+                let thresh = pin_thresh(e.w);
+                let first_de = arcs_x[e.a as usize];
+                let last_de = arcs_u[e.b as usize] ^ 1;
+                if first_de == last_de && self.dir_weights[first_de as usize].is_finite() && f64::from(self.dir_weights[first_de as usize]) <= thresh {
+                    continue;
+                }
+                sc.need_up.push(NeedWitness {
+                    a: e.a,
+                    b: e.b,
+                    pin_thresh: thresh,
+                });
+            }
+            sc.rem_up.push((sc.need_up.len() - u_start) as u32);
+
+            sc.need_down_off.push(sc.need_down.len());
+            let d_slice = match kept {
+                None => self.basic_down_arena.get(self.basic_down_span[lo + i]),
+                Some(k) => &k.down_entries[k.down_off[i] as usize..k.down_off[i + 1] as usize],
+            };
+            let d_start = sc.need_down.len();
+            for &e in d_slice {
+                let thresh = pin_thresh(e.w);
+                let first_de = arcs_u[e.a as usize];
+                let last_de = arcs_x[e.b as usize] ^ 1;
+                if first_de == last_de && self.dir_weights[first_de as usize].is_finite() && f64::from(self.dir_weights[first_de as usize]) <= thresh {
+                    continue;
+                }
+                sc.need_down.push(NeedWitness {
+                    a: e.a,
+                    b: e.b,
+                    pin_thresh: thresh,
+                });
+            }
+            sc.rem_down.push((sc.need_down.len() - d_start) as u32);
+        }
         sc.need_up_off.push(sc.need_up.len());
-        let u_slice = if unchanged {
-            basic_up_arena.get(basic_up_span[lo + i])
-        } else {
-            &kept_up_entries[kept_up_off[i] as usize..kept_up_off[i + 1] as usize]
-        };
-        let u_start = sc.need_up.len();
-        for &e in u_slice {
-            let thresh = pin_thresh(e.w);
-            let first_de = arcs_x[e.a as usize];
-            let last_de = arcs_u[e.b as usize] ^ 1;
-            if first_de == last_de && dir_weights[first_de as usize].is_finite() && f64::from(dir_weights[first_de as usize]) <= thresh {
-                continue;
-            }
-            sc.need_up.push(NeedWitness {
-                a: e.a,
-                b: e.b,
-                pin_thresh: thresh,
-            });
-        }
-        sc.rem_up.push((sc.need_up.len() - u_start) as u32);
-
         sc.need_down_off.push(sc.need_down.len());
-        let d_slice = if unchanged {
-            basic_down_arena.get(basic_down_span[lo + i])
+
+        let mut total_rem = sc.need_up.len() + sc.need_down.len();
+        if total_rem == 0 {
+            return;
+        }
+
+        let (dl, dh) = (self.down.first[x as usize] as usize, self.down.first[x as usize + 1] as usize);
+        let work: usize = if dh - dl < HEAVY_ARCS {
+            0
         } else {
-            &kept_down_entries[kept_down_off[i] as usize..kept_down_off[i + 1] as usize]
+            (dl..dh)
+                .map(|i| self.h.up_first[self.down.head[i] as usize + 1] as usize - self.down.arc[i] as usize - 1)
+                .sum()
         };
-        let d_start = sc.need_down.len();
-        for &e in d_slice {
-            let thresh = pin_thresh(e.w);
-            let first_de = arcs_u[e.a as usize];
-            let last_de = arcs_x[e.b as usize] ^ 1;
-            if first_de == last_de && dir_weights[first_de as usize].is_finite() && f64::from(dir_weights[first_de as usize]) <= thresh {
+
+        if work >= HEAVY_TRIANGLES {
+            let nu = sc.need_up.len();
+            let nd = sc.need_down.len();
+            let needs = WitnessNeeds {
+                up,
+                up_off: &sc.need_up_off,
+                up_items: &sc.need_up,
+                down_off: &sc.need_down_off,
+                down_items: &sc.need_down,
+            };
+            let (p_up, p_down) = (dl..dh)
+                .into_par_iter()
+                .with_min_len(16)
+                .fold(
+                    || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd], Vec::new(), Vec::new()),
+                    |(mut b_up, mut b_down, mut t_z, mut turns), di| {
+                        let mut bufs = WitnessScanBufs {
+                            best_up: &mut b_up,
+                            best_down: &mut b_down,
+                            rem: None,
+                            t_z: &mut t_z,
+                            turns: &mut turns,
+                        };
+                        self.scan_witness_neighbor(&needs, self.down.head[di], self.down.arc[di], &mut bufs);
+                        (b_up, b_down, t_z, turns)
+                    },
+                )
+                .map(|(u, d, _, _)| (u, d))
+                .reduce(
+                    || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd]),
+                    |(mut au, mut ad), (bu, bd)| {
+                        for (a, b) in au.iter_mut().zip(bu) {
+                            *a = a.prefer(b);
+                        }
+                        for (a, b) in ad.iter_mut().zip(bd) {
+                            *a = a.prefer(b);
+                        }
+                        (au, ad)
+                    },
+                );
+            for pick in p_up.into_iter().chain(p_down) {
+                debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
+                if pick.is_valid() {
+                    pins_down.push((self.basic_down_span[pick.arc_down as usize], pick.idx_down));
+                    pins_up.push((self.basic_up_span[pick.arc_up as usize], pick.idx_up));
+                }
+            }
+        } else {
+            sc.best_up.clear();
+            sc.best_up.resize(sc.need_up.len(), WitnessPick::NONE);
+            sc.best_down.clear();
+            sc.best_down.resize(sc.need_down.len(), WitnessPick::NONE);
+            let needs = WitnessNeeds {
+                up,
+                up_off: &sc.need_up_off,
+                up_items: &sc.need_up,
+                down_off: &sc.need_down_off,
+                down_items: &sc.need_down,
+            };
+            let mut bufs = WitnessScanBufs {
+                best_up: &mut sc.best_up,
+                best_down: &mut sc.best_down,
+                rem: Some((&mut sc.rem_up, &mut sc.rem_down, &mut total_rem)),
+                t_z: &mut sc.tmp_t,
+                turns: &mut sc.turns,
+            };
+            for di in (dl..dh).rev() {
+                if bufs.rem.as_ref().is_some_and(|r| *r.2 == 0) {
+                    break;
+                }
+                self.scan_witness_neighbor(&needs, self.down.head[di], self.down.arc[di], &mut bufs);
+            }
+            for &pick in sc.best_up.iter().chain(&sc.best_down) {
+                debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
+                if pick.is_valid() {
+                    pins_down.push((self.basic_down_span[pick.arc_down as usize], pick.idx_down));
+                    pins_up.push((self.basic_up_span[pick.arc_up as usize], pick.idx_up));
+                }
+            }
+        }
+    }
+
+    /// Pins every lower excursion `(basic_down[zx], basic_up[zx])` used by the
+    /// optimal loop path for each `LoopEntry` at `x`, preventing Phase 2 from
+    /// deleting witnesses needed by `unpack_turn_loop`.
+    fn pin_loop_witnesses(&self, x: u32, loops_x: &[LoopEntry], sc: &mut TopScratch, pins_up: &mut Vec<(u64, u16)>, pins_down: &mut Vec<(u64, u16)>) {
+        let v_x = self.junction[x as usize];
+        let arcs_x = self.g.out_arcs(v_x);
+        let d_x = arcs_x.len();
+        fill_raw_turns(self.g, self.m, self.dir_weights, v_x, &mut sc.t_x, &mut sc.turns);
+
+        sc.loop_cost.clear();
+        sc.loop_cost.resize(d_x * d_x, f64::INFINITY);
+        sc.loop_wit.clear();
+        sc.loop_wit.resize(d_x * d_x, LoopPinWit::None);
+
+        for (qi, &de) in arcs_x.iter().enumerate() {
+            if self.g.head(de) == v_x {
+                let w = self.dir_weights[de as usize];
+                if w.is_finite()
+                    && let Some(pi) = arcs_x.iter().position(|&other| other == de ^ 1)
+                {
+                    let idx = qi * d_x + pi;
+                    if f64::from(w) < sc.loop_cost[idx] {
+                        sc.loop_cost[idx] = f64::from(w);
+                        sc.loop_wit[idx] = LoopPinWit::SelfLoop;
+                    }
+                }
+            }
+        }
+
+        let (dl, dh) = (self.down.first[x as usize] as usize, self.down.first[x as usize + 1] as usize);
+        for di in dl..dh {
+            let z = self.down.head[di];
+            let zx = self.down.arc[di];
+            let w_xz = self.basic_down_arena.get(self.basic_down_span[zx as usize]);
+            let w_zx = self.basic_up_arena.get(self.basic_up_span[zx as usize]);
+            if w_xz.is_empty() || w_zx.is_empty() {
                 continue;
             }
-            sc.need_down.push(NeedWitness {
-                a: e.a,
-                b: e.b,
-                pin_thresh: thresh,
-            });
-        }
-        sc.rem_down.push((sc.need_down.len() - d_start) as u32);
-    }
-    sc.need_up_off.push(sc.need_up.len());
-    sc.need_down_off.push(sc.need_down.len());
-
-    let mut total_rem = sc.need_up.len() + sc.need_down.len();
-    if total_rem == 0 {
-        return;
-    }
-
-    let (dl, dh) = (down.first[x as usize] as usize, down.first[x as usize + 1] as usize);
-    let work: usize = if dh - dl < HEAVY_ARCS {
-        0
-    } else {
-        (dl..dh)
-            .map(|i| h.up_first[down.head[i] as usize + 1] as usize - down.arc[i] as usize - 1)
-            .sum()
-    };
-
-    if work >= HEAVY_TRIANGLES {
-        let nu = sc.need_up.len();
-        let nd = sc.need_down.len();
-        let need_up_off = &sc.need_up_off;
-        let need_up = &sc.need_up;
-        let need_down_off = &sc.need_down_off;
-        let need_down = &sc.need_down;
-        let (p_up, p_down) = (dl..dh)
-            .into_par_iter()
-            .with_min_len(16)
-            .fold(
-                || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd], Vec::new(), Vec::new()),
-                |(mut b_up, mut b_down, mut t_z, mut turns), di| {
-                    scan_witness_neighbor(
-                        g,
-                        m,
-                        dir_weights,
-                        h,
-                        junction,
-                        basic_up_arena,
-                        basic_down_arena,
-                        basic_up_span,
-                        basic_down_span,
-                        loop_arena,
-                        loop_span,
-                        up,
-                        need_up_off,
-                        need_up,
-                        need_down_off,
-                        need_down,
-                        down.head[di],
-                        down.arc[di],
-                        &mut b_up,
-                        &mut b_down,
-                        None,
-                        &mut t_z,
-                        &mut turns,
-                    );
-                    (b_up, b_down, t_z, turns)
-                },
-            )
-            .map(|(u, d, _, _)| (u, d))
-            .reduce(
-                || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd]),
-                |(mut au, mut ad), (bu, bd)| {
-                    for (a, b) in au.iter_mut().zip(bu) {
-                        *a = a.prefer(b);
-                    }
-                    for (a, b) in ad.iter_mut().zip(bd) {
-                        *a = a.prefer(b);
-                    }
-                    (au, ad)
-                },
-            );
-        for pick in p_up.into_iter().chain(p_down) {
-            debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
-            if pick.is_valid() {
-                pins_down.push((basic_down_span[pick.arc_down as usize], pick.idx_down));
-                pins_up.push((basic_up_span[pick.arc_up as usize], pick.idx_up));
-            }
-        }
-    } else {
-        sc.best_up.clear();
-        sc.best_up.resize(sc.need_up.len(), WitnessPick::NONE);
-        sc.best_down.clear();
-        sc.best_down.resize(sc.need_down.len(), WitnessPick::NONE);
-        for di in (dl..dh).rev() {
-            if total_rem == 0 {
-                break;
-            }
-            scan_witness_neighbor(
-                g,
-                m,
-                dir_weights,
-                h,
-                junction,
-                basic_up_arena,
-                basic_down_arena,
-                basic_up_span,
-                basic_down_span,
-                loop_arena,
-                loop_span,
-                up,
-                &sc.need_up_off,
-                &sc.need_up,
-                &sc.need_down_off,
-                &sc.need_down,
-                down.head[di],
-                down.arc[di],
-                &mut sc.best_up,
-                &mut sc.best_down,
-                Some((&mut sc.rem_up, &mut sc.rem_down, &mut total_rem)),
+            let v_z = self.junction[z as usize];
+            let d_z = self.g.out_arcs(v_z).len();
+            fill_closed_turns(
+                self.g,
+                self.m,
+                self.dir_weights,
+                self.loop_arena.get(self.loop_span[z as usize]),
+                v_z,
                 &mut sc.tmp_t,
                 &mut sc.turns,
             );
-        }
-        for &pick in sc.best_up.iter().chain(&sc.best_down) {
-            debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
-            if pick.is_valid() {
-                pins_down.push((basic_down_span[pick.arc_down as usize], pick.idx_down));
-                pins_up.push((basic_up_span[pick.arc_up as usize], pick.idx_up));
-            }
-        }
-    }
-}
-
-/// Pins every lower excursion `(basic_down[zx], basic_up[zx])` used by the
-/// optimal loop path for each `LoopEntry` at `x`, preventing Phase 2 from
-/// deleting witnesses needed by `unpack_turn_loop`.
-#[allow(clippy::too_many_arguments)]
-fn pin_loop_witnesses(
-    g: &Graph,
-    m: &Metric,
-    dir_weights: &[f32],
-    down: &Down,
-    junction: &[u32],
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    basic_up_span: &[u64],
-    basic_down_span: &[u64],
-    loop_arena: &PagedArena<LoopEntry>,
-    loop_span: &[u64],
-    x: u32,
-    loops_x: &[LoopEntry],
-    sc: &mut TopScratch,
-    pins_up: &mut Vec<(u64, u16)>,
-    pins_down: &mut Vec<(u64, u16)>,
-) {
-    let v_x = junction[x as usize];
-    let arcs_x = g.out_arcs(v_x);
-    let d_x = arcs_x.len();
-    fill_raw_turns(g, m, dir_weights, v_x, &mut sc.t_x, &mut sc.turns);
-
-    sc.loop_cost.clear();
-    sc.loop_cost.resize(d_x * d_x, f64::INFINITY);
-    sc.loop_wit.clear();
-    sc.loop_wit.resize(d_x * d_x, LoopPinWit::None);
-
-    for (qi, &de) in arcs_x.iter().enumerate() {
-        if g.head(de) == v_x {
-            let w = dir_weights[de as usize];
-            if w.is_finite()
-                && let Some(pi) = arcs_x.iter().position(|&other| other == de ^ 1)
-            {
-                let idx = qi * d_x + pi;
-                if f64::from(w) < sc.loop_cost[idx] {
-                    sc.loop_cost[idx] = f64::from(w);
-                    sc.loop_wit[idx] = LoopPinWit::SelfLoop;
-                }
-            }
-        }
-    }
-
-    let (dl, dh) = (down.first[x as usize] as usize, down.first[x as usize + 1] as usize);
-    for di in dl..dh {
-        let z = down.head[di];
-        let zx = down.arc[di];
-        let w_xz = basic_down_arena.get(basic_down_span[zx as usize]);
-        let w_zx = basic_up_arena.get(basic_up_span[zx as usize]);
-        if w_xz.is_empty() || w_zx.is_empty() {
-            continue;
-        }
-        let v_z = junction[z as usize];
-        let d_z = g.out_arcs(v_z).len();
-        fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[z as usize]), v_z, &mut sc.tmp_t, &mut sc.turns);
-        for (i1, &e1) in w_xz.iter().enumerate() {
-            let row_t = &sc.tmp_t[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
-            let w1 = f64::from(e1.w);
-            let base = e1.a as usize * d_x;
-            for (i2, &e2) in w_zx.iter().enumerate() {
-                let t = row_t[e2.a as usize];
-                if !t.is_finite() {
-                    continue;
-                }
-                let cand = w1 + t + f64::from(e2.w);
-                let idx = base + e2.b as usize;
-                if cand < sc.loop_cost[idx] {
-                    sc.loop_cost[idx] = cand;
-                    sc.loop_wit[idx] = LoopPinWit::Excursion {
-                        zx,
-                        idx_down: i1 as u16,
-                        idx_up: i2 as u16,
-                    };
-                }
-            }
-        }
-    }
-
-    let nv = 2 * d_x;
-    let mut i = 0;
-    while i < loops_x.len() {
-        let p = loops_x[i].p as usize;
-        let mut j = i + 1;
-        while j < loops_x.len() && loops_x[j].p as usize == p {
-            j += 1;
-        }
-
-        sc.loop_dist.clear();
-        sc.loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
-        sc.loop_prev.clear();
-        sc.loop_prev.resize(nv, usize::MAX);
-        sc.loop_visited.clear();
-        sc.loop_visited.resize(nv, false);
-        sc.loop_dist[p] = (0.0, 0);
-
-        for _ in 0..nv {
-            let mut best_u = usize::MAX;
-            let mut best_d = (f64::INFINITY, u32::MAX);
-            for u in 0..nv {
-                if !sc.loop_visited[u] && (sc.loop_dist[u].0 < best_d.0 || (sc.loop_dist[u].0 == best_d.0 && sc.loop_dist[u].1 < best_d.1)) {
-                    best_d = sc.loop_dist[u];
-                    best_u = u;
-                }
-            }
-            if best_u == usize::MAX || !best_d.0.is_finite() {
-                break;
-            }
-            sc.loop_visited[best_u] = true;
-            if best_u < d_x {
-                let row = &sc.t_x[best_u * d_x..(best_u + 1) * d_x];
-                for (qi, &t) in row.iter().enumerate() {
+            for (i1, &e1) in w_xz.iter().enumerate() {
+                let row_t = &sc.tmp_t[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
+                let w1 = f64::from(e1.w);
+                let base = e1.a as usize * d_x;
+                for (i2, &e2) in w_zx.iter().enumerate() {
+                    let t = row_t[e2.a as usize];
                     if !t.is_finite() {
                         continue;
                     }
-                    let cand = (best_d.0 + t, best_d.1 + 1);
-                    let dst_v = d_x + qi;
-                    if cand.0 < sc.loop_dist[dst_v].0 || (cand.0 == sc.loop_dist[dst_v].0 && cand.1 < sc.loop_dist[dst_v].1) {
-                        sc.loop_dist[dst_v] = cand;
-                        sc.loop_prev[dst_v] = best_u;
-                    }
-                }
-            } else {
-                let qi = best_u - d_x;
-                let row = &sc.loop_cost[qi * d_x..(qi + 1) * d_x];
-                for (pi, &l) in row.iter().enumerate() {
-                    if !l.is_finite() {
-                        continue;
-                    }
-                    let cand = (best_d.0 + l, best_d.1 + 1);
-                    if cand.0 < sc.loop_dist[pi].0 || (cand.0 == sc.loop_dist[pi].0 && cand.1 < sc.loop_dist[pi].1) {
-                        sc.loop_dist[pi] = cand;
-                        sc.loop_prev[pi] = best_u;
+                    let cand = w1 + t + f64::from(e2.w);
+                    let idx = base + e2.b as usize;
+                    if cand < sc.loop_cost[idx] {
+                        sc.loop_cost[idx] = cand;
+                        sc.loop_wit[idx] = LoopPinWit::Excursion {
+                            zx,
+                            idx_down: i1 as u16,
+                            idx_up: i2 as u16,
+                        };
                     }
                 }
             }
         }
 
-        for le in &loops_x[i..j] {
-            let mut cur = d_x + le.q as usize;
-            let mut hops = 0usize;
-            while cur != p && cur != usize::MAX && hops <= nv {
-                let prev = sc.loop_prev[cur];
-                if prev == usize::MAX {
-                    break;
-                }
-                if prev >= d_x && cur < d_x {
-                    let qi = prev - d_x;
-                    let pi = cur;
-                    if let LoopPinWit::Excursion { zx, idx_down, idx_up } = sc.loop_wit[qi * d_x + pi] {
-                        pins_down.push((basic_down_span[zx as usize], idx_down));
-                        pins_up.push((basic_up_span[zx as usize], idx_up));
+        let nv = 2 * d_x;
+        let mut i = 0;
+        while i < loops_x.len() {
+            let p = loops_x[i].p as usize;
+            let mut j = i + 1;
+            while j < loops_x.len() && loops_x[j].p as usize == p {
+                j += 1;
+            }
+
+            sc.loop_dist.clear();
+            sc.loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
+            sc.loop_prev.clear();
+            sc.loop_prev.resize(nv, usize::MAX);
+            sc.loop_visited.clear();
+            sc.loop_visited.resize(nv, false);
+            sc.loop_dist[p] = (0.0, 0);
+
+            for _ in 0..nv {
+                let mut best_u = usize::MAX;
+                let mut best_d = (f64::INFINITY, u32::MAX);
+                for u in 0..nv {
+                    if !sc.loop_visited[u] && (sc.loop_dist[u].0 < best_d.0 || (sc.loop_dist[u].0 == best_d.0 && sc.loop_dist[u].1 < best_d.1)) {
+                        best_d = sc.loop_dist[u];
+                        best_u = u;
                     }
                 }
-                cur = prev;
-                hops += 1;
+                if best_u == usize::MAX || !best_d.0.is_finite() {
+                    break;
+                }
+                sc.loop_visited[best_u] = true;
+                if best_u < d_x {
+                    let row = &sc.t_x[best_u * d_x..(best_u + 1) * d_x];
+                    for (qi, &t) in row.iter().enumerate() {
+                        if !t.is_finite() {
+                            continue;
+                        }
+                        let cand = (best_d.0 + t, best_d.1 + 1);
+                        let dst_v = d_x + qi;
+                        if cand.0 < sc.loop_dist[dst_v].0 || (cand.0 == sc.loop_dist[dst_v].0 && cand.1 < sc.loop_dist[dst_v].1) {
+                            sc.loop_dist[dst_v] = cand;
+                            sc.loop_prev[dst_v] = best_u;
+                        }
+                    }
+                } else {
+                    let qi = best_u - d_x;
+                    let row = &sc.loop_cost[qi * d_x..(qi + 1) * d_x];
+                    for (pi, &l) in row.iter().enumerate() {
+                        if !l.is_finite() {
+                            continue;
+                        }
+                        let cand = (best_d.0 + l, best_d.1 + 1);
+                        if cand.0 < sc.loop_dist[pi].0 || (cand.0 == sc.loop_dist[pi].0 && cand.1 < sc.loop_dist[pi].1) {
+                            sc.loop_dist[pi] = cand;
+                            sc.loop_prev[pi] = best_u;
+                        }
+                    }
+                }
             }
+
+            for le in &loops_x[i..j] {
+                let mut cur = d_x + le.q as usize;
+                let mut hops = 0usize;
+                while cur != p && cur != usize::MAX && hops <= nv {
+                    let prev = sc.loop_prev[cur];
+                    if prev == usize::MAX {
+                        break;
+                    }
+                    if prev >= d_x && cur < d_x {
+                        let qi = prev - d_x;
+                        let pi = cur;
+                        if let LoopPinWit::Excursion { zx, idx_down, idx_up } = sc.loop_wit[qi * d_x + pi] {
+                            pins_down.push((self.basic_down_span[zx as usize], idx_down));
+                            pins_up.push((self.basic_up_span[zx as usize], idx_up));
+                        }
+                    }
+                    cur = prev;
+                    hops += 1;
+                }
+            }
+            i = j;
         }
-        i = j;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn customize_node_top_down(
-    g: &Graph,
-    m: &Metric,
-    dir_weights: &[f32],
-    h: &Hierarchy,
-    down: &Down,
-    junction: &[u32],
-    basic_up_arena: &PagedArena<Entry>,
-    basic_down_arena: &PagedArena<Entry>,
-    basic_up_span: &[u64],
-    basic_down_span: &[u64],
-    perf_up_arena: &PagedArena<Entry>,
-    perf_down_arena: &PagedArena<Entry>,
-    perf_up_span: &[u64],
-    perf_down_span: &[u64],
-    loop_arena: &PagedArena<LoopEntry>,
-    loop_span: &[u64],
-    pin_up: &PinBits,
-    pin_down: &PinBits,
-    x: u32,
-    sc: &mut TopScratch,
-) -> NodeTopOut {
-    let up = h.up(x);
-    let du = up.len();
-    let has_lower = down.first[x as usize] < down.first[x as usize + 1];
-    let loops_x = loop_arena.get(loop_span[x as usize]);
-    let mut pins_up = Vec::new();
-    let mut pins_down = Vec::new();
+impl TopDownCtx<'_, '_> {
+    fn customize_node_top_down(&self, x: u32, sc: &mut TopScratch) -> NodeTopOut {
+        let base = &self.base;
+        let up = base.h.up(x);
+        let du = up.len();
+        let has_lower = base.down.first[x as usize] < base.down.first[x as usize + 1];
+        let loops_x = base.loop_arena.get(base.loop_span[x as usize]);
+        let mut pins_up = Vec::new();
+        let mut pins_down = Vec::new();
 
-    if du < 2 {
-        if has_lower {
-            pin_shortcut_witnesses(
-                g,
-                m,
-                dir_weights,
-                h,
-                down,
-                junction,
-                basic_up_arena,
-                basic_down_arena,
-                basic_up_span,
-                basic_down_span,
-                loop_arena,
-                loop_span,
+        if du < 2 {
+            if has_lower {
+                base.pin_shortcut_witnesses(x, None, sc, &mut pins_up, &mut pins_down);
+                if !loops_x.is_empty() {
+                    base.pin_loop_witnesses(x, loops_x, sc, &mut pins_up, &mut pins_down);
+                }
+            }
+            return NodeTopOut {
                 x,
-                true,
-                &[],
-                &[],
-                &[],
-                &[],
-                sc,
-                &mut pins_up,
-                &mut pins_down,
+                unchanged: true,
+                pruned_entries: 0,
+                pruned_dirs: 0,
+                perf_up_off: Vec::new(),
+                perf_up_entries: Vec::new(),
+                perf_down_off: Vec::new(),
+                perf_down_entries: Vec::new(),
+                kept_up_off: Vec::new(),
+                kept_up_entries: Vec::new(),
+                kept_down_off: Vec::new(),
+                kept_down_entries: Vec::new(),
+                pins_up,
+                pins_down,
+            };
+        }
+
+        let lo = base.h.up_first[x as usize] as usize;
+        let v_x = base.junction[x as usize];
+        let d_x = base.g.out_arcs(v_x).len();
+
+        sc.arc_off.clear();
+        sc.t_ups_off.clear();
+        sc.t_ups.clear();
+        sc.x_to_u_off.clear();
+        sc.x_to_u_out.clear();
+        sc.u_in_to_x_off.clear();
+        sc.u_in_to_x.clear();
+
+        let mut total_cells = 0usize;
+        for (i, &u) in up.iter().enumerate() {
+            let v_u = base.junction[u as usize];
+            let d_u = base.g.out_arcs(v_u).len();
+            sc.arc_off.push(total_cells);
+            total_cells += d_x * d_u;
+
+            sc.t_ups_off.push(sc.t_ups.len());
+            fill_closed_turns(
+                base.g,
+                base.m,
+                base.dir_weights,
+                base.loop_arena.get(base.loop_span[u as usize]),
+                v_u,
+                &mut sc.tmp_t,
+                &mut sc.turns,
             );
-            if !loops_x.is_empty() {
-                pin_loop_witnesses(
-                    g,
-                    m,
-                    dir_weights,
-                    down,
-                    junction,
-                    basic_up_arena,
-                    basic_down_arena,
-                    basic_up_span,
-                    basic_down_span,
-                    loop_arena,
-                    loop_span,
-                    x,
-                    loops_x,
-                    sc,
-                    &mut pins_up,
-                    &mut pins_down,
-                );
+            sc.t_ups.extend_from_slice(&sc.tmp_t);
+
+            let w_xu = base.basic_up_arena.get(base.basic_up_span[lo + i]);
+            let w_ux = base.basic_down_arena.get(base.basic_down_span[lo + i]);
+            compose_with_turn(w_xu, w_ux, &sc.tmp_t, d_u, d_x, &mut sc.tmp_xu, &mut sc.tmp_ux);
+            sc.x_to_u_off.push(sc.x_to_u_out.len());
+            sc.x_to_u_out.extend_from_slice(&sc.tmp_xu);
+            sc.u_in_to_x_off.push(sc.u_in_to_x.len());
+            sc.u_in_to_x.extend_from_slice(&sc.tmp_ux);
+        }
+        sc.arc_off.push(total_cells);
+        sc.t_ups_off.push(sc.t_ups.len());
+        sc.x_to_u_off.push(sc.x_to_u_out.len());
+        sc.u_in_to_x_off.push(sc.u_in_to_x.len());
+
+        sc.perf_up.clear();
+        sc.perf_up.resize(total_cells, f64::INFINITY);
+        sc.perf_down.clear();
+        sc.perf_down.resize(total_cells, f64::INFINITY);
+
+        for (i, &u) in up.iter().enumerate() {
+            let d_u = base.g.out_arcs(base.junction[u as usize]).len();
+            let off = sc.arc_off[i];
+            for &e in base.basic_up_arena.get(base.basic_up_span[lo + i]) {
+                sc.perf_up[off + e.a as usize * d_u + e.b as usize] = f64::from(e.w);
+            }
+            for &e in base.basic_down_arena.get(base.basic_down_span[lo + i]) {
+                sc.perf_down[off + e.a as usize * d_x + e.b as usize] = f64::from(e.w);
             }
         }
-        return NodeTopOut {
+
+        if du * (du - 1) / 2 >= HEAVY_TRIANGLES {
+            let comp = UpperComposed {
+                arc_off: &sc.arc_off,
+                x_to_u_off: &sc.x_to_u_off,
+                x_to_u_out: &sc.x_to_u_out,
+                u_in_to_x_off: &sc.u_in_to_x_off,
+                u_in_to_x: &sc.u_in_to_x,
+            };
+            let (p_up, p_down) = (0..du - 1)
+                .into_par_iter()
+                .with_min_len(16)
+                .fold(
+                    || (vec![f64::INFINITY; total_cells], vec![f64::INFINITY; total_cells]),
+                    |(mut o_up, mut o_down), i| {
+                        self.pull_upper_pair(up, d_x, &comp, i, &mut o_up, &mut o_down);
+                        (o_up, o_down)
+                    },
+                )
+                .reduce(
+                    || (vec![f64::INFINITY; total_cells], vec![f64::INFINITY; total_cells]),
+                    |(mut au, mut ad), (bu, bd)| {
+                        for (a, b) in au.iter_mut().zip(&bu) {
+                            *a = a.min(*b);
+                        }
+                        for (a, b) in ad.iter_mut().zip(&bd) {
+                            *a = a.min(*b);
+                        }
+                        (au, ad)
+                    },
+                );
+            for (a, b) in sc.perf_up.iter_mut().zip(&p_up) {
+                *a = a.min(*b);
+            }
+            for (a, b) in sc.perf_down.iter_mut().zip(&p_down) {
+                *a = a.min(*b);
+            }
+        } else {
+            let comp = UpperComposed {
+                arc_off: &sc.arc_off,
+                x_to_u_off: &sc.x_to_u_off,
+                x_to_u_out: &sc.x_to_u_out,
+                u_in_to_x_off: &sc.u_in_to_x_off,
+                u_in_to_x: &sc.u_in_to_x,
+            };
+            for i in 0..du - 1 {
+                self.pull_upper_pair(up, d_x, &comp, i, &mut sc.perf_up, &mut sc.perf_down);
+            }
+        }
+
+        fill_closed_turns(base.g, base.m, base.dir_weights, loops_x, v_x, &mut sc.t_x, &mut sc.turns);
+
+        let mut perf_up_off = Vec::with_capacity(du + 1);
+        let mut perf_down_off = Vec::with_capacity(du + 1);
+        let mut perf_up_entries = Vec::with_capacity(du * 2);
+        let mut perf_down_entries = Vec::with_capacity(du * 2);
+        let mut kept_up_off = Vec::with_capacity(du + 1);
+        let mut kept_down_off = Vec::with_capacity(du + 1);
+        let mut kept_up_entries = Vec::with_capacity(du * 2);
+        let mut kept_down_entries = Vec::with_capacity(du * 2);
+        perf_up_off.push(0u32);
+        perf_down_off.push(0u32);
+        kept_up_off.push(0u32);
+        kept_down_off.push(0u32);
+
+        let mut pruned_entries = 0u64;
+        let mut pruned_dirs = 0u64;
+
+        for (i, &u) in up.iter().enumerate() {
+            let d_u = base.g.out_arcs(base.junction[u as usize]).len();
+            let off = sc.arc_off[i];
+            let t_u = &sc.t_ups[sc.t_ups_off[i]..sc.t_ups_off[i + 1]];
+            let pu_mat = &sc.perf_up[off..off + d_x * d_u];
+            let pd_mat = &sc.perf_down[off..off + d_u * d_x];
+
+            prune_local(pu_mat, d_x, d_u, &sc.t_x, Some(t_u), &mut sc.prune_sc, &mut perf_up_entries);
+            prune_local(pd_mat, d_u, d_x, t_u, Some(&sc.t_x), &mut sc.prune_sc, &mut perf_down_entries);
+
+            let bu_span = base.basic_up_span[lo + i];
+            let bd_span = base.basic_down_span[lo + i];
+            let bu = base.basic_up_arena.get(bu_span);
+            let bd = base.basic_down_arena.get(bd_span);
+            let pu = PerfectMat {
+                mat: pu_mat,
+                d_u: d_x,
+                d_v: d_u,
+                t_u: &sc.t_x,
+                t_v: t_u,
+            };
+            let pd = PerfectMat {
+                mat: pd_mat,
+                d_u,
+                d_v: d_x,
+                t_u,
+                t_v: &sc.t_x,
+            };
+            let (de_u, dd_u) = filter_basic_against_perfect(bu, bu_span, self.pin_up, &pu, &mut sc.a_pb, &mut sc.m_perf, &mut kept_up_entries);
+            let (de_d, dd_d) = filter_basic_against_perfect(bd, bd_span, self.pin_down, &pd, &mut sc.a_pb, &mut sc.m_perf, &mut kept_down_entries);
+            pruned_entries += de_u + de_d;
+            pruned_dirs += dd_u + dd_d;
+
+            perf_up_off.push(perf_up_entries.len() as u32);
+            perf_down_off.push(perf_down_entries.len() as u32);
+            kept_up_off.push(kept_up_entries.len() as u32);
+            kept_down_off.push(kept_down_entries.len() as u32);
+        }
+
+        if has_lower {
+            let kept = KeptArcEntries {
+                up_off: &kept_up_off,
+                up_entries: &kept_up_entries,
+                down_off: &kept_down_off,
+                down_entries: &kept_down_entries,
+            };
+            base.pin_shortcut_witnesses(x, Some(kept), sc, &mut pins_up, &mut pins_down);
+            if !loops_x.is_empty() {
+                base.pin_loop_witnesses(x, loops_x, sc, &mut pins_up, &mut pins_down);
+            }
+        }
+
+        NodeTopOut {
             x,
-            unchanged: true,
-            pruned_entries: 0,
-            pruned_dirs: 0,
-            perf_up_off: Vec::new(),
-            perf_up_entries: Vec::new(),
-            perf_down_off: Vec::new(),
-            perf_down_entries: Vec::new(),
-            kept_up_off: Vec::new(),
-            kept_up_entries: Vec::new(),
-            kept_down_off: Vec::new(),
-            kept_down_entries: Vec::new(),
+            unchanged: false,
+            pruned_entries,
+            pruned_dirs,
+            perf_up_off,
+            perf_up_entries,
+            perf_down_off,
+            perf_down_entries,
+            kept_up_off,
+            kept_up_entries,
+            kept_down_off,
+            kept_down_entries,
             pins_up,
             pins_down,
-        };
-    }
-
-    let lo = h.up_first[x as usize] as usize;
-    let v_x = junction[x as usize];
-    let d_x = g.out_arcs(v_x).len();
-
-    sc.arc_off.clear();
-    sc.t_ups_off.clear();
-    sc.t_ups.clear();
-    sc.x_to_u_off.clear();
-    sc.x_to_u_out.clear();
-    sc.u_in_to_x_off.clear();
-    sc.u_in_to_x.clear();
-
-    let mut total_cells = 0usize;
-    for (i, &u) in up.iter().enumerate() {
-        let v_u = junction[u as usize];
-        let d_u = g.out_arcs(v_u).len();
-        sc.arc_off.push(total_cells);
-        total_cells += d_x * d_u;
-
-        sc.t_ups_off.push(sc.t_ups.len());
-        fill_closed_turns(g, m, dir_weights, loop_arena.get(loop_span[u as usize]), v_u, &mut sc.tmp_t, &mut sc.turns);
-        sc.t_ups.extend_from_slice(&sc.tmp_t);
-
-        let w_xu = basic_up_arena.get(basic_up_span[lo + i]);
-        let w_ux = basic_down_arena.get(basic_down_span[lo + i]);
-        compose_with_turn(w_xu, w_ux, &sc.tmp_t, d_u, d_x, &mut sc.tmp_xu, &mut sc.tmp_ux);
-        sc.x_to_u_off.push(sc.x_to_u_out.len());
-        sc.x_to_u_out.extend_from_slice(&sc.tmp_xu);
-        sc.u_in_to_x_off.push(sc.u_in_to_x.len());
-        sc.u_in_to_x.extend_from_slice(&sc.tmp_ux);
-    }
-    sc.arc_off.push(total_cells);
-    sc.t_ups_off.push(sc.t_ups.len());
-    sc.x_to_u_off.push(sc.x_to_u_out.len());
-    sc.u_in_to_x_off.push(sc.u_in_to_x.len());
-
-    sc.perf_up.clear();
-    sc.perf_up.resize(total_cells, f64::INFINITY);
-    sc.perf_down.clear();
-    sc.perf_down.resize(total_cells, f64::INFINITY);
-
-    for (i, &u) in up.iter().enumerate() {
-        let d_u = g.out_arcs(junction[u as usize]).len();
-        let off = sc.arc_off[i];
-        for &e in basic_up_arena.get(basic_up_span[lo + i]) {
-            sc.perf_up[off + e.a as usize * d_u + e.b as usize] = f64::from(e.w);
         }
-        for &e in basic_down_arena.get(basic_down_span[lo + i]) {
-            sc.perf_down[off + e.a as usize * d_x + e.b as usize] = f64::from(e.w);
-        }
-    }
-
-    if du * (du - 1) / 2 >= HEAVY_TRIANGLES {
-        let arc_off = &sc.arc_off;
-        let x_to_u_off = &sc.x_to_u_off;
-        let x_to_u_out = &sc.x_to_u_out;
-        let u_in_to_x_off = &sc.u_in_to_x_off;
-        let u_in_to_x = &sc.u_in_to_x;
-        let (p_up, p_down) = (0..du - 1)
-            .into_par_iter()
-            .with_min_len(16)
-            .fold(
-                || (vec![f64::INFINITY; total_cells], vec![f64::INFINITY; total_cells]),
-                |(mut o_up, mut o_down), i| {
-                    pull_upper_pair(
-                        h,
-                        junction,
-                        g,
-                        basic_up_arena,
-                        basic_down_arena,
-                        perf_up_arena,
-                        perf_down_arena,
-                        perf_up_span,
-                        perf_down_span,
-                        up,
-                        d_x,
-                        arc_off,
-                        x_to_u_off,
-                        x_to_u_out,
-                        u_in_to_x_off,
-                        u_in_to_x,
-                        i,
-                        &mut o_up,
-                        &mut o_down,
-                    );
-                    (o_up, o_down)
-                },
-            )
-            .reduce(
-                || (vec![f64::INFINITY; total_cells], vec![f64::INFINITY; total_cells]),
-                |(mut au, mut ad), (bu, bd)| {
-                    for (a, b) in au.iter_mut().zip(&bu) {
-                        *a = a.min(*b);
-                    }
-                    for (a, b) in ad.iter_mut().zip(&bd) {
-                        *a = a.min(*b);
-                    }
-                    (au, ad)
-                },
-            );
-        for (a, b) in sc.perf_up.iter_mut().zip(&p_up) {
-            *a = a.min(*b);
-        }
-        for (a, b) in sc.perf_down.iter_mut().zip(&p_down) {
-            *a = a.min(*b);
-        }
-    } else {
-        for i in 0..du - 1 {
-            pull_upper_pair(
-                h,
-                junction,
-                g,
-                basic_up_arena,
-                basic_down_arena,
-                perf_up_arena,
-                perf_down_arena,
-                perf_up_span,
-                perf_down_span,
-                up,
-                d_x,
-                &sc.arc_off,
-                &sc.x_to_u_off,
-                &sc.x_to_u_out,
-                &sc.u_in_to_x_off,
-                &sc.u_in_to_x,
-                i,
-                &mut sc.perf_up,
-                &mut sc.perf_down,
-            );
-        }
-    }
-
-    fill_closed_turns(g, m, dir_weights, loops_x, v_x, &mut sc.t_x, &mut sc.turns);
-
-    let mut perf_up_off = Vec::with_capacity(du + 1);
-    let mut perf_down_off = Vec::with_capacity(du + 1);
-    let mut perf_up_entries = Vec::with_capacity(du * 2);
-    let mut perf_down_entries = Vec::with_capacity(du * 2);
-    let mut kept_up_off = Vec::with_capacity(du + 1);
-    let mut kept_down_off = Vec::with_capacity(du + 1);
-    let mut kept_up_entries = Vec::with_capacity(du * 2);
-    let mut kept_down_entries = Vec::with_capacity(du * 2);
-    perf_up_off.push(0u32);
-    perf_down_off.push(0u32);
-    kept_up_off.push(0u32);
-    kept_down_off.push(0u32);
-
-    let mut pruned_entries = 0u64;
-    let mut pruned_dirs = 0u64;
-
-    for (i, &u) in up.iter().enumerate() {
-        let d_u = g.out_arcs(junction[u as usize]).len();
-        let off = sc.arc_off[i];
-        let t_u = &sc.t_ups[sc.t_ups_off[i]..sc.t_ups_off[i + 1]];
-        let pu_mat = &sc.perf_up[off..off + d_x * d_u];
-        let pd_mat = &sc.perf_down[off..off + d_u * d_x];
-
-        prune_local(pu_mat, d_x, d_u, &sc.t_x, Some(t_u), &mut sc.prune_sc, &mut perf_up_entries);
-        prune_local(pd_mat, d_u, d_x, t_u, Some(&sc.t_x), &mut sc.prune_sc, &mut perf_down_entries);
-
-        let bu_span = basic_up_span[lo + i];
-        let bd_span = basic_down_span[lo + i];
-        let bu = basic_up_arena.get(bu_span);
-        let bd = basic_down_arena.get(bd_span);
-        let (de_u, dd_u) = filter_basic_against_perfect(
-            bu,
-            bu_span,
-            pin_up,
-            pu_mat,
-            d_x,
-            d_u,
-            &sc.t_x,
-            t_u,
-            &mut sc.a_pb,
-            &mut sc.m_perf,
-            &mut kept_up_entries,
-        );
-        let (de_d, dd_d) = filter_basic_against_perfect(
-            bd,
-            bd_span,
-            pin_down,
-            pd_mat,
-            d_u,
-            d_x,
-            t_u,
-            &sc.t_x,
-            &mut sc.a_pb,
-            &mut sc.m_perf,
-            &mut kept_down_entries,
-        );
-        pruned_entries += de_u + de_d;
-        pruned_dirs += dd_u + dd_d;
-
-        perf_up_off.push(perf_up_entries.len() as u32);
-        perf_down_off.push(perf_down_entries.len() as u32);
-        kept_up_off.push(kept_up_entries.len() as u32);
-        kept_down_off.push(kept_down_entries.len() as u32);
-    }
-
-    if has_lower {
-        pin_shortcut_witnesses(
-            g,
-            m,
-            dir_weights,
-            h,
-            down,
-            junction,
-            basic_up_arena,
-            basic_down_arena,
-            basic_up_span,
-            basic_down_span,
-            loop_arena,
-            loop_span,
-            x,
-            false,
-            &kept_up_off,
-            &kept_up_entries,
-            &kept_down_off,
-            &kept_down_entries,
-            sc,
-            &mut pins_up,
-            &mut pins_down,
-        );
-        if !loops_x.is_empty() {
-            pin_loop_witnesses(
-                g,
-                m,
-                dir_weights,
-                down,
-                junction,
-                basic_up_arena,
-                basic_down_arena,
-                basic_up_span,
-                basic_down_span,
-                loop_arena,
-                loop_span,
-                x,
-                loops_x,
-                sc,
-                &mut pins_up,
-                &mut pins_down,
-            );
-        }
-    }
-
-    NodeTopOut {
-        x,
-        unchanged: false,
-        pruned_entries,
-        pruned_dirs,
-        perf_up_off,
-        perf_up_entries,
-        perf_down_off,
-        perf_down_entries,
-        kept_up_off,
-        kept_up_entries,
-        kept_down_off,
-        kept_down_entries,
-        pins_up,
-        pins_down,
     }
 }
 

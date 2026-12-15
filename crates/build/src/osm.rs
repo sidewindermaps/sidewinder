@@ -692,11 +692,20 @@ impl Ways {
         // 3's `put`, finishes inside `Extract::read_on`, before the build reads
         // ways in order. No slice escapes this method.
         let map = unsafe { memmap2::MmapOptions::new().populate().map(&self.file)? };
-        let ways: &[WayInfo] = bytemuck::cast_slice(&map);
+        let ways: &[WayInfo] = bytemuck::try_cast_slice(&map).map_err(|e| anyhow::anyhow!("ways scratch file misaligned or truncated: {e:?}"))?;
+        if ways.len() != self.len {
+            bail!("ways scratch file has {} ways, expected {}", ways.len(), self.len);
+        }
         let mut buf = Vec::with_capacity(WAYS_AT_ONCE.min(self.len));
         for (run, indices) in order.chunks(WAYS_AT_ONCE).enumerate() {
             buf.clear();
-            buf.extend(indices.iter().map(|&i| ways[i as usize]));
+            for &i in indices {
+                let w = ways
+                    .get(i as usize)
+                    .copied()
+                    .with_context(|| format!("way index {i} out of range (len {})", ways.len()))?;
+                buf.push(w);
+            }
             f(run * WAYS_AT_ONCE, &buf)?;
         }
         Ok(())
@@ -1428,7 +1437,7 @@ impl Extract {
             strings.string(&mut s.junction_ref);
         }
         let mut car_exits = car_exits.into_inner().unwrap();
-        car_exits.sort_unstable_by_key(|e| e.node);
+        sort_and_dedup_car_exits(&mut car_exits);
         for e in &mut car_exits {
             strings.string(&mut e.ref_);
             strings.string(&mut e.name);
@@ -1694,6 +1703,11 @@ pub fn read(path: &Path) -> Result<RawData> {
     })
 }
 
+fn sort_and_dedup_car_exits(car_exits: &mut Vec<CarExit>) {
+    car_exits.sort_unstable_by_key(|e| e.node);
+    car_exits.dedup_by_key(|e| e.node);
+}
+
 fn car_exit<'a>(node: i64, tags: impl Iterator<Item = (&'a str, &'a str)>, strings: &Interner) -> Option<CarExit> {
     let (mut exit, mut ref_, mut name) = (false, "", "");
     for (k, v) in tags {
@@ -1942,5 +1956,40 @@ mod tests {
         let err = pbf.with_block(0, |b| routable_ways(b, |_, _, _| {})).unwrap_err().to_string();
         std::fs::remove_file(&path).unwrap();
         assert!(err.contains("overflows i64"), "{err}");
+    }
+
+    #[test]
+    fn dedups_car_exits_by_node_for_strict_ordering() {
+        let exit = |node: i64, ref_: u32| CarExit {
+            node,
+            location: NONE,
+            point: NONE,
+            ref_,
+            name: 0,
+        };
+        let mut exits = vec![exit(30, 1), exit(10, 2), exit(20, 3), exit(10, 4), exit(30, 5)];
+        sort_and_dedup_car_exits(&mut exits);
+        let nodes: Vec<i64> = exits.iter().map(|e| e.node).collect();
+        assert_eq!(nodes, [10, 20, 30]);
+        assert!(exits.windows(2).all(|w| w[0].node < w[1].node));
+    }
+
+    #[test]
+    fn ways_in_order_reads_reordered_batches_and_checks_bounds() {
+        let way = |osm_id: i64| WayInfo { osm_id, ..Default::default() };
+        let ways = Ways::for_test(&[way(100), way(200), way(300)]);
+        let mut seen = Vec::new();
+        ways.in_order(&[2, 0, 1], |first, ws| {
+            assert_eq!(first, 0);
+            seen.extend(ws.iter().map(|w| w.osm_id));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [300, 100, 200]);
+        assert!(ways.in_order(&[3], |_, _| Ok(())).is_err());
+
+        // A truncated scratch file fails cleanly via try_cast_slice instead of panicking.
+        ways.file.set_len(1).unwrap();
+        assert!(ways.in_order(&[0], |_, _| Ok(())).is_err());
     }
 }

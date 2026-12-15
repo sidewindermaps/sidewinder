@@ -207,7 +207,10 @@ impl Ledger {
     pub fn read(path: &Path) -> Result<Ledger> {
         let ledger: Ledger = serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)
             .with_context(|| format!("reading {}", path.display()))?;
-        for f in &ledger.feeds {
+        for (i, f) in ledger.feeds.iter().enumerate() {
+            if !valid_feed_id(&f.id) {
+                bail!("feed[{i}] id {:?} must be 1..=128 ASCII letters, digits, - or _", f.id);
+            }
             for v in [&f.bikes.default].into_iter().chain(f.bikes.rules.iter().map(|r| &r.bikes)) {
                 if !matches!(v.as_str(), "yes" | "no" | "unknown") {
                     bail!("{}: bikes are yes, no or unknown, not {v}", f.id);
@@ -264,6 +267,11 @@ impl Ledger {
     pub fn region(&self, region: &str) -> Vec<&Entry> {
         self.feeds.iter().filter(|f| f.region == region).collect()
     }
+}
+
+/// A feed identifier: 1..=128 ASCII letters, digits, `-`, or `_` (safe in file names and URIs).
+fn valid_feed_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A feed address: http or https, a host, no whitespace or control characters.
@@ -326,19 +334,45 @@ impl Entry {
 mod tests {
     use super::*;
 
+    fn read_feed(feed: &str) -> Result<Ledger> {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("ledger-test-{}-{n}.json", std::process::id()));
+        std::fs::write(&path, format!(r#"{{"feeds": [{feed}]}}"#)).unwrap();
+        let read = Ledger::read(&path);
+        std::fs::remove_file(&path).ok();
+        read
+    }
+
     fn read(next: &str) -> Result<Ledger> {
         let feed = format!(
             r#"{{"id": "t", "name": "T", "region": "r", "url": "https://example.invalid/2026",{next}
             "licence": {{"kind": "cc0", "url": "https://example.invalid/", "commercial": "yes", "credit": "c"}},
             "bikes": {{"default": "unknown"}}}}"#
         );
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("ledger-next-{}-{n}.json", std::process::id()));
-        std::fs::write(&path, format!(r#"{{"feeds": [{feed}]}}"#)).unwrap();
-        let read = Ledger::read(&path);
-        std::fs::remove_file(&path).ok();
-        read
+        read_feed(&feed)
+    }
+
+    #[test]
+    fn feed_id_is_validated_on_read() {
+        let read_id = |id: &str| {
+            let feed = serde_json::json!({
+                "id": id,
+                "name": "Test",
+                "region": "city",
+            })
+            .to_string();
+            read_feed(&feed)
+        };
+
+        let max_len = "a".repeat(128);
+        for good in ["synthetic-metro", "metro_1", "us-mo-stl", "fr_paris", "Local1", &max_len] {
+            assert!(read_id(good).is_ok(), "{good:?} should be accepted");
+        }
+        let too_long = "a".repeat(129);
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "bad id", "bad\0id", "bad.id", &too_long] {
+            assert!(read_id(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

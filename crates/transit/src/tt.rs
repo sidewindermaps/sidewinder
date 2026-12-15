@@ -608,6 +608,14 @@ impl<'a> Timetable<'a> {
 
     /// The lengths agree with each other, so reading never goes out of bounds.
     pub fn check(&self) -> Result<()> {
+        for (i, r) in self.routes.iter().enumerate() {
+            ensure!(
+                r.n_stops <= u32::from(u16::MAX),
+                "route {i} has {} stops, exceeding {} limit",
+                r.n_stops,
+                u16::MAX
+            );
+        }
         let n = self.stops.len();
         let feeds_ok = self.lines.is_empty()
             || self.meta["feeds"]
@@ -1331,5 +1339,74 @@ mod v4_tests {
 
         // Past the last day with service (day 3) returns None cleanly.
         assert_eq!(tt.earliest(0, 0, 3 * 86_400, |_, _, _| true), None);
+    }
+
+    #[test]
+    fn route_n_stops_above_u16_max_is_rejected_on_load() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-tt-nstops-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let too_many = usize::from(u16::MAX) + 1;
+        let mut tables = Tables {
+            meta: serde_json::json!({
+                "format": FORMAT,
+                "t0": 1_700_000_000i64,
+                "timeZones": ["UTC"],
+                "feeds": [{"id": "f0"}],
+            }),
+            stops: vec![StopRec::default()],
+            stations: vec![StationRec {
+                stops_at: 0,
+                ..Default::default()
+            }],
+            station_stops: vec![0],
+            stop_change: vec![0],
+            lines: vec![LineRec { feed: 0, ..Default::default() }],
+            routes: vec![RouteRec {
+                stops_at: 0,
+                n_stops: u32::from(u16::MAX),
+                trips_at: 0,
+                n_trips: 1,
+                line: 0,
+                shape: NONE,
+                days: 0,
+            }],
+            route_stop: vec![0; too_many],
+            route_flags: vec![BOARD | ALIGHT; too_many],
+            route_maxdep: vec![0; too_many],
+            route_minarr: vec![0; too_many],
+            route_shape_at: vec![0; too_many],
+            trips: vec![TripRec {
+                next: NONE,
+                ..Default::default()
+            }],
+            profiles: vec![0; too_many * 2],
+            day_sets: vec![[1, 0]],
+            stop_routes_at: vec![0, 0],
+            foot_out_at: vec![0, 0],
+            foot_in_at: vec![0, 0],
+            link_foot: vec![LinkRec::default()],
+            link_bike: vec![LinkRec::default()],
+            shape_at: vec![0],
+            str_offsets: vec![0],
+            gtfs_trip_id: vec![0],
+            ..Default::default()
+        };
+
+        let ok_path = dir.join("ok.swmap.transit");
+        tables.write(&ok_path).unwrap();
+        assert!(tables.view().check().is_ok());
+        assert!(MappedTimetable::load(&ok_path).is_ok());
+
+        tables.routes[0].n_stops = u32::from(u16::MAX) + 1;
+        let bad_path = dir.join("too-many-stops.swmap.transit");
+        tables.write(&bad_path).unwrap();
+        assert!(tables.view().check().is_err());
+        assert!(MappedTimetable::load(&bad_path).is_err());
+        let Err(err) = Timetable::load(&bad_path) else {
+            panic!("expected route with n_stops > u16::MAX to be rejected");
+        };
+        assert!(err.to_string().contains("65535"), "{err:#}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -4,6 +4,32 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.1.3]
+
+**Walk admissibility and NaN fixes, atomic graph/sidecar writers, server concurrency hardening, exact transit FIFO, and OpenAPI v1 contract tests.**
+
+- **Core routing & geometry (`sidewinder-core`):** Fixed the walk profile lowering bound when `sidewalk` and unmarked `crossing` flags co-occur, guarded zero-length `sketch::sections` segments against `NaN`, and deduplicated snapper box-tree traversal.
+- **Atomic binary writers (`StagedFile`, `write_atomic`):** Routed graph, area, and all hierarchy, weights, reuse, and turn-table writers through `StagedFile` / `write_atomic`, adding duplicate and NUL-byte section name validation so updates never leave partial files or truncate active memory-mapped files.
+- **Container memory & usage accounting (`sidewinder-server`):** Walked `cgroup v2` ancestor `memory.max` limits when the root cgroup file is absent (supporting both bare-metal Linux and private-cgroupns containers), serialized managed `usage::Meter` migration and merged duplicate shard flushes, and preserved recorded work metrics across `Ticket::relabel`.
+- **Server concurrency & customizer safety:** Made `ClientKeys::identify` single-lock atomic across concurrent key removals and deferred `Cache::make` LRU eviction until write time while retaining promoted internal jobs on defer expiry.
+- **HTTP API & OpenAPI v1 alignment:** Updated `docs/openapi.yaml` to match v1 wire schemas with live contract tests, preferred audience-visible owning regions on transit endpoints without shadowing public feeds, enforced street capability gates and read-only LRU peeks on `POST /v1/profiles/prepare`, emitted `Cache-Control: private, no-cache` and `Vary: Authorization` on `GET /v1/health`, and tightened unknown-field rejection and sanitization.
+- **Transit & OSM build (`sidewinder-transit`, `sidewinder-build`):** Replaced the 64-trip overtaking scan window with exact `prefix_max` FIFO enforcement, rejected non-finite or out-of-range WGS84 GTFS coordinates, and eliminated per-way allocations during cycleway tag parsing.
+- **Input & bounds hardening:** Saturated `grade_of_score`, added checked overflow handling in `parse_duration`, clamped polar latitude scaling in `near_busy`, deduplicated `car_exits`, validated WGS84 node coordinate bounds, capped timetable `n_stops`, and validated feed `id` values in transit ledgers.
+- Existing `SWMAP004`/`SWMAP005` graphs, sidecars, and `SWTRNS04` timetables remain compatible; no rebuild required.
+
+## [3.1.2]
+
+**Opt-in `SWMAP005` hot/cold graph layout, Turn-Table CCH, RPHAST `/v1/matrix`, universal distance hierarchies, slim route responses, and dual-licensing.**
+
+- **Opt-in `SWMAP005` hot/cold graph layout (`--format 5`, `sidewinder upgrade`):** Split hot routing arrays (`HotEdge`, `Climb8`, `HotWay`) from cold string/metadata sections (`ColdWay`) to cut search page faults while keeping `SWMAP004` as the default format.
+- **Turn-Table CCH (`SWTTCH01` `.tt` sidecars):** Added node-level turn-table customizable contraction hierarchies with lazy continental loading and witness-pinned customization for exact turn-aware queries.
+- **RPHAST / CCH-accelerated `POST /v1/matrix`:** Added turn-aware RPHAST one-to-many and many-to-many matrix routing on `SWTTCH01` with worker-aware dispatch and headroom reservation for primary route queries.
+- **Stripped serving hierarchies (`--no-down`) & physical-distance sidecar (`SWDIST01`):** Added `--no-down` serving hierarchies omitting downward topology and a universal symmetric physical-distance CCH sidecar (`.hier.dist`) for custom profiles and detour bounds.
+- **On-demand customizer promotion:** Allowed gated public keys (`Capability::CUSTOMIZE`, `--customize-public-hits`) to trigger isolated on-demand profile customization without affecting internal workloads.
+- **Slim `POST /v1/route` response options:** Added `geometry: "polyline"` (and `"polyline6"`), along with `steps`, `classes`, `infra`, and `crossings` omission toggles, plus faster direct interior geometry assembly.
+- **RAPTOR memory & search efficiency:** Halved RAPTOR workspace memory with a unified single-state pass and flattened round rides, and improved heap/page-cache efficiency across point searches and `/v1/isochrone`.
+- **Licensing:** Adopted `AGPL-3.0-only` + commercial dual-licensing (`LICENSE`, `LICENSE-COMMERCIAL.md`).
+
 ## [3.1.1]
 
 **UTC-midnight transit departures, rail-hub share shortlisting, 45-minute standalone share rides, and clean zero-distance transfers.**

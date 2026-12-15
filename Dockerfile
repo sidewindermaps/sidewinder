@@ -3,18 +3,14 @@
 FROM rust:1.88-bookworm AS builder
 WORKDIR /src
 
-# Cache dependency compilation separately from workspace sources when manifests don't change.
 COPY Cargo.toml Cargo.lock ./
-COPY crates/osm/Cargo.toml crates/osm/Cargo.toml
-COPY crates/core/Cargo.toml crates/core/Cargo.toml
-COPY crates/build/Cargo.toml crates/build/Cargo.toml
-COPY crates/transit/Cargo.toml crates/transit/Cargo.toml
-COPY crates/server/Cargo.toml crates/server/Cargo.toml
-COPY crates/cli/Cargo.toml crates/cli/Cargo.toml
 COPY crates ./crates
 
-RUN cargo build --release --locked -p sidewinder --bin sidewinder \
-    && strip target/release/sidewinder
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p sidewinder --bin sidewinder \
+    && cp /src/target/release/sidewinder /usr/local/bin/sidewinder \
+    && strip /usr/local/bin/sidewinder
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
@@ -23,7 +19,7 @@ RUN apt-get update \
     && groupadd --system sidewinder \
     && useradd --system --gid sidewinder --home /data --create-home sidewinder
 
-COPY --from=builder /src/target/release/sidewinder /usr/local/bin/sidewinder
+COPY --from=builder /usr/local/bin/sidewinder /usr/local/bin/sidewinder
 
 USER sidewinder
 WORKDIR /data

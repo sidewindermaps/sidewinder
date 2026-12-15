@@ -1904,11 +1904,46 @@ fn time_share(seconds: f32, remaining: f32) -> f32 {
     if seconds > 0.0 { (remaining / seconds).min(1.0) } else { 1.0 }
 }
 
+/// All expanded search states for direction `de` under bike (`car = false`) or
+/// car (`car = true`) via-way restrictions.
+fn via_states<const VIA: bool>(g: &Graph, car: bool, de: u32) -> impl Iterator<Item = u32> + '_ {
+    let (flag, clones) = if car {
+        (u32::from(crate::kinds::N_CAR_BAN), g.car_via_clones)
+    } else {
+        (u32::from(crate::kinds::N_VIA_BAN), g.via_clones)
+    };
+    let extra = if VIA && g.node_flags[g.head(de) as usize] & flag != 0 {
+        let first = clones.partition_point(|r| r[0] < de);
+        &clones[first..]
+    } else {
+        &[]
+    };
+    std::iter::once(de).chain(extra.iter().take_while(move |r| r[0] == de).map(|r| r[1]))
+}
+
+/// Incoming states in the bike or car via-expanded graph for backward searches.
+fn via_predecessors<'g, const VIA: bool>(g: &'g Graph, via: crate::via_bans::ViaTables<'g>, car: bool, state: u32) -> impl Iterator<Item = u32> + 'g {
+    let de = via.physical::<VIA>(state);
+    let ordinary = g
+        .out_arcs(g.tail(de))
+        .iter()
+        .map(|&a| a ^ 1)
+        .filter(move |&a| via.next_state::<VIA>(a, de) == state);
+    let extra = if VIA {
+        let back = if car { g.car_via_back } else { g.via_back };
+        let first = back.partition_point(|r| r[0] < state);
+        &back[first..]
+    } else {
+        &[]
+    };
+    ordinary.chain(extra.iter().take_while(move |r| r[0] == state).map(|r| r[1]))
+}
+
 impl<const LABELS: bool> TreeSearch<LABELS> {
     pub fn new(g: &Graph) -> Self {
         Self {
             seeds: None,
-            state: TreeState::new(g.n_edges() * 2 + g.via_states.len()),
+            state: TreeState::new(g.n_edges() * 2 + g.via_states.len().max(g.car_via_states.len())),
             turns: Vec::new(),
             rings: sides::Rings::default(),
             pairs: weights::Pairs::default(),
@@ -1923,13 +1958,14 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
 
     fn prepare_seeds(&mut self, g: &Graph, seeds: &[Seed]) {
         if LABELS {
-            let n = (sides::offset(g) as usize + g.n_edges() * 2).max(g.n_edges() * 2 + g.via_states.len());
+            let n = (sides::offset(g) as usize + g.n_edges() * 2).max(g.n_edges() * 2 + g.via_states.len().max(g.car_via_states.len()));
             let data = self.seeds.get_or_insert_with(|| {
                 Box::new(SeedData {
                     labels: Pages::new(n, (NONE, false)),
                     seeds: Vec::new(),
                 })
             });
+            data.labels.ensure(n);
             data.labels.reset();
             data.seeds.clear();
             data.seeds.extend_from_slice(seeds);
@@ -2074,7 +2110,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         paused.cap.budget = budget;
         if m.sided() {
             self.run::<false, true>(g, m, paused, None)
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.run::<true, false>(g, m, paused, None)
         } else {
             self.run::<false, false>(g, m, paused, None)
@@ -2119,7 +2155,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let Some(paused) = self.paused.take() else { return };
         if m.sided() {
             self.run::<false, true>(g, m, paused, None)
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.run::<true, false>(g, m, paused, None)
         } else {
             self.run::<false, false>(g, m, paused, None)
@@ -2175,8 +2211,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 for side in sides::snap_sides(g, s, s.original.unwrap_or(s.point), de) {
                     entries.push((sides::id(g, de, side), m.weight(de) * sides::factor(m, de, side), share));
                 }
-            } else if !m.p.foot && g.has_via_bans() {
-                entries.extend(g.states::<true>(de).map(|state| (state, m.weight(de), share)));
+            } else if m.has_via_bans() {
+                entries.extend(via_states::<true>(g, m.is_car(), de).map(|state| (state, m.weight(de), share)));
             } else {
                 entries.push((de, m.weight(de), share));
             }
@@ -2201,12 +2237,12 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
 
     /// Every search state that settles a reach point's street, both ways.
     fn target_states(&self, g: &Graph, m: &Metric, src: &Snap, targets: &[Snap]) -> HashSet<u32> {
-        let via = !m.p.foot && g.has_via_bans();
+        let via = m.has_via_bans();
         let states = |de: u32| -> Vec<u32> {
             if m.sided() {
                 sides::choices(g, de).iter().map(|&side| sides::id(g, de, side)).collect()
             } else if via {
-                g.states::<true>(de).collect()
+                via_states::<true>(g, m.is_car(), de).collect()
             } else {
                 vec![de]
             }
@@ -2237,7 +2273,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     fn forward_bounded(&mut self, g: &Graph, m: &Metric, src: &Snap, bound: ForwardBound, pending: Option<HashSet<u32>>, early: Option<Early>, cap: Cap) {
         if m.sided() {
             self.forward_with::<false, true>(g, m, &[Seed::zero(*src)], bound, pending, early, cap)
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.forward_with::<true, false>(g, m, &[Seed::zero(*src)], bound, pending, early, cap)
         } else {
             self.forward_with::<false, false>(g, m, &[Seed::zero(*src)], bound, pending, early, cap)
@@ -2259,10 +2295,14 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             ForwardBound::Trip { cost, .. } => cost,
             ForwardBound::Time(_) => 0.0,
         };
+        let via = g.via_tables(m.is_car());
         self.trim();
         if SIDES {
             self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
+        }
+        if VIA {
+            self.state.ensure(via.len());
         }
         self.state.reset();
         self.prepare_seeds(g, seeds);
@@ -2338,6 +2378,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let mut bounded_at = None;
         let control = self.control.clone();
         let mut work = control.batch();
+        let via = g.via_tables(m.is_car());
         let mut reader = m.fast_reader();
         let paged = reader.is_paged();
         let no_u_turn = !m.is_car() && !m.p.u_turn.is_finite();
@@ -2479,10 +2520,10 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     }
                 }
             } else {
-                let physical = g.physical::<VIA>(de);
+                let physical = via.physical::<VIA>(de);
                 let v = g.head(physical);
                 let arcs = g.out_arcs(v);
-                let via_turns = if VIA { g.via_turns_at(de, v) } else { &[] };
+                let via_turns = if VIA { via.turns_at(de, v) } else { &[] };
                 let time_bound = match bound {
                     ForwardBound::Time(seconds) if t <= seconds => Some(seconds),
                     _ => None,
@@ -2625,7 +2666,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     fn backward_bounded(&mut self, g: &Graph, m: &Metric, dst: &Snap, bound: ForwardBound, cap: Cap) {
         if m.sided() {
             self.backward_with::<false, true>(g, m, &[Seed::zero(*dst)], bound, cap)
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.backward_with::<true, false>(g, m, &[Seed::zero(*dst)], bound, cap)
         } else {
             self.backward_with::<false, false>(g, m, &[Seed::zero(*dst)], bound, cap)
@@ -2637,10 +2678,14 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             ForwardBound::Trip { goal, cost } => (goal, cost),
             ForwardBound::Time(_) => ([0.0, 0.0], 0.0),
         };
+        let via = g.via_tables(m.is_car());
         self.trim();
         if SIDES {
             self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
+        }
+        if VIA {
+            self.state.ensure(via.len());
         }
         self.state.reset();
         self.prepare_seeds(g, seeds);
@@ -2674,7 +2719,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                                 d * time_share(time, seconds)
                             });
                         }
-                        for state in g.states::<VIA>(de) {
+                        for state in via_states::<VIA>(g, m.is_car(), de) {
                             let state = if SIDES { sides::id(g, de, side) } else { state };
                             if LABELS && d >= self.get(state) {
                                 continue;
@@ -2734,7 +2779,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             let (physical, side) = if SIDES {
                 sides::decode(g, de)
             } else {
-                (g.physical::<VIA>(de), sides::UNSIDED)
+                (via.physical::<VIA>(de), sides::UNSIDED)
             };
             let v = g.tail(physical);
             let arcs = g.out_arcs(v);
@@ -2749,8 +2794,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 0
             };
             // Every direction that arrives where this one starts.
-            for state in g.predecessors::<VIA>(if SIDES { physical } else { de }) {
-                let arc = g.physical::<VIA>(state);
+            for state in via_predecessors::<VIA>(g, via, m.is_car(), if SIDES { physical } else { de }) {
+                let arc = via.physical::<VIA>(state);
                 let i = if SIDES && ring.is_some() {
                     arcs.iter().position(|&a| a == arc ^ 1).unwrap()
                 } else {
@@ -2805,7 +2850,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         }
         if m.sided() {
             self.to_point_with::<false, true>(g, m, s)
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.to_point_with::<true, false>(g, m, s)
         } else {
             self.to_point_with::<false, false>(g, m, s)
@@ -2816,6 +2861,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         if SIDES {
             return self.sided_point(g, m, s, false);
         }
+        let via = g.via_tables(m.is_car());
         let e = s.edge;
         let he = g.hot_edge(e as usize);
         let el = he.len;
@@ -2829,7 +2875,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             // Through the point to de's end (from a start on this edge, or
             // ridden in from elsewhere): take back the part after the point.
             let mut secs = f32::NAN;
-            for state in g.states::<VIA>(de) {
+            for state in via_states::<VIA>(g, m.is_car(), de) {
                 let (reached, len_s, time_s) = self.state.get(state);
                 let c = reached - portion(w, 1.0 - share);
                 if c.is_finite() && c >= 0.0 && best.is_none_or(|b| c < b.0) {
@@ -2840,10 +2886,10 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     best = Some((c, len, (time_s - portion(secs, 1.0 - share)).max(0.0)));
                 }
             }
-            for state in g.out_arcs(node).iter().flat_map(|&out| g.states::<VIA>(out ^ 1)) {
-                let arr = g.physical::<VIA>(state);
+            for state in g.out_arcs(node).iter().flat_map(|&out| via_states::<VIA>(g, m.is_car(), out ^ 1)) {
+                let arr = via.physical::<VIA>(state);
                 let (d, len_s, time_s) = self.state.get(state);
-                if !d.is_finite() || g.next_state::<VIA>(state, de) == NONE {
+                if !d.is_finite() || via.next_state::<VIA>(state, de) == NONE {
                     continue;
                 }
                 let c = d + m.turn(arr, de) + portion(w, share);
@@ -2866,7 +2912,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         }
         if m.sided() {
             self.cost_from_point::<false, true>(g, m, s)
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.cost_from_point::<true, false>(g, m, s)
         } else {
             self.cost_from_point::<false, false>(g, m, s)
@@ -2877,6 +2923,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         if SIDES {
             return self.sided_point(g, m, s, true);
         }
+        let via = g.via_tables(m.is_car());
         let e = s.edge;
         let el = g.edge_len(e as usize);
         let mut best: Option<(f32, f32, f32)> = None;
@@ -2902,7 +2949,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             // the block. Its cheap seeded prefix hides that longer arrival
             // in dist[de], so also try leaving through the far junction.
             for &next in g.out_arcs(g.head(de)) {
-                let state = g.next_state::<VIA>(de, next);
+                let state = via.next_state::<VIA>(de, next);
                 if state == NONE {
                     continue;
                 }
@@ -2951,7 +2998,7 @@ impl TreeSearch<true> {
         let cap = Cap::within(budget);
         if m.sided() {
             self.forward_with::<false, true>(g, m, seeds, bound, None, early, cap);
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.forward_with::<true, false>(g, m, seeds, bound, None, early, cap);
         } else {
             self.forward_with::<false, false>(g, m, seeds, bound, None, early, cap);
@@ -2966,7 +3013,7 @@ impl TreeSearch<true> {
         let cap = Cap::within(budget);
         if m.sided() {
             self.backward_with::<false, true>(g, m, seeds, bound, cap);
-        } else if !m.p.foot && g.has_via_bans() {
+        } else if m.has_via_bans() {
             self.backward_with::<true, false>(g, m, seeds, bound, cap);
         } else {
             self.backward_with::<false, false>(g, m, seeds, bound, cap);
@@ -3008,3 +3055,153 @@ impl TreeSearch<true> {
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tree_via_tests {
+    use super::*;
+    use crate::car::CarWay;
+    use crate::cost::Params;
+    use crate::kinds::{N_CAR_BAN, N_VIA_BAN};
+    use crate::test_support::{Network, at};
+
+    fn car_and_bike_via_graph(with_bike_ban: bool) -> Graph {
+        // 0 -e0- 1 -e1- 2 -e2- 3 eastward, plus a detour 1 -e3- 4 -e4- 2.
+        let mut net = Network::new(&[[0, 0], [10_000, 0], [20_000, 0], [30_000, 0], [15_000, 8_000]]);
+        for &(a, b) in &[(0, 1), (1, 2), (2, 3), (1, 4), (4, 2)] {
+            net.edge(a, b);
+        }
+        let mut g = net.build();
+        g.car_ways = vec![
+            CarWay {
+                fwd: 40,
+                bwd: 40,
+                flags: 0,
+                _pad: 0,
+            };
+            g.n_ways()
+        ]
+        .leak();
+
+        let mut flags = g.node_flags.to_vec();
+        // Car cannot ride e0 -> e1 -> e2 (dirs 0 -> 2 -> 4).
+        let car_ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+        for v in car_ex.junctions {
+            flags[v as usize] |= u32::from(N_CAR_BAN);
+        }
+        g.car_via_states = car_ex.states.leak();
+        g.car_via_turns = car_ex.turns.leak();
+        g.car_via_back = car_ex.back.leak();
+        g.car_via_clones = car_ex.clones.leak();
+
+        if with_bike_ban {
+            // Bike cannot ride e0 -> e3 -> e4 (dirs 0 -> 6 -> 8).
+            let bike_ex = crate::via_bans::expand(&[vec![0, 6, 8]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+            for v in bike_ex.junctions {
+                flags[v as usize] |= u32::from(N_VIA_BAN);
+            }
+            g.via_states = bike_ex.states.leak();
+            g.via_turns = bike_ex.turns.leak();
+            g.via_back = bike_ex.back.leak();
+            g.via_clones = bike_ex.clones.leak();
+        }
+        g.node_flags = flags.leak();
+        g
+    }
+
+    #[test]
+    fn tree_search_selects_car_via_tables_independently_of_bike() {
+        for with_bike_ban in [false, true] {
+            let g = car_and_bike_via_graph(with_bike_ban);
+            let car = Metric::cached(&g, Params::builtin("car", None).unwrap());
+            let bike = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+            let foot = Metric::cached(&g, Params::builtin("walk-direct", None).unwrap());
+
+            let src = at(&g, 0, 0.5);
+            let dst = at(&g, 2, 0.5);
+            let straight_len = 0.5 * g.edge_len(0) + g.edge_len(1) + 0.5 * g.edge_len(2);
+            let detour_len = 0.5 * g.edge_len(0) + g.edge_len(3) + g.edge_len(4) + 0.5 * g.edge_len(2);
+            assert!(detour_len > straight_len + 10.0);
+
+            // Forward tree + widen/resume.
+            let mut fwd = Tree::new(&g);
+            fwd.forward_time(&g, &car, &src, 600.0);
+            let (_, len, _) = fwd.to_point(&g, &car, &dst).unwrap();
+            assert!((len - detour_len).abs() < 1e-3, "car forward must take detour ({len} vs {detour_len})");
+
+            let mut reach = Tree::new(&g);
+            let mid = at(&g, 1, 0.5);
+            if reach.forward_time_reach(&g, &car, &src, 600.0, &[mid], &[dst]) {
+                reach.resume(&g, &car);
+            }
+            let (_, len, _) = reach.to_point(&g, &car, &dst).unwrap();
+            assert!((len - detour_len).abs() < 1e-3, "car reach+resume must take detour ({len} vs {detour_len})");
+
+            let mut capped = Tree::new(&g);
+            capped.forward_time_capped(&g, &car, &src, 600.0, 1.0, 1);
+            if !capped.finished() {
+                capped.widen(&g, &car, 100.0, usize::MAX);
+            }
+            let (_, len, _) = capped.to_point(&g, &car, &dst).unwrap();
+            assert!((len - detour_len).abs() < 1e-3, "car widen must take detour ({len} vs {detour_len})");
+
+            // Backward tree.
+            let mut bwd = Tree::new(&g);
+            bwd.backward_time(&g, &car, &dst, 600.0, INF);
+            let (_, len, _) = bwd.from_point(&g, &car, &src).unwrap();
+            assert!((len - detour_len).abs() < 1e-3, "car backward must take detour ({len} vs {detour_len})");
+
+            // Labelled seed trees (forward & backward).
+            let mut sfwd = SeedTree::new(&g);
+            sfwd.forward_seeds(
+                &g,
+                &car,
+                &[Seed {
+                    snap: src,
+                    cost: 0.0,
+                    seconds: 0.0,
+                    label: 1,
+                }],
+                600.0,
+                usize::MAX,
+                None,
+            );
+            let expected_fwd_seed_len = 0.5 * g.edge_len(0) + g.edge_len(3) + g.edge_len(4) + g.edge_len(2);
+            let (_, len, _) = sfwd.state.get(4);
+            assert_eq!(sfwd.label(4), Some(1));
+            assert!(
+                (len - expected_fwd_seed_len).abs() < 1e-3,
+                "car forward_seeds must take detour ({len} vs {expected_fwd_seed_len})"
+            );
+
+            let mut sbwd = SeedTree::new(&g);
+            sbwd.backward_seeds(
+                &g,
+                &car,
+                &[Seed {
+                    snap: dst,
+                    cost: 0.0,
+                    seconds: 0.0,
+                    label: 2,
+                }],
+                600.0,
+                usize::MAX,
+            );
+            let expected_bwd_seed_len = g.edge_len(0) + g.edge_len(3) + g.edge_len(4) + 0.5 * g.edge_len(2);
+            let (_, len, _) = sbwd.state.get(0);
+            assert_eq!(sbwd.label(0), Some(2));
+            assert!(
+                (len - expected_bwd_seed_len).abs() < 1e-3,
+                "car backward_seeds must take detour ({len} vs {expected_bwd_seed_len})"
+            );
+
+            // Bike and foot ignore car via-bans and take the straight route.
+            fwd.forward_time(&g, &bike, &src, 600.0);
+            let (_, len, _) = fwd.to_point(&g, &bike, &dst).unwrap();
+            assert!((len - straight_len).abs() < 1e-3, "bike must take straight path ({len} vs {straight_len})");
+
+            fwd.forward_time(&g, &foot, &src, 600.0);
+            let (_, len, _) = fwd.to_point(&g, &foot, &dst).unwrap();
+            assert!((len - straight_len).abs() < 1e-3, "foot must take straight path ({len} vs {straight_len})");
+        }
+    }
+}

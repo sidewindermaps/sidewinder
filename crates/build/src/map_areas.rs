@@ -1026,6 +1026,19 @@ impl Pieces {
     }
 }
 
+fn busy_cell(v: f64) -> i64 {
+    (v / BUSY_CELL).floor() as i64
+}
+
+/// Grid cell window and longitude scale for `near_busy` around `p`.
+/// Floors `cos(lat)` and clamps `dx` to `180.0` so polar latitudes stay bounded.
+fn busy_reach(p: [f64; 2]) -> (f64, f64, i64, i64, i64, i64) {
+    let kx = 111_320.0 * p[1].to_radians().cos().abs().max(1e-3);
+    // The cells a piece within reach of p must pass through.
+    let (dx, dy) = ((BUSY_HALF_WIDTH_M / kx).min(180.0), BUSY_HALF_WIDTH_M / 110_540.0);
+    (kx, dx, busy_cell(p[0] - dx), busy_cell(p[0] + dx), busy_cell(p[1] - dy), busy_cell(p[1] + dy))
+}
+
 /// Each stretch's flags: busy, park, vibrant.
 pub fn flags(g: &Graph, areas: &Areas) -> Vec<u8> {
     let deg = |p: [i32; 2]| [to_deg(p[0]), to_deg(p[1])];
@@ -1035,15 +1048,12 @@ pub fn flags(g: &Graph, areas: &Areas) -> Vec<u8> {
         w.level == BUSY && is_road(w.rc())
     };
     // Busy streets' segments, by grid cell.
-    let c = |v: f64| (v / BUSY_CELL).floor() as i64;
     let period = (360.0 / BUSY_CELL) as i64;
-    let busy = Pieces::new(g, busy_edge, |p| (c(to_deg(p[0])), c(to_deg(p[1]))), Some(period));
+    let busy = Pieces::new(g, busy_edge, |p| (busy_cell(to_deg(p[0])), busy_cell(to_deg(p[1]))), Some(period));
     let near_busy = |p: [f64; 2], own: usize| -> bool {
-        let (kx, ky) = (111_320.0 * p[1].to_radians().cos(), 110_540.0);
-        // The cells a piece within reach of p must pass through.
-        let (dx, dy) = (BUSY_HALF_WIDTH_M / kx, BUSY_HALF_WIDTH_M / ky);
-        let (y0, y1) = (c(p[1] - dy), c(p[1] + dy));
-        (c(p[0] - dx)..=c(p[0] + dx)).flat_map(move |x| (y0..=y1).map(move |y| (x, y))).any(|(x, y)| {
+        let (kx, _, x0, x1, y0, y1) = busy_reach(p);
+        let ky = 110_540.0;
+        (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| (x, y))).any(|(x, y)| {
             busy.at(x.rem_euclid(period), y).iter().any(|&(_, e, i)| {
                 if e as usize == own {
                     return false;
@@ -1765,5 +1775,17 @@ mod tests {
         assert!(areas.in_park([-179.5, -22.0]));
         assert!(!areas.in_park([176.0, -22.0]));
         assert!(!areas.in_park([0.0, -22.0]));
+    }
+
+    #[test]
+    fn near_busy_reach_stays_finite_and_bounded_near_poles() {
+        let max_x_cells = (360.0 / BUSY_CELL) as i64 + 1;
+        for p in [[0.0, 89.999], [179.9, 89.999], [-45.0, -90.0], [0.0, 90.0], [0.0, 0.0]] {
+            let (kx, dx, x0, x1, y0, y1) = busy_reach(p);
+            assert!(kx.is_finite() && kx > 0.0, "kx for {p:?}: {kx}");
+            assert!(dx.is_finite() && dx > 0.0 && dx <= 180.0, "dx for {p:?}: {dx}");
+            assert!(x1 >= x0 && x1 - x0 <= max_x_cells, "x span for {p:?}: {x0}..={x1}");
+            assert!(y1 >= y0 && y1 - y0 <= 4, "y span for {p:?}: {y0}..={y1}");
+        }
     }
 }
