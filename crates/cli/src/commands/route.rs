@@ -167,6 +167,7 @@ fn model_from_words(mode: &str, profile: Option<&str>, modifiers: Option<&str>, 
         }
     };
     let (mode, start, base) = sidewinder_core::preferences::start(mode, profile).map_err(words)?;
+    parsed_modifiers.validate(mode).map_err(|e| anyhow::anyhow!(e))?;
     let pref_mode = sidewinder_core::preferences::Mode::from_name(mode).expect("start returns a known mode");
     let prefs = match preferences {
         Some(json) => sidewinder_core::preferences::Preferences::parse(pref_mode, json)?,

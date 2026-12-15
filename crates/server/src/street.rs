@@ -208,28 +208,7 @@ pub(crate) fn resolve(
     walk: Option<&HashMap<String, Params>>,
 ) -> Result<Resolved, Problem> {
     // A modifier for another mode would do nothing: refuse it.
-    if mode == "bike" && modifiers.step_free {
-        return Err(Problem::bad("stepFree is a walking modifier."));
-    }
-    if mode == "bike" && (modifiers.avoid_tolls || modifiers.avoid_ferries) {
-        let which = if modifiers.avoid_tolls { "avoidTolls" } else { "avoidFerries" };
-        return Err(Problem::bad(format!("{which} is a driving modifier.")));
-    }
-    if mode == "walk" && (modifiers.new_rider || modifiers.cargo) {
-        let which = if modifiers.new_rider { "newRider" } else { "cargo" };
-        return Err(Problem::bad(format!("{which} is a bike modifier.")));
-    }
-    if mode == "walk" && (modifiers.avoid_tolls || modifiers.avoid_ferries) {
-        let which = if modifiers.avoid_tolls { "avoidTolls" } else { "avoidFerries" };
-        return Err(Problem::bad(format!("{which} is a driving modifier.")));
-    }
-    if mode == "car" && (modifiers.new_rider || modifiers.cargo) {
-        let which = if modifiers.new_rider { "newRider" } else { "cargo" };
-        return Err(Problem::bad(format!("{which} is a bike modifier.")));
-    }
-    if mode == "car" && modifiers.step_free {
-        return Err(Problem::bad("stepFree is a walking modifier."));
-    }
+    modifiers.validate(mode).map_err(Problem::bad)?;
     let (mode, start, mut base) = preferences::start(mode, Some(profile)).map_err(Problem::bad)?;
     if start == "scofflaw" && matches!(endpoint, Endpoint::Loop | Endpoint::Sketch) {
         return Err(Problem::bad(format!(

@@ -3341,6 +3341,16 @@ mod tree_via_tests {
                 (len - expected_fwd_seed_len).abs() < 1e-3,
                 "car forward_seeds must take detour ({len} vs {expected_fwd_seed_len})"
             );
+            let (_, fwd_len, fwd_time) = fwd.to_point(&g, &car, &dst).unwrap();
+            let (_, sfwd_len, sfwd_time) = sfwd.to_point(&g, &car, &dst).unwrap();
+            assert!(
+                (sfwd_len - fwd_len).abs() < 1e-3,
+                "car SeedTree::to_point len mismatch ({sfwd_len} vs {fwd_len})"
+            );
+            assert!(
+                (sfwd_time - fwd_time).abs() < 1e-3,
+                "car SeedTree::to_point time mismatch ({sfwd_time} vs {fwd_time})"
+            );
 
             let mut sbwd = SeedTree::new(&g);
             sbwd.backward_seeds(
@@ -3361,6 +3371,16 @@ mod tree_via_tests {
             assert!(
                 (len - expected_bwd_seed_len).abs() < 1e-3,
                 "car backward_seeds must take detour ({len} vs {expected_bwd_seed_len})"
+            );
+            let (_, bwd_len, bwd_time) = bwd.from_point(&g, &car, &src).unwrap();
+            let (_, sbwd_len, sbwd_time) = sbwd.from_point(&g, &car, &src).unwrap();
+            assert!(
+                (sbwd_len - bwd_len).abs() < 1e-3,
+                "car SeedTree::from_point len mismatch ({sbwd_len} vs {bwd_len})"
+            );
+            assert!(
+                (sbwd_time - bwd_time).abs() < 1e-3,
+                "car SeedTree::from_point time mismatch ({sbwd_time} vs {bwd_time})"
             );
 
             // Bike and foot ignore car via-bans and take the straight route.

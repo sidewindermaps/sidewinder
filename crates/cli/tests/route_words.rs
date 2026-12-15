@@ -67,6 +67,16 @@ fn route_takes_a_models_name_or_a_requests_words() {
         (&["--mode", "car", "--profile", "calm"], "no profile called calm for drives"),
         (&["--mode", "bike", "--modifiers", r#"{"hills":true}"#], "no modifier called hills"),
         (&["--mode", "bike", "--modifiers", r#"{"cargo":"yes"}"#], "true or false"),
+        (
+            &["--mode", "bike", "--modifiers", r#"{"avoidTolls":true}"#],
+            "avoidTolls is a driving modifier.",
+        ),
+        (
+            &["--mode", "walk", "--modifiers", r#"{"avoidFerries":true}"#],
+            "avoidFerries is a driving modifier.",
+        ),
+        (&["--mode", "car", "--modifiers", r#"{"newRider":true}"#], "newRider is a bike modifier."),
+        (&["--mode", "car", "--modifiers", r#"{"stepFree":true}"#], "stepFree is a walking modifier."),
         (&["--mode", "bike", "--preferences", r#"{"park":1.5}"#], "There's no preference called park."),
         (&["--mode", "bike", "--preferences", r#"{"park":"#], "Couldn't read those preferences"),
         (

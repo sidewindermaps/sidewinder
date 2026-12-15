@@ -1033,13 +1033,24 @@ impl App {
         // potentials): uses the exact per-pair `for_drive_leg` metric and ends.
         let single_leg_tree = |dst: &Snap, tree_control: &SearchControl| -> Result<(MatrixRow, usize), SearchStopped> {
             let leg_m = tree_m.for_drive_leg(graph::haversine(src.point, dst.point));
-            let mut tree = Tree::new(g);
+            let (mut tree, aux) = map
+                .trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop()
+                .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
             tree.control = tree_control.clone();
             tree.set_car_ends(sidewinder_core::car::Ends::of(&leg_m, src.edge, dst.edge));
             tree.forward_time_to(g, &leg_m, src, max_time as f32, std::slice::from_ref(dst));
-            tree.result()?;
-            let row = tree.to_point(g, &leg_m, dst).map(|(c, d, t)| (c, f64::from(d), f64::from(t)));
-            Ok((row, tree.settled))
+            let res = tree.result();
+            let row = res
+                .is_ok()
+                .then(|| tree.to_point(g, &leg_m, dst).map(|(c, d, t)| (c, f64::from(d), f64::from(t))))
+                .flatten();
+            let work = tree.settled;
+            map.return_trees(tree, aux);
+            res?;
+            Ok((row, work))
         };
 
         if helpers.is_empty() {

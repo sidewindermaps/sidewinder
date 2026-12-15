@@ -69,9 +69,15 @@ pub(crate) fn detour_cost_per_s(p: &Params) -> f64 {
     }
     let road_extra = f64::from(p.car_motorway_extra.max(p.car_trunk_extra).max(0.0));
     let dist_per_s = f64::from(sidewinder_core::car::MAX_KMH) / 3.6 * f64::from(p.distance_influence.max(0.0)) / 1000.0;
-    let min_dial = p.class_dials.iter().copied().filter(|d| d.is_finite() && *d > 0.0).fold(1.0f32, f32::min);
+    let min_dial = p
+        .class_dials
+        .iter()
+        .copied()
+        .chain([p.car_toll_priority, p.car_ferry_priority])
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .fold(1.0f32, f32::min);
     let dial_scale = (1.0 / f64::from(min_dial)).min(5.0);
-    (1.0 + road_extra + dist_per_s) * dial_scale
+    (1.0 + road_extra) * dial_scale + dist_per_s
 }
 
 fn detour_cost_turns(p: &Params) -> f32 {
@@ -220,4 +226,41 @@ pub(crate) async fn detours_handler(
         app.detours_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sidewinder_core::preferences::{self, Modifiers, Preferences};
+
+    #[test]
+    fn detour_cost_per_s_scales_toll_ferry_and_class_dials_without_scaling_distance() {
+        let fastest = Params::builtin("car", None).unwrap();
+        assert!((detour_cost_per_s(&fastest) - 1.0).abs() < 1e-6);
+
+        let no_hw = Params::builtin("car-no-highways", None).unwrap();
+        assert!((detour_cost_per_s(&no_hw) - (1.0 + f64::from(no_hw.car_motorway_extra))).abs() < 1e-6);
+
+        let blank = Params::builtin("car-blank", None).unwrap();
+        let expected_blank = 1.0 + f64::from(sidewinder_core::car::MAX_KMH) / 3.6 * f64::from(blank.distance_influence) / 1000.0;
+        assert!((detour_cost_per_s(&blank) - expected_blank).abs() < 1e-6);
+
+        let prefs = Preferences::parse(preferences::Mode::Car, r#"{"tolls": 0.2}"#).unwrap();
+        let low_tolls = preferences::finish("car", "fastest", &fastest, prefs, Modifiers::default()).unwrap().params;
+        assert!((detour_cost_per_s(&low_tolls) - 5.0).abs() < 1e-3);
+
+        let avoid_tolls = preferences::finish(
+            "car",
+            "fastest",
+            &fastest,
+            Preferences::none(preferences::Mode::Car),
+            Modifiers {
+                avoid_tolls: true,
+                ..Modifiers::default()
+            },
+        )
+        .unwrap()
+        .params;
+        assert!((detour_cost_per_s(&avoid_tolls) - 5.0).abs() < 1e-6);
+    }
 }

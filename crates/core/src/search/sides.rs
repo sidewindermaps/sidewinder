@@ -809,19 +809,22 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                 best = Some(((c, l.max(0.0), t.max(0.0)), data.seeds[index as usize].label));
             }
         };
-        let via = !m.p.foot && g.has_via_bans();
+        let car = m.is_car();
+        let via = !m.sided() && m.has_via_bans();
+        let via_tables = g.via_tables(car);
+        let car_prefers_turns = car && (m.p.car_turn_extra != 0.0 || m.p.car_bend_extra != 0.0);
         let states = |de, side| -> Vec<u32> {
             if m.sided() {
                 vec![id(g, de, side)]
             } else if via {
-                g.states::<true>(de).collect()
+                via_tables.states::<true>(de).collect()
             } else {
                 vec![de]
             }
         };
         let el = g.edge_len(s.edge as usize);
         for de in [s.edge * 2, s.edge * 2 + 1] {
-            if !m.usable(de) {
+            if !m.usable(de) || (car && !self.active_car_ends.admits(g, de)) {
                 continue;
             }
             let before = if de & 1 == 0 { s.frac } else { 1.0 - s.frac };
@@ -871,13 +874,16 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                 }
                 for (j, &out) in arcs.iter().enumerate() {
                     let arc = if backward { out } else { out ^ 1 };
+                    if car && !self.active_car_ends.admits(g, arc) {
+                        continue;
+                    }
                     for &os in if m.sided() { choices(g, arc) } else { &[UNSIDED] } {
                         for state in states(arc, os) {
                             if via {
-                                if backward && g.next_state::<true>(de, arc) != state {
+                                if backward && via_tables.next_state::<true>(de, arc) != state {
                                     continue;
                                 }
-                                if !backward && g.next_state::<true>(state, de) == super::NONE {
+                                if !backward && via_tables.next_state::<true>(state, de) == super::NONE {
                                     continue;
                                 }
                             }
@@ -896,15 +902,27 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                             } else {
                                 m.turn(arc, de)
                             };
+                            if !turn.is_finite() {
+                                continue;
+                            }
                             let c = if backward {
                                 super::portion(w, share) + turn + d
                             } else {
                                 d + turn + super::portion(w, share)
                             };
+                            let turn_secs = if car {
+                                if car_prefers_turns {
+                                    if backward { m.car_turn_seconds(de, arc) } else { m.car_turn_seconds(arc, de) }
+                                } else {
+                                    turn
+                                }
+                            } else {
+                                0.0
+                            };
                             offer(
                                 c,
                                 l + super::portion(el, share),
-                                t + super::portion(m.seconds(de), share),
+                                t + turn_secs + super::portion(m.seconds(de), share),
                                 data.labels.get(state).0,
                             );
                         }

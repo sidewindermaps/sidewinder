@@ -519,6 +519,52 @@ pub struct Modifiers {
     pub avoid_ferries: bool,
 }
 
+impl Modifiers {
+    /// Reject modifiers that belong to another travel mode.
+    pub fn validate(&self, mode: &str) -> Result<(), &'static str> {
+        match mode {
+            "bike" => {
+                if self.step_free {
+                    return Err("stepFree is a walking modifier.");
+                }
+                if self.avoid_tolls {
+                    return Err("avoidTolls is a driving modifier.");
+                }
+                if self.avoid_ferries {
+                    return Err("avoidFerries is a driving modifier.");
+                }
+            }
+            "walk" => {
+                if self.new_rider {
+                    return Err("newRider is a bike modifier.");
+                }
+                if self.cargo {
+                    return Err("cargo is a bike modifier.");
+                }
+                if self.avoid_tolls {
+                    return Err("avoidTolls is a driving modifier.");
+                }
+                if self.avoid_ferries {
+                    return Err("avoidFerries is a driving modifier.");
+                }
+            }
+            "car" => {
+                if self.new_rider {
+                    return Err("newRider is a bike modifier.");
+                }
+                if self.cargo {
+                    return Err("cargo is a bike modifier.");
+                }
+                if self.step_free {
+                    return Err("stepFree is a walking modifier.");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// A request's mode, profile, preferences and modifiers, resolved.
 #[derive(Clone, Debug)]
 pub struct Resolved {
