@@ -1,4 +1,4 @@
-//! Waypoints in an island of the map (#99): an end shut in a piece of the
+//! Waypoints in an island of the map: an end shut in a piece of the
 //! map too big for snapping to skip, but cut off from the other end, moves
 //! to the nearest street off it within 500 m; a trip within the piece stays
 //! in it; an end further than that from any other street still has no way.

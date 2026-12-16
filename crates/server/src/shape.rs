@@ -16,7 +16,7 @@ use sidewinder_core::kinds;
 use sidewinder_core::route::{self, Route};
 use std::sync::Arc;
 
-/// Alleycat's liberties shorter than this aren't listed (a client's route facts skip them too).
+/// Scofflaw's liberties shorter than this aren't listed (a client's route facts skip them too).
 const LIBERTY_MIN_M: f64 = 25.0;
 
 /// Ramer-Douglas-Peucker simplification tolerance for route geometry, metres.
@@ -116,21 +116,49 @@ pub(crate) struct Crossing {
     pub(crate) coord: [f64; 2],
     pub(crate) street: String,
     pub(crate) light: bool,
-    /// Unlit, but the busy street's traffic stops (#37): "all" or "approach".
+    /// Unlit, but the busy street's traffic stops: "all" or "approach".
     pub(crate) stop: Option<&'static str>,
     /// "cross": a geometric crossing; "left": a left turn onto or off a busy
     /// street, across its traffic; "right": the same where traffic drives on the left.
     pub(crate) kind: &'static str,
-    /// The crossed street's class, lanes and speed (#150).
+    /// The crossed street's class, lanes and speed.
     pub(crate) facts: sidewinder_core::crossings::Facts,
     pub(crate) ramp: Option<sidewinder_core::crossings::Ramp>,
     pub(crate) ramp_junction: bool,
 }
 
 /// A turn across busy traffic is lit when a signal is within this many metres
-/// of its junction: what Calm prices as lit (its `crossing_signal_radius`), so
+/// of its junction: what Safer prices as lit (its `crossing_signal_radius`), so
 /// a rider is told what the route was chosen for.
 const TURN_SIGNAL_RADIUS_M: f32 = 25.0;
+
+/// Metres along a line at each of its points.
+pub(crate) fn cumulative_distances(line: &[[f64; 2]]) -> Vec<f64> {
+    let mut cum = Vec::with_capacity(line.len());
+    if line.is_empty() {
+        return cum;
+    }
+    cum.push(0.0);
+    let mut acc = 0.0;
+    for w in line.windows(2) {
+        acc += graph::haversine(w[0], w[1]);
+        cum.push(acc);
+    }
+    cum
+}
+
+/// Joins consecutive legs' coordinates, skipping duplicate boundary points,
+/// and returns `(joined_line, leg_start_indices)`.
+pub(crate) fn join_coords<'a>(legs: impl IntoIterator<Item = &'a [[f64; 2]]>) -> (Vec<[f64; 2]>, Vec<usize>) {
+    let mut line: Vec<[f64; 2]> = Vec::new();
+    let mut starts = Vec::new();
+    for coords in legs {
+        let skip = usize::from(line.last().zip(coords.first()).is_some_and(|(a, b)| a == b));
+        starts.push(line.len().saturating_sub(skip));
+        line.extend_from_slice(&coords[skip.min(coords.len())..]);
+    }
+    (line, starts)
+}
 
 /// Turns across busy traffic keep the routing junction rules.
 fn left_crossings(g: &Graph, r: &Route, index: &CrossingIndex) -> Vec<Crossing> {
@@ -980,13 +1008,7 @@ pub(crate) fn shape_legs_typed<'a>(
             }
         }
         if opts.steps {
-            let mut cum = Vec::with_capacity(r.coords.len());
-            cum.push(0.0);
-            let mut acc = 0.0;
-            for w in r.coords.windows(2) {
-                acc += graph::haversine(w[0], w[1]);
-                cum.push(acc);
-            }
+            let cum = cumulative_distances(&r.coords);
             let mut ins = instructions::instructions(g, m, r);
             // A leg that sets off back the way the last one came turns around at the stop.
             let back = li > 0
@@ -1033,7 +1055,7 @@ pub(crate) fn shape_legs_typed<'a>(
                     Some((metres, seconds)) => (metres, seconds, offset - 1),
                     None => (0.0, 0.0, ins.from + offset),
                 };
-                // Cues (#41): a turn's ordinal, and its words where its way has no name.
+                // Cues: a turn's ordinal, and its words where its way has no name.
                 let mut text = ins.text();
                 let mut ordinal = None;
                 if let Some(turn) = turns.get(i).and_then(Option::as_ref) {
@@ -1359,7 +1381,7 @@ pub(crate) fn shape_legs_typed<'a>(
         // An empty sum is -0.0; + 0.0 keeps "-0.0" out of the answer.
         let tenth = |x: f64| (x * 10.0).round() / 10.0 + 0.0;
         let v = tenth(vibrant);
-        // `lively`, vibrant's name before 1.2.0, beside it until clients switch (#150).
+        // `lively` kept beside `vibrant` for backwards compatibility.
         Some(ShapedAreas {
             busy: tenth(busy),
             park: tenth(park),

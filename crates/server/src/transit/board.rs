@@ -140,8 +140,29 @@ impl App {
         let allowed = |route: u32| !PUBLIC || tr.public_routes[route as usize];
         let p = self.builtin("walk", "direct");
         let m = crate::avoid::Avoid::default().resolve(map, &p).metric;
-        let mut access = self.transit_ends(map, tr, &m, a, true, ACCESS_WIDE_S, 5.0 / 3.6, 5.0 / 3.6, BUFFER_FOOT_S, control)?;
-        let mut egress = self.transit_ends(map, tr, &m, b, false, ACCESS_WIDE_S, 5.0 / 3.6, 5.0 / 3.6, 0.0, control)?;
+        let ctx = TransitEndsCtx { map, tr, m: &m, control };
+        let mut access = self.transit_ends(
+            &ctx,
+            a,
+            TransitEndsWalk {
+                forward: true,
+                limit: ACCESS_WIDE_S,
+                pace: 5.0 / 3.6,
+                nominal: 5.0 / 3.6,
+                buffer: BUFFER_FOOT_S,
+            },
+        )?;
+        let mut egress = self.transit_ends(
+            &ctx,
+            b,
+            TransitEndsWalk {
+                forward: false,
+                limit: ACCESS_WIDE_S,
+                pace: 5.0 / 3.6,
+                nominal: 5.0 / 3.6,
+                buffer: 0.0,
+            },
+        )?;
         let usable = |s: u32| tr.tt.stop_routes(s).iter().any(|&[r, _]| allowed(r));
         access.stops.retain(|&(s, secs)| usable(s) && secs <= ACCESS_WIDE_S as u32);
         egress.stops.retain(|&(s, secs)| usable(s) && secs <= ACCESS_WIDE_S as u32);
@@ -153,9 +174,18 @@ impl App {
         };
         let pooled = tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).pop();
         let mut r = pooled.unwrap_or_else(|| Raptor::new(&tr.tt, plan::MAX_RIDES));
-        let mut answer = sidewinder_transit::last::assess(&tr.tt, &mut r, &access.stops, &egress.stops, date, zone, allowed, || {
-            control.request_result().is_err()
-        })
+        let mut answer = sidewinder_transit::last::assess(
+            &tr.tt,
+            &mut r,
+            &sidewinder_transit::last::Query {
+                access: &access.stops,
+                egress: &egress.stops,
+                date,
+                zone,
+            },
+            allowed,
+            || control.request_result().is_err(),
+        )
         .map_err(|_| Problem::new(500, "internal", "Couldn't check the last departure."))?;
         tr.raptors.lock().unwrap_or_else(PoisonError::into_inner).push(r);
         answer.value["attribution"] = json!(attribution(&tr.tt, &answer.feeds));

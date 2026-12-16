@@ -26,11 +26,11 @@ Most OSM routers force a trade-off: either fast fixed-profile contraction hierar
 
 ## Scale & Benchmarks
 
-Graphs are laid out along a Hilbert curve in a hot/cold memory-mapped format (`SWMAP005`). Loading is instantaneous, and the server pages in only the regions touched by active requests.
+Graphs are laid out along a Hilbert curve in a memory-mapped format (`SWMAP004` by default, or `SWMAP005` hot/cold layout via `build --format 5` / `sidewinder upgrade`). Loading is instantaneous, and the server pages in only the regions touched by active requests.
 
 ### Clean-room competitor comparison (Missouri, 6-CPU Linux `arm64`, warm HTTP p50)
 
-All engines built from the same Geofabrik `missouri-latest.osm.pbf` (`190 MB`, `2.07 M` junctions, no DEM) and benchmarked over persistent loopback HTTP/1.1 (`127.0.0.1`). Sidewinder slim requests use `geometry: "polyline"` with `steps: true` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); default responses also include GeoJSON, street busyness classes, bike infrastructure, and named crossings.
+All engines built from the same Geofabrik `missouri-latest.osm.pbf` (`190 MB`, `2.07 M` junctions, no DEM) and benchmarked over persistent loopback HTTP/1.1 (`127.0.0.1`; measured on Sidewinder `3.1.2`, current release `3.2.0`). Sidewinder slim requests use `geometry: "polyline"` with `steps: true` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); default responses also include GeoJSON, street busyness classes, bike infrastructure, and named crossings.
 
 | Workload | Sidewinder `3.1.2` *(slim / default)* | OSRM `v26.11` CH | OSRM `v26.11` MLD | GraphHopper `11.1` CH | GraphHopper `11.1` LM | Valhalla `3.9.1` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -82,7 +82,7 @@ sidewinder fetch-dem --pbf tests/fixtures/tower-grove.osm.pbf --out data/dem
 
 *(You can also pass `--bbox -90.35,38.55,-90.15,38.72` or `--graph maps/region.swmap`.)*
 
-### 3. Build the map, areas, hierarchy, and OSM places
+### 3. Build the graph, areas, hierarchy, and OSM places
 
 ```sh
 mkdir -p maps
@@ -92,7 +92,7 @@ sidewinder hierarchy --graph maps/region.swmap --customize safer,direct,explore,
 sidewinder extract-places --pbf tests/fixtures/tower-grove.osm.pbf --region demo --out maps/places.geojson
 ```
 
-*(Skip `--dem data/dem` if you want a flat map with zero network downloads. `scripts/build-region.sh` automates the full pipeline for any region.)*
+*(By default `build` writes `SWMAP004`; pass `--format 5` or run `sidewinder upgrade` for the `SWMAP005` hot/cold layout. Skip `--dem data/dem` for a flat graph with zero network downloads. `scripts/build-region.sh` automates the full pipeline for any region.)*
 
 ### 4. Route on the command line
 
@@ -133,16 +133,16 @@ curl -s http://127.0.0.1:8780/v1/route \
   "duration": 421,
   "ascent": 14,
   "infra": [
-    { "from": 0, "to": 6, "kind": "none" },
-    { "from": 6, "to": 28, "kind": "path" }
+    [6, 28, "path", "Tower Grove Park Path"]
   ],
   "crossings": [
     {
-      "at": 412,
-      "point": [-90.24321, 38.60612],
+      "index": 12,
+      "coord": [-90.24321, 38.60612],
       "street": "Arsenal Street",
       "class": "secondary",
-      "signal": true,
+      "kind": "cross",
+      "light": true,
       "lanes": 4,
       "maxspeed": 56
     }
@@ -194,7 +194,7 @@ See [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml), and [con
 | `crates/transit` (`sidewinder-transit`) | GTFS reader, `.swmap.transit` timetable format, street-to-stop linker, RAPTOR search |
 | `crates/server` (`sidewinder-server`) | Axum HTTP `/v1` API, admission/rate limits, `PlaceList` GeoJSON source, on-demand profile customizer |
 | `crates/cli` (`sidewinder`) | CLI binary (`build`, `fetch-dem`, `extract-places`, `areas`, `hierarchy`, `route`, `serve`, `transit`, `info`, ...) + optional `sidewinder-tools` (`--features tools`) |
-| `examples/` | Interactive [MapLibre viewer](examples/maplibre.html), [quickstart.sh](examples/quickstart.sh), and Rust library examples |
+| `examples/` | Interactive [MapLibre viewer](examples/maplibre.html) and [quickstart.sh](examples/quickstart.sh) (Rust library examples live in `crates/core/examples/` and `crates/osm/examples/`) |
 | `bench/` | Clean-room latency, memory, and multi-engine comparison harness ([bench/README.md](bench/README.md)) |
 | `docs/` | [API.md](docs/API.md), [openapi.yaml](docs/openapi.yaml), [ARCHITECTURE.md](docs/ARCHITECTURE.md), [FILES.md](docs/FILES.md), [TAGS.md](docs/TAGS.md), [BENCHMARKS.md](docs/BENCHMARKS.md) |
 | `guard/` & `tests/fixtures/` | Routing regression guard baseline and test OSM/GTFS fixtures |

@@ -469,21 +469,31 @@ impl Junction<'_> {
     }
 }
 
-/// GraphHopper's getTurn: the sign of the turn at a junction, or IGNORE when
-/// following the way is the obvious thing to do.
-#[allow(clippy::too_many_arguments)]
-fn get_turn(
-    g: &Graph,
-    m: &Metric,
-    cur: &Piece,
-    prev: &Piece,
+#[derive(Clone, Copy)]
+struct TurnQuery<'a> {
+    cur: &'a Piece,
+    prev: &'a Piece,
     prev_node: Option<u32>,
     base: u32,
     adj: Option<u32>,
-    prev_name: &str,
+    prev_name: &'a str,
     prev_pt: [f64; 2],
     prev_orientation: f64,
-) -> i32 {
+}
+
+/// GraphHopper's getTurn: the sign of the turn at a junction, or IGNORE when
+/// following the way is the obvious thing to do.
+fn get_turn(g: &Graph, m: &Metric, q: &TurnQuery<'_>) -> i32 {
+    let TurnQuery {
+        cur,
+        prev,
+        prev_node,
+        base,
+        adj,
+        prev_name,
+        prev_pt,
+        prev_orientation,
+    } = *q;
     if cur.de >> 1 == prev.de >> 1 {
         return U_TURN_UNKNOWN;
     }
@@ -628,13 +638,17 @@ fn merge_crossings(g: &Graph, r: &Route, raw: Vec<Instr>) -> Vec<Instr> {
                 })
             })
         });
-        if stop - start < 2 || length > 120.0 || conflict || !forward || road.is_none() {
+        let Some(road) = road else {
+            out.extend_from_slice(&raw[start..end]);
+            continue;
+        };
+        if stop - start < 2 || length > 120.0 || conflict || !forward {
             out.extend_from_slice(&raw[start..end]);
             continue;
         }
         let mut merged = raw[start].clone();
         merged.crossing = true;
-        merged.name = road.unwrap().to_string();
+        merged.name = road.to_string();
         merged.distance = length;
         merged.time = raw[start..stop].iter().map(|s| s.time).sum();
         merged.to = raw[stop - 1].to;
@@ -794,7 +808,20 @@ fn steps(g: &Graph, m: &Metric, r: &Route) -> Vec<Instr> {
         } else {
             let prev = &r.pieces[k - 1];
             prev_orientation = orientation(double_prev, prev_pt);
-            let mut sign = get_turn(g, m, p, prev, prev_node, base, adj, &prev_name, prev_pt, prev_orientation);
+            let mut sign = get_turn(
+                g,
+                m,
+                &TurnQuery {
+                    cur: p,
+                    prev,
+                    prev_node,
+                    base,
+                    adj,
+                    prev_name: &prev_name,
+                    prev_pt,
+                    prev_orientation,
+                },
+            );
             if let Some(c) = &car {
                 if c.merge && !matches!(sign, KEEP_LEFT | KEEP_RIGHT) {
                     sign = CONTINUE_ON_STREET;

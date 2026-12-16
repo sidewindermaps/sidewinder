@@ -148,7 +148,7 @@ pub struct Provenance {
     pub timing: u16,
 }
 
-/// Where a stop meets the map: a point on a stretch (its segment and the
+/// Where a stop meets the graph: a point on a stretch (its segment and the
 /// share along it), and the extra walk from there to the stop (inside a
 /// station, or across a gap to the street).
 #[repr(C)]
@@ -321,7 +321,7 @@ pub struct Timetable<'a> {
 }
 
 impl Tables {
-    /// Copy a checked timetable for re-linking on a new map.
+    /// Copy a checked timetable for re-linking on a new graph.
     pub fn from_view(tt: &Timetable<'_>) -> Self {
         let mut tables = Self {
             meta: tt.meta.clone(),
@@ -470,7 +470,7 @@ pub struct MappedTimetable {
 }
 
 impl MappedTimetable {
-    /// Opens, validates, and maps a timetable file without leaking its mapping.
+    /// Opens, validates, and memory-maps a timetable file without leaking its mapping.
     pub fn load(path: &Path) -> Result<MappedTimetable> {
         let secs = MappedSections::open(path, MAGIC)?;
         let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta section")?)?;
@@ -769,7 +769,7 @@ impl<'a> Timetable<'a> {
 
     /// Arrival and departure (seconds after t0) of a trip on a day at its
     /// route's i-th stop. Every time the search reads comes through here, so
-    /// realtime can change it in one place (docs/TRANSIT.md, "Realtime").
+    /// realtime can change it in one place.
     #[inline]
     pub fn at(&self, trip: u32, day: i64, i: usize) -> (i64, i64) {
         let t = &self.trips[trip as usize];
@@ -876,11 +876,6 @@ impl<'a> Timetable<'a> {
             .iter()
             .take_while(|r| (r.from, r.to) == (from, to))
             .find(|r| (r.from_stop == NONE || r.from_stop == from_stop) && (r.to_stop == NONE || r.to_stop == to_stop))
-    }
-
-    pub fn has_rules_from(&self, from_gtfs: u32) -> bool {
-        let i = self.trip_rules.partition_point(|r| r.from < from_gtfs);
-        self.trip_rules.get(i).is_some_and(|r| r.from == from_gtfs)
     }
 
     /// Unix seconds of a time the search counts from t0.

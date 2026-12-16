@@ -7,7 +7,7 @@ use crate::gates::{Capability, Size};
 use crate::{App, MAX_BODY_BYTES, Problem, ProblemCode, QUEUE_WAIT, answer, busy, clients, gates, isochrone, usage};
 use axum::body::{Body, to_bytes};
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::{HeaderMap, Method, header};
+use axum::http::{HeaderMap, HeaderValue, Method, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::Value;
@@ -660,6 +660,14 @@ pub struct Metered {
 }
 tokio::task_local! { #[doc(hidden)] pub static METERED: Metered; }
 
+pub(crate) async fn ensure_usage_day(usage: &Arc<usage::Meter>, managed: bool, day: &str) {
+    if !usage.has_day(managed, day) {
+        let meter = usage.clone();
+        let day = day.to_owned();
+        let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day)).await;
+    }
+}
+
 pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, next: Next) -> Response {
     // CORS preflight on any mounted /v1/* route: browsers never send
     // Authorization on OPTIONS preflight, so handle valid preflight before
@@ -675,10 +683,7 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
     let client = identity(&app, req.headers());
     if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 || (!app.keys.open() && client.is_none()) {
         let day_str = usage::day(arrival_day);
-        if !app.usage.has_day(false, &day_str) {
-            let meter = app.usage.clone();
-            let _ = tokio::task::spawn_blocking(move || meter.ensure_day(false, &day_str)).await;
-        }
+        ensure_usage_day(&app.usage, false, &day_str).await;
         app.usage.unauthenticated_at(arrival_day);
         return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
     }
@@ -694,11 +699,7 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
             crate::origins::OriginDecision::Allowed(origin) => Some(origin.to_owned()),
             crate::origins::OriginDecision::Denied => {
                 let day_str = usage::day(arrival_day);
-                if !app.usage.has_day(client.managed, &day_str) {
-                    let meter = app.usage.clone();
-                    let managed = client.managed;
-                    let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day_str)).await;
-                }
+                ensure_usage_day(&app.usage, client.managed, &day_str).await;
                 app.usage
                     .refused(client, endpoint.label, app.admission.kind(endpoint.queue), arrival_day, "origin_not_allowed");
                 return crate::origins::origin_not_allowed();
@@ -746,11 +747,7 @@ async fn run_keyed(
         && let Some(refusal) = app.keys.refuse(client, &[capability])
     {
         let day_str = usage::day(arrival_day);
-        if !app.usage.has_day(client.managed, &day_str) {
-            let meter = app.usage.clone();
-            let managed = client.managed;
-            let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day_str)).await;
-        }
+        ensure_usage_day(&app.usage, client.managed, &day_str).await;
         app.usage
             .refused(client, endpoint.label, app.admission.kind(endpoint.queue), arrival_day, "not_in_plan");
         return gates::refusal(refusal);
@@ -765,11 +762,7 @@ async fn run_keyed(
     let kind = app.admission.kind(endpoint.queue);
     // On UTC midnight rollover, preload the day file off the async worker thread.
     let day_str = usage::day(arrival_day);
-    if !app.usage.has_day(client.managed, &day_str) {
-        let meter = app.usage.clone();
-        let managed = client.managed;
-        let _ = tokio::task::spawn_blocking(move || meter.ensure_day(managed, &day_str)).await;
-    }
+    ensure_usage_day(&app.usage, client.managed, &day_str).await;
     // The key's limits (month, day, concurrency, rate), then what the key
     // holds beside the server's pools (`Keys::hold`).
     let (mut ticket, lease) = app.usage.begin(&client, endpoint.label, kind, arrival_day, arrived);
@@ -779,7 +772,7 @@ async fn run_keyed(
         Err(limit) => {
             pool_busy = limit.pool_busy;
             let mut response = answer(Err(Problem::new(429, limit.code, limit.message)));
-            response.headers_mut().insert(header::RETRY_AFTER, limit.seconds.to_string().parse().unwrap());
+            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(limit.seconds));
             response
         }
         Ok((lease, hold)) => {

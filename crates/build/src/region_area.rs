@@ -113,8 +113,18 @@ fn polygon(v: &Value, rows: &mut Vec<Row>) -> Result<()> {
     }
     // Scanline parity includes exterior interiors and excludes holes without
     // depending on ring winding. Fill centres between successive intersections.
-    let south = rings.iter().flatten().map(|p| p[1].floor() as i32).min().unwrap();
-    let north = rings.iter().flatten().map(|p| p[1].floor() as i32).max().unwrap();
+    let south = rings
+        .iter()
+        .flatten()
+        .map(|p| p[1].floor() as i32)
+        .min()
+        .expect("validated polygon exterior ring has at least 4 points");
+    let north = rings
+        .iter()
+        .flatten()
+        .map(|p| p[1].floor() as i32)
+        .max()
+        .expect("validated polygon exterior ring has at least 4 points");
     let mut crossings = Vec::new();
     for y in south..=north {
         let cy = f64::from(y) + 0.5;

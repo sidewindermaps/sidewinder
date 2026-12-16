@@ -52,7 +52,7 @@ pub struct CarExit {
     pub name: u32,
 }
 
-// The car model (#91 Step 3, docs/DRIVING.md section 2). Only a metric whose
+// The car model. Only a metric whose
 // `rules` is "car" reads anything below; rider models never do.
 
 use crate::cost::Metric;
@@ -64,7 +64,7 @@ pub const MAX_KMH: f32 = 150.0;
 
 /// The longest leg a drive plans, in a straight line, metres (the MVP's cap).
 /// A leg over it answers 400 `too_far`, except on a server map whose
-/// hierarchy carries the car (#87 7f: `serve::Map::drives_far`).
+/// hierarchy carries car weights.
 pub const LEG_MAX_M: f64 = 100_000.0;
 
 /// Settled directions one drive may spend across all its legs, on top of

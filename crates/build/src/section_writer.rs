@@ -148,7 +148,7 @@ impl GraphFile {
 
     /// Finish at the last section's end, including alignment before an empty one.
     pub(crate) fn reach_end(&self) -> Result<()> {
-        let &(name, len) = self.sections.last().unwrap();
+        let &(name, len) = self.sections.last().expect("graph format always defines sections");
         self.file().set_len(self.offset(name)? + len.context("last section has no length")?)?;
         Ok(())
     }

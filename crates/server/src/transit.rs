@@ -10,7 +10,7 @@
 //! board, the sources and the last departure. The submodules share these
 //! imports.
 
-use crate::journey::ways::{AT_STOP_M, Ends, LEG_WORK, StreetPreferences, Way, round_point, way_leg};
+use crate::journey::ways::{AT_STOP_M, Ends, LEG_WORK, StreetPreferences, TransitEndsCtx, TransitEndsWalk, TransitWayAsk, Way, round_point, way_leg};
 use crate::{App, Map, Problem, off_map, paths, point, stopped};
 use anyhow::{Context, Result, bail};
 use axum::extract::rejection::{JsonRejection, QueryRejection};

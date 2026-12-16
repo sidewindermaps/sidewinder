@@ -1,6 +1,6 @@
 [package]
 name = "sidewinder-build"
-description = "Building Sidewinder maps from OpenStreetMap extracts and elevation tiles"
+description = "Building Sidewinder graphs from OpenStreetMap extracts and elevation tiles"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

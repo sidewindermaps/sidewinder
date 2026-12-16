@@ -1,4 +1,4 @@
-//! Private streets for riders (#92; docs/DRIVING.md, "Step 9, as built").
+//! Private streets for riders.
 //!
 //! A street whose only bar to a bike, or to a walker, is `private` access
 //! (a gated community's streets, mostly) is ends-only for that mode: a trip
@@ -9,7 +9,7 @@
 //! The map keeps today's facts for these ways, closed to riders, so an older
 //! binary sees today's network. The opened facts and the areas are optional
 //! sections (`Graph::rider_ways` and the rest), read only on a map marked
-//! `rider_ends` whose landmarks and hierarchy weights were worked out on the
+//! `rider_ends` whose hierarchy weights were worked out on the
 //! opened network (`rule`): a bound on the opened network is a
 //! lower bound for every search on a part of it, including an older
 //! binary's on today's network. Everything here is read through a metric's
@@ -24,7 +24,7 @@ use bytemuck::{Pod, Zeroable};
 pub const RIDER_BIKE: u8 = 1;
 pub const RIDER_FOOT: u8 = 2;
 
-/// The rule a landmark file's rider sets and tiles were worked out under
+/// The private-street rule a hierarchy's weights and tiles were worked out under
 /// (its index's `rider_ends`): the opened network.
 pub const RULES: u64 = 1;
 
@@ -150,7 +150,7 @@ pub fn opened(g: &Graph, de: u32, foot: bool) -> Option<WayInfo> {
 }
 
 /// What a metric's view of private streets admits: every area (snapping,
-/// landmarks), or a leg's own (its start's and its destination's). Alleycat
+/// customization), or a leg's own (its start's and its destination's). Alleycat
 /// is admitted everywhere whatever the view says (`Metric::admits`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {

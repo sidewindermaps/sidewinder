@@ -389,7 +389,7 @@ impl App {
         self.with_weight_cache_mb(sidewinder_core::weight_cache::DEFAULT_MB)
     }
 
-    /// One pool of up to `mb` MiB for every lazy map's kept weights (#274),
+    /// One pool of up to `mb` MiB for every lazy map's kept weights,
     /// 0 for none: the budget holds across all the maps.
     pub fn with_weight_cache_mb(mut self, mb: usize) -> App {
         let pool = sidewinder_core::weight_cache::WeightPool::with_mb(mb);
@@ -506,8 +506,7 @@ impl App {
         self.coverage_cache();
     }
 
-    /// The map each leg goes on (docs/WORLD.md, "Choosing a region for a
-    /// leg"). One map for the whole trip when one has every point, the one
+    /// The map each leg goes on. One map for the whole trip when one has every point, the one
     /// whose own area holds the start first; otherwise, for each leg, the map
     /// whose own area holds its start and that has its end, or else the one
     /// whose own area holds its end and that has its start. Off the map when

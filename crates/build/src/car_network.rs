@@ -1,4 +1,5 @@
 //! Build-only car connectivity. Rider topology and snapping remain untouched.
+use crate::dsu::{fresh, join, root};
 use crate::mapped_arrays::Big;
 use sidewinder_core::{
     car::{CAR_ENDS_BWD, CAR_ENDS_FWD, CAR_ENDS_ONLY},
@@ -10,17 +11,6 @@ fn usable(g: &Graph, de: u32) -> bool {
     let c = g.car_ways[g.edge_way((de / 2) as usize) as usize];
     if de & 1 == 0 { c.fwd > 0 } else { c.bwd > 0 }
 }
-fn root(parent: &mut [u32], mut n: u32) -> u32 {
-    while parent[n as usize] != n {
-        parent[n as usize] = parent[parent[n as usize] as usize];
-        n = parent[n as usize];
-    }
-    n
-}
-fn join(parent: &mut [u32], a: u32, b: u32) {
-    let (a, b) = (root(parent, a), root(parent, b));
-    parent[a.max(b) as usize] = a.min(b);
-}
 
 /// Undirected pieces are deliberate here: permissions at a trip's ends are
 /// separate from directional reachability. Barriers do not join pieces.
@@ -31,10 +21,7 @@ pub fn ends(g: &Graph) -> (Vec<[u32; 2]>, usize, usize) {
         let c = g.car_ways[g.edge_way(e) as usize];
         c.flags & CAR_ENDS_ONLY != 0 || (c.fwd > 0 && c.flags & CAR_ENDS_FWD != 0) || (c.bwd > 0 && c.flags & CAR_ENDS_BWD != 0)
     };
-    let mut parent: Big<u32> = Big::zeroed(n);
-    for (i, p) in parent.iter_mut().enumerate() {
-        *p = i as u32;
-    }
+    let mut parent = fresh(n);
     for v in 0..g.n_nodes() {
         if g.node_flags[v] & u32::from(N_BLOCKS_CAR) != 0 {
             continue;
@@ -231,7 +218,7 @@ pub fn islands(g: &Graph) -> (Vec<u32>, usize, usize) {
             if low[state as usize] == index[state as usize] {
                 members.clear();
                 loop {
-                    let s = stack.pop().unwrap();
+                    let s = stack.pop().expect("Tarjan SCC stack holds active component until state is popped");
                     active[s as usize] = 0;
                     let e = (physical(g, s) / 2) as usize;
                     if seen[e] != component {

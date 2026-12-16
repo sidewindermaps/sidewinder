@@ -20,7 +20,7 @@ pub struct Args {
     /// Include per-stretch OSM ids, areas, weights and turn costs.
     #[arg(long)]
     explain: bool,
-    /// Built map file to route on.
+    /// Built graph file to route on.
     #[arg(long)]
     graph: PathBuf,
     /// Built-in model name (e.g. `safer`, `direct`, `explore`, `walk-chill`, `car`).
@@ -47,7 +47,7 @@ pub struct Args {
     /// With --preferences: search long legs exactly (weight 1) for comparison.
     #[arg(long)]
     exact: bool,
-    /// Use the map's contraction hierarchy (`<graph>.hier` and weights) as `serve` does.
+    /// Use the graph's contraction hierarchy (`<graph>.hier` and weights) as `serve` does.
     #[arg(long)]
     hierarchy: bool,
     /// Optional explicit `.hier` path to load with `--hierarchy` (default: `<graph>.hier`).
@@ -206,7 +206,7 @@ pub fn run(args: Args) -> Result<()> {
         answer["directory_bytes"] = json!(p.search.directory_bytes());
         answer["last_search_settled"] = json!(p.search.settled);
         answer["last_search_exhausted"] = json!(p.search.gave_up);
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times.sort_by(f64::total_cmp);
         if let Some(obj) = answer.as_object_mut()
             && !times.is_empty()
         {

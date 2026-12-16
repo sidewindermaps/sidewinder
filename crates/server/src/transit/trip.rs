@@ -218,7 +218,7 @@ impl App {
             // takes longer than that limit: with the best answer so far
             // arriving within the last limit and half an hour of leaving
             // (leaving that soon before the deadline, arriving by), no longer
-            // walk can be offered, and the wider trees aren't needed (#102).
+            // walk can be offered, and the wider trees aren't needed.
             if !found.is_empty() {
                 let room = if arriving_by {
                     found.iter().map(Journey::leave).max().map_or(0, |l| t - l)
@@ -231,8 +231,21 @@ impl App {
             }
             tried = limit;
             let t0 = Instant::now();
-            let there = || self.transit_ends_from(map, tr, &m, a, &src, true, limit, pace, nominal, buffer, control);
-            let back = || self.transit_ends_from(map, tr, &m, b, &dst, false, limit, pace, nominal, 0.0, control);
+            let ends_ctx = TransitEndsCtx { map, tr, m: &m, control };
+            let walk_fwd = TransitEndsWalk {
+                forward: true,
+                limit,
+                pace,
+                nominal,
+                buffer,
+            };
+            let walk_bwd = TransitEndsWalk {
+                forward: false,
+                buffer: 0.0,
+                ..walk_fwd
+            };
+            let there = || self.transit_ends_from(&ends_ctx, a, &src, walk_fwd);
+            let back = || self.transit_ends_from(&ends_ctx, b, &dst, walk_bwd);
             let (there, back) = if trees_fit(control) { self.join(there, back) } else { (there(), back()) };
             let (mut there, mut back) = (there?, back?);
             if let Some(shared) = &shared {
@@ -324,6 +337,15 @@ impl App {
                 let l = link_of(s, ends);
                 if l.linked() { link::snap_of(map.g, &l).point } else { tt.coord(s) }
             };
+            let prefs = body.street_preferences();
+            let way_ask = TransitWayAsk {
+                prefs: &prefs,
+                street: street_choice,
+                kind,
+                pace,
+                nominal,
+                control,
+            };
             let there = ways_there.entry(first).or_insert_with(|| {
                 if let Some(path) = access.shares.get(&first) {
                     return self.transit_share_way(body, path, control);
@@ -331,17 +353,7 @@ impl App {
                 if graph::haversine(a, board_at) < AT_STOP_M || !link_of(first, &access).linked() {
                     None
                 } else {
-                    self.transit_way(
-                        &body.street_preferences(),
-                        street_choice,
-                        a,
-                        street(first, &access),
-                        ("Start", tr.name(first)),
-                        kind,
-                        pace,
-                        nominal,
-                        control,
-                    )
+                    self.transit_way(&way_ask, a, street(first, &access), ("Start", tr.name(first)))
                 }
             });
             let there_s = match there {
@@ -359,17 +371,7 @@ impl App {
                 if graph::haversine(alight_at, b) < AT_STOP_M || !link_of(last, &egress).linked() {
                     None
                 } else {
-                    self.transit_way(
-                        &body.street_preferences(),
-                        street_choice,
-                        street(last, &egress),
-                        b,
-                        (tr.name(last), "Finish"),
-                        kind,
-                        pace,
-                        nominal,
-                        control,
-                    )
+                    self.transit_way(&way_ask, street(last, &egress), b, (tr.name(last), "Finish"))
                 }
             });
             let back_s = match back {
@@ -386,7 +388,7 @@ impl App {
             };
             let leave = dep - there_s.round() as i64;
             let arrive = arr + back_s.round() as i64;
-            // The routed way can be slower than the tree said (Calm's detour
+            // The routed way can be slower than the tree said (Safer's detour
             // cap): then the option may no longer be on time.
             if !arriving_by && leave < t - 60 || arriving_by && arrive > t + 60 {
                 continue;
@@ -417,7 +419,18 @@ impl App {
                         if !feeds.contains(&line.feed) {
                             feeds.push(line.feed);
                         }
-                        let ride = ride_leg(tr, *route, *trip, i64::from(*day), *board as usize, *alight as usize, *dep, *arr);
+                        let ride = ride_leg(
+                            tr,
+                            &RideLeg {
+                                route: *route,
+                                trip: *trip,
+                                day: i64::from(*day),
+                                board: *board as usize,
+                                alight: *alight as usize,
+                                dep: *dep,
+                                arr: *arr,
+                            },
+                        );
                         match legs.last_mut() {
                             Some(prev) if *seated && prev["kind"] == ride["kind"] => merge_ride(prev, ride),
                             _ => legs.push(ride),
@@ -669,8 +682,26 @@ pub(super) fn line_length(pts: &[[f64; 2]]) -> f64 {
     pts.windows(2).map(|w| graph::haversine(w[0], w[1])).sum()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn ride_leg(tr: &Transit, route: u32, trip: u32, day: i64, board: usize, alight: usize, dep: i64, arr: i64) -> Value {
+pub(super) struct RideLeg {
+    pub route: u32,
+    pub trip: u32,
+    pub day: i64,
+    pub board: usize,
+    pub alight: usize,
+    pub dep: i64,
+    pub arr: i64,
+}
+
+pub(super) fn ride_leg(tr: &Transit, leg: &RideLeg) -> Value {
+    let RideLeg {
+        route,
+        trip,
+        day,
+        board,
+        alight,
+        dep,
+        arr,
+    } = *leg;
     let tt = &tr.tt;
     let line_i = tt.routes[route as usize].line;
     let line = &tt.lines[line_i as usize];

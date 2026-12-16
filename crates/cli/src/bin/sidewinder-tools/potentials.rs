@@ -1,15 +1,13 @@
-//! `sidewinder potentials`: node-based CCH-potentials on long legs (#87).
+//! `sidewinder potentials`: node-based CCH-potentials on long legs.
 //!
-//! Milestone 2's measurement: the junction hierarchy (`junction_order`,
-//! built here or read from a `.hier` with `--hier`) customized with each
-//! profile's lower-bound metric (`weights::Profile`: private streets open,
-//! least turns by bike), its weights kept two ways, rounded down to f32 and
-//! to u16 as stored (read from the weights file beside `--hier` where there
-//! is one). Each leg is searched on the same snaps and metric with each
-//! potential (weighted A* off), and by Dijkstra (no estimate, a far higher
-//! work limit) as the reference. One search each: no detour cap, retries or
-//! private streets opened at the ends. Milestone 1b's variants (today's
-//! landmarks, the plain potential, 1.01) are in its measurement, at e0fc05f.
+//! Benchmarks the junction hierarchy (`junction_order`, built here or read
+//! from a `.hier` with `--hier`) customized with each profile's lower-bound
+//! metric (`weights::Profile`: private streets open, least turns by bike),
+//! keeping its weights both rounded down to `f32` and quantized to `u16`
+//! (read from the weights file beside `--hier` where present). Each leg is
+//! searched on the same snaps and metric with each potential (weighted A* off),
+//! and by Dijkstra (no estimate, a far higher work limit) as the reference. One
+//! search each: no detour cap, retries, or private streets opened at the ends.
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sidewinder_cli::commands::hierarchy::build::peak_rss;

@@ -1,7 +1,6 @@
-//! The estimate from a customized junction hierarchy (#87, milestone 1b;
-//! Strasser and Zeitz's CCH-potentials, node-based): the cheapest way on to
-//! the finish over stretches alone, worked out lazily for each junction the
-//! search reaches.
+//! The estimate from a customized junction hierarchy (Strasser and Zeitz's
+//! CCH-potentials, node-based): the cheapest way on to the finish over
+//! stretches alone, worked out lazily for each junction the search reaches.
 //!
 //! Once per leg, `prepare` searches down from the finish's junctions along
 //! the elimination tree: every ancestor of either gets the cheapest way
@@ -12,7 +11,7 @@
 //! in everything it needs.
 //!
 //! `prepare_bounded` does the same under a cutoff `T` worked out from the
-//! start (#262): it searches up from the start's junctions too, and once the
+//! start: it searches up from the start's junctions too, and once the
 //! two searches meet at cost `mu` (the start's potential, or more), `T` is
 //! `mu * scale + extra`. No way down at `T` or more is carried further up,
 //! and every junction above the highest one with a way down under `T` reads
@@ -146,10 +145,10 @@ fn fill<W: Code>(pot: &mut Pages<f32>, down: &Pages<f32>, h: &Hierarchy, w: &[W]
                 break;
             }
             // No way at all is INF, which changes nothing: cheaper than a
-            // branch on it, as one-way streets and pruned weights (#269, a
-            // quarter of the directions) have no way at no pattern a branch
-            // could learn, and the upper neighbours' potentials were just
-            // worked out (in cache).
+            // branch on it, as one-way streets and pruned weights (a quarter of
+            // the directions) have no way at no pattern a branch could learn,
+            // and the upper neighbours' potentials were just worked out (in
+            // cache).
             best = best.min(add_down(c.cost(), pot.get(y)));
         }
         pot.set(x, best);
@@ -218,11 +217,11 @@ impl Query {
         self.limit = NONE;
     }
 
-    /// `prepare`, bounded (#262): the start is the junctions `from`, each
-    /// at no cost; every potential of `mu * scale + extra` or more reads as
-    /// that, where `mu` is the cheapest way from the start to the finish
-    /// the two searches up the tree find (INF, unbounded, where there's
-    /// none). `scale` is 1 or more and `extra` nothing or more.
+    /// `prepare`, bounded: the start is the junctions `from`, each at no cost;
+    /// every potential of `mu * scale + extra` or more reads as that, where
+    /// `mu` is the cheapest way from the start to the finish the two searches up
+    /// the tree find (INF, unbounded, where there's none). `scale` is 1 or more
+    /// and `extra` nothing or more.
     pub fn prepare_bounded(&mut self, p: &Potentials, from: &[u32], seeds: &[(u32, f32)], scale: f32, extra: f32) {
         debug_assert!(scale >= 1.0 && extra >= 0.0);
         let h = &*p.topology;

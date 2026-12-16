@@ -205,7 +205,7 @@ pub fn at(g: &Graph, edge: u32, fraction: f64) -> Snap {
 /// Prices come from Metric; all pathfinding and endpoint arcs are built here.
 /// A model with sides off. `reference` and `dijkstra` are direction-only,
 /// so tests comparing against them pin walking models unsided; sided
-/// searches have their own oracle (search/sides.rs, #79).
+/// searches have their own oracle (search/sides.rs).
 pub fn unsided(mut p: Params) -> Params {
     p.sides = false;
     p

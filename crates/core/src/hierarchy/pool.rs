@@ -221,7 +221,7 @@ impl Pool {
 
     /// One weights file, checked: the map's, the hierarchy's, and on a map
     /// with private streets' facts customized with them open under today's
-    /// rule (#92), so a leg that opens its own ends keeps an admissible
+    /// rule, so a leg that opens its own ends keeps an admissible
     /// estimate.
     fn profile(path: &Path, g: &Graph, id: &str, arcs: usize, topology: &Arc<Hierarchy>) -> Result<Pooled> {
         let w = weights::load(path, g, id, arcs)?;
@@ -290,14 +290,13 @@ impl Pool {
     /// profile that bounds `p` best, divided by what `p` can lower a cost
     /// to and with what it adds a metre (`cost::bound`, turn prices counted
     /// where least turns are folded in): the least divisor, then the least
-    /// a metre, so more of the model's weight is the potential's (#17: a
+    /// a metre, so more of the model's weight is the potential's (for example, a
     /// retry over Safer's highest rung takes the rung's). Between two
     /// profiles that differ from a built-in model only in their distance
-    /// influence (Safer and a rung of its detour cap, #17), a blend of
-    /// both (`blend`). None for a model with a negative turn price (the 1b
-    /// review's second finding: the estimate would overestimate), a sided
-    /// walk whose absent side costs less than its street, or a model no
-    /// profile here bounds.
+    /// influence (Safer and a rung of its detour cap), a blend of
+    /// both (`blend`). None for a model with a negative turn price (the
+    /// estimate would overestimate), a sided walk whose absent side costs
+    /// less than its street, or a model no profile here bounds.
     pub fn potential_for(&self, g: &Graph, p: &Params) -> Option<Estimate> {
         Self::potential_among(g, p, &self.profiles.iter().collect::<Vec<_>>())
     }
@@ -402,7 +401,7 @@ impl Pool {
     }
 
     /// The estimate for a model between two profiles that differ from it
-    /// only in their distance influence, one lower and one higher (#17: a
+    /// only in their distance influence, one lower and one higher (e.g., a
     /// detour cap's retry, between Safer and Safer at a rung of the
     /// ladder, `plan::DETOUR_STEPS`). A stretch's weight is its time over
     /// its priority, plus its length times the distance influence, plus
@@ -480,7 +479,7 @@ impl Pool {
     }
 
     /// The private-street rule the pool's weights were customized under
-    /// (#92, `rider_ends::Marks`): today's, for every rider's profile on a
+    /// (`rider_ends::Marks`): today's, for every rider's profile on a
     /// map with the facts (`profile` refuses any other); None when it has no
     /// rider's profile, so riders' estimates come from elsewhere.
     pub fn rider_ends(&self) -> Option<u64> {
@@ -488,14 +487,13 @@ impl Pool {
     }
 
     /// The profiles' names, in file order, without a built-in's rungs
-    /// (`safer-at-1600`, #17), which serve only its detour cap's retries:
+    /// (`safer-at-1600`), which serve only its detour cap's retries:
     /// what health lists.
     pub fn names(&self) -> Vec<&str> {
         self.profiles.iter().map(|x| x.name.as_str()).filter(|n| !n.contains("-at-")).collect()
     }
 
-    /// Every profile's name, rungs too: what `serve` says it loaded, which
-    /// `deploy/landmarks.py` checks against the region's pool.
+    /// Every profile's name, rungs too: what the server reports it loaded.
     pub fn all_names(&self) -> Vec<&str> {
         self.profiles.iter().map(|x| x.name.as_str()).collect()
     }

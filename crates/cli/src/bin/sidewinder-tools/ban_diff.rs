@@ -16,7 +16,7 @@ pub fn run(args: Args) -> Result<()> {
     ban_diff(&base, &car)
 }
 
-/// Prototype (#91): bike turn bans on one map and not on another, by OSM ids
+/// Compare bike turn bans on one graph vs. another, by OSM ids
 /// (from way, via node, to way), split by whether both ways are a bike's.
 fn ban_diff(base: &std::path::Path, car: &std::path::Path) -> Result<()> {
     use std::collections::BTreeSet;
@@ -60,7 +60,7 @@ fn ban_diff(base: &std::path::Path, car: &std::path::Path) -> Result<()> {
             } else if w.has(graph::W_FOOT) {
                 "foot only"
             } else if w.has3(graph::W3_PRIVATE) {
-                "private (Alleycat)"
+                "private (Scofflaw)"
             } else if w.has3(graph::W3_CLOSED) {
                 "closed (car only)"
             } else {

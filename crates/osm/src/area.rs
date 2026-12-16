@@ -32,9 +32,8 @@
 //!   the rest, each by where it starts, then (touching rings starting at
 //!   one place) the one lying west of it first; inners by where they start.
 //!
-//! Measured against osmium 1.19.1 (#205, MEASUREMENTS "Map areas without
-//! osmium"): every way area and every relation's shape alike on Missouri,
-//! the Netherlands and swus; in 0.2 to 1.3% of relations, rings where
+//! Measured against osmium 1.19.1: every way area and every relation's shape
+//! alike on large regional extracts; in 0.2 to 1.3% of relations, rings where
 //! several touch come in another order or start at another of their places.
 //!
 //! Places are osmium's: 1e-7 degrees, `[lon, lat]`. All arithmetic is exact
@@ -360,7 +359,7 @@ pub fn assemble<'a>(ways: impl IntoIterator<Item = &'a [Location]>) -> Result<Ve
                 .filter(|(_, l)| touching(l))
                 .min_by_key(|(_, l)| **l)
                 .map(|(k, _)| k);
-            let k = split.unwrap_or_else(|| (0..n).min_by_key(|&k| ring[k]).unwrap());
+            let k = split.unwrap_or_else(|| (0..n).min_by_key(|&k| ring[k]).expect("ring has at least one location"));
             ring.pop();
             ring.rotate_left(k);
             ring.push(ring[0]);

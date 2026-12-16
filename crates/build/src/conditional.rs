@@ -1,4 +1,4 @@
-//! Whole-day access at the map's build date. Clock times and weekdays wait
+//! Whole-day access at the graph's build date. Clock times and weekdays wait
 //! for a departure-time API; importing on a Monday must not close a week.
 
 use crate::tags::Tags;
@@ -16,12 +16,12 @@ pub struct Date {
 
 impl Date {
     pub fn parse(s: &str) -> Result<Self> {
-        let p: Vec<&str> = s.split('-').collect();
-        if p.len() == 3
-            && p[0].len() == 4
-            && p[1].len() == 2
-            && p[2].len() == 2
-            && let (Ok(y), Ok(m), Ok(d)) = (p[0].parse(), p[1].parse(), p[2].parse())
+        let mut p = s.split('-');
+        if let (Some(y), Some(m), Some(d), None) = (p.next(), p.next(), p.next(), p.next())
+            && y.len() == 4
+            && m.len() == 2
+            && d.len() == 2
+            && let (Ok(y), Ok(m), Ok(d)) = (y.parse(), m.parse(), d.parse())
             && let Some(date) = Self::new(y, m, d)
         {
             return Ok(date);
@@ -38,7 +38,11 @@ impl Date {
     }
 
     pub fn today() -> Self {
-        Self::from_unix(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).unwrap()
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is before Unix epoch")
+            .as_secs();
+        Self::from_unix(secs).expect("current Unix timestamp produces a valid ISO date")
     }
 }
 
@@ -75,12 +79,12 @@ fn endpoint(s: &str, end: bool) -> Option<(Date, bool)> {
     if let Ok(date) = Date::parse(s) {
         return Some((date, false));
     }
-    let p: Vec<&str> = s.split_whitespace().collect();
-    let (year, mon, day, yearless) = match p.as_slice() {
-        [m] => (2000, month(m)?, None, true),
-        [m, d] if month(m).is_some() => (2000, month(m)?, Some(d.parse().ok()?), true),
-        [y, m] if y.len() == 4 => (y.parse().ok()?, month(m)?, None, false),
-        [y, m, d] if y.len() == 4 => (y.parse().ok()?, month(m)?, Some(d.parse().ok()?), false),
+    let mut p = s.split_whitespace();
+    let (year, mon, day, yearless) = match (p.next(), p.next(), p.next(), p.next()) {
+        (Some(m), None, None, None) => (2000, month(m)?, None, true),
+        (Some(m), Some(d), None, None) if month(m).is_some() => (2000, month(m)?, Some(d.parse().ok()?), true),
+        (Some(y), Some(m), None, None) if y.len() == 4 => (y.parse().ok()?, month(m)?, None, false),
+        (Some(y), Some(m), Some(d), None) if y.len() == 4 => (y.parse().ok()?, month(m)?, Some(d.parse().ok()?), false),
         _ => return None,
     };
     Some((Date::new(year, mon, day.unwrap_or(if end { days(year, mon) } else { 1 }))?, yearless))

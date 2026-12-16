@@ -53,7 +53,7 @@ pub fn explain_route(g: &graph::Graph, m: &cost::Metric, r: &route::Route) -> Va
     p.beside_busy_factor = 1.0;
     p.vibrant_busy_factor = 1.0;
     let no_areas = cost::Metric::lazy(g, p);
-    // The same private streets open as the route's own view (#92).
+    // The same private streets open as the route's own view.
     let no_areas = match m.rider_view() {
         Some(view) => no_areas.with_rider_view(view.clone()),
         None => no_areas,
@@ -157,8 +157,8 @@ pub fn explain_sides(
     rows
 }
 
-/// The sights in the map's areas a line passes within SIGHT_REACH_M of
-/// (#128), each once: how many, and their detourScores summed.
+/// The sights in the graph's areas a line passes within SIGHT_REACH_M of,
+/// each once: how many, and their detourScores summed.
 pub fn sights_passed(g: &graph::Graph, coords: &[[f64; 2]]) -> Value {
     if g.sights.is_empty() || coords.len() < 2 {
         return json!({"count": 0, "score": 0.0});
@@ -192,10 +192,10 @@ pub fn sights_passed(g: &graph::Graph, coords: &[[f64; 2]]) -> Value {
     json!({"count": count, "score": (score * 10.0).round() / 10.0})
 }
 
-/// A route in the bench output shape. Alleycat
+/// A route in the bench output shape. Scofflaw
 /// uses the API shape so the bench measures its simplified liberty ranges.
 pub fn gh_shape(g: &graph::Graph, m: &cost::Metric, r: &route::Route, crossings: &sidewinder_core::crossings::Index) -> Value {
-    // Metres in public alleys, for preferAlleys (#31).
+    // Metres in public alleys, for preferAlleys.
     let alley: f64 = r.pieces.iter().filter(|p| g.way_of(p.de).has3(graph::W3_ALLEY)).map(|p| p.len).sum();
     let alley = (alley * 10.0).round() / 10.0;
     // Metres on rough surfaces (unpaved, gravel, cobbles: tags::is_rough).
@@ -204,7 +204,7 @@ pub fn gh_shape(g: &graph::Graph, m: &cost::Metric, r: &route::Route, crossings:
     // Metres on ways with no surface tag at all.
     let untagged: f64 = r.pieces.iter().filter(|p| g.name(g.way_of(p.de).surface).is_empty()).map(|p| p.len).sum();
     let untagged = (untagged * 10.0).round() / 10.0;
-    // Metres on signed bike routes and walking routes (profiles.md section 4's `routes`).
+    // Metres on signed bike routes and walking routes.
     let on = |f: &dyn Fn(&graph::WayInfo) -> bool| -> f64 {
         let m: f64 = r.pieces.iter().filter(|p| f(&g.way_of(p.de))).map(|p| p.len).sum();
         (m * 10.0).round() / 10.0
@@ -262,7 +262,7 @@ pub fn gh_shape(g: &graph::Graph, m: &cost::Metric, r: &route::Route, crossings:
         "areas": {
             "busy": area_m(graph::AREA_BUSY),
             "park": area_m(graph::AREA_PARK),
-            // Vibrant as the model counts it (Explore's own, #128).
+            // Vibrant as the model counts it (Explore's own).
             "vibrant": area_m(cost::vibrant_flag(g, &m.p)),
             "sight": area_m(graph::AREA_SIGHT),
         },

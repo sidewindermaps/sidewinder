@@ -8,7 +8,7 @@ What the Sidewinder engine reads and writes. Binary routing graphs (`.swmap`) an
 |---|---|---|
 | `*.osm.pbf` | `build`, `areas`, `fetch-dem`, `extract-places` | OpenStreetMap extract (city, state, country, or continent). [Geofabrik](https://download.geofabrik.de/) publishes daily extracts; `osmium extract` cuts custom regions |
 | Directory of `*.tif` | `build --dem` | Copernicus DEM elevation GeoTIFFs, one per 1° square: `Copernicus_DSM_COG_10_<N\|S><lat>_00_<E\|W><lon>_00_DEM.tif` (GLO-30) or `COG_30` (GLO-90), named by south-west corner. `sidewinder fetch-dem` downloads missing tiles automatically; `sidewinder elevation-cells` lists required squares. Squares without tiles read as flat |
-| GeoJSON polygons | `build --area`, `build --within` | Region ownership polygon (controls which map serves a trip when multiple regions overlap) and coverage clip polygons |
+| GeoJSON polygons | `build --area`, `build --within` | Region ownership polygon (controls which graph serves a trip when multiple regions overlap) and coverage clip polygons |
 | GTFS `.zip` archive or feed ledger JSON | `transit build` | Single local GTFS archive (`--gtfs feed.zip`) or multi-feed ledger (`--feeds feeds.json`, `<feed_dir>/<id>/gtfs.zip`; see [`tests/fixtures/transit/feeds.json`](../tests/fixtures/transit/feeds.json)) |
 | Areas places file (`SWPLAC04`) | `areas --places` | Optional binary file supplying curated sights and independent vibrant places for `Explore` (format below) |
 | GeoJSON places file | `serve --place-list` | Places used by `passPlaces`, corner `cues`, and `ref` stops ([API.md](API.md#a-places-file-serve---place-list)). Generated from OSM via `sidewinder extract-places` or authored by hand |
@@ -22,18 +22,20 @@ A built routing graph is `<name>.swmap`; every sidecar built for it sits alongsi
 
 | File | Written by | Description |
 |---|---|---|
-| `<graph>.swmap` | `build` | The routing graph: junctions, stretches, way attributes, Hilbert-ordered geometry, elevation, snapping index, crossings, turn restrictions, coverage grid, and JSON `meta` (`sidewinder info` inspects it) |
-| `<map>.swmap.areas` | `areas` | Walk and Explore map areas: busy corridors, parks, vibrant blocks, sights, and inferred names for unnamed paths/crosswalks |
-| `<map>.swmap.hier` | `hierarchy` | Profile-independent junction order (nested dissection) and contraction shortcuts shared by every mode and profile |
-| `<map>.swmap.hier.<16 hex>` | `hierarchy --customize` | One profile's customized `u16` potential weights on the hierarchy, named by canonical SHA-256 hash of its parameters |
-| `<map>.swmap.transit` | `transit build`, `transit link` | Linked public transit timetable (`transit link` re-links an existing timetable to a newer map build) |
+| `<graph>.swmap` | `build`, `upgrade` | The routing graph (`SWMAP004` default, or `SWMAP005` hot/cold layout via `build --format 5` / `sidewinder upgrade`): junctions, stretches, way attributes, Hilbert-ordered geometry, elevation, snapping index, crossings, turn restrictions, coverage grid, and JSON `meta` (`sidewinder info` inspects it) |
+| `<graph>.swmap.areas` | `areas` | Walk and Explore areas: busy corridors, parks, vibrant blocks, sights, and inferred names for unnamed paths/crosswalks |
+| `<graph>.swmap.hier` | `hierarchy` | Profile-independent junction order (nested dissection) and contraction shortcuts shared by every mode and profile (`--no-down` omits downward topology on serving graphs without on-demand customization or `.tt` sidecars) |
+| `<graph>.swmap.hier.<16 hex>` | `hierarchy --customize` | One profile's customized `u16` potential weights on the hierarchy, named by canonical SHA-256 hash of its parameters |
+| `<graph>.swmap.hier.<16 hex>.tt` | `hierarchy --turn-tables` | Direct node-level Turn-Table CCH sidecar (`SWTTCH01`), storing non-dominated port-to-port weights and compact lower-loop closures on the shared `.hier` topology |
+| `<graph>.swmap.hier.dist` | `hierarchy --distance` | Symmetric physical-distance CCH sidecar (`SWDIST01`), storing one `u16` downward-rounded length per arc on the shared `.hier` topology for network-distance lower bounds |
+| `<graph>.swmap.transit` | `transit build`, `transit link` | Linked public transit timetable (`transit link` re-links an existing timetable to a newer graph build) |
 | `<order>.order` | `hierarchy --order-file` | Optional saved junction order reused across daily OSM updates when topology drift stays within tolerance |
 
 ## Binary Sections Container
 
-The map and all its sidecars share one container layout (`crates/core/src/sections.rs`):
+The graph and all its sidecars share one container layout (`crates/core/src/sections.rs`):
 
-- An 8-byte format magic (`SWMAP004`, `SWAREA04`, `SWHIER04`, `SWWGHT04`, `SWORD004`, `SWTRNS04`, `SWPLAC04`)
+- An 8-byte format magic (`SWMAP004`, `SWMAP005`, `SWAREA04`, `SWHIER04`, `SWWGHT04`, `SWTTCH01`, `SWDIST01`, `SWORD004`, `SWTRNS04`, `SWPLAC04`)
 - A section count (`u64`, little-endian)
 - A table of 32-byte section entries: 16-byte NUL-padded ASCII name, `u64` byte offset, `u64` byte length
 - Section payloads aligned to 64-byte cache-line boundaries; `.swmap` and its sidecars store the 16-byte SHA-256 `graph_id` digest in a dedicated `graph_id` section (checked on load against the `.swmap`)
@@ -42,12 +44,15 @@ The server memory-maps each file read-only and casts sections in place via `byte
 
 | Magic | File |
 |---|---|
-| `SWMAP004` | `<map>.swmap` (map format v4) |
-| `SWAREA04` | `<map>.swmap.areas` |
-| `SWHIER04` | `<map>.swmap.hier` |
-| `SWWGHT04` | `<map>.swmap.hier.<hash>` |
+| `SWMAP004` | `<graph>.swmap` (graph format v4, default) |
+| `SWMAP005` | `<graph>.swmap` (graph format v5, hot/cold memory-mapped layout via `build --format 5` or `upgrade`) |
+| `SWAREA04` | `<graph>.swmap.areas` |
+| `SWHIER04` | `<graph>.swmap.hier` |
+| `SWWGHT04` | `<graph>.swmap.hier.<hash>` |
+| `SWTTCH01` | `<graph>.swmap.hier.<hash>.tt` |
+| `SWDIST01` | `<graph>.swmap.hier.dist` |
 | `SWORD004` | Saved junction order (`hierarchy --order-file`) |
-| `SWTRNS04` | `<map>.swmap.transit` |
+| `SWTRNS04` | `<graph>.swmap.transit` |
 | `SWPLAC04` | Optional areas places input (`areas --places`) |
 
 ## Areas Places File (`SWPLAC04`)

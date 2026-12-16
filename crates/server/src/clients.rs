@@ -385,6 +385,7 @@ fn atomic_write_options(path: &Path, bytes: &[u8], mode: u32, preserve: bool, ad
             // EPERM when non-root while still failing for real errors or root.
             if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
                 let err = std::io::Error::last_os_error();
+                // SAFETY: `geteuid` takes no pointers and always succeeds with the caller's effective UID.
                 let is_root = unsafe { libc::geteuid() } == 0;
                 if is_root || err.raw_os_error() != Some(libc::EPERM) {
                     return Err(err.into());

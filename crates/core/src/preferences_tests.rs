@@ -80,7 +80,7 @@ fn builtins_are_v1s_models() {
         let r = resolve("bike", Some("safer"), Some(&json!({"hills": d})), Modifiers::default()).unwrap();
         let old = Params::for_request("bike", "calm", false, false, v1, false, false).unwrap();
         assert_eq!(serde_json::to_value(&r.params).unwrap(), serde_json::to_value(&old).unwrap(), "{v1}");
-        assert!(!r.params.custom, "a built-in with a hill setting, as v1's (one-api.md 2.4)");
+        assert!(!r.params.custom, "a built-in with a hill setting, as v1's");
     }
     let walk = resolve("walk", Some("chill"), Some(&json!({"hills": 0.45})), Modifiers::default()).unwrap();
     let old = Params::for_request("foot", "calm", false, false, "avoid", false, false).unwrap();
@@ -144,7 +144,7 @@ fn preferences_are_checked_in_a_riders_words() {
 }
 
 /// `lively`, vibrant's name before 1.2.0, still sets it; both sent must
-/// agree; and a profile keeps the id it had under the old name (#150).
+/// agree; and a profile keeps the id it had under the old name.
 #[test]
 fn vibrant_by_its_old_name() {
     let by = |mode: Mode, v: Value| Preferences::from_value(mode, &v);
@@ -207,7 +207,7 @@ fn starts_and_refusals() {
         err("bike", "direct", json!({"crossings": 2})),
         "Direct doesn't price crossings, so there's nothing to turn up or down. Start from blank to set crossings."
     );
-    // Explore has priced turns since 1.5.0 (#217), so it takes them: half as
+    // Explore has priced turns since 1.5.0, so it takes them: half as
     // many turns is its 6 s doubled.
     let explore = resolve("bike", Some("explore"), Some(&json!({"turns": 0.5})), Modifiers::default()).unwrap();
     assert!((explore.params.right - 12.0).abs() < 0.2 && explore.params.right == explore.params.left);
@@ -217,8 +217,8 @@ fn starts_and_refusals() {
     assert!(resolve("bike", Some("scofflaw"), Some(&json!({})), Modifiers::default()).is_ok());
 }
 
-/// profiles.md section 4: each built-in as dials on blank gets the prices
-/// it was read from (with every preference "up is more of it").
+/// Each built-in as dials on blank gets the prices it was read from
+/// (with every preference "up is more of it").
 #[test]
 fn blank_reaches_the_builtins_prices() {
     let safer = builtin("safer");
@@ -548,7 +548,7 @@ fn lambda_bounds_every_weight_at_the_dial_ends() {
             }
             assert!(usable > g.n_edges(), "{start}: the fixture must be mostly usable");
             // Not vacuous: one preference that lowers a cost comes near λ.
-            // (Hills, sights and the places' vibrant count need a map's slopes and places.)
+            // (Hills, sights and the places' vibrant count need a graph's slopes and places.)
             let plain = [
                 "motorways",
                 "trunks",
@@ -616,8 +616,7 @@ fn raising_preferences_keep_the_starts_bound() {
     }
 }
 
-/// The reviewer's cross-pair check (#84 review), seeded: every built-in
-/// model against a few thousand random
+/// Cross-pair check, seeded: every built-in model against a few thousand random
 /// custom profiles with preferences at the dial ends, on every stretch and
 /// turn of the fixture: where `cost::lowering` gives a λ, no estimate made
 /// from the built-in's costs (divided by λ, or in `cost::bound`'s form)
@@ -709,9 +708,9 @@ fn every_builtin_bounds_random_custom_profiles_where_it_says_so() {
     assert!(pairs > 8000 && bounded > 2000, "{pairs} pairs, {bounded} bounded");
 }
 
-/// The one API (#138, one-api.md 2.3): every request v1 could make, said in
-/// the new names, resolves to v1's model exactly: every field, and still a
-/// built-in. `preferAlleys` is the one exception (2.4) and isn't here.
+/// Every request v1 could make, said in the new names, resolves to v1's model
+/// exactly: every field, and still a built-in. `preferAlleys` is the one
+/// exception and isn't here.
 #[test]
 fn the_new_names_resolve_to_v1s_models() {
     let mut checked = 0;

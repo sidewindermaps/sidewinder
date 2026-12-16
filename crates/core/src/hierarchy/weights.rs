@@ -1,7 +1,6 @@
-//! A profile's weights on the junction hierarchy as stored (#87, milestone
-//! 2; long-trips.md 2.3): every arc's two weights as u16, rounded down, in
-//! a file of their own beside the map, stamped with the map, the hierarchy
-//! and the profile.
+//! A profile's weights on the junction hierarchy as stored: every arc's
+//! two weights as u16, rounded down, in a file of their own beside the
+//! map, stamped with the map, the hierarchy and the profile.
 //!
 //! The hierarchy knows no prices: a weights file is any cost function's,
 //! keyed by the hash of what it was customized for (`Profile::key`), so a
@@ -179,7 +178,7 @@ pub struct Profile {
     /// Each direction carries the least turn out of its far end (by bike,
     /// with no turn priced below nothing).
     pub least_turn: bool,
-    /// Private streets and gates open everywhere (#92): a request that
+    /// Private streets and gates open everywhere: a request that
     /// opens its own ends can't find a way the estimate calls dearer.
     pub opened: bool,
 }
@@ -269,14 +268,14 @@ pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile) -> Cu
 }
 
 /// `customize`, asking `stop` before each level of the triangles: None once
-/// it says stop (the server's customizer, #87 milestone 6).
+/// it says stop (the server's customizer).
 pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
     customize_with(g, h, down, profile, false, stop)
 }
 
 /// `customize_until`; with `prune`, every direction a cheaper way through
-/// higher junctions beats is stored as no way (`customize::pruned_until`,
-/// #269), `stop` asked before each level back down too.
+/// higher junctions beats is stored as no way (`customize::pruned_until`),
+/// `stop` asked before each level back down too.
 ///
 /// Off by default: on Missouri it drops 20-30% of the finite directions
 /// for about 1.85 times the triangles' time, but the potentials and routes
@@ -355,7 +354,7 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
     meta["key"] = profile.key();
     meta["key_hash"] = profile.key_hash().into();
     meta["stamp"] = stamp_of(g, hierarchy_id);
-    // The private-street rule customized under (#92), for `rider_ends::rule`.
+    // The private-street rule customized under, for `rider_ends::rule`.
     meta["rider_ends"] = if profile.opened {
         json!({"rules": crate::rider_ends::RULES})
     } else {

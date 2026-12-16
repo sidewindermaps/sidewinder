@@ -30,10 +30,6 @@ crate::street_request! { SnapBody => Snap }
 impl App {
     /// POST /v1/snap: resolve a map tap before a client commits its waypoint.
     pub fn snap(&self, body: &SnapBody) -> Result<Value, Problem> {
-        self.snap_for_client(body)
-    }
-
-    pub(crate) fn snap_for_client(&self, body: &SnapBody) -> Result<Value, Problem> {
         let started = Instant::now();
         if body.point.len() != 2 {
             return Err(Problem::bad(NOT_A_POINT));

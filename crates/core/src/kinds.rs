@@ -191,7 +191,7 @@ pub const INFRA_NAMES: [&str; 5] = ["", "sharrow", "paint", "protected", "path"]
 pub const INFRA_BY_DIRECTION: u8 = 0x80;
 /// In `WayInfo::infra`: the way's base bike priority leaves out a track
 /// that serves only one direction of travel, and the direction it protects
-/// gets the track's priority back as it's searched (#45). Older graphs don't set it.
+/// gets the track's priority back as it's searched. Older graphs don't set it.
 pub const INFRA_TRACK_HELD: u8 = 0x40;
 /// Base bike priority for a way with a cycle track.
 pub const TRACK_PRIORITY: f32 = 1.3;
@@ -216,7 +216,7 @@ pub const N_GIVE_WAY: u16 = 128;
 pub const N_BARRIER: u16 = 256;
 pub const N_TURN_BAN: u16 = 512;
 pub const N_VIA_BAN: u16 = 1024;
-/// An all-way stop (`stop=all` beside `highway=stop`), set at build (#37):
+/// An all-way stop (`stop=all` beside `highway=stop`), set at build:
 /// everyone stops, the busy street's traffic too. Graphs built before
 /// 2026-10-15 don't have it.
 pub const N_STOP_ALL: u16 = 2048;
@@ -333,7 +333,7 @@ impl Climb8 {
 pub const N_BLOCKS_CAR: u16 = 4096;
 pub const N_CAR_BAN: u16 = 8192;
 /// A barrier that blocks bikes (`N_BLOCKS_BIKE`), or walkers
-/// (`N_BLOCKS_FOOT`), only because its access is `private` (#92): on a map
+/// (`N_BLOCKS_FOOT`), only because its access is `private`: on a graph
 /// marked `rider_ends` it passes into the ends-only area it leads to, for a
 /// trip that starts or ends there. Older binaries ignore both bits.
 pub const N_PRIVATE_BIKE: u16 = 16384;

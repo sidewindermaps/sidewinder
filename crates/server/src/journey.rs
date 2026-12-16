@@ -22,7 +22,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use ways::{LEG_WORK, StreetPreferences, Way};
+use ways::{LEG_WORK, StreetPreferences, TransitWayAsk, Way};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -404,7 +404,15 @@ impl App {
         };
         let bike_prefs = StreetPreferences { sides: None, ..prefs };
         let (walk_street, bike_street) = (body.walk(), body.bike());
-        let walk = self.transit_way(&prefs, walk_street, a, b, ("", ""), "walk", walk_pace, 5.0 / 3.6, control);
+        let walk_ask = TransitWayAsk {
+            prefs: &prefs,
+            street: walk_street,
+            kind: "walk",
+            pace: walk_pace,
+            nominal: 5.0 / 3.6,
+            control,
+        };
+        let walk = self.transit_way(&walk_ask, a, b, ("", ""));
         candidates.sort_by(|a, b| a.cost.total_cmp(&b.cost));
         let mut routed = Vec::new();
         // Bound geometry work as well as trees. Spare candidates supply backups
@@ -412,14 +420,22 @@ impl App {
         for candidate in candidates.into_iter().take(count + 4) {
             let s = systems[candidate.system];
             let bike_pace = s.bike_pace(planned, body.bike_speed);
+            let bike_ask = TransitWayAsk {
+                prefs: &bike_prefs,
+                street: bike_street,
+                kind: "bike",
+                pace: bike_pace,
+                nominal: 5.0,
+                control,
+            };
             let (f, t) = (&s.docks[candidate.from], &s.docks[candidate.to]);
-            let Some(first) = self.transit_way(&prefs, walk_street, a, f.at, ("", &f.name), "walk", walk_pace, 5.0 / 3.6, control) else {
+            let Some(first) = self.transit_way(&walk_ask, a, f.at, ("", &f.name)) else {
                 continue;
             };
-            let Some(mut ride) = self.transit_way(&bike_prefs, bike_street, f.at, t.at, (&f.name, &t.name), "bike", bike_pace, 5.0, control) else {
+            let Some(mut ride) = self.transit_way(&bike_ask, f.at, t.at, (&f.name, &t.name)) else {
                 continue;
             };
-            let Some(last) = self.transit_way(&prefs, walk_street, t.at, b, (&t.name, ""), "walk", walk_pace, 5.0 / 3.6, control) else {
+            let Some(last) = self.transit_way(&walk_ask, t.at, b, (&t.name, "")) else {
                 continue;
             };
             if first.seconds > 600.0 || last.seconds > 600.0 || ride.seconds > SHARE_RIDE_S {
@@ -451,25 +467,23 @@ impl App {
         for r in &routed {
             let s = systems[r.candidate.system];
             let bike_pace = s.bike_pace(planned, body.bike_speed);
+            let bike_ask = TransitWayAsk {
+                prefs: &bike_prefs,
+                street: bike_street,
+                kind: "bike",
+                pace: bike_pace,
+                nominal: 5.0,
+                control,
+            };
             let (_, pickups, _) = ends.iter().find(|e| e.0 == r.candidate.system).unwrap();
             let chosen_to = &s.docks[r.candidate.to];
             let mut choices = Vec::new();
             for &(di, _) in pickups.iter().filter(|(di, _)| *di != r.candidate.from && *di != r.candidate.to).take(2) {
                 let d = &s.docks[di];
-                let Some(first) = self.transit_way(&prefs, walk_street, a, d.at, ("", &d.name), "walk", walk_pace, 5.0 / 3.6, control) else {
+                let Some(first) = self.transit_way(&walk_ask, a, d.at, ("", &d.name)) else {
                     continue;
                 };
-                let Some(mut ride) = self.transit_way(
-                    &bike_prefs,
-                    bike_street,
-                    d.at,
-                    chosen_to.at,
-                    (&d.name, &chosen_to.name),
-                    "bike",
-                    bike_pace,
-                    5.0,
-                    control,
-                ) else {
+                let Some(mut ride) = self.transit_way(&bike_ask, d.at, chosen_to.at, (&d.name, &chosen_to.name)) else {
                     continue;
                 };
                 if first.seconds > 600.0 || ride.seconds > SHARE_RIDE_S {

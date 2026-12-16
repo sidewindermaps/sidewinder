@@ -1,5 +1,5 @@
-//! A profile's weights on the junction hierarchy (#87, milestones 1b and
-//! 2): the node-based CCH-potentials' half that is per profile.
+//! A profile's weights on the junction hierarchy: the node-based
+//! CCH-potentials' half that is per profile.
 //!
 //! The junction hierarchy (`junction_hierarchy`) has no turns: its arcs join
 //! junctions, and a stretch is an arc either way. Customizing it with a
@@ -10,7 +10,7 @@
 //! never more than the real cost, since turn and crossing prices are never
 //! negative, and exact but for them.
 //!
-//! A second pass back down the tree (`pruned_until`, #269) can then drop
+//! A second pass back down the tree (`pruned_until`) can then drop
 //! every arc's direction that a cheaper way through higher junctions
 //! beats (a fifth to a third of them on Missouri): a query finds the same
 //! least without them. Optional (`weights::customize_with`).
@@ -200,6 +200,111 @@ type Shared = Vec<[AtomicU64; 2]>;
 
 /// Basic customization into `Shared`, using precomputed topology data.
 fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, prep: &TopologyPrep, stop: &(dyn Fn() -> bool + Sync)) -> Option<Shared> {
+    assert_eq!(weights.len(), j.n_stretches() * 2);
+    basic_level_parallel(h, down, j, heavy, prep, stop, |de| {
+        Some([f64::from(weights[de as usize]), f64::from(weights[(de ^ 1) as usize])])
+    })
+}
+
+/// Cell storage abstraction for [`basic_level_parallel`], instantiated for
+/// directed `[f64; 2]` weights and symmetric `f64` distances.
+pub(crate) trait BasicCell: Copy + Send + Sync {
+    type Atomic: Send + Sync;
+    const INF: Self;
+    fn new_atomic() -> Self::Atomic;
+    fn load(a: &Self::Atomic) -> Self;
+    fn store(a: &Self::Atomic, v: Self);
+    fn min_assign(dst: &mut Self, rhs: Self);
+    fn relax_triangle(dst: &mut Self, zx: Self, zy: Self);
+    fn is_inf(self) -> bool;
+}
+
+impl BasicCell for [f64; 2] {
+    type Atomic = [AtomicU64; 2];
+    const INF: Self = [f64::INFINITY; 2];
+
+    #[inline(always)]
+    fn new_atomic() -> Self::Atomic {
+        let inf = f64::INFINITY.to_bits();
+        [AtomicU64::new(inf), AtomicU64::new(inf)]
+    }
+
+    #[inline(always)]
+    fn load(a: &Self::Atomic) -> Self {
+        [f64::from_bits(a[0].load(Ordering::Relaxed)), f64::from_bits(a[1].load(Ordering::Relaxed))]
+    }
+
+    #[inline(always)]
+    fn store(a: &Self::Atomic, v: Self) {
+        a[0].store(v[0].to_bits(), Ordering::Relaxed);
+        a[1].store(v[1].to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn min_assign(dst: &mut Self, rhs: Self) {
+        dst[0] = dst[0].min(rhs[0]);
+        dst[1] = dst[1].min(rhs[1]);
+    }
+
+    #[inline(always)]
+    fn relax_triangle(dst: &mut Self, zx: Self, zy: Self) {
+        dst[0] = dst[0].min(zx[1] + zy[0]);
+        dst[1] = dst[1].min(zy[1] + zx[0]);
+    }
+
+    #[inline(always)]
+    fn is_inf(self) -> bool {
+        self[0] == f64::INFINITY && self[1] == f64::INFINITY
+    }
+}
+
+impl BasicCell for f64 {
+    type Atomic = AtomicU64;
+    const INF: Self = f64::INFINITY;
+
+    #[inline(always)]
+    fn new_atomic() -> Self::Atomic {
+        AtomicU64::new(f64::INFINITY.to_bits())
+    }
+
+    #[inline(always)]
+    fn load(a: &Self::Atomic) -> Self {
+        f64::from_bits(a.load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn store(a: &Self::Atomic, v: Self) {
+        a.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn min_assign(dst: &mut Self, rhs: Self) {
+        *dst = dst.min(rhs);
+    }
+
+    #[inline(always)]
+    fn relax_triangle(dst: &mut Self, zx: Self, zy: Self) {
+        *dst = dst.min(zx + zy);
+    }
+
+    #[inline(always)]
+    fn is_inf(self) -> bool {
+        self == f64::INFINITY
+    }
+}
+
+/// Level-parallel bottom-up basic CCH triangle-pulling driver shared across
+/// directed weight customization (`[f64; 2]`) and symmetric distance
+/// customization (`f64`).
+pub(crate) fn basic_level_parallel<W: BasicCell>(
+    h: &Hierarchy,
+    down: &Down,
+    j: &Junctions,
+    heavy: usize,
+    prep: &TopologyPrep,
+    stop: &(dyn Fn() -> bool + Sync),
+    seed_arc: impl Fn(u32) -> Option<W> + Sync,
+) -> Option<Vec<W::Atomic>> {
     let n = h.n_states();
     assert_eq!(n, j.n_junctions(), "a hierarchy of {n} for {} junctions", j.n_junctions());
     assert_eq!(prep.junction.len(), n, "topology prep size mismatch");
@@ -208,22 +313,17 @@ fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usiz
         !prep.level_first.is_empty() && prep.level_first[0] == 0 && *prep.level_first.last().unwrap() as usize == n,
         "topology prep level bounds mismatch"
     );
-    assert_eq!(weights.len(), j.n_stretches() * 2);
     let junction = &prep.junction;
     let first = &prep.level_first;
     let items = &prep.level_items;
-    let inf_bits = f64::INFINITY.to_bits();
-    let w: Vec<[AtomicU64; 2]> = (0..h.n_arcs()).map(|_| [AtomicU64::new(inf_bits), AtomicU64::new(inf_bits)]).collect();
-    let load = |idx: usize| -> [f64; 2] {
-        let pair = &w[idx];
-        [f64::from_bits(pair[0].load(Ordering::Relaxed)), f64::from_bits(pair[1].load(Ordering::Relaxed))]
-    };
+    let w: Vec<W::Atomic> = (0..h.n_arcs()).map(|_| W::new_atomic()).collect();
+
     // The triangles through each arc z-x into `into`, `x`'s arcs by `up`.
     // Every `z` is in `x`'s subtree on a lower level whose Rayon barrier has
     // already published its relaxed stores.
-    let pull = |up: &[u32], z: u32, zx: u32, into: &mut [[f64; 2]]| {
-        let [z_to_x, x_to_z] = load(zx as usize);
-        if z_to_x == f64::INFINITY && x_to_z == f64::INFINITY {
+    let pull = |up: &[u32], z: u32, zx: u32, into: &mut [W]| {
+        let w_zx = W::load(&w[zx as usize]);
+        if w_zx.is_inf() {
             return;
         }
         let end = h.up_first[z as usize + 1] as usize;
@@ -235,12 +335,11 @@ fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usiz
             if k >= up.len() || up[k] != y {
                 continue;
             }
-            let [z_to_y, y_to_z] = load(zy);
-            let a = &mut into[k];
-            a[0] = a[0].min(x_to_z + z_to_y);
-            a[1] = a[1].min(y_to_z + z_to_x);
+            let w_zy = W::load(&w[zy]);
+            W::relax_triangle(&mut into[k], w_zx, w_zy);
         }
     };
+
     for l in 0..first.len() - 1 {
         if stop() {
             return None;
@@ -249,17 +348,17 @@ fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usiz
         level.par_iter().for_each_init(Vec::new, |own, &x| {
             let (lo, hi) = (h.up_first[x as usize] as usize, h.up_first[x as usize + 1] as usize);
             own.clear();
-            own.resize(hi - lo, [f64::INFINITY; 2]);
+            own.resize(hi - lo, W::INF);
             let up = h.up(x);
             // Its stretches to higher junctions: up is from `x`.
             let v = junction[x as usize];
             for &de in j.out_arcs(v) {
                 let r = h.rank[j.head(de) as usize];
-                if r > x {
+                if r > x
+                    && let Some(val) = seed_arc(de)
+                {
                     let i = up.binary_search(&r).expect("a stretch missing from the hierarchy");
-                    let back = de ^ 1;
-                    own[i][0] = own[i][0].min(f64::from(weights[de as usize]));
-                    own[i][1] = own[i][1].min(f64::from(weights[back as usize]));
+                    W::min_assign(&mut own[i], val);
                 }
             }
             // Lower triangles: x -> z -> y and back, for every arc z-x.
@@ -280,30 +379,27 @@ fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usiz
                     .into_par_iter()
                     .with_min_len(16)
                     .fold(
-                        || vec![[f64::INFINITY; 2]; up.len()],
+                        || vec![W::INF; up.len()],
                         |mut acc, i| {
                             pull(up, down.head[i], down.arc[i], &mut acc);
                             acc
                         },
                     )
                     .reduce(
-                        || vec![[f64::INFINITY; 2]; up.len()],
+                        || vec![W::INF; up.len()],
                         |mut a, b| {
                             for (a, b) in a.iter_mut().zip(&b) {
-                                a[0] = a[0].min(b[0]);
-                                a[1] = a[1].min(b[1]);
+                                W::min_assign(a, *b);
                             }
                             a
                         },
                     );
                 for (a, b) in own.iter_mut().zip(&least) {
-                    a[0] = a[0].min(b[0]);
-                    a[1] = a[1].min(b[1]);
+                    W::min_assign(a, *b);
                 }
             }
-            for (dst, &[a, b]) in w[lo..hi].iter().zip(own.iter()) {
-                dst[0].store(a.to_bits(), Ordering::Relaxed);
-                dst[1].store(b.to_bits(), Ordering::Relaxed);
+            for (dst, &val) in w[lo..hi].iter().zip(own.iter()) {
+                W::store(dst, val);
             }
         });
     }
@@ -312,10 +408,10 @@ fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usiz
 
 /// A junction with this many arcs below it or more is weighed for pulling
 /// in parallel; with this many lower triangles or more, it is.
-const HEAVY_ARCS: usize = 32;
+pub(crate) const HEAVY_ARCS: usize = 32;
 pub const HEAVY_TRIANGLES: usize = 1 << 12;
 
-/// Perfect customization (#269; Dibbelt, Strasser and Wagner's section
+/// Perfect customization (Dibbelt, Strasser and Wagner's section
 /// 3.3): every arc's weight each way is the cheapest way between its ends
 /// through any junctions at all (`[up, down]`, INF where there is none).
 /// `exact`, then a pass down the elimination tree's levels, root first.
@@ -514,7 +610,7 @@ pub struct Potentials {
     pub down: ArcWeights,
 }
 
-/// A model's estimate from a profile's potentials (#87): the potential
+/// A model's estimate from a profile's potentials: the potential
 /// divided by `divide`, plus `per_m` for every metre a way on must still
 /// go (`cost::bound`). The profile's own: divided by 1, nothing added.
 #[derive(Clone)]
@@ -522,8 +618,8 @@ pub struct Estimate {
     pub potentials: Arc<Potentials>,
     pub divide: f32,
     pub per_m: f32,
-    /// A second profile's potentials and what they're multiplied by, added
-    /// (#17): for a model between two profiles that differ from it only in
+    /// A second profile's potentials and what they're multiplied by, added:
+    /// for a model between two profiles that differ from it only in
     /// their distance influence, whose weights are a blend of theirs
     /// (`hierarchy::Pool::potential_among`). `potentials` divided by
     /// `divide` is then the other part of the blend.
@@ -543,7 +639,7 @@ impl Estimate {
 
     /// How much looser than the model's own weights: 1 for its own or a
     /// blend (whose parts add up to the model's weights), else the
-    /// divisor. What the landmarks' threshold and the work limit read.
+    /// divisor. What search work limits and detour thresholds read.
     pub fn looseness(&self) -> f32 {
         if self.blend.is_some() { 1.0 } else { self.divide }
     }

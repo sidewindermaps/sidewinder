@@ -2,7 +2,6 @@
 //! signals, and its hierarchy and weights written as a pool. Shared by the
 //! server's tests and the crates built on it, with `#[path]`; the including
 //! crate has core's test support at `crate::support`.
-#![allow(dead_code)]
 
 use crate::support::Network;
 use serde_json::json;

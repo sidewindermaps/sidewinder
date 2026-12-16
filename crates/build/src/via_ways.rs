@@ -60,13 +60,7 @@ impl Pending {
                 stats.conditional += 1;
                 continue;
             }
-            if r.except.split(';').any(|s| {
-                if car {
-                    matches!(s.trim(), "motorcar" | "motor_vehicle" | "vehicle")
-                } else {
-                    s.trim() == "bicycle"
-                }
-            }) {
+            if crate::restrictions::is_exempt(&r.except, car) {
                 stats.except_bicycle += 1;
             } else if r.conditional || !supported(&r.kind) {
                 stats.unknown_kind += 1;
@@ -99,12 +93,14 @@ impl Pending {
         })?;
         let mut paths = Vec::new();
         for (only, ids) in kept {
-            if ids.iter().any(|id| members[id].is_none()) {
+            let Some(resolved) = ids.iter().map(|id| members[id]).collect::<Option<Vec<_>>>() else {
                 stats.missing_way += 1;
-            } else if ids.iter().any(|id| !members[id].unwrap().1) {
+                continue;
+            };
+            if resolved.iter().any(|&(_, open)| !open) {
                 stats.not_bike += 1;
             } else {
-                paths.push((only, ids.iter().map(|id| members[id].unwrap().0).collect()));
+                paths.push((only, resolved.into_iter().map(|(ix, _)| ix).collect()));
             }
         }
         Ok(Self { paths, stats })
@@ -149,8 +145,8 @@ impl Pending {
         for (only, ways) in &self.paths {
             let result = sequence(ways, &members, &head);
             match result {
-                Err(false) => self.stats.disconnected += 1,
-                Err(true) => self.stats.ambiguous += 1,
+                Err(SequenceError::Disconnected) => self.stats.disconnected += 1,
+                Err(SequenceError::Ambiguous) => self.stats.ambiguous += 1,
                 Ok(path) if path.iter().any(|&de| !usable(de)) => self.stats.disconnected += 1,
                 Ok(path) => {
                     self.stats.used += 1;
@@ -172,43 +168,47 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SequenceError {
+    Disconnected,
+    Ambiguous,
+}
+
 /// A unique joining node between each pair, one arrival/departure on the
 /// from/to ways, and one simple path through each via way. Never guess a side.
-fn sequence(ways: &[u32], members: &BTreeMap<u32, Vec<u32>>, head: &impl Fn(u32) -> u32) -> Result<Vec<u32>, bool> {
+fn sequence(ways: &[u32], members: &BTreeMap<u32, Vec<u32>>, head: &impl Fn(u32) -> u32) -> Result<Vec<u32>, SequenceError> {
     let mut joins = Vec::new();
     for pair in ways.windows(2) {
         let a: BTreeSet<_> = members[&pair[0]].iter().map(|&de| head(de)).collect();
         let b: BTreeSet<_> = members[&pair[1]].iter().map(|&de| head(de)).collect();
         let common: Vec<_> = a.intersection(&b).copied().collect();
         if common.is_empty() {
-            return Err(false);
+            return Err(SequenceError::Disconnected);
         }
         if common.len() != 1 {
-            return Err(true);
+            return Err(SequenceError::Ambiguous);
         }
         joins.push(common[0]);
     }
+    let last_way = ways.last().ok_or(SequenceError::Ambiguous)?;
+    let last_join = *joins.last().ok_or(SequenceError::Ambiguous)?;
     let arrival: Vec<_> = members[&ways[0]].iter().copied().filter(|&de| head(de) == joins[0]).collect();
-    let departure: Vec<_> = members[ways.last().unwrap()]
-        .iter()
-        .copied()
-        .filter(|&de| head(de ^ 1) == *joins.last().unwrap())
-        .collect();
+    let departure: Vec<_> = members[last_way].iter().copied().filter(|&de| head(de ^ 1) == last_join).collect();
     if arrival.len() != 1 || departure.len() != 1 {
-        return Err(true);
+        return Err(SequenceError::Ambiguous);
     }
     let mut path = vec![arrival[0]];
     for (i, &way) in ways[1..ways.len() - 1].iter().enumerate() {
         let mut node = joins[i];
         let end = joins[i + 1];
         if node == end {
-            return Err(true);
+            return Err(SequenceError::Ambiguous);
         }
         let mut previous = None;
         let mut seen = BTreeSet::new();
         while node != end {
             if !seen.insert(node) {
-                return Err(true);
+                return Err(SequenceError::Ambiguous);
             }
             let next: Vec<_> = members[&way]
                 .iter()
@@ -216,10 +216,10 @@ fn sequence(ways: &[u32], members: &BTreeMap<u32, Vec<u32>>, head: &impl Fn(u32)
                 .filter(|&de| head(de ^ 1) == node && Some(de ^ 1) != previous)
                 .collect();
             if next.is_empty() {
-                return Err(false);
+                return Err(SequenceError::Disconnected);
             }
             if next.len() != 1 {
-                return Err(true);
+                return Err(SequenceError::Ambiguous);
             }
             let de = next[0];
             path.push(de);
@@ -242,5 +242,9 @@ mod tests {
         let members = BTreeMap::from([(10, vec![0, 1]), (20, vec![2, 3, 4, 5]), (30, vec![6, 7])]);
         assert_eq!(sequence(&[10, 20, 30], &members, &head).unwrap(), [0, 2, 4, 6]);
         assert_eq!(sequence(&[30, 20, 10], &members, &head).unwrap(), [7, 5, 3, 1]);
+        let disconnected = BTreeMap::from([(10, vec![0, 1]), (20, vec![4, 5]), (30, vec![6, 7])]);
+        assert_eq!(sequence(&[10, 20, 30], &disconnected, &head), Err(SequenceError::Disconnected));
+        let ambiguous = BTreeMap::from([(10, vec![0, 1, 2, 3]), (20, vec![2, 3, 4, 5]), (30, vec![6, 7])]);
+        assert_eq!(sequence(&[10, 20, 30], &ambiguous, &head), Err(SequenceError::Ambiguous));
     }
 }

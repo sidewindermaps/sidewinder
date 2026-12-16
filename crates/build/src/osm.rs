@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// highway=* values retained for riders or as car-only junction arms.
-/// Traveller and car access decide which of these ways stay in the map.
+/// Traveller and car access decide which of these ways stay in the graph.
 pub const ROUTABLE: &[&str] = &[
     "motorway",
     "motorway_link",
@@ -378,9 +378,9 @@ impl Relations {
             let mut kind = "";
             let mut route = "";
             let mut network = "";
-            let mut restriction = String::new();
-            let (mut car_kind, mut car_rank, mut car_conditional) = (String::new(), 0, false);
-            let mut except = String::new();
+            let mut restriction = "";
+            let (mut car_kind, mut car_rank, mut car_conditional) = ("", 0, false);
+            let mut except = "";
             let mut conditional = false;
             for t in block.tags(r.tags) {
                 let (k, v) = t.with_context(|| format!("relation {}", r.id))?;
@@ -392,7 +392,7 @@ impl Relations {
                     _ => 0,
                 };
                 if rank > car_rank {
-                    car_kind = v.to_string();
+                    car_kind = v;
                     car_rank = rank;
                 }
                 car_conditional |= matches!(
@@ -406,8 +406,8 @@ impl Relations {
                     "type" => kind = v,
                     "route" => route = v,
                     "network" => network = v,
-                    "restriction" | "restriction:bicycle" if restriction.is_empty() || k == "restriction:bicycle" => restriction = v.to_string(),
-                    "except" => except = v.to_string(),
+                    "restriction" | "restriction:bicycle" if restriction.is_empty() || k == "restriction:bicycle" => restriction = v,
+                    "except" => except = v,
                     "restriction:conditional" | "restriction:bicycle:conditional" => conditional = true,
                     _ => {}
                 }
@@ -445,16 +445,16 @@ impl Relations {
                 if !via_ways.is_empty() || ((!restriction.is_empty() || !car_kind.is_empty() || car_conditional) && from != 0 && via != 0 && to != 0) {
                     ambiguous_members |= from == 0 || to == 0 || (via != 0 && !via_ways.is_empty());
                     self.restrictions.push(Restriction {
-                        kind: restriction,
+                        kind: restriction.to_string(),
                         car_conditional: car_conditional && car_kind.is_empty(),
-                        car_kind,
+                        car_kind: car_kind.to_string(),
                         from,
                         via,
                         via_ways,
                         ambiguous_members,
                         conditional,
                         to,
-                        except,
+                        except: except.to_string(),
                     });
                 }
             }
@@ -507,7 +507,7 @@ impl Interner {
             return 0;
         }
         let shard = (BuildHasherDefault::<DefaultHasher>::default().hash_one(s) % SHARDS as u64) as usize;
-        let mut m = self.shards[shard].lock().unwrap();
+        let mut m = self.shards[shard].lock().expect("string interner shard mutex poisoned");
         let local = match m.get(s) {
             Some(&l) => l,
             None => {
@@ -524,7 +524,7 @@ impl Interner {
             .shards
             .into_iter()
             .map(|m| {
-                let m = m.into_inner().unwrap();
+                let m = m.into_inner().expect("string interner shard mutex poisoned");
                 let mut v = vec![Box::<str>::default(); m.len()];
                 for (s, l) in m {
                     v[l as usize] = s;
@@ -807,8 +807,8 @@ struct Pass1 {
 }
 
 /// What the build keeps of a way's tags: what the way is, its bike speeds on
-/// a bike network where they differ, and its riding speeds where Alleycat's
-/// opening it changes them.
+/// a bike network where they differ, and its riding speeds where scofflaw
+/// liberties open it and change them.
 struct Facts {
     info: WayInfo,
     on_network: Option<(f32, f32)>,
@@ -820,16 +820,20 @@ struct Facts {
     rider: Option<RiderWay>,
 }
 
+fn has_scofflaw_speed_override(w: &WayInfo) -> bool {
+    use sidewinder_core::graph::{W3_ALLEY, W3_FOOTWAY, W3_PEDESTRIAN, W3_PRIVATE, W3_WRONG_BWD, W3_WRONG_FWD};
+    let extra = w.flags3 & (W3_FOOTWAY | W3_PEDESTRIAN | W3_PRIVATE | W3_ALLEY) != 0;
+    let wrong_way = w.level == tags::QUIET && w.flags3 & (W3_WRONG_FWD | W3_WRONG_BWD) != 0;
+    extra || wrong_way
+}
+
 /// A way's facts under its country's rules, or None when neither a bike nor
 /// a walker may use it.
 fn facts(tags: &[(&str, &str)], id: i64, date: crate::conditional::Date, rules: tags::Rules, strings: &Interner) -> Option<Facts> {
-    use sidewinder_core::graph::{W3_ALLEY, W3_FOOTWAY, W3_PEDESTRIAN, W3_PRIVATE, W3_WRONG_BWD, W3_WRONG_FWD};
     let (info, on_network) = tags::way_info_in(tags, id, date, rules, &mut |s| strings.id(s))?;
     let differs = on_network.0.to_bits() != info.bike_speed_fwd.to_bits() || on_network.1.to_bits() != info.bike_speed_bwd.to_bits();
-    let extra = info.flags3 & (W3_FOOTWAY | W3_PEDESTRIAN | W3_PRIVATE | W3_ALLEY) != 0;
-    let wrong_way = info.level == tags::QUIET && info.flags3 & (W3_WRONG_FWD | W3_WRONG_BWD) != 0;
     let mut riding = None;
-    if extra || wrong_way {
+    if has_scofflaw_speed_override(&info) {
         let speeds = [tags::riding_speed_in(tags, rules, false), tags::riding_speed_in(tags, rules, true)];
         if speeds[0] != (info.bike_speed_fwd, info.bike_speed_bwd) || speeds[1] != on_network {
             riding = Some(speeds);
@@ -1055,6 +1059,433 @@ impl Merge {
     }
 }
 
+struct Pass2 {
+    node_ids: Big<i64>,
+    way_nodes: Big<u32>,
+    node_coord: Big<[i32; 2]>,
+    node_flags: Big<u16>,
+    tagged_seam: Vec<u32>,
+    car_exits: Vec<CarExit>,
+}
+
+fn read_pass1(
+    pbf: &Pbf,
+    path: &Path,
+    scratch: &Path,
+    strings: &Interner,
+    date: crate::conditional::Date,
+    pass1_blocks: &std::ops::Range<usize>,
+    pass2_blocks: &std::ops::Range<usize>,
+) -> Result<Merge> {
+    let merge = Mutex::new(Merge {
+        bridges: crate::bridges::Collector::default(),
+        next: pass1_blocks.start,
+        early: BTreeMap::new(),
+        routable: 0,
+        has_nodes: Vec::new(),
+        way_blobs: Vec::new(),
+        ways: Ways::create(scratch)?,
+        by_id: true,
+        last_id: i64::MIN,
+        on_network: Vec::new(),
+        riding: Vec::new(),
+        facilities: Vec::new(),
+        way_sides: Vec::new(),
+        car_ways: Vec::new(),
+        car_signs: Vec::new(),
+        rider: Vec::new(),
+        way_start: Big::copy_of(&[0]),
+        refs: Big::with_capacity(0),
+        rels: Relations::default(),
+        error: None,
+    });
+    // Handed out in the file's order, so the blocks waiting in `early`
+    // for the one before them stay few.
+    pass1_blocks.clone().par_bridge().try_for_each(|seq| -> Result<()> {
+        let p = pbf
+            .with_block(seq, |block| pass1(seq, block, strings, date))
+            .with_context(|| format!("pass 1 block {seq}"))?;
+        merge.lock().expect("merge mutex poisoned").add(p);
+        Ok(())
+    })?;
+    let mut m = merge.into_inner().expect("merge mutex poisoned");
+    if let Some(e) = m.error.take() {
+        return Err(e);
+    }
+    if let Some(&seq) = m.has_nodes.iter().find(|&&seq| !pass2_blocks.contains(&seq)) {
+        bail!(
+            "{}: block {seq} holds nodes after the ways start; the extract isn't sorted (osmium sort would fix it)",
+            path.display()
+        );
+    }
+    if !m.by_id {
+        by_id(&mut m)?;
+    }
+    Ok(m)
+}
+
+fn read_pass2(
+    pbf: &Pbf,
+    pass1_start: usize,
+    pass2_blocks: &std::ops::Range<usize>,
+    refs: Big<i64>,
+    bridge_ids: &[i64],
+    strings: &Interner,
+) -> Result<(Pass2, Vec<[i32; 2]>)> {
+    let mut bridge_coords = vec![[i32::MIN; 2]; bridge_ids.len()];
+    let bridge_found = Mutex::new(&mut bridge_coords);
+    let mut node_ids = Big::copy_of(&refs);
+    node_ids.par_sort_unstable();
+    let unique = dedup(&mut node_ids);
+    node_ids.truncate(unique);
+    let n = node_ids.len();
+    let mut way_nodes: Big<u32> = Big::zeroed(refs.len());
+    way_nodes
+        .par_iter_mut()
+        .zip(refs.par_iter())
+        .for_each(|(ix, id)| *ix = node_ids.binary_search(id).map_or(NONE, |i| i as u32));
+    drop(refs);
+    let mut node_coord: Big<[i32; 2]> = Big::filled(n, [i32::MIN, i32::MIN]);
+    let mut flags: Big<u16> = Big::zeroed(n);
+    let mut tagged_seam = Vec::new();
+    let car_exits = Mutex::new(Vec::new());
+    let found = Mutex::new((&mut node_coord[..], &mut flags[..], &mut tagged_seam));
+    pass2_blocks.clone().into_par_iter().try_for_each(|seq| -> Result<()> {
+        pbf.with_block(seq, |block| {
+            // Only pass 2 reads the blocks before the ways start: they
+            // must hold nothing else.
+            if seq < pass1_start
+                && let Some((_, last, _)) = block.kinds()?
+                && last != Ty::Node
+            {
+                bail!("block {seq} holds ways or relations before the ways start; the extract isn't sorted (osmium sort would fix it)");
+            }
+            let mut out = Vec::new();
+            let mut cursor = Cursor::default();
+            let mut bridge_cursor = Cursor::default();
+            let mut bridge_out = Vec::new();
+            let mut block_exits = Vec::new();
+            let mut tags = Vec::new();
+            block.nodes(|id, lon, lat, node_tags| {
+                if let Some(i) = bridge_cursor.find(bridge_ids, id) {
+                    bridge_out.push((i, [lon, lat]));
+                }
+                if let Some(i) = cursor.find(&node_ids, id) {
+                    tags.clear();
+                    for t in block.tags(node_tags) {
+                        tags.push(t.with_context(|| format!("node {id}"))?);
+                    }
+                    if let Some(exit) = car_exit(id, tags.iter().copied(), strings) {
+                        block_exits.push(exit);
+                    }
+                    out.push((
+                        i,
+                        [lon, lat],
+                        node_flags(tags.iter().copied()),
+                        lon.unsigned_abs() == 1_800_000_000 && !tags.is_empty(),
+                    ));
+                }
+                Ok(())
+            })?;
+            if !block_exits.is_empty() {
+                car_exits.lock().expect("car_exits mutex poisoned").extend(block_exits);
+            }
+            if !bridge_out.is_empty() {
+                let mut coords = bridge_found.lock().expect("bridge_coords mutex poisoned");
+                for (i, p) in bridge_out {
+                    coords[i as usize] = p;
+                }
+            }
+            if !out.is_empty() {
+                let mut nodes = found.lock().expect("nodes mutex poisoned");
+                for (i, c, f, tagged) in out {
+                    nodes.0[i as usize] = c;
+                    nodes.1[i as usize] = f;
+                    if tagged {
+                        nodes.2.push(i);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .with_context(|| format!("pass 2 block {seq}"))
+    })?;
+    let _ = bridge_found.into_inner();
+    let _ = found.into_inner(); // ends the borrows (a Mutex has no Drop on Linux, so drop() is a lint there)
+    way_nodes.par_iter_mut().for_each(|ix| {
+        if node_coord[*ix as usize][0] == i32::MIN {
+            *ix = NONE;
+        }
+    });
+    Ok((
+        Pass2 {
+            node_ids,
+            way_nodes,
+            node_coord,
+            node_flags: flags,
+            tagged_seam,
+            car_exits: car_exits.into_inner().expect("car_exits mutex poisoned"),
+        },
+        bridge_coords,
+    ))
+}
+
+fn apply_country_rules(
+    pbf: &Pbf,
+    m: &mut Merge,
+    way_nodes: &Big<u32>,
+    node_coord: &Big<[i32; 2]>,
+    strings: &Interner,
+    date: crate::conditional::Date,
+) -> Result<CountryStats> {
+    // Country rules (countries.rs): each way takes the rules where its
+    // middle node is. Pass 3 reads the ways in countries whose rules
+    // aren't the default again, from just the blobs that hold them.
+    // Rules never add or drop a way, so every index stays as it is.
+    let t3 = std::time::Instant::now();
+    let borders = crate::countries::Countries::load()?;
+    let mut affected: Vec<(i64, u32, tags::Rules)> = Vec::new();
+    // Ways by country, the last for none (at sea, or a gap in the borders).
+    let mut counts = vec![0usize; borders.len() + 1];
+    m.ways.each(|first, ways| {
+        let at: Vec<Option<usize>> = ways
+            .par_iter()
+            .enumerate()
+            .map(|(k, _)| {
+                let i = first + k;
+                let nodes = &way_nodes[m.way_start[i] as usize..m.way_start[i + 1] as usize];
+                let mid = nodes.len() / 2;
+                let node = nodes[mid..].iter().chain(nodes[..mid].iter().rev()).find(|&&n| n != NONE)?;
+                let [x, y] = node_coord[*node as usize];
+                borders.find(x as f64 * 1e-7, y as f64 * 1e-7)
+            })
+            .collect();
+        for (k, (w, c)) in ways.iter().zip(at).enumerate() {
+            counts[c.unwrap_or(borders.len())] += 1;
+            let rules = c.map_or(tags::Rules::default(), |c| borders.rules_of(c));
+            if !rules.is_default() {
+                affected.push((w.osm_id, (first + k) as u32, rules));
+            }
+        }
+        Ok(())
+    })?;
+    let mut by_country: HashMap<&str, usize> = HashMap::new();
+    for (c, &n) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
+        let id = if c < borders.len() { borders.id(c) } else { "" };
+        *by_country.entry(id.split('-').next().unwrap_or(id)).or_default() += n;
+    }
+    let mut countries = CountryStats {
+        ways: by_country.into_iter().map(|(id, n)| (id.to_string(), n)).collect(),
+        reread: affected.len(),
+        ..Default::default()
+    };
+    countries.ways.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if !affected.is_empty() {
+        // The ways are in id order, so `affected` is in id and index order.
+        let ids: Vec<i64> = affected.iter().map(|a| a.0).collect();
+        let wanted: Vec<usize> = m
+            .way_blobs
+            .iter()
+            .filter(|&&(_, lo, hi)| ids.get(ids.partition_point(|&x| x < lo)).is_some_and(|&x| x <= hi))
+            .map(|&(seq, _, _)| seq)
+            .collect();
+        countries.blobs = wanted.len();
+        // Each blob writes its ways straight back to the scratch file;
+        // gather their extra facts with the same way indices.
+        let gathered = Mutex::new((0usize, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Vec::new()));
+        let ways = &m.ways;
+        // Just the blocks that hold them: a large region rereads only the
+        // affected subregions' blocks, not the whole file.
+        wanted.par_iter().for_each(|&seq| {
+            let out = pbf
+                .with_block(seq, |block| pass3(block, &affected, strings, date, ways))
+                .with_context(|| format!("pass 3 block {seq}"));
+            let mut g = gathered.lock().expect("pass 3 results mutex poisoned");
+            match out {
+                Ok(p) => {
+                    g.0 += p.done;
+                    g.1.extend(p.on_network);
+                    g.2.extend(p.riding);
+                    g.4.extend(p.facilities);
+                    g.5.extend(p.way_sides);
+                    g.6.extend(p.rider);
+                }
+                Err(e) => {
+                    g.3.get_or_insert(e);
+                }
+            }
+        });
+        let (done, on_network, riding, error, facilities, way_sides, rider) = gathered.into_inner().expect("pass 3 results mutex poisoned");
+        if let Some(e) = error {
+            return Err(e.context("country rules: writing the ways read again"));
+        }
+        if done != affected.len() {
+            bail!("country rules: read {done} of {} ways again", affected.len());
+        }
+        let redone = |i: u32| affected.binary_search_by_key(&i, |a| a.1).is_ok();
+        for (i, byte) in way_sides {
+            m.way_sides[i as usize] = byte;
+        }
+        m.facilities.retain(|f| !redone(f.facts.way));
+        m.facilities.extend(facilities);
+        m.facilities.sort_unstable_by_key(|f| (f.facts.way, f.facts.against));
+        m.on_network.retain(|e| !redone(e.0));
+        m.riding.retain(|e| !redone(e.0));
+        m.on_network.extend(on_network);
+        m.riding.extend(riding);
+        m.on_network.sort_unstable_by_key(|e| e.0);
+        m.riding.sort_unstable_by_key(|e| e.0);
+        m.rider.retain(|r| !redone(r.way));
+        m.rider.extend(rider);
+        m.rider.sort_unstable_by_key(|r| r.way);
+    }
+    countries.secs = t3.elapsed().as_secs_f64();
+    Ok(countries)
+}
+
+fn apply_bridge_names(
+    ways: &mut Ways,
+    way_start: &Big<u32>,
+    way_nodes: &Big<u32>,
+    node_coord: &Big<[i32; 2]>,
+    bridge_index: crate::bridges::Index,
+    strings: &Interner,
+) -> Result<()> {
+    // Outline names enter the same name field as tags::street_name, after
+    // country rereads and before string renumbering. Geometry/access stay put.
+    let mut bridge_names = 0usize;
+    ways.update(|first, ways| {
+        for (i, w) in (first..).zip(ways.iter_mut()) {
+            if w.name != 0 || !bridge_index.candidate(w.osm_id) {
+                continue;
+            }
+            let ns = &way_nodes[way_start[i] as usize..way_start[i + 1] as usize];
+            if ns.contains(&NONE) {
+                continue;
+            }
+            let pts: Vec<_> = ns.iter().map(|&n| node_coord[n as usize].map(sidewinder_core::geo::to_deg)).collect();
+            if let Some(name) = bridge_index.name(w.osm_id, &pts) {
+                w.name = strings.id(name);
+                bridge_names += 1;
+            }
+        }
+    })?;
+    drop(bridge_index);
+    eprintln!("bridge outlines: named {bridge_names} ways");
+    Ok(())
+}
+
+type FinalizedStrings = (
+    Vec<sidewinder_core::graph::RidingSpeed>,
+    Vec<sidewinder_core::graph::FacilityFacts>,
+    Vec<u32>,
+    Vec<u8>,
+);
+
+fn finalize_ways_and_strings(
+    m: &mut Merge,
+    way_nodes: &Big<u32>,
+    node_coord: &Big<[i32; 2]>,
+    car_exits: &mut Vec<CarExit>,
+    strings: Interner,
+) -> Result<FinalizedStrings> {
+    let bike = networks(std::mem::take(&mut m.rels.bike));
+    let foot = networks(std::mem::take(&mut m.rels.foot));
+    let level = |on: &[(i64, u8)], id: i64| on.binary_search_by_key(&id, |e| e.0).map_or(0, |i| on[i].1);
+    let mut on_network = m.on_network.iter().peekable();
+    let mut riding = m.riding.iter().peekable();
+    let mut riding_speeds = Vec::new();
+    let mut facilities = m.facilities.iter().peekable();
+    let mut facility_facts = Vec::new();
+    let mut strings = strings.renumber();
+    // Network membership changes speeds and priorities, not sidewalk
+    // sides. The dense array keeps this way order through these updates.
+    m.ways.update(|first, ways| {
+        ways.par_iter_mut().for_each(|w| {
+            w.bike_net = level(&bike, w.osm_id);
+            w.foot_net = level(&foot, w.osm_id);
+        });
+        for (i, w) in (first..).zip(ways.iter_mut()) {
+            if let Some(&&(j, (fwd, bwd))) = on_network.peek()
+                && j as usize == i
+            {
+                on_network.next();
+                if w.bike_net > 0 {
+                    (w.bike_speed_fwd, w.bike_speed_bwd) = (fwd, bwd);
+                }
+            }
+            let mut normal = [w.bike_speed_fwd, w.bike_speed_bwd];
+            let mut opened = normal;
+            if let Some(&&(j, speeds)) = riding.peek()
+                && j as usize == i
+            {
+                riding.next();
+                let (fwd, bwd) = speeds[usize::from(w.bike_net > 0)];
+                opened = [fwd, bwd];
+            }
+            while let Some(f) = facilities.next_if(|f| f.facts.way as usize == i) {
+                let mut facts = f.facts;
+                if w.bike_net > 0 {
+                    facts.speed = f.network_speed;
+                }
+                let direction = facts.against as usize;
+                normal[direction] = facts.speed;
+                // Only scofflaw liberties open a way. Preserve those speeds
+                // separately, with the facility substituted.
+                opened[direction] = if has_scofflaw_speed_override(w) {
+                    f.riding[usize::from(w.bike_net > 0)]
+                } else {
+                    facts.speed
+                };
+                strings.string(&mut facts.surface);
+                facility_facts.push(facts);
+            }
+            if opened.map(f32::to_bits) != normal.map(f32::to_bits) {
+                riding_speeds.push(sidewinder_core::graph::RidingSpeed {
+                    way: i as u32,
+                    fwd: opened[0],
+                    bwd: opened[1],
+                });
+            }
+            // Duration is for the whole ferry way, even when junctions split it.
+            // The unused backward speed holds its whole length, negative to
+            // distinguish old graphs, which stored duration in both fields.
+            if w.has(sidewinder_core::graph::W_FERRY) {
+                let nodes = &way_nodes[m.way_start[i] as usize..m.way_start[i + 1] as usize];
+                let coord = |n: u32| node_coord[n as usize].map(sidewinder_core::geo::to_deg);
+                let length: f64 = nodes
+                    .windows(2)
+                    .filter(|p| p[0] != NONE && p[1] != NONE)
+                    .map(|p| sidewinder_core::geo::haversine(coord(p[0]), coord(p[1])))
+                    .sum();
+                w.bike_speed_bwd = -(length as f32);
+                let c = &mut m.car_ways[i];
+                if c.flags & sidewinder_core::car::CAR_FERRY != 0 {
+                    let kmh = crate::car::ferry_speed(length as f32, w.bike_speed_fwd).round().clamp(2.0, 40.0) as u8;
+                    c.fwd = kmh;
+                    c.bwd = kmh;
+                }
+            }
+            strings.way(w);
+        }
+    })?;
+    // Append car strings after every rider string: existing string IDs stay stable.
+    for s in &mut m.car_signs {
+        strings.string(&mut s.destination);
+        strings.string(&mut s.destination_ref);
+        strings.string(&mut s.junction_ref);
+    }
+    sort_and_dedup_car_exits(car_exits);
+    for e in car_exits.iter_mut() {
+        strings.string(&mut e.ref_);
+        strings.string(&mut e.name);
+    }
+    let (str_offsets, str_bytes) = strings.finish();
+    m.on_network = Vec::new();
+    drop((bike, foot));
+    Ok((riding_speeds, facility_facts, str_offsets, str_bytes))
+}
+
 impl Extract {
     /// Reads an extract. The ways wait in a scratch file in `scratch` until
     /// they're written out.
@@ -1070,7 +1501,7 @@ impl Extract {
         // only those holding nodes. Every block is read by one pass or
         // both, and each pass checks that the blocks only it reads hold
         // nothing for the other, so an extract out of that order is an
-        // error rather than a map missing what it held.
+        // error rather than a graph missing what it held.
         let ranges = pbf.ranges()?;
         let pass1_blocks = ranges.ways.start.min(ranges.relations.start)..pbf.len();
         let pass2_blocks = ranges.nodes.clone();
@@ -1082,368 +1513,20 @@ impl Extract {
                 pass1_blocks.start
             );
         }
-        // Pass 1: ways and relations.
         let strings = Interner::new();
-        let merge = Mutex::new(Merge {
-            bridges: crate::bridges::Collector::default(),
-            next: pass1_blocks.start,
-            early: BTreeMap::new(),
-            routable: 0,
-            has_nodes: Vec::new(),
-            way_blobs: Vec::new(),
-            ways: Ways::create(scratch)?,
-            by_id: true,
-            last_id: i64::MIN,
-            on_network: Vec::new(),
-            riding: Vec::new(),
-            facilities: Vec::new(),
-            way_sides: Vec::new(),
-            car_ways: Vec::new(),
-            car_signs: Vec::new(),
-            rider: Vec::new(),
-            way_start: Big::copy_of(&[0]),
-            refs: Big::with_capacity(0),
-            rels: Relations::default(),
-            error: None,
-        });
-        // Handed out in the file's order, so the blocks waiting in `early`
-        // for the one before them stay few.
-        pass1_blocks.clone().par_bridge().try_for_each(|seq| -> Result<()> {
-            let p = pbf
-                .with_block(seq, |block| pass1(seq, block, &strings, date))
-                .with_context(|| format!("pass 1 block {seq}"))?;
-            merge.lock().unwrap().add(p);
-            Ok(())
-        })?;
-        let mut m = merge.into_inner().unwrap();
-        if let Some(e) = m.error.take() {
-            return Err(e);
-        }
-        if let Some(&seq) = m.has_nodes.iter().find(|&&seq| !pass2_blocks.contains(&seq)) {
-            bail!(
-                "{}: block {seq} holds nodes after the ways start; the extract isn't sorted (osmium sort would fix it)",
-                path.display()
-            );
-        }
-        if !m.by_id {
-            by_id(&mut m)?;
-        }
+        let mut m = read_pass1(&pbf, path, scratch, &strings, date, &pass1_blocks, &pass2_blocks)?;
 
         m.bridges.members(&pbf)?;
         let bridge_ids = m.bridges.node_ids();
-        let mut bridge_coords = vec![[i32::MIN; 2]; bridge_ids.len()];
-        let bridge_found = Mutex::new(&mut bridge_coords);
-
-        // Pass 2: the nodes those ways use, found by id and then known by
-        // their place in the sorted list.
-        let refs = m.refs;
-        let mut node_ids = Big::copy_of(&refs);
-        node_ids.par_sort_unstable();
-        let unique = dedup(&mut node_ids);
-        node_ids.truncate(unique);
-        let n = node_ids.len();
-        let mut way_nodes: Big<u32> = Big::zeroed(refs.len());
-        way_nodes
-            .par_iter_mut()
-            .zip(refs.par_iter())
-            .for_each(|(ix, id)| *ix = node_ids.binary_search(id).map_or(NONE, |i| i as u32));
-        drop(refs);
-        let mut node_coord: Big<[i32; 2]> = Big::filled(n, [i32::MIN, i32::MIN]);
-        let mut flags: Big<u16> = Big::zeroed(n);
-        let mut tagged_seam = Vec::new();
-        let car_exits = Mutex::new(Vec::new());
-        let found = Mutex::new((&mut node_coord[..], &mut flags[..], &mut tagged_seam));
-        pass2_blocks.clone().into_par_iter().try_for_each(|seq| -> Result<()> {
-            pbf.with_block(seq, |block| {
-                // Only pass 2 reads the blocks before the ways start: they
-                // must hold nothing else.
-                if seq < pass1_blocks.start
-                    && let Some((_, last, _)) = block.kinds()?
-                    && last != Ty::Node
-                {
-                    bail!("block {seq} holds ways or relations before the ways start; the extract isn't sorted (osmium sort would fix it)");
-                }
-                let mut out = Vec::new();
-                let mut cursor = Cursor::default();
-                let mut bridge_cursor = Cursor::default();
-                let mut bridge_out = Vec::new();
-                let mut tags = Vec::new();
-                block.nodes(|id, lon, lat, node_tags| {
-                    if let Some(i) = bridge_cursor.find(&bridge_ids, id) {
-                        bridge_out.push((i, [lon, lat]));
-                    }
-                    if let Some(i) = cursor.find(&node_ids, id) {
-                        tags.clear();
-                        for t in block.tags(node_tags) {
-                            tags.push(t.with_context(|| format!("node {id}"))?);
-                        }
-                        if let Some(exit) = car_exit(id, tags.iter().copied(), &strings) {
-                            car_exits.lock().unwrap().push(exit);
-                        }
-                        out.push((
-                            i,
-                            [lon, lat],
-                            node_flags(tags.iter().copied()),
-                            lon.unsigned_abs() == 1_800_000_000 && !tags.is_empty(),
-                        ));
-                    }
-                    Ok(())
-                })?;
-                if !bridge_out.is_empty() {
-                    let mut coords = bridge_found.lock().unwrap();
-                    for (i, p) in bridge_out {
-                        coords[i as usize] = p;
-                    }
-                }
-                if !out.is_empty() {
-                    let mut nodes = found.lock().unwrap();
-                    for (i, c, f, tagged) in out {
-                        nodes.0[i as usize] = c;
-                        nodes.1[i as usize] = f;
-                        if tagged {
-                            nodes.2.push(i);
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .with_context(|| format!("pass 2 block {seq}"))
-        })?;
-        let _ = bridge_found.into_inner();
-        let bridge_index = m.bridges.finish(&bridge_ids, &bridge_coords);
+        let refs = std::mem::replace(&mut m.refs, Big::with_capacity(0));
+        let (mut p2, bridge_coords) = read_pass2(&pbf, pass1_blocks.start, &pass2_blocks, refs, &bridge_ids, &strings)?;
+        let countries = apply_country_rules(&pbf, &mut m, &p2.way_nodes, &p2.node_coord, &strings, date)?;
+        let bridge_index = std::mem::take(&mut m.bridges).finish(&bridge_ids, &bridge_coords);
         drop((bridge_ids, bridge_coords));
-        let _ = found.into_inner(); // ends the borrows (a Mutex has no Drop on Linux, so drop() is a lint there)
-        way_nodes.par_iter_mut().for_each(|ix| {
-            if node_coord[*ix as usize][0] == i32::MIN {
-                *ix = NONE;
-            }
-        });
 
-        // Country rules (countries.rs): each way takes the rules where its
-        // middle node is. Pass 3 reads the ways in countries whose rules
-        // aren't the default again, from just the blobs that hold them.
-        // Rules never add or drop a way, so every index stays as it is.
-        let t3 = std::time::Instant::now();
-        let borders = crate::countries::Countries::load()?;
-        let mut affected: Vec<(i64, u32, tags::Rules)> = Vec::new();
-        // Ways by country, the last for none (at sea, or a gap in the borders).
-        let mut counts = vec![0usize; borders.len() + 1];
-        m.ways.each(|first, ways| {
-            let at: Vec<Option<usize>> = ways
-                .par_iter()
-                .enumerate()
-                .map(|(k, _)| {
-                    let i = first + k;
-                    let nodes = &way_nodes[m.way_start[i] as usize..m.way_start[i + 1] as usize];
-                    let mid = nodes.len() / 2;
-                    let node = nodes[mid..].iter().chain(nodes[..mid].iter().rev()).find(|&&n| n != NONE)?;
-                    let [x, y] = node_coord[*node as usize];
-                    borders.find(x as f64 * 1e-7, y as f64 * 1e-7)
-                })
-                .collect();
-            for (k, (w, c)) in ways.iter().zip(at).enumerate() {
-                counts[c.unwrap_or(borders.len())] += 1;
-                let rules = c.map_or(tags::Rules::default(), |c| borders.rules_of(c));
-                if !rules.is_default() {
-                    affected.push((w.osm_id, (first + k) as u32, rules));
-                }
-            }
-            Ok(())
-        })?;
-        let mut by_country: HashMap<&str, usize> = HashMap::new();
-        for (c, &n) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
-            let id = if c < borders.len() { borders.id(c) } else { "" };
-            *by_country.entry(id.split('-').next().unwrap_or(id)).or_default() += n;
-        }
-        let mut countries = CountryStats {
-            ways: by_country.into_iter().map(|(id, n)| (id.to_string(), n)).collect(),
-            reread: affected.len(),
-            ..Default::default()
-        };
-        countries.ways.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        if !affected.is_empty() {
-            // The ways are in id order, so `affected` is in id and index order.
-            let ids: Vec<i64> = affected.iter().map(|a| a.0).collect();
-            let wanted: Vec<usize> = m
-                .way_blobs
-                .iter()
-                .filter(|&&(_, lo, hi)| ids.get(ids.partition_point(|&x| x < lo)).is_some_and(|&x| x <= hi))
-                .map(|&(seq, _, _)| seq)
-                .collect();
-            countries.blobs = wanted.len();
-            // Each blob writes its ways straight back to the scratch file;
-            // gather their extra facts with the same way indices.
-            let gathered = Mutex::new((0usize, Vec::new(), Vec::new(), None, Vec::new(), Vec::new(), Vec::new()));
-            let ways = &m.ways;
-            // Just the blocks that hold them: a US build rereads the
-            // Bahamas' blocks, not all 12 GB.
-            wanted.par_iter().for_each(|&seq| {
-                let out = pbf
-                    .with_block(seq, |block| pass3(block, &affected, &strings, date, ways))
-                    .with_context(|| format!("pass 3 block {seq}"));
-                let mut g = gathered.lock().unwrap();
-                match out {
-                    Ok(p) => {
-                        g.0 += p.done;
-                        g.1.extend(p.on_network);
-                        g.2.extend(p.riding);
-                        g.4.extend(p.facilities);
-                        g.5.extend(p.way_sides);
-                        g.6.extend(p.rider);
-                    }
-                    Err(e) => {
-                        g.3.get_or_insert(e);
-                    }
-                }
-            });
-            let (done, on_network, riding, error, facilities, way_sides, rider) = gathered.into_inner().unwrap();
-            if let Some(e) = error {
-                return Err(e.context("country rules: writing the ways read again"));
-            }
-            if done != affected.len() {
-                bail!("country rules: read {done} of {} ways again", affected.len());
-            }
-            let redone = |i: u32| affected.binary_search_by_key(&i, |a| a.1).is_ok();
-            for (i, byte) in way_sides {
-                m.way_sides[i as usize] = byte;
-            }
-            m.facilities.retain(|f| !redone(f.facts.way));
-            m.facilities.extend(facilities);
-            m.facilities.sort_unstable_by_key(|f| (f.facts.way, f.facts.against));
-            m.on_network.retain(|e| !redone(e.0));
-            m.riding.retain(|e| !redone(e.0));
-            m.on_network.extend(on_network);
-            m.riding.extend(riding);
-            m.on_network.sort_unstable_by_key(|e| e.0);
-            m.riding.sort_unstable_by_key(|e| e.0);
-            m.rider.retain(|r| !redone(r.way));
-            m.rider.extend(rider);
-            m.rider.sort_unstable_by_key(|r| r.way);
-        }
-        countries.secs = t3.elapsed().as_secs_f64();
-
-        // Outline names enter the same name field as tags::street_name, after
-        // country rereads and before string renumbering. Geometry/access stay put.
-        let mut bridge_names = 0usize;
-        m.ways.update(|first, ways| {
-            for (i, w) in (first..).zip(ways.iter_mut()) {
-                if w.name != 0 || !bridge_index.candidate(w.osm_id) {
-                    continue;
-                }
-                let ns = &way_nodes[m.way_start[i] as usize..m.way_start[i + 1] as usize];
-                if ns.contains(&NONE) {
-                    continue;
-                }
-                let pts: Vec<_> = ns.iter().map(|&n| node_coord[n as usize].map(sidewinder_core::geo::to_deg)).collect();
-                if let Some(name) = bridge_index.name(w.osm_id, &pts) {
-                    w.name = strings.id(name);
-                    bridge_names += 1;
-                }
-            }
-        })?;
-        drop(bridge_index);
-        eprintln!("bridge outlines: named {bridge_names} ways");
-
-        // The route networks each way is on, now that the relations are
-        // read, and its strings' final ids.
-        let bike = networks(std::mem::take(&mut m.rels.bike));
-        let foot = networks(std::mem::take(&mut m.rels.foot));
-        let level = |on: &[(i64, u8)], id: i64| on.binary_search_by_key(&id, |e| e.0).map_or(0, |i| on[i].1);
-        let mut on_network = m.on_network.iter().peekable();
-        let mut riding = m.riding.iter().peekable();
-        let mut riding_speeds = Vec::new();
-        let mut facilities = m.facilities.iter().peekable();
-        let mut facility_facts = Vec::new();
-        let mut strings = strings.renumber();
-        // Network membership changes speeds and priorities, not sidewalk
-        // sides. The dense array keeps this way order through these updates.
-        m.ways.update(|first, ways| {
-            ways.par_iter_mut().for_each(|w| {
-                w.bike_net = level(&bike, w.osm_id);
-                w.foot_net = level(&foot, w.osm_id);
-            });
-            for (i, w) in (first..).zip(ways.iter_mut()) {
-                if let Some(&&(j, (fwd, bwd))) = on_network.peek()
-                    && j as usize == i
-                {
-                    on_network.next();
-                    if w.bike_net > 0 {
-                        (w.bike_speed_fwd, w.bike_speed_bwd) = (fwd, bwd);
-                    }
-                }
-                let mut normal = [w.bike_speed_fwd, w.bike_speed_bwd];
-                let mut opened = normal;
-                if let Some(&&(j, speeds)) = riding.peek()
-                    && j as usize == i
-                {
-                    riding.next();
-                    let (fwd, bwd) = speeds[usize::from(w.bike_net > 0)];
-                    opened = [fwd, bwd];
-                }
-                while facilities.peek().is_some_and(|f| f.facts.way as usize == i) {
-                    let f = facilities.next().unwrap();
-                    let mut facts = f.facts;
-                    if w.bike_net > 0 {
-                        facts.speed = f.network_speed;
-                    }
-                    let direction = facts.against as usize;
-                    normal[direction] = facts.speed;
-                    // Only Alleycat's existing liberties open a way. Preserve
-                    // those speeds separately, with the facility substituted.
-                    let extra = w.flags3
-                        & (sidewinder_core::graph::W3_FOOTWAY
-                            | sidewinder_core::graph::W3_PEDESTRIAN
-                            | sidewinder_core::graph::W3_PRIVATE
-                            | sidewinder_core::graph::W3_ALLEY)
-                        != 0;
-                    let wrong = w.level == tags::QUIET && w.flags3 & (sidewinder_core::graph::W3_WRONG_FWD | sidewinder_core::graph::W3_WRONG_BWD) != 0;
-                    opened[direction] = if extra || wrong { f.riding[usize::from(w.bike_net > 0)] } else { facts.speed };
-                    strings.string(&mut facts.surface);
-                    facility_facts.push(facts);
-                }
-                if opened.map(f32::to_bits) != normal.map(f32::to_bits) {
-                    riding_speeds.push(sidewinder_core::graph::RidingSpeed {
-                        way: i as u32,
-                        fwd: opened[0],
-                        bwd: opened[1],
-                    });
-                }
-                // Duration is for the whole ferry way, even when junctions split it.
-                // The unused backward speed holds its whole length, negative to
-                // distinguish old maps, which stored duration in both fields.
-                if w.has(sidewinder_core::graph::W_FERRY) {
-                    let nodes = &way_nodes[m.way_start[i] as usize..m.way_start[i + 1] as usize];
-                    let coord = |n: u32| node_coord[n as usize].map(sidewinder_core::geo::to_deg);
-                    let length: f64 = nodes
-                        .windows(2)
-                        .filter(|p| p[0] != NONE && p[1] != NONE)
-                        .map(|p| sidewinder_core::geo::haversine(coord(p[0]), coord(p[1])))
-                        .sum();
-                    w.bike_speed_bwd = -(length as f32);
-                    let c = &mut m.car_ways[i];
-                    if c.flags & sidewinder_core::car::CAR_FERRY != 0 {
-                        let kmh = crate::car::ferry_speed(length as f32, w.bike_speed_fwd).round().clamp(2.0, 40.0) as u8;
-                        c.fwd = kmh;
-                        c.bwd = kmh;
-                    }
-                }
-                strings.way(w);
-            }
-        })?;
-        // Append car strings after every rider string: existing string IDs stay stable.
-        for s in &mut m.car_signs {
-            strings.string(&mut s.destination);
-            strings.string(&mut s.destination_ref);
-            strings.string(&mut s.junction_ref);
-        }
-        let mut car_exits = car_exits.into_inner().unwrap();
-        sort_and_dedup_car_exits(&mut car_exits);
-        for e in &mut car_exits {
-            strings.string(&mut e.ref_);
-            strings.string(&mut e.name);
-        }
-        let (str_offsets, str_bytes) = strings.finish();
-        drop((bike, foot, m.on_network));
+        apply_bridge_names(&mut m.ways, &m.way_start, &p2.way_nodes, &p2.node_coord, bridge_index, &strings)?;
+        let (riding_speeds, facility_facts, str_offsets, str_bytes) =
+            finalize_ways_and_strings(&mut m, &p2.way_nodes, &p2.node_coord, &mut p2.car_exits, strings)?;
 
         let mut extract = Extract {
             as_of: pbf.replication_timestamp.map(iso8601),
@@ -1455,18 +1538,18 @@ impl Extract {
             way_sides: m.way_sides,
             car_ways: m.car_ways,
             car_signs: m.car_signs,
-            car_exits,
+            car_exits: p2.car_exits,
             rider_ways: m.rider,
             restrictions: m.rels.restrictions,
             way_start: m.way_start,
-            way_nodes,
-            node_ids,
-            node_coord,
-            node_flags: flags,
+            way_nodes: p2.way_nodes,
+            node_ids: p2.node_ids,
+            node_coord: p2.node_coord,
+            node_flags: p2.node_flags,
             str_offsets,
             str_bytes,
         };
-        extract.join_seam_endpoints(&pbf, &m.way_blobs, &tagged_seam)?;
+        extract.join_seam_endpoints(&pbf, &m.way_blobs, &p2.tagged_seam)?;
         Ok(extract)
     }
 
@@ -1991,5 +2074,116 @@ mod tests {
         // A truncated scratch file fails cleanly via try_cast_slice instead of panicking.
         ways.file.set_len(1).unwrap();
         assert!(ways.in_order(&[0], |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn relations_read_defers_non_restrictions_and_keeps_valid_restrictions() {
+        fn varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn field(num: u64, data: &[u8]) -> Vec<u8> {
+            let mut out = varint((num << 3) | 2);
+            out.extend(varint(data.len() as u64));
+            out.extend_from_slice(data);
+            out
+        }
+        fn zigzag(v: i64) -> Vec<u8> {
+            varint(((v << 1) ^ (v >> 63)) as u64)
+        }
+        fn packed_varints(num: u64, vals: &[u64]) -> Vec<u8> {
+            let body: Vec<u8> = vals.iter().flat_map(|&v| varint(v)).collect();
+            field(num, &body)
+        }
+        fn packed_sints(num: u64, vals: &[i64]) -> Vec<u8> {
+            let body: Vec<u8> = vals.iter().flat_map(|&v| zigzag(v)).collect();
+            field(num, &body)
+        }
+        // String table indices: 0="", 1="type", 2="multipolygon", 3="restriction",
+        // 4="no_left_turn", 5="except", 6="bicycle", 7="route", 8="ncn",
+        // 9="network", 10="from", 11="via", 12="to", 13="restriction:motorcar",
+        // 14="no_u_turn".
+        let table = [
+            "",
+            "type",
+            "multipolygon",
+            "restriction",
+            "no_left_turn",
+            "except",
+            "bicycle",
+            "route",
+            "ncn",
+            "network",
+            "from",
+            "via",
+            "to",
+            "restriction:motorcar",
+            "no_u_turn",
+        ];
+        let strings: Vec<u8> = table.iter().flat_map(|s| field(1, s.as_bytes())).collect();
+        let make_rel = |id: u64, keys: &[u64], vals: &[u64], roles: &[u64], memids: &[i64], types: &[u64]| -> Vec<u8> {
+            let mut rel = varint(1 << 3);
+            rel.extend(varint(id));
+            rel.extend(packed_varints(2, keys));
+            rel.extend(packed_varints(3, vals));
+            rel.extend(packed_varints(8, roles));
+            rel.extend(packed_sints(9, memids));
+            rel.extend(packed_varints(10, types));
+            field(4, &rel)
+        };
+        // Relation 1: non-restriction (multipolygon) with restriction-like tags -> ignored.
+        let r1 = make_rel(1, &[1, 3, 5], &[2, 4, 6], &[10], &[100], &[1]);
+        // Relation 2: bicycle route -> recorded in bike route list.
+        let r2 = make_rel(2, &[1, 7, 9], &[7, 6, 8], &[0, 0], &[200, 50], &[1, 1]);
+        // Relation 3: incomplete restriction (missing `to` member) -> ignored.
+        let r3 = make_rel(3, &[1, 3], &[3, 4], &[10, 11], &[300, 100], &[1, 0]);
+        // Relation 4: complete restriction with except + car_kind.
+        let r4 = make_rel(4, &[1, 3, 13, 5], &[3, 4, 14, 6], &[10, 11, 12], &[400, 50, 50], &[1, 0, 1]);
+
+        let mut group = Vec::new();
+        for r in [r1, r2, r3, r4] {
+            group.extend(r);
+        }
+        let mut block = field(1, &strings);
+        block.extend(field(2, &group));
+
+        let header_data: Vec<u8> = field(4, b"OsmSchema-V0.6");
+        let mut file_bytes = Vec::new();
+        for (kind, data) in [("OSMHeader", header_data), ("OSMData", block)] {
+            let blob = field(1, &data);
+            let mut hdr = field(1, kind.as_bytes());
+            hdr.extend(varint(3 << 3));
+            hdr.extend(varint(blob.len() as u64));
+            file_bytes.extend_from_slice(&(hdr.len() as u32).to_be_bytes());
+            file_bytes.extend(hdr);
+            file_bytes.extend(blob);
+        }
+        let path = std::env::temp_dir().join(format!("sidewinder-osm-relations-{}.osm.pbf", std::process::id()));
+        std::fs::write(&path, &file_bytes).unwrap();
+        let mut rels = Relations::default();
+        let res = Pbf::open(&path).and_then(|pbf| pbf.with_block(0, |b| rels.read(b)));
+        let _ = std::fs::remove_file(&path);
+        res.unwrap();
+
+        assert_eq!(rels.bike, [(200, 3), (250, 3)]);
+        assert!(rels.foot.is_empty());
+        assert_eq!(rels.restrictions.len(), 1);
+        let r = &rels.restrictions[0];
+        assert_eq!((r.from, r.via, r.to), (400, 450, 500));
+        assert_eq!(r.kind, "no_left_turn");
+        assert_eq!(r.car_kind, "no_u_turn");
+        assert_eq!(r.except, "bicycle");
+        assert!(!r.ambiguous_members);
     }
 }

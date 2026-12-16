@@ -1,6 +1,6 @@
-//! Private streets for riders through the HTTP answers (#92): a waypoint
+//! Private streets for riders through the HTTP answers: a waypoint
 //! inside a gate ends both its legs there, `/v1/snap` places a point inside
-//! on its street, and Alleycat's liberties name the private street.
+//! on its street, and Scofflaw's liberties name the private street.
 use crate::support::{Network, at};
 use crate::*;
 use sidewinder_core::graph;
@@ -89,7 +89,7 @@ fn a_waypoint_inside_a_gate_ends_both_legs_on_its_street() {
         assert!(on.snap(&snap).unwrap()["distance"].as_f64().unwrap() < 1.0, "{mode} {profile}");
         assert!(off.snap(&snap).is_err(), "{mode} {profile}: nothing near today");
     }
-    // Alleycat home to its own estate takes no liberty: any route may (the
+    // Scofflaw home to its own estate takes no liberty: any route may (the
     // liberty is for estates neither end is in; core's two-gate test).
     let body: RouteBody = crate::street::read(json!({"mode": "bike", "profile": "scofflaw", "waypoints": [a, house]})).unwrap();
     let answer = on.route(&body).unwrap();
@@ -100,7 +100,7 @@ fn a_waypoint_inside_a_gate_ends_both_legs_on_its_street() {
 
 #[test]
 fn the_matrix_reaches_a_point_inside_a_gate_as_a_route_does() {
-    // #86: each matrix answer is the route's, from outside in, inside
+    // Each matrix answer matches `/v1/route`: from outside in, inside
     // out, and to points on either side of the estate.
     let (g, e) = estate();
     let on = App::of(Map::new(g).with_rider_ends(true));

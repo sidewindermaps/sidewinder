@@ -3,8 +3,8 @@
 //! Memory is what limits how big a region can be built. So nothing here is
 //! kept per way or per stretch on the heap; the graph is never whole in
 //! memory, as each section goes to the file as soon as it's done
-//! (`file.rs`); and the big arrays give their memory back the moment
-//! they're dropped (`big.rs`).
+//! (`section_writer.rs`); and the big arrays give their memory back the moment
+//! they're dropped (`mapped_arrays.rs`).
 
 use crate::dem::{self, Dem};
 use crate::mapped_arrays::Big;
@@ -153,7 +153,8 @@ const RUN: usize = 1 << 14;
 /// Number ways by their first stretch in the already spatial stretch order.
 /// Ways without a stretch (e.g. an incomplete extract) stay at the end in
 /// their old order. Stretch numbers and the order of parallel stretches do
-/// not change: those decide snapping and search ties.
+/// not change: those decide snapping and search ties. Returns `(order, number)`
+/// mapping new -> old and old -> new way indices.
 fn spatial_ways(
     edge_way: &mut [u32],
     riding_speeds: &mut [graph::RidingSpeed],
@@ -161,7 +162,7 @@ fn spatial_ways(
     rider_ways: &mut [sidewinder_core::rider_ends::RiderWay],
     way_sides: &mut Vec<u8>,
     count: usize,
-) -> Big<u32> {
+) -> (Big<u32>, Big<u32>) {
     let mut number = Big::filled(count, NONE);
     let mut order = Big::with_capacity(count);
     for &old in edge_way.iter() {
@@ -197,7 +198,7 @@ fn spatial_ways(
         remapped[new as usize] = way_sides[old];
     }
     *way_sides = remapped;
-    order
+    (order, number)
 }
 
 /// Builds the graph into a file at `path`, recording `meta` (where the data
@@ -207,7 +208,7 @@ pub fn build_file(ex: Extract, dem: Option<&Dem>, meta: serde_json::Value, path:
 }
 
 /// As build_file, with the region's own polygon cells (not its overlap band).
-/// `within`, when not empty, is the cells the map may claim as coverage: a
+/// `within`, when not empty, is the cells the graph may claim as coverage: a
 /// region's own area and its bands. Junctions outside it (a ferry's far end)
 /// aren't counted.
 pub fn build_file_with_area(
@@ -221,68 +222,118 @@ pub fn build_file_with_area(
     build_file_with_format(ex, dem, meta, area, within, path, FORMAT)
 }
 
-/// Like `build_file_with_area`, selecting the output `.swmap` binary format
-/// (`4` for `SWMAP004`, `5` for `SWMAP005` hot/cold layout).
-pub fn build_file_with_format(
-    ex: Extract,
-    dem: Option<&Dem>,
-    meta: serde_json::Value,
-    area: &[[i32; 3]],
-    within: &[[i32; 3]],
-    path: &Path,
-    format: u32,
-) -> Result<(Graph, BuildStats)> {
-    anyhow::ensure!(
-        format == FORMAT || format == FORMAT_V5,
-        "unsupported graph format {format} (expected {FORMAT} or {FORMAT_V5})"
-    );
-    let is_v5 = format == FORMAT_V5;
-    let mut previous = std::time::Instant::now();
-    let mut timings = Vec::new();
-    let mut mark = |name: &str| {
-        let now = std::time::Instant::now();
-        let (reads, seconds) = dem.map_or((0, 0.0), Dem::work);
-        timings.push(format!(
-            "{name} {:.3}s ({reads} reads, {seconds:.3}s DEM work)",
-            now.duration_since(previous).as_secs_f64()
-        ));
-        if sidewinder_core::env::var_os("BUILD_PEAKS").is_some() {
-            eprintln!("{name}: peak bytes {}", sidewinder_core::memory::peak_rss_bytes());
-        }
-        previous = now;
-    };
-    let Extract {
-        as_of,
-        ways_read,
-        countries: _,
-        ways,
-        mut riding_speeds,
-        mut facility_facts,
-        mut way_sides,
-        car_ways,
-        mut car_signs,
-        mut car_exits,
-        mut rider_ways,
-        way_start,
-        way_nodes,
-        node_ids,
-        node_coord,
-        node_flags,
-        str_offsets,
-        str_bytes,
-        restrictions,
-    } = ex;
-    let n = node_ids.len();
-    let mut stats = BuildStats {
-        ways_read,
-        ways_kept: ways.len(),
-        nodes_used: n,
-        car_exits_skipped: 0,
-        restrictions: RestrictionStats::default(),
-    };
-    let xy: &[[i32; 2]] = &node_coord;
+struct GeometryMetrics {
+    towers: Big<u32>,
+    ne: usize,
+    np: usize,
+}
 
-    // Private roads create connections for Alleycat, but must not change
+struct SectionSizes {
+    nt: usize,
+    ne: usize,
+    np: usize,
+    n_ways: usize,
+    n_ferries: usize,
+    n_car_ways: usize,
+    n_car_signs: usize,
+    n_str_offsets: usize,
+    n_str_bytes: usize,
+    n_facility_facts: usize,
+    n_riding_speeds: usize,
+    n_rider_ways: usize,
+}
+
+struct PreparedRestrictions {
+    restrictions: Restrictions,
+    via: crate::via_ways::Pending,
+    car_restrictions: Restrictions,
+    car_via: crate::via_ways::Pending,
+}
+
+struct StretchTopology {
+    first: Big<u32>,
+    edge_to: Big<u32>,
+    edge_way: Big<u32>,
+    src: Big<u32>,
+    edge_geom: Big<u32>,
+}
+
+struct StreetContexts {
+    spans: Vec<(u32, u32)>,
+    street_context: Vec<[u32; 3]>,
+    context_geom: Vec<[i32; 2]>,
+}
+
+struct Adjacency {
+    first_out: Big<u32>,
+    arc_de: Big<u32>,
+}
+
+struct WayTables {
+    ways: osm::Ways,
+    way_order: Big<u32>,
+    str_offsets: Vec<u32>,
+    str_bytes: Vec<u8>,
+    meta: Vec<u8>,
+}
+
+struct JunctionScan {
+    junction: Big<u8>,
+    contexts: Vec<(usize, usize)>,
+    n_ferries: usize,
+}
+
+struct JunctionOrderInput<'a> {
+    ways: &'a osm::Ways,
+    car_ways: &'a [sidewinder_core::car::CarWay],
+    xy: &'a [[i32; 2]],
+    towers: Big<u32>,
+    junction: Big<u8>,
+    node_ids: Big<i64>,
+    node_flags: Big<u16>,
+    restrictions: Vec<osm::Restriction>,
+}
+
+struct StretchesInput<'a> {
+    nt: usize,
+    ne: usize,
+    tid: Big<u32>,
+    way_start: Big<u32>,
+    way_nodes: &'a [u32],
+    exit_nodes: Vec<u32>,
+}
+
+struct WaysAndBansInput {
+    nt: usize,
+    n_ways: usize,
+    first: Big<u32>,
+    edge_to: Big<u32>,
+    edge_way: Big<u32>,
+    adj: Adjacency,
+    street_context: Vec<[u32; 3]>,
+    context_geom: Vec<[i32; 2]>,
+    pr: PreparedRestrictions,
+    riding_speeds: Vec<graph::RidingSpeed>,
+    facility_facts: Vec<graph::FacilityFacts>,
+    rider_ways: Vec<sidewinder_core::rider_ends::RiderWay>,
+    way_sides: Vec<u8>,
+    car_ways: Vec<sidewinder_core::car::CarWay>,
+    car_signs: Vec<sidewinder_core::car::CarSign>,
+    car_exits: Vec<sidewinder_core::car::CarExit>,
+}
+
+struct GeometryInput {
+    ne: usize,
+    src: Big<u32>,
+    edge_geom: Big<u32>,
+    way_nodes: Big<u32>,
+    node_coord: Big<[i32; 2]>,
+    contexts: Vec<(usize, usize)>,
+    spans: Vec<(u32, u32)>,
+}
+
+fn find_junctions(ways: &osm::Ways, way_start: &[u32], way_nodes: &[u32], node_flags: &[u16]) -> Result<JunctionScan> {
+    // Private roads create connections for scofflaw profiles, but must not change
     // the whole-street measurements that decide ordinary bike and walk routes.
     let mut ordinary = vec![false; ways.len()];
     let mut n_ferries = 0usize;
@@ -295,8 +346,8 @@ pub fn build_file_with_format(
         }
         Ok(())
     })?;
-    let ordinary_junction = junctions(&way_start, &way_nodes, &node_flags, |wi| ordinary[wi as usize]);
-    let mut junction = junctions(&way_start, &way_nodes, &node_flags, |_| true);
+    let ordinary_junction = junctions(way_start, way_nodes, node_flags, |wi| ordinary[wi as usize]);
+    let mut junction = junctions(way_start, way_nodes, node_flags, |_| true);
     // Keep artificial loop splits too, even if a private entrance now splits
     // that loop elsewhere.
     for (j, old) in junction.iter_mut().zip(&ordinary_junction) {
@@ -304,8 +355,8 @@ pub fn build_file_with_format(
     }
     let mut contexts = Vec::new();
     each_stretch(
-        &way_start,
-        &way_nodes,
+        way_start,
+        way_nodes,
         |ix| ordinary_junction[ix as usize] != 0,
         |wi, at, len| {
             if ordinary[wi as usize] && way_nodes[at + 1..at + len - 1].iter().any(|&ix| junction[ix as usize] != 0) {
@@ -313,19 +364,18 @@ pub fn build_file_with_format(
             }
         },
     );
-    drop((ordinary, ordinary_junction));
+    Ok(JunctionScan { junction, contexts, n_ferries })
+}
 
-    mark("junctions");
-    // How many stretches and line points there'll be: enough to lay the file out.
+fn measure_geometry(junction: &[u8], way_start: &[u32], way_nodes: &[u32]) -> Result<GeometryMetrics> {
     let mut towers: Big<u32> = Big::with_capacity(junction.iter().filter(|&&j| j != 0).count());
     for (i, _) in junction.iter().enumerate().filter(|&(_, &j)| j != 0) {
         towers.push(i as u32);
     }
-    let nt = towers.len();
     let (mut ne, mut np) = (0usize, 0usize);
     each_stretch(
-        &way_start,
-        &way_nodes,
+        way_start,
+        way_nodes,
         |ix| junction[ix as usize] != 0,
         |_, _, len| {
             ne += 1;
@@ -335,13 +385,18 @@ pub fn build_file_with_format(
     if ne > (NONE / 2) as usize || np > NONE as usize {
         bail!("{ne} stretches and {np} line points: more than a graph can number; build a smaller region");
     }
+    Ok(GeometryMetrics { towers, ne, np })
+}
+
+fn create_sized_graph_file(path: &Path, format: u32, meta: serde_json::Value, as_of: Option<&str>, s: SectionSizes) -> Result<(GraphFile, Vec<u8>)> {
+    let is_v5 = format == FORMAT_V5;
     let meta = {
         let mut m = meta;
         m["format"] = serde_json::json!(format);
         m["sidewinder"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
         m["osm_as_of"] = serde_json::json!(as_of);
-        m["junctions"] = serde_json::json!(nt);
-        m["stretches"] = serde_json::json!(ne);
+        m["junctions"] = serde_json::json!(s.nt);
+        m["stretches"] = serde_json::json!(s.ne);
         // The rules the stored crossing grids are built under (section 7).
         m["crossing_grids"] = serde_json::json!(sidewinder_core::crossings::GRIDS);
         // The signals-near-junctions bits stored with it (section 7).
@@ -350,43 +405,62 @@ pub fn build_file_with_format(
     };
     let mut out = GraphFile::create_with_format(path, format)?;
     for (name, bytes) in [
-        ("node_coord", nt * size_of::<[i32; 2]>()),
-        ("node_flags", nt * size_of::<u32>()),
-        ("node_osm", nt * size_of::<i64>()),
-        ("edge_geom", (ne + 1) * size_of::<u32>()),
-        ("geom", np * size_of::<[i32; 2]>()),
-        ("geom_ele", np * size_of::<i16>()),
-        ("first_out", (nt + 1) * size_of::<u32>()),
-        ("arc_de", ne * 2 * size_of::<u32>()),
-        ("de_bearing", ne * 2 * size_of::<[u16; 2]>()),
-        ("way_flags", ways.len() * size_of::<u32>()),
-        ("ferries", n_ferries * size_of::<graph::FerryInfo>()),
-        ("way_sides", ways.len()),
-        ("car_ways", car_ways.len() * 4),
-        ("car_signs", car_signs.len() * 16),
-        ("str_offsets", str_offsets.len() * size_of::<u32>()),
-        ("str_bytes", str_bytes.len()),
+        ("node_coord", s.nt * size_of::<[i32; 2]>()),
+        ("node_flags", s.nt * size_of::<u32>()),
+        ("node_osm", s.nt * size_of::<i64>()),
+        ("edge_geom", (s.ne + 1) * size_of::<u32>()),
+        ("geom", s.np * size_of::<[i32; 2]>()),
+        ("geom_ele", s.np * size_of::<i16>()),
+        ("first_out", (s.nt + 1) * size_of::<u32>()),
+        ("arc_de", s.ne * 2 * size_of::<u32>()),
+        ("de_bearing", s.ne * 2 * size_of::<[u16; 2]>()),
+        ("way_flags", s.n_ways * size_of::<u32>()),
+        ("ferries", s.n_ferries * size_of::<graph::FerryInfo>()),
+        ("way_sides", s.n_ways),
+        ("car_ways", s.n_car_ways * 4),
+        ("car_signs", s.n_car_signs * 16),
+        ("str_offsets", s.n_str_offsets * size_of::<u32>()),
+        ("str_bytes", s.n_str_bytes),
         ("meta", meta.len()),
-        ("facility_facts", facility_facts.len() * size_of::<graph::FacilityFacts>()),
-        ("riding_speeds", riding_speeds.len() * size_of::<graph::RidingSpeed>()),
-        ("rider_ways", rider_ways.len() * size_of::<sidewinder_core::rider_ends::RiderWay>()),
+        ("facility_facts", s.n_facility_facts * size_of::<graph::FacilityFacts>()),
+        ("riding_speeds", s.n_riding_speeds * size_of::<graph::RidingSpeed>()),
+        ("rider_ways", s.n_rider_ways * size_of::<sidewinder_core::rider_ends::RiderWay>()),
     ] {
         out.size(name, bytes)?;
     }
     if is_v5 {
-        out.size("edges_hot", ne * size_of::<HotEdge>())?;
-        out.size("edge_climb_q", ne * size_of::<Climb8>())?;
-        out.size("ways_hot", ways.len() * size_of::<HotWay>())?;
-        out.size("ways_cold", ways.len() * size_of::<ColdWay>())?;
+        out.size("edges_hot", s.ne * size_of::<HotEdge>())?;
+        out.size("edge_climb_q", s.ne * size_of::<Climb8>())?;
+        out.size("ways_hot", s.n_ways * size_of::<HotWay>())?;
+        out.size("ways_cold", s.n_ways * size_of::<ColdWay>())?;
     } else {
-        out.size("edge_from", ne * size_of::<u32>())?;
-        out.size("edge_to", ne * size_of::<u32>())?;
-        out.size("edge_way", ne * size_of::<u32>())?;
-        out.size("edge_len", ne * size_of::<f32>())?;
-        out.size("edge_climb", ne * size_of::<Climb>())?;
-        out.size("ways", ways.len() * size_of::<WayInfo>())?;
+        out.size("edge_from", s.ne * size_of::<u32>())?;
+        out.size("edge_to", s.ne * size_of::<u32>())?;
+        out.size("edge_way", s.ne * size_of::<u32>())?;
+        out.size("edge_len", s.ne * size_of::<f32>())?;
+        out.size("edge_climb", s.ne * size_of::<Climb>())?;
+        out.size("ways", s.n_ways * size_of::<WayInfo>())?;
     }
+    Ok((out, meta))
+}
 
+fn prepare_junction_order(
+    out: &mut GraphFile,
+    car_exits: &mut [sidewinder_core::car::CarExit],
+    input: JunctionOrderInput<'_>,
+) -> Result<(Big<u32>, Vec<u32>, PreparedRestrictions)> {
+    let JunctionOrderInput {
+        ways,
+        car_ways,
+        xy,
+        towers,
+        junction,
+        node_ids,
+        node_flags,
+        restrictions,
+    } = input;
+    let n = node_ids.len();
+    let nt = towers.len();
     // What the junctions need from the node lists, gathered now so that the
     // lists can go.
     let mut osm: Big<i64> = Big::with_capacity(nt);
@@ -397,28 +471,32 @@ pub fn build_file_with_format(
     }
     let car_rs: Vec<_> = restrictions.to_vec();
     let (car_via, car_rs): (Vec<_>, Vec<_>) = car_rs.into_iter().partition(|r| !r.via_ways.is_empty());
-    let mut car_via = crate::via_ways::Pending::prepare_car(car_via, &ways, &car_ways)?;
+    let car_via = crate::via_ways::Pending::prepare_car(car_via, ways, car_ways)?;
     let mut car_restrictions = Restrictions::prepare_car(
         car_rs,
-        &ways,
+        ways,
         |id| {
             let i = node_ids.binary_search(&id).ok()?;
             (junction[i] != 0).then_some((i as u32, node_flags[i]))
         },
-        &car_ways,
+        car_ways,
     )?;
     // Preserve the bike reader's original relation selection, including via-way rows.
     let restrictions: Vec<_> = restrictions.into_iter().filter(|r| !r.via_ways.is_empty() || !r.kind.is_empty()).collect();
     let (via, restrictions): (Vec<_>, Vec<_>) = restrictions.into_iter().partition(|r| !r.via_ways.is_empty());
-    let mut via = crate::via_ways::Pending::prepare(via, &ways)?;
-    let mut restrictions = Restrictions::prepare(restrictions, &ways, |id| {
+    let via = crate::via_ways::Pending::prepare(via, ways)?;
+    let mut restrictions = Restrictions::prepare(restrictions, ways, |id| {
         let i = node_ids.binary_search(&id).ok()?;
         (junction[i] != 0).then_some((i as u32, node_flags[i]))
     })?;
     // The reader collects exits only after finding their ID in node_ids;
     // missing neighbours can still leave that node outside every retained run.
-    let exit_nodes: Vec<_> = car_exits.iter().map(|e| node_ids.binary_search(&e.node).unwrap() as u32).collect();
+    let exit_nodes: Vec<_> = car_exits
+        .iter()
+        .map(|e| node_ids.binary_search(&e.node).expect("car exit node must exist in node_ids") as u32)
+        .collect();
     drop((node_ids, node_flags));
+
     // Junctions along a Hilbert curve, ties in id order: each key holds its
     // junction's place in `towers` below the curve's position.
     let (mut minx, mut miny, mut maxx, mut maxy) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -457,14 +535,38 @@ pub fn build_file_with_format(
         exit.location = tid[ix as usize];
     }
     drop((order, towers, junction));
+    Ok((
+        tid,
+        exit_nodes,
+        PreparedRestrictions {
+            restrictions,
+            via,
+            car_restrictions,
+            car_via,
+        },
+    ))
+}
 
-    mark("junction order");
+fn build_stretches(
+    out: &mut GraphFile,
+    input: StretchesInput<'_>,
+    car_exits: &mut Vec<sidewinder_core::car::CarExit>,
+    stats: &mut BuildStats,
+) -> Result<StretchTopology> {
+    let StretchesInput {
+        nt,
+        ne,
+        tid,
+        way_start,
+        way_nodes,
+        exit_nodes,
+    } = input;
     // 2. Stretches between junctions, sorted by the junctions they join; two
     // that join the same pair keep the order they were made in. Counted
     // first, so that each goes straight into its place.
     let is_junction = |ix: u32| tid[ix as usize] != NONE;
     let mut first: Big<u32> = Big::zeroed(nt + 1);
-    each_stretch(&way_start, &way_nodes, is_junction, |_, at, _| {
+    each_stretch(&way_start, way_nodes, is_junction, |_, at, _| {
         first[tid[way_nodes[at] as usize] as usize + 1] += 1;
     });
     for i in 0..nt {
@@ -476,7 +578,7 @@ pub fn build_file_with_format(
     // summed into where they'll start in the file) how many there are.
     let mut src: Big<u32> = Big::zeroed(ne);
     let mut edge_geom: Big<u32> = Big::zeroed(ne + 1);
-    each_stretch(&way_start, &way_nodes, is_junction, |wi, at, len| {
+    each_stretch(&way_start, way_nodes, is_junction, |wi, at, len| {
         let a = tid[way_nodes[at] as usize] as usize;
         let s = first[a] as usize;
         first[a] += 1;
@@ -531,7 +633,16 @@ pub fn build_file_with_format(
     for e in 0..ne {
         edge_geom[e + 1] += edge_geom[e];
     }
-    mark("stretches");
+    Ok(StretchTopology {
+        first,
+        edge_to,
+        edge_way,
+        src,
+        edge_geom,
+    })
+}
+
+fn build_street_contexts(out: &mut GraphFile, contexts: &[(usize, usize)], way_nodes: &[u32], xy: &[[i32; 2]], src: &[u32]) -> Result<StreetContexts> {
     let mut context_geom = Vec::new();
     let spans: Vec<(u32, u32)> = contexts
         .iter()
@@ -541,11 +652,6 @@ pub fn build_file_with_format(
             (begin, context_geom.len() as u32)
         })
         .collect();
-    // Whole-street climbs are shared by all pieces split by private entrances.
-    // Work each out once, where its first piece is visited in the parallel,
-    // spatially ordered geometry pass. A separate sweep would decode tiles
-    // serially, then evict most of them before that pass on a large extract.
-    let context_values: Vec<OnceLock<(f64, Climb)>> = (0..contexts.len()).map(|_| OnceLock::new()).collect();
     let mut street_context = Vec::new();
     for (e, &at) in src.iter().enumerate() {
         let i = contexts.partition_point(|&(start, _)| start <= at as usize);
@@ -559,12 +665,19 @@ pub fn build_file_with_format(
     }
     out.size("street_context", street_context.len() * size_of::<[u32; 3]>())?;
     out.size("context_geom", context_geom.len() * size_of::<[i32; 2]>())?;
+    Ok(StreetContexts {
+        spans,
+        street_context,
+        context_geom,
+    })
+}
 
+fn write_edges_and_adjacency(out: &mut GraphFile, is_v5: bool, nt: usize, st: &StretchTopology) -> Result<Adjacency> {
     if !is_v5 {
         let mut from = Vec::with_capacity(RUN);
         let mut written = 0;
         for a in 0..nt {
-            for _ in first[a]..first[a + 1] {
+            for _ in st.first[a]..st.first[a + 1] {
                 from.push(a as u32);
                 if from.len() == RUN {
                     out.write("edge_from", written, &from)?;
@@ -574,17 +687,16 @@ pub fn build_file_with_format(
             }
         }
         out.write("edge_from", written, &from)?;
-        out.write("edge_to", 0, &edge_to)?;
+        out.write("edge_to", 0, &st.edge_to)?;
     }
-    out.write("edge_geom", 0, &edge_geom)?;
+    out.write("edge_geom", 0, &st.edge_geom)?;
 
-    mark("edges");
     // 3. Adjacency: every direction out of each junction.
     let mut first_out: Big<u32> = Big::zeroed(nt + 1);
     for a in 0..nt {
-        for e in first[a] as usize..first[a + 1] as usize {
+        for e in st.first[a] as usize..st.first[a + 1] as usize {
             first_out[a + 1] += 1;
-            first_out[edge_to[e] as usize + 1] += 1;
+            first_out[st.edge_to[e] as usize + 1] += 1;
         }
     }
     for i in 0..nt {
@@ -593,8 +705,8 @@ pub fn build_file_with_format(
     let mut pos = Big::copy_of(&first_out[..nt]);
     let mut arc_de: Big<u32> = Big::zeroed(first_out[nt] as usize);
     for a in 0..nt {
-        for e in first[a] as usize..first[a + 1] as usize {
-            let b = edge_to[e] as usize;
+        for e in st.first[a] as usize..st.first[a + 1] as usize {
+            let b = st.edge_to[e] as usize;
             arc_de[pos[a] as usize] = (e * 2) as u32;
             pos[a] += 1;
             arc_de[pos[b] as usize] = (e * 2 + 1) as u32;
@@ -603,48 +715,57 @@ pub fn build_file_with_format(
     }
     out.write("first_out", 0, &first_out)?;
     out.write("arc_de", 0, &arc_de)?;
-    let (turn_bans, flags) = restrictions.resolve(&edge_way, &first_out, &arc_de);
+    Ok(Adjacency { first_out, arc_de })
+}
+
+fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: WaysAndBansInput, stats: &mut BuildStats) -> Result<Big<u32>> {
+    let WaysAndBansInput {
+        nt,
+        n_ways,
+        first,
+        edge_to,
+        mut edge_way,
+        adj,
+        street_context,
+        context_geom,
+        mut pr,
+        mut riding_speeds,
+        mut facility_facts,
+        mut rider_ways,
+        mut way_sides,
+        car_ways,
+        mut car_signs,
+        car_exits,
+    } = input;
+    let (turn_bans, flags) = pr.restrictions.resolve(&edge_way, &adj.first_out, &adj.arc_de);
     let car_usable = |de: u32| {
         let c = car_ways[edge_way[(de / 2) as usize] as usize];
         if de & 1 == 0 { c.fwd > 0 } else { c.bwd > 0 }
     };
-    let (car_bans, car_flags) = car_restrictions.resolve_with(&edge_way, &first_out, &arc_de, car_usable);
-    let car_expanded = car_via.resolve_with(&edge_way, &first_out, &arc_de, &edge_to, &first, car_usable);
+    let (car_bans, car_flags) = pr.car_restrictions.resolve_with(&edge_way, &adj.first_out, &adj.arc_de, car_usable);
+    let car_expanded = pr.car_via.resolve_with(&edge_way, &adj.first_out, &adj.arc_de, &edge_to, &first, car_usable);
     eprintln!(
         "car restrictions: {} used, {} skipped, {} banned turns; via-way: {} used, {} skipped ({} states, {} turns)",
-        car_restrictions.stats.used,
-        car_restrictions.stats.skipped(),
+        pr.car_restrictions.stats.used,
+        pr.car_restrictions.stats.skipped(),
         car_bans.len(),
-        car_via.stats.used,
-        car_via.stats.skipped(),
+        pr.car_via.stats.used,
+        pr.car_via.stats.skipped(),
         car_expanded.states.len(),
         car_expanded.turns.len(),
     );
-    let expanded = via.resolve(&edge_way, &first_out, &arc_de, &edge_to, &first);
+    let expanded = pr.via.resolve(&edge_way, &adj.first_out, &adj.arc_de, &edge_to, &first);
     // Restriction preparation relies on OSM-id order. Resolve both node and
     // via-way rules to stretch directions before changing any way numbers;
     // their stored sections then need no remapping. Street contexts are also
     // stretch-indexed, and strings keep their existing IDs.
-    let way_order = spatial_ways(
-        &mut edge_way,
-        &mut riding_speeds,
-        &mut facility_facts,
-        &mut rider_ways,
-        &mut way_sides,
-        ways.len(),
-    );
-    let mut way_number: Big<u32> = Big::zeroed(way_order.len());
-    for (new, &old) in way_order.iter().enumerate() {
-        way_number[old as usize] = new as u32;
-    }
+    let (way_order, way_number) = spatial_ways(&mut edge_way, &mut riding_speeds, &mut facility_facts, &mut rider_ways, &mut way_sides, n_ways);
     for sign in &mut car_signs {
         sign.way = way_number[sign.way as usize];
     }
     car_signs.sort_unstable_by_key(|s| s.way);
     drop(way_number);
-    let remapped_cars: Vec<_> = way_order.iter().map(|&old| car_ways[old as usize]).collect();
-    drop(car_ways);
-    let car_ways = remapped_cars;
+    let car_ways: Vec<_> = way_order.iter().map(|&old| car_ways[old as usize]).collect();
     if is_v5 {
         let mut hot = Vec::with_capacity(RUN);
         let mut written = 0;
@@ -667,8 +788,8 @@ pub fn build_file_with_format(
     } else {
         out.write("edge_way", 0, &edge_way)?;
     }
-    stats.restrictions = restrictions.stats;
-    stats.restrictions.via = via.stats;
+    stats.restrictions = pr.restrictions.stats;
+    stats.restrictions.via = pr.via.stats;
     out.size("turn_bans", turn_bans.len() * size_of::<[u32; 2]>())?;
     out.write("turn_bans", 0, &turn_bans)?;
     out.write("way_sides", 0, &way_sides)?;
@@ -678,8 +799,7 @@ pub fn build_file_with_format(
     out.write("riding_speeds", 0, &riding_speeds)?;
     out.write("street_context", 0, &street_context)?;
     out.write("context_geom", 0, &context_geom)?;
-    drop((street_context, context_geom));
-    drop(riding_speeds);
+    drop((street_context, context_geom, riding_speeds));
     for (v, flags) in flags {
         out.write("node_flags", v as usize, &[u32::from(flags)])?;
     }
@@ -723,15 +843,29 @@ pub fn build_file_with_format(
         out.write("node_flags", v as usize, &[flag])?;
     }
     eprintln!("car signs: {}", car_signs.len());
-    drop((car_ways, car_signs, car_exits, car_bans, car_flags, car_expanded));
-    drop((turn_bans, edge_way));
-    drop((first_out, pos, arc_de, edge_to, first));
+    Ok(way_order)
+}
 
-    mark("adjacency");
+fn write_geometry_and_dem(out: &GraphFile, is_v5: bool, dem: Option<&Dem>, input: GeometryInput) -> Result<()> {
+    let GeometryInput {
+        ne,
+        src,
+        edge_geom,
+        way_nodes,
+        node_coord,
+        contexts,
+        spans,
+    } = input;
     // 4. Each stretch's line, and what's worked out from it: its length,
     // climbing, the bearings at both ends of each direction (judged over
     // 10 m), and each point's elevation. A run of stretches at a time on
     // every core, written straight to the file.
+    // Whole-street climbs are shared by all pieces split by private entrances.
+    // Work each out once, where its first piece is visited in the parallel,
+    // spatially ordered geometry pass. A separate sweep would decode tiles
+    // serially, then evict most of them before that pass on a large extract.
+    let xy: &[[i32; 2]] = &node_coord;
+    let context_values: Vec<OnceLock<(f64, Climb)>> = (0..contexts.len()).map(|_| OnceLock::new()).collect();
     let deg = |p: &[i32; 2]| [to_deg(p[0]), to_deg(p[1])];
     let cd = |b: f64| ((b * 100.0).round() as u32 % 36000) as u16;
     // Give work stealing a nearby window of runs, rather than the whole
@@ -745,7 +879,7 @@ pub fn build_file_with_format(
             .try_for_each_init(Run::default, |r, c| -> Result<()> {
                 let (e0, e1) = (c * RUN, ((c + 1) * RUN).min(ne));
                 let base = edge_geom[e0] as usize;
-                // The run's stretches are a small patch of map: mostly one tile.
+                // The run's stretches are a small patch of terrain: mostly one tile.
                 let mut elevation = dem.map(|d| d.sampler());
                 r.geom.clear();
                 for e in e0..e1 {
@@ -819,13 +953,23 @@ pub fn build_file_with_format(
                 Ok(())
             })?;
     }
-    drop((src, edge_geom, way_nodes, node_coord, contexts, context_values, spans));
+    drop((src, edge_geom, way_nodes, contexts, context_values, spans));
+    drop(node_coord);
     if let Some(dem) = dem {
         dem.release_tiles();
     }
+    Ok(())
+}
 
-    mark("geometry");
+fn write_ways_and_meta(out: &mut GraphFile, is_v5: bool, n_ferries: usize, tables: WayTables) -> Result<()> {
     // 5. The ways, ferry metadata, spare way flags, strings, and build meta.
+    let WayTables {
+        ways,
+        way_order,
+        str_offsets,
+        str_bytes,
+        meta,
+    } = tables;
     let n_ways = ways.len();
     let mut ferries = Vec::with_capacity(n_ferries);
     ways.in_order(&way_order, |first, ws| {
@@ -869,9 +1013,10 @@ pub fn build_file_with_format(
     out.write("str_offsets", 0, &str_offsets)?;
     out.write("str_bytes", 0, &str_bytes)?;
     out.write("meta", 0, &meta)?;
-    drop((str_offsets, str_bytes, meta));
+    Ok(())
+}
 
-    mark("ways");
+fn write_snap_index(out: &mut GraphFile) -> Result<()> {
     // 6. The snapping index, worked out by core from the file so far, as
     // graph::save works it out from a graph in memory.
     for name in [
@@ -901,10 +1046,10 @@ pub fn build_file_with_format(
     out.size("snap", index.len() * size_of::<u32>())?;
     out.write("snap", 0, &index)?;
     out.write_table()?;
-    drop(index);
-    mark("snap");
-    // 7. Startup indexes from the mapped graph, computed in read-only passes
-    // whose mappings are dropped before writing each section to disk.
+    Ok(())
+}
+
+fn write_coverage_section(out: &mut GraphFile, area: &[[i32; 3]], within: &[[i32; 3]]) -> Result<()> {
     out.reach("coverage")?;
     // SAFETY: returns owned coverage rows and bbox; mapping drops before write.
     let (bbox, rows) = unsafe {
@@ -923,8 +1068,10 @@ pub fn build_file_with_format(
     out.write("coverage_bbox", 0, &[bbox])?;
     out.size("area", std::mem::size_of_val(area))?;
     out.write("area", 0, area)?;
-    drop(rows);
-    mark("coverage");
+    Ok(())
+}
+
+fn write_rider_crossings(out: &mut GraphFile) -> Result<()> {
     out.reach_end()?;
     out.write_table()?;
     // SAFETY: returns owned crossing grids; mapping drops before write.
@@ -945,8 +1092,10 @@ pub fn build_file_with_format(
     drop(signals);
     out.reach_end()?;
     out.write_table()?;
-    mark("rider crossings");
-    // Append connectivity only after the large importer and rider workspaces go.
+    Ok(())
+}
+
+fn write_car_connectivity(out: &mut GraphFile) -> Result<()> {
     // SAFETY: returns owned car_ends rows; mapping drops before write.
     let (ends, areas, pieces) = unsafe { out.with_graph(|g| Ok(crate::car_network::ends(g))) }?;
     out.size("car_ends", ends.len() * 8)?;
@@ -971,8 +1120,10 @@ pub fn build_file_with_format(
     out.size("car_islands", islands.len() * 4)?;
     out.write("car_islands", 0, &islands)?;
     eprintln!("car islands: {components} small SCCs, {count} island stretches");
-    drop(islands);
-    mark("car connectivity");
+    Ok(())
+}
+
+fn write_rider_connectivity(out: &mut GraphFile) -> Result<()> {
     // Private streets for riders, a mode at a time, after the car's.
     let mut end_bits = Vec::new();
     let mut opened_islands = Vec::new();
@@ -1000,8 +1151,203 @@ pub fn build_file_with_format(
     out.write("rider_end_bits", 0, &end_bits)?;
     out.size("rider_islands", opened_islands.len() * 4)?;
     out.write("rider_islands", 0, &opened_islands)?;
-    drop((end_bits, opened_islands));
+    Ok(())
+}
+
+/// Like `build_file_with_area`, selecting the output `.swmap` binary format
+/// (`4` for `SWMAP004`, `5` for `SWMAP005` hot/cold layout).
+pub fn build_file_with_format(
+    ex: Extract,
+    dem: Option<&Dem>,
+    meta: serde_json::Value,
+    area: &[[i32; 3]],
+    within: &[[i32; 3]],
+    path: &Path,
+    format: u32,
+) -> Result<(Graph, BuildStats)> {
+    anyhow::ensure!(
+        format == FORMAT || format == FORMAT_V5,
+        "unsupported graph format {format} (expected {FORMAT} or {FORMAT_V5})"
+    );
+    let is_v5 = format == FORMAT_V5;
+    let mut previous = std::time::Instant::now();
+    let mut timings = Vec::new();
+    let mut mark = |name: &str| {
+        let now = std::time::Instant::now();
+        let (reads, seconds) = dem.map_or((0, 0.0), Dem::work);
+        timings.push(format!(
+            "{name} {:.3}s ({reads} reads, {seconds:.3}s DEM work)",
+            now.duration_since(previous).as_secs_f64()
+        ));
+        if sidewinder_core::env::var_os("BUILD_PEAKS").is_some() {
+            eprintln!("{name}: peak bytes {}", sidewinder_core::memory::peak_rss_bytes());
+        }
+        previous = now;
+    };
+    let Extract {
+        as_of,
+        ways_read,
+        countries: _,
+        ways,
+        riding_speeds,
+        facility_facts,
+        way_sides,
+        car_ways,
+        car_signs,
+        mut car_exits,
+        rider_ways,
+        way_start,
+        way_nodes,
+        node_ids,
+        node_coord,
+        node_flags,
+        str_offsets,
+        str_bytes,
+        restrictions,
+    } = ex;
+    let mut stats = BuildStats {
+        ways_read,
+        ways_kept: ways.len(),
+        nodes_used: node_ids.len(),
+        car_exits_skipped: 0,
+        restrictions: RestrictionStats::default(),
+    };
+
+    let JunctionScan { junction, contexts, n_ferries } = find_junctions(&ways, &way_start, &way_nodes, &node_flags)?;
+    mark("junctions");
+
+    let metrics = measure_geometry(&junction, &way_start, &way_nodes)?;
+    let nt = metrics.towers.len();
+    let ne = metrics.ne;
+    let (mut out, meta_bytes) = create_sized_graph_file(
+        path,
+        format,
+        meta,
+        as_of.as_deref(),
+        SectionSizes {
+            nt,
+            ne,
+            np: metrics.np,
+            n_ways: ways.len(),
+            n_ferries,
+            n_car_ways: car_ways.len(),
+            n_car_signs: car_signs.len(),
+            n_str_offsets: str_offsets.len(),
+            n_str_bytes: str_bytes.len(),
+            n_facility_facts: facility_facts.len(),
+            n_riding_speeds: riding_speeds.len(),
+            n_rider_ways: rider_ways.len(),
+        },
+    )?;
+
+    let (tid, exit_nodes, prepared_restrictions) = prepare_junction_order(
+        &mut out,
+        &mut car_exits,
+        JunctionOrderInput {
+            ways: &ways,
+            car_ways: &car_ways,
+            xy: &node_coord,
+            towers: metrics.towers,
+            junction,
+            node_ids,
+            node_flags,
+            restrictions,
+        },
+    )?;
+    mark("junction order");
+
+    let st = build_stretches(
+        &mut out,
+        StretchesInput {
+            nt,
+            ne,
+            tid,
+            way_start,
+            way_nodes: &way_nodes,
+            exit_nodes,
+        },
+        &mut car_exits,
+        &mut stats,
+    )?;
+    mark("stretches");
+
+    let sc = build_street_contexts(&mut out, &contexts, &way_nodes, &node_coord, &st.src)?;
+    let adj = write_edges_and_adjacency(&mut out, is_v5, nt, &st)?;
+    mark("edges");
+
+    let way_order = resolve_and_write_ways_and_bans(
+        &mut out,
+        is_v5,
+        WaysAndBansInput {
+            nt,
+            n_ways: ways.len(),
+            first: st.first,
+            edge_to: st.edge_to,
+            edge_way: st.edge_way,
+            adj,
+            street_context: sc.street_context,
+            context_geom: sc.context_geom,
+            pr: prepared_restrictions,
+            riding_speeds,
+            facility_facts,
+            rider_ways,
+            way_sides,
+            car_ways,
+            car_signs,
+            car_exits,
+        },
+        &mut stats,
+    )?;
+    mark("adjacency");
+
+    write_geometry_and_dem(
+        &out,
+        is_v5,
+        dem,
+        GeometryInput {
+            ne,
+            src: st.src,
+            edge_geom: st.edge_geom,
+            way_nodes,
+            node_coord,
+            contexts,
+            spans: sc.spans,
+        },
+    )?;
+    mark("geometry");
+
+    write_ways_and_meta(
+        &mut out,
+        is_v5,
+        n_ferries,
+        WayTables {
+            ways,
+            way_order,
+            str_offsets,
+            str_bytes,
+            meta: meta_bytes,
+        },
+    )?;
+    mark("ways");
+
+    write_snap_index(&mut out)?;
+    mark("snap");
+
+    // 7. Startup indexes from the mapped graph, computed in read-only passes
+    // whose mappings are dropped before writing each section to disk.
+    write_coverage_section(&mut out, area, within)?;
+    mark("coverage");
+
+    write_rider_crossings(&mut out)?;
+    mark("rider crossings");
+
+    // Append connectivity only after the large importer and rider workspaces go.
+    write_car_connectivity(&mut out)?;
+    mark("car connectivity");
+
+    write_rider_connectivity(&mut out)?;
     mark("rider connectivity");
+
     out.reach_end()?;
     out.write_table()?;
     // 8. Canonical 16-byte content digest (`graph_id`), validated by every sidecar.
@@ -1150,14 +1496,15 @@ mod tests {
         ];
         let mut sides = vec![1, 2, 4, 5, 8, 10];
         let mut riders = [3, 0].map(|way| sidewinder_core::rider_ends::RiderWay { way, ..Default::default() });
-        let order = spatial_ways(&mut edges, &mut speeds, &mut facts, &mut riders, &mut sides, 6);
+        let (order, number) = spatial_ways(&mut edges, &mut speeds, &mut facts, &mut riders, &mut sides, 6);
         assert_eq!(riders.map(|r| r.way), [0, 3], "renumbered and sorted with the ways");
         assert_eq!(sides, [5, 2, 8, 1, 4, 10]);
         assert_eq!(facts.map(|f| (f.way, f.against, f.surface)), [(0, 0, 30), (0, 1, 31), (1, 0, 10), (5, 1, 51)]);
         assert_eq!(&*order, [3, 1, 4, 0, 2, 5]);
+        assert_eq!(&*number, [3, 1, 4, 0, 2, 5]);
         assert_eq!(edges, [0, 1, 0, 2, 1]);
         assert_eq!(speeds.map(|s| (s.way, s.fwd, s.bwd)), [(0, 9.0, 10.0), (1, 7.0, 8.0), (5, 11.0, 12.0)]);
-        assert!(spatial_ways(&mut [], &mut [], &mut [], &mut [], &mut Vec::new(), 0).is_empty());
+        assert!(spatial_ways(&mut [], &mut [], &mut [], &mut [], &mut Vec::new(), 0).0.is_empty());
     }
 
     fn graph(spokes: usize) -> Graph {

@@ -85,7 +85,7 @@ pub struct WaypointObject {
     #[serde(rename = "maxExtraDuration")]
     pub max_extra: Option<f64>,
     pub id: Option<String>,
-    /// A places id (#136): passed at its outline's edge where the places
+    /// A places id: passed at its outline's edge where the places
     /// index has one, else at `point`; echoed in its `passes` entry.
     pub place: Option<String>,
 }
@@ -137,7 +137,7 @@ pub(crate) struct PassBy {
     pub within: f64,
     pub max_extra: Option<f64>,
     pub id: Option<String>,
-    /// The places id it was sent with (#136).
+    /// The places id it was sent with.
     pub place: Option<String>,
     /// That place's outline, where the places index has one: the point is
     /// passed at its edge (`pass_places::outline_pass`). Set after reading.
@@ -335,7 +335,7 @@ impl Map {
     }
 
     /// `search_passing`, and what the leg's first search settled
-    /// (`Ladder::first`), for the customizer's ask (#84).
+    /// (`Ladder::first`), for the customizer's ask.
     pub(crate) fn search_passing_counted(
         &self,
         m: &Arc<Metric<'static>>,
@@ -346,21 +346,19 @@ impl Map {
         work: Work,
     ) -> (Passed, usize) {
         let (plain, ladder) = self.search_capped_with(m, a, b, control, None, usize::MAX);
-        (plain.and_then(|plain| self.passing_after(m, a, b, control, points, work, plain)), ladder.first)
+        let ctx = PassingCtx { m, a, b, control };
+        (plain.and_then(|plain| self.passing_after(&ctx, points, work, plain)), ladder.first)
     }
 
     /// `search_passing` past its points, after the leg's plain search.
-    #[allow(clippy::too_many_arguments)]
     fn passing_after(
         &self,
-        m: &Arc<Metric<'static>>,
-        a: &Snap,
-        b: &Snap,
-        control: &SearchControl,
+        ctx: &PassingCtx<'_>,
         points: &[&PassBy],
         work: Work,
         plain: (Route, Arc<Metric<'static>>),
     ) -> Result<(Route, Arc<Metric<'static>>, Vec<Outcome>), Problem> {
+        let (m, a, b, control) = (ctx.m, ctx.a, ctx.b, ctx.control);
         let base = plain.0.time;
         let passing = control.beside(work.total.saturating_sub(control.work.used()).max(work.floor));
         let mut out: Vec<Outcome> = points.iter().map(|_| Outcome::default()).collect();
@@ -446,24 +444,21 @@ impl Map {
     }
 }
 
+struct PassingCtx<'a> {
+    m: &'a Arc<Metric<'static>>,
+    a: &'a Snap,
+    b: &'a Snap,
+    control: &'a SearchControl,
+}
+
 /// The answer's `passes`, one entry per pass-by point in request order:
 /// `routes` are the trip's legs as the answer joined them (`shape_legs_kept`),
 /// and `kept` the joined line's points the answer's `coords` kept.
 pub(crate) fn answer(passes: &[PassBy], outcomes: &[Vec<Outcome>], routes: &[Route], kept: &[usize]) -> Value {
     // The legs' lines joined, a shared stop once, as the answer joins them;
     // where each leg starts on it, and the metres along it to each point.
-    let mut line: Vec<[f64; 2]> = Vec::new();
-    let mut starts = Vec::with_capacity(routes.len());
-    for r in routes {
-        let same = line.last().zip(r.coords.first()).is_some_and(|(a, b)| a[0] == b[0] && a[1] == b[1]);
-        let skip = usize::from(same);
-        starts.push(line.len().saturating_sub(skip));
-        line.extend(r.coords.iter().skip(skip));
-    }
-    let mut along = vec![0.0];
-    for w in line.windows(2) {
-        along.push(along.last().unwrap() + sidewinder_core::geo::haversine(w[0], w[1]));
-    }
+    let (line, starts) = crate::shape::join_coords(routes.iter().map(|r| r.coords.as_slice()));
+    let along = crate::shape::cumulative_distances(&line);
     let mut next = vec![0; outcomes.len()];
     let entries: Vec<Value> = passes
         .iter()
@@ -513,7 +508,7 @@ fn approach(route: &Route, piece: usize, start: usize, along: &[f64], line: &[[f
         let first = start + route.piece_first[k];
         first..=first + route.pieces[k].pts.len().saturating_sub(1)
     };
-    // To the outline's edge where the point is a place's outline (#136).
+    // To the outline's edge where the point is a place's outline.
     let fitter = p.outline.as_ref().map(|o| crate::pass_places::Fitter::new(o.point, Some(o)));
     let nearest = |range: std::ops::RangeInclusive<usize>| match &fitter {
         Some(f) => f.closest(line, range),

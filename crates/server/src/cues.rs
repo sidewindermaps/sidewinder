@@ -1,4 +1,4 @@
-//! Cues on a trip's turn steps (#41; docs/API.md, "Cues"). Asked for with
+//! Cues on a trip's turn steps (docs/API.md, "Cues"). Asked for with
 //! `cues`, a left or right can say which opening it is on its side
 //! (`ordinal`: `sidewinder_core::cues`), and the place standing at its
 //! corner (`landmark`), from the places along the route: one read of the
@@ -374,16 +374,6 @@ fn pick(c: &Corner, cands: &[Cand], extra: Option<&[Passed]>, junction_at: f64, 
     best.map(|b| b.0)
 }
 
-/// Metres along a line at each of its points.
-fn cumulative(line: &[[f64; 2]]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(line.len());
-    out.push(0.0);
-    for w in line.windows(2) {
-        out.push(out[out.len() - 1] + haversine(w[0], w[1]));
-    }
-    out
-}
-
 /// A picked corner landmark, serialized directly on a turn step.
 /// Fields are in alphabetical JSON key order for byte-identical output.
 #[derive(serde::Serialize)]
@@ -481,7 +471,7 @@ fn pick_landmarks(
     if corners.is_empty() || line.len() < 2 {
         return (picked, done);
     }
-    let cum = cumulative(line);
+    let cum = crate::shape::cumulative_distances(line);
     let length = cum[cum.len() - 1];
     let every = PlaceFilter::default();
     let limit = ((length / READ_EVERY_M) as usize).clamp(MIN_READ, MAX_READ);

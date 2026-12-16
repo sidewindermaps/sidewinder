@@ -32,6 +32,17 @@ pub struct Nodes {
     bits: Vec<AtomicU64>,
     rank: Vec<u64>,
     locs: Vec<AtomicU64>,
+    sealed: bool,
+}
+
+impl std::fmt::Debug for Nodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nodes")
+            .field("bit_words", &self.bits.len())
+            .field("wanted", &self.locs.len())
+            .field("sealed", &self.sealed)
+            .finish()
+    }
 }
 
 /// Zeroed atomics, from calloc: pages are only taken as they're written.
@@ -67,15 +78,25 @@ impl Nodes {
             bits: zeroed_atomics(words),
             rank: Vec::new(),
             locs: Vec::new(),
+            sealed: false,
         })
     }
 
+    /// Allocates a node index covering ids `0..=max_id`.
+    ///
+    /// # Panics
+    /// Panics if `max_id` exceeds [`MAX_NODE_ID`]. Use [`Nodes::try_new`] to
+    /// handle untrusted or out-of-range inputs without panicking.
     pub fn new(max_id: i64) -> Nodes {
         Self::try_new(max_id).expect("max node id exceeds MAX_NODE_ID")
     }
 
     /// Marks a node as wanted; ids past `new`'s and below 0 are ignored.
+    ///
+    /// # Panics
+    /// Panics if called after [`Nodes::seal`].
     pub fn want(&self, id: i64) {
+        assert!(!self.sealed, "Nodes::want called after Nodes::seal");
         if id >= 0 && ((id as usize) >> 6) < self.bits.len() {
             self.bits[id as usize >> 6].fetch_or(1 << (id & 63), Ordering::Relaxed);
         }
@@ -93,6 +114,7 @@ impl Nodes {
         }
         self.rank = rank;
         self.locs = zeroed_atomics(n as usize);
+        self.sealed = true;
     }
 
     #[inline]
@@ -116,7 +138,11 @@ impl Nodes {
 
     /// A wanted node's location (1e-7 degrees); others and out-of-WGS84
     /// coordinates are ignored.
+    ///
+    /// # Panics
+    /// Panics if called before [`Nodes::seal`].
     pub fn put(&self, id: i64, lon: i32, lat: i32) {
+        assert!(self.sealed, "Nodes::put called before Nodes::seal");
         if !valid_coord(lon, lat) {
             return;
         }
@@ -128,7 +154,11 @@ impl Nodes {
     }
 
     /// A wanted node's location, once put: [lon, lat] in 1e-7 degrees.
+    ///
+    /// # Panics
+    /// Panics if called before [`Nodes::seal`].
     pub fn get(&self, id: i64) -> Option<[i32; 2]> {
+        assert!(self.sealed, "Nodes::get called before Nodes::seal");
         let v = self.locs[self.index(id)?].load(Ordering::Relaxed);
         (v != 0).then(|| unpack(v))
     }
@@ -229,5 +259,39 @@ mod tests {
         assert_eq!(n.get(7), Some([0, 0]));
         assert_eq!(n.get(8), None);
         assert_eq!(n.found(), 3);
+    }
+
+    #[test]
+    fn debug_summarizes_nodes_state() {
+        let mut n = Nodes::new(100);
+        n.want(5);
+        assert!(format!("{n:?}").contains("sealed: false"));
+        n.seal();
+        let dbg = format!("{n:?}");
+        assert!(dbg.contains("wanted: 1") && dbg.contains("sealed: true"), "{dbg}");
+    }
+
+    #[test]
+    #[should_panic(expected = "Nodes::want called after Nodes::seal")]
+    fn want_after_seal_panics() {
+        let mut n = Nodes::new(10);
+        n.seal();
+        n.want(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Nodes::put called before Nodes::seal")]
+    fn put_before_seal_panics() {
+        let n = Nodes::new(10);
+        n.want(1);
+        n.put(1, 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Nodes::get called before Nodes::seal")]
+    fn get_before_seal_panics() {
+        let n = Nodes::new(10);
+        n.want(1);
+        let _ = n.get(1);
     }
 }

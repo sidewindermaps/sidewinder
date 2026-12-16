@@ -2,11 +2,12 @@
 //!
 //! Fetches missing 1° Copernicus DEM tiles from the public AWS S3 buckets
 //! (`copernicus-dem-30m` and `copernicus-dem-90m`) for a bounding box, an
-//! OpenStreetMap PBF extract, a built map, or a cells list from
+//! OpenStreetMap PBF extract, a built graph, or a cells list from
 //! `sidewinder elevation-cells`. Existing non-empty tiles are skipped,
 //! partial writes use an atomic `.part` swap, and sea squares (404 in both
 //! resolutions) are recorded in `<out>/unpublished.txt`.
 
+use crate::{PartGuard, unique_part_path};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use sidewinder_core::graph;
@@ -32,10 +33,10 @@ pub struct Args {
     /// OpenStreetMap PBF extract: scan node locations to find required 1° tiles.
     #[arg(long, conflicts_with_all = ["bbox", "graph", "cells"])]
     pub pbf: Option<PathBuf>,
-    /// Built map file: fetch every 1° tile containing streets or geometry.
+    /// Built graph file: fetch every 1° tile containing streets or geometry.
     #[arg(long, conflicts_with_all = ["bbox", "pbf", "cells"])]
     pub graph: Option<PathBuf>,
-    /// File of "lat lon [junctions]" lines (or "-" for stdin), as printed by `elevation-cells`.
+    /// File of `lat lon [junctions]` lines (or `-` for stdin), as printed by `elevation-cells`.
     #[arg(long, conflicts_with_all = ["bbox", "pbf", "graph"])]
     pub cells: Option<PathBuf>,
     /// Output directory for downloaded GeoTIFF tiles (created if missing).
@@ -304,23 +305,6 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-struct PartGuard(PathBuf);
-
-impl Drop for PartGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn unique_part_path(out_path: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("tile.tif");
-    parent.join(format!(".{name}.part.{pid}.{seq}"))
-}
-
 fn should_verify_sha256(expected: &str, checksum_type: Option<&str>) -> bool {
     !expected.contains('-') && checksum_type.is_none_or(|t| t.eq_ignore_ascii_case("FULL_OBJECT"))
 }
@@ -333,8 +317,8 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
         return Ok(FetchStatus::Kept);
     }
     let dest = &paths[0];
-    let part = unique_part_path(dest);
-    let guard = PartGuard(part.clone());
+    let mut guard = PartGuard::new(unique_part_path(dest, "tile.tif"));
+    let part = guard.path().to_path_buf();
 
     let url = tile_url(base_30, base_90, lat, lon, resolution);
     let mut response = agent
@@ -409,7 +393,7 @@ fn fetch_one(agent: &ureq::Agent, base_30: &str, base_90: &str, out: &Path, lat:
     file.sync_all().with_context(|| format!("syncing {}", part.display()))?;
     drop(file);
     fs::rename(&part, dest).with_context(|| format!("renaming {} to {}", part.display(), dest.display()))?;
-    std::mem::forget(guard);
+    guard.disarm();
     Ok(FetchStatus::Fetched(written))
 }
 
@@ -439,8 +423,8 @@ fn record_unpublished(out: &Path, asked: &[(i32, i32)], sea: &[(i32, i32)]) -> R
     if squares.is_empty() && !path.exists() {
         return Ok(());
     }
-    let part = unique_part_path(&path);
-    let guard = PartGuard(part.clone());
+    let mut guard = PartGuard::new(unique_part_path(&path, "tile.tif"));
+    let part = guard.path().to_path_buf();
     let mut body = String::new();
     for (lat, lon) in squares {
         body.push_str(&format!("{lat} {lon}\n"));
@@ -455,7 +439,7 @@ fn record_unpublished(out: &Path, asked: &[(i32, i32)], sea: &[(i32, i32)]) -> R
     file.sync_all().with_context(|| format!("syncing {}", part.display()))?;
     drop(file);
     fs::rename(&part, &path).with_context(|| format!("renaming {} to {}", part.display(), path.display()))?;
-    std::mem::forget(guard);
+    guard.disarm();
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to inspect.
+    /// Built graph file to inspect.
     #[arg(long)]
     graph: PathBuf,
 }

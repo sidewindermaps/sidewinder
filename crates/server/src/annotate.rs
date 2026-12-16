@@ -162,20 +162,16 @@ struct Joined {
 
 impl Joined {
     fn new(group: &[Run]) -> Joined {
-        let mut line: Vec<[f64; 2]> = Vec::new();
-        let mut table: Vec<(f64, f64)> = Vec::new();
-        let mut cum: Vec<f64> = Vec::new();
-        for run in group {
-            let coords = &run.route.coords;
-            let skip = usize::from(line.last().zip(coords.first()).is_some_and(|(a, b)| a == b));
-            for &c in &coords[skip..] {
-                let d = line.last().map_or(0.0, |&p| cum.last().unwrap() + graph::haversine(p, c));
-                line.push(c);
-                cum.push(d);
-            }
-            let start = cum[line.len() - coords.len()];
-            table.extend(run.table.iter().map(|&(d, at)| (start + d, at)));
-        }
+        let (line, starts) = crate::shape::join_coords(group.iter().map(|run| run.route.coords.as_slice()));
+        let cum = crate::shape::cumulative_distances(&line);
+        let table = group
+            .iter()
+            .zip(starts)
+            .flat_map(|(run, s)| {
+                let start = cum[s];
+                run.table.iter().map(move |&(d, at)| (start + d, at))
+            })
+            .collect();
         Joined { cum, table }
     }
 }

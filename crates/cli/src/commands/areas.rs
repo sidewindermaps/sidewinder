@@ -1,4 +1,4 @@
-//! `sidewinder areas`: each stretch's map areas for walks (`<graph>.areas`).
+//! `sidewinder areas`: each stretch's walk and Explore areas (`<graph>.areas`).
 use anyhow::Result;
 use serde_json::{Value, json};
 use sidewinder_core::graph;
@@ -7,10 +7,10 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to compute areas for.
+    /// Built graph file to compute areas for.
     #[arg(long)]
     graph: PathBuf,
-    /// OpenStreetMap `.osm.pbf` extract the map was built from.
+    /// OpenStreetMap `.osm.pbf` extract the graph was built from.
     #[arg(long)]
     pbf: PathBuf,
     /// Optional binary "areas places" file (`SWAREAP1`, docs/FILES.md) supplying

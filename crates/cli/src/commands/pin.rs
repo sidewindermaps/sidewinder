@@ -1,4 +1,4 @@
-//! `sidewinder pin`: keep maps' search and answer sections in memory.
+//! `sidewinder pin`: keep graphs' search and answer sections in memory.
 use crate::{gib, peak_rss_mb};
 use anyhow::{Context, Result, bail};
 use sidewinder_core::cost;
@@ -10,7 +10,7 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to pin or warm; repeatable.
+    /// Built graph file to pin or warm; repeatable.
     #[arg(long, required = true)]
     graph: Vec<PathBuf>,
     /// Also fault the hierarchy and Safer's weights into the page cache (not locked).
@@ -71,7 +71,7 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     eprintln!(
-        "pinned {:.2} GiB of {} maps in {:.1?}; peak memory {:.0} MB",
+        "pinned {:.2} GiB of {} graphs in {:.1?}; peak memory {:.0} MB",
         gib(locked),
         graphs.len(),
         t.elapsed(),
@@ -211,7 +211,7 @@ fn load_weights_to_warm(hier: &Path, g: &graph::Graph, id: &str, arcs: usize) ->
         .with_context(|| format!("{}: no profile weights to warm", hier.display()))
 }
 
-/// Warm the map's hierarchy topology and Safer's weights (the ones most trips
+/// Warm the graph's hierarchy topology and Safer's weights (the ones most trips
 /// use) into the page cache. The caller treats errors as best effort so graph
 /// locks stay alive.
 fn warm_hierarchy(path: &Path) -> Result<(usize, &'static str)> {

@@ -21,12 +21,11 @@ pub const CUSTOM_METRICS: usize = 256;
 
 /// A custom profile's long leg with no close estimate on its map (its λ
 /// over `POTENTIAL_LAMBDA_MAX`, or none) may settle this many directions,
-/// twice the usual (long-trips.md, call 5): it can still answer
-/// too_far (its `estimate` says `none` or `preparing`).
+/// twice the usual: it can still answer `too_far` (its `estimate` says `none`
+/// or `preparing`).
 pub const PREPARING_SETTLED: usize = 16_000_000;
 
-/// The most a shared estimate is divided by and still counted close
-/// (long-trips.md 2.6).
+/// The most a shared estimate is divided by and still counted close.
 pub const POTENTIAL_LAMBDA_MAX: f32 = 3.0;
 
 /// The least recently used custom metrics are forgotten first.
@@ -180,7 +179,11 @@ impl Map {
     /// `none`, whether the region's customizer is off or refused it. Its
     /// long legs still get `PREPARING_SETTLED` (`preparing_leg`).
     pub fn estimate_of(&self, p: &Params) -> &'static str {
-        match self.bound_of(p) {
+        self.estimate_of_mode(p, false)
+    }
+
+    fn estimate_of_mode(&self, p: &Params, read_only: bool) -> &'static str {
+        match self.bound_of_mode(p, read_only) {
             "preparing" => match &self.cache {
                 Some(cache) if cache.preparing_profile(&weights_key(self.g, p), p) => "preparing",
                 _ => "none",
@@ -193,37 +196,27 @@ impl Map {
     /// `preparing` is a custom profile with no close estimate (whatever's
     /// queued), where `estimate_of` says `none` unless one is coming.
     fn bound_of(&self, p: &Params) -> &'static str {
-        let m = self.metric(p);
-        if let Some(e) = &m.potential {
-            if self.hierarchy.as_ref().is_some_and(|h| own_key(h, self.g, &m.p))
-                || self.cache.as_ref().is_some_and(|c| c.has_profile(&weights_key(self.g, &m.p), &m.p))
-            {
-                return "own";
-            }
-            return if !p.custom || e.divide <= POTENTIAL_LAMBDA_MAX {
-                "shared"
-            } else {
-                "preparing"
-            };
-        }
-        if !p.custom { "none" } else { "preparing" }
+        self.bound_of_mode(p, false)
     }
 
-    /// Like `bound_of`, without inserting `p` into `self.custom` / `self.metrics`
-    /// or calling `cache.touch()` on customizer `.w` files.
-    fn peek_bound_of(&self, p: &Params) -> &'static str {
-        let existing = self.peek_metric(p);
-        let (divide, params) = match &existing {
-            Some(m) => (m.potential.as_ref().map(|e| e.divide), &m.p),
-            None => {
-                let model = self.model(p);
-                let divide = Metric::lazy(self.g, model.clone())
-                    .with_potential(self.potential_for(&model))
-                    .potential
-                    .map(|e| e.divide);
-                (divide, p)
+    fn bound_of_mode(&self, p: &Params, read_only: bool) -> &'static str {
+        let (divide, metric_params) = if read_only {
+            match self.peek_metric(p) {
+                Some(m) => (m.potential.as_ref().map(|e| e.divide), Some(m)),
+                None => {
+                    let model = self.model(p);
+                    let divide = Metric::lazy(self.g, model.clone())
+                        .with_potential(self.potential_for(&model))
+                        .potential
+                        .map(|e| e.divide);
+                    (divide, None)
+                }
             }
+        } else {
+            let m = self.metric(p);
+            (m.potential.as_ref().map(|e| e.divide), Some(m))
         };
+        let params = metric_params.as_deref().map_or(p, |m| &m.p);
         if let Some(divide) = divide {
             if self.hierarchy.as_ref().is_some_and(|h| own_key(h, self.g, params))
                 || self.cache.as_ref().is_some_and(|c| c.has_profile(&weights_key(self.g, params), params))
@@ -238,13 +231,7 @@ impl Map {
     /// Read-only `estimate_of`: reports `own` / `shared` / `preparing` / `none`
     /// without mutating `self.custom` or calling `cache.touch()`.
     pub fn peek_estimate_of(&self, p: &Params) -> &'static str {
-        match self.peek_bound_of(p) {
-            "preparing" => match &self.cache {
-                Some(cache) if cache.preparing_profile(&weights_key(self.g, p), p) => "preparing",
-                _ => "none",
-            },
-            bound => bound,
-        }
+        self.estimate_of_mode(p, true)
     }
 }
 
@@ -268,7 +255,7 @@ pub(super) fn preparing_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2]) -> 
 }
 
 /// Whether a custom profile's long leg from `a` to `b`, searched already,
-/// was costly enough to ask for its own weights (#84): its first search
+/// was costly enough to ask for its own weights: its first search
 /// (`Ladder::first`: the profile's own, before Direct's reference and the
 /// detour cap's retries, which its own weights don't speed up) settled the
 /// region customizer's `after_settled` or more, whatever its λ, whether it
@@ -297,9 +284,9 @@ pub(super) fn log_long_leg(map: &Map, p: &Params, a: [f64; 2], b: [f64; 2], firs
 }
 
 impl Map {
-    /// Asks the region's customizer for `p`'s own weights (#87, milestone
-    /// 6; #84), when it's on and `p` is a custom profile, whatever bounds it
-    /// here now: whether they're cached, queued or being made now.
+    /// Asks the region's customizer for `p`'s own weights, when it's on and
+    /// `p` is a custom profile, whatever bounds it here now: whether they're
+    /// cached, queued or being made now.
     pub fn prepare(&self, p: &Params) -> bool {
         let Some(cache) = &self.cache else { return false };
         if !p.custom || (p.is_car() && self.g.car_ways.is_empty()) {
@@ -335,16 +322,17 @@ impl Map {
     /// legs are bounded within λ 3 meanwhile (which routes still say as
     /// `shared`).
     pub fn prepare_estimate(&self, p: &Params) -> &'static str {
-        match self.estimate_of(p) {
-            "shared" if p.custom && self.cache.as_ref().is_some_and(|c| c.preparing_profile(&weights_key(self.g, p), p)) => "preparing",
-            e => e,
-        }
+        self.prepare_estimate_mode(p, false)
     }
 
     /// Read-only `prepare_estimate`: like `prepare_estimate`, without inserting
     /// `p` into `self.custom` or touching customizer `.w` files.
     pub fn peek_prepare_estimate(&self, p: &Params) -> &'static str {
-        match self.peek_estimate_of(p) {
+        self.prepare_estimate_mode(p, true)
+    }
+
+    fn prepare_estimate_mode(&self, p: &Params, read_only: bool) -> &'static str {
+        match self.estimate_of_mode(p, read_only) {
             "shared" if p.custom && self.cache.as_ref().is_some_and(|c| c.preparing_profile(&weights_key(self.g, p), p)) => "preparing",
             e => e,
         }

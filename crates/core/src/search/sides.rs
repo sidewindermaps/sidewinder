@@ -1,4 +1,4 @@
-//! Walking sides and batched corner prices for the main search (#79).
+//! Walking sides and batched corner prices for the main search.
 //! Defaults and graph format are unchanged.
 //! Sides are relative to travel: 0 left, 1 right; 2 means no side.
 use super::Snap;
@@ -62,22 +62,49 @@ pub fn snap_sides(g: &Graph, snap: &Snap, original: [f64; 2], de: u32) -> Vec<u8
     }
 }
 
+/// A sided turn movement across a junction: incoming direction and side,
+/// outgoing direction and side.
+#[derive(Clone, Copy)]
+pub(super) struct ArmMove {
+    pub(super) incoming: u32,
+    pub(super) from_side: u8,
+    pub(super) outgoing: u32,
+    pub(super) to_side: u8,
+}
+
+impl ArmMove {
+    #[inline(always)]
+    pub(super) fn new(incoming: u32, from_side: u8, outgoing: u32, to_side: u8) -> Self {
+        Self {
+            incoming,
+            from_side,
+            outgoing,
+            to_side,
+        }
+    }
+}
+
 /// Corners are clockwise gaps after each outgoing arm. A crossing of arm i
 /// connects corner i-1 to i. Unusable motor roads still count as arms.
 pub fn turn(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, to_side: u8) -> f32 {
-    movement(g, m, incoming, from_side, outgoing, to_side, None)
+    movement(g, m, ArmMove::new(incoming, from_side, outgoing, to_side), None)
 }
 
 /// Arms crossed by a sided movement, for auditing crossings invisible in a
 /// centreline geometry. Path-to-path moves retain the ordinary crossing ruler.
 pub fn crossed_arms(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, to_side: u8) -> Vec<u32> {
     let mut arms = Vec::new();
-    movement(g, m, incoming, from_side, outgoing, to_side, Some(&mut arms));
+    movement(g, m, ArmMove::new(incoming, from_side, outgoing, to_side), Some(&mut arms));
     arms
 }
 
-#[allow(clippy::too_many_arguments)]
-fn movement(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, to_side: u8, trace: Option<&mut Vec<u32>>) -> f32 {
+fn movement(g: &Graph, m: &Metric, mv: ArmMove, trace: Option<&mut Vec<u32>>) -> f32 {
+    let ArmMove {
+        incoming,
+        from_side,
+        outgoing,
+        to_side,
+    } = mv;
     let v = g.head(incoming);
     if g.node_flags[v as usize] & u32::from(kinds::N_BLOCKS_FOOT) != 0 && !m.gate_opens(v, incoming, outgoing) {
         return INF;
@@ -176,7 +203,7 @@ pub trait Source: Send + Sync {
     fn side(&self, g: &Graph, de: u32, side: u8) -> u8;
 }
 
-/// The map's own `way_sides` section (#79): the sidecar's layout, read in
+/// The graph's own `way_sides` section: the sidecar's layout, read in
 /// place. A map without it reads unknown, as before.
 pub struct MapFacts;
 impl Source for MapFacts {
@@ -317,9 +344,14 @@ impl Ring {
         self.positions.bytes() + self.prefix.bytes()
     }
     /// i and j are the incoming reverse arm and outgoing arm's out_arcs indices.
-    #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(super) fn turn(&self, g: &Graph, m: &Metric, incoming: u32, from: u8, outgoing: u32, to: u8, i: usize, j: usize) -> f32 {
+    pub(super) fn turn(&self, g: &Graph, m: &Metric, mv: ArmMove, i: usize, j: usize) -> f32 {
+        let ArmMove {
+            incoming,
+            from_side: from,
+            outgoing,
+            to_side: to,
+        } = mv;
         if self.blocked && !m.gate_opens(g.head(incoming), incoming, outgoing) {
             return INF;
         }
@@ -394,19 +426,18 @@ mod tests {
         test_support::{Network, at},
     };
     use anyhow::{Result, ensure};
-    #[allow(clippy::too_many_arguments)]
-    fn run(search: &mut Search, g: &Graph, m: &Metric, facts: &Facts, a: &Snap, b: &Snap, points: [[f64; 2]; 2], factor: f32) -> Result<Option<Found>> {
+    fn run(search: &mut Search, g: &Graph, m: &Metric, facts: &Facts, ends: [(&Snap, [f64; 2]); 2], factor: f32) -> Result<Option<Found>> {
         ensure!(m.p.foot, "walking only");
         let mut m = m.clone().with_side_source(std::sync::Arc::new(facts.clone()));
         m.p.sides = true;
         m.p.absent_side_factor = factor;
         let a = Snap {
-            original: Some(points[0]),
-            ..*a
+            original: Some(ends[0].1),
+            ..*ends[0].0
         };
         let b = Snap {
-            original: Some(points[1]),
-            ..*b
+            original: Some(ends[1].1),
+            ..*ends[1].0
         };
         Ok(search.route(g, &m, &a, &b))
     }
@@ -419,7 +450,7 @@ mod tests {
         let arcs = g.out_arcs(g.head(incoming));
         let i = arcs.iter().position(|&a| a == incoming ^ 1).unwrap();
         let j = arcs.iter().position(|&a| a == outgoing).unwrap();
-        let actual = Ring::new(g, m, g.head(incoming)).turn(g, m, incoming, from, outgoing, to, i, j);
+        let actual = Ring::new(g, m, g.head(incoming)).turn(g, m, ArmMove::new(incoming, from, outgoing, to), i, j);
         assert_eq!(actual, super::turn(g, m, incoming, from, outgoing, to));
         actual
     }
@@ -585,11 +616,11 @@ mod tests {
         assert_eq!(snap_sides(&g, &a, a.point, 0), vec![LEFT, RIGHT]);
         let mut s = Search::new(&g);
         assert!(
-            run(&mut s, &g, &m, &f, &a, &b, [[a.point[0], 0.0001], [b.point[0], -0.0001]], 1.0)
+            run(&mut s, &g, &m, &f, [(&a, [a.point[0], 0.0001]), (&b, [b.point[0], -0.0001])], 1.0)
                 .unwrap()
                 .is_none()
         );
-        let r = run(&mut s, &g, &m, &f, &a, &b, [[a.point[0], 0.0001], [b.point[0], 0.0001]], 1.0)
+        let r = run(&mut s, &g, &m, &f, [(&a, [a.point[0], 0.0001]), (&b, [b.point[0], 0.0001])], 1.0)
             .unwrap()
             .unwrap();
         assert!(r.same_edge);
@@ -674,7 +705,7 @@ mod tests {
                             let b = at(&g, other, 0.71);
                             let points = [[a.point[0], a.point[1] + delta], [b.point[0], b.point[1] - delta]];
                             let expected = oracle(&g, &m, &a, &b, points, &f, factor);
-                            let result = run(&mut search, &g, &m, &f, &a, &b, points, factor).unwrap();
+                            let result = run(&mut search, &g, &m, &f, [(&a, points[0]), (&b, points[1])], factor).unwrap();
                             let mut sm = m.clone().with_side_source(std::sync::Arc::new(f.clone()));
                             sm.p.sides = true;
                             sm.p.absent_side_factor = factor;
@@ -734,14 +765,14 @@ mod tests {
         let b = at(&g, 1, 0.5);
         let mut s = Search::new(&g);
         s.control.max_settled = 0;
-        assert!(run(&mut s, &g, &m, &f, &a, &b, [a.point, b.point], 1.0).unwrap().is_none());
+        assert!(run(&mut s, &g, &m, &f, [(&a, a.point), (&b, b.point)], 1.0).unwrap().is_none());
         assert_eq!(s.stopped, Some(SearchStopped::Exhausted));
         let bike = Metric::new(&g, Params::builtin("safer", None).unwrap());
-        assert!(run(&mut s, &g, &bike, &f, &a, &b, [a.point, b.point], 1.0).is_err());
+        assert!(run(&mut s, &g, &bike, &f, [(&a, a.point), (&b, b.point)], 1.0).is_err());
     }
 
-    /// The walking invariant the hierarchy's unsided estimate rests on (#87,
-    /// long-trips.md 2.5 and section 6, test 5): for every walking model, a
+    /// The walking invariant the hierarchy's unsided estimate rests on:
+    /// for every walking model, a side's factor is never under 1 and no corner or crossing between
     /// side's factor is never under 1 and no corner or crossing between
     /// sides costs less than nothing, at every junction of these fixtures
     /// (a cross, a T, a divided road, signals and crossings), every side
@@ -810,14 +841,13 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
             }
         };
         let car = m.is_car();
-        let via = !m.sided() && m.has_via_bans();
-        let via_tables = g.via_tables(car);
+        let via = (!m.sided() && m.has_via_bans()).then(|| g.via_tables(car));
         let car_prefers_turns = car && (m.p.car_turn_extra != 0.0 || m.p.car_bend_extra != 0.0);
         let states = |de, side| -> Vec<u32> {
             if m.sided() {
                 vec![id(g, de, side)]
-            } else if via {
-                via_tables.states::<true>(de).collect()
+            } else if let Some(via) = via {
+                via.states::<true>(de).collect()
             } else {
                 vec![de]
             }
@@ -858,7 +888,7 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                 }
                 for state in states(de, side) {
                     // Backward queries start with no via-ban history.
-                    if backward && via && state != de {
+                    if backward && via.is_some() && state != de {
                         continue;
                     }
                     let (index, direct) = data.labels.get(state);
@@ -879,11 +909,11 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                     }
                     for &os in if m.sided() { choices(g, arc) } else { &[UNSIDED] } {
                         for state in states(arc, os) {
-                            if via {
-                                if backward && via_tables.next_state::<true>(de, arc) != state {
+                            if let Some(via) = via {
+                                if backward && via.next_state::<true>(de, arc) != state {
                                     continue;
                                 }
-                                if !backward && via_tables.next_state::<true>(state, de) == super::NONE {
+                                if !backward && via.next_state::<true>(state, de) == super::NONE {
                                     continue;
                                 }
                             }
@@ -893,9 +923,9 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                             }
                             let turn = if let Some(ring) = &ring {
                                 if backward {
-                                    ring.turn(g, m, de, side, arc, os, own, j)
+                                    ring.turn(g, m, ArmMove::new(de, side, arc, os), own, j)
                                 } else {
-                                    ring.turn(g, m, arc, os, de, side, j, own)
+                                    ring.turn(g, m, ArmMove::new(arc, os, de, side), j, own)
                                 }
                             } else if backward {
                                 m.turn(de, arc)
@@ -970,9 +1000,9 @@ impl<const LABELS: bool> super::TreeSearch<LABELS> {
                             continue;
                         }
                         let turn = if backward {
-                            ring.turn(g, m, de, side, arc, os, own, j)
+                            ring.turn(g, m, ArmMove::new(de, side, arc, os), own, j)
                         } else {
-                            ring.turn(g, m, arc, os, de, side, j, own)
+                            ring.turn(g, m, ArmMove::new(arc, os, de, side), j, own)
                         };
                         let c = if backward {
                             super::portion(w, share) + turn + d
@@ -1065,7 +1095,7 @@ fn along_parts(g: &Graph, m: &Metric, des: &[u32], src: &Snap, dst: &Snap, porti
                 let turn = if virtual_turn {
                     if from == UNSIDED || side == UNSIDED || side == from ^ 1 { 0.0 } else { INF }
                 } else {
-                    ring.as_ref().unwrap().turn(g, m, incoming, from, de, side, a, b)
+                    ring.as_ref().unwrap().turn(g, m, ArmMove::new(incoming, from, de, side), a, b)
                 };
                 let cost = previous[k] + turn + w;
                 if cost < costs[j] {
@@ -1156,7 +1186,7 @@ mod integration_tests {
             "walk-blank",
         ] {
             let p = Params::builtin(name, None).unwrap();
-            // Walks are sided by default (#79); bikes aren't.
+            // Walks are sided by default; bikes aren't.
             let sidewinder_walk = name.starts_with("walk-");
             assert_eq!(p.sides, sidewinder_walk, "{name}");
             assert_eq!(p.absent_side_factor, if sidewinder_walk { 1.5 } else { 1.0 }, "{name}");

@@ -278,10 +278,27 @@ fn island_stop_keeps_main_links_and_routes_access_and_egress_for_both_profiles()
     let map = &app.maps[0];
     for mode in ["walk", "bike"] {
         let m = app.metric(mode, "direct");
+        let ctl = SearchControl::default();
+        let ctx = TransitEndsCtx {
+            map,
+            tr: &tr,
+            m: &m,
+            control: &ctl,
+        };
         for (at, island) in [([0.0002, 0.0], true), ([0.0002, 0.0005], false)] {
             for forward in [true, false] {
                 let ends = app
-                    .transit_ends(map, &tr, &m, at, forward, 1200.0, 1.4, 1.4, 60.0, &SearchControl::default())
+                    .transit_ends(
+                        &ctx,
+                        at,
+                        TransitEndsWalk {
+                            forward,
+                            limit: 1200.0,
+                            pace: 1.4,
+                            nominal: 1.4,
+                            buffer: 60.0,
+                        },
+                    )
                     .unwrap();
                 assert_eq!(ends.stops.len(), 1);
                 let l = ends.links[&0];
@@ -295,17 +312,20 @@ fn island_stop_keeps_main_links_and_routes_access_and_egress_for_both_profiles()
                 let body: TransitBody = crate::street::read(json!({"from": at, "to": target.point})).unwrap();
                 let (from, to) = if forward { (at, target.point) } else { (target.point, at) };
                 let street = crate::street::resolve(mode, "direct", None, Default::default(), crate::street::Endpoint::Route, None).unwrap();
+                let prefs = body.street_preferences();
                 let way = app
                     .transit_way(
-                        &body.street_preferences(),
-                        &street,
+                        &TransitWayAsk {
+                            prefs: &prefs,
+                            street: &street,
+                            kind: "walk",
+                            pace: 1.4,
+                            nominal: 1.4,
+                            control: &ctl,
+                        },
                         from,
                         to,
                         ("Start", "Stop"),
-                        "walk",
-                        1.4,
-                        1.4,
-                        &SearchControl::default(),
                     )
                     .unwrap();
                 assert!(way.seconds > 0.0);
@@ -346,13 +366,23 @@ fn a_snapped_point_without_reachable_stops_does_not_get_a_straight_way() {
         tables.view(),
         HashMap::from([(((p[1] / CELL).floor() as i32, (p[0] / CELL).floor() as i32), vec![0])]),
     );
-    let ends = app
-        .transit_ends(map, &tr, &m, at, true, 1200.0, 1.4, 1.4, 60.0, &SearchControl::default())
-        .unwrap();
+    let ctl = SearchControl::default();
+    let ctx = TransitEndsCtx {
+        map,
+        tr: &tr,
+        m: &m,
+        control: &ctl,
+    };
+    let walk = TransitEndsWalk {
+        forward: true,
+        limit: 1200.0,
+        pace: 1.4,
+        nominal: 1.4,
+        buffer: 60.0,
+    };
+    let ends = app.transit_ends(&ctx, at, walk).unwrap();
     assert!(ends.stops.is_empty());
-    let ends = app
-        .transit_ends(map, &tr, &m, [-90.2436, 38.75], true, 1200.0, 1.4, 1.4, 60.0, &SearchControl::default())
-        .unwrap_err();
+    let ends = app.transit_ends(&ctx, [-90.2436, 38.75], walk).unwrap_err();
     assert_eq!(ends.code, "not_near");
     assert_eq!(ends.message, crate::NOT_NEAR);
 }

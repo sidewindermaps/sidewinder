@@ -1,6 +1,6 @@
 //! `POST /v1/matrix`: travel times from one point to many, accelerated by
 //! Turn-Table CCH / RPHAST (`SWTTCH01`) or CCH-guided A* (`SWWGHT04`) when
-//! available, with automatic `Tree` fallback and Calm's distance cap checked
+//! available, with automatic `Tree` fallback and Safer's distance cap checked
 //! point by point.
 
 use crate::admission::{queue_started, run_within_limits};
@@ -62,7 +62,7 @@ pub struct MatrixBody {
     pub from: Vec<f64>,
     pub to: Vec<Vec<f64>>,
     #[serde(default)]
-    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
     #[serde(default)]
     pub avoid: Avoid,
@@ -280,10 +280,10 @@ fn prefer_continental_local_astar(n_nodes: usize, p: &Params, unique_targets: us
     unique_targets <= max_targets
 }
 
-#[allow(clippy::too_many_arguments)]
-fn choose_auto_engine(
+#[derive(Clone, Copy)]
+struct AutoEngineAsk<'a> {
     n_nodes: usize,
-    p: &Params,
+    p: &'a Params,
     unique_targets: usize,
     max_straight: f64,
     max_time: f64,
@@ -291,8 +291,22 @@ fn choose_auto_engine(
     pot_ok: bool,
     looseness: f32,
     available_threads: usize,
-    control: &SearchControl,
-) -> MatrixEngine {
+    control: &'a SearchControl,
+}
+
+fn choose_auto_engine(ask: &AutoEngineAsk<'_>) -> MatrixEngine {
+    let AutoEngineAsk {
+        n_nodes,
+        p,
+        unique_targets,
+        max_straight,
+        max_time,
+        has_tt,
+        pot_ok,
+        looseness,
+        available_threads,
+        control,
+    } = *ask;
     // For dense nearby clusters, an outward `Tree` settles only a few hundred
     // to a couple thousand directions (~0.5–2 ms), beating per-target unpacking
     // and avoiding continental roots.
@@ -379,7 +393,7 @@ impl App {
         let control = drive.as_ref().unwrap_or(control);
         let g = map.g;
         // Points are placed, and private streets opened at the ends, as
-        // `/v1/route` does them (#86, #92).
+        // `/v1/route` does them.
         let resolved = body.avoid.resolve_for_route(map, &p);
         let m = resolved.metric.clone();
         let src = map.snap_point(&m, from)?;
@@ -549,32 +563,23 @@ impl App {
                     // full helper parallelism; then re-evaluate with the exact
                     // granted worker count and immediately release permits if
                     // `Tree` or Turn-Table CCH beats `PotentialAstar`.
-                    let optimistic = choose_auto_engine(
-                        g.n_nodes(),
-                        &p,
-                        n_unique,
+                    let mut auto_ask = AutoEngineAsk {
+                        n_nodes: g.n_nodes(),
+                        p: &p,
+                        unique_targets: n_unique,
                         max_straight,
                         max_time,
-                        tt_auto,
+                        has_tt: tt_auto,
                         pot_ok,
                         looseness,
-                        1 + max_helpers,
+                        available_threads: 1 + max_helpers,
                         control,
-                    );
+                    };
+                    let optimistic = choose_auto_engine(&auto_ask);
                     if optimistic == MatrixEngine::PotentialAstar && max_helpers > 0 {
                         let helpers = self.admission.try_helpers(max_helpers);
-                        let chosen = choose_auto_engine(
-                            g.n_nodes(),
-                            &p,
-                            n_unique,
-                            max_straight,
-                            max_time,
-                            tt_auto,
-                            pot_ok,
-                            looseness,
-                            1 + helpers.len(),
-                            control,
-                        );
+                        auto_ask.available_threads = 1 + helpers.len();
+                        let chosen = choose_auto_engine(&auto_ask);
                         if chosen == MatrixEngine::PotentialAstar {
                             (chosen, helpers)
                         } else {
@@ -588,23 +593,36 @@ impl App {
             }
         };
 
+        let tree_ctx = TreeReachCtx {
+            map,
+            tree_m: &tree_m,
+            p: &p,
+            src: &src,
+            src_car_ends: src_car_ends.as_ref(),
+            max_time,
+            control,
+        };
+        let reach_targets = ReachTargets {
+            snaps: &snaps,
+            straights: &straights,
+            far: &far,
+            own: &own,
+            own_rows: &own_rows,
+        };
+        let batch_ctx = MatrixBatchCtx {
+            map,
+            tree_m: &tree_m,
+            src: &src,
+            unique_snaps: &unique_snaps,
+            per_pair_turns,
+            max_time,
+            leg_cap,
+            control,
+        };
+
         let (tree, checks) = if chosen == MatrixEngine::Tree {
             drop(helpers);
-            self.matrix_via_tree(
-                map,
-                &tree_m,
-                &p,
-                &src,
-                src_car_ends.as_ref(),
-                &snaps,
-                &straights,
-                &far,
-                &own,
-                &own_rows,
-                max_time,
-                control,
-                &mut settled,
-            )?
+            self.matrix_via_tree(&tree_ctx, &reach_targets, &mut settled)?
         } else {
             let batch = if unique_snaps.is_empty() {
                 drop(helpers);
@@ -616,49 +634,23 @@ impl App {
                 match chosen {
                     MatrixEngine::TurnTableShared => {
                         drop(helpers);
-                        self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, false, leg_cap, control, &mut settled)?
+                        self.matrix_via_turn_table(&batch_ctx, tt_opt.unwrap(), false, &mut settled)?
                     }
                     MatrixEngine::TurnTableRphast => {
                         drop(helpers);
-                        self.matrix_via_turn_table(map, &tree_m, tt_opt.unwrap(), &src, &unique_snaps, true, leg_cap, control, &mut settled)?
+                        self.matrix_via_turn_table(&batch_ctx, tt_opt.unwrap(), true, &mut settled)?
                     }
                     MatrixEngine::PotentialAstar => {
                         // Bypass Turn-Table CCH inside per-target A* whenever `PotentialAstar`
                         // was selected (explicitly or by `Auto` for continental local direct).
-                        self.matrix_via_potential_astar(
-                            map,
-                            &tree_m,
-                            &src,
-                            &unique_snaps,
-                            true,
-                            per_pair_turns,
-                            max_time,
-                            leg_cap,
-                            helpers,
-                            control,
-                            &mut settled,
-                        )?
+                        self.matrix_via_potential_astar(&batch_ctx, true, helpers, &mut settled)?
                     }
                     MatrixEngine::Auto | MatrixEngine::Tree => unreachable!(),
                 }
             };
 
             match batch {
-                MatrixBatch::FallbackToTree => self.matrix_via_tree(
-                    map,
-                    &tree_m,
-                    &p,
-                    &src,
-                    src_car_ends.as_ref(),
-                    &snaps,
-                    &straights,
-                    &far,
-                    &own,
-                    &own_rows,
-                    max_time,
-                    control,
-                    &mut settled,
-                )?,
+                MatrixBatch::FallbackToTree => self.matrix_via_tree(&tree_ctx, &reach_targets, &mut settled)?,
                 MatrixBatch::Rows(unique_rows) => {
                     let max_time_tree = f64::from(max_time as f32).min(max_time);
                     let top_dist = top_speed(&p) * max_time;
@@ -685,7 +677,7 @@ impl App {
                         })
                         .collect();
 
-                    // Exact parity guard for Calm's `REACH_CAP_CHECKS` cutoff:
+                    // Exact parity guard for Safer's `REACH_CAP_CHECKS` cutoff:
                     // every in-time near target proves `Tree::forward_time`'s
                     // cost limit is at least `max_in_time_cost`, so any target
                     // strictly cheaper than `proved_limit` is provably settled
@@ -738,21 +730,7 @@ impl App {
                     };
 
                     if needs_tree_tiebreak {
-                        self.matrix_via_tree(
-                            map,
-                            &tree_m,
-                            &p,
-                            &src,
-                            src_car_ends.as_ref(),
-                            &snaps,
-                            &straights,
-                            &far,
-                            &own,
-                            &own_rows,
-                            max_time,
-                            control,
-                            &mut settled,
-                        )?
+                        self.matrix_via_tree(&tree_ctx, &reach_targets, &mut settled)?
                     } else {
                         (rows, checks)
                     }
@@ -761,7 +739,7 @@ impl App {
         };
 
         control.request_result().map_err(stopped)?;
-        // The points where Calm's distance cap could change the answer get
+        // The points where Safer's distance cap could change the answer get
         // /route's capped search, if there are only a few. A chaser far behind
         // makes many: then every point keeps the tree's answer, as before the
         // cap reached reach, so one answer is never half one rule, half the other.
@@ -803,23 +781,23 @@ impl App {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn matrix_via_tree(
-        &self,
-        map: &Map,
-        tree_m: &Metric<'static>,
-        p: &Params,
-        src: &Snap,
-        src_car_ends: Option<&sidewinder_core::car::Ends>,
-        snaps: &[Option<Snap>],
-        straights: &[f64],
-        far: &[bool],
-        own: &[bool],
-        own_rows: &[Option<Option<(f64, f64)>>],
-        max_time: f64,
-        control: &SearchControl,
-        settled: &mut usize,
-    ) -> Result<ReachRows, Problem> {
+    fn matrix_via_tree(&self, ctx: &TreeReachCtx<'_>, targets: &ReachTargets<'_>, settled: &mut usize) -> Result<ReachRows, Problem> {
+        let TreeReachCtx {
+            map,
+            tree_m,
+            p,
+            src,
+            src_car_ends,
+            max_time,
+            control,
+        } = *ctx;
+        let ReachTargets {
+            snaps,
+            straights,
+            far,
+            own,
+            own_rows,
+        } = *targets;
         let g = map.g;
         let pick = |want: bool| -> Vec<Snap> {
             snaps
@@ -921,19 +899,16 @@ impl App {
         Ok((tree, checks))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn matrix_via_turn_table(
-        &self,
-        map: &Map,
-        tree_m: &Metric<'static>,
-        tt: &TurnTable,
-        src: &Snap,
-        unique_snaps: &[Snap],
-        use_rphast: bool,
-        leg_cap: usize,
-        control: &SearchControl,
-        settled: &mut usize,
-    ) -> Result<MatrixBatch, Problem> {
+    fn matrix_via_turn_table(&self, ctx: &MatrixBatchCtx<'_>, tt: &TurnTable, use_rphast: bool, settled: &mut usize) -> Result<MatrixBatch, Problem> {
+        let MatrixBatchCtx {
+            map,
+            tree_m,
+            src,
+            unique_snaps,
+            leg_cap,
+            control,
+            ..
+        } = *ctx;
         let g = map.g;
         let (mut shared, mut rphast) = map
             .tt_matrices
@@ -1014,21 +989,23 @@ impl App {
         Ok(MatrixBatch::Rows(rows))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn matrix_via_potential_astar(
         &self,
-        map: &Map,
-        tree_m: &Metric<'static>,
-        src: &Snap,
-        unique_snaps: &[Snap],
+        ctx: &MatrixBatchCtx<'_>,
         bypass_tt: bool,
-        per_pair_turns: bool,
-        max_time: f64,
-        leg_cap: usize,
         helpers: Vec<OwnedSemaphorePermit>,
-        control: &SearchControl,
         settled: &mut usize,
     ) -> Result<MatrixBatch, Problem> {
+        let MatrixBatchCtx {
+            map,
+            tree_m,
+            src,
+            unique_snaps,
+            per_pair_turns,
+            max_time,
+            leg_cap,
+            control,
+        } = *ctx;
         let g = map.g;
         let n = unique_snaps.len();
         // Time-bounded single-target `Tree` fallback for `fewer-turns` when A*
@@ -1246,9 +1223,38 @@ impl App {
     }
 }
 
-/// A reach checks Calm's distance cap point by point for at most this many
+/// A reach checks Safer's distance cap point by point for at most this many
 /// points; past that, every point keeps the outward search's answer.
 pub(crate) const REACH_CAP_CHECKS: usize = 8;
+
+struct TreeReachCtx<'a> {
+    map: &'a Map,
+    tree_m: &'a Metric<'static>,
+    p: &'a Params,
+    src: &'a Snap,
+    src_car_ends: Option<&'a sidewinder_core::car::Ends>,
+    max_time: f64,
+    control: &'a SearchControl,
+}
+
+struct ReachTargets<'a> {
+    snaps: &'a [Option<Snap>],
+    straights: &'a [f64],
+    far: &'a [bool],
+    own: &'a [bool],
+    own_rows: &'a [Option<Option<(f64, f64)>>],
+}
+
+struct MatrixBatchCtx<'a> {
+    map: &'a Map,
+    tree_m: &'a Metric<'static>,
+    src: &'a Snap,
+    unique_snaps: &'a [Snap],
+    per_pair_turns: bool,
+    max_time: f64,
+    leg_cap: usize,
+    control: &'a SearchControl,
+}
 
 /// One resolved matrix target: `(cost, distance_m, duration_s)`, or `None` if unreachable.
 type MatrixRow = Option<(f32, f64, f64)>;
@@ -1464,143 +1470,246 @@ mod tests {
         let walk_chill = Params::builtin("walk-chill", None).unwrap();
         let car = Params::builtin("car", None).unwrap();
 
+        let continental = AutoEngineAsk {
+            n_nodes: 100_000_000,
+            p: &direct,
+            unique_targets: 8,
+            max_straight: 5_000.0,
+            max_time: 1800.0,
+            has_tt: true,
+            pot_ok: true,
+            looseness: 1.0,
+            available_threads: 4,
+            control: &req,
+        };
+        assert_eq!(choose_auto_engine(&continental), MatrixEngine::PotentialAstar);
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 50,
+                max_straight: 8_000.0,
+                ..continental
+            }),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, 1.0, 4, &req),
-            MatrixEngine::PotentialAstar
-        );
-        assert_eq!(
-            choose_auto_engine(100_000_000, &walk_direct, 8, 3_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &walk_direct,
+                max_straight: 3_000.0,
+                ..continental
+            }),
             MatrixEngine::PotentialAstar
         );
         // At 1 worker on continental graphs with TT-CCH, only tiny batches beat TT-CCH locally.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 4, 5_000.0, 1800.0, true, true, 1.0, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 4,
+                available_threads: 1,
+                ..continental
+            }),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                available_threads: 1,
+                ..continental
+            }),
             MatrixEngine::TurnTableShared
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, 1.0, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 50,
+                max_straight: 8_000.0,
+                available_threads: 1,
+                ..continental
+            }),
             MatrixEngine::TurnTableRphast
         );
         // At 2 workers, small local direct batches still beat TT-CCH while 50-target falls back to RPHAST.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 2, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                available_threads: 2,
+                ..continental
+            }),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 50, 8_000.0, 1800.0, true, true, 1.0, 2, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 50,
+                max_straight: 8_000.0,
+                available_threads: 2,
+                ..continental
+            }),
             MatrixEngine::TurnTableRphast
         );
         // Without SWWGHT04 potentials, continental local direct still uses TT-CCH.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 5_000.0, 1800.0, true, false, f32::INFINITY, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                pot_ok: false,
+                looseness: f32::INFINITY,
+                ..continental
+            }),
             MatrixEngine::TurnTableShared
         );
         // Regional (>= 10 km) direct on continental graphs uses TT-CCH / RPHAST.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 8, 15_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                max_straight: 15_000.0,
+                ..continental
+            }),
             MatrixEngine::TurnTableShared
         );
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 20, 15_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 20,
+                max_straight: 15_000.0,
+                ..continental
+            }),
             MatrixEngine::TurnTableRphast
         );
         // Dense local clusters stay on Tree.
         assert_eq!(
-            choose_auto_engine(100_000_000, &direct, 50, 2_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 50,
+                max_straight: 2_000.0,
+                ..continental
+            }),
             MatrixEngine::Tree
         );
         // Safer, explore, walk-chill, car stay on TT-CCH even locally on continental graphs.
+        assert_eq!(choose_auto_engine(&AutoEngineAsk { p: &safer, ..continental }), MatrixEngine::TurnTableShared);
         assert_eq!(
-            choose_auto_engine(100_000_000, &safer, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
-            MatrixEngine::TurnTableShared
-        );
-        assert_eq!(
-            choose_auto_engine(100_000_000, &safer, 50, 8_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &safer,
+                unique_targets: 50,
+                max_straight: 8_000.0,
+                ..continental
+            }),
             MatrixEngine::TurnTableRphast
         );
+        assert_eq!(choose_auto_engine(&AutoEngineAsk { p: &explore, ..continental }), MatrixEngine::TurnTableShared);
         assert_eq!(
-            choose_auto_engine(100_000_000, &explore, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &walk_chill,
+                max_straight: 3_000.0,
+                ..continental
+            }),
             MatrixEngine::TurnTableShared
         );
-        assert_eq!(
-            choose_auto_engine(100_000_000, &walk_chill, 8, 3_000.0, 1800.0, true, true, 1.0, 4, &req),
-            MatrixEngine::TurnTableShared
-        );
-        assert_eq!(
-            choose_auto_engine(100_000_000, &car, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
-            MatrixEngine::TurnTableShared
-        );
+        assert_eq!(choose_auto_engine(&AutoEngineAsk { p: &car, ..continental }), MatrixEngine::TurnTableShared);
         // Regional graphs (<= 2M nodes) keep TT-CCH even for local direct.
         assert_eq!(
-            choose_auto_engine(500_000, &direct, 8, 5_000.0, 1800.0, true, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                n_nodes: 500_000,
+                ..continental
+            }),
             MatrixEngine::TurnTableRphast
         );
 
         // Worker-aware & looseness-aware PotentialAstar vs Tree dispatch (no TT-CCH):
         // 1-worker 65-target Safer urban falls back to Tree (no 1-worker inversion),
         // while 4-worker 65-target and 128-target Safer urban use parallel PotentialAstar.
+        let no_tt = AutoEngineAsk {
+            n_nodes: 2_066_000,
+            p: &safer,
+            unique_targets: 65,
+            has_tt: false,
+            ..continental
+        };
+        assert_eq!(choose_auto_engine(&AutoEngineAsk { available_threads: 1, ..no_tt }), MatrixEngine::Tree);
+        assert_eq!(choose_auto_engine(&no_tt), MatrixEngine::PotentialAstar);
         assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 65, 5_000.0, 1800.0, false, true, 1.0, 1, &req),
-            MatrixEngine::Tree
-        );
-        assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 65, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
-            MatrixEngine::PotentialAstar
-        );
-        assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 128, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk { unique_targets: 128, ..no_tt }),
             MatrixEngine::PotentialAstar
         );
         // Detour-capped Safer beyond realistic riding reach avoids A* + Tree tiebreak past small batches.
         assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 8, 10_000.0, 1800.0, false, true, 1.0, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 8,
+                max_straight: 10_000.0,
+                available_threads: 1,
+                ..no_tt
+            }),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 50, 10_000.0, 1800.0, false, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 50,
+                max_straight: 10_000.0,
+                ..no_tt
+            }),
             MatrixEngine::Tree
         );
         // Loose custom potentials sharply cut the A* target ceiling, especially at 1 worker or regional radius.
         assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 25, 5_000.0, 1800.0, false, true, 1.65, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 25,
+                looseness: 1.65,
+                available_threads: 1,
+                ..no_tt
+            }),
             MatrixEngine::Tree
         );
         assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 25, 5_000.0, 1800.0, false, true, 1.65, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 25,
+                looseness: 1.65,
+                ..no_tt
+            }),
             MatrixEngine::PotentialAstar
         );
         assert_eq!(
-            choose_auto_engine(2_066_000, &safer, 8, 25_000.0, 3600.0, false, true, 1.65, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                unique_targets: 8,
+                max_straight: 25_000.0,
+                max_time: 3600.0,
+                looseness: 1.65,
+                ..no_tt
+            }),
             MatrixEngine::Tree
         );
         // Short-duration walks stay on Tree since actual walking reach is tiny.
         assert_eq!(
-            choose_auto_engine(2_066_000, &walk_direct, 25, 5_000.0, 600.0, false, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &walk_direct,
+                unique_targets: 25,
+                max_time: 600.0,
+                ..no_tt
+            }),
             MatrixEngine::Tree
         );
         assert_eq!(
-            choose_auto_engine(2_066_000, &walk_direct, 25, 5_000.0, 1800.0, false, true, 1.0, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &walk_direct,
+                unique_targets: 25,
+                available_threads: 1,
+                ..no_tt
+            }),
             MatrixEngine::Tree
         );
         assert_eq!(
-            choose_auto_engine(2_066_000, &walk_direct, 25, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &walk_direct,
+                unique_targets: 25,
+                ..no_tt
+            }),
             MatrixEngine::PotentialAstar
         );
         // Car urban avoids 1-worker A* blowup while keeping 4-worker parallel speedup.
         assert_eq!(
-            choose_auto_engine(2_066_000, &car, 50, 5_000.0, 1800.0, false, true, 1.0, 1, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &car,
+                unique_targets: 50,
+                available_threads: 1,
+                ..no_tt
+            }),
             MatrixEngine::Tree
         );
         assert_eq!(
-            choose_auto_engine(2_066_000, &car, 50, 5_000.0, 1800.0, false, true, 1.0, 4, &req),
+            choose_auto_engine(&AutoEngineAsk {
+                p: &car,
+                unique_targets: 50,
+                ..no_tt
+            }),
             MatrixEngine::PotentialAstar
         );
         // Defensive non-finite guards for direct callers.

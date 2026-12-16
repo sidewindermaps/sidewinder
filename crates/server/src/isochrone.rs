@@ -6,10 +6,10 @@
 //! traveller's own route there, under the mode, profile and settings). The
 //! search also stops at a cost cap (`CAP`, widened while much is left
 //! unsettled and that's falling), and at a work budget (`WIDEN_UNTIL`):
-//! finding every place's own route would take a whole city, where Calm
+//! finding every place's own route would take a whole city, where Safer
 //! prices a long busy road far above its quiet streets. Places it leaves
 //! unsettled get a lower bound on their time instead
-//! (`Tree::timed_streets`), and so do places where Calm's distance cap would
+//! (`Tree::timed_streets`), and so do places where Safer's distance cap would
 //! give /v1/route a more direct route: the area can be larger than the routes
 //! would make it there, never smaller. The points are drawn on a grid and
 //! contoured per band (`sidewinder_core::isochrone`).
@@ -83,7 +83,7 @@ pub const CAR: Shape = Shape {
 pub struct IsochroneBody {
     pub from: Vec<f64>,
     #[serde(default)]
-    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
     #[serde(default)]
     pub avoid: Avoid,
@@ -161,35 +161,33 @@ fn search_and_widen(g: &Graph, m: &Metric, src: &Snap, longest: f32, fwd: &mut T
     Ok((stages, earliest.expect("at least one stage")))
 }
 
-/// The isochrone's search and its points, as /v1/isochrone makes them:
-/// `fwd` searches `m` from `src` to `longest` seconds, and `aux` Direct's
-/// model for Calm's distance cap (`direct`, when `m` has the cap).
-#[allow(clippy::too_many_arguments)]
-pub fn timed(
-    g: &Graph,
-    m: &Metric,
-    direct: Option<&Metric>,
-    src: &Snap,
-    longest: f32,
-    shape: &Shape,
-    fwd: &mut Tree,
-    aux: &mut Tree,
-) -> Result<Timing, SearchStopped> {
-    timed_with(None, g, m, direct, src, longest, shape, fwd, aux)
+/// Inputs for `timed`: the graph, metric, optional `direct` metric for
+/// Safer's distance cap, snapped start, longest band in seconds, and grid shape.
+pub struct TimedInput<'a, 'b> {
+    pub g: &'a Graph,
+    pub m: &'a Metric<'b>,
+    pub direct: Option<&'a Metric<'b>>,
+    pub src: &'a Snap,
+    pub longest: f32,
+    pub shape: &'a Shape,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn timed_with(
-    app: Option<&App>,
-    g: &Graph,
-    m: &Metric,
-    direct: Option<&Metric>,
-    src: &Snap,
-    longest: f32,
-    shape: &Shape,
-    fwd: &mut Tree,
-    aux: &mut Tree,
-) -> Result<Timing, SearchStopped> {
+/// The isochrone's search and its points, as /v1/isochrone makes them:
+/// `fwd` searches `m` from `src` to `longest` seconds, and `aux` Direct's
+/// model for Safer's distance cap (`direct`, when `m` has the cap).
+pub fn timed(input: &TimedInput<'_, '_>, fwd: &mut Tree, aux: &mut Tree) -> Result<Timing, SearchStopped> {
+    timed_with(None, input, fwd, aux)
+}
+
+fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, fwd: &mut Tree, aux: &mut Tree) -> Result<Timing, SearchStopped> {
+    let TimedInput {
+        g,
+        m,
+        direct,
+        src,
+        longest,
+        shape,
+    } = *input;
     aux.control = fwd.control.clone();
     let (stages, earliest, fastest, direct_searched) = if let Some(app) = app
         && let Some(d_metric) = direct
@@ -362,7 +360,7 @@ impl App {
         } else {
             BIKE
         };
-        // Calm's distance cap measures a route against Direct's, as /v1/route does.
+        // Safer's distance cap measures a route against Direct's, as /v1/route does.
         let direct = (m.p.detour_cap > 0.0)
             .then(|| plan::direct_params(&m))
             .flatten()
@@ -377,7 +375,15 @@ impl App {
         if p.is_car() {
             fwd.set_car_ends(sidewinder_core::car::Ends::from(&m, src.edge));
         }
-        let timing = timed_with(Some(self), g, &m, direct.as_ref(), &src, longest, &shape, &mut fwd, &mut aux);
+        let input = TimedInput {
+            g,
+            m: &m,
+            direct: direct.as_ref(),
+            src: &src,
+            longest,
+            shape: &shape,
+        };
+        let timing = timed_with(Some(self), &input, &mut fwd, &mut aux);
         map.return_trees(fwd, aux);
         let timing = timing.map_err(stopped)?;
         let bands: Vec<f32> = body.bands.iter().map(|&b| b as f32).collect();
@@ -615,7 +621,15 @@ mod tests {
             let seq_ctrl = SearchControl::request();
             let (mut fwd_s, mut aux_s) = (Tree::new(g), Tree::new(g));
             fwd_s.control = seq_ctrl.clone();
-            let seq = timed(g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_s, &mut aux_s).unwrap();
+            let input = TimedInput {
+                g,
+                m: &m,
+                direct: Some(&direct),
+                src: &src,
+                longest,
+                shape: &BIKE,
+            };
+            let seq = timed(&input, &mut fwd_s, &mut aux_s).unwrap();
             let w_seq = seq_ctrl.work.used();
             assert!(w_seq > 0);
             if seq.sampled.work[1] == 0 {
@@ -640,7 +654,7 @@ mod tests {
             };
             let (mut fwd_p, mut aux_p) = (Tree::new(g), Tree::new(g));
             fwd_p.control = par_ctrl.clone();
-            let par = timed_with(Some(&app), g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_p, &mut aux_p).unwrap();
+            let par = timed_with(Some(&app), &input, &mut fwd_p, &mut aux_p).unwrap();
             assert_eq!(par_ctrl.work.used(), w_seq, "parallel work.used diverged at {longest}s");
             assert_eq!(par.settled, seq.settled);
             assert_eq!(par.sampled.work, seq.sampled.work);
@@ -663,20 +677,14 @@ mod tests {
             };
             let (mut fwd_sf, mut aux_sf) = (Tree::new(g), Tree::new(g));
             fwd_sf.control = seq_fail_ctrl.clone();
-            assert_eq!(
-                timed(g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_sf, &mut aux_sf).err(),
-                Some(SearchStopped::Exhausted)
-            );
+            assert_eq!(timed(&input, &mut fwd_sf, &mut aux_sf).err(), Some(SearchStopped::Exhausted));
             let par_fail_ctrl = SearchControl {
                 work: Arc::new(WorkBudget::new(tight_fail)),
                 ..SearchControl::default()
             };
             let (mut fwd_pf, mut aux_pf) = (Tree::new(g), Tree::new(g));
             fwd_pf.control = par_fail_ctrl.clone();
-            assert_eq!(
-                timed_with(Some(&app), g, &m, Some(&direct), &src, longest, &BIKE, &mut fwd_pf, &mut aux_pf).err(),
-                Some(SearchStopped::Exhausted)
-            );
+            assert_eq!(timed_with(Some(&app), &input, &mut fwd_pf, &mut aux_pf).err(), Some(SearchStopped::Exhausted));
             assert_eq!(par_fail_ctrl.work.used(), seq_fail_ctrl.work.used());
             assert_eq!(app.admission.search.available_permits(), 3);
         }
@@ -685,7 +693,7 @@ mod tests {
     }
 
     /// `timed_with` never acquires sampling helpers when `!can_parallel` (e.g. a long
-    /// non-calm trip without precomputed `Fastest`), and aborts its speculative helper
+    /// non-safer trip without precomputed `Fastest`), and aborts its speculative helper
     /// promptly on `search_and_widen` failure without mutating caller `control.cancelled`.
     #[test]
     fn timed_with_skips_helpers_when_not_can_parallel_and_aborts_on_main_err() {
@@ -710,7 +718,15 @@ mod tests {
                     std::thread::yield_now();
                 }
             });
-            let res = timed_with(Some(&app), g, &direct, None, &src, 3600.0, &BIKE, &mut fwd, &mut aux);
+            let input = TimedInput {
+                g,
+                m: &direct,
+                direct: None,
+                src: &src,
+                longest: 3600.0,
+                shape: &BIKE,
+            };
+            let res = timed_with(Some(&app), &input, &mut fwd, &mut aux);
             done.store(true, AtomicOrdering::Relaxed);
             watcher.join().unwrap();
             res
@@ -733,7 +749,15 @@ mod tests {
         ] {
             let (mut fwd, mut aux) = (Tree::new(g), Tree::new(g));
             fwd.control = control.clone();
-            let err = timed_with(Some(&app), g, &safer, Some(&direct), &src, 600.0, &BIKE, &mut fwd, &mut aux).err();
+            let input = TimedInput {
+                g,
+                m: &safer,
+                direct: Some(&direct),
+                src: &src,
+                longest: 600.0,
+                shape: &BIKE,
+            };
+            let err = timed_with(Some(&app), &input, &mut fwd, &mut aux).err();
             assert_eq!(err, Some(SearchStopped::Exhausted));
             assert!(!control.cancelled.load(AtomicOrdering::Relaxed), "caller cancelled flag was mutated");
             assert_eq!(control.work.used(), 15);

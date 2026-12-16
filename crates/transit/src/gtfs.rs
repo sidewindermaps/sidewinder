@@ -3,6 +3,7 @@
 //! text; the rest is small. Common GTFS quirks are handled here or counted in
 //! `warnings`.
 
+use crate::intern::Interner;
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, NaiveDate};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -279,75 +280,84 @@ impl Archive {
     pub fn file_bounded(&mut self, name: &str, max_bytes: u64) -> Result<Option<Box<dyn Read + '_>>> {
         safe_entry_name(name)?;
         match &mut self.kind {
-            ArchiveKind::Zip(z) => match z.by_name(name) {
-                Ok(e) => {
-                    if e.enclosed_name().is_none() || !e.is_file() || e.unix_mode().is_some_and(|m| (m & 0o170000) == 0o120000) {
-                        bail!("{name}: unsafe or non-regular zip entry");
-                    }
-                    if e.size() > max_bytes {
-                        bail!("{name}: declared uncompressed size {} exceeds {} byte limit", e.size(), max_bytes);
-                    }
-                    if e.size() > self.remaining_bytes {
-                        bail!(
-                            "{name}: declared uncompressed size {} exceeds remaining archive limit {}",
-                            e.size(),
-                            self.remaining_bytes
-                        );
-                    }
-                    Ok(Some(Box::new(BoundedReader {
-                        inner: e,
-                        name: name.to_string(),
-                        limit: max_bytes,
-                        read: 0,
-                        archive_remaining: Some(&mut self.remaining_bytes),
-                    })))
+            ArchiveKind::Zip(z) => Self::zip_entry(z, name, max_bytes, &mut self.remaining_bytes),
+            ArchiveKind::Dir(d) => Self::dir_entry(d, name, max_bytes, &mut self.remaining_bytes),
+        }
+    }
+
+    fn zip_entry<'a>(
+        z: &'a mut zip::ZipArchive<std::fs::File>,
+        name: &str,
+        max_bytes: u64,
+        remaining_bytes: &'a mut u64,
+    ) -> Result<Option<Box<dyn Read + 'a>>> {
+        match z.by_name(name) {
+            Ok(e) => {
+                if e.enclosed_name().is_none() || !e.is_file() || e.unix_mode().is_some_and(|m| (m & 0o170000) == 0o120000) {
+                    bail!("{name}: unsafe or non-regular zip entry");
                 }
-                Err(zip::result::ZipError::FileNotFound) => Ok(None),
-                Err(e) => Err(e.into()),
-            },
-            ArchiveKind::Dir(d) => {
-                let mut cur = d.clone();
-                for comp in Path::new(name).components() {
-                    cur.push(comp);
-                    match std::fs::symlink_metadata(&cur) {
-                        Ok(m) => {
-                            if m.file_type().is_symlink() {
-                                bail!("{name}: symlinks are not allowed in GTFS directories");
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                        Err(e) => return Err(e.into()),
-                    }
+                if e.size() > max_bytes {
+                    bail!("{name}: declared uncompressed size {} exceeds {} byte limit", e.size(), max_bytes);
                 }
-                let meta = match std::fs::symlink_metadata(&cur) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => return Err(e.into()),
-                };
-                if !meta.is_file() {
-                    bail!("{name}: GTFS entry is not a regular file");
+                if e.size() > *remaining_bytes {
+                    bail!(
+                        "{name}: declared uncompressed size {} exceeds remaining archive limit {}",
+                        e.size(),
+                        *remaining_bytes
+                    );
                 }
-                let canon_dir = d.canonicalize().with_context(|| format!("canonicalizing {}", d.display()))?;
-                let canon_file = cur.canonicalize().with_context(|| format!("canonicalizing {}", cur.display()))?;
-                if !canon_file.starts_with(&canon_dir) {
-                    bail!("{name}: path escapes GTFS directory");
-                }
-                if meta.len() > max_bytes {
-                    bail!("{name}: file size {} exceeds {} byte limit", meta.len(), max_bytes);
-                }
-                if meta.len() > self.remaining_bytes {
-                    bail!("{name}: file size {} exceeds remaining archive limit {}", meta.len(), self.remaining_bytes);
-                }
-                let f = std::fs::File::open(&cur)?;
                 Ok(Some(Box::new(BoundedReader {
-                    inner: std::io::BufReader::new(f),
+                    inner: e,
                     name: name.to_string(),
                     limit: max_bytes,
                     read: 0,
-                    archive_remaining: Some(&mut self.remaining_bytes),
+                    archive_remaining: Some(remaining_bytes),
                 })))
             }
+            Err(zip::result::ZipError::FileNotFound) => Ok(None),
+            Err(e) => Err(e.into()),
         }
+    }
+
+    fn dir_entry<'a>(d: &Path, name: &str, max_bytes: u64, remaining_bytes: &'a mut u64) -> Result<Option<Box<dyn Read + 'a>>> {
+        let mut cur = d.to_path_buf();
+        let mut meta = None;
+        for comp in Path::new(name).components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        bail!("{name}: symlinks are not allowed in GTFS directories");
+                    }
+                    meta = Some(m);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let meta = meta.context("empty GTFS entry name")?;
+        if !meta.is_file() {
+            bail!("{name}: GTFS entry is not a regular file");
+        }
+        let canon_dir = d.canonicalize().with_context(|| format!("canonicalizing {}", d.display()))?;
+        let canon_file = cur.canonicalize().with_context(|| format!("canonicalizing {}", cur.display()))?;
+        if !canon_file.starts_with(&canon_dir) {
+            bail!("{name}: path escapes GTFS directory");
+        }
+        if meta.len() > max_bytes {
+            bail!("{name}: file size {} exceeds {} byte limit", meta.len(), max_bytes);
+        }
+        if meta.len() > *remaining_bytes {
+            bail!("{name}: file size {} exceeds remaining archive limit {}", meta.len(), *remaining_bytes);
+        }
+        let f = std::fs::File::open(&cur)?;
+        Ok(Some(Box::new(BoundedReader {
+            inner: std::io::BufReader::new(f),
+            name: name.to_string(),
+            limit: max_bytes,
+            read: 0,
+            archive_remaining: Some(remaining_bytes),
+        })))
     }
 
     /// A file of the feed, streamed; None if it hasn't one.
@@ -376,32 +386,6 @@ fn table(z: &mut Archive, name: &str, exclude: &HashSet<String>, mut each: impl 
     Ok(true)
 }
 
-struct Interner {
-    strings: Vec<String>,
-    index: HashMap<String, u32>,
-}
-
-impl Interner {
-    fn new() -> Interner {
-        Interner {
-            strings: vec![String::new()],
-            index: HashMap::new(),
-        }
-    }
-
-    fn get(&mut self, s: &str) -> u32 {
-        if s.is_empty() {
-            return 0;
-        }
-        if let Some(&i) = self.index.get(s) {
-            return i;
-        }
-        self.strings.push(s.to_string());
-        self.index.insert(s.to_string(), self.strings.len() as u32 - 1);
-        self.strings.len() as u32 - 1
-    }
-}
-
 /// What to read: the dates wanted (service dates outside are dropped), and
 /// the files the ledger leaves out.
 pub struct Options {
@@ -415,31 +399,32 @@ pub(crate) fn valid_wgs84(lat: f64, lon: f64) -> bool {
     lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)
 }
 
-pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
-    let mut z = Archive::open(path)?;
-    let ex = &opts.exclude;
-    let mut feed = Feed {
-        id: id.to_string(),
-        agencies: Vec::new(),
-        stops: Vec::new(),
-        stop_index: HashMap::new(),
-        routes: Vec::new(),
-        trips: Vec::new(),
-        services: Vec::new(),
-        stop_times: Vec::new(),
-        headsigns: Vec::new(),
-        blocks: Vec::new(),
-        shape_ids: Vec::new(),
-        transfers: Vec::new(),
-        frequencies: Vec::new(),
-        last_date: None,
-        first_date: None,
-        warnings: Default::default(),
-    };
+#[derive(Default)]
+struct Services {
+    index: HashMap<String, u32>,
+    dates: Vec<BTreeSet<NaiveDate>>,
+    first_date: Option<NaiveDate>,
+    last_date: Option<NaiveDate>,
+}
 
+impl Services {
+    fn id(&mut self, sid: &str) -> u32 {
+        *self.index.entry(sid.to_string()).or_insert_with(|| {
+            self.dates.push(Default::default());
+            self.dates.len() as u32 - 1
+        })
+    }
+
+    fn note(&mut self, d: NaiveDate) {
+        self.first_date = Some(self.first_date.map_or(d, |f| f.min(d)));
+        self.last_date = Some(self.last_date.map_or(d, |l| l.max(d)));
+    }
+}
+
+fn load_agencies(z: &mut Archive, id: &str, ex: &HashSet<String>) -> Result<(Vec<Agency>, HashMap<String, u32>)> {
     let mut agency_index: HashMap<String, u32> = HashMap::new();
     let mut agencies = Vec::new();
-    table(&mut z, "agency.txt", ex, |c, r| {
+    table(z, "agency.txt", ex, |c, r| {
         let tz = field(r, c.get("agency_timezone"));
         let tz: chrono_tz::Tz = tz.parse().map_err(|_| anyhow::anyhow!("{id}: agency time zone {tz:?} isn't known"))?;
         let aid = field(r, c.get("agency_id")).to_string();
@@ -454,12 +439,14 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     if agencies.is_empty() {
         bail!("{id}: no agency.txt");
     }
-    feed.agencies = agencies;
+    Ok((agencies, agency_index))
+}
 
+fn load_stops(z: &mut Archive, feed: &mut Feed, ex: &HashSet<String>) -> Result<()> {
     let mut stops = Vec::new();
     let mut stop_index = HashMap::new();
     let mut zero = 0;
-    table(&mut z, "stops.txt", ex, |c, r| {
+    table(z, "stops.txt", ex, |c, r| {
         let sid = field(r, c.get("stop_id")).to_string();
         let raw_lat: f64 = field(r, c.get("stop_lat")).parse().unwrap_or(0.0);
         let raw_lon: f64 = field(r, c.get("stop_lon")).parse().unwrap_or(0.0);
@@ -483,12 +470,15 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     feed.stops = stops;
     feed.stop_index = stop_index;
     feed.warn("stops at 0,0 (not boardable)", zero);
+    Ok(())
+}
 
+fn load_routes(z: &mut Archive, feed: &mut Feed, agency_index: &HashMap<String, u32>, ex: &HashSet<String>) -> Result<HashMap<String, u32>> {
     let mut route_index = HashMap::new();
     let mut routes = Vec::new();
     let single_agency = feed.agencies.len() == 1;
     let mut unknown_agency = 0;
-    table(&mut z, "routes.txt", ex, |c, r| {
+    table(z, "routes.txt", ex, |c, r| {
         let aid = field(r, c.get("agency_id"));
         let agency = match agency_index.get(aid.as_ref()) {
             Some(&a) => a,
@@ -513,71 +503,71 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     })?;
     feed.routes = routes;
     feed.warn("routes naming an unknown agency", unknown_agency);
+    Ok(route_index)
+}
 
+fn load_services(z: &mut Archive, feed: &mut Feed, opts: &Options) -> Result<Services> {
     // Services: calendar, then calendar_dates' additions and removals, kept
     // within the window (a day either side, for the change to UTC).
     let lo = opts.first.pred_opt().unwrap_or(opts.first);
     let hi = opts.last.succ_opt().unwrap_or(opts.last);
-    let mut service_index: HashMap<String, u32> = HashMap::new();
-    let mut services: Vec<BTreeSet<NaiveDate>> = Vec::new();
-    let mut svc = |sid: &str, services: &mut Vec<BTreeSet<NaiveDate>>| -> u32 {
-        *service_index.entry(sid.to_string()).or_insert_with(|| {
-            services.push(Default::default());
-            services.len() as u32 - 1
-        })
-    };
-    let (mut first_date, mut last_date): (Option<NaiveDate>, Option<NaiveDate>) = (None, None);
-    let mut note = |d: NaiveDate| {
-        first_date = Some(first_date.map_or(d, |f| f.min(d)));
-        last_date = Some(last_date.map_or(d, |l| l.max(d)));
-    };
-    table(&mut z, "calendar.txt", ex, |c, r| {
-        let s = svc(&field(r, c.get("service_id")), &mut services) as usize;
+    let mut services = Services::default();
+    table(z, "calendar.txt", &opts.exclude, |c, r| {
+        let s = services.id(&field(r, c.get("service_id"))) as usize;
         let (Some(start), Some(end)) = (date(&field(r, c.get("start_date"))), date(&field(r, c.get("end_date")))) else {
             return Ok(());
         };
         let days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map(|d| field(r, c.get(d)) == "1");
         if days.iter().any(|&d| d) {
-            note(start);
-            note(end);
+            services.note(start);
+            services.note(end);
         }
         let mut d = start.max(lo);
         let until = end.min(hi);
         while d <= until {
             if days[d.weekday().num_days_from_monday() as usize] {
-                services[s].insert(d);
+                services.dates[s].insert(d);
             }
             let Some(next) = d.succ_opt() else { break };
             d = next;
         }
         Ok(())
     })?;
-    table(&mut z, "calendar_dates.txt", ex, |c, r| {
-        let s = svc(&field(r, c.get("service_id")), &mut services) as usize;
+    table(z, "calendar_dates.txt", &opts.exclude, |c, r| {
+        let s = services.id(&field(r, c.get("service_id"))) as usize;
         let Some(d) = date(&field(r, c.get("date"))) else { return Ok(()) };
         match field(r, c.get("exception_type")).as_ref() {
             "1" => {
-                note(d);
+                services.note(d);
                 if (lo..=hi).contains(&d) {
-                    services[s].insert(d);
+                    services.dates[s].insert(d);
                 }
             }
             "2" => {
-                services[s].remove(&d);
+                services.dates[s].remove(&d);
             }
             _ => {}
         }
         Ok(())
     })?;
-    feed.first_date = first_date;
-    feed.last_date = last_date;
+    feed.first_date = services.first_date;
+    feed.last_date = services.last_date;
+    Ok(services)
+}
 
+fn load_trips(
+    z: &mut Archive,
+    feed: &mut Feed,
+    route_index: &HashMap<String, u32>,
+    services: &mut Services,
+    ex: &HashSet<String>,
+) -> Result<HashMap<String, u32>> {
     let mut trip_index = HashMap::new();
     let mut trips = Vec::new();
     let mut blocks = Interner::new();
     let mut shapes = Interner::new();
     let mut no_route = 0;
-    table(&mut z, "trips.txt", ex, |c, r| {
+    table(z, "trips.txt", ex, |c, r| {
         let Some(&route) = route_index.get(field(r, c.get("route_id")).as_ref()) else {
             no_route += 1;
             return Ok(());
@@ -587,7 +577,7 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
         trips.push(Trip {
             id: tid,
             route,
-            service: svc(&field(r, c.get("service_id")), &mut services),
+            service: services.id(&field(r, c.get("service_id"))),
             headsign: field(r, c.get("trip_headsign")).to_string(),
             bikes: field(r, c.get("bikes_allowed")).parse().unwrap_or(0),
             wheelchair: field(r, c.get("wheelchair_accessible")).parse().unwrap_or(0),
@@ -597,15 +587,17 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
         Ok(())
     })?;
     feed.trips = trips;
-    feed.blocks = blocks.strings;
-    feed.shape_ids = shapes.strings;
-    feed.services = services.into_iter().map(|s| s.into_iter().collect()).collect();
+    feed.blocks = blocks.into_strings();
+    feed.shape_ids = shapes.into_strings();
     feed.warn("trips naming an unknown route", no_route);
+    Ok(trip_index)
+}
 
+fn load_stop_times(z: &mut Archive, id: &str, feed: &mut Feed, trip_index: &HashMap<String, u32>, ex: &HashSet<String>) -> Result<()> {
     let mut headsigns = Interner::new();
     let mut rows = Vec::new();
     let mut unknown = 0;
-    let has_times = table(&mut z, "stop_times.txt", ex, |c, r| {
+    let has_times = table(z, "stop_times.txt", ex, |c, r| {
         let (Some(&trip), Some(&stop)) = (
             trip_index.get(field(r, c.get("trip_id")).as_ref()),
             feed.stop_index.get(field(r, c.get("stop_id")).as_ref()),
@@ -633,10 +625,13 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
     let dupes = rows.windows(2).filter(|w| w[0].trip == w[1].trip && w[0].seq == w[1].seq).count();
     feed.warn("duplicate stop sequence numbers", dupes);
     feed.stop_times = rows;
-    feed.headsigns = headsigns.strings;
+    feed.headsigns = headsigns.into_strings();
+    Ok(())
+}
 
+fn load_transfers(z: &mut Archive, feed: &mut Feed, trip_index: &HashMap<String, u32>, route_index: &HashMap<String, u32>, ex: &HashSet<String>) -> Result<()> {
     let mut transfers = Vec::new();
-    table(&mut z, "transfers.txt", ex, |c, r| {
+    table(z, "transfers.txt", ex, |c, r| {
         let opt = |col: &str, index: &HashMap<String, u32>| -> Option<u32> {
             let v = field(r, c.get(col));
             if v.is_empty() { None } else { index.get(v.as_ref()).copied() }
@@ -644,21 +639,24 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
         transfers.push(Transfer {
             from_stop: opt("from_stop_id", &feed.stop_index),
             to_stop: opt("to_stop_id", &feed.stop_index),
-            from_trip: opt("from_trip_id", &trip_index),
-            to_trip: opt("to_trip_id", &trip_index),
-            from_route: opt("from_route_id", &route_index),
-            to_route: opt("to_route_id", &route_index),
+            from_trip: opt("from_trip_id", trip_index),
+            to_trip: opt("to_trip_id", trip_index),
+            from_route: opt("from_route_id", route_index),
+            to_route: opt("to_route_id", route_index),
             kind: field(r, c.get("transfer_type")).parse().unwrap_or(0),
             min: field(r, c.get("min_transfer_time")).parse().ok(),
         });
         Ok(())
     })?;
     feed.transfers = transfers;
+    Ok(())
+}
 
+fn load_frequencies(z: &mut Archive, id: &str, feed: &mut Feed, trip_index: &HashMap<String, u32>, ex: &HashSet<String>) -> Result<()> {
     let mut frequencies = Vec::new();
     let mut freq_per_trip: HashMap<u32, usize> = HashMap::new();
     let mut freq_total: usize = 0;
-    table(&mut z, "frequencies.txt", ex, |c, r| {
+    table(z, "frequencies.txt", ex, |c, r| {
         if let Some(&trip) = trip_index.get(field(r, c.get("trip_id")).as_ref()) {
             let (start, end) = (seconds(&field(r, c.get("start_time"))), seconds(&field(r, c.get("end_time"))));
             let headway: i32 = field(r, c.get("headway_secs")).parse().unwrap_or(0);
@@ -691,6 +689,40 @@ pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
         Ok(())
     })?;
     feed.frequencies = frequencies;
+    Ok(())
+}
+
+pub fn load(path: &Path, id: &str, opts: &Options) -> Result<Feed> {
+    let mut z = Archive::open(path)?;
+    let ex = &opts.exclude;
+    let mut feed = Feed {
+        id: id.to_string(),
+        agencies: Vec::new(),
+        stops: Vec::new(),
+        stop_index: HashMap::new(),
+        routes: Vec::new(),
+        trips: Vec::new(),
+        services: Vec::new(),
+        stop_times: Vec::new(),
+        headsigns: Vec::new(),
+        blocks: Vec::new(),
+        shape_ids: Vec::new(),
+        transfers: Vec::new(),
+        frequencies: Vec::new(),
+        last_date: None,
+        first_date: None,
+        warnings: Default::default(),
+    };
+    let (agencies, agency_index) = load_agencies(&mut z, id, ex)?;
+    feed.agencies = agencies;
+    load_stops(&mut z, &mut feed, ex)?;
+    let route_index = load_routes(&mut z, &mut feed, &agency_index, ex)?;
+    let mut services = load_services(&mut z, &mut feed, opts)?;
+    let trip_index = load_trips(&mut z, &mut feed, &route_index, &mut services, ex)?;
+    feed.services = services.dates.into_iter().map(|s| s.into_iter().collect()).collect();
+    load_stop_times(&mut z, id, &mut feed, &trip_index, ex)?;
+    load_transfers(&mut z, &mut feed, &trip_index, &route_index, ex)?;
+    load_frequencies(&mut z, id, &mut feed, &trip_index, ex)?;
     Ok(feed)
 }
 

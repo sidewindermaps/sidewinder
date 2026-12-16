@@ -6,6 +6,7 @@
 
 use crate::bikes;
 use crate::gtfs::{self, Feed};
+use crate::intern::Interner;
 use crate::ledger::Entry;
 use crate::tt::{self, DAYS, Days, LineRec, NONE, RouteRec, StationRec, StopRec, Tables, TripRec, TripRule};
 use anyhow::{Context, Result, ensure};
@@ -15,35 +16,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Maximum cumulative expanded stop-times allowed for a single feed's `frequencies.txt`.
-pub const MAX_FREQ_EXPANDED_STOP_TIMES: usize = 50_000_000;
+const MAX_FREQ_EXPANDED_STOP_TIMES: usize = 50_000_000;
 
 /// A feed to build from: its ledger entry and its zip.
 pub struct Source<'a> {
     pub entry: &'a Entry,
     pub path: PathBuf,
-}
-
-struct Interner {
-    strings: Vec<String>,
-    index: HashMap<String, u32>,
-}
-
-impl Interner {
-    fn new() -> Interner {
-        Interner {
-            strings: vec![String::new()],
-            index: HashMap::from([(String::new(), 0)]),
-        }
-    }
-
-    fn get(&mut self, s: &str) -> u32 {
-        if let Some(&i) = self.index.get(s) {
-            return i;
-        }
-        self.strings.push(s.to_string());
-        self.index.insert(s.to_string(), self.strings.len() as u32 - 1);
-        self.strings.len() as u32 - 1
-    }
 }
 
 /// A stop as read, before numbering.
@@ -88,7 +66,7 @@ pub struct Report {
 /// Unix seconds of GTFS's service-day origin: noon minus 12 hours, local time,
 /// so the right hour on a day the clocks change.
 pub fn day_origin(tz: chrono_tz::Tz, d: NaiveDate) -> i64 {
-    let noon = d.and_hms_opt(12, 0, 0).unwrap();
+    let noon = d.and_hms_opt(12, 0, 0).expect("valid noon time");
     tz.from_local_datetime(&noon).earliest().map_or(0, |t| t.timestamp()) - 43_200
 }
 
@@ -113,13 +91,9 @@ fn hilbert(x: u32, y: u32) -> u64 {
     d
 }
 
-pub fn haversine(a: [f64; 2], b: [f64; 2]) -> f64 {
-    sidewinder_core::graph::haversine(a, b)
-}
-
 /// A stop's name for matching stations across feeds: lower case, letters
 /// and digits only, without generic transit stop words.
-pub fn normalise(name: &str) -> String {
+fn normalise(name: &str) -> String {
     const NOISE: [&str; 13] = [
         "station", "stn", "rail", "train", "metro", "tram", "bus", "stop", "platform", "track", "bay", "the", "and",
     ];
@@ -141,7 +115,7 @@ fn colour(s: &str) -> u32 {
 }
 
 /// Display name for a transit line: "Bus 13", "Blue Line", "Ferry F4".
-pub fn line_name(mode: u8, short: &str, long: &str) -> String {
+fn line_name(mode: u8, short: &str, long: &str) -> String {
     match bikes::shown(mode) {
         "bus" => format!("Bus {}", if short.is_empty() { long } else { short }).trim().to_string(),
         "ferry" => {
@@ -228,6 +202,113 @@ pub struct Builder {
     /// Feeds whose calendars ended before the build date: not built, and kept
     /// out of `validUntil`, so one stale feed can't end a whole region's.
     left_out: Vec<Value>,
+}
+
+struct FeedCtx<'a> {
+    fi: u16,
+    entry: &'a Entry,
+    rules: &'a bikes::FeedRules,
+    stop_of: &'a HashMap<u32, u32>,
+    excluded: &'a [bool],
+}
+
+struct FeedTripStats {
+    gtfs_base: u32,
+    blocks: HashMap<(u32, u32), Vec<BlockTrip>>,
+    variants: usize,
+}
+
+#[derive(Default)]
+struct FreqTotals {
+    departures: usize,
+    stop_times: usize,
+}
+
+struct VariantSpec {
+    pattern: u32,
+    tz: chrono_tz::Tz,
+    zone: u16,
+    timing: u16,
+    profile: Vec<u32>,
+    bikes: u8,
+    wheelchair: u8,
+    headsign: u32,
+    gtfs: u32,
+}
+
+fn expand_stop(stops: &[gtfs::Stop], stop_of: &HashMap<u32, u32>, s: u32) -> Vec<u32> {
+    if let Some(&r) = stop_of.get(&s) {
+        return vec![r];
+    }
+    let id = &stops[s as usize].id;
+    stops
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| &c.parent == id)
+        .filter_map(|(i, _)| stop_of.get(&(i as u32)).copied())
+        .collect()
+}
+
+fn expand_frequencies(freq_rows: &[(i32, i32, i32)], stop_count: usize, feed_id: &str, totals: &mut FreqTotals) -> Result<Vec<i32>> {
+    let mut trip_total = 0usize;
+    let mut out = Vec::new();
+    for &(start_s, end_s, headway) in freq_rows {
+        ensure!(
+            start_s >= 0 && end_s > start_s && end_s <= gtfs::MAX_FREQ_END_SECS && headway >= 1,
+            "{feed_id}: invalid frequency window ({start_s}..{end_s} step {headway})"
+        );
+        let count = ((i64::from(end_s) - i64::from(start_s) - 1) / i64::from(headway) + 1) as usize;
+        trip_total = trip_total.saturating_add(count);
+        ensure!(
+            trip_total <= gtfs::MAX_FREQ_DEPARTURES_PER_TRIP,
+            "{feed_id}: trip frequency expansion ({trip_total}) exceeds {} limit",
+            gtfs::MAX_FREQ_DEPARTURES_PER_TRIP
+        );
+        totals.departures = totals.departures.saturating_add(count);
+        ensure!(
+            totals.departures <= gtfs::MAX_FREQ_DEPARTURES_PER_FEED,
+            "{feed_id}: total frequency expansion ({}) exceeds {} limit",
+            totals.departures,
+            gtfs::MAX_FREQ_DEPARTURES_PER_FEED
+        );
+        let added_stops = count.checked_mul(stop_count).context("frequency expansion stop-times overflow")?;
+        totals.stop_times = totals
+            .stop_times
+            .checked_add(added_stops)
+            .filter(|&n| n <= MAX_FREQ_EXPANDED_STOP_TIMES)
+            .with_context(|| format!("{feed_id}: expanded frequency stop-times exceed {MAX_FREQ_EXPANDED_STOP_TIMES} limit"))?;
+        out.extend((start_s..end_s).step_by(headway as usize));
+    }
+    Ok(out)
+}
+
+fn find_root(uf: &mut [u32], mut x: u32) -> u32 {
+    while uf[x as usize] != x {
+        uf[x as usize] = uf[uf[x as usize] as usize];
+        x = uf[x as usize];
+    }
+    x
+}
+
+fn day_id(day_index: &mut HashMap<Days, u32>, sets: &mut Vec<Days>, d: Days) -> u32 {
+    *day_index.entry(d).or_insert_with(|| {
+        sets.push(d);
+        sets.len() as u32 - 1
+    })
+}
+
+fn index_stop_routes(tables: &mut Tables) {
+    let mut per_stop: Vec<Vec<[u32; 2]>> = vec![Vec::new(); tables.stops.len()];
+    for (r, route) in tables.routes.iter().enumerate() {
+        for pos in 0..route.n_stops {
+            per_stop[tables.route_stop[(route.stops_at + pos) as usize] as usize].push([r as u32, pos]);
+        }
+    }
+    tables.stop_routes_at.push(0);
+    for v in per_stop {
+        tables.stop_routes.extend(v);
+        tables.stop_routes_at.push(tables.stop_routes.len() as u32);
+    }
 }
 
 impl Builder {
@@ -371,15 +452,8 @@ impl Builder {
         Ok(())
     }
 
-    fn add_feed(&mut self, f: &mut Feed, fi: u16, e: &Entry, rules: &bikes::FeedRules) -> Result<()> {
-        let tzs: Vec<u16> = f
-            .agencies
-            .iter()
-            .map(|a| a.tz)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|tz| self.tz_index(tz))
-            .collect();
+    fn collect_feed_stops(&mut self, f: &Feed, fi: u16, e: &Entry) -> (HashMap<u32, u32>, Vec<bool>) {
+        let tzs: Vec<u16> = f.agencies.iter().map(|a| self.tz_index(a.tz)).collect();
         let excluded: Vec<bool> = f.agencies.iter().map(|a| e.exclude_agencies.contains(&a.id)).collect();
         // Stops anyone can board: stops and platforms with coordinates.
         let parents: HashMap<&str, u8> = f.stops.iter().filter(|s| s.location_type == 1).map(|s| (s.id.as_str(), s.wheelchair)).collect();
@@ -421,7 +495,94 @@ impl Builder {
                 norm: normalise(&s.name),
             });
         }
-        // Lines, as used.
+        (stop_of, excluded)
+    }
+
+    fn intern_line(&mut self, f: &Feed, ctx: &FeedCtx<'_>, route_idx: u32, mode: u8, line_of: &mut HashMap<u32, u32>) -> u32 {
+        *line_of.entry(route_idx).or_insert_with(|| {
+            let route = &f.routes[route_idx as usize];
+            let agency = &f.agencies[route.agency as usize];
+            let static_bikes = ctx.rules.static_answer(mode, &agency.id);
+            self.lines.push(LineRec {
+                name: self.strings.get(&line_name(mode, &route.short, &route.long)),
+                short: self.strings.get(if route.short.is_empty() { &route.long } else { &route.short }),
+                long: self.strings.get(&route.long),
+                agency: self.strings.get(&agency.name),
+                agency_id: self.strings.get(&agency.id),
+                gtfs: self.strings.get(&route.id),
+                color: colour(&route.color),
+                text: colour(&route.text_color),
+                feed: ctx.fi,
+                mode,
+                bikes: static_bikes,
+            });
+            self.lines.len() as u32 - 1
+        })
+    }
+
+    fn intern_pattern(&mut self, line: u32, seq: Vec<(u32, u8)>, shape: Option<(u16, String)>) -> u32 {
+        let n = self.patterns.len() as u32;
+        let key = (line, seq);
+        match self.pattern_index.get(&key) {
+            Some(&p) => {
+                if self.patterns[p as usize].shape.is_none() {
+                    self.patterns[p as usize].shape = shape;
+                }
+                p
+            }
+            None => {
+                self.patterns.push(Pattern {
+                    line,
+                    stops: key.1.clone(),
+                    shape,
+                });
+                self.pattern_index.insert(key, n);
+                n
+            }
+        }
+    }
+
+    fn push_trip_variants(&mut self, services: &[NaiveDate], spec: &VariantSpec, starts: &[i32]) -> usize {
+        let mut added = 0usize;
+        for &start in starts {
+            let mut by_dep: HashMap<u32, (Days, Days)> = HashMap::new();
+            for &d in services {
+                let abs = day_origin(spec.tz, d) + i64::from(start) - self.t0;
+                let day = abs.div_euclid(86_400);
+                if !(0..DAYS as i64).contains(&day) {
+                    continue;
+                }
+                let entry = by_dep.entry(abs.rem_euclid(86_400) as u32).or_insert(([0; DAYS / 64], [0; DAYS / 64]));
+                entry.0[day as usize / 64] |= 1 << (day % 64);
+                let original = (d - self.first_day).num_days();
+                if (0..DAYS as i64).contains(&original) {
+                    entry.1[original as usize / 64] |= 1 << (original % 64);
+                }
+            }
+            for (first_dep, (days, dates)) in by_dep {
+                added += 1;
+                self.variants.push(Variant {
+                    pattern: spec.pattern,
+                    provenance: tt::Provenance {
+                        dates,
+                        start: start as u32,
+                        zone: spec.zone,
+                        timing: spec.timing,
+                    },
+                    first_dep,
+                    profile: spec.profile.clone(),
+                    days,
+                    bikes: spec.bikes,
+                    wheelchair: spec.wheelchair,
+                    headsign: spec.headsign,
+                    gtfs: spec.gtfs,
+                });
+            }
+        }
+        added
+    }
+
+    fn add_feed_trips(&mut self, f: &mut Feed, ctx: &FeedCtx<'_>) -> Result<FeedTripStats> {
         let mut line_of: HashMap<u32, u32> = HashMap::new();
         let gtfs_base = self.gtfs_trip_id.len() as u32;
         for t in &f.trips {
@@ -434,9 +595,7 @@ impl Builder {
             m
         });
         let approximate: HashSet<u32> = f.frequencies.iter().filter(|x| !x.exact).map(|x| x.trip).collect();
-        let mut total_freq_departures = 0usize;
-        let mut total_expanded_stops = 0usize;
-        // Per (block, service): (first departure, trip, first stop, last stop, last arrival).
+        let mut freq_totals = FreqTotals::default();
         let mut blocks: HashMap<(u32, u32), Vec<BlockTrip>> = HashMap::new();
         let rows = std::mem::take(&mut f.stop_times);
         let mut i = 0;
@@ -450,7 +609,7 @@ impl Builder {
             i = j;
             let trip = &f.trips[t as usize];
             let route = &f.routes[trip.route as usize];
-            if excluded[route.agency as usize] {
+            if ctx.excluded[route.agency as usize] {
                 continue;
             }
             let mode = bikes::mode(route.rtype);
@@ -466,7 +625,7 @@ impl Builder {
             let mut tms: Vec<(i32, i32)> = Vec::with_capacity(trip_rows.len());
             let mut headsign = 0u32;
             for (r, &tm) in trip_rows.iter().zip(&all_times) {
-                let Some(&s) = stop_of.get(&r.stop) else { continue };
+                let Some(&s) = ctx.stop_of.get(&r.stop) else { continue };
                 // Boarding by phone or arrangement only (pickup 2) isn't offered.
                 let board = matches!(r.pickup, 0 | 3);
                 let alight = matches!(r.drop, 0 | 3);
@@ -486,83 +645,14 @@ impl Builder {
             if !trip.headsign.is_empty() {
                 headsign = self.strings.get(&crate::names::headsign(&trip.headsign));
             }
-            let line = *line_of.entry(trip.route).or_insert_with(|| {
-                let agency = &f.agencies[route.agency as usize];
-                let static_bikes = rules.static_answer(mode, &agency.id);
-                self.lines.push(LineRec {
-                    name: self.strings.get(&line_name(mode, &route.short, &route.long)),
-                    short: self.strings.get(if route.short.is_empty() { &route.long } else { &route.short }),
-                    long: self.strings.get(&route.long),
-                    agency: self.strings.get(&agency.name),
-                    agency_id: self.strings.get(&agency.id),
-                    gtfs: self.strings.get(&route.id),
-                    color: colour(&route.color),
-                    text: colour(&route.text_color),
-                    feed: fi,
-                    mode,
-                    bikes: static_bikes,
-                });
-                self.lines.len() as u32 - 1
-            });
-            let shape = (trip.shape != 0).then(|| (fi, f.shape_ids[trip.shape as usize].clone()));
-            let pattern = {
-                let n = self.patterns.len() as u32;
-                let key = (line, seq);
-                match self.pattern_index.get(&key) {
-                    Some(&p) => {
-                        if self.patterns[p as usize].shape.is_none() {
-                            self.patterns[p as usize].shape = shape;
-                        }
-                        p
-                    }
-                    None => {
-                        self.patterns.push(Pattern {
-                            line,
-                            stops: key.1.clone(),
-                            shape,
-                        });
-                        self.pattern_index.insert(key, n);
-                        n
-                    }
-                }
-            };
+            let line = self.intern_line(f, ctx, trip.route, mode, &mut line_of);
+            let shape = (trip.shape != 0).then(|| (ctx.fi, f.shape_ids[trip.shape as usize].clone()));
+            let pattern = self.intern_pattern(line, seq, shape);
             let tz = f.agency_of_route(trip.route).tz;
             let dep0 = tms[0].1;
             let profile: Vec<u32> = tms.iter().flat_map(|&(a, d)| [(a - dep0).max(0) as u32, (d - dep0).max(0) as u32]).collect();
-            let starts: Vec<i32> = match freq.get(&t) {
-                Some(freq_rows) => {
-                    let mut trip_total = 0usize;
-                    let mut out = Vec::new();
-                    for &(start_s, end_s, headway) in freq_rows {
-                        ensure!(
-                            start_s >= 0 && end_s > start_s && end_s <= gtfs::MAX_FREQ_END_SECS && headway >= 1,
-                            "{}: invalid frequency window ({start_s}..{end_s} step {headway})",
-                            e.id
-                        );
-                        let count = ((i64::from(end_s) - i64::from(start_s) - 1) / i64::from(headway) + 1) as usize;
-                        trip_total = trip_total.saturating_add(count);
-                        ensure!(
-                            trip_total <= gtfs::MAX_FREQ_DEPARTURES_PER_TRIP,
-                            "{}: trip frequency expansion ({trip_total}) exceeds {} limit",
-                            e.id,
-                            gtfs::MAX_FREQ_DEPARTURES_PER_TRIP
-                        );
-                        total_freq_departures = total_freq_departures.saturating_add(count);
-                        ensure!(
-                            total_freq_departures <= gtfs::MAX_FREQ_DEPARTURES_PER_FEED,
-                            "{}: total frequency expansion ({total_freq_departures}) exceeds {} limit",
-                            e.id,
-                            gtfs::MAX_FREQ_DEPARTURES_PER_FEED
-                        );
-                        let added_stops = count.checked_mul(stop_count).context("frequency expansion stop-times overflow")?;
-                        total_expanded_stops = total_expanded_stops
-                            .checked_add(added_stops)
-                            .filter(|&n| n <= MAX_FREQ_EXPANDED_STOP_TIMES)
-                            .with_context(|| format!("{}: expanded frequency stop-times exceed {} limit", e.id, MAX_FREQ_EXPANDED_STOP_TIMES))?;
-                        out.extend((start_s..end_s).step_by(headway as usize));
-                    }
-                    out
-                }
+            let starts = match freq.get(&t) {
+                Some(freq_rows) => expand_frequencies(freq_rows, stop_count, &ctx.entry.id, &mut freq_totals)?,
                 None => vec![dep0],
             };
             if trip.block != 0 && !freq.contains_key(&t) {
@@ -579,7 +669,6 @@ impl Builder {
             } else {
                 headsign
             };
-            let zone = self.tz_index(tz);
             let timing = if approximate.contains(&t) {
                 2
             } else if freq.contains_key(&t) {
@@ -587,51 +676,32 @@ impl Builder {
             } else {
                 0
             };
-            for start in starts {
-                let mut by_dep: HashMap<u32, (Days, Days)> = HashMap::new();
-                for &d in &f.services[trip.service as usize] {
-                    let abs = day_origin(tz, d) + i64::from(start) - self.t0;
-                    let day = abs.div_euclid(86_400);
-                    if !(0..DAYS as i64).contains(&day) {
-                        continue;
-                    }
-                    let entry = by_dep.entry(abs.rem_euclid(86_400) as u32).or_insert(([0; DAYS / 64], [0; DAYS / 64]));
-                    entry.0[day as usize / 64] |= 1 << (day % 64);
-                    let original = (d - self.first_day).num_days();
-                    if (0..DAYS as i64).contains(&original) {
-                        entry.1[original as usize / 64] |= 1 << (original % 64);
-                    }
-                }
-                for (first_dep, (days, dates)) in by_dep {
-                    variants += 1;
-                    self.variants.push(Variant {
-                        pattern,
-                        provenance: tt::Provenance {
-                            dates,
-                            start: start as u32,
-                            zone,
-                            timing,
-                        },
-                        first_dep,
-                        profile: profile.clone(),
-                        days,
-                        bikes: trip.bikes,
-                        wheelchair: trip.wheelchair,
-                        headsign,
-                        gtfs: gtfs_base + t,
-                    });
-                }
-            }
+            let spec = VariantSpec {
+                pattern,
+                tz,
+                zone: self.tz_index(tz),
+                timing,
+                profile,
+                bikes: trip.bikes,
+                wheelchair: trip.wheelchair,
+                headsign,
+                gtfs: gtfs_base + t,
+            };
+            variants += self.push_trip_variants(&f.services[trip.service as usize], &spec, &starts);
         }
         f.warn("trips whose times go back or are missing at an end (dropped)", dropped_times);
         f.warn("trips of modes left out (coaches, long-distance, booked)", out_mode);
         f.warn("stop times boarded by phone only (not offered)", phone_only);
         f.warn("trips repeated by frequencies", freq.len());
+        Ok(FeedTripStats { gtfs_base, blocks, variants })
+    }
+
+    fn link_feed_blocks(&mut self, f: &mut Feed, gtfs_base: u32, blocks: HashMap<(u32, u32), Vec<BlockTrip>>) {
         // Blocks: the next trip of the block on the same service day, where it
         // starts where this one ends (by stop or station) and not before.
         let parent = |s: u32| -> &str { &f.stops[s as usize].parent };
         let mut continued = 0;
-        for (_, mut trips) in blocks {
+        for mut trips in blocks.into_values() {
             trips.sort_unstable();
             for w in trips.windows(2) {
                 let (a, b) = (w[0], w[1]);
@@ -643,25 +713,15 @@ impl Builder {
             }
         }
         f.warn("trips continuing as another (blocks)", continued);
-        // Transfer rules.
+    }
+
+    fn add_feed_transfers(&mut self, f: &mut Feed, gtfs_base: u32, stop_of: &HashMap<u32, u32>) {
         let (mut by_stop, mut by_trip, mut by_route) = (0, 0, 0);
-        let expand = |s: u32| -> Vec<u32> {
-            if let Some(&r) = stop_of.get(&s) {
-                return vec![r];
-            }
-            let id = &f.stops[s as usize].id;
-            f.stops
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| &c.parent == id)
-                .filter_map(|(i, _)| stop_of.get(&(i as u32)).copied())
-                .collect()
-        };
         for x in &f.transfers {
             if let (Some(a), Some(b)) = (x.from_trip, x.to_trip) {
                 by_trip += 1;
-                for p in x.from_stop.map(expand).unwrap_or_else(|| vec![NONE]) {
-                    for q in x.to_stop.map(expand).unwrap_or_else(|| vec![NONE]) {
+                for p in x.from_stop.map(|s| expand_stop(&f.stops, stop_of, s)).unwrap_or_else(|| vec![NONE]) {
+                    for q in x.to_stop.map(|s| expand_stop(&f.stops, stop_of, s)).unwrap_or_else(|| vec![NONE]) {
                         self.trip_rules.push(TripRule {
                             from: gtfs_base + a,
                             to: gtfs_base + b,
@@ -676,19 +736,8 @@ impl Builder {
                 by_route += 1;
             } else if let (Some(a), Some(b)) = (x.from_stop, x.to_stop) {
                 // A rule naming a station applies to each of its stops.
-                let expand = |s: u32| -> Vec<u32> {
-                    if let Some(&r) = stop_of.get(&s) {
-                        return vec![r];
-                    }
-                    let id = &f.stops[s as usize].id;
-                    f.stops
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| &c.parent == id)
-                        .filter_map(|(i, _)| stop_of.get(&(i as u32)).copied())
-                        .collect()
-                };
-                let (aa, bb) = (expand(a), expand(b));
+                let aa = expand_stop(&f.stops, stop_of, a);
+                let bb = expand_stop(&f.stops, stop_of, b);
                 for &p in &aa {
                     for &q in &bb {
                         by_stop += 1;
@@ -700,8 +749,22 @@ impl Builder {
         f.warn("transfer rules between stops", by_stop);
         f.warn("transfer rules between trips", by_trip);
         f.warn("transfer rules between routes (not used yet)", by_route);
+    }
+
+    fn add_feed(&mut self, f: &mut Feed, fi: u16, e: &Entry, rules: &bikes::FeedRules) -> Result<()> {
+        let (stop_of, excluded) = self.collect_feed_stops(f, fi, e);
+        let ctx = FeedCtx {
+            fi,
+            entry: e,
+            rules,
+            stop_of: &stop_of,
+            excluded: &excluded,
+        };
+        let stats = self.add_feed_trips(f, &ctx)?;
+        self.link_feed_blocks(f, stats.gtfs_base, stats.blocks);
+        self.add_feed_transfers(f, stats.gtfs_base, &stop_of);
         self.stop_of.push(stop_of);
-        eprintln!("{}: {variants} UTC trips", e.id);
+        eprintln!("{}: {} UTC trips", e.id, stats.variants);
         Ok(())
     }
 
@@ -709,9 +772,7 @@ impl Builder {
         self.patterns[p as usize].stops.last().map_or(0, |s| s.0)
     }
 
-    /// The timetable, its stops numbered along a Hilbert curve. Links and
-    /// footpaths are left empty for `link` to fill.
-    pub fn finish(mut self, region: &str, date: NaiveDate) -> Result<(Tables, StopRules)> {
+    fn order_stops(&self) -> (Vec<(u64, u32)>, Vec<u32>) {
         // Only stops some pattern uses.
         let mut used = vec![false; self.stops.len()];
         for p in &self.patterns {
@@ -738,25 +799,21 @@ impl Builder {
         for (n, &(_, i)) in order.iter().enumerate() {
             new_of[i as usize] = n as u32;
         }
-        let n = order.len();
+        (order, new_of)
+    }
 
+    fn build_stations(&self, order: &[(u64, u32)], new_of: &[u32], tables: &mut Tables) {
         // Stations: a GTFS parent; else stops of any feed within 100 m whose names match.
+        let n = order.len();
         let mut uf: Vec<u32> = (0..n as u32).collect();
-        fn find(uf: &mut [u32], mut x: u32) -> u32 {
-            while uf[x as usize] != x {
-                uf[x as usize] = uf[uf[x as usize] as usize];
-                x = uf[x as usize];
-            }
-            x
-        }
         let mut by_parent: HashMap<&str, u32> = HashMap::new();
-        for &(_, i) in &order {
+        for &(_, i) in order {
             let s = &self.stops[i as usize];
             if !s.parent.is_empty() {
                 let me = new_of[i as usize];
                 match by_parent.get(s.parent.as_str()) {
                     Some(&o) => {
-                        let (a, b) = (find(&mut uf, o), find(&mut uf, me));
+                        let (a, b) = (find_root(&mut uf, o), find_root(&mut uf, me));
                         uf[a as usize] = b;
                     }
                     None => {
@@ -767,11 +824,11 @@ impl Builder {
         }
         let cell = 0.002;
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-        for &(_, i) in &order {
+        for &(_, i) in order {
             let s = &self.stops[i as usize];
             grid.entry(((s.lat / cell).floor() as i32, (s.lon / cell).floor() as i32)).or_default().push(i);
         }
-        for &(_, i) in &order {
+        for &(_, i) in order {
             let s = &self.stops[i as usize];
             if s.norm.is_empty() {
                 continue;
@@ -781,8 +838,8 @@ impl Builder {
                 for dx in -1..=1 {
                     for &j in grid.get(&(cy + dy, cx + dx)).map_or(&[][..], |v| v) {
                         let o = &self.stops[j as usize];
-                        if j > i && o.norm == s.norm && haversine([s.lon, s.lat], [o.lon, o.lat]) <= 100.0 {
-                            let (a, b) = (find(&mut uf, new_of[i as usize]), find(&mut uf, new_of[j as usize]));
+                        if j > i && o.norm == s.norm && sidewinder_core::graph::haversine([s.lon, s.lat], [o.lon, o.lat]) <= 100.0 {
+                            let (a, b) = (find_root(&mut uf, new_of[i as usize]), find_root(&mut uf, new_of[j as usize]));
                             uf[a as usize] = b;
                         }
                     }
@@ -792,17 +849,13 @@ impl Builder {
         let mut station_of_root: HashMap<u32, u32> = HashMap::new();
         let mut station_members: Vec<Vec<u32>> = Vec::new();
         for k in 0..n as u32 {
-            let r = find(&mut uf, k);
+            let r = find_root(&mut uf, k);
             let st = *station_of_root.entry(r).or_insert_with(|| {
                 station_members.push(Vec::new());
                 station_members.len() as u32 - 1
             });
             station_members[st as usize].push(k);
         }
-        let mut tables = Tables {
-            lines: std::mem::take(&mut self.lines),
-            ..Default::default()
-        };
         tables.stops = order
             .iter()
             .map(|&(_, i)| {
@@ -831,7 +884,7 @@ impl Builder {
             let name = members
                 .iter()
                 .map(|&m| tables.stops[m as usize].name)
-                .min_by_key(|&nm| self.strings.strings[nm as usize].len())
+                .min_by_key(|&nm| self.strings.get_str(nm).len())
                 .unwrap_or(0);
             tables.stations.push(StationRec {
                 lon: (x / members.len() as i64) as i32,
@@ -841,58 +894,58 @@ impl Builder {
             });
             tables.station_stops.extend_from_slice(members);
         }
+    }
 
+    fn split_overtaking_chains(&self, mut members: Vec<usize>) -> Vec<Vec<usize>> {
+        members.sort_by_key(|&i| (self.variants[i].first_dep, self.variants[i].gtfs));
+        let overlap = |a: &Days, b: &Days| a.iter().zip(b).any(|(x, y)| x & y != 0);
+        // Each chain stores trips alongside `prefix_max_last_arr[j]`, the
+        // maximum end time (`first_dep + max(profile)`) among `0..=j`.
+        // Scanning backwards stops once `prefix_max_last_arr[j] <= v.first_dep`:
+        // every earlier trip finished before `v` departs and cannot be overtaken.
+        let mut chains: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
+        for m in members {
+            let v = &self.variants[m];
+            let passes = |(c, prefix_max_last_arr): &(Vec<usize>, Vec<u32>)| {
+                for (&o, &max_end) in c.iter().zip(prefix_max_last_arr).rev() {
+                    if max_end <= v.first_dep {
+                        break;
+                    }
+                    let w = &self.variants[o];
+                    if overlap(&w.days, &v.days) && w.profile.iter().zip(&v.profile).any(|(a, b)| v.first_dep + b < w.first_dep + a) {
+                        return true;
+                    }
+                }
+                false
+            };
+            let v_end = v.first_dep.saturating_add(v.profile.iter().copied().max().unwrap_or(0));
+            match chains.iter_mut().find(|entry| !passes(entry)) {
+                Some((c, prefix_max_last_arr)) => {
+                    let prev = prefix_max_last_arr.last().copied().unwrap_or(0);
+                    c.push(m);
+                    prefix_max_last_arr.push(prev.max(v_end));
+                }
+                None => chains.push((vec![m], vec![v_end])),
+            }
+        }
+        chains.into_iter().map(|(c, _)| c).collect()
+    }
+
+    fn build_routes_and_trips(&self, new_of: &[u32], tables: &mut Tables) -> usize {
         // Patterns into routes no trip overtakes in, on a day both run.
         let mut by_pattern: Vec<Vec<usize>> = vec![Vec::new(); self.patterns.len()];
         for (i, v) in self.variants.iter().enumerate() {
             by_pattern[v.pattern as usize].push(i);
         }
         let mut day_index: HashMap<Days, u32> = HashMap::new();
-        let mut day_id = |d: Days, sets: &mut Vec<Days>| -> u32 {
-            *day_index.entry(d).or_insert_with(|| {
-                sets.push(d);
-                sets.len() as u32 - 1
-            })
-        };
         let mut shape_index: HashMap<(u16, String), u32> = HashMap::new();
         tables.shape_at.push(0);
         let mut split = 0usize;
-        let mut trip_of_variant = vec![NONE; self.variants.len()];
-        for (k, mut members) in by_pattern.into_iter().enumerate() {
+        for (k, members) in by_pattern.into_iter().enumerate() {
             if members.is_empty() {
                 continue;
             }
-            members.sort_by_key(|&i| (self.variants[i].first_dep, self.variants[i].gtfs));
-            let overlap = |a: &Days, b: &Days| a.iter().zip(b).any(|(x, y)| x & y != 0);
-            // Each chain stores trips alongside `prefix_max_last_arr[j]`, the
-            // maximum end time (`first_dep + max(profile)`) among `0..=j`.
-            // Scanning backwards stops once `prefix_max_last_arr[j] <= v.first_dep`:
-            // every earlier trip finished before `v` departs and cannot be overtaken.
-            let mut chains: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
-            for &m in &members {
-                let v = &self.variants[m];
-                let passes = |(c, prefix_max_last_arr): &(Vec<usize>, Vec<u32>)| {
-                    for (&o, &max_end) in c.iter().zip(prefix_max_last_arr).rev() {
-                        if max_end <= v.first_dep {
-                            break;
-                        }
-                        let w = &self.variants[o];
-                        if overlap(&w.days, &v.days) && w.profile.iter().zip(&v.profile).any(|(a, b)| v.first_dep + b < w.first_dep + a) {
-                            return true;
-                        }
-                    }
-                    false
-                };
-                let v_end = v.first_dep.saturating_add(v.profile.iter().copied().max().unwrap_or(0));
-                match chains.iter_mut().find(|entry| !passes(entry)) {
-                    Some((c, prefix_max_last_arr)) => {
-                        let prev = prefix_max_last_arr.last().copied().unwrap_or(0);
-                        c.push(m);
-                        prefix_max_last_arr.push(prev.max(v_end));
-                    }
-                    None => chains.push((vec![m], vec![v_end])),
-                }
-            }
+            let chains = self.split_overtaking_chains(members);
             split += chains.len() - 1;
             let pattern = &self.patterns[k];
             let seq = &pattern.stops;
@@ -915,7 +968,7 @@ impl Builder {
                 }
                 _ => (NONE, vec![0; seq.len()]),
             };
-            for (chain, _) in chains {
+            for chain in chains {
                 let stops_at = tables.route_stop.len() as u32;
                 let mut seen: HashMap<&[u32], u32> = HashMap::new();
                 let trips_at = tables.trips.len() as u32;
@@ -929,12 +982,11 @@ impl Builder {
                     for (u, d) in union.iter_mut().zip(&v.days) {
                         *u |= d;
                     }
-                    trip_of_variant[m] = tables.trips.len() as u32;
                     tables.provenance.push(v.provenance);
                     tables.trips.push(TripRec {
                         first_dep: v.first_dep,
                         profile,
-                        days: day_id(v.days, &mut tables.day_sets),
+                        days: day_id(&mut day_index, &mut tables.day_sets, v.days),
                         headsign: v.headsign,
                         gtfs: v.gtfs,
                         next: NONE,
@@ -963,10 +1015,14 @@ impl Builder {
                     n_trips: chain.len() as u32,
                     line: pattern.line,
                     shape,
-                    days: day_id(union, &mut tables.day_sets),
+                    days: day_id(&mut day_index, &mut tables.day_sets, union),
                 });
             }
         }
+        split
+    }
+
+    fn link_blocks(&self, tables: &mut Tables) -> usize {
         // Blocks: each trip's continuation, the trip of the next GTFS trip
         // that runs on a day this one does.
         let mut by_gtfs: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -987,18 +1043,10 @@ impl Builder {
                 linked += 1;
             }
         }
-        // Routes through each stop.
-        let mut per_stop: Vec<Vec<[u32; 2]>> = vec![Vec::new(); n];
-        for (r, route) in tables.routes.iter().enumerate() {
-            for pos in 0..route.n_stops {
-                per_stop[tables.route_stop[(route.stops_at + pos) as usize] as usize].push([r as u32, pos]);
-            }
-        }
-        tables.stop_routes_at.push(0);
-        for v in per_stop {
-            tables.stop_routes.extend(v);
-            tables.stop_routes_at.push(tables.stop_routes.len() as u32);
-        }
+        linked
+    }
+
+    fn finalize_rules_and_strings(&mut self, new_of: &[u32], tables: &mut Tables) -> StopRules {
         // Trip-to-trip rules name stops by the builder's numbers: renumber
         // them as the timetable's, and drop a rule at a stop no route uses.
         tables.trip_rules = std::mem::take(&mut self.trip_rules)
@@ -1033,7 +1081,6 @@ impl Builder {
             }
         }
         tables.gtfs_trip_id = std::mem::take(&mut self.gtfs_trip_id);
-        // Stop rules by new stop number.
         let stop_rules: StopRules = self
             .stop_rules
             .iter()
@@ -1042,15 +1089,31 @@ impl Builder {
                 (a != NONE && b != NONE).then_some(((a, b), v))
             })
             .collect();
-        // Coverage: cells with a stop served in the seven days from the build.
-        let from = (date - self.first_day).num_days();
-        tables.coverage = tables.view().coverage_rows(from);
-        // Strings.
         tables.str_offsets.push(0);
-        for s in &self.strings.strings {
+        for s in self.strings.iter() {
             tables.str_bytes.extend_from_slice(s.as_bytes());
             tables.str_offsets.push(tables.str_bytes.len() as u32);
         }
+        stop_rules
+    }
+
+    /// The timetable, its stops numbered along a Hilbert curve. Links and
+    /// footpaths are left empty for `link` to fill.
+    pub fn finish(mut self, region: &str, date: NaiveDate) -> Result<(Tables, StopRules)> {
+        let (order, new_of) = self.order_stops();
+        let n = order.len();
+        let mut tables = Tables {
+            lines: std::mem::take(&mut self.lines),
+            ..Default::default()
+        };
+        self.build_stations(&order, &new_of, &mut tables);
+        let split = self.build_routes_and_trips(&new_of, &mut tables);
+        let linked = self.link_blocks(&mut tables);
+        index_stop_routes(&mut tables);
+        let stop_rules = self.finalize_rules_and_strings(&new_of, &mut tables);
+        // Coverage: cells with a stop served in the seven days from the build.
+        let from = (date - self.first_day).num_days();
+        tables.coverage = tables.view().coverage_rows(from);
         let valid_until = tt::valid_until(&self.feeds);
         tables.meta = json!({
             "format": tt::FORMAT,
@@ -1085,7 +1148,6 @@ impl Builder {
         tables.link_bike = vec![Default::default(); n];
         tables.foot_out_at = vec![0; n + 1];
         tables.foot_in_at = vec![0; n + 1];
-        let _ = trip_of_variant;
         Ok((tables, stop_rules))
     }
 
@@ -1180,7 +1242,7 @@ fn feed_stamp(path: &Path) -> Result<FeedStamp> {
     Ok(FeedStamp::File(file_stamp(&meta)))
 }
 
-pub fn sha256_file(path: &Path) -> Result<String> {
+fn sha256_file(path: &Path) -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
     if path.is_dir() {
@@ -1270,7 +1332,7 @@ fn finish_and_link(mut b: Builder, region: &str, g: Option<&sidewinder_core::gra
     Ok(tables)
 }
 
-/// Validate a feed without scanning a map; link only the final regional build.
+/// Validate a feed without scanning a graph; link only the final regional build.
 pub fn region_optional(
     ledger: &crate::ledger::Ledger,
     region: &str,

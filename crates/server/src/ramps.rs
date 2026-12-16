@@ -41,10 +41,7 @@ pub(super) fn junctions(g: &Graph, m: &Metric, r: &Route, index: &CrossingIndex)
 pub(super) fn group(cross: Vec<Crossing>, line: &[[f64; 2]]) -> Vec<Crossing> {
     // Group only the additional ramp entries. Original street crossings
     // keep their fields and order, even at the same junction.
-    let mut cum = vec![0.0];
-    for w in line.windows(2) {
-        cum.push(cum.last().unwrap() + graph::haversine(w[0], w[1]));
-    }
+    let cum = crate::shape::cumulative_distances(line);
     let along = |c: &Crossing| {
         let lo = c.index.saturating_sub(1);
         let hi = (c.index + 1).min(line.len() - 1);

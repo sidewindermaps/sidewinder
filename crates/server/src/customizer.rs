@@ -77,7 +77,7 @@ pub const PER_HOUR: usize = 6;
 /// A custom profile's long leg whose first search (its own, before Direct's
 /// reference and the detour cap's retries, which its own weights don't
 /// speed up) settles this many directions or more asks for the profile's
-/// own weights when it's done, by default (#84). On Missouri, Safer with
+/// own weights when it's done, by default. On Missouri, Safer with
 /// `busy` 0.2's first searches settled 0.3-1.5 M under Safer's bound, and
 /// its own weights cut them by about nine tenths: past 1 M, a leg wastes a
 /// quarter of a second or more each time it's asked.
@@ -188,7 +188,7 @@ pub struct Settings {
 
 impl Settings {
     /// The runner's threads by default: a third of the search workers, at
-    /// least two (long-trips.md 2.7; 4 on the server's 12).
+    /// least two (4 on a 12-worker server).
     pub fn threads_for(workers: usize) -> usize {
         (workers / 3).max(2)
     }
@@ -469,15 +469,7 @@ impl Runner {
         }
     }
 
-    /// Atomically checks whether `(region, key)` is currently running or queued
-    /// under `self.queue`.
-    /// - `Some(true)`: exact `profile_key` is running or queued (upgrading it
-    ///   in place when `origin == Origin::Internal` or `!mild`).
-    /// - `Some(false)`: a different profile currently occupies this hash in the
-    ///   runner (collision).
-    /// - `None`: `(region, key)` is neither running nor queued.
-    fn try_upgrade_preparing(&self, region: &str, key: &str, profile_key: &Value, mild: bool, origin: Origin) -> Option<bool> {
-        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+    fn try_upgrade_locked(q: &mut Queue, region: &str, key: &str, profile_key: &Value, mild: bool, origin: Origin) -> Option<bool> {
         if let Some(r) = q.running.as_mut()
             && r.region == region
             && r.key == key
@@ -512,6 +504,32 @@ impl Runner {
             return Some(true);
         }
         None
+    }
+
+    /// Atomically checks whether `(region, key)` is currently running or queued
+    /// under `self.queue`.
+    /// - `Some(true)`: exact `profile_key` is running or queued (upgrading it
+    ///   in place when `origin == Origin::Internal` or `!mild`).
+    /// - `Some(false)`: a different profile currently occupies this hash in the
+    ///   runner (collision).
+    /// - `None`: `(region, key)` is neither running nor queued.
+    fn try_upgrade_preparing(&self, region: &str, key: &str, profile_key: &Value, mild: bool, origin: Origin) -> Option<bool> {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::try_upgrade_locked(&mut q, region, key, profile_key, mild, origin)
+    }
+
+    fn finish_public_refusal(&self, job: Job, why: String, defer: bool) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(job) = self.try_requeue_promoted_internal(&mut q, job, defer) {
+            drop(q);
+            // Record refusal under `Origin::Public` so a public refusal
+            // never poisons internal `s.tried`.
+            job.cache.finished(&job.key, Origin::Public, Made::Refused(Origin::Public, why));
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.try_requeue_promoted_internal(&mut q, job, defer).is_some() {
+                q.running = None;
+            }
+        }
     }
 
     fn insert_job(jobs: &mut VecDeque<Job>, job: Job) {
@@ -615,18 +633,7 @@ impl Runner {
                         }
                         Self::insert_job(&mut q.jobs, job);
                     } else if job.origin == Origin::Public {
-                        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(job) = self.try_requeue_promoted_internal(&mut q, job, true) {
-                            drop(q);
-                            // Record refusal under `Origin::Public` so a public deferral expiry
-                            // never poisons internal `s.tried`.
-                            job.cache
-                                .finished(&job.key, Origin::Public, Made::Refused(Origin::Public, format!("deferral expired: {why}")));
-                            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                            if self.try_requeue_promoted_internal(&mut q, job, true).is_some() {
-                                q.running = None;
-                            }
-                        }
+                        self.finish_public_refusal(job, format!("deferral expired: {why}"), true);
                     } else {
                         job.cache
                             .finished(&job.key, job.origin, Made::Refused(job.origin, format!("deferral expired: {why}")));
@@ -637,15 +644,7 @@ impl Runner {
                     // Never poison internal `s.tried` with a public-only refusal.
                     // If an internal caller promoted this running public job mid-flight,
                     // atomically re-queue it once as `Origin::Internal` instead.
-                    let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(job) = self.try_requeue_promoted_internal(&mut q, job, false) {
-                        drop(q);
-                        job.cache.finished(&job.key, Origin::Public, Made::Refused(Origin::Public, why));
-                        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        if self.try_requeue_promoted_internal(&mut q, job, false).is_some() {
-                            q.running = None;
-                        }
-                    }
+                    self.finish_public_refusal(job, why, false);
                 }
                 Made::Done { seconds, bytes, origin } => {
                     let (promoted_internal, promoted_wide) = {
@@ -701,37 +700,10 @@ impl Runner {
             return Err("public customization is disabled");
         }
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if Self::holds(&q, &cache.region, key) {
-            if !Self::holds_profile(&q, &cache.region, key, profile_key) {
-                return Err("another profile occupies this queued hash");
-            }
-            if let Some(r) = q.running.as_mut()
-                && r.region == cache.region
-                && r.key == key
-            {
-                if origin == Origin::Internal {
-                    r.promoted_internal = true;
-                }
-                if !mild {
-                    r.promoted_wide = true;
-                }
-                return Ok(());
-            }
-            if let Some(pos) = q.jobs.iter().position(|j| j.cache.region == cache.region && j.key == key) {
-                let upgrade_origin = origin == Origin::Internal && q.jobs[pos].origin == Origin::Public;
-                let upgrade_wide = !mild && q.jobs[pos].mild;
-                if upgrade_origin || upgrade_wide {
-                    let mut job = q.jobs.remove(pos).unwrap();
-                    if upgrade_origin {
-                        job.origin = Origin::Internal;
-                    }
-                    if upgrade_wide {
-                        job.mild = false;
-                    }
-                    Self::insert_job(&mut q.jobs, job);
-                }
-            }
-            return Ok(());
+        match Self::try_upgrade_locked(&mut q, &cache.region, key, profile_key, mild, origin) {
+            Some(true) => return Ok(()),
+            Some(false) => return Err("another profile occupies this queued hash"),
+            None => {}
         }
         if q.jobs.len() >= QUEUE {
             return Err("the queue is full");
@@ -900,7 +872,7 @@ fn is_key(s: &str) -> bool {
 }
 
 /// A build directory's name, as `Cache::open` makes them:
-/// `<built_at>-<hierarchy id>-<version>` (or before 0.38.0's review,
+/// `<built_at>-<hierarchy id>-<version>` (or older directories
 /// without the version).
 fn is_build(name: &str) -> bool {
     let mut parts = name.splitn(3, '-');
@@ -1367,6 +1339,27 @@ impl Cache {
         self.request_with_origin(key, p, mild, Origin::Public)
     }
 
+    fn ensure_disk_and_room(&self, origin: Origin, mild: bool, required: u64, only_evict_if_tight: bool) -> Result<(), Made> {
+        let evict = self.room(mild, origin).map_err(|why| Made::Refused(origin, why))?;
+        let free = free_bytes(&self.dir).map_err(|e| Made::Failed(format!("{e:#}")))?;
+        let potential_free = evict.as_ref().map_or(0, |e| e.1);
+        if free.saturating_add(potential_free) < required {
+            return Err(Made::Refused(origin, "not enough disk after customization and reserve".into()));
+        }
+        if (!only_evict_if_tight || free < required)
+            && let Some((old, _)) = evict
+        {
+            self.evict(&old, origin, mild).map_err(|why| Made::Refused(origin, why))?;
+            // Only the filesystem knows whether the unlinked mapping freed disk.
+            match free_bytes(&self.dir) {
+                Ok(free) if free >= required => {}
+                Ok(_) => return Err(Made::Refused(origin, "not enough disk actually freed after eviction".into())),
+                Err(e) => return Err(Made::Failed(format!("{e:#}"))),
+            }
+        }
+        Ok(())
+    }
+
     /// Makes `key`'s file (on the runner's pool): Done, or why not.
     fn make(&self, key: &str, params: &Params, mild: bool, origin: Origin, keep_free: u64, stop: &(dyn Fn() -> bool + Sync)) -> Made {
         // Pick up any promotion that landed after dequeue and before room/eviction checks.
@@ -1392,30 +1385,8 @@ impl Cache {
         // pre-evict before customization when disk space actually requires
         // reclaiming the victim up front; otherwise keep warm files intact
         // until customization completes and is ready to write.
-        let evict = match self.room(mild, origin) {
-            Ok(e) => e,
-            Err(why) => return Made::Refused(origin, why),
-        };
-        let free = match free_bytes(&self.dir) {
-            Ok(f) => f,
-            Err(e) => return Made::Failed(format!("{e:#}")),
-        };
-        let potential_free = evict.as_ref().map_or(0, |e| e.1);
-        if free.saturating_add(potential_free) < required {
-            return Made::Refused(origin, "not enough disk after customization and reserve".into());
-        }
-        if free < required {
-            if let Some((old, _)) = evict
-                && let Err(why) = self.evict(&old, origin, mild)
-            {
-                return Made::Refused(origin, why);
-            }
-            // Only the filesystem knows whether the unlinked mapping freed disk.
-            match free_bytes(&self.dir) {
-                Ok(free) if free >= required => {}
-                Ok(_) => return Made::Refused(origin, "not enough disk actually freed after eviction".into()),
-                Err(e) => return Made::Failed(format!("{e:#}")),
-            }
+        if let Err(made) = self.ensure_disk_and_room(origin, mild, required, true) {
+            return made;
         }
         let Some(c) = weights::customize_until(self.g, &topology, down, &profile, stop) else {
             return Made::Nothing;
@@ -1426,28 +1397,8 @@ impl Cache {
         // Re-read running promotion flags before eviction and persisting
         // metadata so an in-flight promotion to `Internal` applies to both.
         let (origin, mild) = self.runner.running_effective(&self.region, key, origin, mild);
-        let evict = match self.room(mild, origin) {
-            Ok(e) => e,
-            Err(why) => return Made::Refused(origin, why),
-        };
-        let free = match free_bytes(&self.dir) {
-            Ok(f) => f,
-            Err(e) => return Made::Failed(format!("{e:#}")),
-        };
-        let potential_free = evict.as_ref().map_or(0, |e| e.1);
-        if free.saturating_add(potential_free) < required {
-            return Made::Refused(origin, "not enough disk after customization and reserve".into());
-        }
-        if let Some((old, _)) = evict {
-            if let Err(why) = self.evict(&old, origin, mild) {
-                return Made::Refused(origin, why);
-            }
-            // Only the filesystem knows whether the unlinked mapping freed disk.
-            match free_bytes(&self.dir) {
-                Ok(free) if free >= required => {}
-                Ok(_) => return Made::Refused(origin, "not enough disk actually freed after eviction".into()),
-                Err(e) => return Made::Failed(format!("{e:#}")),
-            }
+        if let Err(made) = self.ensure_disk_and_room(origin, mild, required, false) {
+            return made;
         }
         let path = self.dir.join(file_name(key));
         let meta = json!({

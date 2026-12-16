@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to scan for 1° elevation squares.
+    /// Built graph file to scan for 1° elevation squares.
     #[arg(long)]
     graph: PathBuf,
 }

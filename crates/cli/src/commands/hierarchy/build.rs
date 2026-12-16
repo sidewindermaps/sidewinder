@@ -14,7 +14,7 @@ use std::time::Instant;
 /// The parameters a pool name is customized for: a built-in (`safer`), or
 /// a built-in at another distance influence (`safer-at-1600`: a rung of
 /// its detour cap's retries, `plan::DETOUR_STEPS`, whose retries between
-/// it and the built-in blend the two, #17).
+/// it and the built-in blend the two).
 fn pool_params(name: &str) -> Result<cost::Params> {
     if let Some((base, influence)) = name.split_once("-at-") {
         let influence: f32 = influence.parse().with_context(|| format!("{name}: a distance influence after -at-"))?;

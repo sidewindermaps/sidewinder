@@ -31,7 +31,7 @@ pub enum Ty {
 }
 
 /// A protobuf reader over a slice.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Pb<'a> {
     b: &'a [u8],
     i: usize,
@@ -83,7 +83,7 @@ impl<'a> Pb<'a> {
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8]> {
-        let n = self.varint()? as usize;
+        let n = usize::try_from(self.varint()?).context("a field length overflows usize")?;
         let end = self
             .i
             .checked_add(n)
@@ -118,7 +118,7 @@ impl<'a> Pb<'a> {
 }
 
 /// A packed (or single) repeated varint field, walked lazily.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Packed<'a> {
     b: &'a [u8],
     i: usize,
@@ -154,15 +154,15 @@ impl<'a> Packed<'a> {
 }
 
 /// A block's string table, each string checked as UTF-8 once.
+#[derive(Debug)]
 pub struct Strings<'a>(Vec<Option<&'a str>>);
 
 impl<'a> Strings<'a> {
     /// The string at `i`; an index past the table or a string that isn't
-    /// UTF-8 is an error (osmium's export of it, the tiles' first reader,
-    /// could not be read either).
+    /// UTF-8 is an error (osmium's export refuses non-UTF-8 strings as well).
     #[inline]
     pub fn get(&self, i: u64) -> Result<&'a str> {
-        match self.0.get(i as usize) {
+        match usize::try_from(i).ok().and_then(|idx| self.0.get(idx)) {
             Some(Some(s)) => Ok(s),
             Some(None) => bail!("a tag or role that isn't UTF-8 (string {i})"),
             None => bail!("string index {i} past the block's table"),
@@ -172,12 +172,12 @@ impl<'a> Strings<'a> {
     /// The string at `i` if it is one.
     #[inline]
     pub fn try_get(&self, i: u64) -> Option<&'a str> {
-        self.0.get(i as usize).copied().flatten()
+        usize::try_from(i).ok().and_then(|idx| self.0.get(idx)).copied().flatten()
     }
 }
 
 /// Tag key and value indexes, in step.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TagIdx<'a> {
     keys: Packed<'a>,
     vals: Packed<'a>,
@@ -197,13 +197,13 @@ impl Iterator for TagIdx<'_> {
 }
 
 /// Dense nodes' tags: key, value, ..., 0.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DenseTags<'a> {
     kv: Packed<'a>,
 }
 
 /// A node's tags, from a dense group or a plain node.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum NodeTags<'a> {
     Dense(DenseTags<'a>),
     Plain(TagIdx<'a>),
@@ -236,6 +236,7 @@ impl Iterator for DenseTags<'_> {
     }
 }
 
+#[derive(Debug)]
 pub struct Block<'a> {
     pub strings: Strings<'a>,
     granularity: i64,
@@ -244,18 +245,21 @@ pub struct Block<'a> {
     groups: Vec<&'a [u8]>,
 }
 
+#[derive(Debug)]
 pub struct Way<'a> {
     pub id: i64,
     pub tags: TagIdx<'a>,
     pub refs: Packed<'a>,
 }
 
+#[derive(Debug)]
 pub struct Member {
     pub kind: Ty,
     pub id: i64,
     pub role: u64,
 }
 
+#[derive(Debug)]
 pub struct Relation<'a> {
     pub id: i64,
     pub tags: TagIdx<'a>,
@@ -297,7 +301,10 @@ impl Relation<'_> {
                 0 => Ty::Node,
                 1 => Ty::Way,
                 2 => Ty::Relation,
-                _ => return Some(Err(anyhow::anyhow!("an unknown member type {t}"))),
+                _ => {
+                    done = true;
+                    return Some(Err(anyhow::anyhow!("an unknown member type {t}")));
+                }
             };
             Some(Ok(Member { kind, id, role }))
         })
@@ -566,6 +573,16 @@ pub struct Pbf {
     pub replication_timestamp: Option<i64>,
 }
 
+impl std::fmt::Debug for Pbf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pbf")
+            .field("blobs", &self.blobs.len())
+            .field("required_features", &self.required_features)
+            .field("replication_timestamp", &self.replication_timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The required features an extract can be read under, as osmium reads
 /// them. HistoricalInformation (a history file, an object in many versions)
 /// osmium reads too, but this reader gives one version of each object, so
@@ -582,7 +599,7 @@ fn unpack<'b>(raw: &'b [u8], out: &'b mut Vec<u8>, what: &str) -> Result<&'b [u8
     while let Some((f, w)) = p.key()? {
         match (f, w) {
             (1, 2) => plain = Some(p.bytes()?),
-            (2, 0) => raw_size = Some(p.varint()? as usize),
+            (2, 0) => raw_size = Some(usize::try_from(p.varint()?).with_context(|| format!("{what}: raw size overflows usize"))?),
             (3, 2) => zlib = Some(p.bytes()?),
             (4 | 6 | 7, 2) => bail!("{what} uses a compression other than zlib"),
             _ => p.skip(w)?,
@@ -623,6 +640,7 @@ fn unpack<'b>(raw: &'b [u8], out: &'b mut Vec<u8>, what: &str) -> Result<&'b [u8
 }
 
 /// The blocks that may hold each kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ranges {
     pub nodes: Range<usize>,
     pub ways: Range<usize>,
@@ -669,62 +687,64 @@ impl Pbf {
     pub fn open(path: &Path) -> Result<Pbf> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let len = file.metadata()?.len();
-        let mut r = BufReader::with_capacity(8 << 20, file.try_clone()?);
         let mut blobs = Vec::new();
         let mut required_features: Option<Vec<String>> = None;
         let mut replication_timestamp = None;
         let mut at = 0u64;
-        while at < len {
-            let mut size = [0u8; 4];
-            r.read_exact(&mut size)?;
-            let hlen = u32::from_be_bytes(size) as usize;
-            if hlen > 64 * 1024 {
-                bail!("a blob header too big at byte {at}");
-            }
-            let mut header = vec![0u8; hlen];
-            r.read_exact(&mut header)?;
-            let mut p = Pb::new(&header);
-            let (mut kind, mut datasize): (&[u8], u64) = (b"", 0);
-            while let Some((f, w)) = p.key()? {
-                match (f, w) {
-                    (1, 2) => kind = p.bytes()?,
-                    (3, 0) => datasize = p.varint()?,
-                    _ => p.skip(w)?,
+        {
+            let mut r = BufReader::with_capacity(8 << 20, &file);
+            while at < len {
+                let mut size = [0u8; 4];
+                r.read_exact(&mut size)?;
+                let hlen = u32::from_be_bytes(size) as usize;
+                if hlen > 64 * 1024 {
+                    bail!("a blob header too big at byte {at}");
                 }
-            }
-            let data_at = at + 4 + hlen as u64;
-            if datasize > 64 << 20 || data_at + datasize > len {
-                bail!("a blob past the end of the file at byte {at}");
-            }
-            match (kind, &required_features) {
-                (b"OSMHeader", None) => {
-                    let mut raw = vec![0u8; datasize as usize];
-                    r.read_exact(&mut raw)?;
-                    let mut out = Vec::new();
-                    let data = unpack(&raw, &mut out, "the OSMHeader block")?;
-                    let mut p = Pb::new(data);
-                    let mut features = Vec::new();
-                    while let Some((f, w)) = p.key()? {
-                        match (f, w) {
-                            (4, 2) => features.push(std::str::from_utf8(p.bytes()?).context("a required feature that isn't UTF-8")?.to_string()),
-                            (32, 0) => replication_timestamp = Some(p.varint()? as i64),
-                            _ => p.skip(w)?,
+                let mut header = vec![0u8; hlen];
+                r.read_exact(&mut header)?;
+                let mut p = Pb::new(&header);
+                let (mut kind, mut datasize): (&[u8], u64) = (b"", 0);
+                while let Some((f, w)) = p.key()? {
+                    match (f, w) {
+                        (1, 2) => kind = p.bytes()?,
+                        (3, 0) => datasize = p.varint()?,
+                        _ => p.skip(w)?,
+                    }
+                }
+                let data_at = at + 4 + hlen as u64;
+                if datasize > 64 << 20 || data_at + datasize > len {
+                    bail!("a blob past the end of the file at byte {at}");
+                }
+                match (kind, &required_features) {
+                    (b"OSMHeader", None) => {
+                        let mut raw = vec![0u8; datasize as usize];
+                        r.read_exact(&mut raw)?;
+                        let mut out = Vec::new();
+                        let data = unpack(&raw, &mut out, "the OSMHeader block")?;
+                        let mut p = Pb::new(data);
+                        let mut features = Vec::new();
+                        while let Some((f, w)) = p.key()? {
+                            match (f, w) {
+                                (4, 2) => features.push(std::str::from_utf8(p.bytes()?).context("a required feature that isn't UTF-8")?.to_string()),
+                                (32, 0) => replication_timestamp = Some(p.varint()? as i64),
+                                _ => p.skip(w)?,
+                            }
                         }
+                        if let Some(f) = features.iter().find(|f| !FEATURES.contains(&f.as_str())) {
+                            bail!("the extract needs a feature this builder doesn't read: {f}");
+                        }
+                        required_features = Some(features);
+                        at = data_at + datasize;
+                        continue;
                     }
-                    if let Some(f) = features.iter().find(|f| !FEATURES.contains(&f.as_str())) {
-                        bail!("the extract needs a feature this builder doesn't read: {f}");
-                    }
-                    required_features = Some(features);
-                    at = data_at + datasize;
-                    continue;
+                    (b"OSMHeader", Some(_)) => bail!("a second OSMHeader block at byte {at}"),
+                    (b"OSMData", Some(_)) => blobs.push((data_at, datasize as u32)),
+                    (b"OSMData", None) => bail!("the extract doesn't start with an OSMHeader block"),
+                    _ => bail!("an unknown blob type at byte {at}"),
                 }
-                (b"OSMHeader", Some(_)) => bail!("a second OSMHeader block at byte {at}"),
-                (b"OSMData", Some(_)) => blobs.push((data_at, datasize as u32)),
-                (b"OSMData", None) => bail!("the extract doesn't start with an OSMHeader block"),
-                _ => bail!("an unknown blob type at byte {at}"),
+                r.seek_relative(datasize as i64)?;
+                at = data_at + datasize;
             }
-            r.seek_relative(datasize as i64)?;
-            at = data_at + datasize;
         }
         let Some(required_features) = required_features else {
             bail!("{} has no OSMHeader block (an empty or truncated extract)", path.display());
@@ -747,10 +767,10 @@ impl Pbf {
 
     /// Block `i`, read and unpacked into this thread's buffers.
     pub fn with_block<T>(&self, i: usize, f: impl FnOnce(&Block) -> Result<T>) -> Result<T> {
+        let &(at, size) = self.blobs.get(i).ok_or_else(|| anyhow::anyhow!("block index {i} out of bounds"))?;
         BUFFERS.with(|cell| {
             let mut bufs = cell.borrow_mut();
             let (raw, out) = &mut *bufs;
-            let (at, size) = self.blobs[i];
             raw.resize(size as usize, 0);
             self.file.read_exact_at(raw, at).with_context(|| format!("reading block {i}"))?;
             let data = unpack(raw, out, &format!("block {i}"))?;
@@ -777,10 +797,15 @@ impl Pbf {
             let (mut lo, mut hi) = (0usize, n);
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                if kinds[mid].is_none() {
-                    kinds[mid] = Some(self.kinds(mid)?);
-                }
-                let Some((f, l)) = kinds[mid].unwrap() else { return Ok(None) };
+                let cached = match kinds[mid] {
+                    Some(k) => k,
+                    None => {
+                        let k = self.kinds(mid)?;
+                        kinds[mid] = Some(k);
+                        k
+                    }
+                };
+                let Some((f, l)) = cached else { return Ok(None) };
                 if pred(f, l) {
                     hi = mid;
                 } else {
@@ -940,7 +965,7 @@ mod tests {
     #[test]
     fn an_extract_needs_its_header() {
         let empty = temp(&[]);
-        let e = Pbf::open(&empty.0).err().expect("an empty file is refused").to_string();
+        let e = Pbf::open(&empty.0).expect_err("an empty file is refused").to_string();
         assert!(e.contains("OSMHeader"), "{e}");
         let headless = file(&[("OSMData", way_block(&[2], &[1], &[2]))]);
         assert!(Pbf::open(&headless.0).is_err());
@@ -1125,5 +1150,43 @@ mod tests {
             assert_eq!(run_dense(lon, lat).unwrap(), vec![(1, lon as i32, lat as i32)]);
             assert_eq!(run_plain(lon, lat).unwrap(), vec![(1, lon as i32, lat as i32)]);
         }
+    }
+
+    #[test]
+    fn out_of_bounds_block_index_and_unknown_relation_member_type_terminate_cleanly() {
+        let f = file(&[("OSMHeader", header(&["OsmSchema-V0.6"])), ("OSMData", way_block(&[2], &[1], &[2]))]);
+        let pbf = Pbf::open(&f.0).unwrap();
+        let err = pbf.with_block(99, |_| Ok(())).unwrap_err().to_string();
+        assert!(err.contains("out of bounds"), "{err}");
+
+        let rel = Relation {
+            id: 7,
+            tags: TagIdx::default(),
+            roles: Packed::of(&[0, 0]),
+            memids: Packed::of(&[2, 2]),
+            types: Packed::of(&[9, 1]),
+        };
+        let mut iter = rel.members();
+        assert!(iter.next().unwrap().is_err());
+        assert!(iter.next().is_none(), "iterator must stop after returning an error");
+
+        let pb = Pb::new(&[]);
+        let packed = Packed::default();
+        let strings = Strings(vec![Some("a")]);
+        let tags = TagIdx::default();
+        let dense = DenseTags::default();
+        let node_tags = NodeTags::Plain(tags);
+        let block = Block {
+            strings: Strings(vec![]),
+            granularity: 100,
+            lat_offset: 0,
+            lon_offset: 0,
+            groups: vec![],
+        };
+        let way = Way { id: 1, tags, refs: packed };
+        let member = Member { kind: Ty::Way, id: 1, role: 0 };
+        let ranges = pbf.ranges().unwrap();
+        let summary = format!("{pb:?} {packed:?} {strings:?} {tags:?} {dense:?} {node_tags:?} {block:?} {way:?} {member:?} {rel:?} {pbf:?} {ranges:?}");
+        assert!(summary.contains("Pbf"));
     }
 }

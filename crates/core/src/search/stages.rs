@@ -1,4 +1,4 @@
-//! A route search's stages (#135): one search over (direction, how many of a
+//! A route search's stages: one search over (direction, how many of a
 //! leg's pass-by points the way to it has passed). An ordinary search has one
 //! stage and keeps the search's own labels and queue entries, so its code is
 //! the same as before stages existed; a search past points (`crate::pass`)

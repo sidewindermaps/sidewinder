@@ -288,7 +288,7 @@ impl Snapper {
     /// Whether a stretch is on an island too small to route from under this
     /// model. A stretch outside every area keeps today's island; one in an
     /// area, under a view that opens private streets, takes the opened
-    /// network's (#92).
+    /// network's.
     fn islanded(&self, g: &Graph, m: &Metric, e: u32) -> bool {
         if m.rider_view().is_some() && crate::rider_ends::area_of(g, e, m.p.foot).is_some() {
             crate::rider_ends::islanded(g, e, m.p.foot)
@@ -309,7 +309,7 @@ impl Snapper {
                 && !wi.has(graph::W_TUNNEL)
                 && !wi.has(graph::W_FERRY);
         }
-        // A view that opens private streets (#92) snaps to them too, and
+        // A view that opens private streets snaps to them too, and
         // judges islands on the network it opens.
         let opened = m.rider_view().is_some();
         let usable = if m.p.alleycat {
@@ -329,35 +329,18 @@ impl Snapper {
     /// Shared box-tree traversal for radius queries: calls `visit(edge, qx, qy, kx, ky)`
     /// for every edge in every leaf box within `radius` metres of `p`.
     fn visit_within(&self, p: [f64; 2], radius: f64, mut visit: impl FnMut(u32, f64, f64, f64, f64)) {
-        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !radius.is_finite() || radius < 0.0 {
+        let Some(proj) = LocalProjection::new(self, p, radius) else {
             return;
-        }
-        let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
-        let ky = 110_540.0 * 1e-7;
-        let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
-        if !qx.is_finite() || !qy.is_finite() {
-            return;
-        }
+        };
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         while let Some((level, idx)) = pending.pop() {
-            let b = &self.levels[level][idx];
-            let gap = |x: f64| (b[0] as f64 - x).max(x - b[2] as f64).max(0.0);
-            // A stored box spanning more than half the world can contain
-            // a short-arc segment crossing the date line outside its numeric
-            // longitude interval. It cannot safely prune longitude at all.
-            let dx = if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
-                0.0
-            } else {
-                gap(qx).min(gap(qx - 3.6e9)).min(gap(qx + 3.6e9)) * kx
-            };
-            let dy = (b[1] as f64 - qy).max(qy - b[3] as f64).max(0.0) * ky;
-            if dx.hypot(dy) > radius {
+            if proj.box_distance(&self.levels[level][idx]) > radius {
                 continue;
             }
             if level == 0 {
                 for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
-                    visit(e as u32, qx, qy, kx, ky);
+                    visit(e as u32, proj.qx, proj.qy, proj.kx, proj.ky);
                 }
             } else {
                 pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
@@ -407,7 +390,7 @@ impl Snapper {
             .collect()
     }
 
-    /// The stretches a route could pass a point on (#135, `crate::pass`):
+    /// The stretches a route could pass a point on (`crate::pass`):
     /// every stretch the model can ride (either way) whose line comes within
     /// `radius` metres of `p`, sorted, each with the shares of it (as
     /// `Snap::frac` counts, from its first junction) that do, in order. On
@@ -467,7 +450,7 @@ impl Snapper {
         self.snap(g, m, p, max_m).map(|s| (s, false))
     }
 
-    /// A leg's ends moved off the islands they're shut in (#99), when its
+    /// A leg's ends moved off the islands they're shut in, when its
     /// search found no way through: an end whose piece of the map (the
     /// stretches `search` can use, either way, joined at junctions it can
     /// pass) has fewer than `ISLAND_MAX_EDGES` stretches and doesn't hold the
@@ -502,36 +485,12 @@ impl Snapper {
     }
 
     fn snap_filtered(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, keep: &dyn Fn(u32) -> bool) -> Option<Snap> {
-        if self.levels.is_empty() || self.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !max_m.is_finite() || max_m < 0.0 {
-            return None;
-        }
-        // Metres per OSM unit (1e-7 degrees), around the point.
-        let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
-        let ky = 110_540.0 * 1e-7;
-        let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
-        if !qx.is_finite() || !qy.is_finite() {
-            return None;
-        }
-        let box_d = |b: &BoxI| {
-            // Boxes stay in the stored coordinate range. The query can be
-            // beside either side of one, across the date line.
-            let gap = |x: f64| (b[0] as f64 - x).max(x - b[2] as f64).max(0.0);
-            // Old SNP2 boxes can enclose the numeric endpoints but exclude
-            // the short arc through +/-180. As in within_radius, retain such
-            // boxes and let the wrapped segment projection decide proximity.
-            let dx = if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
-                0.0
-            } else {
-                gap(qx).min(gap(qx - 3.6e9)).min(gap(qx + 3.6e9)) * kx
-            };
-            let dy = (b[1] as f64 - qy).max(qy - b[3] as f64).max(0.0) * ky;
-            (dx * dx + dy * dy).sqrt()
-        };
+        let proj = LocalProjection::new(self, p, max_m)?;
         let top = self.levels.len() - 1;
         let mut heap = BinaryHeap::new();
         for (i, b) in self.levels[top].iter().enumerate() {
             heap.push(Item {
-                d: box_d(b),
+                d: proj.box_distance(b),
                 level: top as u32,
                 idx: i as u32,
             });
@@ -547,7 +506,7 @@ impl Snapper {
             if level == 0 {
                 let first = idx as usize * LEAF;
                 for e in first..(first + LEAF).min(self.n_edges) {
-                    let Some((dist, seg, t)) = nearest_segment(g, e as u32, qx, qy, kx, ky) else {
+                    let Some((dist, seg, t)) = nearest_segment(g, e as u32, proj.qx, proj.qy, proj.kx, proj.ky) else {
                         continue;
                     };
                     if dist > max_m || dist > nearest(&found) + SHUT_IN_ALT_M || !self.snappable(g, m, e as u32) || !keep(e as u32) {
@@ -560,7 +519,7 @@ impl Snapper {
                 let first = idx as usize * FANOUT;
                 for k in first..(first + FANOUT).min(below.len()) {
                     heap.push(Item {
-                        d: box_d(&below[k]),
+                        d: proj.box_distance(&below[k]),
                         level: level - 1,
                         idx: k as u32,
                     });
@@ -578,10 +537,50 @@ impl Snapper {
     }
 }
 
+/// Local equirectangular scale around a query point in OSM units (`1e-7` deg)
+/// for bounding-box pruning across `visit_within` and `snap_filtered`.
+struct LocalProjection {
+    qx: f64,
+    qy: f64,
+    kx: f64,
+    ky: f64,
+}
+
+impl LocalProjection {
+    fn new(snapper: &Snapper, p: [f64; 2], limit_m: f64) -> Option<Self> {
+        if snapper.levels.is_empty() || snapper.n_edges == 0 || !p[0].is_finite() || !p[1].is_finite() || !limit_m.is_finite() || limit_m < 0.0 {
+            return None;
+        }
+        let kx = p[1].to_radians().cos() * 111_320.0 * 1e-7;
+        let ky = 110_540.0 * 1e-7;
+        let (qx, qy) = (p[0] * 1e7, p[1] * 1e7);
+        if !qx.is_finite() || !qy.is_finite() {
+            return None;
+        }
+        Some(Self { qx, qy, kx, ky })
+    }
+
+    /// Distance in metres from the query point to `b`, unwrapping longitude
+    /// across the date line and leaving >180-degree boxes unpruned in longitude.
+    #[inline]
+    fn box_distance(&self, b: &BoxI) -> f64 {
+        let gap = |x: f64| (b[0] as f64 - x).max(x - b[2] as f64).max(0.0);
+        // A stored box spanning more than half the world can contain a short-arc
+        // segment crossing the date line outside its numeric longitude interval.
+        let dx = if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
+            0.0
+        } else {
+            gap(self.qx).min(gap(self.qx - 3.6e9)).min(gap(self.qx + 3.6e9)) * self.kx
+        };
+        let dy = (b[1] as f64 - self.qy).max(self.qy - b[3] as f64).max(0.0) * self.ky;
+        dx.hypot(dy)
+    }
+}
+
 /// A piece of the map with fewer stretches than this, cut off from a leg's
-/// other end, is an island the end is moved off (#99). The largest pieces
-/// apart from the main network: Missouri's 351 stretches, Illinois's 939
-/// (O'Hare's terminals), California's 3,834 (DECISIONS, 2026-11-13).
+/// other end, is an island the end is moved off. The largest pieces apart from
+/// the main network are typically isolated airport road networks and ferry-linked
+/// islands (~350-3,800 stretches).
 pub const ISLAND_MAX_EDGES: usize = 5_000;
 /// How far from the point asked for a moved end may be, metres: as far as
 /// any point may snap (`plan::SNAP_M`).
@@ -697,6 +696,21 @@ fn surroundings(g: &Graph, m: &Metric, e: u32, reach_m: f64, barriers: bool) -> 
     (length, edges, barrier)
 }
 
+/// Project segment `w` and query `(qx, qy)` into local metres around `w[0]`,
+/// unwrapping longitude across the antimeridian when needed.
+#[inline]
+fn unwrap_segment(w: &[[i32; 2]], qx: f64, qy: f64, kx: f64, ky: f64) -> ([f64; 2], [f64; 2], [f64; 2]) {
+    let (ax, ay) = (w[0][0] as f64 * kx, w[0][1] as f64 * ky);
+    let (mut bx, by) = (w[1][0] as f64 * kx, w[1][1] as f64 * ky);
+    let (mut px, py) = (qx * kx, qy * ky);
+    let (dx, dq) = (w[1][0] as f64 - w[0][0] as f64, qx - w[0][0] as f64);
+    if dx > 1.8e9 || dx <= -1.8e9 || dq > 1.8e9 || dq <= -1.8e9 {
+        bx = ax + crate::geo::longitude_delta(to_deg(w[0][0]), to_deg(w[1][0])) * 1e7 * kx;
+        px = ax + crate::geo::longitude_delta(to_deg(w[0][0]), qx * 1e-7) * 1e7 * kx;
+    }
+    ([ax, ay], [bx, by], [px, py])
+}
+
 /// The nearest segment of an edge to a point, all in OSM units scaled by
 /// (kx, ky) metres: (metres, segment, how far along it).
 #[inline]
@@ -704,15 +718,7 @@ fn nearest_segment(g: &Graph, e: u32, qx: f64, qy: f64, kx: f64, ky: f64) -> Opt
     let pts = g.edge_points(e as usize);
     let mut best: Option<(f64, u32, f64)> = None;
     for (i, w) in pts.windows(2).enumerate() {
-        let (ax, ay) = (w[0][0] as f64 * kx, w[0][1] as f64 * ky);
-        let (mut bx, by) = (w[1][0] as f64 * kx, w[1][1] as f64 * ky);
-        let (mut px, py) = (qx * kx, qy * ky);
-        // Unwrap about the segment's start, preserving ordinary arithmetic.
-        let (dx, dq) = (w[1][0] as f64 - w[0][0] as f64, qx - w[0][0] as f64);
-        if dx > 1.8e9 || dx <= -1.8e9 || dq > 1.8e9 || dq <= -1.8e9 {
-            bx = ax + crate::geo::longitude_delta(to_deg(w[0][0]), to_deg(w[1][0])) * 1e7 * kx;
-            px = ax + crate::geo::longitude_delta(to_deg(w[0][0]), qx * 1e-7) * 1e7 * kx;
-        }
+        let ([ax, ay], [bx, by], [px, py]) = unwrap_segment(w, qx, qy, kx, ky);
         let (vx, vy) = (bx - ax, by - ay);
         let l2 = vx * vx + vy * vy;
         let t = if l2 > 0.0 {
@@ -738,14 +744,7 @@ fn spans_within(g: &Graph, e: u32, qx: f64, qy: f64, kx: f64, ky: f64, radius: f
     let mut before = 0.0;
     let mut out: Vec<(f64, f64)> = Vec::new();
     for w in pts.windows(2) {
-        let (ax, ay) = (w[0][0] as f64 * kx, w[0][1] as f64 * ky);
-        let (mut bx, by) = (w[1][0] as f64 * kx, w[1][1] as f64 * ky);
-        let (mut px, py) = (qx * kx, qy * ky);
-        let (dx, dq) = (w[1][0] as f64 - w[0][0] as f64, qx - w[0][0] as f64);
-        if dx > 1.8e9 || dx <= -1.8e9 || dq > 1.8e9 || dq <= -1.8e9 {
-            bx = ax + crate::geo::longitude_delta(to_deg(w[0][0]), to_deg(w[1][0])) * 1e7 * kx;
-            px = ax + crate::geo::longitude_delta(to_deg(w[0][0]), qx * 1e-7) * 1e7 * kx;
-        }
+        let ([ax, ay], [bx, by], [px, py]) = unwrap_segment(w, qx, qy, kx, ky);
         // |a + t v - p|^2 <= r^2, for t in [0, 1].
         let (vx, vy) = (bx - ax, by - ay);
         let (wx, wy) = (ax - px, ay - py);
@@ -836,5 +835,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn box_distance_handles_wrapping_and_wide_antimeridian_boxes() {
+        use super::{LocalProjection, Snapper};
+        use crate::cost::{Metric, Params};
+        use crate::test_support::Network;
+
+        let mut net = Network::new(&[[1_799_990_000, 0], [-1_799_990_000, 0]]);
+        net.edge(0, 1);
+        let g = net.build();
+        let snapper = Snapper::new(&g);
+        let m = Metric::cached(&g, Params::builtin("safer", None).unwrap());
+
+        let proj = LocalProjection::new(&snapper, [179.9995, 0.0], 500.0).unwrap();
+        // Normal box just west of query.
+        assert!(proj.box_distance(&[1_799_980_000, -1_000, 1_799_990_000, 1_000]) < 150.0);
+        // Box on -180 side wrapped across the date line.
+        assert!(proj.box_distance(&[-1_799_995_000, -1_000, -1_799_990_000, 1_000]) < 200.0);
+        // Wide box (>180 deg) never prunes in longitude.
+        assert_eq!(proj.box_distance(&[-1_799_990_000, 0, 1_799_990_000, 0]), 0.0);
+        // Shared visit_within / snap_filtered agrees on the wrapped edge.
+        let near = snapper.within_radius(&g, &m, [179.9995, 0.0], 500.0);
+        assert_eq!(near, vec![0]);
     }
 }

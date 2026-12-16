@@ -8,6 +8,7 @@
 //! and writes valid GeoJSON with OpenStreetMap attribution so self-hosters get
 //! working `passPlaces`, corner `cues`, and `ref` stops out of the box.
 
+use crate::{PartGuard, unique_part_path};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
@@ -18,7 +19,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(clap::Args)]
@@ -219,6 +219,818 @@ fn line_centroid(locs: &[Location]) -> Option<[f64; 2]> {
     bounds_centroid(pts.iter())
 }
 
+#[derive(Clone, Copy)]
+struct TagRule {
+    osm_value: &'static str,
+    category: &'static str,
+    tags: &'static [&'static str],
+    quality: f64,
+    prominence: f64,
+    sight: Option<f64>,
+    offbeat: Option<f64>,
+    commercial: bool,
+}
+
+const DEFAULT_RULE: TagRule = TagRule {
+    osm_value: "",
+    category: "",
+    tags: &[],
+    quality: 4.2,
+    prominence: 10.0,
+    sight: None,
+    offbeat: None,
+    commercial: false,
+};
+
+const TOURISM_RULES: &[TagRule] = &[
+    TagRule {
+        osm_value: "museum",
+        category: "museum",
+        tags: &["arts_and_culture", "sight"],
+        quality: 5.8,
+        prominence: 30.0,
+        sight: Some(6.8),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "gallery",
+        category: "gallery",
+        tags: &["arts_and_culture", "sight"],
+        quality: 5.4,
+        prominence: 22.0,
+        sight: Some(6.0),
+        offbeat: Some(5.2),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "attraction",
+        category: "attraction",
+        tags: &["sightseeing", "sight"],
+        quality: 5.5,
+        prominence: 28.0,
+        sight: Some(6.6),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "viewpoint",
+        category: "viewpoint",
+        tags: &["sightseeing", "outdoors", "sight", "offbeat"],
+        quality: 5.2,
+        prominence: 18.0,
+        sight: Some(6.2),
+        offbeat: Some(5.6),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "zoo",
+        category: "zoo",
+        tags: &["sightseeing", "outdoors", "sight"],
+        quality: 6.0,
+        prominence: 35.0,
+        sight: Some(7.0),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "aquarium",
+        category: "aquarium",
+        tags: &["sightseeing", "sight"],
+        quality: 6.0,
+        prominence: 32.0,
+        sight: Some(6.8),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "theme_park",
+        category: "theme_park",
+        tags: &["sightseeing", "sight"],
+        quality: 5.6,
+        prominence: 30.0,
+        sight: Some(6.4),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "picnic_site",
+        category: "picnic_site",
+        tags: &["parks_and_nature", "outdoors"],
+        quality: 4.4,
+        prominence: 8.0,
+        ..DEFAULT_RULE
+    },
+];
+
+const HISTORIC_CASTLE: TagRule = TagRule {
+    tags: &["history", "arts_and_culture", "heritage", "sight"],
+    quality: 6.2,
+    prominence: 36.0,
+    sight: Some(7.4),
+    ..DEFAULT_RULE
+};
+const HISTORIC_RUIN: TagRule = TagRule {
+    tags: &["history", "heritage", "sight", "offbeat"],
+    quality: 5.5,
+    prominence: 24.0,
+    sight: Some(6.4),
+    offbeat: Some(6.4),
+    ..DEFAULT_RULE
+};
+const HISTORIC_ODD: TagRule = TagRule {
+    tags: &["history", "heritage", "sight", "offbeat"],
+    quality: 5.4,
+    prominence: 22.0,
+    sight: Some(6.2),
+    offbeat: Some(6.2),
+    ..DEFAULT_RULE
+};
+
+const HISTORIC_RULES: &[TagRule] = &[
+    TagRule {
+        osm_value: "monument",
+        category: "monument",
+        tags: &["history", "arts_and_culture", "heritage", "sight"],
+        quality: 5.5,
+        prominence: 25.0,
+        sight: Some(6.5),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "memorial",
+        category: "memorial",
+        tags: &["history", "heritage", "sight"],
+        quality: 5.0,
+        prominence: 18.0,
+        sight: Some(5.8),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "castle",
+        category: "castle",
+        ..HISTORIC_CASTLE
+    },
+    TagRule {
+        osm_value: "palace",
+        category: "palace",
+        ..HISTORIC_CASTLE
+    },
+    TagRule {
+        osm_value: "fort",
+        category: "fort",
+        ..HISTORIC_CASTLE
+    },
+    TagRule {
+        osm_value: "ruins",
+        category: "ruins",
+        ..HISTORIC_RUIN
+    },
+    TagRule {
+        osm_value: "archaeological_site",
+        category: "archaeological_site",
+        ..HISTORIC_RUIN
+    },
+    TagRule {
+        osm_value: "lighthouse",
+        category: "lighthouse",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "windmill",
+        category: "windmill",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "city_gate",
+        category: "city_gate",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "tower",
+        category: "tower",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "manor",
+        category: "manor",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "battlefield",
+        category: "battlefield",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "locomotive",
+        category: "locomotive",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "aircraft",
+        category: "aircraft",
+        ..HISTORIC_ODD
+    },
+    TagRule {
+        osm_value: "ship",
+        category: "ship",
+        ..HISTORIC_ODD
+    },
+];
+
+const AMENITY_BAR: TagRule = TagRule {
+    tags: &["food_and_drink", "nightlife"],
+    quality: 4.8,
+    prominence: 13.0,
+    commercial: true,
+    ..DEFAULT_RULE
+};
+const AMENITY_VENUE: TagRule = TagRule {
+    tags: &["arts_and_culture", "sight"],
+    quality: 5.4,
+    prominence: 22.0,
+    sight: Some(5.8),
+    ..DEFAULT_RULE
+};
+
+const AMENITY_RULES: &[TagRule] = &[
+    TagRule {
+        osm_value: "cafe",
+        category: "cafe",
+        tags: &["food_and_drink", "coffee"],
+        quality: 4.8,
+        prominence: 12.0,
+        commercial: true,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "restaurant",
+        category: "restaurant",
+        tags: &["food_and_drink"],
+        quality: 4.8,
+        prominence: 14.0,
+        commercial: true,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "bar",
+        category: "bar",
+        ..AMENITY_BAR
+    },
+    TagRule {
+        osm_value: "pub",
+        category: "pub",
+        ..AMENITY_BAR
+    },
+    TagRule {
+        osm_value: "biergarten",
+        category: "biergarten",
+        ..AMENITY_BAR
+    },
+    TagRule {
+        osm_value: "ice_cream",
+        category: "ice_cream",
+        tags: &["food_and_drink"],
+        quality: 4.5,
+        prominence: 10.0,
+        commercial: true,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "fast_food",
+        category: "fast_food",
+        tags: &["food_and_drink"],
+        quality: 3.8,
+        prominence: 10.0,
+        commercial: true,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "food_court",
+        category: "food_court",
+        tags: &["food_and_drink"],
+        quality: 4.5,
+        prominence: 10.0,
+        commercial: true,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "marketplace",
+        category: "marketplace",
+        tags: &["food_and_drink", "shopping", "sight"],
+        quality: 5.4,
+        prominence: 22.0,
+        sight: Some(5.8),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "theatre",
+        category: "theatre",
+        ..AMENITY_VENUE
+    },
+    TagRule {
+        osm_value: "cinema",
+        category: "cinema",
+        ..AMENITY_VENUE
+    },
+    TagRule {
+        osm_value: "arts_centre",
+        category: "arts_centre",
+        ..AMENITY_VENUE
+    },
+    TagRule {
+        osm_value: "music_venue",
+        category: "music_venue",
+        ..AMENITY_VENUE
+    },
+    TagRule {
+        osm_value: "concert_hall",
+        category: "concert_hall",
+        ..AMENITY_VENUE
+    },
+    TagRule {
+        osm_value: "planetarium",
+        category: "planetarium",
+        ..AMENITY_VENUE
+    },
+    TagRule {
+        osm_value: "fountain",
+        category: "fountain",
+        tags: &["sightseeing", "sight"],
+        quality: 4.9,
+        prominence: 15.0,
+        sight: Some(5.6),
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "bicycle_rental",
+        category: "bicycle_rental",
+        tags: &["cycling"],
+        quality: 4.5,
+        prominence: 10.0,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "bicycle_repair_station",
+        category: "bicycle_repair",
+        tags: &["cycling"],
+        quality: 4.5,
+        prominence: 10.0,
+        ..DEFAULT_RULE
+    },
+];
+
+const LEISURE_PARK: TagRule = TagRule {
+    tags: &["parks_and_nature", "outdoors"],
+    quality: 5.2,
+    prominence: 20.0,
+    ..DEFAULT_RULE
+};
+const LEISURE_BANDSTAND: TagRule = TagRule {
+    tags: &["parks_and_nature", "outdoors", "sight", "offbeat"],
+    quality: 5.0,
+    prominence: 14.0,
+    sight: Some(5.5),
+    offbeat: Some(5.6),
+    ..DEFAULT_RULE
+};
+const LEISURE_VENUE: TagRule = TagRule {
+    tags: &["outdoors"],
+    quality: 5.0,
+    prominence: 25.0,
+    ..DEFAULT_RULE
+};
+
+const LEISURE_RULES: &[TagRule] = &[
+    TagRule {
+        osm_value: "park",
+        category: "park",
+        ..LEISURE_PARK
+    },
+    TagRule {
+        osm_value: "garden",
+        category: "garden",
+        ..LEISURE_PARK
+    },
+    TagRule {
+        osm_value: "nature_reserve",
+        category: "nature_reserve",
+        ..LEISURE_PARK
+    },
+    TagRule {
+        osm_value: "dog_park",
+        category: "dog_park",
+        ..LEISURE_PARK
+    },
+    TagRule {
+        osm_value: "common",
+        category: "common",
+        ..LEISURE_PARK
+    },
+    TagRule {
+        osm_value: "playground",
+        category: "playground",
+        ..LEISURE_PARK
+    },
+    TagRule {
+        osm_value: "bandstand",
+        category: "bandstand",
+        ..LEISURE_BANDSTAND
+    },
+    TagRule {
+        osm_value: "bird_hide",
+        category: "bird_hide",
+        ..LEISURE_BANDSTAND
+    },
+    TagRule {
+        osm_value: "stadium",
+        category: "stadium",
+        ..LEISURE_VENUE
+    },
+    TagRule {
+        osm_value: "marina",
+        category: "marina",
+        ..LEISURE_VENUE
+    },
+    TagRule {
+        osm_value: "water_park",
+        category: "water_park",
+        ..LEISURE_VENUE
+    },
+];
+
+const NATURAL_PLAIN: TagRule = TagRule {
+    tags: &["parks_and_nature", "nature", "outdoors", "sight"],
+    quality: 5.4,
+    prominence: 22.0,
+    sight: Some(6.4),
+    ..DEFAULT_RULE
+};
+const NATURAL_OFFBEAT: TagRule = TagRule {
+    tags: &["parks_and_nature", "nature", "outdoors", "sight", "offbeat"],
+    quality: 5.4,
+    prominence: 22.0,
+    sight: Some(6.4),
+    offbeat: Some(6.0),
+    ..DEFAULT_RULE
+};
+
+const NATURAL_RULES: &[TagRule] = &[
+    TagRule {
+        osm_value: "peak",
+        category: "peak",
+        ..NATURAL_PLAIN
+    },
+    TagRule {
+        osm_value: "spring",
+        category: "spring",
+        ..NATURAL_PLAIN
+    },
+    TagRule {
+        osm_value: "beach",
+        category: "beach",
+        ..NATURAL_PLAIN
+    },
+    TagRule {
+        osm_value: "cliff",
+        category: "cliff",
+        ..NATURAL_PLAIN
+    },
+    TagRule {
+        osm_value: "glacier",
+        category: "glacier",
+        ..NATURAL_PLAIN
+    },
+    TagRule {
+        osm_value: "waterfall",
+        category: "waterfall",
+        ..NATURAL_OFFBEAT
+    },
+    TagRule {
+        osm_value: "cave_entrance",
+        category: "cave",
+        ..NATURAL_OFFBEAT
+    },
+    TagRule {
+        osm_value: "arch",
+        category: "natural_arch",
+        ..NATURAL_OFFBEAT
+    },
+    TagRule {
+        osm_value: "geyser",
+        category: "geyser",
+        ..NATURAL_OFFBEAT
+    },
+    TagRule {
+        osm_value: "hot_spring",
+        category: "hot_spring",
+        ..NATURAL_OFFBEAT
+    },
+];
+
+const SHOP_FOOD: TagRule = TagRule {
+    tags: &["shopping", "food_and_drink"],
+    quality: 4.7,
+    prominence: 11.0,
+    commercial: true,
+    ..DEFAULT_RULE
+};
+const SHOP_ARTS: TagRule = TagRule {
+    tags: &["shopping", "arts_and_culture", "offbeat"],
+    quality: 5.0,
+    prominence: 12.0,
+    offbeat: Some(5.4),
+    commercial: true,
+    ..DEFAULT_RULE
+};
+const SHOP_GENERAL: TagRule = TagRule {
+    category: "shop",
+    tags: &["shopping"],
+    quality: 4.3,
+    prominence: 10.0,
+    commercial: true,
+    ..DEFAULT_RULE
+};
+const SHOP_EVERYDAY: TagRule = TagRule {
+    tags: &["shopping"],
+    quality: 4.0,
+    prominence: 14.0,
+    commercial: true,
+    ..DEFAULT_RULE
+};
+
+const SHOP_RULES: &[TagRule] = &[
+    TagRule {
+        osm_value: "bakery",
+        category: "bakery",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "pastry",
+        category: "pastry",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "chocolate",
+        category: "confectionery",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "confectionery",
+        category: "confectionery",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "coffee",
+        category: "coffee_shop",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "tea",
+        category: "tea_shop",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "deli",
+        category: "deli",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "cheese",
+        category: "deli",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "butcher",
+        category: "butcher",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "greengrocer",
+        category: "produce_market",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "farm",
+        category: "produce_market",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "wine",
+        category: "wine_shop",
+        ..SHOP_FOOD
+    },
+    TagRule {
+        osm_value: "books",
+        category: "bookstore",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "record",
+        category: "record_shop",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "music",
+        category: "record_shop",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "art",
+        category: "art_shop",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "craft",
+        category: "craft_shop",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "antiques",
+        category: "antiques",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "second_hand",
+        category: "vintage_shop",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "vintage",
+        category: "vintage_shop",
+        ..SHOP_ARTS
+    },
+    TagRule {
+        osm_value: "bicycle",
+        category: "bike_shop",
+        tags: &["shopping", "cycling"],
+        quality: 5.0,
+        prominence: 14.0,
+        commercial: true,
+        ..DEFAULT_RULE
+    },
+    TagRule {
+        osm_value: "florist",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "garden_centre",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "gift",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "stationery",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "toys",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "games",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "outdoor",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "sports",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "clothes",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "shoes",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "hardware",
+        ..SHOP_GENERAL
+    },
+    TagRule {
+        osm_value: "supermarket",
+        category: "supermarket",
+        ..SHOP_EVERYDAY
+    },
+    TagRule {
+        osm_value: "convenience",
+        category: "convenience_store",
+        ..SHOP_EVERYDAY
+    },
+    TagRule {
+        osm_value: "department_store",
+        category: "shopping_centre",
+        ..SHOP_EVERYDAY
+    },
+    TagRule {
+        osm_value: "mall",
+        category: "shopping_centre",
+        ..SHOP_EVERYDAY
+    },
+    TagRule {
+        osm_value: "pharmacy",
+        category: "pharmacy",
+        ..SHOP_EVERYDAY
+    },
+    TagRule {
+        osm_value: "chemist",
+        category: "pharmacy",
+        ..SHOP_EVERYDAY
+    },
+];
+
+fn lookup_rule(rules: &[TagRule], val: &str) -> Option<TagRule> {
+    rules.iter().find(|r| r.osm_value == val).copied()
+}
+
+fn classify_tourism(t: &RawTags) -> Option<TagRule> {
+    let v = t.tourism.as_deref()?;
+    match v {
+        "artwork" => {
+            let category = match t.artwork_type.as_deref() {
+                Some("mural" | "graffiti") => "mural",
+                Some("sculpture" | "statue" | "bust") => "sculpture",
+                _ => "artwork",
+            };
+            Some(TagRule {
+                category,
+                tags: &["artwork", "arts_and_culture", "sight", "offbeat"],
+                quality: 5.0,
+                prominence: 16.0,
+                sight: Some(5.6),
+                offbeat: Some(6.0),
+                ..DEFAULT_RULE
+            })
+        }
+        "information" if matches!(t.information.as_deref(), Some("visitor_centre" | "office")) => Some(TagRule {
+            category: "visitor_centre",
+            tags: &["sightseeing"],
+            quality: 4.8,
+            prominence: 14.0,
+            ..DEFAULT_RULE
+        }),
+        _ => lookup_rule(TOURISM_RULES, v),
+    }
+}
+
+fn classify_historic(t: &RawTags, notable: bool) -> Option<TagRule> {
+    let v = t.historic.as_deref()?;
+    if let Some(rule) = lookup_rule(HISTORIC_RULES, v) {
+        return Some(rule);
+    }
+    matches!(
+        v,
+        "building" | "heritage" | "house" | "church" | "bridge" | "fountain" | "plaque" | "milestone" | "wayside_shrine"
+    )
+    .then(|| {
+        let sight = (notable || matches!(v, "fountain" | "bridge" | "church" | "heritage")).then_some(5.5);
+        TagRule {
+            category: "historic_site",
+            tags: &["history", "heritage"],
+            quality: 4.8,
+            prominence: 14.0,
+            sight,
+            ..DEFAULT_RULE
+        }
+    })
+}
+
+fn classify_amenity(t: &RawTags, notable: bool, is_heritage: bool) -> Option<TagRule> {
+    let v = t.amenity.as_deref()?;
+    match v {
+        "library" => Some(TagRule {
+            category: "library",
+            tags: &["arts_and_culture", "civic"],
+            quality: 5.2,
+            prominence: 20.0,
+            sight: notable.then_some(5.6),
+            ..DEFAULT_RULE
+        }),
+        "place_of_worship" if notable || is_heritage => Some(TagRule {
+            category: "place_of_worship",
+            tags: &["civic", "architecture", "sight"],
+            quality: 5.4,
+            prominence: 24.0,
+            sight: Some(6.0),
+            ..DEFAULT_RULE
+        }),
+        _ => lookup_rule(AMENITY_RULES, v),
+    }
+}
+
+fn classify_leisure(t: &RawTags, area_m2: Option<f64>, notable: bool, is_heritage: bool) -> Option<TagRule> {
+    let v = t.leisure.as_deref()?;
+    let mut rule = lookup_rule(LEISURE_RULES, v)?;
+    if matches!(v, "park" | "garden" | "nature_reserve") {
+        let big = area_m2.is_some_and(|a| a >= 25_000.0);
+        if big || notable || is_heritage || v == "garden" {
+            rule.sight = Some(if notable || big { 6.2 } else { 5.4 });
+        }
+    }
+    Some(rule)
+}
+
 /// Classify a named OSM feature into category, tags, and heuristic scores.
 /// Returns `None` for non-place, unnamed, disused, or private features.
 fn classify(t: &RawTags, area_m2: Option<f64>) -> Option<Classified> {
@@ -230,413 +1042,28 @@ fn classify(t: &RawTags, area_m2: Option<f64>) -> Option<Classified> {
     let notable = t.has_wikidata || t.has_wikipedia;
     let is_heritage = t.heritage.is_some() || t.historic.is_some();
 
-    let mut category: Option<&'static str> = None;
-    let mut tags: BTreeSet<&'static str> = BTreeSet::new();
-    let mut base_quality = 4.2_f64;
-    let mut base_prominence = 10.0_f64;
-    let mut sight_base: Option<f64> = None;
-    let mut offbeat_base: Option<f64> = None;
-    let mut commercial = false;
+    let rule = classify_tourism(t)
+        .or_else(|| classify_historic(t, notable))
+        .or_else(|| classify_amenity(t, notable, is_heritage))
+        .or_else(|| classify_leisure(t, area_m2, notable, is_heritage))
+        .or_else(|| t.natural.as_deref().and_then(|v| lookup_rule(NATURAL_RULES, v)))
+        .or_else(|| t.shop.as_deref().and_then(|v| lookup_rule(SHOP_RULES, v)))?;
 
-    // 1. Tourism (sights, museums, galleries, artwork, viewpoints)
-    if let Some(v) = t.tourism.as_deref() {
-        match v {
-            "museum" => {
-                category = Some("museum");
-                tags.extend(["arts_and_culture", "sight"]);
-                base_quality = 5.8;
-                base_prominence = 30.0;
-                sight_base = Some(6.8);
-            }
-            "gallery" => {
-                category = Some("gallery");
-                tags.extend(["arts_and_culture", "sight"]);
-                base_quality = 5.4;
-                base_prominence = 22.0;
-                sight_base = Some(6.0);
-                offbeat_base = Some(5.2);
-            }
-            "attraction" => {
-                category = Some("attraction");
-                tags.extend(["sightseeing", "sight"]);
-                base_quality = 5.5;
-                base_prominence = 28.0;
-                sight_base = Some(6.6);
-            }
-            "viewpoint" => {
-                category = Some("viewpoint");
-                tags.extend(["sightseeing", "outdoors", "sight", "offbeat"]);
-                base_quality = 5.2;
-                base_prominence = 18.0;
-                sight_base = Some(6.2);
-                offbeat_base = Some(5.6);
-            }
-            "artwork" => {
-                let kind = match t.artwork_type.as_deref() {
-                    Some("mural" | "graffiti") => "mural",
-                    Some("sculpture" | "statue" | "bust") => "sculpture",
-                    _ => "artwork",
-                };
-                category = Some(kind);
-                tags.extend(["artwork", "arts_and_culture", "sight", "offbeat"]);
-                base_quality = 5.0;
-                base_prominence = 16.0;
-                sight_base = Some(5.6);
-                offbeat_base = Some(6.0);
-            }
-            "zoo" => {
-                category = Some("zoo");
-                tags.extend(["sightseeing", "outdoors", "sight"]);
-                base_quality = 6.0;
-                base_prominence = 35.0;
-                sight_base = Some(7.0);
-            }
-            "aquarium" => {
-                category = Some("aquarium");
-                tags.extend(["sightseeing", "sight"]);
-                base_quality = 6.0;
-                base_prominence = 32.0;
-                sight_base = Some(6.8);
-            }
-            "theme_park" => {
-                category = Some("theme_park");
-                tags.extend(["sightseeing", "sight"]);
-                base_quality = 5.6;
-                base_prominence = 30.0;
-                sight_base = Some(6.4);
-            }
-            "picnic_site" => {
-                category = Some("picnic_site");
-                tags.extend(["parks_and_nature", "outdoors"]);
-                base_quality = 4.4;
-                base_prominence = 8.0;
-            }
-            "information" if matches!(t.information.as_deref(), Some("visitor_centre" | "office")) => {
-                category = Some("visitor_centre");
-                tags.insert("sightseeing");
-                base_quality = 4.8;
-                base_prominence = 14.0;
-            }
-            _ => {}
-        }
-    }
-
-    // 2. Historic (monuments, memorials, landmarks, ruins, castles)
-    if category.is_none()
-        && let Some(v) = t.historic.as_deref()
-    {
-        match v {
-            "monument" => {
-                category = Some("monument");
-                tags.extend(["history", "arts_and_culture", "heritage", "sight"]);
-                base_quality = 5.5;
-                base_prominence = 25.0;
-                sight_base = Some(6.5);
-            }
-            "memorial" => {
-                category = Some("memorial");
-                tags.extend(["history", "heritage", "sight"]);
-                base_quality = 5.0;
-                base_prominence = 18.0;
-                sight_base = Some(5.8);
-            }
-            "castle" | "palace" | "fort" => {
-                category = Some(match v {
-                    "castle" => "castle",
-                    "palace" => "palace",
-                    _ => "fort",
-                });
-                tags.extend(["history", "arts_and_culture", "heritage", "sight"]);
-                base_quality = 6.2;
-                base_prominence = 36.0;
-                sight_base = Some(7.4);
-            }
-            "ruins" | "archaeological_site" => {
-                category = Some(if v == "ruins" { "ruins" } else { "archaeological_site" });
-                tags.extend(["history", "heritage", "sight", "offbeat"]);
-                base_quality = 5.5;
-                base_prominence = 24.0;
-                sight_base = Some(6.4);
-                offbeat_base = Some(6.4);
-            }
-            "lighthouse" | "windmill" | "city_gate" | "tower" | "manor" | "battlefield" | "locomotive" | "aircraft" | "ship" => {
-                category = Some(match v {
-                    "lighthouse" => "lighthouse",
-                    "windmill" => "windmill",
-                    "city_gate" => "city_gate",
-                    "tower" => "tower",
-                    "manor" => "manor",
-                    "battlefield" => "battlefield",
-                    "locomotive" => "locomotive",
-                    "aircraft" => "aircraft",
-                    _ => "ship",
-                });
-                tags.extend(["history", "heritage", "sight", "offbeat"]);
-                base_quality = 5.4;
-                base_prominence = 22.0;
-                sight_base = Some(6.2);
-                offbeat_base = Some(6.2);
-            }
-            "building" | "heritage" | "house" | "church" | "bridge" | "fountain" | "plaque" | "milestone" | "wayside_shrine" => {
-                category = Some("historic_site");
-                tags.extend(["history", "heritage"]);
-                base_quality = 4.8;
-                base_prominence = 14.0;
-                if notable || matches!(v, "fountain" | "bridge" | "church" | "heritage") {
-                    tags.insert("sight");
-                    sight_base = Some(5.5);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 3. Amenity (food & drink, arts, community, civic)
-    if category.is_none()
-        && let Some(v) = t.amenity.as_deref()
-    {
-        match v {
-            "cafe" => {
-                category = Some("cafe");
-                tags.extend(["food_and_drink", "coffee"]);
-                base_quality = 4.8;
-                base_prominence = 12.0;
-                commercial = true;
-            }
-            "restaurant" => {
-                category = Some("restaurant");
-                tags.insert("food_and_drink");
-                base_quality = 4.8;
-                base_prominence = 14.0;
-                commercial = true;
-            }
-            "bar" | "pub" | "biergarten" => {
-                category = Some(match v {
-                    "bar" => "bar",
-                    "pub" => "pub",
-                    _ => "biergarten",
-                });
-                tags.extend(["food_and_drink", "nightlife"]);
-                base_quality = 4.8;
-                base_prominence = 13.0;
-                commercial = true;
-            }
-            "ice_cream" | "fast_food" | "food_court" => {
-                category = Some(match v {
-                    "ice_cream" => "ice_cream",
-                    "fast_food" => "fast_food",
-                    _ => "food_court",
-                });
-                tags.insert("food_and_drink");
-                base_quality = if v == "fast_food" { 3.8 } else { 4.5 };
-                base_prominence = 10.0;
-                commercial = true;
-            }
-            "marketplace" => {
-                category = Some("marketplace");
-                tags.extend(["food_and_drink", "shopping", "sight"]);
-                base_quality = 5.4;
-                base_prominence = 22.0;
-                sight_base = Some(5.8);
-            }
-            "library" => {
-                category = Some("library");
-                tags.extend(["arts_and_culture", "civic"]);
-                base_quality = 5.2;
-                base_prominence = 20.0;
-                if notable {
-                    tags.insert("sight");
-                    sight_base = Some(5.6);
-                }
-            }
-            "theatre" | "cinema" | "arts_centre" | "music_venue" | "concert_hall" | "planetarium" => {
-                category = Some(match v {
-                    "theatre" => "theatre",
-                    "cinema" => "cinema",
-                    "arts_centre" => "arts_centre",
-                    "music_venue" => "music_venue",
-                    "concert_hall" => "concert_hall",
-                    _ => "planetarium",
-                });
-                tags.extend(["arts_and_culture", "sight"]);
-                base_quality = 5.4;
-                base_prominence = 22.0;
-                sight_base = Some(5.8);
-            }
-            "fountain" => {
-                category = Some("fountain");
-                tags.extend(["sightseeing", "sight"]);
-                base_quality = 4.9;
-                base_prominence = 15.0;
-                sight_base = Some(5.6);
-            }
-            "place_of_worship" if notable || is_heritage => {
-                category = Some("place_of_worship");
-                tags.extend(["civic", "architecture", "sight"]);
-                base_quality = 5.4;
-                base_prominence = 24.0;
-                sight_base = Some(6.0);
-            }
-            "bicycle_rental" | "bicycle_repair_station" => {
-                category = Some(if v == "bicycle_rental" { "bicycle_rental" } else { "bicycle_repair" });
-                tags.insert("cycling");
-                base_quality = 4.5;
-                base_prominence = 10.0;
-            }
-            _ => {}
-        }
-    }
-
-    // 4. Leisure (parks, gardens, reserves, bandstands, stadiums)
-    if category.is_none()
-        && let Some(v) = t.leisure.as_deref()
-    {
-        match v {
-            "park" | "garden" | "nature_reserve" | "dog_park" | "common" | "playground" => {
-                category = Some(match v {
-                    "park" => "park",
-                    "garden" => "garden",
-                    "nature_reserve" => "nature_reserve",
-                    "dog_park" => "dog_park",
-                    "common" => "common",
-                    _ => "playground",
-                });
-                tags.extend(["parks_and_nature", "outdoors"]);
-                base_quality = 5.2;
-                base_prominence = 20.0;
-                let big = area_m2.is_some_and(|a| a >= 25_000.0);
-                if matches!(v, "park" | "garden" | "nature_reserve") && (big || notable || is_heritage || v == "garden") {
-                    tags.insert("sight");
-                    sight_base = Some(if notable || big { 6.2 } else { 5.4 });
-                }
-            }
-            "bandstand" | "bird_hide" => {
-                category = Some(if v == "bandstand" { "bandstand" } else { "bird_hide" });
-                tags.extend(["parks_and_nature", "outdoors", "sight", "offbeat"]);
-                base_quality = 5.0;
-                base_prominence = 14.0;
-                sight_base = Some(5.5);
-                offbeat_base = Some(5.6);
-            }
-            "stadium" | "marina" | "water_park" => {
-                category = Some(match v {
-                    "stadium" => "stadium",
-                    "marina" => "marina",
-                    _ => "water_park",
-                });
-                tags.insert("outdoors");
-                base_quality = 5.0;
-                base_prominence = 25.0;
-            }
-            _ => {}
-        }
-    }
-
-    // 5. Natural landmarks
-    if category.is_none()
-        && let Some(v) = t.natural.as_deref()
-    {
-        match v {
-            "peak" | "waterfall" | "spring" | "beach" | "cliff" | "cave_entrance" | "arch" | "geyser" | "hot_spring" | "glacier" => {
-                category = Some(match v {
-                    "peak" => "peak",
-                    "waterfall" => "waterfall",
-                    "spring" => "spring",
-                    "beach" => "beach",
-                    "cliff" => "cliff",
-                    "cave_entrance" => "cave",
-                    "arch" => "natural_arch",
-                    "geyser" => "geyser",
-                    "hot_spring" => "hot_spring",
-                    _ => "glacier",
-                });
-                tags.extend(["parks_and_nature", "nature", "outdoors", "sight"]);
-                base_quality = 5.4;
-                base_prominence = 22.0;
-                sight_base = Some(6.4);
-                if matches!(v, "cave_entrance" | "arch" | "geyser" | "hot_spring" | "waterfall") {
-                    tags.insert("offbeat");
-                    offbeat_base = Some(6.0);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 6. Shops
-    if category.is_none()
-        && let Some(v) = t.shop.as_deref()
-    {
-        commercial = true;
-        match v {
-            "bakery" | "pastry" | "chocolate" | "confectionery" | "coffee" | "tea" | "deli" | "cheese" | "butcher" | "greengrocer" | "farm" | "wine" => {
-                category = Some(match v {
-                    "bakery" => "bakery",
-                    "pastry" => "pastry",
-                    "chocolate" | "confectionery" => "confectionery",
-                    "coffee" => "coffee_shop",
-                    "tea" => "tea_shop",
-                    "deli" | "cheese" => "deli",
-                    "butcher" => "butcher",
-                    "greengrocer" | "farm" => "produce_market",
-                    _ => "wine_shop",
-                });
-                tags.extend(["shopping", "food_and_drink"]);
-                base_quality = 4.7;
-                base_prominence = 11.0;
-            }
-            "books" | "record" | "music" | "art" | "craft" | "antiques" | "second_hand" | "vintage" => {
-                category = Some(match v {
-                    "books" => "bookstore",
-                    "record" | "music" => "record_shop",
-                    "art" => "art_shop",
-                    "craft" => "craft_shop",
-                    "antiques" => "antiques",
-                    _ => "vintage_shop",
-                });
-                tags.extend(["shopping", "arts_and_culture", "offbeat"]);
-                base_quality = 5.0;
-                base_prominence = 12.0;
-                offbeat_base = Some(5.4);
-            }
-            "bicycle" => {
-                category = Some("bike_shop");
-                tags.extend(["shopping", "cycling"]);
-                base_quality = 5.0;
-                base_prominence = 14.0;
-            }
-            "florist" | "garden_centre" | "gift" | "stationery" | "toys" | "games" | "outdoor" | "sports" | "clothes" | "shoes" | "hardware" => {
-                category = Some("shop");
-                tags.insert("shopping");
-                base_quality = 4.3;
-                base_prominence = 10.0;
-            }
-            "supermarket" | "convenience" | "department_store" | "mall" | "pharmacy" | "chemist" => {
-                category = Some(match v {
-                    "supermarket" => "supermarket",
-                    "convenience" => "convenience_store",
-                    "pharmacy" | "chemist" => "pharmacy",
-                    _ => "shopping_centre",
-                });
-                tags.insert("shopping");
-                base_quality = 4.0;
-                base_prominence = 14.0;
-            }
-            _ => {}
-        }
-    }
-
-    let cat = category?;
     // Skip private non-landmarks (private shops, private pools, etc.).
-    if private && sight_base.is_none() && !is_heritage && !notable {
+    if private && rule.sight.is_none() && !is_heritage && !notable {
         return None;
     }
 
+    let mut tags: BTreeSet<&'static str> = rule.tags.iter().copied().collect();
+    if rule.sight.is_some() {
+        tags.insert("sight");
+    }
     if is_heritage {
         tags.insert("heritage");
     }
 
-    let is_chain = commercial && (t.has_brand_wikidata || t.brand.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(name)));
+    let mut base_quality = rule.quality;
+    let is_chain = rule.commercial && (t.has_brand_wikidata || t.brand.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(name)));
     if is_chain {
         tags.insert("chain");
         base_quality -= 0.7;
@@ -644,7 +1071,7 @@ fn classify(t: &RawTags, area_m2: Option<f64>) -> Option<Classified> {
 
     // Richness and prominence bonuses from OSM metadata.
     let mut quality = base_quality;
-    let mut prominence = base_prominence;
+    let mut prominence = rule.prominence;
     if notable {
         quality += 1.5;
         prominence += 40.0;
@@ -678,7 +1105,7 @@ fn classify(t: &RawTags, area_m2: Option<f64>) -> Option<Classified> {
     quality = round1(quality.clamp(1.0, 9.5));
     prominence = round1(prominence.clamp(1.0, 100.0));
 
-    let sightseeing = sight_base.map(|mut s| {
+    let sightseeing = rule.sight.map(|mut s| {
         if notable {
             s += 1.4;
         }
@@ -692,7 +1119,7 @@ fn classify(t: &RawTags, area_m2: Option<f64>) -> Option<Classified> {
         }
         round1(s.clamp(1.0, 9.5))
     });
-    let offbeat = offbeat_base.map(|mut o| {
+    let offbeat = rule.offbeat.map(|mut o| {
         if is_chain {
             o -= 1.5;
         }
@@ -702,11 +1129,11 @@ fn classify(t: &RawTags, area_m2: Option<f64>) -> Option<Classified> {
         round1(o.clamp(1.0, 9.0))
     });
 
-    tags.insert(cat);
+    tags.insert(rule.category);
     let tags: Vec<String> = tags.into_iter().map(str::to_string).collect();
 
     Some(Classified {
-        category: cat.to_string(),
+        category: rule.category.to_string(),
         tags,
         quality,
         prominence,
@@ -792,23 +1219,6 @@ fn polygons_geometry(polys: &[area::Polygon]) -> Option<(Value, [f64; 2])> {
         json!({"type": "MultiPolygon", "coordinates": coords})
     };
     Some((geom, center))
-}
-
-struct PartGuard(PathBuf);
-
-impl Drop for PartGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn unique_part_path(out_path: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("places.geojson");
-    parent.join(format!(".{name}.part.{pid}.{seq}"))
 }
 
 fn default_region(pbf: &Path) -> String {
@@ -964,8 +1374,8 @@ pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Opt
     {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let part_path = unique_part_path(out_path);
-    let guard = PartGuard(part_path.clone());
+    let part_path = unique_part_path(out_path, "places.geojson");
+    let mut guard = PartGuard::new(part_path.clone());
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1093,7 +1503,7 @@ pub fn extract(pbf_path: &Path, out_path: &Path, region: Option<&str>, bbox: Opt
     file.sync_all().with_context(|| format!("syncing {}", part_path.display()))?;
     drop(file);
     fs::rename(&part_path, out_path).with_context(|| format!("renaming {} to {}", part_path.display(), out_path.display()))?;
-    std::mem::forget(guard);
+    guard.disarm();
     Ok(summary)
 }
 
@@ -1173,6 +1583,73 @@ mod tests {
         assert!(m.tags.contains(&"sight".to_string()));
         assert!(m.sightseeing.unwrap() >= 7.5);
         assert!(m.quality >= 7.0);
+    }
+
+    #[test]
+    fn classify_covers_all_osm_keys_precedence_and_edge_cases() {
+        let tags = |pairs: &[(&str, &str)]| {
+            let mut raw = RawTags::default();
+            for &(k, v) in pairs {
+                raw.set(k, v);
+            }
+            raw
+        };
+
+        // Gallery gets offbeat score without adding "offbeat" tag.
+        let gallery = classify(&tags(&[("name", "Modern Art"), ("tourism", "gallery")]), None).unwrap();
+        assert_eq!(gallery.category, "gallery");
+        assert!(!gallery.tags.contains(&"offbeat".to_string()));
+        assert_eq!(gallery.offbeat, Some(5.2));
+        assert_eq!(gallery.sightseeing, Some(6.0));
+
+        // Artwork subtype selection + visitor centre gating.
+        let mural = classify(&tags(&[("name", "Wall"), ("tourism", "artwork"), ("artwork_type", "mural")]), None).unwrap();
+        assert_eq!(mural.category, "mural");
+        let statue = classify(&tags(&[("name", "Hero"), ("tourism", "artwork"), ("artwork_type", "statue")]), None).unwrap();
+        assert_eq!(statue.category, "sculpture");
+        assert!(classify(&tags(&[("name", "Board"), ("tourism", "information"), ("information", "board")]), None).is_none());
+        let vc = classify(
+            &tags(&[("name", "Welcome"), ("tourism", "information"), ("information", "visitor_centre")]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(vc.category, "visitor_centre");
+
+        // Precedence: unhandled tourism falls through to amenity, while handled tourism shadows it.
+        let hotel_cafe = classify(&tags(&[("name", "Grand"), ("tourism", "hotel"), ("amenity", "restaurant")]), None).unwrap();
+        assert_eq!(hotel_cafe.category, "restaurant");
+        let museum_cafe = classify(&tags(&[("name", "City"), ("tourism", "museum"), ("amenity", "cafe")]), None).unwrap();
+        assert_eq!(museum_cafe.category, "museum");
+
+        // Historic site conditional sight + place_of_worship gating.
+        let plain_house = classify(&tags(&[("name", "Old House"), ("historic", "house")]), None).unwrap();
+        assert_eq!(plain_house.category, "historic_site");
+        assert!(plain_house.sightseeing.is_none());
+        let notable_house = classify(&tags(&[("name", "Famous House"), ("historic", "house"), ("wikipedia", "en:House")]), None).unwrap();
+        assert_eq!(notable_house.sightseeing, Some(7.4)); // 5.5 base + 1.4 wikipedia + 0.5 heritage
+        assert!(classify(&tags(&[("name", "Chapel"), ("amenity", "place_of_worship")]), None).is_none());
+        let abbey = classify(&tags(&[("name", "Abbey"), ("amenity", "place_of_worship"), ("heritage", "1")]), None).unwrap();
+        assert_eq!(abbey.category, "place_of_worship");
+        assert_eq!(abbey.sightseeing, Some(6.5)); // 6.0 base + 0.5 heritage
+
+        // Leisure area threshold (25,000 m^2) and garden always sight.
+        let small_park = classify(&tags(&[("name", "Pocket Park"), ("leisure", "park")]), Some(10_000.0)).unwrap();
+        assert!(small_park.sightseeing.is_none());
+        let big_park = classify(&tags(&[("name", "Forest Park"), ("leisure", "park")]), Some(30_000.0)).unwrap();
+        assert_eq!(big_park.sightseeing, Some(6.2));
+        let garden = classify(&tags(&[("name", "Rose Garden"), ("leisure", "garden")]), None).unwrap();
+        assert_eq!(garden.sightseeing, Some(5.4));
+
+        // Natural landmarks + shops + private filtering.
+        let arch = classify(&tags(&[("name", "Stone Arch"), ("natural", "arch")]), None).unwrap();
+        assert_eq!(arch.category, "natural_arch");
+        assert!(arch.tags.contains(&"offbeat".to_string()));
+        let bookstore = classify(&tags(&[("name", "Left Bank"), ("shop", "books"), ("brand", "Left Bank")]), None).unwrap();
+        assert_eq!(bookstore.category, "bookstore");
+        assert!(bookstore.tags.contains(&"chain".to_string()));
+        assert_eq!(bookstore.offbeat, Some(3.9));
+        assert!(classify(&tags(&[("name", "Private Shop"), ("shop", "bakery"), ("access", "private")]), None).is_none());
+        assert!(classify(&tags(&[("name", "Private Castle"), ("historic", "castle"), ("access", "private")]), None).is_some());
     }
 
     #[test]

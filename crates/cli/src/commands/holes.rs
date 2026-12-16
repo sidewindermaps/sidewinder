@@ -1,4 +1,4 @@
-//! `sidewinder elevation-holes`: where a map's streets have no elevation.
+//! `sidewinder elevation-holes`: where a graph's streets have no elevation.
 use anyhow::{Result, bail};
 use serde_json::json;
 use sidewinder_core::graph;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to check for missing elevation data.
+    /// Built graph file to check for missing elevation data.
     #[arg(long)]
     graph: PathBuf,
     /// Write every square with missing elevation as JSON to this path.

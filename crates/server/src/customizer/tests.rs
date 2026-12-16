@@ -238,7 +238,7 @@ async fn off_is_as_before() {
 
 /// Prepare refuses what v2 refuses, answers `own` at once for a built-in
 /// and for a key already made, and `preparing` while a custom one is made,
-/// wide or mild (#84); then its long legs are searched under its own
+/// wide or mild; then its long legs are searched under its own
 /// weights, exactly, with the same routes. A mild profile's routes say
 /// `shared` while its weights are made.
 #[tokio::test]
@@ -332,7 +332,7 @@ async fn prepare_checks_its_fields_and_answers_own_once_made() {
 }
 
 /// A long leg bounded within λ 3 asks for its profile's own weights after
-/// it answers, once its first search settled `after_settled` or more (#84);
+/// it answers, once its first search settled `after_settled` or more;
 /// just under it, short, or for a built-in, it asks nothing.
 #[test]
 fn a_costly_long_leg_asks_for_its_own_weights() {
@@ -450,7 +450,7 @@ fn a_leg_stopped_short_counts_its_work() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Mild profiles yield to wide ones (#84): they take at most half the
+/// Mild profiles yield to wide ones: they take at most half the
 /// hour's customizations, and a mild one's file never evicts a wide one's,
 /// while a wide one may evict a mild one's.
 #[test]

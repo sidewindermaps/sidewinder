@@ -1,4 +1,4 @@
-//! Cues for a turn (#41): which opening it is on its side ("take the 2nd
+//! Cues for a turn: which opening it is on its side ("take the 2nd
 //! left"), counted only where the count is sure, and the corner's facts a
 //! landmark is picked by. Where the street turned onto has no name, a
 //! distance is all a rider has otherwise ("left in 200 m"), and in an old
@@ -24,7 +24,7 @@
 //! fails, it starts at the last named street crossed in the step instead,
 //! at most the 2nd ("the 1st left after Wayne Avenue").
 //!
-//! Everything here reads facts every map carries: the junctions' arms, each
+//! Everything here reads facts every graph carries: the junctions' arms, each
 //! arm's class, access bits and name, and what the route itself runs on.
 
 use crate::cost::Metric;
@@ -141,7 +141,7 @@ pub struct Arm {
     /// Whether the traveller may go into it: by bike, ride into it that
     /// way (pushing against a one-way doesn't count); on foot, walk it.
     pub enter: bool,
-    /// Its name in the map's strings, 0 for none.
+    /// Its name in the graph's strings, 0 for none.
     pub name: u32,
 }
 
@@ -205,7 +205,7 @@ pub struct Ordinal {
     pub n: u8,
     pub counts: Counts,
     /// Counted from this named street crossed in the step (its name in the
-    /// map's strings) rather than from the previous step.
+    /// graph's strings) rather than from the previous step.
     pub after: Option<u32>,
 }
 
@@ -290,7 +290,7 @@ pub fn is_turn(s: &Instr) -> bool {
     matches!(s.sign.abs(), 1..=3) && !s.crossing && s.ferry.is_none()
 }
 
-/// Each instruction's turn, where it is one at a junction of the map.
+/// Each instruction's turn, where it is one at a junction of the graph.
 pub fn turns(g: &Graph, m: &Metric, r: &Route, ins: &[Instr]) -> Vec<Option<Turn>> {
     let mut out = Vec::with_capacity(ins.len());
     out.push(None);
@@ -762,7 +762,7 @@ mod tests {
     }
 
     /// North along an unnamed street past a left at 100 m and Elm Street
-    /// (both sides) at 200 m, then left at 300 m: from the map's own facts.
+    /// (both sides) at 200 m, then left at 300 m: from the graph's own facts.
     fn grid(one_way_in: bool, sidewalk: bool) -> (&'static Graph, Route) {
         grid_with(one_way_in, sidewalk, false)
     }

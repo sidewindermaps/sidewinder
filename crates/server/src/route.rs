@@ -55,30 +55,46 @@ pub struct RouteBody {
     #[serde(default = "default_true")]
     pub crossings: bool,
     /// [lng, lat] each, a stop (anything after the first two numbers is
-    /// ignored); or an object, a stop or a pass-by point (`pass_by`, #135).
+    /// ignored); or an object, a stop or a pass-by point (`pass_by`).
     pub waypoints: Vec<Waypoint>,
     #[serde(default)]
-    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
     #[serde(default)]
     pub avoid: Avoid,
-    /// Places worth seeing, passed on the way (#136, `pass_places`).
+    /// Places worth seeing, passed on the way (`pass_places`).
     #[serde(default)]
     pub pass_places: Option<PassPlaces>,
-    /// What the turn steps say beside a direction (#41, `cues`).
+    /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<Cue>,
     /// The street choice, resolved (`street::read`).
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
     /// Whether a long leg may ask the region's customizer for its profile's
-    /// own weights (#87, milestone 6), and under which isolation class; never
+    /// own weights, and under which isolation class; never
     /// read from a request's JSON.
     #[serde(skip)]
     pub customize: CustomizeAccess,
 }
 
 crate::street_request! { RouteBody => Route }
+
+fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &sidewinder_core::cost::Params, public_hit_recorded: &mut Vec<*const Map>) {
+    match customize {
+        CustomizeAccess::Off => {}
+        CustomizeAccess::Internal => {
+            map.prepare(p);
+        }
+        CustomizeAccess::Public => {
+            let ptr = map as *const Map;
+            if !public_hit_recorded.contains(&ptr) {
+                public_hit_recorded.push(ptr);
+                map.record_public_hit(p);
+            }
+        }
+    }
+}
 
 impl App {
     /// POST /v1/route.
@@ -87,10 +103,6 @@ impl App {
     }
 
     pub(crate) fn route_controlled(&self, body: &RouteBody, control: &SearchControl) -> Result<Value, Problem> {
-        self.route_for_client(body, control, true)
-    }
-
-    pub(crate) fn route_for_client(&self, body: &RouteBody, control: &SearchControl, _driving: bool) -> Result<Value, Problem> {
         self.route_with_cost(body, control).map(|(answer, _)| answer)
     }
 
@@ -130,7 +142,7 @@ impl App {
         finish: impl FnOnce(&RouteAnswer<'_>, f64) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
         let started = Instant::now();
-        // The stops make the legs; pass-by points ride on them (#135).
+        // The stops make the legs; pass-by points ride on them.
         let (points, mut pass_bys) = pass_by::read(&body.waypoints, MAX_POINTS)?;
         let mut p = body.street().params.clone();
         if body.sides == Some(true) && !p.foot {
@@ -139,7 +151,7 @@ impl App {
         if let Some(sides) = body.sides {
             p.sides = sides;
         }
-        // Places worth seeing (#136): checked before anything is searched.
+        // Places worth seeing: checked before anything is searched.
         let pass_places = match &body.pass_places {
             Some(ask) => {
                 pass_places::refuse(p.is_car(), &pass_bys)?;
@@ -156,7 +168,7 @@ impl App {
         if !body.crossings && body.ramp_crossings {
             return Err(Problem::bad("rampCrossings requires crossings: true."));
         }
-        // A pass-by point sent with a place (#136) is passed at its outline's
+        // A pass-by point sent with a place is passed at its outline's
         // edge, where the places index has one.
         if let Some(source) = &self.place_source {
             for pb in pass_bys.iter_mut() {
@@ -168,9 +180,9 @@ impl App {
             }
         }
         // A drive: only on maps with car facts, and no leg over 100 km in
-        // a straight line unless its map's hierarchy serves the car (#87
-        // 7f). Both before snapping; a far leg off every map is too far, as
-        // it was before the cap could lift.
+        // a straight line unless its map's hierarchy serves the car. Both
+        // before snapping; a far leg off every map is too far, as it was
+        // before the cap could lift.
         let far = |i: usize| p.is_car() && plan::car_leg_too_far(points[i], points[i + 1]);
         let plan = match self.plan(&points) {
             Err(_) if (0..points.len() - 1).any(far) => {
@@ -228,19 +240,7 @@ impl App {
                 // Its own weights, made in the background where the
                 // region's customizer is on and the key may ask; this
                 // leg goes on as it is.
-                match body.customize {
-                    CustomizeAccess::Off => {}
-                    CustomizeAccess::Internal => {
-                        map.prepare(&m.p);
-                    }
-                    CustomizeAccess::Public => {
-                        let ptr = map as *const Map;
-                        if !public_hit_recorded.contains(&ptr) {
-                            public_hit_recorded.push(ptr);
-                            map.record_public_hit(&m.p);
-                        }
-                    }
-                }
+                notify_customizer(body.customize, map, &m.p, &mut public_hit_recorded);
             }
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
             let search = |a: &Snap, b: &Snap| {
@@ -254,7 +254,7 @@ impl App {
                 (found, leg_metric, first)
             };
             let (mut found, mut leg_metric, mut first) = search(&a, &b);
-            // An end shut in a small piece of the map (#99): moved to the
+            // An end shut in a small piece of the map: moved to the
             // nearest street off it, within 500 m, and searched again. A
             // stop the leg before ended at stays where it ended.
             if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() {
@@ -271,24 +271,12 @@ impl App {
                     }
                 }
             }
-            // A costly leg asks for its profile's own weights afterwards
-            // (#84), so the next one like it is searched exactly; this one
-            // has its answer already, or ran out, or its client went away.
-            // Costly by its first search, the one its own weights speed up.
+            // A costly leg asks for its profile's own weights afterwards,
+            // so the next one like it is searched exactly; this one has its
+            // answer already, or ran out, or its client went away. Costly by
+            // its first search, the one its own weights speed up.
             if body.customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
-                match body.customize {
-                    CustomizeAccess::Off => {}
-                    CustomizeAccess::Internal => {
-                        map.prepare(&m.p);
-                    }
-                    CustomizeAccess::Public => {
-                        let ptr = map as *const Map;
-                        if !public_hit_recorded.contains(&ptr) {
-                            public_hit_recorded.push(ptr);
-                            map.record_public_hit(&m.p);
-                        }
-                    }
-                }
+                notify_customizer(body.customize, map, &m.p, &mut public_hit_recorded);
             }
             profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
             searched.push(found?);
@@ -304,7 +292,7 @@ impl App {
             outcomes.push(o);
         }
         let mut settled: usize = routes.iter().map(|r| r.settled).sum();
-        // Places worth seeing (#136): the plain route above, then the route
+        // Places worth seeing: the plain route above, then the route
         // past the places picked along it, where one passes the checks.
         let passed_places = match &pass_places {
             None => None,
@@ -362,7 +350,7 @@ impl App {
                 answer.pass_places = Some(outcome.answer_on(line, ask.within()));
             }
         });
-        // Landmarks at the turns' corners (#41): one read of the places along the line.
+        // Landmarks at the turns' corners: one read of the places along the line.
         let landmarks = cues.landmark.then(|| {
             let steps = answer.steps.as_deref_mut().unwrap_or(&mut []);
             self.landmarks_typed(&line, steps, &corners)

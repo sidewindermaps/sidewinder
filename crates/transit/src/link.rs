@@ -1,7 +1,7 @@
-//! Where the timetable meets the map: each stop linked for walking and riding
-//! to the nearest usable stretch on the map's main network; through its
+//! Where the timetable meets the graph: each stop linked for walking and riding
+//! to the nearest usable stretch on the graph's main network; through its
 //! station's entrances where that's poor; footpaths between stops walked on
-//! the map; and change times from the feeds' rules.
+//! the graph; and change times from the feeds' rules.
 
 use crate::bikes;
 use crate::tt::{LinkRec, NONE, Tables};
@@ -35,8 +35,8 @@ struct Entrance {
     at: [f64; 2],
 }
 
-/// The map stamp a timetable's links are made against: its canonical `graph_id`,
-/// build time and counts. A timetable is served only on the map it was linked to.
+/// The graph stamp a timetable's links are made against: its canonical `graph_id`,
+/// build time and counts. A timetable is served only on the graph it was linked to.
 pub fn stamp(g: &Graph) -> Value {
     let meta = g.meta();
     let id = g.graph_id_hex();
@@ -61,7 +61,7 @@ pub fn bike_params() -> Params {
     Params::for_request("bike", "calm", false, false, "any", false, false).expect("the bike model")
 }
 
-/// Stretches on the map's main network for a profile: in a connected piece
+/// Stretches on the graph's main network for a profile: in a connected piece
 /// of at least a hundredth of the largest (or 20,000 stretches). A platform
 /// or concourse mapped as its own island, however big, isn't.
 pub fn main_network(g: &Graph, usable: fn(&Graph, u32) -> bool) -> Vec<bool> {
@@ -173,24 +173,44 @@ pub fn snap_of(g: &Graph, l: &LinkRec) -> Snap {
     snap::snap_at(g, l.edge, l.seg, f64::from(l.t), f64::from(l.dist))
 }
 
-/// Links every stop for walking and riding, walks the footpaths between
-/// them, and sets change times. Returns what it did, for the build's report.
-pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules, entrances: &HashMap<String, Vec<[f64; 2]>>) -> Result<Value> {
-    let started = std::time::Instant::now();
-    let snapper = Snapper::new(g);
-    let foot = Metric::new(g, foot_params());
-    let bike = Metric::new(g, bike_params());
-    let main_foot = main_network(g, cost::foot_usable);
-    let main_bike = main_network(g, cost::bike_usable);
+struct LinkCtx<'a> {
+    g: &'a Graph,
+    snapper: Snapper,
+    foot: Metric<'a>,
+    bike: Metric<'a>,
+    main_foot: Vec<bool>,
+    main_bike: Vec<bool>,
+}
+
+impl<'a> LinkCtx<'a> {
+    fn new(g: &'a Graph) -> Self {
+        Self {
+            g,
+            snapper: Snapper::new(g),
+            foot: Metric::new(g, foot_params()),
+            bike: Metric::new(g, bike_params()),
+            main_foot: main_network(g, cost::foot_usable),
+            main_bike: main_network(g, cost::bike_usable),
+        }
+    }
+}
+
+struct FootpathCtx<'a> {
+    tables: &'a Tables,
+    link: &'a LinkCtx<'a>,
+    coords: &'a [[f64; 2]],
+    rail: &'a [bool],
+    stop_rules: &'a crate::build::StopRules,
+    grid: HashMap<(i32, i32), Vec<u32>>,
+}
+
+const FOOTPATH_CELL_DEG: f64 = 0.01;
+
+/// A station's entrances (GTFS location_type 2): assigned to the station of the
+/// stop nearest them. Held-back (or old, unmarked) feeds may supply entrances
+/// only to their own stops, even when another feed shares the station.
+fn collect_station_entrances(tables: &Tables, coords: &[[f64; 2]], entrances: &HashMap<String, Vec<[f64; 2]>>) -> Vec<Vec<Entrance>> {
     let n = tables.stops.len();
-    let tt = tables.view();
-    let coords: Vec<[f64; 2]> = (0..n as u32).map(|s| tt.coord(s)).collect();
-    let rail: Vec<bool> = (0..n as u32)
-        .map(|s| tt.stop_routes(s).iter().any(|&[r, _]| tt.line_of(r).mode == bikes::RAIL))
-        .collect();
-    // A station's entrances (GTFS location_type 2): the station of the stop
-    // nearest them. Held-back (or old, unmarked) feeds may supply entrances
-    // only to their own stops, even when another feed shares the station.
     let mut station_entrances: Vec<Vec<Entrance>> = vec![Vec::new(); tables.stations.len()];
     for (parent, pts) in entrances {
         let Some((feed_id, _)) = parent.split_once('/') else { continue };
@@ -211,6 +231,11 @@ pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules
             station_entrances[tables.stops[s].station as usize].extend(pts.iter().map(|&p| Entrance { own_feed, at: p }));
         }
     }
+    station_entrances
+}
+
+fn link_stops(tables: &mut Tables, ctx: &LinkCtx<'_>, coords: &[[f64; 2]], station_entrances: &[Vec<Entrance>]) -> [[usize; 4]; 2] {
+    let n = tables.stops.len();
     let links: Vec<((LinkRec, u8), (LinkRec, u8))> = (0..n)
         .into_par_iter()
         .map(|s| {
@@ -220,14 +245,19 @@ pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules
                 .map(|en| en.at)
                 .collect();
             (
-                link_one(g, &snapper, &foot, &main_foot, coords[s], &ens),
-                link_one(g, &snapper, &bike, &main_bike, coords[s], &ens),
+                link_one(ctx.g, &ctx.snapper, &ctx.foot, &ctx.main_foot, coords[s], &ens),
+                link_one(ctx.g, &ctx.snapper, &ctx.bike, &ctx.main_bike, coords[s], &ens),
             )
         })
         .collect();
     let local: Vec<_> = coords
         .par_iter()
-        .map(|&p| (local_link(g, &snapper, &foot, &main_foot, p), local_link(g, &snapper, &bike, &main_bike, p)))
+        .map(|&p| {
+            (
+                local_link(ctx.g, &ctx.snapper, &ctx.foot, &ctx.main_foot, p),
+                local_link(ctx.g, &ctx.snapper, &ctx.bike, &ctx.main_bike, p),
+            )
+        })
         .collect();
     tables.local_foot = local.iter().map(|l| l.0).collect();
     tables.local_bike = local.iter().map(|l| l.1).collect();
@@ -238,90 +268,106 @@ pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules
         how[0][f.1 as usize] += 1;
         how[1][b.1 as usize] += 1;
     }
-    let linked_at = started.elapsed().as_secs_f64();
+    how
+}
 
-    // Footpaths: a walking tree of ten minutes from each linked stop, read at
-    // every other stop within reach; only station and short street crossings
-    // may fall back to the straight line.
-    let cell = 0.01;
+fn build_spatial_grid(coords: &[[f64; 2]]) -> HashMap<(i32, i32), Vec<u32>> {
     let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
     for (s, c) in coords.iter().enumerate() {
-        grid.entry(((c[1] / cell).floor() as i32, (c[0] / cell).floor() as i32))
+        grid.entry(((c[1] / FOOTPATH_CELL_DEG).floor() as i32, (c[0] / FOOTPATH_CELL_DEG).floor() as i32))
             .or_default()
             .push(s as u32);
     }
-    let reach_m = f64::from(FOOT_MAX_S) * 15.0 / 3.6;
-    let near = |c: [f64; 2], m: f64| -> Vec<u32> {
-        let dy = (m / 111_000.0 / cell).ceil() as i32;
-        let dx = (m / (111_000.0 * c[1].to_radians().cos().max(0.1)) / cell).ceil() as i32;
-        let (cy, cx) = ((c[1] / cell).floor() as i32, (c[0] / cell).floor() as i32);
-        let mut out = Vec::new();
-        for y in cy - dy..=cy + dy {
-            for x in cx - dx..=cx + dx {
-                if let Some(v) = grid.get(&(y, x)) {
-                    out.extend(v.iter().copied().filter(|&o| graph::haversine(c, coords[o as usize]) <= m));
-                }
+    grid
+}
+
+fn near_stops(grid: &HashMap<(i32, i32), Vec<u32>>, coords: &[[f64; 2]], c: [f64; 2], m: f64) -> Vec<u32> {
+    let dy = (m / 111_000.0 / FOOTPATH_CELL_DEG).ceil() as i32;
+    let dx = (m / (111_000.0 * c[1].to_radians().cos().max(0.1)) / FOOTPATH_CELL_DEG).ceil() as i32;
+    let (cy, cx) = ((c[1] / FOOTPATH_CELL_DEG).floor() as i32, (c[0] / FOOTPATH_CELL_DEG).floor() as i32);
+    let mut out = Vec::new();
+    for y in cy - dy..=cy + dy {
+        for x in cx - dx..=cx + dx {
+            if let Some(v) = grid.get(&(y, x)) {
+                out.extend(v.iter().copied().filter(|&o| graph::haversine(c, coords[o as usize]) <= m));
             }
         }
-        out
+    }
+    out
+}
+
+fn stop_footpaths(fp: &FootpathCtx<'_>, tree: &mut Tree, s: usize) -> Vec<[u32; 3]> {
+    let reach_m = f64::from(FOOT_MAX_S) * 15.0 / 3.6;
+    let mut out: Vec<[u32; 3]> = Vec::new();
+    let lf = &fp.tables.link_foot[s];
+    let candidates = near_stops(&fp.grid, fp.coords, fp.coords[s], reach_m);
+    if lf.linked() {
+        tree.forward_time(fp.link.g, &fp.link.foot, &snap_of(fp.link.g, lf), FOOT_MAX_S);
+    }
+    for &o in &candidates {
+        if o as usize == s {
+            continue;
+        }
+        let lo = &fp.tables.link_foot[o as usize];
+        let routed = if lf.linked() && lo.linked() {
+            tree.to_point(fp.link.g, &fp.link.foot, &snap_of(fp.link.g, lo))
+                .map(|(_, _, t)| f64::from(t) + f64::from(lf.extra) + f64::from(lo.extra))
+        } else {
+            None
+        };
+        let same_station = fp.tables.stops[o as usize].station == fp.tables.stops[s].station;
+        let straight = graph::haversine(fp.coords[s], fp.coords[o as usize]);
+        let path = routed.map(|t| (t, 0)).or_else(|| {
+            let kind = if same_station {
+                1
+            } else if straight < 50.0 {
+                2
+            } else {
+                return None;
+            };
+            Some((straight * 1.5 / WALK_MPS, kind))
+        });
+        if let Some((t, kind)) = path.filter(|&(t, _)| t <= f64::from(FOOT_MAX_S) + 120.0) {
+            out.push([o, t.round() as u32, kind]);
+        }
+    }
+    // The feeds' rules, then the least change times.
+    out.retain_mut(|p| {
+        let o = p[0];
+        match fp.stop_rules.get(&(s as u32, o)) {
+            Some((3, _)) => return false,
+            Some((2, min)) => p[1] = p[1].max(*min),
+            _ => {}
+        }
+        p[1] = p[1].max(MIN_CHANGE_S);
+        if fp.rail[s] && fp.rail[o as usize] && fp.tables.stops[o as usize].station == fp.tables.stops[s].station {
+            p[1] = p[1].max(RAIL_CHANGE_S);
+        }
+        true
+    });
+    out.sort_unstable();
+    out
+}
+
+fn build_footpaths(tables: &mut Tables, ctx: &LinkCtx<'_>, coords: &[[f64; 2]], rail: &[bool], stop_rules: &crate::build::StopRules) {
+    // Footpaths: a walking tree of ten minutes from each linked stop, read at
+    // every other stop within reach; only station and short street crossings
+    // may fall back to the straight line.
+    let n = tables.stops.len();
+    let paths: Vec<Vec<[u32; 3]>> = {
+        let fp = FootpathCtx {
+            tables,
+            link: ctx,
+            coords,
+            rail,
+            stop_rules,
+            grid: build_spatial_grid(coords),
+        };
+        (0..n)
+            .into_par_iter()
+            .map_init(|| Tree::new(ctx.g), |tree, s| stop_footpaths(&fp, tree, s))
+            .collect()
     };
-    let paths: Vec<Vec<[u32; 3]>> = (0..n)
-        .into_par_iter()
-        .map_init(
-            || Tree::new(g),
-            |tree, s| {
-                let mut out: Vec<[u32; 3]> = Vec::new();
-                let lf = &tables.link_foot[s];
-                let candidates = near(coords[s], reach_m);
-                if lf.linked() {
-                    tree.forward_time(g, &foot, &snap_of(g, lf), FOOT_MAX_S);
-                }
-                for &o in &candidates {
-                    if o as usize == s {
-                        continue;
-                    }
-                    let lo = &tables.link_foot[o as usize];
-                    let routed = if lf.linked() && lo.linked() {
-                        tree.to_point(g, &foot, &snap_of(g, lo))
-                            .map(|(_, _, t)| f64::from(t) + f64::from(lf.extra) + f64::from(lo.extra))
-                    } else {
-                        None
-                    };
-                    let same_station = tables.stops[o as usize].station == tables.stops[s].station;
-                    let straight = graph::haversine(coords[s], coords[o as usize]);
-                    let path = routed.map(|t| (t, 0)).or_else(|| {
-                        let kind = if same_station {
-                            1
-                        } else if straight < 50.0 {
-                            2
-                        } else {
-                            return None;
-                        };
-                        Some((straight * 1.5 / WALK_MPS, kind))
-                    });
-                    if let Some((t, kind)) = path.filter(|&(t, _)| t <= f64::from(FOOT_MAX_S) + 120.0) {
-                        out.push([o, t.round() as u32, kind]);
-                    }
-                }
-                // The feeds' rules, then the least change times.
-                out.retain_mut(|p| {
-                    let o = p[0];
-                    match stop_rules.get(&(s as u32, o)) {
-                        Some((3, _)) => return false,
-                        Some((2, min)) => p[1] = p[1].max(*min),
-                        _ => {}
-                    }
-                    p[1] = p[1].max(MIN_CHANGE_S);
-                    if rail[s] && rail[o as usize] && tables.stops[o as usize].station == tables.stops[s].station {
-                        p[1] = p[1].max(RAIL_CHANGE_S);
-                    }
-                    true
-                });
-                out.sort_unstable();
-                out
-            },
-        )
-        .collect();
     tables.foot_out_at = Vec::with_capacity(n + 1);
     tables.foot_out.clear();
     tables.foot_kind.clear();
@@ -342,10 +388,13 @@ pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules
         tables.foot_in.extend(v);
         tables.foot_in_at.push(tables.foot_in.len() as u32);
     }
+}
+
+fn set_stop_change_times(tables: &mut Tables, stop_rules: &crate::build::StopRules) {
     // Changing at the same stop: the feed's rule, else nothing at a bus stop,
     // a minute at a tram or metro stop and two at a railway's.
-    for s in 0..n as u32 {
-        let modes: Vec<u8> = tables.stop_routes[tables.stop_routes_at[s as usize] as usize..tables.stop_routes_at[s as usize + 1] as usize]
+    for s in 0..tables.stops.len() {
+        let modes: Vec<u8> = tables.stop_routes[tables.stop_routes_at[s] as usize..tables.stop_routes_at[s + 1] as usize]
             .iter()
             .map(|&[r, _]| tables.lines[tables.routes[r as usize].line as usize].mode)
             .collect();
@@ -356,12 +405,33 @@ pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules
         } else {
             0
         };
-        tables.stop_change[s as usize] = match stop_rules.get(&(s, s)) {
+        tables.stop_change[s] = match stop_rules.get(&(s as u32, s as u32)) {
             Some((1, _)) => 0,
             Some((2, min)) => (*min).min(u32::from(u16::MAX)) as u16,
             _ => default as u16,
         };
     }
+}
+
+/// Links every stop for walking and riding, walks the footpaths between
+/// them, and sets change times. Returns what it did, for the build's report.
+pub fn link(tables: &mut Tables, g: &Graph, stop_rules: &crate::build::StopRules, entrances: &HashMap<String, Vec<[f64; 2]>>) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let ctx = LinkCtx::new(g);
+    let n = tables.stops.len();
+    let (coords, rail) = {
+        let tt = tables.view();
+        let coords: Vec<[f64; 2]> = (0..n as u32).map(|s| tt.coord(s)).collect();
+        let rail: Vec<bool> = (0..n as u32)
+            .map(|s| tt.stop_routes(s).iter().any(|&[r, _]| tt.line_of(r).mode == bikes::RAIL))
+            .collect();
+        (coords, rail)
+    };
+    let station_entrances = collect_station_entrances(tables, &coords, entrances);
+    let how = link_stops(tables, &ctx, &coords, &station_entrances);
+    let linked_at = started.elapsed().as_secs_f64();
+    build_footpaths(tables, &ctx, &coords, &rail, stop_rules);
+    set_stop_change_times(tables, stop_rules);
     let stats = json!({
         "map": stamp(g),
         "foot": {"near": how[0][0], "entrance": how[0][1], "far": how[0][2], "none": how[0][3]},

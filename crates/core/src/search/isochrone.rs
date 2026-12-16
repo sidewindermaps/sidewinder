@@ -37,10 +37,24 @@ struct Along {
     lens: Vec<f64>,
 }
 
-/// Points about every `step` metres along a stretch, its ends included:
-/// (share of its length, point, segment). Returns total polyline length.
-fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, space: &mut Along, control: &SearchControl) -> Result<f64, SearchStopped> {
-    out.clear();
+#[derive(Clone, Copy)]
+struct EdgeDirTiming {
+    usable: bool,
+    secs: f32,
+    entry: f32,
+}
+
+/// Points about every `step` metres along a stretch, appended to `out` via `map`.
+/// Returns total polyline length.
+fn sample_edge_along<T>(
+    g: &Graph,
+    e: u32,
+    step: f64,
+    out: &mut Vec<T>,
+    space: &mut Along,
+    control: &SearchControl,
+    mut map: impl FnMut(f64, [f64; 2], u32) -> T,
+) -> Result<f64, SearchStopped> {
     if !step.is_finite() || step <= 0.0 {
         return Ok(0.0);
     }
@@ -68,7 +82,7 @@ fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, spac
             let at = total * k as f64 / n as f64;
             let t = if total <= 0.0 { 0.0 } else { (at / total).clamp(0.0, 1.0) };
             let point = if simple { [p0[0] + dlo * t, p0[1] + dla * t] } else { interpolate(p0, p1, t) };
-            out.push((t, point, 0));
+            out.push(map(t, point, 0));
         }
         return Ok(total);
     }
@@ -104,79 +118,22 @@ fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, spac
         } else {
             interpolate(points[seg], points[seg + 1], t)
         };
-        out.push((if total > 0.0 { (at / total).clamp(0.0, 1.0) } else { 0.0 }, point, seg as u32));
+        out.push(map(if total > 0.0 { (at / total).clamp(0.0, 1.0) } else { 0.0 }, point, seg as u32));
     }
     Ok(total)
+}
+
+/// Points about every `step` metres along a stretch, its ends included:
+/// (share of its length, point, segment). Returns total polyline length.
+fn along(g: &Graph, e: u32, step: f64, out: &mut Vec<(f64, [f64; 2], u32)>, space: &mut Along, control: &SearchControl) -> Result<f64, SearchStopped> {
+    out.clear();
+    sample_edge_along(g, e, step, out, space, control, |t, point, seg| (t, point, seg))
 }
 
 /// Sample points alone (without frac/seg) along a stretch, for `beside`.
 fn along_points(g: &Graph, e: u32, step: f64, out: &mut Vec<[f64; 2]>, space: &mut Along, control: &SearchControl) -> Result<(), SearchStopped> {
     out.clear();
-    if !step.is_finite() || step <= 0.0 {
-        return Ok(());
-    }
-    let raw_pts = g.edge_points(e as usize);
-    if raw_pts.is_empty() {
-        return Ok(());
-    }
-    if raw_pts.len() == 2 {
-        let p0 = [to_deg(raw_pts[0][0]), to_deg(raw_pts[0][1])];
-        let p1 = [to_deg(raw_pts[1][0]), to_deg(raw_pts[1][1])];
-        let total = haversine(p0, p1);
-        let raw = (total / step).ceil();
-        if !raw.is_finite() {
-            return Ok(());
-        }
-        let n = (raw as usize).clamp(1, 10_000_000);
-        let dlo = longitude_delta(p0[0], p1[0]);
-        let dla = p1[1] - p0[1];
-        let simple = p0[0] > -180.0 && p0[0] <= 180.0 && (p0[0] + dlo) > -180.0 && (p0[0] + dlo) <= 180.0;
-        out.reserve(n + 1);
-        for k in 0..=n {
-            if k % 4096 == 0 {
-                control.request_result()?;
-            }
-            let at = total * k as f64 / n as f64;
-            let t = if total <= 0.0 { 0.0 } else { (at / total).clamp(0.0, 1.0) };
-            let point = if simple { [p0[0] + dlo * t, p0[1] + dla * t] } else { interpolate(p0, p1, t) };
-            out.push(point);
-        }
-        return Ok(());
-    }
-    let Along { points, lens } = space;
-    points.clear();
-    points.extend(raw_pts.iter().map(|p| [to_deg(p[0]), to_deg(p[1])]));
-    lens.clear();
-    lens.extend(points.windows(2).map(|w| haversine(w[0], w[1])));
-    let total: f64 = lens.iter().sum();
-    let raw = (total / step).ceil();
-    if !raw.is_finite() {
-        return Ok(());
-    }
-    let n = (raw as usize).clamp(1, 10_000_000);
-    let (mut seg, mut before) = (0usize, 0.0);
-    out.reserve(n + 1);
-    for k in 0..=n {
-        if k % 4096 == 0 {
-            control.request_result()?;
-        }
-        let at = total * k as f64 / n as f64;
-        while seg + 1 < lens.len() && before + lens[seg] < at {
-            before += lens[seg];
-            seg += 1;
-        }
-        let t = if lens.is_empty() || lens[seg] <= 0.0 {
-            0.0
-        } else {
-            ((at - before) / lens[seg]).clamp(0.0, 1.0)
-        };
-        let point = if points.len() < 2 {
-            points[0]
-        } else {
-            interpolate(points[seg], points[seg + 1], t)
-        };
-        out.push(point);
-    }
+    sample_edge_along(g, e, step, out, space, control, |_, point, _| point)?;
     Ok(())
 }
 
@@ -338,24 +295,17 @@ impl Fastest {
 
     /// `at`, using already-fetched `(usable, seconds, entry)` for both directions of `e`.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn at_edge(&self, e: u32, frac: f64, usable_fwd: bool, secs_fwd: f32, entry_fwd: f32, usable_bwd: bool, secs_bwd: f32, entry_bwd: f32) -> f32 {
+    fn at_edge(&self, e: u32, frac: f64, dirs: [EdgeDirTiming; 2]) -> f32 {
         let mut best = INF;
-        if usable_fwd {
-            best = best.min(entry_fwd + portion(secs_fwd, frac));
-            if e == self.edge {
-                let ahead = frac - self.frac;
-                if ahead >= 0.0 {
-                    best = best.min(portion(secs_fwd, ahead));
-                }
-            }
-        }
-        if usable_bwd {
-            best = best.min(entry_bwd + portion(secs_bwd, 1.0 - frac));
-            if e == self.edge {
-                let ahead = self.frac - frac;
-                if ahead >= 0.0 {
-                    best = best.min(portion(secs_bwd, ahead));
+        for (k, dir) in dirs.iter().enumerate() {
+            if dir.usable {
+                let share = if k == 0 { frac } else { 1.0 - frac };
+                best = best.min(dir.entry + portion(dir.secs, share));
+                if e == self.edge {
+                    let ahead = if k == 0 { frac - self.frac } else { self.frac - frac };
+                    if ahead >= 0.0 {
+                        best = best.min(portion(dir.secs, ahead));
+                    }
                 }
             }
         }
@@ -406,8 +356,7 @@ struct EdgeDirect {
 
 impl EdgeDirect {
     fn new(tree: &Tree, g: &Graph, m: &Metric, reader: &mut MetricReader<'_, '_>, e: u32) -> EdgeDirect {
-        let via = m.has_via_bans();
-        let via_tables = g.via_tables(m.is_car());
+        let via = m.has_via_bans().then(|| g.via_tables(m.is_car()));
         let he = g.hot_edge(e as usize);
         let el = he.len;
         let mut build = |node: u32, de: u32| -> EdgeDirectDir {
@@ -420,8 +369,8 @@ impl EdgeDirect {
                 };
             }
             let mut through = Vec::with_capacity(2);
-            if via {
-                for state in via_tables.states::<true>(de) {
+            if let Some(via) = via {
+                for state in via.states::<true>(de) {
                     let (reached, len_s, _) = tree.state.get(state);
                     if reached.is_finite() {
                         through.push((reached, len_s));
@@ -436,11 +385,11 @@ impl EdgeDirect {
             let mut arrivals = Vec::with_capacity(4);
             for &out in g.out_arcs(node) {
                 let arr_base = out ^ 1;
-                if via {
-                    for state in via_tables.states::<true>(arr_base) {
-                        let arr = via_tables.physical::<true>(state);
+                if let Some(via) = via {
+                    for state in via.states::<true>(arr_base) {
+                        let arr = via.physical::<true>(state);
                         let (d, len_s, _) = tree.state.get(state);
-                        if !d.is_finite() || via_tables.next_state::<true>(state, de) == NONE {
+                        if !d.is_finite() || via.next_state::<true>(state, de) == NONE {
                             continue;
                         }
                         let entry = d + m.turn(arr, de);
@@ -525,16 +474,15 @@ impl Tree {
         let sided = m.sided();
         let car = m.is_car();
         let car_ends = self.active_car_ends();
-        let via = !sided && m.has_via_bans();
-        let via_tables = g.via_tables(car);
+        let via = (!sided && m.has_via_bans()).then(|| g.via_tables(car));
         let blocked = |de: u32| -> bool {
             if sided {
                 sides::choices(g, de).iter().all(|&side| self.get(sides::id(g, de, side)) < next)
-            } else if via {
+            } else if let Some(via) = via {
                 if self.get(de) >= next {
                     return false;
                 }
-                via_tables.states::<true>(de).all(|s| self.get(s) < next)
+                via.states::<true>(de).all(|s| self.get(s) < next)
             } else {
                 self.get(de) < next
             }
@@ -556,8 +504,8 @@ impl Tree {
             // Settled directions in time, and the start's own when the search didn't settle them.
             let arc = if sided {
                 sides::decode(g, id).0
-            } else if via {
-                via_tables.physical::<true>(id)
+            } else if let Some(via) = via {
+                via.physical::<true>(id)
             } else {
                 id
             };
@@ -673,8 +621,6 @@ impl Tree {
         runs: &mut Vec<std::ops::Range<usize>>,
         beside: &mut Vec<[f64; 2]>,
     ) -> Result<Sampled, SearchStopped> {
-        let calm = m.p.detour_cap > 0.0 && cap.is_some();
-        let long = m.p.long_leg_weight > 1.0 && how.top_speed * f64::from(how.seconds) >= f64::from(m.p.long_leg_m);
         let can_parallel = threads > 1 && hints.can_parallel(m, how, cap.is_some());
         if !can_parallel {
             return self.timed_streets_with_hints(
@@ -692,54 +638,33 @@ impl Tree {
             );
         }
 
-        let Sampling {
-            seconds,
-            step,
-            top_speed,
-            margin,
-        } = how;
-        let sided = m.sided();
-        let car = m.is_car();
-        let car_ends = self.active_car_ends();
-        let via = !sided && m.has_via_bans();
-        let via_tables = g.via_tables(car);
-        let next = self.frontier;
-        let below = next - next.abs() * 1e-6;
+        let q = TimedQuery::new(self, g, m, src, how);
         let earliest = match hints.earliest {
             Some(e) => e,
-            None => self.earliest_with(g, m, src, seconds, None)?.1,
+            None => self.earliest_with(g, m, src, how.seconds, None)?.1,
         };
-        let finished = self.finished();
+        let calm = m.p.detour_cap > 0.0 && cap.is_some();
         let mut out = Sampled::default();
         let fastest = if let Some(f) = hints.fastest {
             Some(f)
         } else {
-            calm.then(|| Fastest::new_with_ends(g, m, src, seconds, car.then_some(car_ends), &self.control))
+            calm.then(|| Fastest::new_with_ends(g, m, src, how.seconds, q.car_ends, &self.control))
         };
         if let Some(reason) = fastest.as_ref().and_then(|f| f.stopped) {
             return Err(reason);
         }
         out.work[0] += fastest.as_ref().map_or(0, |f| f.settled);
 
-        let (edges, others) = self.collect_edges_and_others(g, m, src, seconds, sided, via, &earliest, fastest.as_ref());
-
-        let Some(lo) = edges
-            .iter()
-            .map(|&e| g.coord(g.edge_from(e as usize)))
-            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
-        else {
+        let (edges, others) = self.collect_edges_and_others(&q, &earliest, fastest.as_ref());
+        let Some([x_lo, x_hi, y_lo, y_hi]) = beside_bounds(g, &edges, how.margin) else {
             out.settled = out.work.iter().sum();
             return Ok(out);
         };
-        let hi = edges
-            .iter()
-            .map(|&e| g.coord(g.edge_from(e as usize)))
-            .fold(lo, |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
-        let (dy, dx) = (margin / 111_195.0, margin / (111_195.0 * lo[1].to_radians().cos().max(0.01)));
-        let (x_lo, x_hi, y_lo, y_hi) = (lo[0] - dx, hi[0] + dx, lo[1] - dy, hi[1] + dy);
-        let cos_src = src.point[1].to_radians().cos();
 
-        let cap_ref: Option<(&Metric, &Tree)> = cap.as_ref().map(|c| (c.direct, &*c.tree));
+        let cap_ref: Option<(&Metric, &Tree)> = match &cap {
+            Some(c) if calm => Some((c.direct, &*c.tree)),
+            _ => None,
+        };
         let fastest_ref = fastest.as_ref();
         let earliest_ref = &earliest;
         let edges_ref = &edges;
@@ -756,244 +681,38 @@ impl Tree {
         }
 
         let run_chunk = |e_slice: &[u32], o_slice: &[u32]| -> Result<ChunkOut, SearchStopped> {
-            let mut reader = m.fast_reader();
-            let mut direct_reader: Option<MetricReader<'_, '_>> = None;
-            let mut entries: Vec<(u32, f32, f32, f32, f32, bool, f32)> = Vec::new();
-            let mut samples = Vec::new();
-            let mut space = Along::default();
+            let mut sampler = EdgeSampler::new(
+                self,
+                q,
+                earliest_ref,
+                fastest_ref.map_or(FastestSource::None, FastestSource::Fixed),
+                match cap_ref {
+                    Some((direct, tree)) => CapState::Ready { direct, tree, used: false },
+                    None => CapState::Off,
+                },
+            );
             let mut chunk_points: Vec<([f64; 2], f32)> = Vec::with_capacity(e_slice.len() * 5);
             let mut chunk_runs: Vec<std::ops::Range<usize>> = Vec::with_capacity(e_slice.len());
             let mut chunk_beside: Vec<[f64; 2]> = Vec::new();
-            let mut bounded = 0usize;
-            let mut fastest_cnt = 0usize;
-            let mut unsettled = 0usize;
-            let mut direct_used = false;
 
             for &e in e_slice {
-                self.control.request_result()?;
-                if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
-                    continue;
-                }
-                let el = g.edge_len(e as usize);
-                let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
-                let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
-                let usable_fwd = w_fwd.is_finite() && (!car || car_ends.admits(g, e * 2));
-                let usable_bwd = w_bwd.is_finite() && (!car || car_ends.admits(g, e * 2 + 1));
-                entries.clear();
-                for (de, w, secs, usable) in [(e * 2, w_fwd, secs_fwd, usable_fwd), (e * 2 + 1, w_bwd, secs_bwd, usable_bwd)] {
-                    if !usable {
-                        continue;
-                    }
-                    if sided {
-                        for &side in sides::choices(g, de) {
-                            let s = sides::id(g, de, side);
-                            let sw = w * sides::factor(m, de, side);
-                            let (c, l, t) = self.state.get(s);
-                            entries.push((de, c - sw, t - secs, sw, secs, c < next, l - el));
-                        }
-                    } else if via {
-                        for s in via_tables.states::<true>(de) {
-                            let (c, l, t) = self.state.get(s);
-                            entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
-                        }
-                    } else {
-                        let (c, l, t) = self.state.get(de);
-                        entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
-                    }
-                }
-                let e_fwd = if finished { INF } else { earliest_ref.get(e * 2) };
-                let e_bwd = if finished { INF } else { earliest_ref.get(e * 2 + 1) };
-                let f_entries = fastest_ref.map(|f| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
-                let total_len = along(g, e, step, &mut samples, &mut space, &self.control)?;
-                let span = total_len.max(f64::from(el)) + 1.0;
-                let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
-                let edge_maybe_long = long && line_at_most(src.point, from_pt, cos_src) + span >= f64::from(m.p.long_leg_m);
-                let mut edge_dist: Option<(f64, f64)> = None;
-                let mut edge_direct: Option<EdgeDirect> = None;
                 let run_start = chunk_points.len();
-                for (i, &(frac, point, seg)) in samples.iter().enumerate() {
-                    if i % 4096 == 0 {
-                        self.control.request_result()?;
-                    }
-                    let share = |de: u32| if de & 1 == 0 { frac } else { 1.0 - frac };
-                    let (mut time, exact, metres) = if e == src.edge {
-                        let here = Snap {
-                            edge: e,
-                            frac,
-                            point,
-                            seg,
-                            dist_m: 0.0,
-                            original: None,
-                        };
-                        match self.to_point(g, m, &here).filter(|&(c, _, _)| c < next) {
-                            Some((_, d, t)) => (t, true, d),
-                            None if finished => (INF, false, INF),
-                            None => ((haversine(src.point, point) / top_speed) as f32, false, INF),
-                        }
-                    } else {
-                        let mut best: Option<(f32, f32, f32)> = None;
-                        for &(de, entry, at, w, secs, _, len) in &entries {
-                            if entry.is_finite() {
-                                let sh = share(de);
-                                let x = (entry + portion(w, sh), at + portion(secs, sh), len + portion(el, sh));
-                                if best.is_none_or(|b| x.0 < b.0) {
-                                    best = Some(x);
-                                }
-                            }
-                        }
-                        let final_answer = best.filter(|&(cost, _, _)| {
-                            cost < next
-                                || entries
-                                    .iter()
-                                    .all(|&(de, entry, _, w, _, _, _)| (entry.is_finite() && entry < below) || next + portion(w, share(de)) > cost)
-                        });
-                        match final_answer {
-                            Some((_, t, d)) => (t.max(0.0), true, d.max(0.0)),
-                            None if finished => (INF, false, INF),
-                            None => {
-                                let mut bound = INF;
-                                if usable_fwd {
-                                    let along_s = portion(secs_fwd, frac);
-                                    for x in entries.iter().filter(|x| x.0 == e * 2 && x.5) {
-                                        bound = bound.min(x.2 + along_s);
-                                    }
-                                    if e_fwd.is_finite() {
-                                        bound = bound.min(e_fwd + along_s);
-                                    }
-                                }
-                                if usable_bwd {
-                                    let along_s = portion(secs_bwd, 1.0 - frac);
-                                    for x in entries.iter().filter(|x| x.0 == e * 2 + 1 && x.5) {
-                                        bound = bound.min(x.2 + along_s);
-                                    }
-                                    if e_bwd.is_finite() {
-                                        bound = bound.min(e_bwd + along_s);
-                                    }
-                                }
-                                (bound.max(0.0), false, INF)
-                            }
-                        }
-                    };
-                    let long_trip = if edge_maybe_long {
-                        let (d_lo, d_hi) = *edge_dist.get_or_insert_with(|| {
-                            let d0 = haversine(src.point, from_pt);
-                            ((d0 - span).max(0.0), d0 + span)
-                        });
-                        let thr = f64::from(m.p.long_leg_m);
-                        if d_hi < thr {
-                            false
-                        } else if d_lo >= thr {
-                            true
-                        } else {
-                            haversine(src.point, point) >= thr
-                        }
-                    } else {
-                        false
-                    };
-                    if time <= seconds && !exact {
-                        bounded += 1;
-                    }
-                    let settled_answer = exact;
-                    if calm || long_trip {
-                        let f = fastest_ref.expect("fastest precomputed");
-                        let (f_fwd, f_bwd) = f_entries.unwrap();
-                        let quick = f.at_edge(e, frac, usable_fwd, secs_fwd, f_fwd, usable_bwd, secs_bwd, f_bwd);
-                        if quick <= seconds && quick < time {
-                            let other = if long_trip {
-                                true
-                            } else if !calm {
-                                false
-                            } else if !exact {
-                                true
-                            } else {
-                                let m_f64 = f64::from(metres);
-                                let (d_lo, d_hi) = *edge_dist.get_or_insert_with(|| {
-                                    let d0 = haversine(src.point, from_pt);
-                                    ((d0 - span).max(0.0), d0 + span)
-                                });
-                                let stands_straight = if m_f64 <= crate::plan::detour_limit(&m.p, d_lo) {
-                                    true
-                                } else if m_f64 > crate::plan::detour_limit(&m.p, d_hi) {
-                                    false
-                                } else {
-                                    m_f64 <= crate::plan::detour_limit(&m.p, haversine(src.point, point))
-                                };
-                                if stands_straight {
-                                    false
-                                } else {
-                                    direct_used = true;
-                                    let (dm, dtree) = cap_ref.unwrap();
-                                    let direct_m = if dtree.result().is_ok() {
-                                        let found = if e == src.edge || dm.sided() {
-                                            let here = Snap {
-                                                edge: e,
-                                                frac,
-                                                point,
-                                                seg,
-                                                dist_m: 0.0,
-                                                original: None,
-                                            };
-                                            dtree.to_point(g, dm, &here).map(|(cost, d, _)| (cost, d))
-                                        } else {
-                                            let ed = edge_direct.get_or_insert_with(|| {
-                                                let dr = direct_reader.get_or_insert_with(|| dm.fast_reader());
-                                                EdgeDirect::new(dtree, g, dm, dr, e)
-                                            });
-                                            ed.at(frac)
-                                        };
-                                        found.filter(|&(cost, _)| cost < dtree.frontier()).map_or(0.0, |(_, d)| f64::from(d))
-                                    } else {
-                                        0.0
-                                    };
-                                    m_f64 > crate::plan::detour_limit(&m.p, direct_m)
-                                }
-                            };
-                            if other {
-                                time = quick;
-                                fastest_cnt += 1;
-                                unsettled += usize::from(!settled_answer);
-                            }
-                        }
-                    }
-                    if direct_used {
-                        cap_ref.unwrap().1.result()?;
-                    }
-                    chunk_points.push((point, time));
-                }
-                chunk_runs.push(run_start..chunk_points.len());
-            }
-
-            if !o_slice.is_empty() {
-                let near = |p: [f64; 2]| p[0] >= x_lo && p[0] <= x_hi && p[1] >= y_lo && p[1] <= y_hi;
-                let mut pts_buf = Vec::new();
-                let mut ei = edges_ref.partition_point(|&x| x < o_slice[0]);
-                for &e in o_slice {
-                    self.control.request_result()?;
-                    while ei < edges_ref.len() && edges_ref[ei] < e {
-                        ei += 1;
-                    }
-                    if ei < edges_ref.len() && edges_ref[ei] == e {
-                        continue;
-                    }
-                    if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
-                        continue;
-                    }
-                    if !near(g.coord(g.edge_from(e as usize))) && !near(g.coord(g.edge_to(e as usize))) {
-                        continue;
-                    }
-                    along_points(g, e, step, &mut pts_buf, &mut space, &self.control)?;
-                    chunk_beside.extend_from_slice(&pts_buf);
+                if sampler.sample_edge(e, |t| chunk_points.push((t.point, t.time)))? {
+                    chunk_runs.push(run_start..chunk_points.len());
                 }
             }
+            sample_beside_slice(&q, edges_ref, o_slice, [x_lo, x_hi, y_lo, y_hi], &mut sampler.space, &self.control, |pts| {
+                chunk_beside.extend_from_slice(pts);
+            })?;
 
             Ok(ChunkOut {
                 points: chunk_points,
                 runs: chunk_runs,
                 beside: chunk_beside,
-                bounded,
-                fastest: fastest_cnt,
-                unsettled,
-                direct_used,
+                bounded: sampler.bounded,
+                fastest: sampler.fastest_cnt,
+                unsettled: sampler.unsettled,
+                direct_used: sampler.cap.was_used(),
             })
         };
 
@@ -1003,20 +722,23 @@ impl Tree {
         let results: Vec<Result<ChunkOut, SearchStopped>> = if n_workers <= 1 {
             vec![run_chunk(&edges, &others)]
         } else {
+            let slice_for = |t: usize| {
+                let e0 = (t * e_chunk).min(edges_ref.len());
+                let e1 = ((t + 1) * e_chunk).min(edges_ref.len());
+                let o0 = (t * o_chunk).min(others_ref.len());
+                let o1 = ((t + 1) * o_chunk).min(others_ref.len());
+                (&edges_ref[e0..e1], &others_ref[o0..o1])
+            };
             std::thread::scope(|s| {
-                let mut slices = Vec::with_capacity(n_workers);
-                for t in 0..n_workers {
-                    let e0 = (t * e_chunk).min(edges_ref.len());
-                    let e1 = ((t + 1) * e_chunk).min(edges_ref.len());
-                    let o0 = (t * o_chunk).min(others_ref.len());
-                    let o1 = ((t + 1) * o_chunk).min(others_ref.len());
-                    slices.push((&edges_ref[e0..e1], &others_ref[o0..o1]));
-                }
-                let mut iter = slices.into_iter();
-                let first = iter.next().unwrap();
-                let handles: Vec<_> = iter.map(|(es, os)| s.spawn(move || run_chunk(es, os))).collect();
+                let handles: Vec<_> = (1..n_workers)
+                    .map(|t| {
+                        let (es, os) = slice_for(t);
+                        s.spawn(move || run_chunk(es, os))
+                    })
+                    .collect();
                 let mut out = Vec::with_capacity(n_workers);
-                out.push(run_chunk(first.0, first.1));
+                let (es0, os0) = slice_for(0);
+                out.push(run_chunk(es0, os0));
                 for h in handles {
                     match h.join() {
                         Ok(r) => out.push(r),
@@ -1045,8 +767,7 @@ impl Tree {
             out.unsettled += chunk.unsettled;
             direct_used |= chunk.direct_used;
         }
-        if direct_used {
-            let c = cap.as_ref().unwrap();
+        if direct_used && let Some(c) = cap.as_ref() {
             c.tree.result()?;
             out.work[1] += c.tree.settled;
         }
@@ -1065,325 +786,76 @@ impl Tree {
         how: Sampling,
         cap: Option<CapCheck>,
         hints: TimedHints,
-        mut visit: impl FnMut(u32, &[Timed]),
-        mut beside: impl FnMut(&[[f64; 2]]),
+        visit: impl FnMut(u32, &[Timed]),
+        beside: impl FnMut(&[[f64; 2]]),
     ) -> Result<Sampled, SearchStopped> {
-        let Sampling {
-            seconds,
-            step,
-            top_speed,
-            margin,
-        } = how;
-        let sided = m.sided();
-        let car = m.is_car();
-        let car_ends = self.active_car_ends();
-        let via = !sided && m.has_via_bans();
-        let via_tables = g.via_tables(car);
-        let next = self.frontier;
-        let below = next - next.abs() * 1e-6;
+        self.timed_streets_query(TimedQuery::new(self, g, m, src, how), cap, hints, visit, beside)
+    }
+
+    fn timed_streets_query(
+        &self,
+        q: TimedQuery<'_, '_>,
+        cap: Option<CapCheck<'_, '_>>,
+        hints: TimedHints,
+        mut visit: impl FnMut(u32, &[Timed]),
+        beside: impl FnMut(&[[f64; 2]]),
+    ) -> Result<Sampled, SearchStopped> {
         let earliest = match hints.earliest {
             Some(e) => e,
-            None => self.earliest_with(g, m, src, seconds, None)?.1,
+            None => self.earliest_with(q.g, q.m, q.src, q.how.seconds, None)?.1,
         };
-        // A search that ran to its own bound settled every route in time: the
-        // places it didn't are late, and need no bound.
-        let finished = self.finished();
         let mut out = Sampled::default();
         // Where another route than the tree's could be quicker: Calm's cap,
         // and trips long enough in a straight line for a weighted search.
-        let calm = m.p.detour_cap > 0.0 && cap.is_some();
-        let long = m.p.long_leg_weight > 1.0 && top_speed * f64::from(seconds) >= f64::from(m.p.long_leg_m);
-        let mut fastest = if let Some(f) = hints.fastest {
+        let calm = q.m.p.detour_cap > 0.0 && cap.is_some();
+        let fastest_init = if let Some(f) = hints.fastest {
             Some(f)
         } else {
-            calm.then(|| Fastest::new_with_ends(g, m, src, seconds, car.then_some(car_ends), &self.control))
+            calm.then(|| Fastest::new_with_ends(q.g, q.m, q.src, q.how.seconds, q.car_ends, &self.control))
         };
-        if let Some(reason) = fastest.as_ref().and_then(|f| f.stopped) {
+        if let Some(reason) = fastest_init.as_ref().and_then(|f| f.stopped) {
             return Err(reason);
         }
-        out.work[0] += fastest.as_ref().map_or(0, |f| f.settled);
-        let mut cap = cap;
-        let mut direct_searched = hints.direct_searched;
-        let mut direct_accounted = false;
-        let (edges, others) = self.collect_edges_and_others(g, m, src, seconds, sided, via, &earliest, fastest.as_ref());
-        let mut reader = m.fast_reader();
-        // Each way onto a street: (direction, entry cost, entry seconds, weight, seconds along, settled, entry metres).
-        let mut entries: Vec<(u32, f32, f32, f32, f32, bool, f32)> = Vec::new();
-        let mut samples = Vec::new();
-        let mut space = Along::default();
+        out.work[0] += fastest_init.as_ref().map_or(0, |f| f.settled);
+
+        let (edges, others) = self.collect_edges_and_others(&q, &earliest, fastest_init.as_ref());
+        let cap_state = match cap {
+            Some(cap) if calm => CapState::Lazy {
+                cap,
+                searched: hints.direct_searched,
+                accounted: false,
+                work: 0,
+            },
+            _ => CapState::Off,
+        };
+        let mut sampler = EdgeSampler::new(self, q, &earliest, FastestSource::Lazy { slot: fastest_init, work: 0 }, cap_state);
         let mut timed: Vec<Timed> = Vec::new();
-        let cos_src = src.point[1].to_radians().cos();
-        let mut direct_reader: Option<MetricReader<'_, '_>> = None;
         for &e in &edges {
-            self.control.request_result()?;
-            if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
-                continue;
-            }
-            let el = g.edge_len(e as usize);
-            let (w_fwd, secs_fwd) = reader.weight_and_seconds(e * 2);
-            let (w_bwd, secs_bwd) = reader.weight_and_seconds(e * 2 + 1);
-            let usable_fwd = w_fwd.is_finite() && (!car || car_ends.admits(g, e * 2));
-            let usable_bwd = w_bwd.is_finite() && (!car || car_ends.admits(g, e * 2 + 1));
-            entries.clear();
-            for (de, w, secs, usable) in [(e * 2, w_fwd, secs_fwd, usable_fwd), (e * 2 + 1, w_bwd, secs_bwd, usable_bwd)] {
-                if !usable {
-                    continue;
-                }
-                if sided {
-                    for &side in sides::choices(g, de) {
-                        let s = sides::id(g, de, side);
-                        let sw = w * sides::factor(m, de, side);
-                        let (c, l, t) = self.state.get(s);
-                        entries.push((de, c - sw, t - secs, sw, secs, c < next, l - el));
-                    }
-                } else if via {
-                    for s in via_tables.states::<true>(de) {
-                        let (c, l, t) = self.state.get(s);
-                        entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
-                    }
-                } else {
-                    let (c, l, t) = self.state.get(de);
-                    entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
-                }
-            }
-            let e_fwd = if finished { INF } else { earliest.get(e * 2) };
-            let e_bwd = if finished { INF } else { earliest.get(e * 2 + 1) };
-            let mut f_entries = fastest.as_ref().map(|f| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
-            let total_len = along(g, e, step, &mut samples, &mut space, &self.control)?;
-            let span = total_len.max(f64::from(el)) + 1.0;
-            // Lazy triangle-inequality bounds on haversine(src.point, point) along this edge.
-            let from_pt = samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
-            let edge_maybe_long = long && line_at_most(src.point, from_pt, cos_src) + span >= f64::from(m.p.long_leg_m);
-            let mut edge_dist: Option<(f64, f64)> = None;
-            let mut edge_direct: Option<EdgeDirect> = None;
             timed.clear();
-            for (i, &(frac, point, seg)) in samples.iter().enumerate() {
-                if i % 4096 == 0 {
-                    self.control.request_result()?;
-                }
-                let share = |de: u32| if de & 1 == 0 { frac } else { 1.0 - frac };
-                // (seconds, whether they're the route's own, and its metres if so).
-                let (mut time, mut exact, metres) = if e == src.edge {
-                    let here = Snap {
-                        edge: e,
-                        frac,
-                        point,
-                        seg,
-                        dist_m: 0.0,
-                        original: None,
-                    };
-                    match self.to_point(g, m, &here).filter(|&(c, _, _)| c < next) {
-                        Some((_, d, t)) => (t, true, d),
-                        None if finished => (INF, false, INF),
-                        None => ((haversine(src.point, point) / top_speed) as f32, false, INF),
-                    }
-                } else {
-                    // The cheapest way in, and whether nothing still to come could beat it.
-                    let mut best: Option<(f32, f32, f32)> = None;
-                    for &(de, entry, at, w, secs, _, len) in &entries {
-                        if entry.is_finite() {
-                            let sh = share(de);
-                            let x = (entry + portion(w, sh), at + portion(secs, sh), len + portion(el, sh));
-                            if best.is_none_or(|b| x.0 < b.0) {
-                                best = Some(x);
-                            }
-                        }
-                    }
-                    let final_answer = best.filter(|&(cost, _, _)| {
-                        cost < next
-                            || entries
-                                .iter()
-                                .all(|&(de, entry, _, w, _, _, _)| (entry.is_finite() && entry < below) || next + portion(w, share(de)) > cost)
-                    });
-                    match final_answer {
-                        Some((_, t, d)) => (t.max(0.0), true, d.max(0.0)),
-                        None if finished => (INF, false, INF),
-                        None => {
-                            // The earliest any route could get here: in through a
-                            // settled direction, or one the bound's search entered.
-                            let mut bound = INF;
-                            if usable_fwd {
-                                let along_s = portion(secs_fwd, frac);
-                                for x in entries.iter().filter(|x| x.0 == e * 2 && x.5) {
-                                    bound = bound.min(x.2 + along_s);
-                                }
-                                if e_fwd.is_finite() {
-                                    bound = bound.min(e_fwd + along_s);
-                                }
-                            }
-                            if usable_bwd {
-                                let along_s = portion(secs_bwd, 1.0 - frac);
-                                for x in entries.iter().filter(|x| x.0 == e * 2 + 1 && x.5) {
-                                    bound = bound.min(x.2 + along_s);
-                                }
-                                if e_bwd.is_finite() {
-                                    bound = bound.min(e_bwd + along_s);
-                                }
-                            }
-                            (bound.max(0.0), false, INF)
-                        }
-                    }
-                };
-                let long_trip = if edge_maybe_long {
-                    let (d_lo, d_hi) = *edge_dist.get_or_insert_with(|| {
-                        let d0 = haversine(src.point, from_pt);
-                        ((d0 - span).max(0.0), d0 + span)
-                    });
-                    let thr = f64::from(m.p.long_leg_m);
-                    if d_hi < thr {
-                        false
-                    } else if d_lo >= thr {
-                        true
-                    } else {
-                        haversine(src.point, point) >= thr
-                    }
-                } else {
-                    false
-                };
-                if time <= seconds && !exact {
-                    out.bounded += 1;
-                }
-                let settled_answer = exact;
-                if calm || long_trip {
-                    let f = fastest.get_or_insert_with(|| {
-                        let f = Fastest::new_with_ends(g, m, src, seconds, car.then_some(car_ends), &self.control);
-                        out.work[0] += f.settled;
-                        f
-                    });
-                    if let Some(reason) = f.stopped {
-                        return Err(reason);
-                    }
-                    let (f_fwd, f_bwd) = *f_entries.get_or_insert_with(|| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
-                    let quick = f.at_edge(e, frac, usable_fwd, secs_fwd, f_fwd, usable_bwd, secs_bwd, f_bwd);
-                    if quick <= seconds && quick < time {
-                        // The tree's route is /v1/route's unless the trip is
-                        // long, or Calm's cap rejects it against the straight
-                        // line and then against Direct's route.
-                        let other = if long_trip {
-                            true
-                        } else if !calm {
-                            false
-                        } else if !exact {
-                            true
-                        } else {
-                            let m_f64 = f64::from(metres);
-                            let (d_lo, d_hi) = *edge_dist.get_or_insert_with(|| {
-                                let d0 = haversine(src.point, from_pt);
-                                ((d0 - span).max(0.0), d0 + span)
-                            });
-                            let stands_straight = if m_f64 <= crate::plan::detour_limit(&m.p, d_lo) {
-                                true
-                            } else if m_f64 > crate::plan::detour_limit(&m.p, d_hi) {
-                                false
-                            } else {
-                                m_f64 <= crate::plan::detour_limit(&m.p, haversine(src.point, point))
-                            };
-                            if stands_straight {
-                                false
-                            } else {
-                                let c = cap.as_mut().unwrap();
-                                if !direct_searched {
-                                    direct_searched = true;
-                                    c.tree.forward_time_capped(g, c.direct, src, seconds, c.factor, c.budget);
-                                }
-                                if !direct_accounted {
-                                    direct_accounted = true;
-                                    out.work[1] += c.tree.settled;
-                                }
-                                let direct_m = if c.tree.result().is_ok() {
-                                    let found = if e == src.edge || c.direct.sided() {
-                                        let here = Snap {
-                                            edge: e,
-                                            frac,
-                                            point,
-                                            seg,
-                                            dist_m: 0.0,
-                                            original: None,
-                                        };
-                                        c.tree.to_point(g, c.direct, &here).map(|(cost, d, _)| (cost, d))
-                                    } else {
-                                        let ed = edge_direct.get_or_insert_with(|| {
-                                            let dr = direct_reader.get_or_insert_with(|| c.direct.fast_reader());
-                                            EdgeDirect::new(c.tree, g, c.direct, dr, e)
-                                        });
-                                        ed.at(frac)
-                                    };
-                                    found.filter(|&(cost, _)| cost < c.tree.frontier()).map_or(0.0, |(_, d)| f64::from(d))
-                                } else {
-                                    0.0
-                                };
-                                m_f64 > crate::plan::detour_limit(&m.p, direct_m)
-                            }
-                        };
-                        if other {
-                            time = quick;
-                            exact = false;
-                            out.fastest += 1;
-                            out.unsettled += usize::from(!settled_answer);
-                        }
-                    }
-                }
-                if direct_accounted {
-                    cap.as_ref().unwrap().tree.result()?;
-                }
-                timed.push(Timed { frac, point, time, exact });
+            if sampler.sample_edge(e, |t| timed.push(t))? {
+                visit(e, &timed);
             }
-            visit(e, &timed);
         }
+        out.bounded = sampler.bounded;
+        out.fastest = sampler.fastest_cnt;
+        out.unsettled = sampler.unsettled;
+        out.work[0] += sampler.fastest.settled_work();
+        out.work[1] += sampler.cap.settled_work();
+
         // The streets beside those: reached, but with no way onto them in time.
-        let Some(lo) = edges
-            .iter()
-            .map(|&e| g.coord(g.edge_from(e as usize)))
-            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
-        else {
+        let Some(bbox) = beside_bounds(q.g, &edges, q.how.margin) else {
             out.settled = out.work.iter().sum();
             return Ok(out);
         };
-        let hi = edges
-            .iter()
-            .map(|&e| g.coord(g.edge_from(e as usize)))
-            .fold(lo, |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
-        let (dy, dx) = (margin / 111_195.0, margin / (111_195.0 * lo[1].to_radians().cos().max(0.01)));
-        let (x_lo, x_hi, y_lo, y_hi) = (lo[0] - dx, hi[0] + dx, lo[1] - dy, hi[1] + dy);
-        let near = |p: [f64; 2]| p[0] >= x_lo && p[0] <= x_hi && p[1] >= y_lo && p[1] <= y_hi;
-        let mut points = Vec::new();
-        let mut ei = 0usize;
-        for e in others {
-            self.control.request_result()?;
-            while ei < edges.len() && edges[ei] < e {
-                ei += 1;
-            }
-            if ei < edges.len() && edges[ei] == e {
-                continue;
-            }
-            if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
-                continue;
-            }
-            if !near(g.coord(g.edge_from(e as usize))) && !near(g.coord(g.edge_to(e as usize))) {
-                continue;
-            }
-            along_points(g, e, step, &mut points, &mut space, &self.control)?;
-            beside(&points);
-        }
+        sample_beside_slice(&q, &edges, &others, bbox, &mut sampler.space, &self.control, beside)?;
         out.settled = out.work.iter().sum();
         Ok(out)
     }
 
     /// Single-pass collection of sorted, deduplicated in-time `edges` (merged
     /// in O(N) with `earliest` and `fastest`) and late `others` from `self`.
-    #[allow(clippy::too_many_arguments)]
-    fn collect_edges_and_others(
-        &self,
-        g: &Graph,
-        m: &Metric,
-        src: &Snap,
-        seconds: f32,
-        sided: bool,
-        via: bool,
-        earliest: &Earliest,
-        fastest: Option<&Fastest>,
-    ) -> (Vec<u32>, Vec<u32>) {
-        let via_tables = g.via_tables(m.is_car());
+    fn collect_edges_and_others(&self, q: &TimedQuery<'_, '_>, earliest: &Earliest, fastest: Option<&Fastest>) -> (Vec<u32>, Vec<u32>) {
+        let (g, m, src, seconds) = (q.g, q.m, q.src, q.how.seconds);
         let mut reader = m.fast_reader();
         let mut edges: Vec<u32> = Vec::new();
         let mut others: Vec<u32> = Vec::new();
@@ -1392,10 +864,10 @@ impl Tree {
         let mut others_sorted = true;
         let mut last_other = 0u32;
         for (id, (_, _, t)) in self.reached() {
-            let de = if sided {
+            let de = if q.sided {
                 sides::decode(g, id).0
-            } else if via {
-                via_tables.physical::<true>(id)
+            } else if let Some(via) = q.via {
+                via.physical::<true>(id)
             } else {
                 id
             };
@@ -1478,6 +950,461 @@ impl Tree {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TimedQuery<'a, 'g> {
+    g: &'a Graph,
+    m: &'a Metric<'g>,
+    src: &'a Snap,
+    how: Sampling,
+    sided: bool,
+    car_ends: Option<&'a crate::car::Ends>,
+    via: Option<crate::via_bans::ViaTables<'a>>,
+}
+
+impl<'a, 'g> TimedQuery<'a, 'g> {
+    fn new(tree: &'a Tree, g: &'a Graph, m: &'a Metric<'g>, src: &'a Snap, how: Sampling) -> Self {
+        let sided = m.sided();
+        let car = m.is_car();
+        let car_ends = car.then(|| tree.active_car_ends());
+        let via = (!sided && m.has_via_bans()).then(|| g.via_tables(car));
+        Self {
+            g,
+            m,
+            src,
+            how,
+            sided,
+            car_ends,
+            via,
+        }
+    }
+}
+
+enum FastestSource<'a> {
+    None,
+    Fixed(&'a Fastest),
+    Lazy { slot: Option<Fastest>, work: usize },
+}
+
+impl FastestSource<'_> {
+    fn as_ref(&self) -> Option<&Fastest> {
+        match self {
+            Self::None => None,
+            Self::Fixed(f) => Some(f),
+            Self::Lazy { slot, .. } => slot.as_ref(),
+        }
+    }
+
+    fn get(&mut self, q: &TimedQuery<'_, '_>, control: &SearchControl) -> Result<Option<&Fastest>, SearchStopped> {
+        match self {
+            Self::None => Ok(None),
+            Self::Fixed(f) => Ok(Some(f)),
+            Self::Lazy { slot, work } => {
+                if slot.is_none() {
+                    let f = Fastest::new_with_ends(q.g, q.m, q.src, q.how.seconds, q.car_ends, control);
+                    *work += f.settled;
+                    if let Some(reason) = f.stopped {
+                        return Err(reason);
+                    }
+                    *slot = Some(f);
+                }
+                Ok(slot.as_ref())
+            }
+        }
+    }
+
+    fn settled_work(&self) -> usize {
+        match self {
+            Self::Lazy { work, .. } => *work,
+            _ => 0,
+        }
+    }
+}
+
+enum CapState<'c, 'g> {
+    Off,
+    Lazy {
+        cap: CapCheck<'c, 'g>,
+        searched: bool,
+        accounted: bool,
+        work: usize,
+    },
+    Ready {
+        direct: &'c Metric<'g>,
+        tree: &'c Tree,
+        used: bool,
+    },
+}
+
+impl<'c, 'g> CapState<'c, 'g> {
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    fn direct_metres(
+        &mut self,
+        q: &TimedQuery<'_, '_>,
+        here: Snap,
+        edge_direct: &mut Option<EdgeDirect>,
+        direct_reader: &mut Option<MetricReader<'c, 'g>>,
+    ) -> f64 {
+        let (dm, dtree): (&'c Metric<'g>, &Tree) = match self {
+            Self::Off => return 0.0,
+            Self::Lazy {
+                cap,
+                searched,
+                accounted,
+                work,
+            } => {
+                if !*searched {
+                    *searched = true;
+                    cap.tree.forward_time_capped(q.g, cap.direct, q.src, q.how.seconds, cap.factor, cap.budget);
+                }
+                if !*accounted {
+                    *accounted = true;
+                    *work += cap.tree.settled;
+                }
+                (cap.direct, &*cap.tree)
+            }
+            Self::Ready { direct, tree, used } => {
+                *used = true;
+                (*direct, *tree)
+            }
+        };
+        if dtree.result().is_ok() {
+            let found = if here.edge == q.src.edge || dm.sided() {
+                dtree.to_point(q.g, dm, &here).map(|(cost, d, _)| (cost, d))
+            } else {
+                let ed = edge_direct.get_or_insert_with(|| {
+                    let dr = direct_reader.get_or_insert_with(|| dm.fast_reader());
+                    EdgeDirect::new(dtree, q.g, dm, dr, here.edge)
+                });
+                ed.at(here.frac)
+            };
+            found.filter(|&(cost, _)| cost < dtree.frontier()).map_or(0.0, |(_, d)| f64::from(d))
+        } else {
+            0.0
+        }
+    }
+
+    fn check_result(&self) -> Result<(), SearchStopped> {
+        match self {
+            Self::Lazy { cap, accounted: true, .. } => cap.tree.result(),
+            Self::Ready { tree, used: true, .. } => tree.result(),
+            _ => Ok(()),
+        }
+    }
+
+    fn was_used(&self) -> bool {
+        match self {
+            Self::Lazy { accounted, .. } => *accounted,
+            Self::Ready { used, .. } => *used,
+            Self::Off => false,
+        }
+    }
+
+    fn settled_work(&self) -> usize {
+        match self {
+            Self::Lazy { work, .. } => *work,
+            _ => 0,
+        }
+    }
+}
+
+struct EdgeSampler<'a, 'c, 'g> {
+    tree: &'a Tree,
+    q: TimedQuery<'a, 'g>,
+    earliest: &'a Earliest,
+    fastest: FastestSource<'a>,
+    cap: CapState<'c, 'g>,
+    next: f32,
+    below: f32,
+    finished: bool,
+    long: bool,
+    cos_src: f64,
+    reader: MetricReader<'a, 'g>,
+    direct_reader: Option<MetricReader<'c, 'g>>,
+    entries: Vec<(u32, f32, f32, f32, f32, bool, f32)>,
+    samples: Vec<(f64, [f64; 2], u32)>,
+    space: Along,
+    bounded: usize,
+    fastest_cnt: usize,
+    unsettled: usize,
+}
+
+impl<'a, 'c, 'g> EdgeSampler<'a, 'c, 'g> {
+    fn new(tree: &'a Tree, q: TimedQuery<'a, 'g>, earliest: &'a Earliest, fastest: FastestSource<'a>, cap: CapState<'c, 'g>) -> Self {
+        let next = tree.frontier;
+        let long = q.m.p.long_leg_weight > 1.0 && q.how.top_speed * f64::from(q.how.seconds) >= f64::from(q.m.p.long_leg_m);
+        Self {
+            tree,
+            q,
+            earliest,
+            fastest,
+            cap,
+            next,
+            below: next - next.abs() * 1e-6,
+            finished: tree.finished(),
+            long,
+            cos_src: q.src.point[1].to_radians().cos(),
+            reader: q.m.fast_reader(),
+            direct_reader: None,
+            entries: Vec::new(),
+            samples: Vec::new(),
+            space: Along::default(),
+            bounded: 0,
+            fastest_cnt: 0,
+            unsettled: 0,
+        }
+    }
+
+    fn sample_edge(&mut self, e: u32, mut on_point: impl FnMut(Timed)) -> Result<bool, SearchStopped> {
+        let q = self.q;
+        let (g, m, src) = (q.g, q.m, q.src);
+        let Sampling { seconds, step, top_speed, .. } = q.how;
+        let calm = self.cap.is_active();
+        let next = self.next;
+        let below = self.below;
+        self.tree.control.request_result()?;
+        if g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
+            return Ok(false);
+        }
+        let el = g.edge_len(e as usize);
+        let (w_fwd, secs_fwd) = self.reader.weight_and_seconds(e * 2);
+        let (w_bwd, secs_bwd) = self.reader.weight_and_seconds(e * 2 + 1);
+        let usable_fwd = w_fwd.is_finite() && q.car_ends.is_none_or(|ends| ends.admits(g, e * 2));
+        let usable_bwd = w_bwd.is_finite() && q.car_ends.is_none_or(|ends| ends.admits(g, e * 2 + 1));
+        self.entries.clear();
+        for (de, w, secs, usable) in [(e * 2, w_fwd, secs_fwd, usable_fwd), (e * 2 + 1, w_bwd, secs_bwd, usable_bwd)] {
+            if !usable {
+                continue;
+            }
+            if q.sided {
+                for &side in sides::choices(g, de) {
+                    let s = sides::id(g, de, side);
+                    let sw = w * sides::factor(m, de, side);
+                    let (c, l, t) = self.tree.state.get(s);
+                    self.entries.push((de, c - sw, t - secs, sw, secs, c < next, l - el));
+                }
+            } else if let Some(via) = q.via {
+                for s in via.states::<true>(de) {
+                    let (c, l, t) = self.tree.state.get(s);
+                    self.entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
+                }
+            } else {
+                let (c, l, t) = self.tree.state.get(de);
+                self.entries.push((de, c - w, t - secs, w, secs, c < next, l - el));
+            }
+        }
+        let e_fwd = if self.finished { INF } else { self.earliest.get(e * 2) };
+        let e_bwd = if self.finished { INF } else { self.earliest.get(e * 2 + 1) };
+        let mut f_entries = self.fastest.as_ref().map(|f| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
+        let total_len = along(g, e, step, &mut self.samples, &mut self.space, &self.tree.control)?;
+        let span = total_len.max(f64::from(el)) + 1.0;
+        let from_pt = self.samples.first().map_or_else(|| g.coord(g.edge_from(e as usize)), |s| s.1);
+        let edge_maybe_long = self.long && line_at_most(src.point, from_pt, self.cos_src) + span >= f64::from(m.p.long_leg_m);
+        let mut edge_dist: Option<(f64, f64)> = None;
+        let mut edge_direct: Option<EdgeDirect> = None;
+
+        for (i, &(frac, point, seg)) in self.samples.iter().enumerate() {
+            if i % 4096 == 0 {
+                self.tree.control.request_result()?;
+            }
+            let share = |de: u32| if de & 1 == 0 { frac } else { 1.0 - frac };
+            let (mut time, mut exact, metres) = if e == src.edge {
+                let here = Snap {
+                    edge: e,
+                    frac,
+                    point,
+                    seg,
+                    dist_m: 0.0,
+                    original: None,
+                };
+                match self.tree.to_point(g, m, &here).filter(|&(c, _, _)| c < next) {
+                    Some((_, d, t)) => (t, true, d),
+                    None if self.finished => (INF, false, INF),
+                    None => ((haversine(src.point, point) / top_speed) as f32, false, INF),
+                }
+            } else {
+                let mut best: Option<(f32, f32, f32)> = None;
+                for &(de, entry, at, w, secs, _, len) in &self.entries {
+                    if entry.is_finite() {
+                        let sh = share(de);
+                        let x = (entry + portion(w, sh), at + portion(secs, sh), len + portion(el, sh));
+                        if best.is_none_or(|b| x.0 < b.0) {
+                            best = Some(x);
+                        }
+                    }
+                }
+                let final_answer = best.filter(|&(cost, _, _)| {
+                    cost < next
+                        || self
+                            .entries
+                            .iter()
+                            .all(|&(de, entry, _, w, _, _, _)| (entry.is_finite() && entry < below) || next + portion(w, share(de)) > cost)
+                });
+                match final_answer {
+                    Some((_, t, d)) => (t.max(0.0), true, d.max(0.0)),
+                    None if self.finished => (INF, false, INF),
+                    None => {
+                        let mut bound = INF;
+                        if usable_fwd {
+                            let along_s = portion(secs_fwd, frac);
+                            for x in self.entries.iter().filter(|x| x.0 == e * 2 && x.5) {
+                                bound = bound.min(x.2 + along_s);
+                            }
+                            if e_fwd.is_finite() {
+                                bound = bound.min(e_fwd + along_s);
+                            }
+                        }
+                        if usable_bwd {
+                            let along_s = portion(secs_bwd, 1.0 - frac);
+                            for x in self.entries.iter().filter(|x| x.0 == e * 2 + 1 && x.5) {
+                                bound = bound.min(x.2 + along_s);
+                            }
+                            if e_bwd.is_finite() {
+                                bound = bound.min(e_bwd + along_s);
+                            }
+                        }
+                        (bound.max(0.0), false, INF)
+                    }
+                }
+            };
+            let long_trip = if edge_maybe_long {
+                let (d_lo, d_hi) = *edge_dist.get_or_insert_with(|| {
+                    let d0 = haversine(src.point, from_pt);
+                    ((d0 - span).max(0.0), d0 + span)
+                });
+                let thr = f64::from(m.p.long_leg_m);
+                if d_hi < thr {
+                    false
+                } else if d_lo >= thr {
+                    true
+                } else {
+                    haversine(src.point, point) >= thr
+                }
+            } else {
+                false
+            };
+            if time <= seconds && !exact {
+                self.bounded += 1;
+            }
+            let settled_answer = exact;
+            if (calm || long_trip)
+                && let Some(f) = self.fastest.get(&q, &self.tree.control)?
+            {
+                let (f_fwd, f_bwd) = *f_entries.get_or_insert_with(|| (f.entry.get(e * 2), f.entry.get(e * 2 + 1)));
+                let dirs = [
+                    EdgeDirTiming {
+                        usable: usable_fwd,
+                        secs: secs_fwd,
+                        entry: f_fwd,
+                    },
+                    EdgeDirTiming {
+                        usable: usable_bwd,
+                        secs: secs_bwd,
+                        entry: f_bwd,
+                    },
+                ];
+                let quick = f.at_edge(e, frac, dirs);
+                if quick <= seconds && quick < time {
+                    let other = if long_trip {
+                        true
+                    } else if !calm {
+                        false
+                    } else if !exact {
+                        true
+                    } else {
+                        let m_f64 = f64::from(metres);
+                        let (d_lo, d_hi) = *edge_dist.get_or_insert_with(|| {
+                            let d0 = haversine(src.point, from_pt);
+                            ((d0 - span).max(0.0), d0 + span)
+                        });
+                        let stands_straight = if m_f64 <= crate::plan::detour_limit(&m.p, d_lo) {
+                            true
+                        } else if m_f64 > crate::plan::detour_limit(&m.p, d_hi) {
+                            false
+                        } else {
+                            m_f64 <= crate::plan::detour_limit(&m.p, haversine(src.point, point))
+                        };
+                        if stands_straight {
+                            false
+                        } else {
+                            let here = Snap {
+                                edge: e,
+                                frac,
+                                point,
+                                seg,
+                                dist_m: 0.0,
+                                original: None,
+                            };
+                            let direct_m = self.cap.direct_metres(&q, here, &mut edge_direct, &mut self.direct_reader);
+                            m_f64 > crate::plan::detour_limit(&m.p, direct_m)
+                        }
+                    };
+                    if other {
+                        time = quick;
+                        exact = false;
+                        self.fastest_cnt += 1;
+                        self.unsettled += usize::from(!settled_answer);
+                    }
+                }
+            }
+            self.cap.check_result()?;
+            on_point(Timed { frac, point, time, exact });
+        }
+        Ok(true)
+    }
+}
+
+fn beside_bounds(g: &Graph, edges: &[u32], margin: f64) -> Option<[f64; 4]> {
+    let lo = edges
+        .iter()
+        .map(|&e| g.coord(g.edge_from(e as usize)))
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])?;
+    let hi = edges
+        .iter()
+        .map(|&e| g.coord(g.edge_from(e as usize)))
+        .fold(lo, |a, b| [a[0].max(b[0]), a[1].max(b[1])]);
+    let (dy, dx) = (margin / 111_195.0, margin / (111_195.0 * lo[1].to_radians().cos().max(0.01)));
+    Some([lo[0] - dx, hi[0] + dx, lo[1] - dy, hi[1] + dy])
+}
+
+fn sample_beside_slice(
+    q: &TimedQuery<'_, '_>,
+    edges: &[u32],
+    o_slice: &[u32],
+    bbox: [f64; 4],
+    space: &mut Along,
+    control: &SearchControl,
+    mut emit: impl FnMut(&[[f64; 2]]),
+) -> Result<(), SearchStopped> {
+    if o_slice.is_empty() {
+        return Ok(());
+    }
+    let [x_lo, x_hi, y_lo, y_hi] = bbox;
+    let near = |p: [f64; 2]| p[0] >= x_lo && p[0] <= x_hi && p[1] >= y_lo && p[1] <= y_hi;
+    let mut pts_buf = Vec::new();
+    let mut ei = edges.partition_point(|&x| x < o_slice[0]);
+    for &e in o_slice {
+        control.request_result()?;
+        while ei < edges.len() && edges[ei] < e {
+            ei += 1;
+        }
+        if ei < edges.len() && edges[ei] == e {
+            continue;
+        }
+        if q.g.way_has_flag_of(e * 2, crate::graph::W_FERRY) {
+            continue;
+        }
+        if !near(q.g.coord(q.g.edge_from(e as usize))) && !near(q.g.coord(q.g.edge_to(e as usize))) {
+            continue;
+        }
+        along_points(q.g, e, q.how.step, &mut pts_buf, space, control)?;
+        emit(&pts_buf);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,7 +1474,22 @@ mod tests {
             let fastest = Fastest::new(&g2, &m, &src, 600.0, &control);
             assert!(!m.usable(0));
             assert!(m.usable(1));
-            let t = fastest.at_edge(0, last_frac, false, INF, INF, true, m.seconds(1), INF);
+            let t = fastest.at_edge(
+                0,
+                last_frac,
+                [
+                    EdgeDirTiming {
+                        usable: false,
+                        secs: INF,
+                        entry: INF,
+                    },
+                    EdgeDirTiming {
+                        usable: true,
+                        secs: m.seconds(1),
+                        entry: INF,
+                    },
+                ],
+            );
             assert_eq!(t, 0.0);
         }
     }
@@ -1885,5 +1827,87 @@ mod tests {
         capped.forward_time_capped(&g, &m, &src_priv, 600.0, 1.5, 2);
         let (_, earliest) = capped.unsettled_bound(&g, &m, &src_priv, 600.0, None).unwrap();
         assert!(earliest.reached().all(|de| de >> 1 != 4), "Earliest entered private shortcut");
+    }
+
+    #[test]
+    fn edge_direct_and_earliest_respect_car_via_bans() {
+        use crate::car::CarWay;
+        use crate::kinds::N_CAR_BAN;
+
+        let mut net = Network::new(&[[0, 0], [10_000, 0], [20_000, 0], [30_000, 0], [15_000, 8_000]]);
+        for &(a, b) in &[(0, 1), (1, 2), (2, 3), (1, 4), (4, 2)] {
+            net.edge(a, b);
+        }
+        let mut g = net.build();
+        g.car_ways = vec![
+            CarWay {
+                fwd: 40,
+                bwd: 40,
+                flags: 0,
+                _pad: 0,
+            };
+            g.n_ways()
+        ]
+        .leak();
+        let car_ex = crate::via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+        let mut flags = g.node_flags.to_vec();
+        for v in car_ex.junctions {
+            flags[v as usize] |= u32::from(N_CAR_BAN);
+        }
+        g.node_flags = flags.leak();
+        g.car_via_states = car_ex.states.leak();
+        g.car_via_turns = car_ex.turns.leak();
+        g.car_via_back = car_ex.back.leak();
+        g.car_via_clones = car_ex.clones.leak();
+
+        let car = Metric::cached(&g, Params::builtin("car", None).unwrap());
+        let src = Snap {
+            edge: 0,
+            frac: 0.5,
+            point: g.coord(g.edge_from(0)),
+            seg: 0,
+            dist_m: 0.0,
+            original: None,
+        };
+        let mut tree = Tree::new(&g);
+        tree.forward_time(&g, &car, &src, 600.0);
+        let mut reader = car.fast_reader();
+        let ed = EdgeDirect::new(&tree, &g, &car, &mut reader, 2);
+        let detour_len = 0.5 * g.edge_len(0) + g.edge_len(3) + g.edge_len(4) + 0.5 * g.edge_len(2);
+        let (_, len) = ed.at(0.5).unwrap();
+        assert!((len - detour_len).abs() < 1e-3, "EdgeDirect must respect car via-bans ({len} vs {detour_len})");
+
+        // Capped forward tree + earliest_with + timed_streets also respect car via-bans.
+        let mut capped = Tree::new(&g);
+        capped.forward_time_capped(&g, &car, &src, 600.0, 1.0, 1);
+        let (_, earliest) = capped.unsettled_bound(&g, &car, &src, 600.0, None).unwrap();
+        assert!(earliest.get(4).is_finite());
+        let how = Sampling {
+            seconds: 600.0,
+            step: 50.0,
+            top_speed: 15.0,
+            margin: 100.0,
+        };
+        let mut visited_e2 = false;
+        capped
+            .timed_streets_with_hints(
+                &g,
+                &car,
+                &src,
+                how,
+                None,
+                TimedHints {
+                    earliest: Some(earliest),
+                    ..TimedHints::default()
+                },
+                |e, pts| {
+                    if e == 2 && !pts.is_empty() {
+                        visited_e2 = true;
+                    }
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(visited_e2);
     }
 }

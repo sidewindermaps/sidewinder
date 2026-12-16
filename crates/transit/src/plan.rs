@@ -1,4 +1,4 @@
-//! Trips for a rider (docs/TRANSIT.md, "The queries" and "Criteria"): RAPTOR
+//! Trips for a rider: RAPTOR
 //! forward for the earliest arrival, backward for the latest departure that
 //! still makes it, again from just after it for the next; then the options
 //! chosen and ranked. Station boards need no search.
@@ -265,7 +265,7 @@ fn trip_ok(tt: &Timetable, ask: &Ask, trip: u32, day: i64, i: usize, j: usize) -
                 .filter(|r| r.covers(l.mode, tt.str(l.agency_id)))
                 .flat_map(|r| r.boundaries()),
         ) {
-            let local = date.and_hms_opt(0, 0, 0).unwrap() + chrono::Duration::minutes(i64::from(minute));
+            let local = date.and_hms_opt(0, 0, 0).expect("valid midnight") + chrono::Duration::minutes(i64::from(minute));
             if let Some(t) = tz.from_local_datetime(&local).single() {
                 let t = t.timestamp() - tt.t0;
                 if start < t && t <= end && !allowed(t) {
@@ -333,20 +333,22 @@ fn choose_ranked(mut all: Vec<Journey>, n: usize, arriving_by: bool, unknown: &d
         })
         .map(|(_, j)| j)
         .collect();
-    if kept.is_empty() {
+    let Some(first) = kept.first() else {
         return kept;
-    }
-    let best = if arriving_by {
-        kept.iter().map(|j| j.leave()).max().unwrap()
-    } else {
-        kept.iter().map(|j| j.arrive()).min().unwrap()
     };
-    let best_rides = kept
-        .iter()
-        .filter(|j| if arriving_by { j.leave() == best } else { j.arrive() == best })
-        .map(Journey::rides)
-        .min()
-        .unwrap_or(0);
+    let key_of = |j: &Journey| if arriving_by { j.leave() } else { j.arrive() };
+    let mut best = key_of(first);
+    let mut best_rides = first.rides();
+    for j in &kept[1..] {
+        let k = key_of(j);
+        let better = if arriving_by { k > best } else { k < best };
+        if better {
+            best = k;
+            best_rides = j.rides();
+        } else if k == best {
+            best_rides = best_rides.min(j.rides());
+        }
+    }
     kept.retain(|j| {
         let late = if arriving_by { best - j.leave() } else { j.arrive() - best };
         late <= LATE_S || j.rides() < best_rides
@@ -476,6 +478,8 @@ mod accessibility_tests {
         let unknown = |j: &Journey| matches!(j.legs[0], Leg::Ride { trip: 0, .. });
         let kept = choose_ranked(vec![make(0, 600), make(1, 620)], 1, false, &unknown);
         assert!(!unknown(&kept[0]));
+        assert!(choose(Vec::new(), 3, false).is_empty());
+        assert!(choose(Vec::new(), 3, true).is_empty());
     }
 
     #[test]

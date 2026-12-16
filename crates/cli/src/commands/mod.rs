@@ -22,7 +22,7 @@ pub mod usage;
 /// `serve` (`serve::Args`, `serve::app`, `serve::run`).
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Build a map from an OpenStreetMap extract (and optional elevation tiles).
+    /// Build a graph from an OpenStreetMap extract (and optional elevation tiles).
     #[command(display_order = 1)]
     Build(build::Args),
     /// Download Copernicus GLO-30 / GLO-90 elevation GeoTIFF tiles for a region.
@@ -31,10 +31,10 @@ pub enum Command {
     /// Extract named OpenStreetMap places to GeoJSON for `serve --place-list`.
     #[command(name = "extract-places", display_order = 3)]
     ExtractPlaces(extract_places::Args),
-    /// Compute walk and Explore map areas (parks, busy corridors, vibrant blocks) beside the map.
+    /// Compute walk and Explore areas (parks, busy corridors, vibrant blocks) beside the graph.
     #[command(display_order = 4)]
     Areas(areas::Args),
-    /// Build the long-trip contraction hierarchy and customize profile weights beside the map.
+    /// Build the long-trip contraction hierarchy and customize profile weights beside the graph.
     #[command(display_order = 5)]
     Hierarchy(hierarchy::Args),
     /// Plan a single route on the command line, printing summary stats and turn-by-turn steps.
@@ -43,16 +43,16 @@ pub enum Command {
     /// Build, re-link, or query GTFS public transit timetables.
     #[command(display_order = 8)]
     Transit(transit::Args),
-    /// Print map counts, build metadata, and section sizes.
+    /// Print graph counts, build metadata, and section sizes.
     #[command(display_order = 9)]
     Info(info::Args),
-    /// List the 1° elevation squares a map covers ("lat lon junctions", south-west corners).
+    /// List the 1° elevation squares a graph covers ("lat lon junctions", south-west corners).
     #[command(name = "elevation-cells", alias = "cells", display_order = 10)]
     Cells(cells::Args),
     /// Report streets missing elevation data; exits non-zero when a square exceeds --min-km.
     #[command(name = "elevation-holes", alias = "holes", display_order = 11)]
     Holes(holes::Args),
-    /// Lock or warm a map's search sections in memory (mlock / page cache).
+    /// Lock or warm a graph's search sections in memory (mlock / page cache).
     #[command(display_order = 12)]
     Pin(pin::Args),
     /// Export busy streets, bridges, and traffic lights within a bounding box as JSON.

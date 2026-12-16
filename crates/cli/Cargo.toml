@@ -1,6 +1,6 @@
 [package]
 name = "sidewinder"
-description = "The sidewinder command: build maps, fetch elevation, extract places, route, and serve the HTTP API"
+description = "The sidewinder command: build graphs, fetch elevation, extract places, route, and serve the HTTP API"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,14 +23,6 @@ path = "src/main.rs"
 [[bin]]
 name = "sidewinder-tools"
 path = "src/bin/sidewinder-tools/main.rs"
-required-features = ["tools"]
-
-[[test]]
-name = "lanes"
-required-features = ["tools"]
-
-[[test]]
-name = "car_line_match"
 required-features = ["tools"]
 
 [dependencies]

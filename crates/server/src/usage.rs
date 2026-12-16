@@ -403,6 +403,11 @@ pub struct Limited {
     pub code: &'static str,
     pub message: &'static str,
 }
+enum MigrateTarget<'a> {
+    Single(&'a str),
+    Predicate(&'a ManagedPredicate),
+}
+
 impl Meter {
     pub fn open(dir: Option<PathBuf>) -> Result<Arc<Self>> {
         Self::open_at(dir, now())
@@ -473,38 +478,47 @@ impl Meter {
     pub fn max_tracked_daily_ids(&self) -> usize {
         self.max_tracked_daily_ids.load(Ordering::Relaxed)
     }
-    /// Installs a classifier identifying persisted client IDs that belong to the
-    /// managed-key shard on startup and day-file reloads, and migrates any
-    /// already-loaded matching entries from the primary shard to the managed shard.
-    pub fn set_managed_predicate(&self, predicate: impl Fn(&str) -> bool + Send + Sync + 'static) {
-        let pred: ManagedPredicate = Arc::new(predicate);
-        *self.managed_predicate.write().unwrap_or_else(PoisonError::into_inner) = Some(pred.clone());
+    fn migrate_primary_to_managed(&self, target: MigrateTarget<'_>) {
         let (moved_days, moved_closed) = {
             let mut primary = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let mut days = Vec::new();
-            for (d, daily) in &mut primary.days {
-                let mut extracted = BTreeMap::new();
-                daily.clients.retain(|id, counts| {
-                    if pred(id) {
-                        extracted.insert(id.clone(), counts.clone());
-                        false
-                    } else {
-                        true
+            let mut closed = Vec::new();
+            match target {
+                MigrateTarget::Single(id) => {
+                    for (d, daily) in &mut primary.days {
+                        if let Some(endpoints) = daily.clients.remove(id) {
+                            days.push((d.clone(), BTreeMap::from([(id.to_string(), endpoints)])));
+                        }
                     }
-                });
-                if !extracted.is_empty() {
-                    days.push((d.clone(), extracted));
+                    if let Some(n) = primary.month.closed.remove(id) {
+                        closed.push((id.to_string(), n));
+                    }
+                }
+                MigrateTarget::Predicate(pred) => {
+                    for (d, daily) in &mut primary.days {
+                        let mut extracted = BTreeMap::new();
+                        daily.clients.retain(|id, counts| {
+                            if pred(id) {
+                                extracted.insert(id.clone(), counts.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !extracted.is_empty() {
+                            days.push((d.clone(), extracted));
+                        }
+                    }
+                    primary.month.closed.retain(|id, n| {
+                        if pred(id) {
+                            closed.push((id.clone(), *n));
+                            false
+                        } else {
+                            true
+                        }
+                    });
                 }
             }
-            let mut closed = Vec::new();
-            primary.month.closed.retain(|id, n| {
-                if pred(id) {
-                    closed.push((id.clone(), *n));
-                    false
-                } else {
-                    true
-                }
-            });
             (days, closed)
         };
         if !moved_days.is_empty() || !moved_closed.is_empty() {
@@ -520,6 +534,23 @@ impl Meter {
                 *total = total.saturating_add(n);
             }
         }
+    }
+
+    fn insert_known_managed(&self, known: &mut HashMap<String, String>, id: &str, day: &str) {
+        let cap = self.max_tracked_daily_ids();
+        Self::evict_known_managed(known, cap.saturating_sub(1), day);
+        if cap > 0 {
+            known.insert(id.to_string(), day.to_string());
+        }
+    }
+
+    /// Installs a classifier identifying persisted client IDs that belong to the
+    /// managed-key shard on startup and day-file reloads, and migrates any
+    /// already-loaded matching entries from the primary shard to the managed shard.
+    pub fn set_managed_predicate(&self, predicate: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let pred: ManagedPredicate = Arc::new(predicate);
+        *self.managed_predicate.write().unwrap_or_else(PoisonError::into_inner) = Some(pred.clone());
+        self.migrate_primary_to_managed(MigrateTarget::Predicate(&pred));
     }
     /// Builder variant of `set_managed_predicate`.
     pub fn with_managed_predicate(self: Arc<Self>, predicate: impl Fn(&str) -> bool + Send + Sync + 'static) -> Arc<Self> {
@@ -565,11 +596,7 @@ impl Meter {
         if self.dir.is_some() {
             return true;
         }
-        let cap = self.max_tracked_daily_ids();
-        Self::evict_known_managed(&mut known, cap.saturating_sub(1), day);
-        if cap > 0 {
-            known.insert(id.to_string(), day.to_string());
-        }
+        self.insert_known_managed(&mut known, id, day);
         false
     }
     /// When no managed predicate is configured, remember an identity seen with
@@ -596,28 +623,7 @@ impl Meter {
             }
         }
         if self.dir.is_some() {
-            let (moved_days, moved_closed) = {
-                let mut primary = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut days = Vec::new();
-                for (d, daily) in &mut primary.days {
-                    if let Some(endpoints) = daily.clients.remove(id) {
-                        days.push((d.clone(), endpoints));
-                    }
-                }
-                let closed = primary.month.closed.remove(id);
-                (days, closed)
-            };
-            if !moved_days.is_empty() || moved_closed.is_some() {
-                let mut managed = self.managed.lock().unwrap_or_else(PoisonError::into_inner);
-                for (d, endpoints) in moved_days {
-                    let target = managed.days.entry(d.clone()).or_insert_with(|| Daily::empty(d));
-                    merge_endpoints(target.clients.entry(id.to_string()).or_default(), endpoints);
-                }
-                if let Some(n) = moved_closed {
-                    let total = managed.month.closed.entry(id.to_string()).or_default();
-                    *total = total.saturating_add(n);
-                }
-            }
+            self.migrate_primary_to_managed(MigrateTarget::Single(id));
         }
         let mut known = self.known_managed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(prev_day) = known.get_mut(id) {
@@ -625,11 +631,7 @@ impl Meter {
                 *prev_day = day.to_string();
             }
         } else {
-            let cap = self.max_tracked_daily_ids();
-            Self::evict_known_managed(&mut known, cap.saturating_sub(1), day);
-            if cap > 0 {
-                known.insert(id.to_string(), day.to_string());
-            }
+            self.insert_known_managed(&mut known, id, day);
         }
     }
     fn shard(&self, managed: bool) -> &Mutex<State> {

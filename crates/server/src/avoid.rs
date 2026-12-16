@@ -88,7 +88,7 @@ impl Avoid {
     }
 
     /// As `resolve`, for `/v1/route`: where the map opens private streets at
-    /// a trip's ends (#92), a heads-up on one inside a gate matches it too.
+    /// a trip's ends, a heads-up on one inside a gate matches it too.
     pub(super) fn resolve_for_route(&self, map: &Map, p: &Params) -> Resolved {
         self.resolve_with(map, p, true)
     }

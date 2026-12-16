@@ -62,26 +62,45 @@ const DEEP_VERIFY_NODE_LIMIT: usize = 1_000_000;
 /// Runs full O(N) entry validation automatically for graphs up to `1_000_000`
 /// junctions; larger graphs run O(1) structural checks so mmap startup stays lazy.
 pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
-    load_inner(path, g, hierarchy_id, topology, down, order, DEEP_VERIFY_NODE_LIMIT, false)
+    let ctx = LoadContext {
+        g,
+        hierarchy_id,
+        topology,
+        down,
+        order,
+    };
+    load_inner(path, ctx, DEEP_VERIFY_NODE_LIMIT, false)
 }
 
 /// Like `load`, but always runs full O(N) arc, port, weight, escape-table, and
 /// lower-loop verification regardless of graph size (faulting cold pages).
 pub fn load_verified(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
-    load_inner(path, g, hierarchy_id, topology, down, order, DEEP_VERIFY_NODE_LIMIT, true)
+    let ctx = LoadContext {
+        g,
+        hierarchy_id,
+        topology,
+        down,
+        order,
+    };
+    load_inner(path, ctx, DEEP_VERIFY_NODE_LIMIT, true)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_inner(
-    path: &Path,
-    g: &Graph,
-    hierarchy_id: &str,
+struct LoadContext<'a> {
+    g: &'a Graph,
+    hierarchy_id: &'a str,
     topology: Arc<Hierarchy>,
     down: Arc<Down>,
     order: Arc<OnceLock<Vec<u32>>>,
-    deep_limit: usize,
-    force_deep: bool,
-) -> Result<Loaded> {
+}
+
+fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
+    let LoadContext {
+        g,
+        hierarchy_id,
+        topology,
+        down,
+        order,
+    } = ctx;
     let secs = MappedSections::open(path, MAGIC)?;
     let graph_id = secs.get("graph_id").context("no graph_id")?;
     ensure!(
@@ -436,7 +455,14 @@ mod tests {
         let valid_path = dir.join("valid.tt");
         write(&valid_path, &g, &id, &prof, &c, &json!({})).unwrap();
         let order_lazy = Arc::new(OnceLock::new());
-        load_inner(&valid_path, &g, &id, h.clone(), down.clone(), order_lazy.clone(), 0, false).unwrap();
+        let ctx = |ord| LoadContext {
+            g: &g,
+            hierarchy_id: &id,
+            topology: h.clone(),
+            down: down.clone(),
+            order: ord,
+        };
+        load_inner(&valid_path, ctx(order_lazy.clone()), 0, false).unwrap();
         assert!(order_lazy.get().is_none(), "lazy load > deep_limit must not scan topology.rank");
         load_verified(&valid_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
 
@@ -445,8 +471,8 @@ mod tests {
         c.up_weights[0] = f32::NAN;
         let bad_w_path = dir.join("bad-weight.tt");
         write(&bad_w_path, &g, &id, &prof, &c, &json!({})).unwrap();
-        load_inner(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()), 0, false).unwrap();
-        assert!(load_inner(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()), 0, true).is_err());
+        load_inner(&bad_w_path, ctx(Arc::new(OnceLock::new())), 0, false).unwrap();
+        assert!(load_inner(&bad_w_path, ctx(Arc::new(OnceLock::new())), 0, true).is_err());
         assert!(load_verified(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).is_err());
 
         // 3. Structural O(1) corruption (bad boundary offset) is ALWAYS caught even on lazy path.
@@ -455,7 +481,7 @@ mod tests {
         c.up_node_first[n] = c.up_node_first[n].wrapping_add(1);
         let bad_hdr_path = dir.join("bad-boundary.tt");
         write(&bad_hdr_path, &g, &id, &prof, &c, &json!({})).unwrap();
-        assert!(load_inner(&bad_hdr_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()), 0, false).is_err());
+        assert!(load_inner(&bad_hdr_path, ctx(Arc::new(OnceLock::new())), 0, false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

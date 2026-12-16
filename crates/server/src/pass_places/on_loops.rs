@@ -1,4 +1,4 @@
-//! `passPlaces` on a loop (#209, docs/API.md, "Places on a loop"): a loop
+//! `passPlaces` on a loop (docs/API.md, "Places on a loop"): a loop
 //! that passes a few places worth seeing, chosen by the engine, and says which.
 //!
 //! The loop is planned as asked first (the plain loop: exactly the answer
@@ -358,23 +358,22 @@ enum Escape {
     None,
 }
 
+struct EscapeCtx<'a, 'b> {
+    g: &'a Graph,
+    m: &'a Metric<'b>,
+    place_point: [f64; 2],
+    start_edge: u32,
+    control: &'a SearchControl,
+}
+
 /// Multi-source Dijkstra from `seeds` (`(directed_edge, initial_busy_m)`) in
 /// one direction (`forward`: leaving `head`; backward: entering `tail`)
 /// without U-turns, until reaching `start_edge` or a non-busy stretch at least
 /// `APPROACH_ESCAPE_M` from `place_point`, capped at `limit` busy metres and
 /// `APPROACH_MAX_SETTLED` settled states. Charges every settled state to
 /// `control`.
-#[allow(clippy::too_many_arguments)]
-fn escape_busy(
-    g: &Graph,
-    m: &Metric,
-    seeds: &[(u32, f64)],
-    place_point: [f64; 2],
-    start_edge: u32,
-    forward: bool,
-    limit: f64,
-    control: &SearchControl,
-) -> Result<Escape, SearchStopped> {
+fn escape_busy(ctx: &EscapeCtx<'_, '_>, seeds: &[(u32, f64)], forward: bool, limit: f64) -> Result<Escape, SearchStopped> {
+    let (g, m, place_point, start_edge, control) = (ctx.g, ctx.m, ctx.place_point, ctx.start_edge, ctx.control);
     if limit <= 0.0 || seeds.is_empty() {
         return Ok(Escape::None);
     }
@@ -509,8 +508,15 @@ fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64, 
             0.0
         }
     };
+    let ctx = EscapeCtx {
+        g,
+        m,
+        place_point: pass.point,
+        start_edge,
+        control,
+    };
     let in_seeds: Vec<(u32, f64)> = dirs.iter().map(|&(busy, de)| (de, self_busy(de, busy))).collect();
-    let (origin_in, in_busy, mut edges) = match escape_busy(g, m, &in_seeds, pass.point, start_edge, false, cap, control)? {
+    let (origin_in, in_busy, mut edges) = match escape_busy(&ctx, &in_seeds, false, cap)? {
         Escape::Found { origin, busy, edges } => (origin, busy, edges),
         Escape::Capped(mut edges) => {
             edges.sort_unstable();
@@ -532,7 +538,7 @@ fn approach_busy(g: &Graph, m: &Metric, pass: &Pass, start_edge: u32, cap: f64, 
             (de, init)
         })
         .collect();
-    match escape_busy(g, m, &out_seeds, pass.point, start_edge, true, rem, control)? {
+    match escape_busy(&ctx, &out_seeds, true, rem)? {
         Escape::Found { edges: out_edges, .. } => {
             edges.extend(out_edges);
             edges.sort_unstable();

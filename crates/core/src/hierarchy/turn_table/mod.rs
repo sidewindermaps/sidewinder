@@ -1,4 +1,4 @@
-//! Turn-table node-level customizable contraction hierarchies (#273):
+//! Turn-table node-level customizable contraction hierarchies:
 //! direct exact queries and shortcut unpacking on top of the existing
 //! junction-level `.hier` topology (`SWHIER04`), with zero topology expansion.
 //!
@@ -23,6 +23,7 @@ pub mod customize;
 pub mod io;
 pub mod query;
 pub mod rphast;
+pub(crate) mod unpack;
 
 pub use customize::{Customized, customize, customize_until, customize_with};
 pub use io::{Loaded, load, load_verified, write};

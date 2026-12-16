@@ -360,6 +360,28 @@ impl Bounds {
     }
 }
 
+/// Input timed street runs and nearby late points for isochrone gridding.
+#[derive(Clone, Copy)]
+struct TimedInput<'a> {
+    points: &'a [([f64; 2], f32)],
+    runs: &'a [Range<usize>],
+    beside: &'a [[f64; 2]],
+}
+
+#[derive(Clone, Copy)]
+struct StopCheck<'a> {
+    stop: &'a dyn Fn() -> bool,
+    sync_stop: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+struct BuildConfig<'a> {
+    shortest: f32,
+    longest: f32,
+    shape: &'a Shape,
+    scale: f64,
+    threads: usize,
+}
+
 /// `areas`, given up (each band empty) once `stop` says so: it's asked
 /// between grids and between their pieces.
 pub fn areas_until(
@@ -370,7 +392,7 @@ pub fn areas_until(
     shape: &Shape,
     stop: &dyn Fn() -> bool,
 ) -> Vec<Vec<Polygon>> {
-    areas_impl(points, runs, beside, bands, shape, 1, stop, None)
+    areas_impl(TimedInput { points, runs, beside }, bands, shape, 1, StopCheck { stop, sync_stop: None })
 }
 
 /// `areas_until`, optionally splitting independent grid-row work across up to
@@ -385,20 +407,19 @@ pub fn areas_until_parallel(
     threads: usize,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Vec<Vec<Polygon>> {
-    areas_impl(points, runs, beside, bands, shape, threads.max(1), &|| stop(), Some(stop))
+    areas_impl(
+        TimedInput { points, runs, beside },
+        bands,
+        shape,
+        threads.max(1),
+        StopCheck {
+            stop: &|| stop(),
+            sync_stop: Some(stop),
+        },
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn areas_impl(
-    points: &[([f64; 2], f32)],
-    runs: &[Range<usize>],
-    beside: &[[f64; 2]],
-    bands: &[f32],
-    shape: &Shape,
-    threads: usize,
-    stop: &dyn Fn() -> bool,
-    sync_stop: Option<&(dyn Fn() -> bool + Sync)>,
-) -> Vec<Vec<Polygon>> {
+fn areas_impl(input: TimedInput<'_>, bands: &[f32], shape: &Shape, threads: usize, stop: StopCheck<'_>) -> Vec<Vec<Polygon>> {
     let mut times: Vec<f32> = bands.iter().copied().filter(|b| b.is_finite()).collect();
     times.sort_by(f32::total_cmp);
     times.dedup();
@@ -407,7 +428,7 @@ fn areas_impl(
     }
     let shortest = times[0];
     let longest = times.last().copied().unwrap_or(0.0);
-    let Some(bounds) = Bounds::compute(points, runs, longest, stop) else {
+    let Some(bounds) = Bounds::compute(input.points, input.runs, longest, stop.stop) else {
         return vec![Vec::new(); bands.len()];
     };
     let mut scratch = GridScratch::default();
@@ -415,36 +436,35 @@ fn areas_impl(
     let scales = [1.0, 1.5, 2.25, 3.375, 5.0625];
     for (si, &scale) in scales.iter().enumerate() {
         found = vec![Vec::new(); times.len()];
-        if stop() {
+        if (stop.stop)() {
             return vec![Vec::new(); bands.len()];
         }
         let Some(grid) = Grid::build(
-            points,
-            runs,
-            beside,
+            input,
             &bounds,
-            shortest,
-            longest,
-            shape,
-            scale,
-            threads,
+            BuildConfig {
+                shortest,
+                longest,
+                shape,
+                scale,
+                threads,
+            },
             &mut scratch,
             stop,
-            sync_stop,
         ) else {
             break;
         };
         let can_retry = si + 1 < scales.len();
         let mut exceeded = false;
         for view in &grid.views {
-            if stop() {
+            if (stop.stop)() {
                 return vec![Vec::new(); bands.len()];
             }
-            let Some(view_polys) = grid.view_areas(view, &times, can_retry.then_some(shape.max_vertices), threads, stop, sync_stop) else {
+            let Some(view_polys) = grid.view_areas(view, &times, can_retry.then_some(shape.max_vertices), threads, stop) else {
                 exceeded = true;
                 break;
             };
-            if stop() {
+            if (stop.stop)() {
                 return vec![Vec::new(); bands.len()];
             }
             for (k, polygons) in view_polys.into_iter().enumerate() {
@@ -888,9 +908,241 @@ struct Grid {
     shape: Shape,
 }
 
+#[derive(Clone, Copy)]
+struct GridProjector {
+    first_lng: f64,
+    origin_lng: f64,
+    origin_lat: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl GridProjector {
+    #[inline(always)]
+    fn project(&self, p: [f64; 2]) -> [f64; 2] {
+        let qx = self.first_lng + crate::geo::longitude_delta(self.first_lng, p[0]);
+        [(qx - self.origin_lng) / self.dx, (p[1] - self.origin_lat) / self.dy]
+    }
+}
+
+struct Pass1Out {
+    outside_reach: Vec<([f64; 2], f32)>,
+    edge_covers: Vec<(i64, i64, i64, i64, f32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Pass1Env<'a> {
+    proj: GridProjector,
+    points: &'a [([f64; 2], f32)],
+    longest: f32,
+    m: i64,
+    n_i64: i64,
+    w: usize,
+    h: usize,
+    words: usize,
+}
+
+fn pass1_runs(
+    env: Pass1Env<'_>,
+    r_slice: &[Range<usize>],
+    stop: &dyn Fn() -> bool,
+    mut mark_reach: impl FnMut(usize, u64),
+    mut min_time: impl FnMut(usize, f32),
+) -> Option<Pass1Out> {
+    let Pass1Env {
+        proj,
+        points,
+        longest,
+        m,
+        n_i64,
+        w,
+        h,
+        words,
+    } = env;
+    let (w_i64, h_i64) = (w as i64, h as i64);
+    let sq = |v: f64| (v - 0.5).floor() as i64;
+    let mut outside_reach = Vec::new();
+    let mut edge_covers = Vec::new();
+    let mut cnt = 0usize;
+
+    let mut record_reach = |pt: [f64; 2], t: f32| {
+        if t <= longest {
+            let (ci, cj) = (pt[0].floor() as i64, pt[1].floor() as i64);
+            if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
+                mark_reach(cj as usize * words + (ci as usize >> 6), 1u64 << (ci as usize & 63));
+            } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
+                outside_reach.push((pt, t));
+            }
+        }
+    };
+    let mut stamp_cover = |x0: i64, x1: i64, y0: i64, y1: i64, tmin: f32| {
+        if x0 >= 0 && x1 < w_i64 && y0 >= 0 && y1 < h_i64 {
+            for y in y0..=y1 {
+                let row = y as usize * w;
+                for x in x0..=x1 {
+                    min_time(row + x as usize, tmin);
+                }
+            }
+        } else {
+            edge_covers.push((x0 - m, x1 + 1 + m, y0 - m, y1 + 1 + m, tmin));
+        }
+    };
+
+    for run in r_slice {
+        if run.is_empty() {
+            continue;
+        }
+        let slice = &points[run.clone()];
+        let (p0, t0) = slice[0];
+        let mut a = proj.project(p0);
+        let mut ta = t0;
+        record_reach(a, ta);
+        if slice.len() == 1 {
+            if ta <= longest {
+                let (x, y) = (sq(a[0]), sq(a[1]));
+                stamp_cover(x, x, y, y, ta);
+            }
+            continue;
+        }
+        for &(q, tb) in &slice[1..] {
+            cnt += 1;
+            if cnt.is_multiple_of(8192) && stop() {
+                return None;
+            }
+            let b = proj.project(q);
+            record_reach(b, tb);
+            let tmin = ta.min(tb);
+            if tmin <= longest {
+                let (x0, x1) = (sq(a[0].min(b[0])), sq(a[0].max(b[0])));
+                let (y0, y1) = (sq(a[1].min(b[1])), sq(a[1].max(b[1])));
+                stamp_cover(x0, x1, y0, y1, tmin);
+            }
+            a = b;
+            ta = tb;
+        }
+        // Match original cover's trailing lone-end iteration `(last, last)` when `ta <= longest`.
+        if ta <= longest {
+            let (x, y) = (sq(a[0]), sq(a[1]));
+            stamp_cover(x, x, y, y, ta);
+        }
+    }
+    Some(Pass1Out { outside_reach, edge_covers })
+}
+
+struct Pass2Env<'a> {
+    proj: GridProjector,
+    points: &'a [([f64; 2], f32)],
+    need_bits: &'a [u64],
+    n_i64: i64,
+    w: usize,
+    h: usize,
+    words: usize,
+}
+
+fn project_pass2_points(
+    env: &Pass2Env<'_>,
+    r_slice: &[Range<usize>],
+    b_slice: &[[f64; 2]],
+    stop: &dyn Fn() -> bool,
+    mut on_inside: impl FnMut(f64, f64, f32, usize, u32),
+    mut on_outside: impl FnMut([f64; 2], f32),
+) -> bool {
+    let (w_i64, h_i64) = (env.w as i64, env.h as i64);
+    let mut cnt = 0usize;
+    let mut visit_pt = |p: [f64; 2], t: f32| -> bool {
+        cnt += 1;
+        if cnt.is_multiple_of(8192) && stop() {
+            return false;
+        }
+        let g = env.proj.project(p);
+        let (ci, cj) = (g[0].floor() as i64, g[1].floor() as i64);
+        if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
+            let cju = cj as usize;
+            let ciu = ci as usize;
+            if (env.need_bits[cju * env.words + (ciu >> 6)] >> (ciu & 63)) & 1 != 0 {
+                let cidx = (cju * env.w + ciu) as u32;
+                on_inside(g[0], g[1], t, cju, cidx);
+            }
+        } else if ci >= -env.n_i64 && ci < w_i64 + env.n_i64 && cj >= -env.n_i64 && cj < h_i64 + env.n_i64 {
+            on_outside(g, t);
+        }
+        true
+    };
+    for run in r_slice {
+        for &(p, t) in &env.points[run.clone()] {
+            if !visit_pt(p, t) {
+                return false;
+            }
+        }
+    }
+    for &p in b_slice {
+        if !visit_pt(p, f32::INFINITY) {
+            return false;
+        }
+    }
+    true
+}
+
 impl Grid {
+    fn projector(&self, first: [f64; 2]) -> GridProjector {
+        GridProjector {
+            first_lng: first[0],
+            origin_lng: self.origin[0],
+            origin_lat: self.origin[1],
+            dx: self.dx,
+            dy: self.dy,
+        }
+    }
+
+    fn cover_runs(&mut self, proj: GridProjector, input: TimedInput<'_>, longest: f32, m: i64, tmp: &mut Vec<f32>, stop: &dyn Fn() -> bool) -> bool {
+        let TimedInput { points, runs, .. } = input;
+        let sq = |v: f64| (v - 0.5).floor() as i64;
+        let (w, h) = (self.w, self.h);
+        let (w_i64, h_i64) = (w as i64, h as i64);
+        let mut edge_covers: Vec<(i64, i64, i64, i64, f32)> = Vec::new();
+        let mut count = 0usize;
+        for run in runs {
+            let slice = &points[run.clone()];
+            for k in 0..slice.len() {
+                count += 1;
+                if count.is_multiple_of(4096) && stop() {
+                    return false;
+                }
+                let (p, t) = slice[k];
+                let (q, u) = if k + 1 < slice.len() { slice[k + 1] } else { (p, t) };
+                let tmin = t.min(u);
+                if tmin <= longest {
+                    let (a, b) = (proj.project(p), proj.project(q));
+                    let (x0, x1) = (sq(a[0].min(b[0])), sq(a[0].max(b[0])));
+                    let (y0, y1) = (sq(a[1].min(b[1])), sq(a[1].max(b[1])));
+                    if x0 >= 0 && x1 < w_i64 && y0 >= 0 && y1 < h_i64 {
+                        for y in y0..=y1 {
+                            let row = y as usize * w;
+                            for x in x0..=x1 {
+                                let slot = &mut self.time[row + x as usize];
+                                *slot = slot.min(tmin);
+                            }
+                        }
+                    } else {
+                        edge_covers.push((x0 - m, x1 + 1 + m, y0 - m, y1 + 1 + m, tmin));
+                    }
+                }
+            }
+        }
+        self.finish_cover(tmp, m as usize, &edge_covers);
+        true
+    }
+
+    fn apply_nearest_walk(&mut self, nearest: &[(f32, f32)], longest: f32) {
+        let walk = (self.cell / self.shape.speed) as f32;
+        for (n, &(d2, t)) in self.time.iter_mut().zip(nearest) {
+            if t <= longest {
+                *n = n.min(t + d2.sqrt() * walk);
+            }
+        }
+    }
+
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         points: &[([f64; 2], f32)],
         runs: &[Range<usize>],
@@ -903,54 +1155,20 @@ impl Grid {
         let bounds = Bounds::compute(points, runs, longest, stop)?;
         let mut scratch = GridScratch::default();
         let mut grid = Self::allocate(&bounds, shape, scale, &mut scratch.time);
-        let first = bounds.first;
-        let (origin_lng, origin_lat, dx, dy) = (grid.origin[0], grid.origin[1], grid.dx, grid.dy);
-        let at = |p: [f64; 2]| {
-            let q = [first[0] + crate::geo::longitude_delta(first[0], p[0]), p[1]];
-            [(q[0] - origin_lng) / dx, (q[1] - origin_lat) / dy]
-        };
-        let mut edge_covers = Vec::new();
+        let proj = grid.projector(bounds.first);
         let m = (grid.shape.tolerance / grid.cell).ceil().max(0.0) as i64;
-        let sq = |v: f64| (v - 0.5).floor() as i64;
-        let (w, h) = (grid.w, grid.h);
-        for run in runs {
-            let slice = &points[run.clone()];
-            for k in 0..slice.len() {
-                let (p, t) = slice[k];
-                let (q, u) = if k + 1 < slice.len() { slice[k + 1] } else { (p, t) };
-                let tmin = t.min(u);
-                if tmin <= longest {
-                    let (a, b) = (at(p), at(q));
-                    let (x0, x1) = (sq(a[0].min(b[0])), sq(a[0].max(b[0])));
-                    let (y0, y1) = (sq(a[1].min(b[1])), sq(a[1].max(b[1])));
-                    if x0 >= 0 && x1 < w as i64 && y0 >= 0 && y1 < h as i64 {
-                        for y in y0..=y1 {
-                            for x in x0..=x1 {
-                                let slot = &mut grid.time[y as usize * w + x as usize];
-                                *slot = slot.min(tmin);
-                            }
-                        }
-                    } else {
-                        edge_covers.push((x0 - m, x1 + 1 + m, y0 - m, y1 + 1 + m, tmin));
-                    }
-                }
-            }
+        if !grid.cover_runs(proj, TimedInput { points, runs, beside: &[] }, longest, m, &mut scratch.tmp, stop) {
+            return None;
         }
-        grid.finish_cover(&mut scratch.tmp, m as usize, &edge_covers);
         let mut nearest = vec![(f32::INFINITY, f32::INFINITY); grid.w * grid.h];
         let reach = Reach::new(grid.shape.buffer / grid.cell);
         for (i, &(p, t)) in splats.iter().enumerate() {
             if i % 4096 == 0 && stop() {
                 return None;
             }
-            grid.nearest(&mut nearest, at(p), t, &reach);
+            grid.nearest(&mut nearest, proj.project(p), t, &reach);
         }
-        let walk = (grid.cell / grid.shape.speed) as f32;
-        for (n, &(d2, t)) in grid.time.iter_mut().zip(&nearest) {
-            if t <= longest {
-                *n = n.min(t + d2.sqrt() * walk);
-            }
-        }
+        grid.apply_nearest_walk(&nearest, longest);
         Some(grid)
     }
 
@@ -1054,94 +1272,48 @@ impl Grid {
     /// exact `cover`, followed by cell-bucketed, ring-pruned exact `nearest`
     /// (with Chebyshev reachability & occupied-ring skipping and optional
     /// row-parallel execution across idle workers).
-    #[allow(clippy::too_many_arguments)]
-    fn build(
-        points: &[([f64; 2], f32)],
-        runs: &[Range<usize>],
-        beside: &[[f64; 2]],
-        bounds: &Bounds,
-        shortest: f32,
-        longest: f32,
-        shape: &Shape,
-        scale: f64,
-        threads: usize,
-        scratch: &mut GridScratch,
-        stop: &dyn Fn() -> bool,
-        sync_stop: Option<&(dyn Fn() -> bool + Sync)>,
-    ) -> Option<Grid> {
+    fn build(input: TimedInput<'_>, bounds: &Bounds, cfg: BuildConfig<'_>, scratch: &mut GridScratch, stop: StopCheck<'_>) -> Option<Grid> {
+        let BuildConfig {
+            shortest,
+            longest,
+            shape,
+            scale,
+            threads,
+        } = cfg;
+        let TimedInput { points, runs, beside } = input;
         let mut grid = Self::allocate(bounds, shape, scale, &mut scratch.time);
-        let first = bounds.first;
-        let (origin_lng, origin_lat, dx, dy) = (grid.origin[0], grid.origin[1], grid.dx, grid.dy);
-        let at = |p: [f64; 2]| {
-            let q = [first[0] + crate::geo::longitude_delta(first[0], p[0]), p[1]];
-            [(q[0] - origin_lng) / dx, (q[1] - origin_lat) / dy]
-        };
+        let proj = grid.projector(bounds.first);
 
         let (w, h) = (grid.w, grid.h);
-        let (w_i64, h_i64) = (w as i64, h as i64);
         let wh = w * h;
         let m = (grid.shape.tolerance / grid.cell).ceil().max(0.0) as i64;
-        let sq = |v: f64| (v - 0.5).floor() as i64;
         let r = grid.shape.buffer / grid.cell;
 
         if bounds.has_nan || r <= 0.0 {
-            let mut edge_covers: Vec<(i64, i64, i64, i64, f32)> = Vec::new();
-            let mut count = 0usize;
-            for run in runs {
-                let slice = &points[run.clone()];
-                for k in 0..slice.len() {
-                    count += 1;
-                    if count.is_multiple_of(4096) && stop() {
-                        return None;
-                    }
-                    let (p, t) = slice[k];
-                    let (q, u) = if k + 1 < slice.len() { slice[k + 1] } else { (p, t) };
-                    let tmin = t.min(u);
-                    if tmin <= longest {
-                        let (a, b) = (at(p), at(q));
-                        let (x0, x1) = (sq(a[0].min(b[0])), sq(a[0].max(b[0])));
-                        let (y0, y1) = (sq(a[1].min(b[1])), sq(a[1].max(b[1])));
-                        if x0 >= 0 && x1 < w_i64 && y0 >= 0 && y1 < h_i64 {
-                            for y in y0..=y1 {
-                                let row = y as usize * w;
-                                for x in x0..=x1 {
-                                    let slot = &mut grid.time[row + x as usize];
-                                    *slot = slot.min(tmin);
-                                }
-                            }
-                        } else {
-                            edge_covers.push((x0 - m, x1 + 1 + m, y0 - m, y1 + 1 + m, tmin));
-                        }
-                    }
-                }
+            if !grid.cover_runs(proj, input, longest, m, &mut scratch.tmp, stop.stop) {
+                return None;
             }
-            grid.finish_cover(&mut scratch.tmp, m as usize, &edge_covers);
             if r > 0.0 {
                 let mut nearest = vec![(f32::INFINITY, f32::INFINITY); wh];
                 let reach = Reach::new(r);
                 let mut idx = 0usize;
                 for run in runs {
                     for &(p, t) in &points[run.clone()] {
-                        if idx.is_multiple_of(4096) && stop() {
+                        if idx.is_multiple_of(4096) && (stop.stop)() {
                             return None;
                         }
                         idx += 1;
-                        grid.nearest(&mut nearest, at(p), t, &reach);
+                        grid.nearest(&mut nearest, proj.project(p), t, &reach);
                     }
                 }
                 for &p in beside {
-                    if idx.is_multiple_of(4096) && stop() {
+                    if idx.is_multiple_of(4096) && (stop.stop)() {
                         return None;
                     }
                     idx += 1;
-                    grid.nearest(&mut nearest, at(p), f32::INFINITY, &reach);
+                    grid.nearest(&mut nearest, proj.project(p), f32::INFINITY, &reach);
                 }
-                let walk = (grid.cell / grid.shape.speed) as f32;
-                for (n, &(d2, t)) in grid.time.iter_mut().zip(&nearest) {
-                    if t <= longest {
-                        *n = n.min(t + d2.sqrt() * walk);
-                    }
-                }
+                grid.apply_nearest_walk(&nearest, longest);
             }
             return Some(grid);
         }
@@ -1159,17 +1331,22 @@ impl Grid {
         scratch.has_reach_bits.resize(bit_len, 0);
         let mut outside_reach: Vec<([f64; 2], f32)> = Vec::new();
         let mut edge_covers: Vec<(i64, i64, i64, i64, f32)> = Vec::new();
-        let mut checked = 0usize;
+        let p1_env = Pass1Env {
+            proj,
+            points,
+            longest,
+            m,
+            n_i64,
+            w,
+            h,
+            words,
+        };
 
-        if let Some(s_stop) = sync_stop
+        if let Some(s_stop) = stop.sync_stop
             && threads > 1
             && points.len() >= 65_536
             && runs.len() >= threads * 4
         {
-            struct Pass1Out {
-                outside_reach: Vec<([f64; 2], f32)>,
-                edge_covers: Vec<(i64, i64, i64, i64, f32)>,
-            }
             #[inline(always)]
             fn atomic_min_f32(slot: &AtomicU32, val: f32) {
                 let mut cur = slot.load(Ordering::Relaxed);
@@ -1196,90 +1373,18 @@ impl Grid {
             let time_atomic = &scratch.time_atomic[..wh];
             let reach_atomic = &scratch.reach_atomic[..bit_len];
             let run_chunk = runs.len().div_ceil(threads).max(1);
-            let p1_worker = |r_slice: &[Range<usize>]| -> Option<Pass1Out> {
-                let mut local_out = Vec::new();
-                let mut local_edge = Vec::new();
-                let mut cnt = 0usize;
-                for run in r_slice {
-                    if run.is_empty() {
-                        continue;
-                    }
-                    let slice = &points[run.clone()];
-                    let (p0, t0) = slice[0];
-                    let mut a = at(p0);
-                    let mut ta = t0;
-                    if ta <= longest {
-                        let (ci, cj) = (a[0].floor() as i64, a[1].floor() as i64);
-                        if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                            let wi = cj as usize * words + (ci as usize >> 6);
-                            let bit = 1u64 << (ci as usize & 63);
-                            if reach_atomic[wi].load(Ordering::Relaxed) & bit == 0 {
-                                reach_atomic[wi].fetch_or(bit, Ordering::Relaxed);
-                            }
-                        } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                            local_out.push((a, ta));
+            let p1_worker = |r_slice: &[Range<usize>]| {
+                pass1_runs(
+                    p1_env,
+                    r_slice,
+                    &|| s_stop(),
+                    |wi, bit| {
+                        if reach_atomic[wi].load(Ordering::Relaxed) & bit == 0 {
+                            reach_atomic[wi].fetch_or(bit, Ordering::Relaxed);
                         }
-                    }
-                    if slice.len() == 1 {
-                        if ta <= longest {
-                            let (x, y) = (sq(a[0]), sq(a[1]));
-                            if x >= 0 && x < w_i64 && y >= 0 && y < h_i64 {
-                                atomic_min_f32(&time_atomic[y as usize * w + x as usize], ta);
-                            } else {
-                                local_edge.push((x - m, x + 1 + m, y - m, y + 1 + m, ta));
-                            }
-                        }
-                        continue;
-                    }
-                    for &(q, tb) in &slice[1..] {
-                        cnt += 1;
-                        if cnt.is_multiple_of(8192) && s_stop() {
-                            return None;
-                        }
-                        let b = at(q);
-                        if tb <= longest {
-                            let (ci, cj) = (b[0].floor() as i64, b[1].floor() as i64);
-                            if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                                let wi = cj as usize * words + (ci as usize >> 6);
-                                let bit = 1u64 << (ci as usize & 63);
-                                if reach_atomic[wi].load(Ordering::Relaxed) & bit == 0 {
-                                    reach_atomic[wi].fetch_or(bit, Ordering::Relaxed);
-                                }
-                            } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                                local_out.push((b, tb));
-                            }
-                        }
-                        let tmin = ta.min(tb);
-                        if tmin <= longest {
-                            let (x0, x1) = (sq(a[0].min(b[0])), sq(a[0].max(b[0])));
-                            let (y0, y1) = (sq(a[1].min(b[1])), sq(a[1].max(b[1])));
-                            if x0 >= 0 && x1 < w_i64 && y0 >= 0 && y1 < h_i64 {
-                                for y in y0..=y1 {
-                                    let row = y as usize * w;
-                                    for x in x0..=x1 {
-                                        atomic_min_f32(&time_atomic[row + x as usize], tmin);
-                                    }
-                                }
-                            } else {
-                                local_edge.push((x0 - m, x1 + 1 + m, y0 - m, y1 + 1 + m, tmin));
-                            }
-                        }
-                        a = b;
-                        ta = tb;
-                    }
-                    if ta <= longest {
-                        let (x, y) = (sq(a[0]), sq(a[1]));
-                        if x >= 0 && x < w_i64 && y >= 0 && y < h_i64 {
-                            atomic_min_f32(&time_atomic[y as usize * w + x as usize], ta);
-                        } else {
-                            local_edge.push((x - m, x + 1 + m, y - m, y + 1 + m, ta));
-                        }
-                    }
-                }
-                Some(Pass1Out {
-                    outside_reach: local_out,
-                    edge_covers: local_edge,
-                })
+                    },
+                    |idx, val| atomic_min_f32(&time_atomic[idx], val),
+                )
             };
             let p1_res = std::thread::scope(|s| {
                 let mut slices = Vec::with_capacity(threads);
@@ -1313,80 +1418,18 @@ impl Grid {
                 *dst = *slot.get_mut();
             }
         } else {
-            for run in runs {
-                if run.is_empty() {
-                    continue;
-                }
-                let slice = &points[run.clone()];
-                let (p0, t0) = slice[0];
-                let mut a = at(p0);
-                let mut ta = t0;
-                if ta <= longest {
-                    let (ci, cj) = (a[0].floor() as i64, a[1].floor() as i64);
-                    if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                        let wi = cj as usize * words + (ci as usize >> 6);
-                        scratch.has_reach_bits[wi] |= 1u64 << (ci as usize & 63);
-                    } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                        outside_reach.push((a, ta));
-                    }
-                }
-                if slice.len() == 1 {
-                    if ta <= longest {
-                        let (x, y) = (sq(a[0]), sq(a[1]));
-                        if x >= 0 && x < w_i64 && y >= 0 && y < h_i64 {
-                            let slot = &mut grid.time[y as usize * w + x as usize];
-                            *slot = slot.min(ta);
-                        } else {
-                            edge_covers.push((x - m, x + 1 + m, y - m, y + 1 + m, ta));
-                        }
-                    }
-                    continue;
-                }
-                for &(q, tb) in &slice[1..] {
-                    checked += 1;
-                    if checked.is_multiple_of(8192) && stop() {
-                        return None;
-                    }
-                    let b = at(q);
-                    if tb <= longest {
-                        let (ci, cj) = (b[0].floor() as i64, b[1].floor() as i64);
-                        if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                            let wi = cj as usize * words + (ci as usize >> 6);
-                            scratch.has_reach_bits[wi] |= 1u64 << (ci as usize & 63);
-                        } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                            outside_reach.push((b, tb));
-                        }
-                    }
-                    let tmin = ta.min(tb);
-                    if tmin <= longest {
-                        let (x0, x1) = (sq(a[0].min(b[0])), sq(a[0].max(b[0])));
-                        let (y0, y1) = (sq(a[1].min(b[1])), sq(a[1].max(b[1])));
-                        if x0 >= 0 && x1 < w_i64 && y0 >= 0 && y1 < h_i64 {
-                            for y in y0..=y1 {
-                                let row = y as usize * w;
-                                for x in x0..=x1 {
-                                    let slot = &mut grid.time[row + x as usize];
-                                    *slot = slot.min(tmin);
-                                }
-                            }
-                        } else {
-                            edge_covers.push((x0 - m, x1 + 1 + m, y0 - m, y1 + 1 + m, tmin));
-                        }
-                    }
-                    a = b;
-                    ta = tb;
-                }
-                // Match original cover's trailing lone-end iteration `(last, last)` when `ta <= longest`.
-                if ta <= longest {
-                    let (x, y) = (sq(a[0]), sq(a[1]));
-                    if x >= 0 && x < w_i64 && y >= 0 && y < h_i64 {
-                        let slot = &mut grid.time[y as usize * w + x as usize];
-                        *slot = slot.min(ta);
-                    } else {
-                        edge_covers.push((x - m, x + 1 + m, y - m, y + 1 + m, ta));
-                    }
-                }
-            }
+            let part = pass1_runs(
+                p1_env,
+                runs,
+                stop.stop,
+                |wi, bit| scratch.has_reach_bits[wi] |= bit,
+                |idx, val| {
+                    let slot = &mut grid.time[idx];
+                    *slot = slot.min(val);
+                },
+            )?;
+            outside_reach = part.outside_reach;
+            edge_covers = part.edge_covers;
         }
 
         // Complete separable `cover` so `grid.time` holds all covered nodes.
@@ -1399,22 +1442,9 @@ impl Grid {
         if !outside_reach.is_empty() {
             let reach = Reach::new(r);
             for &(p, _) in &outside_reach {
-                let (ci, cj) = (p[0].floor() as i64, p[1].floor() as i64);
-                for j in (cj - reach.n).max(0)..=(cj + reach.n).min(h_i64 - 1) {
-                    let ey = j as f64 + 0.5 - p[1];
-                    let ey2 = ey * ey;
-                    if ey2 as f32 > r2_f32 {
-                        continue;
-                    }
-                    let span = reach.columns[(j - cj).unsigned_abs() as usize];
-                    let row_w = j as usize * words;
-                    for i in (ci - span).max(0)..=(ci + span).min(w_i64 - 1) {
-                        let ex = i as f64 + 0.5 - p[0];
-                        if (ex * ex + ey2) as f32 <= r2_f32 {
-                            scratch.near_reach_bits[row_w + (i as usize >> 6)] |= 1u64 << (i as usize & 63);
-                        }
-                    }
-                }
+                grid.for_each_node_in_reach(p, &reach, |i, j, _, _| {
+                    scratch.near_reach_bits[j * words + (i >> 6)] |= 1u64 << (i & 63);
+                });
             }
         }
 
@@ -1463,16 +1493,24 @@ impl Grid {
         scratch.occ_bits.clear();
         scratch.occ_bits.resize(bit_len, 0);
 
+        let p2_env = Pass2Env {
+            proj,
+            points,
+            need_bits: &scratch.need_bits,
+            n_i64,
+            w,
+            h,
+            words,
+        };
         let total_pts_est = points.len() + beside.len();
         let kept_pts: usize;
-        if let Some(s_stop) = sync_stop
+        if let Some(s_stop) = stop.sync_stop
             && threads > 1
             && total_pts_est >= 65_536
             && h >= threads * 4
         {
             let band_rows = h.div_ceil(threads);
             let n_bands = h.div_ceil(band_rows);
-            let need_bits = &scratch.need_bits;
             let run_chunk = runs.len().div_ceil(threads).max(1);
             let bes_chunk = beside.len().div_ceil(threads).max(1);
 
@@ -1485,57 +1523,18 @@ impl Grid {
                 let est_per_band = ((r_slice.len() * 4 + b_slice.len()) / n_bands).max(64);
                 let mut bands: Vec<Vec<(f64, f64, f32, u32)>> = (0..n_bands).map(|_| Vec::with_capacity(est_per_band)).collect();
                 let mut out_rim = Vec::new();
-                let mut cnt = 0usize;
-                for run in r_slice {
-                    for &(p, t) in &points[run.clone()] {
-                        cnt += 1;
-                        if cnt.is_multiple_of(8192) && s_stop() {
-                            return ProjOut {
-                                bands,
-                                outside: out_rim,
-                                stopped: true,
-                            };
-                        }
-                        let g = at(p);
-                        let (ci, cj) = (g[0].floor() as i64, g[1].floor() as i64);
-                        if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                            let cju = cj as usize;
-                            let ciu = ci as usize;
-                            if (need_bits[cju * words + (ciu >> 6)] >> (ciu & 63)) & 1 != 0 {
-                                let cidx = (cju * w + ciu) as u32;
-                                bands[cju / band_rows].push((g[0], g[1], t, cidx));
-                            }
-                        } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                            out_rim.push((g, t));
-                        }
-                    }
-                }
-                for &p in b_slice {
-                    cnt += 1;
-                    if cnt.is_multiple_of(8192) && s_stop() {
-                        return ProjOut {
-                            bands,
-                            outside: out_rim,
-                            stopped: true,
-                        };
-                    }
-                    let g = at(p);
-                    let (ci, cj) = (g[0].floor() as i64, g[1].floor() as i64);
-                    if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                        let cju = cj as usize;
-                        let ciu = ci as usize;
-                        if (need_bits[cju * words + (ciu >> 6)] >> (ciu & 63)) & 1 != 0 {
-                            let cidx = (cju * w + ciu) as u32;
-                            bands[cju / band_rows].push((g[0], g[1], f32::INFINITY, cidx));
-                        }
-                    } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                        out_rim.push((g, f32::INFINITY));
-                    }
-                }
+                let ok = project_pass2_points(
+                    &p2_env,
+                    r_slice,
+                    b_slice,
+                    &|| s_stop(),
+                    |gx, gy, t, cju, cidx| bands[cju / band_rows].push((gx, gy, t, cidx)),
+                    |g, t| out_rim.push((g, t)),
+                );
                 ProjOut {
                     bands,
                     outside: out_rim,
-                    stopped: false,
+                    stopped: !ok,
                 }
             };
 
@@ -1659,45 +1658,19 @@ impl Grid {
             });
         } else {
             scratch.staged.clear();
-            for run in runs {
-                for &(p, t) in &points[run.clone()] {
-                    checked += 1;
-                    if checked.is_multiple_of(8192) && stop() {
-                        return None;
-                    }
-                    let g = at(p);
-                    let (ci, cj) = (g[0].floor() as i64, g[1].floor() as i64);
-                    if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                        let cju = cj as usize;
-                        let ciu = ci as usize;
-                        if (scratch.need_bits[cju * words + (ciu >> 6)] >> (ciu & 63)) & 1 != 0 {
-                            let cidx = (cju * w + ciu) as u32;
-                            scratch.counts[cidx as usize] += 1;
-                            scratch.staged.push((g[0], g[1], t, cidx));
-                        }
-                    } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                        outside.push((g, t));
-                    }
-                }
-            }
-            for &p in beside {
-                checked += 1;
-                if checked.is_multiple_of(8192) && stop() {
-                    return None;
-                }
-                let g = at(p);
-                let (ci, cj) = (g[0].floor() as i64, g[1].floor() as i64);
-                if ci >= 0 && ci < w_i64 && cj >= 0 && cj < h_i64 {
-                    let cju = cj as usize;
-                    let ciu = ci as usize;
-                    if (scratch.need_bits[cju * words + (ciu >> 6)] >> (ciu & 63)) & 1 != 0 {
-                        let cidx = (cju * w + ciu) as u32;
-                        scratch.counts[cidx as usize] += 1;
-                        scratch.staged.push((g[0], g[1], f32::INFINITY, cidx));
-                    }
-                } else if ci >= -n_i64 && ci < w_i64 + n_i64 && cj >= -n_i64 && cj < h_i64 + n_i64 {
-                    outside.push((g, f32::INFINITY));
-                }
+            let ok = project_pass2_points(
+                &p2_env,
+                runs,
+                beside,
+                stop.stop,
+                |gx, gy, t, _, cidx| {
+                    scratch.counts[cidx as usize] += 1;
+                    scratch.staged.push((gx, gy, t, cidx));
+                },
+                |g, t| outside.push((g, t)),
+            );
+            if !ok {
+                return None;
             }
             kept_pts = scratch.staged.len();
             scratch.write_pos.clear();
@@ -1733,27 +1706,12 @@ impl Grid {
         if !outside.is_empty() {
             let reach = Reach::new(r);
             for &(p, t) in &outside {
-                let (ci, cj) = (p[0].floor() as i64, p[1].floor() as i64);
-                for j in (cj - reach.n).max(0)..=(cj + reach.n).min(h_i64 - 1) {
-                    let ey = j as f64 + 0.5 - p[1];
-                    let ey2 = ey * ey;
-                    if ey2 as f32 > r2_f32 {
-                        continue;
+                grid.for_each_node_in_reach(p, &reach, |_, _, idx, d2| {
+                    let entry = outside_map.entry(idx).or_insert((f32::INFINITY, f32::INFINITY));
+                    if d2 < entry.0 || (d2 == entry.0 && t < entry.1) {
+                        *entry = (d2, t);
                     }
-                    let span = reach.columns[(j - cj).unsigned_abs() as usize];
-                    let row = j as usize * w;
-                    for i in (ci - span).max(0)..=(ci + span).min(w_i64 - 1) {
-                        let ex = i as f64 + 0.5 - p[0];
-                        let d2 = (ex * ex + ey2) as f32;
-                        if d2 <= r2_f32 {
-                            let idx = row + i as usize;
-                            let entry = outside_map.entry(idx).or_insert((f32::INFINITY, f32::INFINITY));
-                            if d2 < entry.0 || (d2 == entry.0 && t < entry.1) {
-                                *entry = (d2, t);
-                            }
-                        }
-                    }
-                }
+                });
             }
         }
 
@@ -1810,6 +1768,22 @@ impl Grid {
         let h_u32 = h as u32;
 
         let run_rows = |j_start: usize, time_slice: &mut [f32], check_stop: &dyn Fn() -> bool| -> bool {
+            let scan_cell = |cidx: usize, nx: f64, ny: f64, best_d2: &mut f32, best_t: &mut f32| {
+                let start = cell_offsets[cidx];
+                let end = cell_offsets[cidx + 1];
+                if start == end {
+                    return;
+                }
+                for &(px, py, t) in &binned[start as usize..end as usize] {
+                    let ex = nx - px;
+                    let ey = ny - py;
+                    let d2 = (ex * ex + ey * ey) as f32;
+                    if d2 < *best_d2 || (d2 == *best_d2 && t < *best_t) {
+                        *best_d2 = d2;
+                        *best_t = t;
+                    }
+                }
+            };
             let rows_here = time_slice.len() / w;
             for local_j in 0..rows_here {
                 if local_j.is_multiple_of(16) && check_stop() {
@@ -1847,21 +1821,7 @@ impl Grid {
                                 if min_d2 > best_d2 {
                                     break;
                                 }
-                                let cidx = idx.wrapping_add_signed(delta);
-                                let start = cell_offsets[cidx];
-                                let end = cell_offsets[cidx + 1];
-                                if start == end {
-                                    continue;
-                                }
-                                for &(px, py, t) in &binned[start as usize..end as usize] {
-                                    let ex = nx - px;
-                                    let ey = ny - py;
-                                    let d2 = (ex * ex + ey * ey) as f32;
-                                    if d2 < best_d2 || (d2 == best_d2 && t < best_t) {
-                                        best_d2 = d2;
-                                        best_t = t;
-                                    }
-                                }
+                                scan_cell(idx.wrapping_add_signed(delta), nx, ny, &mut best_d2, &mut best_t);
                             }
                         } else {
                             for &(di, dj, min_d2) in &offsets[start_off..] {
@@ -1873,21 +1833,7 @@ impl Grid {
                                 if (ci as u32) >= w_u32 || (cj as u32) >= h_u32 {
                                     continue;
                                 }
-                                let cidx = cj as usize * w + ci as usize;
-                                let start = cell_offsets[cidx];
-                                let end = cell_offsets[cidx + 1];
-                                if start == end {
-                                    continue;
-                                }
-                                for &(px, py, t) in &binned[start as usize..end as usize] {
-                                    let ex = nx - px;
-                                    let ey = ny - py;
-                                    let d2 = (ex * ex + ey * ey) as f32;
-                                    if d2 < best_d2 || (d2 == best_d2 && t < best_t) {
-                                        best_d2 = d2;
-                                        best_t = t;
-                                    }
-                                }
+                                scan_cell(cj as usize * w + ci as usize, nx, ny, &mut best_d2, &mut best_t);
                             }
                         }
                         if best_t <= longest {
@@ -1899,7 +1845,7 @@ impl Grid {
             true
         };
 
-        let ok = if let Some(s_stop) = sync_stop
+        let ok = if let Some(s_stop) = stop.sync_stop
             && threads > 1
             && active_count >= 8_192
             && h >= threads * 4
@@ -1930,7 +1876,7 @@ impl Grid {
                 all_ok
             })
         } else {
-            run_rows(0, &mut grid.time, stop)
+            run_rows(0, &mut grid.time, stop.stop)
         };
         if !ok {
             return None;
@@ -1938,9 +1884,8 @@ impl Grid {
         Some(grid)
     }
 
-    /// Make a point the nearest street point of the nodes within the buffer
-    /// it's nearer to than any so far (an earlier time breaks a tie).
-    fn nearest(&self, nearest: &mut [(f32, f32)], p: [f64; 2], t: f32, reach: &Reach) {
+    #[inline]
+    fn for_each_node_in_reach(&self, p: [f64; 2], reach: &Reach, mut visit: impl FnMut(usize, usize, usize, f32)) {
         let Reach { r2_f32, n, ref columns } = *reach;
         let (ci, cj) = (p[0].floor() as i64, p[1].floor() as i64);
         for j in (cj - n).max(0)..=(cj + n).min(self.h as i64 - 1) {
@@ -1953,33 +1898,37 @@ impl Grid {
             }
             // The test below still decides each node of the row's span.
             let span = columns[(j - cj).unsigned_abs() as usize];
-            let (i0, i1) = ((ci - span).max(0), (ci + span).min(self.w as i64 - 1));
             let row = j as usize * self.w;
-            for i in i0..=i1 {
+            for i in (ci - span).max(0)..=(ci + span).min(self.w as i64 - 1) {
                 let ex = i as f64 + 0.5 - p[0];
                 let d2 = (ex * ex + ey2) as f32;
                 if d2 <= r2_f32 {
-                    let slot = &mut nearest[row + i as usize];
-                    if d2 < slot.0 || (d2 == slot.0 && t < slot.1) {
-                        *slot = (d2, t);
-                    }
+                    visit(i as usize, j as usize, row + i as usize, d2);
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Make a point the nearest street point of the nodes within the buffer
+    /// it's nearer to than any so far (an earlier time breaks a tie).
+    fn nearest(&self, nearest: &mut [(f32, f32)], p: [f64; 2], t: f32, reach: &Reach) {
+        self.for_each_node_in_reach(p, reach, |_, _, idx, d2| {
+            let slot = &mut nearest[idx];
+            if d2 < slot.0 || (d2 == slot.0 && t < slot.1) {
+                *slot = (d2, t);
+            }
+        });
+    }
+
     fn scan_ring_rows(
         &self,
-        ci0: usize,
-        ci1: usize,
-        cj0: usize,
-        cj1: usize,
+        rect: [usize; 4],
         bands: &[f32],
         rows: Range<usize>,
         check_stop: &dyn Fn() -> bool,
         mut emit_edge: impl FnMut(usize, Key, Key),
     ) -> bool {
+        let [ci0, ci1, cj0, cj1] = rect;
         let w = self.w;
         let b_min = bands[0];
         let b_max = bands[bands.len() - 1];
@@ -1990,6 +1939,19 @@ impl Grid {
             let mid = [key([x + 1, y]), key([x + 2, y + 1]), key([x + 1, y + 2]), key([x, y + 1])];
             for &(s, e) in MS_EDGES[mask] {
                 emit_edge(b, mid[s as usize], mid[e as usize]);
+            }
+        };
+        let emit_square = |emit: &mut dyn FnMut(usize, usize, usize, usize), i: usize, j: usize, t00: f32, t10: f32, t11: f32, t01: f32| {
+            let lo = t00.min(t10).min(t11.min(t01));
+            let hi = t00.max(t10).max(t11.max(t01));
+            if lo <= b_max && hi > b_min {
+                for (b, &band) in bands.iter().enumerate() {
+                    if lo <= band && hi > band {
+                        let mask =
+                            usize::from(t00 <= band) | (usize::from(t10 <= band) << 1) | (usize::from(t11 <= band) << 2) | (usize::from(t01 <= band) << 3);
+                        emit(b, i, j, mask);
+                    }
+                }
             }
         };
         for j in rows.clone() {
@@ -2018,19 +1980,7 @@ impl Grid {
                 for i in ci0..(ci1 - 1) {
                     let t10 = row0[i + 1];
                     let t11 = row1[i + 1];
-                    let lo = t00.min(t10).min(t11.min(t01));
-                    let hi = t00.max(t10).max(t11.max(t01));
-                    if lo <= b_max && hi > b_min {
-                        for (b, &band) in bands.iter().enumerate() {
-                            if lo <= band && hi > band {
-                                let mask = usize::from(t00 <= band)
-                                    | (usize::from(t10 <= band) << 1)
-                                    | (usize::from(t11 <= band) << 2)
-                                    | (usize::from(t01 <= band) << 3);
-                                emit(b, i, j, mask);
-                            }
-                        }
-                    }
+                    emit_square(&mut emit, i, j, t00, t10, t11, t01);
                     t00 = t10;
                     t01 = t11;
                 }
@@ -2053,19 +2003,7 @@ impl Grid {
                     let t10 = if r0_ok && c1_ok { row0[i + 1] } else { f32::INFINITY };
                     let t11 = if r1_ok && c1_ok { row1[i + 1] } else { f32::INFINITY };
                     let t01 = if r1_ok && c0_ok { row1[i] } else { f32::INFINITY };
-                    let lo = t00.min(t10).min(t11.min(t01));
-                    let hi = t00.max(t10).max(t11.max(t01));
-                    if lo <= b_max && hi > b_min {
-                        for (b, &band) in bands.iter().enumerate() {
-                            if lo <= band && hi > band {
-                                let mask = usize::from(t00 <= band)
-                                    | (usize::from(t10 <= band) << 1)
-                                    | (usize::from(t11 <= band) << 2)
-                                    | (usize::from(t01 <= band) << 3);
-                                emit(b, i, j, mask);
-                            }
-                        }
-                    }
+                    emit_square(&mut emit, i, j, t00, t10, t11, t01);
                 }
             }
         }
@@ -2076,14 +2014,7 @@ impl Grid {
     /// rings with each band on their left, so outer rings run anticlockwise
     /// and holes clockwise. Splits row scanning and per-band ring tracing
     /// across `threads` on large views with bit-identical output.
-    fn all_rings(
-        &self,
-        view: &View,
-        bands: &[f32],
-        threads: usize,
-        stop: &dyn Fn() -> bool,
-        sync_stop: Option<&(dyn Fn() -> bool + Sync)>,
-    ) -> Vec<Vec<Vec<Key>>> {
+    fn all_rings(&self, view: &View, bands: &[f32], threads: usize, stop: StopCheck<'_>) -> Vec<Vec<Vec<Key>>> {
         let nb = bands.len();
         if nb == 0 || self.w < 3 || self.h < 3 {
             return vec![Vec::new(); nb];
@@ -2095,6 +2026,7 @@ impl Grid {
         if ci0 >= ci1 || cj0 >= cj1 {
             return vec![Vec::new(); nb];
         }
+        let rect = [ci0, ci1, cj0, cj1];
         let j_start = cj0 - 1;
         let j_end = cj1;
 
@@ -2117,7 +2049,7 @@ impl Grid {
         };
 
         let view_cells = (ci1 - ci0) * (cj1 - cj0);
-        if let Some(s_stop) = sync_stop
+        if let Some(s_stop) = stop.sync_stop
             && threads > 1
             && view_cells >= 200_000
             && (j_end - j_start) >= threads * 8
@@ -2136,7 +2068,7 @@ impl Grid {
                 }
                 let run_strip = |r: Range<usize>| -> Option<BandEdges> {
                     let mut per_band: BandEdges = (0..nb).map(|_| Vec::new()).collect();
-                    let ok = self.scan_ring_rows(ci0, ci1, cj0, cj1, bands, r, &|| s_stop(), |b, a, e| per_band[b].push((a, e)));
+                    let ok = self.scan_ring_rows(rect, bands, r, &|| s_stop(), |b, a, e| per_band[b].push((a, e)));
                     ok.then_some(per_band)
                 };
                 let mut iter = ranges.into_iter();
@@ -2197,7 +2129,7 @@ impl Grid {
         }
 
         let mut maps: Vec<KeyMap> = (0..nb).map(|_| KeyMap::new()).collect();
-        if !self.scan_ring_rows(ci0, ci1, cj0, cj1, bands, j_start..j_end, stop, |b, a, e| maps[b].insert(a, e)) {
+        if !self.scan_ring_rows(rect, bands, j_start..j_end, stop.stop, |b, a, e| maps[b].insert(a, e)) {
             return vec![Vec::new(); nb];
         }
         maps.into_iter().map(trace_map).collect()
@@ -2207,18 +2139,10 @@ impl Grid {
     /// When `abort_above` is `Some(max_v)`, returns `None` early (before
     /// crossing resolution and polygon assembly) if any band already has more
     /// than `max_v` vertices after Douglas-Peucker.
-    fn view_areas(
-        &self,
-        view: &View,
-        bands: &[f32],
-        abort_above: Option<usize>,
-        threads: usize,
-        stop: &dyn Fn() -> bool,
-        sync_stop: Option<&(dyn Fn() -> bool + Sync)>,
-    ) -> Option<Vec<Vec<Polygon>>> {
+    fn view_areas(&self, view: &View, bands: &[f32], abort_above: Option<usize>, threads: usize, stop: StopCheck<'_>) -> Option<Vec<Vec<Polygon>>> {
         let unit_area = self.cell * self.cell / 4.0;
         let rings: Vec<Vec<Vec<Key>>> = self
-            .all_rings(view, bands, threads, stop, sync_stop)
+            .all_rings(view, bands, threads, stop)
             .into_iter()
             .map(|band_rings| {
                 band_rings
@@ -2230,7 +2154,7 @@ impl Grid {
                     .collect()
             })
             .collect();
-        if stop() {
+        if (stop.stop)() {
             return Some(vec![Vec::new(); bands.len()]);
         }
         let cuts_x: Vec<i64> = [
@@ -2770,21 +2694,10 @@ mod tests {
         areas(&points, &runs, &[], bands, shape)
     }
 
-    fn inside_ring(r: &[[f64; 2]], p: [f64; 2]) -> bool {
-        let mut inside = false;
-        for w in r.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
-                inside = !inside;
-            }
-        }
-        inside
-    }
-
     fn inside(polygons: &[Polygon], p: [f64; 2]) -> bool {
         polygons
             .iter()
-            .any(|poly| inside_ring(&poly[0], p) && !poly[1..].iter().any(|r| inside_ring(r, p)))
+            .any(|poly| crate::outline::ring_contains(&poly[0], p) && !poly[1..].iter().any(|r| crate::outline::ring_contains(r, p)))
     }
 
     fn signed(ring: &Ring) -> f64 {
@@ -2896,34 +2809,43 @@ mod tests {
             let before = Grid::new(&points, &runs, &all, 400.0, &shape, 1.0, &|| false).unwrap();
             let bounds = Bounds::compute(&points, &runs, 400.0, &|| false).unwrap();
             let mut scratch = GridScratch::default();
+            let input = TimedInput {
+                points: &points,
+                runs: &runs,
+                beside: &beside,
+            };
             let exact = Grid::build(
-                &points,
-                &runs,
-                &beside,
+                input,
                 &bounds,
-                f32::NEG_INFINITY,
-                400.0,
-                &shape,
-                1.0,
-                1,
+                BuildConfig {
+                    shortest: f32::NEG_INFINITY,
+                    longest: 400.0,
+                    shape: &shape,
+                    scale: 1.0,
+                    threads: 1,
+                },
                 &mut scratch,
-                &|| false,
-                None,
+                StopCheck {
+                    stop: &|| false,
+                    sync_stop: None,
+                },
             )
             .unwrap();
             let exact_par = Grid::build(
-                &points,
-                &runs,
-                &beside,
+                input,
                 &bounds,
-                f32::NEG_INFINITY,
-                400.0,
-                &shape,
-                1.0,
-                4,
+                BuildConfig {
+                    shortest: f32::NEG_INFINITY,
+                    longest: 400.0,
+                    shape: &shape,
+                    scale: 1.0,
+                    threads: 4,
+                },
                 &mut scratch,
-                &|| false,
-                Some(&|| false),
+                StopCheck {
+                    stop: &|| false,
+                    sync_stop: Some(&|| false),
+                },
             )
             .unwrap();
             assert!(drawn.time.iter().zip(&before.time).all(|(a, b)| a.to_bits() == b.to_bits()));

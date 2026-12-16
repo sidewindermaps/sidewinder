@@ -257,7 +257,7 @@
           "circle-radius": 6,
           "circle-stroke-width": 2,
           "circle-stroke-color": "#0f1419",
-          "circle-color": ["case", ["get", "signal"], "#3fb950", "#f85149"],
+          "circle-color": ["case", ["get", "light"], "#3fb950", "#f85149"],
         },
       });
     });
@@ -349,16 +349,16 @@
         crossSrc.setData({
           type: "FeatureCollection",
           features: crossings
-            .filter((c) => Array.isArray(c.point))
+            .filter((c) => Array.isArray(c.coord))
             .map((c) => ({
               type: "Feature",
-              geometry: { type: "Point", coordinates: c.point },
-              properties: { signal: Boolean(c.signal), street: c.street || "" },
+              geometry: { type: "Point", coordinates: c.coord },
+              properties: { light: Boolean(c.light), street: c.street || "" },
             })),
         });
       }
 
-      const unsignaled = crossings.filter((c) => !c.signal).length;
+      const unsignaled = crossings.filter((c) => !c.light).length;
       const signaled = crossings.length - unsignaled;
       const ms = data.meta && typeof data.meta.ms === "number" ? `${data.meta.ms.toFixed(1)} ms` : "";
       chipsEl.innerHTML = [

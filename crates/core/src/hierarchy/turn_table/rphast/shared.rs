@@ -1,0 +1,697 @@
+//! Lazy incremental shared-forward-climb Turn-Table CCH for `1 × N` matrix queries.
+
+use super::super::query::{BwdParent, FwdParent, Outcome, ShortcutStep};
+use super::super::unpack::{UnpackCache, UnpackCtx};
+use super::super::{TurnTable, public_weight};
+use super::{DirArcTables, MatrixCell, UnpackTarget, reconstruct_fwd_chain, same_edge_candidate, same_edge_cell, snap_eligible, unpack_and_verify};
+use crate::cost::{INF, Metric};
+use crate::graph::{Graph, NONE};
+use crate::hierarchy::rank_map::ScratchRankMap;
+use crate::search::{MAX_BYTES_KEPT, SearchControl, SearchStopped, Snap, WorkBatch, portion};
+
+#[derive(Clone, Copy)]
+struct SharedFwdNode {
+    off: u32,
+    min_dist: f32,
+    min_out: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SharedBwdNode {
+    dist_off: u32,
+    min_dist: f32,
+    counted: bool,
+}
+
+struct SharedQueryCtx<'a, 'g> {
+    tt: &'a TurnTable,
+    g: &'g Graph,
+    m: &'a Metric<'g>,
+}
+
+/// Reusable scratch space for lazy shared-forward-climb `1 × N` Turn-Table CCH
+/// queries.
+pub struct SharedForwardQuery {
+    slot_f: ScratchRankMap,
+    slot_b: ScratchRankMap,
+    nodes_f: Vec<SharedFwdNode>,
+    nodes_b: Vec<SharedBwdNode>,
+    dist_f: Vec<f32>,
+    out_f: Vec<f32>,
+    best_in_p: Vec<u16>,
+    parent_f: Vec<FwdParent>,
+    chains_f: [u32; 2],
+    max_fwd_rank: u32,
+    fwd_has_any: bool,
+    dist_b: Vec<f32>,
+    parent_b: Vec<BwdParent>,
+    in_b: Vec<f32>,
+    best_out_q: Vec<u16>,
+    turns: Vec<f32>,
+    fwd_chain: Vec<ShortcutStep>,
+    bwd_chain: Vec<ShortcutStep>,
+    unpack_cache: UnpackCache,
+    des: Vec<u32>,
+}
+
+impl Default for SharedForwardQuery {
+    fn default() -> Self {
+        Self {
+            slot_f: ScratchRankMap::default(),
+            slot_b: ScratchRankMap::default(),
+            nodes_f: Vec::new(),
+            nodes_b: Vec::new(),
+            dist_f: Vec::new(),
+            out_f: Vec::new(),
+            best_in_p: Vec::new(),
+            parent_f: Vec::new(),
+            chains_f: [NONE; 2],
+            max_fwd_rank: 0,
+            fwd_has_any: false,
+            dist_b: Vec::new(),
+            parent_b: Vec::new(),
+            in_b: Vec::new(),
+            best_out_q: Vec::new(),
+            turns: Vec::new(),
+            fwd_chain: Vec::new(),
+            bwd_chain: Vec::new(),
+            unpack_cache: UnpackCache::default(),
+            des: Vec::new(),
+        }
+    }
+}
+
+impl SharedForwardQuery {
+    pub fn bytes(&self) -> usize {
+        self.slot_f.bytes()
+            + self.slot_b.bytes()
+            + self.nodes_f.capacity() * std::mem::size_of::<SharedFwdNode>()
+            + self.nodes_b.capacity() * std::mem::size_of::<SharedBwdNode>()
+            + (self.dist_f.capacity() + self.out_f.capacity() + self.dist_b.capacity() + self.in_b.capacity() + self.turns.capacity()) * 4
+            + (self.best_in_p.capacity() + self.best_out_q.capacity()) * 2
+            + self.parent_f.capacity() * std::mem::size_of::<FwdParent>()
+            + self.parent_b.capacity() * std::mem::size_of::<BwdParent>()
+            + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
+            + self.unpack_cache.bytes()
+            + self.des.capacity() * 4
+    }
+
+    pub fn trim(&mut self) {
+        self.unpack_cache.reset();
+        if self.bytes() > MAX_BYTES_KEPT {
+            *self = Self::default();
+        }
+    }
+
+    fn reset_forward(&mut self) {
+        if self.slot_f.bytes() + self.slot_b.bytes() > MAX_BYTES_KEPT {
+            self.slot_f = ScratchRankMap::default();
+            self.slot_b = ScratchRankMap::default();
+        } else {
+            self.slot_f.clear();
+            self.slot_b.clear();
+        }
+        self.nodes_f.clear();
+        self.nodes_b.clear();
+        self.dist_f.clear();
+        self.out_f.clear();
+        self.best_in_p.clear();
+        self.parent_f.clear();
+        self.dist_b.clear();
+        self.parent_b.clear();
+        self.chains_f = [NONE; 2];
+        self.max_fwd_rank = 0;
+        self.fwd_has_any = false;
+    }
+
+    fn reset_backward(&mut self) {
+        if self.slot_b.bytes() > MAX_BYTES_KEPT {
+            self.slot_b = ScratchRankMap::default();
+        } else {
+            self.slot_b.clear();
+        }
+        self.nodes_b.clear();
+        self.dist_b.clear();
+        self.parent_b.clear();
+    }
+
+    #[inline]
+    fn ensure_fwd_node(&mut self, r: u32, deg: usize) -> usize {
+        let existing = self.slot_f.get(r);
+        if existing != NONE {
+            return existing as usize;
+        }
+        let id = self.nodes_f.len();
+        let off = self.dist_f.len() as u32;
+        self.slot_f.insert(r, id as u32);
+        self.nodes_f.push(SharedFwdNode {
+            off,
+            min_dist: INF,
+            min_out: INF,
+        });
+        self.dist_f.resize(self.dist_f.len() + deg, INF);
+        self.out_f.resize(self.out_f.len() + deg, INF);
+        self.best_in_p.resize(self.best_in_p.len() + deg, 0);
+        self.parent_f.resize(self.parent_f.len() + deg, FwdParent::EMPTY);
+        if !self.fwd_has_any || r > self.max_fwd_rank {
+            self.max_fwd_rank = r;
+            self.fwd_has_any = true;
+        }
+        id
+    }
+
+    #[inline]
+    fn ensure_bwd_node(&mut self, r: u32, deg: usize) -> usize {
+        let existing = self.slot_b.get(r);
+        if existing != NONE {
+            return existing as usize;
+        }
+        let id = self.nodes_b.len();
+        let dist_off = self.dist_b.len() as u32;
+        self.slot_b.insert(r, id as u32);
+        self.nodes_b.push(SharedBwdNode {
+            dist_off,
+            min_dist: INF,
+            counted: false,
+        });
+        self.dist_b.resize(self.dist_b.len() + deg, INF);
+        self.parent_b.resize(self.parent_b.len() + deg, BwdParent::EMPTY);
+        id
+    }
+
+    #[inline(always)]
+    fn next_fwd_rank(&self) -> u32 {
+        self.chains_f[0].min(self.chains_f[1])
+    }
+
+    /// Expands the next rank along the shared forward elimination-tree climb.
+    fn step_forward(&mut self, ctx: &SharedQueryCtx<'_, '_>, order: &[u32], work: &mut WorkBatch<'_>, settled: &mut usize) -> Result<(), SearchStopped> {
+        let (tt, g, m) = (ctx.tt, ctx.g, ctx.m);
+        let h = &*tt.topology;
+        let x = self.next_fwd_rank();
+        debug_assert_ne!(x, NONE);
+        let next_p = h.parent[x as usize];
+        let mut merged = false;
+        for c in &mut self.chains_f {
+            if *c == x {
+                *c = if merged { NONE } else { next_p };
+                merged = true;
+            }
+        }
+        if self.chains_f[0] != NONE && self.chains_f[0] == self.chains_f[1] {
+            self.chains_f[1] = NONE;
+        }
+
+        let f_id = self.slot_f.get(x);
+        if f_id == NONE {
+            return Ok(());
+        }
+        let f_id = f_id as usize;
+        if !self.nodes_f[f_id].min_dist.is_finite() {
+            return Ok(());
+        }
+        if let Some(reason) = work.settle(*settled) {
+            return Err(reason);
+        }
+        *settled += 1;
+
+        let v = order[x as usize];
+        let arcs = g.out_arcs(v);
+        let d = arcs.len();
+        let f_lo = self.nodes_f[f_id].off as usize;
+        let loops = tt.loops_at(x);
+
+        for p in 0..d {
+            let df = self.dist_f[f_lo + p];
+            if !df.is_finite() {
+                continue;
+            }
+            m.turns_from(arcs[p] ^ 1, &mut self.turns);
+            for (q, &t) in self.turns.iter().enumerate() {
+                if t.is_finite() {
+                    let c = df + t;
+                    if c < self.out_f[f_lo + q] {
+                        self.out_f[f_lo + q] = c;
+                        self.best_in_p[f_lo + q] = p as u16;
+                    }
+                }
+            }
+        }
+        if !loops.is_empty() {
+            for &le in loops {
+                let df = self.dist_f[f_lo + le.p as usize];
+                if df.is_finite() {
+                    let c = df + le.w;
+                    let q = le.q as usize;
+                    if c < self.out_f[f_lo + q] {
+                        self.out_f[f_lo + q] = c;
+                        self.best_in_p[f_lo + q] = le.p;
+                    }
+                }
+            }
+        }
+        let mut min_out = INF;
+        for q in 0..d {
+            let c = self.out_f[f_lo + q];
+            if c < min_out {
+                min_out = c;
+            }
+        }
+        self.nodes_f[f_id].min_out = min_out;
+
+        let up_lo = tt.up_node_first[x as usize] as usize;
+        let up_hi = tt.up_node_first[x as usize + 1] as usize;
+        if up_lo < up_hi && min_out.is_finite() {
+            DirArcTables::up(tt).scan_arcs_each(
+                h,
+                x,
+                up_lo,
+                |_| Some(None),
+                |y_id_cache, y, _idx, a, b, w_arc| {
+                    let of = self.out_f[f_lo + a];
+                    if !of.is_finite() {
+                        return;
+                    }
+                    let cand = of + w_arc;
+                    if !cand.is_finite() {
+                        return;
+                    }
+                    let y_id = match *y_id_cache {
+                        Some(id) => id,
+                        None => {
+                            let id = self.ensure_fwd_node(y, g.out_arcs(order[y as usize]).len());
+                            *y_id_cache = Some(id);
+                            id
+                        }
+                    };
+                    let y_off = self.nodes_f[y_id].off as usize;
+                    if cand < self.dist_f[y_off + b] {
+                        self.dist_f[y_off + b] = cand;
+                        self.parent_f[y_off + b] = FwdParent {
+                            from_rank: x,
+                            w: w_arc,
+                            from_in_port: self.best_in_p[f_lo + a],
+                            from_out_port: a as u16,
+                        };
+                        if cand < self.nodes_f[y_id].min_dist {
+                            self.nodes_f[y_id].min_dist = cand;
+                        }
+                    }
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Computes exact turn-aware `(cost, distance, duration)` from `src` to each
+    /// snap in `dsts`, returning total settled hierarchy nodes across the shared
+    /// forward climb and all per-target backward climbs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn one_to_many(
+        &mut self,
+        tt: &TurnTable,
+        g: &Graph,
+        m: &Metric,
+        src: &Snap,
+        dsts: &[Snap],
+        control: &SearchControl,
+        out: &mut [MatrixCell],
+    ) -> Result<usize, SearchStopped> {
+        let ctx = SharedQueryCtx { tt, g, m };
+        let res = self.one_to_many_inner(&ctx, src, dsts, control, out);
+        self.unpack_cache.clear();
+        res
+    }
+
+    fn one_to_many_inner(
+        &mut self,
+        ctx: &SharedQueryCtx<'_, '_>,
+        src: &Snap,
+        dsts: &[Snap],
+        control: &SearchControl,
+        out: &mut [MatrixCell],
+    ) -> Result<usize, SearchStopped> {
+        let (tt, g, m) = (ctx.tt, ctx.g, ctx.m);
+        assert_eq!(dsts.len(), out.len());
+        if let Some(reason) = control.stop(0) {
+            return Err(reason);
+        }
+        if dsts.is_empty() {
+            return Ok(0);
+        }
+        if !snap_eligible(g, m, src) {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        }
+
+        let h = &*tt.topology;
+        let order = tt.order();
+        let unpack_ctx = UnpackCtx::new(tt, g, m, order);
+        self.reset_forward();
+        self.unpack_cache.clear();
+        let use_cache = dsts.len() >= 4;
+
+        let es = src.edge;
+        let (sf, sb) = (es * 2, es * 2 + 1);
+        let w_sf = public_weight(g, m, sf);
+        let w_sb = public_weight(g, m, sb);
+
+        for (idx, (de, w, share)) in [(sf, w_sf, 1.0 - src.frac), (sb, w_sb, src.frac)].into_iter().enumerate() {
+            if !w.is_finite() {
+                continue;
+            }
+            let cost = portion(w, share);
+            let v = g.head(de);
+            let arcs = g.out_arcs(v);
+            let Some(port) = arcs.iter().position(|&a| a == de ^ 1) else {
+                continue;
+            };
+            let r = h.rank[v as usize];
+            let id = self.ensure_fwd_node(r, arcs.len());
+            let off = self.nodes_f[id].off as usize;
+            if cost < self.dist_f[off + port] {
+                self.dist_f[off + port] = cost;
+                self.parent_f[off + port] = FwdParent {
+                    from_rank: NONE,
+                    w: 0.0,
+                    from_in_port: 0,
+                    from_out_port: idx as u16,
+                };
+                if cost < self.nodes_f[id].min_dist {
+                    self.nodes_f[id].min_dist = cost;
+                }
+            }
+            self.chains_f[idx] = r;
+        }
+        if self.chains_f[0] != NONE && self.chains_f[0] == self.chains_f[1] {
+            self.chains_f[1] = NONE;
+        }
+
+        let mut settled = 0usize;
+        let mut work = control.batch();
+
+        for (dst, cell) in dsts.iter().zip(out.iter_mut()) {
+            if !snap_eligible(g, m, dst) {
+                *cell = MatrixCell::Fallback(Outcome::Ineligible);
+                continue;
+            }
+            self.reset_backward();
+
+            let et = dst.edge;
+            let (tf, tb) = (et * 2, et * 2 + 1);
+            let w_tf = public_weight(g, m, tf);
+            let w_tb = public_weight(g, m, tb);
+
+            let (mut best, mut same_edge_de) = same_edge_candidate(src, dst, w_sf, w_sb);
+
+            let mut chains_b = [NONE; 2];
+            let mut active_b = 0usize;
+            for (idx, (de, w, share)) in [(tf, w_tf, dst.frac), (tb, w_tb, 1.0 - dst.frac)].into_iter().enumerate() {
+                if !w.is_finite() {
+                    continue;
+                }
+                let cost = portion(w, share);
+                if cost >= best {
+                    continue;
+                }
+                let v = g.tail(de);
+                let arcs = g.out_arcs(v);
+                let Some(port) = arcs.iter().position(|&a| a == de) else {
+                    continue;
+                };
+                let r = h.rank[v as usize];
+                let id = self.ensure_bwd_node(r, arcs.len());
+                let off = self.nodes_b[id].dist_off as usize;
+                if cost < self.dist_b[off + port] {
+                    self.dist_b[off + port] = cost;
+                    self.parent_b[off + port] = BwdParent {
+                        to_rank: NONE,
+                        w: 0.0,
+                        to_in_port: idx as u16,
+                        to_out_port: 0,
+                    };
+                    if cost < self.nodes_b[id].min_dist {
+                        self.nodes_b[id].min_dist = cost;
+                    }
+                    if !self.nodes_b[id].counted {
+                        self.nodes_b[id].counted = true;
+                        active_b += 1;
+                    }
+                }
+                chains_b[idx] = r;
+            }
+            if chains_b[0] != NONE && chains_b[0] == chains_b[1] {
+                chains_b[1] = NONE;
+            }
+
+            let mut meet: Option<(u32, u16, u16)> = None;
+
+            while active_b > 0 {
+                let x = chains_b[0].min(chains_b[1]);
+                if x == NONE {
+                    break;
+                }
+                let next_p = h.parent[x as usize];
+                let mut merged = false;
+                for c in &mut chains_b {
+                    if *c == x {
+                        *c = if merged { NONE } else { next_p };
+                        merged = true;
+                    }
+                }
+                if chains_b[0] != NONE && chains_b[0] == chains_b[1] {
+                    chains_b[1] = NONE;
+                }
+
+                // Lazily advance the shared forward climb up through rank `x`.
+                while self.next_fwd_rank() <= x {
+                    self.step_forward(ctx, order, &mut work, &mut settled)?;
+                }
+
+                // Once the forward climb has ended and we are strictly past its
+                // highest reached node, no higher rank can ever meet `src`.
+                if self.next_fwd_rank() == NONE && (!self.fwd_has_any || x > self.max_fwd_rank) {
+                    break;
+                }
+
+                let b_id = self.slot_b.get(x);
+                if b_id == NONE {
+                    continue;
+                }
+                let b_id = b_id as usize;
+                let b_active = {
+                    let slot = &mut self.nodes_b[b_id];
+                    if slot.counted {
+                        slot.counted = false;
+                        active_b -= 1;
+                        slot.min_dist < best
+                    } else {
+                        false
+                    }
+                };
+                if !b_active {
+                    continue;
+                }
+                if let Some(reason) = work.settle(settled) {
+                    return Err(reason);
+                }
+                settled += 1;
+
+                let v = order[x as usize];
+                let arcs = g.out_arcs(v);
+                let d = arcs.len();
+                let b_lo = self.nodes_b[b_id].dist_off as usize;
+
+                // Check meeting against the already-computed shared forward state at `x`.
+                let f_id = self.slot_f.get(x);
+                if f_id != NONE {
+                    let f_slot = self.nodes_f[f_id as usize];
+                    if f_slot.min_out + self.nodes_b[b_id].min_dist < best {
+                        let f_lo = f_slot.off as usize;
+                        let mut best_improved = false;
+                        for q in 0..d {
+                            let of = self.out_f[f_lo + q];
+                            let db = self.dist_b[b_lo + q];
+                            if of < best && db < best {
+                                let total = of + db;
+                                if total < best {
+                                    best = total;
+                                    meet = Some((x, self.best_in_p[f_lo + q], q as u16));
+                                    same_edge_de = None;
+                                    best_improved = true;
+                                }
+                            }
+                        }
+                        if best_improved {
+                            for slot in &mut self.nodes_b {
+                                if slot.counted && slot.min_dist >= best {
+                                    slot.counted = false;
+                                    active_b -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Relax downward arcs `y -> x` only if higher ranks can still meet `src`.
+                let higher_fwd_possible = self.next_fwd_rank() != NONE || x < self.max_fwd_rank;
+                if higher_fwd_possible && self.nodes_b[b_id].min_dist < best {
+                    let dn_lo = tt.down_node_first[x as usize] as usize;
+                    let dn_hi = tt.down_node_first[x as usize + 1] as usize;
+                    if dn_lo < dn_hi {
+                        let dn_tables = DirArcTables::down(tt);
+                        self.in_b.clear();
+                        self.in_b.resize(d, INF);
+                        self.best_out_q.clear();
+                        self.best_out_q.resize(d, 0);
+
+                        let use_mask = d <= 16;
+                        let p_mask = if use_mask { dn_tables.collect_port_mask::<false>(dn_lo, dn_hi) } else { 0 };
+                        for p in 0..d {
+                            if use_mask && (p_mask & (1u16 << p)) == 0 {
+                                continue;
+                            }
+                            m.turns_from_allowed(arcs[p] ^ 1, &mut self.turns, |q, _| self.dist_b[b_lo + q] < best);
+                            let mut best_p = INF;
+                            let mut best_q = 0u16;
+                            for (q, &t) in self.turns.iter().enumerate() {
+                                if t.is_finite() {
+                                    let c = t + self.dist_b[b_lo + q];
+                                    if c < best_p {
+                                        best_p = c;
+                                        best_q = q as u16;
+                                    }
+                                }
+                            }
+                            self.in_b[p] = best_p;
+                            self.best_out_q[p] = best_q;
+                        }
+                        let loops = tt.loops_at(x);
+                        if !loops.is_empty() {
+                            for &le in loops {
+                                let db = self.dist_b[b_lo + le.q as usize];
+                                if db < best {
+                                    let c = le.w + db;
+                                    let p = le.p as usize;
+                                    if c < self.in_b[p] {
+                                        self.in_b[p] = c;
+                                        self.best_out_q[p] = le.q;
+                                    }
+                                }
+                            }
+                        }
+
+                        if self.in_b.iter().any(|&c| c < best) {
+                            let fwd_done = self.next_fwd_rank() == NONE;
+                            let max_r = self.max_fwd_rank;
+                            dn_tables.scan_arcs_each(
+                                h,
+                                x,
+                                dn_lo,
+                                |y| if fwd_done && y > max_r { None } else { Some(None) },
+                                |y_id_cache, y, _idx, a, b, w_arc| {
+                                    let ib = self.in_b[b];
+                                    if ib >= best {
+                                        return;
+                                    }
+                                    let cand = w_arc + ib;
+                                    if cand >= best {
+                                        return;
+                                    }
+                                    let y_id = match *y_id_cache {
+                                        Some(id) => id,
+                                        None => {
+                                            let id = self.ensure_bwd_node(y, g.out_arcs(order[y as usize]).len());
+                                            *y_id_cache = Some(id);
+                                            id
+                                        }
+                                    };
+                                    let y_off = self.nodes_b[y_id].dist_off as usize;
+                                    if cand < self.dist_b[y_off + a] {
+                                        self.dist_b[y_off + a] = cand;
+                                        self.parent_b[y_off + a] = BwdParent {
+                                            to_rank: x,
+                                            w: w_arc,
+                                            to_in_port: b as u16,
+                                            to_out_port: self.best_out_q[b],
+                                        };
+                                        let slot = &mut self.nodes_b[y_id];
+                                        if cand < slot.min_dist {
+                                            slot.min_dist = cand;
+                                        }
+                                        if !slot.counted {
+                                            slot.counted = true;
+                                            active_b += 1;
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(de) = same_edge_de {
+                *cell = same_edge_cell(g, m, src, dst, de, best);
+                continue;
+            }
+            let Some((meet_rank, meet_in, meet_out)) = meet else {
+                *cell = if m.is_car() && !crate::car::Ends::of(m, src.edge, dst.edge).is_empty() {
+                    MatrixCell::Fallback(Outcome::NoPublicRoute)
+                } else {
+                    MatrixCell::Unreachable
+                };
+                continue;
+            };
+
+            let start_de = reconstruct_fwd_chain(meet_rank, meet_in, sf, sb, &self.parent_f, &mut self.fwd_chain, |r| {
+                let id = self.slot_f.get(r) as usize;
+                self.nodes_f[id].off as usize
+            });
+
+            self.bwd_chain.clear();
+            let mut cur_r = meet_rank;
+            let mut cur_out = meet_out;
+            let end_de = loop {
+                let id = self.slot_b.get(cur_r) as usize;
+                let off = self.nodes_b[id].dist_off as usize;
+                let p = self.parent_b[off + cur_out as usize];
+                if p.to_rank == NONE {
+                    break if p.to_in_port == 0 { tf } else { tb };
+                }
+                self.bwd_chain.push(ShortcutStep {
+                    u: cur_r,
+                    v: p.to_rank,
+                    out_port: cur_out,
+                    in_port: p.to_in_port,
+                    w: p.w,
+                    turn_in_u: 0,
+                    turn_out_v: p.to_out_port,
+                });
+                cur_r = p.to_rank;
+                cur_out = p.to_out_port;
+            };
+
+            *cell = unpack_and_verify(
+                &unpack_ctx,
+                UnpackTarget {
+                    src,
+                    dst,
+                    start_de,
+                    end_de,
+                    meet_rank,
+                    meet_in,
+                    meet_out,
+                    cch_cost: best,
+                },
+                &self.fwd_chain,
+                &self.bwd_chain,
+                use_cache.then_some(&mut self.unpack_cache),
+                &mut self.des,
+            );
+        }
+
+        drop(work);
+        Ok(settled)
+    }
+}

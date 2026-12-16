@@ -7,6 +7,7 @@ pub mod car;
 pub mod conditional;
 pub mod countries;
 pub mod dem;
+mod dsu;
 pub mod map_areas;
 mod mapped_arrays;
 pub mod osm;

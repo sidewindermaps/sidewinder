@@ -4,11 +4,11 @@
 //!
 //! A preference is a multiplier on what the start already charges for one
 //! family of streets or prices, from 0.2 to 5 in 32 logarithmic steps, 1
-//! being the start exactly (long-trips.md, call 3). Every preference reads the same
+//! being the start exactly. Every preference reads the same
 //! way: up means more of that family in the route (its stretches cheaper,
 //! its prices lower), down means less. Nothing is ever banned.
 //!
-//! A landmark or hierarchy bound worked out under a model S bounds a model
+//! A hierarchy bound worked out under a model S bounds a model
 //! T's costs when divided by λ, the most T can make any cost cheaper than S
 //! does (`cost::lowering`): preferences that only raise costs keep the
 //! start's estimate at full strength.
@@ -23,8 +23,8 @@ pub const HIGH: f64 = 5.0;
 /// Steps either side of 1: 0.2 to 5 is 32 steps of 5^(1/16), about 1.106.
 pub const STEPS: i32 = 16;
 
-/// Old names a request may still use, each with its preference's name now
-/// (#150): `lively` was `vibrant` until 1.2.0. A request may send either, or
+/// Old names a request may still use, each with its preference's name now:
+/// `lively` was `vibrant` until 1.2.0. A request may send either, or
 /// both with the same value; answers carry the old name beside the new
 /// (`echo`, health's lists) until clients have switched.
 pub const OLD_NAMES: [(&str, &str); 1] = [("lively", "vibrant")];
@@ -297,7 +297,7 @@ impl Preferences {
     pub fn id(&self, start: &str) -> String {
         let mut text = format!("p2|{}|{start}", self.mode.as_str());
         for (name, k) in self.names().iter().zip(&self.steps) {
-            // Hashed under its name before #150, so a profile keeps its id.
+            // Hashed under its legacy name so a profile keeps its id.
             let name = if *name == "vibrant" { "lively" } else { name };
             text.push_str(&format!("|{name}={k}"));
         }
@@ -430,7 +430,7 @@ impl Preferences {
         }
         // More detour: the distance influence down, and the detour cap's
         // allowance over Direct up. A bike profile without a cap gets Safer's
-        // when the rider tightens it (CUSTOM-VIBES.md).
+        // when the rider tightens it.
         let detour = f("detour");
         p.distance_influence /= detour;
         if !walk && (start.detour_cap > 0.0 || detour < 1.0) {
@@ -467,7 +467,7 @@ pub fn on(base: &Params, label: &str, json: &str) -> anyhow::Result<Params> {
 const SAFER_CAP: f32 = 2.0;
 const SAFER_CAP_EXTRA_M: f32 = 25_000.0;
 
-/// The `hills` preference as the model's setting (profiles.md section 5):
+/// The `hills` preference as the model's setting:
 /// below 1 avoids climbs, with strength 2·log₅(1/d) (0.2 is the bike's
 /// avoid at strength 2, 0.45 strength 1); above 1 seeks them, strength
 /// log₅(d) (5 is today's seek); 1 is any.
@@ -481,7 +481,7 @@ pub fn hills(d: f64) -> (&'static str, f32) {
     }
 }
 
-/// A mode's built-in profiles on v2, and the model each is (naming.md).
+/// A mode's built-in profiles on v2, and the model each is.
 pub fn builtin_ids(mode: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     // (v2 id, model, what a rider sees)
     match mode {
@@ -508,8 +508,8 @@ pub fn builtin_ids(mode: &str) -> &'static [(&'static str, &'static str, &'stati
     }
 }
 
-/// The facts about this rider or drive on v2 (profiles.md section 5): sent
-/// with every request, never saved in a profile.
+/// The facts about this rider or drive on v2: sent with every
+/// request, never saved in a profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Modifiers {
     pub new_rider: bool,
@@ -637,7 +637,7 @@ pub fn finish(mode: &'static str, start: &'static str, base: &Params, preference
     }
     // A built-in with only `hills` set is the built-in with a hill setting,
     // resolved and searched exactly as before custom profiles: the same
-    // estimates and the same work limits (one-api.md 2.4).
+    // estimates and the same work limits.
     let custom = start == "blank" || !preferences.only_hills();
     let mut p = if custom {
         preferences.apply(base, label)?

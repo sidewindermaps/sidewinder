@@ -1,10 +1,10 @@
-//! Short busy links between opposed one-way carriageways (#43).
+//! Short busy links between opposed one-way carriageways.
 use crate::cost::{angle_delta, bike_usable};
 use crate::graph::{self, Graph};
 use crate::kinds::BUSY;
 
 /// A candidate beginning at a junction, in the direction `first` travels.
-/// Kept public for offline map audits; search uses only `is_entry`.
+/// Kept public for offline graph audits; search uses only `is_entry`.
 pub struct Candidate {
     pub last: u32,
     pub length: f32,
@@ -78,7 +78,7 @@ pub fn candidate(g: &Graph, first: u32) -> Option<Candidate> {
     // independent of access, within 30 degrees inclusive. Exclude every
     // one-way carriageway candidate, not just the opposed pair found above:
     // a junction box's curved corners meet its links at shallow angles
-    // (Delhi's 77885886, #43).
+    // (e.g. OSM way 77885886).
     let continues = |arriving: u32| {
         g.out_arcs(g.head(arriving)).iter().copied().any(|a| {
             if a == arriving ^ 1 {

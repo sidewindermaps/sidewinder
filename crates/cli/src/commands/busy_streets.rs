@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to read.
+    /// Built graph file to read.
     #[arg(long)]
     graph: PathBuf,
     /// Bounding box as `west,south,east,north` in decimal degrees.

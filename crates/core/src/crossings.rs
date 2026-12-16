@@ -1,4 +1,4 @@
-//! Busy crossings in the answer, by a client's crossings.py geometry rules.
+//! Busy crossings in the answer, by segment-intersection geometry rules.
 //! These do not price turns or change the route.
 
 use crate::graph::{Graph, W_BRIDGE, W_ROUNDABOUT, W_TUNNEL, W2_AREA, W3_WRONG_BWD, W3_WRONG_FWD, WayInfo};
@@ -20,14 +20,14 @@ const SIN2_MIN_ANGLE_HI: f64 = 0.17862;
 const SAME_CROSSING_M: f64 = 60.0;
 const LIGHT_M: f64 = 25.0;
 /// A stop that halts the busy street's traffic this close controls a
-/// crossing too (#37), but a stop sign on the busy street nearer than
+/// crossing too, but a stop sign on the busy street nearer than
 /// STOP_OWN_M is the junction's own and doesn't say whose traffic stops.
 const STOP_M: f64 = 25.0;
 const STOP_OWN_M: f64 = 3.0;
 const ON_BRIDGE_M: f64 = 4.0;
 const CELL_M: f64 = 60.0;
 /// The permanent grid only finds candidates; the route's plane decides the tests.
-/// Changing it changes the grids maps store: bump GRIDS.
+/// Changing it changes the grids graphs store: bump GRIDS.
 const CELL_DEG: f64 = 0.001;
 const INV_M_PER_DEG_LAT: f64 = 1.0 / 110540.0;
 /// Tight-query degree epsilon (~1 cm) so points on a `CELL_DEG` grid boundary
@@ -37,16 +37,16 @@ const CELL_QUERY_EPS_DEG: f64 = 1e-7;
 /// boundary intersections or distance hits are never pruned before exact tests.
 const BBOX_EPS_M: f64 = 1e-6;
 
-/// The grids a map stores and the rules baked into them (`street`,
+/// The grids a graph stores and the rules baked into them (`street`,
 /// `CELL_DEG`, `rounded`, `key`, `stop_grid`), recorded in its meta as
-/// `crossing_grids`. 2: maps store the stop grid too (`cross_stops`, #39).
-/// 3: marked car-road maps exclude bridges no rider can use.
+/// `crossing_grids`. 2: graphs store the stop grid too (`cross_stops`).
+/// 3: marked car-road graphs exclude bridges no rider can use.
 /// On a change to the rules, bump GRIDS and set GRIDS_MIN to it, so older
-/// maps are scanned at start-up instead of trusted; on adding a grid, bump
-/// GRIDS only, so older maps still lend the grids they have.
-/// Wrapping longitude cells at the date line (#77) changed no label: older
+/// graphs are scanned at start-up instead of trusted; on adding a grid, bump
+/// GRIDS only, so older graphs still lend the grids they have.
+/// Wrapping longitude cells at the date line changed no label: older
 /// grids differ only within a cell of ±180°, and are replaced at the weekly
-/// rebuild. A label would rescan every map at start-up (Europe's lines are
+/// rebuild. A label would rescan every graph at start-up (Europe's lines are
 /// gigabytes on spinning disks), and again on a binary rolled back.
 pub const GRIDS: u32 = 3;
 /// The oldest `crossing_grids` whose grids are still right under today's rules.
@@ -69,19 +69,19 @@ pub struct Crossing {
     pub coord: Point,
     pub street: String,
     pub light: bool,
-    /// Unlit, but the busy street's traffic stops (#37): "all" at an all-way
+    /// Unlit, but the busy street's traffic stops: "all" at an all-way
     /// stop, "approach" where a stop sign on the busy street stops it one way.
     pub stop: Option<&'static str>,
-    /// Left out of this form (the bench compares it to crossings.py's); the
-    /// server's answer carries it.
+    /// Omitted from this serialized comparison form; the server's answer
+    /// carries it.
     #[serde(skip)]
     pub facts: Facts,
     #[serde(flatten)]
     pub ramp: Option<Ramp>,
 }
 
-/// The crossed street's facts (a client #150), for the rider's own bar on
-/// which unlit crossings to warn about. Straight from the map's way facts.
+/// The crossed street's facts, for a client's own threshold on
+/// which unlit crossings to warn about. Straight from the graph's way facts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct Facts {
     /// The OSM `highway` value, `_link` kept: "primary", "secondary_link".
@@ -112,12 +112,12 @@ fn posted(w: &WayInfo) -> Option<f32> {
 }
 
 /// Whether the way is one-way for traffic, which is what a client's
-/// `lanes_both_ways()` reads from the `oneway` tag. Where the map has car facts
+/// `lanes_both_ways()` reads from the `oneway` tag. Where the graph has car facts
 /// for the way, they say: cars may go only one way along it, whatever bikes may
 /// do (a contraflow bike lane doesn't matter). A roundabout is the exception:
 /// cars go one way round it tagged or not, and a client counts only a tagged
 /// `oneway`. Without car facts, or a record for the way, it's inferred from what
-/// the map does keep (`oneway_inferred`).
+/// the graph does keep (`oneway_inferred`).
 fn tagged_oneway(g: &Graph, de: u32) -> bool {
     let w = g.way_of(de);
     match crate::car::way(g, de) {
@@ -126,7 +126,7 @@ fn tagged_oneway(g: &Graph, de: u32) -> bool {
     }
 }
 
-/// The map without car facts doesn't keep `oneway`. The stored traffic level
+/// The graph without car facts doesn't keep `oneway`. The stored traffic level
 /// was worked out from the doubled lanes of a tagged one-way, so where doubling
 /// them would have moved the level, the level says. Elsewhere, a way bikes can
 /// go only one way along is one-way (not a roundabout). A one-way street that
@@ -183,9 +183,9 @@ fn rounded(p: [i32; 2]) -> Point {
     p.map(|v| (crate::geo::to_deg(v) * 1e5).round() / 1e5)
 }
 
-/// A street crossings count: trunk to tertiary, as crossings.py's tiles hold
-/// them (no `_link` slip lanes or ramps), moderate or busy, not an area.
-/// Maps store the grids this picks: bump GRIDS when it changes.
+/// Streets crossings count: trunk to tertiary (no `_link` slip lanes or
+/// ramps), moderate or busy, not an area. Graphs store the grids this picks:
+/// bump GRIDS when it changes.
 fn street(g: &Graph, e: usize) -> bool {
     let de = (e * 2) as u32;
     matches!(
@@ -198,7 +198,7 @@ fn street(g: &Graph, e: usize) -> bool {
 }
 
 /// A bridge can suppress a rider's crossing only if some rider can use it.
-/// Unmarked maps retain the original selection, including closed bridges.
+/// Unmarked graphs retain the original selection, including closed bridges.
 fn bridge(g: &Graph, e: usize) -> bool {
     let de = (e * 2) as u32;
     g.way_has_flag_of(de, W_BRIDGE)
@@ -211,9 +211,9 @@ fn name(g: &Graph, e: u32) -> &str {
     if n.is_empty() { g.name(w.ref_) } else { n }
 }
 
-/// The same inputs as the startup index, in crossings.py's tile format.
-/// A stretch has its own ID: reusing an OSM way ID loses all but its first
-/// stretch when Python removes duplicate ways from neighbouring tiles.
+/// The same inputs as the startup index, exported as JSON for tile-style
+/// inspection. A stretch has its own ID: reusing an OSM way ID loses all
+/// but its first stretch when deduplicating ways from neighbouring tiles.
 pub fn data(g: &Graph, bbox: [f64; 4]) -> Value {
     let inside = |c: Point| c[0] >= bbox[0] && c[1] >= bbox[1] && c[0] <= bbox[2] && c[1] <= bbox[3];
     let (mut streets, mut bridges, mut lights) = (Vec::new(), Vec::new(), Vec::new());
@@ -735,8 +735,8 @@ pub struct Index {
     streets: Grid,
     bridges: Grid,
     lights: Grid,
-    /// Stop signs that can halt a busy street's traffic (#37), from node
-    /// flags at load: not one of the grids a map stores.
+    /// Stop signs that can halt a busy street's traffic, from node
+    /// flags at load: not one of the grids a graph stores.
     stops: Grid,
     ramps: OnceLock<Box<Index>>,
 }
@@ -798,10 +798,10 @@ impl Index {
 
     /// Use the file's grids in place, when they were built under these rules
     /// (GRIDS); otherwise scan. Presence is recorded separately because a
-    /// built, empty grid must not trigger a whole-map scan.
+    /// built, empty grid must not trigger a whole-graph scan.
     ///
-    /// A map from GRIDS_MIN on lends what it has: grids 2 only added the stop
-    /// grid (#39), so a map built under 1 lends its other three and has its
+    /// A graph from GRIDS_MIN on lends what it has: grids 2 only added the stop
+    /// grid, so a graph built under 1 lends its other three and has its
     /// stops scanned.
     pub fn from_graph(g: &Graph) -> Self {
         let version = g.meta()["crossing_grids"].as_u64().unwrap_or(0);
@@ -822,7 +822,7 @@ impl Index {
     }
 
     /// What stops the busy traffic near these points (in the plane), if
-    /// anything (#37): "all" wins over "approach".
+    /// anything: "all" wins over "approach".
     #[inline(never)]
     fn stop_near(&self, g: &Graph, plane: Plane, points: impl IntoIterator<Item = Point>, cursor: &mut GridCursor) -> Option<&'static str> {
         if self.stops.list.is_empty() {
@@ -876,13 +876,13 @@ impl Index {
         [&self.streets.list, &self.bridges.list, &self.lights.list]
     }
 
-    /// The stop grid (#37), for the build to store as `cross_stops` (#39).
+    /// The stop grid, for the build to store as `cross_stops`.
     pub fn stops(&self) -> &[Piece] {
         &self.stops.list
     }
 
     /// Retained heap bytes, excluding the graph's existing mapped arrays.
-    /// The stop grid (#37) is counted apart, in stop_bytes: a map built under
+    /// The stop grid is counted apart, in stop_bytes: a graph built under
     /// grids 1 has it scanned at load while lending the other three.
     pub fn stop_bytes(&self) -> usize {
         match &self.stops.list {
@@ -915,17 +915,12 @@ impl Index {
     /// them separate from the node light grid: a nearby crossing arm does
     /// not control this movement. The caller projects original boundaries
     /// onto the simplified line and excludes zero-length pieces. Existing
-    /// maps already store the way flags.
+    /// graphs already store the way flags.
     pub fn crossings_on(&self, g: &Graph, coords: &[Point], signals: &[(f64, f64)]) -> Vec<Crossing> {
         self.find(g, coords, signals, false)
     }
 
-    /// Prepare only the additional grids; stored streets, bridges, lights
-    /// and stops remain borrowed. Servers do this before accepting requests.
-    pub fn prepare_ramps(&self, g: &Graph) {
-        if !g.car_roads {
-            return;
-        }
+    fn ramps_index(&self, g: &Graph) -> &Index {
         self.ramps.get_or_init(|| {
             Box::new(Index {
                 streets: Grid::new(g, |e| ramp_street(g, e)),
@@ -935,7 +930,15 @@ impl Index {
                 stops: Grid::from_list(self.stops.list.clone()),
                 ..Index::default()
             })
-        });
+        })
+    }
+
+    /// Prepare only the additional grids; stored streets, bridges, lights
+    /// and stops remain borrowed. Servers do this before accepting requests.
+    pub fn prepare_ramps(&self, g: &Graph) {
+        if g.car_roads {
+            let _ = self.ramps_index(g);
+        }
     }
 
     /// Additional ruler hits only, using the ordinary geometry rules.
@@ -943,8 +946,7 @@ impl Index {
         if !g.car_roads {
             return Vec::new();
         }
-        self.prepare_ramps(g);
-        self.ramps.get().unwrap().find(g, coords, signals, true)
+        self.ramps_index(g).find(g, coords, signals, true)
     }
 
     pub fn ramp_grid_stats(&self) -> (usize, usize) {
@@ -952,8 +954,8 @@ impl Index {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn on_bridge(&self, g: &Graph, plane: Plane, p: Point, a: Point, b: Point, rx: f64, ry: f64, r_len2: f64, cursor: &mut GridCursor) -> bool {
+    fn on_bridge(&self, g: &Graph, plane: Plane, query: BridgeQuery, cursor: &mut GridCursor) -> bool {
+        let BridgeQuery { p, a, b, rx, ry, r_len2 } = query;
         if self.bridges.list.is_empty() {
             return false;
         }
@@ -995,8 +997,13 @@ impl Index {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn clear_of(&self, g: &Graph, plane: Plane, p: Point, street: &str, owner: u32, owner_way: u32, ramps: bool, cursor: &mut GridCursor) -> bool {
+    fn clear_of(&self, g: &Graph, plane: Plane, p: Point, target: ClearTarget<'_>, cursor: &mut GridCursor) -> bool {
+        let ClearTarget {
+            street,
+            owner,
+            owner_way,
+            ramps,
+        } = target;
         let streets = self.streets.view();
         let (x0, x1, y0, y1) = (p[0] - CLEAR_M, p[0] + CLEAR_M, p[1] - CLEAR_M, p[1] + CLEAR_M);
         let ibbox = IntBBox::from_plane(plane, x0, x1, y0, y1);
@@ -1195,7 +1202,7 @@ impl Index {
                         continue;
                     }
                     let p = [a[0] + t * rx, a[1] + t * ry];
-                    if !self.on_bridge(g, plane, p, a, b, rx, ry, r_len2, &mut bridge_cursor) {
+                    if !self.on_bridge(g, plane, BridgeQuery { p, a, b, rx, ry, r_len2 }, &mut bridge_cursor) {
                         seg_hits.push((
                             (cx, cy, piece.owner, piece.segment),
                             Hit {
@@ -1330,9 +1337,29 @@ impl Index {
                 g.edge_way(last.seg.owner as usize)
             };
             let street = if ramps { "" } else { name(g, first.seg.owner) };
-            if !(self.clear_of(g, plane, before, street, first.seg.owner, first_way, ramps, &mut clear_cursor)
-                && self.clear_of(g, plane, after, street, last.seg.owner, last_way, ramps, &mut clear_cursor))
-            {
+            if !(self.clear_of(
+                g,
+                plane,
+                before,
+                ClearTarget {
+                    street,
+                    owner: first.seg.owner,
+                    owner_way: first_way,
+                    ramps,
+                },
+                &mut clear_cursor,
+            ) && self.clear_of(
+                g,
+                plane,
+                after,
+                ClearTarget {
+                    street,
+                    owner: last.seg.owner,
+                    owner_way: last_way,
+                    ramps,
+                },
+                &mut clear_cursor,
+            )) {
                 continue;
             }
             let light = group.iter().any(|h| {
@@ -1358,6 +1385,24 @@ impl Index {
         }
         out
     }
+}
+
+#[derive(Clone, Copy)]
+struct BridgeQuery {
+    p: Point,
+    a: Point,
+    b: Point,
+    rx: f64,
+    ry: f64,
+    r_len2: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ClearTarget<'a> {
+    street: &'a str,
+    owner: u32,
+    owner_way: u32,
+    ramps: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1442,7 +1487,7 @@ impl Seg {
     }
 }
 
-/// Motorways and motorway links at grade, only on maps carrying car roads.
+/// Motorways and motorway links at grade, only on graphs carrying car roads.
 pub fn ramp_street(g: &Graph, e: usize) -> bool {
     if !g.car_roads {
         return false;

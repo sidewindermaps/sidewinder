@@ -41,44 +41,50 @@ pub(crate) struct Way {
     pub(crate) cost: f64,
 }
 
+pub(crate) struct TransitEndsCtx<'a> {
+    pub(crate) map: &'a Map,
+    pub(crate) tr: &'a Transit,
+    pub(crate) m: &'a sidewinder_core::cost::Metric<'static>,
+    pub(crate) control: &'a SearchControl,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TransitEndsWalk {
+    pub(crate) forward: bool,
+    pub(crate) limit: f64,
+    pub(crate) pace: f64,
+    pub(crate) nominal: f64,
+    pub(crate) buffer: f64,
+}
+
+pub(crate) struct TransitWayAsk<'a> {
+    pub(crate) prefs: &'a StreetPreferences<'a>,
+    pub(crate) street: &'a Resolved,
+    pub(crate) kind: &'a str,
+    pub(crate) pace: f64,
+    pub(crate) nominal: f64,
+    pub(crate) control: &'a SearchControl,
+}
+
 impl App {
     /// The tree from the start (`forward`) or into the finish, read at every
     /// stop in reach.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn transit_ends(
-        &self,
-        map: &Map,
-        tr: &Transit,
-        m: &sidewinder_core::cost::Metric<'static>,
-        at: [f64; 2],
-        forward: bool,
-        limit: f64,
-        pace: f64,
-        nominal: f64,
-        buffer: f64,
-        control: &SearchControl,
-    ) -> Result<Ends, Problem> {
-        let src = map.snap_point(m, at)?;
-        self.transit_ends_from(map, tr, m, at, &src, forward, limit, pace, nominal, buffer, control)
+    pub(crate) fn transit_ends(&self, ctx: &TransitEndsCtx<'_>, at: [f64; 2], walk: TransitEndsWalk) -> Result<Ends, Problem> {
+        let src = ctx.map.snap_point(ctx.m, at)?;
+        self.transit_ends_from(ctx, at, &src, walk)
     }
 
     /// `transit_ends` from `at` snapped already (`src`), as a planner that
     /// grows trees from the same ends more than once snaps them once.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn transit_ends_from(
-        &self,
-        map: &Map,
-        tr: &Transit,
-        m: &sidewinder_core::cost::Metric<'static>,
-        at: [f64; 2],
-        src: &Snap,
-        forward: bool,
-        limit: f64,
-        pace: f64,
-        nominal: f64,
-        buffer: f64,
-        control: &SearchControl,
-    ) -> Result<Ends, Problem> {
+    pub(crate) fn transit_ends_from(&self, ctx: &TransitEndsCtx<'_>, at: [f64; 2], src: &Snap, walk: TransitEndsWalk) -> Result<Ends, Problem> {
+        let (map, tr, m, control) = (ctx.map, ctx.tr, ctx.m, ctx.control);
+        let TransitEndsWalk {
+            forward,
+            limit,
+            pace,
+            nominal,
+            buffer,
+        } = walk;
         let g = map.g;
         let bike = !m.p.foot;
         let mut stops: Vec<(u32, u32)> = Vec::new();
@@ -97,7 +103,7 @@ impl App {
             tree.control = control.clone();
             // Only what's in time, and a rim: a route the rider's model
             // prices far above its time (a long busy road) doesn't draw the
-            // tree across the map proving cheaper routes past it too slow (#102).
+            // tree across the map proving cheaper routes past it too slow.
             if forward {
                 tree.forward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
             } else {
@@ -145,19 +151,8 @@ impl App {
     }
 
     /// A way to or from the rides, routed as `/v1/route` routes it.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn transit_way(
-        &self,
-        prefs: &StreetPreferences<'_>,
-        street: &Resolved,
-        a: [f64; 2],
-        b: [f64; 2],
-        names: (&str, &str),
-        kind: &str,
-        pace: f64,
-        nominal: f64,
-        control: &SearchControl,
-    ) -> Option<Way> {
+    pub(crate) fn transit_way(&self, ask: &TransitWayAsk<'_>, a: [f64; 2], b: [f64; 2], names: (&str, &str)) -> Option<Way> {
+        let (prefs, street, kind, pace, nominal, control) = (ask.prefs, ask.street, ask.kind, ask.pace, ask.nominal, ask.control);
         // Platforms can share the exact street link. There is no street
         // segment to route; the timetable retains the station change time.
         if graph::haversine(a, b) < 0.01 {

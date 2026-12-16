@@ -1,4 +1,4 @@
-//! The searches' queues (#270).
+//! The searches' queues.
 //!
 //! `Oct` is an 8-ary min-heap with its keys apart from what they carry. A
 //! node's eight children's keys sit together in one 32-byte block, so a pop
@@ -12,7 +12,7 @@
 //! Trees and the isochrone's bounds queue a direction alone, so a level's
 //! payloads take 32 bytes too. (A radix heap on the keys' bits, for those
 //! searches whose keys never fall, came out slower than this on Missouri's
-//! trees, #270.)
+//! trees.)
 //!
 //! Entries with equal keys come out in an order of the heap's own.
 
@@ -97,11 +97,6 @@ impl<V: Copy> Oct<V> {
     fn set_key(&mut self, j: usize, key: f32) {
         let p = j + OFFSET;
         self.keys[p / 8].0[p % 8] = key;
-    }
-    /// The entry with the least key.
-    #[inline]
-    pub(crate) fn peek(&self) -> Option<(f32, V)> {
-        self.vals.first().map(|&v| (self.key(0), v))
     }
     /// The least key queued.
     #[inline]

@@ -48,7 +48,17 @@ fn batched_tree_matches_scalar_turns_bit_for_bit() {
                     _ => ForwardBound::Time(180.0),
                 };
                 let pending = || (mode == 3).then(|| HashSet::from([4, 5]));
-                batch.forward_bounded(&g, &m, &src, bound(), pending(), None, Cap::NONE);
+                batch.forward_bounded(
+                    &g,
+                    &m,
+                    &src,
+                    ForwardSpec {
+                        bound: bound(),
+                        pending: pending(),
+                        early: None,
+                        cap: Cap::NONE,
+                    },
+                );
                 if m.p.foot {
                     scalar.scalar_forward::<false>(&g, &m, &src, bound(), pending());
                 } else {
@@ -145,7 +155,7 @@ fn pool_trim_counts_heap_capacity_and_keeps_small_allocations() {
     assert!(tree.to_point(&g, &m, &dst).is_some());
 }
 
-// Frozen pre-#67 forward loop: deliberately calls turn per arc and preserves
+// Reference scalar forward loop: deliberately calls turn per arc and preserves
 // the old heap insertion order, so equal-cost alternatives are compared too.
 impl Tree {
     fn scalar_forward<const VIA: bool>(&mut self, g: &Graph, m: &Metric, src: &Snap, bound: ForwardBound, mut pending: Option<HashSet<u32>>) {
@@ -162,7 +172,7 @@ impl Tree {
         if pending.as_ref().is_some_and(HashSet::is_empty) {
             return;
         }
-        let mut heap = BinaryHeap::new();
+        let mut heap = Queue::new();
         let el = g.edge_len(src.edge as usize);
         for (de, share) in [(src.edge * 2, 1.0 - src.frac), (src.edge * 2 + 1, src.frac)] {
             if m.usable(de) {

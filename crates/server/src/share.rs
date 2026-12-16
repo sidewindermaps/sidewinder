@@ -278,7 +278,7 @@ impl Share {
 }
 
 impl App {
-    /// Repeatable regional files, or DIR/<region>/current.share.json.
+    /// Repeatable regional files, or `DIR/<region>/current.share.json`.
     pub fn with_share(mut self, paths: Vec<PathBuf>) -> Result<Self> {
         if !paths.is_empty() {
             self.share = Some(Share::open(paths, &self.maps)?);

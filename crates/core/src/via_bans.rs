@@ -34,30 +34,12 @@ impl Graph {
     }
 
     pub fn states<const VIA: bool>(&self, de: u32) -> impl Iterator<Item = u32> + '_ {
-        let extra = if VIA && self.node_flags[self.head(de) as usize] & u32::from(N_VIA_BAN) != 0 {
-            let first = self.via_clones.partition_point(|r| r[0] < de);
-            &self.via_clones[first..]
-        } else {
-            &[]
-        };
-        std::iter::once(de).chain(extra.iter().take_while(move |r| r[0] == de).map(|r| r[1]))
+        self.via_tables(false).states::<VIA>(de)
     }
 
     /// Incoming states in the expanded graph, for the backward detour tree.
     pub fn predecessors<const VIA: bool>(&self, state: u32) -> impl Iterator<Item = u32> + '_ {
-        let de = self.physical::<VIA>(state);
-        let ordinary = self
-            .out_arcs(self.tail(de))
-            .iter()
-            .map(|&a| a ^ 1)
-            .filter(move |&a| self.next_state::<VIA>(a, de) == state);
-        let extra = if VIA {
-            let first = self.via_back.partition_point(|r| r[0] < state);
-            &self.via_back[first..]
-        } else {
-            &[]
-        };
-        ordinary.chain(extra.iter().take_while(move |r| r[0] == state).map(|r| r[1]))
+        self.via_tables(false).predecessors::<VIA>(state)
     }
 
     pub fn has_via_bans(&self) -> bool {
@@ -142,7 +124,7 @@ impl<'g> ViaTables<'g> {
     }
 
     /// All expanded search states for direction `de` under this traveller's via-way table.
-    pub fn states<const VIA: bool>(&self, de: u32) -> impl Iterator<Item = u32> + 'g {
+    pub fn states<const VIA: bool>(self, de: u32) -> impl Iterator<Item = u32> + 'g {
         let extra = if VIA && self.g.node_flags[self.g.head(de) as usize] & self.flag != 0 {
             let first = self.clones.partition_point(|r| r[0] < de);
             &self.clones[first..]
@@ -152,19 +134,19 @@ impl<'g> ViaTables<'g> {
         std::iter::once(de).chain(extra.iter().take_while(move |r| r[0] == de).map(|r| r[1]))
     }
 
-    /// Incoming states in the expanded graph, for backward tree searches.
-    pub fn predecessors<const VIA: bool>(&self, state: u32) -> impl Iterator<Item = u32> + 'g {
-        let via = *self;
-        let de = via.physical::<VIA>(state);
-        let ordinary = via
+    /// Incoming states in the expanded graph, for backward searches.
+    pub fn predecessors<const VIA: bool>(self, state: u32) -> impl Iterator<Item = u32> + 'g {
+        let this = self;
+        let de = this.physical::<VIA>(state);
+        let ordinary = this
             .g
-            .out_arcs(via.g.tail(de))
+            .out_arcs(this.g.tail(de))
             .iter()
             .map(|&a| a ^ 1)
-            .filter(move |&a| via.next_state::<VIA>(a, de) == state);
+            .filter(move |&a| this.next_state::<VIA>(a, de) == state);
         let extra = if VIA {
-            let first = via.back.partition_point(|r| r[0] < state);
-            &via.back[first..]
+            let first = this.back.partition_point(|r| r[0] < state);
+            &this.back[first..]
         } else {
             &[]
         };
@@ -267,4 +249,57 @@ pub fn expand(bans: &[Vec<u32>], directions: usize, head: impl Fn(u32) -> u32, o
     out.junctions.sort_unstable();
     out.junctions.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::Network;
+
+    #[test]
+    fn via_tables_iterates_bike_and_car_states_and_predecessors() {
+        let mut net = Network::new(&[[0, 0], [1000, 0], [2000, 0], [3000, 0], [1500, 1000]]);
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (1, 4), (4, 2)] {
+            net.edge(a, b);
+        }
+        let mut g = net.build();
+        let bike_ex = super::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+        let car_ex = super::expand(&[vec![0, 6, 8]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+        let mut flags = g.node_flags.to_vec();
+        for v in bike_ex.junctions {
+            flags[v as usize] |= u32::from(crate::kinds::N_VIA_BAN);
+        }
+        for v in car_ex.junctions {
+            flags[v as usize] |= u32::from(crate::kinds::N_CAR_BAN);
+        }
+        g.node_flags = flags.leak();
+        g.via_states = bike_ex.states.leak();
+        g.via_turns = bike_ex.turns.leak();
+        g.via_back = bike_ex.back.leak();
+        g.via_clones = bike_ex.clones.leak();
+        g.car_via_states = car_ex.states.leak();
+        g.car_via_turns = car_ex.turns.leak();
+        g.car_via_back = car_ex.back.leak();
+        g.car_via_clones = car_ex.clones.leak();
+
+        let bike = g.via_tables(false);
+        let car = g.via_tables(true);
+        let bike_d2: Vec<u32> = bike.states::<true>(2).collect();
+        assert_eq!(bike_d2, g.states::<true>(2).collect::<Vec<_>>());
+        assert_eq!(bike_d2.len(), 2);
+        assert_eq!(car.states::<true>(2).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(car.states::<true>(6).collect::<Vec<_>>().len(), 2);
+        assert_eq!(car.states::<false>(6).collect::<Vec<_>>(), vec![6]);
+
+        let bike_clone = bike_d2[1];
+        assert_eq!(
+            bike.predecessors::<true>(bike_clone).collect::<Vec<_>>(),
+            g.predecessors::<true>(bike_clone).collect::<Vec<_>>()
+        );
+        assert_eq!(bike.predecessors::<true>(4).collect::<Vec<_>>(), g.predecessors::<true>(4).collect::<Vec<_>>());
+        assert!(!bike.predecessors::<true>(4).any(|p| p == bike_clone));
+        let car_clone = car.states::<true>(6).nth(1).unwrap();
+        assert!(!car.predecessors::<true>(8).any(|p| p == car_clone));
+        assert_eq!(car.predecessors::<true>(car_clone).collect::<Vec<_>>(), vec![0]);
+        assert!(car.predecessors::<false>(4).any(|p| p == 2));
+    }
 }

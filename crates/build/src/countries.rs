@@ -24,7 +24,7 @@ const LEFT_HAND: &[&str] = &[
 ];
 
 /// Direction-tagged lone tracks on one-way streets overwhelmingly run both
-/// ways in Latin America; these are two-way ciclovías (#48; MEASUREMENTS).
+/// ways in Latin America; these are two-way ciclovías.
 const TWO_WAY_TRACKS: &[&str] = &[
     "AR", "BO", "BR", "CL", "CO", "CR", "CU", "DO", "EC", "GT", "HN", "MX", "NI", "PA", "PE", "PY", "SV", "UY", "VE",
 ];

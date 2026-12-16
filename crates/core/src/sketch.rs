@@ -210,31 +210,29 @@ fn offsets(line: &Line, points: &[[f64; 2]]) -> Offsets {
     }
 }
 
-/// Sparse per-request edge costs, never a graph-sized cache or metric mutation.
-#[allow(clippy::too_many_arguments)]
-fn corridor(
-    g: &Graph,
-    m: &Metric,
-    search: &mut Search,
-    plane: &Plane,
-    line: &Line,
-    start: &Snap,
-    end: &Snap,
+struct Corridor<'a> {
+    plane: &'a Plane,
+    line: &'a Line,
+    start: &'a Snap,
+    end: &'a Snap,
     strength: f64,
-    used: &HashSet<u32>,
+    used: &'a HashSet<u32>,
     depart_dir: Option<u32>,
     finish_dir: Option<u32>,
-) -> Option<Found> {
+}
+
+/// Sparse per-request edge costs, never a graph-sized cache or metric mutation.
+fn corridor(g: &Graph, m: &Metric, search: &mut Search, args: &Corridor<'_>) -> Option<Found> {
     let cache = RefCell::new(HashMap::<u32, f32>::new());
     let extra = |de: u32| {
         let e = de >> 1;
         // Close the loop along the unused half of the start street, never
         // by retracing the departure. Disjoint partial halves are still legal.
-        if (e == start.edge && depart_dir.is_some_and(|dir| de != dir)) || (e == end.edge && finish_dir.is_some_and(|dir| de != dir)) {
+        if (e == args.start.edge && args.depart_dir.is_some_and(|dir| de != dir)) || (e == args.end.edge && args.finish_dir.is_some_and(|dir| de != dir)) {
             return f32::INFINITY;
         }
         // Prefer a fresh street; leave anchor spurs available for the joiner.
-        let penalty = if used.contains(&e) && e != start.edge && e != end.edge {
+        let penalty = if args.used.contains(&e) && e != args.start.edge && e != args.end.edge {
             8.0 * m.weight(de)
         } else {
             0.0
@@ -242,30 +240,30 @@ fn corridor(
         if let Some(&w) = cache.borrow().get(&e) {
             return w + penalty;
         }
-        let pts: Vec<_> = g.edge_points(e as usize).iter().map(|p| plane.xy([to_deg(p[0]), to_deg(p[1])])).collect();
+        let pts: Vec<_> = g.edge_points(e as usize).iter().map(|p| args.plane.xy([to_deg(p[0]), to_deg(p[1])])).collect();
         let pts = densify(&pts, STEP);
         let mut sum = 0.0;
         let mut len = 0.0;
         for w in pts.windows(2) {
-            let d = line.offset(lerp(w[0], w[1], 0.5));
+            let d = args.line.offset(lerp(w[0], w[1], 0.5));
             let l = distance(w[0], w[1]);
             // Endpoint streets may extend well beyond the drawn part. Use
             // their local mean, then check only the assembled partial route.
             if d > MAX_OFFSET {
-                if e == start.edge || e == end.edge {
+                if e == args.start.edge || e == args.end.edge {
                     continue;
                 }
                 sum = f64::INFINITY;
                 break;
             }
-            sum += l * (0.05 + strength * ((d - DEAD_BAND).max(0.0) / 200.0).powi(2));
+            sum += l * (0.05 + args.strength * ((d - DEAD_BAND).max(0.0) / 200.0).powi(2));
             len += l;
         }
         let cost = if len > 0.0 { sum / len * f64::from(g.edge_len(e as usize)) } else { sum } as f32;
         cache.borrow_mut().insert(e, cost);
         cost + penalty
     };
-    search.route_corridor(g, m, start, end, extra)
+    search.route_corridor(g, m, args.start, args.end, extra)
 }
 
 /// Split by drawn distance, retaining corners and interpolating across the
@@ -336,7 +334,21 @@ pub fn fit(g: &Graph, m: &Metric, snapper: &Snapper, search: &mut Search, stroke
         let mut used = HashSet::new();
         for strength in if closed { &[][..] } else { &[1.0, 4.0][..] } {
             search.control.max_settled = original.max_settled.saturating_sub(settled);
-            let found = corridor(g, m, search, &plane, &line, start, end, *strength, &used, None, None);
+            let found = corridor(
+                g,
+                m,
+                search,
+                &Corridor {
+                    plane: &plane,
+                    line: &line,
+                    start,
+                    end,
+                    strength: *strength,
+                    used: &used,
+                    depart_dir: None,
+                    finish_dir: None,
+                },
+            );
             settled += search.settled;
             if let Some(reason) = search.stopped {
                 return Err(reason);
@@ -375,14 +387,16 @@ pub fn fit(g: &Graph, m: &Metric, snapper: &Snapper, search: &mut Search, stroke
                     g,
                     m,
                     search,
-                    &plane,
-                    &leg,
-                    &pair[0],
-                    &pair[1],
-                    if count == 2 { 1.0 } else { 4.0 },
-                    &used,
-                    depart_dir,
-                    finish_dir,
+                    &Corridor {
+                        plane: &plane,
+                        line: &leg,
+                        start: &pair[0],
+                        end: &pair[1],
+                        strength: if count == 2 { 1.0 } else { 4.0 },
+                        used: &used,
+                        depart_dir,
+                        finish_dir,
+                    },
                 );
                 settled += search.settled;
                 if let Some(reason) = search.stopped {

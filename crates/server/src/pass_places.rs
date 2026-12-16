@@ -24,7 +24,7 @@
 
 use crate::pass_by;
 use crate::place_source::{AlongAsk, PlaceFilter, Scores};
-use crate::shape::shape_legs_kept;
+use crate::shape::{cumulative_distances, join_coords, shape_legs_kept};
 use crate::{App, Leg, Map, Problem};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -107,7 +107,7 @@ fn ranged(v: Option<f64>, default: f64, range: std::ops::RangeInclusive<f64>, me
 }
 
 impl PassPlaces {
-    /// Checked for a loop (#209): as for a route, without the fields a
+    /// Checked for a loop: as for a route, without the fields a
     /// loop has no use for. A loop's places fit inside its length, so it
     /// has no time budget, and it finds its places around its start, not
     /// along a line.
@@ -339,16 +339,6 @@ impl Fitter {
     }
 }
 
-/// Metres along a line at each of its points.
-fn cumulative(line: &[[f64; 2]]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(line.len());
-    out.push(0.0);
-    for w in line.windows(2) {
-        out.push(out[out.len() - 1] + haversine(w[0], w[1]));
-    }
-    out
-}
-
 /// Samples on a stretch's segment near an outline, metres apart at most.
 const SAMPLE_M: f64 = 2.0;
 
@@ -431,7 +421,7 @@ fn measure(v: &Value) -> Measures {
         .flatten()
         .map(|c| [c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0)])
         .collect();
-    let cum = cumulative(&line);
+    let cum = cumulative_distances(&line);
     let at = |i: usize| cum.get(i).copied().unwrap_or(0.0);
     let mut busy = Vec::new();
     let mut busy_m = 0.0;
@@ -547,7 +537,7 @@ pub(crate) fn spurs(line: &[[f64; 2]]) -> Vec<(f64, [f64; 2])> {
     if !run.is_empty() {
         runs.push(run);
     }
-    let cum = cumulative(line);
+    let cum = cumulative_distances(line);
     let mut found = Vec::new();
     for run in runs {
         let (first, last) = (run[0], run[run.len() - 1]);
@@ -632,7 +622,7 @@ pub(crate) struct Outcome {
     pub work: usize,
     /// The answered route's time, seconds.
     duration: f64,
-    /// A loop's (#209): no time budget, and no place priced alone, so
+    /// A loop's: no time budget, and no place priced alone, so
     /// neither `budget` nor a place's `extraDuration` is answered.
     for_loop: bool,
 }
@@ -667,76 +657,58 @@ fn time(routes: &[(Route, Arc<Metric<'static>>)]) -> f64 {
     routes.iter().map(|(r, _)| r.time).sum()
 }
 
-/// The legs' lines joined, a shared stop once, and where each leg starts on it.
-fn joined(routes: &[(Route, Arc<Metric<'static>>)]) -> (Vec<[f64; 2]>, Vec<usize>) {
-    let mut line: Vec<[f64; 2]> = Vec::new();
-    let mut starts = Vec::with_capacity(routes.len());
-    for (r, _) in routes {
-        let same = line.last().zip(r.coords.first()).is_some_and(|(a, b)| a[0] == b[0] && a[1] == b[1]);
-        let skip = usize::from(same);
-        starts.push(line.len().saturating_sub(skip));
-        line.extend(r.coords.iter().skip(skip));
-    }
-    (line, starts)
-}
-
 /// The best set: at most `max` places, `APART_M` apart along the line,
 /// whose extra times add up to no more than `budget`, with the most worth
 /// less `PER_MINUTE` a minute. Indexes into `cands`, in order along the line.
 fn pick(cands: &[Cand], max: usize, budget: f64) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..cands.len()).collect();
-    order.sort_by(|&a, &b| cands[a].at.total_cmp(&cands[b].at).then(a.cmp(&b)));
-    let value = |i: usize| cands[i].worth - PER_MINUTE * cands[i].extra / 60.0;
-    let mut best: (f64, Vec<usize>) = (0.0, Vec::new());
-    let mut chosen = Vec::new();
-    #[allow(clippy::too_many_arguments)]
-    fn go(
-        k: usize,
-        order: &[usize],
-        cands: &[Cand],
+    struct PickCtx<'a> {
+        order: &'a [usize],
+        cands: &'a [Cand],
         max: usize,
         budget: f64,
-        spent: f64,
-        worth: f64,
-        chosen: &mut Vec<usize>,
-        best: &mut (f64, Vec<usize>),
-        value: &dyn Fn(usize) -> f64,
-    ) {
+    }
+    fn go(ctx: &PickCtx<'_>, k: usize, spent: f64, worth: f64, chosen: &mut Vec<usize>, best: &mut (f64, Vec<usize>)) {
         if worth > best.0 + 1e-9 {
             *best = (worth, chosen.clone());
         }
-        if chosen.len() == max {
+        if chosen.len() == ctx.max {
             return;
         }
-        for (j, &i) in order.iter().enumerate().skip(k) {
-            let c = &cands[i];
-            if spent + c.extra > budget + 1e-9 || chosen.last().is_some_and(|&l| c.at - cands[l].at < APART_M) {
+        for (j, &i) in ctx.order.iter().enumerate().skip(k) {
+            let c = &ctx.cands[i];
+            if spent + c.extra > ctx.budget + 1e-9 || chosen.last().is_some_and(|&l| c.at - ctx.cands[l].at < APART_M) {
                 continue;
             }
             chosen.push(i);
-            go(j + 1, order, cands, max, budget, spent + c.extra, worth + value(i), chosen, best, value);
+            let value = c.worth - PER_MINUTE * c.extra / 60.0;
+            go(ctx, j + 1, spent + c.extra, worth + value, chosen, best);
             chosen.pop();
         }
     }
-    go(0, &order, cands, max, budget, 0.0, 0.0, &mut chosen, &mut best, &value);
+    let mut order: Vec<usize> = (0..cands.len()).collect();
+    order.sort_by(|&a, &b| cands[a].at.total_cmp(&cands[b].at).then(a.cmp(&b)));
+    let ctx = PickCtx {
+        order: &order,
+        cands,
+        max,
+        budget,
+    };
+    let mut best: (f64, Vec<usize>) = (0.0, Vec::new());
+    let mut chosen = Vec::new();
+    go(&ctx, 0, 0.0, 0.0, &mut chosen, &mut best);
     best.1
 }
 
+struct RouteMeasure<'a> {
+    measures: &'a Measures,
+    time: f64,
+}
+
 /// Why a plan failed its checks, and the planned place to let go.
-#[allow(clippy::too_many_arguments)]
-fn failed(
-    ask: &Ask,
-    budget: f64,
-    plain: &Measures,
-    plain_time: f64,
-    route: &Measures,
-    route_time: f64,
-    planned: &[(usize, f64)],
-    cands: &[Cand],
-) -> Option<(&'static str, usize)> {
+fn failed(ask: &Ask, budget: f64, plain: RouteMeasure<'_>, route: RouteMeasure<'_>, planned: &[(usize, f64)], cands: &[Cand]) -> Option<(&'static str, usize)> {
     // The planned place nearest along the line to `at`.
     let nearest = |at: f64| planned.iter().min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs())).map(|p| p.0);
-    if route_time - plain_time > budget {
+    if route.time - plain.time > budget {
         // The one with the least worth for its time.
         let worst = planned.iter().map(|&(i, _)| i).min_by(|&a, &b| {
             let v = |i: usize| cands[i].worth - PER_MINUTE * cands[i].extra / 60.0;
@@ -745,23 +717,28 @@ fn failed(
         return worst.map(|i| (pass_by::TOO_COSTLY, i));
     }
     const SAME_M: f64 = 20.0;
-    if ask.guard && route.busy_m > plain.busy_m + BUSY_SLACK_M {
-        let new = route.busy.iter().find(|(_, pts)| {
+    if ask.guard && route.measures.busy_m > plain.measures.busy_m + BUSY_SLACK_M {
+        let new = route.measures.busy.iter().find(|(_, pts)| {
             let mid = pts[pts.len() / 2];
-            !plain.busy.iter().any(|(_, q)| near_line(mid, q, SAME_M))
+            !plain.measures.busy.iter().any(|(_, q)| near_line(mid, q, SAME_M))
         });
-        let at = new.or(route.busy.first()).map_or(0.0, |b| b.0);
+        let at = new.or(route.measures.busy.first()).map_or(0.0, |b| b.0);
         return nearest(at).map(|i| (BUSY_STREETS, i));
     }
-    if ask.guard && route.unlit.len() > plain.unlit.len() {
-        let new = route.unlit.iter().find(|(_, p)| !plain.unlit.iter().any(|(_, q)| haversine(*p, *q) <= SAME_M));
-        let at = new.or(route.unlit.first()).map_or(0.0, |c| c.0);
+    if ask.guard && route.measures.unlit.len() > plain.measures.unlit.len() {
+        let new = route
+            .measures
+            .unlit
+            .iter()
+            .find(|(_, p)| !plain.measures.unlit.iter().any(|(_, q)| haversine(*p, *q) <= SAME_M));
+        let at = new.or(route.measures.unlit.first()).map_or(0.0, |c| c.0);
         return nearest(at).map(|i| (UNLIT_CROSSINGS, i));
     }
     let new: Vec<&(f64, [f64; 2])> = route
+        .measures
         .spurs
         .iter()
-        .filter(|(_, p)| !plain.spurs.iter().any(|(_, q)| haversine(*p, *q) <= SAME_M))
+        .filter(|(_, p)| !plain.measures.spurs.iter().any(|(_, q)| haversine(*p, *q) <= SAME_M))
         .collect();
     if let Some(s) = new.first() {
         return nearest(s.0).map(|i| (SPUR, i));
@@ -789,8 +766,8 @@ impl App {
             duration: plain_time,
             for_loop: false,
         };
-        let (line, starts) = joined(plain);
-        let cum = cumulative(&line);
+        let (line, starts) = join_coords(plain.iter().map(|(r, _)| r.coords.as_slice()));
+        let cum = cumulative_distances(&line);
         // Where each leg ends along the line.
         let ends_m: Vec<f64> = (0..plain.len())
             .map(|i| starts.get(i + 1).map_or(*cum.last().unwrap_or(&0.0), |&s| cum[s]))
@@ -990,8 +967,8 @@ impl App {
                     .iter()
                     .map(|&(i, why)| json!({"id": cands[i].id, "name": cands[i].name, "reason": why}))
                     .collect();
-                let (ans_line, _) = joined(&legs);
-                let ans_cum = cumulative(&ans_line);
+                let (ans_line, _) = join_coords(legs.iter().map(|(r, _)| r.coords.as_slice()));
+                let ans_cum = cumulative_distances(&ans_line);
                 let src = keep.iter().fold(0u64, |s, &i| s | cands[i].src) | add_stop_places(&mut out, &ans_line, &ans_cum);
                 out.credits = credits(src);
                 out.duration = time(&legs);
@@ -1007,20 +984,22 @@ impl App {
     }
 }
 
+type LegRoute = (Route, Arc<Metric<'static>>);
+type PlanPastResult = (Option<Vec<LegRoute>>, Vec<usize>, Vec<(usize, &'static str)>);
+
 /// Plans past `picked` (indexes into `cands`), checks the route as the
 /// client sees it, and plans again without one place at most `REPLANS`
 /// times: the legs past the places kept (None: the plain route's), the
 /// places kept, and those let go, with why. Searches on `planning`.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn plan_past(
     ask: &Ask,
     trip: &Trip,
-    plain: &[(Route, Arc<Metric<'static>>)],
+    plain: &[LegRoute],
     cands: &[Cand],
     picked: &[usize],
     budget: f64,
     planning: &SearchControl,
-) -> Result<(Option<Vec<(Route, Arc<Metric<'static>>)>>, Vec<usize>, Vec<(usize, &'static str)>), Problem> {
+) -> Result<PlanPastResult, Problem> {
     let leg_control = |leg: usize| {
         let mut c = planning.clone();
         c.max_settled = trip.controls[leg].max_settled;
@@ -1097,7 +1076,20 @@ fn plan_past(
                 (i, Fitter::new(c.point, c.outline.as_deref()).on_line(&m.line, &m.cum).0)
             })
             .collect();
-        match failed(ask, budget, &plain_measures, plain_time, &m, time(&legs), &planned, cands) {
+        match failed(
+            ask,
+            budget,
+            RouteMeasure {
+                measures: &plain_measures,
+                time: plain_time,
+            },
+            RouteMeasure {
+                measures: &m,
+                time: time(&legs),
+            },
+            &planned,
+            cands,
+        ) {
             None => break Some(legs),
             Some((why, i)) if replans < REPLANS => {
                 replans += 1;
@@ -1151,7 +1143,7 @@ impl Outcome {
     /// The answer's `passPlaces` directly on the simplified `[lng, lat]` line
     /// (works regardless of output `geometry` encoding or omitted audit arrays).
     pub(crate) fn answer_on(&self, line: &[[f64; 2]], within: f64) -> Value {
-        let cum = cumulative(line);
+        let cum = cumulative_distances(line);
         let mut places = Vec::new();
         let mut dropped = self.dropped.clone();
         for n in &self.named {
@@ -1226,7 +1218,7 @@ mod tests {
         let k = 1.0 / (111_320.0 * 38.6f64.to_radians().cos());
         let p = |m: f64| [-90.0 + m * k, 38.6];
         let line: Vec<[f64; 2]> = (0..=10).map(|i| p(i as f64 * 100.0)).collect();
-        let cum = cumulative(&line);
+        let cum = cumulative_distances(&line);
         Measures {
             busy_m: busy.iter().map(|b| b.1 - b.0).sum(),
             busy: busy.iter().map(|&(a, b)| ((a + b) / 2.0, vec![p(a), p(b)])).collect(),
@@ -1245,30 +1237,36 @@ mod tests {
         let planned = [(0, 200.0), (1, 800.0)];
         let plain = measures(&[(0.0, 100.0)], &[500.0], &[]);
         let fine = measures(&[(0.0, 120.0)], &[500.0], &[]);
-        assert_eq!(failed(&ask, 300.0, &plain, 600.0, &fine, 690.0, &planned, &cands), None);
+        fn rm(measures: &Measures, time: f64) -> RouteMeasure<'_> {
+            RouteMeasure { measures, time }
+        }
+        assert_eq!(failed(&ask, 300.0, rm(&plain, 600.0), rm(&fine, 690.0), &planned, &cands), None);
         // Over the budget: the one with the least worth for its time (7 - 0.25 against 9 - 0.5).
         assert_eq!(
-            failed(&ask, 60.0, &plain, 600.0, &fine, 690.0, &planned, &cands),
+            failed(&ask, 60.0, rm(&plain, 600.0), rm(&fine, 690.0), &planned, &cands),
             Some((pass_by::TOO_COSTLY, 1))
         );
         // 26 m more on busy streets, a new stretch at 700-726 m: the place at 800 m.
         let busier = measures(&[(0.0, 100.0), (700.0, 726.0)], &[500.0], &[]);
-        assert_eq!(failed(&ask, 300.0, &plain, 600.0, &busier, 690.0, &planned, &cands), Some((BUSY_STREETS, 1)));
+        assert_eq!(
+            failed(&ask, 300.0, rm(&plain, 600.0), rm(&busier, 690.0), &planned, &cands),
+            Some((BUSY_STREETS, 1))
+        );
         // ... but not when the guard is off (on foot, by default).
         let walk = PassPlaces::default().check(true).unwrap();
-        assert_eq!(failed(&walk, 300.0, &plain, 600.0, &busier, 690.0, &planned, &cands), None);
+        assert_eq!(failed(&walk, 300.0, rm(&plain, 600.0), rm(&busier, 690.0), &planned, &cands), None);
         // A new unlit busy crossing at 250 m: the place at 200 m.
         let crossing = measures(&[(0.0, 100.0)], &[250.0, 500.0], &[]);
         assert_eq!(
-            failed(&ask, 300.0, &plain, 600.0, &crossing, 690.0, &planned, &cands),
+            failed(&ask, 300.0, rm(&plain, 600.0), rm(&crossing, 690.0), &planned, &cands),
             Some((UNLIT_CROSSINGS, 0))
         );
         // A spur the plain route hasn't got, on foot too: the nearest place.
         let spur = measures(&[(0.0, 100.0)], &[500.0], &[650.0]);
-        assert_eq!(failed(&walk, 300.0, &plain, 600.0, &spur, 690.0, &planned, &cands), Some((SPUR, 1)));
+        assert_eq!(failed(&walk, 300.0, rm(&plain, 600.0), rm(&spur, 690.0), &planned, &cands), Some((SPUR, 1)));
         // One the plain route has too is no cause.
         let both = measures(&[(0.0, 100.0)], &[500.0], &[650.0]);
-        assert_eq!(failed(&walk, 300.0, &both, 600.0, &spur, 690.0, &planned, &cands), None);
+        assert_eq!(failed(&walk, 300.0, rm(&both, 600.0), rm(&spur, 690.0), &planned, &cands), None);
     }
 
     /// The hierarchy tests' town, a Safer trip across it, planned plain.

@@ -6,7 +6,7 @@ pub mod build;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to build the hierarchy for.
+    /// Built graph file to build the hierarchy for.
     #[arg(long)]
     graph: PathBuf,
     /// Where to write the hierarchy (default: beside the graph); the
@@ -45,7 +45,7 @@ pub struct Args {
     #[arg(long)]
     from_hier: Option<PathBuf>,
     /// Store each direction a cheaper way through higher junctions beats as
-    /// no way (perfect customization, #269): the same potentials and routes,
+    /// no way (perfect customization): the same potentials and routes,
     /// for about 1.85 times the triangles' time.
     #[arg(long)]
     prune_dominated: bool,
@@ -66,7 +66,7 @@ pub struct Args {
     /// With --order-file: compute a fresh order and overwrite the saved file.
     #[arg(long)]
     fresh_order: bool,
-    /// Rebuild fresh when the saved order's map is older than this many days.
+    /// Rebuild fresh when the saved order's graph is older than this many days.
     #[arg(long, default_value_t = 7.0)]
     order_max_age_days: f64,
     /// Rebuild fresh when more than this fraction of junctions are new.

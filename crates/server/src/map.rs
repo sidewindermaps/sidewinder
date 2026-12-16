@@ -63,14 +63,14 @@ pub(crate) type MeasuredLeg = (f32, f64, f64);
 /// One region's map, and what serving it keeps: the graph, its snapping and
 /// crossing indexes, its models, its landmarks, and where it has streets.
 pub struct Map {
-    /// A short, stable id: north-america, europe, ... (docs/WORLD.md).
+    /// A short, stable id: north-america, europe, ...
     pub(crate) region: String,
     pub(crate) g: &'static Graph,
     pub(crate) snapper: Snapper,
     pub(crate) crossings: CrossingIndex,
     /// Built-in models' metrics, kept for good: read under a shared lock.
     pub(crate) metrics: RwLock<HashMap<metric_key::Key, MetricCell>>,
-    /// Custom profiles' metrics (v2's preferences, #84): a bounded cache, the
+    /// Custom profiles' metrics (custom preferences): a bounded cache, the
     /// least recently used forgotten first (`profiles::CUSTOM_METRICS`).
     pub(crate) custom: Arc<Mutex<profiles::Lru>>,
     pub(crate) searches: Mutex<Vec<Search>>,
@@ -87,13 +87,13 @@ pub struct Map {
     /// The hierarchy and its profiles' weights: the estimate for a model they
     /// bound (`potential_for`).
     pub(crate) hierarchy: Option<Arc<Pool>>,
-    /// Custom profiles' own weights, made on demand (#87, milestone 6):
+    /// Custom profiles' own weights, made on demand:
     /// None unless the region's customizer is on.
     pub(crate) cache: Option<Arc<customizer::Cache>>,
     /// Work out even plain bike weights as the search goes, for maps larger than RAM.
     pub(crate) lazy_weights: bool,
-    /// Where lazy built-in models keep their weights as they're worked out
-    /// (#274): one pool for every map an `App` serves. None: kept nowhere.
+    /// Where lazy built-in models keep their weights as they're worked out:
+    /// one pool for every map an `App` serves. None: kept nowhere.
     pub(crate) weight_pool: Option<Arc<WeightPool>>,
     /// Separate, bounded pool for custom profiles' lazy weights so custom
     /// traffic gets cross-query weight caching without ever touching or
@@ -101,12 +101,12 @@ pub struct Map {
     pub(crate) custom_weight_pool: Option<Arc<WeightPool>>,
     pub(crate) side_source: Option<Arc<dyn sidewinder_core::search::sides::Source>>,
     /// The sections every search reads, which `sidewinder pin` keeps in memory:
-    /// health says how much of them is (docs/SERVER.md, "Memory").
+    /// `/v1/health` reports how much of them is resident.
     pub(crate) pinned_set: Vec<&'static [u8]>,
-    /// Private streets for riders (#92): routes and snaps on this map may use
+    /// Private streets for riders: routes and snaps on this map may use
     /// them (`rider_ends::rule`: a map with the facts and landmarks for them).
     pub(crate) rider_ends: bool,
-    /// The region's timetable (`--transit`, #98), linked to this map.
+    /// The region's timetable (`--transit`), linked to this map.
     pub(crate) transit: Option<Arc<transit::Transit>>,
 }
 
@@ -178,7 +178,7 @@ impl Map {
     }
 
     /// The model with every private street open, for placing a route's
-    /// points (#92): a point inside a gate snaps to its street.
+    /// points: a point inside a gate snaps to its street.
     pub(crate) fn opened(&self, m: &Metric<'static>) -> Option<Metric<'static>> {
         (self.rider_ends && !m.is_car()).then(|| m.with_rider_view(sidewinder_core::rider_ends::View::everywhere()))
     }
@@ -189,7 +189,7 @@ impl Map {
         self.snap(opened.as_ref().unwrap_or(m), p)
     }
 
-    /// A leg's model: with private streets open in its ends' areas (#92).
+    /// A leg's model: with private streets open in its ends' areas.
     pub(crate) fn leg_metric(&self, m: &Arc<Metric<'static>>, a: &Snap, b: &Snap) -> Arc<Metric<'static>> {
         match sidewinder_core::rider_ends::View::for_leg(m, a.edge, b.edge) {
             Some(view) if self.rider_ends => Arc::new(m.with_rider_view(view)),
@@ -200,7 +200,7 @@ impl Map {
     /// Optional per-side sidewalk evidence. No source means unknown facts.
     pub fn with_side_source(mut self, source: Arc<dyn sidewinder_core::search::sides::Source>) -> Map {
         self.side_source = Some(source);
-        self.metrics.get_mut().unwrap().clear();
+        self.metrics.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         self
     }
 
@@ -216,8 +216,8 @@ impl Map {
     /// additive beside `SWWGHT04` weights).
     pub fn with_hierarchy(mut self, pool: Option<Arc<Pool>>) -> Map {
         self.hierarchy = pool.filter(|p| !p.profiles.is_empty());
-        self.metrics.get_mut().unwrap().clear();
-        let retired = self.custom.lock().unwrap().take();
+        self.metrics.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
+        let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(retired);
         self
     }
@@ -264,10 +264,10 @@ impl Map {
         self.hierarchy.as_ref()?.distance_for(p)
     }
 
-    /// Whether a drive's leg over `car::LEG_MAX_M` may be searched here
-    /// (#87 7f, #91): the map's hierarchy carries the car's weights, so the
-    /// car (and its styles, which never price below it) has an exact
-    /// estimate at any distance, and the leg runs under the usual limits
+    /// Whether a drive's leg over `car::LEG_MAX_M` may be searched here:
+    /// the map's hierarchy carries the car's weights, so the car (and its
+    /// styles, which never price below it) has an exact estimate at any
+    /// distance, and the leg runs under the usual limits
     /// (`search::MAX_SETTLED` a search, `car::REQUEST_WORK` a drive). Not
     /// on a map without a hierarchy, or whose pool has no car.
     pub fn drives_far(&self, p: &Params) -> bool {
@@ -283,11 +283,11 @@ impl Map {
     /// the start-up line and internal health: its hierarchy profile (`hierarchy
     /// own`, or another's divided by λ, with a weight a metre where it adds
     /// one), its tiles or landmarks where it keeps them, or `straight line`
-    /// where it has none of these (#87, 7b: a map without landmarks, or a
+    /// where it has none of these (e.g., a map without landmarks, or a
     /// model nothing here bounds). Read from the metric the model gets
     /// (`metric`), so it says what the search uses.
     pub fn estimate(&self) -> String {
-        // The labels are the operator's (deploy/landmarks.py reads them).
+        // Legacy profile label keys kept stable for `/v1/health` consumers.
         let mut asked: Vec<(&str, Params)> = [
             ("calm", "safer"),
             ("direct", "direct"),
@@ -337,7 +337,7 @@ impl Map {
             self.weight_pool = WeightPool::with_mb(weight_cache::DEFAULT_MB);
         }
         self.custom_weight_pool = self.weight_pool.as_ref().and_then(custom_weight_pool_for);
-        self.metrics.get_mut().unwrap().clear();
+        self.metrics.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(retired);
         self
@@ -348,7 +348,7 @@ impl Map {
     pub fn with_weight_pool(mut self, pool: Option<Arc<WeightPool>>) -> Map {
         self.custom_weight_pool = pool.as_ref().and_then(custom_weight_pool_for);
         self.weight_pool = pool;
-        self.metrics.get_mut().unwrap().clear();
+        self.metrics.get_mut().unwrap_or_else(PoisonError::into_inner).clear();
         let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(retired);
         self
@@ -418,8 +418,20 @@ impl Map {
         }
         // The request's parameters key their model (the same ones, the same
         // model), so a metric already kept is found without copying them.
-        let found = self.metrics.read().unwrap().get(p as &dyn metric_key::Keyed).cloned();
-        let cell = found.unwrap_or_else(|| self.metrics.write().unwrap().entry(metric_key::Key::of(p)).or_default().clone());
+        let found = self
+            .metrics
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(p as &dyn metric_key::Keyed)
+            .cloned();
+        let cell = found.unwrap_or_else(|| {
+            self.metrics
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(metric_key::Key::of(p))
+                .or_default()
+                .clone()
+        });
         cell.get_or_init(|| {
             let p = &self.model(p);
             // Plain bike profiles keep their weights unless lazy weights were requested.
@@ -576,7 +588,7 @@ impl Map {
     }
 
     /// `search_capped_controlled`, past a leg's pass-by points where it has
-    /// them (#135: `plan::capped_with`, every search past the same points),
+    /// them (`plan::capped_with`, every search past the same points),
     /// each search settling at most `most` too; and how the searches went
     /// (`Ladder`).
     pub(crate) fn search_capped_with(
@@ -600,7 +612,7 @@ impl Map {
         // Each retry, and Direct's reference, gets the estimate its own
         // model has on this map: the hierarchy's where it bounds it. On a
         // map with lazy weights a built-in one is the map's own metric, and
-        // so shares its kept weights (#274): a leg's rungs are a few of
+        // so shares its kept weights: a leg's rungs are a few of
         // `plan::DETOUR_STEPS` over its own model's, so few are ever made.
         let metric_for = |p: Params| {
             if self.lazy_weights && !p.custom {

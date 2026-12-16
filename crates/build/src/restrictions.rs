@@ -14,7 +14,7 @@ pub struct RestrictionStats {
     pub unknown_kind: usize,
     pub no_junction: usize,
     pub missing_way: usize,
-    /// Car roads (#91): naming a way no bike may use (such as a ramp).
+    /// Car roads: naming a way no bike may use (such as a ramp).
     pub not_bike: usize,
     pub conditional: usize,
     pub malformed: usize,
@@ -44,6 +44,16 @@ struct Pending {
     to: u32,
     via: u32,
     flags: u16,
+}
+
+pub(crate) fn is_exempt(except: &str, car: bool) -> bool {
+    except.split(';').any(|s| {
+        if car {
+            matches!(s.trim(), "motorcar" | "motor_vehicle" | "vehicle")
+        } else {
+            s.trim() == "bicycle"
+        }
+    })
 }
 
 pub struct Restrictions {
@@ -89,13 +99,7 @@ impl Restrictions {
                 stats.malformed += 1;
                 continue;
             }
-            if r.except.split(';').any(|s| {
-                if car {
-                    matches!(s.trim(), "motorcar" | "motor_vehicle" | "vehicle")
-                } else {
-                    s.trim() == "bicycle"
-                }
-            }) {
+            if is_exempt(&r.except, car) {
                 stats.except_bicycle += 1;
             } else if if car {
                 !crate::via_ways::supported(&r.kind)
@@ -113,7 +117,7 @@ impl Restrictions {
         ids.sort_unstable();
         ids.dedup();
         let mut indices = vec![NONE; ids.len()];
-        // Ways no bike may use and Alleycat cannot open (including closed trunks).
+        // Ways no bike may use and scofflaw profiles cannot open (including closed trunks).
         let mut closed = vec![false; ids.len()];
         if !ids.is_empty() {
             let mut at = 0;
@@ -138,8 +142,8 @@ impl Restrictions {
                 Ok(())
             })?;
         }
-        let index = |id| indices[ids.binary_search(&id).unwrap()];
-        let is_closed = |id| closed[ids.binary_search(&id).unwrap()];
+        let index = |id| indices[ids.binary_search(&id).expect("kept restriction way id must exist in ids")];
+        let is_closed = |id| closed[ids.binary_search(&id).expect("kept restriction way id must exist in ids")];
         let mut pending = Vec::with_capacity(kept.len());
         for (r, via, flags) in kept {
             let (from, to) = (index(r.from), index(r.to));
@@ -160,7 +164,7 @@ impl Restrictions {
         Ok(Self { pending, stats, car })
     }
 
-    /// Junctions have now been given their final numbers, along the map.
+    /// Junctions have now been given their final numbers in the graph.
     pub fn renumber(&mut self, tid: &[u32]) {
         for r in &mut self.pending {
             r.via = tid[r.via as usize];

@@ -1,7 +1,8 @@
-//! Build-only rider connectivity for private streets (#92): each mode's
+//! Build-only rider connectivity for private streets: each mode's
 //! ends-only areas, which of its stretches are ends-only, and the islands of
 //! its opened network. Today's rider topology, snapping index and sections
 //! stay as they are: an older binary reads none of this.
+use crate::dsu::{fresh, join, root};
 use crate::mapped_arrays::Big;
 use sidewinder_core::{
     cost,
@@ -25,18 +26,6 @@ pub struct Mode {
     pub enclosed: usize,
     pub gates: usize,
     pub open_gates: usize,
-}
-
-fn root(parent: &mut [u32], mut n: u32) -> u32 {
-    while parent[n as usize] != n {
-        parent[n as usize] = parent[parent[n as usize] as usize];
-        n = parent[n as usize];
-    }
-    n
-}
-fn join(parent: &mut [u32], a: u32, b: u32) {
-    let (a, b) = (root(parent, a), root(parent, b));
-    parent[a.max(b) as usize] = a.min(b);
 }
 
 const UNUSABLE: u8 = 0;
@@ -76,15 +65,8 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
     let (blocks, private) = (u32::from(blocks), u32::from(private));
     let hard = |v: usize| g.node_flags[v] & blocks != 0 && g.node_flags[v] & private == 0;
     let gate = |v: usize| g.node_flags[v] & blocks != 0 && g.node_flags[v] & private != 0;
-    let fresh = || {
-        let mut p: Big<u32> = Big::zeroed(n);
-        for (i, x) in p.iter_mut().enumerate() {
-            *x = i as u32;
-        }
-        p
-    };
     // Public pieces: joined where nothing closed or private stands between.
-    let mut parent = fresh();
+    let mut parent = fresh(n);
     for v in 0..g.n_nodes() {
         if hard(v) || gate(v) {
             continue;
@@ -109,7 +91,7 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
     }
     // Land: the opened network, private streets and gates included. Each has
     // its own largest public piece; an island can't be enclosed by another's.
-    let mut land = fresh();
+    let mut land = fresh(n);
     for v in 0..g.n_nodes() {
         if hard(v) {
             continue;
@@ -210,10 +192,7 @@ pub fn mode(g: &Graph, foot: bool) -> Mode {
     let today = Snapper::new(g);
     let passes = |v: usize| !hard(v) && (!gate(v) || g.out_arcs(v as u32).iter().any(|&de| included[(de / 2) as usize] != 0));
     let open_gates = (0..g.n_nodes()).filter(|&v| gate(v) && passes(v)).count();
-    let mut nodes = Big::filled(g.n_nodes(), 0u32);
-    for (i, x) in nodes.iter_mut().enumerate() {
-        *x = i as u32;
-    }
+    let mut nodes = fresh(g.n_nodes());
     for e in 0..n {
         let (a, b) = (g.edge_from(e), g.edge_to(e));
         if kind[e] != UNUSABLE && passes(a as usize) && passes(b as usize) {
@@ -320,7 +299,7 @@ mod tests {
     #[test]
     fn a_private_gate_encloses_what_only_it_reaches_but_not_a_through_street() {
         // A gate at 1 between e0 and e1; e1-e2 beyond it reach nothing else.
-        // The rest of the map (e0, and a street e3-e5 west of it) is bigger.
+        // The rest of the graph (e0, and a street e3-e5 west of it) is bigger.
         let gated = |through: bool| {
             let mut n = Network::new(&[
                 [0, 0],

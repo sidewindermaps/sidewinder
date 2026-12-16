@@ -12,7 +12,7 @@
 //! 2. Sub-millisecond exact distance lower-bound proofs in
 //!    `plan::distance::longer_than` via bidirectional elimination-tree search.
 
-use super::customize::{HEAVY_TRIANGLES, Potentials, TopologyPrep};
+use super::customize::{HEAVY_TRIANGLES, Potentials, TopologyPrep, basic_level_parallel};
 use super::weights::{self, ArcWeights};
 use super::{Down, Hierarchy, Junctions};
 use crate::cost::{Metric, Params};
@@ -39,10 +39,6 @@ pub const RIDER_SCOPE_VERSION: u32 = 1;
 /// Conservative multiplier applied to `lower_bound` results, matching
 /// `plan::distance::SCALE` to absorb any `f64` sum or haversine rounding.
 pub const LOWER_BOUND_SCALE: f64 = 0.99999;
-
-/// A junction with this many downward arcs or more is checked for parallel
-/// triangle pulling, matching `customize::basic`.
-const HEAVY_ARCS: usize = 32;
 
 /// Which stretches of the graph are included in the physical-distance hierarchy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -176,104 +172,11 @@ fn basic_symmetric(
     prep: &TopologyPrep,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<AtomicU64>> {
-    let n = h.n_states();
-    assert_eq!(n, j.n_junctions(), "a hierarchy of {n} for {} junctions", j.n_junctions());
-    assert_eq!(prep.junction.len(), n, "topology prep size mismatch");
-    assert_eq!(prep.level_items.len(), n, "topology prep level items mismatch");
-    assert!(
-        !prep.level_first.is_empty() && prep.level_first[0] == 0 && *prep.level_first.last().unwrap() as usize == n,
-        "topology prep level bounds mismatch"
-    );
     assert_eq!(stretch_len.len(), j.n_stretches());
-
-    let junction = &prep.junction;
-    let first = &prep.level_first;
-    let items = &prep.level_items;
-    let inf_bits = f64::INFINITY.to_bits();
-    let w: Vec<AtomicU64> = (0..h.n_arcs()).map(|_| AtomicU64::new(inf_bits)).collect();
-    let load = |idx: usize| -> f64 { f64::from_bits(w[idx].load(AtomicOrdering::Relaxed)) };
-
-    let pull = |up: &[u32], z: u32, zx: u32, into: &mut [f64]| {
-        let z_x = load(zx as usize);
-        if z_x == f64::INFINITY {
-            return;
-        }
-        let end = h.up_first[z as usize + 1] as usize;
-        let mut k = 0;
-        for zy in zx as usize + 1..end {
-            let y = h.up_head[zy];
-            k += up[k..].partition_point(|&t| t < y);
-            if k >= up.len() || up[k] != y {
-                continue;
-            }
-            let z_y = load(zy);
-            into[k] = into[k].min(z_x + z_y);
-        }
-    };
-
-    for l in 0..first.len() - 1 {
-        if stop() {
-            return None;
-        }
-        let level = &items[first[l] as usize..first[l + 1] as usize];
-        level.par_iter().for_each_init(Vec::new, |own, &x| {
-            let (lo, hi) = (h.up_first[x as usize] as usize, h.up_first[x as usize + 1] as usize);
-            own.clear();
-            own.resize(hi - lo, f64::INFINITY);
-            let up = h.up(x);
-            let v = junction[x as usize];
-            for &de in j.out_arcs(v) {
-                let r = h.rank[j.head(de) as usize];
-                if r > x {
-                    let len = stretch_len[(de >> 1) as usize];
-                    if len.is_finite() {
-                        let i = up.binary_search(&r).expect("a stretch missing from the hierarchy");
-                        own[i] = own[i].min(f64::from(len));
-                    }
-                }
-            }
-            let (dl, dh) = (down.first[x as usize] as usize, down.first[x as usize + 1] as usize);
-            let work: usize = if dh - dl < HEAVY_ARCS.min(heavy) {
-                0
-            } else {
-                (dl..dh)
-                    .map(|i| h.up_first[down.head[i] as usize + 1] as usize - down.arc[i] as usize - 1)
-                    .sum()
-            };
-            if dh == dl || work < heavy {
-                for i in dl..dh {
-                    pull(up, down.head[i], down.arc[i], own);
-                }
-            } else {
-                let least = (dl..dh)
-                    .into_par_iter()
-                    .with_min_len(16)
-                    .fold(
-                        || vec![f64::INFINITY; up.len()],
-                        |mut acc, i| {
-                            pull(up, down.head[i], down.arc[i], &mut acc);
-                            acc
-                        },
-                    )
-                    .reduce(
-                        || vec![f64::INFINITY; up.len()],
-                        |mut a, b| {
-                            for (a, b) in a.iter_mut().zip(&b) {
-                                *a = a.min(*b);
-                            }
-                            a
-                        },
-                    );
-                for (a, b) in own.iter_mut().zip(&least) {
-                    *a = a.min(*b);
-                }
-            }
-            for (dst, &val) in w[lo..hi].iter().zip(own.iter()) {
-                dst.store(val.to_bits(), AtomicOrdering::Relaxed);
-            }
-        });
-    }
-    Some(w)
+    basic_level_parallel(h, down, j, heavy, prep, stop, |de| {
+        let len = stretch_len[(de >> 1) as usize];
+        len.is_finite().then(|| f64::from(len))
+    })
 }
 
 /// Computes undirected stretch lengths in metres for `scope` (`INF` where excluded).
@@ -561,60 +464,73 @@ fn relax_node<W: Copy>(h: &Hierarchy, weights_slice: &[W], decode_w: impl Fn(W) 
     }
 }
 
+struct MeetSide<'a> {
+    nodes: &'a [u32],
+    dist: &'a mut [f64],
+    idx: usize,
+}
+
+impl MeetSide<'_> {
+    #[inline]
+    fn current_rank(&self) -> u32 {
+        self.nodes.get(self.idx).copied().unwrap_or(u32::MAX)
+    }
+}
+
+#[inline]
+fn advance_side<W: Copy>(
+    h: &Hierarchy,
+    weights_slice: &[W],
+    decode_w: impl Fn(W) -> Option<f64>,
+    side: &mut MeetSide<'_>,
+    best: f64,
+    settled: &mut usize,
+    work: &mut Option<&mut crate::search::WorkBatch<'_>>,
+) -> bool {
+    let d = side.dist[side.idx];
+    if d < best {
+        if let Some(w) = work.as_deref_mut()
+            && w.settle(*settled).is_some()
+        {
+            return false;
+        }
+        *settled += 1;
+        relax_node(h, weights_slice, decode_w, side.nodes, side.dist, side.idx, d);
+    }
+    side.idx += 1;
+    true
+}
+
 /// Bidirectional lockstep elimination-tree search in ascending rank order:
 /// once both sides meet at `best`, any ancestor with `d >= best` is pruned
 /// without scanning its high-degree upward arcs.
-#[allow(clippy::too_many_arguments)]
 fn meet_bidirectional<W: Copy>(
     h: &Hierarchy,
     weights_slice: &[W],
     decode_w: impl Fn(W) -> Option<f64> + Copy,
-    fwd_nodes: &[u32],
-    fwd_dist: &mut [f64],
-    bwd_nodes: &[u32],
-    bwd_dist: &mut [f64],
+    fwd: &mut MeetSide<'_>,
+    bwd: &mut MeetSide<'_>,
     settled: &mut usize,
     mut work: Option<&mut crate::search::WorkBatch<'_>>,
 ) -> Option<f64> {
-    let (mut fi, mut bi) = (0usize, 0usize);
     let mut best = f64::INFINITY;
-    while fi < fwd_nodes.len() || bi < bwd_nodes.len() {
-        let fn_rank = fwd_nodes.get(fi).copied().unwrap_or(u32::MAX);
-        let bn_rank = bwd_nodes.get(bi).copied().unwrap_or(u32::MAX);
+    while fwd.idx < fwd.nodes.len() || bwd.idx < bwd.nodes.len() {
+        let fn_rank = fwd.current_rank();
+        let bn_rank = bwd.current_rank();
         let rank = fn_rank.min(bn_rank);
         let on_fwd = fn_rank == rank;
         let on_bwd = bn_rank == rank;
         if on_fwd && on_bwd {
-            let sum = fwd_dist[fi] + bwd_dist[bi];
+            let sum = fwd.dist[fwd.idx] + bwd.dist[bwd.idx];
             if sum < best {
                 best = sum;
             }
         }
-        if on_fwd {
-            let d = fwd_dist[fi];
-            if d < best {
-                if let Some(ref mut w) = work
-                    && w.settle(*settled).is_some()
-                {
-                    return None;
-                }
-                *settled += 1;
-                relax_node(h, weights_slice, decode_w, fwd_nodes, fwd_dist, fi, d);
-            }
-            fi += 1;
+        if on_fwd && !advance_side(h, weights_slice, decode_w, fwd, best, settled, &mut work) {
+            return None;
         }
-        if on_bwd {
-            let d = bwd_dist[bi];
-            if d < best {
-                if let Some(ref mut w) = work
-                    && w.settle(*settled).is_some()
-                {
-                    return None;
-                }
-                *settled += 1;
-                relax_node(h, weights_slice, decode_w, bwd_nodes, bwd_dist, bi, d);
-            }
-            bi += 1;
+        if on_bwd && !advance_side(h, weights_slice, decode_w, bwd, best, settled, &mut work) {
+            return None;
         }
     }
     Some(best)
@@ -664,15 +580,25 @@ pub fn lower_bound(dist: &DistancePotentials, g: &Graph, a: &Snap, b: &Snap, con
 
     let mut settled = 0usize;
     let mut batch = control.map(SearchControl::batch);
+    let mut fwd = MeetSide {
+        nodes: &fwd_nodes,
+        dist: &mut fwd_dist,
+        idx: 0,
+    };
+    let mut bwd = MeetSide {
+        nodes: &bwd_nodes,
+        dist: &mut bwd_dist,
+        idx: 0,
+    };
     let best = match &dist.potentials.up {
         ArcWeights::U16(codes) => {
             let s = codes.as_slice();
             let dec = |c: u16| (c != weights::NO_WAY).then(|| f64::from(weights::decode(c)));
-            meet_bidirectional(h, s, dec, &fwd_nodes, &mut fwd_dist, &bwd_nodes, &mut bwd_dist, &mut settled, batch.as_mut())
+            meet_bidirectional(h, s, dec, &mut fwd, &mut bwd, &mut settled, batch.as_mut())
         }
         ArcWeights::F32(vals) => {
             let dec = |v: f32| v.is_finite().then(|| f64::from(v));
-            meet_bidirectional(h, vals, dec, &fwd_nodes, &mut fwd_dist, &bwd_nodes, &mut bwd_dist, &mut settled, batch.as_mut())
+            meet_bidirectional(h, vals, dec, &mut fwd, &mut bwd, &mut settled, batch.as_mut())
         }
     };
     drop(batch);

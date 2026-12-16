@@ -1,5 +1,5 @@
 //! Laying a line drawn on streets onto the graph: a saved route, a route
-//! planned by another engine, a GPS track (`/v1/annotate`, #83).
+//! planned by another engine, a GPS track (`/v1/annotate`).
 //! Hidden-Markov map matching (Newson and Krumm, 2009), kept strict and
 //! local:
 //!

@@ -109,7 +109,6 @@ pub fn run(args: Args) -> Result<()> {
 
 /// Another engine's line, laid onto the graph: the cheapest path under `m`
 /// using only stretches whose every point lies within `tol` metres of the line.
-#[allow(clippy::too_many_arguments)]
 fn corridor_route(
     g: &graph::Graph,
     m: &cost::Metric,

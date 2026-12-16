@@ -1,7 +1,7 @@
 //! The map's bike layer, straight from the graph: every way with bike
 //! infrastructure in either direction, with the labels routing uses and
 //! reports in a route's `infra` (`WayInfo::infra_for`), so the lanes drawn on
-//! a client's map are exactly the ones its routes count (#82).
+//! a client's tiles are exactly the ones its routes count.
 //!
 //! One JSON object per line, ordered by OSM way id:
 //!
@@ -18,7 +18,7 @@
 //!
 //! The first line is `{"meta": ...}`: the graph's build facts and this
 //! engine's version. Memory is the graph's mapping plus four bytes per
-//! stretch with infrastructure; nothing else grows with the map.
+//! stretch with infrastructure; nothing else grows with the graph.
 
 use crate::graph::{Graph, W_BIKE, W_BIKE_BWD, W_BIKE_FWD};
 use crate::kinds::{INFRA_NAMES, INFRA_NONE};

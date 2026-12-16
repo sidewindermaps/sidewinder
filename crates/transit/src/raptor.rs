@@ -19,12 +19,12 @@ fn backward_time(v: i64) -> i64 {
 }
 
 /// Trip flags, set at build time.
-pub const RULES_FROM: u16 = 1;
-pub const RULES_INTO: u16 = 2;
-pub const CONTINUED_FROM: u16 = 4;
+pub(crate) const RULES_FROM: u16 = 1;
+pub(crate) const RULES_INTO: u16 = 2;
+pub(crate) const CONTINUED_FROM: u16 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Parent {
+enum Parent {
     None,
     /// Reached from the start (forward) or the finish (backward).
     End(u32),
@@ -125,7 +125,7 @@ pub struct Query<'a> {
     pub trip_ok: &'a dyn Fn(u32, i64, usize, usize) -> bool,
 }
 
-pub struct State {
+struct State {
     rounds: usize,
     n: usize,
     label: Vec<i64>,
@@ -148,23 +148,42 @@ pub struct State {
     marked: Vec<bool>,
     route_at: Vec<u32>,
     queued: Vec<u32>,
-    pub scanned_routes: usize,
+}
+
+struct BackwardChange {
+    how: Parent,
+    stop: u32,
+    trip: u32,
+    alight: usize,
+    n_stops: usize,
+    leaving: i64,
+    arr: i64,
+}
+
+struct ForwardRound {
+    k: usize,
+    target: i64,
+    improved: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct FirstBest {
+    leaving: i64,
+    stop: u32,
+    secs: u32,
+    parent: Parent,
+}
+
+struct BackwardRound<'a> {
+    k: usize,
+    target: i64,
+    first: Option<&'a dyn Fn(u32, i64, usize, u32) -> bool>,
+    improved: Vec<u32>,
+    first_best: Option<FirstBest>,
 }
 
 pub struct Raptor {
     state: State,
-}
-
-impl std::ops::Deref for Raptor {
-    type Target = State;
-    fn deref(&self) -> &State {
-        &self.state
-    }
-}
-impl std::ops::DerefMut for Raptor {
-    fn deref_mut(&mut self) -> &mut State {
-        &mut self.state
-    }
 }
 
 impl State {
@@ -184,7 +203,6 @@ impl State {
             marked: vec![false; n],
             route_at: vec![NONE; tt.routes.len()],
             queued: Vec::new(),
-            scanned_routes: 0,
         }
     }
 }
@@ -303,34 +321,26 @@ impl State {
         }
         dep >= arrived + Self::change(tt, how, p as usize)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn backward_change(tt: &Timetable, how: Parent, p: u32, c: u32, i: usize, end: usize, leaving: i64, arr: i64) -> bool {
-        if let Parent::Ride { trip, .. } = how {
-            let rule = tt.trip_rule_at(tt.trips[c as usize].gtfs, tt.trips[trip as usize].gtfs, p, p);
+    fn backward_change(tt: &Timetable, ctx: &BackwardChange) -> bool {
+        if let Parent::Ride { trip, .. } = ctx.how {
+            let rule = tt.trip_rule_at(tt.trips[ctx.trip as usize].gtfs, tt.trips[trip as usize].gtfs, ctx.stop, ctx.stop);
             match rule.map(|r| (r.kind, r.min)) {
                 Some((1 | 4, _)) => return true,
-                Some((2, min)) => return arr <= leaving - i64::from(min),
+                Some((2, min)) => return ctx.arr <= ctx.leaving - i64::from(min),
                 Some((3, _)) => return false,
                 _ => {}
             }
-            if rule.is_none_or(|r| r.kind != 5) && tt.trips[c as usize].next == trip && i + 1 == end {
+            if rule.is_none_or(|r| r.kind != 5) && tt.trips[ctx.trip as usize].next == trip && ctx.alight + 1 == ctx.n_stops {
                 return true;
             }
         }
-        arr <= leaving - Self::change(tt, how, p as usize)
+        ctx.arr <= ctx.leaving - Self::change(tt, ctx.how, ctx.stop as usize)
     }
 
-    /// Forward: the best journey for each number of rides, fewest first; each
-    /// arrives earlier than the one before.
-    pub fn forward(&mut self, tt: &Timetable, q: &Query) -> Vec<Journey> {
-        let n = self.n;
-        let rounds = q.rides.min(self.rounds);
-        let mut target = q.horizon;
-        let mut found: Vec<(usize, u32)> = Vec::new();
-        let mut marked: Vec<u32> = Vec::new();
-        for &(s, secs) in q.access {
+    fn seed_forward(&mut self, access: &[(u32, u32)], time: i64, target: i64, marked: &mut Vec<u32>) {
+        for &(s, secs) in access {
             let s = s as usize;
-            let t = q.time + i64::from(secs);
+            let t = time + i64::from(secs);
             if t < self.label[s] && t < target {
                 self.touch(s);
                 self.label[s] = t;
@@ -342,150 +352,203 @@ impl State {
                 }
             }
         }
-        self.set_ends(q.egress);
-        for k in 1..=rounds {
-            for &s in &marked {
-                self.marked[s as usize] = false;
-                for &[r, pos] in tt.stop_routes(s) {
-                    if !(q.route_ok)(r) {
-                        continue;
-                    }
-                    let f = &mut self.route_at[r as usize];
-                    if *f == NONE {
-                        self.queued.push(r);
-                    }
-                    *f = (*f).min(pos);
+    }
+
+    fn seed_backward(&mut self, egress: &[(u32, u32)], time: i64, target: i64, marked: &mut Vec<u32>) {
+        for &(s, secs) in egress {
+            let s = s as usize;
+            let t = time - i64::from(secs);
+            if t < EMPTY && t > backward_time(self.label[s]) && t > target {
+                self.touch(s);
+                self.label[s] = t;
+                self.best[s] = t;
+                self.parent[s] = Parent::End(secs);
+                if !self.marked[s] {
+                    self.marked[s] = true;
+                    marked.push(s as u32);
                 }
             }
-            marked.clear();
-            let (prev, cur) = ((k - 1) * n, k * n);
-            let queued = std::mem::take(&mut self.queued);
-            let mut improved: Vec<u32> = Vec::new();
-            for &r in &queued {
-                let from = self.route_at[r as usize] as usize;
-                self.route_at[r as usize] = NONE;
-                self.scanned_routes += 1;
-                let route = &tt.routes[r as usize];
-                let mut on: Option<(u32, i64, usize, bool)> = None; // trip, day, boarded at, seated
-                for i in from..route.n_stops as usize {
-                    let at = route.stops_at as usize + i;
-                    let p = tt.route_stop[at] as usize;
-                    let flags = tt.route_flags[at];
-                    if let Some((trip, day, b, seated)) = on
-                        && flags & crate::tt::ALIGHT != 0
-                    {
-                        let board_stop = tt.route_stops(r)[b];
-                        let candidate = if (q.trip_ok)(trip, day, b, i) {
-                            Some((trip, day, 0))
-                        } else {
-                            tt.earliest(r, b, tt.at(trip, day, b).1, |c, d, dep| {
-                                (q.trip_ok)(c, d, b, i)
-                                    && Self::forward_change(
-                                        tt,
-                                        self.parent[prev + board_stop as usize],
-                                        board_stop,
-                                        c,
-                                        b,
-                                        self.label[prev + board_stop as usize],
-                                        dep,
-                                    )
-                            })
+        }
+    }
+
+    fn queue_routes(&mut self, tt: &Timetable, route_ok: &dyn Fn(u32) -> bool, marked: &mut Vec<u32>, forward: bool) {
+        for &s in marked.iter() {
+            self.marked[s as usize] = false;
+            for &[r, pos] in tt.stop_routes(s) {
+                if !route_ok(r) {
+                    continue;
+                }
+                let f = &mut self.route_at[r as usize];
+                if *f == NONE {
+                    self.queued.push(r);
+                    *f = pos;
+                } else if forward {
+                    *f = (*f).min(pos);
+                } else {
+                    *f = (*f).max(pos);
+                }
+            }
+        }
+        marked.clear();
+    }
+
+    fn mark_stops(&mut self, improved: &[u32], walked: &[u32], marked: &mut Vec<u32>) {
+        for &p in improved.iter().chain(walked) {
+            if !self.marked[p as usize] {
+                self.marked[p as usize] = true;
+                marked.push(p);
+            }
+        }
+    }
+
+    fn clear_marks(&mut self, marked: &[u32]) {
+        for &s in marked {
+            self.marked[s as usize] = false;
+        }
+    }
+
+    fn scan_forward_route(&mut self, tt: &Timetable, q: &Query, r: u32, round: &mut ForwardRound) {
+        let from = self.route_at[r as usize] as usize;
+        self.route_at[r as usize] = NONE;
+        let route = &tt.routes[r as usize];
+        let (prev, cur) = ((round.k - 1) * self.n, round.k * self.n);
+        let mut on: Option<(u32, i64, usize)> = None; // trip, day, boarded at
+        for i in from..route.n_stops as usize {
+            let at = route.stops_at as usize + i;
+            let p = tt.route_stop[at] as usize;
+            let flags = tt.route_flags[at];
+            if let Some((trip, day, b)) = on
+                && flags & crate::tt::ALIGHT != 0
+            {
+                let board_stop = tt.route_stops(r)[b];
+                let candidate = if (q.trip_ok)(trip, day, b, i) {
+                    Some((trip, day))
+                } else {
+                    tt.earliest(r, b, tt.at(trip, day, b).1, |c, d, dep| {
+                        (q.trip_ok)(c, d, b, i)
+                            && Self::forward_change(
+                                tt,
+                                self.parent[prev + board_stop as usize],
+                                board_stop,
+                                c,
+                                b,
+                                self.label[prev + board_stop as usize],
+                                dep,
+                            )
+                    })
+                    .map(|(c, d, _)| (c, d))
+                };
+                if let Some((trip, day)) = candidate {
+                    let a = tt.at(trip, day, i).0;
+                    if a < self.best[p].min(round.target) {
+                        self.touch(p);
+                        self.label[cur + p] = a;
+                        self.best[p] = a;
+                        self.parent[cur + p] = Parent::Ride {
+                            route: r,
+                            trip,
+                            day: day as i32,
+                            board: b as u16,
+                            alight: i as u16,
                         };
-                        if let Some((trip, day, _)) = candidate {
-                            let a = tt.at(trip, day, i).0;
-                            if a < self.best[p].min(target) {
-                                self.touch(p);
-                                self.label[cur + p] = a;
-                                self.best[p] = a;
-                                self.parent[cur + p] = Parent::Ride {
-                                    route: r,
-                                    trip,
-                                    day: day as i32,
-                                    board: b as u16,
-                                    alight: i as u16,
-                                };
-                                let _ = seated;
-                                self.set_ride(k, p as u32, (a, self.parent[cur + p]));
-                                improved.push(p as u32);
-                            }
-                        }
-                    }
-                    if flags & crate::tt::BOARD == 0 || self.label[prev + p] == EMPTY {
-                        continue;
-                    }
-                    let arrived = self.label[prev + p];
-                    let how = self.parent[prev + p];
-                    let current = on.map(|(trip, day, _, _)| tt.at(trip, day, i).1);
-                    if current.is_some_and(|d| arrived >= d) {
-                        continue;
-                    }
-                    let next = tt
-                        .earliest(r, i, arrived, |c, day, dep| {
-                            Self::forward_change(tt, how, p as u32, c, i, arrived, dep) && (q.trip_ok)(c, day, i, i)
-                        })
-                        .map(|(c, d, dep)| (c, d, dep, false));
-                    if let Some((trip, day, dep, seated)) = next
-                        && current.is_none_or(|d| dep < d)
-                    {
-                        on = Some((trip, day, i, seated));
+                        self.set_ride(round.k, p as u32, (a, self.parent[cur + p]));
+                        round.improved.push(p as u32);
                     }
                 }
+            }
+            if flags & crate::tt::BOARD == 0 || self.label[prev + p] == EMPTY {
+                continue;
+            }
+            let arrived = self.label[prev + p];
+            let how = self.parent[prev + p];
+            let current = on.map(|(trip, day, _)| tt.at(trip, day, i).1);
+            if current.is_some_and(|d| arrived >= d) {
+                continue;
+            }
+            let next = tt.earliest(r, i, arrived, |c, day, dep| {
+                Self::forward_change(tt, how, p as u32, c, i, arrived, dep) && (q.trip_ok)(c, day, i, i)
+            });
+            if let Some((trip, day, dep)) = next
+                && current.is_none_or(|d| dep < d)
+            {
+                on = Some((trip, day, i));
+            }
+        }
+    }
+
+    fn relax_forward_footpaths(&mut self, tt: &Timetable, round: &ForwardRound, walked: &mut Vec<u32>) {
+        let cur = round.k * self.n;
+        for &p in &round.improved {
+            let p = p as usize;
+            // Only from a ride's arrival: walks don't chain.
+            let Some((a, _)) = self.ride(round.k, p as u32) else { continue };
+            for &[o, secs] in tt.foot_out(p as u32) {
+                let o = o as usize;
+                let t = a + i64::from(secs);
+                if t < self.best[o].min(round.target) {
+                    self.touch(o);
+                    self.label[cur + o] = t;
+                    self.best[o] = t;
+                    self.parent[cur + o] = Parent::Walk { other: p as u32, secs };
+                    walked.push(o as u32);
+                }
+            }
+        }
+    }
+
+    fn best_forward_egress(&self, k: usize, target: i64, marked: &[u32]) -> Option<(i64, u32, u32)> {
+        let mut round_best: Option<(i64, u32, u32)> = None;
+        for &p in marked {
+            // The finish from a stop a ride reached: the tree into the
+            // finish already times the way from every stop near it, so a
+            // walk on to another stop first would only stretch the way
+            // past its limit.
+            let Some((ride_time, _)) = self.ride(k, p) else { continue };
+            if let Some(secs) = self.end_secs[p as usize] {
+                let t = ride_time + i64::from(secs);
+                if t < target && round_best.is_none_or(|b| t < b.0) {
+                    round_best = Some((t, p, secs));
+                }
+            }
+        }
+        round_best
+    }
+
+    /// Forward: the best journey for each number of rides, fewest first; each
+    /// arrives earlier than the one before.
+    fn forward(&mut self, tt: &Timetable, q: &Query) -> Vec<Journey> {
+        let rounds = q.rides.min(self.rounds);
+        let mut target = q.horizon;
+        let mut found: Vec<(usize, u32, u32)> = Vec::new();
+        let mut marked: Vec<u32> = Vec::new();
+        self.seed_forward(q.access, q.time, target, &mut marked);
+        self.set_ends(q.egress);
+        for k in 1..=rounds {
+            self.queue_routes(tt, q.route_ok, &mut marked, true);
+            let mut round = ForwardRound {
+                k,
+                target,
+                improved: Vec::new(),
+            };
+            let queued = std::mem::take(&mut self.queued);
+            for &r in &queued {
+                self.scan_forward_route(tt, q, r, &mut round);
             }
             self.queued = queued;
             self.queued.clear();
-            // Walking on from stops a ride reached.
             let mut walked: Vec<u32> = Vec::new();
-            for &p in &improved {
-                let p = p as usize;
-                // Only from a ride's arrival: walks don't chain.
-                let Some((a, _)) = self.ride(k, p as u32) else { continue };
-                for &[o, secs] in tt.foot_out(p as u32) {
-                    let o = o as usize;
-                    let t = a + i64::from(secs);
-                    if t < self.best[o].min(target) {
-                        self.touch(o);
-                        self.label[cur + o] = t;
-                        self.best[o] = t;
-                        self.parent[cur + o] = Parent::Walk { other: p as u32, secs };
-                        walked.push(o as u32);
-                    }
-                }
-            }
-            for &p in improved.iter().chain(&walked) {
-                if !self.marked[p as usize] {
-                    self.marked[p as usize] = true;
-                    marked.push(p);
-                }
-            }
-            let mut round_best: Option<(i64, u32)> = None;
-            for &p in &marked {
-                // The finish from a stop a ride reached: the tree into the
-                // finish already times the way from every stop near it, so a
-                // walk on to another stop first would only stretch the way
-                // past its limit.
-                let Some((ride_time, _)) = self.ride(k, p) else { continue };
-                if let Some(secs) = self.end_secs[p as usize] {
-                    let t = ride_time + i64::from(secs);
-                    if t < target && round_best.is_none_or(|b| t < b.0) {
-                        round_best = Some((t, p));
-                    }
-                }
-            }
-            if let Some((t, p)) = round_best {
+            self.relax_forward_footpaths(tt, &round, &mut walked);
+            self.mark_stops(&round.improved, &walked, &mut marked);
+            if let Some((t, p, secs)) = self.best_forward_egress(k, target, &marked) {
                 target = t;
-                found.push((k, p));
+                found.push((k, p, secs));
             }
             if marked.is_empty() {
                 break;
             }
         }
-        for &s in &marked {
-            self.marked[s as usize] = false;
-        }
-        let journeys: Vec<Journey> = found
-            .into_iter()
-            .filter_map(|(k, p)| self.journey_forward(tt, k, p, self.end_secs[p as usize].expect("an egress stop")))
-            .collect();
+        self.clear_marks(&marked);
+        let journeys: Vec<Journey> = found.into_iter().filter_map(|(k, p, secs)| self.journey_forward(tt, k, p, secs)).collect();
         self.clear_ends(q.egress);
         journeys
     }
@@ -545,226 +608,224 @@ impl State {
     /// Backward: for each number of rides, fewest first, the latest the rider
     /// can leave and still be at the finish by `q.time`; each leaves later
     /// than the one before.
-    pub fn backward(&mut self, tt: &Timetable, q: &Query) -> Vec<Journey> {
+    fn backward(&mut self, tt: &Timetable, q: &Query) -> Vec<Journey> {
         self.backward_select(tt, q, None)
+    }
+
+    fn scan_backward_route(&mut self, tt: &Timetable, q: &Query, r: u32, round: &mut BackwardRound<'_>) {
+        let to = self.route_at[r as usize] as usize;
+        self.route_at[r as usize] = NONE;
+        let route = &tt.routes[r as usize];
+        let (prev, cur) = ((round.k - 1) * self.n, round.k * self.n);
+        let mut on: Option<(u32, i64, usize)> = None; // trip, day, alighting at
+        for i in (0..=to).rev() {
+            let at = route.stops_at as usize + i;
+            let p = tt.route_stop[at] as usize;
+            let flags = tt.route_flags[at];
+            if let Some((trip, day, a)) = on
+                && flags & crate::tt::BOARD != 0
+            {
+                let alight_stop = tt.route_stops(r)[a];
+                if let Some(first) = round.first
+                    && let Some(secs) = self.end_secs[p]
+                {
+                    let deadline = self.label[prev + alight_stop as usize];
+                    let chosen = tt.latest(r, a, deadline, |c, d, arr| {
+                        first(c, d, i, secs)
+                            && (q.trip_ok)(c, d, i, a)
+                            && Self::backward_change(
+                                tt,
+                                &BackwardChange {
+                                    how: self.parent[prev + alight_stop as usize],
+                                    stop: alight_stop,
+                                    trip: c,
+                                    alight: a,
+                                    n_stops: route.n_stops as usize,
+                                    leaving: deadline,
+                                    arr,
+                                },
+                            )
+                    });
+                    if let Some((c, d, _)) = chosen {
+                        let leaving = tt.at(c, d, i).1 - i64::from(secs);
+                        if leaving > round.target && round.first_best.is_none_or(|b| leaving > b.leaving) {
+                            round.first_best = Some(FirstBest {
+                                leaving,
+                                stop: p as u32,
+                                secs,
+                                parent: Parent::Ride {
+                                    route: r,
+                                    trip: c,
+                                    day: d as i32,
+                                    board: i as u16,
+                                    alight: a as u16,
+                                },
+                            });
+                        }
+                    }
+                }
+                let candidate = if (q.trip_ok)(trip, day, i, a) {
+                    Some((trip, day))
+                } else {
+                    tt.latest(r, a, tt.at(trip, day, a).0, |c, d, arr| {
+                        (q.trip_ok)(c, d, i, a)
+                            && Self::backward_change(
+                                tt,
+                                &BackwardChange {
+                                    how: self.parent[prev + alight_stop as usize],
+                                    stop: alight_stop,
+                                    trip: c,
+                                    alight: a,
+                                    n_stops: route.n_stops as usize,
+                                    leaving: self.label[prev + alight_stop as usize],
+                                    arr,
+                                },
+                            )
+                    })
+                    .map(|(c, d, _)| (c, d))
+                };
+                if let Some((trip, day)) = candidate {
+                    let d = tt.at(trip, day, i).1;
+                    if d > backward_time(self.best[p]).max(round.target) {
+                        self.touch(p);
+                        self.label[cur + p] = d;
+                        self.best[p] = d;
+                        self.parent[cur + p] = Parent::Ride {
+                            route: r,
+                            trip,
+                            day: day as i32,
+                            board: i as u16,
+                            alight: a as u16,
+                        };
+                        self.set_ride(round.k, p as u32, (d, self.parent[cur + p]));
+                        round.improved.push(p as u32);
+                    }
+                }
+            }
+            if flags & crate::tt::ALIGHT == 0 || self.label[prev + p] == EMPTY {
+                continue;
+            }
+            let leaving = self.label[prev + p];
+            let how = self.parent[prev + p];
+            let current = on.map(|(trip, day, _)| tt.at(trip, day, i).0);
+            if current.is_some_and(|a| leaving <= a) {
+                continue;
+            }
+            let next = tt.latest(r, i, leaving, |c, day, arr| {
+                Self::backward_change(
+                    tt,
+                    &BackwardChange {
+                        how,
+                        stop: p as u32,
+                        trip: c,
+                        alight: i,
+                        n_stops: route.n_stops as usize,
+                        leaving,
+                        arr,
+                    },
+                ) && (q.trip_ok)(c, day, i, i)
+            });
+            if let Some((trip, day, arr)) = next
+                && current.is_none_or(|a| arr > a)
+            {
+                on = Some((trip, day, i));
+            }
+        }
+    }
+
+    fn relax_backward_footpaths(&mut self, tt: &Timetable, round: &BackwardRound<'_>, walked: &mut Vec<u32>) {
+        let cur = round.k * self.n;
+        for &p in &round.improved {
+            let p = p as usize;
+            let Some((d, _)) = self.ride(round.k, p as u32) else { continue };
+            for &[o, secs] in tt.foot_in(p as u32) {
+                let o = o as usize;
+                let t = d - i64::from(secs);
+                if t > backward_time(self.best[o]).max(round.target) {
+                    self.touch(o);
+                    self.label[cur + o] = t;
+                    self.best[o] = t;
+                    self.parent[cur + o] = Parent::Walk { other: p as u32, secs };
+                    walked.push(o as u32);
+                }
+            }
+        }
+    }
+
+    fn record_first_best(&mut self, tt: &Timetable, k: usize, fb: FirstBest, target: &mut i64, selected: &mut Vec<Journey>) {
+        // The first ride stands in for the round's own ride to `fb.stop`
+        // only while its journey is read back.
+        let old = self.set_ride(k, fb.stop, (fb.leaving + i64::from(fb.secs), fb.parent));
+        if let Some(j) = self.journey_backward(tt, k, fb.stop, fb.secs) {
+            *target = fb.leaving;
+            selected.push(j);
+        }
+        match old {
+            Some(old) => {
+                self.set_ride(k, fb.stop, old);
+            }
+            None => self.unset_ride(k, fb.stop),
+        }
+    }
+
+    fn best_backward_access(&self, k: usize, target: i64, marked: &[u32]) -> Option<(i64, u32, u32)> {
+        let mut round_best: Option<(i64, u32, u32)> = None;
+        for &p in marked {
+            let Some((ride_time, _)) = self.ride(k, p) else { continue };
+            if let Some(secs) = self.end_secs[p as usize] {
+                let t = ride_time - i64::from(secs);
+                if t > target && round_best.is_none_or(|b| t > b.0) {
+                    round_best = Some((t, p, secs));
+                }
+            }
+        }
+        round_best
     }
 
     fn backward_select(&mut self, tt: &Timetable, q: &Query, first: Option<&dyn Fn(u32, i64, usize, u32) -> bool>) -> Vec<Journey> {
         let mut selected = Vec::new();
-        let n = self.n;
         let rounds = q.rides.min(self.rounds);
         let mut target = q.horizon;
-        let mut found: Vec<(usize, u32)> = Vec::new();
+        let mut found: Vec<(usize, u32, u32)> = Vec::new();
         let mut marked: Vec<u32> = Vec::new();
-        for &(s, secs) in q.egress {
-            let s = s as usize;
-            let t = q.time - i64::from(secs);
-            if t < EMPTY && t > backward_time(self.label[s]) && t > target {
-                self.touch(s);
-                self.label[s] = t;
-                self.best[s] = t;
-                self.parent[s] = Parent::End(secs);
-                if !self.marked[s] {
-                    self.marked[s] = true;
-                    marked.push(s as u32);
-                }
-            }
-        }
+        self.seed_backward(q.egress, q.time, target, &mut marked);
         self.set_ends(q.access);
         for k in 1..=rounds {
-            for &s in &marked {
-                self.marked[s as usize] = false;
-                for &[r, pos] in tt.stop_routes(s) {
-                    if !(q.route_ok)(r) {
-                        continue;
-                    }
-                    let f = &mut self.route_at[r as usize];
-                    if *f == NONE {
-                        self.queued.push(r);
-                        *f = pos;
-                    } else {
-                        *f = (*f).max(pos);
-                    }
-                }
-            }
-            marked.clear();
-            let (prev, cur) = ((k - 1) * n, k * n);
+            self.queue_routes(tt, q.route_ok, &mut marked, false);
+            let mut round = BackwardRound {
+                k,
+                target,
+                first,
+                improved: Vec::new(),
+                first_best: None,
+            };
             let queued = std::mem::take(&mut self.queued);
-            let mut improved: Vec<u32> = Vec::new();
-            let mut first_best: Option<(i64, u32, Parent)> = None;
             for &r in &queued {
-                let to = self.route_at[r as usize] as usize;
-                self.route_at[r as usize] = NONE;
-                self.scanned_routes += 1;
-                let route = &tt.routes[r as usize];
-                let mut on: Option<(u32, i64, usize)> = None; // trip, day, alighting at
-                for i in (0..=to).rev() {
-                    let at = route.stops_at as usize + i;
-                    let p = tt.route_stop[at] as usize;
-                    let flags = tt.route_flags[at];
-                    if let Some((trip, day, a)) = on
-                        && flags & crate::tt::BOARD != 0
-                    {
-                        let alight_stop = tt.route_stops(r)[a];
-                        if let Some(first) = first
-                            && let Some(secs) = self.end_secs[p]
-                        {
-                            let deadline = self.label[prev + alight_stop as usize];
-                            let chosen = tt.latest(r, a, deadline, |c, d, arr| {
-                                first(c, d, i, secs)
-                                    && (q.trip_ok)(c, d, i, a)
-                                    && Self::backward_change(
-                                        tt,
-                                        self.parent[prev + alight_stop as usize],
-                                        alight_stop,
-                                        c,
-                                        a,
-                                        route.n_stops as usize,
-                                        deadline,
-                                        arr,
-                                    )
-                            });
-                            if let Some((c, d, _)) = chosen {
-                                let leaving = tt.at(c, d, i).1 - i64::from(secs);
-                                if leaving > target && first_best.is_none_or(|b| leaving > b.0) {
-                                    first_best = Some((
-                                        leaving,
-                                        p as u32,
-                                        Parent::Ride {
-                                            route: r,
-                                            trip: c,
-                                            day: d as i32,
-                                            board: i as u16,
-                                            alight: a as u16,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                        let candidate = if (q.trip_ok)(trip, day, i, a) {
-                            Some((trip, day, 0))
-                        } else {
-                            tt.latest(r, a, tt.at(trip, day, a).0, |c, d, arr| {
-                                (q.trip_ok)(c, d, i, a)
-                                    && Self::backward_change(
-                                        tt,
-                                        self.parent[prev + alight_stop as usize],
-                                        alight_stop,
-                                        c,
-                                        a,
-                                        route.n_stops as usize,
-                                        self.label[prev + alight_stop as usize],
-                                        arr,
-                                    )
-                            })
-                        };
-                        if let Some((trip, day, _)) = candidate {
-                            let d = tt.at(trip, day, i).1;
-                            if d > backward_time(self.best[p]).max(target) {
-                                self.touch(p);
-                                self.label[cur + p] = d;
-                                self.best[p] = d;
-                                self.parent[cur + p] = Parent::Ride {
-                                    route: r,
-                                    trip,
-                                    day: day as i32,
-                                    board: i as u16,
-                                    alight: a as u16,
-                                };
-                                self.set_ride(k, p as u32, (d, self.parent[cur + p]));
-                                improved.push(p as u32);
-                            }
-                        }
-                    }
-                    if flags & crate::tt::ALIGHT == 0 || self.label[prev + p] == EMPTY {
-                        continue;
-                    }
-                    let leaving = self.label[prev + p];
-                    let how = self.parent[prev + p];
-                    let current = on.map(|(trip, day, _)| tt.at(trip, day, i).0);
-                    if current.is_some_and(|a| leaving <= a) {
-                        continue;
-                    }
-                    let next = tt.latest(r, i, leaving, |c, day, arr| {
-                        Self::backward_change(tt, how, p as u32, c, i, route.n_stops as usize, leaving, arr) && (q.trip_ok)(c, day, i, i)
-                    });
-                    if let Some((trip, day, arr)) = next
-                        && current.is_none_or(|a| arr > a)
-                    {
-                        on = Some((trip, day, i));
-                    }
-                }
+                self.scan_backward_route(tt, q, r, &mut round);
             }
             self.queued = queued;
             self.queued.clear();
             let mut walked: Vec<u32> = Vec::new();
-            for &p in &improved {
-                let p = p as usize;
-                let Some((d, _)) = self.ride(k, p as u32) else { continue };
-                for &[o, secs] in tt.foot_in(p as u32) {
-                    let o = o as usize;
-                    let t = d - i64::from(secs);
-                    if t > backward_time(self.best[o]).max(target) {
-                        self.touch(o);
-                        self.label[cur + o] = t;
-                        self.best[o] = t;
-                        self.parent[cur + o] = Parent::Walk { other: p as u32, secs };
-                        walked.push(o as u32);
-                    }
-                }
+            self.relax_backward_footpaths(tt, &round, &mut walked);
+            self.mark_stops(&round.improved, &walked, &mut marked);
+            if let Some(fb) = round.first_best {
+                self.record_first_best(tt, k, fb, &mut target, &mut selected);
             }
-            for &p in improved.iter().chain(&walked) {
-                if !self.marked[p as usize] {
-                    self.marked[p as usize] = true;
-                    marked.push(p);
-                }
-            }
-            if let Some((leaving, p, parent)) = first_best {
-                let secs = self.end_secs[p as usize].expect("an access stop");
-                // The first ride stands in for the round's own ride to `p`
-                // only while its journey is read back.
-                let old = self.set_ride(k, p, (leaving + i64::from(secs), parent));
-                if let Some(j) = self.journey_backward(tt, k, p, secs) {
-                    target = leaving;
-                    selected.push(j);
-                }
-                match old {
-                    Some(old) => {
-                        self.set_ride(k, p, old);
-                    }
-                    None => self.unset_ride(k, p),
-                }
-            }
-            let mut round_best: Option<(i64, u32)> = None;
-            for &p in &marked {
-                let Some((ride_time, _)) = self.ride(k, p) else { continue };
-                if first.is_none()
-                    && let Some(secs) = self.end_secs[p as usize]
-                {
-                    let t = ride_time - i64::from(secs);
-                    if t > target && round_best.is_none_or(|b| t > b.0) {
-                        round_best = Some((t, p));
-                    }
-                }
-            }
-            if let Some((t, p)) = round_best {
+            if first.is_none()
+                && let Some((t, p, secs)) = self.best_backward_access(k, target, &marked)
+            {
                 target = t;
-                found.push((k, p));
+                found.push((k, p, secs));
             }
             if marked.is_empty() {
                 break;
             }
         }
-        for &s in &marked {
-            self.marked[s as usize] = false;
-        }
+        self.clear_marks(&marked);
         let journeys: Vec<Journey> = if first.is_some() {
             selected
         } else {
-            found
-                .into_iter()
-                .filter_map(|(k, p)| self.journey_backward(tt, k, p, self.end_secs[p as usize].expect("an access stop")))
-                .collect()
+            found.into_iter().filter_map(|(k, p, secs)| self.journey_backward(tt, k, p, secs)).collect()
         };
         self.clear_ends(q.access);
         journeys
@@ -863,7 +924,7 @@ mod review_tests {
         let tt = t.view();
         let mut r = Raptor::new(&tt, crate::plan::MAX_RIDES);
         r.state.label[999] = 123; // sentinel: no search touched this stop
-        r.touch(1);
+        r.state.touch(1);
         r.state.label[1] = 456;
         r.state.best[1] = 456;
         let q_bwd = Query {
@@ -876,10 +937,10 @@ mod review_tests {
             trip_ok: &|_, _, _, _| true,
         };
         assert!(r.backward(&tt, &q_bwd).is_empty());
-        assert_eq!(r.label[999], 123);
-        assert_eq!(r.label[1], EMPTY);
-        assert_eq!(r.best[1], EMPTY);
-        assert_eq!(r.label[3], 1000);
+        assert_eq!(r.state.label[999], 123);
+        assert_eq!(r.state.label[1], EMPTY);
+        assert_eq!(r.state.best[1], EMPTY);
+        assert_eq!(r.state.label[3], 1000);
         let q_fwd = Query {
             access: &[(4, 0)],
             egress: &[(5, 0)],
@@ -890,10 +951,10 @@ mod review_tests {
             trip_ok: &|_, _, _, _| true,
         };
         assert!(r.forward(&tt, &q_fwd).is_empty());
-        assert_eq!(r.label[999], 123);
-        assert_eq!(r.label[3], EMPTY);
-        assert_eq!(r.best[3], EMPTY);
-        assert_eq!(r.label[4], 1000);
+        assert_eq!(r.state.label[999], 123);
+        assert_eq!(r.state.label[3], EMPTY);
+        assert_eq!(r.state.best[3], EMPTY);
+        assert_eq!(r.state.label[4], 1000);
     }
 
     #[test]
@@ -1285,8 +1346,30 @@ mod review_tests {
             board: 1,
             alight: 2,
         };
-        assert!(State::backward_change(&t.view(), back, 1, 0, 1, 3, 100, 100));
-        assert!(!State::backward_change(&t.view(), back, 2, 0, 1, 3, 100, 100));
+        assert!(State::backward_change(
+            &t.view(),
+            &BackwardChange {
+                how: back,
+                stop: 1,
+                trip: 0,
+                alight: 1,
+                n_stops: 3,
+                leaving: 100,
+                arr: 100,
+            },
+        ));
+        assert!(!State::backward_change(
+            &t.view(),
+            &BackwardChange {
+                how: back,
+                stop: 2,
+                trip: 0,
+                alight: 1,
+                n_stops: 3,
+                leaving: 100,
+                arr: 100,
+            },
+        ));
         t.trip_rules[0].kind = 5;
         assert!(!State::forward_change(&t.view(), how, 1, 1, 0, 100, 100));
         t.routes = vec![crate::tt::RouteRec {

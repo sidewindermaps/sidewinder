@@ -1,6 +1,6 @@
 //! Health's immutable JSON, and page-residency sampling away from requests.
 
-use crate::admission::identity;
+use crate::admission::{ensure_usage_day, identity};
 use crate::{App, Map, Problem, answer, profiles, share};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -334,22 +334,19 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
         let unix = crate::usage::now();
         let day_str = crate::usage::day(unix);
-        if !app.usage.has_day(false, &day_str) {
-            let meter = app.usage.clone();
-            let _ = tokio::task::spawn_blocking(move || meter.ensure_day(false, &day_str)).await;
-        }
+        ensure_usage_day(&app.usage, false, &day_str).await;
         app.usage.unauthenticated_at(unix);
         return answer(Err(Problem::new(401, "unauthorized", "That needs a key.")));
     }
     let req_origin = crate::origins::request_origin(&headers);
     let client = identity(&app, &headers);
-    let (internal, cors_origin) = match &client {
+    let (internal, cors_origin, varies_on_origin) = match &client {
         Some(who) => match app.keys.check_origin(who, req_origin) {
-            crate::origins::OriginDecision::Allowed(origin) => (who.plan.internal, Some(origin.to_owned())),
-            crate::origins::OriginDecision::ServerKey => (who.plan.internal, None),
-            crate::origins::OriginDecision::Denied => (false, None),
+            crate::origins::OriginDecision::Allowed(origin) => (who.plan.internal, Some(origin.to_owned()), true),
+            crate::origins::OriginDecision::ServerKey => (who.plan.internal, None, false),
+            crate::origins::OriginDecision::Denied => (false, None, true),
         },
-        None => (false, None),
+        None => (false, None, !headers.contains_key(header::AUTHORIZATION)),
     };
     // Public and keyless probes stay compact by default (`?coverage=1` / `?coverage=true` opts in);
     // authenticated internal callers include coverage rows by default (`?coverage=0` / `?coverage=false` omits them).
@@ -377,11 +374,19 @@ pub(crate) async fn health_handler(State(app): State<Arc<App>>, headers: HeaderM
         .into_response();
     if let Some(origin) = &cors_origin {
         crate::origins::attach_cors(&mut response, origin);
-    } else if !headers.contains_key(header::AUTHORIZATION) && matches!(req_origin, crate::origins::RequestOrigin::Valid(_)) {
-        // Public unauthenticated /v1/health is readable from browsers too.
-        response
-            .headers_mut()
-            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
+    } else {
+        if !headers.contains_key(header::AUTHORIZATION)
+            && let crate::origins::RequestOrigin::Valid(origin) = req_origin
+            && crate::origins::is_allowed_origin_scheme(origin)
+        {
+            // Public unauthenticated /v1/health is readable from browsers too.
+            response
+                .headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
+        }
+        if varies_on_origin {
+            crate::origins::add_vary_origin(response.headers_mut());
+        }
     }
     response
 }
@@ -548,18 +553,80 @@ mod tests {
         let app = Arc::new(App::new(crate::test_util::fixture_graph()).with_clients(t.store()).unwrap());
         let r = crate::router(app);
 
-        for req in [
-            Request::get("/v1/health").body(Body::empty()).unwrap(),
-            Request::get("/v1/health")
-                .header(header::AUTHORIZATION, "Bearer int-key")
-                .body(Body::empty())
-                .unwrap(),
+        let vary_tokens = |res: &Response| -> Vec<String> {
+            res.headers()
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        };
+
+        for (req, expect_origin_vary) in [
+            (Request::get("/v1/health").body(Body::empty()).unwrap(), true),
+            (
+                Request::get("/v1/health")
+                    .header(header::AUTHORIZATION, "Bearer int-key")
+                    .body(Body::empty())
+                    .unwrap(),
+                false,
+            ),
         ] {
             let res = r.clone().oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-cache");
             assert_eq!(res.headers()[header::VARY], "Authorization");
+            let tokens = vary_tokens(&res);
+            assert!(tokens.contains(&"authorization".to_string()), "{tokens:?}");
+            assert_eq!(tokens.contains(&"origin".to_string()), expect_origin_vary, "{tokens:?}");
         }
+
+        let res_unauth_ok = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/health")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_unauth_ok.status(), StatusCode::OK);
+        assert_eq!(res_unauth_ok.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let tokens = vary_tokens(&res_unauth_ok);
+        assert!(tokens.contains(&"authorization".to_string()), "{tokens:?}");
+        assert!(tokens.contains(&"origin".to_string()), "{tokens:?}");
+
+        for bad_origin in ["ftp://example.com", "javascript://alert(1)", "capacitor://evil.example"] {
+            let res_bad_scheme = r
+                .clone()
+                .oneshot(Request::get("/v1/health").header(header::ORIGIN, bad_origin).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res_bad_scheme.status(), StatusCode::OK);
+            assert!(res_bad_scheme.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{bad_origin}");
+            let tokens = vary_tokens(&res_bad_scheme);
+            assert!(tokens.contains(&"authorization".to_string()), "{tokens:?}");
+            assert!(tokens.contains(&"origin".to_string()), "{tokens:?}");
+        }
+
+        let res_denied = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/health")
+                    .header(header::AUTHORIZATION, "Bearer web-key")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_denied.status(), StatusCode::OK);
+        assert!(res_denied.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        let tokens = vary_tokens(&res_denied);
+        assert!(tokens.contains(&"authorization".to_string()), "{tokens:?}");
+        assert!(tokens.contains(&"origin".to_string()), "{tokens:?}");
 
         let res = r
             .clone()
@@ -575,15 +642,8 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-cache");
         assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.com");
-        let vary_tokens: Vec<String> = res
-            .headers()
-            .get_all(header::VARY)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|s| s.split(','))
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect();
-        assert!(vary_tokens.contains(&"authorization".to_string()), "{vary_tokens:?}");
-        assert!(vary_tokens.contains(&"origin".to_string()), "{vary_tokens:?}");
+        let tokens = vary_tokens(&res);
+        assert!(tokens.contains(&"authorization".to_string()), "{tokens:?}");
+        assert!(tokens.contains(&"origin".to_string()), "{tokens:?}");
     }
 }

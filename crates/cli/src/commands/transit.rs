@@ -1,5 +1,5 @@
 //! `sidewinder transit`: build timetables from local GTFS feeds or a feed
-//! ledger, re-link one to a new map, or plan trips through the server handler.
+//! ledger, re-link one to a new graph, or plan trips through the server handler.
 use crate::maps::server_app_with;
 use crate::peak_rss_mb;
 use anyhow::{Context, Result, bail};
@@ -18,19 +18,19 @@ pub struct Args {
 
 #[derive(Subcommand)]
 pub enum TransitCmd {
-    /// Re-link a timetable to a new map, preserving its feed rules and entrances.
+    /// Re-link a timetable to a new graph, preserving its feed rules and entrances.
     Link {
         /// Existing timetable file to re-link.
         #[arg(long)]
         timetable: PathBuf,
-        /// Target built map file.
+        /// Target built graph file.
         #[arg(long)]
         graph: PathBuf,
         /// Output path for the re-linked timetable.
         #[arg(long)]
         out: PathBuf,
     },
-    /// Build a timetable from local GTFS feeds (`--gtfs`) or a feed ledger (`--feeds`), optionally linked to a map.
+    /// Build a timetable from local GTFS feeds (`--gtfs`) or a feed ledger (`--feeds`), optionally linked to a graph.
     Build {
         /// Local GTFS `.zip` archive or directory (repeat for multiple feeds).
         #[arg(long, conflicts_with = "feeds", required_unless_present = "feeds")]
@@ -44,7 +44,7 @@ pub enum TransitCmd {
         /// Region name recorded in timetable metadata (required with `--feeds`; defaults to "local" with `--gtfs`).
         #[arg(long)]
         region: Option<String>,
-        /// Built map file to link stops against (optional if `--out` is set).
+        /// Built graph file to link stops against (optional if `--out` is set).
         #[arg(long)]
         graph: Option<PathBuf>,
         /// Output timetable path (defaults to `<graph>.transit`).
@@ -59,7 +59,7 @@ pub enum TransitCmd {
     },
     /// Plan one or more transit trips through the server handler using `/v1/transit` JSON bodies.
     Plan {
-        /// Built map file(s) with adjacent `.transit` timetables; repeatable.
+        /// Built graph file(s) with adjacent `.transit` timetables; repeatable.
         #[arg(long, required = true)]
         graph: Vec<PathBuf>,
         /// Single `/v1/transit` JSON request body.

@@ -1,4 +1,4 @@
-//! A bounded cache of lazy metrics' base weights (#274), shared by every
+//! A bounded cache of lazy metrics' base weights, shared by every
 //! metric given the same pool: what `Metric::compute` worked out for a
 //! direction, kept so the next search asks for it without working it out.
 //!

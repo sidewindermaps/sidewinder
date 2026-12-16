@@ -108,7 +108,7 @@ pub(super) fn annotate_typed(target: &mut AnnotateTarget<'_, '_>, maps: &[(&Park
             c.index = at(c.index as f64);
         }
     }
-    // A pass-by point's (#135), where it was passed.
+    // A pass-by point's, where it was passed.
     if let Some(rows) = target.passes.as_deref_mut().and_then(Value::as_array_mut) {
         for row in rows {
             if let Some(i) = row.get("index").and_then(Value::as_u64) {
@@ -116,7 +116,7 @@ pub(super) fn annotate_typed(target: &mut AnnotateTarget<'_, '_>, maps: &[(&Park
             }
         }
     }
-    // A place passed (#136), where it was passed.
+    // A place passed, where it was passed.
     if let Some(rows) = target
         .pass_places
         .as_deref_mut()
@@ -194,7 +194,7 @@ pub(super) fn annotate(out: &mut Value, maps: &[(&Parks, usize, usize)]) {
             row["index"] = json!(at(row["index"].as_u64().unwrap() as f64));
         }
     }
-    // A pass-by point's (#135), where it was passed.
+    // A pass-by point's, where it was passed.
     if let Some(rows) = out.get_mut("passes").and_then(|v| v.as_array_mut()) {
         for row in rows {
             if let Some(i) = row.get("index").and_then(Value::as_u64) {
@@ -202,7 +202,7 @@ pub(super) fn annotate(out: &mut Value, maps: &[(&Parks, usize, usize)]) {
             }
         }
     }
-    // A place passed (#136), where it was passed.
+    // A place passed, where it was passed.
     if let Some(rows) = out.get_mut("passPlaces").and_then(|v| v.get_mut("places")).and_then(|v| v.as_array_mut()) {
         for row in rows {
             if let Some(i) = row.get("index").and_then(Value::as_u64) {

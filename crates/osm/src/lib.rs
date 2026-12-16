@@ -1,5 +1,5 @@
 //! Reading OpenStreetMap extracts, for everything in Sidewinder that reads
-//! them (#202, step A1 of docs/ARCHITECTURE-PLAN.md).
+//! them.
 //!
 //! - [`pbf`]: an extract's blocks on every core, read in place: blobs with
 //!   pread into a thread's buffer, inflated into another, the protobuf
@@ -11,8 +11,7 @@
 //! - [`area`]: closed ways and multipolygon relations' member ways
 //!   assembled into polygons, as osmium's export assembles them.
 //!
-//! The map build and its map areas, the map tiles and the geocoder's
-//! streets read through it (the build and its areas since A3, #205).
+//! The graph build and its areas, visual tiles, and geocoding read through it.
 
 pub mod area;
 pub mod nodes;

@@ -68,7 +68,8 @@ pub fn tile_name(lat: i32, lon: i32) -> String {
 
 /// Ways to clean a surface model (trees, roofs) toward the ground: each pixel
 /// replaced by the lowest (erode) or the mean of its 3x3 neighbourhood.
-pub fn filter3(t: &Tile, min: bool) -> Vec<f32> {
+#[cfg(test)]
+fn filter3(t: &Tile, min: bool) -> Vec<f32> {
     let (w, h) = (t.width, t.height);
     let mut out = vec![0f32; w * h];
     for y in 0..h {
@@ -201,7 +202,7 @@ impl Dem {
     /// Geometry is complete: release decoded tiles before the file's indexes
     /// are built. Load counts and timings still describe the whole build.
     pub(crate) fn release_tiles(&self) {
-        self.cache.lock().unwrap().clear();
+        self.cache.lock().expect("dem cache mutex poisoned").clear();
     }
 
     /// Cumulative loads and seconds spent in them, summed across workers.
@@ -258,7 +259,7 @@ impl Dem {
         }
         let now = self.tick.fetch_add(1, Ordering::Relaxed);
         let slot = {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().expect("dem cache mutex poisoned");
             if let Some((slot, used)) = cache.get_mut(&corner) {
                 *used = now;
                 slot.clone()
@@ -323,6 +324,9 @@ impl Tile {
     /// where the tile has no value.
     pub fn sample(&self, lon: f64, lat: f64) -> Option<f32> {
         let t = self;
+        if t.width == 0 || t.height == 0 || t.data.len() < t.width.saturating_mul(t.height) {
+            return None;
+        }
         // Pixel centres sit on whole arc-seconds from the tile's north-west corner.
         let fx = (lon - t.lon0 as f64) * t.width as f64;
         let fy = ((t.lat0 + 1) as f64 - lat) * t.height as f64;
@@ -571,5 +575,19 @@ mod tests {
         assert_eq!(dem_mismatch.elevation(-90.5, 38.5), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tile_sample_rejects_zero_dimensions_and_short_data() {
+        for (width, height, data) in [(0, 4, vec![1.0; 4]), (4, 0, vec![1.0; 4]), (0, 0, vec![]), (4, 4, vec![1.0; 8])] {
+            let t = Tile {
+                width,
+                height,
+                data,
+                lat0: 38,
+                lon0: -91,
+            };
+            assert_eq!(t.sample(-90.5, 38.5), None);
+        }
     }
 }

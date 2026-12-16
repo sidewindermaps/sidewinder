@@ -134,13 +134,31 @@ pub(crate) fn legal(g: &Graph, m: &Metric, des: &[u32]) -> bool {
     true
 }
 
+/// Candidate anchor and search state for loop planning.
+struct LoopEnv<'a, 'g> {
+    g: &'a Graph,
+    m: &'a Metric<'g>,
+    snapper: &'a Snapper,
+    search: &'a mut Search,
+}
+
 /// At most 12 triangles (three ordinary A* searches each), each with its own
 /// work budget. Time matching uses the route's own unpenalized speeds.
 /// None means no candidate met both quality bounds, never a disguised out/back.
-#[allow(clippy::too_many_arguments)]
 pub fn plan(g: &Graph, m: &Metric, snapper: &Snapper, search: &mut Search, start: &Snap, target: Target, seed: i64) -> Result<Option<Route>, SearchStopped> {
     let original = search.control.clone();
-    let result = plan_inner(g, m, snapper, search, start, target, &Shape::Seeded(seed), None);
+    let result = plan_inner(
+        LoopEnv {
+            g,
+            m,
+            snapper,
+            search: &mut *search,
+        },
+        start,
+        target,
+        &Shape::Seeded(seed),
+        None,
+    );
     search.control = original;
     result.map(|best| best.map(|b| b.route))
 }
@@ -172,7 +190,7 @@ pub struct Past {
     pub passed: Vec<bool>,
 }
 
-/// A loop past `points` (#209, docs/API.md, "Places on a loop"): `plan`'s loop
+/// A loop past `points` (docs/API.md, "Places on a loop"): `plan`'s loop
 /// with its anchors on `heading` rather than a seed's, each point passed as
 /// a pass-by point (`Search::route_passing_penalized`) on the leg whose
 /// straight line is nearest it. The length, reuse and turn rules are
@@ -197,7 +215,18 @@ pub fn plan_past(
     accept: &mut dyn FnMut(&Route) -> bool,
 ) -> Result<Option<Past>, SearchStopped> {
     let original = search.control.clone();
-    let result = plan_inner(g, m, snapper, search, start, target, &Shape::Past { heading, points }, Some(accept));
+    let result = plan_inner(
+        LoopEnv {
+            g,
+            m,
+            snapper,
+            search: &mut *search,
+        },
+        start,
+        target,
+        &Shape::Past { heading, points },
+        Some(accept),
+    );
     search.control = original;
     result
 }
@@ -213,8 +242,8 @@ enum Shape<'a> {
 /// How far a loop past places sways from its heading, in turn, radians.
 const SWAY: [f64; 5] = [0.0, 0.3, -0.3, 0.6, -0.6];
 /// Loops past every point compared before the best is taken: the first,
-/// since the caller's checks already hold it to the plain loop (two cost
-/// about 40 ms more at the median on Missouri, MEASUREMENTS, #209).
+/// since the caller's checks already hold it to the plain loop (evaluating
+/// two adds roughly 40 ms at the median in city benchmarks).
 const PAST_CANDIDATES: usize = 1;
 
 /// Each point's leg on the triangle `corners` (start, anchor, anchor), and
@@ -256,17 +285,14 @@ fn passes(des: &[u32], start: &Snap, pass: &Pass) -> bool {
     Passes::new(vec![pass.clone()]).locate(des, start, start)[0].is_some()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_inner(
-    g: &Graph,
-    m: &Metric,
-    snapper: &Snapper,
-    search: &mut Search,
+    env: LoopEnv<'_, '_>,
     start: &Snap,
     target: Target,
     shape: &Shape,
     mut accept: Option<&mut dyn FnMut(&Route) -> bool>,
 ) -> Result<Option<Past>, SearchStopped> {
+    let LoopEnv { g, m, snapper, search } = env;
     if !target.value().is_finite() || target.value() <= 0.0 {
         return Ok(None);
     }

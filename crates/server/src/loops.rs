@@ -10,7 +10,7 @@ use sidewinder_core::search::{Search, SearchControl};
 pub struct LoopBody {
     pub from: Vec<f64>,
     #[serde(default)]
-    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
     pub distance: Option<f64>,
     /// Target seconds at the route's own speeds.
@@ -19,10 +19,10 @@ pub struct LoopBody {
     pub seed: i64,
     #[serde(default)]
     pub avoid: Avoid,
-    /// Places worth seeing, passed on the loop (#209, `pass_places::on_loops`).
+    /// Places worth seeing, passed on the loop (`pass_places::on_loops`).
     #[serde(default, rename = "passPlaces")]
     pub pass_places: Option<crate::PassPlaces>,
-    /// What the turn steps say beside a direction (#41, `cues`).
+    /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<crate::Cue>,
     #[serde(skip)]
@@ -79,7 +79,7 @@ impl App {
         let target = body.target()?;
         let cues = crate::Cues::of(&body.cues);
         crate::cues::refuse(p.is_car(), cues)?;
-        // Places worth seeing (#209): checked before anything is searched.
+        // Places worth seeing: checked before anything is searched.
         let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
         let maps = self.plan(&[from, from])?;
         let map = maps[0];
@@ -101,7 +101,7 @@ impl App {
         let mut route = result
             .map_err(stopped)?
             .ok_or_else(|| Problem::new(422, "no_route", "Couldn't find a loop that length here. Try another length or start."))?;
-        // Places worth seeing (#209): the plain loop above, then a loop
+        // Places worth seeing: the plain loop above, then a loop
         // past places, where one passes the checks.
         let mut settled = route.settled;
         let passed_places = match &pass_places {
@@ -126,7 +126,7 @@ impl App {
             }
         };
         let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&route), &map.crossings, cues);
-        // Landmarks at the turns' corners (#41): one read of the places along the loop.
+        // Landmarks at the turns' corners: one read of the places along the loop.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = crate::elevation_attribution(&maps);
         out["meta"] = self.meta(started, Some(settled), &maps);

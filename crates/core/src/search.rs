@@ -14,8 +14,6 @@
 use crate::cost::{INF, Metric};
 use crate::geo::{haversine, line_at_most};
 use crate::graph::{Graph, NONE};
-#[cfg(test)]
-use Queue as BinaryHeap;
 use heap::Oct;
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -24,7 +22,6 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
 };
 
-pub mod bidirectional;
 mod heap;
 mod isochrone;
 pub mod potential;
@@ -56,8 +53,8 @@ pub const MAX_SETTLED: usize = 8_000_000;
 
 /// Roundoff allowance on the whole lower bound, before weighted A* inflates
 /// it. Ten parts per million is well above the relative error in the few f32
-/// products, divisions and conversions used by straight-line and ALT bounds.
-/// Landmark Dijkstra must accumulate in f64: long f32 sums can exceed this
+/// products, divisions and conversions used by straight-line and potential bounds.
+/// Potential customization must accumulate in f64: long f32 sums can exceed this
 /// allowance, and the tables' one-unit quantization allowance cannot cover them.
 pub const LOWER_BOUND_SCALE: f32 = 1.0 - 1e-5;
 
@@ -67,7 +64,7 @@ pub(crate) fn portion(value: f32, share: f64) -> f32 {
     (f64::from(value) * share) as f32
 }
 
-/// The cutoff a leg's potential is bounded by (#262), as `(scale, extra)`
+/// The cutoff a leg's potential is bounded by, as `(scale, extra)`
 /// on the start's own potential: None for the whole of it. Any cutoff
 /// leaves the route as it was (the search widens before a cut-off estimate
 /// could be popped); this one is wide enough that it seldom has to, and
@@ -217,7 +214,7 @@ impl SearchControl {
     }
     /// An allowance of `limit` settled directions of its own beside this
     /// control's, never drawn from it, counted into the request's work as
-    /// this one's is: a leg's searches past pass-by points (#135), so the
+    /// this one's is: a leg's searches past pass-by points, so the
     /// leg without them always has the whole of its own.
     pub fn beside(&self, limit: usize) -> Self {
         Self {
@@ -529,10 +526,9 @@ impl heap::Keyed for Item {
     }
 }
 
-/// A point search's queue, kept between searches. An `Item` in and out
-/// for the bidirectional search (and the tests' reference trees).
+/// A point search's queue, kept between searches.
 #[derive(Default)]
-pub(crate) struct Queue(Oct<Item>);
+struct Queue(Oct<Item>);
 
 impl Queue {
     #[cfg(test)]
@@ -547,19 +543,17 @@ impl Queue {
     fn reserve(&mut self, more: usize) {
         self.0.reserve(more);
     }
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.0.clear();
     }
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn push(&mut self, item: Item) {
+    fn push(&mut self, item: Item) {
         self.0.push(item.key, item);
     }
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn peek(&self) -> Option<Item> {
-        self.0.peek().map(|(_, item)| item)
-    }
-    #[inline]
-    pub(crate) fn pop(&mut self) -> Option<Item> {
+    fn pop(&mut self) -> Option<Item> {
         self.0.pop().map(|(_, item)| item)
     }
 }
@@ -606,6 +600,23 @@ enum TurnTableAttempt {
     Fallback(usize),
 }
 
+struct RouteQuery<'a, 'g> {
+    g: &'a Graph,
+    m: &'a Metric<'g>,
+    src: &'a Snap,
+    dst: &'a Snap,
+    skip_memo: bool,
+}
+
+struct RouteWorkspace<'a, M: Machine, L: Labels<M::S>> {
+    scratch: &'a std::cell::RefCell<potential::Query>,
+    blend: &'a std::cell::RefCell<potential::Query>,
+    dist: &'a std::cell::RefCell<potential::Query>,
+    machine: &'a M,
+    labels: &'a mut L,
+    heap: &'a mut Oct<<M::S as Stage>::Entry>,
+}
+
 pub struct Search {
     /// (cost so far, the direction it came from) per direction.
     state: Pages<(f32, u32)>,
@@ -621,20 +632,20 @@ pub struct Search {
     pub settled: usize,
     pub control: SearchControl,
     pub stopped: Option<SearchStopped>,
-    /// The potential's scratch, when the metric has one (#87).
+    /// The potential's scratch, when the metric has one.
     pub potential: potential::Query,
-    /// The blended profile's, when the estimate has one (#17).
+    /// The blended profile's, when the estimate has one.
     pub blend: potential::Query,
     /// Lazy scratch for the physical-distance hierarchy (`SWDIST01`), only
     /// allocated when both `secondary` and `dist` run simultaneously.
     pub dist: potential::Query,
-    /// Scratch space for direct Turn-Table CCH queries (#273).
+    /// Scratch space for direct Turn-Table CCH queries.
     turn_table: crate::hierarchy::turn_table::Query,
     /// Diagnostic toggle: when true, bypass Turn-Table CCH and run A* (for A/B tests).
     pub disable_turn_tables: bool,
     /// Outcome of the most recent `route` call's Turn-Table CCH check.
     pub last_turn_table: crate::hierarchy::turn_table::Outcome,
-    /// After a search past pass-by points (`route_passing`, #135): the most
+    /// After a search past pass-by points (`route_passing`): the most
     /// of them any way it explored had passed, in order. When it found no
     /// route, the next one is the first no way could pass.
     pub stages_reached: usize,
@@ -699,29 +710,24 @@ impl Search {
         self.state.directory_bytes()
     }
 
-    #[inline]
-    fn get(&self, de: u32) -> f32 {
-        self.state.get(de).0
-    }
-
     pub fn route(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
         let prior_settled = match self.try_turn_table(g, m, src, dst) {
             TurnTableAttempt::Done(res) => return res,
             TurnTableAttempt::Fallback(settled) => settled,
         };
         let mut found = if m.is_car() {
-            self.drive::<false>(g, m, src, dst, 4)
+            self.drive(g, m, src, dst)
         } else {
             let reader = m.fast_reader();
             let skip_memo = reader.is_paged();
             let reader = std::cell::RefCell::new(reader);
             let w = |de| reader.borrow_mut().weight(de);
             if m.sided() {
-                self.route_with::<false, false, true>(g, m, src, dst, 4, skip_memo, w)
+                self.route_with::<false, true>(g, m, src, dst, skip_memo, w)
             } else if m.has_via_bans() {
-                self.route_with::<true, false, false>(g, m, src, dst, 4, skip_memo, w)
+                self.route_with::<true, false>(g, m, src, dst, skip_memo, w)
             } else {
-                self.route_with::<false, false, false>(g, m, src, dst, 4, skip_memo, w)
+                self.route_with::<false, false>(g, m, src, dst, skip_memo, w)
             }
         };
         if prior_settled > 0 {
@@ -733,7 +739,7 @@ impl Search {
         found
     }
 
-    /// Dispatches eligible single-leg queries to direct Turn-Table CCH (#273),
+    /// Dispatches eligible single-leg queries to direct Turn-Table CCH,
     /// returning `Done(result)` when provably exact or `Fallback(settled)` to
     /// fall back to A* while preserving the TT-CCH settle count in telemetry.
     fn try_turn_table(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> TurnTableAttempt {
@@ -789,14 +795,14 @@ impl Search {
         }
     }
 
-    /// A drive (#91): the car's via-way bans, and the ends-only rule (#92).
+    /// A drive: the car's via-way bans, and the ends-only rule.
     /// A private or `destination` direction is usable only in the ends-only
     /// area the drive starts or ends in, looked up once here. The check is
     /// this search's own weight callback, which `route_with` reads wherever
     /// it relaxes a stretch; it never enters the metric's weights, which
     /// every request on the map shares.
-    fn drive<const TIGHT: bool>(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, active: usize) -> Option<Found> {
-        // fewer-turns prices a turn by the leg's length (#95): this leg's own
+    fn drive(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> Option<Found> {
+        // fewer-turns prices a turn by the leg's length: this leg's own
         // copy of the model, never the shared one.
         let leg;
         let m = if m.p.car_turn_per_km > 0.0 {
@@ -812,23 +818,9 @@ impl Search {
             if !w.is_finite() || ends.admits(g, de) { w } else { INF }
         };
         if m.has_via_bans() {
-            self.route_with::<true, TIGHT, false>(g, m, src, dst, active, false, weight)
+            self.route_with::<true, false>(g, m, src, dst, false, weight)
         } else {
-            self.route_with::<false, TIGHT, false>(g, m, src, dst, active, false, weight)
-        }
-    }
-
-    /// Bench experiment: include the final partial stretch in the landmark
-    /// bound and choose how many landmarks are active. Not the server default.
-    pub fn route_tight(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, active: usize) -> Option<Found> {
-        if m.is_car() {
-            self.drive::<true>(g, m, src, dst, active)
-        } else if m.sided() {
-            self.route_with::<false, true, true>(g, m, src, dst, active, false, |de| m.weight(de))
-        } else if m.has_via_bans() {
-            self.route_with::<true, true, false>(g, m, src, dst, active, false, |de| m.weight(de))
-        } else {
-            self.route_with::<false, true, false>(g, m, src, dst, active, false, |de| m.weight(de))
+            self.route_with::<false, false>(g, m, src, dst, false, weight)
         }
     }
 
@@ -837,11 +829,11 @@ impl Search {
     pub fn route_penalized(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, used: &HashSet<u32>) -> Option<Found> {
         let weight = |de| m.weight(de) * if used.contains(&(de >> 1)) { 8.0 } else { 1.0 };
         if m.sided() {
-            self.route_with::<false, false, true>(g, m, src, dst, 4, false, weight)
+            self.route_with::<false, true>(g, m, src, dst, false, weight)
         } else if m.has_via_bans() {
-            self.route_with::<true, false, false>(g, m, src, dst, 4, false, weight)
+            self.route_with::<true, false>(g, m, src, dst, false, weight)
         } else {
-            self.route_with::<false, false, false>(g, m, src, dst, 4, false, weight)
+            self.route_with::<false, false>(g, m, src, dst, false, weight)
         }
     }
 
@@ -851,24 +843,22 @@ impl Search {
     pub fn route_corridor(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, extra: impl Fn(u32) -> f32) -> Option<Found> {
         let weight = |de| m.weight(de) + extra(de);
         if m.sided() {
-            self.route_with::<false, false, true>(g, m, src, dst, 4, false, weight)
+            self.route_with::<false, true>(g, m, src, dst, false, weight)
         } else if m.has_via_bans() {
-            self.route_with::<true, false, false>(g, m, src, dst, 4, false, weight)
+            self.route_with::<true, false>(g, m, src, dst, false, weight)
         } else {
-            self.route_with::<false, false, false>(g, m, src, dst, 4, false, weight)
+            self.route_with::<false, false>(g, m, src, dst, false, weight)
         }
     }
 
     /// The search, with the potential's scratch lent to the leg's estimate,
     /// and the search's own labels and queue to its one stage.
-    #[allow(clippy::too_many_arguments)]
-    fn route_with<const VIA: bool, const TIGHT: bool, const SIDES: bool>(
+    fn route_with<const VIA: bool, const SIDES: bool>(
         &mut self,
         g: &Graph,
         m: &Metric,
         src: &Snap,
         dst: &Snap,
-        active: usize,
         skip_memo: bool,
         weight: impl Fn(u32) -> f32,
     ) -> Option<Found> {
@@ -878,20 +868,17 @@ impl Search {
         self.trim();
         let mut labels = std::mem::replace(&mut self.state, Pages::new(0, (INF, NONE)));
         let mut heap = std::mem::take(&mut self.heap.0);
-        let found = self.route_inner::<VIA, TIGHT, SIDES, Plain, _>(
-            g,
-            m,
-            src,
-            dst,
-            active,
-            skip_memo,
+        let found = self.route_inner::<VIA, SIDES, Plain, _>(
+            RouteQuery { g, m, src, dst, skip_memo },
             weight,
-            &scratch,
-            &blend,
-            &dist,
-            &Plain,
-            &mut labels,
-            &mut heap,
+            RouteWorkspace {
+                scratch: &scratch,
+                blend: &blend,
+                dist: &dist,
+                machine: &Plain,
+                labels: &mut labels,
+                heap: &mut heap,
+            },
         );
         self.state = labels;
         self.heap.0 = heap;
@@ -903,7 +890,7 @@ impl Search {
 
     /// The model's best route from `src` to `dst` passing each of `passes` in
     /// order: one search over (direction, points passed so far), with the leg's own estimate
-    /// at every stage, so the hierarchy, landmarks and the long-leg
+    /// at every stage, so the hierarchy potentials and the long-leg
     /// weighting work as on any leg. It never turns back on a stretch (no
     /// U-turn), nor rides a direction `passes` bans. Not for drives: None.
     /// `stages_reached` says how far a search that found nothing got.
@@ -964,20 +951,23 @@ impl Search {
         self.trim();
         let mut labels = StagedLabels::new(g.n_edges() * 2 + g.via_states.len());
         let mut heap = Oct::new();
-        let found = self.route_inner::<VIA, false, SIDES, crate::pass::Passes, _>(
-            g,
-            m,
-            src,
-            dst,
-            4,
-            false,
+        let found = self.route_inner::<VIA, SIDES, crate::pass::Passes, _>(
+            RouteQuery {
+                g,
+                m,
+                src,
+                dst,
+                skip_memo: false,
+            },
             weight,
-            &scratch,
-            &blend,
-            &dist,
-            passes,
-            &mut labels,
-            &mut heap,
+            RouteWorkspace {
+                scratch: &scratch,
+                blend: &blend,
+                dist: &dist,
+                machine: passes,
+                labels: &mut labels,
+                heap: &mut heap,
+            },
         );
         self.potential = scratch.into_inner();
         self.blend = blend.into_inner();
@@ -985,23 +975,21 @@ impl Search {
         found
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn route_inner<const VIA: bool, const TIGHT: bool, const SIDES: bool, M: Machine, L: Labels<M::S>>(
+    fn route_inner<const VIA: bool, const SIDES: bool, M: Machine, L: Labels<M::S>>(
         &mut self,
-        g: &Graph,
-        m: &Metric,
-        src: &Snap,
-        dst: &Snap,
-        active: usize,
-        skip_memo: bool,
+        q: RouteQuery<'_, '_>,
         weight: impl Fn(u32) -> f32,
-        scratch: &std::cell::RefCell<potential::Query>,
-        blend_scratch: &std::cell::RefCell<potential::Query>,
-        dist_scratch: &std::cell::RefCell<potential::Query>,
-        machine: &M,
-        labels: &mut L,
-        heap: &mut Oct<<M::S as Stage>::Entry>,
+        ws: RouteWorkspace<'_, M, L>,
     ) -> Option<Found> {
+        let RouteQuery { g, m, src, dst, skip_memo } = q;
+        let RouteWorkspace {
+            scratch,
+            blend: blend_scratch,
+            dist: dist_scratch,
+            machine,
+            labels,
+            heap,
+        } = ws;
         #[cfg(feature = "lazy-profile")]
         let _profile = lazy_profile::begin(m);
         let cached = m.is_cached() || skip_memo;
@@ -1041,16 +1029,15 @@ impl Search {
         let (tf, tb) = (et * 2, et * 2 + 1);
         let he_t = g.hot_edge(et as usize);
         let (enter_f, enter_b) = (he_t.from, he_t.to);
-        let _ = active;
         let partial = |de, share| if m.usable(de) { portion(weight(de), share) } else { INF };
         // A customized junction hierarchy: the way on over stretches alone,
         // from either end of the last stretch with its share of it. Turns and
         // crossings are left out, or only their least, so it's used only where
         // none costs less than nothing.
-        let pot = if TIGHT || !m.bounded_by_potential() { None } else { m.potential.as_ref() };
+        let pot = if !m.bounded_by_potential() { None } else { m.potential.as_ref() };
         // Symmetric physical-distance hierarchy (`SWDIST01`): exact network
         // distance lower bounds for loose custom profiles and un-pooled profiles.
-        let dist_pot = if TIGHT || !m.bounded_by_potential() || !m.nonnegative_turns() {
+        let dist_pot = if !m.bounded_by_potential() || !m.nonnegative_turns() {
             None
         } else {
             m.dist_potential.as_deref().filter(|d| d.admits_metric(m))
@@ -1072,7 +1059,7 @@ impl Search {
         // what an estimate's weight a metre is added for (`cost::bound`).
         let last_m = f64::from(he_t.len);
         let cos_target = target[1].to_radians().cos();
-        // The potential bounded by the start's own (#262): a key from here
+        // The potential bounded by the start's own: a key from here
         // on may be an entry's whose estimate was cut off, so the search
         // widens to the whole potential before it pops one (below).
         let mut widen_1 = INF;
@@ -1103,7 +1090,7 @@ impl Search {
                     None => q2.prepare(&e2.potentials, seeds),
                 }
                 drop(q2);
-                // Origin-gate bound #2 at usable start junctions so a weak
+                // Origin-gate secondary bound at usable start junctions so a weak
                 // secondary bound pays zero per-node overhead in the A* loop.
                 let (mut s1, mut s2) = (INF, INF);
                 for (de, v) in [(es * 2, he_s.to), (es * 2 + 1, he_s.from)] {
@@ -1330,7 +1317,7 @@ impl Search {
         } else {
             m.p.long_leg_weight
         };
-        // Past pass-by points (#135): at a stage with points still ahead, the
+        // Past pass-by points: at a stage with points still ahead, the
         // way on must pass them too, so the greater of the two bounds holds.
         if M::STAGED {
             machine.prepare(g, dst, k, &h, active_pot.or(active_secondary));
@@ -1341,7 +1328,7 @@ impl Search {
             raw * LOWER_BOUND_SCALE * hw
         };
         // A direction is reopened whenever a cheaper way into it turns up.
-        // Landmark bounds are admissible but not consistent (they're rounded,
+        // Potential bounds are admissible but not consistent (they're rounded,
         // and leave out turns), and settling each direction once would then
         // break the guarantee that the route costs at most hw times the best
         // (stopping early could return 18 against a best of 10 at weight 1.2).
@@ -1363,7 +1350,7 @@ impl Search {
             let (lo, hi) = if de == sf { (src.frac, dst.frac) } else { (dst.frac, src.frac) };
             machine.done(machine.after(start, de, lo, hi))
         };
-        // Past pass-by points (#135), a route never turns back onto the
+        // Past pass-by points, a route never turns back onto the
         // stretch it came along, nor rides a direction they ban.
         let barred = |from: u32, arc: u32| M::STAGED && (arc == from ^ 1 || !machine.allows(arc));
         if SIDES {
@@ -1511,7 +1498,7 @@ impl Search {
                     }
                     let next_stage = machine.after(stage, arc, 0.0, 1.0);
                     for &os in sides::choices(g, arc) {
-                        let t = ring.map_or_else(|| turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j));
+                        let t = ring.map_or_else(|| turns[j], |r| r.turn(g, m, sides::ArmMove::new(physical, side, arc, os), i, j));
                         if !t.is_finite() {
                             continue;
                         }
@@ -1536,7 +1523,7 @@ impl Search {
                 }
             } else {
                 // Finishing from here, onto the last stretch: past every
-                // pass-by point (#135).
+                // pass-by point.
                 let finishes = |arc: u32| {
                     let (lo, hi) = finishing(arc);
                     !barred(physical, arc) && machine.done(machine.after(stage, arc, lo, hi))
@@ -1656,7 +1643,7 @@ impl Search {
 /// detour does each candidate stop add" in two searches, not one per stop.
 pub type Tree = TreeSearch<false>;
 
-/// A tree whose states retain the winning seed. No existing caller uses this.
+/// A tree whose states retain the winning seed.
 pub type SeedTree = TreeSearch<true>;
 
 /// A snapped origin (or destination), with accumulated model cost and real seconds.
@@ -1837,7 +1824,7 @@ struct Paused {
 /// How far past its time bound a `forward_within` or `backward_within`
 /// search still goes on: far enough that a stop the rider's cheapest route
 /// reaches a little too late is known to be late, rather than reached by a
-/// pricier route just in time that the routed way wouldn't take (#102).
+/// pricier route just in time that the routed way wouldn't take.
 /// At 1.0, 2 of the 54 pilot trips' options changed (one left 2 minutes
 /// sooner for the same train); at 1.1 none, for a fifth more work.
 const WITHIN_SLACK: f32 = 1.1;
@@ -1906,6 +1893,13 @@ const FINAL_CHECK_MIN: usize = 512;
 /// How much of a street fits before time runs out; zero-length connectors fit.
 fn time_share(seconds: f32, remaining: f32) -> f32 {
     if seconds > 0.0 { (remaining / seconds).min(1.0) } else { 1.0 }
+}
+
+struct ForwardSpec {
+    bound: ForwardBound,
+    pending: Option<HashSet<u32>>,
+    early: Option<Early>,
+    cap: Cap,
 }
 
 impl<const LABELS: bool> TreeSearch<LABELS> {
@@ -2055,13 +2049,33 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// such a trip, even in a straight line from there, aren't explored: the
     /// search covers an ellipse around the trip, not a circle.
     pub fn forward(&mut self, g: &Graph, m: &Metric, src: &Snap, goal: [f64; 2], limit: f32) {
-        self.forward_bounded(g, m, src, ForwardBound::Trip { goal, cost: limit }, None, None, Cap::NONE);
+        self.forward_bounded(
+            g,
+            m,
+            src,
+            ForwardSpec {
+                bound: ForwardBound::Trip { goal, cost: limit },
+                pending: None,
+                early: None,
+                cap: Cap::NONE,
+            },
+        );
     }
 
     /// The same cost-ordered tree, covering every preferred route within
     /// `seconds`. Time never replaces cost when choosing a rider's route.
     pub fn forward_time(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32) {
-        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), None, None, Cap::NONE);
+        self.forward_bounded(
+            g,
+            m,
+            src,
+            ForwardSpec {
+                bound: ForwardBound::Time(seconds),
+                pending: None,
+                early: None,
+                cap: Cap::NONE,
+            },
+        );
     }
 
     /// `forward_time`, stopped also at `factor` times the cost at which half
@@ -2072,7 +2086,17 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// wherever it stands. Every answer cheaper than `frontier()` is final,
     /// as in any tree; `timed_streets` bounds the rest.
     pub fn forward_time_capped(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, factor: f32, budget: usize) {
-        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), None, None, Cap::new(factor, budget));
+        self.forward_bounded(
+            g,
+            m,
+            src,
+            ForwardSpec {
+                bound: ForwardBound::Time(seconds),
+                pending: None,
+                early: None,
+                cap: Cap::new(factor, budget),
+            },
+        );
     }
 
     /// Forward from `src`: for every direction, the rider's cheapest route
@@ -2085,10 +2109,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// or Los Angeles. Every direction whose cheapest route is in time, or
     /// in the rim, gets that same route; one whose cheapest route is slower
     /// still may get a pricier one in time. For the ways to transit stops
-    /// (#102), where only what's in time is wanted. And at `budget`
+    /// where only what's in time is wanted. And at `budget`
     /// directions settled, wherever it stands.
     pub fn forward_within(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, budget: usize) {
-        self.forward_bounded(g, m, src, ForwardBound::Time(seconds), None, None, Cap::within(budget));
+        self.forward_bounded(
+            g,
+            m,
+            src,
+            ForwardSpec {
+                bound: ForwardBound::Time(seconds),
+                pending: None,
+                early: None,
+                cap: Cap::within(budget),
+            },
+        );
     }
 
     /// Whether the last search ran to its own bound: not paused at a cap or
@@ -2143,7 +2177,18 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             interval: FINAL_CHECK_FIRST,
             start: src.edge,
         });
-        self.forward_bounded_with_ends(g, m, &seed, ForwardBound::Time(seconds), Some(pending), early, Cap::NONE, car_ends);
+        self.forward_bounded_with_ends(
+            g,
+            m,
+            &seed,
+            ForwardSpec {
+                bound: ForwardBound::Time(seconds),
+                pending: Some(pending),
+                early,
+                cap: Cap::NONE,
+            },
+            car_ends,
+        );
         self.paused.is_some()
     }
 
@@ -2251,13 +2296,12 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// Every search state that settles a reach point's street, both ways.
     fn target_states(&self, g: &Graph, m: &Metric, src: &Snap, targets: &[Snap], car_ends: &crate::car::Ends) -> HashSet<u32> {
         let car = m.is_car();
-        let via = m.has_via_bans();
-        let via_tables = g.via_tables(car);
+        let via = m.has_via_bans().then(|| g.via_tables(car));
         let states = |de: u32| -> Vec<u32> {
             if m.sided() {
                 sides::choices(g, de).iter().map(|&side| sides::id(g, de, side)).collect()
-            } else if via {
-                via_tables.states::<true>(de).collect()
+            } else if let Some(via) = via {
+                via.states::<true>(de).collect()
             } else {
                 vec![de]
             }
@@ -2284,52 +2328,37 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         pending
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn forward_bounded(&mut self, g: &Graph, m: &Metric, src: &Snap, bound: ForwardBound, pending: Option<HashSet<u32>>, early: Option<Early>, cap: Cap) {
+    fn forward_bounded(&mut self, g: &Graph, m: &Metric, src: &Snap, spec: ForwardSpec) {
         let seed = [Seed::zero(*src)];
         let car_ends = self.take_car_ends(m, &seed, true);
-        self.forward_bounded_with_ends(g, m, &seed, bound, pending, early, cap, car_ends);
+        self.forward_bounded_with_ends(g, m, &seed, spec, car_ends);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn forward_bounded_with_ends(
-        &mut self,
-        g: &Graph,
-        m: &Metric,
-        seeds: &[Seed],
-        bound: ForwardBound,
-        pending: Option<HashSet<u32>>,
-        early: Option<Early>,
-        cap: Cap,
-        car_ends: crate::car::Ends,
-    ) {
+    fn forward_bounded_with_ends(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], spec: ForwardSpec, car_ends: crate::car::Ends) {
         if m.sided() {
-            self.forward_with::<false, true, false>(g, m, seeds, bound, pending, early, cap, car_ends)
+            self.forward_with::<false, true, false>(g, m, seeds, spec, car_ends)
         } else if m.is_car() {
             if m.has_via_bans() {
-                self.forward_with::<true, false, true>(g, m, seeds, bound, pending, early, cap, car_ends)
+                self.forward_with::<true, false, true>(g, m, seeds, spec, car_ends)
             } else {
-                self.forward_with::<false, false, true>(g, m, seeds, bound, pending, early, cap, car_ends)
+                self.forward_with::<false, false, true>(g, m, seeds, spec, car_ends)
             }
         } else if m.has_via_bans() {
-            self.forward_with::<true, false, false>(g, m, seeds, bound, pending, early, cap, car_ends)
+            self.forward_with::<true, false, false>(g, m, seeds, spec, car_ends)
         } else {
-            self.forward_with::<false, false, false>(g, m, seeds, bound, pending, early, cap, car_ends)
+            self.forward_with::<false, false, false>(g, m, seeds, spec, car_ends)
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn forward_with<const VIA: bool, const SIDES: bool, const CAR: bool>(
         &mut self,
         g: &Graph,
         m: &Metric,
         seeds: &[Seed],
-        bound: ForwardBound,
-        pending: Option<HashSet<u32>>,
-        early: Option<Early>,
-        cap: Cap,
+        spec: ForwardSpec,
         car_ends: crate::car::Ends,
     ) {
+        let ForwardSpec { bound, pending, early, cap } = spec;
         let mut limit = match bound {
             ForwardBound::Trip { cost, .. } => cost,
             ForwardBound::Time(_) => 0.0,
@@ -2530,7 +2559,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     }
                     let el = g.edge_len((arc >> 1) as usize);
                     for &os in sides::choices(g, arc) {
-                        let turn = ring.map_or_else(|| self.turns[j], |r| r.turn(g, m, physical, side, arc, os, i, j));
+                        let turn = ring.map_or_else(|| self.turns[j], |r| r.turn(g, m, sides::ArmMove::new(physical, side, arc, os), i, j));
                         if !turn.is_finite() {
                             continue;
                         }
@@ -2927,7 +2956,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         continue;
                     }
                     let turn = if SIDES {
-                        ring.map_or_else(|| m.turn(arc, physical), |r| r.turn(g, m, arc, os, physical, side, i, j))
+                        ring.map_or_else(|| m.turn(arc, physical), |r| r.turn(g, m, sides::ArmMove::new(arc, os, physical, side), i, j))
                     } else {
                         m.turn(arc, physical)
                     };
@@ -3156,27 +3185,24 @@ impl TreeSearch<true> {
     /// callers must filter returned states and points by their seconds.
     /// Seeds initialize states in input order, so the first seed wins an exact
     /// cost tie there. Later arrivals replace labels only on strict improvement.
-    #[allow(clippy::too_many_arguments)]
     pub fn forward_seeds(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], seconds: f32, budget: usize, targets: Option<&[Snap]>) {
         Self::validate(seeds);
         let car_ends = self.take_car_ends(m, seeds, true);
-        let pending = targets.map(|targets| {
-            seeds
-                .iter()
-                .flat_map(|s| self.target_states(g, m, &s.snap, targets, &car_ends))
-                .collect::<HashSet<_>>()
-        });
-        let early = pending.map(|pending| Early {
-            pending,
-            open: targets.unwrap().to_vec(),
+        let early = targets.map(|targets| Early {
+            pending: seeds.iter().flat_map(|s| self.target_states(g, m, &s.snap, targets, &car_ends)).collect(),
+            open: targets.to_vec(),
             finality: m.nonnegative_turns(),
             countdown: FINAL_CHECK_FIRST,
             interval: FINAL_CHECK_FIRST,
             start: NONE,
         });
-        let bound = ForwardBound::Time(seconds);
-        let cap = Cap::within(budget);
-        self.forward_bounded_with_ends(g, m, seeds, bound, None, early, cap, car_ends);
+        let spec = ForwardSpec {
+            bound: ForwardBound::Time(seconds),
+            pending: None,
+            early,
+            cap: Cap::within(budget),
+        };
+        self.forward_bounded_with_ends(g, m, seeds, spec, car_ends);
     }
 
     /// Mirror of `forward_seeds`, into many destinations with accumulated costs.

@@ -86,7 +86,7 @@ async fn every_endpoint_answers_a_built_in_and_a_custom_profile() {
 }
 
 /// A built-in with only `hills` set stays a built-in: the same model as its
-/// hill setting, never a custom profile (one-api.md 2.4).
+/// hill setting, never a custom profile.
 #[test]
 fn hills_alone_keeps_a_built_in() {
     for (mode, profile, hills) in [
@@ -286,7 +286,7 @@ async fn refusals_speak_a_riders_words() {
 }
 
 /// Health lists each mode's profiles and preferences; it has no `profiles`
-/// or `map` (one-api.md 1.6), and the hierarchy is for internal keys.
+/// or `map`, and the hierarchy is for internal keys.
 #[tokio::test]
 async fn health_lists_the_modes() {
     let app = Arc::new(App::new(tower_grove()));
@@ -295,7 +295,7 @@ async fn health_lists_the_modes() {
     assert!(h.get("profiles").is_none() && h.get("map").is_none() && h.get("hierarchy").is_none());
     assert_eq!(h["modes"]["bike"]["profiles"], json!(["safer", "direct", "explore", "scofflaw", "blank"]));
     assert_eq!(h["modes"]["walk"]["profiles"], json!(["chill", "direct", "explore", "blank"]));
-    // Each with `lively`, vibrant's old name, right after `vibrant` (#150).
+    // Each with `lively`, vibrant's old name, right after `vibrant`.
     assert_eq!(h["modes"]["bike"]["preferences"].as_array().unwrap().len(), 19);
     assert_eq!(h["modes"]["walk"]["preferences"].as_array().unwrap().len(), 17);
     assert_eq!(

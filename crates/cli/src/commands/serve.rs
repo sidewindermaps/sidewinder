@@ -19,7 +19,7 @@ pub struct Args {
     /// Daily usage counts directory; defaults to `$STATE_DIRECTORY/usage` when set.
     #[arg(long, display_order = 6)]
     pub usage_dir: Option<PathBuf>,
-    /// Map file to serve; repeat for multiple regions.
+    /// Graph file to serve; repeat for multiple regions.
     #[arg(long, required = true, display_order = 7)]
     pub graph: Vec<PathBuf>,
     /// The address to listen on: this machine only by default; 0.0.0.0 for every interface.
@@ -37,22 +37,22 @@ pub struct Args {
     /// Fixed walking parameters by model, from a JSON file. Loopback only.
     #[arg(long, display_order = 12)]
     pub walk_params: Option<PathBuf>,
-    /// Work out bike weights during search on every map, the first too;
+    /// Work out bike weights during search on every graph, the first too;
     /// skip the graph-wide profile warm-up.
     #[arg(long, display_order = 13)]
     pub lazy_weights: bool,
     /// MiB of lazy weights kept as they're worked out, one budget across
-    /// every lazy map (default 384); 0 keeps none.
-    #[arg(long, value_name = "MIB", display_order = 15)]
+    /// every lazy graph (default 384); 0 keeps none.
+    #[arg(long, value_name = "MIB", display_order = 14)]
     pub weight_cache_mb: Option<usize>,
-    /// Enable public transit routing from each map's `<graph>.transit` timetable
+    /// Enable public transit routing from each graph's `<graph>.transit` timetable
     /// and mount the `/v1/transit*` endpoints.
-    #[arg(long, display_order = 14)]
+    #[arg(long, display_order = 15)]
     pub transit: bool,
-    /// Regional bike-share docks JSON file, or DIR/<region>/current.share.json; repeatable.
+    /// Regional bike-share docks JSON file, or `DIR/<region>/current.share.json`; repeatable.
     #[arg(long, display_order = 19)]
     pub share: Vec<PathBuf>,
-    /// Leave each map's long-trip hierarchy (`<graph>.hier` and weights) unread.
+    /// Leave each graph's long-trip hierarchy (`<graph>.hier` and weights) unread.
     #[arg(long, display_order = 21)]
     pub no_hierarchy: bool,
     /// Custom profiles' own long-trip weights, customized on demand:
@@ -83,33 +83,33 @@ pub struct Args {
     pub customize_per_hour: usize,
     /// Settled-directions threshold above which a custom profile's long leg
     /// triggers on-demand customization when permitted.
-    #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 28)]
+    #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 29)]
     pub customize_after_settled: usize,
     /// Qualifying `/v1/route` hits within one hour before a public key's custom
     /// profile queues on-demand customization; 0 disables public auto-promotion.
-    #[arg(long, default_value_t = 0, display_order = 28)]
+    #[arg(long, default_value_t = 0, display_order = 30)]
     pub customize_public_hits: usize,
     /// Maximum new public on-demand customizations per hour across the server;
     /// omitted defaults to max(1, per_hour / 3) (0 when per_hour <= 1), capped
     /// below per_hour. 0 disables public customization explicitly.
-    #[arg(long, display_order = 28)]
+    #[arg(long, display_order = 31)]
     pub customize_public_per_hour: Option<usize>,
     /// GeoJSON FeatureCollection of places (docs/API.md, "A places file"):
     /// powers `passPlaces`, corner `cues`, and `ref` stops. Validated once at
     /// startup; a malformed file prevents the server from starting.
-    #[arg(long, value_name = "FILE", display_order = 29)]
+    #[arg(long, value_name = "FILE", display_order = 32)]
     pub place_list: Option<PathBuf>,
 }
 
 /// When `app` started, for `run`'s "ready in".
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// The server with everything the engine owns: its maps, keys from the
+/// The server with everything the engine owns: its graphs, keys from the
 /// environment, the usage directory, the client store, the workers, the car
 /// workers, walking parameters, share docks and the customizer.
 pub fn app(args: &Args) -> Result<App> {
     STARTED.get_or_init(Instant::now);
-    // The cheap check first: a bad file refuses before a map is read.
+    // The cheap check first: a bad file refuses before a graph is read.
     let places = args
         .place_list
         .as_deref()

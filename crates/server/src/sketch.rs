@@ -12,11 +12,11 @@ pub struct SketchBody {
     /// The drawn line's points.
     pub line: Vec<Vec<f64>>,
     #[serde(default)]
-    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
     #[serde(default)]
     pub avoid: Avoid,
-    /// What the turn steps say beside a direction (#41, `cues`).
+    /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<crate::Cue>,
     #[serde(skip)]
@@ -84,7 +84,7 @@ impl App {
             .map_err(stopped)?
             .ok_or_else(|| Problem::new(422, "no_route", "Couldn't fit that drawing to streets. Try drawing closer to a street or path."))?;
         let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings, cues);
-        // Landmarks at the turns' corners (#41): one read of the places along the line.
+        // Landmarks at the turns' corners: one read of the places along the line.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = crate::elevation_attribution(&[map]);
         out["meta"] = self.meta(started, Some(fit.route.settled), &[map]);

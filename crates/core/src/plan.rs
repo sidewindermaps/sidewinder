@@ -33,8 +33,8 @@ const FAR_OVER: f64 = 1.25;
 const FAR_STEP: f32 = 1600.0;
 
 /// A route at most this many times its limit climbs the ladder rung by rung:
-/// 400 or 800 closes most such legs. Further over, the ladder is bisected
-/// (#268), from 1600 on the full ladder: on 77 capped Missouri legs, 13%
+/// 400 or 800 closes most such legs. Further over, the ladder is bisected,
+/// from 1600 on the full ladder: on 77 capped Missouri legs, 13%
 /// fewer junctions settled than climbing, where bisecting every leg settled
 /// 11% more (a high rung's search settles more than a low one's).
 const NEAR_OVER: f64 = 1.1;
@@ -71,13 +71,13 @@ pub fn detour_steps(p: &Params, distance: f64, limit: f64) -> Vec<f32> {
     DETOUR_STEPS.into_iter().filter(|&d| d > p.distance_influence && d >= first).collect()
 }
 
-/// A leg's route under the model's detour cap (DECISIONS, 2026-10-15): when
+/// A leg's route under the model's detour cap: when
 /// the route runs more than `detour_cap` times Direct's distance on the same
 /// leg, or more than `detour_extra_m` past it (`detour_limit`), the model is searched again with its distance influence raised in
 /// steps until the route fits, and if none does the last step's route
 /// stands (still the model's rules, never Direct's). The lowest step that
 /// fits is found climbing when the route is near its limit, else bisecting
-/// (#268) where the searches are exact. If Direct's reference or a retry
+/// where the searches are exact. If Direct's reference or a retry
 /// runs out of work before one fits, the route so far stands (the highest
 /// step tried, else the model's own), marked `cap_skipped`. Direct is only
 /// searched when the route is longer than the straight-line limit and a
@@ -93,11 +93,13 @@ pub fn capped<'g, R: Deref<Target = Metric<'g>>>(
     b: &Snap,
     metric_for: impl FnMut(Params) -> R,
 ) -> Option<(Route, Option<R>)> {
-    capped_inner(search, g, m, a, b, true, metric_for, |search, m| search.route(g, m, a, b))
+    capped_inner(search, g, m, CappedLeg { a, b, single_leg: true }, metric_for, |search, m| {
+        search.route(g, m, a, b)
+    })
 }
 
 /// `capped`, with each search (the model's, Direct's reference and every
-/// retry) made by `find`: a leg past pass-by points (#135) searches them
+/// retry) made by `find`: a leg past pass-by points searches them
 /// all past the same points (`Search::route_passing`), so its route is
 /// held to Direct's past them too. The straight line and the distance
 /// proof still bound such a route, as any from `a` to `b`.
@@ -110,7 +112,7 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
     metric_for: impl FnMut(Params) -> R,
     find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
 ) -> Option<(Route, Option<R>)> {
-    capped_inner(search, g, m, a, b, false, metric_for, find)
+    capped_inner(search, g, m, CappedLeg { a, b, single_leg: false }, metric_for, find)
 }
 
 /// Like `capped_with`, when `find` calls `Search::route` directly (no pass-by
@@ -125,20 +127,24 @@ pub fn capped_single_with<'g, R: Deref<Target = Metric<'g>>>(
     metric_for: impl FnMut(Params) -> R,
     find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
 ) -> Option<(Route, Option<R>)> {
-    capped_inner(search, g, m, a, b, true, metric_for, find)
+    capped_inner(search, g, m, CappedLeg { a, b, single_leg: true }, metric_for, find)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CappedLeg<'a> {
+    a: &'a Snap,
+    b: &'a Snap,
+    single_leg: bool,
+}
+
 fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     search: &mut Search,
     g: &'g Graph,
     m: &Metric<'g>,
-    a: &Snap,
-    b: &Snap,
-    single_leg: bool,
+    leg: CappedLeg<'_>,
     mut metric_for: impl FnMut(Params) -> R,
     mut find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
 ) -> Option<(Route, Option<R>)> {
+    let CappedLeg { a, b, single_leg } = leg;
     let found = find(search, m)?;
     let mut route = route::assemble(g, m, &found, a, b);
     if m.p.detour_cap <= 0.0 || route.distance <= detour_limit(&m.p, haversine(a.point, b.point)) {
@@ -199,10 +205,10 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
         metric_for(Params {
             distance_influence: influence,
             detour_cap: 0.0,
-            // Its tiles, worked out under a lower distance influence, bound
-            // it looser than its own would (#49): a long leg inflates the
-            // bound as one without tiles does, so a retry never searches
-            // more than on the straight line alone.
+            // Its hierarchy estimates, worked out under a lower distance influence,
+            // bound it looser than its own would: a long leg inflates the
+            // bound as one without regional estimates does, so a retry never
+            // searches more than on the straight line alone.
             tile_leg_weight: m.p.tile_leg_weight.max(m.p.long_leg_weight),
             ..m.p.clone()
         })
@@ -214,7 +220,7 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     // runs no longer under a higher distance influence (`w0 + d·len`: if
     // P1 is best at d1 < d2 and P2 at d2, adding the two inequalities
     // gives (d2 − d1)·len(P2) ≤ (d2 − d1)·len(P1)), so the rungs that fit
-    // are all those from the lowest one up. A weighted search (#13) has
+    // are all those from the lowest one up. A weighted search has
     // no such order: the ladder is climbed.
     let bisect = steps.len() > 2
         && route.distance > NEAR_OVER * limit
@@ -285,13 +291,13 @@ pub struct Planner<'a> {
     pub m: &'a Metric<'a>,
     pub snapper: &'a Snapper,
     pub search: Search,
-    /// Private streets for riders on this map (#92): set only where the
-    /// map's landmarks allow it (`rider_ends::rule`).
+    /// Private streets for riders on this graph: set only where the
+    /// graph's hierarchy weights allow it (`rider_ends::RULES`).
     pub rider_ends: bool,
     /// The view the last route was found under when private streets were
     /// open to it (its leg's); its steps are told under the same view.
     pub leg: Option<Metric<'a>>,
-    /// The map's hierarchy (#87): the estimate for a capped leg's Direct
+    /// The graph's hierarchy: the estimate for a capped leg's Direct
     /// reference, as the server gives it. The model's own comes with `m`.
     pub hierarchy: Option<std::sync::Arc<crate::hierarchy::Pool>>,
 }
@@ -309,7 +315,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// With the map's hierarchy, for the Direct reference of a capped leg.
+    /// With the graph's hierarchy, for the Direct reference of a capped leg.
     pub fn with_hierarchy(mut self, pool: Option<std::sync::Arc<crate::hierarchy::Pool>>) -> Self {
         self.hierarchy = pool;
         self
@@ -336,7 +342,7 @@ impl<'a> Planner<'a> {
         Ok((sa, sb))
     }
 
-    /// A leg's own view of private streets: its ends' areas (#92).
+    /// A leg's own view of private streets: its ends' areas.
     fn leg_view(&self, a: &Snap, b: &Snap) -> Option<Metric<'a>> {
         if !self.rider_ends {
             return None;
@@ -365,7 +371,7 @@ impl<'a> Planner<'a> {
         let (sa, sb) = self.snaps(a, b)?;
         match self.plan_capped_from(sa, sb) {
             Err(e) if !self.search.gave_up => {
-                // An end shut in a small piece of the map (#99), as the server moves it.
+                // An end shut in a small piece of the graph, as the server moves it.
                 let opened = self.rider_ends.then(|| self.m.with_rider_view(crate::rider_ends::View::everywhere()));
                 let leg = self.leg_view(&sa, &sb);
                 let moved = self
@@ -383,7 +389,7 @@ impl<'a> Planner<'a> {
     fn plan_capped_from(&mut self, sa: Snap, sb: Snap) -> Result<Route> {
         let leg = self.leg_view(&sa, &sb);
         let (g, m) = (self.g, leg.as_ref().unwrap_or(self.m));
-        // With the map's hierarchy, each retry and Direct's reference gets
+        // With the graph's hierarchy, each retry and Direct's reference gets
         // the estimate the server gives its model (a retry's adds its higher
         // distance influence a metre); without, a retry keeps the leg's.
         let pool = self.hierarchy.clone();
@@ -404,10 +410,10 @@ impl<'a> Planner<'a> {
         Ok(route)
     }
 
-    /// A drive through `points`, a route a leg (#91, docs/DRIVING.md section
-    /// 3): no leg over `car::LEG_MAX_M` in a straight line, and every leg
-    /// drawing on one `car::REQUEST_WORK` allowance beside each search's own
-    /// limit. A stop is snapped once, for the leg it ends and the one it starts.
+    /// A drive through `points`, one route per leg: no leg over
+    /// `car::LEG_MAX_M` in a straight line, and every leg drawing on one
+    /// `car::REQUEST_WORK` allowance beside each search's own limit. A stop
+    /// is snapped once, for the leg it ends and the one it starts.
     pub fn plan_drive(&mut self, points: &[[f64; 2]]) -> Result<Vec<Route>> {
         anyhow::ensure!(self.m.is_car(), "plan_drive is for the car model");
         anyhow::ensure!(!self.g.car_ways.is_empty(), car::NO_DRIVING);

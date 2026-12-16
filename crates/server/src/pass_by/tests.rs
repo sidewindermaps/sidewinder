@@ -272,7 +272,7 @@ fn walks_pass_points_on_either_side() {
     }
 }
 
-/// Under the hierarchy (#87), a leg past points answers as it does on the
+/// Under the hierarchy, a leg past points answers as it does on the
 /// straight line: the estimate at every stage is a lower bound.
 #[test]
 fn the_hierarchy_passes_the_same_points_the_same_way() {

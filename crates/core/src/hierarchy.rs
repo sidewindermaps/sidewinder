@@ -44,6 +44,7 @@ pub mod customize;
 pub mod distance;
 mod order;
 pub mod pool;
+mod rank_map;
 pub mod reuse;
 pub mod rphast;
 pub mod turn_table;

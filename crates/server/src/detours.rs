@@ -26,7 +26,7 @@ pub(crate) const STOP_SNAP_M: f64 = 200.0;
 /// How far the detour searches reach past the trip's own cost: this much per
 /// second of extra riding allowed, plus a few turns' worth. Generous for
 /// ordinary streets; a stop that is only reachable along busier ones may be
-/// missed, as Calm wouldn't send a rider that way anyway.
+/// missed, as Safer wouldn't send a rider that way anyway.
 pub(crate) const DETOUR_COST_PER_S: f32 = 3.0;
 pub(crate) const DETOUR_COST_TURNS: f32 = 120.0;
 /// Detours' default: six minutes of extra riding.
@@ -42,7 +42,7 @@ pub struct DetoursBody {
     pub to: Vec<f64>,
     pub stops: Vec<Vec<f64>>,
     #[serde(default)]
-    /// Walking sides (#79): absent keeps the model's default (on for walks).
+    /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
     #[serde(default)]
     pub avoid: Avoid,

@@ -32,7 +32,6 @@ where
     }
     // Every emitted byte is in 0x3f..=0x7e (ASCII).
     debug_assert!(out.is_ascii());
-    // SAFETY: `encode_signed` only pushes bytes in 63..=126 (`?`..=`~`), valid ASCII/UTF-8.
     String::from_utf8(out).expect("encoded polyline is ASCII")
 }
 

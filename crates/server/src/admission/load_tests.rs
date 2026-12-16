@@ -123,7 +123,7 @@ fn lazy_server_skips_warmup_and_keeps_the_same_weights() {
         let b = lazy.metric("bike", profile);
         assert!(a.is_cached());
         assert!(!b.is_cached());
-        assert!(b.is_paged(), "lazy weights are kept as they're worked out (#274)");
+        assert!(b.is_paged(), "lazy weights are kept as they're worked out");
         // Worked out, then kept: the same bits both times.
         for _ in 0..2 {
             for de in 0..cached.maps[0].g.n_edges() as u32 * 2 {

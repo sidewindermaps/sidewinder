@@ -6,7 +6,7 @@
 // See NOTICE and LICENSES/BSD-2-Clause.txt; this is not an unchanged upstream file.
 
 //! Car access, speeds, barriers and stored driving facts.
-use crate::tags::{self, Tags};
+use crate::tags::{self, Tags, first_value};
 use sidewinder_core::car::{CAR_ENDS_BWD, CAR_ENDS_FWD, CAR_ENDS_ONLY, CAR_FERRY, CAR_SIGNED, CAR_TOLL, CarWay};
 
 /// Highways a car may use unless their tags close them.
@@ -42,10 +42,6 @@ pub enum Access {
     Yes,
 }
 
-fn value<'a>(w: &'a (impl Tags + ?Sized), keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|k| w.tag(k)).map(|v| v.split(';').next().unwrap_or("").trim())
-}
-
 fn verdict(v: &str) -> Access {
     if YES.contains(&v) {
         Access::Yes
@@ -63,15 +59,15 @@ pub fn access(w: &(impl Tags + ?Sized)) -> Access {
         // hierarchy. When no motor/vehicle tag is set, a ferry tagged only for foot or
         // bicycle traffic is treated as non-motorized unless a motor tag allows cars.
         if tags::is_ferry(w) {
-            if let Some(v) = value(w, &["motorcar", "motor_vehicle", "vehicle"]) {
+            if let Some(v) = first_value(w, &["motorcar", "motor_vehicle", "vehicle"]) {
                 return if verdict(v) == Access::Yes { Access::Yes } else { Access::No };
             }
-            if value(w, &["access"]).is_some_and(|v| verdict(v) != Access::Yes) {
+            if first_value(w, &["access"]).is_some_and(|v| verdict(v) != Access::Yes) {
                 return Access::No;
             }
             let non_motorized = ["foot", "bicycle"]
                 .into_iter()
-                .any(|k| value(w, &[k]).is_some_and(|v| verdict(v) == Access::Yes));
+                .any(|k| first_value(w, &[k]).is_some_and(|v| verdict(v) == Access::Yes));
             return if non_motorized { Access::No } else { Access::Yes };
         }
         return Access::No;
@@ -85,7 +81,7 @@ pub fn access(w: &(impl Tags + ?Sized)) -> Access {
     if CAR_IF_OPENED.contains(&hw) {
         // Opened only by a tag for motor vehicles (or `access=yes` on a track).
         let keys: &[&str] = if hw == "track" { KEYS } else { &KEYS[..3] };
-        return match value(w, keys).map(verdict) {
+        return match first_value(w, keys).map(verdict) {
             Some(Access::Yes) => Access::Yes,
             _ => Access::No,
         };
@@ -93,7 +89,7 @@ pub fn access(w: &(impl Tags + ?Sized)) -> Access {
     if !CAR_HIGHWAYS.contains(&hw) {
         return Access::No;
     }
-    match value(w, KEYS).map(verdict) {
+    match first_value(w, KEYS).map(verdict) {
         Some(a) => a,
         None => Access::Yes,
     }
@@ -124,13 +120,13 @@ fn directional(w: &(impl Tags + ?Sized), backward: bool) -> Option<Access> {
     } else {
         ["motorcar:forward", "motor_vehicle:forward", "vehicle:forward", "access:forward"]
     };
-    value(w, &keys).map(verdict)
+    first_value(w, &keys).map(verdict)
 }
 
 /// Which ways along the way a car may drive: (forward, backward).
 pub fn directions(w: &(impl Tags + ?Sized)) -> (bool, bool) {
     let hw = w.tag("highway").unwrap_or("");
-    let oneway = value(w, &["oneway:motorcar", "oneway:motor_vehicle", "oneway:vehicle", "oneway"]);
+    let oneway = first_value(w, &["oneway:motorcar", "oneway:motor_vehicle", "oneway:vehicle", "oneway"]);
     let (mut fwd, mut bwd) = match oneway {
         Some(v) if ONEWAYS.contains(&v) => (true, false),
         Some("-1") => (false, true),

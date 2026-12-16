@@ -1,4 +1,4 @@
-//! Browser keys: allowed-origin validation, matching and CORS headers (#234).
+//! Browser keys: allowed-origin validation, matching and CORS headers.
 //!
 //! A key with no allowed origins is a **server key**: it works with or without
 //! an `Origin` header and never receives `Access-Control-Allow-Origin`, so a
@@ -140,6 +140,17 @@ fn is_https_host(host: &str) -> bool {
     host == "localhost" || host.parse::<Ipv4Addr>().is_ok() || host.contains('.')
 }
 
+pub(crate) fn is_allowed_origin_scheme(origin: &str) -> bool {
+    let Some((scheme, host, port)) = parse_origin(origin) else {
+        return false;
+    };
+    match scheme.as_str() {
+        "http" | "https" => true,
+        "capacitor" | "ionic" => host == "localhost" && port.is_none(),
+        _ => false,
+    }
+}
+
 /// Validates and normalizes one allowed-origin entry (trims and lowercases).
 pub fn normalize_allowed(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
@@ -242,7 +253,7 @@ pub fn origin_not_allowed() -> Response {
     answer(Err(Problem::new(403, "origin_not_allowed", "This key isn't allowed from this origin.")))
 }
 
-fn add_vary_origin(headers: &mut HeaderMap) {
+pub(crate) fn add_vary_origin(headers: &mut HeaderMap) {
     let has_origin = headers
         .get_all(header::VARY)
         .iter()
@@ -271,17 +282,31 @@ pub fn attach_cors(response: &mut Response, origin: &str) {
 /// CORS preflight. Never reads a body and never sets
 /// `Access-Control-Allow-Credentials`.
 pub fn preflight(headers: &HeaderMap) -> Option<Response> {
-    let has_method = headers
-        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_method {
-        return None;
+    let mut req_methods = headers.get_all(header::ACCESS_CONTROL_REQUEST_METHOD).iter();
+    let first = req_methods.next()?;
+    let first_method = first.to_str().ok().map(str::trim).filter(|s| !s.is_empty());
+    let mut conflicting = false;
+    let mut has_extra = false;
+    for extra in req_methods {
+        has_extra = true;
+        if first_method.is_none() || extra.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) != first_method {
+            conflicting = true;
+        }
     }
+    if has_extra && conflicting {
+        if matches!(request_origin(headers), RequestOrigin::Absent) {
+            return None;
+        }
+        return Some(answer(Err(Problem::bad("Conflicting Access-Control-Request-Method headers."))));
+    }
+    first_method?;
     match request_origin(headers) {
         RequestOrigin::Absent => None,
         RequestOrigin::Invalid => Some(origin_not_allowed()),
         RequestOrigin::Valid(origin) => {
+            if !is_allowed_origin_scheme(origin) {
+                return Some(origin_not_allowed());
+            }
             let Ok(origin_val) = HeaderValue::from_str(origin) else {
                 return Some(origin_not_allowed());
             };
@@ -291,7 +316,7 @@ pub fn preflight(headers: &HeaderMap) -> Option<Response> {
             h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(ALLOWED_METHODS));
             h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(ALLOWED_HEADERS));
             h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static(PREFLIGHT_MAX_AGE));
-            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            add_vary_origin(h);
             Some(response)
         }
     }
@@ -516,5 +541,53 @@ mod tests {
             authorize(&browser, RequestOrigin::Valid("https://app.example.com")),
             OriginDecision::Allowed("https://app.example.com")
         );
+    }
+
+    #[test]
+    fn preflight_enforces_scheme_allowlist_and_request_method_headers() {
+        let preflight_for = |origin: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+            h.insert(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+            preflight(&h)
+        };
+
+        for ok in [
+            "https://app.example.com",
+            "http://localhost:5173",
+            "http://127.0.0.1:8080",
+            "capacitor://localhost",
+            "ionic://localhost",
+        ] {
+            let res = preflight_for(ok).unwrap_or_else(|| panic!("expected preflight response for {ok}"));
+            assert_eq!(res.status(), StatusCode::NO_CONTENT, "{ok}");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], ok);
+            assert_eq!(res.headers()[header::VARY], "Origin");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+        }
+
+        for bad in [
+            "ftp://example.com",
+            "javascript://alert(1)",
+            "data://text/html",
+            "file://localhost",
+            "capacitor://example.com",
+            "capacitor://localhost:8080",
+            "ionic://example.com",
+            "ionic://localhost:3000",
+        ] {
+            let res = preflight_for(bad).unwrap_or_else(|| panic!("expected preflight rejection for {bad}"));
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{bad}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{bad}");
+        }
+
+        // Duplicate conflicting Access-Control-Request-Method headers are rejected cleanly.
+        let mut conflict = HeaderMap::new();
+        conflict.insert(header::ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        conflict.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+        conflict.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("DELETE"));
+        let res = preflight(&conflict).expect("conflicting preflight returns a rejection");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
     }
 }

@@ -2,7 +2,7 @@
 //! transit and share): the docks a rider walks to, rides from and walks on
 //! from, merged into the transit planner's access and egress.
 
-use super::ways::{Ends, TransitSharePath};
+use super::ways::{Ends, TransitEndsCtx, TransitEndsWalk, TransitSharePath, TransitWayAsk};
 use super::*;
 
 fn retain_faster(paths: &mut HashMap<u32, TransitSharePath>, walking: &[(u32, u32)]) {
@@ -434,9 +434,23 @@ impl App {
                         });
                     }
                 }
+                let dock_ctrl = control.shared(LEG_WORK);
+                let dock_ctx = TransitEndsCtx {
+                    map,
+                    tr,
+                    m: &fm,
+                    control: &dock_ctrl,
+                };
+                let dock_walk = TransitEndsWalk {
+                    forward,
+                    limit: 300.0,
+                    pace: walk_pace,
+                    nominal: 5.0 / 3.6,
+                    buffer: 0.0,
+                };
                 for (di, other, elapsed) in select_docks(reached, dock_limit, take_bus) {
                     let d = &s.docks[di];
-                    let ends = self.transit_ends(map, tr, &fm, d.at, forward, 300.0, walk_pace, 5.0 / 3.6, 0.0, &control.shared(LEG_WORK))?;
+                    let ends = self.transit_ends(&dock_ctx, d.at, dock_walk)?;
                     result.settled += ends.settled;
                     let paths = if forward { &mut result.there } else { &mut result.back };
                     for (stop, seconds) in ends.stops {
@@ -466,7 +480,15 @@ impl App {
             let longest = paths.values().map(|p| p.seconds).fold(0.0, f64::max);
             if longest > 0.0 {
                 let at = point(if forward { &body.from } else { &body.to })?;
-                let walking = self.transit_ends(map, tr, &fm, at, forward, longest.ceil(), walk_pace, 5.0 / 3.6, 0.0, control)?;
+                let walk_ctx = TransitEndsCtx { map, tr, m: &fm, control };
+                let walk = TransitEndsWalk {
+                    forward,
+                    limit: longest.ceil(),
+                    pace: walk_pace,
+                    nominal: 5.0 / 3.6,
+                    buffer: 0.0,
+                };
+                let walking = self.transit_ends(&walk_ctx, at, walk)?;
                 result.settled += walking.settled;
                 retain_faster(paths, &walking.stops);
             }
@@ -489,17 +511,15 @@ impl App {
         let mut seconds = 0.0;
         for i in 0..3 {
             let bike = i == 1;
-            let mut way = self.transit_way(
-                if bike { &bike_prefs } else { &prefs },
-                if bike { bike_street } else { walk_street },
-                path.points[i],
-                path.points[i + 1],
-                (&path.names[i], &path.names[i + 1]),
-                if bike { "bike" } else { "walk" },
-                if bike { path.bike_pace } else { crate::transit::pace(false, body.speed) },
-                if bike { 5.0 } else { 5.0 / 3.6 },
+            let ask = TransitWayAsk {
+                prefs: if bike { &bike_prefs } else { &prefs },
+                street: if bike { bike_street } else { walk_street },
+                kind: if bike { "bike" } else { "walk" },
+                pace: if bike { path.bike_pace } else { crate::transit::pace(false, body.speed) },
+                nominal: if bike { 5.0 } else { 5.0 / 3.6 },
                 control,
-            )?;
+            };
+            let mut way = self.transit_way(&ask, path.points[i], path.points[i + 1], (&path.names[i], &path.names[i + 1]))?;
             let bound = if bike {
                 1200.0
             } else if (i == 2) == path.forward {

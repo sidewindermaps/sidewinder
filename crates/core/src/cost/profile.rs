@@ -78,7 +78,18 @@ impl Metric<'_> {
                 if p.foot {
                     foot_speed(g, de, way, len, &w, p.walk_slopes)
                 } else {
-                    bike_speed(g, de, way, len, &w, bike_priority(g, de).1, false, g.facility_of(way, w.infra, de))
+                    bike_speed(
+                        g,
+                        BikeSpeedArgs {
+                            de,
+                            way,
+                            len,
+                            wi: &w,
+                            pushing_against_oneway: bike_priority(g, de).1,
+                            riding: false,
+                            facility: g.facility_of(way, w.infra, de),
+                        },
+                    )
                 }
             }),
         })

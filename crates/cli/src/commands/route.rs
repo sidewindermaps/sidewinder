@@ -12,7 +12,7 @@ use std::time::Instant;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Built map file to route on.
+    /// Built graph file to route on.
     #[arg(long)]
     graph: PathBuf,
     /// A built-in profile's model by name, as `Params::builtin` has them
