@@ -145,7 +145,7 @@ fn only_turn_onto_a_walk_only_busway_does_not_bind_any_bike_profile() {
 #[test]
 fn bans_between_alleycat_only_ways_survive() {
     // Castro Street relation 7453119: two pedestrian ways, bicycle=no,
-    // and a no-U-turn ban. Also cover the other liberty flags from tags.rs.
+    // and a no-U-turn ban. Also cover the other liberty flags from tags/.
     for tags in [
         vec![("highway", "pedestrian"), ("bicycle", "no")],
         vec![("highway", "footway"), ("bicycle", "no")],

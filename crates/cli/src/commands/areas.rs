@@ -13,7 +13,7 @@ pub struct Args {
     /// OpenStreetMap `.osm.pbf` extract the graph was built from.
     #[arg(long)]
     pbf: PathBuf,
-    /// Optional binary "areas places" file (`SWAREAP1`, docs/FILES.md) supplying
+    /// Optional binary "areas places" file (`SWPLAC04`, docs/FILES.md) supplying
     /// sights and independent vibrant places. Unreadable files are logged and
     /// skipped so areas fall back to the OSM extract alone.
     #[arg(long)]

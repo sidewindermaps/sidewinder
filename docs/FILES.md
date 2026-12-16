@@ -57,12 +57,12 @@ The server memory-maps each file read-only and casts sections in place via `byte
 
 ## Areas Places File (`SWPLAC04`)
 
-Optional input read by `sidewinder areas --places` (`crates/build/src/map_areas.rs`, `PlacesAreas`), using the sections container with magic `SWPLAC04`:
+Optional input read by `sidewinder areas --places` (`crates/build/src/map_areas/places.rs`, `PlacesAreas`), using the sections container with magic `SWPLAC04`:
 
 | Section | Contents |
 |---|---|
-| `meta` | JSON with `format` (`1`), `sights` count, `lively` count, and any custom provenance metadata |
+| `meta` | JSON with `format` (`4`), `sights` count, `vibrant` count, and any custom provenance metadata |
 | `sights` | 12-byte records: longitude and latitude in degrees × 10⁷ (`i32` each), detour score × 10 (`u8`, 40–100), kind (`u8`: 0 other, 1 art, 2 history, 3 nature, 4 view, 5 water, 6 odd), 2 padding bytes |
-| `lively` | Vibrant place points: longitude and latitude in degrees × 10⁷ (`i32` each) |
+| `vibrant` | Vibrant place points: longitude and latitude in degrees × 10⁷ (`i32` each) |
 
 If an `--areas --places` file is missing or unreadable, Sidewinder logs a warning and falls back to computing vibrant blocks from the OSM extract alone.

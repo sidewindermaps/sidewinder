@@ -1,4 +1,4 @@
-//! Calm rides a protected lane apart from its road's traffic (#45).
+//! Calm rides a protected lane apart from its road's traffic.
 use super::support::Network;
 use sidewinder_core::cost::{Metric, Params};
 use sidewinder_core::graph::Graph;

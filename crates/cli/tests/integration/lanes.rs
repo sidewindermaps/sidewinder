@@ -1,6 +1,5 @@
 //! `sidewinder-tools lanes` on a fixture with a track, paint, contraflow, a one-way
-//! cycleway and a closed loop (#82). The LANES tiles made of it are
-//! `sidewinder map-tiles`' (tests/map_tiles.rs).
+//! cycleway and a closed loop.
 use serde_json::{Value, json};
 use sidewinder_core::graph;
 use std::path::PathBuf;

@@ -141,7 +141,7 @@ fn older_ungraded_bounds_are_accepted_but_graded_bounds_cannot_price_cheaper_mod
     assert!(pool_on.potential_for(&g, &stronger).is_some());
 }
 
-/// Explore rides busy traffic at 0.8 since 1.5.0 (#217), where it was 1.
+/// Explore rides busy traffic at 0.8 since 1.5.0, where it was 1.
 /// Weights worked out at 1 still bound it, looser, and routes stay exact;
 /// weights at 0.8 divide to bound a model at 1.
 #[test]

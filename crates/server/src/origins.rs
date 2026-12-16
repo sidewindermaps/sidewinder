@@ -90,9 +90,9 @@ fn is_valid_scheme(scheme: &str) -> bool {
 }
 
 /// Parses an HTTP `Origin` value `scheme://host[:port]` into lowercased
-/// `(scheme, host, port)`. Rejects paths, trailing slashes, IPv6 brackets,
-/// empty or out-of-range ports, leading-zero ports, whitespace and control
-/// characters.
+/// `(scheme, host, port)`. Rejects paths, trailing slashes, non-loopback IPv6
+/// brackets, empty or out-of-range ports, leading-zero ports, whitespace and
+/// control characters.
 pub fn parse_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
     if raw.is_empty() || raw.len() > MAX_ORIGIN_BYTES || !raw.is_ascii() {
         return None;
@@ -105,9 +105,25 @@ pub fn parse_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
     if !is_valid_scheme(scheme) {
         return None;
     }
-    let (host, port) = match rest.split_once(':') {
-        None => (rest, None),
-        Some((h, p)) => {
+    let (host, port_str) = if let Some(after_open) = rest.strip_prefix('[') {
+        let (ip, tail) = after_open.split_once(']')?;
+        if ip != "::1" {
+            return None;
+        }
+        let port_str = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        ("[::1]", port_str)
+    } else {
+        match rest.split_once(':') {
+            None => (rest, None),
+            Some((h, p)) => (h, Some(p)),
+        }
+    };
+    let port = match port_str {
+        None => None,
+        Some(p) => {
             if p.is_empty() || p.len() > 5 || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
@@ -115,10 +131,10 @@ pub fn parse_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
             if port == 0 {
                 return None;
             }
-            (h, Some(port))
+            Some(port)
         }
     };
-    if !is_valid_host(host) {
+    if host != "[::1]" && !is_valid_host(host) {
         return None;
     }
     Some((scheme.to_string(), host.to_string(), port))
@@ -149,6 +165,12 @@ pub(crate) fn is_allowed_origin_scheme(origin: &str) -> bool {
         "capacitor" | "ionic" => host == "localhost" && port.is_none(),
         _ => false,
     }
+}
+
+/// True when `origin` is a plain `http://` loopback origin (`localhost`,
+/// `127.0.0.1`, or `[::1]`, with or without a port).
+pub(crate) fn is_loopback_http_origin(origin: &str) -> bool {
+    parse_origin(origin).is_some_and(|(scheme, host, _)| scheme == "http" && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// Validates and normalizes one allowed-origin entry (trims and lowercases).
@@ -282,24 +304,23 @@ pub fn attach_cors(response: &mut Response, origin: &str) {
 /// CORS preflight. Never reads a body and never sets
 /// `Access-Control-Allow-Credentials`.
 pub fn preflight(headers: &HeaderMap) -> Option<Response> {
-    let mut req_methods = headers.get_all(header::ACCESS_CONTROL_REQUEST_METHOD).iter();
-    let first = req_methods.next()?;
-    let first_method = first.to_str().ok().map(str::trim).filter(|s| !s.is_empty());
-    let mut conflicting = false;
-    let mut has_extra = false;
-    for extra in req_methods {
-        has_extra = true;
-        if first_method.is_none() || extra.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) != first_method {
-            conflicting = true;
+    let mut req_method: Option<&str> = None;
+    for value in headers.get_all(header::ACCESS_CONTROL_REQUEST_METHOD) {
+        let Some(method) = value.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match req_method {
+            None => req_method = Some(method),
+            Some(prev) if prev != method => {
+                if matches!(request_origin(headers), RequestOrigin::Absent) {
+                    return None;
+                }
+                return Some(answer(Err(Problem::bad("Conflicting Access-Control-Request-Method headers."))));
+            }
+            Some(_) => {}
         }
     }
-    if has_extra && conflicting {
-        if matches!(request_origin(headers), RequestOrigin::Absent) {
-            return None;
-        }
-        return Some(answer(Err(Problem::bad("Conflicting Access-Control-Request-Method headers."))));
-    }
-    first_method?;
+    req_method?;
     match request_origin(headers) {
         RequestOrigin::Absent => None,
         RequestOrigin::Invalid => Some(origin_not_allowed()),
@@ -589,5 +610,83 @@ mod tests {
         let res = preflight(&conflict).expect("conflicting preflight returns a rejection");
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+
+    #[test]
+    fn loopback_http_origin_allows_only_plain_http_loopback() {
+        for ok in [
+            "http://localhost:8080",
+            "http://localhost",
+            "HTTP://LOCALHOST:3000",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+            "http://[::1]",
+        ] {
+            assert!(is_loopback_http_origin(ok), "should accept {ok}");
+        }
+        for bad in [
+            "https://evil.com",
+            "https://localhost:8080",
+            "https://127.0.0.1:8080",
+            "https://[::1]:8080",
+            "http://192.168.1.5:8080",
+            "http://10.0.0.1:8080",
+            "http://172.16.0.1:8080",
+            "http://example.com",
+            "http://127.0.0.2:8080",
+            "http://localhost.evil.com:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://[fd00::1]:8080",
+            "http://localhost:8080/path",
+            "null",
+            "",
+        ] {
+            assert!(!is_loopback_http_origin(bad), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn preflight_skips_blank_request_method_headers_consistently() {
+        // One blank header -> not a preflight.
+        let mut one_blank = HeaderMap::new();
+        one_blank.insert(header::ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        one_blank.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static(""));
+        assert!(preflight(&one_blank).is_none());
+
+        // Two blank/whitespace headers -> also not a preflight (never 400).
+        let mut two_blank = HeaderMap::new();
+        two_blank.insert(header::ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        two_blank.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static(""));
+        two_blank.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("   "));
+        assert!(preflight(&two_blank).is_none());
+
+        // Blank header followed by a valid method -> treated consistently as that method.
+        let mut blank_then_post = HeaderMap::new();
+        blank_then_post.insert(header::ORIGIN, HeaderValue::from_static("http://[::1]:8080"));
+        blank_then_post.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("  "));
+        blank_then_post.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+        let res = preflight(&blank_then_post).expect("blank + POST succeeds");
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "http://[::1]:8080");
+
+        // Identical non-empty methods succeed; genuinely different methods with Origin return 400.
+        let mut dup_same = HeaderMap::new();
+        dup_same.insert(header::ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        dup_same.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+        dup_same.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static(" POST "));
+        assert_eq!(preflight(&dup_same).unwrap().status(), StatusCode::NO_CONTENT);
+
+        let mut dup_diff = HeaderMap::new();
+        dup_diff.insert(header::ORIGIN, HeaderValue::from_static("https://app.example.com"));
+        dup_diff.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+        dup_diff.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("GET"));
+        assert_eq!(preflight(&dup_diff).unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // Conflicting methods without Origin are still ignored as non-preflight.
+        let mut dup_no_origin = HeaderMap::new();
+        dup_no_origin.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("POST"));
+        dup_no_origin.append(header::ACCESS_CONTROL_REQUEST_METHOD, HeaderValue::from_static("GET"));
+        assert!(preflight(&dup_no_origin).is_none());
     }
 }

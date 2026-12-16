@@ -42,7 +42,7 @@ Run the full check suite locally before opening a PR:
 cargo fmt --all --check
 cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
-cargo test --locked --release --features tools
+cargo test --locked --release -p sidewinder --features tools
 ```
 
 ## Routing Guard & Versioning
@@ -50,13 +50,13 @@ cargo test --locked --release --features tools
 `crates/cli/tests/guard.rs` verifies a fixed suite of trips on the bundled `tests/fixtures/tower-grove.osm.pbf` fixture against `guard/baseline.json`.
 
 - If your change is **not** meant to alter routes, a guard failure indicates an unintended regression.
-- If your change **intentionally** alters routes on the same map, regenerate the baseline and explain why in your PR:
+- If your change **intentionally** alters routes on the same graph, regenerate the baseline and explain why in your PR:
 
   ```sh
   SIDEWINDER_GUARD_UPDATE=1 cargo test --release -p sidewinder --test guard
   ```
 
-  Any merged change that alters routing answers on an existing map must also bump `version` in the workspace `Cargo.toml` so downstream caches invalidate cleanly.
+  Any merged change that alters routing answers on an existing graph must also bump `version` in the workspace `Cargo.toml` so downstream caches invalidate cleanly.
 
 ## Code Hygiene Guidelines
 

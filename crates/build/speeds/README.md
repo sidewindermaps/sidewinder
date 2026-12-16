@@ -7,7 +7,7 @@ tags stay unknown.
 
 ## Built-in statutory defaults
 
-`crates/build/src/tags.rs` carries a compact built-in table of statutory
+`crates/build/src/tags/` carries a compact built-in table of statutory
 national road speed limits (urban, rural, dual carriageway, motorroad, motorway,
 living street, pedestrian zone, bicycle road, school zone, and km/h vs. mph
 units) covering major countries and subdivisions, plus Spain's RD 970/2020

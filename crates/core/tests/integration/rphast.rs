@@ -627,7 +627,7 @@ fn turn_table_rphast_via_bans_eligibility_and_controls() {
     let _ = close;
 }
 
-/// Regression for #8: a junction with degree >= 16 populates `up_wide` /
+/// Regression: a junction with degree >= 16 populates `up_wide` /
 /// `down_wide`; port-mask filtering on `d <= 16` junctions in the same graph
 /// must stay active and decode `WIDE_PORT` entries without error.
 #[test]
@@ -737,7 +737,7 @@ fn wide_port_hub_and_neighboring_low_degree_junctions_match_exact_search() {
     turn_table::trim_pair(&mut shared, &mut rphast);
 }
 
-/// Regression for #5 (core), #6 (`with_abort`), #9, #10, #12, and #17:
+/// Regression tests for RPHAST cancellation, budgets, and car eligibility:
 /// - `TurnTableTargetSelection::new` honours cancellation, `max_settled`, and `WorkBudget`.
 /// - `NodeRphastQuery::many_to_many_seeds_controlled` enforces `max_settled` & `WorkBudget`
 ///   and keeps compact scratch via `ScratchRankMap`.
@@ -767,7 +767,7 @@ fn selection_node_rphast_budgets_abort_and_car_costs_eligibility() {
     let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
     let down = Arc::new(h.down());
 
-    // 1. NodeRphastQuery work budget & max_settled enforcement (#10 & #17).
+    // 1. NodeRphastQuery work budget & max_settled enforcement.
     let bike_m = Metric::lazy(&g, Params::builtin("direct", None).unwrap());
     let pot = Potentials::customize(h.clone(), &j, &direction_weights(&bike_m, true), Encoding::F32);
     let node_targets: Vec<u32> = (0..12).collect();
@@ -798,7 +798,7 @@ fn selection_node_rphast_budgets_abort_and_car_costs_eligibility() {
     let _ = nq.many_to_many(&pot, &node_sel, &[0, 1, 2, 3, 4]);
     assert!(nq.bytes() < 64 * 1024, "NodeRphastQuery scratch unexpectedly large: {} bytes", nq.bytes());
 
-    // 2. TurnTableTargetSelection::new cancellation, max_settled, WorkBudget, and with_abort (#5 & #6).
+    // 2. TurnTableTargetSelection::new cancellation, max_settled, WorkBudget, and with_abort.
     let bike_p = Params::builtin("direct", None).unwrap();
     let bike_tt = build_turn_table(&g, h.clone(), down.clone(), "direct", &bike_p, true);
     let dsts: Vec<Snap> = (1..12u32).map(|e| at(&g, e, 0.5)).collect();
@@ -837,7 +837,7 @@ fn selection_node_rphast_budgets_abort_and_car_costs_eligibility() {
     assert!(sel.setup_work() > 0);
     assert_eq!(full_ctrl.work.used(), sel.setup_work());
 
-    // 3. TurnTableRphastQuery::one_to_many_costs car ends-only eligibility (#12).
+    // 3. TurnTableRphastQuery::one_to_many_costs car ends-only eligibility.
     let car_p = Params::builtin("car", None).unwrap();
     let car_tt = build_turn_table(&g, h, down, "car", &car_p, true);
     let car_m = Metric::lazy(&g, car_p).with_turn_table(Some(car_tt.clone()));

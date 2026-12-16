@@ -47,57 +47,57 @@ pub struct Args {
     pub weight_cache_mb: Option<usize>,
     /// Enable public transit routing from each graph's `<graph>.transit` timetable
     /// and mount the `/v1/transit*` endpoints.
-    #[arg(long, display_order = 15)]
+    #[arg(long, display_order = 21)]
     pub transit: bool,
     /// Regional bike-share docks JSON file, or `DIR/<region>/current.share.json`; repeatable.
-    #[arg(long, display_order = 19)]
+    #[arg(long, display_order = 22)]
     pub share: Vec<PathBuf>,
     /// Leave each graph's long-trip hierarchy (`<graph>.hier` and weights) unread.
-    #[arg(long, display_order = 21)]
+    #[arg(long, display_order = 23)]
     pub no_hierarchy: bool,
     /// Custom profiles' own long-trip weights, customized on demand:
     /// `REGION=N` keeps up to N cached weight files for that region (at most 16);
     /// repeatable. Unlisted regions or 0 disable on-demand customization.
-    #[arg(long, value_name = "REGION=N", display_order = 22)]
+    #[arg(long, value_name = "REGION=N", display_order = 24)]
     pub customize: Vec<String>,
     /// Directory for on-demand customized weights (one subdirectory per region);
     /// defaults to `$STATE_DIRECTORY/potentials`, else `./potentials`.
-    #[arg(long, display_order = 23)]
+    #[arg(long, display_order = 25)]
     pub customize_dir: Option<PathBuf>,
     /// Minimum free disk space in GB that on-demand customization must preserve.
-    #[arg(long, default_value_t = 50.0, display_order = 24)]
+    #[arg(long, default_value_t = 50.0, display_order = 26)]
     pub customize_keep_free_gb: f64,
     /// Memory headroom reserved beyond customization's estimate, in decimal GB.
-    #[arg(long, default_value_t = 6.0, display_order = 25)]
+    #[arg(long, default_value_t = 6.0, display_order = 27)]
     pub customize_memory_margin_gb: f64,
     /// Optional lock file checked read-only before starting a customization:
     /// while another process holds an exclusive flock on it, customization defers.
-    #[arg(long, display_order = 26)]
+    #[arg(long, display_order = 28)]
     pub customize_lock_file: Option<PathBuf>,
     /// Low-priority worker threads for on-demand customization; defaults to a
     /// third of search workers, at least two.
-    #[arg(long, display_order = 27)]
+    #[arg(long, display_order = 29)]
     pub customize_threads: Option<usize>,
     /// Maximum new on-demand customizations per hour across the server.
-    #[arg(long, default_value_t = serve::customizer::PER_HOUR, display_order = 28)]
+    #[arg(long, default_value_t = serve::customizer::PER_HOUR, display_order = 30)]
     pub customize_per_hour: usize,
     /// Settled-directions threshold above which a custom profile's long leg
     /// triggers on-demand customization when permitted.
-    #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 29)]
+    #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 31)]
     pub customize_after_settled: usize,
     /// Qualifying `/v1/route` hits within one hour before a public key's custom
     /// profile queues on-demand customization; 0 disables public auto-promotion.
-    #[arg(long, default_value_t = 0, display_order = 30)]
+    #[arg(long, default_value_t = 0, display_order = 32)]
     pub customize_public_hits: usize,
     /// Maximum new public on-demand customizations per hour across the server;
     /// omitted defaults to max(1, per_hour / 3) (0 when per_hour <= 1), capped
     /// below per_hour. 0 disables public customization explicitly.
-    #[arg(long, display_order = 31)]
+    #[arg(long, display_order = 33)]
     pub customize_public_per_hour: Option<usize>,
     /// GeoJSON FeatureCollection of places (docs/API.md, "A places file"):
     /// powers `passPlaces`, corner `cues`, and `ref` stops. Validated once at
     /// startup; a malformed file prevents the server from starting.
-    #[arg(long, value_name = "FILE", display_order = 32)]
+    #[arg(long, value_name = "FILE", display_order = 34)]
     pub place_list: Option<PathBuf>,
 }
 
@@ -271,5 +271,30 @@ mod environment_tests {
         .args;
         assert_eq!(disabled_explicit.customize_public_hits, 3);
         assert_eq!(disabled_explicit.customize_public_per_hour, Some(0));
+    }
+
+    #[test]
+    fn serve_display_orders_are_unique_and_collision_free_with_cloud_args() {
+        use clap::{CommandFactory, Parser};
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        // Reserved by downstream CloudArgs (`portal_*`, `tiers`, `places*`, `geocode*`).
+        const CLOUD_ORDERS: &[usize] = &[2, 3, 4, 5, 15, 16, 17, 18, 20];
+        let mut seen = std::collections::HashSet::new();
+        for arg in Wrapper::command().get_arguments() {
+            if matches!(arg.get_id().as_str(), "help" | "version") {
+                continue;
+            }
+            let order = arg.get_display_order();
+            assert!(
+                !CLOUD_ORDERS.contains(&order),
+                "flag --{} collides with CloudArgs display_order {order}",
+                arg.get_id()
+            );
+            assert!(seen.insert(order), "duplicate display_order {order} on flag --{}", arg.get_id());
+        }
     }
 }

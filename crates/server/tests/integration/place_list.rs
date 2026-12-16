@@ -95,7 +95,7 @@ async fn places_worth_seeing_are_passed_and_named() {
     assert_eq!(pp["plain"], json!({"distance": plain["distance"], "duration": plain["duration"]}));
     assert!(pp["extraDuration"].as_i64().unwrap() > 0 && pp["error"].is_null());
     assert_ne!(v["geometry"], plain["geometry"]);
-    // The row is /v1/places/along's: the file's fields, and null where it has none.
+    // The row carries the place-source fields, and null where the file has none.
     let row = &pp["places"][1];
     for (k, expected) in [
         ("id", json!("statue-off-the-way")),
@@ -147,7 +147,7 @@ async fn max_and_the_budget_and_floors_work_as_with_the_index() {
 #[tokio::test]
 async fn excluded_places_and_the_filter() {
     // The garden, 130 m from the way at its edge, is next; the route passes
-    // it within 40 m (26 m since 1.5.0, #217, when Explore's turns gained a
+    // it within 40 m (26 m since 1.5.0, when Explore's turns gained a
     // price: it went into the garden before).
     let v = explore(Some(json!({"exclude": ["statue-off-the-way"]}))).await;
     assert_eq!(

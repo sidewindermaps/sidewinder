@@ -1,4 +1,4 @@
-//! Reusing a region's junction order between builds (#87, 7f;
+//! Reusing a region's junction order between builds (
 //! `hierarchy::reuse`): a reused order gives the routes a fresh one does,
 //! keeps the junctions it knows in their order and puts new ones below
 //! their neighbours; the rules fall back to a fresh order; and a missing or

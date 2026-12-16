@@ -22,7 +22,7 @@ fn the_list_has_no_duplicates() {
     let public = paths::public(&app());
     let set: BTreeSet<_> = public.iter().collect();
     assert_eq!(set.len(), public.len());
-    assert!(public.iter().all(|p| p.starts_with("/v1/") || p.starts_with("/v2/")));
+    assert!(public.iter().all(|p| p.starts_with("/v1/")));
 }
 
 #[tokio::test]

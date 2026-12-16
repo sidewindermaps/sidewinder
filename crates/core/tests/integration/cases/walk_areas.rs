@@ -31,7 +31,7 @@ fn a_busy_street_on_a_vibrant_block_costs_a_little() {
         let p = Params::builtin(model, None).unwrap();
         assert_eq!(p.vibrant_busy_factor, 0.8, "{model}");
         assert!(!takes_busy(p.clone()), "{model}: round by the quiet block");
-        assert!(takes_busy(Params { vibrant_busy_factor: 1.0, ..p }), "{model}: before #36, straight on");
+        assert!(takes_busy(Params { vibrant_busy_factor: 1.0, ..p }), "{model}: with factor 1.0, straight on");
     }
     assert_eq!(
         Params::builtin("walk-direct", None).unwrap().vibrant_busy_factor,
@@ -41,7 +41,7 @@ fn a_busy_street_on_a_vibrant_block_costs_a_little() {
 }
 
 /// Two ways between two spurs: straight along 300 m, or round past a sight,
-/// 10% longer (#128). Explore and wander go round for a sight; Calm,
+/// 10% longer. Explore and wander go round for a sight; Calm,
 /// Direct and Chill never do, and nobody goes round without one.
 #[test]
 fn explore_and_wander_go_past_a_sight() {

@@ -332,8 +332,7 @@ fn a_private_gate_opens_into_what_it_encloses_and_not_across_a_through_street() 
     }
 }
 
-/// The hierarchy's weights are customized on the opened network (#87,
-/// milestone 2; the 1b review's first finding): a way through a private
+/// The hierarchy's weights are customized on the opened network: a way through a private
 /// gate has a finite weight, least turns and all, so a trip that ends
 /// behind one keeps a finite estimate and its best route.
 #[test]
@@ -468,7 +467,7 @@ fn the_rule_reads_the_hierarchys_mark() {
     assert!(marks(Some(0)).is_err());
 }
 
-/// Kept weights (#274) give a private-street view's weights and times to
+/// Kept weights give a private-street view's weights and times to
 /// the bit: only the base is kept, the view applies on top of it.
 #[test]
 fn kept_weights_price_every_view_to_the_bit() {

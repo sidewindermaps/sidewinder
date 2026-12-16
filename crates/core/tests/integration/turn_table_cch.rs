@@ -676,7 +676,7 @@ fn p_turn_revisiting_junction_and_self_loop_unpack_exactly() {
     }
 }
 
-/// Finding #1: every corrupt/malformed `.tt` structure must be rejected by
+/// Every corrupt/malformed `.tt` structure must be rejected by
 /// `turn_table::load` with `Err(...)` and zero panics.
 #[test]
 fn corrupt_tt_files_rejected_without_panic() {
@@ -871,7 +871,7 @@ fn corrupt_tt_files_rejected_without_panic() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Finding #2: exact IEEE-754 `100_010.003` Phase-2 witness-pinning regression
+/// Exact IEEE-754 `100_010.003` Phase-2 witness-pinning regression
 /// AND proof that `unpack_shortcut` / `unpack_turn_loop` reject suboptimal witnesses.
 #[test]
 fn phase2_witness_pinning_and_unpack_suboptimal_rejection() {
@@ -1092,7 +1092,7 @@ fn phase2_witness_pinning_and_unpack_suboptimal_rejection() {
     close(f64::from(pgot.weight), f64::from(pwant.weight), "loop fallback optimal route");
 }
 
-/// Finding #2 determinism: Phase-2 witness pinning must produce bit-identical
+/// Determinism: Phase-2 witness pinning must produce bit-identical
 /// `.tt` bytes regardless of Rayon thread count.
 #[test]
 fn phase2_pinning_is_bit_deterministic_across_thread_counts() {
@@ -1125,7 +1125,7 @@ fn phase2_pinning_is_bit_deterministic_across_thread_counts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Finding #3: negative `car_turn_extra`/`car_bend_extra`, `sides: true`,
+/// Negative `car_turn_extra`/`car_bend_extra`, `sides: true`,
 /// `car_turn_per_km > 0`, and negative `car_knobs` must be rejected everywhere.
 #[test]
 fn negative_car_turns_sides_and_turn_per_km_rejected() {
@@ -1202,7 +1202,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
         let pool = Pool::load(&hier_path, &g).unwrap();
         assert!(pool.turn_tables.is_empty(), "{tag}: invalid .tt must not load into pool.turn_tables");
         assert_eq!(pool.refused.len(), 1, "{tag}: expected 1 refusal, got {:?}", pool.refused);
-        // Finding #9: refused `.tt` must not leave an initialized inverse rank table behind.
+        // Refused `.tt` must not leave an initialized inverse rank table behind.
         assert_eq!(pool.order_bytes(), 0, "{tag}: refused .tt must leave order_bytes == 0");
         let _ = std::fs::remove_dir_all(&dir);
     };
@@ -1252,7 +1252,7 @@ fn negative_car_turns_sides_and_turn_per_km_rejected() {
     );
 }
 
-/// Finding #5: `unpack_turn_loop` must not skip a strict lower-loop override
+/// `unpack_turn_loop` must not skip a strict lower-loop override
 /// whose saving over `raw_direct` is smaller than `1e-6` relative.
 #[test]
 fn unpack_turn_loop_does_not_skip_sub_1e6_strict_override() {
@@ -1345,7 +1345,7 @@ fn unpack_turn_loop_does_not_skip_sub_1e6_strict_override() {
     assert_eq!(got.des, want.des, "strict sub-1e-6 loop override must unpack the self-loop edge");
 }
 
-/// Finding #8: deep elimination tree (3,000+ levels) unpacks iteratively on a
+/// Deep elimination tree (3,000+ levels) unpacks iteratively on a
 /// 512 KiB thread stack without stack overflow.
 #[test]
 fn deep_elimination_tree_unpacks_on_small_stack() {
@@ -1392,7 +1392,7 @@ fn deep_elimination_tree_unpacks_on_small_stack() {
     handle.join().expect("deep iterative unpack must not overflow 512 KiB stack");
 }
 
-/// Findings #6 & #9: compact `RankMap` query workspace memory & eager `pool.order`
+/// Compact `RankMap` query workspace memory & eager `pool.order`
 /// initialization with accurate `order_bytes()` / `bytes()` reporting.
 #[test]
 fn query_memory_compact_and_order_eagerly_loaded() {
@@ -1400,14 +1400,14 @@ fn query_memory_compact_and_order_eagerly_loaded() {
     let dir = scratch_dir("mem-order");
     let pool = build_pool_with_tt(&g, &dir, &["safer"], true);
 
-    // #9: `pool.order` must already be initialized right after `Pool::load`,
+    // `pool.order` must already be initialized right after `Pool::load`,
     // and reported in `order_bytes()` / `bytes()`.
     assert!(pool.order.get().is_some(), "pool.order must be eagerly initialized when .tt files load");
     assert!(pool.order_bytes() >= g.n_nodes() * 4);
     assert!(pool.bytes() >= pool.order_bytes() + pool.turn_tables[0].table.bytes());
     assert_eq!(pool.turn_tables[0].table.order_bytes(), pool.order_bytes());
 
-    // #6: TT-CCH queries keep compact hash-table memory (~64-128 KiB, never megabytes of Pages).
+    // TT-CCH queries keep compact hash-table memory (~64-128 KiB, never megabytes of Pages).
     let p = Params::builtin("safer", None).unwrap();
     let tt = pool.turn_table_for(&g, &p).unwrap();
     let m_tt = Metric::lazy(&g, p).with_turn_table(Some(tt));

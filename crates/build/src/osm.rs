@@ -1520,9 +1520,9 @@ impl Extract {
         let bridge_ids = m.bridges.node_ids();
         let refs = std::mem::replace(&mut m.refs, Big::with_capacity(0));
         let (mut p2, bridge_coords) = read_pass2(&pbf, pass1_blocks.start, &pass2_blocks, refs, &bridge_ids, &strings)?;
-        let countries = apply_country_rules(&pbf, &mut m, &p2.way_nodes, &p2.node_coord, &strings, date)?;
         let bridge_index = std::mem::take(&mut m.bridges).finish(&bridge_ids, &bridge_coords);
         drop((bridge_ids, bridge_coords));
+        let countries = apply_country_rules(&pbf, &mut m, &p2.way_nodes, &p2.node_coord, &strings, date)?;
 
         apply_bridge_names(&mut m.ways, &m.way_start, &p2.way_nodes, &p2.node_coord, bridge_index, &strings)?;
         let (riding_speeds, facility_facts, str_offsets, str_bytes) =

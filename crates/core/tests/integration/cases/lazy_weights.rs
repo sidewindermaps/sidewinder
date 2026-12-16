@@ -62,7 +62,7 @@ fn lazy_memo_matches_cached_routes_bits_sides_and_overlays() {
     }
 }
 
-/// Kept weights (#274) match working them out, to the bit, for every
+/// Kept weights match working them out, to the bit, for every
 /// model, with and without an overlay, the first time and after; and a
 /// search under them is the same search.
 #[test]

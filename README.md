@@ -129,8 +129,8 @@ curl -s http://127.0.0.1:8780/v1/route \
 
 ```json
 {
-  "distance": 1882,
-  "duration": 421,
+  "distance": 1883,
+  "duration": 417,
   "ascent": 14,
   "infra": [
     [6, 28, "path", "Tower Grove Park Path"]
@@ -148,13 +148,34 @@ curl -s http://127.0.0.1:8780/v1/route \
     }
   ],
   "steps": [
-    { "maneuver": "depart", "text": "Continue", "distance": 16, "duration": 4 },
-    { "maneuver": "left", "text": "Take the 1st left", "distance": 79, "duration": 18 }
+    {
+      "from": 0,
+      "to": 2,
+      "maneuver": "continue",
+      "street": "",
+      "roadClass": "residential",
+      "traffic": "quiet",
+      "distance": 16,
+      "duration": 4,
+      "text": "Continue"
+    },
+    {
+      "from": 2,
+      "to": 6,
+      "maneuver": "left",
+      "street": "",
+      "roadClass": "residential",
+      "traffic": "quiet",
+      "distance": 79,
+      "duration": 18,
+      "ordinal": { "n": 1, "counts": "streets" },
+      "text": "Take the next left"
+    }
   ]
 }
 ```
 
-Open [`examples/maplibre.html`](examples/maplibre.html) in a browser to click points and visualize routes, bike infrastructure, and signaled/unsignaled crossings against your local server, or run `./examples/quickstart.sh` to exercise the whole flow in one command.
+Serve the repo root over loopback HTTP (`python3 -m http.server 8080`) and open `http://127.0.0.1:8080/examples/maplibre.html` in a browser (browsers block `file://` `Origin: null` under local CORS) to click points and visualize routes, bike infrastructure, and signaled/unsignaled crossings against your local server, or run `./examples/quickstart.sh` to exercise the whole flow in one command.
 
 ### 6. Add public transit (optional)
 
@@ -214,10 +235,10 @@ cargo fmt --all --check
 cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
 # Optional diagnostics binary and tests:
-cargo test --locked --release --features tools
+cargo test --locked --release -p sidewinder --features tools
 ```
 
-The test suite includes the routing guard (`crates/cli/tests/guard.rs`), which checks fixed trips across every built-in profile against `guard/baseline.json`. Deliberate routing changes update the baseline with `SIDEWINDER_GUARD_UPDATE=1 cargo test --release -p sidewinder --test guard` and bump `version` in `Cargo.toml` so downstream caches invalidate cleanly.
+The test suite includes the routing guard (`crates/cli/tests/guard.rs`), which checks fixed trips across the built-in bike and walk profiles (plus six custom profiles) against `guard/baseline.json`. Deliberate routing changes update the baseline with `SIDEWINDER_GUARD_UPDATE=1 cargo test --release -p sidewinder --test guard` and bump `version` in `Cargo.toml` so downstream caches invalidate cleanly.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md).
 

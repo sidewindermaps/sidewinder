@@ -1,7 +1,7 @@
 //! The order: nested dissection of the junction graph by inertial flow
 //! (Schild and Sommer, SEA 2015), of the junctions themselves (milestone 2:
-//! the node-based hierarchy) or lifted to states (long-trips.md 2.2, the
-//! turn-expanded hierarchy milestone 1 measured).
+//! the node-based hierarchy) or lifted to states (the turn-expanded
+//! hierarchy milestone 1 measured).
 //!
 //! A cell of junctions is projected on four directions (east, north and the
 //! two diagonals). For each, its first and last quarter are a flow's sources

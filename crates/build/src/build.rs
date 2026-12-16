@@ -765,7 +765,9 @@ fn resolve_and_write_ways_and_bans(out: &mut GraphFile, is_v5: bool, input: Ways
     }
     car_signs.sort_unstable_by_key(|s| s.way);
     drop(way_number);
-    let car_ways: Vec<_> = way_order.iter().map(|&old| car_ways[old as usize]).collect();
+    let remapped_cars: Vec<_> = way_order.iter().map(|&old| car_ways[old as usize]).collect();
+    drop(car_ways);
+    let car_ways = remapped_cars;
     if is_v5 {
         let mut hot = Vec::with_capacity(RUN);
         let mut written = 0;

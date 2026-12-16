@@ -4,7 +4,7 @@
 Queries a local Sidewinder server alongside optional local OSS GraphHopper 11.1,
 Valhalla, and/or OSRM servers on identical trip pairs, then evaluates every
 engine's returned polyline through Sidewinder's `POST /v1/annotate` endpoint so
-all engines are measured by the exact same busy-street, bike-infra, and
+all engines are measured by the exact same network-match, bike-infra, and
 unsignaled-crossing ruler. Standard library only.
 """
 
@@ -110,19 +110,14 @@ def query_osrm(base: str, pts: list[list[float]], mode: str) -> tuple[list[list[
 def score_line_via_annotate(sw_base: str, coords: list[list[float]], mode: str, key: str | None) -> dict:
     ann, _ = post_json(f"{sw_base}/v1/annotate", {"line": coords, "mode": mode}, key=key)
     total = sum(haversine(coords[i], coords[i + 1]) for i in range(len(coords) - 1))
-    busy = 0.0
-    for span in ann.get("classes", []):
-        if isinstance(span, list) and len(span) >= 4 and span[3] == "busy":
-            busy += span_distance(coords, int(span[0]), int(span[1]))
     prot = 0.0
     for span in ann.get("infra", []):
         if isinstance(span, list) and len(span) >= 3 and span[2] in ("path", "protected"):
             prot += span_distance(coords, int(span[0]), int(span[1]))
     crossings = ann.get("crossings", [])
-    unlit = sum(1 for c in crossings if not (c.get("light") or c.get("signal")))
+    unlit = sum(1 for c in crossings if not c.get("light"))
     return {
         "line_m": total,
-        "busy_m": busy,
         "protected_m": prot,
         "crossings": len(crossings),
         "unlit_crossings": unlit,
@@ -161,10 +156,10 @@ def main() -> int:
         engines.append(("osrm", lambda pts, u=osrm: query_osrm(u, pts, args.mode)))
 
     summary = {}
-    print(f"{'Engine':<22} {'OK':>4} {'Dist km':>9} {'Busy %':>8} {'Prot %':>8} {'Unlit X':>8} {'p50 ms':>8}")
+    print(f"{'Engine':<22} {'OK':>4} {'Dist km':>9} {'Match %':>8} {'Prot %':>8} {'Unlit X':>8} {'p50 ms':>8}")
     print("-" * 74)
     for label, fn in engines:
-        dist_m = busy_m = prot_m = 0.0
+        dist_m = line_m_total = matched_m = prot_m = 0.0
         unlit = ok = 0
         latencies: list[float] = []
         per_trip = {}
@@ -177,23 +172,25 @@ def main() -> int:
                 continue
             ok += 1
             dist_m += d
-            busy_m += scored["busy_m"]
+            line_m_total += scored["line_m"]
+            matched_m += scored["matched"] * scored["line_m"]
             prot_m += scored["protected_m"]
             unlit += scored["unlit_crossings"]
             latencies.append(ms)
             per_trip[name] = {"distance_m": round(d, 1), "ms": round(ms, 2), **scored}
 
         denom = max(1.0, dist_m)
+        matched_pct = matched_m / max(1.0, line_m_total) * 100.0 if line_m_total > 0.0 else 0.0
         p50 = statistics.median(latencies) if latencies else 0.0
         print(
             f"{label:<22} {ok:>4} {dist_m / 1000.0:>9.2f} "
-            f"{busy_m / denom * 100.0:>7.1f}% {prot_m / denom * 100.0:>7.1f}% "
+            f"{matched_pct:>7.1f}% {prot_m / denom * 100.0:>7.1f}% "
             f"{unlit:>8} {p50:>8.1f}"
         )
         summary[label] = {
             "ok": ok,
             "total_km": round(dist_m / 1000.0, 3),
-            "busy_pct": round(busy_m / denom * 100.0, 2),
+            "matched_pct": round(matched_pct, 2),
             "protected_pct": round(prot_m / denom * 100.0, 2),
             "unlit_crossings": unlit,
             "p50_ms": round(p50, 2),

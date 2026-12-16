@@ -170,7 +170,7 @@ pub fn save_areas_with_vibrance(
     save_areas_for(
         &areas_path(graph),
         graph_id,
-        &AreasPayload {
+        AreasPayload {
             flags,
             names,
             meta,
@@ -181,17 +181,19 @@ pub fn save_areas_with_vibrance(
     )
 }
 
-struct AreasPayload<'a> {
-    flags: &'a [u8],
-    names: &'a [PathName],
-    meta: &'a serde_json::Value,
-    parks: &'a [crate::parks::Park],
-    sights: &'a [Sight],
-    vibrance: &'a [u8],
+/// Sections carried by an areas sidecar (`.swmap.areas`).
+#[derive(Clone, Copy)]
+pub struct AreasPayload<'a> {
+    pub flags: &'a [u8],
+    pub names: &'a [PathName],
+    pub meta: &'a serde_json::Value,
+    pub parks: &'a [crate::parks::Park],
+    pub sights: &'a [Sight],
+    pub vibrance: &'a [u8],
 }
 
 /// Writes an areas file at `out` stamped with an explicit `graph_id`.
-fn save_areas_for(out: &Path, graph_id: [u8; 16], payload: &AreasPayload<'_>) -> Result<u64> {
+pub fn save_areas_for(out: &Path, graph_id: [u8; 16], payload: AreasPayload<'_>) -> Result<u64> {
     let parks = serde_json::to_vec(payload.parks)?;
     let mut meta = payload.meta.clone();
     if !meta.is_object() {
@@ -339,5 +341,49 @@ impl Graph {
             eprintln!("{}: {e:#}", side.display());
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_areas_for_writes_explicit_graph_id_and_sections() {
+        let dir = std::env::temp_dir().join(format!("sw-save-areas-for-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("region.swmap.areas");
+        let graph_id = [0xAB; 16];
+        let flags = [AREA_BUSY, AREA_PARK];
+        let vibrance = [12, 0];
+        let meta = serde_json::json!({"source": "fixture"});
+
+        let bytes = save_areas_for(
+            &out,
+            graph_id,
+            AreasPayload {
+                flags: &flags,
+                names: &[],
+                meta: &meta,
+                parks: &[],
+                sights: &[],
+                vibrance: &vibrance,
+            },
+        )
+        .unwrap();
+        assert!(bytes > 0);
+
+        let secs = MappedSections::open(&out, AREAS_MAGIC).unwrap();
+        validate_areas_sections(&secs, &out, &graph_id, 2, 1).unwrap();
+        assert_eq!(secs.get("graph_id").unwrap(), &graph_id);
+        assert_eq!(secs.get("edge_area").unwrap(), &flags);
+        assert_eq!(secs.get("vibrance").unwrap(), &vibrance);
+        let parsed_meta: serde_json::Value = serde_json::from_slice(secs.get("meta").unwrap()).unwrap();
+        assert_eq!(parsed_meta["source"], "fixture");
+        assert_eq!(parsed_meta["graph_id"], sha256::hex(&graph_id));
+
+        drop(secs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

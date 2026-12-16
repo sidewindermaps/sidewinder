@@ -17,7 +17,7 @@
 - [ ] `cargo fmt --all --check`
 - [ ] `cargo clippy --locked --release --all-targets -- -D warnings`
 - [ ] `cargo test --locked --release`
-- [ ] `cargo test --locked --release --features tools`
-- [ ] Terminology follows [CONTRIBUTING.md](CONTRIBUTING.md) (`graph`/`graphs` for `.swmap` & sidecars, `tiles` for visual vector tiles)
+- [ ] `cargo test --locked --release -p sidewinder --features tools`
+- [ ] Terminology follows [CONTRIBUTING.md](../CONTRIBUTING.md) (`graph`/`graphs` for `.swmap` & sidecars, `tiles` for visual vector tiles)
 - [ ] Any `unsafe` block includes a `// SAFETY:` comment and malformed binary inputs return `Err` without panicking
-- [ ] External contributors: ready to sign the Contributor License Agreement (CLA) per [CONTRIBUTING.md](CONTRIBUTING.md)
+- [ ] External contributors: ready to sign the Contributor License Agreement (CLA) per [CONTRIBUTING.md](../CONTRIBUTING.md)

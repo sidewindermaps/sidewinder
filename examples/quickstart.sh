@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end quickstart on the bundled Tower Grove Park OSM fixture:
-#   1. Build the map
+#   1. Build the graph
 #   2. Compute walk/Explore areas, contraction hierarchy, and OSM places GeoJSON
 #   3. Compute a route on the CLI
 #   4. Start `sidewinder serve`, query /v1/health and /v1/route, then stop cleanly
@@ -33,7 +33,7 @@ fi
 MAP="$WORK/region.swmap"
 PLACES="$WORK/places.geojson"
 
-echo "==> 1. Building map from $PBF"
+echo "==> 1. Building graph from $PBF"
 "$BIN" build --pbf "$PBF" --region demo --out "$MAP"
 
 echo "==> 2. Computing walk/Explore areas"
@@ -62,7 +62,11 @@ for _ in $(seq 1 40); do
 done
 
 echo "==> 7. GET /v1/health"
-curl -fsS "http://127.0.0.1:$PORT/v1/health" | python3 -m json.tool | head -n 25
+curl -fsS "http://127.0.0.1:$PORT/v1/health" | python3 -c '
+import json, sys
+lines = json.dumps(json.load(sys.stdin), indent=2).splitlines()
+print("\n".join(lines[:25]))
+'
 
 echo "==> 8. POST /v1/route (bike / safer with cues)"
 curl -fsS "http://127.0.0.1:$PORT/v1/route" \
@@ -71,9 +75,16 @@ curl -fsS "http://127.0.0.1:$PORT/v1/route" \
   | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
-print(f"distance={r[\"distance\"]:.0f} m  duration={r[\"duration\"]:.0f} s  ascent={r[\"ascent\"]:.0f} m  crossings={len(r[\"crossings\"])}  steps={len(r[\"steps\"])}  ms={r[\"meta\"][\"ms\"]:.2f}")
+dist = r["distance"]
+dur = r["duration"]
+ascent = r["ascent"]
+crossings = len(r["crossings"])
+steps = len(r["steps"])
+ms = r["meta"]["ms"]
+print(f"distance={dist:.0f} m  duration={dur:.0f} s  ascent={ascent:.0f} m  crossings={crossings}  steps={steps}  ms={ms:.2f}")
 for s in r["steps"][:5]:
-    print("  -", s["text"], f"({s[\"distance\"]:.0f} m)")
+    step_dist = s["distance"]
+    print("  -", s["text"], f"({step_dist:.0f} m)")
 '
 
 echo "Done. Artifacts kept in $WORK"

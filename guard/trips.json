@@ -1,5 +1,5 @@
 {
- "about": "The public guard's trips (#208): points on tests/fixtures/tower-grove.osm.pbf, routed in every built-in bike and walk profile by crates/cli/tests/guard.rs.",
+ "about": "The public guard's trips: points on tests/fixtures/tower-grove.osm.pbf, routed in every built-in bike and walk profile by crates/cli/tests/guard.rs.",
  "trips": [
   {
    "name": "t01",

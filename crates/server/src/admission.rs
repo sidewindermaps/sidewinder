@@ -705,6 +705,10 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
                 return crate::origins::origin_not_allowed();
             }
         }
+    } else if let crate::origins::RequestOrigin::Valid(origin) = crate::origins::request_origin(req.headers())
+        && crate::origins::is_loopback_http_origin(origin)
+    {
+        Some(origin.to_owned())
     } else {
         None
     };
@@ -845,3 +849,74 @@ mod helper_tests;
 mod load_tests;
 #[cfg(test)]
 mod pin_tests;
+
+#[cfg(test)]
+mod cors_tests {
+    use crate::{App, Map, router, support};
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::{StatusCode, header};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn open_app() -> Arc<App> {
+        let n = support::Network::new(&[[0, 0], [1000, 0]]);
+        Arc::new(App::of(Map::new(Box::leak(Box::new(n.build())))).with_workers(1))
+    }
+
+    #[tokio::test]
+    async fn keyless_server_emits_cors_only_for_loopback_http_origins() {
+        let r = router(open_app());
+        for origin in ["http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"] {
+            let req = Request::get("/v1/coverage").header(header::ORIGIN, origin).body(Body::empty()).unwrap();
+            let res = r.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{origin}");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            assert!(
+                res.headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|s| s.split(','))
+                    .any(|token| token.trim().eq_ignore_ascii_case("origin")),
+                "{origin}"
+            );
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none());
+        }
+
+        for origin in ["https://evil.com", "http://192.168.1.5:8080", "http://example.com", "null"] {
+            let req = Request::get("/v1/coverage").header(header::ORIGIN, origin).body(Body::empty()).unwrap();
+            let res = r.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{origin}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_server_never_emits_loopback_cors_for_unauthenticated_or_server_key_requests() {
+        let n = support::Network::new(&[[0, 0], [1000, 0]]);
+        let keyed_app = Arc::new(
+            App::of(Map::new(Box::leak(Box::new(n.build()))))
+                .with_workers(1)
+                .with_keys(vec!["secret".into()]),
+        );
+        let r = router(keyed_app);
+
+        let unauth = Request::get("/v1/coverage")
+            .header(header::ORIGIN, "http://localhost:8080")
+            .body(Body::empty())
+            .unwrap();
+        let res = r.clone().oneshot(unauth).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let server_key = Request::get("/v1/coverage")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::ORIGIN, "http://localhost:8080")
+            .body(Body::empty())
+            .unwrap();
+        let res = r.oneshot(server_key).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+}

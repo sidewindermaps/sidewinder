@@ -28,7 +28,7 @@ fn drivable(g: &mut Graph, kmh: u8) {
     .leak();
 }
 
-/// Within a twentieth of a second (DRIVING.md rounds OSRM's delays to tenths).
+/// Within a twentieth of a second (rounds OSRM's turn delays to tenths).
 fn about(actual: f32, expected: f32, context: &str) {
     assert!((actual - expected).abs() < 0.05, "{context}: {actual} != {expected}");
 }

@@ -257,7 +257,7 @@ async fn malformed_unicode_time_is_a_bad_request() {
     }
 }
 
-/// Run with --ignored --nocapture for the #103 internal-key comparison.
+/// Run with --ignored --nocapture for the internal-key comparison.
 #[tokio::test]
 #[ignore]
 async fn internal_transit_latency() {

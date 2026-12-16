@@ -381,11 +381,10 @@ impl Union {
     }
 
     /// The same union with every chain of degree-2 junctions collapsed into
-    /// one stretch: what long-trips.md 2.9's optional saving would build.
-    /// Measured, not taken. A junction stays when it has via bans
-    /// (`via_junctions`) or a clone's stretch, or ends a stretch that is a
-    /// loop. A U-turn inside a chain has no state left to be in: the
-    /// saving's own case.
+    /// one stretch: the optional chain-collapsing saving, measured and not
+    /// taken. A junction stays when it has via bans (`via_junctions`) or a
+    /// clone's stretch, or ends a stretch that is a loop. A U-turn inside a
+    /// chain has no state left to be in: the saving's own case.
     pub fn collapsed(&self) -> Result<Union> {
         let (n, dirs) = (self.n_junctions(), self.dirs());
         let mut cloned = vec![false; self.n_stretches()];

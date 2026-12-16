@@ -1,4 +1,4 @@
-//! Laying lines onto a small grid of streets (`matching`, #83).
+//! Laying lines onto a small grid of streets (`matching`).
 use sidewinder_core::test_support as support;
 use sidewinder_core::{
     cost::{Metric, Params},

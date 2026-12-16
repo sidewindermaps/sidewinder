@@ -1,4 +1,4 @@
-//! Tag counterexamples from the independent #45 review.
+//! Tag counterexamples from the bike-infrastructure review.
 use sidewinder_core::test_support as support;
 
 use sidewinder_build::tags::{self, Tags};

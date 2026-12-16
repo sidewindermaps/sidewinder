@@ -1,4 +1,4 @@
-//! Cues on turn steps (#41; docs/API.md, "Cues") on the Tower Grove fixture
+//! Cues on turn steps (docs/API.md, "Cues") on the Tower Grove fixture
 //! (tests/fixtures/tower-grove.osm.pbf, OpenStreetMap data, ODbL): a
 //! request without `cues` answers as before, an ordinal is said only where
 //! the rules allow, and a landmark comes from the places source, one read a

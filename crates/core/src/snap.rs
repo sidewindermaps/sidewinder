@@ -573,7 +573,7 @@ impl LocalProjection {
             gap(self.qx).min(gap(self.qx - 3.6e9)).min(gap(self.qx + 3.6e9)) * self.kx
         };
         let dy = (b[1] as f64 - self.qy).max(self.qy - b[3] as f64).max(0.0) * self.ky;
-        dx.hypot(dy)
+        (dx * dx + dy * dy).sqrt()
     }
 }
 

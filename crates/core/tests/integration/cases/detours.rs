@@ -222,7 +222,7 @@ fn reach_targets_behind_the_start_still_take_the_one_way_loop() {
 }
 
 /// Every point a reach tree can be asked about, on every stretch.
-/// The trees to and from transit stops (#102): every point whose cheapest
+/// The trees to and from transit stops: every point whose cheapest
 /// route is in time gets that route, both ways, as the whole tree has it; a
 /// point it reaches in time otherwise is on a pricier route, never a cheaper
 /// one; and it does no more work than the whole tree.

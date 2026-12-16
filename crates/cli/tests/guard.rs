@@ -24,7 +24,7 @@ const PROFILES: [(&str, &str); 7] = [
     ("walk", "explore"),
 ];
 
-/// Custom profiles, pinned as exactly as the built-ins (#84): the blanks every
+/// Custom profiles, pinned as exactly as the built-ins: the blanks every
 /// blank-started profile follows, and four that between them reach every
 /// preference's path: a class and an area both ways; prices and the detour
 /// cap a blank gains; lowering past λ 3; and a walk's own families.

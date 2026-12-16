@@ -172,7 +172,7 @@ fn nearby_signal_is_shared_by_crossings_and_left_turns_only_for_bikes() {
     }
 }
 
-/// #137: Explore by bike pays Safer's price for an unlit turn across busy
+/// Explore by bike pays Safer's price for an unlit turn across busy
 /// traffic, and keeps its own cheap one at a light; Explore on foot pays
 /// no turn-across price at all.
 #[test]
@@ -222,12 +222,12 @@ fn explore_prices_busy_crossings_at_half_calms() {
     let p = Params::builtin("explore", None).unwrap();
     let calm = Params::builtin("safer", None).unwrap();
     assert_eq!(p.cross_busy, calm.cross_busy / 2.0);
-    // An unlit left across it is Safer's price since #137.
+    // An unlit left across it is Safer's price.
     for (light, across, left) in [(None, 40.0, 45.0), (Some(20.0), 6.0, 7.0)] {
         let g = junction([100.0, 0.0], &[[0.0, 100.0], [0.0, -100.0]], false, light);
         assert_turn(&g, p.clone(), across);
         // A left onto the busy street costs what it crosses, and the turn
-        // itself (6 s since 1.5.0, #217).
+        // itself (6 s since 1.5.0).
         assert_eq!(Metric::lazy(&g, p.clone()).turn(0, 4), left + p.left);
     }
 }

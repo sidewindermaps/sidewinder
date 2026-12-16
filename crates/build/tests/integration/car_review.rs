@@ -1,4 +1,4 @@
-//! #91 round-two regressions through real encoded PBF input.
+//! Car round-two regressions through real encoded PBF input.
 use sidewinder_build::osm::Extract;
 use sidewinder_core::{graph::Graph, kinds::N_BLOCKS_CAR};
 use sidewinder_osm::test_support as pbf;

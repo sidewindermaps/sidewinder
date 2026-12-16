@@ -9,7 +9,7 @@ or other Produced Work needs attribution and, where applicable, access to
 the underlying adapted database. These source fixtures are provided here.
 
 - `tower-grove.osm.pbf`: Tower Grove Park and surrounding streets in St. Louis, Missouri; used by API, CLI, and guard tests.
-- `carondelet.osm.pbf`: South St. Louis (Tower Grove South to Carondelet, thinned to streets, parks, land use, places, and street furniture); used by `crates/cli/tests/explore_turns.rs`.
+- `carondelet.osm.pbf`: South St. Louis (Tower Grove South to Carondelet, thinned to streets, parks, land use, places, and street furniture); used by `crates/cli/tests/integration/explore_turns.rs`.
 - `london.osm.pbf`: Small central London extract for left-hand traffic and UK access/tag tests.
 - `antimeridian.osm` and `antimeridian.osm.pbf`: Combine OpenStreetMap seam coordinates/IDs near 180° longitude with synthetic approach nodes and tags. Retain the same OSM attribution and ODbL 1.0 terms for those source facts and adapted fixture.
 

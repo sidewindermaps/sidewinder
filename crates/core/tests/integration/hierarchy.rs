@@ -479,7 +479,7 @@ fn junction_hierarchy(g: &Graph) -> hierarchy::Hierarchy {
     hierarchy::junction_hierarchy(&j, &hierarchy::junction_order(&j, &params(Lift::Junction, 4))).unwrap()
 }
 
-/// Node-based potentials (#87, milestones 1b and 2): customizing the
+/// Node-based potentials: customizing the
 /// junction hierarchy and searching it from a finish give every junction
 /// the cheapest way on over stretches, never more and only rounding less,
 /// with and without each direction's least turn added, as f32 and as u16.
@@ -621,7 +621,7 @@ fn through_lower(g: &Graph, h: &hierarchy::Hierarchy, w: &[f32], from: u32, floo
     dist
 }
 
-/// Tests 1 of long-trips.md section 6 (#87, milestone 2): customization's
+/// Customization's
 /// up and down weights are an f64 Dijkstra's between each arc's ends
 /// through the junctions below both (exact, but for the order of the sums);
 /// rounded down to u16 they are at most that and within a step of it, and
@@ -716,7 +716,7 @@ fn trial_weights(g: &Graph, model: &str, rng: &mut Random) -> Vec<f32> {
 
 const TRIALS: [&str; 5] = ["whole", "safer", "walk-direct", "car", "whole"];
 
-/// Perfect customization (#269): every arc's weight each way is an f64
+/// Perfect customization: every arc's weight each way is an f64
 /// Dijkstra's between its ends through any junctions at all (exactly, for
 /// whole numbers), on any number of triangles pulled in parallel; the
 /// stored weights drop exactly the directions it made strictly cheaper and
@@ -792,7 +792,7 @@ fn perfect_customization_is_the_cheapest_way_through_any_junctions() {
     assert!(share > 0.1, "only {:.1}% dropped", share * 100.0);
 }
 
-/// Dropping the beaten directions changes no potential (#269): every
+/// Dropping the beaten directions changes no potential: every
 /// junction's, from any finish, bounded by any cutoff or not, as f32 and
 /// as u16, is the one basic customization's weights give, to the bit for
 /// whole numbers; for a profile's, never less (fewer ways), never over the
@@ -922,7 +922,7 @@ fn weights_files_read_back_and_refuse_another_hierarchy() {
         assert!(other.is_some_and(|e| e.contains("another map or hierarchy")), "{model}");
         let other = weights::load(&path, &network(4242, 10), &id, h.n_arcs()).err();
         assert!(other.is_some(), "{model}: another map's weights are refused");
-        // Pruned (#269): the same codes but where a direction is dropped,
+        // Pruned: the same codes but where a direction is dropped,
         // each counted as pruned and as no way.
         assert_eq!(c.counts.pruned, 0);
         let p = weights::customize_with(&g, &h, &down, &profile, true, &|| false).unwrap();
@@ -963,8 +963,8 @@ fn write_pool_pruned(g: &Graph, dir: &std::path::Path, names: &[&str], prune: bo
     hier
 }
 
-/// Test 3 of long-trips.md section 6, through via clones and walking sides
-/// (#87, milestone 3): on networks with the bike's and the car's via bans,
+/// Potential estimates through via clones and walking sides:
+/// on networks with the bike's and the car's via bans,
 /// each request searched with the pool's estimate (its own profile's, or
 /// another's divided by λ) finds what the search finds without one, walks
 /// on their sides and with an absent side's price.
@@ -975,7 +975,7 @@ fn the_pools_estimate_keeps_the_best_route_through_via_clones_and_sides() {
     use sidewinder_core::search::Search;
     for (i, g) in graphs().into_iter().enumerate() {
         let dir = std::env::temp_dir().join(format!("sidewinder-pool-via-{}-{i}", std::process::id()));
-        // Every other network's weights with the beaten directions dropped (#269).
+        // Every other network's weights with the beaten directions dropped.
         let pool = Pool::load(
             &write_pool_pruned(&g, &dir, &["safer", "direct", "explore", "walk-direct", "walk-chill"], i % 2 == 1),
             &g,
@@ -1036,7 +1036,7 @@ fn the_pools_estimate_keeps_the_best_route_through_via_clones_and_sides() {
     }
 }
 
-/// Test 6 of long-trips.md section 6 (#87, milestone 3): a hierarchy made
+/// Cross-graph validation: a hierarchy made
 /// for another map is refused with its reason; a weights file of another
 /// hierarchy or map is left out with its reason while the rest serve; files
 /// that aren't weights are passed over.

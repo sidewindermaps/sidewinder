@@ -1,4 +1,4 @@
-//! Walking review regressions (#58, #59) through the real PBF importer.
+//! Walking review regressions through the real PBF importer.
 use sidewinder_osm::test_support as pbf;
 
 use sidewinder_build::{conditional::Date, osm::Extract};

@@ -34,12 +34,12 @@ Source paths below use these short names:
 | Name | Source and job |
 |---|---|
 | `osm` | [build/src/osm.rs](../crates/build/src/osm.rs): `keep_key`, `routable_ways`, `node_flags`, `Relations::read`, `Extract::read_on`; PBF selection and retained way keys |
-| `tags` | [build/src/tags.rs](../crates/build/src/tags.rs): access, direction, speed, priority and stored way facts |
+| `tags` | [build/src/tags/](../crates/build/src/tags/): access, direction, speed, priority and stored way facts |
 | `countries` | [build/src/countries.rs](../crates/build/src/countries.rs): `rules_for`, `Countries::find`; border-based country rules |
 | `conditional` | [build/src/conditional.rs](../crates/build/src/conditional.rs): `condition`, `override_for`; whole-day access at build time |
-| `areas` | [build/src/map_areas.rs](../crates/build/src/map_areas.rs): `extract`, `Areas::read`, `flags`, `path_names`; parks, places and nearby streets |
+| `areas` | [build/src/map_areas/](../crates/build/src/map_areas/): `extract`, `Areas::read`, `flags`, `path_names`; parks, places and nearby streets |
 | `types` | [core/src/kinds.rs](../crates/core/src/kinds.rs): `RoadClass::from_highway`, `traffic_level`, `is_rough` |
-| `cost` | [core/src/cost.rs](../crates/core/src/cost.rs): `Params::builtin`, `Metric::compute`, `compute_foot`, `turn`; routing costs |
+| `cost` | [core/src/cost/](../crates/core/src/cost/): `Params::builtin`, `Metric::compute`, `compute_foot`, `turn`; routing costs |
 | `crossings` | [core/src/crossings.rs](../crates/core/src/crossings.rs): crossing reports from stored facts and geometry |
 
 Unless stated otherwise, listed way keys reach `tags` through `osm::keep_key`. Nodes and relations are read directly, without that way whitelist. Areas read the extract in a pass of their own (`map_areas::read_extract`). Country boundaries are bundled GeoJSON, not tags taken from the routing extract. Strings for graph sections, API fields and test fixtures are not OSM keys.
@@ -607,10 +607,10 @@ How they're read, on a map marked `rider_ends` whose hierarchy weights were
 worked out on the opened network (`Pool::rider_ends`; otherwise today's rules,
 logged):
 
-- **A route's points** (`/v1/route`, `/v1/snap`, the CLI's `route` and `bench`)
+- **A route's points** (`/v1/route`, `/v1/snap`, `/v1/matrix`, the CLI's `route` and `bench`)
   snap with every private street open: a point inside a gate snaps to its
   street. A route's heads-ups (`avoid`) match private streets too.
-  Detours, reach, isochrones, loops, sketches and annotate keep today's
+  Detours, isochrones, loops, sketches and annotate keep today's
   network.
 - **A leg** whose start or destination stretch is in an area (or any
   Scofflaw leg) gets a view of the metric that admits those areas

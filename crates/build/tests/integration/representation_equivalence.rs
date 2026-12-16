@@ -1,4 +1,4 @@
-//! #68: equal ground, different OSM representations, through the PBF importer.
+//! Equal ground, different OSM representations, through the PBF importer.
 //!
 //! Known differences remain assertions of the desired equality, ignored with
 //! the reason. Run them with `cargo test -p sidewinder-build --release --test

@@ -20,9 +20,9 @@ mod sections;
 mod types;
 
 pub use areas::{
-    AREA_BUSY, AREA_PARK, AREA_SIGHT, AREA_SIGHT_SHIFT, AREA_VIBRANT, AREA_VIBRANT_EXPLORE, AREAS_FORMAT, AREAS_MAGIC, PathName, SIGHT_GRADES, SIGHT_KINDS,
-    SIGHT_MIN_SCORE, SIGHT_REACH_M, Sight, VIBRANCE_CODE_SCALE, areas_path, grade_of_score, read_graph_id, restamp_areas, save_areas, save_areas_with_parks,
-    save_areas_with_sights, save_areas_with_vibrance, sight_grade, vibrance_code, vibrance_count,
+    AREA_BUSY, AREA_PARK, AREA_SIGHT, AREA_SIGHT_SHIFT, AREA_VIBRANT, AREA_VIBRANT_EXPLORE, AREAS_FORMAT, AREAS_MAGIC, AreasPayload, PathName, SIGHT_GRADES,
+    SIGHT_KINDS, SIGHT_MIN_SCORE, SIGHT_REACH_M, Sight, VIBRANCE_CODE_SCALE, areas_path, grade_of_score, read_graph_id, restamp_areas, save_areas,
+    save_areas_for, save_areas_with_parks, save_areas_with_sights, save_areas_with_vibrance, sight_grade, vibrance_code, vibrance_count,
 };
 pub use load::{from_bytes, from_bytes_partial, load, load_verified};
 pub use sections::{

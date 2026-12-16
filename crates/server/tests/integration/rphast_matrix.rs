@@ -1,5 +1,5 @@
 //! End-to-end `/v1/matrix` parity tests across `Tree`, `SWWGHT04` CCH-guided A*,
-//! `SWTTCH01` shared-forward-climb, `SWTTCH01` Turn-Table RPHAST, and `Auto` (#276).
+//! `SWTTCH01` shared-forward-climb, `SWTTCH01` Turn-Table RPHAST, and `Auto`.
 use sidewinder_core::test_support as support;
 
 use crate::town::town;
@@ -229,7 +229,7 @@ impl MatrixControlExt for App {
     }
 }
 
-/// Regression for #1, #11, and #14:
+/// Regression:
 /// - Targets in the `out_of_reach` slack band (`top_speed * max_time < straight
 ///   <= top_speed * max_time * 1.001 + 1.0`) must NOT inflate `definite_yes`
 ///   past `REACH_CAP_CHECKS` and suppress capped search on near targets.
@@ -331,7 +331,7 @@ fn slack_band_detour_cap_parity_and_empty_near_max_settled_zero() {
         assert_eq!(got, want_one, "slack-band 1-target parity mismatch for {eng:?}");
     }
 
-    // #14: `unique_snaps.is_empty()` (only an off-map point) with `max_settled == 0`
+    // `unique_snaps.is_empty()` (only an off-map point) with `max_settled == 0`
     // must fail with `search_exhausted` on EVERY engine, matching `Tree`.
     let empty_near_body = read_matrix(json!({"from": from, "to": [[0.0, 10.0]], "profile": "direct", "maxDuration": 600}));
     let zero_ctrl = SearchControl {
@@ -352,7 +352,7 @@ fn slack_band_detour_cap_parity_and_empty_near_max_settled_zero() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Regression for #4: unbounded A* in `PotentialAstar` and `search_measured`
+/// Regression: unbounded A* in `PotentialAstar` and `search_measured`
 /// fallback (via-ban / private-street / huge-detour / `avoid` trap) must fall
 /// back cleanly to `Tree` and return `200 OK` (`null` for the blocked target),
 /// never `422 search_exhausted`.
@@ -542,7 +542,7 @@ fn blocked_and_huge_detour_targets_return_200_null_not_422() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Regression for #6: 4-worker `PotentialAstar` under a tight `WorkBudget` must
+/// Regression: 4-worker `PotentialAstar` under a tight `WorkBudget` must
 /// match 1-worker deterministically (no `WorkBatch` hoarding exhaustion), and
 /// parallel failure/fallback must not mutate the caller's `control.cancelled`.
 #[test]

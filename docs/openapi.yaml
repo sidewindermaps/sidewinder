@@ -678,7 +678,7 @@ paths:
                               credit: { type: string }
                               licence: { type: string }
                               validFrom: { type: string }
-                              validTo: { type: string }
+                              validTo: { type: ["string", "null"] }
                               updatedAt: { type: string }
                               notice: { type: string }
                               url: { type: string }
@@ -1093,6 +1093,10 @@ components:
         - type: object
           required: [from]
           properties:
+            mode:
+              type: string
+              enum: [bike, walk]
+              default: bike
             from: { $ref: "#/components/schemas/LngLat" }
             distance:
               type: number
@@ -1138,6 +1142,10 @@ components:
         - type: object
           required: [line]
           properties:
+            mode:
+              type: string
+              enum: [bike, walk]
+              default: bike
             line:
               type: array
               minItems: 2
@@ -1153,6 +1161,10 @@ components:
         - type: object
           required: [line]
           properties:
+            mode:
+              type: string
+              enum: [bike, walk]
+              default: bike
             line:
               type: array
               minItems: 2
@@ -1385,9 +1397,10 @@ components:
             required: [region, builtAt]
             properties:
               region: { type: string }
-              builtAt: { type: string, format: date-time }
+              builtAt: { type: ["string", "null"], format: date-time }
               osmAsOf: { type: ["string", "null"], format: date-time }
         places: { type: array, items: { type: object } }
+        placesError: { type: string, enum: [busy, unavailable] }
         transit: { type: object }
         share: { type: object }
 
@@ -1469,7 +1482,7 @@ components:
             required: [region, builtAt, coverage]
             properties:
               region: { type: string }
-              builtAt: { type: string, format: date-time }
+              builtAt: { type: ["string", "null"], format: date-time }
               osmAsOf: { type: ["string", "null"], format: date-time }
               carRoads: { type: boolean }
               coverage:

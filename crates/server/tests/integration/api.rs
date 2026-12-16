@@ -85,7 +85,7 @@ async fn local_walk_tuning_preserves_bikes_and_reports_walk_areas() {
         );
     }
     assert_eq!(answer["areas"]["vibrant"].to_string(), "0.0", "no area reads 0.0, not -0.0");
-    assert_eq!(answer["areas"]["lively"], answer["areas"]["vibrant"], "the old name beside the new (#150)");
+    assert_eq!(answer["areas"]["lively"], answer["areas"]["vibrant"], "the old name beside the new");
     assert!(sidewinder_server::serve(tuned, "0.0.0.0", 0).await.is_err());
 }
 
@@ -1516,7 +1516,7 @@ fn legacy_health(maps: &[LegacyHealthMap]) -> Value {
             "stretches": m.health()["stretches"],
             "resident": (!m.pinned_set.is_empty())
                 .then(|| (sidewinder_core::sections::resident(&m.pinned_set) * 1000.0).floor() / 1000.0),
-            // 0.37.0 (#87): which estimate long trips use; these maps have
+            // 0.37.0: which estimate long trips use; these maps have
             // neither landmarks nor a hierarchy, and don't drive.
             "estimate": "calm straight line, direct straight line, wander straight line, alleycat straight line, walk-direct straight line, walk-chill straight line, walk-explore straight line",
         })).collect::<Vec<_>>(),
@@ -1823,7 +1823,7 @@ fn areas_files_with_and_without_sights_load() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Pass-by points over HTTP (#135): on v1 and v2, by bike and on foot, a
+/// Pass-by points over HTTP: by bike and on foot, a
 /// point in the park passed with no step for it; a waypoint object's
 /// unknown field refused, as any request's is.
 #[tokio::test]

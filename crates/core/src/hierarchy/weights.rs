@@ -166,8 +166,7 @@ impl ArcWeights {
     }
 }
 
-/// What a weights file is customized for: a profile's lower-bound metric
-/// (long-trips.md 2.3, step 1).
+/// What a weights file is customized for: a profile's lower-bound metric.
 #[derive(Clone, Debug)]
 pub struct Profile {
     /// The built-in's name, for people; the key doesn't hold it.

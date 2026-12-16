@@ -59,7 +59,8 @@ def summarize_route(route: dict) -> dict:
     turns = sum(
         1
         for s in route.get("steps", [])
-        if s.get("maneuver") in ("left", "right", "sharp_left", "sharp_right", "slight_left", "slight_right", "uturn")
+        if s.get("maneuver")
+        in ("left", "right", "sharpLeft", "sharpRight", "slightLeft", "slightRight", "uTurn", "uTurnLeft", "uTurnRight")
     )
     return {
         "distance_m": total,

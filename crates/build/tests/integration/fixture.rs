@@ -87,13 +87,13 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// calm, alleycat and walk-local to safer, scofflaw and walk-chill: with
 /// the old names, through their aliases, it matches the previous
 /// 0xda89_bb59_ba16_e6ee, confirming no weight or turn changed.
-/// Re-recorded for 1.0.1 (#137): Explore's unlit left across busy traffic
+/// Re-recorded for 1.0.1: Explore's unlit left across busy traffic
 /// costs 45 s, not 20 (it was 0xecb6_7a45_8916_489d).
 /// Re-recorded for 1.4.1: Chill and Explore prefer a sidewalk beside a
 /// quiet street (`sidewalk_factor`, `quiet_unmarked_crossings`); it was
 /// 0x369a_abf6_7630_cf6d. Their changes sit behind new fields left out of
 /// every other model's JSON, so no stored key or weights version moves.
-/// Re-recorded for 1.5.0 (#217): Explore by bike's turns cost 6 s, not
+/// Re-recorded for 1.5.0: Explore by bike's turns cost 6 s, not
 /// nothing, and its busy riding counts 0.8 (it was 0x5113_e070_86c8_11b5).
 /// Re-recorded after dropping the gh-* built-in models from `BUILTINS`
 /// (it was 0xb2f8_34e0_492b_4ec3).
@@ -158,7 +158,7 @@ fn round_trips_through_the_file() {
     assert_eq!(back.cross_streets, g.cross_streets);
     assert_eq!(back.cross_bridges, g.cross_bridges);
     assert_eq!(back.cross_lights, g.cross_lights);
-    // #39: the stop grid and the signals-near-junctions bits, as a scan gives them.
+    // The stop grid and the signals-near-junctions bits, as a scan gives them.
     assert_eq!(back.cross_stops, sidewinder_core::crossings::Index::new(g).stops());
     assert_eq!(
         back.near_signals,
@@ -169,7 +169,7 @@ fn round_trips_through_the_file() {
     let scan = sidewinder_core::crossings::Index::new(g);
     assert_eq!(scan.lists(), sidewinder_core::crossings::Index::from_graph(&back).lists());
     assert_eq!(sidewinder_core::crossings::Index::from_graph(&back).bytes(), 0);
-    // ...and lent back at load, the same as a scan (#39).
+    // ...and lent back at load, the same as a scan.
     let lent = sidewinder_core::crossings::Index::from_graph(&back);
     assert_eq!(lent.stops(), scan.stops());
     assert_eq!(lent.stop_bytes(), 0);
@@ -184,7 +184,7 @@ fn round_trips_through_the_file() {
     );
 }
 
-/// A map built under crossing grids 1 (before #39) lends its three grids
+/// A map built under crossing grids 1 lends its three grids
 /// and has its stops and signals worked out at load, the same as a scan.
 /// A map built with an older `crossing_grids` version rescans its grids and
 /// signals at load, matching a fresh scan.
@@ -612,8 +612,8 @@ fn key_hash_of(g: &sidewinder_core::graph::Graph, name: &str) -> String {
 /// its files by these hashes, so a rename of a model or of a `Params` field
 /// that moved one would leave every file unfound until a rebuild.
 /// A built-in's new price moves its key on purpose: Explore's was
-/// d9854e483b883208 before 1.0.1 (#137), and 40d51848f3e19549 before its
-/// turns cost 6 s and its busy riding 0.8 (1.5.0, #217). Until a map's
+/// d9854e483b883208 before 1.0.1, and 40d51848f3e19549 before its
+/// turns cost 6 s and its busy riding 0.8 (1.5.0). Until a map's
 /// weights are made again, its server bounds Explore with the old file (never dearer, so
 /// λ is 1) and says `estimate: shared`.
 #[test]

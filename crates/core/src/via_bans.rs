@@ -33,11 +33,13 @@ impl Graph {
         &self.via_turns[first..end]
     }
 
+    #[inline]
     pub fn states<const VIA: bool>(&self, de: u32) -> impl Iterator<Item = u32> + '_ {
         self.via_tables(false).states::<VIA>(de)
     }
 
     /// Incoming states in the expanded graph, for the backward detour tree.
+    #[inline]
     pub fn predecessors<const VIA: bool>(&self, state: u32) -> impl Iterator<Item = u32> + '_ {
         self.via_tables(false).predecessors::<VIA>(state)
     }
@@ -124,6 +126,7 @@ impl<'g> ViaTables<'g> {
     }
 
     /// All expanded search states for direction `de` under this traveller's via-way table.
+    #[inline]
     pub fn states<const VIA: bool>(self, de: u32) -> impl Iterator<Item = u32> + 'g {
         let extra = if VIA && self.g.node_flags[self.g.head(de) as usize] & self.flag != 0 {
             let first = self.clones.partition_point(|r| r[0] < de);
@@ -135,6 +138,7 @@ impl<'g> ViaTables<'g> {
     }
 
     /// Incoming states in the expanded graph, for backward searches.
+    #[inline]
     pub fn predecessors<const VIA: bool>(self, state: u32) -> impl Iterator<Item = u32> + 'g {
         let this = self;
         let de = this.physical::<VIA>(state);

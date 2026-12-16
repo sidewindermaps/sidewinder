@@ -24,7 +24,7 @@ One static Rust binary, `sidewinder`, runs the entire build and serve pipeline. 
 |---|---|
 | `crates/osm` (`sidewinder-osm`) | Parallel OSM PBF reader (`pread` + `zlib-rs`, binary-search block ranges, zero-copy protobuf decoding), node coordinate index, and exact `i128` multipolygon area assembler |
 | `crates/core` (`sidewinder-core`) | `.swmap` v4/v5 format & validated section loader, cost models and profiles, turn-expanded A\* search, CCH & Turn-Table CCH hierarchies, snapping, crossings, isochrones, loops, map-matching sketches, turn instructions & ordinal cues |
-| `crates/build` (`sidewinder-build`) | OSM tag classifier (`tags.rs`), country defaults (`countries.rs`), Copernicus DEM reader & 3×3 surface-to-ground filter (`dem.rs`), walk & Explore areas (`map_areas.rs`), and Hilbert-ordered graph writer (`build.rs`) |
+| `crates/build` (`sidewinder-build`) | OSM tag classifier (`tags/`), country defaults (`countries.rs`), Copernicus DEM reader & 3×3 surface-to-ground filter (`dem.rs`), walk & Explore areas (`map_areas/`), and Hilbert-ordered graph writer (`build.rs`) |
 | `crates/transit` (`sidewinder-transit`) | GTFS archive & ledger reader, `.swmap.transit` timetable format, street-to-stop linker, RAPTOR journey search, and overnight last-departure solver |
 | `crates/server` (`sidewinder-server`) | Axum HTTP `/v1` router, key/origin/rate/quota admission (`Keys` trait), error formatting, health, `PlaceSource` / `PlaceList` / `RefSource`, on-demand profile customizer, multi-region leg selection, and bike-share + transit journeys |
 | `crates/cli` (`sidewinder`) | CLI commands (`build`, `upgrade`, `fetch-dem`, `extract-places`, `areas`, `hierarchy`, `route`, `serve`, `transit`, `info`, `elevation-cells`, `elevation-holes`, `pin`, `clients`, `usage`, ...), reusable as a Rust library; optional diagnostics binary `sidewinder-tools` behind `--features tools` |
@@ -52,7 +52,7 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 
 ## Routing & Cost Models
 
-**Built-in profiles.** Every street-routing request specifies a `mode` (`bike`, `walk`, or `car`) and a `profile` (`cost::Params::builtin` in `crates/core/src/cost.rs`):
+**Built-in profiles.** Every street-routing request specifies a `mode` (`bike`, `walk`, or `car`) and a `profile` (`cost::Params::builtin` in `crates/core/src/cost/`):
 
 | Mode | Profile | Model ID | Summary |
 |---|---|---|---|
@@ -65,7 +65,7 @@ Ways and stretches are ordered along a **Hilbert space-filling curve**, packing 
 | walk | Explore | `walk-explore` | Parks, vibrant streets, and sights |
 | car | Fastest, Avoid highways, Fewer turns | `car`, `car-no-highways`, `car-fewer-turns` | Empty-road driving with turn and signal waits |
 
-**Custom profiles.** Clients can start from `blank` (minimal mode physics) or any built-in profile and adjust up to 18 bike or 16 walk `preferences` (`0.2` to `5.0`, quantized to 33 logarithmic steps; higher always means more of that feature). One-shot `modifiers` (`newRider`, `cargo`, `stepFree`), `sides`, and `avoid` heads-ups layer cleanly on top without mutating saved profiles.
+**Custom profiles.** Clients can start from `blank` (minimal mode physics) or any built-in profile and adjust up to 18 bike, 16 walk, or 11 car `preferences` (`0.2` to `5.0`, quantized to 33 logarithmic steps; higher always means more of that feature). One-shot `modifiers` (`newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`), `sides`, and `avoid` heads-ups layer cleanly on top without mutating saved profiles.
 
 **Stretch & turn costs.** Base stretch cost is `seconds / priority + distance * distance_influence / 1000` (see [NOTICE](../NOTICE) for upstream attributions), extended with:
 - directional turn penalties (left turns across busy traffic cost most),

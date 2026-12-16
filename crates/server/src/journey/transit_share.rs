@@ -434,13 +434,6 @@ impl App {
                         });
                     }
                 }
-                let dock_ctrl = control.shared(LEG_WORK);
-                let dock_ctx = TransitEndsCtx {
-                    map,
-                    tr,
-                    m: &fm,
-                    control: &dock_ctrl,
-                };
                 let dock_walk = TransitEndsWalk {
                     forward,
                     limit: 300.0,
@@ -450,6 +443,13 @@ impl App {
                 };
                 for (di, other, elapsed) in select_docks(reached, dock_limit, take_bus) {
                     let d = &s.docks[di];
+                    let dock_ctrl = control.shared(LEG_WORK);
+                    let dock_ctx = TransitEndsCtx {
+                        map,
+                        tr,
+                        m: &fm,
+                        control: &dock_ctrl,
+                    };
                     let ends = self.transit_ends(&dock_ctx, d.at, dock_walk)?;
                     result.settled += ends.settled;
                     let paths = if forward { &mut result.there } else { &mut result.back };

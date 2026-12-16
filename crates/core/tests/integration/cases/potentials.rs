@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// walks, so a walk's settings have a profile of their own rules.
 const POOL: [&str; 5] = ["safer", "direct", "explore", "walk-direct", "walk-chill"];
 
-/// The pool with Safer at its detour cap's 1600 rung (#17).
+/// The pool with Safer at its detour cap's 1600 rung.
 const POOL_RUNG: [&str; 6] = ["safer", "direct", "explore", "walk-direct", "walk-chill", "safer-at-1600"];
 
 /// Writes `g`'s hierarchy and each profile's weights into `dir`, as
@@ -27,7 +27,7 @@ pub(super) fn write_pool(g: &Graph, dir: &Path, names: &[&str]) -> PathBuf {
     let entries: Vec<(&str, Params)> = names
         .iter()
         .map(|&name| {
-            // `safer-at-1600` is Safer at a retry's distance influence (#17),
+            // `safer-at-1600` is Safer at a retry's distance influence,
             // as the command has it.
             let p = if let Some((base, influence)) = name.split_once("-at-") {
                 Params {
@@ -167,14 +167,14 @@ fn seeds(g: &Graph, m: &Metric, dst: &Snap) -> [(u32, f32); 2] {
 fn the_pools_estimate_keeps_the_best_route_for_every_request() {
     for seed in 1..=6u32 {
         let mut g = varied_grid(seed);
-        // Two private streets in one area on even seeds (#92): the pool is
+        // Two private streets in one area on even seeds: the pool is
         // customized with them open.
         let private = seed % 2 == 0;
         if private {
             super::private_streets::private(&mut g, &[3, 9], &[[3, 1], [9, 1]], RIDER_BIKE | RIDER_FOOT);
         }
         let dir = scratch(&format!("reference-{seed}"));
-        // Safer's 1600 rung (#17) on four seeds of six.
+        // Safer's 1600 rung on four seeds of six.
         let rung = seed % 3 != 0;
         let names: &[&str] = if rung { &POOL_RUNG } else { &POOL };
         let pool = Pool::load(&write_pool(&g, &dir, names), &g).unwrap();
@@ -313,7 +313,7 @@ fn the_detour_caps_retries_keep_the_pools_estimate_and_the_best_route() {
     for seed in 1..=6u32 {
         let g = varied_grid(seed);
         let dir = scratch(&format!("capped-{seed}"));
-        // With Safer's 1600 rung (#17) on odd seeds: a Safer retry's
+        // With Safer's 1600 rung on odd seeds: a Safer retry's
         // estimate blends Safer's and the rung's potentials.
         let rung = seed % 2 == 1;
         let pool = Arc::new(Pool::load(&write_pool(&g, &dir, if rung { &POOL_RUNG[..] } else { &POOL[..] }), &g).unwrap());
@@ -485,7 +485,7 @@ fn a_loose_divisor_still_uses_the_potential() {
     }
 }
 
-/// The blend's identity (#17): every direction's weight, with its least
+/// The blend's identity: every direction's weight, with its least
 /// turn folded in as customized, under a Safer retry at 400 or 800 is
 /// `1 - c` times Safer's plus `c` times Safer's at 1600, on the opened
 /// network, with private streets; and the same directions are usable.
@@ -527,7 +527,7 @@ fn a_retry_between_two_rungs_weighs_their_blend() {
     }
 }
 
-/// Two rungs (#17): with Safer at 1600 and at 6400 in the pool, each retry
+/// Two rungs: with Safer at 1600 and at 6400 in the pool, each retry
 /// takes the nearest pair (3200 blends the two rungs), the top rung's own
 /// or the rung plus the rest a metre over it; Safer with a rider's
 /// settings takes a rung's potential divided as before. Every one finds the

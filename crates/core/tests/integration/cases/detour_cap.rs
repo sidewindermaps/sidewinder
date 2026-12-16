@@ -22,7 +22,7 @@ fn calm_distance(g: &sidewinder_core::graph::Graph, cap: f32) -> (f64, f64) {
 
 /// A retry that finds nothing, by giving up (the search's limit) or by no
 /// way through, leaves the rider Calm's own route, over the cap: never no
-/// route (#49). Both end the retry loop the same way.
+/// route. Both end the retry loop the same way.
 #[test]
 fn a_retry_that_finds_nothing_keeps_calms_own_route() {
     let g = shortcut_or_round(2000.0);
@@ -481,7 +481,7 @@ fn climbed(
     best
 }
 
-/// Bisecting the detour cap's ladder (#268) takes the very rung climbing
+/// Bisecting the detour cap's ladder takes the very rung climbing
 /// it would, route for route, and on a leg far over its limit searches
 /// fewer rungs: an exact search's route runs no longer as its distance
 /// influence rises. Near the limit it still climbs from the bottom.
@@ -538,7 +538,7 @@ fn the_ladder_climbs_near_its_limit_and_bisects_far_over() {
 }
 
 /// A long leg searched without a hierarchy inflates its bound (weighted
-/// A*, #13): its routes needn't shorten as the distance influence rises,
+/// A*): its routes needn't shorten as the distance influence rises,
 /// so its ladder is still climbed. The same leg searched exactly bisects.
 #[test]
 fn a_weighted_long_leg_climbs_the_ladder() {

@@ -10,7 +10,7 @@
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Sanity ceiling on node ids accepted by [`Nodes::new`] / [`Nodes::try_new`]:
 /// 2^36 (~68.7 billion, over 5x current OpenStreetMap node ids, capping the
@@ -32,6 +32,7 @@ pub struct Nodes {
     bits: Vec<AtomicU64>,
     rank: Vec<u64>,
     locs: Vec<AtomicU64>,
+    any_wanted: AtomicBool,
     sealed: bool,
 }
 
@@ -78,6 +79,7 @@ impl Nodes {
             bits: zeroed_atomics(words),
             rank: Vec::new(),
             locs: Vec::new(),
+            any_wanted: AtomicBool::new(false),
             sealed: false,
         })
     }
@@ -99,11 +101,16 @@ impl Nodes {
         assert!(!self.sealed, "Nodes::want called after Nodes::seal");
         if id >= 0 && ((id as usize) >> 6) < self.bits.len() {
             self.bits[id as usize >> 6].fetch_or(1 << (id & 63), Ordering::Relaxed);
+            self.any_wanted.store(true, Ordering::Relaxed);
         }
     }
 
     /// Ends the wanting: counts the wanted nodes and makes room for them.
+    ///
+    /// # Panics
+    /// Panics if called more than once.
     pub fn seal(&mut self) {
+        assert!(!self.sealed, "Nodes::seal called more than once");
         let mut rank = Vec::with_capacity(self.bits.len() / 8 + 1);
         let mut n = 0u64;
         for (i, w) in self.bits.iter().enumerate() {
@@ -140,9 +147,12 @@ impl Nodes {
     /// coordinates are ignored.
     ///
     /// # Panics
-    /// Panics if called before [`Nodes::seal`].
+    /// Panics if any nodes were wanted and called before [`Nodes::seal`].
     pub fn put(&self, id: i64, lon: i32, lat: i32) {
-        assert!(self.sealed, "Nodes::put called before Nodes::seal");
+        if !self.sealed {
+            assert!(!self.any_wanted.load(Ordering::Relaxed), "Nodes::put called before Nodes::seal");
+            return;
+        }
         if !valid_coord(lon, lat) {
             return;
         }
@@ -156,9 +166,12 @@ impl Nodes {
     /// A wanted node's location, once put: [lon, lat] in 1e-7 degrees.
     ///
     /// # Panics
-    /// Panics if called before [`Nodes::seal`].
+    /// Panics if any nodes were wanted and called before [`Nodes::seal`].
     pub fn get(&self, id: i64) -> Option<[i32; 2]> {
-        assert!(self.sealed, "Nodes::get called before Nodes::seal");
+        if !self.sealed {
+            assert!(!self.any_wanted.load(Ordering::Relaxed), "Nodes::get called before Nodes::seal");
+            return None;
+        }
         let v = self.locs[self.index(id)?].load(Ordering::Relaxed);
         (v != 0).then(|| unpack(v))
     }
@@ -293,5 +306,22 @@ mod tests {
         let n = Nodes::new(10);
         n.want(1);
         let _ = n.get(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Nodes::seal called more than once")]
+    fn double_seal_panics() {
+        let mut n = Nodes::new(10);
+        n.seal();
+        n.seal();
+    }
+
+    #[test]
+    fn empty_unsealed_put_and_get_are_noops() {
+        let n = Nodes::new(10);
+        n.put(1, 100, 200);
+        assert_eq!(n.get(1), None);
+        assert_eq!(n.wanted(), 0);
+        assert_eq!(n.found(), 0);
     }
 }

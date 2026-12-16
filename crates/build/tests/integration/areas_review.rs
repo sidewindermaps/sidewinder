@@ -1,4 +1,4 @@
-//! Map-area counterexamples from #65 and #66, including the build's PBF paths.
+//! Map-area counterexamples, including the build's PBF paths.
 use sidewinder_osm::test_support as pbf;
 
 use sidewinder_build::{map_areas, osm::Extract};
@@ -215,7 +215,7 @@ fn park_blocks() -> Vec<Vec<u8>> {
 }
 
 /// An extract out of order (ways before nodes) is refused by the areas, as
-/// by the build, rather than read as no parks and no places (#205 review).
+/// by the build, rather than read as no parks and no places.
 #[test]
 fn an_unsorted_extract_is_refused_not_read_as_empty() {
     let sorted = park_blocks();

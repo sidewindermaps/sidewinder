@@ -1928,10 +1928,31 @@ impl Grid {
         check_stop: &dyn Fn() -> bool,
         mut emit_edge: impl FnMut(usize, Key, Key),
     ) -> bool {
+        #[derive(Clone, Copy)]
+        struct SquareBands<'a> {
+            bands: &'a [f32],
+            b_min: f32,
+            b_max: f32,
+        }
+        #[inline(always)]
+        fn emit_square(sb: SquareBands<'_>, i: usize, j: usize, [t00, t10, t11, t01]: [f32; 4], mut emit: impl FnMut(usize, usize, usize, usize)) {
+            let lo = t00.min(t10).min(t11.min(t01));
+            let hi = t00.max(t10).max(t11.max(t01));
+            if lo <= sb.b_max && hi > sb.b_min {
+                for (b, &band) in sb.bands.iter().enumerate() {
+                    if lo <= band && hi > band {
+                        let mask =
+                            usize::from(t00 <= band) | (usize::from(t10 <= band) << 1) | (usize::from(t11 <= band) << 2) | (usize::from(t01 <= band) << 3);
+                        emit(b, i, j, mask);
+                    }
+                }
+            }
+        }
         let [ci0, ci1, cj0, cj1] = rect;
         let w = self.w;
         let b_min = bands[0];
         let b_max = bands[bands.len() - 1];
+        let sb = SquareBands { bands, b_min, b_max };
         let i_start = ci0 - 1;
         let i_end = ci1;
         let mut emit = |b: usize, i: usize, j: usize, mask: usize| {
@@ -1939,19 +1960,6 @@ impl Grid {
             let mid = [key([x + 1, y]), key([x + 2, y + 1]), key([x + 1, y + 2]), key([x, y + 1])];
             for &(s, e) in MS_EDGES[mask] {
                 emit_edge(b, mid[s as usize], mid[e as usize]);
-            }
-        };
-        let emit_square = |emit: &mut dyn FnMut(usize, usize, usize, usize), i: usize, j: usize, t00: f32, t10: f32, t11: f32, t01: f32| {
-            let lo = t00.min(t10).min(t11.min(t01));
-            let hi = t00.max(t10).max(t11.max(t01));
-            if lo <= b_max && hi > b_min {
-                for (b, &band) in bands.iter().enumerate() {
-                    if lo <= band && hi > band {
-                        let mask =
-                            usize::from(t00 <= band) | (usize::from(t10 <= band) << 1) | (usize::from(t11 <= band) << 2) | (usize::from(t01 <= band) << 3);
-                        emit(b, i, j, mask);
-                    }
-                }
             }
         };
         for j in rows.clone() {
@@ -1980,7 +1988,7 @@ impl Grid {
                 for i in ci0..(ci1 - 1) {
                     let t10 = row0[i + 1];
                     let t11 = row1[i + 1];
-                    emit_square(&mut emit, i, j, t00, t10, t11, t01);
+                    emit_square(sb, i, j, [t00, t10, t11, t01], &mut emit);
                     t00 = t10;
                     t01 = t11;
                 }
@@ -2003,7 +2011,7 @@ impl Grid {
                     let t10 = if r0_ok && c1_ok { row0[i + 1] } else { f32::INFINITY };
                     let t11 = if r1_ok && c1_ok { row1[i + 1] } else { f32::INFINITY };
                     let t01 = if r1_ok && c0_ok { row1[i] } else { f32::INFINITY };
-                    emit_square(&mut emit, i, j, t00, t10, t11, t01);
+                    emit_square(sb, i, j, [t00, t10, t11, t01], &mut emit);
                 }
             }
         }

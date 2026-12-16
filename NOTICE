@@ -18,10 +18,10 @@ Apache License, Version 2.0: LICENSES/Apache-2.0.txt.
 GraphHopper's bike and foot access, speed and priority rules, its profile,
 elevation and ferry rules, and its turn-instruction rules and sign constants
 were ported to Rust, and then changed, in:
-  crates/build/src/tags.rs        (BikeCommonAccessParser, BikeCommonPriorityParser,
+  crates/build/src/tags/          (BikeCommonAccessParser, BikeCommonPriorityParser,
                                    BikeCommonAverageSpeedParser, BikePriorityParser,
                                    FootAccessParser, FootPriorityParser)
-  crates/core/src/cost.rs         (the profiles' weighting, elevation, FerrySpeedCalculator)
+  crates/core/src/cost/           (the profiles' weighting, elevation, FerrySpeedCalculator)
   crates/core/src/instructions.rs (InstructionsFromEdges and the instruction signs)
 Each file says so at its top. They are modified ports, not upstream files:
 Sidewinder changed the graph they work on, the models, access and crossing

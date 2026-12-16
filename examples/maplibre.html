@@ -117,6 +117,46 @@
     }
     .chip.warn { border-color: var(--warn); color: #f0c05a; }
     .chip.good { border-color: var(--accent); color: #6fdd8b; }
+    .legend {
+      padding: 8px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .swatch {
+      width: 14px;
+      height: 4px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .swatch.dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    .status {
+      font-size: 11px;
+      color: var(--muted);
+      min-height: 15px;
+    }
+    .warn-banner {
+      margin: 10px 16px 0;
+      padding: 10px;
+      border-radius: 6px;
+      background: rgba(210, 153, 34, 0.14);
+      border: 1px solid var(--warn);
+      color: #f0c05a;
+      font-size: 12px;
+      line-height: 1.4;
+    }
     .steps {
       flex: 1;
       overflow-y: auto;
@@ -153,10 +193,15 @@
       <h1>Sidewinder Local Viewer</h1>
       <p>Click the map to place Start &amp; End, or drag markers.</p>
     </header>
+    <div id="file-warning" class="warn-banner" hidden></div>
     <div class="controls">
       <label>
         Server URL
         <input id="server" value="http://127.0.0.1:8780" />
+      </label>
+      <label>
+        API key (optional)
+        <input id="api-key" type="password" value="" placeholder="Bearer token for keyed servers" autocomplete="off" />
       </label>
       <div class="row">
         <label>
@@ -176,6 +221,7 @@
         <button id="demo" class="primary" type="button">Tower Grove demo</button>
         <button id="swap" type="button">Swap A / B</button>
       </div>
+      <div id="health-status" class="status"></div>
     </div>
     <div id="error" class="error"></div>
     <div class="stats">
@@ -184,6 +230,12 @@
       <div class="stat"><div id="st-climb" class="val">—</div><div class="lbl">Ascent</div></div>
     </div>
     <div id="chips" class="chips"></div>
+    <div class="legend" aria-label="Map legend">
+      <span class="legend-item"><span class="swatch" style="background:#3fb950"></span>Path / protected</span>
+      <span class="legend-item"><span class="swatch" style="background:#388bfd"></span>Bike lane</span>
+      <span class="legend-item"><span class="swatch" style="background:#d29922"></span>Shared</span>
+      <span class="legend-item"><span class="swatch dot" style="background:#f85149"></span>Unlit crossing</span>
+    </div>
     <div id="steps" class="steps"></div>
   </aside>
   <div id="map"></div>
@@ -192,19 +244,36 @@
     const PROFILES = {
       bike: ["safer", "direct", "explore", "scofflaw"],
       walk: ["chill", "direct", "explore"],
-      car: ["fastest", "no-highways", "fewer-turns"],
+      car: ["fastest", "no-highways", "fewer-turns", "blank"],
     };
 
     const serverEl = document.getElementById("server");
+    const apiKeyEl = document.getElementById("api-key");
     const modeEl = document.getElementById("mode");
     const profileEl = document.getElementById("profile");
     const errorEl = document.getElementById("error");
+    const healthEl = document.getElementById("health-status");
     const chipsEl = document.getElementById("chips");
     const stepsEl = document.getElementById("steps");
 
+    if (window.location.protocol === "file:") {
+      const warnEl = document.getElementById("file-warning");
+      warnEl.textContent =
+        "Opened via file:// — browsers send Origin: null, which local CORS rejects. " +
+        "Run `python3 -m http.server 8080` from the repo root and open " +
+        "http://127.0.0.1:8080/examples/maplibre.html.";
+      warnEl.hidden = false;
+    }
+
     function syncProfiles() {
       const list = PROFILES[modeEl.value];
-      profileEl.innerHTML = list.map((p) => `<option value="${p}">${p}</option>`).join("");
+      const opts = list.map((p) => {
+        const opt = document.createElement("option");
+        opt.value = p;
+        opt.textContent = p;
+        return opt;
+      });
+      profileEl.replaceChildren(...opts);
     }
     syncProfiles();
 
@@ -244,7 +313,26 @@
         id: "route-line",
         type: "line",
         source: "route",
-        paint: { "line-color": "#3fb950", "line-width": 4.5 },
+        paint: { "line-color": "#7d8590", "line-width": 4.5 },
+        layout: { "line-cap": "round", "line-join": "round" },
+      });
+
+      map.addSource("infra", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      map.addLayer({
+        id: "infra-line",
+        type: "line",
+        source: "infra",
+        paint: {
+          "line-color": [
+            "match",
+            ["get", "kind"],
+            ["path", "protected"], "#3fb950",
+            ["paint", "lane"], "#388bfd",
+            ["sharrow", "shared"], "#d29922",
+            "#3fb950",
+          ],
+          "line-width": 5,
+        },
         layout: { "line-cap": "round", "line-join": "round" },
       });
 
@@ -305,6 +393,37 @@
       return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
     }
 
+    function authHeaders(extra = {}) {
+      const headers = { ...extra };
+      const key = apiKeyEl.value.trim();
+      if (key) {
+        headers.Authorization = `Bearer ${key}`;
+      }
+      return headers;
+    }
+
+    async function fetchHealth() {
+      const base = serverEl.value.replace(/\/+$/, "");
+      if (!base) {
+        healthEl.textContent = "";
+        return;
+      }
+      try {
+        const res = await fetch(`${base}/v1/health`, { headers: authHeaders() });
+        if (!res.ok) {
+          healthEl.textContent = `Server health: HTTP ${res.status}`;
+          return;
+        }
+        const data = await res.json();
+        const regions = Array.isArray(data.maps)
+          ? data.maps.map((m) => m.region).filter(Boolean).join(", ")
+          : "";
+        healthEl.textContent = `Connected: ${data.engine || "sidewinder"} ${data.version || ""}${regions ? ` (${regions})` : ""}`;
+      } catch {
+        healthEl.textContent = "Server unreachable — start `sidewinder serve` locally.";
+      }
+    }
+
     async function fetchRoute() {
       if (!start || !end) return;
       showError("");
@@ -320,7 +439,7 @@
       try {
         const res = await fetch(`${base}/v1/route`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify(body),
         });
         const data = await res.json();
@@ -334,6 +453,13 @@
       }
     }
 
+    function makeChip(text, extraClass) {
+      const el = document.createElement("span");
+      el.className = extraClass ? `chip ${extraClass}` : "chip";
+      el.textContent = text;
+      return el;
+    }
+
     function renderRoute(data) {
       document.getElementById("st-dist").textContent = fmtDist(data.distance || 0);
       document.getElementById("st-dur").textContent = `${Math.max(1, Math.round((data.duration || 0) / 60))} min`;
@@ -342,6 +468,29 @@
       const routeSrc = map.getSource("route");
       if (routeSrc && data.geometry) {
         routeSrc.setData({ type: "Feature", geometry: data.geometry, properties: {} });
+      }
+      const coords = (data.geometry && Array.isArray(data.geometry.coordinates)) ? data.geometry.coordinates : [];
+      const infraSrc = map.getSource("infra");
+      if (infraSrc) {
+        const spans = Array.isArray(data.infra) ? data.infra : [];
+        const features = [];
+        for (const span of spans) {
+          if (!Array.isArray(span) || span.length < 3) continue;
+          const from = Math.max(0, Number(span[0]) | 0);
+          const to = Math.min(coords.length - 1, Number(span[1]) | 0);
+          const kind = typeof span[2] === "string" ? span[2] : "";
+          const name = typeof span[3] === "string" ? span[3] : "";
+          if (!kind || to <= from) continue;
+          const seg = coords.slice(from, to + 1).map((c) => [c[0], c[1]]);
+          if (seg.length >= 2) {
+            features.push({
+              type: "Feature",
+              geometry: { type: "LineString", coordinates: seg },
+              properties: { kind, name },
+            });
+          }
+        }
+        infraSrc.setData({ type: "FeatureCollection", features });
       }
       const crossings = data.crossings || [];
       const crossSrc = map.getSource("crossings");
@@ -360,23 +509,31 @@
 
       const unsignaled = crossings.filter((c) => !c.light).length;
       const signaled = crossings.length - unsignaled;
-      const ms = data.meta && typeof data.meta.ms === "number" ? `${data.meta.ms.toFixed(1)} ms` : "";
-      chipsEl.innerHTML = [
-        ms ? `<span class="chip good">${ms}</span>` : "",
-        `<span class="chip">${signaled} lit crossing${signaled === 1 ? "" : "s"}</span>`,
-        `<span class="chip ${unsignaled ? "warn" : ""}">${unsignaled} unlit crossing${unsignaled === 1 ? "" : "s"}</span>`,
-        data.meta && data.meta.work ? `<span class="chip">${data.meta.work.toLocaleString()} settled</span>` : "",
-      ].join("");
+      const chipNodes = [];
+      if (data.meta && typeof data.meta.ms === "number") {
+        chipNodes.push(makeChip(`${data.meta.ms.toFixed(1)} ms`, "good"));
+      }
+      chipNodes.push(makeChip(`${signaled} lit crossing${signaled === 1 ? "" : "s"}`));
+      chipNodes.push(makeChip(`${unsignaled} unlit crossing${unsignaled === 1 ? "" : "s"}`, unsignaled ? "warn" : ""));
+      if (data.meta && data.meta.work) {
+        chipNodes.push(makeChip(`${data.meta.work.toLocaleString()} settled`));
+      }
+      chipsEl.replaceChildren(...chipNodes);
 
-      const steps = data.steps || [];
-      stepsEl.innerHTML = steps
-        .map((s) => {
-          const text = s.text || s.street || s.maneuver || "Continue";
-          return `<div class="step"><span>${text}</span><span class="dist">${fmtDist(s.distance || 0)}</span></div>`;
-        })
-        .join("");
+      const steps = Array.isArray(data.steps) ? data.steps : [];
+      const stepNodes = steps.map((s) => {
+        const row = document.createElement("div");
+        row.className = "step";
+        const label = document.createElement("span");
+        label.textContent = s.text || s.street || s.maneuver || "Continue";
+        const dist = document.createElement("span");
+        dist.className = "dist";
+        dist.textContent = fmtDist(s.distance || 0);
+        row.append(label, dist);
+        return row;
+      });
+      stepsEl.replaceChildren(...stepNodes);
 
-      const coords = (data.geometry && data.geometry.coordinates) || [];
       if (coords.length >= 2) {
         const bounds = coords.reduce(
           (b, c) => b.extend([c[0], c[1]]),
@@ -384,6 +541,18 @@
         );
         map.fitBounds(bounds, { padding: 60, maxZoom: 16 });
       }
+    }
+
+    serverEl.addEventListener("change", () => {
+      fetchHealth();
+      fetchRoute();
+    });
+    apiKeyEl.addEventListener("change", () => {
+      fetchHealth();
+      fetchRoute();
+    });
+    if (window.location.protocol !== "file:") {
+      fetchHealth();
     }
 
     modeEl.addEventListener("change", () => {

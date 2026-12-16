@@ -1,4 +1,4 @@
-//! Pro review regressions (#55, #56, #57, #62), through the PBF importer.
+//! Access review regressions through the PBF importer.
 use sidewinder_osm::test_support as pbf;
 
 use sidewinder_build::{conditional::Date, osm::Extract};
