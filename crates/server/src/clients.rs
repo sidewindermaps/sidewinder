@@ -159,7 +159,8 @@ pub enum Access {
 }
 impl Access {
     /// All identity paths meet here. No identity means a keyless dev server;
-    /// require_key rejects missing identities on keyed servers before this call.
+    /// on keyed servers, require_key uses `Grant::public` for anonymous
+    /// `optional_key` requests and rejects all other missing identities.
     pub fn new(identity: Option<&Identity>) -> Self {
         identity.map_or(Self::Internal, |i| i.access)
     }

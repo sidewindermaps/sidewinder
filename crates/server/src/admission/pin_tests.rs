@@ -213,6 +213,7 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
     for e in endpoints(&app) {
         assert_eq!(app.admission.kind(e.queue), QueueKind::Routing, "{}", e.path);
         assert_eq!(e.queue, ROUTING);
+        assert_eq!(e.optional_key, matches!(e.path, paths::COVERAGE | paths::TRANSIT_SOURCES), "{}", e.path);
     }
     // Without the switch, transit isn't mounted.
     let plain: Vec<_> = endpoints(&App::new(fixture_graph())).into_iter().map(|e| e.path).collect();
@@ -260,7 +261,9 @@ async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
         ("/v1/route/", "POST", None, 404),
         ("/v1/route", "GET", None, 401),
         ("/v1/route", "GET", Some("Bearer fixture-secret"), 405),
-        ("/v1/coverage", "GET", None, 401),
+        ("/v1/coverage", "GET", None, 200),
+        ("/v1/coverage", "GET", Some("Bearer wrong"), 401),
+        ("/v1/coverage", "POST", None, 405),
         ("/v1/coverage", "POST", Some("Bearer fixture-secret"), 405),
         ("/v1/coverage", "GET", Some("Bearer fixture-secret"), 200),
         ("/v1/health", "GET", None, 200),
@@ -271,7 +274,10 @@ async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
             request = request.header(header::AUTHORIZATION, auth);
         }
         let response = router.clone().oneshot(request.body(Body::new(UnreadBody)).unwrap()).await.unwrap();
-        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.status().as_u16(), status, "{method} {path} auth={auth:?}");
+        if status == 405 && path == "/v1/coverage" {
+            assert_eq!(response.headers()[header::ALLOW], "GET");
+        }
     }
     assert!(app.maps[0].metrics.read().unwrap().is_empty());
 }

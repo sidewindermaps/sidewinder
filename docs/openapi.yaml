@@ -10,7 +10,11 @@ info:
     - Distances are metres, durations are seconds, elevations are metres.
     - Request bodies are validated strictly: unknown fields return `400 bad_request`.
     - When API keys are configured (`SIDEWINDER_API_KEYS` or `--clients`), send
-      `Authorization: Bearer <key>` on every endpoint except `GET /v1/health`.
+      `Authorization: Bearer <key>` on every endpoint except `GET /v1/health`,
+      `GET /v1/coverage`, and `GET /v1/transit/sources`, which accept
+      unauthenticated requests for public metadata (passing a valid key returns
+      that key's audience and plan; an invalid key on `/v1/coverage` or
+      `/v1/transit/sources` returns `401`).
 servers:
   - url: http://127.0.0.1:8780
     description: Local `sidewinder serve` instance
@@ -76,8 +80,15 @@ paths:
       description: |
         Fast, unmetered, in-memory coverage lookup for a point (`?at=lng,lat`),
         all loaded regions (no parameters), or a single region (`?region=<name>`).
-        Requires a valid API key when keys are configured (`401` keyless).
+        No API key is required for public coverage: unauthenticated requests on a
+        keyed server receive the public audience (with `"car"` listed only when a
+        configured plan offers driving, matching `/v1/health`). Passing a valid
+        key returns that key's audience and plan; passing an invalid, revoked, or
+        duplicate `Authorization` header returns `401`.
         Responses carry `Cache-Control: private, max-age=300` and `Vary: Authorization`.
+      security:
+        - {}
+        - bearerAuth: []
       parameters:
         - name: at
           in: query
@@ -647,9 +658,31 @@ paths:
     get:
       tags: [Transit]
       summary: Loaded transit feeds, validity windows, and attributions per region
+      description: |
+        Unmetered listing of loaded transit feeds, validity windows, and credits
+        per region. No API key is required for public feeds (even when keys are
+        configured); passing a valid key returns that key's audience and plan
+        (enforcing browser-key origins and any `transit` capability gate), and
+        passing an invalid, revoked, or duplicate `Authorization` header returns
+        `401`. Responses carry `Cache-Control: private, max-age=300` and
+        `Vary: Authorization`.
+      security:
+        - {}
+        - bearerAuth: []
       responses:
         "200":
           description: Loaded transit feeds by region
+          headers:
+            Cache-Control:
+              description: Private response cache policy (`private, max-age=300`)
+              schema:
+                type: string
+                example: "private, max-age=300"
+            Vary:
+              description: Varies by `Authorization` (and `Origin` on unauthenticated or browser-key requests)
+              schema:
+                type: string
+                example: "Authorization"
           content:
             application/json:
               schema:
@@ -667,7 +700,7 @@ paths:
                         validUntil:
                           type: ["string", "null"]
                           format: date
-                          description: Earliest `validTo` across feeds visible to the caller's key (`null` when no visible feed sets `validTo`).
+                          description: Earliest `validTo` across feeds visible to the caller's audience (`null` when no visible feed sets `validTo`).
                         feeds:
                           type: array
                           items:

@@ -1,4 +1,4 @@
-//! `GET /v1/coverage`: keyed, unmetered, audience-filtered coverage lookup for
+//! `GET /v1/coverage`: optional-key, unmetered, audience-filtered coverage lookup for
 //! a point (`?at=lng,lat`), the world (no query), or one region (`?region=…`).
 //!
 //! Routing and transit fragments are precomputed once per audience and driving
@@ -693,5 +693,211 @@ mod tests {
             .with_state(dev);
         let res = bare.oneshot(Request::get("/v1/coverage").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    fn vary_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
+        headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    fn split_transit(dir: &Temp, g: &'static sidewinder_core::graph::Graph, name: &str) -> crate::Transit {
+        let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let ledger = sidewinder_transit::ledger::Ledger::read(&fixtures.join("transit/feeds.json")).unwrap();
+        let mut t = sidewinder_transit::build::region(
+            &ledger,
+            "fixture",
+            &fixtures.join("transit"),
+            g,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            false,
+        )
+        .unwrap();
+        for f in t.meta["feeds"].as_array_mut().unwrap() {
+            if f["id"] == "quirks" {
+                f["clients"] = json!("internal");
+            }
+        }
+        let path = dir.0.join(format!("{name}.transit"));
+        t.write(&path).unwrap();
+        crate::Transit::load(&path, g).unwrap()
+    }
+
+    #[tokio::test]
+    async fn coverage_is_keyless_for_public_metadata_and_tracks_driving_offer() {
+        use crate::admission::{Keys, Presented, Who};
+        use crate::clients::{ClientKeys, Store, hash};
+        use crate::gates::Capability;
+
+        let g = fixture_graph();
+        let t = Temp::new();
+        let mut store = Store::defaults();
+        store.add("pub".into(), "Public".into(), "standard".into()).unwrap();
+        store.add_hash("pub", hash("pub-key")).unwrap();
+        store.add("int".into(), "Internal".into(), "internal".into()).unwrap();
+        store.add_hash("int", hash("int-key")).unwrap();
+        store.add("web".into(), "Web".into(), "standard".into()).unwrap();
+        store
+            .add_hash_with_origins("web", hash("web-key"), vec!["https://app.example.com".into()])
+            .unwrap();
+        store.write(&t.store()).unwrap();
+
+        let family = Arc::new(MockFamily { calls: AtomicUsize::new(0) });
+        let tr = split_transit(&t, g, "cov-split");
+        let app = Arc::new(
+            App::of(Map::new(g).with_region("north-america").with_transit(tr))
+                .with_transit()
+                .mount(family.clone())
+                .with_clients(t.store())
+                .unwrap(),
+        );
+        let r = crate::router(app);
+
+        // Keyless on keyed server without driving offer -> 200, Access::Public, no car.
+        let (status, headers, body) = get_json(&r, "/v1/coverage", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], CACHE_CONTROL);
+        assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        let vary = vary_tokens(&headers);
+        assert!(vary.contains(&"authorization".to_string()), "{vary:?}");
+        assert!(vary.contains(&"origin".to_string()), "{vary:?}");
+        let na = &body["regions"]["north-america"];
+        assert_eq!(na["routing"]["profiles"], json!(["bike", "foot"]));
+        assert_eq!(na["transit"]["feeds"], json!(["synthetic-metro"]));
+        assert_eq!(na["places"]["audience"], "public");
+
+        // Internal key still sees internal feed, internal family audience, and car.
+        let (status, headers, int_body) = get_json(&r, "/v1/coverage", Some("int-key")).await;
+        assert_eq!(status, StatusCode::OK, "{int_body}");
+        assert_eq!(vary_tokens(&headers), vec!["authorization"]);
+        let int_na = &int_body["regions"]["north-america"];
+        assert_eq!(int_na["routing"]["profiles"], json!(["bike", "foot", "car"]));
+        assert_eq!(int_na["transit"]["feeds"], json!(["synthetic-metro", "quirks"]));
+        assert_eq!(int_na["places"]["audience"], "internal");
+
+        // Keyless with valid https:// (or loopback/capacitor) Origin -> ACAO: * and Vary: Authorization + Origin.
+        for origin in ["https://app.example.com", "http://localhost:8080", "capacitor://localhost"] {
+            let res = r
+                .clone()
+                .oneshot(Request::get("/v1/coverage").header(header::ORIGIN, origin).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{origin}");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{origin}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(), "{origin}");
+            let vary = vary_tokens(res.headers());
+            assert!(vary.contains(&"authorization".to_string()), "{origin}: {vary:?}");
+            assert!(vary.contains(&"origin".to_string()), "{origin}: {vary:?}");
+        }
+
+        // Keyless with disallowed or malformed Origin -> no ACAO, still Vary: Authorization + Origin.
+        for origin in ["ftp://example.com", "javascript://alert(1)", "capacitor://evil.example", "null"] {
+            let res = r
+                .clone()
+                .oneshot(Request::get("/v1/coverage").header(header::ORIGIN, origin).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{origin}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{origin}");
+            let vary = vary_tokens(res.headers());
+            assert!(vary.contains(&"authorization".to_string()), "{origin}: {vary:?}");
+            assert!(vary.contains(&"origin".to_string()), "{origin}: {vary:?}");
+        }
+
+        // Invalid or duplicate Authorization -> 401 without ACAO.
+        for bad in ["Bearer wrong", "Bearer ", "", "Basic int-key"] {
+            let res = r
+                .clone()
+                .oneshot(
+                    Request::get("/v1/coverage")
+                        .header(header::AUTHORIZATION, bad)
+                        .header(header::ORIGIN, "https://app.example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{bad:?}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{bad:?}");
+        }
+        let dup = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/coverage")
+                    .header(header::AUTHORIZATION, "Bearer int-key")
+                    .header(header::AUTHORIZATION, "Bearer pub-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::UNAUTHORIZED);
+
+        // Browser key: denied/missing origin -> 403 origin_not_allowed; allowed origin echoes origin.
+        let ok_web = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/coverage")
+                    .header(header::AUTHORIZATION, "Bearer web-key")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_web.status(), StatusCode::OK);
+        assert_eq!(ok_web.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.com");
+        let vary = vary_tokens(ok_web.headers());
+        assert!(vary.contains(&"authorization".to_string()), "{vary:?}");
+        assert!(vary.contains(&"origin".to_string()), "{vary:?}");
+
+        for origin in [Some("https://evil.example"), None] {
+            let mut req = Request::get("/v1/coverage").header(header::AUTHORIZATION, "Bearer web-key");
+            if let Some(o) = origin {
+                req = req.header(header::ORIGIN, o);
+            }
+            let res = r.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{origin:?}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{origin:?}");
+            let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v["code"], "origin_not_allowed", "{origin:?}");
+        }
+
+        // Keyed server whose key source offers DRIVING: keyless gets car while staying Access::Public;
+        // a non-driving public key still gets only ["bike", "foot"].
+        struct OfferingDriving(Arc<ClientKeys>);
+        impl Keys for OfferingDriving {
+            fn identify(&self, key: &Presented) -> Who {
+                self.0.identify(key)
+            }
+            fn open(&self) -> bool {
+                self.0.open()
+            }
+            fn offers(&self, cap: Capability) -> bool {
+                cap == Capability::DRIVING
+            }
+        }
+        let offered_base = App::of(Map::new(g).with_region("north-america").with_transit(split_transit(&t, g, "cov-offered")))
+            .with_transit()
+            .mount(family)
+            .with_clients(t.store())
+            .unwrap();
+        let wrapper = Arc::new(OfferingDriving(offered_base.client_keys().clone()));
+        let offered_r = crate::router(Arc::new(offered_base.with_key_source(wrapper)));
+
+        let (status, _, offered_anon) = get_json(&offered_r, "/v1/coverage", None).await;
+        assert_eq!(status, StatusCode::OK, "{offered_anon}");
+        let na = &offered_anon["regions"]["north-america"];
+        assert_eq!(na["routing"]["profiles"], json!(["bike", "foot", "car"]));
+        assert_eq!(na["transit"]["feeds"], json!(["synthetic-metro"]));
+        assert_eq!(na["places"]["audience"], "public");
+
+        let (status, _, offered_pub_key) = get_json(&offered_r, "/v1/coverage", Some("pub-key")).await;
+        assert_eq!(status, StatusCode::OK, "{offered_pub_key}");
+        assert_eq!(offered_pub_key["regions"]["north-america"]["routing"]["profiles"], json!(["bike", "foot"]));
     }
 }

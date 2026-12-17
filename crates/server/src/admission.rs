@@ -55,7 +55,8 @@ impl AllowedMethod {
 
 /// An endpoint, as it's mounted: the route as axum matches it, usage's name
 /// for it, the queue it waits in, its endpoint gate, its accepted HTTP method,
-/// and whether GET requests are metered and queued.
+/// whether GET requests are metered and queued, and whether anonymous callers
+/// may reach it on a keyed server for public metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub path: &'static str,
@@ -69,6 +70,9 @@ pub struct Endpoint {
     pub counted_gets: bool,
     /// The HTTP method this endpoint accepts (`POST` by default).
     pub method: AllowedMethod,
+    /// Whether callers on a keyed server may omit `Authorization` to read
+    /// public-audience metadata (only valid on unmetered GET endpoints).
+    pub optional_key: bool,
 }
 
 impl Endpoint {
@@ -81,6 +85,7 @@ impl Endpoint {
             capability: None,
             counted_gets: false,
             method: AllowedMethod::Post,
+            optional_key: false,
         }
     }
     pub const fn gated(self, capability: Capability) -> Endpoint {
@@ -106,6 +111,11 @@ impl Endpoint {
             method: AllowedMethod::Get,
             ..self
         }
+    }
+    /// Allows callers on a keyed server to omit `Authorization` and receive a
+    /// `Grant::public` audience. For unmetered `GET` metadata endpoints only.
+    pub const fn optional_key(self) -> Endpoint {
+        Endpoint { optional_key: true, ..self }
     }
     /// Whether `method` is accepted by this endpoint.
     pub fn allows(&self, method: &Method) -> bool {
@@ -680,8 +690,12 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
     let app = keyed.app.clone();
     let arrived = Instant::now();
     let arrival_day = usage::now();
-    let client = identity(&app, req.headers());
-    if req.headers().get_all(header::AUTHORIZATION).iter().count() > 1 || (!app.keys.open() && client.is_none()) {
+    let auth_count = req.headers().get_all(header::AUTHORIZATION).iter().count();
+    let has_auth = auth_count > 0;
+    let endpoint = req.extensions().get::<MatchedPath>().and_then(|m| keyed.endpoints.get(m.as_str())).copied();
+    let client = (auth_count == 1).then(|| identity(&app, req.headers())).flatten();
+    let anonymous_keyed = !app.keys.open() && client.is_none();
+    if auth_count > 1 || (anonymous_keyed && (has_auth || !endpoint.is_some_and(|e| e.optional_key))) {
         let day_str = usage::day(arrival_day);
         ensure_usage_day(&app.usage, false, &day_str).await;
         app.usage.unauthenticated_at(arrival_day);
@@ -689,14 +703,20 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
     }
     // The endpoint, as it was declared when the router was built: only
     // declared routes reach this layer.
-    let Some(endpoint) = req.extensions().get::<MatchedPath>().and_then(|m| keyed.endpoints.get(m.as_str())).copied() else {
+    let Some(endpoint) = endpoint else {
         return answer(Err(Problem::new(500, "internal", "That endpoint isn't declared.")));
     };
+    enum Cors {
+        None,
+        Echo(String),
+        Public { wildcard: bool },
+    }
     // Browser key origin check, before endpoint gates, metering, pools and body read.
-    let cors_origin = if let Some(client) = &client {
-        match app.keys.check_origin(client, crate::origins::request_origin(req.headers())) {
-            crate::origins::OriginDecision::ServerKey => None,
-            crate::origins::OriginDecision::Allowed(origin) => Some(origin.to_owned()),
+    let req_origin = crate::origins::request_origin(req.headers());
+    let cors = if let Some(client) = &client {
+        match app.keys.check_origin(client, req_origin) {
+            crate::origins::OriginDecision::ServerKey => Cors::None,
+            crate::origins::OriginDecision::Allowed(origin) => Cors::Echo(origin.to_owned()),
             crate::origins::OriginDecision::Denied => {
                 let day_str = usage::day(arrival_day);
                 ensure_usage_day(&app.usage, client.managed, &day_str).await;
@@ -705,17 +725,42 @@ pub(crate) async fn require_key(State(keyed): State<Keyed>, mut req: Request, ne
                 return crate::origins::origin_not_allowed();
             }
         }
-    } else if let crate::origins::RequestOrigin::Valid(origin) = crate::origins::request_origin(req.headers())
+    } else if anonymous_keyed {
+        // Match /v1/health: allow browsers to read unauthenticated public metadata
+        // from allowed-scheme origins without reflecting the origin, and vary on Origin.
+        let wildcard = matches!(
+            req_origin,
+            crate::origins::RequestOrigin::Valid(origin) if crate::origins::is_allowed_origin_scheme(origin)
+        );
+        Cors::Public { wildcard }
+    } else if let crate::origins::RequestOrigin::Valid(origin) = req_origin
         && crate::origins::is_loopback_http_origin(origin)
     {
-        Some(origin.to_owned())
+        Cors::Echo(origin.to_owned())
     } else {
-        None
+        Cors::None
     };
-    req.extensions_mut().insert(gates::Grant::of(client.as_ref()));
+    let grant = if anonymous_keyed {
+        gates::Grant::public(app.keys.offers(Capability::DRIVING))
+    } else {
+        gates::Grant::of(client.as_ref())
+    };
+    req.extensions_mut().insert(grant);
     let mut response = run_keyed(app, endpoint, client, req, next, arrived, arrival_day).await;
-    if let Some(origin) = &cors_origin {
-        crate::origins::attach_cors(&mut response, origin);
+    if endpoint.optional_key {
+        crate::origins::add_vary(response.headers_mut(), "Authorization");
+    }
+    match cors {
+        Cors::None => {}
+        Cors::Echo(origin) => crate::origins::attach_cors(&mut response, &origin),
+        Cors::Public { wildcard } => {
+            if wildcard {
+                response
+                    .headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            }
+            crate::origins::add_vary_origin(response.headers_mut());
+        }
     }
     response
 }
@@ -902,11 +947,20 @@ mod cors_tests {
         );
         let r = router(keyed_app);
 
-        let unauth = Request::get("/v1/coverage")
+        let unauth = Request::post("/v1/route")
             .header(header::ORIGIN, "http://localhost:8080")
             .body(Body::empty())
             .unwrap();
         let res = r.clone().oneshot(unauth).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let invalid_key = Request::get("/v1/coverage")
+            .header(header::AUTHORIZATION, "Bearer wrong")
+            .header(header::ORIGIN, "http://localhost:8080")
+            .body(Body::empty())
+            .unwrap();
+        let res = r.clone().oneshot(invalid_key).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 

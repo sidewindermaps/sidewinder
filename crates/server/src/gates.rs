@@ -58,11 +58,13 @@ impl Size {
 /// request extension the key check inserts.
 #[derive(Clone)]
 pub struct Grant {
-    /// Who the key is; None on a server with no keys.
+    /// Who the key is; None on a server with no keys or an anonymous
+    /// optional-key request.
     pub(crate) identity: Option<Identity>,
     pub(crate) access: Access,
     /// Whether this request may use car mode. Keyless servers are `Access::Internal`
-    /// and allow driving; keyed requests follow their identity's plan.
+    /// and allow driving; anonymous optional-key requests are `Access::Public` and
+    /// follow whether driving is offered; keyed requests follow their identity's plan.
     pub(crate) drives: bool,
 }
 
@@ -72,6 +74,16 @@ impl Grant {
             identity: identity.cloned(),
             access: Access::new(identity),
             drives: identity.is_none_or(|i| i.drives),
+        }
+    }
+
+    /// A public-audience grant for an anonymous caller on a keyed server
+    /// (`optional_key` endpoint). Never grants `Access::Internal`.
+    pub(crate) fn public(drives: bool) -> Self {
+        Self {
+            identity: None,
+            access: Access::Public,
+            drives,
         }
     }
 

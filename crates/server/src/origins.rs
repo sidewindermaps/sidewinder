@@ -275,16 +275,20 @@ pub fn origin_not_allowed() -> Response {
     answer(Err(Problem::new(403, "origin_not_allowed", "This key isn't allowed from this origin.")))
 }
 
-pub(crate) fn add_vary_origin(headers: &mut HeaderMap) {
-    let has_origin = headers
+pub(crate) fn add_vary(headers: &mut HeaderMap, name: &'static str) {
+    let has = headers
         .get_all(header::VARY)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case("origin"));
-    if !has_origin {
-        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+        .any(|token| token.trim().eq_ignore_ascii_case(name));
+    if !has {
+        headers.append(header::VARY, HeaderValue::from_static(name));
     }
+}
+
+pub(crate) fn add_vary_origin(headers: &mut HeaderMap) {
+    add_vary(headers, "Origin");
 }
 
 /// Attaches CORS headers for a verified browser key's matched `origin`. Never

@@ -387,7 +387,7 @@ pub(crate) fn routes(keyed: crate::Routes) -> crate::Routes {
         .route(endpoint(paths::TRANSIT), post(transit_handler))
         .route(endpoint(paths::TRANSIT_BOARD).counting_gets(), get(transit_board_handler))
         .route(endpoint(paths::TRANSIT_LAST_DEPARTURE), post(last_departure_handler))
-        .route(endpoint(paths::TRANSIT_SOURCES).get(), get(transit_sources_handler))
+        .route(endpoint(paths::TRANSIT_SOURCES).get().optional_key(), get(transit_sources_handler))
 }
 
 #[derive(Deserialize)]

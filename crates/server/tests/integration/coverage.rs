@@ -270,9 +270,33 @@ async fn coverage_is_keyed_unmetered_worker_free_and_supports_browser_cors() {
     );
     let r = router(app.clone());
 
-    // Keyless on a keyed server -> 401 unauthorized (NOT open like /v1/health).
-    let (s, _, _, v) = call(&r, get("/v1/coverage", None)).await;
-    assert_eq!((s, &v["code"]), (StatusCode::UNAUTHORIZED, &json!("unauthorized")));
+    // Keyless on a keyed server -> 200 with public, non-driving metadata (no unauthenticated count).
+    let (s, headers, _, v) = call(&r, get("/v1/coverage", None)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=300");
+    let anon_vary: Vec<String> = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    assert!(anon_vary.contains(&"authorization".to_string()), "{anon_vary:?}");
+    assert!(anon_vary.contains(&"origin".to_string()), "{anon_vary:?}");
+    for entry in v["regions"].as_object().unwrap().values() {
+        assert_eq!(entry["routing"]["profiles"], json!(["bike", "foot"]));
+    }
+    app.usage().flush().unwrap();
+    if let Ok(day) = usage::Daily::read(&t.0.join("usage"), &usage::today()) {
+        assert!(!day.clients.contains_key("_unauthenticated"));
+    }
+
+    // Invalid Authorization -> 401 unauthorized.
+    for bad in ["Bearer wrong", "Bearer ", "", "Basic int-key"] {
+        let req = Request::get("/v1/coverage").header(header::AUTHORIZATION, bad).body(Body::empty()).unwrap();
+        let (s, _, _, v) = call(&r, req).await;
+        assert_eq!((s, &v["code"]), (StatusCode::UNAUTHORIZED, &json!("unauthorized")), "{bad:?}");
+    }
 
     // Duplicate Authorization -> 401.
     let dup = Request::get("/v1/coverage")
@@ -282,17 +306,17 @@ async fn coverage_is_keyed_unmetered_worker_free_and_supports_browser_cors() {
         .unwrap();
     assert_eq!(call(&r, dup).await.0, StatusCode::UNAUTHORIZED);
 
-    // Wrong HTTP methods -> 405 + Allow: GET without reading body.
-    for method in ["POST", "HEAD", "PUT"] {
-        let req = Request::builder()
-            .method(method)
-            .uri("/v1/coverage")
-            .header(header::AUTHORIZATION, "Bearer pub-key")
-            .body(Body::new(UnreadBody))
-            .unwrap();
-        let res = r.clone().oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
-        assert_eq!(res.headers()[header::ALLOW], "GET", "{method}");
+    // Wrong HTTP methods -> 405 + Allow: GET without reading body (with or without auth).
+    for auth in [None, Some("Bearer pub-key")] {
+        for method in ["POST", "HEAD", "PUT"] {
+            let mut req = Request::builder().method(method).uri("/v1/coverage");
+            if let Some(auth) = auth {
+                req = req.header(header::AUTHORIZATION, auth);
+            }
+            let res = r.clone().oneshot(req.body(Body::new(UnreadBody)).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} auth={auth:?}");
+            assert_eq!(res.headers()[header::ALLOW], "GET", "{method} auth={auth:?}");
+        }
     }
 
     // Hold EVERY routing queue permit AND EVERY search worker permit!

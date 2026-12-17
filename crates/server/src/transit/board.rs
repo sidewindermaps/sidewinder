@@ -254,10 +254,15 @@ pub(super) async fn transit_sources_handler(
     State(app): State<Arc<App>>,
     Extension(crate::gates::Grant { access, .. }): Extension<crate::gates::Grant>,
 ) -> Response {
+    use axum::http::{HeaderValue, header};
     let started = Instant::now();
     let mut out = app.transit_sources_for(access);
     out["meta"] = app.meta(started, None, &[]);
-    crate::answer(Ok(out))
+    let mut response = crate::answer(Ok(out));
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+    headers.insert(header::VARY, HeaderValue::from_static("Authorization"));
+    response
 }
 
 #[cfg(test)]
@@ -360,5 +365,239 @@ mod tests {
         let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], "bad_request");
+    }
+
+    fn vary_tokens(headers: &axum::http::HeaderMap) -> Vec<String> {
+        headers
+            .get_all(axum::http::header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn transit_sources_is_keyless_for_public_feeds_on_keyed_server() {
+        use crate::admission::{Keys, Presented, Refusal, Who};
+        use crate::clients::{Identity, Store, hash};
+        use crate::gates::Capability;
+        use axum::http::header;
+
+        let dir = crate::test_util::Temp::new();
+        let g = crate::test_util::fixture_graph();
+        let tr_internal = build_fixture_transit(&dir, g, true, "src-internal");
+        let tr_public = build_fixture_transit(&dir, g, false, "src-public");
+        let mut store = Store::defaults();
+        store.add("int".into(), "Internal".into(), "internal".into()).unwrap();
+        store.add_hash("int", hash("int-key")).unwrap();
+        store.add("pub".into(), "Public".into(), "standard".into()).unwrap();
+        store.add_hash("pub", hash("pub-key")).unwrap();
+        store.add("web".into(), "Web".into(), "standard".into()).unwrap();
+        store
+            .add_hash_with_origins("web", hash("web-key"), vec!["https://app.example.com".into()])
+            .unwrap();
+        store.write(&dir.store()).unwrap();
+
+        let app = Arc::new(
+            App::of(Map::new(g).with_region("region-internal").with_transit(tr_internal))
+                .with_map(Map::new(g).with_region("region-public").with_transit(tr_public))
+                .with_transit()
+                .with_clients(dir.store())
+                .unwrap(),
+        );
+        let r = crate::router(app);
+
+        // Keyless request on standalone ClientKeys server -> 200, public audience only.
+        let res = r
+            .clone()
+            .oneshot(Request::get("/v1/transit/sources").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private, max-age=300");
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        let vary = vary_tokens(res.headers());
+        assert!(vary.contains(&"authorization".to_string()), "{vary:?}");
+        assert!(vary.contains(&"origin".to_string()), "{vary:?}");
+        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let regions = body["regions"].as_array().unwrap();
+        let int_reg = regions.iter().find(|reg| reg["region"] == "region-internal").unwrap();
+        let pub_reg = regions.iter().find(|reg| reg["region"] == "region-public").unwrap();
+        assert_eq!(int_reg["feeds"], json!([]));
+        assert_eq!(int_reg["validUntil"], Value::Null);
+        assert_eq!(pub_reg["feeds"].as_array().unwrap().len(), 2);
+
+        // Internal key still sees internal feeds; server key receives no ACAO or Vary: Origin.
+        let res = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/transit/sources")
+                    .header(header::AUTHORIZATION, "Bearer int-key")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private, max-age=300");
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert_eq!(vary_tokens(res.headers()), vec!["authorization"]);
+        let body: Value = serde_json::from_slice(&to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let int_reg = body["regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reg| reg["region"] == "region-internal")
+            .unwrap();
+        assert_eq!(int_reg["feeds"].as_array().unwrap().len(), 2);
+
+        // Keyless with allowed-scheme Origin -> ACAO: * and Vary: Authorization + Origin.
+        for origin in ["https://app.example.com", "http://localhost:8080", "capacitor://localhost"] {
+            let res = r
+                .clone()
+                .oneshot(Request::get("/v1/transit/sources").header(header::ORIGIN, origin).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{origin}");
+            assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{origin}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS).is_none(), "{origin}");
+            let vary = vary_tokens(res.headers());
+            assert!(vary.contains(&"authorization".to_string()), "{origin}: {vary:?}");
+            assert!(vary.contains(&"origin".to_string()), "{origin}: {vary:?}");
+        }
+
+        // Keyless with disallowed or malformed Origin -> no ACAO, still Vary: Authorization + Origin.
+        for origin in ["ftp://example.com", "javascript://alert(1)", "capacitor://evil.example", "null"] {
+            let res = r
+                .clone()
+                .oneshot(Request::get("/v1/transit/sources").header(header::ORIGIN, origin).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{origin}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{origin}");
+            let vary = vary_tokens(res.headers());
+            assert!(vary.contains(&"authorization".to_string()), "{origin}: {vary:?}");
+            assert!(vary.contains(&"origin".to_string()), "{origin}: {vary:?}");
+        }
+
+        // Invalid or duplicate Authorization -> 401 without ACAO.
+        for bad in ["Bearer wrong", "Bearer ", "", "Basic int-key"] {
+            let res = r
+                .clone()
+                .oneshot(
+                    Request::get("/v1/transit/sources")
+                        .header(header::AUTHORIZATION, bad)
+                        .header(header::ORIGIN, "https://app.example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{bad:?}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{bad:?}");
+        }
+        let dup = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/transit/sources")
+                    .header(header::AUTHORIZATION, "Bearer int-key")
+                    .header(header::AUTHORIZATION, "Bearer pub-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::UNAUTHORIZED);
+
+        // Browser key: allowed origin echoes origin; denied/missing origin -> 403 origin_not_allowed.
+        let ok_web = r
+            .clone()
+            .oneshot(
+                Request::get("/v1/transit/sources")
+                    .header(header::AUTHORIZATION, "Bearer web-key")
+                    .header(header::ORIGIN, "https://app.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_web.status(), StatusCode::OK);
+        assert_eq!(ok_web.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "https://app.example.com");
+        let vary = vary_tokens(ok_web.headers());
+        assert!(vary.contains(&"authorization".to_string()), "{vary:?}");
+        assert!(vary.contains(&"origin".to_string()), "{vary:?}");
+
+        for origin in [Some("https://evil.example"), None] {
+            let mut req = Request::get("/v1/transit/sources").header(header::AUTHORIZATION, "Bearer web-key");
+            if let Some(o) = origin {
+                req = req.header(header::ORIGIN, o);
+            }
+            let res = r.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{origin:?}");
+            assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{origin:?}");
+            let v: Value = serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v["code"], "origin_not_allowed", "{origin:?}");
+        }
+
+        // POST without auth -> 405 with Allow: GET without reading body.
+        let post_res = r
+            .oneshot(Request::post("/v1/transit/sources").body(Body::new(crate::test_util::UnreadBody)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(post_res.headers()[header::ALLOW], "GET");
+
+        // Key whose plan lacks TRANSIT still gets 403 not_in_plan; keyless stays 200.
+        struct RefuseTransit(Arc<crate::clients::ClientKeys>);
+        impl Keys for RefuseTransit {
+            fn identify(&self, key: &Presented) -> Who {
+                self.0.identify(key)
+            }
+            fn open(&self) -> bool {
+                self.0.open()
+            }
+            fn refuse(&self, who: &Identity, uses: &[Capability]) -> Option<Refusal> {
+                if !who.plan.internal && uses.contains(&Capability::TRANSIT) {
+                    Some(Refusal {
+                        capability: Capability::TRANSIT,
+                        name: "transit".into(),
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+        let gated_base = App::of(
+            Map::new(g)
+                .with_region("region-public")
+                .with_transit(build_fixture_transit(&dir, g, false, "src-gated")),
+        )
+        .with_transit()
+        .with_clients(dir.store())
+        .unwrap();
+        let wrapper = Arc::new(RefuseTransit(gated_base.client_keys().clone()));
+        let gated_r = crate::router(Arc::new(gated_base.with_key_source(wrapper)));
+
+        let keyed_refused = gated_r
+            .clone()
+            .oneshot(
+                Request::get("/v1/transit/sources")
+                    .header(header::AUTHORIZATION, "Bearer pub-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(keyed_refused.status(), StatusCode::FORBIDDEN);
+        let vary = vary_tokens(keyed_refused.headers());
+        assert!(vary.contains(&"authorization".to_string()), "{vary:?}");
+        let v: Value = serde_json::from_slice(&to_bytes(keyed_refused.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(v["code"], "not_in_plan");
+        assert_eq!(v["feature"], "transit");
+
+        let anon_ok = gated_r.oneshot(Request::get("/v1/transit/sources").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(anon_ok.status(), StatusCode::OK);
     }
 }

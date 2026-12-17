@@ -20,8 +20,9 @@
 //!
 //! Errors are `{"code": ..., "message": ...}`: a code for the caller and
 //! words for a rider, one meaning a code (docs/API.md, "Errors"). When the
-//! server has keys, every POST needs one (`Authorization: Bearer <key>`);
-//! health never does.
+//! server has keys, every POST and metered GET needs one (`Authorization: Bearer <key>`);
+//! `/v1/health`, `/v1/coverage`, and `/v1/transit/sources` may be called without one
+//! for public metadata.
 //!
 //! ```text
 //! curl -s localhost:8780/v1/route -H 'Content-Type: application/json' \
@@ -721,7 +722,7 @@ fn keyed_routes(app: &App) -> Routes {
     use gates::Capability;
     let endpoint = |path| Endpoint::new(path, admission::ROUTING);
     let keyed = Routes::new()
-        .route(endpoint(paths::COVERAGE).get(), get(coverage::coverage_handler))
+        .route(endpoint(paths::COVERAGE).get().optional_key(), get(coverage::coverage_handler))
         .route(endpoint(paths::ROUTE), post(route::route_handler))
         .route(endpoint(paths::JOURNEY), post(journey::handler))
         .route(endpoint(paths::SNAP), post(snap::snap_handler))
@@ -758,6 +759,11 @@ pub fn router(app: Arc<App>) -> Router {
     // doesn't start: a request never meets an unknown queue.
     for e in &endpoints {
         assert!(app.admission.has_queue(e.queue), "{} waits in {}, which isn't registered", e.path, e.queue);
+        assert!(
+            !e.optional_key || !e.metered(),
+            "{} sets optional_key on a metered endpoint (only unmetered GETs may be optional_key)",
+            e.path
+        );
     }
     // One endpoint a path: axum would merge two on one path, and the key
     // check would find only one's declaration.
