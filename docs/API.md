@@ -253,7 +253,7 @@ A journey's is **`profiles`**: `{"walk": {...}, "bike": {...}}`.
 
 Where a keyed plan doesn't permit driving: an admission plan without `driving` answers 403 `not_in_plan` with `feature: "driving"`; a store or environment key without driving gets 400 `bad_request`, "There's no car mode." Every other street endpoint (`/v1/loop`, `/v1/sketch`, `/v1/annotate`, `/v1/transit`) refuses `mode: "car"` with `"There's no car mode for loop."` (and the equivalent for other endpoints).
 
-**How far:** a drive's legs on `/v1/route` and `/v1/detours` have no length limit where the region's long-trip hierarchy carries the car (North America and Europe today); elsewhere a leg is at most 100 km in a straight line (400 `too_far`).
+**How far:** a drive's legs on `/v1/route` have no length limit where the graph's long-trip hierarchy carries the car (`/v1/detours` still caps its ends at 90 miles / ~145 km); on a graph built without a car hierarchy, a driving leg is at most 100 km in a straight line (400 `too_far`).
 
 **Where drives route:** `/v1/health` lists `modes.car` while driving is offered (below, "Health"), and `/v1/coverage` includes `"car"` in `routing.profiles` whenever the caller's grant permits driving (including unauthenticated callers on a keyed server when a configured plan offers driving, matching `/v1/health`) and the loaded graph carries car ways. Internal health (a key on an internal plan) also adds `driving: true` to each `maps[]` entry whose map has car facts. A map without them answers drives with 422 `off_map`, "There's no driving map there yet."
 
@@ -267,7 +267,7 @@ Where a keyed plan doesn't permit driving: an admission plan without `driving` a
 
 A drive has the bike answer's shape. `infra` and `crossings` are empty. Steps add `ref`, `destination` and `exit` where mapped, omitting empty fields; ferry steps omit them. Integer step durations sum to the route's integer `duration`, including trips with stops. Time means empty-road travel plus the model's waits, not live traffic.
 
-A leg over 100 km in a straight line on `/v1/route` or `/v1/detours` returns 400 `too_far` before snapping, unless its map's long-trip hierarchy carries the car (North America and Europe today): there a drive's legs have no length limit and run out only on the search limits, with 422 `search_exhausted`. A route point without a usable car street within 500 m returns 422 `not_near`. Snap keeps its required `maxDistance` (greater than zero, at most 50 m) and optional `kind`; it returns `not_near` when no car street meets that tighter bound. Car support on `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare` is detailed under each endpoint below. Other validation, search limits and errors follow the bike contract.
+A leg over 100 km in a straight line on `/v1/route` or `/v1/detours` returns 400 `too_far` before snapping, unless its graph's long-trip hierarchy carries the car: there a drive's legs have no length limit on `/v1/route` and run out only on the search limits, with 422 `search_exhausted` (`/v1/detours` still caps its ends at 90 miles / ~145 km). A route point without a usable car street within 500 m returns 422 `not_near`. Snap keeps its required `maxDistance` (greater than zero, at most 50 m) and optional `kind`; it returns `not_near` when no car street meets that tighter bound. Car support on `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare` is detailed under each endpoint below. Other validation, search limits and errors follow the bike contract.
 
 ### Walking sides
 
