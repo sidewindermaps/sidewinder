@@ -20,4 +20,4 @@
 - [ ] `cargo test --locked --release -p sidewinder --features tools`
 - [ ] Terminology follows [CONTRIBUTING.md](../CONTRIBUTING.md) (`graph`/`graphs` for `.swmap` & sidecars, `tiles` for visual vector tiles)
 - [ ] Any `unsafe` block includes a `// SAFETY:` comment and malformed binary inputs return `Err` without panicking
-- [ ] External contributors: ready to sign the Contributor License Agreement (CLA) per [CONTRIBUTING.md](../CONTRIBUTING.md)
+- [ ] Maintainers before merge — verify signed [CLA](../CLA.md) coverage for all external contributors. External merges are on hold while the agreement is a draft.

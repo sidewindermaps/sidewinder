@@ -10,3 +10,4 @@ tests
 *.osm.pbf
 *.tif
 *.geojson
+!crates/build/borders/countries.geojson

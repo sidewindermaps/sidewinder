@@ -3,12 +3,16 @@
 FROM rust:1.88-bookworm AS builder
 WORKDIR /src
 
-COPY Cargo.toml Cargo.lock ./
+RUN apt-get update && apt-get install -y --no-install-recommends python3
+COPY Cargo.toml Cargo.lock LICENSE LICENSE-COMMERCIAL.md NOTICE ./
+COPY LICENSES ./LICENSES
+COPY scripts/package-licenses.py ./scripts/
 COPY crates ./crates
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p sidewinder --bin sidewinder \
+    && python3 scripts/package-licenses.py /licenses "$(rustc -vV | sed -n 's/^host: //p')" \
     && cp /src/target/release/sidewinder /usr/local/bin/sidewinder \
     && strip /usr/local/bin/sidewinder
 
@@ -20,6 +24,8 @@ RUN apt-get update \
     && useradd --system --gid sidewinder --home /data --create-home sidewinder
 
 COPY --from=builder /usr/local/bin/sidewinder /usr/local/bin/sidewinder
+
+COPY --from=builder /licenses/ /usr/local/share/doc/sidewinder/
 
 USER sidewinder
 WORKDIR /data

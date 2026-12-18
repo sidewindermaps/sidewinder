@@ -244,9 +244,19 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGEL
 
 ## License
 
-Sidewinder is dual-licensed:
+Businesses can self-host Sidewinder under [AGPL-3.0-only](LICENSE), including
+for paid services. If you modify the engine and serve it over a network,
+offer its corresponding source to everyone interacting with it remotely.
+See [licensing options](LICENSE-COMMERCIAL.md) for details and for proprietary
+embedding or private hosted modifications.
 
-- **Open source:** GNU Affero General Public License v3.0 (`AGPL-3.0-only`) — see [LICENSE](LICENSE).
-- **Commercial:** Commercial licenses for proprietary embedding or self-hosted services without AGPL-3.0 obligations are available from Sidewinder Maps LLC — see [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) or contact `hello@sidewinder.city`.
+We commit to keeping the complete routing and transit engine available under
+AGPL-3.0-only. We will develop it here in public, including performance work,
+with routing changes documented in the [changelog](CHANGELOG.md). Hosted
+subscriptions and commercial licenses help fund that work. The hosted Places
+index, geocoder and vector tiles are separate products.
 
-Third-party code and open dataset attributions and terms are listed in [NOTICE](NOTICE).
+You can reuse the standalone viewer and quickstart in [examples/](examples/)
+under [MIT](examples/LICENSE). This covers those scripts and HTML only.
+Engine crates and their Rust examples retain the engine terms. Third-party
+code and data keep their [own terms](NOTICE).

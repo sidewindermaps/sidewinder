@@ -1,22 +1,30 @@
-# Commercial Licensing
+# Choosing a Sidewinder license
 
-The Sidewinder routing engine is dual-licensed:
+## Self-hosting, including commercial use
 
-1. **Open Source — GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**:
-   See [LICENSE](LICENSE) for the full text. You may use, study, modify, and
-   self-host Sidewinder free of charge under the terms of the AGPL-3.0,
-   including its requirement to make complete corresponding source code
-   available to users interacting with a modified version over a network.
+You can run the routing and transit engine for a business, including a paid
+service, under [AGPL-3.0-only](LICENSE) without paying Sidewinder Maps LLC.
+Section 13 applies when you modify the program and users interact with that
+version remotely. Prominently offer those users the complete corresponding
+source for that version over the network at no charge. Sending copies of
+software to others carries separate obligations under sections 4–6.
 
-2. **Commercial License**:
-   If you want to embed Sidewinder in proprietary software, operate a modified
-   hosted service without AGPL-3.0 source-disclosure obligations, or prefer a
-   standard commercial agreement for enterprise self-hosting, commercial
-   licenses are available from **Sidewinder Maps LLC**.
+An independent app can call the HTTP API without adopting the engine license
+just because it makes requests. Linking engine crates into a larger program
+raises different questions about the scope of the covered work.
 
-Third-party code and open datasets incorporated or referenced by Sidewinder
-retain their own permissive or open-data terms as documented in
-[NOTICE](NOTICE).
+## Alternative terms
 
-- **Commercial licensing inquiries:** `hello@sidewinder.city`
-- **Managed global API (no self-hosting required):** https://sidewinder.city
+Email [Sidewinder Maps LLC](mailto:hello@sidewinder.city) about proprietary
+embedding, keeping changes to a hosted engine private, or enterprise terms.
+Describe what you plan to ship or operate. A separate signed agreement defines
+those rights. This page is a guide and grants no commercial exception.
+
+## Hosted API
+
+[Hosted plans](https://sidewinder.city/pricing/) cover our managed service.
+The free plan’s restrictions apply to that service. A paid subscription
+doesn't grant a proprietary engine license.
+
+Third-party code and datasets keep their [own terms](NOTICE). The standalone
+[integration examples](examples/) have an [MIT license](examples/LICENSE).

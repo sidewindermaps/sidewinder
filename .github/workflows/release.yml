@@ -64,9 +64,8 @@ jobs:
           PKG="sidewinder-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/sidewinder" "dist/${PKG}/"
-          cp README.md NOTICE CHANGELOG.md "dist/${PKG}/"
-          if [ -f LICENSE ]; then cp LICENSE "dist/${PKG}/"; fi
-          if [ -f LICENSE-COMMERCIAL.md ]; then cp LICENSE-COMMERCIAL.md "dist/${PKG}/"; fi
+          cp README.md CHANGELOG.md "dist/${PKG}/"
+          python3 scripts/package-licenses.py "dist/${PKG}" "${{ matrix.target }}"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -10,9 +10,16 @@ Thank you for your interest in contributing to Sidewinder!
 
 ## Contributor License Agreement (CLA)
 
-Sidewinder is dual-licensed under the GNU Affero General Public License v3.0 ([LICENSE](LICENSE)) and commercial licenses from Sidewinder Maps LLC ([LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md)).
+Read the [draft agreement](CLA.md) and [licensing guide](LICENSE-COMMERCIAL.md)
+before starting work. You keep your copyright. Sidewinder Maps LLC needs
+permission to include contributions in the AGPL engine, our hosted service,
+MIT integration examples and commercial releases. We will keep engine
+development here, including improvements funded by customers.
 
-To allow Sidewinder Maps LLC to continue offering both AGPL-3.0 and commercial licenses without legal ambiguity, external pull requests require signing a short Contributor License Agreement before merge. You retain copyright in your contributions and grant Sidewinder Maps LLC a perpetual, worldwide, non-exclusive license to distribute and sublicense them under both open-source and commercial terms.
+We welcome discussion and review now. External contributions cannot merge
+until the agreement is finalized and we verify a signed version covering the
+work. Please wait for signing instructions and keep personal details out of
+issues and pull requests.
 
 ## AI-Assisted Contributions
 

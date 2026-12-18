@@ -2,8 +2,9 @@ Sidewinder: third-party notices
 
 Sidewinder is dual-licensed under the GNU Affero General Public License v3.0
 (LICENSE) and commercial licenses from Sidewinder Maps LLC
-(LICENSE-COMMERCIAL.md). The third-party code and data below keep their own
-terms; this file lists them and does not replace their terms or grant rights
+(LICENSE-COMMERCIAL.md). The standalone examples/ scripts and HTML
+are available under MIT (examples/LICENSE). The third-party code and data
+below keep their own terms; this file lists them and does not replace their terms or grant rights
 beyond them.
 
 
@@ -68,5 +69,5 @@ Rust crates
 The crates Sidewinder depends on (Cargo.lock) are under their own licences,
 each in its package: as of this export, MIT, Apache-2.0, or a choice of
 those with others (BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, BSL-1.0,
-Unlicense, Unicode-3.0, LGPL-2.1-or-later as one option of three). A binary
-distribution should carry their notices.
+Unlicense, Unicode-3.0, LGPL-2.1-or-later as one option of three). Release archives and images include dependency
+license files under LICENSES/ alongside this notice.

@@ -31,6 +31,8 @@ jobs:
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo clippy --locked --release --all-targets --features sidewinder/tools -- -D warnings
       - run: cargo test --locked --release
+      - name: Check release licenses
+        run: python3 scripts/package-licenses.py "$RUNNER_TEMP/licenses" "$(rustc -vV | sed -n 's/^host: //p')"
       - run: cargo test --locked --release -p sidewinder --features tools
 
   macos:
@@ -45,6 +47,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked --release
+      - name: Check release licenses
+        run: python3 scripts/package-licenses.py "$RUNNER_TEMP/licenses" "$(rustc -vV | sed -n 's/^host: //p')"
 
   msrv:
     name: MSRV (Rust 1.88)
