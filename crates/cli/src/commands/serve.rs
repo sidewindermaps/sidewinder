@@ -86,7 +86,8 @@ pub struct Args {
     #[arg(long, default_value_t = serve::customizer::AFTER_SETTLED, display_order = 31)]
     pub customize_after_settled: usize,
     /// Qualifying `/v1/route` hits within one hour before a public key's custom
-    /// profile queues on-demand customization; 0 disables public auto-promotion.
+    /// profile auto-promotes to on-demand customization; 0 disables public
+    /// customization (both route promotion and `POST /v1/profiles/prepare`).
     #[arg(long, default_value_t = 0, display_order = 32)]
     pub customize_public_hits: usize,
     /// Maximum new public on-demand customizations per hour across the server;

@@ -7,8 +7,7 @@ use crate::customizer::CustomizeAccess;
 use crate::gates::Capability;
 use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, shape_legs_typed};
 use crate::{
-    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, clients, cues, gates, pass_by, pass_places, profiles, read_body, refs,
-    street,
+    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, cues, gates, pass_by, pass_places, profiles, read_body, refs, street,
 };
 use axum::Json;
 use axum::extract::State;
@@ -400,7 +399,6 @@ pub(crate) async fn route_handler(
     axum::Extension(grant): axum::Extension<gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let access = grant.access;
     let (mut body, mut uses): (RouteBody, Vec<Capability>) = match read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -473,17 +471,7 @@ pub(crate) async fn route_handler(
     if let Err(r) = gates::check(&app, &grant, &uses) {
         return *r;
     }
-    body.customize = match access {
-        clients::Access::Internal => CustomizeAccess::Internal,
-        clients::Access::Public => {
-            let enabled = app.customizer.as_ref().is_some_and(|r| r.public_enabled());
-            let allowed = grant
-                .identity
-                .as_ref()
-                .is_some_and(|who| app.keys.refuse(who, &[Capability::CUSTOMIZE]).is_none());
-            if enabled && allowed { CustomizeAccess::Public } else { CustomizeAccess::Off }
-        }
-    };
+    body.customize = crate::profiles::customize_access(&app, &grant);
     let what = street::log_line("route", &street, body.waypoints.len());
     run_within_limits_bytes(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.route_bytes(&body, control, refs.as_ref(), &street)

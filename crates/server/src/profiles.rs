@@ -288,17 +288,29 @@ impl Map {
     /// `p` is a custom profile, whatever bounds it here now: whether they're
     /// cached, queued or being made now.
     pub fn prepare(&self, p: &Params) -> bool {
+        self.prepare_with_origin(p, crate::customizer::Origin::Internal)
+    }
+
+    /// Like `prepare`, for a public key granted `Capability::CUSTOMIZE`:
+    /// enqueues under `Origin::Public` isolation (public queue, hourly budget,
+    /// and cache-eviction rules) and avoids mutating `self.custom` on a miss.
+    pub(crate) fn prepare_public(&self, p: &Params) -> bool {
+        self.prepare_with_origin(p, crate::customizer::Origin::Public)
+    }
+
+    fn prepare_with_origin(&self, p: &Params, origin: crate::customizer::Origin) -> bool {
         let Some(cache) = &self.cache else { return false };
-        if !p.custom || (p.is_car() && self.g.car_ways.is_empty()) {
+        let read_only = origin == crate::customizer::Origin::Public;
+        if !p.custom || (read_only && !cache.public_enabled()) || (p.is_car() && self.g.car_ways.is_empty()) {
             return false;
         }
-        match self.bound_of(p) {
+        match self.bound_of_mode(p, read_only) {
             "own" => true,
             // A custom profile's metric is its own parameters (`metric`).
             // Wide: nothing bounds it within λ 3, and it comes first.
-            "preparing" => cache.request(&weights_key(self.g, p), p),
+            "preparing" => cache.request_with_origin(&weights_key(self.g, p), p, false, origin),
             // Mild: bounded within λ 3 meanwhile; it yields to wide ones.
-            _ => cache.request_as(&weights_key(self.g, p), p, true),
+            _ => cache.request_with_origin(&weights_key(self.g, p), p, true, origin),
         }
     }
 
@@ -339,16 +351,39 @@ impl Map {
     }
 }
 
+/// How `grant` may ask the on-demand customizer to build weights: internal keys
+/// use internal isolation, public keys granted `Capability::CUSTOMIZE` use
+/// public isolation when the customizer has public promotion enabled, and all
+/// other callers stay read-only (`Off`).
+pub(crate) fn customize_access(app: &App, grant: &crate::gates::Grant) -> crate::customizer::CustomizeAccess {
+    match grant.access {
+        crate::clients::Access::Internal => crate::customizer::CustomizeAccess::Internal,
+        crate::clients::Access::Public => {
+            let enabled = app.customizer.as_ref().is_some_and(|r| r.public_enabled());
+            let allowed = grant
+                .identity
+                .as_ref()
+                .is_some_and(|who| app.keys.refuse(who, &[crate::gates::Capability::CUSTOMIZE]).is_none());
+            if enabled && allowed {
+                crate::customizer::CustomizeAccess::Public
+            } else {
+                crate::customizer::CustomizeAccess::Off
+            }
+        }
+    }
+}
+
 /// `POST /v1/profiles/prepare`: queues background customization for a custom
 /// profile in every region whose customizer is on, whatever bounds its long
 /// legs today. Answers 202 immediately with the profile's id and its estimate
 /// over those regions, the worst of them: `own`, `preparing`, `shared`, or
 /// `none`.
 ///
-/// Only an internal key queues anything; any other gets the estimate as it
-/// stands, as if the customizer were off for it (public keys earn background
-/// customization strictly through per-region `/v1/route` hits). Enqueueing
-/// runs off the async runtime without taking a routing search worker permit.
+/// Internal keys queue directly; public keys granted `Capability::CUSTOMIZE`
+/// queue under `Origin::Public` isolation when public customization is enabled.
+/// Other keys receive the current read-only estimate without mutating the
+/// custom metric cache. Enqueueing runs off the async runtime without taking a
+/// routing search worker permit.
 pub(super) async fn prepare_handler(
     State(app): State<Arc<App>>,
     Extension(grant): Extension<crate::gates::Grant>,
@@ -368,7 +403,7 @@ pub(super) async fn prepare_handler(
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
         return *r;
     }
-    let may = grant.access == crate::clients::Access::Internal;
+    let access = customize_access(&app, &grant);
     let what = street::log_line("prepare", &resolved, 1);
     let started = Instant::now();
     let worker = app.clone();
@@ -381,13 +416,16 @@ pub(super) async fn prepare_handler(
             .collect();
         let estimate = on
             .iter()
-            .map(|m| {
-                if may {
+            .map(|m| match access {
+                crate::customizer::CustomizeAccess::Internal => {
                     m.prepare(p);
                     m.prepare_estimate(p)
-                } else {
+                }
+                crate::customizer::CustomizeAccess::Public => {
+                    m.prepare_public(p);
                     m.peek_prepare_estimate(p)
                 }
+                crate::customizer::CustomizeAccess::Off => m.peek_prepare_estimate(p),
             })
             .max_by_key(|e| street::estimate_rank(e))
             .unwrap_or("none");

@@ -18,9 +18,9 @@
 //!   queued or running isn't queued again. At most `per_hour` new ones an
 //!   hour on the whole server. By default (`public_hits == 0`), only internal
 //!   keys ask for them; when `public_hits > 0`, eligible public keys may
-//!   promote repeated profiles via qualifying `/v1/route` hits within isolated
+//!   queue profiles directly via `POST /v1/profiles/prepare` or promote
+//!   repeated profiles via qualifying `/v1/route` hits within isolated
 //!   public hourly, mild, queue, priority, and cache-eviction limits.
-//!   `POST /v1/profiles/prepare` remains internal-only for queueing.
 //! - **Cancellation:** a shutdown (a map swap is a restart) stops what's
 //!   running at its next level of the elimination tree; a panic marks its
 //!   key failed.

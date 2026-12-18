@@ -1056,10 +1056,11 @@ async fn public_hit_threshold_promotes_on_third_hit_and_deduplicates_per_request
 }
 
 /// A public key whose `Keys::refuse` refuses `Capability::CUSTOMIZE` never
-/// triggers customization on routes, and `POST /v1/profiles/prepare` remains
-/// strictly internal-only for queueing (even for public keys allowed
-/// `Capability::CUSTOMIZE`). An allowed public key earns customization strictly
-/// through per-region `/v1/route` hits reaching `public_hits`.
+/// triggers customization on routes or `POST /v1/profiles/prepare`. An allowed
+/// public key can queue customization directly via `POST /v1/profiles/prepare`
+/// (under `Origin::Public` isolation, without populating `Map::custom` on a
+/// miss) and can also earn it via qualifying `/v1/route` hits reaching
+/// `public_hits`.
 #[tokio::test]
 async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_ones() {
     let dir = scratch("pub-cap");
@@ -1128,24 +1129,14 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
     assert_eq!(runner(&app).preparing_count(&region), 0);
     assert!(cache(&app).is_empty());
 
-    // Even an allowed public key CANNOT queue via `/v1/profiles/prepare` (internal-only!).
-    for _ in 0..4 {
-        let (status, out) = call_as(&app, paths::PREPARE, wide_body.clone(), Some("allowed-secret")).await;
-        assert_eq!((status, out["estimate"].clone()), (202, json!("none")));
-    }
-    assert_eq!(runner(&app).preparing_count(&region), 0);
-    assert_eq!(runner(&app).public_tracked_count(), 0);
-    assert!(cache(&app).is_empty());
-
-    // Allowed public key earns customization strictly via 3 qualifying `/v1/route` hits.
-    for _ in 0..2 {
-        let (status, out) = call_as(&app, paths::ROUTE, route.clone(), Some("allowed-secret")).await;
-        assert_eq!(status, 200, "{out}");
-        assert_eq!(runner(&app).preparing_count(&region), 0);
-    }
+    // Allowed public key queues directly via `/v1/profiles/prepare` under `Origin::Public`
+    // without inserting into `Map::custom` LRU or the route hit tracker.
+    let before_lru = app.maps[0].custom_metrics();
     let (go, entered) = hold(&app);
-    let (status, out) = call_as(&app, paths::ROUTE, route.clone(), Some("allowed-secret")).await;
-    assert_eq!(status, 200, "{out}");
+    let (status, out) = call_as(&app, paths::PREPARE, wide_body.clone(), Some("allowed-secret")).await;
+    assert_eq!((status, out["estimate"].clone()), (202, json!("preparing")), "{out}");
+    assert_eq!(app.maps[0].custom_metrics(), before_lru, "public prepare must not insert into Map::custom LRU");
+    assert_eq!(runner(&app).public_tracked_count(), 0);
     entered.recv_timeout(Duration::from_secs(30)).unwrap();
     release(&app);
     drop(go);
@@ -1153,19 +1144,75 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
     let k = key(&app, &wide());
     assert!(cache(&app).has(&k));
     assert_eq!(cache(&app).origin_of(&k), Some(Origin::Public));
-    // Once built, prepare reports `own` to any key.
+    // Once built, prepare reports `own` to any key without inserting into `Map::custom`.
+    let before_own_lru = app.maps[0].custom_metrics();
     let (status, out) = call_as(&app, paths::PREPARE, wide_body, Some("allowed-secret")).await;
     assert_eq!((status, out["estimate"].clone()), (202, json!("own")));
+    assert_eq!(app.maps[0].custom_metrics(), before_own_lru);
 
-    // Internal key still queues immediately via `/v1/profiles/prepare`.
-    let other_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 4}});
-    let (status, out) = call_as(&app, paths::PREPARE, other_body, Some("internal-secret")).await;
+    // Allowed public key still earns customization via 3 qualifying `/v1/route` hits
+    // on a separate custom profile (consuming the second of `public_per_hour = 2`).
+    runner(&app).after_settled.store(0, Ordering::Relaxed);
+    let second_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 4}});
+    let mut second_route = second_body.clone();
+    second_route["waypoints"] = json!([a, b]);
+    for _ in 0..2 {
+        let (status, out) = call_as(&app, paths::ROUTE, second_route.clone(), Some("allowed-secret")).await;
+        assert_eq!(status, 200, "{out}");
+        assert_eq!(runner(&app).preparing_count(&region), 0);
+    }
+    let (go, entered) = hold(&app);
+    let (status, out) = call_as(&app, paths::ROUTE, second_route, Some("allowed-secret")).await;
+    assert_eq!(status, 200, "{out}");
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    release(&app);
+    drop(go);
+    settle(&app);
+    let second_k = key(&app, &custom(json!({"parks": 5, "vibrant": 4})));
+    assert!(cache(&app).has(&second_k));
+    assert_eq!(cache(&app).origin_of(&second_k), Some(Origin::Public));
+
+    // Once the 2/hr public budget is spent, another public prepare is refused cleanly
+    // without polluting `Map::custom` LRU, while an internal key still queues immediately.
+    let third_body = json!({"profile": "safer", "preferences": {"parks": 5, "sights": 5}});
+    let before_lru = app.maps[0].custom_metrics();
+    let (status, out) = call_as(&app, paths::PREPARE, third_body.clone(), Some("allowed-secret")).await;
+    assert_eq!(status, 202, "{out}");
+    assert_ne!(out["estimate"], "preparing", "{out}");
+    assert_eq!(runner(&app).preparing_count(&region), 0);
+    assert_eq!(app.maps[0].custom_metrics(), before_lru);
+
+    let (status, out) = call_as(&app, paths::PREPARE, third_body, Some("internal-secret")).await;
     assert_eq!(status, 202);
     assert!(matches!(out["estimate"].as_str(), Some("preparing" | "own")), "{out}");
     settle(&app);
-    let other_k = key(&app, &custom(json!({"parks": 5, "vibrant": 4})));
-    assert_eq!(cache(&app).origin_of(&other_k), Some(Origin::Internal));
+    let third_k = key(&app, &custom(json!({"parks": 5, "sights": 5})));
+    assert_eq!(cache(&app).origin_of(&third_k), Some(Origin::Internal));
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Public `POST /v1/profiles/prepare` cannot evict an internal cache entry and
+/// never populates `Map::custom` when refused.
+#[tokio::test]
+async fn public_prepare_cannot_evict_internal_cache_entry() {
+    let dir = scratch("pub-prep-evict");
+    let app = served_graph_public(wide_town(), &dir, 1, 0, 6, true, (3, Some(2)));
+    cache(&app).set_in_use(Duration::ZERO);
+    let internal_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}});
+    let (status, _) = call_as(&app, paths::PREPARE, internal_body, Some("internal-secret")).await;
+    assert_eq!(status, 202);
+    settle(&app);
+    let ik = key(&app, &wide());
+    assert_eq!(cache(&app).origin_of(&ik), Some(Origin::Internal));
+
+    let before_lru = app.maps[0].custom_metrics();
+    let pub_body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 4}});
+    let (status, out) = call_as(&app, paths::PREPARE, pub_body, Some("standard-secret")).await;
+    assert_eq!(status, 202, "{out}");
+    assert_ne!(out["estimate"], "preparing");
+    assert_eq!(cache(&app).origin_of(&ik), Some(Origin::Internal));
+    assert_eq!(app.maps[0].custom_metrics(), before_lru);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
