@@ -958,12 +958,20 @@ impl App {
         batch_settled += tt_settled;
         *settled += batch_settled;
 
+        let mode = crate::mode_of(&tree_m.p);
         let mut rows = Vec::with_capacity(unique_snaps.len());
         for (cell, dst) in cells.into_iter().zip(unique_snaps) {
             match cell {
-                MatrixCell::Reached { cost, distance, duration } => rows.push(Some((cost, distance, duration))),
-                MatrixCell::Unreachable => rows.push(None),
-                MatrixCell::Fallback(_) => {
+                MatrixCell::Reached { cost, distance, duration } => {
+                    map.telemetry.record_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                    rows.push(Some((cost, distance, duration)));
+                }
+                MatrixCell::Unreachable => {
+                    map.telemetry.record_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                    rows.push(None);
+                }
+                MatrixCell::Fallback(reason) => {
+                    map.telemetry.record_turn_table(mode, reason);
                     let mut leg_control = control.clone();
                     if leg_control.max_settled < MAX_SETTLED {
                         leg_control.max_settled = leg_control.max_settled.saturating_sub(batch_settled);

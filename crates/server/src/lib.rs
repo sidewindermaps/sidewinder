@@ -55,6 +55,7 @@ mod map;
 mod metric_key;
 mod polyline;
 mod shape;
+mod telemetry;
 pub use admission::{AllowedMethod, Endpoint, QueueKind};
 pub use family::{Family, Mount};
 pub use map::{DEFAULT_REGION, Map};
@@ -273,6 +274,8 @@ pub struct App {
     share: Option<share::Share>,
     /// On-demand customization: None unless a region's customizer is on.
     customizer: Option<Arc<customizer::Runner>>,
+    /// Lock-free runtime telemetry (page faults and turn-table outcomes).
+    pub(crate) telemetry: Arc<telemetry::Telemetry>,
 }
 
 impl App {
@@ -287,10 +290,12 @@ impl App {
     }
 
     /// A server for one map; add more with `with_map`.
-    pub fn of(map: Map) -> App {
+    pub fn of(mut map: Map) -> App {
         sidewinder_core::credit::prepare();
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let client_keys = Arc::new(clients::ClientKeys::default());
+        let telemetry = Arc::new(telemetry::Telemetry::default());
+        map.telemetry = telemetry.clone();
         App {
             maps: vec![map],
             keys: client_keys.clone(),
@@ -306,6 +311,7 @@ impl App {
             ref_source: None,
             share: None,
             customizer: None,
+            telemetry,
         }
     }
 
@@ -349,6 +355,7 @@ impl App {
         {
             map = map.with_weight_pool(pool);
         }
+        map.telemetry = self.telemetry.clone();
         self.maps.push(map);
         self.health.take();
         self.coverage.take();

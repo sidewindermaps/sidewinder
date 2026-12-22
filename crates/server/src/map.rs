@@ -108,6 +108,8 @@ pub struct Map {
     pub(crate) rider_ends: bool,
     /// The region's timetable (`--transit`), linked to this map.
     pub(crate) transit: Option<Arc<transit::Transit>>,
+    /// Shared runtime telemetry (page faults and turn-table outcomes).
+    pub(crate) telemetry: Arc<crate::telemetry::Telemetry>,
 }
 
 impl Map {
@@ -158,6 +160,7 @@ impl Map {
             pinned_set: Vec::new(),
             rider_ends: false,
             transit: None,
+            telemetry: Arc::new(crate::telemetry::Telemetry::default()),
         }
     }
 
@@ -517,6 +520,9 @@ impl Map {
             self.loose_leg_budget(&mut search.control, m, a, b);
         }
         let found = search.route(self.g, m, a, b);
+        if !bypass_turn_tables {
+            self.telemetry.record_turn_table(mode_of(&m.p), search.last_turn_table);
+        }
         let gave_up = search.gave_up;
         let settled = search.settled;
         let stopped = search.stopped;
@@ -560,6 +566,7 @@ impl Map {
         search.control = control.clone();
         self.loose_leg_budget(&mut search.control, m, a, b);
         let found = search.route(self.g, m, a, b);
+        self.telemetry.record_turn_table(mode_of(&m.p), search.last_turn_table);
         let gave_up = search.gave_up;
         self.return_search(search);
         if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -636,6 +643,7 @@ impl Map {
         let found = if passes.is_none() {
             plan::capped_single_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
                 let found = s.route(self.g, m, a, b);
+                self.telemetry.record_turn_table(mode_of(&m.p), s.last_turn_table);
                 biggest.set(biggest.get().max(s.settled));
                 if first.get().is_none() {
                     first.set(Some(s.settled));

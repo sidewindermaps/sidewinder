@@ -310,6 +310,8 @@ impl App {
                 "hierarchy",
                 serde_json::to_vec(&profiles::hierarchy(self)).expect("hierarchy"),
             );
+            // Runtime page-fault and turn-table CCH counters (internal only).
+            blocks.push(Place::Last, "telemetry", self.telemetry.to_json_bytes());
         }
         blocks
     }

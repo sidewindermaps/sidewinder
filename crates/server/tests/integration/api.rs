@@ -1505,6 +1505,25 @@ fn legacy_health(maps: &[LegacyHealthMap]) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "modes": sidewinder_server::profiles::modes(false),
         "hierarchy": maps.iter().map(|m| (m.region.clone(), json!("none"))).collect::<serde_json::Map<_, _>>(),
+        "telemetry": {
+            "threadRusageSupported": cfg!(target_os = "linux"),
+            "pageFaults": {
+                "requests": 0,
+                "warmRequests": 0,
+                "warmUsTotal": 0,
+                "coldRequests": 0,
+                "coldUsTotal": 0,
+                "majfltTotal": 0,
+                "majfltMax": 0,
+                "minfltTotal": 0,
+                "buckets": { "0": 0, "1-10": 0, "11-100": 0, "101-1000": 0, ">1000": 0 },
+            },
+            "turnTable": {
+                "bike": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                "walk": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                "car": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+            },
+        },
         "maps": maps.iter().map(|m| json!({
             "region": m.region,
             "builtAt": m.built_at,

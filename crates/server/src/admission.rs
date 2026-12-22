@@ -388,12 +388,13 @@ pub(crate) async fn run_within_limits_bytes(
     let ms = |t: Instant| (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
     let outcome = execute_within_limits(app, &what, started, wait, car, f).await;
     let r = match outcome {
-        Executed::Admitted(r, work) => {
+        Executed::Admitted(r, work, tel) => {
+            let suffix = tel.log_suffix();
             match &r {
-                Ok(JsonBytes { distance: Some(d), .. }) => eprintln!("{what}: {d} m in {} ms", ms(started)),
-                Ok(JsonBytes { work: Some(w), .. }) => eprintln!("{what}: {w} settled in {} ms", ms(started)),
-                Ok(_) => eprintln!("{what}: ok in {} ms", ms(started)),
-                Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
+                Ok(JsonBytes { distance: Some(d), .. }) => eprintln!("{what}: {d} m in {} ms{suffix}", ms(started)),
+                Ok(JsonBytes { work: Some(w), .. }) => eprintln!("{what}: {w} settled in {} ms{suffix}", ms(started)),
+                Ok(_) => eprintln!("{what}: ok in {} ms{suffix}", ms(started)),
+                Err(p) => eprintln!("{what}: {} {} in {} ms{suffix}", p.status, p.code, ms(started)),
             }
             eprintln!("request work: {} settled", work.used());
             r.map(|jb| jb.bytes)
@@ -404,7 +405,7 @@ pub(crate) async fn run_within_limits_bytes(
 }
 
 enum Executed<T> {
-    Admitted(Result<T, Problem>, Arc<sidewinder_core::search::WorkBudget>),
+    Admitted(Result<T, Problem>, Arc<sidewinder_core::search::WorkBudget>, crate::telemetry::RequestTelemetry),
     Busy(Problem),
 }
 
@@ -455,26 +456,60 @@ async fn execute_within_limits<T: Send + 'static>(
     let work = control.work.clone();
     let worker = app.clone();
     let metered = METERED.try_with(Clone::clone).ok();
-    let r = tokio::task::spawn_blocking(move || {
+    let (r, tel) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _car_permit = car_permit;
         // Includes failures and cancelled requests; the lease lasts until this
         // blocking work exits, even if the HTTP future has been dropped.
-        struct WorkRecord(Option<Metered>, SearchControl, Instant);
-        impl Drop for WorkRecord {
+        struct WorkRecord<'a> {
+            metered: Option<Metered>,
+            control: SearchControl,
+            started: Instant,
+            telemetry: &'a crate::telemetry::Telemetry,
+            faults_before: Option<crate::telemetry::ThreadFaults>,
+            finished: bool,
+        }
+        impl Drop for WorkRecord<'_> {
             fn drop(&mut self) {
-                if let Some(m) = &self.0 {
+                let elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if !self.finished {
+                    let faults = crate::telemetry::fault_delta(self.faults_before, crate::telemetry::thread_rusage());
+                    self.telemetry.record_request(elapsed_us, faults);
+                    crate::telemetry::reset_request_tt();
+                }
+                if let Some(m) = &self.metered {
                     m.ticket
-                        .work(self.1.work.legs() as u64, self.1.work.used() as u64, self.2.elapsed().as_millis() as u64);
+                        .work(self.control.work.legs() as u64, self.control.work.used() as u64, elapsed_us / 1000);
                 }
             }
         }
-        let _record = WorkRecord(metered, control.clone(), Instant::now());
-        f(&worker, &control)
+        let faults_before = crate::telemetry::thread_rusage();
+        crate::telemetry::reset_request_tt();
+        let mut record = WorkRecord {
+            metered,
+            control: control.clone(),
+            started: Instant::now(),
+            telemetry: &worker.telemetry,
+            faults_before,
+            finished: false,
+        };
+        let res = f(&worker, &control);
+        let elapsed_us = u64::try_from(record.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let faults = crate::telemetry::fault_delta(faults_before, crate::telemetry::thread_rusage());
+        let tt = crate::telemetry::take_request_tt();
+        worker.telemetry.record_request(elapsed_us, faults);
+        record.finished = true;
+        drop(record);
+        (res, crate::telemetry::RequestTelemetry { faults, tt })
     })
     .await
-    .unwrap_or_else(|_| Err(Problem::new(500, "internal", "Couldn't get a route. Try again in a moment.")));
-    Executed::Admitted(r, work)
+    .unwrap_or_else(|_| {
+        (
+            Err(Problem::new(500, "internal", "Couldn't get a route. Try again in a moment.")),
+            crate::telemetry::RequestTelemetry::default(),
+        )
+    });
+    Executed::Admitted(r, work, tel)
 }
 
 /// `run_within_limits`' answer before it's a response, for extension families
@@ -490,11 +525,12 @@ pub async fn search_within_limits(
 ) -> Result<Value, Problem> {
     let ms = |t: Instant| (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
     match execute_within_limits(app, &what, started, wait, car, f).await {
-        Executed::Admitted(r, work) => {
+        Executed::Admitted(r, work, tel) => {
+            let suffix = tel.log_suffix();
             match &r {
-                Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms", v["distance"], ms(started)),
-                Ok(v) => eprintln!("{what}: {} settled in {} ms", v["meta"]["work"], ms(started)),
-                Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
+                Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms{suffix}", v["distance"], ms(started)),
+                Ok(v) => eprintln!("{what}: {} settled in {} ms{suffix}", v["meta"]["work"], ms(started)),
+                Err(p) => eprintln!("{what}: {} {} in {} ms{suffix}", p.status, p.code, ms(started)),
             }
             eprintln!("request work: {} settled", work.used());
             r

@@ -22,4 +22,5 @@ mod rphast_matrix;
 mod security;
 mod sides;
 mod snap;
+mod telemetry;
 mod transit;
