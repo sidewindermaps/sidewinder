@@ -542,7 +542,7 @@ paths:
                     enum: [own, preparing, shared, none]
                   turnTable:
                     type: object
-                    description: Emitted only when `turnTable: true` was sent in the request.
+                    description: 'Emitted only when `turnTable: true` was sent in the request.'
                     required: [status]
                     properties:
                       status:
