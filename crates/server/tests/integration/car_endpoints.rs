@@ -1063,3 +1063,76 @@ async fn car_endpoints_with_avoid_tolls_ferries_preferences_and_blank() {
         assert_eq!(det["stops"][0]["extraDuration"], json!(0.0), "{label} on-route stop: {det}");
     }
 }
+
+#[tokio::test]
+async fn car_detours_mixed_ends_fwd_stop_on_tt_matches_baseline() {
+    use sidewinder_core::car::CAR_ENDS_FWD;
+    use sidewinder_core::hierarchy::{Junctions, OrderParams, Pool, junction_hierarchy, junction_order, turn_table};
+
+    let syn = build_synthetic_car_graph();
+    let mut g = syn.g.clone();
+    // Pick a public edge reachable from both ends on the synthetic graph and mark
+    // only its forward direction as ends-only (`CAR_ENDS_FWD`), leaving reverse public.
+    let mixed_e = (0..g.n_edges() as u32)
+        .find(|&e| {
+            let w = g.edge_way(e as usize) as usize;
+            let cw = g.car_ways[w];
+            cw.flags == 0 && cw.fwd > 0 && cw.bwd > 0 && sidewinder_core::car::area_of(&g, e).is_none() && e > 10 && e < 40
+        })
+        .expect("public bidirectional car edge");
+    let mut car_ways = g.car_ways.to_vec();
+    car_ways[g.edge_way(mixed_e as usize) as usize].flags = CAR_ENDS_FWD;
+    g.car_ways = keep(car_ways);
+    let mut car_ends = g.car_ends.to_vec();
+    car_ends.push([mixed_e, 99]);
+    car_ends.sort_unstable_by_key(|r| r[0]);
+    g.car_ends = keep(car_ends);
+    let g: &'static Graph = Box::leak(Box::new(g));
+
+    let dir = std::env::temp_dir().join(format!("sw-car-mixed-tt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let j = Junctions::of(g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = junction_hierarchy(&j, &order).unwrap();
+    let down = h.down();
+    let id = h.id();
+    let hier_path = dir.join("car_mixed.swmap.hier");
+    h.write(&hier_path, &json!({"graph": sidewinder_core::hierarchy::stamp_of(g)})).unwrap();
+    let car_p = Params::builtin("car", None).unwrap();
+    let prof = turn_table::Profile::of(g, "car", &car_p).unwrap();
+    let c = turn_table::customize(g, &h, &down, &prof);
+    turn_table::write(&turn_table::path_for(&hier_path, &prof), g, &id, &prof, &c, &json!({})).unwrap();
+    let pool = Arc::new(Pool::load(&hier_path, g).unwrap());
+    assert!(pool.refused.is_empty(), "refused: {:?}", pool.refused);
+
+    let app_plain = Arc::new(App::of(Map::new(g)));
+    let app_tt = Arc::new(App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(4));
+
+    let mixed_stop = at(g, mixed_e, 0.5).point;
+    let body = json!({
+        "mode": "car",
+        "profile": "fastest",
+        "from": syn.pub_origin,
+        "to": syn.pub_target,
+        "stops": [mixed_stop, syn.priv_shortcut_area1, syn.pub_origin],
+        "maxExtraDuration": 1800,
+    });
+    let (s_plain, want) = post(&app_plain, "detours", None, body.clone()).await;
+    let (s_tt, got) = post(&app_tt, "detours", None, body).await;
+    assert_eq!(s_plain, 200, "{want}");
+    assert_eq!(s_tt, 200, "{got}");
+    assert_eq!(got["stops"], want["stops"], "TT mismatch vs baseline:\ngot:  {got}\nwant: {want}");
+    assert!(
+        got["stops"][0].is_object(),
+        "mixed CAR_ENDS_FWD stop must stay reachable via its public reverse direction: {got}"
+    );
+    assert!(got["stops"][1].is_null(), "fully CAR_ENDS_ONLY stop must remain null: {got}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

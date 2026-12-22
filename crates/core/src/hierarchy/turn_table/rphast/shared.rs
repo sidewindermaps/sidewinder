@@ -142,6 +142,8 @@ impl SharedForwardQuery {
         }
         self.nodes_f.clear();
         self.dist_f.clear();
+        self.out_f.clear();
+        self.best_in_p.clear();
         self.parent_f.clear();
     }
 

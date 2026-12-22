@@ -114,10 +114,6 @@ const PARALLEL_MIN_REMAINING: usize = 4096;
 /// never drop `from`, `to`, or on-route stops at `maxExtraDuration = 0`.
 const EXTRA_TIME_EPS_S: f64 = 1e-3;
 
-/// Maximum per-side fallback legs resolved via `map.search_measured` before
-/// switching to a single pruned `Tree` pass (bike/walk only).
-const MAX_TT_SEARCH_FALLBACK_LEGS: usize = 8;
-
 /// Merges two peer results from a scoped parallel pair using `scope_abort` and
 /// isolated `WorkBudget`s charged back to `control.work` after join.
 fn finish_pair(
@@ -274,8 +270,17 @@ impl App {
             }
             let Some(s) = map.snapper.snap(g, m, p, STOP_SNAP_M) else { continue };
             // Precondition: for car, `car::Ends::of(m, sa.edge, sb.edge)` is empty,
-            // so any private/ends-only car stop is provably unreachable.
-            if is_car && sidewinder_core::car::area_of(g, s.edge).is_some() {
+            // so skip only stops where *every* usable direction is ends-only.
+            // Mixed edges (`CAR_ENDS_FWD` / `CAR_ENDS_BWD` with a public reverse
+            // direction) pass through to TT where `snap_eligible` triggers the
+            // pruned `Tree` fallback so the public direction is still evaluated.
+            if is_car
+                && sidewinder_core::car::area_of(g, s.edge).is_some()
+                && [s.edge * 2, s.edge * 2 + 1]
+                    .into_iter()
+                    .filter(|&de| m.usable(de))
+                    .all(|de| sidewinder_core::car::way(g, de).is_some_and(|c| sidewinder_core::car::ends_only(c, de)))
+            {
                 continue;
             }
             valid_idx.push(i);
@@ -388,8 +393,8 @@ impl App {
             if matches!(fc, MatrixCell::Unreachable) || matches!(bc, MatrixCell::Unreachable) {
                 continue;
             }
-            let f_fb = matches!(fc, MatrixCell::Fallback(_));
-            let b_fb = matches!(bc, MatrixCell::Fallback(_));
+            let f_fb = matches!(fc, MatrixCell::Fallback(_)) && !matches!(bc, MatrixCell::Reached { cost, .. } if cost > limit);
+            let b_fb = matches!(bc, MatrixCell::Fallback(_)) && !matches!(fc, MatrixCell::Reached { cost, .. } if cost > limit);
             if f_fb {
                 need_fwd_fb.push(k);
             }
@@ -398,61 +403,32 @@ impl App {
             }
         }
 
-        let total_fb = need_fwd_fb.len() + need_bwd_fb.len();
-        if total_fb > 0 {
-            if !is_car && m.potential.is_some() && total_fb <= MAX_TT_SEARCH_FALLBACK_LEGS {
-                for &k in &need_fwd_fb {
-                    if let Some((c2, _, _)) = bwd_vals[k]
-                        && c2 > limit
-                    {
-                        continue;
-                    }
-                    match map.search_measured(m, sa, &snaps[k], control, true) {
-                        Ok((found, s)) => {
-                            settled = settled.saturating_add(s);
-                            fwd_vals[k] = found;
-                        }
-                        Err(reason) => return Err(stopped(reason)),
-                    }
-                }
-                for &k in &need_bwd_fb {
-                    // Skip leg 2 when leg 1 failed to reach the stop or already blew `limit`.
-                    let Some((c1, _, _)) = fwd_vals[k] else { continue };
-                    if c1 > limit {
-                        continue;
-                    }
-                    match map.search_measured(m, &snaps[k], sb, control, true) {
-                        Ok((found, s)) => {
-                            settled = settled.saturating_add(s);
-                            bwd_vals[k] = found;
-                        }
-                        Err(reason) => return Err(stopped(reason)),
-                    }
-                }
-            } else {
-                let empty_ends = is_car.then(sidewinder_core::car::Ends::empty);
-                let (fwd_tree, bwd_tree) = self.run_detour_trees(
-                    map,
-                    DetourTreeSpec {
-                        m,
-                        sa,
-                        sb,
-                        limit,
-                        car_ends: empty_ends.as_ref(),
-                        need_fwd: !need_fwd_fb.is_empty(),
-                        need_bwd: !need_bwd_fb.is_empty(),
-                    },
-                    control,
-                )?;
-                for &k in &need_fwd_fb {
-                    fwd_vals[k] = fwd_tree.to_point(g, m, &snaps[k]).map(|(c, d, t)| (c, f64::from(d), f64::from(t)));
-                }
-                for &k in &need_bwd_fb {
-                    bwd_vals[k] = bwd_tree.from_point(g, m, &snaps[k]).map(|(c, d, t)| (c, f64::from(d), f64::from(t)));
-                }
-                settled = settled.saturating_add(fwd_tree.settled + bwd_tree.settled);
-                map.return_trees(fwd_tree, bwd_tree);
+        // Resolve all fallback legs through the `limit`-bounded pruned `Tree`
+        // pass so via-ban or mixed ends-only stops can never exhaust `control.work`
+        // chasing legal detours far beyond `limit` (matching baseline `Tree`).
+        if !need_fwd_fb.is_empty() || !need_bwd_fb.is_empty() {
+            let empty_ends = is_car.then(sidewinder_core::car::Ends::empty);
+            let (fwd_tree, bwd_tree) = self.run_detour_trees(
+                map,
+                DetourTreeSpec {
+                    m,
+                    sa,
+                    sb,
+                    limit,
+                    car_ends: empty_ends.as_ref(),
+                    need_fwd: !need_fwd_fb.is_empty(),
+                    need_bwd: !need_bwd_fb.is_empty(),
+                },
+                control,
+            )?;
+            for &k in &need_fwd_fb {
+                fwd_vals[k] = fwd_tree.to_point(g, m, &snaps[k]).map(|(c, d, t)| (c, f64::from(d), f64::from(t)));
             }
+            for &k in &need_bwd_fb {
+                bwd_vals[k] = bwd_tree.from_point(g, m, &snaps[k]).map(|(c, d, t)| (c, f64::from(d), f64::from(t)));
+            }
+            settled = settled.saturating_add(fwd_tree.settled + bwd_tree.settled);
+            map.return_trees(fwd_tree, bwd_tree);
         }
 
         for (k, &orig_i) in valid_idx.iter().enumerate() {

@@ -2659,20 +2659,6 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let via = g.via_tables(CAR);
         self.trim();
         self.active_car_ends = car_ends;
-        let mut tree_pot = if let Some(dst) = pot_target
-            && m.bounded_by_potential()
-            && (m.potential.is_some() || m.dist_potential.is_some())
-        {
-            let mut tp = self.tree_pot.take().unwrap_or_default();
-            if tp.prepare(g, m, &dst, limit, false) {
-                Some(tp)
-            } else {
-                self.tree_pot = Some(tp);
-                None
-            }
-        } else {
-            None
-        };
         if SIDES {
             self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
@@ -2691,6 +2677,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         if pending.as_ref().is_some_and(HashSet::is_empty) {
             return;
         }
+        let mut tree_pot = if let Some(dst) = pot_target
+            && m.bounded_by_potential()
+            && (m.potential.is_some() || m.dist_potential.is_some())
+        {
+            let mut tp = self.tree_pot.take().unwrap_or_default();
+            if tp.prepare(g, m, &dst, limit, false) {
+                Some(tp)
+            } else {
+                self.tree_pot = Some(tp);
+                None
+            }
+        } else {
+            None
+        };
         self.pairs.begin();
         let mut heap = std::mem::take(&mut self.heap);
         heap.clear();
@@ -3169,20 +3169,6 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let via = g.via_tables(CAR);
         self.trim();
         self.active_car_ends = car_ends;
-        let mut tree_pot = if let Some(src) = pot_target
-            && m.bounded_by_potential()
-            && (m.potential.is_some() || m.dist_potential.is_some())
-        {
-            let mut tp = self.tree_pot.take().unwrap_or_default();
-            if tp.prepare(g, m, &src, limit, true) {
-                Some(tp)
-            } else {
-                self.tree_pot = Some(tp);
-                None
-            }
-        } else {
-            None
-        };
         if SIDES {
             self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
@@ -3197,6 +3183,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         if self.stopped.is_some() {
             return;
         }
+        let mut tree_pot = if let Some(src) = pot_target
+            && m.bounded_by_potential()
+            && (m.potential.is_some() || m.dist_potential.is_some())
+        {
+            let mut tp = self.tree_pot.take().unwrap_or_default();
+            if tp.prepare(g, m, &src, limit, true) {
+                Some(tp)
+            } else {
+                self.tree_pot = Some(tp);
+                None
+            }
+        } else {
+            None
+        };
         self.pairs.begin();
         let mut heap = std::mem::take(&mut self.heap);
         heap.clear();
