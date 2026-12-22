@@ -1154,11 +1154,7 @@ mod tests {
             vec![SOURCE, SOURCE, SOURCE, 0, 0, 0, 0, 0, 0, 0, 0, 0], // sources with no sinks
         ];
         for (idx, role) in roles.iter().enumerate() {
-            assert_eq!(
-                source_side(&cell, role, None).unwrap(),
-                reference_source_side(&cell, role),
-                "edge case {idx}"
-            );
+            assert_eq!(source_side(&cell, role, None).unwrap(), reference_source_side(&cell, role), "edge case {idx}");
         }
     }
 
@@ -1480,11 +1476,7 @@ mod tests {
         let u = Union::from_graph(&g).unwrap();
         let j = u.junctions();
         for lift in [Lift::Stretch, Lift::Junction] {
-            let p = OrderParams {
-                lift,
-                leaf: 8,
-                balance: 0.25,
-            };
+            let p = OrderParams { lift, leaf: 8, balance: 0.25 };
             let want = reference_dissect(&j, Places::States(&u, lift), Cell::whole(&j), &p);
             for threads in [1, 2, 4, 8] {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();

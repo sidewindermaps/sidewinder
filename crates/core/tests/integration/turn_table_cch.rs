@@ -1464,11 +1464,36 @@ fn car_enclave_single_boundary_driveway_and_same_enclave() {
     net.edge(4, 5); // e4 CAR_ENDS_ONLY (area 1)
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[3, 1], [4, 1]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1524,11 +1549,36 @@ fn car_enclave_single_public_edge_bridge_between_two_driveways() {
     net.edge(2, 5); // e4 area 2
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[3, 1], [4, 2]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1598,16 +1648,66 @@ fn car_enclave_c_shaped_compound_matches_astar_adversarial() {
     net.edge(6, 3); // e9 priv arm 3 -> v3
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 120, bwd: 120, flags: 0, _pad: 0 },
-        CarWay { fwd: 10, bwd: 10, flags: 0, _pad: 0 },
-        CarWay { fwd: 10, bwd: 10, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 100, bwd: 100, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 5, bwd: 5, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 120, bwd: 120, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 120, bwd: 120, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 120, bwd: 120, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 120,
+            bwd: 120,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 100,
+            bwd: 100,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 5,
+            bwd: 5,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 120,
+            bwd: 120,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 120,
+            bwd: 120,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 120,
+            bwd: 120,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[5, 1], [6, 1], [7, 1], [8, 1], [9, 1]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1652,11 +1752,36 @@ fn car_enclave_single_boundary_turn_ban_bypass_falls_back_safely() {
     net.edge(4, 1); // e4 priv (area 1)
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[2, 1], [3, 1], [4, 1]]);
     let mut flags = g.node_flags.to_vec();
@@ -1710,27 +1835,54 @@ fn car_enclave_via_ban_spanning_boundary_falls_back_safely() {
     net.edge(5, 3); // e5 pub alt
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
-        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 40, bwd: 40, flags: 0, _pad: 0 },
-        CarWay { fwd: 40, bwd: 40, flags: 0, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: 0,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[3, 1]]);
     let clone_e1_fwd = (g.n_edges() * 2) as u32;
     let e3_bwd = 3 * 2 + 1;
-    let e1_fwd = 1 * 2;
+    let e1_fwd = 2;
     let e2_fwd = 2 * 2;
     let mut flags = g.node_flags.to_vec();
     flags[1] |= u32::from(sidewinder_core::kinds::N_CAR_BAN);
     flags[2] |= u32::from(sidewinder_core::kinds::N_CAR_BAN);
     g.node_flags = keep(flags);
     g.car_via_states = keep(vec![e1_fwd]);
-    g.car_via_turns = keep(vec![
-        [e3_bwd, e1_fwd, clone_e1_fwd],
-        [clone_e1_fwd, e2_fwd, graph::NONE],
-    ]);
+    g.car_via_turns = keep(vec![[e3_bwd, e1_fwd, clone_e1_fwd], [clone_e1_fwd, e2_fwd, graph::NONE]]);
     g.car_via_back = keep(vec![[e3_bwd, clone_e1_fwd]]);
     g.car_via_clones = keep(vec![[e1_fwd, clone_e1_fwd]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1773,9 +1925,24 @@ fn car_enclave_unreachable_one_way_private_end() {
     net.edge(1, 3); // e2 priv one-way in
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 0, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 0,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[2, 1]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1824,11 +1991,36 @@ fn car_enclave_two_boundary_destination_street() {
     net.edge(1, 2); // e4 CAR_ENDS_ONLY (area 1)
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: 0, _pad: 0 },
-        CarWay { fwd: 40, bwd: 40, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[4, 1]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1883,13 +2075,48 @@ fn car_enclave_three_boundary_slow_plaza_dominated_by_public() {
     net.edge(3, 5); // e6 priv slow
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
-        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
-        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
-        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
-        CarWay { fwd: 10, bwd: 10, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 10, bwd: 10, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 10, bwd: 10, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[4, 1], [5, 1], [6, 1]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -1949,15 +2176,60 @@ fn car_enclave_case_iii_public_loop_through_car_ban_node() {
     net.edge(0, 1); // e8 pub west stub
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 140, bwd: 0, flags: 0, _pad: 0 },
-        CarWay { fwd: 140, bwd: 0, flags: 0, _pad: 0 },
-        CarWay { fwd: 140, bwd: 0, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: 0, _pad: 0 },
-        CarWay { fwd: 20, bwd: 20, flags: 0, _pad: 0 },
-        CarWay { fwd: 20, bwd: 20, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 140,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 140,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 140,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 20,
+            bwd: 20,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 20,
+            bwd: 20,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[0, 1]]);
     let mut flags = g.node_flags.to_vec();
@@ -1965,12 +2237,16 @@ fn car_enclave_case_iii_public_loop_through_car_ban_node() {
     g.node_flags = keep(flags);
     // Unrelated pair ban e2_fwd (4) -> e5_fwd (10) at node 4 (does NOT block e2_fwd -> e3_fwd!).
     g.car_turn_bans = keep(vec![[4, 10]]);
+    // Also populate car_via_turns so `m.has_via_bans()` is true (making this test
+    // strictly fail if `bounded_public_arrivals` skips `N_CAR_BAN` when via-bans exist).
+    g.car_via_turns = keep(vec![[4, 10, graph::NONE]]);
     g.graph_id = graph::compute_graph_id(&g);
 
     let dir = scratch_dir("car-enclave-case-iii-ban");
     let pool = build_pool_with_tt(&g, &dir, &["car"], true);
     let p = Params::builtin("car", None).unwrap();
     let m_base = Metric::lazy(&g, p.clone());
+    assert!(m_base.has_via_bans(), "test precondition: metric must have via-bans enabled");
     let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
     let mut s_astar = Search::new(&g);
     let mut s_tt = Search::new(&g);
@@ -2023,10 +2299,30 @@ fn car_enclave_public_shut_in_pocket_opens_extra_area() {
     net.edge(3, 4); // e3 CAR_ENDS_ONLY (area 2)
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 0, flags: 0, _pad: 0 },
-        CarWay { fwd: 40, bwd: 40, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 40, bwd: 40, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 0,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[1, 1], [3, 2]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -2068,10 +2364,30 @@ fn car_enclave_respects_search_control_and_charges_settled() {
     net.edge(3, 4); // e3 priv (area 1)
     let mut g = net.build();
     g.car_ways = keep(vec![
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
-        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 30,
+            bwd: 30,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
     ]);
     g.car_ends = keep(vec![[2, 1], [3, 1]]);
     g.graph_id = graph::compute_graph_id(&g);
@@ -2160,10 +2476,7 @@ fn missouri_car_private_tt_parity_and_bench() {
         if des.len() == 1 {
             let de = des[0];
             let s = if de & 1 == 0 { dst.frac - src.frac } else { src.frac - dst.frac };
-            return (
-                f64::from(g.edge_len((de >> 1) as usize)) * s,
-                f64::from(m_base.seconds(de)) * s,
-            );
+            return (f64::from(g.edge_len((de >> 1) as usize)) * s, f64::from(m_base.seconds(de)) * s);
         }
         let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
         let mut dist = f64::from(g.edge_len((des[0] >> 1) as usize)) * s0;
@@ -2196,7 +2509,10 @@ fn missouri_car_private_tt_parity_and_bench() {
         let (se, de) = match i % 3 {
             0 => (priv_edges[(next() as usize) % priv_edges.len()], pub_edges[(next() as usize) % pub_edges.len()]),
             1 => (pub_edges[(next() as usize) % pub_edges.len()], priv_edges[(next() as usize) % priv_edges.len()]),
-            _ => (priv_edges[(next() as usize) % priv_edges.len()], priv_edges[(next() as usize) % priv_edges.len()]),
+            _ => (
+                priv_edges[(next() as usize) % priv_edges.len()],
+                priv_edges[(next() as usize) % priv_edges.len()],
+            ),
         };
         let src = at(g, se, 0.25 + (next() as f64 / u32::MAX as f64) * 0.5);
         let dst = at(g, de, 0.25 + (next() as f64 / u32::MAX as f64) * 0.5);

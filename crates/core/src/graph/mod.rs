@@ -309,16 +309,12 @@ impl Graph {
     /// `edge_area`, cached once per graph for the current slice.
     pub fn edge_area_hash(&self) -> std::borrow::Cow<'_, str> {
         let key = (
-            if self.edge_area.is_empty() {
-                0
-            } else {
-                self.edge_area.as_ptr() as usize
-            },
+            if self.edge_area.is_empty() { 0 } else { self.edge_area.as_ptr() as usize },
             self.edge_area.len(),
         );
-        let cached = self.edge_area_hash_cache.get_or_init(|| {
-            (key.0, key.1, sha256::hex(&sha256::digest(self.edge_area)[..16]))
-        });
+        let cached = self
+            .edge_area_hash_cache
+            .get_or_init(|| (key.0, key.1, sha256::hex(&sha256::digest(self.edge_area)[..16])));
         if (cached.0, cached.1) == key {
             std::borrow::Cow::Borrowed(&cached.2)
         } else {

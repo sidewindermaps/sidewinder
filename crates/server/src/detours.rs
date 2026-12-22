@@ -116,12 +116,7 @@ const EXTRA_TIME_EPS_S: f64 = 1e-3;
 
 /// Merges two peer results from a scoped parallel pair using `scope_abort` and
 /// isolated `WorkBudget`s charged back to `control.work` after join.
-fn finish_pair(
-    control: &SearchControl,
-    r1: Result<(), SearchStopped>,
-    r2: Result<(), SearchStopped>,
-    settled: usize,
-) -> Result<(), SearchStopped> {
+fn finish_pair(control: &SearchControl, r1: Result<(), SearchStopped>, r2: Result<(), SearchStopped>, settled: usize) -> Result<(), SearchStopped> {
     let charge = control.work.charge(settled);
     if control.is_cancelled() {
         return Err(SearchStopped::Cancelled);
@@ -148,12 +143,7 @@ impl App {
     /// `self.join` whenever both are needed and the work budget permits
     /// deterministic execution), returning `(fwd, bwd)` on success or returning
     /// both trees to `map` on error.
-    fn run_detour_trees(
-        &self,
-        map: &crate::map::Map,
-        spec: DetourTreeSpec<'_>,
-        control: &SearchControl,
-    ) -> Result<(Tree, Tree), Problem> {
+    fn run_detour_trees(&self, map: &crate::map::Map, spec: DetourTreeSpec<'_>, control: &SearchControl) -> Result<(Tree, Tree), Problem> {
         let g = map.g;
         let DetourTreeSpec {
             m,
@@ -295,11 +285,7 @@ impl App {
 
         // Strict slack above `limit` so boundary paths `c1 + c2 <= limit` are
         // never pruned by float rounding while rejecting far stops early.
-        let tt_limit = if limit.is_finite() {
-            (limit * (1.0 + 1e-4) + 1e-2).min(INF)
-        } else {
-            INF
-        };
+        let tt_limit = if limit.is_finite() { (limit * (1.0 + 1e-4) + 1e-2).min(INF) } else { INF };
 
         let (mut fwd_q, mut fwd_rphast) = map
             .tt_matrices

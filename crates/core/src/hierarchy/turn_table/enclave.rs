@@ -241,15 +241,9 @@ pub(crate) fn prepare(
 ) -> PrepareResult {
     let mut budget = Budget::new(control);
     match prepare_inner(tt, g, m, reader, src, dst, &mut budget) {
-        Ok(plan) => PrepareResult::Ready {
-            plan,
-            settled: budget.pops,
-        },
+        Ok(plan) => PrepareResult::Ready { plan, settled: budget.pops },
         Err(Abort::Ineligible) => PrepareResult::Ineligible { settled: budget.pops },
-        Err(Abort::Stopped(reason)) => PrepareResult::Stopped {
-            reason,
-            settled: budget.pops,
-        },
+        Err(Abort::Stopped(reason)) => PrepareResult::Stopped { reason, settled: budget.pops },
     }
 }
 
@@ -365,13 +359,7 @@ fn prepare_inner(
     })
 }
 
-fn raw_snap_seeds_fwd(
-    tt: &TurnTable,
-    g: &Graph,
-    ends: &car::Ends,
-    reader: &mut MetricReader<'_, '_>,
-    src: &crate::search::Snap,
-) -> Vec<EnclaveSeed> {
+fn raw_snap_seeds_fwd(tt: &TurnTable, g: &Graph, ends: &car::Ends, reader: &mut MetricReader<'_, '_>, src: &crate::search::Snap) -> Vec<EnclaveSeed> {
     let mut out = Vec::with_capacity(2);
     let sf = src.edge * 2;
     let sb = sf + 1;
@@ -396,13 +384,7 @@ fn raw_snap_seeds_fwd(
     out
 }
 
-fn raw_snap_seeds_bwd(
-    tt: &TurnTable,
-    g: &Graph,
-    ends: &car::Ends,
-    reader: &mut MetricReader<'_, '_>,
-    dst: &crate::search::Snap,
-) -> Vec<EnclaveSeed> {
+fn raw_snap_seeds_bwd(tt: &TurnTable, g: &Graph, ends: &car::Ends, reader: &mut MetricReader<'_, '_>, dst: &crate::search::Snap) -> Vec<EnclaveSeed> {
     let mut out = Vec::with_capacity(2);
     let tf = dst.edge * 2;
     let tb = tf + 1;
@@ -489,20 +471,22 @@ fn expand_enclave_fwd(
                     let arrive = ext_cost + portion(w, share);
                     if arrive.is_finite() && direct_enc.is_none_or(|(b, _)| arrive < b) {
                         let node = arena.len() as u32;
-                        arena.push(PathNode { de: next_de, parent: item.node });
+                        arena.push(PathNode {
+                            de: next_de,
+                            parent: item.node,
+                        });
                         *direct_enc = Some((arrive, node));
                     }
                 }
                 let cand = ext_cost + w;
                 if dist.get(&next_de).copied().is_none_or(|d| cand < d) {
                     let node = arena.len() as u32;
-                    arena.push(PathNode { de: next_de, parent: item.node });
-                    dist.insert(next_de, cand);
-                    heap.push(HeapItem {
-                        cost: cand,
+                    arena.push(PathNode {
                         de: next_de,
-                        node,
+                        parent: item.node,
                     });
+                    dist.insert(next_de, cand);
+                    heap.push(HeapItem { cost: cand, de: next_de, node });
                 }
             } else {
                 let seed_cost = ext_cost + w;
@@ -598,11 +582,7 @@ fn expand_enclave_bwd(
                         parent: item.node,
                     });
                     dist.insert(prev_de, cand);
-                    heap.push(HeapItem {
-                        cost: cand,
-                        de: prev_de,
-                        node,
-                    });
+                    heap.push(HeapItem { cost: cand, de: prev_de, node });
                 }
             } else {
                 let seed_cost = w + ext_cost;
@@ -855,11 +835,7 @@ fn certify_no_reentry(
 
     // Multi-edge via-bans at any boundary junction could make a direct public
     // turn legal as a pair yet illegal in context; fall back cleanly.
-    if m.has_via_bans()
-        && boundaries
-            .keys()
-            .any(|&v| g.node_flags[v as usize] & u32::from(N_CAR_BAN) != 0)
-    {
+    if m.has_via_bans() && boundaries.keys().any(|&v| g.node_flags[v as usize] & u32::from(N_CAR_BAN) != 0) {
         return Ok(false);
     }
 
@@ -933,14 +909,7 @@ fn certify_no_reentry(
 
 /// Theorem 1 at junction `v`: no excursion `p ∈ pub_in -> E_enc+ -> q ∈ pub_out`
 /// may strictly beat the closed public turn `T^*_v(p, q)`.
-fn check_single_junction_no_shortcut(
-    tt: &TurnTable,
-    g: &Graph,
-    m: &Metric,
-    v: u32,
-    b: &Boundary,
-    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
-) -> bool {
+fn check_single_junction_no_shortcut(tt: &TurnTable, g: &Graph, m: &Metric, v: u32, b: &Boundary, enc_dists: &HashMap<u32, HashMap<u32, f64>>) -> bool {
     for &p in &b.pub_in {
         for &q in &b.pub_out {
             let mut min_enc = f64::INFINITY;
@@ -967,11 +936,7 @@ fn check_single_junction_no_shortcut(
             if !min_enc.is_finite() {
                 continue;
             }
-            let pub_turn = if m.has_via_bans() {
-                m.turn(p, q)
-            } else {
-                closed_turn_at(tt, g, m, v, p, q)
-            };
+            let pub_turn = if m.has_via_bans() { m.turn(p, q) } else { closed_turn_at(tt, g, m, v, p, q) };
             if !pub_turn.is_finite() || min_enc < f64::from(pub_turn) + CERT_EPS {
                 return false;
             }
@@ -982,13 +947,7 @@ fn check_single_junction_no_shortcut(
 
 /// Case I (`v_a == v_c = v`): `e1 -> p1 -> P1 -> e_in -> C_mid -> e2 -> q`
 /// cannot beat the direct turn `e1 -> q` at `v`.
-fn check_case_i(
-    _g: &Graph,
-    m: &Metric,
-    boundaries: &HashMap<u32, Boundary>,
-    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
-    check_vs: &[u32],
-) -> bool {
+fn check_case_i(_g: &Graph, m: &Metric, boundaries: &HashMap<u32, Boundary>, enc_dists: &HashMap<u32, HashMap<u32, f64>>, check_vs: &[u32]) -> bool {
     for &v in check_vs {
         let bv = &boundaries[&v];
         if bv.pub_out.is_empty() || bv.enc_out.is_empty() {
@@ -1003,11 +962,7 @@ fn check_case_i(
                     let Some(&dc) = enc_dists[&e_in].get(&e2) else {
                         continue;
                     };
-                    let min_tin = b_any
-                        .pub_in
-                        .iter()
-                        .map(|&p| f64::from(m.turn(p, e_in)))
-                        .fold(f64::INFINITY, f64::min);
+                    let min_tin = b_any.pub_in.iter().map(|&p| f64::from(m.turn(p, e_in))).fold(f64::INFINITY, f64::min);
                     let c = min_tin + dc;
                     if c < min_entry_to_e2 {
                         min_entry_to_e2 = c;
@@ -1021,11 +976,7 @@ fn check_case_i(
                 if e1 == e2 {
                     continue;
                 }
-                let min_t_leave = bv
-                    .pub_out
-                    .iter()
-                    .map(|&p1| f64::from(m.turn(e1, p1)))
-                    .fold(f64::INFINITY, f64::min);
+                let min_t_leave = bv.pub_out.iter().map(|&p1| f64::from(m.turn(e1, p1))).fold(f64::INFINITY, f64::min);
                 for &q in &bv.pub_out {
                     let t_e2_q = m.turn(e2, q);
                     if !t_e2_q.is_finite() {
@@ -1045,13 +996,7 @@ fn check_case_i(
 
 /// Case II (`v_b == v_d = v`): `p -> e_in1 -> C_mid -> e_out -> P2 -> p2 -> e_in2`
 /// cannot beat the direct turn `p -> e_in2` at `v`.
-fn check_case_ii(
-    _g: &Graph,
-    m: &Metric,
-    boundaries: &HashMap<u32, Boundary>,
-    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
-    check_vs: &[u32],
-) -> bool {
+fn check_case_ii(_g: &Graph, m: &Metric, boundaries: &HashMap<u32, Boundary>, enc_dists: &HashMap<u32, HashMap<u32, f64>>, check_vs: &[u32]) -> bool {
     for &v in check_vs {
         let bv = &boundaries[&v];
         if bv.pub_in.is_empty() || bv.enc_in.is_empty() {
@@ -1064,11 +1009,7 @@ fn check_case_ii(
                     let Some(&dc) = enc_dists[&e_in1].get(&e_out) else {
                         continue;
                     };
-                    let min_tout = b_any
-                        .pub_out
-                        .iter()
-                        .map(|&q| f64::from(m.turn(e_out, q)))
-                        .fold(f64::INFINITY, f64::min);
+                    let min_tout = b_any.pub_out.iter().map(|&q| f64::from(m.turn(e_out, q))).fold(f64::INFINITY, f64::min);
                     let c = dc + min_tout;
                     if c < min_e1_to_exit {
                         min_e1_to_exit = c;
@@ -1082,11 +1023,7 @@ fn check_case_ii(
                 if e_in1 == e_in2 {
                     continue;
                 }
-                let min_t_reenter = bv
-                    .pub_in
-                    .iter()
-                    .map(|&p2| f64::from(m.turn(p2, e_in2)))
-                    .fold(f64::INFINITY, f64::min);
+                let min_t_reenter = bv.pub_in.iter().map(|&p2| f64::from(m.turn(p2, e_in2))).fold(f64::INFINITY, f64::min);
                 for &p in &bv.pub_in {
                     let t_p_e1 = m.turn(p, e_in1);
                     if !t_p_e1.is_finite() {
@@ -1135,11 +1072,7 @@ fn check_case_iii(
                 continue;
             }
             for &e_in in &bv.enc_in {
-                let min_enter = bv
-                    .pub_in
-                    .iter()
-                    .map(|&p| f64::from(m.turn(p, e_in)))
-                    .fold(f64::INFINITY, f64::min);
+                let min_enter = bv.pub_in.iter().map(|&p| f64::from(m.turn(p, e_in))).fold(f64::INFINITY, f64::min);
                 if !min_enter.is_finite() {
                     continue;
                 }
@@ -1436,21 +1369,13 @@ fn check_case_iv(
     let mut min_c_mid = f64::INFINITY;
     for b_in in boundaries.values() {
         for &e_in in &b_in.enc_in {
-            let min_tin = b_in
-                .pub_in
-                .iter()
-                .map(|&p| f64::from(m.turn(p, e_in)))
-                .fold(f64::INFINITY, f64::min);
+            let min_tin = b_in.pub_in.iter().map(|&p| f64::from(m.turn(p, e_in))).fold(f64::INFINITY, f64::min);
             for b_out in boundaries.values() {
                 for &e_out in &b_out.enc_out {
                     let Some(&dc) = enc_dists[&e_in].get(&e_out) else {
                         continue;
                     };
-                    let min_tout = b_out
-                        .pub_out
-                        .iter()
-                        .map(|&q| f64::from(m.turn(e_out, q)))
-                        .fold(f64::INFINITY, f64::min);
+                    let min_tout = b_out.pub_out.iter().map(|&q| f64::from(m.turn(e_out, q))).fold(f64::INFINITY, f64::min);
                     let c = min_tin + dc + min_tout;
                     if c < min_c_mid {
                         min_c_mid = c;
@@ -1520,9 +1445,24 @@ mod tests {
         let mut g = net.build();
         g.car_ways = Box::leak(
             vec![
-                CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-                CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
-                CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+                CarWay {
+                    fwd: 50,
+                    bwd: 50,
+                    flags: 0,
+                    _pad: 0,
+                },
+                CarWay {
+                    fwd: 50,
+                    bwd: 50,
+                    flags: 0,
+                    _pad: 0,
+                },
+                CarWay {
+                    fwd: 30,
+                    bwd: 30,
+                    flags: CAR_ENDS_ONLY,
+                    _pad: 0,
+                },
             ]
             .into_boxed_slice(),
         );
@@ -1564,22 +1504,8 @@ mod tests {
         let tie_dc = pub_t - t_in - t_out;
         assert!(!check_single_junction_no_shortcut(&tt, &g, &m, 1, &b, &make_dists(tie_dc)));
         // Near-tie (`min_enc == pub_t + 0.5 * CERT_EPS`) must be rejected.
-        assert!(!check_single_junction_no_shortcut(
-            &tt,
-            &g,
-            &m,
-            1,
-            &b,
-            &make_dists(tie_dc + 0.5 * CERT_EPS)
-        ));
+        assert!(!check_single_junction_no_shortcut(&tt, &g, &m, 1, &b, &make_dists(tie_dc + 0.5 * CERT_EPS)));
         // Strictly more expensive (`min_enc == pub_t + 2.0 * CERT_EPS`) must pass.
-        assert!(check_single_junction_no_shortcut(
-            &tt,
-            &g,
-            &m,
-            1,
-            &b,
-            &make_dists(tie_dc + 2.0 * CERT_EPS)
-        ));
+        assert!(check_single_junction_no_shortcut(&tt, &g, &m, 1, &b, &make_dists(tie_dc + 2.0 * CERT_EPS)));
     }
 }

@@ -1939,8 +1939,7 @@ impl TreePotentials {
             }
         }
 
-        let need_per_m =
-            self.primary_est.as_ref().is_some_and(|e| e.per_m > 0.0) || self.secondary_est.as_ref().is_some_and(|e2| e2.per_m > 0.0);
+        let need_per_m = self.primary_est.as_ref().is_some_and(|e| e.per_m > 0.0) || self.secondary_est.as_ref().is_some_and(|e2| e2.per_m > 0.0);
         let dist_eligible = dist_pot.is_some()
             && blend.is_none()
             && (self.k > 0.0 || need_per_m)
@@ -2334,10 +2333,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             m,
             src,
             ForwardSpec {
-                bound: ForwardBound::Trip {
-                    goal: dst.point,
-                    cost: limit,
-                },
+                bound: ForwardBound::Trip { goal: dst.point, cost: limit },
                 pending: None,
                 early: None,
                 cap: Cap::NONE,
@@ -3090,17 +3086,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// Every state that can lie on a `src -> stop -> dst` trip of cost `<= limit`
     /// is explored identically to `backward`.
     pub fn backward_from(&mut self, g: &Graph, m: &Metric, dst: &Snap, src: &Snap, limit: f32) {
-        self.backward_bounded(
-            g,
-            m,
-            dst,
-            ForwardBound::Trip {
-                goal: src.point,
-                cost: limit,
-            },
-            Cap::NONE,
-            Some(*src),
-        );
+        self.backward_bounded(g, m, dst, ForwardBound::Trip { goal: src.point, cost: limit }, Cap::NONE, Some(*src));
     }
 
     /// Backward into `dst`, covering every preferred route into it that

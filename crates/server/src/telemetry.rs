@@ -372,35 +372,19 @@ mod tests {
         assert_eq!(fault_delta(Some(ThreadFaults { majflt: 5, minflt: 10 }), None), None);
         assert_eq!(fault_delta(None, None), None);
         assert_eq!(
-            fault_delta(
-                Some(ThreadFaults { majflt: 3, minflt: 20 }),
-                Some(ThreadFaults { majflt: 8, minflt: 35 })
-            ),
+            fault_delta(Some(ThreadFaults { majflt: 3, minflt: 20 }), Some(ThreadFaults { majflt: 8, minflt: 35 })),
             Some(ThreadFaults { majflt: 5, minflt: 15 })
         );
         // Backwards / wrapped counters saturate cleanly to zero.
         assert_eq!(
-            fault_delta(
-                Some(ThreadFaults { majflt: 10, minflt: 50 }),
-                Some(ThreadFaults { majflt: 4, minflt: 12 })
-            ),
+            fault_delta(Some(ThreadFaults { majflt: 10, minflt: 50 }), Some(ThreadFaults { majflt: 4, minflt: 12 })),
             Some(ThreadFaults { majflt: 0, minflt: 0 })
         );
     }
 
     #[test]
     fn bucket_classification_covers_all_boundaries() {
-        for (majflt, want) in [
-            (0, 0),
-            (1, 1),
-            (10, 1),
-            (11, 2),
-            (100, 2),
-            (101, 3),
-            (1000, 3),
-            (1001, 4),
-            (u64::MAX, 4),
-        ] {
+        for (majflt, want) in [(0, 0), (1, 1), (10, 1), (11, 2), (100, 2), (101, 3), (1000, 3), (1001, 4), (u64::MAX, 4)] {
             assert_eq!(bucket_index(majflt), want, "majflt={majflt}");
         }
     }

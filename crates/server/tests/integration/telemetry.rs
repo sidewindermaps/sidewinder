@@ -174,11 +174,7 @@ async fn health_exposes_telemetry_only_to_internal_callers_and_records_via_ban_f
     let pf = &internal["telemetry"]["pageFaults"];
     if cfg!(target_os = "linux") {
         assert_eq!(pf["requests"], 2, "{internal}");
-        assert_eq!(
-            pf["warmRequests"].as_u64().unwrap() + pf["coldRequests"].as_u64().unwrap(),
-            2,
-            "{internal}"
-        );
+        assert_eq!(pf["warmRequests"].as_u64().unwrap() + pf["coldRequests"].as_u64().unwrap(), 2, "{internal}");
     } else {
         assert_eq!(pf["requests"], 0, "{internal}");
     }

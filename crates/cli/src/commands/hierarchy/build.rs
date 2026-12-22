@@ -715,7 +715,7 @@ mod tests {
             distance_scope: None,
             from_hier: None,
             prune_dominated: false,
-            leaf: 64,
+            leaf: 256,
             balance: 0.25,
             threads: Some(1),
             order_file: None,

@@ -960,24 +960,38 @@ fn shared_many_to_one_and_bounded_match_one_to_many() {
                 match want[i] {
                     MatrixCell::Reached { cost, .. } if cost < max_cost * (1.0 - 1e-5) - 1e-5 => match b_m2o[i] {
                         MatrixCell::Reached { cost: gc, .. } => {
-                            assert!((gc - cost).abs() <= (cost * 1e-4).max(1e-3), "{name} m2o bound={max_cost} src {i}: {gc} vs {cost}");
+                            assert!(
+                                (gc - cost).abs() <= (cost * 1e-4).max(1e-3),
+                                "{name} m2o bound={max_cost} src {i}: {gc} vs {cost}"
+                            );
                         }
                         other => panic!("{name} m2o bound={max_cost} src {i}: expected Reached({cost}), got {other:?}"),
                     },
                     MatrixCell::Reached { cost, .. } if cost > max_cost * (1.0 + 1e-5) + 1e-5 => {
-                        assert_eq!(b_m2o[i], MatrixCell::Unreachable, "{name} m2o bound={max_cost} src {i}: cost={cost} should be pruned");
+                        assert_eq!(
+                            b_m2o[i],
+                            MatrixCell::Unreachable,
+                            "{name} m2o bound={max_cost} src {i}: cost={cost} should be pruned"
+                        );
                     }
                     _ => {}
                 }
                 match full_o2m[i] {
                     MatrixCell::Reached { cost, .. } if cost < max_cost * (1.0 - 1e-5) - 1e-5 => match b_o2m[i] {
                         MatrixCell::Reached { cost: gc, .. } => {
-                            assert!((gc - cost).abs() <= (cost * 1e-4).max(1e-3), "{name} o2m bound={max_cost} dst {i}: {gc} vs {cost}");
+                            assert!(
+                                (gc - cost).abs() <= (cost * 1e-4).max(1e-3),
+                                "{name} o2m bound={max_cost} dst {i}: {gc} vs {cost}"
+                            );
                         }
                         other => panic!("{name} o2m bound={max_cost} dst {i}: expected Reached({cost}), got {other:?}"),
                     },
                     MatrixCell::Reached { cost, .. } if cost > max_cost * (1.0 + 1e-5) + 1e-5 => {
-                        assert_eq!(b_o2m[i], MatrixCell::Unreachable, "{name} o2m bound={max_cost} dst {i}: cost={cost} should be pruned");
+                        assert_eq!(
+                            b_o2m[i],
+                            MatrixCell::Unreachable,
+                            "{name} o2m bound={max_cost} dst {i}: cost={cost} should be pruned"
+                        );
                     }
                     _ => {}
                 }

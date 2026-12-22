@@ -788,6 +788,7 @@ fn read_detours(v: Value) -> sidewinder_server::DetoursBody {
 /// - plain unaccelerated `Tree::forward` / `Tree::backward`
 /// - parallel hierarchy-bound-pruned `Tree::forward_to` / `Tree::backward_from`
 /// - parallel Turn-Table CCH `one_to_many_bounded` + `many_to_one_bounded`
+///
 /// across bike (`safer`, `direct`), walk (`walk-direct`, `walk-chill` with `sides`),
 /// `avoid` overlays, custom profiles, same-edge stops, off-map stops, `maxExtraDuration = 0`,
 /// worker counts (`1` vs `4`), and work-budget exhaustion.
@@ -797,7 +798,12 @@ fn detours_parallel_pruned_and_tt_match_baseline_tree() {
     let dir_w = scratch_dir("detours-weights");
     let dir_tt = scratch_dir("detours-tt");
     let pool_w = build_pool(g, &dir_w, &["safer", "direct", "walk-direct", "walk-chill"], &[]);
-    let pool_tt = build_pool(g, &dir_tt, &["safer", "direct", "walk-direct", "walk-chill"], &["safer", "direct", "walk-direct"]);
+    let pool_tt = build_pool(
+        g,
+        &dir_tt,
+        &["safer", "direct", "walk-direct", "walk-chill"],
+        &["safer", "direct", "walk-direct"],
+    );
 
     let app_plain = App::of(Map::new(g));
     let app_w_1 = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(1);
@@ -835,12 +841,7 @@ fn detours_parallel_pruned_and_tt_match_baseline_tree() {
     for (idx, req) in requests.iter().enumerate() {
         let body = read_detours(req.clone());
         let want = app_plain.detours(&body).unwrap();
-        for (label, app) in [
-            ("weights-1w", &app_w_1),
-            ("weights-4w", &app_w_4),
-            ("tt-1w", &app_tt_1),
-            ("tt-4w", &app_tt_4),
-        ] {
+        for (label, app) in [("weights-1w", &app_w_1), ("weights-4w", &app_w_4), ("tt-1w", &app_tt_1), ("tt-4w", &app_tt_4)] {
             let got = app.detours(&body).unwrap();
             assert_eq!(got["distance"], want["distance"], "case {idx} ({label}) distance mismatch");
             assert_eq!(got["duration"], want["duration"], "case {idx} ({label}) duration mismatch");
