@@ -101,9 +101,10 @@ const MAX_WITNESS_RAW_PROBES: usize = 24;
 /// Maximum non-empty (`len_u > 0 && len_v > 0`) candidate witnesses prefetched
 /// per shortcut in Wave C2.
 const MAX_WITNESS_NONEMPTY: usize = 8;
-/// Direct-mapped per-query advised-page cache size (power of two; 32 KiB when
-/// allocated on a cold query, 0 bytes on warm queries).
-const SEEN_PAGE_SLOTS: usize = 4096;
+/// Direct-mapped per-query advised-page cache size (power of two; 128 KiB when
+/// allocated on a cold query, 0 bytes on warm queries — covers the full 64 MiB
+/// query budget on Linux 4 KiB pages without cache evictions).
+const SEEN_PAGE_SLOTS: usize = 16_384;
 const SEEN_PAGE_MASK: usize = SEEN_PAGE_SLOTS - 1;
 
 /// Enables or disables Turn-Table CCH cold-trip prefetching process-wide.
@@ -257,11 +258,26 @@ impl PrefetchScratch {
     }
 
     /// Marks the start of a new query or matrix request without allocating.
-    /// The first cold wave in this session lazily resets `advised_pages` and
-    /// `query_bytes`, and subsequent waves/targets in the same session share them.
+    /// The first cold wave in this session lazily resets `advised_pages`, and
+    /// subsequent waves/targets in the same session share the dedup cache and
+    /// byte budget.
     #[inline]
     pub(super) fn reset_session(&mut self) {
         self.session_active = false;
+        self.query_bytes = 0;
+    }
+
+    /// Returns whether this query/matrix session has already reached the
+    /// per-query total byte cap (`MAX_QUERY_PREFETCH_BYTES`).
+    #[inline]
+    pub(crate) fn budget_exhausted(&self) -> bool {
+        self.query_bytes >= MAX_QUERY_PREFETCH_BYTES
+    }
+
+    #[cfg(test)]
+    pub(super) fn exhaust_budget_for_test(&mut self) {
+        self.ensure_session();
+        self.query_bytes = MAX_QUERY_PREFETCH_BYTES;
     }
 
     /// Lazily initializes `advised_pages` and `query_bytes` on the first cold
@@ -373,6 +389,28 @@ fn thread_major_faults() -> Option<i64> {
     None
 }
 
+/// Issues a single `madvise(MADV_WILLNEED)` syscall for `[addr, addr + len)`.
+/// Returns `Ok(true)` if `madvise` succeeded (`rc == 0`), `Ok(false)` on a
+/// transient/advisory failure (`EAGAIN`, `ENOMEM`, `EIO`, etc.), or `Err(())`
+/// if rejected with `EPERM`/`ENOSYS` (latching `SYSCALL_DENIED`).
+#[cfg(unix)]
+#[inline]
+fn madvise_willneed(addr: usize, len: usize) -> Result<bool, ()> {
+    // SAFETY: `[addr, addr + len)` is aligned to the owning live mapped page
+    // and clamped within the backing `Mmap` bounds (or live slice end when
+    // unmapped). `MADV_WILLNEED` is purely advisory read-ahead and never
+    // modifies mapped memory contents.
+    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
+    if rc == 0 {
+        Ok(true)
+    } else if is_denied_errno() {
+        SYSCALL_DENIED.store(true, Ordering::Relaxed);
+        Err(())
+    } else {
+        Ok(false)
+    }
+}
+
 /// Advises the OS kernel to begin readahead for `[range.start, range.end)`.
 ///
 /// Chunks contiguous ranges to stay inside each OS's optimal asynchronous
@@ -383,8 +421,9 @@ fn thread_major_faults() -> Option<i64> {
 ///   stays on the asynchronous `advisory_read` fast path instead of falling back
 ///   to synchronous cluster I/O.
 ///
-/// Marks only pages whose `madvise` chunk actually executed in `advised` and
-/// returns `(syscalls_issued, bytes_issued, denied)`.
+/// Marks pages in `advised` and charges `issued_bytes` ONLY when `madvise`
+/// returned `0` (transient failures like `EAGAIN`/`ENOMEM`/`EIO` are neither
+/// marked advised nor charged). Returns `(syscalls_issued, bytes_issued, denied)`.
 #[cfg(unix)]
 #[inline]
 pub(crate) fn madvise_willneed_chunked(range: PageRange, advised: &mut [usize], page: usize, page_shift: u32) -> (usize, usize, bool) {
@@ -399,24 +438,23 @@ pub(crate) fn madvise_willneed_chunked(range: PageRange, advised: &mut [usize], 
     let mut issued_bytes = 0usize;
     while addr < range.end {
         let len = (range.end - addr).min(max_chunk);
-        // SAFETY: `[addr, addr + len)` is a sub-range of `range`, aligned to
-        // the owning live mapped page and clamped within the backing `Mmap`
-        // bounds (or live slice end when unmapped). `MADV_WILLNEED` is purely
-        // advisory read-ahead and never modifies mapped memory contents.
-        let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
-        if rc != 0 && is_denied_errno() {
-            SYSCALL_DENIED.store(true, Ordering::Relaxed);
-            return (syscalls, issued_bytes, true);
+        match madvise_willneed(addr, len) {
+            Ok(true) => {
+                syscalls += 1;
+                issued_bytes += len;
+                let mut p = addr;
+                let chunk_end = addr + len;
+                while p < chunk_end {
+                    record_page_advised(advised, p, page_shift);
+                    p += page;
+                }
+                addr = chunk_end;
+            }
+            Ok(false) => {
+                addr += len;
+            }
+            Err(()) => return (syscalls, issued_bytes, true),
         }
-        syscalls += 1;
-        issued_bytes += len;
-        let mut p = addr;
-        let chunk_end = addr + len;
-        while p < chunk_end {
-            record_page_advised(advised, p, page_shift);
-            p += page;
-        }
-        addr = chunk_end;
     }
     (syscalls, issued_bytes, false)
 }
@@ -657,11 +695,12 @@ impl ProbeSet {
         if mincore_ok {
             is_page_resident(page_addr, self.page)
         } else {
-            let Some(before) = self.last_majflt.or_else(thread_major_faults) else {
-                return Some(true);
-            };
-            let _ = std::hint::black_box(slice[idx]);
-            let Some(after) = thread_major_faults() else {
+            let before = self.last_majflt.or_else(thread_major_faults);
+            // SAFETY: `idx < slice.len()` was verified above and `T: Copy`, so
+            // `&slice[idx]` is valid, aligned, and readable. `read_volatile`
+            // guarantees the load cannot be elided across Rust/LLVM versions.
+            let _ = unsafe { std::ptr::read_volatile(&slice[idx]) };
+            let (Some(before), Some(after)) = (before, thread_major_faults()) else {
                 return Some(true);
             };
             self.last_majflt = Some(after);
@@ -1062,7 +1101,7 @@ pub(super) fn prefetch_climb(
     bwd_seeds: &[u32],
     sc: &mut PrefetchScratch,
 ) -> PrefetchReport {
-    if !is_enabled() {
+    if !is_enabled() || sc.budget_exhausted() {
         return PrefetchReport::default();
     }
     let cold = probe_coldness(tt, g, order, fwd_seeds, bwd_seeds);
@@ -1072,6 +1111,9 @@ pub(super) fn prefetch_climb(
 
     let h = &*tt.topology;
     sc.ensure_session();
+    if sc.budget_exhausted() {
+        return PrefetchReport { cold, calls: 0, bytes: 0 };
+    }
     let _lca = collect_climb_ranks(&h.parent, fwd_seeds, bwd_seeds, &mut sc.ranks);
     if sc.ranks.is_empty() {
         return PrefetchReport { cold, calls: 0, bytes: 0 };
@@ -1151,6 +1193,9 @@ pub(super) fn prefetch_target_selection(tt: &TurnTable, g: &Graph, m: &Metric, o
     }
     let mut sc = PrefetchScratch::default();
     sc.ensure_session();
+    if sc.budget_exhausted() {
+        return PrefetchReport { cold, calls: 0, bytes: 0 };
+    }
     // `ranks` is descending; iterate ascending so loop cursor galloping works in order.
     sc.ranks.extend(ranks.iter().rev().take(MAX_RANKS_UNIDIR).map(|&r| (r, DIR_BWD)));
     let (calls, bytes) = run_rank_waves(tt, g, m, order, cold, &mut sc);
@@ -1270,6 +1315,9 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
     let (c, b) = sc.flush();
     total_calls += c;
     total_bytes += b;
+    if sc.budget_exhausted() {
+        return (total_calls, total_bytes);
+    }
 
     // Wave 2: `.hier` `up_head`, `.tt` `arc_len`/`ports`/`weights`/`loop_first`,
     // and `.swmap` `arc_de` (only for ranks that have non-empty entries or can meet!).
@@ -1336,6 +1384,9 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
     let (c, b) = sc.flush();
     total_calls += c;
     total_bytes += b;
+    if sc.budget_exhausted() {
+        return (total_calls, total_bytes);
+    }
 
     // Wave 3: `.tt` `loop_entries` + `.swmap` incident edge arrays (strictly
     // matching what `turns_from_allowed` / `car_junction` reads for this mode).
@@ -1404,6 +1455,9 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
     let (c, b) = sc.flush();
     total_calls += c;
     total_bytes += b;
+    if sc.budget_exhausted() {
+        return (total_calls, total_bytes);
+    }
 
     // Wave 4: `.swmap` way tables (`ways_hot`/`ways`/`car_ways`) when turns read them.
     if cold.swmap && need_ways && !sc.edges.is_empty() {
@@ -1515,7 +1569,7 @@ fn witness_matches_ports(tt: &TurnTable, z: u32, z_u_arc: u32, z_v_arc: u32, a: 
 /// `loop_*`, and matched `.swmap` node adjacency when `cold.swmap`) for all
 /// tasks in the current unpack wavefront `tasks`.
 pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Coldness, tasks: &[UnpackTask], sc: &mut PrefetchScratch) {
-    if !is_enabled() || !cold.any() || tasks.is_empty() {
+    if !is_enabled() || !cold.any() || tasks.is_empty() || sc.budget_exhausted() {
         return;
     }
     sc.ensure_session();
@@ -1560,6 +1614,9 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
     }
     let _ = sc.flush();
+    if sc.budget_exhausted() {
+        return;
+    }
 
     if !has_shortcuts {
         if cold.swmap && !sc.edges.is_empty() {
@@ -1600,6 +1657,9 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
     }
     let _ = sc.flush();
+    if sc.budget_exhausted() {
+        return;
+    }
 
     // Wave C1: intersect `down.head[lo]` & `down.head[hi]` descending to collect
     // up to `MAX_WITNESS_RAW_PROBES` common lower neighbors per shortcut,
@@ -1687,6 +1747,9 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
     }
     let _ = sc.flush();
+    if sc.budget_exhausted() {
+        return;
+    }
 
     // Wave C2: filter out empty (`len_u == 0 || len_v == 0`) arcs FIRST, retain
     // up to `MAX_WITNESS_NONEMPTY` non-empty candidates per shortcut, prefetch
@@ -1741,6 +1804,9 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
     }
     sc.unpack_witnesses.truncate(write);
     let _ = sc.flush();
+    if sc.budget_exhausted() {
+        return;
+    }
 
     // If `.swmap` is warm and no kept witness has a lower loop, `step_unpack_shortcut`
     // already has every cold page prefetched — skip Wave C3 completely!
@@ -2084,5 +2150,63 @@ mod tests {
         set_enabled(true);
         assert!(!SYSCALL_DENIED.load(Ordering::Relaxed));
         assert!(is_enabled());
+    }
+
+    #[test]
+    fn budget_exhausted_exits_early_and_resets_on_new_session() {
+        let mut sc = PrefetchScratch::default();
+        assert!(!sc.budget_exhausted());
+        sc.exhaust_budget_for_test();
+        assert!(sc.budget_exhausted());
+
+        // `reset_session` clears the exhausted budget without reallocating.
+        sc.reset_session();
+        assert!(!sc.budget_exhausted());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_elem_unreliable_fallback_and_empty_seed_csr_probe() {
+        use std::io::Write;
+        let page = page_size();
+        let path = std::env::temp_dir().join(format!("sidewinder-prefetch-probe-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let len = page * 4;
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&vec![0u8; len]).unwrap();
+            f.sync_all().unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: Test owns this temporary immutable file exclusively.
+        let mmap = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        let first_slice: &[u32] = bytemuck::cast_slice(&mmap[..]);
+
+        // Touch page 0 so it is definitely resident.
+        let _ = std::hint::black_box(first_slice[0]);
+
+        // 1. `mincore_ok == false` executes the volatile-read fallback cleanly.
+        let mut probes_fb = ProbeSet::new(page);
+        assert_eq!(probes_fb.probe_elem(first_slice, 0, false), Some(true));
+        // Second probe on same page hits `seen` cache directly.
+        assert_eq!(probes_fb.probe_elem(first_slice, 1, false), Some(true));
+
+        // 2. Empty-seed `probe_csr_rank` checks `first[r]` before reading it:
+        //    `first = [0, 0, ...]` (empty seed at r=0) -> resident, `has_entries = false`.
+        let mut probes_empty = ProbeSet::new(page);
+        let empty_payload: &[f32] = &[];
+        assert_eq!(probe_csr_rank(&mut probes_empty, first_slice, empty_payload, 0, true), Some((false, false)));
+        // Same check through the unreliable-mincore (`mincore_ok = false`) path.
+        let mut probes_empty_fb = ProbeSet::new(page);
+        assert_eq!(probe_csr_rank(&mut probes_empty_fb, first_slice, empty_payload, 0, false), Some((false, false)));
+
+        // 3. Non-empty resident seed returns `Some((false, true))`.
+        let non_empty_first = [0u32, 2u32];
+        let payload = [1.0f32, 2.0f32];
+        let mut probes_non_empty = ProbeSet::new(page);
+        assert_eq!(probe_csr_rank(&mut probes_non_empty, &non_empty_first, &payload, 0, false), Some((false, true)));
+
+        drop(mmap);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

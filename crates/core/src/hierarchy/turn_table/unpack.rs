@@ -356,10 +356,11 @@ pub(super) fn run_unpack_cold(
             break;
         }
 
-        // After `MAX_UNPACK_WAVES` levels (e.g. pathological deep comb trees),
-        // hand remaining tasks back to ordinary DFS unpacking while carrying
-        // `steps` continuously so total work enforces the exact same cap.
-        if wave >= MAX_UNPACK_WAVES {
+        // After `MAX_UNPACK_WAVES` levels (e.g. pathological deep comb trees) or
+        // once the per-query prefetch byte budget is exhausted, hand remaining
+        // tasks straight back to ordinary DFS unpacking while carrying `steps`
+        // continuously so total work enforces the exact same cap.
+        if wave >= MAX_UNPACK_WAVES || pf.budget_exhausted() {
             sc.stack.clear();
             sc.stack.extend(pf.unpack_cur[start..].iter().copied().rev());
             pf.unpack_cur.clear();
@@ -1465,6 +1466,32 @@ mod tests {
 
         assert_eq!(out_cold.len(), N - 3);
         assert_eq!(out_cold, out_dfs, "cold wavefront unpack + DFS handoff must match run_unpack bit-for-bit");
+
+        // 1b. Exhausted per-query budget must immediately hand off to DFS on wave 0
+        //     without entering `prefetch_unpack_wave` while emitting bit-for-bit identical edges.
+        let mut out_exhausted = Vec::new();
+        sc_cold.stack.clear();
+        sc_cold.stack.push(task);
+        pf.unpack_witnesses.clear();
+        pf.exhaust_budget_for_test();
+        run_unpack_cold(
+            &ctx,
+            &mut reader,
+            &mut sc_cold,
+            &mut pf,
+            Coldness { hier_or_tt: true, swmap: true },
+            &mut out_exhausted,
+        )
+        .unwrap();
+        assert!(
+            pf.unpack_witnesses.is_empty(),
+            "budget-exhausted run_unpack_cold must hand off to DFS before running prefetch_unpack_wave"
+        );
+        assert_eq!(
+            out_exhausted, out_dfs,
+            "budget-exhausted cold unpack must hand off to DFS and match bit-for-bit"
+        );
+        pf.reset_session();
 
         // 2. Self-loop + parallel-edge TurnLoop/Shortcut graph verifying exact parity.
         let mut lnet = Network::new(&[
