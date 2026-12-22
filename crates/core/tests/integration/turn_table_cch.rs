@@ -2813,6 +2813,72 @@ fn missouri_multifrontal_streaming_parity_and_determinism() {
     let _ = std::fs::remove_dir_all(&work_dir);
 }
 
+#[cfg(unix)]
+fn evict_slice(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let start = bytes.as_ptr() as usize & !(page - 1);
+        let len = bytes.as_ptr() as usize + bytes.len() - start;
+        #[cfg(target_os = "macos")]
+        let _ = libc::msync(start as *mut libc::c_void, len, libc::MS_INVALIDATE);
+        let _ = libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED);
+    }
+}
+
+#[cfg(unix)]
+fn evict_tt_hier(tt: &sidewinder_core::hierarchy::TurnTable) {
+    if let Some(m) = tt.mapping() {
+        evict_slice(&m[..]);
+    }
+    if let Some(m) = tt.topology.up_head.mapping() {
+        evict_slice(&m[..]);
+    }
+}
+
+fn build_pool_with_tt_v2(g: &Graph, dir: &std::path::Path, profiles: &[&str], perfect_prune: bool, hot_min: u32, no_down: bool) -> Arc<Pool> {
+    let j = Junctions::of(g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = junction_hierarchy(&j, &order).unwrap();
+    let hier_path = dir.join("test.swmap.hier");
+    let meta = serde_json::json!({ "graph": sidewinder_core::hierarchy::stamp_of(g) });
+    if no_down {
+        h.write_serving(&hier_path, &meta).unwrap();
+    } else {
+        h.write(&hier_path, &meta).unwrap();
+    }
+    let id = h.id();
+    let opts = turn_table::StreamOptions {
+        perfect_prune,
+        format: turn_table::TtFormat::V2 { hot_min },
+        ..turn_table::StreamOptions::default()
+    };
+
+    for &name in profiles {
+        let p = Params::builtin(name, None).unwrap();
+        if let Some(tp) = turn_table::Profile::of(g, name, &p) {
+            turn_table::customize_to_file_with_options(&turn_table::path_for(&hier_path, &tp), g, &h, &id, &tp, &opts, &serde_json::json!({}), &|| {
+                false
+            })
+            .unwrap()
+            .unwrap();
+        }
+    }
+    let pool = Pool::load(&hier_path, g).unwrap();
+    assert!(pool.refused.is_empty(), "refused files: {:?}", pool.refused);
+    assert!(pool.order.get().is_none(), "pure-V2 pool must leave Pool::order unallocated");
+    assert_eq!(pool.has_down(), !no_down);
+    Arc::new(pool)
+}
+
 #[test]
 fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
     use sidewinder_core::hierarchy::turn_table::{
@@ -2870,29 +2936,6 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
         (MatrixCell::Unreachable, MatrixCell::Unreachable) => {}
         (MatrixCell::Fallback(ra), MatrixCell::Fallback(rb)) => assert_eq!(ra, rb, "{ctx}: fallback differs"),
         _ => panic!("{ctx}: matrix cell variant mismatch: {a:?} vs {b:?}"),
-    };
-
-    #[cfg(unix)]
-    let evict_tt_hier = |tt: &sidewinder_core::hierarchy::TurnTable| {
-        let evict = |bytes: &[u8]| {
-            if bytes.is_empty() {
-                return;
-            }
-            unsafe {
-                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-                let start = bytes.as_ptr() as usize & !(page - 1);
-                let len = bytes.as_ptr() as usize + bytes.len() - start;
-                #[cfg(target_os = "macos")]
-                let _ = libc::msync(start as *mut libc::c_void, len, libc::MS_INVALIDATE);
-                let _ = libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED);
-            }
-        };
-        if let Some(m) = tt.mapping() {
-            evict(&m[..]);
-        }
-        if let Some(m) = tt.topology.up_head.mapping() {
-            evict(&m[..]);
-        }
     };
 
     // Force coldness on this thread so EVERY climb, unpack, SharedForwardQuery,
@@ -3101,5 +3144,1437 @@ fn swttch02_build_and_load_verified_bench() {
             rep.seconds.iter().sum::<f64>(),
         );
         let _ = std::fs::remove_file(&tt_path);
+    }
+}
+
+/// Full `SWTTCH02` differential parity across all modes, both pruning regimes,
+/// all-hot / mixed hot+cold / all-cold thresholds, on `--no-down` hierarchies
+/// with `Pool::order` remaining strictly unallocated.
+#[test]
+fn swttch02_randomized_parity_all_modes_hot_cold_and_no_down() {
+    let profiles = ["direct", "safer", "explore", "walk-direct", "car"];
+    let mut total_checked = 0usize;
+    let mut total_found = 0usize;
+
+    for &(hot_min, perfect_prune, seed) in &[(1u32, true, 101u64), (6u32, true, 202u64), (6u32, false, 303u64), (1_000_000u32, true, 404u64)] {
+        let g = adversarial_graph(seed, 8);
+        let dir_v1 = scratch_dir(&format!("v2-rand-v1-{seed}-{hot_min}"));
+        let dir_v2 = scratch_dir(&format!("v2-rand-v2-{seed}-{hot_min}"));
+        let pool_v1 = build_pool_with_tt(&g, &dir_v1, &profiles, perfect_prune);
+        let pool_v2 = build_pool_with_tt_v2(&g, &dir_v2, &profiles, perfect_prune, hot_min, true);
+        let mut rng = Rng(seed * 997 + 17);
+        let ne = g.n_edges() as u32;
+
+        for &name in &profiles {
+            let p = unsided(Params::builtin(name, None).unwrap());
+            let m_base = Metric::lazy(&g, p.clone());
+            let tt_v1 = pool_v1.turn_table_for(&g, &p).expect("V1 table");
+            let tt_v2 = pool_v2.turn_table_for(&g, &p).expect("V2 table");
+            assert_eq!(tt_v2.format_version(), 2);
+            assert!(tt_v2.down.is_none());
+            let m_v1 = m_base.clone().with_turn_table(Some(tt_v1));
+            let m_v2 = m_base.clone().with_turn_table(Some(tt_v2));
+            let mut s_astar = Search::new(&g);
+            let mut s_v1 = Search::new(&g);
+            let mut s_v2 = Search::new(&g);
+
+            for i in 0..80 {
+                let (ea, eb) = if i < 8 {
+                    let e = rng.next(ne);
+                    (e, e)
+                } else {
+                    (rng.next(ne), rng.next(ne))
+                };
+                let (fa, fb) = if i < 3 { (0.5, 0.5) } else { (rng.frac(), rng.frac()) };
+                let sa = at(&g, ea, fa);
+                let sb = at(&g, eb, fb);
+
+                let want = s_astar.route(&g, &m_base, &sa, &sb);
+                let got_v1 = s_v1.route(&g, &m_v1, &sa, &sb);
+                let got_v2 = s_v2.route(&g, &m_v2, &sa, &sb);
+                assert_eq!(s_v2.last_turn_table, Outcome::Used, "hot_min={hot_min} profile={name} i={i}");
+                assert_eq!(s_v1.last_turn_table, Outcome::Used);
+
+                match (want, got_v1, got_v2) {
+                    (None, None, None) => {}
+                    (Some(w), Some(r1), Some(r2)) => {
+                        total_found += 1;
+                        if !m_base.is_car() {
+                            validate(&g, &m_base, &sa, &sb, &r2);
+                        }
+                        let ctx = format!("hot_min={hot_min} perfect={perfect_prune} seed={seed} profile={name} i={i}");
+                        close(f64::from(r2.weight), f64::from(w.weight), &ctx);
+                        close(f64::from(r2.weight), f64::from(r1.weight), &ctx);
+                    }
+                    (w, r1, r2) => panic!(
+                        "reachability mismatch hot_min={hot_min} profile={name} i={i}: astar={} v1={} v2={}",
+                        w.is_some(),
+                        r1.is_some(),
+                        r2.is_some()
+                    ),
+                }
+                total_checked += 1;
+            }
+        }
+        assert!(pool_v2.order.get().is_none(), "V2 queries must never allocate Pool::order");
+        let _ = std::fs::remove_dir_all(&dir_v1);
+        let _ = std::fs::remove_dir_all(&dir_v2);
+    }
+    assert!(total_checked >= 1600);
+    assert!(total_found > 800);
+}
+
+/// Edge-case parity for `SWTTCH02` across both hot and cold records on `--no-down`:
+/// - `WIDE_PORT` (`deg >= 16`) + `LONG_ARC` (`>= 255` entries on a single arc)
+/// - P-turns, self-loops, sub-1e-6 strict loop override, 0-weight loop cycles
+/// - Multi-edge via-way bans (`passes_via_bans` -> `ViaBanFallback`)
+/// - Deep 3,200-level elimination tree on a 512 KiB stack
+#[test]
+fn swttch02_wide_port_long_arc_loops_pturns_zero_cycle_viaban_and_deep_tree() {
+    // 1. Two 34-degree hubs `u` and `v` joined through a contracted witness `z` with
+    //    17 parallel `u-z` and 17 parallel `z-v` lanes and turn bans pairing each outer
+    //    feeder `i` exclusively with lane `i` -> ALL `17 x 17 = 289 >= 255` entries survive
+    //    `perfect_prune = true` on the single arc `(u, v)`, exercising BOTH `WIDE_PORT`
+    //    (`deg = 34`) AND the 4-byte `LONG_ARC` (`>= 255`) extension in BOTH hot & cold V2!
+    {
+        const K: usize = 17;
+        let (u, z, v) = (0u32, 1u32, 2u32);
+        let mut nodes = vec![[-10_000, 0], [0, 0], [10_000, 0]];
+        for i in 0..K {
+            nodes.push([-20_000, (i as i32 - 8) * 1_000]);
+        }
+        for j in 0..K {
+            nodes.push([20_000, (j as i32 - 8) * 1_000]);
+        }
+        let mut net = Network::new(&nodes);
+        let set_unit = |s: &mut sidewinder_core::test_support::Street| {
+            s.way.bike_speed_fwd = 3.6;
+            s.way.bike_speed_bwd = 3.6;
+            s.way.bike_priority = 1.0;
+        };
+        for i in 0..K {
+            let s = net.edge(u, z);
+            set_unit(s);
+            s.shape = vec![nodes[u as usize], [-5_000, (i as i32 - 8) * 200], nodes[z as usize]];
+        }
+        for j in 0..K {
+            let s = net.edge(z, v);
+            set_unit(s);
+            s.shape = vec![nodes[z as usize], [5_000, (j as i32 - 8) * 200], nodes[v as usize]];
+        }
+        for i in 0..K {
+            set_unit(net.edge(3 + i as u32, u));
+        }
+        for j in 0..K {
+            set_unit(net.edge(v, 3 + (K + j) as u32));
+        }
+        let mut g = net.build();
+        let mut lens: Vec<f32> = (0..g.n_edges()).map(|e| g.edge_len(e)).collect();
+        for i in 0..K {
+            lens[i] = 100.0 + i as f32 * 3.0;
+            lens[K + i] = 100.0 + i as f32 * 5.0;
+        }
+        g.set_v4_edge_len(keep(lens));
+        let mut flags = g.node_flags.to_vec();
+        flags[u as usize] |= u32::from(N_TURN_BAN);
+        flags[v as usize] |= u32::from(N_TURN_BAN);
+        g.node_flags = keep(flags);
+        let mut bans: Vec<[u32; 2]> = Vec::new();
+        let u_outs = g.out_arcs(u).to_vec();
+        for i in 0..K {
+            let fi_in = 2 * (2 * K + i) as u32;
+            let fi_out = fi_in ^ 1;
+            let sp_out = 2 * i as u32;
+            let sp_in = sp_out ^ 1;
+            for &out_de in &u_outs {
+                if out_de != sp_out {
+                    bans.push([fi_in, out_de]);
+                }
+                if out_de != fi_out {
+                    bans.push([sp_in, out_de]);
+                }
+            }
+        }
+        let v_outs = g.out_arcs(v).to_vec();
+        for j in 0..K {
+            let sp_in = 2 * (K + j) as u32;
+            let sp_out = sp_in ^ 1;
+            let ej_out = 2 * (3 * K + j) as u32;
+            let ej_in = ej_out ^ 1;
+            for &out_de in &v_outs {
+                if out_de != ej_out {
+                    bans.push([sp_in, out_de]);
+                }
+                if out_de != sp_out {
+                    bans.push([ej_in, out_de]);
+                }
+            }
+        }
+        bans.sort_unstable();
+        bans.dedup();
+        g.turn_bans = keep(bans);
+        g.graph_id = graph::compute_graph_id(&g);
+
+        let j = Junctions::of(&g);
+        let mut ord: Vec<u32> = (3..nodes.len() as u32).collect();
+        ord.push(z);
+        ord.push(u);
+        ord.push(v);
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let id = h.id();
+        let mut p = Params::builtin("direct", None).unwrap();
+        p.distance_influence = 0.0;
+        let tp = turn_table::Profile::of(&g, "direct", &p).unwrap();
+
+        for hot_min in [1u32, 100_000u32] {
+            let dir = scratch_dir(&format!("v2-wide-long-{hot_min}"));
+            let hier_path = dir.join("test.swmap.hier");
+            h.write_serving(&hier_path, &serde_json::json!({ "graph": sidewinder_core::hierarchy::stamp_of(&g) }))
+                .unwrap();
+            let opts = turn_table::StreamOptions {
+                perfect_prune: true,
+                format: turn_table::TtFormat::V2 { hot_min },
+                ..turn_table::StreamOptions::default()
+            };
+            let rep =
+                turn_table::customize_to_file_with_options(&turn_table::path_for(&hier_path, &tp), &g, &h, &id, &tp, &opts, &serde_json::json!({}), &|| {
+                    false
+                })
+                .unwrap()
+                .unwrap();
+            assert!(rep.counts.wide_ports >= 64, "hot_min={hot_min}: expected WIDE_PORT escapes");
+            assert!(rep.counts.long_arcs >= 2, "hot_min={hot_min}: expected LONG_ARC escapes");
+            assert!(
+                rep.counts.up_entries >= 289 && rep.counts.down_entries >= 289,
+                "hot_min={hot_min}: expected >= 289 entries on long arc, got up={} down={}",
+                rep.counts.up_entries,
+                rep.counts.down_entries
+            );
+
+            let pool = Pool::load(&hier_path, &g).unwrap();
+            assert!(pool.order.get().is_none());
+            let tt = pool.turn_table_for(&g, &p).unwrap();
+            assert!(tt.counts().wide_ports >= 64);
+            assert!(tt.counts().long_arcs >= 2);
+
+            let m_base = Metric::lazy(&g, p.clone());
+            let m_tt = m_base.clone().with_turn_table(Some(tt));
+            let mut s_astar = Search::new(&g);
+            let mut s_tt = Search::new(&g);
+
+            // Route between low, mid, and high (>= 16!) feeder/exit spokes in BOTH directions!
+            for &(fi, ej) in &[(0usize, 0usize), (0, 16), (16, 0), (16, 16), (7, 15), (15, 3)] {
+                let ea = (2 * K + fi) as u32;
+                let eb = (3 * K + ej) as u32;
+                for (sa, sb) in [(at(&g, ea, 0.5), at(&g, eb, 0.5)), (at(&g, eb, 0.5), at(&g, ea, 0.5))] {
+                    let want = s_astar.route(&g, &m_base, &sa, &sb).unwrap();
+                    let got = s_tt.route(&g, &m_tt, &sa, &sb).unwrap();
+                    assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min} ({fi}<->{ej})");
+                    assert_eq!(got.des, want.des, "hot_min={hot_min} ({fi}<->{ej}) des");
+                    close(f64::from(got.weight), f64::from(want.weight), "V2 wide/long arc");
+                }
+            }
+            assert!(pool.order.get().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // 2. P-turn, self-loop, and 0-weight loop cycle in BOTH hot and cold V2 records!
+    {
+        let mut net = Network::new(&[
+            [-900_010_000, 380_000_000], // 0: West
+            [-900_000_000, 380_000_000], // 1: Center (No-Left-Turn W->N)
+            [-900_000_000, 380_010_000], // 2: North
+            [-899_990_000, 380_000_000], // 3: East
+            [-899_990_000, 379_990_000], // 4: SE
+            [-900_000_000, 379_990_000], // 5: South
+            [-899_995_000, 380_000_000], // 6: 0-weight cycle auxiliary node
+        ]);
+        net.edge(0, 1); // e0: W-Center
+        net.edge(1, 2); // e1: Center-N
+        net.edge(1, 3); // e2: Center-E
+        net.edge(3, 4); // e3: E-SE
+        net.edge(4, 5); // e4: SE-S
+        net.edge(5, 1); // e5: S-Center
+        let p2 = net.nodes[2];
+        let sl = net.edge(2, 2); // e6: self-loop at node 2
+        sl.shape = vec![p2, [p2[0] + 400, p2[1]], [p2[0] + 400, p2[1] + 400], p2];
+        // Two edges forming a 0-weight cycle 3 <-> 6 at node 3 (tests lexicographic `(cost, hops)` Dijkstra).
+        net.edge(3, 6); // e7
+        net.edge(6, 3); // e8
+        let mut g = net.build();
+        let mut lens: Vec<f32> = (0..g.n_edges()).map(|e| g.edge_len(e)).collect();
+        lens[7] = 0.0;
+        lens[8] = 0.0;
+        g.set_v4_edge_len(keep(lens));
+        let mut flags = g.node_flags.to_vec();
+        flags[1] |= u32::from(N_TURN_BAN);
+        g.node_flags = keep(flags);
+        g.turn_bans = keep(vec![[0, 2]]);
+        g.graph_id = graph::compute_graph_id(&g);
+
+        for hot_min in [1u32, 100_000u32] {
+            let dir = scratch_dir(&format!("v2-pturn-{hot_min}"));
+            let pool = build_pool_with_tt_v2(&g, &dir, &["direct"], true, hot_min, true);
+            let p = Params::builtin("direct", None).unwrap();
+            let tt = pool.turn_table_for(&g, &p).unwrap();
+            assert!(tt.counts().loop_nodes > 0, "hot_min={hot_min}: expected loop nodes");
+
+            let m_base = Metric::lazy(&g, p.clone());
+            let m_tt = m_base.clone().with_turn_table(Some(tt));
+            let mut s_astar = Search::new(&g);
+            let mut s_tt = Search::new(&g);
+
+            // P-turn W -> N revisiting node 1 twice (uses 0-weight turnaround cycle at node 3!).
+            let sa = at(&g, 0, 0.2);
+            let sb = at(&g, 1, 0.8);
+            let want = s_astar.route(&g, &m_base, &sa, &sb).unwrap();
+            let got = s_tt.route(&g, &m_tt, &sa, &sb).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min}: P-turn");
+            assert!(got.des.len() >= 6);
+            close(f64::from(got.weight), f64::from(want.weight), "V2 P-turn");
+
+            // Self-loop target!
+            let sc = at(&g, 6, 0.5);
+            let want_sl = s_astar.route(&g, &m_base, &sa, &sc).unwrap();
+            let got_sl = s_tt.route(&g, &m_tt, &sa, &sc).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min}: self-loop");
+            close(f64::from(got_sl.weight), f64::from(want_sl.weight), "V2 self-loop");
+
+            // Route touching 0-weight cycle edges terminates cleanly and matches A*!
+            let sd = at(&g, 7, 0.5);
+            let want_z = s_astar.route(&g, &m_base, &sa, &sd).unwrap();
+            let got_z = s_tt.route(&g, &m_tt, &sa, &sd).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min}: 0-weight cycle");
+            close(f64::from(got_z.weight), f64::from(want_z.weight), "V2 0-weight cycle");
+
+            assert!(pool.order.get().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // 3. Multi-edge via-way ban triggers exact `ViaBanFallback` on V2, while reverse uses `Outcome::Used`.
+    {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-899_970_000, 380_000_000],
+            [-899_980_000, 380_010_000],
+        ]);
+        net.edge(0, 1);
+        net.edge(1, 2);
+        net.edge(2, 3);
+        net.edge(1, 4);
+        net.edge(4, 2);
+        let mut g = net.build();
+        let expanded = via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+        let mut flags = g.node_flags.to_vec();
+        for &v in &expanded.junctions {
+            flags[v as usize] |= u32::from(N_VIA_BAN);
+        }
+        g.node_flags = keep(flags);
+        g.via_states = keep(expanded.states);
+        g.via_turns = keep(expanded.turns);
+        g.via_back = keep(expanded.back);
+        g.via_clones = keep(expanded.clones);
+        g.graph_id = graph::compute_graph_id(&g);
+
+        for hot_min in [1u32, 100_000u32] {
+            let dir = scratch_dir(&format!("v2-viaban-{hot_min}"));
+            let pool = build_pool_with_tt_v2(&g, &dir, &["direct"], true, hot_min, true);
+            let p = Params::builtin("direct", None).unwrap();
+            let m_base = Metric::lazy(&g, p.clone());
+            let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+            let mut s_astar = Search::new(&g);
+            let mut s_tt = Search::new(&g);
+
+            let sa = at(&g, 0, 0.2);
+            let sb = at(&g, 2, 0.8);
+            let want = s_astar.route(&g, &m_base, &sa, &sb).unwrap();
+            let got = s_tt.route(&g, &m_tt, &sa, &sb).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::ViaBanFallback, "hot_min={hot_min}");
+            assert_eq!(got.des, want.des);
+            close(f64::from(got.weight), f64::from(want.weight), "V2 via-ban detour");
+
+            let want_rev = s_astar.route(&g, &m_base, &sb, &sa).unwrap();
+            let got_rev = s_tt.route(&g, &m_tt, &sb, &sa).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min}");
+            close(f64::from(got_rev.weight), f64::from(want_rev.weight), "V2 via-ban reverse");
+            assert!(pool.order.get().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // 4. Deep elimination tree (3,200 levels) unpacks iteratively on a 512 KiB stack on V2 `--no-down`.
+    {
+        const N: usize = 3200;
+        let nodes: Vec<[i32; 2]> = (0..N).map(|i| [-900_000_000 + i as i32 * 100, 380_000_000]).collect();
+        let mut net = Network::new(&nodes);
+        for i in 0..N - 1 {
+            net.edge(i as u32, (i + 1) as u32);
+        }
+        let g = Box::leak(Box::new(net.build()));
+        let j = Junctions::of(g);
+        let order: Vec<u32> = (0..N as u32).collect();
+        let h = junction_hierarchy(&j, &order).unwrap();
+        let id = h.id();
+        let p = Params::builtin("direct", None).unwrap();
+        let tp = turn_table::Profile::of(g, "direct", &p).unwrap();
+        let dir = scratch_dir("v2-deep-stack");
+        let hier_path = dir.join("deep.swmap.hier");
+        h.write_serving(&hier_path, &serde_json::json!({ "graph": sidewinder_core::hierarchy::stamp_of(g) }))
+            .unwrap();
+        let opts = turn_table::StreamOptions {
+            perfect_prune: true,
+            format: turn_table::TtFormat::V2 { hot_min: 16 },
+            ..turn_table::StreamOptions::default()
+        };
+        turn_table::customize_to_file_with_options(&turn_table::path_for(&hier_path, &tp), g, &h, &id, &tp, &opts, &serde_json::json!({}), &|| {
+            false
+        })
+        .unwrap()
+        .unwrap();
+        let pool = Pool::load(&hier_path, g).unwrap();
+        let tt = pool.turn_table_for(g, &p).unwrap();
+
+        let handle = std::thread::Builder::new()
+            .name("v2-small-stack-unpack".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let m_base = Metric::lazy(g, p);
+                let m_tt = m_base.clone().with_turn_table(Some(tt));
+                let sa = at(g, 0, 0.2);
+                let sb = at(g, (N - 2) as u32, 0.8);
+                let mut s_astar = Search::new(g);
+                let mut s_tt = Search::new(g);
+                let want = s_astar.route(g, &m_base, &sa, &sb).unwrap();
+                let got = s_tt.route(g, &m_tt, &sa, &sb).unwrap();
+                assert_eq!(s_tt.last_turn_table, Outcome::Used);
+                assert_eq!(got.des.len(), N - 1);
+                close(f64::from(got.weight), f64::from(want.weight), "V2 deep chain cost");
+            })
+            .unwrap();
+        handle.join().expect("V2 deep iterative unpack must not overflow 512 KiB stack");
+        assert!(pool.order.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Car private / `access=destination` enclaves on `SWTTCH02` (both hot and cold
+/// records, `--no-down`, `Pool::order` unallocated) match V1 and A* identically.
+#[test]
+fn swttch02_car_enclaves_and_private_streets_parity() {
+    let p_car = Params::builtin("car", None).unwrap();
+
+    // Case A: Single-boundary driveway + single-public-edge bridge + 2-boundary dest street + 3-boundary slow plaza.
+    let make_driveway_graph = || {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-899_970_000, 380_000_000],
+            [-899_990_000, 380_002_000],
+            [-899_990_000, 380_004_000],
+            [-899_980_000, 380_002_000],
+        ]);
+        net.edge(0, 1); // e0 pub
+        net.edge(1, 2); // e1 pub (bridge)
+        net.edge(2, 3); // e2 pub
+        net.edge(1, 4); // e3 area 1
+        net.edge(4, 5); // e4 area 1
+        net.edge(2, 6); // e5 area 2
+        let mut g = net.build();
+        g.car_ways = keep(vec![
+            CarWay {
+                fwd: 50,
+                bwd: 50,
+                flags: 0,
+                _pad: 0,
+            },
+            CarWay {
+                fwd: 50,
+                bwd: 50,
+                flags: 0,
+                _pad: 0,
+            },
+            CarWay {
+                fwd: 50,
+                bwd: 50,
+                flags: 0,
+                _pad: 0,
+            },
+            CarWay {
+                fwd: 30,
+                bwd: 30,
+                flags: CAR_ENDS_ONLY,
+                _pad: 0,
+            },
+            CarWay {
+                fwd: 30,
+                bwd: 30,
+                flags: CAR_ENDS_ONLY,
+                _pad: 0,
+            },
+            CarWay {
+                fwd: 30,
+                bwd: 30,
+                flags: CAR_ENDS_ONLY,
+                _pad: 0,
+            },
+        ]);
+        g.car_ends = keep(vec![[3, 1], [4, 1], [5, 2]]);
+        g.graph_id = graph::compute_graph_id(&g);
+        g
+    };
+
+    let g_drive = make_driveway_graph();
+    for hot_min in [1u32, 100_000u32] {
+        let dir = scratch_dir(&format!("v2-enclave-drive-{hot_min}"));
+        let pool = build_pool_with_tt_v2(&g_drive, &dir, &["car"], true, hot_min, true);
+        let m_base = Metric::lazy(&g_drive, p_car.clone());
+        let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g_drive, &p_car));
+        let mut s_astar = Search::new(&g_drive);
+        let mut s_tt = Search::new(&g_drive);
+
+        for (label, s, d) in [
+            ("priv -> pub", at(&g_drive, 4, 0.7), at(&g_drive, 2, 0.6)),
+            ("pub -> priv", at(&g_drive, 0, 0.4), at(&g_drive, 4, 0.7)),
+            ("same enclave", at(&g_drive, 3, 0.5), at(&g_drive, 4, 0.7)),
+            ("same priv edge", at(&g_drive, 4, 0.2), at(&g_drive, 4, 0.7)),
+            ("bridge priv -> priv", at(&g_drive, 4, 0.5), at(&g_drive, 5, 0.5)),
+            ("pub -> pub avoids priv", at(&g_drive, 0, 0.4), at(&g_drive, 2, 0.6)),
+        ] {
+            let want = s_astar.route(&g_drive, &m_base, &s, &d).unwrap();
+            let got = s_tt.route(&g_drive, &m_tt, &s, &d).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min} {label}");
+            assert_eq!(got.des, want.des, "hot_min={hot_min} {label}");
+            close(f64::from(got.weight), f64::from(want.weight), label);
+        }
+        assert!(pool.order.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Case B: 3-boundary slow plaza dominated by public (`Outcome::Used`) vs 3-boundary C-shaped
+    // compound (`Outcome::Ineligible`), testing `enclave::closed_turn_at` on both hot & cold V2!
+    let mut pnet = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_970_000, 380_000_000],
+        [-899_960_000, 380_000_000],
+        [-899_980_000, 380_002_000],
+    ]);
+    pnet.edge(0, 1);
+    pnet.edge(1, 2);
+    pnet.edge(2, 3);
+    pnet.edge(3, 4);
+    pnet.edge(1, 5);
+    pnet.edge(2, 5);
+    pnet.edge(3, 5);
+    let mut g_plaza = pnet.build();
+    g_plaza.car_ways = keep(vec![
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 80,
+            bwd: 80,
+            flags: 0,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+        CarWay {
+            fwd: 10,
+            bwd: 10,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        },
+    ]);
+    g_plaza.car_ends = keep(vec![[4, 1], [5, 1], [6, 1]]);
+    g_plaza.graph_id = graph::compute_graph_id(&g_plaza);
+
+    for hot_min in [1u32, 100_000u32] {
+        let dir = scratch_dir(&format!("v2-enclave-plaza-{hot_min}"));
+        let pool = build_pool_with_tt_v2(&g_plaza, &dir, &["car"], true, hot_min, true);
+        let m_base = Metric::lazy(&g_plaza, p_car.clone());
+        let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g_plaza, &p_car));
+        let mut s_astar = Search::new(&g_plaza);
+        let mut s_tt = Search::new(&g_plaza);
+
+        for (label, s, d) in [
+            ("pub -> plaza", at(&g_plaza, 0, 0.2), at(&g_plaza, 5, 0.5)),
+            ("plaza -> pub", at(&g_plaza, 5, 0.5), at(&g_plaza, 3, 0.8)),
+        ] {
+            let want = s_astar.route(&g_plaza, &m_base, &s, &d).unwrap();
+            let got = s_tt.route(&g_plaza, &m_tt, &s, &d).unwrap();
+            assert_eq!(s_tt.last_turn_table, Outcome::Used, "hot_min={hot_min} {label}");
+            assert_eq!(got.des, want.des);
+            close(f64::from(got.weight), f64::from(want.weight), label);
+        }
+        assert!(pool.order.get().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Forced-cold `SWTTCH02` prefetch parity across `Query::route`, `SharedForwardQuery`
+/// (`one_to_many`, `many_to_one`, bounded variants, `UnpackCache`), `TurnTableTargetSelection`,
+/// and `TurnTableRphastQuery` (`one_to_many`, `one_to_many_costs`, `many_to_many`), on a
+/// `--no-down` serving `.hier` with `Pool::order` strictly unallocated.
+#[test]
+fn swttch02_cold_prefetch_parity_query_shared_rphast_and_no_down() {
+    use sidewinder_core::hierarchy::turn_table::{
+        MatrixCell, Query, QueryResult, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, prefetch,
+    };
+    use sidewinder_core::search::SearchControl;
+
+    struct RestorePrefetch;
+    impl Drop for RestorePrefetch {
+        fn drop(&mut self) {
+            prefetch::set_enabled(true);
+        }
+    }
+    let _guard = RestorePrefetch;
+
+    let g = adversarial_graph(707, 10);
+    let dir_v1 = scratch_dir("v2-pf-v1");
+    let dir_v2 = scratch_dir("v2-pf-v2");
+    let profiles = ["direct", "safer", "car"];
+    let pool_v1 = build_pool_with_tt(&g, &dir_v1, &profiles, true);
+    let pool_v2 = build_pool_with_tt_v2(&g, &dir_v2, &profiles, true, 6, true);
+    let ctrl = SearchControl::unlimited();
+    let ne = g.n_edges() as u32;
+    let mut rng = Rng(0x7070_CAFE_5678);
+
+    let pairs: Vec<_> = (0..60)
+        .map(|i| {
+            let (ea, eb) = if i < 6 {
+                let e = rng.next(ne);
+                (e, e)
+            } else {
+                (rng.next(ne), rng.next(ne))
+            };
+            (at(&g, ea, rng.frac()), at(&g, eb, rng.frac()))
+        })
+        .collect();
+    let sources: Vec<_> = (0..8).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+    let targets: Vec<_> = (0..12).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+
+    let assert_cell_bits = |ctx: &str, a: MatrixCell, b: MatrixCell| match (a, b) {
+        (
+            MatrixCell::Reached {
+                cost: ca,
+                distance: da,
+                duration: ta,
+            },
+            MatrixCell::Reached {
+                cost: cb,
+                distance: db,
+                duration: tb,
+            },
+        ) => {
+            assert_eq!(ca.to_bits(), cb.to_bits(), "{ctx}: cost bits differ");
+            assert_eq!(da.to_bits(), db.to_bits(), "{ctx}: distance bits differ");
+            assert_eq!(ta.to_bits(), tb.to_bits(), "{ctx}: duration bits differ");
+        }
+        (MatrixCell::Unreachable, MatrixCell::Unreachable) => {}
+        (MatrixCell::Fallback(ra), MatrixCell::Fallback(rb)) => assert_eq!(ra, rb, "{ctx}: fallback differs"),
+        _ => panic!("{ctx}: matrix cell variant mismatch: {a:?} vs {b:?}"),
+    };
+    let assert_cell_close = |ctx: &str, a: MatrixCell, b: MatrixCell| match (a, b) {
+        (
+            MatrixCell::Reached {
+                cost: ca,
+                distance: da,
+                duration: ta,
+            },
+            MatrixCell::Reached {
+                cost: cb,
+                distance: db,
+                duration: tb,
+            },
+        ) => {
+            close(f64::from(ca), f64::from(cb), ctx);
+            close(da, db, ctx);
+            close(ta, tb, ctx);
+        }
+        (MatrixCell::Unreachable, MatrixCell::Unreachable) => {}
+        (MatrixCell::Fallback(ra), MatrixCell::Fallback(rb)) => assert_eq!(ra, rb, "{ctx}: fallback differs"),
+        _ => panic!("{ctx}: V2 vs V1 cell mismatch: {a:?} vs {b:?}"),
+    };
+
+    let _force_cold = prefetch::force_cold_guard();
+
+    for &name in &profiles {
+        let p = Params::builtin(name, None).unwrap();
+        let tt_v1 = pool_v1.turn_table_for(&g, &p).unwrap();
+        let tt_v2 = pool_v2.turn_table_for(&g, &p).unwrap();
+        assert_eq!(tt_v2.format_version(), 2);
+        assert!(tt_v2.down.is_none());
+        assert!(tt_v2.mapping().is_some());
+        let m_v1 = Metric::lazy(&g, p.clone()).with_turn_table(Some(tt_v1.clone()));
+        let m_v2 = Metric::lazy(&g, p).with_turn_table(Some(tt_v2.clone()));
+
+        let mut q_v1 = Query::default();
+        let mut q_off = Query::default();
+        let mut q_on = Query::default();
+        let before_q = prefetch::stats();
+        for (i, (sa, sb)) in pairs.iter().enumerate() {
+            prefetch::set_enabled(false);
+            let r_v1 = q_v1.route(&tt_v1, &g, &m_v1, sa, sb, &ctrl);
+            let r_off = q_off.route(&tt_v2, &g, &m_v2, sa, sb, &ctrl);
+            #[cfg(unix)]
+            if i % 10 == 0 {
+                evict_tt_hier(&tt_v2);
+            }
+            prefetch::set_enabled(true);
+            let r_on = q_on.route(&tt_v2, &g, &m_v2, sa, sb, &ctrl);
+
+            // Bit-identical between V2 warm DFS and V2 cold wavefront!
+            match (&r_off, &r_on) {
+                (QueryResult::Found(a), QueryResult::Found(b)) => {
+                    assert_eq!(a.weight.to_bits(), b.weight.to_bits(), "V2 {name} pair {i} weight");
+                    assert_eq!(a.des, b.des, "V2 {name} pair {i} des");
+                    assert_eq!(a.same_edge, b.same_edge);
+                    assert_eq!(a.settled, b.settled);
+                }
+                (QueryResult::NoRoute { settled: a }, QueryResult::NoRoute { settled: b }) => assert_eq!(a, b),
+                (QueryResult::Fallback { reason: ra, settled: sa_c }, QueryResult::Fallback { reason: rb, settled: sb_c }) => {
+                    assert_eq!((ra, sa_c), (rb, sb_c));
+                }
+                _ => panic!("V2 {name} pair {i} off/on variant mismatch"),
+            }
+            // Exact parity against V1!
+            match (r_v1, r_on) {
+                (QueryResult::Found(a), QueryResult::Found(b)) => {
+                    close(f64::from(b.weight), f64::from(a.weight), &format!("V2 vs V1 {name} pair {i}"));
+                }
+                (QueryResult::NoRoute { .. }, QueryResult::NoRoute { .. }) => {}
+                (QueryResult::Fallback { reason: ra, .. }, QueryResult::Fallback { reason: rb, .. }) => assert_eq!(ra, rb),
+                _ => panic!("V2 vs V1 {name} pair {i} variant mismatch"),
+            }
+        }
+        let after_q = prefetch::stats();
+        #[cfg(unix)]
+        assert!(
+            after_q.waves > before_q.waves && after_q.bytes > before_q.bytes,
+            "V2 {name}: forced-cold Query::route must emit prefetch waves & bytes: {before_q:?} -> {after_q:?}"
+        );
+
+        // SharedForwardQuery: 1xN, Nx1, bounded 1xN, bounded Nx1 (exercises UnpackCache with 12 targets!).
+        let mut sh_v1 = SharedForwardQuery::default();
+        let mut sh_off = SharedForwardQuery::default();
+        let mut sh_on = SharedForwardQuery::default();
+        let mut c_v1 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut c_off = vec![MatrixCell::Unreachable; targets.len()];
+        let mut c_on = vec![MatrixCell::Unreachable; targets.len()];
+        let before_sh = prefetch::stats();
+        for (si, src) in sources.iter().enumerate() {
+            prefetch::set_enabled(false);
+            sh_v1.one_to_many(&tt_v1, &g, &m_v1, src, &targets, &ctrl, &mut c_v1).unwrap();
+            sh_off.one_to_many(&tt_v2, &g, &m_v2, src, &targets, &ctrl, &mut c_off).unwrap();
+            prefetch::set_enabled(true);
+            sh_on.one_to_many(&tt_v2, &g, &m_v2, src, &targets, &ctrl, &mut c_on).unwrap();
+            for ti in 0..targets.len() {
+                assert_cell_bits(&format!("V2 {name} shared 1xN ({si},{ti})"), c_off[ti], c_on[ti]);
+                assert_cell_close(&format!("V2 vs V1 {name} shared 1xN ({si},{ti})"), c_v1[ti], c_on[ti]);
+            }
+            // Bounded variant (detours limit).
+            let bound = 600.0f32;
+            prefetch::set_enabled(false);
+            sh_v1.one_to_many_bounded(&tt_v1, &g, &m_v1, src, &targets, bound, &ctrl, &mut c_v1).unwrap();
+            prefetch::set_enabled(true);
+            sh_on.one_to_many_bounded(&tt_v2, &g, &m_v2, src, &targets, bound, &ctrl, &mut c_on).unwrap();
+            for ti in 0..targets.len() {
+                assert_cell_close(&format!("V2 vs V1 {name} shared 1xN bounded ({si},{ti})"), c_v1[ti], c_on[ti]);
+            }
+        }
+        let mut m2o_v1 = vec![MatrixCell::Unreachable; sources.len()];
+        let mut m2o_off = vec![MatrixCell::Unreachable; sources.len()];
+        let mut m2o_on = vec![MatrixCell::Unreachable; sources.len()];
+        for (ti, dst) in targets.iter().enumerate() {
+            prefetch::set_enabled(false);
+            sh_v1.many_to_one(&tt_v1, &g, &m_v1, &sources, dst, &ctrl, &mut m2o_v1).unwrap();
+            sh_off.many_to_one(&tt_v2, &g, &m_v2, &sources, dst, &ctrl, &mut m2o_off).unwrap();
+            prefetch::set_enabled(true);
+            sh_on.many_to_one(&tt_v2, &g, &m_v2, &sources, dst, &ctrl, &mut m2o_on).unwrap();
+            for si in 0..sources.len() {
+                assert_cell_bits(&format!("V2 {name} shared Nx1 ({si},{ti})"), m2o_off[si], m2o_on[si]);
+                assert_cell_close(&format!("V2 vs V1 {name} shared Nx1 ({si},{ti})"), m2o_v1[si], m2o_on[si]);
+            }
+            let bound = 600.0f32;
+            prefetch::set_enabled(false);
+            sh_v1.many_to_one_bounded(&tt_v1, &g, &m_v1, &sources, dst, bound, &ctrl, &mut m2o_v1).unwrap();
+            prefetch::set_enabled(true);
+            sh_on.many_to_one_bounded(&tt_v2, &g, &m_v2, &sources, dst, bound, &ctrl, &mut m2o_on).unwrap();
+            for si in 0..sources.len() {
+                assert_cell_close(&format!("V2 vs V1 {name} shared Nx1 bounded ({si},{ti})"), m2o_v1[si], m2o_on[si]);
+            }
+        }
+        let after_sh = prefetch::stats();
+        #[cfg(unix)]
+        assert!(
+            after_sh.waves > before_sh.waves && after_sh.bytes > before_sh.bytes,
+            "V2 {name}: forced-cold SharedForwardQuery must emit prefetch waves & bytes"
+        );
+
+        // TurnTableTargetSelection + TurnTableRphastQuery (`one_to_many`, `one_to_many_costs`, `many_to_many`).
+        let before_sel = prefetch::stats();
+        prefetch::set_enabled(false);
+        let sel_v1 = TurnTableTargetSelection::new(&tt_v1, &g, &m_v1, &targets, &ctrl).unwrap();
+        let sel_off = TurnTableTargetSelection::new(&tt_v2, &g, &m_v2, &targets, &ctrl).unwrap();
+        prefetch::set_enabled(true);
+        let sel_on = TurnTableTargetSelection::new(&tt_v2, &g, &m_v2, &targets, &ctrl).unwrap();
+        let after_sel = prefetch::stats();
+        #[cfg(unix)]
+        assert!(
+            after_sel.waves > before_sel.waves && after_sel.bytes > before_sel.bytes,
+            "V2 {name}: forced-cold TurnTableTargetSelection must emit prefetch waves & bytes"
+        );
+
+        let mut rp_v1 = TurnTableRphastQuery::default();
+        let mut rp_off = TurnTableRphastQuery::default();
+        let mut rp_on = TurnTableRphastQuery::default();
+        let mut costs_v1 = vec![0.0f32; targets.len()];
+        let mut costs_off = vec![0.0f32; targets.len()];
+        let mut costs_on = vec![0.0f32; targets.len()];
+        let before_rp = prefetch::stats();
+        for (si, src) in sources.iter().enumerate() {
+            prefetch::set_enabled(false);
+            rp_v1.one_to_many(&tt_v1, &g, &m_v1, &sel_v1, src, &ctrl, &mut c_v1).unwrap();
+            rp_v1.one_to_many_costs(&tt_v1, &g, &m_v1, &sel_v1, src, &mut costs_v1);
+            rp_off.one_to_many(&tt_v2, &g, &m_v2, &sel_off, src, &ctrl, &mut c_off).unwrap();
+            rp_off.one_to_many_costs(&tt_v2, &g, &m_v2, &sel_off, src, &mut costs_off);
+            prefetch::set_enabled(true);
+            rp_on.one_to_many(&tt_v2, &g, &m_v2, &sel_on, src, &ctrl, &mut c_on).unwrap();
+            rp_on.one_to_many_costs(&tt_v2, &g, &m_v2, &sel_on, src, &mut costs_on);
+            for ti in 0..targets.len() {
+                assert_cell_bits(&format!("V2 {name} rphast 1xN ({si},{ti})"), c_off[ti], c_on[ti]);
+                assert_cell_close(&format!("V2 vs V1 {name} rphast 1xN ({si},{ti})"), c_v1[ti], c_on[ti]);
+                assert_eq!(costs_off[ti].to_bits(), costs_on[ti].to_bits(), "V2 {name} rphast cost ({si},{ti})");
+                if costs_v1[ti].is_finite() {
+                    close(f64::from(costs_on[ti]), f64::from(costs_v1[ti]), &format!("V2 vs V1 {name} rphast cost"));
+                } else {
+                    assert!(!costs_on[ti].is_finite());
+                }
+            }
+        }
+        let (mat_v1, _) = rp_v1.many_to_many(&tt_v1, &g, &m_v1, &sel_v1, &sources, &ctrl).unwrap();
+        let (mat_v2, _) = rp_on.many_to_many(&tt_v2, &g, &m_v2, &sel_on, &sources, &ctrl).unwrap();
+        assert_eq!(mat_v1.len(), mat_v2.len());
+        for (idx, (&a, &b)) in mat_v1.iter().zip(&mat_v2).enumerate() {
+            assert_cell_close(&format!("V2 vs V1 {name} many_to_many[{idx}]"), a, b);
+        }
+        let after_rp = prefetch::stats();
+        #[cfg(unix)]
+        assert!(
+            after_rp.waves > before_rp.waves && after_rp.bytes > before_rp.bytes,
+            "V2 {name}: forced-cold TurnTableRphastQuery must emit prefetch waves & bytes"
+        );
+    }
+
+    assert!(pool_v2.order.get().is_none(), "V2 prefetch/matrix/rphast must never allocate Pool::order");
+    let _ = std::fs::remove_dir_all(&dir_v1);
+    let _ = std::fs::remove_dir_all(&dir_v2);
+}
+
+/// Real Missouri release-mode end-to-end parity proof & Warm / Full-Cold /
+/// Hot-Prefix-Resident benchmarks for `SWTTCH02` vs `SWTTCH01` and A*.
+///
+/// Run with:
+/// `SIDEWINDER_BENCH_GRAPH=/path/to/missouri.swmap SIDEWINDER_BENCH_SCRATCH=/tmp/dir cargo test --release --locked --test integration turn_table_cch::swttch02_missouri_parity_and_cold_benchmarks -- --ignored --nocapture`
+#[test]
+#[ignore = "requires local .swmap graph via SIDEWINDER_BENCH_GRAPH"]
+fn swttch02_missouri_parity_and_cold_benchmarks() {
+    use sidewinder_core::cost::Params;
+    use sidewinder_core::hierarchy::customize::TopologyPrep;
+    use sidewinder_core::hierarchy::turn_table::{
+        self, MatrixCell, Query, QueryResult, SharedForwardQuery, TtFormat, TurnTableRphastQuery, TurnTableTargetSelection, prefetch,
+    };
+    use sidewinder_core::hierarchy::{self};
+    use sidewinder_core::search::SearchControl;
+    use sidewinder_core::sections::resident;
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
+
+    struct RestorePrefetch;
+    impl Drop for RestorePrefetch {
+        fn drop(&mut self) {
+            prefetch::set_enabled(true);
+        }
+    }
+    let _guard = RestorePrefetch;
+
+    let graph_path = PathBuf::from(std::env::var("SIDEWINDER_BENCH_GRAPH").expect("set SIDEWINDER_BENCH_GRAPH to .swmap path"));
+    let hier_path = PathBuf::from(format!("{}.hier", graph_path.display()));
+    let work_dir = match std::env::var("SIDEWINDER_BENCH_SCRATCH") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => scratch_dir("swttch02-mo"),
+    };
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let g = Box::leak(Box::new(graph::load(&graph_path).expect("load .swmap")));
+    let h_loaded = hierarchy::load(&hier_path, g).expect("load .swmap.hier");
+    let hierarchy_id = h_loaded.id().to_string();
+    let h = Arc::new(h_loaded.hierarchy);
+    let down = Arc::new(h_loaded.down.expect(".hier must have down for V1 comparison"));
+    let prep = TopologyPrep::new(&h);
+    let ctrl = SearchControl::unlimited();
+
+    let measure_route = |m_base: &Metric, des: &[u32], src: &sidewinder_core::search::Snap, dst: &sidewinder_core::search::Snap| -> (f64, f64) {
+        if des.len() == 1 {
+            let de = des[0];
+            let s = if de & 1 == 0 { dst.frac - src.frac } else { src.frac - dst.frac };
+            return (f64::from(g.edge_len((de >> 1) as usize)) * s, f64::from(m_base.seconds(de)) * s);
+        }
+        let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
+        let mut dist = f64::from(g.edge_len((des[0] >> 1) as usize)) * s0;
+        let mut secs = f64::from(m_base.seconds(des[0])) * s0;
+        let last = des.len() - 1;
+        for i in 0..last {
+            secs += f64::from(m_base.turn(des[i], des[i + 1]));
+            if i + 1 < last {
+                dist += f64::from(g.edge_len((des[i + 1] >> 1) as usize));
+                secs += f64::from(m_base.seconds(des[i + 1]));
+            }
+        }
+        let sk = if des[last] & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
+        dist += f64::from(g.edge_len((des[last] >> 1) as usize)) * sk;
+        secs += f64::from(m_base.seconds(des[last])) * sk;
+        (dist, secs)
+    };
+
+    let touch_slice = |bytes: &[u8]| {
+        let sum = bytes.iter().step_by(4096).fold(0u8, |acc, &b| acc.wrapping_add(b));
+        std::hint::black_box(sum);
+    };
+
+    let mut rng = 0x577C_0202_CAFE_BABEu64;
+    let mut next_u64 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng
+    };
+
+    // Build temp V1 & V2 `.tt` files for direct, safer, car into `work_dir`.
+    let mut built_paths: Vec<PathBuf> = Vec::new();
+    let mut v1_tables = Vec::new();
+    let mut v2_tables = Vec::new();
+    let mut v2_orders = Vec::new();
+
+    for &name in &["direct", "safer", "car"] {
+        let params = Params::builtin(name, None).unwrap();
+        let prof = turn_table::Profile::of(g, name, &params).unwrap();
+        let p_v1 = work_dir.join(format!("bench-v1-{name}.tt"));
+        let p_v2 = work_dir.join(format!("bench-v2-{name}.tt"));
+        let rep1 = turn_table::customize::customize_to_file_with_prep_format(
+            &p_v1,
+            g,
+            &h,
+            &hierarchy_id,
+            &prof,
+            true,
+            TtFormat::V1,
+            &prep,
+            &serde_json::json!({}),
+            Some(&work_dir),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        let rep2 = turn_table::customize::customize_to_file_with_prep_format(
+            &p_v2,
+            g,
+            &h,
+            &hierarchy_id,
+            &prof,
+            true,
+            TtFormat::V2 {
+                hot_min: turn_table::DEFAULT_HOT_MIN,
+            },
+            &prep,
+            &serde_json::json!({}),
+            Some(&work_dir),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        built_paths.push(p_v1.clone());
+        built_paths.push(p_v2.clone());
+
+        let l1 = turn_table::load_verified(&p_v1, g, &hierarchy_id, Arc::clone(&h), Some(Arc::clone(&down)), Arc::new(OnceLock::new())).unwrap();
+        let v2_ord = Arc::new(OnceLock::new());
+        let l2 = turn_table::load_verified(&p_v2, g, &hierarchy_id, Arc::clone(&h), None, Arc::clone(&v2_ord)).unwrap();
+        assert_eq!(l2.table.format_version(), 2);
+        assert!(l2.table.down.is_none());
+        assert!(v2_ord.get().is_none());
+        let pin = l2.table.hot_pin_ranges().unwrap();
+        eprintln!(
+            "Built Missouri {name}: V1={:.2} MB, V2={:.2} MB, V2_hot_prefix={:.2} MB ({} hot junctions)",
+            rep1.file_bytes as f64 / 1e6,
+            rep2.file_bytes as f64 / 1e6,
+            pin.total_bytes() as f64 / 1e6,
+            rep2.hot_count,
+        );
+        v1_tables.push((name, params.clone(), l1.table));
+        v2_tables.push((name, params, l2.table));
+        v2_orders.push(v2_ord);
+    }
+
+    // -------------------------------------------------------------------------
+    // PART A: 1,500 routes (500/profile) + 600 RPHAST/Shared cells + 100 car enclaves + 300 detours
+    // -------------------------------------------------------------------------
+    let mut total_routes = 0usize;
+    let mut total_rphast_cells = 0usize;
+    let mut total_detour_evals = 0usize;
+    let mut total_enclaves = 0usize;
+
+    for idx in 0..3 {
+        let (name, ref params, ref tt_v1) = v1_tables[idx];
+        let (_, _, ref tt_v2) = v2_tables[idx];
+        let m_base = Metric::lazy(g, params.clone());
+        let m_v1 = m_base.clone().with_turn_table(Some(Arc::clone(tt_v1)));
+        let m_v2 = m_base.clone().with_turn_table(Some(Arc::clone(tt_v2)));
+        let mut s_astar = Search::new(g);
+        let mut s_v1 = Search::new(g);
+        let mut s_v2 = Search::new(g);
+
+        let usable_edges: Vec<u32> = (0..g.n_edges() as u32)
+            .filter(|&e| turn_table::public_weight(g, &m_base, e * 2).is_finite() || turn_table::public_weight(g, &m_base, e * 2 + 1).is_finite())
+            .collect();
+
+        // 500 random trips vs SWTTCH01 & A*
+        let (mut used, mut reached, mut via_fb, mut no_pub, mut inelig) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        for i in 0..500usize {
+            let se = usable_edges[(next_u64() as usize) % usable_edges.len()];
+            let de = usable_edges[(next_u64() as usize) % usable_edges.len()];
+            let sf = 0.1 + ((next_u64() >> 32) as f64 / u32::MAX as f64) * 0.8;
+            let df = 0.1 + ((next_u64() >> 32) as f64 / u32::MAX as f64) * 0.8;
+            let src = at(g, se, sf);
+            let dst = at(g, de, df);
+
+            let want = s_astar.route(g, &m_base, &src, &dst);
+            let r1 = s_v1.route(g, &m_v1, &src, &dst);
+            let r2 = s_v2.route(g, &m_v2, &src, &dst);
+            assert_ne!(s_v2.last_turn_table, Outcome::UnpackFallback, "V2 {name} trip {i} UnpackFallback!");
+            match s_v2.last_turn_table {
+                Outcome::Used => used += 1,
+                Outcome::ViaBanFallback => via_fb += 1,
+                Outcome::NoPublicRoute => no_pub += 1,
+                Outcome::Ineligible => inelig += 1,
+                Outcome::UnpackFallback => unreachable!(),
+            }
+            match (&want, &r1, &r2) {
+                (Some(w), Some(g1), Some(g2)) => {
+                    reached += 1;
+                    let tol = (f64::from(w.weight.abs()) * 1e-4).max(1e-2);
+                    assert!((f64::from(g2.weight) - f64::from(w.weight)).abs() <= tol, "V2 vs A* {name} {i}");
+                    assert!((f64::from(g2.weight) - f64::from(g1.weight)).abs() <= tol, "V2 vs V1 {name} {i}");
+                    let (d1, t1) = measure_route(&m_base, &g1.des, &src, &dst);
+                    let (d2, t2) = measure_route(&m_base, &g2.des, &src, &dst);
+                    if g2.des == g1.des {
+                        assert!((d2 - d1).abs() <= 1e-3 && (t2 - t1).abs() <= 1e-3);
+                    }
+                }
+                (None, None, None) => {}
+                _ => panic!("V2 {name} trip {i} reachability mismatch"),
+            }
+            total_routes += 1;
+        }
+
+        // 200 RPHAST + SharedForward cells (10 x 20)
+        let sources: Vec<_> = (0..10).map(|_| at(g, usable_edges[(next_u64() as usize) % usable_edges.len()], 0.5)).collect();
+        let targets: Vec<_> = (0..20).map(|_| at(g, usable_edges[(next_u64() as usize) % usable_edges.len()], 0.5)).collect();
+        let sel1 = TurnTableTargetSelection::new(tt_v1, g, &m_v1, &targets, &ctrl).unwrap();
+        let sel2 = TurnTableTargetSelection::new(tt_v2, g, &m_v2, &targets, &ctrl).unwrap();
+        let mut rp1 = TurnTableRphastQuery::default();
+        let mut rp2 = TurnTableRphastQuery::default();
+        let mut sh1 = SharedForwardQuery::default();
+        let mut sh2 = SharedForwardQuery::default();
+        let mut c_rp1 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut c_rp2 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut c_sh2 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut costs1 = vec![0.0f32; targets.len()];
+        let mut costs2 = vec![0.0f32; targets.len()];
+        for (si, src) in sources.iter().enumerate() {
+            rp1.one_to_many(tt_v1, g, &m_v1, &sel1, src, &ctrl, &mut c_rp1).unwrap();
+            rp2.one_to_many(tt_v2, g, &m_v2, &sel2, src, &ctrl, &mut c_rp2).unwrap();
+            sh2.one_to_many(tt_v2, g, &m_v2, src, &targets, &ctrl, &mut c_sh2).unwrap();
+            rp1.one_to_many_costs(tt_v1, g, &m_v1, &sel1, src, &mut costs1);
+            rp2.one_to_many_costs(tt_v2, g, &m_v2, &sel2, src, &mut costs2);
+            for ti in 0..targets.len() {
+                assert!(!matches!(c_rp2[ti], MatrixCell::Fallback(Outcome::UnpackFallback)));
+                assert!(!matches!(c_sh2[ti], MatrixCell::Fallback(Outcome::UnpackFallback)));
+                if costs1[ti].is_finite() {
+                    let tol = (f64::from(costs1[ti].abs()) * 1e-4).max(1e-2);
+                    assert!((f64::from(costs2[ti]) - f64::from(costs1[ti])).abs() <= tol);
+                } else {
+                    assert!(!costs2[ti].is_finite());
+                }
+                match (c_rp1[ti], c_rp2[ti], c_sh2[ti]) {
+                    (MatrixCell::Reached { cost: a, .. }, MatrixCell::Reached { cost: b, .. }, MatrixCell::Reached { cost: c, .. }) => {
+                        let tol = (f64::from(a.abs()) * 1e-4).max(1e-2);
+                        assert!((f64::from(b) - f64::from(a)).abs() <= tol, "{name} rp2 vs rp1 ({si},{ti})");
+                        assert!((f64::from(c) - f64::from(a)).abs() <= tol, "{name} sh2 vs rp1 ({si},{ti})");
+                    }
+                    (MatrixCell::Unreachable, MatrixCell::Unreachable, MatrixCell::Unreachable)
+                    | (MatrixCell::Fallback(_), MatrixCell::Fallback(_), MatrixCell::Fallback(_)) => {}
+                    _ => panic!("{name} matrix cell mismatch ({si},{ti}): {:?} {:?} {:?}", c_rp1[ti], c_rp2[ti], c_sh2[ti]),
+                }
+                total_rphast_cells += 1;
+            }
+        }
+
+        // Detours (`one_to_many_bounded` + `many_to_one_bounded`: 5 trips x 20 stops = 100 evals/profile)
+        let mut f1 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut f2 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut b1 = vec![MatrixCell::Unreachable; targets.len()];
+        let mut b2 = vec![MatrixCell::Unreachable; targets.len()];
+        for trip in 0..5 {
+            let sa = &sources[trip];
+            let sb = &sources[trip + 5];
+            let limit = 3600.0f32;
+            sh1.one_to_many_bounded(tt_v1, g, &m_v1, sa, &targets, limit, &ctrl, &mut f1).unwrap();
+            sh2.one_to_many_bounded(tt_v2, g, &m_v2, sa, &targets, limit, &ctrl, &mut f2).unwrap();
+            sh1.many_to_one_bounded(tt_v1, g, &m_v1, &targets, sb, limit, &ctrl, &mut b1).unwrap();
+            sh2.many_to_one_bounded(tt_v2, g, &m_v2, &targets, sb, limit, &ctrl, &mut b2).unwrap();
+            for ti in 0..targets.len() {
+                for (a, b) in [(f1[ti], f2[ti]), (b1[ti], b2[ti])] {
+                    match (a, b) {
+                        (MatrixCell::Reached { cost: ca, .. }, MatrixCell::Reached { cost: cb, .. }) => {
+                            let tol = (f64::from(ca.abs()) * 1e-4).max(1e-2);
+                            assert!((f64::from(cb) - f64::from(ca)).abs() <= tol);
+                        }
+                        (MatrixCell::Unreachable, MatrixCell::Unreachable) | (MatrixCell::Fallback(_), MatrixCell::Fallback(_)) => {}
+                        _ => panic!("{name} detour mismatch: {a:?} vs {b:?}"),
+                    }
+                }
+                total_detour_evals += 1;
+            }
+        }
+
+        // 100 private-end car enclave trips on V2 (`down: None`) vs V1 & A*
+        if name == "car" {
+            let priv_edges: Vec<u32> = g
+                .car_ends
+                .iter()
+                .map(|r| r[0])
+                .filter(|&e| sidewinder_core::car::usable(g, e * 2) || sidewinder_core::car::usable(g, e * 2 + 1))
+                .collect();
+            let pub_edges: Vec<u32> = (0..g.n_edges() as u32)
+                .filter(|&e| {
+                    sidewinder_core::car::area_of(g, e).is_none() && (sidewinder_core::car::usable(g, e * 2) || sidewinder_core::car::usable(g, e * 2 + 1))
+                })
+                .collect();
+            let (mut enc_used, mut enc_reached) = (0usize, 0usize);
+            for i in 0..100usize {
+                let (se, de) = match i % 3 {
+                    0 => (
+                        priv_edges[(next_u64() as usize) % priv_edges.len()],
+                        pub_edges[(next_u64() as usize) % pub_edges.len()],
+                    ),
+                    1 => (
+                        pub_edges[(next_u64() as usize) % pub_edges.len()],
+                        priv_edges[(next_u64() as usize) % priv_edges.len()],
+                    ),
+                    _ => (
+                        priv_edges[(next_u64() as usize) % priv_edges.len()],
+                        priv_edges[(next_u64() as usize) % priv_edges.len()],
+                    ),
+                };
+                let src = at(g, se, 0.5);
+                let dst = at(g, de, 0.5);
+                let want = s_astar.route(g, &m_base, &src, &dst);
+                let r1 = s_v1.route(g, &m_v1, &src, &dst);
+                let r2 = s_v2.route(g, &m_v2, &src, &dst);
+                assert_ne!(s_v2.last_turn_table, Outcome::UnpackFallback, "V2 car enclave {i} UnpackFallback");
+                if s_v2.last_turn_table == Outcome::Used {
+                    enc_used += 1;
+                }
+                match (&want, &r1, &r2) {
+                    (Some(w), Some(g1), Some(g2)) => {
+                        enc_reached += 1;
+                        let tol = (f64::from(w.weight.abs()) * 1e-4).max(1e-2);
+                        assert!((f64::from(g2.weight) - f64::from(w.weight)).abs() <= tol);
+                        assert!((f64::from(g2.weight) - f64::from(g1.weight)).abs() <= tol);
+                    }
+                    (None, None, None) => {}
+                    _ => panic!("V2 car enclave {i} reachability mismatch"),
+                }
+                total_enclaves += 1;
+            }
+            eprintln!("Missouri car enclaves (V2 down=None): {total_enclaves} trips ({enc_reached} reached, {enc_used} Used, 0 UnpackFallback)");
+        }
+
+        assert!(v2_orders[idx].get().is_none(), "V2 {name} must leave order unallocated after all parity checks");
+        eprintln!(
+            "Missouri {name} parity (V2 down=None, order=None): 500 routes ({reached} reached, Used={used}, ViaBan={via_fb}, NoPub={no_pub}, Inelig={inelig}, 0 UnpackFallback) + 200 RPHAST/Shared + 100 Detours = 100% EXACT"
+        );
+    }
+    assert_eq!(total_routes, 1500);
+    assert_eq!(total_rphast_cells, 600);
+    assert_eq!(total_enclaves, 100);
+    assert_eq!(total_detour_evals, 300);
+
+    // -------------------------------------------------------------------------
+    // PART B: Warm, Full-Cold, and Hot-Prefix-Resident Benchmarks
+    //         (`direct` & `car`, 5 km & 200 km, 15 trips/bucket, prefetch OFF vs ON)
+    // -------------------------------------------------------------------------
+    let swmap_secs = g.pinned_sections();
+    let swmap_total_bytes: f64 = swmap_secs.iter().map(|s| s.len() as f64).sum();
+    let hier_map = h.up_head.mapping().expect("mmap .hier");
+
+    let sample_bucket =
+        |m_base: &Metric, lo_m: f64, hi_m: f64, count: usize, rng_state: &mut u64| -> Vec<(sidewinder_core::search::Snap, sidewinder_core::search::Snap)> {
+            let usable: Vec<u32> = (0..g.n_edges() as u32)
+                .filter(|&e| {
+                    (!m_base.is_car() || sidewinder_core::car::area_of(g, e).is_none())
+                        && (turn_table::public_weight(g, m_base, e * 2).is_finite() || turn_table::public_weight(g, m_base, e * 2 + 1).is_finite())
+                })
+                .collect();
+            let mut next = || {
+                *rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *rng_state
+            };
+            let mut out = Vec::with_capacity(count);
+            let mut q_check = Query::default();
+            while out.len() < count {
+                let e1 = usable[(next() as usize) % usable.len()];
+                let s1 = at(g, e1, 0.5);
+                for _ in 0..400 {
+                    let e2 = usable[(next() as usize) % usable.len()];
+                    let s2 = at(g, e2, 0.5);
+                    let d = graph::haversine(s1.point, s2.point);
+                    if d >= lo_m && d <= hi_m {
+                        // Verify public route exists without via-ban fallback so every bench trip measures TT-CCH.
+                        let (_, _, tt_v2) = if m_base.is_car() { &v2_tables[2] } else { &v2_tables[0] };
+                        let m_chk = m_base.clone().with_turn_table(Some(Arc::clone(tt_v2)));
+                        if matches!(q_check.route(tt_v2, g, &m_chk, &s1, &s2, &ctrl), QueryResult::Found(_)) {
+                            out.push((s1, s2));
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+    #[derive(Clone, Copy)]
+    enum ResidencyMode {
+        Warm,
+        FullCold,
+        PinnedSwmap,
+        HotPrefixResident,
+    }
+
+    let run_bench = |label: &str,
+                     tt: &Arc<turn_table::TurnTable>,
+                     m: &Metric,
+                     trips: &[(sidewinder_core::search::Snap, sidewinder_core::search::Snap)],
+                     mode: ResidencyMode,
+                     pf_on: bool| {
+        prefetch::set_enabled(pf_on);
+        let tt_map = tt.mapping().expect("mmap .tt");
+        let mut q = Query::default();
+
+        // Warm up once for Warm mode.
+        if matches!(mode, ResidencyMode::Warm) {
+            for (sa, sb) in trips {
+                let _ = q.route(tt, g, m, sa, sb, &ctrl);
+            }
+        }
+
+        let mut climb_us = Vec::with_capacity(trips.len());
+        let mut total_us = Vec::with_capacity(trips.len());
+        let mut swmap_kib = Vec::with_capacity(trips.len());
+        let mut hier_kib = Vec::with_capacity(trips.len());
+        let mut tt_kib = Vec::with_capacity(trips.len());
+
+        let pf_before = prefetch::stats();
+        for (sa, sb) in trips {
+            #[cfg(unix)]
+            match mode {
+                ResidencyMode::Warm => {}
+                ResidencyMode::FullCold => {
+                    for s in &swmap_secs {
+                        evict_slice(s);
+                    }
+                    evict_slice(&hier_map[..]);
+                    evict_slice(&tt_map[..]);
+                }
+                ResidencyMode::PinnedSwmap => {
+                    evict_slice(&hier_map[..]);
+                    evict_slice(&tt_map[..]);
+                    for s in &swmap_secs {
+                        touch_slice(s);
+                    }
+                }
+                ResidencyMode::HotPrefixResident => {
+                    for s in &swmap_secs {
+                        evict_slice(s);
+                    }
+                    evict_slice(&hier_map[..]);
+                    evict_slice(&tt_map[..]);
+                    touch_slice(bytemuck::cast_slice(&h.rank));
+                    if let Some(pin) = tt.hot_pin_ranges() {
+                        touch_slice(pin.hot_ranks);
+                        touch_slice(pin.hot_rank_pos);
+                        touch_slice(pin.block_off);
+                        touch_slice(pin.rec_rel);
+                        touch_slice(pin.records);
+                    }
+                }
+            }
+
+            let r_sw_0 = resident(&swmap_secs);
+            let r_hi_0 = resident(&[&hier_map[..]]);
+            let r_tt_0 = resident(&[&tt_map[..]]);
+
+            let t0 = Instant::now();
+            let (res, c_ns, _u_ns) = q.route_timed(tt, g, m, sa, sb, &ctrl);
+            let tot_ns = t0.elapsed().as_nanos() as u64;
+            assert!(matches!(res, QueryResult::Found(_)), "{label}: expected Found");
+
+            let r_sw_1 = resident(&swmap_secs);
+            let r_hi_1 = resident(&[&hier_map[..]]);
+            let r_tt_1 = resident(&[&tt_map[..]]);
+
+            climb_us.push(c_ns as f64 / 1_000.0);
+            total_us.push(tot_ns as f64 / 1_000.0);
+            swmap_kib.push(((r_sw_1 - r_sw_0).max(0.0) * swmap_total_bytes) / 1024.0);
+            hier_kib.push(((r_hi_1 - r_hi_0).max(0.0) * hier_map.len() as f64) / 1024.0);
+            tt_kib.push(((r_tt_1 - r_tt_0).max(0.0) * tt_map.len() as f64) / 1024.0);
+        }
+        let pf_after = prefetch::stats();
+
+        climb_us.sort_by(f64::total_cmp);
+        total_us.sort_by(f64::total_cmp);
+        let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let med = |v: &[f64]| v[v.len() / 2];
+        let p95 = |v: &[f64]| v[((v.len() * 95) / 100).min(v.len() - 1)];
+        let d_sw = avg(&swmap_kib);
+        let d_hi = avg(&hier_kib);
+        let d_tt = avg(&tt_kib);
+        let waves = pf_after.waves.saturating_sub(pf_before.waves);
+        let pf_mb = pf_after.bytes.saturating_sub(pf_before.bytes) as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "BENCH | {label:<42} | climb p50={:7.2}ms avg={:7.2}ms | total p50={:7.2}ms avg={:7.2}ms p95={:7.2}ms | faulted KiB/q: swmap={:6.0} hier={:5.0} tt={:6.0} total={:6.0} | pf_waves={waves} ({pf_mb:.1} MiB)",
+            med(&climb_us) / 1000.0,
+            avg(&climb_us) / 1000.0,
+            med(&total_us) / 1000.0,
+            avg(&total_us) / 1000.0,
+            p95(&total_us) / 1000.0,
+            d_sw,
+            d_hi,
+            d_tt,
+            d_sw + d_hi + d_tt,
+        );
+    };
+
+    let mut bench_rng = 0xBEEF_1234_5678_9ABCu64;
+    eprintln!("\n=== Missouri SWTTCH01 vs SWTTCH02 Warm / Full-Cold / Hot-Prefix-Resident Benchmarks (15 trips/bucket) ===");
+    for &(idx, prof_name) in &[(0usize, "direct"), (2usize, "car")] {
+        let (_, ref params, ref tt_v1) = v1_tables[idx];
+        let (_, _, ref tt_v2) = v2_tables[idx];
+        let m_base = Metric::lazy(g, params.clone());
+        let m_v1 = m_base.clone().with_turn_table(Some(Arc::clone(tt_v1)));
+        let m_v2 = m_base.clone().with_turn_table(Some(Arc::clone(tt_v2)));
+
+        for &(bname, lo_m, hi_m) in &[("5km", 4_000.0, 6_000.0), ("200km", 180_000.0, 220_000.0)] {
+            let trips = sample_bucket(&m_base, lo_m, hi_m, 15, &mut bench_rng);
+            eprintln!("--- Profile: {prof_name}, Bucket: {bname} ({} trips) ---", trips.len());
+            run_bench(&format!("{prof_name} {bname} V1 Warm"), tt_v1, &m_v1, &trips, ResidencyMode::Warm, true);
+            run_bench(&format!("{prof_name} {bname} V2 Warm"), tt_v2, &m_v2, &trips, ResidencyMode::Warm, true);
+            run_bench(
+                &format!("{prof_name} {bname} V1 Full-Cold pf=OFF"),
+                tt_v1,
+                &m_v1,
+                &trips,
+                ResidencyMode::FullCold,
+                false,
+            );
+            run_bench(
+                &format!("{prof_name} {bname} V1 Full-Cold pf=ON"),
+                tt_v1,
+                &m_v1,
+                &trips,
+                ResidencyMode::FullCold,
+                true,
+            );
+            run_bench(
+                &format!("{prof_name} {bname} V1 Pinned-swmap pf=ON"),
+                tt_v1,
+                &m_v1,
+                &trips,
+                ResidencyMode::PinnedSwmap,
+                true,
+            );
+            run_bench(
+                &format!("{prof_name} {bname} V2 Full-Cold pf=OFF"),
+                tt_v2,
+                &m_v2,
+                &trips,
+                ResidencyMode::FullCold,
+                false,
+            );
+            run_bench(
+                &format!("{prof_name} {bname} V2 Full-Cold pf=ON"),
+                tt_v2,
+                &m_v2,
+                &trips,
+                ResidencyMode::FullCold,
+                true,
+            );
+            run_bench(
+                &format!("{prof_name} {bname} V2 Hot-Res pf=OFF"),
+                tt_v2,
+                &m_v2,
+                &trips,
+                ResidencyMode::HotPrefixResident,
+                false,
+            );
+            run_bench(
+                &format!("{prof_name} {bname} V2 Hot-Res pf=ON"),
+                tt_v2,
+                &m_v2,
+                &trips,
+                ResidencyMode::HotPrefixResident,
+                true,
+            );
+        }
+        assert!(v2_orders[idx].get().is_none(), "V2 {prof_name} must leave order unallocated after benchmarks");
+    }
+
+    // Delete temporary `.tt` files immediately after completion!
+    drop(v1_tables);
+    drop(v2_tables);
+    for p in built_paths {
+        let _ = std::fs::remove_file(&p);
     }
 }

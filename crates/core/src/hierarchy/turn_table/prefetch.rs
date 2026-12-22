@@ -15,6 +15,7 @@
 
 use super::TurnTable;
 use super::unpack::UnpackTask;
+use super::v2::{V2_BLOCK_SHIFT, V2Data};
 use crate::cost::Metric;
 use crate::graph::{Graph, GraphLayout, NONE};
 use crate::sections::{MappedSlice, page_size};
@@ -1624,7 +1625,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
                     push_slice_range(&mut sc.ranges, g.node_flags, v, v + 1, None, page);
                 }
             }
-            UnpackTask::EmitEdge(_) | UnpackTask::FinishCache { .. } => {}
+            UnpackTask::EmitEdge(_) | UnpackTask::FinishCache { .. } | UnpackTask::ShortcutV2(_) | UnpackTask::TurnLoopV2 { .. } => {}
         }
     }
     let _ = sc.flush();
@@ -1859,6 +1860,862 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
     }
     let _ = sc.flush();
+}
+
+// ===========================================================================
+// SWTTCH02 Batched `MADV_WILLNEED` Prefetching (Climb, RPHAST, Wavefront Unpack)
+// ===========================================================================
+
+/// Probes `block_off`, `rec_rel`, and the first byte of `records[start]` for `pos`
+/// WITHOUT dereferencing any slice before checking residency.
+/// Returns `Some((is_cold, node_id_if_resident))` or `None` on syscall error.
+#[inline]
+fn probe_v2_record(probes: &mut ProbeSet, v2: &V2Data, pos: u32, tt_rel: bool) -> Option<(bool, Option<u32>)> {
+    let p = pos as usize;
+    if p >= v2.n {
+        return Some((false, None));
+    }
+    let b = p >> V2_BLOCK_SHIFT;
+    if !probes.probe_elem(&v2.block_off, b, tt_rel)? {
+        return Some((true, None));
+    }
+    if !probes.probe_elem(&v2.rec_rel, p, tt_rel)? {
+        return Some((true, None));
+    }
+    let Some((start, end)) = v2.record_range_checked(pos) else {
+        return Some((false, None));
+    };
+    if start >= end {
+        return Some((false, None));
+    }
+    if !probes.probe_elem(&v2.records, start, tt_rel)? {
+        return Some((true, None));
+    }
+    let node_id = if start + 4 <= end {
+        Some(u32::from_le_bytes(v2.records[start..start + 4].try_into().unwrap()))
+    } else {
+        None
+    };
+    Some((false, node_id))
+}
+
+/// Checks whether a hot record `pos < hot_count` is already resident in core
+/// (returns `false` under `FORCE_COLD`).
+#[inline]
+fn is_v2_hot_resident(v2: &V2Data, pos: u32) -> bool {
+    if is_force_cold() || !v2.is_hot(pos) {
+        return false;
+    }
+    if v2.mapping().is_none() {
+        return true;
+    }
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let tt_rel = v2.records.mincore_reliable();
+    matches!(probe_v2_record(&mut probes, v2, pos, tt_rel), Some((false, _)))
+}
+
+/// Zero-regression warm gate for `SWTTCH02` climbs (`Query::route_v2`,
+/// `SharedForwardQuery`, `TurnTableRphastQuery`).
+///
+/// Probes ONLY the starting forward/backward seed record(s) (largest `pos`,
+/// guaranteed to be read on iteration 1 of every warm climb) and `.swmap`
+/// `node_flags` ONLY when that seed lies in the cold tail (`pos >= hot_count`).
+fn probe_coldness_v2(v2: &V2Data, g: &Graph, fwd_pos: &[u32], bwd_pos: &[u32]) -> Coldness {
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
+    let pf = fwd_pos.iter().copied().filter(|&p| p != NONE).max();
+    let pb = bwd_pos.iter().copied().filter(|&p| p != NONE).max();
+    if pf.is_none() && pb.is_none() {
+        return Coldness::default();
+    }
+
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let mut cold = Coldness::default();
+    let tt_mapped = v2.mapping().is_some();
+    let tt_rel = v2.records.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
+
+    let mut pf_node: Option<u32> = None;
+    let mut pb_node: Option<u32> = None;
+
+    if tt_mapped {
+        if let Some(p) = pf {
+            let Some((is_cold, nid)) = probe_v2_record(&mut probes, v2, p, tt_rel) else {
+                return Coldness::default();
+            };
+            pf_node = nid;
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+        if !cold.hier_or_tt
+            && let Some(p) = pb
+            && Some(p) != pf
+        {
+            let Some((is_cold, nid)) = probe_v2_record(&mut probes, v2, p, tt_rel) else {
+                return Coldness::default();
+            };
+            pb_node = nid;
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+    } else {
+        pf_node = pf.and_then(|p| v2.record_node_id(p));
+        pb_node = pb.and_then(|p| v2.record_node_id(p));
+    }
+
+    // Only cold-tail junctions (`pos >= hot_count`) read `.swmap` during the climb;
+    // hot junctions embed `T^*_v` directly inside their record.
+    if let Some(p) = pf
+        && !v2.is_hot(p)
+        && let Some(v) = pf_node
+        && v != NONE
+    {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+            Some(false) => cold.swmap = true,
+            None => return Coldness::default(),
+            Some(true) => {}
+        }
+    }
+    if !cold.swmap
+        && let Some(p) = pb
+        && Some(p) != pf
+        && !v2.is_hot(p)
+        && let Some(v) = pb_node
+        && v != NONE
+    {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+            Some(false) => cold.swmap = true,
+            None => return Coldness::default(),
+            Some(true) => {}
+        }
+    }
+
+    cold
+}
+
+/// Prefetches `.swmap` turn-evaluation arrays (`first_out`, `node_flags`, `arc_de`,
+/// `de_bearing`, `edges_hot`/`ways_hot`/`car_ways`) strictly for cold-tail
+/// junctions in `sc.active_nodes` (ZERO `.swmap` pages prefetched for hot nodes).
+fn prefetch_cold_swmap_nodes(g: &Graph, m: &Metric, sc: &mut PrefetchScratch) -> (usize, usize) {
+    if sc.active_nodes.is_empty() || sc.budget_exhausted() {
+        return (0, 0);
+    }
+    let page = page_size();
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+
+    // Wave 1: `first_out` + `node_flags`.
+    sc.ranges.clear();
+    for &v in &sc.active_nodes {
+        let vi = v as usize;
+        push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
+        push_slice_range(&mut sc.ranges, g.node_flags, vi, vi + 1, None, page);
+    }
+    let (c, b) = sc.flush();
+    total_calls += c;
+    total_bytes += b;
+    if sc.budget_exhausted() {
+        return (total_calls, total_bytes);
+    }
+
+    // Wave 2: `arc_de`.
+    for &v in &sc.active_nodes {
+        let vi = v as usize;
+        let a_lo = g.first_out[vi] as usize;
+        let a_hi = g.first_out[vi + 1] as usize;
+        push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
+    }
+    let (c, b) = sc.flush();
+    total_calls += c;
+    total_bytes += b;
+    if sc.budget_exhausted() {
+        return (total_calls, total_bytes);
+    }
+
+    // Wave 3: incident edge arrays (`de_bearing`, `edges_hot`, etc.).
+    let is_car = m.is_car();
+    let busy_turns = m.has_busy_turns();
+    let need_ways = is_car || busy_turns;
+    sc.edges.clear();
+    for &v in &sc.active_nodes {
+        let vi = v as usize;
+        let a_lo = g.first_out[vi] as usize;
+        let a_hi = g.first_out[vi + 1] as usize;
+        let deg = a_hi - a_lo;
+        if is_car {
+            let is_junction = deg > 2;
+            let has_signals = g.node_flags[vi] & u32::from(crate::kinds::N_SIGNALS) != 0;
+            for &de in &g.arc_de[a_lo..a_hi] {
+                let e = (de >> 1) as usize;
+                if is_junction {
+                    let de_base = e * 2;
+                    push_slice_range(&mut sc.ranges, g.de_bearing, de_base, de_base + 2, None, page);
+                }
+                match g.layout {
+                    GraphLayout::V5 { edges_hot, .. } => {
+                        push_slice_range(&mut sc.ranges, edges_hot, e, e + 1, None, page);
+                    }
+                    GraphLayout::V4 {
+                        edge_from,
+                        edge_to,
+                        edge_way,
+                        edge_len,
+                        ..
+                    } => {
+                        push_slice_range(&mut sc.ranges, edge_from, e, e + 1, None, page);
+                        push_slice_range(&mut sc.ranges, edge_to, e, e + 1, None, page);
+                        if is_junction {
+                            push_slice_range(&mut sc.ranges, edge_way, e, e + 1, None, page);
+                        }
+                        if has_signals {
+                            push_slice_range(&mut sc.ranges, edge_len, e, e + 1, None, page);
+                        }
+                    }
+                }
+                if is_junction {
+                    sc.edges.push(e as u32);
+                }
+            }
+        } else {
+            for &de in &g.arc_de[a_lo..a_hi] {
+                let e = (de >> 1) as usize;
+                push_edge_arrays(&mut sc.ranges, g, e, busy_turns, false, false, page);
+                if busy_turns {
+                    sc.edges.push(e as u32);
+                }
+            }
+        }
+    }
+    let (c, b) = sc.flush();
+    total_calls += c;
+    total_bytes += b;
+    if sc.budget_exhausted() {
+        return (total_calls, total_bytes);
+    }
+
+    // Wave 4: way tables (`ways_hot`/`ways`/`car_ways`) when turns inspect them.
+    if need_ways && !sc.edges.is_empty() {
+        for &e_u32 in &sc.edges {
+            let way = g.edge_way(e_u32 as usize) as usize;
+            push_way_arrays(&mut sc.ranges, g, way, is_car, page);
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+    }
+
+    (total_calls, total_bytes)
+}
+
+/// Runs the `SWTTCH02` warm gate and, if cold, issues coalesced `MADV_WILLNEED`
+/// waves along the cold tail (plus the hot upper climb ONLY when the hot prefix
+/// itself is non-resident).
+///
+/// - **Warm cache:** returns immediately with 0 allocations and 0 syscalls.
+/// - **Hot-Prefix-Resident:** prefetches ONLY the contiguous cold-tail window +
+///   cold-tail `.swmap` turn pages — ZERO `.hier` `parent` reads, ZERO hot `.tt`
+///   syscalls, ZERO hot `.swmap` pages!
+/// - **Full-Cold (unpinned):** prefetches the cold-tail window + ALL hot climb
+///   records in parallel + cold-tail `.swmap` turn pages (still ZERO hot `.swmap`!).
+pub(super) fn prefetch_climb_v2(
+    tt: &TurnTable,
+    v2: &V2Data,
+    g: &Graph,
+    m: &Metric,
+    fwd_pos: &[u32],
+    bwd_pos: &[u32],
+    sc: &mut PrefetchScratch,
+) -> PrefetchReport {
+    if !is_enabled() || sc.budget_exhausted() {
+        return PrefetchReport::default();
+    }
+    let cold = probe_coldness_v2(v2, g, fwd_pos, bwd_pos);
+    if !cold.any() {
+        return PrefetchReport::default();
+    }
+    sc.ensure_session();
+    if sc.budget_exhausted() {
+        return PrefetchReport { cold, calls: 0, bytes: 0 };
+    }
+
+    let page = page_size();
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    let hot_count = v2.hot_count as u32;
+    let window = v2.hot_min.min(512);
+
+    // Wave 0a & 0b: prefetch the contiguous `< hot_min` cold-tail window around each cold seed
+    // so walking `record_parent_pos` up to the hot boundary takes batched I/O instead of faults.
+    if cold.hier_or_tt {
+        sc.ranges.clear();
+        for &p in fwd_pos.iter().chain(bwd_pos.iter()) {
+            if p == NONE || (p as usize) >= v2.n || v2.is_hot(p) {
+                continue;
+            }
+            let lo = p.saturating_sub(window).max(hot_count) as usize;
+            let hi = (p as usize + 1).min(v2.n);
+            push_mapped_range(&mut sc.ranges, &v2.block_off, lo >> V2_BLOCK_SHIFT, ((hi - 1) >> V2_BLOCK_SHIFT) + 2, page);
+            push_mapped_range(&mut sc.ranges, &v2.rec_rel, lo, hi, page);
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+
+        // Clamp per-seed cold record readahead window to 64 KiB.
+        const MAX_COLD_WINDOW_BYTES: usize = 64 * 1024;
+        for &p in fwd_pos.iter().chain(bwd_pos.iter()) {
+            if p == NONE || (p as usize) >= v2.n || v2.is_hot(p) {
+                continue;
+            }
+            let lo_pos = p.saturating_sub(window).max(hot_count);
+            if let (Some((lo_s, _)), Some((_, hi_e))) = (v2.record_range_checked(lo_pos), v2.record_range_checked(p))
+                && lo_s < hi_e
+            {
+                let start = hi_e.saturating_sub(MAX_COLD_WINDOW_BYTES).max(lo_s);
+                push_mapped_range(&mut sc.ranges, &v2.records, start, hi_e, page);
+            }
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+    }
+
+    // Walk cold tail via `record_parent_pos` up to the hot boundary, collecting:
+    // - cold-tail `node_id`s into `sc.active_nodes` (for `.swmap` turn prefetch)
+    // - first hot ancestor reached by forward/backward seeds.
+    sc.active_nodes.clear();
+    let mut hot_fwd: [u32; 8] = [NONE; 8];
+    let mut hot_bwd: [u32; 8] = [NONE; 8];
+    let mut n_hf = 0usize;
+    let mut n_hb = 0usize;
+
+    let mut walk_cold_seed = |seed: u32, is_fwd: bool| {
+        let mut cur = seed;
+        let mut hops = 0usize;
+        while cur != NONE && (cur as usize) < v2.n && !v2.is_hot(cur) && hops < 256 {
+            hops += 1;
+            if let Some(nid) = v2.record_node_id(cur)
+                && !sc.active_nodes.contains(&nid)
+            {
+                sc.active_nodes.push(nid);
+            }
+            match v2.record_parent_pos(cur) {
+                Some(par) if par == NONE || par < cur => cur = par,
+                _ => break,
+            }
+        }
+        if cur != NONE && v2.is_hot(cur) {
+            if is_fwd {
+                if n_hf < hot_fwd.len() && !hot_fwd[..n_hf].contains(&cur) {
+                    hot_fwd[n_hf] = cur;
+                    n_hf += 1;
+                }
+            } else if n_hb < hot_bwd.len() && !hot_bwd[..n_hb].contains(&cur) {
+                hot_bwd[n_hb] = cur;
+                n_hb += 1;
+            }
+        }
+    };
+
+    for &p in fwd_pos {
+        if p != NONE {
+            walk_cold_seed(p, true);
+        }
+    }
+    for &p in bwd_pos {
+        if p != NONE {
+            walk_cold_seed(p, false);
+        }
+    }
+
+    // Probe residency of the first hot ancestor: when pinned (`sidewinder pin`),
+    // skip hot climb prefetching AND `.hier` `parent` reads completely!
+    let first_hot = if n_hf > 0 {
+        Some(hot_fwd[0])
+    } else if n_hb > 0 {
+        Some(hot_bwd[0])
+    } else {
+        None
+    };
+    let hot_needs_prefetch = cold.hier_or_tt && first_hot.is_some_and(|hp| !is_v2_hot_resident(v2, hp));
+
+    if hot_needs_prefetch {
+        let h = &*tt.topology;
+        let mut hf_ranks = [NONE; 8];
+        let mut hb_ranks = [NONE; 8];
+        for i in 0..n_hf {
+            if let Some(nid) = v2.record_node_id(hot_fwd[i]) {
+                hf_ranks[i] = h.rank[nid as usize];
+            }
+        }
+        for i in 0..n_hb {
+            if let Some(nid) = v2.record_node_id(hot_bwd[i]) {
+                hb_ranks[i] = h.rank[nid as usize];
+            }
+        }
+        let _ = collect_climb_ranks(&h.parent, &hf_ranks[..n_hf], &hb_ranks[..n_hb], &mut sc.ranks);
+        if !sc.ranks.is_empty() {
+            // Convert collected hot ranks -> `pos` in place.
+            for (r, _) in &mut sc.ranks {
+                *r = v2.rank_to_pos(*r);
+            }
+            // Wave 1: `block_off` + `rec_rel` for hot climb positions.
+            sc.ranges.clear();
+            for &(pos, _) in &sc.ranks {
+                let p = pos as usize;
+                push_mapped_range(&mut sc.ranges, &v2.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+                push_mapped_range(&mut sc.ranges, &v2.rec_rel, p, p + 1, page);
+            }
+            let (c, b) = sc.flush();
+            total_calls += c;
+            total_bytes += b;
+            if sc.budget_exhausted() {
+                return PrefetchReport {
+                    cold,
+                    calls: total_calls,
+                    bytes: total_bytes,
+                };
+            }
+
+            // Wave 2: `records[start..end]` for hot climb positions (in parallel!).
+            for &(pos, _) in &sc.ranks {
+                if let Some((start, end)) = v2.record_range_checked(pos) {
+                    push_mapped_range(&mut sc.ranges, &v2.records, start, end, page);
+                }
+            }
+            let (c, b) = sc.flush();
+            total_calls += c;
+            total_bytes += b;
+            if sc.budget_exhausted() {
+                return PrefetchReport {
+                    cold,
+                    calls: total_calls,
+                    bytes: total_bytes,
+                };
+            }
+        }
+    }
+
+    // Cold-tail `.swmap` turn pages ONLY (ZERO `.swmap` pages prefetched for hot nodes!).
+    if cold.swmap && !sc.active_nodes.is_empty() {
+        let (c, b) = prefetch_cold_swmap_nodes(g, m, sc);
+        total_calls += c;
+        total_bytes += b;
+    }
+
+    PrefetchReport {
+        cold,
+        calls: total_calls,
+        bytes: total_bytes,
+    }
+}
+
+/// Prefetches `SWTTCH02` records (and cold-tail `.swmap` turn pages) for an
+/// ascending `positions` list in `TurnTableTargetSelection::new_v2`.
+pub(super) fn prefetch_target_selection_v2(v2: &V2Data, g: &Graph, m: &Metric, positions: &[u32]) -> PrefetchReport {
+    if !is_enabled() || positions.is_empty() {
+        return PrefetchReport::default();
+    }
+    let len = positions.len();
+    let samples = [positions[0], positions[len / 3], positions[(len * 2) / 3], positions[len - 1]];
+    let cold = if is_force_cold() {
+        Coldness { hier_or_tt: true, swmap: true }
+    } else {
+        let page = page_size();
+        let mut probes = ProbeSet::new(page);
+        let mut c = Coldness::default();
+        let tt_mapped = v2.mapping().is_some();
+        let tt_rel = v2.records.mincore_reliable();
+        let sw_rel = g.mincore_reliable;
+        for &p in &samples {
+            if p == NONE || (p as usize) >= v2.n {
+                continue;
+            }
+            let nid = if tt_mapped && !c.hier_or_tt {
+                let Some((is_cold, n)) = probe_v2_record(&mut probes, v2, p, tt_rel) else {
+                    return PrefetchReport::default();
+                };
+                if is_cold {
+                    c.hier_or_tt = true;
+                }
+                n
+            } else {
+                v2.record_node_id(p)
+            };
+            if !c.swmap
+                && !v2.is_hot(p)
+                && let Some(v) = nid
+                && v != NONE
+            {
+                match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+                    Some(false) => c.swmap = true,
+                    None => return PrefetchReport::default(),
+                    Some(true) => {}
+                }
+            }
+            if c.hier_or_tt && c.swmap {
+                break;
+            }
+        }
+        c
+    };
+    if !cold.any() {
+        return PrefetchReport::default();
+    }
+
+    let mut sc = PrefetchScratch::default();
+    sc.ensure_session();
+    if sc.budget_exhausted() {
+        return PrefetchReport { cold, calls: 0, bytes: 0 };
+    }
+
+    let page = page_size();
+    let mut total_calls = 0usize;
+    let mut total_bytes = 0usize;
+    let hot_resident = v2.is_hot(positions[0]) && is_v2_hot_resident(v2, positions[0]);
+    let slice = if positions.len() > MAX_RANKS_UNIDIR {
+        &positions[positions.len() - MAX_RANKS_UNIDIR..]
+    } else {
+        positions
+    };
+
+    if cold.hier_or_tt {
+        sc.ranges.clear();
+        for &pos in slice {
+            if hot_resident && v2.is_hot(pos) {
+                continue;
+            }
+            let p = pos as usize;
+            push_mapped_range(&mut sc.ranges, &v2.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+            push_mapped_range(&mut sc.ranges, &v2.rec_rel, p, p + 1, page);
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+
+        for &pos in slice {
+            if hot_resident && v2.is_hot(pos) {
+                continue;
+            }
+            if let Some((start, end)) = v2.record_range_checked(pos) {
+                push_mapped_range(&mut sc.ranges, &v2.records, start, end, page);
+            }
+        }
+        let (c, b) = sc.flush();
+        total_calls += c;
+        total_bytes += b;
+        if sc.budget_exhausted() {
+            return PrefetchReport {
+                cold,
+                calls: total_calls,
+                bytes: total_bytes,
+            };
+        }
+    }
+
+    if cold.swmap {
+        sc.active_nodes.clear();
+        for &pos in slice {
+            if !v2.is_hot(pos)
+                && let Some(nid) = v2.record_node_id(pos)
+            {
+                sc.active_nodes.push(nid);
+            }
+        }
+        let (c, b) = prefetch_cold_swmap_nodes(g, m, &mut sc);
+        total_calls += c;
+        total_bytes += b;
+    }
+
+    PrefetchReport {
+        cold,
+        calls: total_calls,
+        bytes: total_bytes,
+    }
+}
+
+/// Independent warm gate before `SWTTCH02` shortcut unpacking (called only when
+/// the climb tested warm, e.g. hot-prefix-resident or warm-ends / cold-middle).
+pub(super) fn probe_unpack_coldness_v2(v2: &V2Data, g: &Graph, stack: &[UnpackTask]) -> Coldness {
+    if !is_enabled() || stack.is_empty() {
+        return Coldness::default();
+    }
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
+
+    let mut non_leaf = [None; 2];
+    let mut direct_u: Option<u32> = None;
+    let mid = stack.len() / 2;
+    for offset in 0..stack.len() {
+        let idx = if offset % 2 == 0 {
+            mid.saturating_add(offset / 2)
+        } else {
+            mid.saturating_sub(offset / 2 + 1)
+        };
+        let Some(&task) = stack.get(idx) else { continue };
+        if let UnpackTask::ShortcutV2(s) = task {
+            if s.mid_pos == NONE {
+                if direct_u.is_none() {
+                    direct_u = Some(s.u_pos);
+                }
+            } else if non_leaf[0].is_none() {
+                non_leaf[0] = Some(s.mid_pos);
+            } else if non_leaf[1].is_none() {
+                non_leaf[1] = Some(s.mid_pos);
+                if direct_u.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let mut cold = Coldness::default();
+    let tt_mapped = v2.mapping().is_some();
+    let tt_rel = v2.records.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
+
+    for mid_pos in non_leaf.into_iter().flatten() {
+        let nid = if tt_mapped && !cold.hier_or_tt {
+            let Some((is_cold, n)) = probe_v2_record(&mut probes, v2, mid_pos, tt_rel) else {
+                return Coldness::default();
+            };
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+            n
+        } else {
+            v2.record_node_id(mid_pos)
+        };
+        if !cold.swmap
+            && !v2.is_hot(mid_pos)
+            && let Some(v) = nid
+            && v != NONE
+        {
+            match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+                Some(false) => cold.swmap = true,
+                None => return Coldness::default(),
+                Some(true) => {}
+            }
+        }
+    }
+
+    if let Some(u_pos) = direct_u {
+        let nid = if tt_mapped && !cold.hier_or_tt {
+            let Some((is_cold, n)) = probe_v2_record(&mut probes, v2, u_pos, tt_rel) else {
+                return Coldness::default();
+            };
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+            n
+        } else {
+            v2.record_node_id(u_pos)
+        };
+        if !cold.swmap
+            && let Some(v) = nid
+            && v != NONE
+        {
+            match probes.probe_elem(g.first_out, v as usize, sw_rel) {
+                Some(false) => cold.swmap = true,
+                None => return Coldness::default(),
+                Some(true) => {}
+            }
+        }
+    }
+
+    cold
+}
+
+/// Exact `SWTTCH02` wavefront unpack prefetch: every non-direct shortcut already
+/// knows its exact witness `mid_pos`, so Wave A/B prefetches `records[mid_pos]`
+/// directly with ZERO `.hier` `down_*` reads and ZERO `.swmap` reads on hot witnesses.
+pub(super) fn prefetch_unpack_wave_v2(v2: &V2Data, g: &Graph, m: &Metric, cold: Coldness, tasks: &[UnpackTask], sc: &mut PrefetchScratch) {
+    if !is_enabled() || !cold.any() || tasks.is_empty() || sc.budget_exhausted() {
+        return;
+    }
+    sc.ensure_session();
+    let page = page_size();
+
+    // Check once whether the hot prefix is resident so pinned hot `mid_pos`
+    // targets skip redundant `madvise` syscalls.
+    let first_hot_target = tasks.iter().find_map(|&t| match t {
+        UnpackTask::ShortcutV2(s) if s.mid_pos != NONE && v2.is_hot(s.mid_pos) => Some(s.mid_pos),
+        UnpackTask::TurnLoopV2 { z_pos, .. } if v2.is_hot(z_pos) => Some(z_pos),
+        _ => None,
+    });
+    let hot_resident = first_hot_target.is_some_and(|hp| is_v2_hot_resident(v2, hp));
+
+    // Wave A: `block_off` + `rec_rel` for every target record in this wave.
+    sc.ranges.clear();
+    let mut any_tt = false;
+    let mut any_loop = false;
+    for &task in tasks {
+        match task {
+            UnpackTask::ShortcutV2(s) => {
+                let target = if s.mid_pos != NONE { s.mid_pos } else { s.u_pos };
+                if (target as usize) < v2.n && !(hot_resident && v2.is_hot(target)) {
+                    let p = target as usize;
+                    push_mapped_range(&mut sc.ranges, &v2.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+                    push_mapped_range(&mut sc.ranges, &v2.rec_rel, p, p + 1, page);
+                    any_tt = true;
+                }
+            }
+            UnpackTask::TurnLoopV2 { z_pos, .. } => {
+                any_loop = true;
+                if (z_pos as usize) < v2.n && !(hot_resident && v2.is_hot(z_pos)) {
+                    let p = z_pos as usize;
+                    push_mapped_range(&mut sc.ranges, &v2.block_off, p >> V2_BLOCK_SHIFT, (p >> V2_BLOCK_SHIFT) + 2, page);
+                    push_mapped_range(&mut sc.ranges, &v2.rec_rel, p, p + 1, page);
+                    any_tt = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if any_tt {
+        let _ = sc.flush();
+        if sc.budget_exhausted() {
+            return;
+        }
+
+        // Wave B: `records[start..end]` for every target record in this wave.
+        for &task in tasks {
+            match task {
+                UnpackTask::ShortcutV2(s) => {
+                    let target = if s.mid_pos != NONE { s.mid_pos } else { s.u_pos };
+                    if (target as usize) < v2.n
+                        && !(hot_resident && v2.is_hot(target))
+                        && let Some((start, end)) = v2.record_range_checked(target)
+                    {
+                        let end = if s.mid_pos == NONE { (start + 4).min(end) } else { end };
+                        push_mapped_range(&mut sc.ranges, &v2.records, start, end, page);
+                    }
+                }
+                UnpackTask::TurnLoopV2 { z_pos, .. } => {
+                    if (z_pos as usize) < v2.n
+                        && !(hot_resident && v2.is_hot(z_pos))
+                        && let Some((start, end)) = v2.record_range_checked(z_pos)
+                    {
+                        push_mapped_range(&mut sc.ranges, &v2.records, start, end, page);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = sc.flush();
+        if sc.budget_exhausted() {
+            return;
+        }
+    }
+
+    if !cold.swmap && !any_loop {
+        return;
+    }
+
+    // Wave C & D: `.swmap` adjacency (`first_out`, `node_flags`, `arc_de`) strictly
+    // for cold witnesses (`mid_pos >= hot_count`), direct leaves (`mid_pos == NONE`),
+    // and loop junctions — ZERO `.swmap` pages touched for hot non-loop witnesses!
+    sc.active_nodes.clear();
+    sc.edges.clear(); // reuses `sc.edges` to hold direct-leaf `node_u`s cleanly
+    for &task in tasks {
+        match task {
+            UnpackTask::ShortcutV2(s) => {
+                if s.mid_pos == NONE {
+                    if cold.swmap
+                        && let Some(nu) = v2.record_node_id(s.u_pos)
+                    {
+                        sc.edges.push(nu);
+                    }
+                } else if cold.swmap
+                    && !v2.is_hot(s.mid_pos)
+                    && let Some(nz) = v2.record_node_id(s.mid_pos)
+                {
+                    sc.active_nodes.push(nz);
+                }
+            }
+            UnpackTask::TurnLoopV2 { z_pos, .. } => {
+                if cold.swmap
+                    && let Some(nz) = v2.record_node_id(z_pos)
+                {
+                    sc.active_nodes.push(nz);
+                }
+                // Prefetch hot `loop_wits` witness records directly when present.
+                if v2.is_hot(z_pos)
+                    && let Some(rec_z) = v2.hot_climb(z_pos)
+                    && let Some(tail) = rec_z.unpack_tail()
+                {
+                    for &w_pos in tail.loop_wits {
+                        if !(hot_resident && v2.is_hot(w_pos))
+                            && let Some((start, end)) = v2.record_range_checked(w_pos)
+                        {
+                            push_mapped_range(&mut sc.ranges, &v2.records, start, end, page);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for &v in &sc.active_nodes {
+        let vi = v as usize;
+        push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
+        push_slice_range(&mut sc.ranges, g.node_flags, vi, vi + 1, None, page);
+    }
+    for &v in &sc.edges {
+        let vi = v as usize;
+        push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
+    }
+    let _ = sc.flush();
+    if sc.budget_exhausted() {
+        return;
+    }
+
+    if cold.swmap {
+        for &v in &sc.edges {
+            let vi = v as usize;
+            let a_lo = g.first_out[vi] as usize;
+            let a_hi = g.first_out[vi + 1] as usize;
+            push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
+        }
+        for &v in &sc.active_nodes {
+            let vi = v as usize;
+            let a_lo = g.first_out[vi] as usize;
+            let a_hi = g.first_out[vi + 1] as usize;
+            push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
+        }
+        let _ = sc.flush();
+        let _ = m;
+    }
 }
 
 #[cfg(test)]

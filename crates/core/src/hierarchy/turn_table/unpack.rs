@@ -1,9 +1,10 @@
 //! Iterative heap-backed shortcut and lower-loop witness unpacking for Turn-Table CCH.
 
-use super::prefetch::{Coldness, MAX_UNPACK_WAVES, PrefetchScratch, prefetch_unpack_wave};
+use super::prefetch::{Coldness, MAX_UNPACK_WAVES, PrefetchScratch, prefetch_unpack_wave, prefetch_unpack_wave_v2};
+use super::v2::{self, ColdRecordDecoded, V2Data};
 use super::{Entry, LoopEntry, TurnTable, unpack_ports};
 use crate::cost::{INF, Metric, MetricReader};
-use crate::graph::Graph;
+use crate::graph::{Graph, NONE};
 
 /// Shared immutable context for iterative Turn-Table CCH shortcut and loop unpacking.
 #[derive(Clone, Copy)]
@@ -25,6 +26,23 @@ impl<'a, 'g> UnpackCtx<'a, 'g> {
             order,
             is_car: m.is_car(),
         }
+    }
+}
+
+/// Shared immutable context for iterative `SWTTCH02` `O(1)` `mid_pos` shortcut
+/// and loop unpacking (zero `Pool::order`, zero `.hier` `down_*`).
+#[derive(Clone, Copy)]
+pub(crate) struct UnpackCtxV2<'a, 'g> {
+    pub(crate) v2: &'a V2Data,
+    pub(crate) g: &'g Graph,
+    pub(crate) m: &'a Metric<'g>,
+    pub(crate) is_car: bool,
+}
+
+impl<'a, 'g> UnpackCtxV2<'a, 'g> {
+    #[inline]
+    pub(crate) fn new(v2: &'a V2Data, g: &'g Graph, m: &'a Metric<'g>) -> Self {
+        Self { v2, g, m, is_car: m.is_car() }
     }
 }
 
@@ -69,10 +87,23 @@ impl ShortcutTask {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct ShortcutTaskV2 {
+    pub(crate) u_pos: u32,
+    pub(crate) v_pos: u32,
+    /// Exact witness position `z_pos > max(u_pos, v_pos)`, or `NONE` for direct stretches (`WIT_DIRECT`).
+    pub(crate) mid_pos: u32,
+    pub(crate) expected_w: f32,
+    pub(crate) a: u16,
+    pub(crate) b: u16,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum UnpackTask {
     EmitEdge(u32),
     Shortcut(ShortcutTask),
     TurnLoop { z: u32, p: u16, q: u16 },
+    ShortcutV2(ShortcutTaskV2),
+    TurnLoopV2 { z_pos: u32, p: u16, q: u16 },
     FinishCache { key: (u32, u32, u16, u16), start_len: usize },
 }
 
@@ -83,18 +114,41 @@ enum LoopWitness {
     Excursion { w: u32, p_w: u16, q_w: u16, w1: f32, w2: f32 },
 }
 
+#[derive(Clone, Copy)]
+enum LoopWitnessV2 {
+    None,
+    SelfLoop(u32),
+    Excursion {
+        w_pos: u32,
+        p_w: u16,
+        q_w: u16,
+        w1: f32,
+        mid1: u32,
+        w2: f32,
+        mid2: u32,
+        w_has_loops: bool,
+    },
+}
+
 /// Reusable heap-allocated scratch space for iterative shortcut and loop unpacking.
 #[derive(Default)]
 pub(super) struct UnpackScratch {
     pub(super) stack: Vec<UnpackTask>,
     left: Vec<(u16, f32)>,
     right: Vec<(u16, f32)>,
+    left_v2: Vec<(u16, f32, u32)>,
+    right_v2: Vec<(u16, f32, u32)>,
+    cold_unpack: ColdRecordDecoded,
+    cold_loop_z: ColdRecordDecoded,
     loop_t_raw: Vec<f64>,
     loop_turns: Vec<f32>,
     loop_cost: Vec<f64>,
     loop_wit: Vec<LoopWitness>,
+    loop_wit_v2: Vec<LoopWitnessV2>,
     loop_down_entries: Vec<Entry>,
     loop_up_entries: Vec<Entry>,
+    loop_dn_v2: Vec<(u16, u16, f32, u32)>,
+    loop_up_v2: Vec<(u16, u16, f32, u32)>,
     loop_dist: Vec<(f64, u32)>,
     loop_prev: Vec<usize>,
     loop_visited: Vec<bool>,
@@ -105,10 +159,13 @@ impl UnpackScratch {
     pub(super) fn bytes(&self) -> usize {
         self.stack.capacity() * std::mem::size_of::<UnpackTask>()
             + (self.left.capacity() + self.right.capacity()) * std::mem::size_of::<(u16, f32)>()
+            + (self.left_v2.capacity() + self.right_v2.capacity()) * std::mem::size_of::<(u16, f32, u32)>()
             + (self.loop_t_raw.capacity() + self.loop_cost.capacity()) * std::mem::size_of::<f64>()
             + self.loop_turns.capacity() * std::mem::size_of::<f32>()
             + self.loop_wit.capacity() * std::mem::size_of::<LoopWitness>()
+            + self.loop_wit_v2.capacity() * std::mem::size_of::<LoopWitnessV2>()
             + (self.loop_down_entries.capacity() + self.loop_up_entries.capacity()) * std::mem::size_of::<Entry>()
+            + (self.loop_dn_v2.capacity() + self.loop_up_v2.capacity()) * std::mem::size_of::<(u16, u16, f32, u32)>()
             + self.loop_dist.capacity() * std::mem::size_of::<(f64, u32)>()
             + (self.loop_prev.capacity() + self.loop_path.capacity()) * std::mem::size_of::<usize>()
             + self.loop_visited.capacity() * std::mem::size_of::<bool>()
@@ -309,6 +366,7 @@ fn run_unpack_inner(
                 step_unpack_shortcut(ctx, reader, task, cache.is_some(), max_edges, sc, out)?;
             }
             UnpackTask::TurnLoop { z, p, q } => step_unpack_turn_loop(ctx, reader, z, p, q, sc)?,
+            UnpackTask::ShortcutV2(_) | UnpackTask::TurnLoopV2 { .. } => return Err(()),
         }
     }
     Ok(())
@@ -436,6 +494,10 @@ pub(super) fn run_unpack_cold(
                         }
                         pf.unpack_next.push(child);
                     }
+                }
+                UnpackTask::ShortcutV2(_) | UnpackTask::TurnLoopV2 { .. } => {
+                    pf.unpack_cur = cur;
+                    return Err(());
                 }
             }
             // Enforce `MAX_UNPACK_STACK` on pending work (non-`EmitEdge` tasks)
@@ -1070,6 +1132,793 @@ pub(crate) fn unpack_turn_loop_with_cache(
     out: &mut Vec<u32>,
 ) -> Result<(), ()> {
     unpack_task_with_cache(ctx, UnpackTask::TurnLoop { z, p, q }, cache, out)
+}
+
+// ============================================================================
+// SWTTCH02 O(1) `mid_pos` Shortcut Unpacking & Direct `loop_wits` Expansion
+// ============================================================================
+
+#[inline]
+fn find_cold_arc(up_head_pos: &[u32], target_pos: u32) -> Option<usize> {
+    if up_head_pos.len() <= 16 {
+        up_head_pos.iter().position(|&y| y == target_pos)
+    } else {
+        // Strictly descending order.
+        up_head_pos.binary_search_by(|&y| target_pos.cmp(&y)).ok()
+    }
+}
+
+/// Runs the iterative heap-backed `SWTTCH02` unpacker until `sc.stack` drains.
+pub(super) fn run_unpack_v2(
+    ctx: &UnpackCtxV2<'_, '_>,
+    reader: &mut MetricReader<'_, '_>,
+    sc: &mut UnpackScratch,
+    cache: Option<CacheRef<'_>>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let mut steps = 0usize;
+    run_unpack_v2_inner(ctx, reader, sc, cache, &mut steps, out)
+}
+
+fn run_unpack_v2_inner(
+    ctx: &UnpackCtxV2<'_, '_>,
+    reader: &mut MetricReader<'_, '_>,
+    sc: &mut UnpackScratch,
+    mut cache: Option<CacheRef<'_>>,
+    steps: &mut usize,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let max_edges = ctx.g.n_edges().saturating_mul(4).clamp(4096, 1_000_000);
+    let max_steps = max_edges.saturating_mul(8).min(8_000_000);
+
+    while let Some(task) = sc.stack.pop() {
+        *steps += 1;
+        if *steps > max_steps || out.len() > max_edges || sc.stack.len() > MAX_UNPACK_STACK {
+            return Err(());
+        }
+        match task {
+            UnpackTask::EmitEdge(de) => {
+                if out.len() >= max_edges {
+                    return Err(());
+                }
+                out.push(de);
+            }
+            UnpackTask::FinishCache { key, start_len } => {
+                if let Some(c) = cache.as_mut() {
+                    cache_insert(c.index, c.arena, key, &out[start_len..]);
+                }
+            }
+            UnpackTask::ShortcutV2(st) => {
+                if st.mid_pos != NONE
+                    && let Some(c) = cache.as_ref()
+                    && let Some(slice) = cache_get(c.index, c.arena, (st.u_pos, st.v_pos, st.a, st.b))
+                {
+                    if out.len().saturating_add(slice.len()) > max_edges {
+                        return Err(());
+                    }
+                    out.extend_from_slice(slice);
+                    continue;
+                }
+                step_unpack_shortcut_v2(ctx, st, cache.is_some(), max_edges, sc, out)?;
+            }
+            UnpackTask::TurnLoopV2 { z_pos, p, q } => step_unpack_turn_loop_v2(ctx, reader, z_pos, p, q, sc)?,
+            UnpackTask::Shortcut(_) | UnpackTask::TurnLoop { .. } => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// Level-by-level wavefront `SWTTCH02` unpacker used when the climb or unpack
+/// warm gate detected cold pages (`cold.any()`).
+pub(super) fn run_unpack_cold_v2(
+    ctx: &UnpackCtxV2<'_, '_>,
+    reader: &mut MetricReader<'_, '_>,
+    sc: &mut UnpackScratch,
+    pf: &mut PrefetchScratch,
+    cold: Coldness,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let max_edges = ctx.g.n_edges().saturating_mul(4).clamp(4096, 1_000_000);
+    let max_steps = max_edges.saturating_mul(8).min(8_000_000);
+    let mut steps = 0usize;
+    let mut wave = 0usize;
+
+    pf.unpack_cur.clear();
+    pf.unpack_cur.extend(sc.stack.drain(..).rev());
+
+    while !pf.unpack_cur.is_empty() {
+        let mut start = 0usize;
+        while start < pf.unpack_cur.len() {
+            if let UnpackTask::EmitEdge(de) = pf.unpack_cur[start] {
+                steps += 1;
+                if steps > max_steps || out.len() >= max_edges {
+                    return Err(());
+                }
+                out.push(de);
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        if start == pf.unpack_cur.len() {
+            break;
+        }
+
+        if wave >= MAX_UNPACK_WAVES || pf.budget_exhausted() {
+            sc.stack.clear();
+            sc.stack.extend(pf.unpack_cur[start..].iter().copied().rev());
+            pf.unpack_cur.clear();
+            return run_unpack_v2_inner(ctx, reader, sc, None, &mut steps, out);
+        }
+
+        let cur = std::mem::take(&mut pf.unpack_cur);
+        prefetch_unpack_wave_v2(ctx.v2, ctx.g, ctx.m, cold, &cur[start..], pf);
+
+        pf.unpack_next.clear();
+        let mut pending_work = 0usize;
+        let mut pending_emitted = 0usize;
+        for &task in &cur[start..] {
+            match task {
+                UnpackTask::EmitEdge(de) => {
+                    pending_emitted += 1;
+                    if out.len().saturating_add(pending_emitted) > max_edges {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    pf.unpack_next.push(UnpackTask::EmitEdge(de));
+                }
+                UnpackTask::FinishCache { .. } => {}
+                UnpackTask::ShortcutV2(st) => {
+                    steps += 1;
+                    if steps > max_steps {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    sc.stack.clear();
+                    pf.unpack_emitted.clear();
+                    if step_unpack_shortcut_v2(ctx, st, false, max_edges, sc, &mut pf.unpack_emitted).is_err() {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    pending_emitted += pf.unpack_emitted.len();
+                    if out.len().saturating_add(pending_emitted) > max_edges {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    for &de in &pf.unpack_emitted {
+                        pf.unpack_next.push(UnpackTask::EmitEdge(de));
+                    }
+                    for child in sc.stack.drain(..).rev() {
+                        if matches!(child, UnpackTask::EmitEdge(_)) {
+                            pending_emitted += 1;
+                        } else {
+                            pending_work += 1;
+                        }
+                        pf.unpack_next.push(child);
+                    }
+                }
+                UnpackTask::TurnLoopV2 { z_pos, p, q } => {
+                    steps += 1;
+                    if steps > max_steps {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    sc.stack.clear();
+                    if step_unpack_turn_loop_v2(ctx, reader, z_pos, p, q, sc).is_err() {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    for child in sc.stack.drain(..).rev() {
+                        if matches!(child, UnpackTask::EmitEdge(_)) {
+                            pending_emitted += 1;
+                        } else {
+                            pending_work += 1;
+                        }
+                        pf.unpack_next.push(child);
+                    }
+                }
+                UnpackTask::Shortcut(_) | UnpackTask::TurnLoop { .. } => {
+                    pf.unpack_cur = cur;
+                    return Err(());
+                }
+            }
+            if pending_work > MAX_UNPACK_STACK || out.len().saturating_add(pending_emitted) > max_edges {
+                pf.unpack_cur = cur;
+                return Err(());
+            }
+        }
+
+        pf.unpack_cur = cur;
+        std::mem::swap(&mut pf.unpack_cur, &mut pf.unpack_next);
+        pf.unpack_next.clear();
+        wave += 1;
+    }
+
+    pf.unpack_cur.clear();
+    pf.unpack_next.clear();
+    Ok(())
+}
+
+/// One `O(1)` non-recursive step unpacking a `SWTTCH02` shortcut `(u_pos -> v_pos)`
+/// using its stored witness `mid_pos` (`NONE` => direct graph stretch, zero
+/// `down_*` scans, zero `.swmap` reads on hot loop-free witnesses).
+fn step_unpack_shortcut_v2(
+    ctx: &UnpackCtxV2<'_, '_>,
+    task: ShortcutTaskV2,
+    with_cache: bool,
+    max_edges: usize,
+    sc: &mut UnpackScratch,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    if !task.expected_w.is_finite() || task.expected_w < 0.0 {
+        return Err(());
+    }
+    let (v2, g, m) = (ctx.v2, ctx.g, ctx.m);
+
+    // Case 1: Direct graph stretch (`WIT_DIRECT`).
+    if task.mid_pos == NONE {
+        let node_u = v2.record_node_id(task.u_pos).ok_or(())?;
+        let node_v = v2.record_node_id(task.v_pos).ok_or(())?;
+        let first_de = *g.out_arcs(node_u).get(task.a as usize).ok_or(())?;
+        if g.head(first_de) != node_v {
+            return Err(());
+        }
+        debug_assert_eq!(first_de, g.out_arcs(node_v)[task.b as usize] ^ 1);
+        if out.len() >= max_edges {
+            return Err(());
+        }
+        out.push(first_de);
+        return Ok(());
+    }
+
+    // Case 2: Shortcut through witness `z_pos = task.mid_pos` (strict descendant: `z_pos > max(u_pos, v_pos)`).
+    let z_pos = task.mid_pos;
+    if z_pos <= task.u_pos || z_pos <= task.v_pos || (z_pos as usize) >= v2.n {
+        return Err(());
+    }
+    let start_len = out.len();
+    let bound_w = f64::from(task.expected_w) * (1.0 + 1e-5) + 1e-5;
+
+    let mut best_cost = f64::INFINITY;
+    let mut best: Option<(u16, u16, f32, u32, f32, u32, bool)> = None;
+
+    if v2.is_hot(z_pos) {
+        let rec_z = v2.hot_climb(z_pos).ok_or(())?;
+        let tail = rec_z.unpack_tail().ok_or(())?;
+        let arc_u = rec_z.find_arc(task.u_pos).ok_or(())?;
+        let arc_v = rec_z.find_arc(task.v_pos).ok_or(())?;
+        rec_z.collect_witness_arc::<true>(&tail, arc_u, task.a, bound_w, &mut sc.left_v2).ok_or(())?;
+        if sc.left_v2.is_empty() {
+            return Err(());
+        }
+        rec_z.collect_witness_arc::<false>(&tail, arc_v, task.b, bound_w, &mut sc.right_v2).ok_or(())?;
+        if sc.right_v2.is_empty() {
+            return Err(());
+        }
+        let d = rec_z.deg;
+        let t_star = rec_z.t_star;
+        let mut best_hot: Option<(u16, u16, f32, u32, f32, u32)> = None;
+        for &(p_z, w1, mid1) in &sc.left_v2 {
+            let p_idx = p_z as usize;
+            if p_idx >= d {
+                return Err(());
+            }
+            let row = &t_star[p_idx * d..(p_idx + 1) * d];
+            for &(q_z, w2, mid2) in &sc.right_v2 {
+                let sum_w = f64::from(w1) + f64::from(w2);
+                if sum_w > bound_w || sum_w >= best_cost {
+                    continue;
+                }
+                let q_idx = q_z as usize;
+                if q_idx >= d {
+                    return Err(());
+                }
+                let t = row[q_idx];
+                if t.is_finite() {
+                    let cand = sum_w + f64::from(t);
+                    if cand < best_cost && cand <= bound_w {
+                        best_cost = cand;
+                        best_hot = Some((p_z, q_z, w1, mid1, w2, mid2));
+                    }
+                }
+            }
+        }
+        if let Some((p_z, q_z, w1, mid1, w2, mid2)) = best_hot {
+            let used_loop = if rec_z.has_loops() {
+                if let Some(loop_w) = v2::find_compact_loop(tail.loops_bytes, rec_z.n_loops, p_z, q_z) {
+                    let arcs_z = g.out_arcs(rec_z.node_id);
+                    let left_last_de = *arcs_z.get(p_z as usize).ok_or(())? ^ 1;
+                    let right_first_de = *arcs_z.get(q_z as usize).ok_or(())?;
+                    loop_w < m.turn(left_last_de, right_first_de)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            best = Some((p_z, q_z, w1, mid1, w2, mid2, used_loop));
+        }
+    } else {
+        let slice = v2.record_bytes_checked(z_pos).ok_or(())?;
+        v2::decode_cold_record(z_pos, slice, &mut sc.cold_unpack).map_err(|_| ())?;
+        let arc_u = find_cold_arc(&sc.cold_unpack.up_head_pos, task.u_pos).ok_or(())?;
+        let arc_v = find_cold_arc(&sc.cold_unpack.up_head_pos, task.v_pos).ok_or(())?;
+
+        let mut u_dn_off = 0usize;
+        let mut u_dn_cnt = 0usize;
+        let mut v_up_off = 0usize;
+        let mut v_up_cnt = 0usize;
+        let mut up_cur = 0usize;
+        let mut dn_cur = 0usize;
+        for (k, &(uc, dc)) in sc.cold_unpack.arc_lens.iter().enumerate() {
+            if k == arc_u {
+                u_dn_off = dn_cur;
+                u_dn_cnt = dc;
+            }
+            if k == arc_v {
+                v_up_off = up_cur;
+                v_up_cnt = uc;
+            }
+            up_cur += uc;
+            dn_cur += dc;
+        }
+
+        sc.left_v2.clear();
+        for idx in u_dn_off..u_dn_off + u_dn_cnt {
+            let (ea, eb, _) = sc.cold_unpack.dn_ports[idx];
+            if ea == task.a {
+                let w1 = sc.cold_unpack.dn_weights[idx];
+                if f64::from(w1) <= bound_w {
+                    sc.left_v2.push((eb, w1, sc.cold_unpack.dn_mids[idx]));
+                }
+            }
+        }
+        if sc.left_v2.is_empty() {
+            return Err(());
+        }
+
+        sc.right_v2.clear();
+        for idx in v_up_off..v_up_off + v_up_cnt {
+            let (ea, eb, _) = sc.cold_unpack.up_ports[idx];
+            if eb == task.b {
+                let w2 = sc.cold_unpack.up_weights[idx];
+                if f64::from(w2) <= bound_w {
+                    sc.right_v2.push((ea, w2, sc.cold_unpack.up_mids[idx]));
+                }
+            }
+        }
+        if sc.right_v2.is_empty() {
+            return Err(());
+        }
+
+        let arcs_z = g.out_arcs(sc.cold_unpack.node_id);
+        let loops = &sc.cold_unpack.loops;
+        for &(p_z, w1, mid1) in &sc.left_v2 {
+            let left_last_de = *arcs_z.get(p_z as usize).ok_or(())? ^ 1;
+            for &(q_z, w2, mid2) in &sc.right_v2 {
+                let sum_w = f64::from(w1) + f64::from(w2);
+                if sum_w > bound_w || sum_w >= best_cost {
+                    continue;
+                }
+                let right_first_de = *arcs_z.get(q_z as usize).ok_or(())?;
+                let mut best_t = m.turn(left_last_de, right_first_de);
+                let mut used_loop = false;
+                for &le in loops {
+                    if le.p == p_z && le.q == q_z && le.w < best_t {
+                        best_t = le.w;
+                        used_loop = true;
+                    }
+                }
+                if best_t.is_finite() {
+                    let cand = sum_w + f64::from(best_t);
+                    if cand < best_cost && cand <= bound_w {
+                        best_cost = cand;
+                        best = Some((p_z, q_z, w1, mid1, w2, mid2, used_loop));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((p_z, q_z, w1, mid1, w2, mid2, used_loop)) = best else {
+        return Err(());
+    };
+    if !best_cost.is_finite() || best_cost > bound_w {
+        return Err(());
+    }
+
+    // Push children in reverse execution order: (u -> z), optional loop(z), (z -> v).
+    if with_cache {
+        sc.stack.push(UnpackTask::FinishCache {
+            key: (task.u_pos, task.v_pos, task.a, task.b),
+            start_len,
+        });
+    }
+    sc.stack.push(UnpackTask::ShortcutV2(ShortcutTaskV2 {
+        u_pos: z_pos,
+        v_pos: task.v_pos,
+        mid_pos: mid2,
+        expected_w: w2,
+        a: q_z,
+        b: task.b,
+    }));
+    if used_loop {
+        sc.stack.push(UnpackTask::TurnLoopV2 { z_pos, p: p_z, q: q_z });
+    }
+    sc.stack.push(UnpackTask::ShortcutV2(ShortcutTaskV2 {
+        u_pos: task.u_pos,
+        v_pos: z_pos,
+        mid_pos: mid1,
+        expected_w: w1,
+        a: task.a,
+        b: p_z,
+    }));
+    Ok(())
+}
+
+/// One non-recursive step unpacking lower-loop excursion(s) inside `T^*_{z_pos}[p, q]`
+/// directly from `records[z_pos].loop_wits` (zero `.hier` `down_*` scans).
+fn step_unpack_turn_loop_v2(
+    ctx: &UnpackCtxV2<'_, '_>,
+    reader: &mut MetricReader<'_, '_>,
+    z_pos: u32,
+    p: u16,
+    q: u16,
+    sc: &mut UnpackScratch,
+) -> Result<(), ()> {
+    let (v2, g, m, is_car) = (ctx.v2, ctx.g, ctx.m, ctx.is_car);
+    let hot_z = v2.is_hot(z_pos);
+    let (node_z, target_w, hot_loop_wits) = if hot_z {
+        let rec_z = v2.hot_climb(z_pos).ok_or(())?;
+        if !rec_z.has_loops() {
+            return Ok(());
+        }
+        let tail = rec_z.unpack_tail().ok_or(())?;
+        let Some(tw) = v2::find_compact_loop(tail.loops_bytes, rec_z.n_loops, p, q) else {
+            return Ok(());
+        };
+        (rec_z.node_id, tw, Some(tail.loop_wits))
+    } else {
+        if !v2.record_has_loops(z_pos) {
+            return Ok(());
+        }
+        let slice = v2.record_bytes_checked(z_pos).ok_or(())?;
+        v2::decode_cold_record(z_pos, slice, &mut sc.cold_loop_z).map_err(|_| ())?;
+        let Some(le) = sc.cold_loop_z.loops.iter().copied().find(|le| le.p == p && le.q == q) else {
+            return Ok(());
+        };
+        (sc.cold_loop_z.node_id, le.w, None)
+    };
+    if !target_w.is_finite() || target_w < 0.0 {
+        return Err(());
+    }
+
+    let arcs = g.out_arcs(node_z);
+    let d = arcs.len();
+    if (p as usize) >= d || (q as usize) >= d {
+        return Err(());
+    }
+    let raw_direct = m.turn(arcs[p as usize] ^ 1, arcs[q as usize]);
+    if raw_direct.is_finite() && f64::from(raw_direct) <= f64::from(target_w) {
+        return Ok(());
+    }
+
+    sc.loop_t_raw.clear();
+    sc.loop_t_raw.resize(d * d, f64::INFINITY);
+    for (pi, &arc_p) in arcs.iter().enumerate() {
+        let in_de = arc_p ^ 1;
+        if !public_weight_fast(g, is_car, reader, in_de).is_finite() {
+            continue;
+        }
+        m.turns_from_allowed(in_de, &mut sc.loop_turns, |_, out_de| public_weight_fast(g, is_car, reader, out_de).is_finite());
+        for (qi, &t) in sc.loop_turns.iter().enumerate() {
+            if t.is_finite() {
+                sc.loop_t_raw[pi * d + qi] = f64::from(t);
+            }
+        }
+    }
+
+    sc.loop_cost.clear();
+    sc.loop_cost.resize(d * d, f64::INFINITY);
+    sc.loop_wit_v2.clear();
+    sc.loop_wit_v2.resize(d * d, LoopWitnessV2::None);
+
+    // 1. Direct self-loop stretches at `node_z`.
+    for (qi, &de) in arcs.iter().enumerate() {
+        if g.head(de) == node_z {
+            let w = public_weight_fast(g, is_car, reader, de);
+            if w.is_finite()
+                && let Some(pi) = arcs.iter().position(|&other| other == de ^ 1)
+            {
+                let idx = qi * d + pi;
+                if f64::from(w) < sc.loop_cost[idx] {
+                    sc.loop_cost[idx] = f64::from(w);
+                    sc.loop_wit_v2[idx] = LoopWitnessV2::SelfLoop(de);
+                }
+            }
+        }
+    }
+
+    // 2. Lower-vertex loop excursions through stored `loop_wits` (`w_pos > z_pos`).
+    let loop_wits: &[u32] = match hot_loop_wits {
+        Some(sl) => sl,
+        None => &sc.cold_loop_z.loop_wits,
+    };
+    for &w_pos in loop_wits {
+        if w_pos <= z_pos || (w_pos as usize) >= v2.n {
+            continue;
+        }
+        if v2.is_hot(w_pos) {
+            let Some(rec_w) = v2.hot_climb(w_pos) else { continue };
+            let Some(arc_z) = rec_w.find_arc(z_pos) else { continue };
+            let Some(tail_w) = rec_w.unpack_tail() else { continue };
+            if rec_w.collect_arc_entries(&tail_w, arc_z, false, &mut sc.loop_dn_v2).is_none()
+                || rec_w.collect_arc_entries(&tail_w, arc_z, true, &mut sc.loop_up_v2).is_none()
+            {
+                continue;
+            }
+            if sc.loop_dn_v2.is_empty() || sc.loop_up_v2.is_empty() {
+                continue;
+            }
+            let d_w = rec_w.deg;
+            let t_w = rec_w.t_star;
+            let w_has_loops = rec_w.has_loops();
+            for &(qi, p_w, w1, mid1) in &sc.loop_dn_v2 {
+                if (qi as usize) >= d || (p_w as usize) >= d_w {
+                    continue;
+                }
+                let row = &t_w[p_w as usize * d_w..(p_w as usize + 1) * d_w];
+                for &(q_w, pi, w2, mid2) in &sc.loop_up_v2 {
+                    if (pi as usize) >= d || (q_w as usize) >= d_w {
+                        continue;
+                    }
+                    let t = row[q_w as usize];
+                    if !t.is_finite() {
+                        continue;
+                    }
+                    let cand = f64::from(w1) + f64::from(t) + f64::from(w2);
+                    let idx = qi as usize * d + pi as usize;
+                    if cand < sc.loop_cost[idx] {
+                        sc.loop_cost[idx] = cand;
+                        sc.loop_wit_v2[idx] = LoopWitnessV2::Excursion {
+                            w_pos,
+                            p_w,
+                            q_w,
+                            w1,
+                            mid1,
+                            w2,
+                            mid2,
+                            w_has_loops,
+                        };
+                    }
+                }
+            }
+        } else {
+            let Some(w_slice) = v2.record_bytes_checked(w_pos) else { continue };
+            if v2::decode_cold_record(w_pos, w_slice, &mut sc.cold_unpack).is_err() {
+                continue;
+            }
+            let Some(arc_z) = find_cold_arc(&sc.cold_unpack.up_head_pos, z_pos) else {
+                continue;
+            };
+            let mut up_off = 0usize;
+            let mut dn_off = 0usize;
+            for &(uc, dc) in &sc.cold_unpack.arc_lens[..arc_z] {
+                up_off += uc;
+                dn_off += dc;
+            }
+            let (uc, dc) = sc.cold_unpack.arc_lens[arc_z];
+            if uc == 0 || dc == 0 {
+                continue;
+            }
+            sc.loop_dn_v2.clear();
+            for idx in dn_off..dn_off + dc {
+                let (ea, eb, _) = sc.cold_unpack.dn_ports[idx];
+                sc.loop_dn_v2.push((ea, eb, sc.cold_unpack.dn_weights[idx], sc.cold_unpack.dn_mids[idx]));
+            }
+            sc.loop_up_v2.clear();
+            for idx in up_off..up_off + uc {
+                let (ea, eb, _) = sc.cold_unpack.up_ports[idx];
+                sc.loop_up_v2.push((ea, eb, sc.cold_unpack.up_weights[idx], sc.cold_unpack.up_mids[idx]));
+            }
+            let arcs_w = g.out_arcs(sc.cold_unpack.node_id);
+            let loops_w = &sc.cold_unpack.loops;
+            let w_has_loops = !loops_w.is_empty();
+            for &(qi, p_w, w1, mid1) in &sc.loop_dn_v2 {
+                if (qi as usize) >= d || (p_w as usize) >= arcs_w.len() {
+                    continue;
+                }
+                let in_w = arcs_w[p_w as usize] ^ 1;
+                for &(q_w, pi, w2, mid2) in &sc.loop_up_v2 {
+                    if (pi as usize) >= d || (q_w as usize) >= arcs_w.len() {
+                        continue;
+                    }
+                    let mut t = m.turn(in_w, arcs_w[q_w as usize]);
+                    for &le in loops_w {
+                        if le.p == p_w && le.q == q_w && le.w < t {
+                            t = le.w;
+                        }
+                    }
+                    if !t.is_finite() {
+                        continue;
+                    }
+                    let cand = f64::from(w1) + f64::from(t) + f64::from(w2);
+                    let idx = qi as usize * d + pi as usize;
+                    if cand < sc.loop_cost[idx] {
+                        sc.loop_cost[idx] = cand;
+                        sc.loop_wit_v2[idx] = LoopWitnessV2::Excursion {
+                            w_pos,
+                            p_w,
+                            q_w,
+                            w1,
+                            mid1,
+                            w2,
+                            mid2,
+                            w_has_loops,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Exact `(cost, hops)` lexicographic Dijkstra on `2 * d` vertices (immune to 0-weight cycles).
+    let nv = 2 * d;
+    sc.loop_dist.clear();
+    sc.loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
+    sc.loop_prev.clear();
+    sc.loop_prev.resize(nv, usize::MAX);
+    sc.loop_visited.clear();
+    sc.loop_visited.resize(nv, false);
+    sc.loop_dist[p as usize] = (0.0, 0);
+    let goal = d + q as usize;
+
+    for _ in 0..nv {
+        let mut best_u = usize::MAX;
+        let mut best_d = (f64::INFINITY, u32::MAX);
+        for u in 0..nv {
+            if !sc.loop_visited[u] && (sc.loop_dist[u].0 < best_d.0 || (sc.loop_dist[u].0 == best_d.0 && sc.loop_dist[u].1 < best_d.1)) {
+                best_d = sc.loop_dist[u];
+                best_u = u;
+            }
+        }
+        if best_u == usize::MAX || !best_d.0.is_finite() || best_u == goal {
+            break;
+        }
+        sc.loop_visited[best_u] = true;
+        if best_u < d {
+            let row = &sc.loop_t_raw[best_u * d..(best_u + 1) * d];
+            for (qi, &t) in row.iter().enumerate() {
+                if !t.is_finite() {
+                    continue;
+                }
+                let cand = (best_d.0 + t, best_d.1 + 1);
+                let dst_v = d + qi;
+                if cand.0 < sc.loop_dist[dst_v].0 || (cand.0 == sc.loop_dist[dst_v].0 && cand.1 < sc.loop_dist[dst_v].1) {
+                    sc.loop_dist[dst_v] = cand;
+                    sc.loop_prev[dst_v] = best_u;
+                }
+            }
+        } else {
+            let qi = best_u - d;
+            let row = &sc.loop_cost[qi * d..(qi + 1) * d];
+            for (pi, &l) in row.iter().enumerate() {
+                if !l.is_finite() {
+                    continue;
+                }
+                let cand = (best_d.0 + l, best_d.1 + 1);
+                if cand.0 < sc.loop_dist[pi].0 || (cand.0 == sc.loop_dist[pi].0 && cand.1 < sc.loop_dist[pi].1) {
+                    sc.loop_dist[pi] = cand;
+                    sc.loop_prev[pi] = best_u;
+                }
+            }
+        }
+    }
+
+    let bound_w = f64::from(target_w) * (1.0 + 1e-5) + 1e-5;
+    if !sc.loop_dist[goal].0.is_finite() || sc.loop_dist[goal].0 > bound_w {
+        return Err(());
+    }
+
+    sc.loop_path.clear();
+    let mut cur = goal;
+    while cur != p as usize {
+        sc.loop_path.push(cur);
+        cur = sc.loop_prev[cur];
+        if cur == usize::MAX || sc.loop_path.len() > nv {
+            return Err(());
+        }
+    }
+    sc.loop_path.push(p as usize);
+    sc.loop_path.reverse();
+
+    for win in sc.loop_path.windows(2).rev() {
+        if win[0] >= d && win[1] < d {
+            let qi = (win[0] - d) as u16;
+            let pi = win[1] as u16;
+            match sc.loop_wit_v2[qi as usize * d + pi as usize] {
+                LoopWitnessV2::SelfLoop(de) => sc.stack.push(UnpackTask::EmitEdge(de)),
+                LoopWitnessV2::Excursion {
+                    w_pos,
+                    p_w,
+                    q_w,
+                    w1,
+                    mid1,
+                    w2,
+                    mid2,
+                    w_has_loops,
+                } => {
+                    // Push in reverse execution order: (z -> w), loop(w), (w -> z).
+                    sc.stack.push(UnpackTask::ShortcutV2(ShortcutTaskV2 {
+                        u_pos: w_pos,
+                        v_pos: z_pos,
+                        mid_pos: mid2,
+                        expected_w: w2,
+                        a: q_w,
+                        b: pi,
+                    }));
+                    if w_has_loops {
+                        sc.stack.push(UnpackTask::TurnLoopV2 { z_pos: w_pos, p: p_w, q: q_w });
+                    }
+                    sc.stack.push(UnpackTask::ShortcutV2(ShortcutTaskV2 {
+                        u_pos: z_pos,
+                        v_pos: w_pos,
+                        mid_pos: mid1,
+                        expected_w: w1,
+                        a: qi,
+                        b: p_w,
+                    }));
+                }
+                LoopWitnessV2::None => return Err(()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_task_v2_with_cache(ctx: &UnpackCtxV2<'_, '_>, initial: UnpackTask, cache: Option<&mut UnpackCache>, out: &mut Vec<u32>) -> Result<(), ()> {
+    let mut reader = ctx.m.fast_reader();
+    match cache {
+        Some(c) => {
+            c.scratch.stack.clear();
+            c.scratch.stack.push(initial);
+            run_unpack_v2(
+                ctx,
+                &mut reader,
+                &mut c.scratch,
+                Some(CacheRef {
+                    index: &mut c.index,
+                    arena: &mut c.arena,
+                }),
+                out,
+            )
+        }
+        None => {
+            let mut sc = UnpackScratch::default();
+            sc.stack.push(initial);
+            run_unpack_v2(ctx, &mut reader, &mut sc, None, out)
+        }
+    }
+}
+
+pub(crate) fn unpack_shortcut_v2_with_cache(
+    ctx: &UnpackCtxV2<'_, '_>,
+    task: ShortcutTaskV2,
+    cache: Option<&mut UnpackCache>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    unpack_task_v2_with_cache(ctx, UnpackTask::ShortcutV2(task), cache, out)
+}
+
+pub(crate) fn unpack_turn_loop_v2_with_cache(
+    ctx: &UnpackCtxV2<'_, '_>,
+    z_pos: u32,
+    p: u16,
+    q: u16,
+    cache: Option<&mut UnpackCache>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    unpack_task_v2_with_cache(ctx, UnpackTask::TurnLoopV2 { z_pos, p, q }, cache, out)
 }
 
 #[cfg(test)]

@@ -949,3 +949,101 @@ fn detours_via_ban_fallback_matches_tree() {
     }
     let _ = std::fs::remove_dir_all(&dir_tt);
 }
+
+/// End-to-end server parity on a `--no-down` serving `.hier` + `SWTTCH02` `.tt`
+/// pool: `/v1/route`, `/v1/matrix` (`Auto`, `TurnTableShared`, `TurnTableRphast`),
+/// and `/v1/detours` all match unaccelerated `Tree` bit-for-bit while keeping
+/// `Pool::order` strictly unallocated.
+#[test]
+fn swttch02_no_down_pool_route_matrix_and_detours_match_tree() {
+    let g = town();
+    let dir = scratch_dir("swttch02-serving");
+    let j = Junctions::of(g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = junction_hierarchy(&j, &order).unwrap();
+    let id = h.id();
+    let hier_path = dir.join("test.swmap.hier");
+    let meta = json!({"graph": sidewinder_core::hierarchy::stamp_of(g)});
+    h.write_serving(&hier_path, &meta).unwrap();
+
+    let v2_opts = turn_table::StreamOptions {
+        perfect_prune: true,
+        format: turn_table::TtFormat::V2 { hot_min: 8 },
+        ..turn_table::StreamOptions::default()
+    };
+    for &name in &["safer", "direct", "walk-direct"] {
+        let p = Params::builtin(name, None).unwrap();
+        let prof = turn_table::Profile::of(g, name, &p).unwrap();
+        turn_table::customize_to_file_with_options(&turn_table::path_for(&hier_path, &prof), g, &h, &id, &prof, &v2_opts, &json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+    }
+
+    let pool = Arc::new(Pool::load(&hier_path, g).unwrap());
+    assert!(!pool.has_down());
+    assert!(pool.order.get().is_none(), "pure-V2 pool must leave Pool::order unallocated");
+    assert_eq!(pool.turn_tables.len(), 3);
+    for t in &pool.turn_tables {
+        assert_eq!(t.table.format_version(), 2);
+    }
+
+    let app_plain = App::of(Map::new(g));
+    let app_v2 = App::of(Map::new(g).with_hierarchy(Some(pool.clone()))).with_workers(4);
+
+    let from = at(g, 3, 0.4).point;
+    let to = at(g, 290.min((g.n_edges() - 1) as u32), 0.6).point;
+    let targets: Vec<[f64; 2]> = [10u32, 35, 77, 120, 155, 200, 240, 290, 3]
+        .into_iter()
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.45).point)
+        .collect();
+
+    // 1. `/v1/route` parity across safer, direct, unsided walk-direct.
+    for req in [
+        json!({"waypoints": [from, to], "profile": "direct"}),
+        json!({"waypoints": [from, to], "profile": "safer"}),
+        json!({"waypoints": [from, to], "mode": "walk", "profile": "direct", "sides": false}),
+    ] {
+        let body: sidewinder_server::RouteBody = street::read(req.clone()).unwrap();
+        let want = app_plain.route(&body).unwrap();
+        let got = app_v2.route(&body).unwrap();
+        assert_eq!(got["distance"], want["distance"], "V2 route distance mismatch for {req}");
+        assert_eq!(got["duration"], want["duration"], "V2 route duration mismatch for {req}");
+    }
+
+    // 2. `/v1/matrix` parity across Auto, TurnTableShared, TurnTableRphast.
+    for req in [
+        json!({"from": from, "to": targets, "profile": "direct", "maxDuration": 3600}),
+        json!({"from": from, "to": targets, "profile": "safer", "maxDuration": 3600}),
+        json!({"from": from, "to": targets, "mode": "walk", "profile": "direct", "sides": false, "maxDuration": 3600}),
+    ] {
+        let body = read_matrix(req.clone());
+        let want = app_v2.matrix_with_engine(&body, MatrixEngine::Tree).unwrap()["results"].clone();
+        for eng in [MatrixEngine::Auto, MatrixEngine::TurnTableShared, MatrixEngine::TurnTableRphast] {
+            let got = app_v2.matrix_with_engine(&body, eng).unwrap()["results"].clone();
+            assert_eq!(got, want, "V2 matrix {eng:?} mismatch for {req}:\ngot:  {got}\nwant: {want}");
+        }
+    }
+
+    // 3. `/v1/detours` parity across direct & safer.
+    for profile in ["direct", "safer"] {
+        let body = read_detours(json!({"from": from, "to": to, "stops": targets, "profile": profile, "maxExtraDuration": 900}));
+        let want = app_plain.detours(&body).unwrap();
+        let got = app_v2.detours(&body).unwrap();
+        assert_eq!(got["distance"], want["distance"], "V2 detours {profile} distance");
+        assert_eq!(got["duration"], want["duration"], "V2 detours {profile} duration");
+        assert_eq!(got["stops"], want["stops"], "V2 detours {profile} stops");
+    }
+
+    assert!(
+        pool.order.get().is_none(),
+        "V2 route/matrix/detours on --no-down pool must never allocate Pool::order"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

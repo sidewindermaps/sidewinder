@@ -1792,7 +1792,11 @@ fn is_build(name: &str) -> bool {
 /// Files without an origin tag (including those written by earlier versions)
 /// load as `Origin::Internal`.
 fn read_origin(path: &Path, magic: &[u8; 8]) -> Origin {
-    let Ok(secs) = sidewinder_core::sections::MappedSections::open(path, magic) else {
+    read_origin_any(path, &[magic])
+}
+
+fn read_origin_any(path: &Path, magics: &[&[u8; 8]]) -> Origin {
+    let Ok((secs, _)) = sidewinder_core::sections::MappedSections::open_any(path, magics) else {
         return Origin::Internal;
     };
     let Some(bytes) = secs.get("meta") else {
@@ -1923,7 +1927,7 @@ impl Cache {
                 match loaded {
                     Ok(t) => {
                         let meta = e.metadata()?;
-                        let origin = read_origin(&p, turn_table::MAGIC);
+                        let origin = read_origin_any(&p, &[turn_table::MAGIC, turn_table::MAGIC_V2]);
                         found_tt.push((meta.modified()?, Arc::new(t), meta.len(), origin));
                     }
                     Err(why) => {

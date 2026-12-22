@@ -1493,3 +1493,83 @@ async fn tt_cross_lane_memory_and_disk_reservations_prevent_double_booking_and_c
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 9. Cached `SWTTCH02` `.tt` files reload cleanly on server restart, preserve
+///    `"origin": "public"`, serve routes accurately, and evict cleanly via `Pool`.
+#[tokio::test]
+async fn v2_tt_cache_startup_reload_preserves_public_origin_serves_and_evicts() {
+    let dir = scratch("v2-reload");
+    let g = town();
+    let p_custom = wide_bike();
+    let prof = turn_table::Profile::of(g, "custom", &p_custom).unwrap();
+    let key = prof.key_hash();
+
+    // Open once to create the build cache directory, then write a SWTTCH02 file
+    // tagged `"origin": "public"` into it and reopen to exercise startup reload.
+    let (cache_dir, pool) = {
+        let app0 = served_tt(&dir.join("seed"), 2, 2);
+        let d = cache(&app0).dir().to_path_buf();
+        let p = cache(&app0).pool.clone();
+        runner(&app0).shutdown(Duration::from_secs(5));
+        (d, p)
+    };
+    let v2_path = cache_dir.join(tt_file_name(&key));
+    let opts = turn_table::StreamOptions {
+        perfect_prune: true,
+        format: turn_table::TtFormat::V2 { hot_min: 8 },
+        ..turn_table::StreamOptions::default()
+    };
+    turn_table::customize_to_file_with_options(&v2_path, g, pool.topology(), &pool.id, &prof, &opts, &json!({ "origin": "public" }), &|| false)
+        .unwrap()
+        .unwrap();
+
+    // Reopen Cache on the same directory and verify V2 reload + public origin + serving + eviction!
+    let map = Map::new(g).with_hierarchy(Some(pool.clone()));
+    let reg = map.region().to_string();
+    let new_runner = Runner::start(1, 0, usize::MAX).unwrap();
+    let (reopened, removed) = Cache::open_with_tt(
+        &reg,
+        &dir.join("seed").join("potentials"),
+        2,
+        TtCacheConfig {
+            files: 2,
+            keep_free: Some(0),
+            frontal_mb: 64,
+        },
+        g,
+        pool.clone(),
+        new_runner.clone(),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(removed.is_empty(), "V2 cached .tt must not be removed on reload: {removed:?}");
+    assert!(reopened.has_tt_profile(&p_custom));
+    assert_eq!(
+        reopened.tt_origin_of(&key),
+        Some(Origin::Public),
+        "SWTTCH02 reload must preserve public origin via read_origin_any"
+    );
+    let loaded_tt = pool.turn_table_for(g, &p_custom).expect("V2 loaded into pool");
+    assert_eq!(loaded_tt.format_version(), 2);
+
+    // Confirm V2 routes cleanly and then evicts cleanly from Pool + disk.
+    let mut s_astar = sidewinder_core::search::Search::new(g);
+    let mut s_v2 = sidewinder_core::search::Search::new(g);
+    let m_base = sidewinder_core::cost::Metric::lazy(g, p_custom.clone());
+    let m_v2 = m_base.clone().with_turn_table(Some(loaded_tt));
+    let sa = at(g, 3, 0.4);
+    let sb = at(g, 200.min((g.n_edges() - 1) as u32), 0.6);
+    let want = s_astar.route(g, &m_base, &sa, &sb).unwrap();
+    let got = s_v2.route(g, &m_v2, &sa, &sb).unwrap();
+    assert_eq!(s_v2.last_turn_table, turn_table::Outcome::Used);
+    assert!((got.weight - want.weight).abs() <= want.weight.abs() * 1e-4 + 1e-2);
+    drop(m_v2);
+
+    assert!(reopened.evict_tt(&key, Origin::Public).is_ok());
+    assert!(!reopened.has_tt(&key));
+    assert!(pool.turn_table_for(g, &p_custom).is_none());
+    assert!(!v2_path.exists());
+
+    new_runner.shutdown(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

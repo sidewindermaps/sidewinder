@@ -1263,24 +1263,50 @@ mod tests {
         serv_pool.insert_turn_table(dyn_loaded);
         assert!(serv_pool.turn_table_for(&g, &p_custom).is_some());
 
-        // 4. Stage-1 safe query/rphast stubs on V2 cleanly return Ineligible fallback without panicking or allocating order.
-        let m_v2 = Metric::cached(&g, direct.clone()).with_turn_table(Some(Arc::clone(&serv_tt)));
+        // 4. V2 query, SharedForwardQuery, and RPHAST on `--no-down` serving pool
+        //    succeed directly matching A* without ever populating `pool.order`.
+        let m_base = Metric::cached(&g, direct.clone());
+        let m_v2 = m_base.clone().with_turn_table(Some(Arc::clone(&serv_tt)));
         let src = snap_at(&g, 0, 0.25);
         let dst = snap_at(&g, (g.n_edges() - 1) as u32, 0.75);
+        let mut s_astar = crate::search::Search::new(&g);
+        let want = s_astar.route(&g, &m_base, &src, &dst).expect("A* route");
         let mut q = turn_table::Query::default();
         let ctrl = crate::search::SearchControl::default();
         match q.route(&serv_tt, &g, &m_v2, &src, &dst, &ctrl) {
-            turn_table::QueryResult::Fallback { reason, settled } => {
-                assert_eq!(reason, turn_table::Outcome::Ineligible);
-                assert_eq!(settled, 0);
+            turn_table::QueryResult::Found(got) => {
+                assert!(
+                    (got.weight - want.weight).abs() <= want.weight.abs() * 1e-4 + 1e-3,
+                    "V2 weight {} vs A* {}",
+                    got.weight,
+                    want.weight
+                );
+                assert!(!got.des.is_empty());
             }
-            _ => panic!("expected Stage-1 V2 Ineligible fallback"),
+            other => panic!("expected V2 Found route, got {:?}", std::mem::discriminant(&other)),
+        }
+        let mut shared = turn_table::SharedForwardQuery::default();
+        let mut shared_cells = vec![turn_table::MatrixCell::Unreachable; 1];
+        shared.one_to_many(&serv_tt, &g, &m_v2, &src, &[dst], &ctrl, &mut shared_cells).unwrap();
+        match shared_cells[0] {
+            turn_table::MatrixCell::Reached { cost, .. } => {
+                assert!((cost - want.weight).abs() <= want.weight.abs() * 1e-4 + 1e-3);
+            }
+            other => panic!("expected V2 SharedForwardQuery Reached, got {other:?}"),
         }
         let sel = turn_table::TurnTableTargetSelection::new(&serv_tt, &g, &m_v2, &[dst], &ctrl).unwrap();
         let mut rphast = turn_table::TurnTableRphastQuery::default();
         let (mat, _) = rphast.many_to_many(&serv_tt, &g, &m_v2, &sel, &[src], &ctrl).unwrap();
-        assert!(matches!(mat[0], turn_table::MatrixCell::Fallback(turn_table::Outcome::Ineligible)));
-        assert!(serv_pool.order.get().is_none(), "Stage-1 V2 query/rphast stubs must not populate pool.order");
+        match mat[0] {
+            turn_table::MatrixCell::Reached { cost, .. } => {
+                assert!((cost - want.weight).abs() <= want.weight.abs() * 1e-4 + 1e-3);
+            }
+            other => panic!("expected V2 RPHAST Reached, got {other:?}"),
+        }
+        assert!(
+            serv_pool.order.get().is_none(),
+            "V2 query/shared/rphast on --no-down pool must not populate pool.order"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

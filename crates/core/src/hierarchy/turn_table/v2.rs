@@ -91,7 +91,6 @@ impl V2Data {
 
     /// Whether record position `pos` lies in the 4-byte-aligned hot prefix.
     #[inline(always)]
-    #[allow(dead_code)]
     pub(crate) fn is_hot(&self, pos: u32) -> bool {
         (pos as usize) < self.hot_count
     }
@@ -111,20 +110,311 @@ impl V2Data {
         (start, end)
     }
 
-    /// Raw bytes for record `pos`.
+    /// Panic-free bounds-checked byte range `[start, end)` inside `self.records` for `pos`.
     #[inline(always)]
-    #[allow(dead_code)]
-    pub(crate) fn record_bytes(&self, pos: u32) -> &[u8] {
-        let (start, end) = self.record_range(pos);
-        &self.records[start..end]
+    pub(crate) fn record_range_checked(&self, pos: u32) -> Option<(usize, usize)> {
+        let p = pos as usize;
+        if p >= self.n {
+            return None;
+        }
+        let b = p >> V2_BLOCK_SHIFT;
+        let base = *self.block_off.get(b)?;
+        let start_u64 = base.checked_add(u64::from(*self.rec_rel.get(p)?))?;
+        let end_u64 = if ((p + 1) & V2_BLOCK_MASK) == 0 || p + 1 == self.n {
+            *self.block_off.get(b + 1)?
+        } else {
+            base.checked_add(u64::from(*self.rec_rel.get(p + 1)?))?
+        };
+        let start = usize::try_from(start_u64).ok()?;
+        let end = usize::try_from(end_u64).ok()?;
+        if start <= end && end <= self.records.len() {
+            Some((start, end))
+        } else {
+            None
+        }
     }
 
-    /// Graph junction id (`node_id`) embedded at byte `+0` of record `pos`.
+    /// Panic-free raw bytes for record `pos`.
     #[inline(always)]
-    #[allow(dead_code)]
-    pub(crate) fn record_node_id(&self, pos: u32) -> u32 {
-        let (start, _) = self.record_range(pos);
-        u32::from_le_bytes(self.records[start..start + 4].try_into().unwrap())
+    pub(crate) fn record_bytes_checked(&self, pos: u32) -> Option<&[u8]> {
+        let (start, end) = self.record_range_checked(pos)?;
+        self.records.get(start..end)
+    }
+
+    /// Panic-free graph junction id (`node_id`) embedded at byte `+0` of record `pos`.
+    #[inline(always)]
+    pub(crate) fn record_node_id(&self, pos: u32) -> Option<u32> {
+        let slice = self.record_bytes_checked(pos)?;
+        let head = slice.get(0..4)?;
+        Some(u32::from_le_bytes(head.try_into().unwrap()))
+    }
+
+    /// Panic-free `FLAG_HAS_LOOPS` check on byte `+4` of record `pos`.
+    #[inline(always)]
+    pub(crate) fn record_has_loops(&self, pos: u32) -> bool {
+        self.record_bytes_checked(pos)
+            .and_then(|s| s.get(4))
+            .is_some_and(|&f| (f & FLAG_HAS_LOOPS) != 0)
+    }
+
+    /// Panic-free header-only junction degree lookup (zero `.swmap` reads).
+    #[inline(always)]
+    pub(crate) fn record_deg(&self, pos: u32) -> Option<usize> {
+        let slice = self.record_bytes_checked(pos)?;
+        let flags_deg = *slice.get(4)?;
+        let d3 = usize::from(flags_deg & DEG_MASK);
+        if d3 < 7 {
+            return Some(d3);
+        }
+        let parent_inline = usize::from((flags_deg & FLAG_PARENT_INLINE) != 0);
+        let off = if self.is_hot(pos) {
+            12 + parent_inline * 4
+        } else {
+            let has_loops = usize::from((flags_deg & FLAG_HAS_LOOPS) != 0);
+            6 + parent_inline * 4 + has_loops * 2
+        };
+        let b = slice.get(off..off + 2)?;
+        Some(usize::from(u16::from_le_bytes(b.try_into().unwrap())))
+    }
+
+    /// Panic-free elimination-tree `parent_pos` lookup (zero `.hier` reads).
+    #[inline]
+    pub(crate) fn record_parent_pos(&self, pos: u32) -> Option<u32> {
+        let slice = self.record_bytes_checked(pos)?;
+        let flags_deg = *slice.get(4)?;
+        let live_up_u8 = *slice.get(5)?;
+        let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+        let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+        if self.is_hot(pos) {
+            if slice.len() < 12 {
+                return None;
+            }
+            if parent_inline {
+                return Some(u32::from_le_bytes(slice.get(12..16)?.try_into().unwrap()));
+            }
+            if live_up_u8 == 0 {
+                return Some(NONE);
+            }
+            let mut cur = 12usize;
+            let mut deg = usize::from(flags_deg & DEG_MASK);
+            let mut live_up = usize::from(live_up_u8);
+            if large_counts {
+                let n_loops_u8 = slice[6];
+                let n_loop_wits_u8 = slice[7];
+                let tot_up_u16 = u16::from_le_bytes([slice[8], slice[9]]);
+                let tot_dn_u16 = u16::from_le_bytes([slice[10], slice[11]]);
+                if deg == 7 {
+                    deg = usize::from(u16::from_le_bytes(slice.get(cur..cur + 2)?.try_into().unwrap()));
+                    cur += 2;
+                }
+                if live_up == 255 {
+                    live_up = usize::from(u16::from_le_bytes(slice.get(cur..cur + 2)?.try_into().unwrap()));
+                    cur += 2;
+                }
+                if n_loops_u8 == 255 {
+                    cur += 2;
+                }
+                if n_loop_wits_u8 == 255 {
+                    cur += 2;
+                }
+                if tot_up_u16 == 65535 {
+                    cur += 4;
+                }
+                if tot_dn_u16 == 65535 {
+                    cur += 4;
+                }
+                cur = (cur + 3) & !3;
+            }
+            let t_star_bytes = deg.checked_mul(deg)?.checked_mul(4)?;
+            let last_head_off = cur.checked_add(t_star_bytes)?.checked_add((live_up - 1).checked_mul(4)?)?;
+            let b = slice.get(last_head_off..last_head_off + 4)?;
+            Some(u32::from_le_bytes(b.try_into().unwrap()))
+        } else {
+            if parent_inline {
+                return Some(u32::from_le_bytes(slice.get(6..10)?.try_into().unwrap()));
+            }
+            if live_up_u8 == 0 {
+                return Some(NONE);
+            }
+            let has_loops = (flags_deg & FLAG_HAS_LOOPS) != 0;
+            let mut cur = 6usize;
+            let (n_loops_u8, n_loop_wits_u8) = if has_loops {
+                let nl = *slice.get(cur)?;
+                let nlw = *slice.get(cur + 1)?;
+                cur += 2;
+                (nl, nlw)
+            } else {
+                (0, 0)
+            };
+            if large_counts {
+                if (flags_deg & DEG_MASK) == 7 {
+                    cur += 2;
+                }
+                if live_up_u8 == 255 {
+                    cur += 2;
+                }
+                if has_loops && n_loops_u8 == 255 {
+                    cur += 2;
+                }
+                if has_loops && n_loop_wits_u8 == 255 {
+                    cur += 2;
+                }
+            }
+            let gap = decode_uleb128(slice, &mut cur)?;
+            if gap == 0 || gap > pos {
+                return None;
+            }
+            Some(pos - gap)
+        }
+    }
+
+    /// Zero-copy climb view over a 4-byte-aligned hot record (`pos < hot_count`).
+    /// Never dereferences unpack-only fields (`up_mids`, `down_mids`, `loop_wits`, `loops`).
+    #[inline]
+    pub(crate) fn hot_climb(&self, pos: u32) -> Option<HotClimbView<'_>> {
+        if !self.is_hot(pos) {
+            return None;
+        }
+        let raw = self.record_bytes_checked(pos)?;
+        HotClimbView::parse(raw)
+    }
+
+    /// Decodes the climb payload of a cold record (`pos >= hot_count`) into `buf`
+    /// without decoding witness varints (`up_mids_delta`, `down_mids_delta`, `loop_wits_delta`).
+    #[inline]
+    pub(crate) fn cold_climb<'a>(&'a self, pos: u32, buf: &'a mut ColdClimbBuf) -> Option<ColdClimbView<'a>> {
+        if self.is_hot(pos) {
+            return None;
+        }
+        let raw = self.record_bytes_checked(pos)?;
+        ColdClimbView::parse(pos, raw, buf)
+    }
+
+    /// Returns `(n_loops, loops_bytes)` for a cold record with `FLAG_HAS_LOOPS`,
+    /// or `None` if hot, loop-free, or malformed.
+    pub(crate) fn cold_loops_bytes(&self, pos: u32) -> Option<(usize, &[u8])> {
+        if self.is_hot(pos) {
+            return None;
+        }
+        let bytes = self.record_bytes_checked(pos)?;
+        let flags_deg = *bytes.get(4)?;
+        if (flags_deg & FLAG_HAS_LOOPS) == 0 {
+            return None;
+        }
+        let live_up_u8 = *bytes.get(5)?;
+        let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+        let has_long_arc = (flags_deg & FLAG_LONG_ARC) != 0;
+        let has_wide_ports = (flags_deg & FLAG_WIDE_PORTS) != 0;
+        let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+        let mut cur = 6usize;
+        if parent_inline {
+            cur += 4;
+        }
+        let mut n_loops = usize::from(*bytes.get(cur)?);
+        let n_loop_wits_u8 = *bytes.get(cur + 1)?;
+        cur += 2;
+        let mut live_up = usize::from(live_up_u8);
+        if large_counts {
+            if (flags_deg & DEG_MASK) == 7 {
+                cur += 2;
+            }
+            if live_up == 255 {
+                live_up = usize::from(u16::from_le_bytes(bytes.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if n_loops == 255 {
+                n_loops = usize::from(u16::from_le_bytes(bytes.get(cur..cur + 2)?.try_into().unwrap()));
+                cur += 2;
+            }
+            if n_loop_wits_u8 == 255 {
+                cur += 2;
+            }
+        }
+        for _ in 0..live_up {
+            decode_uleb128(bytes, &mut cur)?;
+        }
+        let arc_lens_raw = bytes.get(cur..cur.checked_add(live_up)?)?;
+        cur += live_up;
+        let mut tot_up = 0usize;
+        let mut tot_dn = 0usize;
+        if !has_long_arc {
+            for &b in arc_lens_raw {
+                tot_up += usize::from(b & 0x0F);
+                tot_dn += usize::from(b >> 4);
+            }
+        } else {
+            for &b in arc_lens_raw {
+                let uc = if (b & 0x0F) == 15 {
+                    read_long_arc_ext_opt(bytes, &mut cur)?
+                } else {
+                    usize::from(b & 0x0F)
+                };
+                let dc = if (b >> 4) == 15 {
+                    read_long_arc_ext_opt(bytes, &mut cur)?
+                } else {
+                    usize::from(b >> 4)
+                };
+                tot_up = tot_up.checked_add(uc)?;
+                tot_dn = tot_dn.checked_add(dc)?;
+            }
+        }
+        let up_ports = bytes.get(cur..cur.checked_add(tot_up)?)?;
+        cur += tot_up;
+        let dn_ports = bytes.get(cur..cur.checked_add(tot_dn)?)?;
+        cur += tot_dn;
+        if has_wide_ports {
+            let n_wide = count_wide_ports(up_ports) + count_wide_ports(dn_ports);
+            cur = cur.checked_add(n_wide.checked_mul(4)?)?;
+        }
+        cur = cur.checked_add(tot_up.checked_add(tot_dn)?.checked_mul(4)?)?;
+        if cur > bytes.len() {
+            return None;
+        }
+        Some((n_loops, &bytes[cur..]))
+    }
+
+    /// Resolves the witness `mid_pos` (`NONE` for `WIT_DIRECT`) for entry `(a, b, expected_w)`
+    /// stored on record `x_pos` toward higher ancestor `y_pos < x_pos`.
+    pub(crate) fn resolve_arc_mid(&self, x_pos: u32, y_pos: u32, a: u16, b: u16, expected_w: f32, upward: bool) -> Option<u32> {
+        if y_pos >= x_pos {
+            return None;
+        }
+        if self.is_hot(x_pos) {
+            let rec = self.hot_climb(x_pos)?;
+            let arc_idx = rec.find_arc(y_pos)?;
+            let (off, cnt) = rec.arc_entry_range(arc_idx, upward)?;
+            let tail = rec.unpack_tail()?;
+            let (ports, weights, mids) = if upward {
+                (rec.up_ports, rec.up_weights, tail.up_mids)
+            } else {
+                (rec.down_ports, rec.down_weights, tail.down_mids)
+            };
+            let has_wide = (rec.flags_deg & FLAG_WIDE_PORTS) != 0;
+            let mut wide_cur = if has_wide {
+                let before = if upward {
+                    count_wide_ports(&rec.up_ports[..off])
+                } else {
+                    count_wide_ports(rec.up_ports) + count_wide_ports(&rec.down_ports[..off])
+                };
+                before * 4
+            } else {
+                0
+            };
+            let expected_bits = expected_w.to_bits();
+            for i in 0..cnt {
+                let idx = off + i;
+                let (ea, eb, _is_sc) = decode_one_port(ports[idx], tail.wide_ports, &mut wide_cur)?;
+                if ea == a && eb == b && weights[idx].to_bits() == expected_bits {
+                    return Some(mids[idx]);
+                }
+            }
+            None
+        } else {
+            let bytes = self.record_bytes_checked(x_pos)?;
+            resolve_cold_arc_mid(x_pos, bytes, y_pos, a, b, expected_w, upward)
+        }
     }
 
     /// Contiguous byte slices for the pinned hot working set.
@@ -1534,6 +1824,1031 @@ pub(crate) fn decode_cold_record(x_pos: u32, bytes: &[u8], out: &mut ColdRecordD
     }
 
     Ok(cur)
+}
+
+// ============================================================================
+// Fast Zero-Copy Hot & Cold Runtime Views (Climb & O(1) Unpack)
+// ============================================================================
+
+#[inline(always)]
+fn count_wide_ports(ports: &[u8]) -> usize {
+    ports.iter().filter(|&&c| (c & PORT_VALUE_MASK) == PORT_WIDE_ESCAPE).count()
+}
+
+#[inline(always)]
+fn read_long_arc_ext_opt(bytes: &[u8], cur: &mut usize) -> Option<usize> {
+    let b = *bytes.get(*cur)?;
+    *cur += 1;
+    if b < 0xFF {
+        Some(usize::from(b))
+    } else {
+        let sl = bytes.get(*cur..cur.checked_add(4)?)?;
+        *cur += 4;
+        Some(u32::from_le_bytes(sl.try_into().unwrap()) as usize)
+    }
+}
+
+#[inline(always)]
+fn decode_one_port(code: u8, wide_ports: &[u8], wide_cur: &mut usize) -> Option<(u16, u16, bool)> {
+    let is_sc = (code & PORT_SHORTCUT_BIT) != 0;
+    let val = code & PORT_VALUE_MASK;
+    if val != PORT_WIDE_ESCAPE {
+        Some((u16::from(val >> 3), u16::from(val & 0x07), is_sc))
+    } else {
+        let end = wide_cur.checked_add(4)?;
+        let sl = wide_ports.get(*wide_cur..end)?;
+        *wide_cur = end;
+        let a = u16::from_le_bytes([sl[0], sl[1]]);
+        let b = u16::from_le_bytes([sl[2], sl[3]]);
+        Some((a, b, is_sc))
+    }
+}
+
+#[inline(always)]
+fn read_f32_unaligned(bytes: &[u8], idx: usize) -> f32 {
+    let off = idx * 4;
+    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+/// Scans `n_loops` compact loop entries in `loops_bytes` (sorted ascending by `(p, q)`)
+/// and returns the weight of `(target_p, target_q)` if present.
+#[inline]
+pub(crate) fn find_compact_loop(loops_bytes: &[u8], n_loops: usize, target_p: u16, target_q: u16) -> Option<f32> {
+    let mut cur = 0usize;
+    let target = (target_p, target_q);
+    for _ in 0..n_loops {
+        let pq = *loops_bytes.get(cur)?;
+        cur += 1;
+        let (p, q) = if pq != LOOP_WIDE_ESCAPE {
+            (u16::from(pq >> 4), u16::from(pq & 0x0F))
+        } else {
+            let sl = loops_bytes.get(cur..cur.checked_add(4)?)?;
+            cur += 4;
+            (u16::from_le_bytes([sl[0], sl[1]]), u16::from_le_bytes([sl[2], sl[3]]))
+        };
+        let wb = loops_bytes.get(cur..cur.checked_add(4)?)?;
+        cur += 4;
+        let key = (p, q);
+        if key == target {
+            return Some(f32::from_le_bytes(wb.try_into().unwrap()));
+        }
+        if key > target {
+            return None;
+        }
+    }
+    None
+}
+
+/// Unpack-only tail of a 4-byte-aligned Hot Record (`up_mids`, `down_mids`, `loop_wits`, `loops`).
+#[derive(Clone, Copy)]
+pub(crate) struct HotUnpackTail<'a> {
+    pub(crate) wide_ports: &'a [u8],
+    pub(crate) up_mids: &'a [u32],
+    pub(crate) down_mids: &'a [u32],
+    pub(crate) loop_wits: &'a [u32],
+    pub(crate) loops_bytes: &'a [u8],
+}
+
+/// Fast zero-copy climb view over a 4-byte-aligned **Hot Record**.
+///
+/// Computing this view uses only header + `O(1)` offset arithmetic on the common
+/// path and never dereferences unpack-only payload pages (`up_mids`, `down_mids`,
+/// `loop_wits`, `loops`).
+#[derive(Clone, Copy)]
+pub(crate) struct HotClimbView<'a> {
+    raw: &'a [u8],
+    pub(crate) node_id: u32,
+    pub(crate) flags_deg: u8,
+    pub(crate) deg: usize,
+    pub(crate) live_up: usize,
+    pub(crate) n_loops: usize,
+    pub(crate) n_loop_wits: usize,
+    pub(crate) tot_up: usize,
+    pub(crate) tot_dn: usize,
+    pub(crate) parent_pos: u32,
+    pub(crate) t_star: &'a [f32],
+    pub(crate) up_head_pos: &'a [u32],
+    pub(crate) up_weights: &'a [f32],
+    pub(crate) down_weights: &'a [f32],
+    pub(crate) arc_lens: &'a [u8],
+    pub(crate) arc_long_ext: &'a [u8],
+    pub(crate) up_ports: &'a [u8],
+    pub(crate) down_ports: &'a [u8],
+    after_ports_off: usize,
+}
+
+impl<'a> HotClimbView<'a> {
+    #[inline]
+    pub(crate) fn parse(raw: &'a [u8]) -> Option<Self> {
+        if (raw.as_ptr() as usize & 3) != 0 || raw.len() < 12 {
+            return None;
+        }
+        let node_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let flags_deg = raw[4];
+        let live_up_u8 = raw[5];
+        let n_loops_u8 = raw[6];
+        let n_loop_wits_u8 = raw[7];
+        let tot_up_u16 = u16::from_le_bytes([raw[8], raw[9]]);
+        let tot_dn_u16 = u16::from_le_bytes([raw[10], raw[11]]);
+
+        let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+        let has_long_arc = (flags_deg & FLAG_LONG_ARC) != 0;
+        let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+        let mut cur = 12usize;
+        let inline_parent = if parent_inline {
+            let b = raw.get(cur..cur + 4)?;
+            cur += 4;
+            u32::from_le_bytes(b.try_into().unwrap())
+        } else {
+            NONE
+        };
+
+        let mut deg = usize::from(flags_deg & DEG_MASK);
+        let mut live_up = usize::from(live_up_u8);
+        let mut n_loops = usize::from(n_loops_u8);
+        let mut n_loop_wits = usize::from(n_loop_wits_u8);
+        let mut tot_up = usize::from(tot_up_u16);
+        let mut tot_dn = usize::from(tot_dn_u16);
+
+        if large_counts {
+            if deg == 7 {
+                let b = raw.get(cur..cur + 2)?;
+                cur += 2;
+                deg = usize::from(u16::from_le_bytes(b.try_into().unwrap()));
+            }
+            if live_up == 255 {
+                let b = raw.get(cur..cur + 2)?;
+                cur += 2;
+                live_up = usize::from(u16::from_le_bytes(b.try_into().unwrap()));
+            }
+            if n_loops == 255 {
+                let b = raw.get(cur..cur + 2)?;
+                cur += 2;
+                n_loops = usize::from(u16::from_le_bytes(b.try_into().unwrap()));
+            }
+            if n_loop_wits == 255 {
+                let b = raw.get(cur..cur + 2)?;
+                cur += 2;
+                n_loop_wits = usize::from(u16::from_le_bytes(b.try_into().unwrap()));
+            }
+            if tot_up == 65535 {
+                let b = raw.get(cur..cur + 4)?;
+                cur += 4;
+                tot_up = u32::from_le_bytes(b.try_into().unwrap()) as usize;
+            }
+            if tot_dn == 65535 {
+                let b = raw.get(cur..cur + 4)?;
+                cur += 4;
+                tot_dn = u32::from_le_bytes(b.try_into().unwrap()) as usize;
+            }
+            cur = (cur + 3) & !3;
+        }
+
+        let t_star_len = deg.checked_mul(deg)?;
+        let t_star_end = cur.checked_add(t_star_len.checked_mul(4)?)?;
+        let t_star: &[f32] = if t_star_len == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..t_star_end)?).ok()?
+        };
+        cur = t_star_end;
+
+        let head_end = cur.checked_add(live_up.checked_mul(4)?)?;
+        let up_head_pos: &[u32] = if live_up == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..head_end)?).ok()?
+        };
+        cur = head_end;
+
+        let uw_end = cur.checked_add(tot_up.checked_mul(4)?)?;
+        let up_weights: &[f32] = if tot_up == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..uw_end)?).ok()?
+        };
+        cur = uw_end;
+
+        let dw_end = cur.checked_add(tot_dn.checked_mul(4)?)?;
+        let down_weights: &[f32] = if tot_dn == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(raw.get(cur..dw_end)?).ok()?
+        };
+        cur = dw_end;
+
+        let parent_pos = if parent_inline {
+            inline_parent
+        } else if live_up > 0 {
+            up_head_pos[live_up - 1]
+        } else {
+            NONE
+        };
+
+        let al_end = cur.checked_add(live_up)?;
+        let arc_lens = raw.get(cur..al_end)?;
+        cur = al_end;
+
+        let ext_start = cur;
+        if has_long_arc {
+            for &b in arc_lens {
+                if (b & 0x0F) == 15 {
+                    let _ = read_long_arc_ext_opt(raw, &mut cur)?;
+                }
+                if (b >> 4) == 15 {
+                    let _ = read_long_arc_ext_opt(raw, &mut cur)?;
+                }
+            }
+        }
+        let arc_long_ext = &raw[ext_start..cur];
+
+        let up_p_end = cur.checked_add(tot_up)?;
+        let up_ports = raw.get(cur..up_p_end)?;
+        cur = up_p_end;
+
+        let dn_p_end = cur.checked_add(tot_dn)?;
+        let down_ports = raw.get(cur..dn_p_end)?;
+        cur = dn_p_end;
+
+        Some(Self {
+            raw,
+            node_id,
+            flags_deg,
+            deg,
+            live_up,
+            n_loops,
+            n_loop_wits,
+            tot_up,
+            tot_dn,
+            parent_pos,
+            t_star,
+            up_head_pos,
+            up_weights,
+            down_weights,
+            arc_lens,
+            arc_long_ext,
+            up_ports,
+            down_ports,
+            after_ports_off: cur,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_loops(&self) -> bool {
+        (self.flags_deg & FLAG_HAS_LOOPS) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_fast(&self) -> bool {
+        (self.flags_deg & (FLAG_LONG_ARC | FLAG_WIDE_PORTS)) == 0
+    }
+
+    /// Binary-searches `up_head_pos` (strictly ascending) for `target_pos`.
+    #[inline]
+    pub(crate) fn find_arc(&self, target_pos: u32) -> Option<usize> {
+        self.up_head_pos.binary_search(&target_pos).ok()
+    }
+
+    /// Computes `(entry_off, entry_cnt)` for arc `arc_idx` in `up` or `down`.
+    #[inline]
+    pub(crate) fn arc_entry_range(&self, arc_idx: usize, upward: bool) -> Option<(usize, usize)> {
+        if arc_idx >= self.live_up {
+            return None;
+        }
+        if (self.flags_deg & FLAG_LONG_ARC) == 0 {
+            let b_at = self.arc_lens[arc_idx];
+            let cnt = usize::from(if upward { b_at & 0x0F } else { b_at >> 4 });
+            let off = if arc_idx <= self.live_up - arc_idx {
+                let mut o = 0usize;
+                for &b in &self.arc_lens[..arc_idx] {
+                    o += usize::from(if upward { b & 0x0F } else { b >> 4 });
+                }
+                o
+            } else {
+                let mut o = if upward { self.tot_up } else { self.tot_dn };
+                for &b in &self.arc_lens[arc_idx..] {
+                    o = o.checked_sub(usize::from(if upward { b & 0x0F } else { b >> 4 }))?;
+                }
+                o
+            };
+            Some((off, cnt))
+        } else {
+            let mut ext_cur = 0usize;
+            let mut off = 0usize;
+            for (k, &b) in self.arc_lens.iter().enumerate() {
+                let uc = if (b & 0x0F) == 15 {
+                    read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur)?
+                } else {
+                    usize::from(b & 0x0F)
+                };
+                let dc = if (b >> 4) == 15 {
+                    read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur)?
+                } else {
+                    usize::from(b >> 4)
+                };
+                let c = if upward { uc } else { dc };
+                if k == arc_idx {
+                    return Some((off, c));
+                }
+                off += c;
+            }
+            None
+        }
+    }
+
+    /// Lazily resolves the unpack-only tail (`wide_ports`, `up_mids`, `down_mids`, `loop_wits`, `loops_bytes`).
+    #[inline]
+    pub(crate) fn unpack_tail(&self) -> Option<HotUnpackTail<'a>> {
+        let mut cur = self.after_ports_off;
+        let wide_start = cur;
+        if (self.flags_deg & FLAG_WIDE_PORTS) != 0 {
+            let n_wide = count_wide_ports(self.up_ports) + count_wide_ports(self.down_ports);
+            cur = cur.checked_add(n_wide.checked_mul(4)?)?;
+            if cur > self.raw.len() {
+                return None;
+            }
+        }
+        let wide_ports = &self.raw[wide_start..cur];
+        cur = (cur + 3) & !3;
+
+        let um_end = cur.checked_add(self.tot_up.checked_mul(4)?)?;
+        let up_mids: &[u32] = if self.tot_up == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(self.raw.get(cur..um_end)?).ok()?
+        };
+        cur = um_end;
+
+        let dm_end = cur.checked_add(self.tot_dn.checked_mul(4)?)?;
+        let down_mids: &[u32] = if self.tot_dn == 0 {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(self.raw.get(cur..dm_end)?).ok()?
+        };
+        cur = dm_end;
+
+        let loop_wits: &[u32] = if self.has_loops() && self.n_loop_wits > 0 {
+            let lw_end = cur.checked_add(self.n_loop_wits.checked_mul(4)?)?;
+            let sl = bytemuck::try_cast_slice(self.raw.get(cur..lw_end)?).ok()?;
+            cur = lw_end;
+            sl
+        } else {
+            &[]
+        };
+        if cur > self.raw.len() {
+            return None;
+        }
+        let loops_bytes = &self.raw[cur..];
+
+        Some(HotUnpackTail {
+            wide_ports,
+            up_mids,
+            down_mids,
+            loop_wits,
+            loops_bytes,
+        })
+    }
+
+    /// Scans upward (`UP == true`) or downward (`UP == false`) arcs with a
+    /// monomorphized fast path when `!FLAG_LONG_ARC && !FLAG_WIDE_PORTS`.
+    #[inline(always)]
+    pub(crate) fn scan_arcs<const UP: bool, S, E>(
+        &self,
+        mut init_arc: impl FnMut(u32) -> Option<S>,
+        mut on_entry: impl FnMut(&mut S, usize, usize, usize, f32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (ports, weights) = if UP {
+            (self.up_ports, self.up_weights)
+        } else {
+            (self.down_ports, self.down_weights)
+        };
+        if self.is_fast() {
+            let mut e_idx = 0usize;
+            for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+                let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                if cnt == 0 {
+                    continue;
+                }
+                let Some(mut state) = init_arc(y_pos) else {
+                    e_idx += cnt;
+                    continue;
+                };
+                if cnt == 1 {
+                    let c = ports[e_idx] & PORT_VALUE_MASK;
+                    on_entry(&mut state, e_idx, usize::from(c >> 3), usize::from(c & 0x07), weights[e_idx])?;
+                    e_idx += 1;
+                    continue;
+                }
+                for i in 0..cnt {
+                    let idx = e_idx + i;
+                    let c = ports[idx] & PORT_VALUE_MASK;
+                    on_entry(&mut state, idx, usize::from(c >> 3), usize::from(c & 0x07), weights[idx])?;
+                }
+                e_idx += cnt;
+            }
+            return Ok(());
+        }
+
+        let has_long = (self.flags_deg & FLAG_LONG_ARC) != 0;
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let wide_ports = if has_wide {
+            let n_wide = count_wide_ports(self.up_ports) + count_wide_ports(self.down_ports);
+            let end = self.after_ports_off + n_wide * 4;
+            self.raw.get(self.after_ports_off..end).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let mut wide_cur = if has_wide && !UP { count_wide_ports(self.up_ports) * 4 } else { 0 };
+        let mut ext_cur = 0usize;
+        let mut e_idx = 0usize;
+        for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens) {
+            let uc = if has_long && (b_len & 0x0F) == 15 {
+                read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur).unwrap_or(0)
+            } else {
+                usize::from(b_len & 0x0F)
+            };
+            let dc = if has_long && (b_len >> 4) == 15 {
+                read_long_arc_ext_opt(self.arc_long_ext, &mut ext_cur).unwrap_or(0)
+            } else {
+                usize::from(b_len >> 4)
+            };
+            let cnt = if UP { uc } else { dc };
+            if cnt == 0 {
+                continue;
+            }
+            let Some(mut state) = init_arc(y_pos) else {
+                if has_wide {
+                    wide_cur += count_wide_ports(&ports[e_idx..e_idx + cnt]) * 4;
+                }
+                e_idx += cnt;
+                continue;
+            };
+            for i in 0..cnt {
+                let idx = e_idx + i;
+                let Some((a, b, _)) = decode_one_port(ports[idx], wide_ports, &mut wide_cur) else {
+                    break;
+                };
+                on_entry(&mut state, idx, a as usize, b as usize, weights[idx])?;
+            }
+            e_idx += cnt;
+        }
+        Ok(())
+    }
+
+    /// Collects matching witness entries on `arc_idx` into `out` as `(other_port, w, mid_pos)`.
+    /// When `MATCH_A == true` (downward `u -> z`), matches `a == target_port` and outputs `(b, w, mid)`.
+    /// When `MATCH_A == false` (upward `z -> v`), matches `b == target_port` and outputs `(a, w, mid)`.
+    #[inline]
+    pub(crate) fn collect_witness_arc<const MATCH_A: bool>(
+        &self,
+        tail: &HotUnpackTail<'_>,
+        arc_idx: usize,
+        target_port: u16,
+        bound_w: f64,
+        out: &mut Vec<(u16, f32, u32)>,
+    ) -> Option<()> {
+        out.clear();
+        let upward = !MATCH_A;
+        let (off, cnt) = self.arc_entry_range(arc_idx, upward)?;
+        let (ports, weights, mids) = if upward {
+            (self.up_ports, self.up_weights, tail.up_mids)
+        } else {
+            (self.down_ports, self.down_weights, tail.down_mids)
+        };
+        if (self.flags_deg & FLAG_WIDE_PORTS) == 0 {
+            if target_port < 8 {
+                let target_u8 = target_port as u8;
+                for idx in off..off + cnt {
+                    let c = ports[idx] & PORT_VALUE_MASK;
+                    let matched = if MATCH_A { (c >> 3) == target_u8 } else { (c & 0x07) == target_u8 };
+                    if matched {
+                        let w = weights[idx];
+                        if f64::from(w) <= bound_w {
+                            let other = if MATCH_A { c & 0x07 } else { c >> 3 };
+                            out.push((u16::from(other), w, mids[idx]));
+                        }
+                    }
+                }
+            }
+            return Some(());
+        }
+        let mut wide_cur = if upward {
+            count_wide_ports(&self.up_ports[..off]) * 4
+        } else {
+            (count_wide_ports(self.up_ports) + count_wide_ports(&self.down_ports[..off])) * 4
+        };
+        for idx in off..off + cnt {
+            let (ea, eb, _) = decode_one_port(ports[idx], tail.wide_ports, &mut wide_cur)?;
+            let (matched, other) = if MATCH_A { (ea == target_port, eb) } else { (eb == target_port, ea) };
+            if matched {
+                let w = weights[idx];
+                if f64::from(w) <= bound_w {
+                    out.push((other, w, mids[idx]));
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Collects all entries `(a, b, w, mid_pos)` on `arc_idx` for loop excursion reconstruction.
+    pub(crate) fn collect_arc_entries(&self, tail: &HotUnpackTail<'_>, arc_idx: usize, upward: bool, out: &mut Vec<(u16, u16, f32, u32)>) -> Option<()> {
+        out.clear();
+        let (off, cnt) = self.arc_entry_range(arc_idx, upward)?;
+        let (ports, weights, mids) = if upward {
+            (self.up_ports, self.up_weights, tail.up_mids)
+        } else {
+            (self.down_ports, self.down_weights, tail.down_mids)
+        };
+        out.reserve(cnt);
+        if (self.flags_deg & FLAG_WIDE_PORTS) == 0 {
+            for idx in off..off + cnt {
+                let c = ports[idx] & PORT_VALUE_MASK;
+                out.push((u16::from(c >> 3), u16::from(c & 0x07), weights[idx], mids[idx]));
+            }
+            return Some(());
+        }
+        let mut wide_cur = if upward {
+            count_wide_ports(&self.up_ports[..off]) * 4
+        } else {
+            (count_wide_ports(self.up_ports) + count_wide_ports(&self.down_ports[..off])) * 4
+        };
+        for idx in off..off + cnt {
+            let (ea, eb, _) = decode_one_port(ports[idx], tail.wide_ports, &mut wide_cur)?;
+            out.push((ea, eb, weights[idx], mids[idx]));
+        }
+        Some(())
+    }
+}
+
+/// Reusable scratch buffer for decoding Cold Record climb payloads with zero
+/// per-node allocations and zero witness varint decoding.
+#[derive(Default)]
+pub(crate) struct ColdClimbBuf {
+    up_head_pos: Vec<u32>,
+    arc_lens_ext: Vec<(usize, usize)>,
+    loops: Vec<LoopEntry>,
+}
+
+impl ColdClimbBuf {
+    pub(crate) fn bytes(&self) -> usize {
+        self.up_head_pos.capacity() * 4
+            + self.arc_lens_ext.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.loops.capacity() * std::mem::size_of::<LoopEntry>()
+    }
+}
+
+/// Borrowed climb-only view over a decoded **Cold Record** (`pos >= hot_count`).
+pub(crate) struct ColdClimbView<'a> {
+    pub(crate) node_id: u32,
+    pub(crate) flags_deg: u8,
+    pub(crate) deg: usize,
+    pub(crate) parent_pos: u32,
+    pub(crate) tot_up: usize,
+    pub(crate) tot_dn: usize,
+    pub(crate) up_head_pos: &'a [u32],
+    arc_lens_raw: &'a [u8],
+    arc_lens_ext: &'a [(usize, usize)],
+    pub(crate) up_ports: &'a [u8],
+    pub(crate) down_ports: &'a [u8],
+    wide_ports: &'a [u8],
+    up_weights_bytes: &'a [u8],
+    down_weights_bytes: &'a [u8],
+    pub(crate) loops: &'a [LoopEntry],
+}
+
+impl<'a> ColdClimbView<'a> {
+    #[inline]
+    pub(crate) fn parse(x_pos: u32, bytes: &'a [u8], buf: &'a mut ColdClimbBuf) -> Option<Self> {
+        if bytes.len() < 6 {
+            return None;
+        }
+        let node_id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let flags_deg = bytes[4];
+        let live_up_u8 = bytes[5];
+
+        let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+        let has_loops = (flags_deg & FLAG_HAS_LOOPS) != 0;
+        let has_long_arc = (flags_deg & FLAG_LONG_ARC) != 0;
+        let has_wide_ports = (flags_deg & FLAG_WIDE_PORTS) != 0;
+        let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+        let mut cur = 6usize;
+        let inline_parent = if parent_inline {
+            let sl = bytes.get(cur..cur + 4)?;
+            cur += 4;
+            u32::from_le_bytes(sl.try_into().unwrap())
+        } else {
+            NONE
+        };
+        let (mut n_loops, n_loop_wits_u8) = if has_loops {
+            let nl = usize::from(*bytes.get(cur)?);
+            let nlw = *bytes.get(cur + 1)?;
+            cur += 2;
+            (nl, nlw)
+        } else {
+            (0usize, 0u8)
+        };
+        let mut deg = usize::from(flags_deg & DEG_MASK);
+        let mut live_up = usize::from(live_up_u8);
+        if large_counts {
+            if deg == 7 {
+                let sl = bytes.get(cur..cur + 2)?;
+                cur += 2;
+                deg = usize::from(u16::from_le_bytes(sl.try_into().unwrap()));
+            }
+            if live_up == 255 {
+                let sl = bytes.get(cur..cur + 2)?;
+                cur += 2;
+                live_up = usize::from(u16::from_le_bytes(sl.try_into().unwrap()));
+            }
+            if has_loops && n_loops == 255 {
+                let sl = bytes.get(cur..cur + 2)?;
+                cur += 2;
+                n_loops = usize::from(u16::from_le_bytes(sl.try_into().unwrap()));
+            }
+            if has_loops && n_loop_wits_u8 == 255 {
+                cur += 2;
+            }
+        }
+
+        buf.up_head_pos.clear();
+        let mut y_cur = x_pos;
+        for _ in 0..live_up {
+            let gap = decode_uleb128(bytes, &mut cur)?;
+            if gap == 0 || gap > y_cur {
+                return None;
+            }
+            y_cur -= gap;
+            buf.up_head_pos.push(y_cur);
+        }
+
+        let parent_pos = if parent_inline {
+            inline_parent
+        } else if live_up > 0 {
+            buf.up_head_pos[0]
+        } else {
+            NONE
+        };
+
+        let al_end = cur.checked_add(live_up)?;
+        let arc_lens_raw = bytes.get(cur..al_end)?;
+        cur = al_end;
+
+        let mut tot_up = 0usize;
+        let mut tot_dn = 0usize;
+        if !has_long_arc {
+            for &b in arc_lens_raw {
+                tot_up += usize::from(b & 0x0F);
+                tot_dn += usize::from(b >> 4);
+            }
+        } else {
+            buf.arc_lens_ext.clear();
+            buf.arc_lens_ext.reserve(live_up);
+            for &b in arc_lens_raw {
+                let uc = if (b & 0x0F) == 15 {
+                    read_long_arc_ext_opt(bytes, &mut cur)?
+                } else {
+                    usize::from(b & 0x0F)
+                };
+                let dc = if (b >> 4) == 15 {
+                    read_long_arc_ext_opt(bytes, &mut cur)?
+                } else {
+                    usize::from(b >> 4)
+                };
+                tot_up = tot_up.checked_add(uc)?;
+                tot_dn = tot_dn.checked_add(dc)?;
+                buf.arc_lens_ext.push((uc, dc));
+            }
+        }
+
+        let up_p_end = cur.checked_add(tot_up)?;
+        let up_ports = bytes.get(cur..up_p_end)?;
+        cur = up_p_end;
+
+        let dn_p_end = cur.checked_add(tot_dn)?;
+        let down_ports = bytes.get(cur..dn_p_end)?;
+        cur = dn_p_end;
+
+        let wide_start = cur;
+        if has_wide_ports {
+            let n_wide = count_wide_ports(up_ports) + count_wide_ports(down_ports);
+            cur = cur.checked_add(n_wide.checked_mul(4)?)?;
+            if cur > bytes.len() {
+                return None;
+            }
+        }
+        let wide_ports = &bytes[wide_start..cur];
+
+        let uw_end = cur.checked_add(tot_up.checked_mul(4)?)?;
+        let up_weights_bytes = bytes.get(cur..uw_end)?;
+        cur = uw_end;
+
+        let dw_end = cur.checked_add(tot_dn.checked_mul(4)?)?;
+        let down_weights_bytes = bytes.get(cur..dw_end)?;
+        cur = dw_end;
+
+        buf.loops.clear();
+        if has_loops {
+            decode_compact_loops_into(bytes, &mut cur, n_loops, &mut buf.loops).ok()?;
+        }
+
+        Some(Self {
+            node_id,
+            flags_deg,
+            deg,
+            parent_pos,
+            tot_up,
+            tot_dn,
+            up_head_pos: &buf.up_head_pos,
+            arc_lens_raw,
+            arc_lens_ext: if has_long_arc { &buf.arc_lens_ext } else { &[] },
+            up_ports,
+            down_ports,
+            wide_ports,
+            up_weights_bytes,
+            down_weights_bytes,
+            loops: &buf.loops,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_fast(&self) -> bool {
+        (self.flags_deg & (FLAG_LONG_ARC | FLAG_WIDE_PORTS)) == 0
+    }
+
+    /// Collects a `u16` bitmask of active `a` ports (`UP == true`) or `b` ports (`UP == false`).
+    #[inline(always)]
+    pub(crate) fn collect_port_mask<const UP: bool>(&self, full_mask: u16) -> u16 {
+        let ports = if UP { self.up_ports } else { self.down_ports };
+        let mut mask = 0u16;
+        if (self.flags_deg & FLAG_WIDE_PORTS) == 0 {
+            for &code in ports {
+                let val = code & PORT_VALUE_MASK;
+                let port = if UP { val >> 3 } else { val & 0x07 };
+                mask |= 1u16 << port;
+                if mask == full_mask {
+                    break;
+                }
+            }
+        } else {
+            let mut wide_cur = if UP { 0 } else { count_wide_ports(self.up_ports) * 4 };
+            for &code in ports {
+                let Some((a, b, _)) = decode_one_port(code, self.wide_ports, &mut wide_cur) else {
+                    break;
+                };
+                let port = if UP { a } else { b };
+                if port < 16 {
+                    mask |= 1u16 << port;
+                    if mask == full_mask {
+                        break;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    #[inline(always)]
+    pub(crate) fn scan_arcs<const UP: bool, S, E>(
+        &self,
+        mut init_arc: impl FnMut(u32) -> Option<S>,
+        mut on_entry: impl FnMut(&mut S, usize, usize, usize, f32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (ports, weights_bytes) = if UP {
+            (self.up_ports, self.up_weights_bytes)
+        } else {
+            (self.down_ports, self.down_weights_bytes)
+        };
+        if self.is_fast() {
+            let mut e_idx = 0usize;
+            for (&y_pos, &b_len) in self.up_head_pos.iter().zip(self.arc_lens_raw) {
+                let cnt = usize::from(if UP { b_len & 0x0F } else { b_len >> 4 });
+                if cnt == 0 {
+                    continue;
+                }
+                let Some(mut state) = init_arc(y_pos) else {
+                    e_idx += cnt;
+                    continue;
+                };
+                if cnt == 1 {
+                    let c = ports[e_idx] & PORT_VALUE_MASK;
+                    let w = read_f32_unaligned(weights_bytes, e_idx);
+                    on_entry(&mut state, e_idx, usize::from(c >> 3), usize::from(c & 0x07), w)?;
+                    e_idx += 1;
+                    continue;
+                }
+                for i in 0..cnt {
+                    let idx = e_idx + i;
+                    let c = ports[idx] & PORT_VALUE_MASK;
+                    let w = read_f32_unaligned(weights_bytes, idx);
+                    on_entry(&mut state, idx, usize::from(c >> 3), usize::from(c & 0x07), w)?;
+                }
+                e_idx += cnt;
+            }
+            return Ok(());
+        }
+
+        let has_long = (self.flags_deg & FLAG_LONG_ARC) != 0;
+        let has_wide = (self.flags_deg & FLAG_WIDE_PORTS) != 0;
+        let mut wide_cur = if has_wide && !UP { count_wide_ports(self.up_ports) * 4 } else { 0 };
+        let mut e_idx = 0usize;
+        for (k, &y_pos) in self.up_head_pos.iter().enumerate() {
+            let cnt = if has_long {
+                let (uc, dc) = self.arc_lens_ext[k];
+                if UP { uc } else { dc }
+            } else {
+                let b_len = self.arc_lens_raw[k];
+                usize::from(if UP { b_len & 0x0F } else { b_len >> 4 })
+            };
+            if cnt == 0 {
+                continue;
+            }
+            let Some(mut state) = init_arc(y_pos) else {
+                if has_wide {
+                    wide_cur += count_wide_ports(&ports[e_idx..e_idx + cnt]) * 4;
+                }
+                e_idx += cnt;
+                continue;
+            };
+            for i in 0..cnt {
+                let idx = e_idx + i;
+                let Some((a, b, _)) = decode_one_port(ports[idx], self.wide_ports, &mut wide_cur) else {
+                    break;
+                };
+                let w = read_f32_unaligned(weights_bytes, idx);
+                on_entry(&mut state, idx, a as usize, b as usize, w)?;
+            }
+            e_idx += cnt;
+        }
+        Ok(())
+    }
+}
+
+/// Resolves `mid_pos` (`NONE` for `WIT_DIRECT`) directly from a raw cold record
+/// without allocating heap buffers.
+fn resolve_cold_arc_mid(x_pos: u32, bytes: &[u8], y_pos: u32, a: u16, b: u16, expected_w: f32, upward: bool) -> Option<u32> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let flags_deg = bytes[4];
+    let live_up_u8 = bytes[5];
+    let parent_inline = (flags_deg & FLAG_PARENT_INLINE) != 0;
+    let has_loops = (flags_deg & FLAG_HAS_LOOPS) != 0;
+    let has_long_arc = (flags_deg & FLAG_LONG_ARC) != 0;
+    let has_wide_ports = (flags_deg & FLAG_WIDE_PORTS) != 0;
+    let large_counts = (flags_deg & FLAG_LARGE_COUNTS) != 0;
+
+    let mut cur = 6usize;
+    if parent_inline {
+        cur += 4;
+    }
+    let (mut n_loops, n_loop_wits_u8) = if has_loops {
+        let nl = usize::from(*bytes.get(cur)?);
+        let nlw = *bytes.get(cur + 1)?;
+        cur += 2;
+        (nl, nlw)
+    } else {
+        (0usize, 0u8)
+    };
+    let mut live_up = usize::from(live_up_u8);
+    if large_counts {
+        if (flags_deg & DEG_MASK) == 7 {
+            cur += 2;
+        }
+        if live_up == 255 {
+            live_up = usize::from(u16::from_le_bytes(bytes.get(cur..cur + 2)?.try_into().unwrap()));
+            cur += 2;
+        }
+        if has_loops && n_loops == 255 {
+            n_loops = usize::from(u16::from_le_bytes(bytes.get(cur..cur + 2)?.try_into().unwrap()));
+            cur += 2;
+        }
+        if has_loops && n_loop_wits_u8 == 255 {
+            cur += 2;
+        }
+    }
+
+    // Locate `y_pos` in strictly descending `up_head_gaps`.
+    let mut y_cur = x_pos;
+    let mut found_arc = None;
+    for k in 0..live_up {
+        let gap = decode_uleb128(bytes, &mut cur)?;
+        if gap == 0 || gap > y_cur {
+            return None;
+        }
+        y_cur -= gap;
+        if y_cur == y_pos {
+            found_arc = Some(k);
+        }
+    }
+    let target_arc = found_arc?;
+
+    let arc_lens_raw = bytes.get(cur..cur.checked_add(live_up)?)?;
+    cur += live_up;
+    let mut tot_up = 0usize;
+    let mut tot_dn = 0usize;
+    let mut target_off = 0usize;
+    let mut target_cnt = 0usize;
+    for (k, &bl) in arc_lens_raw.iter().enumerate() {
+        let uc = if has_long_arc && (bl & 0x0F) == 15 {
+            read_long_arc_ext_opt(bytes, &mut cur)?
+        } else {
+            usize::from(bl & 0x0F)
+        };
+        let dc = if has_long_arc && (bl >> 4) == 15 {
+            read_long_arc_ext_opt(bytes, &mut cur)?
+        } else {
+            usize::from(bl >> 4)
+        };
+        if k == target_arc {
+            target_off = if upward { tot_up } else { tot_dn };
+            target_cnt = if upward { uc } else { dc };
+        }
+        tot_up = tot_up.checked_add(uc)?;
+        tot_dn = tot_dn.checked_add(dc)?;
+    }
+
+    let up_ports = bytes.get(cur..cur.checked_add(tot_up)?)?;
+    cur += tot_up;
+    let dn_ports = bytes.get(cur..cur.checked_add(tot_dn)?)?;
+    cur += tot_dn;
+
+    let wide_start = cur;
+    if has_wide_ports {
+        let n_wide = count_wide_ports(up_ports) + count_wide_ports(dn_ports);
+        cur = cur.checked_add(n_wide.checked_mul(4)?)?;
+        if cur > bytes.len() {
+            return None;
+        }
+    }
+    let wide_ports = &bytes[wide_start..cur];
+
+    let uw_start = cur;
+    cur = cur.checked_add(tot_up.checked_mul(4)?)?;
+    let dw_start = cur;
+    cur = cur.checked_add(tot_dn.checked_mul(4)?)?;
+    if cur > bytes.len() {
+        return None;
+    }
+
+    let (ports, w_bytes) = if upward {
+        (up_ports, &bytes[uw_start..dw_start])
+    } else {
+        (dn_ports, &bytes[dw_start..cur])
+    };
+    let mut wide_cur = if has_wide_ports {
+        let before = if upward {
+            count_wide_ports(&up_ports[..target_off])
+        } else {
+            count_wide_ports(up_ports) + count_wide_ports(&dn_ports[..target_off])
+        };
+        before * 4
+    } else {
+        0
+    };
+    let expected_bits = expected_w.to_bits();
+    let mut match_idx = None;
+    let mut match_is_sc = false;
+    for i in 0..target_cnt {
+        let idx = target_off + i;
+        let (ea, eb, is_sc) = decode_one_port(ports[idx], wide_ports, &mut wide_cur)?;
+        if ea == a && eb == b && read_f32_unaligned(w_bytes, idx).to_bits() == expected_bits {
+            match_idx = Some(idx);
+            match_is_sc = is_sc;
+            break;
+        }
+    }
+    let match_idx = match_idx?;
+    if !match_is_sc {
+        return Some(NONE);
+    }
+
+    // Skip compact `loops` to reach `up_mids_delta` / `down_mids_delta`.
+    if has_loops {
+        for _ in 0..n_loops {
+            let pq = *bytes.get(cur)?;
+            cur += 1;
+            cur = cur.checked_add(if pq == LOOP_WIDE_ESCAPE { 8 } else { 4 })?;
+            if cur > bytes.len() {
+                return None;
+            }
+        }
+    }
+
+    let skip_sc = if upward {
+        up_ports[..match_idx].iter().filter(|&&c| (c & PORT_SHORTCUT_BIT) != 0).count()
+    } else {
+        up_ports.iter().filter(|&&c| (c & PORT_SHORTCUT_BIT) != 0).count() + dn_ports[..match_idx].iter().filter(|&&c| (c & PORT_SHORTCUT_BIT) != 0).count()
+    };
+    for _ in 0..skip_sc {
+        decode_uleb128(bytes, &mut cur)?;
+    }
+    let delta = decode_uleb128(bytes, &mut cur)?;
+    if delta == 0 {
+        return None;
+    }
+    x_pos.checked_add(delta)
 }
 
 // ============================================================================

@@ -20,7 +20,10 @@
 
 use super::super::Hierarchy;
 use super::query::{FwdParent, Outcome, ShortcutStep, passes_via_bans, verify_score_and_measure};
-use super::unpack::{ShortcutSpec, UnpackCache, UnpackCtx, unpack_shortcut_with_cache, unpack_turn_loop_with_cache};
+use super::unpack::{
+    ShortcutSpec, ShortcutTaskV2, UnpackCache, UnpackCtx, UnpackCtxV2, unpack_shortcut_v2_with_cache, unpack_shortcut_with_cache,
+    unpack_turn_loop_v2_with_cache, unpack_turn_loop_with_cache,
+};
 use super::{TurnTable, V1Data, WIDE_PORT, arc_count, unpack_ports};
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
@@ -171,6 +174,77 @@ fn unpack_and_verify(
                 des,
             )?;
             unpack_turn_loop_with_cache(ctx, step.v, step.in_port, step.turn_out_v, cache.as_deref_mut(), des)?;
+        }
+        des.push(target.end_de);
+        Ok(())
+    })();
+
+    if unpack_ok.is_err() {
+        return MatrixCell::Fallback(Outcome::UnpackFallback);
+    }
+    if ctx.m.has_via_bans() && !passes_via_bans(ctx.g, ctx.is_car, des) {
+        return MatrixCell::Fallback(Outcome::ViaBanFallback);
+    }
+    let Some((cost, distance, duration)) = verify_score_and_measure(ctx.g, ctx.m, target.src, target.dst, des, target.cch_cost) else {
+        return MatrixCell::Fallback(Outcome::UnpackFallback);
+    };
+    MatrixCell::Reached { cost, distance, duration }
+}
+
+/// `SWTTCH02` mirror of [`unpack_and_verify`]: resolves `mid_pos` for each
+/// top-level shortcut step and unpacks in `O(1)` without `.hier` `down_*` or `Pool::order`.
+fn unpack_and_verify_v2(
+    ctx: &UnpackCtxV2<'_, '_>,
+    target: UnpackTarget<'_>,
+    fwd_chain: &[ShortcutStep],
+    bwd_chain: &[ShortcutStep],
+    mut cache: Option<&mut UnpackCache>,
+    des: &mut Vec<u32>,
+) -> MatrixCell {
+    let v2 = ctx.v2;
+    des.clear();
+    des.push(target.start_de);
+    let unpack_ok = (|| -> Result<(), ()> {
+        for step in fwd_chain {
+            if v2.record_has_loops(step.u) {
+                unpack_turn_loop_v2_with_cache(ctx, step.u, step.turn_in_u, step.out_port, cache.as_deref_mut(), des)?;
+            }
+            let mid_pos = v2.resolve_arc_mid(step.u, step.v, step.out_port, step.in_port, step.w, true).ok_or(())?;
+            unpack_shortcut_v2_with_cache(
+                ctx,
+                ShortcutTaskV2 {
+                    u_pos: step.u,
+                    v_pos: step.v,
+                    mid_pos,
+                    expected_w: step.w,
+                    a: step.out_port,
+                    b: step.in_port,
+                },
+                cache.as_deref_mut(),
+                des,
+            )?;
+        }
+        if v2.record_has_loops(target.meet_rank) {
+            unpack_turn_loop_v2_with_cache(ctx, target.meet_rank, target.meet_in, target.meet_out, cache.as_deref_mut(), des)?;
+        }
+        for step in bwd_chain {
+            let mid_pos = v2.resolve_arc_mid(step.v, step.u, step.out_port, step.in_port, step.w, false).ok_or(())?;
+            unpack_shortcut_v2_with_cache(
+                ctx,
+                ShortcutTaskV2 {
+                    u_pos: step.u,
+                    v_pos: step.v,
+                    mid_pos,
+                    expected_w: step.w,
+                    a: step.out_port,
+                    b: step.in_port,
+                },
+                cache.as_deref_mut(),
+                des,
+            )?;
+            if v2.record_has_loops(step.v) {
+                unpack_turn_loop_v2_with_cache(ctx, step.v, step.in_port, step.turn_out_v, cache.as_deref_mut(), des)?;
+            }
         }
         des.push(target.end_de);
         Ok(())

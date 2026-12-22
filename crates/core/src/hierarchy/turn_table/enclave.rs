@@ -31,7 +31,7 @@
 //!   junction, or shortcut-freedom cannot be proven, we return `None` so the
 //!   caller falls back cleanly to A*.
 
-use super::TurnTable;
+use super::{TurnTable, TurnTableRepr, v2};
 use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
 use crate::graph::{Graph, NONE};
@@ -204,26 +204,59 @@ fn admitted_weight(g: &Graph, ends: &car::Ends, reader: &mut MetricReader<'_, '_
 }
 
 /// Evaluates `T^*_v[p_port, q_port]` using direct turn cost and `TurnTable`
-/// sparse lower-loop overrides.
+/// sparse lower-loop overrides (`SWTTCH01`) or embedded hot `T^*_v` / cold
+/// compact loops (`SWTTCH02`).
 #[inline]
 fn closed_turn_at(tt: &TurnTable, g: &Graph, m: &Metric, v: u32, p_in: u32, q_out: u32) -> f32 {
-    let mut best = m.turn(p_in, q_out);
     let r = tt.topology.rank[v as usize];
-    if tt.has_loop(r) {
-        let arcs = g.out_arcs(v);
-        let p_rev = p_in ^ 1;
-        let p_port = arcs.iter().position(|&a| a == p_rev);
-        let q_port = arcs.iter().position(|&a| a == q_out);
-        if let (Some(pp), Some(qp)) = (p_port, q_port) {
-            let (pp, qp) = (pp as u16, qp as u16);
-            for &le in tt.loops_at(r) {
-                if le.p == pp && le.q == qp && le.w < best {
-                    best = le.w;
+    match &tt.repr {
+        TurnTableRepr::V1(v1) => {
+            let mut best = m.turn(p_in, q_out);
+            if v1.has_loop(r) {
+                let arcs = g.out_arcs(v);
+                let p_rev = p_in ^ 1;
+                let p_port = arcs.iter().position(|&a| a == p_rev);
+                let q_port = arcs.iter().position(|&a| a == q_out);
+                if let (Some(pp), Some(qp)) = (p_port, q_port) {
+                    let (pp, qp) = (pp as u16, qp as u16);
+                    for &le in v1.loops_at(r) {
+                        if le.p == pp && le.q == qp && le.w < best {
+                            best = le.w;
+                        }
+                    }
                 }
+            }
+            best
+        }
+        TurnTableRepr::V2(v2) => {
+            let pos = v2.rank_to_pos(r);
+            if v2.is_hot(pos) {
+                let arcs = g.out_arcs(v);
+                let p_rev = p_in ^ 1;
+                if let (Some(pp), Some(qp)) = (arcs.iter().position(|&a| a == p_rev), arcs.iter().position(|&a| a == q_out))
+                    && let Some(rec) = v2.hot_climb(pos)
+                    && pp < rec.deg
+                    && qp < rec.deg
+                {
+                    return rec.t_star[pp * rec.deg + qp];
+                }
+                m.turn(p_in, q_out)
+            } else {
+                let mut best = m.turn(p_in, q_out);
+                if let Some((n_loops, loops_bytes)) = v2.cold_loops_bytes(pos) {
+                    let arcs = g.out_arcs(v);
+                    let p_rev = p_in ^ 1;
+                    if let (Some(pp), Some(qp)) = (arcs.iter().position(|&a| a == p_rev), arcs.iter().position(|&a| a == q_out))
+                        && let Some(w) = v2::find_compact_loop(loops_bytes, n_loops, pp as u16, qp as u16)
+                        && w < best
+                    {
+                        best = w;
+                    }
+                }
+                best
             }
         }
     }
-    best
 }
 
 /// Checks whether a car query starting on `src` and/or ending on `dst` inside
