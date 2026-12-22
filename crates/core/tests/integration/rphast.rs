@@ -860,3 +860,128 @@ fn selection_node_rphast_budgets_abort_and_car_costs_eligibility() {
     assert!(!costs[0].is_finite(), "ineligible dst must return INF, got {}", costs[0]);
     assert!(costs[1].is_finite(), "eligible public pair must return finite cost");
 }
+
+/// Differential verification of `SharedForwardQuery::many_to_one`,
+/// `many_to_one_bounded`, and `one_to_many_bounded` against `one_to_many`,
+/// including alternating reuse on one pooled scratch instance, same-edge,
+/// unreachable island, tight cost bounds, and `max_cost = 0`.
+#[test]
+fn shared_many_to_one_and_bounded_match_one_to_many() {
+    let g = adversarial_graph(0xD370_0257_CAFE, 10);
+    let j = Junctions::of(&g);
+    let order = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 4,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+    let down = Arc::new(h.down());
+
+    let mut rng = Rng(0xDE70_0123);
+    let ne = g.n_edges() as u32;
+    let dst = at(&g, rng.next(ne.saturating_sub(2)), rng.frac());
+    let mut srcs: Vec<Snap> = (0..18).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+    srcs.push(at(&g, dst.edge, (dst.frac + 0.25).min(0.95)));
+    srcs.push(at(&g, dst.edge, (dst.frac - 0.25).max(0.05)));
+    srcs.push(dst);
+    srcs.push(at(&g, ne - 1, 0.5)); // island
+
+    let control = SearchControl::default();
+    let mut q = SharedForwardQuery::default();
+    let mut q_o2m = SharedForwardQuery::default();
+
+    for (name, perfect) in [("direct", true), ("safer", true), ("safer", false), ("walk-direct", true), ("car", true)] {
+        let mut p = Params::builtin(name, None).unwrap();
+        p.sides = false;
+        let tt = build_turn_table(&g, h.clone(), down.clone(), name, &p, perfect);
+        let m = Metric::lazy(&g, p).with_turn_table(Some(tt.clone()));
+
+        let mut want = vec![MatrixCell::Unreachable; srcs.len()];
+        let mut single = [MatrixCell::Unreachable; 1];
+        for (i, src) in srcs.iter().enumerate() {
+            q_o2m.one_to_many(&tt, &g, &m, src, std::slice::from_ref(&dst), &control, &mut single).unwrap();
+            want[i] = single[0];
+        }
+
+        // Unbounded many_to_one (alternating with one_to_many on `q`).
+        let mut got = vec![MatrixCell::Unreachable; srcs.len()];
+        q.many_to_one(&tt, &g, &m, &srcs, &dst, &control, &mut got).unwrap();
+        for (i, (&g_cell, &w_cell)) in got.iter().zip(&want).enumerate() {
+            match (g_cell, w_cell) {
+                (
+                    MatrixCell::Reached {
+                        cost: c1,
+                        distance: d1,
+                        duration: t1,
+                    },
+                    MatrixCell::Reached {
+                        cost: c2,
+                        distance: d2,
+                        duration: t2,
+                    },
+                ) => {
+                    let tol = (c2.abs() * 1e-4).max(1e-3);
+                    assert!((c1 - c2).abs() <= tol, "{name} src {i}: cost {c1} vs {c2}");
+                    assert!((d1 - d2).abs() <= 0.1, "{name} src {i}: dist {d1} vs {d2}");
+                    assert!((t1 - t2).abs() <= 0.1, "{name} src {i}: dur {t1} vs {t2}");
+                }
+                (MatrixCell::Unreachable, MatrixCell::Unreachable) => {}
+                (MatrixCell::Fallback(_), MatrixCell::Fallback(_)) => {}
+                _ => panic!("{name} src {i}: mismatch got={g_cell:?} want={w_cell:?}"),
+            }
+        }
+
+        // Bounded many_to_one and one_to_many across tight and zero cutoffs.
+        let finite_costs: Vec<f32> = want
+            .iter()
+            .filter_map(|c| match *c {
+                MatrixCell::Reached { cost, .. } if cost > 0.0 => Some(cost),
+                _ => None,
+            })
+            .collect();
+        let median = if finite_costs.is_empty() {
+            10.0
+        } else {
+            let mut s = finite_costs.clone();
+            s.sort_by(f32::total_cmp);
+            s[s.len() / 2]
+        };
+        for max_cost in [0.0f32, median * 0.5, median, median * 1.5] {
+            let mut b_m2o = vec![MatrixCell::Unreachable; srcs.len()];
+            q.many_to_one_bounded(&tt, &g, &m, &srcs, &dst, max_cost, &control, &mut b_m2o).unwrap();
+            let mut b_o2m = vec![MatrixCell::Unreachable; srcs.len()];
+            q.one_to_many_bounded(&tt, &g, &m, &dst, &srcs, max_cost, &control, &mut b_o2m).unwrap();
+            let mut full_o2m = vec![MatrixCell::Unreachable; srcs.len()];
+            q_o2m.one_to_many(&tt, &g, &m, &dst, &srcs, &control, &mut full_o2m).unwrap();
+
+            for i in 0..srcs.len() {
+                match want[i] {
+                    MatrixCell::Reached { cost, .. } if cost < max_cost * (1.0 - 1e-5) - 1e-5 => match b_m2o[i] {
+                        MatrixCell::Reached { cost: gc, .. } => {
+                            assert!((gc - cost).abs() <= (cost * 1e-4).max(1e-3), "{name} m2o bound={max_cost} src {i}: {gc} vs {cost}");
+                        }
+                        other => panic!("{name} m2o bound={max_cost} src {i}: expected Reached({cost}), got {other:?}"),
+                    },
+                    MatrixCell::Reached { cost, .. } if cost > max_cost * (1.0 + 1e-5) + 1e-5 => {
+                        assert_eq!(b_m2o[i], MatrixCell::Unreachable, "{name} m2o bound={max_cost} src {i}: cost={cost} should be pruned");
+                    }
+                    _ => {}
+                }
+                match full_o2m[i] {
+                    MatrixCell::Reached { cost, .. } if cost < max_cost * (1.0 - 1e-5) - 1e-5 => match b_o2m[i] {
+                        MatrixCell::Reached { cost: gc, .. } => {
+                            assert!((gc - cost).abs() <= (cost * 1e-4).max(1e-3), "{name} o2m bound={max_cost} dst {i}: {gc} vs {cost}");
+                        }
+                        other => panic!("{name} o2m bound={max_cost} dst {i}: expected Reached({cost}), got {other:?}"),
+                    },
+                    MatrixCell::Reached { cost, .. } if cost > max_cost * (1.0 + 1e-5) + 1e-5 => {
+                        assert_eq!(b_o2m[i], MatrixCell::Unreachable, "{name} o2m bound={max_cost} dst {i}: cost={cost} should be pruned");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

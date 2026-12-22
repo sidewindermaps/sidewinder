@@ -268,6 +268,38 @@ impl Query {
         self.limit = self.touched.iter().rev().find(|&&x| self.down.get(x) < t).map_or(0, |&x| x + 1);
     }
 
+    /// `prepare`, bounded to an explicit `cutoff`: every potential of `cutoff`
+    /// or more reads as `cutoff`; every potential under `cutoff` is exact.
+    pub fn prepare_bounded_to(&mut self, p: &Potentials, seeds: &[(u32, f32)], cutoff: f32) {
+        self.prepare_cutoff::<false>(p, seeds, cutoff);
+    }
+
+    /// Reverse of `prepare_bounded_to`: seeds are `(junction, cost)` reachable
+    /// *from* the start, so `get_reverse(p, v)` returns a lower bound on the
+    /// cheapest way *from* the start *to* `v`, capped at `cutoff`.
+    pub fn prepare_reverse_bounded_to(&mut self, p: &Potentials, seeds: &[(u32, f32)], cutoff: f32) {
+        self.prepare_cutoff::<true>(p, seeds, cutoff);
+    }
+
+    fn prepare_cutoff<const REV: bool>(&mut self, p: &Potentials, seeds: &[(u32, f32)], cutoff: f32) {
+        let h = &*p.topology;
+        self.start(h);
+        self.mark_down(h, seeds);
+        self.touched.sort_unstable();
+        self.ancestors = self.touched.len();
+        // Forward relaxes downward toward the finish (`p.down`); reverse relaxes
+        // upward from the start (`p.up`, which is downward in the transposed graph).
+        let relax_w = if REV { &p.up } else { &p.down };
+        for &x in &self.touched {
+            let b = self.down.get(x);
+            if b < cutoff {
+                relax_by(&mut self.down, h, relax_w, x, b);
+            }
+        }
+        self.cutoff = cutoff;
+        self.limit = self.touched.iter().rev().find(|&&x| self.down.get(x) < cutoff).map_or(0, |&x| x + 1);
+    }
+
     /// What every potential at or above it reads as: INF unless bounded.
     pub fn cutoff(&self) -> f32 {
         self.cutoff
@@ -277,6 +309,16 @@ impl Query {
     /// out: INF where there is none (under `prepare_bounded`, the least of
     /// that and the cutoff).
     pub fn get(&mut self, p: &Potentials, v: u32) -> f32 {
+        self.get_dir::<false>(p, v)
+    }
+
+    /// Reverse of `get`, paired with `prepare_reverse_bounded_to`: the least a
+    /// way from the start to junction `v` costs (capped at `cutoff`).
+    pub fn get_reverse(&mut self, p: &Potentials, v: u32) -> f32 {
+        self.get_dir::<true>(p, v)
+    }
+
+    fn get_dir<const REV: bool>(&mut self, p: &Potentials, v: u32) -> f32 {
         let h = &*p.topology;
         let r = h.rank[v as usize];
         if r >= self.limit {
@@ -295,7 +337,9 @@ impl Query {
             x = h.parent[x as usize];
         }
         self.evaluated += chain.len();
-        match &p.up {
+        // Forward climbs upward along `p.up`; reverse descends from ancestors along `p.down`.
+        let fill_w = if REV { &p.down } else { &p.up };
+        match fill_w {
             ArcWeights::U16(w) => fill(&mut self.pot, &self.down, h, w, &mut chain, self.cutoff, self.limit),
             ArcWeights::F32(w) => fill(&mut self.pot, &self.down, h, w, &mut chain, self.cutoff, self.limit),
         }
@@ -431,5 +475,88 @@ mod tests {
             }
         }
         assert!(cut > 1000, "only {cut} potentials over their cutoffs");
+    }
+
+    #[test]
+    fn reverse_potential_matches_directed_dijkstra_and_cutoff() {
+        let g = town(1337, 10);
+        let j = Junctions::of(&g);
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let topology = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let mut rng = Random(4242);
+        let n = g.n_nodes() as u32;
+        for model in ["safer", "walk-direct"] {
+            let m = Metric::lazy(&g, Params::builtin(model, None).unwrap());
+            let w = direction_weights(&m, !m.sided());
+            for encoding in [Encoding::F32, Encoding::U16] {
+                let p = Potentials::customize(topology.clone(), &j, &w, encoding);
+                let mut rev_q = Query::default();
+                let mut rev_cut = Query::default();
+                let mut fwd_q = Query::default();
+                for _ in 0..8 {
+                    let s0 = rng.next(n);
+                    let s1 = rng.next(n);
+                    let c0 = rng.next(200) as f32 * 0.25;
+                    let c1 = rng.next(200) as f32 * 0.25;
+                    let seeds = [(s0, c0), (s1, c1)];
+                    let cutoff = 120.0f32;
+                    rev_q.prepare_reverse_bounded_to(&p, &seeds, INF);
+                    rev_cut.prepare_reverse_bounded_to(&p, &seeds, cutoff);
+                    // Verify reverse potential against single-pair forward potential from each seed.
+                    for v in 0..n {
+                        let got = rev_q.get_reverse(&p, v);
+                        let got_cut = rev_cut.get_reverse(&p, v);
+                        assert_eq!(got_cut.to_bits(), got.min(cutoff).to_bits(), "{model} {encoding:?} node {v}");
+                        // Run exact Dijkstra from seeds to v over `w` as an independent reference.
+                        let mut dist = vec![INF; n as usize];
+                        let mut heap = std::collections::BinaryHeap::<std::cmp::Reverse<(u32, u32)>>::new();
+                        for &(s, c) in &seeds {
+                            if c < dist[s as usize] {
+                                dist[s as usize] = c;
+                                heap.push(std::cmp::Reverse((c.to_bits(), s)));
+                            }
+                        }
+                        while let Some(std::cmp::Reverse((bits, u))) = heap.pop() {
+                            let du = f32::from_bits(bits);
+                            if du > dist[u as usize] {
+                                continue;
+                            }
+                            if u == v {
+                                break;
+                            }
+                            for &de in g.out_arcs(u) {
+                                let ew = w[de as usize];
+                                if ew.is_finite() {
+                                    let nd = du + ew;
+                                    let nb = g.head(de) as usize;
+                                    if nd < dist[nb] {
+                                        dist[nb] = nd;
+                                        heap.push(std::cmp::Reverse((nd.to_bits(), nb as u32)));
+                                    }
+                                }
+                            }
+                        }
+                        let exact = dist[v as usize];
+                        if exact.is_finite() {
+                            assert!(got <= exact * 1.0001 + 1e-4, "{model} {encoding:?} node {v}: rev {got} > exact {exact}");
+                            if matches!(encoding, Encoding::F32) {
+                                assert!(got >= exact * 0.9999 - 1e-3, "{model} {encoding:?} node {v}: rev {got} < exact {exact}");
+                            }
+                        } else {
+                            assert!(!got.is_finite(), "{model} {encoding:?} node {v}: unreachable got {got}");
+                        }
+                    }
+                    // Verify alternating prepare/get on the same scratch works cleanly.
+                    fwd_q.prepare_bounded_to(&p, &seeds, cutoff);
+                    assert_eq!(fwd_q.cutoff(), cutoff);
+                }
+            }
+        }
     }
 }

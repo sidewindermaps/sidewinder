@@ -83,7 +83,7 @@ fn matrix_engines_match_tree_bit_for_bit_across_profiles_and_options() {
     let app_tt = App::of(Map::new(g).with_hierarchy(Some(pool_tt)));
     // 1-worker app (no helpers) vs 4-worker app (helpers available).
     let app_w_1 = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(1);
-    let app_w_4 = App::of(Map::new(g).with_hierarchy(Some(pool_w))).with_workers(4);
+    let app_w_4 = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(4);
 
     let from = at(g, 3, 0.4).point;
     let hazard = at(g, 110, 0.5).point;
@@ -778,4 +778,173 @@ async fn concurrent_matrices_and_routes_complete_cleanly_under_saturation_headro
     }
     assert_eq!(app.admission().search.available_permits(), 6, "all search permits returned");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn read_detours(v: Value) -> sidewinder_server::DetoursBody {
+    street::read(v).unwrap()
+}
+
+/// Exact parity for `/v1/detours` across:
+/// - plain unaccelerated `Tree::forward` / `Tree::backward`
+/// - parallel hierarchy-bound-pruned `Tree::forward_to` / `Tree::backward_from`
+/// - parallel Turn-Table CCH `one_to_many_bounded` + `many_to_one_bounded`
+/// across bike (`safer`, `direct`), walk (`walk-direct`, `walk-chill` with `sides`),
+/// `avoid` overlays, custom profiles, same-edge stops, off-map stops, `maxExtraDuration = 0`,
+/// worker counts (`1` vs `4`), and work-budget exhaustion.
+#[test]
+fn detours_parallel_pruned_and_tt_match_baseline_tree() {
+    let g = town();
+    let dir_w = scratch_dir("detours-weights");
+    let dir_tt = scratch_dir("detours-tt");
+    let pool_w = build_pool(g, &dir_w, &["safer", "direct", "walk-direct", "walk-chill"], &[]);
+    let pool_tt = build_pool(g, &dir_tt, &["safer", "direct", "walk-direct", "walk-chill"], &["safer", "direct", "walk-direct"]);
+
+    let app_plain = App::of(Map::new(g));
+    let app_w_1 = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(1);
+    let app_w_4 = App::of(Map::new(g).with_hierarchy(Some(pool_w.clone()))).with_workers(4);
+    let app_tt_1 = App::of(Map::new(g).with_hierarchy(Some(pool_tt.clone()))).with_workers(1);
+    let app_tt_4 = App::of(Map::new(g).with_hierarchy(Some(pool_tt))).with_workers(4);
+
+    let from = at(g, 3, 0.3).point;
+    let to = at(g, 180.min((g.n_edges() - 2) as u32), 0.7).point;
+    let hazard = at(g, 90.min((g.n_edges() - 2) as u32), 0.5).point;
+    let mut stops: Vec<[f64; 2]> = [10u32, 35, 77, 120, 155, 200, 240, 290, 310]
+        .into_iter()
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.45).point)
+        .collect();
+    // Same-edge stops (between, before, equal to `from`, equal to `to`) + off-map stop.
+    stops.push(at(g, 3, 0.6).point);
+    stops.push(at(g, 3, 0.1).point);
+    stops.push(from);
+    stops.push(to);
+    stops.push([0.0, 0.0]);
+
+    let requests = vec![
+        json!({"from": from, "to": to, "stops": stops, "profile": "direct", "maxExtraDuration": 600}),
+        json!({"from": from, "to": to, "stops": stops, "profile": "direct", "maxExtraDuration": 0}),
+        json!({"from": from, "to": to, "stops": stops, "profile": "safer", "maxExtraDuration": 600}),
+        json!({"from": from, "to": to, "stops": stops, "profile": "safer", "maxExtraDuration": 0}),
+        json!({"from": from, "to": to, "stops": stops, "mode": "walk", "profile": "direct", "sides": false, "maxExtraDuration": 900}),
+        json!({"from": from, "to": to, "stops": stops, "mode": "walk", "profile": "chill", "sides": true, "maxExtraDuration": 900}),
+        json!({"from": from, "to": to, "stops": stops, "mode": "walk", "profile": "chill", "sides": false, "maxExtraDuration": 900}),
+        json!({"from": from, "to": to, "stops": stops, "profile": "safer", "avoid": [{"id": "h", "point": hazard, "radius": 20, "penalty": 600}], "maxExtraDuration": 900}),
+        json!({"from": from, "to": to, "stops": stops, "profile": "safer", "preferences": {"hills": 0.2, "alleys": 3.3}, "maxExtraDuration": 600}),
+    ];
+
+    for (idx, req) in requests.iter().enumerate() {
+        let body = read_detours(req.clone());
+        let want = app_plain.detours(&body).unwrap();
+        for (label, app) in [
+            ("weights-1w", &app_w_1),
+            ("weights-4w", &app_w_4),
+            ("tt-1w", &app_tt_1),
+            ("tt-4w", &app_tt_4),
+        ] {
+            let got = app.detours(&body).unwrap();
+            assert_eq!(got["distance"], want["distance"], "case {idx} ({label}) distance mismatch");
+            assert_eq!(got["duration"], want["duration"], "case {idx} ({label}) duration mismatch");
+            assert_eq!(
+                got["stops"], want["stops"],
+                "case {idx} ({label}) stops mismatch for {req}:\ngot:  {}\nwant: {}",
+                got["stops"], want["stops"]
+            );
+        }
+    }
+
+    // Verify hierarchy-potential pruning actually reduces settled work vs plain Tree
+    // and that `.tt` actually runs on eligible profiles.
+    let direct_body = read_detours(requests[0].clone());
+    let plain_work = app_plain.detours(&direct_body).unwrap()["meta"]["work"].as_u64().unwrap();
+    let pruned_work = app_w_4.detours(&direct_body).unwrap()["meta"]["work"].as_u64().unwrap();
+    let tt_work = app_tt_4.detours(&direct_body).unwrap()["meta"]["work"].as_u64().unwrap();
+    assert!(pruned_work <= plain_work, "pruned work {pruned_work} should not exceed plain {plain_work}");
+    assert!(tt_work < plain_work, "tt work {tt_work} should beat plain {plain_work}");
+
+    // Verify direct Tree::forward_to / backward_from parity against Tree::forward / Tree::backward.
+    let m_safer = sidewinder_core::cost::Metric::lazy(g, Params::builtin("safer", None).unwrap())
+        .with_potentials(pool_w.potentials_for(g, &Params::builtin("safer", None).unwrap()));
+    let sa = at(g, 3, 0.3);
+    let sb = at(g, 180.min((g.n_edges() - 2) as u32), 0.7);
+    let limit = 600.0f32;
+    let mut base_f = sidewinder_core::search::Tree::new(g);
+    let mut base_b = sidewinder_core::search::Tree::new(g);
+    let mut pot_f = sidewinder_core::search::Tree::new(g);
+    let mut pot_b = sidewinder_core::search::Tree::new(g);
+    base_f.forward(g, &m_safer, &sa, sb.point, limit);
+    base_b.backward(g, &m_safer, &sb, sa.point, limit);
+    pot_f.forward_to(g, &m_safer, &sa, &sb, limit);
+    pot_b.backward_from(g, &m_safer, &sb, &sa, limit);
+    assert!(pot_f.settled <= base_f.settled, "fwd pruned {} > base {}", pot_f.settled, base_f.settled);
+    assert!(pot_b.settled <= base_b.settled, "bwd pruned {} > base {}", pot_b.settled, base_b.settled);
+    let snapper = sidewinder_core::snap::Snapper::new(g);
+    for p in &stops {
+        let Some(s) = snapper.snap(g, &m_safer, *p, 200.0) else {
+            continue;
+        };
+        let want_pair = base_f.to_point(g, &m_safer, &s).zip(base_b.from_point(g, &m_safer, &s));
+        let got_pair = pot_f.to_point(g, &m_safer, &s).zip(pot_b.from_point(g, &m_safer, &s));
+        if let Some(((wc1, wd1, wt1), (wc2, wd2, wt2))) = want_pair
+            && wc1 + wc2 <= limit
+        {
+            let ((gc1, gd1, gt1), (gc2, gd2, gt2)) = got_pair.expect("reachable stop missing in pruned trees");
+            assert!((gc1 + gc2 - (wc1 + wc2)).abs() <= 1e-2);
+            assert!((gd1 + gd2 - (wd1 + wd2)).abs() <= 0.1);
+            assert!((gt1 + gt2 - (wt1 + wt2)).abs() <= 0.1);
+        }
+    }
+
+    // Verify all search permits were returned after parallel runs.
+    assert_eq!(app_w_4.admission().search.available_permits(), 4);
+    assert_eq!(app_tt_4.admission().search.available_permits(), 4);
+
+    let _ = std::fs::remove_dir_all(&dir_w);
+    let _ = std::fs::remove_dir_all(&dir_tt);
+}
+
+/// Multi-edge via-bans inside `/v1/detours` must trigger TT fallback and still
+/// produce exact parity with unaccelerated `Tree` (both bike and car-free).
+#[test]
+fn detours_via_ban_fallback_matches_tree() {
+    let mut g = town().clone();
+    let e0 = 5u32;
+    let de0 = e0 * 2;
+    let de1 = *g.out_arcs(g.head(de0)).iter().find(|&&a| a != de0 ^ 1).unwrap();
+    let de2 = *g.out_arcs(g.head(de1)).iter().find(|&&a| a != de1 ^ 1).unwrap();
+    let expanded = via_bans::expand(&[vec![de0, de1, de2]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut flags = g.node_flags.to_vec();
+    for &v in &expanded.junctions {
+        flags[v as usize] |= u32::from(N_VIA_BAN);
+    }
+    g.node_flags = keep(flags);
+    g.via_states = keep(expanded.states);
+    g.via_turns = keep(expanded.turns);
+    g.via_back = keep(expanded.back);
+    g.via_clones = keep(expanded.clones);
+    let g: &'static Graph = Box::leak(Box::new(g));
+
+    let dir_tt = scratch_dir("detours-via-ban");
+    let pool_tt = build_pool(g, &dir_tt, &["safer", "direct"], &["safer", "direct"]);
+    let app_plain = App::of(Map::new(g));
+    let app_tt = App::of(Map::new(g).with_hierarchy(Some(pool_tt))).with_workers(4);
+
+    let from = at(g, e0, 0.2).point;
+    let to = at(g, de2 >> 1, 0.8).point;
+    let mut stops: Vec<[f64; 2]> = [de1 >> 1, 12u32, 35, 77, 120, 155, 200]
+        .into_iter()
+        .filter(|&e| (e as usize) < g.n_edges())
+        .map(|e| at(g, e, 0.5).point)
+        .collect();
+    stops.push(from);
+    stops.push(to);
+
+    for profile in ["direct", "safer"] {
+        let body = read_detours(json!({"from": from, "to": to, "stops": stops, "profile": profile, "maxExtraDuration": 900}));
+        let want = app_plain.detours(&body).unwrap();
+        let got = app_tt.detours(&body).unwrap();
+        assert_eq!(got["distance"], want["distance"], "{profile} via-ban distance");
+        assert_eq!(got["duration"], want["duration"], "{profile} via-ban duration");
+        assert_eq!(got["stops"], want["stops"], "{profile} via-ban stops");
+    }
+    let _ = std::fs::remove_dir_all(&dir_tt);
 }

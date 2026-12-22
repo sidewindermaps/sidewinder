@@ -1800,6 +1800,262 @@ pub struct TreeSearch<const LABELS: bool> {
     car_ends: Option<crate::car::Ends>,
     /// Ends-only car areas active for the current tree search (public-only when empty).
     active_car_ends: crate::car::Ends,
+    /// Optional lazily allocated potential scratch for `forward_to` / `backward_from`.
+    tree_pot: Option<Box<TreePotentials>>,
+}
+
+/// Admissible hierarchy-potential lower bound for `TreeSearch::forward_to` /
+/// `TreeSearch::backward_from`, using `prepare_bounded_to` / `prepare_reverse_bounded_to`
+/// capped strictly above the trip's cost `limit` so high-cost regions stop
+/// climbing the elimination tree early.
+struct TreePotentials {
+    primary: potential::Query,
+    aux: potential::Query,
+    dist: potential::Query,
+    rev: bool,
+    target: [f64; 2],
+    cos_target: f64,
+    last_m: f64,
+    min_last_m: f32,
+    k: f32,
+    primary_est: Option<crate::hierarchy::Estimate>,
+    secondary_est: Option<crate::hierarchy::Estimate>,
+    blend: Option<(std::sync::Arc<crate::hierarchy::customize::Potentials>, f32)>,
+    dist_pot: Option<std::sync::Arc<crate::hierarchy::distance::DistancePotentials>>,
+}
+
+impl Default for TreePotentials {
+    fn default() -> Self {
+        Self {
+            primary: potential::Query::default(),
+            aux: potential::Query::default(),
+            dist: potential::Query::default(),
+            rev: false,
+            target: [0.0, 0.0],
+            cos_target: 1.0,
+            last_m: 0.0,
+            min_last_m: 0.0,
+            k: 0.0,
+            primary_est: None,
+            secondary_est: None,
+            blend: None,
+            dist_pot: None,
+        }
+    }
+}
+
+#[inline]
+fn pot_cutoff(limit: f32, divide: f32) -> f32 {
+    if !limit.is_finite() {
+        return INF;
+    }
+    let c = f64::from(limit.max(0.0)) / f64::from(LOWER_BOUND_SCALE) * f64::from(divide) * 1.01 + f64::from(divide);
+    if c.is_finite() { (c as f32).max(1.0) } else { INF }
+}
+
+impl TreePotentials {
+    fn bytes(&self) -> usize {
+        self.primary.bytes() + self.aux.bytes() + self.dist.bytes()
+    }
+
+    fn prepare(&mut self, g: &Graph, m: &Metric, target: &Snap, limit: f32, rev: bool) -> bool {
+        let bounded = m.bounded_by_potential();
+        let pot = if bounded { m.potential.as_ref() } else { None };
+        let dist_pot = if bounded && m.nonnegative_turns() {
+            m.dist_potential.as_deref().filter(|d| d.admits_metric(m))
+        } else {
+            None
+        };
+        if pot.is_none() && dist_pot.is_none() {
+            self.primary_est = None;
+            self.secondary_est = None;
+            self.blend = None;
+            self.dist_pot = None;
+            return false;
+        }
+        let et = target.edge;
+        let (tf, tb) = (et * 2, et * 2 + 1);
+        let he_t = g.hot_edge(et as usize);
+        let partial = |de, share| if m.usable(de) { portion(m.weight(de), share) } else { INF };
+        let (seeds, d_seeds, uf, ub, sf_share, sb_share) = if rev {
+            let (uf, ub) = (m.usable(tf), m.usable(tb));
+            (
+                [(he_t.to, partial(tf, 1.0 - target.frac)), (he_t.from, partial(tb, target.frac))],
+                [(he_t.to, if uf { 0.0f32 } else { INF }), (he_t.from, if ub { 0.0f32 } else { INF })],
+                uf,
+                ub,
+                (1.0 - target.frac).clamp(0.0, 1.0),
+                target.frac.clamp(0.0, 1.0),
+            )
+        } else {
+            let (uf, ub) = (m.usable(tf), m.usable(tb));
+            (
+                [(he_t.from, partial(tf, target.frac)), (he_t.to, partial(tb, 1.0 - target.frac))],
+                [(he_t.from, if uf { 0.0f32 } else { INF }), (he_t.to, if ub { 0.0f32 } else { INF })],
+                uf,
+                ub,
+                target.frac.clamp(0.0, 1.0),
+                (1.0 - target.frac).clamp(0.0, 1.0),
+            )
+        };
+        self.rev = rev;
+        self.target = target.point;
+        self.cos_target = target.point[1].to_radians().cos();
+        self.last_m = f64::from(he_t.len);
+        self.k = m.min_per_m;
+
+        let blend = pot.and_then(|e| e.blend.clone());
+        let secondary = if blend.is_none() {
+            pot.and_then(|_| m.secondary_potential.as_ref().filter(|e| e.blend.is_none()).cloned())
+        } else {
+            None
+        };
+        self.primary_est = pot.cloned();
+        self.blend = blend.clone();
+        self.secondary_est = secondary.clone();
+
+        if let Some(e) = &self.primary_est {
+            let cutoff = pot_cutoff(limit, e.divide);
+            if rev {
+                self.primary.prepare_reverse_bounded_to(&e.potentials, &seeds, cutoff);
+            } else {
+                self.primary.prepare_bounded_to(&e.potentials, &seeds, cutoff);
+            }
+            if let Some((b, share)) = &blend {
+                let b_cut = pot_cutoff(limit, 1.0 / *share);
+                if rev {
+                    self.aux.prepare_reverse_bounded_to(b, &seeds, b_cut);
+                } else {
+                    self.aux.prepare_bounded_to(b, &seeds, b_cut);
+                }
+            } else if let Some(e2) = &secondary {
+                let s_cut = pot_cutoff(limit, e2.divide);
+                if rev {
+                    self.aux.prepare_reverse_bounded_to(&e2.potentials, &seeds, s_cut);
+                } else {
+                    self.aux.prepare_bounded_to(&e2.potentials, &seeds, s_cut);
+                }
+            }
+        }
+
+        let need_per_m =
+            self.primary_est.as_ref().is_some_and(|e| e.per_m > 0.0) || self.secondary_est.as_ref().is_some_and(|e2| e2.per_m > 0.0);
+        let dist_eligible = dist_pot.is_some()
+            && blend.is_none()
+            && (self.k > 0.0 || need_per_m)
+            && match (&self.primary_est, &self.secondary_est) {
+                (None, None) => true,
+                (Some(e), None) => e.divide > 1.05 || e.per_m > 0.0,
+                (Some(e1), Some(e2)) => e1.divide > 1.05 || e1.per_m > 0.0 || e2.divide > 1.05 || e2.per_m > 0.0,
+                (None, Some(_)) => true,
+            };
+        if dist_eligible && let Some(dp) = dist_pot {
+            self.min_last_m = match (uf, ub) {
+                (true, true) => crate::hierarchy::customize::f32_down(self.last_m * sf_share.min(sb_share)),
+                (true, false) => crate::hierarchy::customize::f32_down(self.last_m * sf_share),
+                (false, true) => crate::hierarchy::customize::f32_down(self.last_m * sb_share),
+                (false, false) => INF,
+            };
+            let d_cut = if self.k > 0.0 { pot_cutoff(limit, 1.0 / self.k) } else { INF };
+            if rev {
+                self.dist.prepare_reverse_bounded_to(&dp.potentials, &d_seeds, d_cut);
+            } else {
+                self.dist.prepare_bounded_to(&dp.potentials, &d_seeds, d_cut);
+            }
+            self.dist_pot = Some(m.dist_potential.as_ref().unwrap().clone());
+        } else {
+            self.min_last_m = 0.0;
+            self.dist_pot = None;
+        }
+        true
+    }
+
+    #[inline]
+    fn get_q(q: &mut potential::Query, p: &crate::hierarchy::customize::Potentials, v: u32, rev: bool) -> f32 {
+        if rev { q.get_reverse(p, v) } else { q.get(p, v) }
+    }
+
+    #[inline]
+    fn bound(&mut self, g: &Graph, v: u32) -> f32 {
+        let rev = self.rev;
+        let k = self.k;
+        let raw = if let Some(dp) = &self.dist_pot {
+            let d_ends = Self::get_q(&mut self.dist, &dp.potentials, v, rev);
+            if !d_ends.is_finite() {
+                return INF;
+            }
+            let dist_k = (d_ends + self.min_last_m) * k;
+            match (&self.primary_est, &self.secondary_est) {
+                (Some(e1), Some(e2)) => {
+                    let b1 = Self::get_q(&mut self.primary, &e1.potentials, v, rev) / e1.divide + e1.per_m * d_ends;
+                    let b2 = Self::get_q(&mut self.aux, &e2.potentials, v, rev) / e2.divide + e2.per_m * d_ends;
+                    dist_k.max(b1.max(b2))
+                }
+                (Some(e), None) => {
+                    let b1 = Self::get_q(&mut self.primary, &e.potentials, v, rev) / e.divide + e.per_m * d_ends;
+                    dist_k.max(b1)
+                }
+                (None, Some(e2)) => {
+                    let b2 = Self::get_q(&mut self.aux, &e2.potentials, v, rev) / e2.divide + e2.per_m * d_ends;
+                    dist_k.max(b2)
+                }
+                (None, None) => dist_k,
+            }
+        } else {
+            let at = g.coord(v);
+            match (&self.primary_est, &self.secondary_est) {
+                (Some(e), None) if e.per_m > 0.0 => {
+                    let metres = haversine(at, self.target);
+                    let mut more = e.per_m * (metres - self.last_m).max(0.0) as f32;
+                    if let Some((b, share)) = &self.blend {
+                        more += *share * Self::get_q(&mut self.aux, b, v, rev);
+                    }
+                    (metres as f32 * k).max(Self::get_q(&mut self.primary, &e.potentials, v, rev) / e.divide + more)
+                }
+                (Some(e), None) => {
+                    let mut more = 0.0;
+                    if let Some((b, share)) = &self.blend {
+                        more += *share * Self::get_q(&mut self.aux, b, v, rev);
+                    }
+                    let pot = Self::get_q(&mut self.primary, &e.potentials, v, rev) / e.divide + more;
+                    if k >= 0.0 && line_at_most(at, self.target, self.cos_target) as f32 * k <= pot {
+                        pot
+                    } else {
+                        (haversine(at, self.target) as f32 * k).max(pot)
+                    }
+                }
+                (Some(e1), Some(e2)) if e1.per_m > 0.0 || e2.per_m > 0.0 => {
+                    let metres = haversine(at, self.target);
+                    let rem_m = (metres - self.last_m).max(0.0) as f32;
+                    let b1 = Self::get_q(&mut self.primary, &e1.potentials, v, rev) / e1.divide + e1.per_m * rem_m;
+                    let b2 = Self::get_q(&mut self.aux, &e2.potentials, v, rev) / e2.divide + e2.per_m * rem_m;
+                    (metres as f32 * k).max(b1.max(b2))
+                }
+                (Some(e1), Some(e2)) => {
+                    let b1 = Self::get_q(&mut self.primary, &e1.potentials, v, rev) / e1.divide;
+                    let b2 = Self::get_q(&mut self.aux, &e2.potentials, v, rev) / e2.divide;
+                    let pot = b1.max(b2);
+                    if k >= 0.0 && line_at_most(at, self.target, self.cos_target) as f32 * k <= pot {
+                        pot
+                    } else {
+                        (haversine(at, self.target) as f32 * k).max(pot)
+                    }
+                }
+                (None, Some(e2)) => (haversine(at, self.target) as f32 * k).max(Self::get_q(&mut self.aux, &e2.potentials, v, rev) / e2.divide),
+                (None, None) => haversine(at, self.target) as f32 * k,
+            }
+        };
+        raw * LOWER_BOUND_SCALE
+    }
+}
+
+#[inline(always)]
+fn trip_within(g: &Graph, m: &Metric, pot: &mut Option<&mut TreePotentials>, v: u32, goal: [f64; 2], nd: f32, limit: f32) -> bool {
+    let h = match pot {
+        Some(p) => p.bound(g, v),
+        None => haversine(g.coord(v), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE,
+    };
+    nd + h <= limit
 }
 
 #[derive(Clone, Copy)]
@@ -1900,6 +2156,7 @@ struct ForwardSpec {
     pending: Option<HashSet<u32>>,
     early: Option<Early>,
     cap: Cap,
+    pot_target: Option<Snap>,
 }
 
 impl<const LABELS: bool> TreeSearch<LABELS> {
@@ -1918,6 +2175,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             frontier: INF,
             car_ends: None,
             active_car_ends: crate::car::Ends::empty(),
+            tree_pot: None,
         }
     }
 
@@ -1994,6 +2252,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             + self.pairs.bytes()
             + self.heap.bytes()
             + self.turns.capacity() * std::mem::size_of::<f32>()
+            + self.tree_pot.as_ref().map_or(0, |p| p.bytes())
     }
 
     /// Discard oversized state after consuming the tree, before pooling it.
@@ -2016,6 +2275,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             self.heap.shrink_to_fit();
             self.turns.clear();
             self.turns.shrink_to_fit();
+            self.tree_pot = None;
         }
     }
 
@@ -2058,6 +2318,29 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 pending: None,
                 early: None,
                 cap: Cap::NONE,
+                pot_target: None,
+            },
+        );
+    }
+
+    /// `forward`, pruned by `m`'s admissible hierarchy potentials toward `dst`
+    /// whenever available (falling back to the straight-line bound otherwise).
+    /// Every state that can lie on a `src -> stop -> dst` trip of cost `<= limit`
+    /// is explored identically to `forward`.
+    pub fn forward_to(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, limit: f32) {
+        self.forward_bounded(
+            g,
+            m,
+            src,
+            ForwardSpec {
+                bound: ForwardBound::Trip {
+                    goal: dst.point,
+                    cost: limit,
+                },
+                pending: None,
+                early: None,
+                cap: Cap::NONE,
+                pot_target: Some(*dst),
             },
         );
     }
@@ -2074,6 +2357,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 pending: None,
                 early: None,
                 cap: Cap::NONE,
+                pot_target: None,
             },
         );
     }
@@ -2095,6 +2379,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 pending: None,
                 early: None,
                 cap: Cap::new(factor, budget),
+                pot_target: None,
             },
         );
     }
@@ -2121,6 +2406,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 pending: None,
                 early: None,
                 cap: Cap::within(budget),
+                pot_target: None,
             },
         );
     }
@@ -2186,6 +2472,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 pending: Some(pending),
                 early,
                 cap: Cap::NONE,
+                pot_target: None,
             },
             car_ends,
         );
@@ -2201,17 +2488,17 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
 
     fn run_dispatch(&mut self, g: &Graph, m: &Metric, paused: Paused, early: Option<Early>) {
         if m.sided() {
-            self.run::<false, true, false>(g, m, paused, early)
+            self.run::<false, true, false>(g, m, paused, early, None)
         } else if m.is_car() {
             if m.has_via_bans() {
-                self.run::<true, false, true>(g, m, paused, early)
+                self.run::<true, false, true>(g, m, paused, early, None)
             } else {
-                self.run::<false, false, true>(g, m, paused, early)
+                self.run::<false, false, true>(g, m, paused, early, None)
             }
         } else if m.has_via_bans() {
-            self.run::<true, false, false>(g, m, paused, early)
+            self.run::<true, false, false>(g, m, paused, early, None)
         } else {
-            self.run::<false, false, false>(g, m, paused, early)
+            self.run::<false, false, false>(g, m, paused, early, None)
         }
     }
 
@@ -2358,7 +2645,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         spec: ForwardSpec,
         car_ends: crate::car::Ends,
     ) {
-        let ForwardSpec { bound, pending, early, cap } = spec;
+        let ForwardSpec {
+            bound,
+            pending,
+            early,
+            cap,
+            pot_target,
+        } = spec;
         let mut limit = match bound {
             ForwardBound::Trip { cost, .. } => cost,
             ForwardBound::Time(_) => 0.0,
@@ -2366,6 +2659,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let via = g.via_tables(CAR);
         self.trim();
         self.active_car_ends = car_ends;
+        let mut tree_pot = if let Some(dst) = pot_target
+            && m.bounded_by_potential()
+            && (m.potential.is_some() || m.dist_potential.is_some())
+        {
+            let mut tp = self.tree_pot.take().unwrap_or_default();
+            if tp.prepare(g, m, &dst, limit, false) {
+                Some(tp)
+            } else {
+                self.tree_pot = Some(tp);
+                None
+            }
+        } else {
+            None
+        };
         if SIDES {
             self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
@@ -2416,7 +2723,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         }
                         self.set_seed(id, seed_index);
                         self.state.set(id, (d, portion(el, share), t));
-                        heap.push(d, id);
+                        let within = match bound {
+                            ForwardBound::Trip { goal, cost } => trip_within(g, m, &mut tree_pot.as_deref_mut(), g.head(de), goal, d, cost),
+                            ForwardBound::Time(_) => true,
+                        };
+                        if within {
+                            heap.push(d, id);
+                        }
                     }
                 }
             }
@@ -2432,11 +2745,22 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 cap,
             },
             early,
+            tree_pot.as_deref_mut(),
         );
+        if tree_pot.is_some() {
+            self.tree_pot = tree_pot;
+        }
     }
 
     /// The loop of `forward_with`, from wherever it stands.
-    fn run<const VIA: bool, const SIDES: bool, const CAR: bool>(&mut self, g: &Graph, m: &Metric, at: Paused, mut early: Option<Early>) {
+    fn run<const VIA: bool, const SIDES: bool, const CAR: bool>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        at: Paused,
+        mut early: Option<Early>,
+        mut pot: Option<&mut TreePotentials>,
+    ) {
         let Paused {
             mut heap,
             mut limit,
@@ -2578,7 +2902,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let next = sides::id(g, arc, os);
                         if nd < self.state.cost(next) {
                             let within = match bound {
-                                ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                                ForwardBound::Trip { goal, .. } => trip_within(g, m, &mut pot, g.head(arc), goal, nd, limit),
                                 ForwardBound::Time(_) => true,
                             };
                             if within {
@@ -2667,7 +2991,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let label = if label.is_nan() { self.state.cost(arc) } else { label };
                         if nd < label {
                             let within = match bound {
-                                ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                                ForwardBound::Trip { goal, .. } => trip_within(g, m, &mut pot, g.head(arc), goal, nd, limit),
                                 ForwardBound::Time(_) => true,
                             };
                             if within {
@@ -2726,7 +3050,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         }
                         if nd < self.state.cost(next) {
                             let within = match bound {
-                                ForwardBound::Trip { goal, .. } => nd + haversine(g.coord(g.head(arc)), goal) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit,
+                                ForwardBound::Trip { goal, .. } => trip_within(g, m, &mut pot, g.head(arc), goal, nd, limit),
                                 ForwardBound::Time(_) => true,
                             };
                             if within {
@@ -2757,7 +3081,25 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// Backward into `dst`: the cost from the start of each direction,
     /// travelling it, to `dst`, within `limit` of a trip from `origin`.
     pub fn backward(&mut self, g: &Graph, m: &Metric, dst: &Snap, origin: [f64; 2], limit: f32) {
-        self.backward_bounded(g, m, dst, ForwardBound::Trip { goal: origin, cost: limit }, Cap::NONE);
+        self.backward_bounded(g, m, dst, ForwardBound::Trip { goal: origin, cost: limit }, Cap::NONE, None);
+    }
+
+    /// `backward`, pruned by `m`'s admissible reverse hierarchy potentials from
+    /// `src` whenever available (falling back to the straight-line bound otherwise).
+    /// Every state that can lie on a `src -> stop -> dst` trip of cost `<= limit`
+    /// is explored identically to `backward`.
+    pub fn backward_from(&mut self, g: &Graph, m: &Metric, dst: &Snap, src: &Snap, limit: f32) {
+        self.backward_bounded(
+            g,
+            m,
+            dst,
+            ForwardBound::Trip {
+                goal: src.point,
+                cost: limit,
+            },
+            Cap::NONE,
+            Some(*src),
+        );
     }
 
     /// Backward into `dst`, covering every preferred route into it that
@@ -2767,38 +3109,49 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// `factor` times the cost at which half the directions it has settled
     /// are past `seconds` (INF for no such stop).
     pub fn backward_time(&mut self, g: &Graph, m: &Metric, dst: &Snap, seconds: f32, factor: f32) {
-        self.backward_bounded(g, m, dst, ForwardBound::Time(seconds), Cap::new(factor, usize::MAX));
+        self.backward_bounded(g, m, dst, ForwardBound::Time(seconds), Cap::new(factor, usize::MAX), None);
     }
 
     /// `forward_within`'s mirror: into `dst`, the rider's cheapest route
     /// from every direction among those that keep within `seconds` all the
     /// way, going on from no direction too far out in time.
     pub fn backward_within(&mut self, g: &Graph, m: &Metric, dst: &Snap, seconds: f32, budget: usize) {
-        self.backward_bounded(g, m, dst, ForwardBound::Time(seconds), Cap::within(budget));
+        self.backward_bounded(g, m, dst, ForwardBound::Time(seconds), Cap::within(budget), None);
     }
 
-    fn backward_bounded(&mut self, g: &Graph, m: &Metric, dst: &Snap, bound: ForwardBound, cap: Cap) {
+    fn backward_bounded(&mut self, g: &Graph, m: &Metric, dst: &Snap, bound: ForwardBound, cap: Cap, pot_target: Option<Snap>) {
         let seed = [Seed::zero(*dst)];
         let car_ends = self.take_car_ends(m, &seed, false);
-        self.backward_bounded_with_ends(g, m, &seed, bound, cap, car_ends);
+        self.backward_bounded_with_ends(g, m, &seed, bound, cap, car_ends, pot_target);
     }
 
-    fn backward_bounded_with_ends(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], bound: ForwardBound, cap: Cap, car_ends: crate::car::Ends) {
+    #[allow(clippy::too_many_arguments)]
+    fn backward_bounded_with_ends(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        seeds: &[Seed],
+        bound: ForwardBound,
+        cap: Cap,
+        car_ends: crate::car::Ends,
+        pot_target: Option<Snap>,
+    ) {
         if m.sided() {
-            self.backward_with::<false, true, false>(g, m, seeds, bound, cap, car_ends)
+            self.backward_with::<false, true, false>(g, m, seeds, bound, cap, car_ends, pot_target)
         } else if m.is_car() {
             if m.has_via_bans() {
-                self.backward_with::<true, false, true>(g, m, seeds, bound, cap, car_ends)
+                self.backward_with::<true, false, true>(g, m, seeds, bound, cap, car_ends, pot_target)
             } else {
-                self.backward_with::<false, false, true>(g, m, seeds, bound, cap, car_ends)
+                self.backward_with::<false, false, true>(g, m, seeds, bound, cap, car_ends, pot_target)
             }
         } else if m.has_via_bans() {
-            self.backward_with::<true, false, false>(g, m, seeds, bound, cap, car_ends)
+            self.backward_with::<true, false, false>(g, m, seeds, bound, cap, car_ends, pot_target)
         } else {
-            self.backward_with::<false, false, false>(g, m, seeds, bound, cap, car_ends)
+            self.backward_with::<false, false, false>(g, m, seeds, bound, cap, car_ends, pot_target)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn backward_with<const VIA: bool, const SIDES: bool, const CAR: bool>(
         &mut self,
         g: &Graph,
@@ -2807,6 +3160,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         bound: ForwardBound,
         mut cap: Cap,
         car_ends: crate::car::Ends,
+        pot_target: Option<Snap>,
     ) {
         let (origin, mut limit) = match bound {
             ForwardBound::Trip { goal, cost } => (goal, cost),
@@ -2815,6 +3169,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let via = g.via_tables(CAR);
         self.trim();
         self.active_car_ends = car_ends;
+        let mut tree_pot = if let Some(src) = pot_target
+            && m.bounded_by_potential()
+            && (m.potential.is_some() || m.dist_potential.is_some())
+        {
+            let mut tp = self.tree_pot.take().unwrap_or_default();
+            if tp.prepare(g, m, &src, limit, true) {
+                Some(tp)
+            } else {
+                self.tree_pot = Some(tp);
+                None
+            }
+        } else {
+            None
+        };
         if SIDES {
             self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
@@ -2861,7 +3229,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             }
                             self.set_seed(state, seed_index);
                             self.state.set(state, (d, portion(el, share), t));
-                            heap.push(d, state);
+                            let within = match bound {
+                                ForwardBound::Trip { goal, cost } => trip_within(g, m, &mut tree_pot.as_deref_mut(), g.tail(de), goal, d, cost),
+                                ForwardBound::Time(_) => true,
+                            };
+                            if within {
+                                heap.push(d, state);
+                            }
                         }
                     }
                 }
@@ -2873,11 +3247,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         let paged = reader.is_paged();
         let nonnegative_turns = m.nonnegative_turns();
         let car_prefers_turns = CAR && (m.p.car_turn_extra != 0.0 || m.p.car_bend_extra != 0.0);
+        let mut pot = tree_pot.as_deref_mut();
         while let Some((key, de)) = heap.pop() {
             if self.control.is_cancelled() {
                 self.stopped = Some(SearchStopped::Cancelled);
                 heap.clear();
                 self.heap = heap;
+                self.tree_pot = tree_pot;
                 return;
             }
             if key > limit || key > cap.at || self.settled >= cap.budget {
@@ -2892,6 +3268,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             if self.stopped.is_some() {
                 heap.clear();
                 self.heap = heap;
+                self.tree_pot = tree_pot;
                 return;
             }
             self.settled += 1;
@@ -2966,9 +3343,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     let nd = d + turn + w;
                     let mut car_t_enter = None;
                     let within = match bound {
-                        ForwardBound::Trip { .. } => {
-                            nd < prev_cost && nd + haversine(origin, g.coord(g.tail(arc))) as f32 * m.min_per_m * LOWER_BOUND_SCALE <= limit
-                        }
+                        ForwardBound::Trip { .. } => nd < prev_cost && trip_within(g, m, &mut pot, g.tail(arc), origin, nd, limit),
                         ForwardBound::Time(seconds) => {
                             // As forward_time: every in-time route has an
                             // in-time part next to the finish; cover all of
@@ -3009,6 +3384,9 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         drop(work);
         heap.clear();
         self.heap = heap;
+        if tree_pot.is_some() {
+            self.tree_pot = tree_pot;
+        }
     }
 
     /// From the forward tree: (cost, metres, seconds) to reach a point on an
@@ -3201,6 +3579,7 @@ impl TreeSearch<true> {
             pending: None,
             early,
             cap: Cap::within(budget),
+            pot_target: None,
         };
         self.forward_bounded_with_ends(g, m, seeds, spec, car_ends);
     }
@@ -3212,7 +3591,7 @@ impl TreeSearch<true> {
         let car_ends = self.take_car_ends(m, seeds, false);
         let bound = ForwardBound::Time(seconds);
         let cap = Cap::within(budget);
-        self.backward_bounded_with_ends(g, m, seeds, bound, cap, car_ends);
+        self.backward_bounded_with_ends(g, m, seeds, bound, cap, car_ends, None);
     }
 
     fn validate(seeds: &[Seed]) {

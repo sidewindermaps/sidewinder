@@ -57,6 +57,7 @@ fn batched_tree_matches_scalar_turns_bit_for_bit() {
                         pending: pending(),
                         early: None,
                         cap: Cap::NONE,
+                        pot_target: None,
                     },
                 );
                 if m.p.foot {
