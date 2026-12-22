@@ -1,0 +1,1108 @@
+//! Stage (c) on-demand custom-profile `.tt` server customizer tests:
+//! end-to-end `POST /v1/profiles/prepare {"turnTable": true}`, `Map::custom`
+//! cache coherence, route/matrix/detours parity, backward compatibility,
+//! eligibility & `--no-down` enforcement, strict scalar-before-`.tt` priority,
+//! public/internal isolation, two-phase eviction with `touch_tt` &
+//! `is_mapping_shared`, disk guard, panic/cancel preservation, startup debris
+//! sweep & reload, mid-build `rebuild.lock` cooperative yield, and opt-in
+//! `tt_auto_hits`.
+
+use super::*;
+use crate::support::at;
+use crate::town::{town, write_pool};
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, header};
+use sidewinder_core::hierarchy::turn_table;
+use std::sync::mpsc;
+use tower::ServiceExt;
+
+const POOL: &[&str] = &["safer", "direct", "explore", "walk-direct", "bike-blank"];
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sidewinder-tt-customizer-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn custom_bike(prefs: Value) -> Params {
+    sidewinder_core::preferences::resolve("bike", Some("safer"), Some(&prefs), Default::default())
+        .unwrap()
+        .params
+}
+
+fn wide_bike() -> Params {
+    custom_bike(json!({"parks": 5, "vibrant": 5}))
+}
+
+fn tt_hash(g: &Graph, p: &Params) -> String {
+    turn_table::Profile::of(g, "", p).unwrap().key_hash()
+}
+
+fn runner(app: &App) -> &Arc<Runner> {
+    app.customizer.as_ref().expect("a customizer runner")
+}
+
+fn cache(app: &App) -> &Arc<Cache> {
+    app.maps[0].cache.as_ref().expect("a region cache")
+}
+
+fn settle_all(app: &App) {
+    let t = Instant::now();
+    loop {
+        let busy = app.maps.iter().any(|m| {
+            let r = &m.region;
+            runner(app).preparing_count(r) > 0 || runner(app).tt_preparing_count(r) > 0
+        });
+        if !busy {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60), "customizer never settled");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn hold(app: &App) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    *runner(app).at_level.lock().unwrap() = Some(Arc::new(move || {
+        let _ = in_tx.send(());
+        let _ = go_rx.lock().unwrap().recv();
+    }));
+    (go_tx, in_rx)
+}
+
+fn release(app: &App) {
+    *runner(app).at_level.lock().unwrap() = None;
+}
+
+async fn call(app: &Arc<App>, path: &str, body: Value) -> (u16, Value) {
+    call_as(app, path, body, None).await
+}
+
+async fn call_as(app: &Arc<App>, path: &str, body: Value, key: Option<&str>) -> (u16, Value) {
+    let mut req = Request::post(path).header("content-type", "application/json");
+    if let Some(key) = key {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let req = req.body(Body::from(body.to_string())).unwrap();
+    let response = router(app.clone()).oneshot(req).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), 64 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn get_health(app: &Arc<App>, key: Option<&str>) -> Value {
+    let mut req = Request::get("/v1/health?coverage=0");
+    if let Some(key) = key {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let response = router(app.clone()).oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    serde_json::from_slice(&to_bytes(response.into_body(), 64 << 20).await.unwrap()).unwrap()
+}
+
+fn served_tt(dir: &Path, files: usize, tt_files: usize) -> Arc<App> {
+    let g = town();
+    let pool = write_pool(g, &dir.join("map"), POOL);
+    let map = Map::new(g).with_hierarchy(Some(pool));
+    let region = map.region().to_string();
+    let settings = Settings {
+        dir: dir.join("potentials"),
+        files: [(region.clone(), files)].into_iter().collect(),
+        tt_files: [(region, tt_files)].into_iter().collect(),
+        keep_free: 0,
+        threads: 2,
+        per_hour: usize::MAX,
+        tt_per_hour: usize::MAX,
+        tt_public_per_hour: 0,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        lock_file: None,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let app = App::of(map).with_customizer(&settings).unwrap();
+    if let Some(c) = &app.maps[0].cache {
+        c.set_in_use(Duration::ZERO);
+        c.set_tt_in_use(Duration::ZERO);
+    }
+    Arc::new(app)
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+struct GatedKeys {
+    inner: Arc<clients::ClientKeys>,
+    refused: HashMap<String, Vec<gates::Capability>>,
+}
+
+impl admission::Keys for GatedKeys {
+    fn identify(&self, key: &admission::Presented) -> admission::Who {
+        self.inner.identify(key)
+    }
+    fn open(&self) -> bool {
+        self.inner.open()
+    }
+    fn refuse(&self, who: &clients::Identity, uses: &[gates::Capability]) -> Option<admission::Refusal> {
+        let denied = self.refused.get(&who.id)?;
+        uses.iter().find(|c| denied.contains(c)).map(|&capability| admission::Refusal {
+            capability,
+            name: capability.0.to_string(),
+        })
+    }
+}
+
+/// 1. End-to-end `POST /v1/profiles/prepare {"turnTable": true}`:
+/// - Pre-warms `Map::custom` LRU *before* requesting `.tt` (critical cache-coherence test).
+/// - Builds `.tt` in background, hot-attaches to `Pool`, invalidates `Map::custom`.
+/// - Immediately serves `/v1/route`, `/v1/matrix`, and `/v1/detours` via `Outcome::Used`
+///   with exact parity against baseline A*.
+/// - Verifies internal `/v1/health` reports `turnTables` and public `/v1/health` hides it.
+#[tokio::test]
+async fn tt_prepare_end_to_end_invalidates_custom_lru_and_matches_astar_on_route_matrix_detours() {
+    let dir = scratch("e2e-coherence");
+    let g = town();
+    let pool = write_pool(g, &dir.join("map"), POOL);
+    let map = Map::new(g).with_hierarchy(Some(pool));
+    let region = map.region().to_string();
+    let settings = Settings {
+        dir: dir.join("potentials"),
+        files: [(region.clone(), 4)].into_iter().collect(),
+        tt_files: [(region.clone(), 2)].into_iter().collect(),
+        keep_free: 0,
+        threads: 2,
+        per_hour: 10,
+        tt_per_hour: 4,
+        tt_public_per_hour: 0,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 128,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let mut store = clients::Store::defaults();
+    for (id, plan, key) in [("int", "internal", "int-key"), ("pub", "standard", "pub-key")] {
+        store.add(id.into(), id.into(), plan.into()).unwrap();
+        store.add_hash(id, clients::hash(key)).unwrap();
+    }
+    let store_path = dir.join("clients.json");
+    store.write(&store_path).unwrap();
+    let app = Arc::new(App::of(map).with_clients(store_path).unwrap().with_customizer(&settings).unwrap());
+
+    let prefs = json!({"parks": 5, "vibrant": 5});
+    let p = custom_bike(prefs.clone());
+    let (a, b, stop) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point, at(g, 80, 0.5).point);
+
+    // Pre-populate `Map::custom` BEFORE `.tt` exists!
+    let route_body = json!({"mode": "bike", "profile": "safer", "preferences": prefs, "waypoints": [a, b]});
+    let matrix_body = json!({"mode": "bike", "profile": "safer", "preferences": prefs, "from": a, "to": [b, stop]});
+    let detours_body = json!({"mode": "bike", "profile": "safer", "preferences": prefs, "from": a, "to": b, "stops": [stop]});
+
+    let (st, base_route) = call_as(&app, paths::ROUTE, route_body.clone(), Some("int-key")).await;
+    assert_eq!(st, 200, "{base_route}");
+    let (st, base_matrix) = call_as(&app, paths::MATRIX, matrix_body.clone(), Some("int-key")).await;
+    assert_eq!(st, 200, "{base_matrix}");
+    let (st, base_detours) = call_as(&app, paths::DETOURS, detours_body.clone(), Some("int-key")).await;
+    assert_eq!(st, 200, "{base_detours}");
+
+    assert!(app.maps[0].peek_metric(&p).expect("cached in Map::custom").turn_table.is_none());
+    let h_before = get_health(&app, Some("int-key")).await;
+    assert_eq!(h_before["telemetry"]["turnTable"]["bike"]["used"], 0);
+    assert_eq!(h_before["telemetry"]["matrixTurnTable"]["bike"]["used"], 0);
+
+    // Request `.tt` preparation.
+    let prep_body = json!({"mode": "bike", "profile": "safer", "preferences": prefs, "turnTable": true});
+    let (st, prep_res) = call_as(&app, paths::PREPARE, prep_body.clone(), Some("int-key")).await;
+    assert_eq!(st, 202, "{prep_res}");
+    assert_eq!(prep_res["estimate"], "preparing");
+    assert!(matches!(prep_res["turnTable"]["status"].as_str(), Some("queued" | "building")), "{prep_res}");
+    assert!(prep_res["turnTable"]["regions"][&region].is_string(), "{prep_res}");
+
+    settle_all(&app);
+
+    // `Map::custom` must have been invalidated upon publish, so stale
+    // `turn_table: None` metrics are gone before the next request!
+    assert_eq!(app.maps[0].custom_metrics(), 0, "publish must invalidate stale Map::custom");
+
+    // Re-calling prepare reports both scalar `own` and turnTable `ready`.
+    let (st, ready_res) = call_as(&app, paths::PREPARE, prep_body, Some("int-key")).await;
+    assert_eq!(st, 202, "{ready_res}");
+    assert_eq!(ready_res["estimate"], "own");
+    assert_eq!(ready_res["turnTable"]["status"], "ready");
+    assert_eq!(ready_res["turnTable"]["regions"][&region], "ready");
+
+    // The very next `/v1/route`, `/v1/matrix`, and `/v1/detours` immediately use the hot-loaded `.tt`!
+
+    let (st, tt_route) = call_as(&app, paths::ROUTE, route_body, Some("int-key")).await;
+    assert_eq!(st, 200, "{tt_route}");
+    assert!(app.maps[0].peek_metric(&p).expect("re-cached with tt").turn_table.is_some());
+    assert_eq!(tt_route["distance"], base_route["distance"]);
+    assert_eq!(tt_route["duration"], base_route["duration"]);
+    assert_eq!(tt_route["geometry"]["coordinates"], base_route["geometry"]["coordinates"]);
+
+    let (st, tt_matrix) = call_as(&app, paths::MATRIX, matrix_body, Some("int-key")).await;
+    assert_eq!(st, 200, "{tt_matrix}");
+    assert_eq!(tt_matrix["results"], base_matrix["results"]);
+
+    let (st, tt_detours) = call_as(&app, paths::DETOURS, detours_body, Some("int-key")).await;
+    assert_eq!(st, 200, "{tt_detours}");
+    assert_eq!(tt_detours["stops"], base_detours["stops"]);
+
+    // Verify internal health telemetry & additive `.tt` customizer/hierarchy blocks.
+    let h_int = get_health(&app, Some("int-key")).await;
+    assert!(h_int["telemetry"]["turnTable"]["bike"]["used"].as_u64().unwrap_or(0) >= 1, "{h_int}");
+    assert!(h_int["telemetry"]["matrixTurnTable"]["bike"]["used"].as_u64().unwrap_or(0) >= 1, "{h_int}");
+    let tt_h = &h_int["customizer"][&region]["turnTables"];
+    assert_eq!(tt_h["files"], 2);
+    assert_eq!(tt_h["cached"], 1);
+    assert_eq!(tt_h["publicCached"], 0);
+    assert_eq!(tt_h["queued"], 0);
+    assert_eq!(tt_h["building"], false);
+    assert!(tt_h["bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(tt_h["frontalBudgetMb"], 128);
+    assert_eq!(tt_h["made"], 1);
+    assert_eq!(tt_h["publicMade"], 0);
+    assert_eq!(h_int["hierarchy"][&region]["turnTablesCached"], 1);
+    assert_eq!(h_int["hierarchy"][&region]["turnTablesPreparing"], 0);
+
+    // Public health must NEVER leak customizer, hierarchy, or turnTables.
+    let h_pub = get_health(&app, Some("pub-key")).await;
+    assert!(h_pub.get("customizer").is_none(), "{h_pub}");
+    assert!(h_pub.get("hierarchy").is_none(), "{h_pub}");
+    assert!(h_pub.get("telemetry").is_none(), "{h_pub}");
+
+    runner(&app).shutdown(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 2. Backward compatibility when `tt_files == 0` or `turnTable` is omitted,
+/// plus `sides`/`region` validation and multi-region targeting.
+#[tokio::test]
+async fn tt_disabled_preserves_health_and_prepare_contract_and_validates_fields() {
+    let dir = scratch("compat");
+    let app_scalar_only = served_tt(&dir.join("scalar-only"), 2, 0);
+    let region = app_scalar_only.maps[0].region().to_string();
+
+    // When `tt_files == 0`, internal health omits `turnTables` and `turnTablesCached`/`Preparing`.
+    let h = app_scalar_only.health();
+    assert!(h["customizer"][&region].is_object(), "{h}");
+    assert!(h["customizer"][&region].get("turnTables").is_none(), "{h}");
+    assert!(h["hierarchy"][&region].is_object(), "{h}");
+    assert!(h["hierarchy"][&region].get("turnTablesCached").is_none(), "{h}");
+    assert!(h["hierarchy"][&region].get("turnTablesPreparing").is_none(), "{h}");
+
+    // `POST /v1/profiles/prepare` without `turnTable` omits the `turnTable` key.
+    let (st, res) = call(
+        &app_scalar_only,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert!(res.get("turnTable").is_none(), "omitted turnTable must keep exact legacy schema: {res}");
+
+    // `turnTable: true` when `tt_files == 0` reports `disabled / custom_tt_disabled`.
+    let (st, res) = call(
+        &app_scalar_only,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "turnTable": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "disabled");
+    assert_eq!(res["turnTable"]["reason"], "custom_tt_disabled");
+    runner(&app_scalar_only).shutdown(Duration::from_secs(5));
+
+    // Multi-region app with `tt_files = 2` on both: verify validation, `turnTable: false`, and `region` filter.
+    let g = town();
+    let pool_a = write_pool(g, &dir.join("multi-a"), POOL);
+    let pool_b = write_pool(g, &dir.join("multi-b"), POOL);
+    let map_a = Map::new(g).with_region("region-a").with_hierarchy(Some(pool_a));
+    let map_b = Map::new(g).with_region("region-b").with_hierarchy(Some(pool_b));
+    let settings = Settings {
+        dir: dir.join("multi-potentials"),
+        files: [("region-a".into(), 2), ("region-b".into(), 2)].into_iter().collect(),
+        tt_files: [("region-a".into(), 2), ("region-b".into(), 2)].into_iter().collect(),
+        keep_free: 0,
+        threads: 2,
+        per_hour: 10,
+        tt_per_hour: 10,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let multi = Arc::new(App::of(map_a).with_map(map_b).with_customizer(&settings).unwrap());
+
+    // `sides: true` on bike -> 400.
+    let (st, err) = call(&multi, paths::PREPARE, json!({"mode": "bike", "sides": true, "turnTable": true})).await;
+    assert_eq!(st, 400, "{err}");
+    assert!(err["message"].as_str().unwrap().contains("Sides is a walking setting."));
+
+    // Unknown `region` -> 400.
+    let (st, err) = call(&multi, paths::PREPARE, json!({"region": "atlantis", "turnTable": true})).await;
+    assert_eq!(st, 400, "{err}");
+    assert!(err["message"].as_str().unwrap().contains("no region called atlantis"));
+
+    // Explicit `turnTable: false` omits `turnTable` key even when `tt_files > 0`.
+    let (st, res) = call(
+        &multi,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 2}, "turnTable": false}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert!(res.get("turnTable").is_none());
+    settle_all(&multi);
+
+    // `region: "region-b"` builds `.tt` ONLY on `region-b`.
+    let (st, res) = call(
+        &multi,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "region": "region-b", "turnTable": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert!(res["turnTable"]["regions"].get("region-a").is_none(), "{res}");
+    assert!(res["turnTable"]["regions"].get("region-b").is_some(), "{res}");
+    settle_all(&multi);
+    assert_eq!(multi.maps[0].cache.as_ref().unwrap().tt_len(), 0, "region-a must not build");
+    assert_eq!(multi.maps[1].cache.as_ref().unwrap().tt_len(), 1, "region-b must build");
+
+    runner(&multi).shutdown(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 3. Eligibility refusals (`sided_walk`, `alleycat`, `dynamic_car_turns`,
+/// `not_custom` vs static `.tt`), unsided walk (`sides: false`), and `--no-down`.
+#[tokio::test]
+async fn tt_eligibility_refusals_unsided_walk_and_no_down_hierarchy() {
+    use sidewinder_core::hierarchy::{self, Junctions, OrderParams, Pool, weights};
+
+    let dir = scratch("eligibility");
+    let app = served_tt(&dir.join("main"), 2, 2);
+    let g = town();
+
+    // Sided walk (omitted `sides` and explicit `sides: true`) -> ineligible / sided_walk.
+    for body in [
+        json!({"mode": "walk", "profile": "chill", "preferences": {"parks": 2}, "turnTable": true}),
+        json!({"mode": "walk", "profile": "chill", "preferences": {"parks": 2}, "sides": true, "turnTable": true}),
+    ] {
+        let (st, res) = call(&app, paths::PREPARE, body).await;
+        assert_eq!(st, 202, "{res}");
+        assert_eq!(res["turnTable"]["status"], "ineligible");
+        assert_eq!(res["turnTable"]["reason"], "sided_walk");
+    }
+
+    // Explicit `sides: false` custom walk -> accepted, built, and served via TT-CCH!
+    let walk_prefs = json!({"parks": 2});
+    let (st, res) = call(
+        &app,
+        paths::PREPARE,
+        json!({"mode": "walk", "profile": "chill", "preferences": walk_prefs, "sides": false, "turnTable": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert!(matches!(res["turnTable"]["status"].as_str(), Some("queued" | "building")), "{res}");
+    settle_all(&app);
+    let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    let (st, r_walk) = call(
+        &app,
+        paths::ROUTE,
+        json!({"mode": "walk", "profile": "chill", "preferences": walk_prefs, "sides": false, "waypoints": [a, b]}),
+    )
+    .await;
+    assert_eq!(st, 200, "{r_walk}");
+    let h = app.health();
+    assert!(h["telemetry"]["turnTable"]["walk"]["used"].as_u64().unwrap_or(0) >= 1, "{h}");
+
+    // Custom scofflaw (`alleycat: true`) -> ineligible / alleycat.
+    let (st, res) = call(
+        &app,
+        paths::PREPARE,
+        json!({"mode": "bike", "profile": "scofflaw", "preferences": {"hills": 2}, "turnTable": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "ineligible");
+    assert_eq!(res["turnTable"]["reason"], "alleycat");
+
+    // Custom car `fewer-turns` (`car_turn_per_km > 0`) -> ineligible / dynamic_car_turns.
+    let (st, res) = call(
+        &app,
+        paths::PREPARE,
+        json!({"mode": "car", "profile": "fewer-turns", "preferences": {"turns": 0.5}, "turnTable": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "ineligible");
+    assert_eq!(res["turnTable"]["reason"], "dynamic_car_turns");
+
+    // Built-in non-custom (`bike/safer` without prefs) when no static `.tt` -> refused / not_custom.
+    let (st, res) = call(&app, paths::PREPARE, json!({"mode": "bike", "profile": "safer", "turnTable": true})).await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "refused");
+    assert_eq!(res["turnTable"]["reason"], "not_custom");
+
+    runner(&app).shutdown(Duration::from_secs(5));
+
+    // Built-in `bike/safer` WITH prebuilt static `.tt` -> `ready`!
+    let static_dir = dir.join("static-tt");
+    let pool = write_pool(g, &static_dir, &["safer", "direct"]);
+    let hier = static_dir.join("town.swmap.hier");
+    let safer = Params::builtin("safer", None).unwrap();
+    let tp = turn_table::Profile::of(g, "safer", &safer).unwrap();
+    let tc = turn_table::customize(g, pool.topology(), pool.down.as_deref().unwrap(), &tp);
+    turn_table::write(&turn_table::path_for(&hier, &tp), g, &pool.id, &tp, &tc, &json!({})).unwrap();
+    let pool_with_static = Arc::new(Pool::load(&hier, g).unwrap());
+    let static_app = Arc::new(App::of(Map::new(g).with_hierarchy(Some(pool_with_static))));
+    let (st, res) = call(&static_app, paths::PREPARE, json!({"mode": "bike", "profile": "safer", "turnTable": true})).await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "ready");
+
+    // `--no-down` hierarchy with `--customize-tt` configured -> starts cleanly, reports `disabled / no_down_topology`.
+    let nodown_dir = dir.join("no-down");
+    std::fs::create_dir_all(&nodown_dir).unwrap();
+    let j = Junctions::of(g);
+    let order = hierarchy::junction_order(&j, &OrderParams { leaf: 8, ..Default::default() });
+    let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+    let hier_nd = nodown_dir.join("town.swmap.hier");
+    h.write_serving(&hier_nd, &json!({"graph": hierarchy::stamp_of(g)})).unwrap();
+    let (down, id) = (h.down(), h.id());
+    for name in ["safer", "direct"] {
+        let wp = weights::Profile::of(g, name, &Params::builtin(name, None).unwrap());
+        let wc = weights::customize(g, &h, &down, &wp);
+        weights::write(&weights::path_for(&hier_nd, &wp), g, &id, &wp, &wc, &json!({})).unwrap();
+    }
+    let pool_nd = Arc::new(Pool::load(&hier_nd, g).unwrap());
+    assert!(!pool_nd.has_down());
+    let map_nd = Map::new(g).with_hierarchy(Some(pool_nd));
+    let reg = map_nd.region().to_string();
+    let nd_settings = Settings {
+        dir: dir.join("nd-potentials"),
+        files: HashMap::new(),
+        tt_files: [(reg, 2)].into_iter().collect(),
+        keep_free: 0,
+        threads: 1,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let nd_app = Arc::new(App::of(map_nd).with_customizer(&nd_settings).unwrap());
+    assert!(nd_app.customizer.is_none());
+    let (st, res) = call(
+        &nd_app,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "turnTable": true}),
+    )
+    .await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "disabled");
+    assert_eq!(res["turnTable"]["reason"], "no_down_topology");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 4. Strict scalar-before-`.tt` priority AND public vs internal `.tt` isolation
+/// (`Capability::CUSTOMIZE`, `tt_public_per_hour`, `TT_PUBLIC_QUEUE`, eviction protection,
+/// and in-flight internal promotion).
+#[tokio::test]
+async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
+    let dir = scratch("priority-isolation");
+    let g = town();
+
+    // Part A: Strict queue priority — ALL scalar `.w` (even Public mild!) run BEFORE Internal `.tt`!
+    let pool = write_pool(g, &dir.join("prio-map"), POOL);
+    let map = Map::new(g).with_hierarchy(Some(pool));
+    let region = map.region().to_string();
+    let settings = Settings {
+        dir: dir.join("prio-potentials"),
+        files: [(region.clone(), 6)].into_iter().collect(),
+        tt_files: [(region.clone(), 4)].into_iter().collect(),
+        keep_free: 0,
+        threads: 1,
+        per_hour: 10,
+        public_hits: 1,
+        public_per_hour: Some(4),
+        tt_per_hour: 6,
+        tt_public_per_hour: 2,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let app = Arc::new(App::of(map).with_customizer(&settings).unwrap());
+    cache(&app).set_in_use(Duration::ZERO);
+    cache(&app).set_tt_in_use(Duration::ZERO);
+
+    let (go, entered) = hold(&app);
+    let blocker = custom_bike(json!({"parks": 1.1}));
+    let k_blocker = profiles::weights_key(g, &blocker);
+    assert!(cache(&app).request(&k_blocker, &blocker));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Enqueue Internal `.tt` FIRST, then Public mild `.w`, then Internal wide `.w`!
+    let p_tt = custom_bike(json!({"parks": 5, "vibrant": 5}));
+    let p_pub_mild = custom_bike(json!({"parks": 1.4}));
+    let p_int_wide = custom_bike(json!({"parks": 4.5, "vibrant": 4.5}));
+    assert_eq!(cache(&app).request_tt_with_origin(&p_tt, Origin::Internal), TtRequestOutcome::Queued);
+    assert!(cache(&app).request_with_origin(&profiles::weights_key(g, &p_pub_mild), &p_pub_mild, true, Origin::Public));
+    assert!(cache(&app).request_with_origin(&profiles::weights_key(g, &p_int_wide), &p_int_wide, false, Origin::Internal));
+
+    // Verify exact queue order: Internal wide `.w` (prio 0) -> Public mild `.w` (prio 3) -> Internal `.tt` (prio 4)!
+    {
+        let q = runner(&app).queue.lock().unwrap();
+        let kinds: Vec<(JobKind, Origin)> = q.jobs.iter().map(|j| (j.kind, j.origin)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (JobKind::Weights { mild: false }, Origin::Internal),
+                (JobKind::Weights { mild: true }, Origin::Public),
+                (JobKind::TurnTable, Origin::Internal),
+            ]
+        );
+    }
+
+    // Also record runtime execution order via `at_level` (no blocking) to verify
+    // both scalar `.w` jobs actually execute before `.tt`.
+    let k_int_wide = profiles::weights_key(g, &p_int_wide);
+    let k_pub_mild = profiles::weights_key(g, &p_pub_mild);
+    let k_tt = tt_hash(g, &p_tt);
+    let ran: Arc<Mutex<Vec<(JobKind, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ran_hook = ran.clone();
+    let r_hook = runner(&app).clone();
+    *runner(&app).at_level.lock().unwrap() = Some(Arc::new(move || {
+        let cur = r_hook.queue.lock().unwrap().running.as_ref().map(|r| (r.kind, r.key.clone()));
+        if let Some(item) = cur {
+            let mut log = ran_hook.lock().unwrap();
+            if log.last() != Some(&item) {
+                log.push(item);
+            }
+        }
+    }));
+    drop(go);
+    settle_all(&app);
+    release(&app);
+    {
+        let log = ran.lock().unwrap();
+        let p_wide = log
+            .iter()
+            .position(|x| x == &(JobKind::Weights { mild: false }, k_int_wide.clone()))
+            .expect("internal wide .w ran");
+        let p_mild = log
+            .iter()
+            .position(|x| x == &(JobKind::Weights { mild: true }, k_pub_mild.clone()))
+            .expect("public mild .w ran");
+        let p_t = log.iter().position(|x| x == &(JobKind::TurnTable, k_tt.clone())).expect("internal .tt ran");
+        assert!(p_wide < p_mild && p_mild < p_t, "expected wide .w < mild .w < .tt: {log:?}");
+    }
+    assert!(cache(&app).has_tt_profile(&p_tt));
+    assert!(cache(&app).has_profile(&profiles::weights_key(g, &p_pub_mild), &p_pub_mild));
+    assert!(cache(&app).has_profile(&profiles::weights_key(g, &p_int_wide), &p_int_wide));
+    runner(&app).shutdown(Duration::from_secs(5));
+
+    // Part B: Capability::CUSTOMIZE gate + `tt_public_per_hour == 0` default refusal + no LRU mutation.
+    let pool2 = write_pool(g, &dir.join("iso0-map"), POOL);
+    let map2 = Map::new(g).with_hierarchy(Some(pool2));
+    let reg2 = map2.region().to_string();
+    let s2 = Settings {
+        dir: dir.join("iso0-potentials"),
+        files: [(reg2.clone(), 4)].into_iter().collect(),
+        tt_files: [(reg2.clone(), 2)].into_iter().collect(),
+        keep_free: 0,
+        threads: 1,
+        per_hour: 10,
+        tt_per_hour: 4,
+        tt_public_per_hour: 0, // Public `.tt` disabled by default!
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let mut store = clients::Store::defaults();
+    for (id, plan, key) in [
+        ("int", "internal", "int-secret"),
+        ("pro", "standard", "pro-secret"),
+        ("free", "standard", "free-secret"),
+    ] {
+        store.add(id.into(), id.into(), plan.into()).unwrap();
+        store.add_hash(id, clients::hash(key)).unwrap();
+    }
+    let store_path = dir.join("clients2.json");
+    store.write(&store_path).unwrap();
+    let mut app2 = App::of(map2).with_clients(store_path.clone()).unwrap().with_customizer(&s2).unwrap();
+    let inner = app2.client_keys().clone();
+    let refused = HashMap::from([("free".to_string(), vec![gates::Capability::CUSTOMIZE])]);
+    app2 = app2.with_key_source(Arc::new(GatedKeys { inner, refused }));
+    let app2 = Arc::new(app2);
+
+    let body = json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "turnTable": true});
+    // Key without CUSTOMIZE -> refused / not_in_plan, zero LRU mutation.
+    let (st, res) = call_as(&app2, paths::PREPARE, body.clone(), Some("free-secret")).await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "refused");
+    assert_eq!(res["turnTable"]["reason"], "not_in_plan");
+    assert_eq!(app2.maps[0].custom_metrics(), 0);
+
+    // Key WITH CUSTOMIZE while `tt_public_per_hour == 0` -> refused / public_disabled, zero LRU mutation.
+    let (st, res) = call_as(&app2, paths::PREPARE, body.clone(), Some("pro-secret")).await;
+    assert_eq!(st, 202, "{res}");
+    assert_eq!(res["turnTable"]["status"], "refused");
+    assert_eq!(res["turnTable"]["reason"], "public_disabled");
+    assert_eq!(app2.maps[0].custom_metrics(), 0);
+
+    // Internal key succeeds; once ready, even `free` and `pro` see `"ready"`.
+    let (st, res) = call_as(&app2, paths::PREPARE, body.clone(), Some("int-secret")).await;
+    assert_eq!(st, 202, "{res}");
+    assert!(matches!(res["turnTable"]["status"].as_str(), Some("queued" | "building")));
+    settle_all(&app2);
+    let (_, free_after) = call_as(&app2, paths::PREPARE, body.clone(), Some("free-secret")).await;
+    assert_eq!(free_after["turnTable"]["status"], "ready");
+    let (_, pro_after) = call_as(&app2, paths::PREPARE, body, Some("pro-secret")).await;
+    assert_eq!(pro_after["turnTable"]["status"], "ready");
+    runner(&app2).shutdown(Duration::from_secs(5));
+
+    // Part C: Public hourly cap, queue cap, eviction protection, and internal promotion.
+    let pool3 = write_pool(g, &dir.join("iso1-map"), POOL);
+    let map3 = Map::new(g).with_hierarchy(Some(pool3));
+    let reg3 = map3.region().to_string();
+    let s3 = Settings {
+        dir: dir.join("iso1-potentials"),
+        files: [(reg3.clone(), 4)].into_iter().collect(),
+        tt_files: [(reg3.clone(), 1)].into_iter().collect(), // 1-slot cache for eviction isolation test
+        keep_free: 0,
+        threads: 1,
+        per_hour: 10,
+        tt_per_hour: 4,
+        tt_public_per_hour: 1, // Public gets 1/hr; internal still has 3/hr
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let mut app3 = App::of(map3).with_clients(store_path.clone()).unwrap().with_customizer(&s3).unwrap();
+    let inner3 = app3.client_keys().clone();
+    app3 = app3.with_key_source(Arc::new(GatedKeys {
+        inner: inner3,
+        refused: HashMap::from([("free".to_string(), vec![gates::Capability::CUSTOMIZE])]),
+    }));
+    let app3 = Arc::new(app3);
+    cache(&app3).set_in_use(Duration::ZERO);
+    cache(&app3).set_tt_in_use(Duration::ZERO);
+
+    let p1 = custom_bike(json!({"parks": 2.0}));
+    let p2 = custom_bike(json!({"parks": 3.0}));
+    let p3 = custom_bike(json!({"parks": 4.0}));
+    // Public builds 1st `.tt` (Origin::Public).
+    let (_, r1) = call_as(
+        &app3,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 2.0}, "turnTable": true}),
+        Some("pro-secret"),
+    )
+    .await;
+    assert!(matches!(r1["turnTable"]["status"].as_str(), Some("queued" | "building")), "{r1}");
+    settle_all(&app3);
+    assert_eq!(cache(&app3).tt_origin_of(&tt_hash(g, &p1)), Some(Origin::Public));
+
+    // 2nd public `.tt` hits `public_limit`!
+    let (_, r2) = call_as(
+        &app3,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 3.0}, "turnTable": true}),
+        Some("pro-secret"),
+    )
+    .await;
+    assert_eq!(r2["turnTable"]["status"], "refused", "{r2}");
+    assert_eq!(r2["turnTable"]["reason"], "public_limit", "{r2}");
+
+    // Internal CAN evict idle public `.tt` (`p1`) and install internal `p2`!
+    let (_, r3) = call_as(
+        &app3,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 3.0}, "turnTable": true}),
+        Some("int-secret"),
+    )
+    .await;
+    assert!(matches!(r3["turnTable"]["status"].as_str(), Some("queued" | "building")), "{r3}");
+    settle_all(&app3);
+    assert!(!cache(&app3).has_tt_profile(&p1), "internal must evict idle public .tt");
+    assert_eq!(cache(&app3).tt_origin_of(&tt_hash(g, &p2)), Some(Origin::Internal));
+
+    // Public CANNOT evict internal `.tt` even with fresh hourly budget!
+    runner(&app3).queue.lock().unwrap().tt_accepted.clear();
+    let (_, r4) = call_as(
+        &app3,
+        paths::PREPARE,
+        json!({"profile": "safer", "preferences": {"parks": 4.0}, "turnTable": true}),
+        Some("pro-secret"),
+    )
+    .await;
+    assert_eq!(r4["turnTable"]["status"], "refused", "{r4}");
+    assert_eq!(r4["turnTable"]["reason"], "public_limit", "{r4}");
+    assert!(cache(&app3).has_tt_profile(&p2), "internal .tt must stay protected from public");
+    assert!(!cache(&app3).has_tt_profile(&p3));
+    runner(&app3).shutdown(Duration::from_secs(5));
+
+    // Part D: `TT_PUBLIC_QUEUE = 2` cap and in-flight public->internal promotion.
+    let pool4 = write_pool(g, &dir.join("iso-q-map"), POOL);
+    let map4 = Map::new(g).with_hierarchy(Some(pool4));
+    let reg4 = map4.region().to_string();
+    let s4 = Settings {
+        dir: dir.join("iso-q-potentials"),
+        files: [(reg4.clone(), 4)].into_iter().collect(),
+        tt_files: [(reg4.clone(), 4)].into_iter().collect(),
+        keep_free: 0,
+        threads: 1,
+        per_hour: 10,
+        tt_per_hour: 10,
+        tt_public_per_hour: 5,
+        tt_keep_free: Some(0),
+        tt_frontal_mb: 64,
+        memory_margin: 0,
+        ..Settings::default()
+    };
+    let app4 = Arc::new(App::of(map4).with_customizer(&s4).unwrap());
+    let (go, entered) = hold(&app4);
+    let blk = custom_bike(json!({"parks": 1.1}));
+    assert!(cache(&app4).request(&profiles::weights_key(g, &blk), &blk));
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let qa = custom_bike(json!({"parks": 2, "vibrant": 2}));
+    let qb = custom_bike(json!({"parks": 3, "vibrant": 2}));
+    let qc = custom_bike(json!({"parks": 4, "vibrant": 2}));
+    let qd = custom_bike(json!({"parks": 5, "vibrant": 2}));
+    assert_ne!(tt_hash(g, &qa), tt_hash(g, &qb));
+    assert_ne!(tt_hash(g, &qb), tt_hash(g, &qc));
+    assert_ne!(tt_hash(g, &qc), tt_hash(g, &qd));
+    assert_eq!(cache(&app4).request_tt_with_origin(&qa, Origin::Public), TtRequestOutcome::Queued);
+    assert_eq!(cache(&app4).request_tt_with_origin(&qb, Origin::Public), TtRequestOutcome::Queued);
+    // 3rd public `.tt` hits `TT_PUBLIC_QUEUE == 2` (`QueueFull`).
+    assert_eq!(
+        cache(&app4).request_tt_with_origin(&qc, Origin::Public),
+        TtRequestOutcome::Refused(TtRefusal::QueueFull)
+    );
+    // Internal still fits in `TT_QUEUE == 4`!
+    assert_eq!(cache(&app4).request_tt_with_origin(&qd, Origin::Internal), TtRequestOutcome::Queued);
+    // Internal promotes queued public `qa` to Internal!
+    assert_eq!(cache(&app4).request_tt_with_origin(&qa, Origin::Internal), TtRequestOutcome::Queued);
+    release(&app4);
+    drop(go);
+    settle_all(&app4);
+    assert_eq!(cache(&app4).tt_origin_of(&tt_hash(g, &qa)), Some(Origin::Internal));
+    assert_eq!(cache(&app4).tt_origin_of(&tt_hash(g, &qb)), Some(Origin::Public));
+    assert_eq!(cache(&app4).tt_origin_of(&tt_hash(g, &qd)), Some(Origin::Internal));
+    runner(&app4).shutdown(Duration::from_secs(5));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 5. Two-phase eviction safety, `touch_tt` on `Map::custom` LRU hits under
+/// `TT_IN_USE`, and `TurnTable::is_mapping_shared()` rollback on active holders.
+#[tokio::test]
+async fn tt_two_phase_eviction_touch_tt_and_is_mapping_shared_rollback() {
+    let dir = scratch("evict-tt");
+    let app = served_tt(&dir, 2, 1);
+    let g = town();
+    let p1 = wide_bike();
+    let h1 = tt_hash(g, &p1);
+    let p2 = custom_bike(json!({"parks": 4.2, "vibrant": 4.2}));
+
+    assert_eq!(cache(&app).request_tt_with_origin(&p1, Origin::Internal), TtRequestOutcome::Queued);
+    settle_all(&app);
+    assert!(cache(&app).has_tt_profile(&p1));
+    assert!(app.maps[0].turn_table_for(&p1).is_some());
+
+    // Simulate startup state (`last = None`) then verify that a `Map::custom` HIT
+    // calls `touch_tt` and protects the `.tt` under `TT_IN_USE`!
+    let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+    let route_body = json!({"mode": "bike", "profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "waypoints": [a, b]});
+    // 1st route populates `Map::custom`.
+    let (st, _) = call(&app, paths::ROUTE, route_body.clone()).await;
+    assert_eq!(st, 200);
+    // Reset `last = None` while `Map::custom` still holds `Arc<Metric>`.
+    cache(&app).tt_entries.lock().unwrap().list[0].last = None;
+    cache(&app).set_tt_in_use(TT_IN_USE);
+    // 2nd route hits `Map::custom` directly (never calls `turn_table_for`) -> MUST call `touch_tt`!
+    let (st, _) = call(&app, paths::ROUTE, route_body).await;
+    assert_eq!(st, 200);
+    assert!(
+        cache(&app).tt_entries.lock().unwrap().list[0].last.is_some(),
+        "Map::custom hit must call cache.touch_tt()"
+    );
+    assert!(
+        cache(&app).evict_tt(&h1, Origin::Internal).is_err(),
+        "TT_IN_USE must protect recently-touched .tt"
+    );
+    assert_eq!(
+        cache(&app).request_tt_with_origin(&p2, Origin::Internal),
+        TtRequestOutcome::Refused(TtRefusal::InUse)
+    );
+    // Still attached in Pool after failed eviction!
+    assert!(app.maps[0].turn_table_for(&p1).is_some());
+
+    // Now expire `TT_IN_USE` and verify active `Arc<TurnTable>` + `Arc<Mmap>` rollback!
+    cache(&app).set_tt_in_use(Duration::ZERO);
+    let pooled = cache(&app).tt_profiles().pop().unwrap();
+    let table_handle = pooled.table.clone();
+    let weak_mmap = Arc::downgrade(table_handle.mapping().unwrap());
+    drop(pooled);
+
+    // 1. Active in-flight search holding `Arc<TurnTable>` blocks eviction and rolls back into Pool.
+    assert!(cache(&app).evict_tt(&h1, Origin::Internal).is_err());
+    assert!(
+        app.maps[0].turn_table_for(&p1).is_some(),
+        "rollback must restore victim into Pool::dynamic_turn_tables"
+    );
+    assert!(cache(&app).dir().join(tt_file_name(&h1)).exists());
+
+    // 2. External `Arc<Mmap>` clone (with `Arc<TurnTable>` dropped) triggers `is_mapping_shared()`.
+    let held_mmap = table_handle.mapping().unwrap().clone();
+    drop(table_handle);
+    assert!(cache(&app).evict_tt(&h1, Origin::Internal).is_err());
+    assert!(app.maps[0].turn_table_for(&p1).is_some());
+    assert!(cache(&app).dir().join(tt_file_name(&h1)).exists());
+
+    // 3. Dropping external handle allows clean eviction, unmapping, and file deletion.
+    drop(held_mmap);
+    assert!(cache(&app).evict_tt(&h1, Origin::Internal).is_ok());
+    assert!(weak_mmap.upgrade().is_none(), "mmap must be unmapped immediately after eviction");
+    assert!(app.maps[0].turn_table_for(&p1).is_none());
+    assert!(!cache(&app).dir().join(tt_file_name(&h1)).exists());
+
+    runner(&app).shutdown(Duration::from_secs(5));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 6. Disk budget refusal, panic/cancel warm-file preservation, startup debris
+/// sweep & restart reload, mid-build `rebuild.lock` yield, and opt-in `tt_auto_hits`.
+#[tokio::test]
+async fn tt_disk_panic_cancel_sweep_reload_lock_yield_and_auto_hits() {
+    let dir = scratch("lifecycle");
+    let g = town();
+
+    // A. Tight disk refuses up-front with `disk_full` and leaves zero spill dirs.
+    {
+        let pool = write_pool(g, &dir.join("disk-map"), POOL);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let reg = map.region().to_string();
+        let s = Settings {
+            dir: dir.join("disk-pot"),
+            files: [(reg.clone(), 2)].into_iter().collect(),
+            tt_files: [(reg, 2)].into_iter().collect(),
+            keep_free: 0,
+            tt_keep_free: Some(u64::MAX),
+            threads: 1,
+            memory_margin: 0,
+            ..Settings::default()
+        };
+        let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+        let (st, res) = call(
+            &app,
+            paths::PREPARE,
+            json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "turnTable": true}),
+        )
+        .await;
+        assert_eq!(st, 202, "{res}");
+        assert_eq!(res["turnTable"]["status"], "refused");
+        assert_eq!(res["turnTable"]["reason"], "disk_full");
+        assert!(files_in(cache(&app).dir()).is_empty(), "zero spill or partial files on refusal");
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    // B. Panic mid-build & shutdown cancel mid-build preserve warm `.tt` and leave zero debris.
+    {
+        let app = served_tt(&dir.join("panic-cancel"), 2, 1);
+        let p_a = wide_bike();
+        let h_a = tt_hash(g, &p_a);
+        assert_eq!(cache(&app).request_tt_with_origin(&p_a, Origin::Internal), TtRequestOutcome::Queued);
+        settle_all(&app);
+        assert!(cache(&app).has_tt_profile(&p_a));
+        let path_a = cache(&app).dir().join(tt_file_name(&h_a));
+        assert!(path_a.exists());
+
+        // Panic on replacement `.tt` build.
+        let p_b = custom_bike(json!({"parks": 4.4, "vibrant": 4.4}));
+        let h_b = tt_hash(g, &p_b);
+        runner(&app).panic_next.store(true, Ordering::Relaxed);
+        assert_eq!(cache(&app).request_tt_with_origin(&p_b, Origin::Internal), TtRequestOutcome::Queued);
+        settle_all(&app);
+        assert_eq!(cache(&app).health()["turnTables"]["failed"], 1);
+        assert!(cache(&app).has_tt_profile(&p_a), "panicked .tt build must not evict warm .tt");
+        assert!(path_a.exists());
+        assert!(!cache(&app).has_tt(&h_b));
+        assert_eq!(
+            cache(&app).request_tt_with_origin(&p_b, Origin::Internal),
+            TtRequestOutcome::Refused(TtRefusal::FailedCooldown)
+        );
+
+        // Shutdown cancellation mid-build preserves warm `.tt` and leaves zero spill/building debris.
+        let p_c = custom_bike(json!({"parks": 3.7, "vibrant": 3.7}));
+        let (go, entered) = hold(&app);
+        assert_eq!(cache(&app).request_tt_with_origin(&p_c, Origin::Internal), TtRequestOutcome::Queued);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let r = runner(&app).clone();
+        let stopper = std::thread::spawn(move || r.shutdown(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(20));
+        release(&app);
+        drop(go);
+        stopper.join().unwrap();
+
+        assert!(cache(&app).has_tt_profile(&p_a));
+        assert!(path_a.exists());
+        assert_eq!(files_in(cache(&app).dir()), vec![tt_file_name(&h_a)], "zero leftover debris");
+
+        // C. Startup sweep deletes pre-planted debris & reloads valid `<hash>.tt` on restart!
+        let build_dir = cache(&app).dir().to_path_buf();
+        std::fs::create_dir_all(build_dir.join("spill-0123456789abcdef-99-0")).unwrap();
+        std::fs::write(build_dir.join("spill-0123456789abcdef-99-0/up-shard.tmp"), b"x").unwrap();
+        std::fs::create_dir_all(build_dir.join(".sw-tt-spill-99-0")).unwrap();
+        std::fs::write(build_dir.join(".sw-tt-spill-99-0/out.tmp"), b"y").unwrap();
+        std::fs::write(build_dir.join("0123456789abcdef.tt.building"), b"half").unwrap();
+        std::fs::write(build_dir.join("0123456789abcdef.tt.building.partial.123.4"), b"half").unwrap();
+        std::fs::write(build_dir.join("0123456789abcdef.tt.partial.123.4"), b"half").unwrap();
+        std::fs::write(build_dir.join("0123456789abcdef.w.partial.123.4"), b"half").unwrap();
+
+        // Reload using the existing `.hier` on disk so `pool.id` matches `<build_dir>`.
+        let existing_hier = dir.join("panic-cancel").join("map").join("town.swmap.hier");
+        let reloaded_pool = Arc::new(sidewinder_core::hierarchy::Pool::load(&existing_hier, g).unwrap());
+        let reg = app.maps[0].region().to_string();
+        let new_runner = Runner::start(1, 0, usize::MAX).unwrap();
+        let tt_cfg = TtCacheConfig {
+            files: 2,
+            keep_free: Some(0),
+            frontal_mb: 64,
+        };
+        let (reopened, removed) = Cache::open_with_tt(
+            &reg,
+            &dir.join("panic-cancel").join("potentials"),
+            2,
+            tt_cfg,
+            g,
+            reloaded_pool.clone(),
+            new_runner.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 6, "all 6 pre-planted debris entries must be swept: {removed:?}");
+        assert_eq!(files_in(reopened.dir()), vec![tt_file_name(&h_a)]);
+        assert_eq!(reopened.tt_len(), 1);
+        assert!(reopened.has_tt_profile(&p_a));
+        assert!(
+            reloaded_pool.turn_table_for(g, &p_a).is_some(),
+            "reloaded .tt must be attached into Pool::dynamic_turn_tables"
+        );
+        new_runner.shutdown(Duration::from_secs(5));
+    }
+
+    // D. Mid-build `rebuild.lock` cooperative yield!
+    {
+        let lock_path = dir.join("rebuild.lock");
+        let lock_file = std::fs::File::create(&lock_path).unwrap();
+        drop(lock_file);
+
+        let pool = write_pool(g, &dir.join("lock-map"), POOL);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let reg = map.region().to_string();
+        let s = Settings {
+            dir: dir.join("lock-pot"),
+            files: [(reg.clone(), 0)].into_iter().collect(),
+            tt_files: [(reg.clone(), 2)].into_iter().collect(),
+            keep_free: 0,
+            tt_keep_free: Some(0),
+            tt_frontal_mb: 64,
+            threads: 1,
+            lock_file: Some(lock_path.clone()),
+            memory_margin: 0,
+            ..Settings::default()
+        };
+        let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+        runner(&app).set_tt_lock_check_interval(Duration::ZERO);
+        let p = wide_bike();
+
+        let (go, entered) = hold(&app);
+        assert_eq!(cache(&app).request_tt_with_origin(&p, Origin::Internal), TtRequestOutcome::Queued);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Acquire exclusive flock while Stage (b) is mid-build, then release `at_level`.
+        let held_lock = std::fs::File::open(&lock_path).unwrap();
+        assert!(probe::try_lock_exclusive(&held_lock));
+        release(&app);
+        drop(go);
+
+        // Wait until the `.tt` job yields cooperatively and re-queues as deferred.
+        let t = Instant::now();
+        while cache(&app).health()["turnTables"]["deferred"].as_u64().unwrap_or(0) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "expected mid-build lock deferral");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let h = cache(&app).health();
+        assert_eq!(h["turnTables"]["lastDeferred"], "rebuild lock acquired mid-build");
+        assert_eq!(h["turnTables"]["failed"], 0);
+        assert_eq!(cache(&app).tt_len(), 0);
+        assert!(files_in(cache(&app).dir()).is_empty(), "cooperative yield leaves zero debris");
+        // While deferred, `prepare {"turnTable": true}` reports `"building"`!
+        let (_, mid_res) = call(
+            &app,
+            paths::PREPARE,
+            json!({"profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "turnTable": true}),
+        )
+        .await;
+        assert_eq!(mid_res["turnTable"]["status"], "building", "{mid_res}");
+
+        // Release exclusive lock and wake deferred job -> completes cleanly!
+        drop(held_lock);
+        {
+            let mut q = runner(&app).queue.lock().unwrap();
+            for j in &mut q.jobs {
+                j.ready = Instant::now();
+            }
+            runner(&app).wake.notify_all();
+        }
+        settle_all(&app);
+        assert!(cache(&app).has_tt_profile(&p));
+        assert!(app.maps[0].turn_table_for(&p).is_some());
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    // E. Opt-in `tt_auto_hits = 2`: 1st route does not build `.tt`, 2nd route promotes it!
+    {
+        let pool = write_pool(g, &dir.join("auto-map"), POOL);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let reg = map.region().to_string();
+        let s = Settings {
+            dir: dir.join("auto-pot"),
+            files: [(reg.clone(), 0)].into_iter().collect(),
+            tt_files: [(reg.clone(), 2)].into_iter().collect(),
+            keep_free: 0,
+            tt_keep_free: Some(0),
+            tt_frontal_mb: 64,
+            tt_auto_hits: 2,
+            threads: 1,
+            memory_margin: 0,
+            ..Settings::default()
+        };
+        let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+        let (a, b) = (at(g, 3, 0.4).point, at(g, 200, 0.6).point);
+        let body = json!({"mode": "bike", "profile": "safer", "preferences": {"parks": 5, "vibrant": 5}, "waypoints": [a, b]});
+        let (st, _) = call(&app, paths::ROUTE, body.clone()).await;
+        assert_eq!(st, 200);
+        settle_all(&app);
+        assert_eq!(cache(&app).tt_len(), 0, "1st hit below threshold must not enqueue");
+
+        let (st, _) = call(&app, paths::ROUTE, body).await;
+        assert_eq!(st, 200);
+        settle_all(&app);
+        assert_eq!(cache(&app).tt_len(), 1, "2nd hit reaching threshold must promote .tt");
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

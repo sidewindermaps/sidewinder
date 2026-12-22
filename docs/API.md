@@ -1406,11 +1406,37 @@ A **custom profile's first long leg** can be slow once. `POST /v1/profiles/prepa
 
 ## POST /v1/profiles/prepare
 
-A rider or driver saved a custom profile: make its long-trip data now, so its first long trip is fast. Send what you'd route with, `mode`, `profile`, `preferences` and `modifiers` (each combination of preferences and modifiers is its own profile here), checked as a route's are: any other field or a value out of range is 400 with the same messages. `mode: "car"` is accepted for keys whose plan permits driving (enforcing the `driving` gate; regions whose graphs lack car ways are skipped). Keyed, counted and admitted like a route (a 429 or 503 `busy` as a route would get). **Internal keys and public keys granted the `customize` capability queue customization** (public keys run only when public customization is enabled via `--customize-public-hits` and `--customize-public-per-hour`, and stay inside separate public queue, hourly-budget, priority, and cache-eviction limits); any other key gets the current read-only estimate, and a long leg it asks for queues nothing either. It answers at once, 202:
+A rider or driver saved a custom profile: make its long-trip data now, so its first long trip is fast. Send what you'd route with, `mode`, `profile`, `preferences` and `modifiers` (each combination of preferences and modifiers is its own profile here), checked as a route's are: any other field or a value out of range is 400 with the same messages. Optional additive fields:
+
+| Field | Means |
+|---|---|
+| `turnTable` | Optional boolean (`false` by default). When `true`, also requests an exact Turn-Table CCH sidecar (`.tt`) on eligible custom profiles where the server has `--customize-tt` enabled, and includes an additive `"turnTable"` readiness object in the 202 response. When omitted or `false`, the response is unchanged. |
+| `sides` | Optional walking-sides override (`true`/`false`), matching `/v1/route` and `/v1/matrix`. Sending `sides: true` for bike or car returns `400 bad_request`. Walking profiles default to `sides: true` (ineligible for turn-tables); pass `sides: false` to prepare an unsided walking turn-table. |
+| `region` | Optional target region id (e.g. `"north-america"` or `"europe"`). When omitted, prepares across every eligible region with customization enabled; an unknown region returns `400 bad_request`. |
+
+`mode: "car"` is accepted for keys whose plan permits driving (enforcing the `driving` gate; regions whose graphs lack car ways are skipped). Keyed, counted and admitted like a route (a 429 or 503 `busy` as a route would get). **Internal keys and public keys granted the `customize` capability queue customization** (public scalar weights run when `--customize-public-hits` is enabled; public `.tt` builds run when `--customize-tt-public-per-hour > 0`, both inside separate public queue, hourly-budget, priority, and cache-eviction limits); any other key gets the current read-only status without mutating server caches. It answers at once, 202:
 
 ```json
 {"id": "p2-1e6a360d01227905", "estimate": "preparing"}
 ```
+
+When `turnTable: true` is sent, the 202 response keeps `id`, `estimate` (scalar `.w` readiness, still queued ahead of `.tt` so A* speeds up immediately), and `meta`, and adds `"turnTable"`:
+
+```json
+{
+  "id": "p2-1e6a360d01227905",
+  "estimate": "preparing",
+  "turnTable": {
+    "status": "queued",
+    "regions": {
+      "north-america": "ready",
+      "europe": "queued"
+    }
+  }
+}
+```
+
+`turnTable.status` aggregates the worst state across target regions: `ready` (prebuilt or cached `.tt` actively serving), `building` (currently building or waiting on an external lock/memory probe), `queued` (waiting behind scalar `.w` or earlier `.tt` jobs), `refused` (with `reason` such as `not_in_plan`, `public_disabled`, `not_custom`, `queue_full`, `hourly_limit`, `public_limit`, `in_use`, `disk_full`, `cooldown`, `failed_cooldown`, or `hash_collision`, plus `message`), `disabled` (`custom_tt_disabled` or `no_down_topology`), or `ineligible` (`sided_walk`, `dynamic_car_turns`, `alleycat`, or `negative_turns`, checked before quota checks).
 
 (Missouri, 2026-11-11: `{"mode": "bike", "profile": "safer", "preferences": {"parks": 5, "vibrant": 5}}`; the same request two seconds later answered `own`. North America would take a minute or two.)
 

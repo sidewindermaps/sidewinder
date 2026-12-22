@@ -121,7 +121,7 @@ impl Map {
             let mut lru = self.custom.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(m) = lru.get(p) {
                 drop(lru);
-                self.touch_cached_potentials(&m);
+                self.touch_cached_handles(&m);
                 return m;
             }
             lru.generation()
@@ -146,20 +146,24 @@ impl Map {
             }
         };
         drop(retired);
-        self.touch_cached_potentials(&m);
+        self.touch_cached_handles(&m);
         m
     }
 
-    /// A cached profile searched under, as its own or as a bound, is the
-    /// last evicted; touch the secondary bound first so the primary bound
-    /// stays strictly most-recently-used when both come from the cache.
-    fn touch_cached_potentials(&self, m: &Metric<'static>) {
+    /// A cached profile searched under, as its own or as a bound (or via a
+    /// hot-loaded `.tt` sidecar), is evicted last and protected by `IN_USE` /
+    /// `TT_IN_USE`; touch the secondary bound first so the primary bound stays
+    /// strictly most-recently-used when both come from the cache.
+    fn touch_cached_handles(&self, m: &Metric<'static>) {
         if let Some(cache) = &self.cache {
             if let Some(e2) = &m.secondary_potential {
                 cache.touch(&e2.potentials);
             }
             if let Some(e) = &m.potential {
                 cache.touch(&e.potentials);
+            }
+            if let Some(tt) = &m.turn_table {
+                cache.touch_tt(tt);
             }
         }
     }
@@ -329,6 +333,48 @@ impl Map {
         }
     }
 
+    /// Requests a custom turn-table CCH sidecar (`.tt`) on this map under
+    /// `Origin::Internal`.
+    pub fn prepare_tt(&self, p: &Params) -> crate::customizer::TtRequestOutcome {
+        self.prepare_tt_with_origin(p, crate::customizer::Origin::Internal)
+    }
+
+    /// Requests a custom turn-table CCH sidecar (`.tt`) on this map under
+    /// `Origin::Public` isolation (never mutates `self.custom`).
+    pub(crate) fn prepare_tt_public(&self, p: &Params) -> crate::customizer::TtRequestOutcome {
+        self.prepare_tt_with_origin(p, crate::customizer::Origin::Public)
+    }
+
+    fn prepare_tt_with_origin(&self, p: &Params, origin: crate::customizer::Origin) -> crate::customizer::TtRequestOutcome {
+        if self.has_static_turn_table(p) {
+            return crate::customizer::TtRequestOutcome::Ready;
+        }
+        if !p.custom {
+            return crate::customizer::TtRequestOutcome::Refused(crate::customizer::TtRefusal::NotCustom);
+        }
+        let Some(cache) = &self.cache else {
+            return crate::customizer::TtRequestOutcome::Disabled(if self.tt_no_down {
+                crate::customizer::TtDisabledReason::NoDownTopology
+            } else {
+                crate::customizer::TtDisabledReason::CustomTtDisabled
+            });
+        };
+        if p.is_car() && self.g.car_ways.is_empty() {
+            return crate::customizer::TtRequestOutcome::Disabled(crate::customizer::TtDisabledReason::CustomTtDisabled);
+        }
+        cache.request_tt_with_origin(p, origin)
+    }
+
+    /// Opt-in automatic `.tt` promotion on route/matrix hits (`tt_auto_hits` /
+    /// `tt_public_auto_hits`). Pure no-op when disabled (the default).
+    pub fn record_tt_auto_hit(&self, p: &Params, origin: crate::customizer::Origin) -> bool {
+        if !p.custom || (p.is_car() && self.g.car_ways.is_empty()) {
+            return false;
+        }
+        let Some(cache) = &self.cache else { return false };
+        cache.record_tt_auto_hit(p, origin)
+    }
+
     /// `p`'s estimate as prepare answers it: `estimate_of`, but `preparing`
     /// while its own weights are queued or being made, even where its long
     /// legs are bounded within λ 3 meanwhile (which routes still say as
@@ -373,17 +419,190 @@ pub(crate) fn customize_access(app: &App, grant: &crate::gates::Grant) -> crate:
     }
 }
 
+/// Access decision for `POST /v1/profiles/prepare {"turnTable": true}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TtAccess {
+    Internal,
+    Public,
+    /// Caller may inspect whether a `.tt` is already `"ready"`, but cannot enqueue
+    /// new builds (refused with the inner reason). Never mutates `Map::custom`.
+    ReadOnly(crate::customizer::TtRefusal),
+}
+
+pub(crate) fn customize_tt_access(app: &App, grant: &crate::gates::Grant) -> TtAccess {
+    match grant.access {
+        crate::clients::Access::Internal => TtAccess::Internal,
+        crate::clients::Access::Public => {
+            let allowed = grant
+                .identity
+                .as_ref()
+                .is_some_and(|who| app.keys.refuse(who, &[crate::gates::Capability::CUSTOMIZE]).is_none());
+            if !allowed {
+                return TtAccess::ReadOnly(crate::customizer::TtRefusal::NotInPlan);
+            }
+            let enabled = app.customizer.as_ref().is_some_and(|r| r.tt_public_enabled());
+            if enabled {
+                TtAccess::Public
+            } else {
+                TtAccess::ReadOnly(crate::customizer::TtRefusal::PublicDisabled)
+            }
+        }
+    }
+}
+
+/// Fast access check for opt-in `.tt` auto-promotion on `/v1/route` and `/v1/matrix`.
+/// Returns `Off` immediately when `tt_auto_hits == 0` / `tt_public_auto_hits == 0`.
+pub(crate) fn customize_tt_auto_access(app: &App, grant: &crate::gates::Grant) -> crate::customizer::CustomizeAccess {
+    let Some(runner) = &app.customizer else {
+        return crate::customizer::CustomizeAccess::Off;
+    };
+    match grant.access {
+        crate::clients::Access::Internal => {
+            if runner.tt_auto_threshold(crate::customizer::Origin::Internal) > 0 {
+                crate::customizer::CustomizeAccess::Internal
+            } else {
+                crate::customizer::CustomizeAccess::Off
+            }
+        }
+        crate::clients::Access::Public => {
+            if runner.tt_auto_threshold(crate::customizer::Origin::Public) == 0 {
+                return crate::customizer::CustomizeAccess::Off;
+            }
+            let allowed = grant
+                .identity
+                .as_ref()
+                .is_some_and(|who| app.keys.refuse(who, &[crate::gates::Capability::CUSTOMIZE]).is_none());
+            if allowed {
+                crate::customizer::CustomizeAccess::Public
+            } else {
+                crate::customizer::CustomizeAccess::Off
+            }
+        }
+    }
+}
+
+/// Evaluates the `"turnTable"` response object for `POST /v1/profiles/prepare`
+/// when `turnTable: true`.
+fn evaluate_prepare_tt(worker: &App, p: &Params, region_filter: Option<&str>, tt_access: TtAccess) -> Value {
+    use crate::customizer::{TtDisabledReason, TtRefusal, TtRequestOutcome};
+    // 1. Profile eligibility always runs before region/quota checks.
+    if let Err(reason) = sidewinder_core::hierarchy::turn_table::check_eligible(p) {
+        return json!({
+            "status": "ineligible",
+            "reason": reason.code(),
+            "message": reason.message(),
+        });
+    }
+    let target_maps: Vec<&Map> = worker
+        .maps
+        .iter()
+        .filter(|m| region_filter.is_none_or(|r| m.region == r) && (!p.is_car() || !m.g.car_ways.is_empty()))
+        .collect();
+    if target_maps.is_empty() {
+        return json!({
+            "status": "disabled",
+            "reason": TtDisabledReason::CustomTtDisabled.code(),
+            "message": TtDisabledReason::CustomTtDisabled.message(),
+        });
+    }
+
+    // 2. Built-in profiles (`!p.custom`): ready if prebuilt static `.tt` is loaded,
+    //    refused (`not_custom`) if `.tt` customizer is on, else disabled.
+    if !p.custom {
+        if target_maps.iter().all(|m| m.has_static_turn_table(p)) {
+            let regions: serde_json::Map<String, Value> = target_maps.iter().map(|m| (m.region.clone(), json!("ready"))).collect();
+            return json!({
+                "status": "ready",
+                "regions": Value::Object(regions),
+            });
+        }
+        let any_enabled = target_maps
+            .iter()
+            .any(|m| m.cache.as_ref().is_some_and(|c| c.tt_files() > 0) || m.has_static_turn_table(p));
+        if !any_enabled {
+            let reason = if target_maps.iter().any(|m| m.tt_no_down) {
+                TtDisabledReason::NoDownTopology
+            } else {
+                TtDisabledReason::CustomTtDisabled
+            };
+            return json!({
+                "status": "disabled",
+                "reason": reason.code(),
+                "message": reason.message(),
+            });
+        }
+        let regions: serde_json::Map<String, Value> = target_maps
+            .iter()
+            .filter(|m| m.cache.as_ref().is_some_and(|c| c.tt_files() > 0) || m.has_static_turn_table(p))
+            .map(|m| {
+                let st = if m.has_static_turn_table(p) { "ready" } else { "refused" };
+                (m.region.clone(), json!(st))
+            })
+            .collect();
+        return json!({
+            "status": "refused",
+            "reason": TtRefusal::NotCustom.code(),
+            "message": TtRefusal::NotCustom.message(),
+            "regions": Value::Object(regions),
+        });
+    }
+
+    // 3. Custom profiles (`p.custom == true`): evaluate every target region that
+    //    has custom `.tt` enabled (or a static `.tt`).
+    let tt_on: Vec<&Map> = target_maps
+        .iter()
+        .copied()
+        .filter(|m| m.cache.as_ref().is_some_and(|c| c.tt_files() > 0) || m.has_static_turn_table(p))
+        .collect();
+    if tt_on.is_empty() {
+        let reason = if target_maps.iter().any(|m| m.tt_no_down) {
+            TtDisabledReason::NoDownTopology
+        } else {
+            TtDisabledReason::CustomTtDisabled
+        };
+        return json!({
+            "status": "disabled",
+            "reason": reason.code(),
+            "message": reason.message(),
+        });
+    }
+
+    let mut regions = serde_json::Map::with_capacity(tt_on.len());
+    let mut worst: Option<TtRequestOutcome> = None;
+    for m in tt_on {
+        let outcome = match tt_access {
+            TtAccess::Internal => m.prepare_tt(p),
+            TtAccess::Public => m.prepare_tt_public(p),
+            TtAccess::ReadOnly(refusal) => {
+                if m.has_static_turn_table(p) || m.cache.as_ref().is_some_and(|c| c.has_tt_profile(p)) {
+                    TtRequestOutcome::Ready
+                } else {
+                    TtRequestOutcome::Refused(refusal)
+                }
+            }
+        };
+        regions.insert(m.region.clone(), json!(outcome.status_str()));
+        if worst.is_none_or(|cur| outcome.rank() > cur.rank()) {
+            worst = Some(outcome);
+        }
+    }
+    let worst = worst.expect("tt_on is non-empty");
+    let mut out = json!({
+        "status": worst.status_str(),
+        "regions": Value::Object(regions),
+    });
+    if let Some((code, msg)) = worst.reason_and_message() {
+        out["reason"] = json!(code);
+        out["message"] = json!(msg);
+    }
+    out
+}
+
 /// `POST /v1/profiles/prepare`: queues background customization for a custom
-/// profile in every region whose customizer is on, whatever bounds its long
-/// legs today. Answers 202 immediately with the profile's id and its estimate
-/// over those regions, the worst of them: `own`, `preparing`, `shared`, or
-/// `none`.
-///
-/// Internal keys queue directly; public keys granted `Capability::CUSTOMIZE`
-/// queue under `Origin::Public` isolation when public customization is enabled.
-/// Other keys receive the current read-only estimate without mutating the
-/// custom metric cache. Enqueueing runs off the async runtime without taking a
-/// routing search worker permit.
+/// profile in every region whose customizer is on (or in `region` when given),
+/// whatever bounds its long legs today. Answers 202 immediately with the
+/// profile's id, its scalar `estimate`, and (when `turnTable: true`) an
+/// additive `turnTable` readiness object.
 pub(super) async fn prepare_handler(
     State(app): State<Arc<App>>,
     Extension(grant): Extension<crate::gates::Grant>,
@@ -393,7 +612,7 @@ pub(super) async fn prepare_handler(
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let resolved = street::of(&body.street).clone();
+    let mut resolved = street::of(&body.street).clone();
     if resolved.mode == "car" {
         match crate::gates::driving(&app, &grant) {
             Ok(driving) => uses.extend(driving),
@@ -403,7 +622,21 @@ pub(super) async fn prepare_handler(
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
         return *r;
     }
+    if body.sides == Some(true) && !resolved.params.foot {
+        return answer(Err(Problem::bad("Sides is a walking setting.")));
+    }
+    if let Some(sides) = body.sides {
+        resolved.params.sides = sides;
+    }
+    if let Some(ref r) = body.region
+        && !app.maps.iter().any(|m| m.region == *r)
+    {
+        return answer(Err(Problem::bad(format!("There's no region called {}.", street::sanitize_field(r)))));
+    }
     let access = customize_access(&app, &grant);
+    let tt_access = customize_tt_access(&app, &grant);
+    let turn_table = body.turn_table;
+    let region_filter = body.region.clone();
     let what = street::log_line("prepare", &resolved, 1);
     let started = Instant::now();
     let worker = app.clone();
@@ -412,7 +645,7 @@ pub(super) async fn prepare_handler(
         let on: Vec<&Map> = worker
             .maps
             .iter()
-            .filter(|m| m.cache.is_some() && (!p.is_car() || !m.g.car_ways.is_empty()))
+            .filter(|m| region_filter.as_deref().is_none_or(|r| m.region == r) && m.cache.is_some() && (!p.is_car() || !m.g.car_ways.is_empty()))
             .collect();
         let estimate = on
             .iter()
@@ -429,12 +662,21 @@ pub(super) async fn prepare_handler(
             })
             .max_by_key(|e| street::estimate_rank(e))
             .unwrap_or("none");
-        json!({"id": resolved.echo()["id"].clone(), "estimate": estimate, "meta": worker.meta(started, None, &[])})
+        let mut response = json!({
+            "id": resolved.echo()["id"].clone(),
+            "estimate": estimate,
+            "meta": worker.meta(started, None, &[]),
+        });
+        if turn_table {
+            response["turnTable"] = evaluate_prepare_tt(&worker, p, region_filter.as_deref(), tt_access);
+        }
+        response
     })
     .await
     .ok_or_else(|| Problem::new(500, "internal", "Couldn't prepare that profile. Try again in a moment."));
     let ms = (started.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
     match &out {
+        Ok(v) if turn_table => eprintln!("{what}: {} (tt={}) in {ms} ms", v["estimate"], v["turnTable"]["status"]),
         Ok(v) => eprintln!("{what}: {} in {ms} ms", v["estimate"]),
         Err(p) => eprintln!("{what}: {} {} in {ms} ms", p.status, p.code),
     }
@@ -446,10 +688,21 @@ pub(super) async fn prepare_handler(
     response
 }
 
-/// A prepare request: only the street choice.
+/// A prepare request: street choice plus optional turn-table acceleration,
+/// walking-sides override, and target region filter.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Prepare {
+    /// Request an exact Turn-Table CCH sidecar (`.tt`) in addition to scalar
+    /// hierarchy weights (`.w`). Defaults to `false` (unchanged behavior).
+    #[serde(default)]
+    pub turn_table: bool,
+    /// Optional walking-sides override, matching `RouteBody` and `MatrixBody`.
+    #[serde(default)]
+    pub sides: Option<bool>,
+    /// Optional target region id (e.g. `"north-america"` or `"europe"`).
+    #[serde(default)]
+    pub region: Option<String>,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -516,7 +769,18 @@ pub(super) fn hierarchy(app: &App) -> Value {
             let pool = match (&map.hierarchy, &map.cache) {
                 (Some(pool), Some(cache)) => {
                     let h = cache.health();
-                    json!({"pool": pool.names(), "cached": h["cached"], "preparing": h["preparing"], "deferred": h["deferred"], "lastDeferred": h["lastDeferred"]})
+                    let mut obj = json!({
+                        "pool": pool.names(),
+                        "cached": h["cached"],
+                        "preparing": h["preparing"],
+                        "deferred": h["deferred"],
+                        "lastDeferred": h["lastDeferred"],
+                    });
+                    if cache.tt_files() > 0 {
+                        obj["turnTablesCached"] = json!(cache.tt_len());
+                        obj["turnTablesPreparing"] = json!(cache.tt_preparing_count());
+                    }
+                    obj
                 }
                 (Some(pool), None) => json!({"pool": pool.names()}),
                 (None, _) => json!("none"),
@@ -874,6 +1138,7 @@ mod tests {
             after_settled: crate::customizer::AFTER_SETTLED,
             public_hits: 0,
             public_per_hour: None,
+            ..crate::customizer::Settings::default()
         };
         let mut store = crate::clients::Store::defaults();
         for (id, key) in [("pub-ok", "pub-ok-key"), ("no-prefs", "no-prefs-key"), ("no-mods", "no-mods-key")] {

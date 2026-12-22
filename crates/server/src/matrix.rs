@@ -70,6 +70,9 @@ pub struct MatrixBody {
     pub max_duration: f64,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
+    /// Opt-in `.tt` auto-promotion access (`Off` when auto-hit thresholds are `0`).
+    #[serde(skip)]
+    pub customize_tt: crate::customizer::CustomizeAccess,
 }
 
 crate::street_request! { MatrixBody => Matrix }
@@ -386,6 +389,15 @@ impl App {
             .ok_or_else(off_map)?;
         if p.is_car() && map.g.car_ways.is_empty() {
             return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
+        }
+        match body.customize_tt {
+            crate::customizer::CustomizeAccess::Off => {}
+            crate::customizer::CustomizeAccess::Internal => {
+                map.record_tt_auto_hit(&p, crate::customizer::Origin::Internal);
+            }
+            crate::customizer::CustomizeAccess::Public => {
+                map.record_tt_auto_hit(&p, crate::customizer::Origin::Public);
+            }
         }
         let drive = p
             .is_car()
@@ -1324,7 +1336,7 @@ pub(crate) async fn matrix_handler(
     axum::Extension(grant): axum::Extension<crate::gates::Grant>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let (body, mut uses): (MatrixBody, Vec<crate::gates::Capability>) = match crate::read_body(&app, body) {
+    let (mut body, mut uses): (MatrixBody, Vec<crate::gates::Capability>) = match crate::read_body(&app, body) {
         Ok(b) => b,
         Err(r) => return *r,
     };
@@ -1346,6 +1358,7 @@ pub(crate) async fn matrix_handler(
     }) {
         return *r;
     }
+    body.customize_tt = crate::profiles::customize_tt_auto_access(&app, &grant);
     let what = street::log_line("matrix", &street, body.to.len());
     run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.matrix_controlled(&body, control).map(|out| street::with_profile(app, out, &street))

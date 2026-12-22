@@ -67,6 +67,7 @@ fn served_graph_public(
         after_settled: customizer::AFTER_SETTLED,
         public_hits,
         public_per_hour,
+        ..Settings::default()
     };
     let mut app = App::of(map);
     if keyed {
@@ -582,11 +583,9 @@ fn a_shutdown_cancels_and_a_new_map_drops_the_old_files() {
     assert_eq!(removed.len(), 2, "{removed:?}");
     assert_eq!(files_in(&made), vec![format!("{}.w", key(&app, &mild))]);
     // Another map (another build): the old map's directory goes.
-    let other_map = write_pool(g, &dir.join("rebuilt"), &["safer", "direct"]);
-    let other_map = Arc::new(sidewinder_core::hierarchy::Pool {
-        id: format!("{}x", other_map.id),
-        ..Arc::try_unwrap(other_map).ok().unwrap()
-    });
+    let mut other_map = Arc::try_unwrap(write_pool(g, &dir.join("rebuilt"), &["safer", "direct"])).ok().unwrap();
+    other_map.id = format!("{}x", other_map.id);
+    let other_map = Arc::new(other_map);
     let (fresh, removed) = customizer::Cache::open(&region, &dir.join("potentials"), 2, g, other_map, runner.clone(), Default::default()).unwrap();
     assert!(fresh.is_empty());
     assert!(!made.exists(), "the old build's files are gone: {removed:?}");
@@ -1079,6 +1078,7 @@ async fn capability_gate_blocks_unauthorized_public_keys_and_allows_authorized_o
         after_settled: customizer::AFTER_SETTLED,
         public_hits: 3,
         public_per_hour: None,
+        ..Settings::default()
     };
     let mut store = clients::Store::defaults();
     for (id, plan, key) in [
@@ -1681,7 +1681,11 @@ fn running_public_job_promoted_to_internal_persists_defers_and_never_poisons_int
         if q.running.is_none() && q.jobs.iter().any(|j| j.key == k_def) {
             let job = q.jobs.iter().find(|j| j.key == k_def).unwrap();
             assert_eq!(job.origin, Origin::Internal, "deferred job must retain Internal promotion");
-            assert!(!job.mild, "deferred job must retain wide promotion");
+            assert_eq!(
+                job.kind,
+                customizer::JobKind::Weights { mild: false },
+                "deferred job must retain wide promotion"
+            );
             break;
         }
         drop(q);
@@ -1747,12 +1751,13 @@ fn running_public_job_promoted_to_internal_persists_defers_and_never_poisons_int
         let mut q = runner(&app).queue.lock().unwrap();
         q.jobs.push_back(customizer::Job {
             cache: c.clone(),
-            mild: false,
+            kind: customizer::JobKind::Weights { mild: false },
             origin: Origin::Public,
             key: k_exp.clone(),
             params: p_exp.clone(),
             queued: Instant::now() - Duration::from_secs(7200),
             ready: Instant::now(),
+            deferred: false,
         });
     }
     release(&app);
@@ -1862,6 +1867,7 @@ fn customizer_refuses_serving_hier_without_downward_topology() {
         after_settled: customizer::AFTER_SETTLED,
         public_hits: 0,
         public_per_hour: None,
+        ..Settings::default()
     };
     let app = App::of(map).with_customizer(&settings).unwrap();
     assert!(app.maps[0].cache.is_none());
@@ -1920,6 +1926,7 @@ async fn mixed_regions_customizer_skips_stripped_and_serves_full() {
         after_settled: customizer::AFTER_SETTLED,
         public_hits: 0,
         public_per_hour: None,
+        ..Settings::default()
     };
     let app = Arc::new(App::of(map_a).with_map(map_b).with_customizer(&settings).unwrap());
     assert!(app.customizer.is_some());

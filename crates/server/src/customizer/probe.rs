@@ -75,6 +75,16 @@ fn check_at(lock_file: Option<&Path>, need: u64, proc: &Path, cgroups: &Path, li
             }
         }
     }
+    check_lock(lock_file)
+}
+
+/// Non-blocking read-only shared flock probe on `lock_file`.
+///
+/// Returns `Ok(())` when `lock_file` is `None`, does not exist, or can be
+/// locked shared without blocking; returns `Err` when another process holds an
+/// exclusive lock (e.g., an active map rebuild). The descriptor is dropped
+/// immediately so no lock is held during customization.
+pub(super) fn check_lock(lock_file: Option<&Path>) -> Result<(), String> {
     let Some(path) = lock_file else {
         return Ok(());
     };
@@ -97,6 +107,13 @@ fn check_at(lock_file: Option<&Path>, need: u64, proc: &Path, cgroups: &Path, li
     }
     drop(file);
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn try_lock_exclusive(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` is a valid open descriptor owned by the caller.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
 #[cfg(test)]
@@ -134,20 +151,13 @@ mod tests {
         );
         std::fs::write(&max, "4096").unwrap();
         let lock = std::fs::File::create(&lock_path).unwrap();
-        use std::os::fd::AsRawFd;
-        // SAFETY: `lock` is a valid open file descriptor owned by this test.
-        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(try_lock_exclusive(&lock));
         assert!(probe(1).unwrap_err().contains("lock file"));
         assert!(check_at(None, 1, &proc, &groups, true).is_ok(), "None skips lock probe");
         drop(lock);
         assert!(probe(1).is_ok());
         let lock = std::fs::File::open(&lock_path).unwrap();
-        // SAFETY: `lock` is a valid open file descriptor owned by this test.
-        assert_eq!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0,
-            "probe released immediately"
-        );
+        assert!(try_lock_exclusive(&lock), "probe released immediately");
         drop(lock);
         std::fs::write(&stat, "file 123\n").unwrap();
         assert!(probe(1).unwrap_err().contains("anon"));

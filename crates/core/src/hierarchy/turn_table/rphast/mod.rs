@@ -49,7 +49,7 @@ pub enum MatrixCell {
 #[inline]
 pub fn metric_eligible<'a>(m: &'a Metric<'_>) -> Option<&'a TurnTable> {
     let tt = m.turn_table.as_deref()?;
-    if m.has_overlay() || m.sided() || !m.nonnegative_turns() {
+    if m.has_overlay() || m.sided() || m.p.alleycat || !m.nonnegative_turns() {
         return None;
     }
     if m.is_car() {

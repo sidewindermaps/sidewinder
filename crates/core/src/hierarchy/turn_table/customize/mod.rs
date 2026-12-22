@@ -29,6 +29,7 @@
 //!      each bucket right after reading.
 
 use super::super::customize::TopologyPrep;
+use super::super::supernode::SupernodeTree;
 use super::super::{Down, Hierarchy};
 use super::{Counts, Entry, LoopEntry, Profile, public_weight};
 use crate::cost::Metric;
@@ -83,8 +84,8 @@ pub struct Customized {
     pub seconds: [f64; 4],
 }
 
-/// Summary report returned by streaming [`customize_to_file_with_prep`] and
-/// [`customize_dry_run_with_prep`].
+/// Summary report returned by streaming [`customize_to_file_with_prep`],
+/// [`customize_to_file_with_options`], and [`customize_dry_run_with_prep`].
 #[derive(Clone, Debug)]
 pub struct WriteReport {
     /// Final `SWTTCH01` file size in bytes (`0` for dry-run).
@@ -94,6 +95,34 @@ pub struct WriteReport {
     pub seconds: [f64; 4],
     /// Peak temporary spill bytes simultaneously present on disk (`0` for in-memory spill).
     pub peak_spill_bytes: u64,
+}
+
+/// Options for live-server streaming `.tt` customization via
+/// [`customize_to_file_with_options`].
+#[derive(Clone, Copy, Debug)]
+pub struct StreamOptions<'a> {
+    /// Global frontal + contribution-block RAM budget across worker threads in
+    /// bytes (builder default: `2 GiB`; live serving host default: `384 MiB`).
+    pub frontal_budget_bytes: usize,
+    /// Parent directory for temporary spill shards; defaults to `path.parent()`.
+    pub spill_parent: Option<&'a Path>,
+    /// Optional pre-populated inverse rank map (`order[rank] == junction`),
+    /// borrowed from [`super::super::Pool`] to avoid a duplicate `4 * n`
+    /// allocation on live serving hosts.
+    pub existing_order: Option<&'a [u32]>,
+    /// Whether to run top-down perfect customization pruning (default `true`).
+    pub perfect_prune: bool,
+}
+
+impl Default for StreamOptions<'_> {
+    fn default() -> Self {
+        Self {
+            frontal_budget_bytes: front::DEFAULT_MAX_FRONTAL_BUDGET,
+            spill_parent: None,
+            existing_order: None,
+            perfect_prune: true,
+        }
+    }
 }
 
 /// Customizes `profile` on `h` with default settings (top-down perfect pruning enabled).
@@ -177,6 +206,72 @@ pub fn customize_to_file_with_prep(
         PlanConfig::default(),
         stop,
     )
+}
+
+/// Customizes `profile` on `h` via the streaming multifrontal engine with
+/// explicit live-host memory/spill options ([`StreamOptions`]) and writes the
+/// resulting `SWTTCH01` sidecar atomically to `path`.
+///
+/// Builds a transient [`SupernodeTree`] (dropping it before Phase 3 packing)
+/// and borrows [`StreamOptions::existing_order`] when supplied to avoid
+/// allocating a second inverse rank vector on serving hosts.
+///
+/// Returns `Ok(None)` if cancelled by `stop`.
+#[allow(clippy::too_many_arguments)]
+pub fn customize_to_file_with_options(
+    path: &Path,
+    g: &Graph,
+    h: &Hierarchy,
+    hierarchy_id: &str,
+    profile: &Profile,
+    opts: &StreamOptions<'_>,
+    meta: &Value,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WriteReport>> {
+    if stop() {
+        return Ok(None);
+    }
+    let default_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let spill_parent = opts.spill_parent.unwrap_or(default_parent);
+    let plan_cfg = PlanConfig {
+        max_frontal_budget: opts.frontal_budget_bytes.max(1),
+        ..PlanConfig::default()
+    };
+    let owned_order: Vec<u32>;
+    let junction: &[u32] = match opts.existing_order {
+        Some(order) => {
+            anyhow::ensure!(order.len() == h.n_states(), "existing_order length mismatch");
+            order
+        }
+        None => {
+            let n = h.n_states();
+            let mut j = vec![0u32; n];
+            for (v, &r) in h.rank.iter().enumerate() {
+                j[r as usize] = v as u32;
+            }
+            owned_order = j;
+            &owned_order
+        }
+    };
+    let sn = SupernodeTree::new(h);
+    let Some(ready) = run_phases_0_to_2_with(
+        g,
+        h,
+        profile,
+        opts.perfect_prune,
+        junction,
+        &sn,
+        SpillMode::Auto,
+        Some(spill_parent),
+        false,
+        plan_cfg,
+        stop,
+    )?
+    else {
+        return Ok(None);
+    };
+    drop(sn);
+    spill::pack_to_swttch01_file(path, g, h, hierarchy_id, profile, ready.buckets, ready.loops, meta, ready.seconds_pre, stop)
 }
 
 /// Outputs of Phases 0–2 ready to be streamed into Phase 3.
@@ -282,10 +377,39 @@ fn run_phases_0_to_2(
     plan_cfg: PlanConfig,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Phase2Ready>> {
+    run_phases_0_to_2_with(
+        g,
+        h,
+        profile,
+        perfect_prune,
+        &prep.junction,
+        prep.supernodes(),
+        spill_mode,
+        spill_parent,
+        fallback_temp_dir,
+        plan_cfg,
+        stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_phases_0_to_2_with(
+    g: &Graph,
+    h: &Hierarchy,
+    profile: &Profile,
+    perfect_prune: bool,
+    junction: &[u32],
+    sn: &SupernodeTree,
+    spill_mode: SpillMode,
+    spill_parent: Option<&Path>,
+    fallback_temp_dir: bool,
+    plan_cfg: PlanConfig,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Phase2Ready>> {
     let n = h.n_states();
     let num_arcs = h.n_arcs();
     assert_eq!(n, g.n_nodes(), "hierarchy size mismatch");
-    assert_eq!(prep.junction.len(), n, "topology prep size mismatch");
+    assert_eq!(junction.len(), n, "topology prep size mismatch");
 
     let latch = StopLatch::new(stop);
     if latch.poll() {
@@ -309,8 +433,7 @@ fn run_phases_0_to_2(
     }
 
     // Phase 0b: supernode chunking & memory-budget plan (zero `.hier` `down_*` reads!).
-    let sn = prep.supernodes();
-    let plan = ChunkPlan::build(g, h, &prep.junction, sn, perfect_prune, plan_cfg);
+    let plan = ChunkPlan::build(g, h, junction, sn, perfect_prune, plan_cfg);
 
     let use_disk = spill_mode.use_disk(num_arcs);
     let temp_dir = if use_disk {
@@ -336,7 +459,7 @@ fn run_phases_0_to_2(
         &m,
         &dir_weights,
         h,
-        &prep.junction,
+        junction,
         sn,
         &plan,
         perfect_prune,
@@ -354,7 +477,7 @@ fn run_phases_0_to_2(
     let t2 = Instant::now();
     let loops = bu_out.loops;
     if let Some(upward_spill) = bu_out.upward_spill {
-        let res = top_down::run_top_down(g, &m, &dir_weights, h, &prep.junction, sn, &plan, &loops, &upward_spill, &out_buckets, &latch)?;
+        let res = top_down::run_top_down(g, &m, &dir_weights, h, junction, sn, &plan, &loops, &upward_spill, &out_buckets, &latch)?;
         // Immediately unlink all upward spill shards before Phase 3 begins!
         upward_spill.unlink_all();
         if res.is_none() {
@@ -1603,6 +1726,50 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn customize_to_file_with_options_reuses_order_and_matches_with_prep_byte_for_byte() {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-900_000_000, 380_010_000],
+            [-899_990_000, 380_010_000],
+            [-899_980_000, 380_010_000],
+        ]);
+        for &(a, b) in &[(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5), (0, 4)] {
+            net.edge(a, b);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let order = junction_order(&j, &OrderParams { leaf: 2, ..Default::default() });
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let id = h.id();
+        let prep = TopologyPrep::with_order(&h, order.clone());
+        let params = Params::builtin("safer", None).unwrap();
+        let profile = Profile::of(&g, "safer", &params).unwrap();
+        let dir = temp_test_dir("stream-opts");
+        let fixed_meta = serde_json::json!({"seconds": null});
+
+        let p_prep = dir.join("prep.tt");
+        let p_opts = dir.join("opts.tt");
+        let r_prep = customize_to_file_with_prep(&p_prep, &g, &h, &id, &profile, true, &prep, &fixed_meta, Some(&dir), &|| false)
+            .unwrap()
+            .unwrap();
+        let opts = StreamOptions {
+            frontal_budget_bytes: 64 << 20,
+            spill_parent: Some(&dir),
+            existing_order: Some(&order),
+            perfect_prune: true,
+        };
+        let r_opts = customize_to_file_with_options(&p_opts, &g, &h, &id, &profile, &opts, &fixed_meta, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r_prep.counts, r_opts.counts);
+        assert_eq!(std::fs::read(&p_prep).unwrap(), std::fs::read(&p_opts).unwrap());
+        assert_no_leaks(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

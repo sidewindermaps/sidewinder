@@ -18,7 +18,8 @@ use crate::cost::{self, Params};
 use crate::graph::Graph;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 /// One profile's weights, as loaded.
 pub struct Pooled {
@@ -55,8 +56,13 @@ pub struct Pool {
     /// [`topology`](Self::topology) never panics on an empty pool.
     pub topology: Arc<Hierarchy>,
     pub profiles: Vec<Pooled>,
-    /// Turn-table CCH profiles loaded from `<hier>.<hash>.tt` sidecars.
+    /// Static startup turn-table CCH profiles loaded from `<hier>.<hash>.tt` sidecars.
     pub turn_tables: Vec<PooledTurnTable>,
+    /// Hot-loaded on-demand custom turn-table CCH profiles (server customizer).
+    dynamic_turn_tables: RwLock<Vec<Arc<PooledTurnTable>>>,
+    /// Lock-free count of `dynamic_turn_tables` so static-only servers never
+    /// acquire the `RwLock` on `turn_table_for`.
+    dynamic_tt_count: AtomicUsize,
     /// Optional symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`).
     pub distance: Option<Arc<DistancePotentials>>,
     /// Shared inverse rank table (`order[rank] -> junction`), populated eagerly
@@ -123,6 +129,8 @@ impl Pool {
             topology: topology.clone(),
             profiles: Vec::new(),
             turn_tables: Vec::new(),
+            dynamic_turn_tables: RwLock::new(Vec::new()),
+            dynamic_tt_count: AtomicUsize::new(0),
             distance: None,
             order: order.clone(),
             down: down.clone(),
@@ -189,6 +197,7 @@ impl Pool {
         let opened = key["opened"].as_bool().context("turn-table key has no opened flag")?;
         anyhow::ensure!(!opened, "turn-table sidecar must be customized with private streets closed");
         anyhow::ensure!(!params.sides, "turn-table sidecar cannot be built for sided walks");
+        anyhow::ensure!(!params.alleycat, "turn-table sidecar cannot be built for scofflaw/alleycat profiles");
         anyhow::ensure!(params.nonnegative_turns(), "turn-table sidecar has negative turn prices");
         anyhow::ensure!(
             !(params.is_car() && (!params.car_turn_per_km.is_finite() || params.car_turn_per_km > 0.0)),
@@ -283,6 +292,65 @@ impl Pool {
     pub fn weights(&self, path: &Path, g: &Graph) -> Result<Pooled> {
         let topology = self.topology().clone();
         Self::profile(path, g, &self.id, topology.n_arcs(), &topology)
+    }
+
+    /// Populates and validates the shared inverse rank table (`order[rank] -> junction`)
+    /// on the calling thread, returning a slice view into it.
+    pub fn ensure_order(&self) -> Result<&[u32]> {
+        turn_table::io::ensure_order(&self.topology, &self.order).context("invalid hierarchy rank permutation")
+    }
+
+    /// A turn-table CCH sidecar anywhere (the server's on-demand cache),
+    /// read and checked as one beside the hierarchy is.
+    ///
+    /// Enforces `has_down()` and populates `self.order` on the calling thread
+    /// so subsequent queries never stall building the inverse rank table or
+    /// panic on corrupt ranks.
+    pub fn load_turn_table(&self, path: &Path, g: &Graph) -> Result<PooledTurnTable> {
+        let Some(down) = &self.down else {
+            anyhow::bail!("turn-table sidecars require downward topology in .hier (rebuild without --no-down)");
+        };
+        self.ensure_order()?;
+        Self::turn_table_profile(path, g, &self.id, &self.topology, down, &self.order)
+    }
+
+    /// Hot-attaches a dynamically customized turn-table CCH profile.
+    pub fn insert_turn_table(&self, tt: Arc<PooledTurnTable>) {
+        let replaced = {
+            let mut dyn_tts = self.dynamic_turn_tables.write().unwrap_or_else(PoisonError::into_inner);
+            let old = if let Some(slot) = dyn_tts.iter_mut().find(|x| x.key_hash == tt.key_hash) {
+                Some(std::mem::replace(slot, tt))
+            } else {
+                dyn_tts.push(tt);
+                None
+            };
+            self.dynamic_tt_count.store(dyn_tts.len(), Ordering::Release);
+            old
+        };
+        drop(replaced);
+    }
+
+    /// Detaches a dynamically customized turn-table CCH profile by `key_hash`.
+    /// Returns the removed `Arc` so the caller can drop it outside locks.
+    pub fn remove_turn_table(&self, key_hash: &str) -> Option<Arc<PooledTurnTable>> {
+        let mut dyn_tts = self.dynamic_turn_tables.write().unwrap_or_else(PoisonError::into_inner);
+        let pos = dyn_tts.iter().position(|x| x.key_hash == key_hash)?;
+        let removed = dyn_tts.remove(pos);
+        self.dynamic_tt_count.store(dyn_tts.len(), Ordering::Release);
+        Some(removed)
+    }
+
+    /// Whether `p` has a prebuilt static turn-table CCH sidecar beside `.hier`.
+    pub fn has_static_turn_table(&self, g: &Graph, p: &Params) -> bool {
+        if p.sides || p.alleycat || self.turn_tables.is_empty() {
+            return false;
+        }
+        let Some(profile) = turn_table::Profile::of(g, "", p) else {
+            return false;
+        };
+        let hash = profile.key_hash();
+        let key = profile.key();
+        self.turn_tables.iter().any(|x| x.key_hash == hash && x.key == key)
     }
 
     /// The estimate for a request's model `p` on `g`: the weights
@@ -445,15 +513,30 @@ impl Pool {
     }
 
     /// Exact matching turn-table CCH for `p` on `g`, when loaded.
-    /// Never matches across different profiles, looser bounds, blends, or sided walks.
+    /// Never matches across different profiles, looser bounds, blends, sided
+    /// walks, or scofflaw/alleycat profiles. Dynamic on-demand tables attach
+    /// strictly to custom profiles (`p.custom == true`).
     pub fn turn_table_for(&self, g: &Graph, p: &Params) -> Option<Arc<TurnTable>> {
-        if p.sides || self.turn_tables.is_empty() {
+        if p.sides || p.alleycat {
+            return None;
+        }
+        let check_dynamic = p.custom && self.dynamic_tt_count.load(Ordering::Acquire) > 0;
+        if self.turn_tables.is_empty() && !check_dynamic {
             return None;
         }
         let profile = turn_table::Profile::of(g, "", p)?;
         let hash = profile.key_hash();
         let key = profile.key();
-        self.turn_tables.iter().find(|x| x.key_hash == hash && x.key == key).map(|x| x.table.clone())
+        if let Some(x) = self.turn_tables.iter().find(|x| x.key_hash == hash && x.key == key) {
+            return Some(x.table.clone());
+        }
+        if check_dynamic {
+            let dyn_tts = self.dynamic_turn_tables.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(x) = dyn_tts.iter().find(|x| x.key_hash == hash && x.key == key) {
+                return Some(x.table.clone());
+            }
+        }
+        None
     }
 
     /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`) when
@@ -518,8 +601,18 @@ impl Pool {
         let down = self.down.as_deref().map_or(0, |d| 4 * (d.first.len() + d.head.len() + d.arc.len()));
         let weights: usize = self.profiles.iter().map(|p| p.potentials.up.bytes() + p.potentials.down.bytes()).sum();
         let tables: usize = self.turn_tables.iter().map(|t| t.table.bytes()).sum();
+        let dyn_tables: usize = if self.dynamic_tt_count.load(Ordering::Acquire) > 0 {
+            self.dynamic_turn_tables
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|t| t.table.bytes())
+                .sum()
+        } else {
+            0
+        };
         let distance = self.distance.as_ref().map_or(0, |d| d.bytes());
-        topo + down + self.order_bytes() + weights + tables + distance
+        topo + down + self.order_bytes() + weights + tables + dyn_tables + distance
     }
 }
 
@@ -986,6 +1079,78 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_turn_table_hot_load_populates_order_respects_custom_only_and_bytes() {
+        let g = mixed_town(0x4242_1337, 9);
+        let dir = std::env::temp_dir().join(format!("sidewinder-pool-dyn-tt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let full_dir = dir.join("full");
+        let serv_dir = dir.join("serv");
+        let dyn_dir = dir.join("dyn");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&serv_dir).unwrap();
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+
+        let safer = Params::builtin("safer", None).unwrap();
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let id = h.id();
+        let meta = serde_json::json!({"graph": stamp_of(&g)});
+
+        let full_hier = full_dir.join("town.swmap.hier");
+        let serv_hier = serv_dir.join("town.swmap.hier");
+        h.write_with_down(&down, &full_hier, &meta).unwrap();
+        h.write_serving(&serv_hier, &meta).unwrap();
+        let wp = weights::Profile::of(&g, "safer", &safer);
+        let wc = weights::customize(&g, &h, &down, &wp);
+        weights::write(&weights::path_for(&full_hier, &wp), &g, &id, &wp, &wc, &serde_json::json!({})).unwrap();
+        weights::write(&weights::path_for(&serv_hier, &wp), &g, &id, &wp, &wc, &serde_json::json!({})).unwrap();
+
+        // Pool starts with 0 static `.tt` sidecars, so `pool.order` is initially unpopulated.
+        let pool = Pool::load(&full_hier, &g).unwrap();
+        assert!(pool.turn_tables.is_empty());
+        assert!(pool.order.get().is_none());
+        let base_bytes = pool.bytes();
+
+        // Build a custom profile `.tt` file outside the hierarchy directory.
+        let mut p_custom = preferences::on(&safer, "Safer", r#"{"parks": 2.0, "busy": 0.4}"#).unwrap();
+        p_custom.custom = true;
+        let tp = turn_table::Profile::of(&g, "custom", &p_custom).unwrap();
+        let tc = turn_table::customize(&g, &h, &down, &tp);
+        let tt_path = dyn_dir.join(format!("{}.tt", tp.key_hash()));
+        turn_table::write(&tt_path, &g, &id, &tp, &tc, &serde_json::json!({})).unwrap();
+
+        // `--no-down` pool refuses `load_turn_table`.
+        let serv_pool = Pool::load(&serv_hier, &g).unwrap();
+        assert!(serv_pool.load_turn_table(&tt_path, &g).is_err());
+
+        // Full pool loads `.tt` and eagerly populates `pool.order` on the calling thread.
+        let loaded = Arc::new(pool.load_turn_table(&tt_path, &g).unwrap());
+        assert!(pool.order.get().is_some(), "load_turn_table must populate pool.order");
+        let tt_bytes = loaded.table.bytes();
+        let key_hash = loaded.key_hash.clone();
+
+        pool.insert_turn_table(loaded);
+        assert!(pool.turn_table_for(&g, &p_custom).is_some());
+        assert!(!pool.has_static_turn_table(&g, &p_custom));
+        assert_eq!(pool.bytes(), base_bytes + pool.order_bytes() + tt_bytes);
+
+        // Non-custom Params (`custom: false`) MUST NEVER attach a dynamic turn-table!
+        let mut p_non_custom = p_custom.clone();
+        p_non_custom.custom = false;
+        assert!(pool.turn_table_for(&g, &p_non_custom).is_none());
+
+        // Detaching removes it cleanly and restores `pool.bytes()`.
+        let removed = pool.remove_turn_table(&key_hash);
+        assert!(removed.is_some());
+        assert!(pool.turn_table_for(&g, &p_custom).is_none());
+        assert_eq!(pool.bytes(), base_bytes + pool.order_bytes());
+        drop(removed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

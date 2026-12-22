@@ -1,6 +1,6 @@
 //! `sidewinder serve`: Sidewinder's API over HTTP (docs/API.md).
 use super::clients;
-use crate::maps::{customizer_settings, server_app_with};
+use crate::maps::{customizer_settings, parse_customize_tt, server_app_with};
 use crate::peak_rss_mb;
 use anyhow::Result;
 use sidewinder_server::place_list::PlaceList;
@@ -100,6 +100,36 @@ pub struct Args {
     /// startup; a malformed file prevents the server from starting.
     #[arg(long, value_name = "FILE", display_order = 34)]
     pub place_list: Option<PathBuf>,
+    /// Custom profiles' exact Turn-Table CCH sidecars (`.tt`), customized on
+    /// demand: `REGION=N` keeps up to N cached `.tt` files for that region
+    /// (at most 8); repeatable. Unlisted regions or 0 disable custom `.tt`.
+    #[arg(long, value_name = "REGION=N", display_order = 35)]
+    pub customize_tt: Vec<String>,
+    /// Maximum new on-demand `.tt` customizations per hour across the server.
+    #[arg(long, default_value_t = serve::customizer::TT_PER_HOUR, display_order = 36)]
+    pub customize_tt_per_hour: usize,
+    /// Maximum new public `customize`-capability `.tt` customizations per hour
+    /// across the server (0 disables public `.tt` builds; clamped below
+    /// `--customize-tt-per-hour` so internal always retains capacity).
+    #[arg(long, default_value_t = 0, display_order = 37)]
+    pub customize_tt_public_per_hour: usize,
+    /// Optional stricter minimum free disk space in GB preserved after `.tt`
+    /// output and transient spill estimates; defaults to `--customize-keep-free-gb`.
+    #[arg(long, value_name = "GB", display_order = 38)]
+    pub customize_tt_keep_free_gb: Option<f64>,
+    /// Global frontal and contribution-block RAM cap in MiB for on-demand `.tt`
+    /// builds (64..=2048, default 384).
+    #[arg(long, value_name = "MIB", default_value_t = serve::customizer::DEFAULT_TT_FRONTAL_MB, display_order = 39)]
+    pub customize_tt_frontal_mb: usize,
+    /// Qualifying `/v1/route` or `/v1/matrix` hits within one hour before an
+    /// internal custom profile auto-promotes to a `.tt` build; 0 disables.
+    #[arg(long, default_value_t = 0, display_order = 40)]
+    pub customize_tt_auto_hits: usize,
+    /// Qualifying `/v1/route` or `/v1/matrix` hits within one hour before a
+    /// public `customize`-capability profile auto-promotes to a `.tt` build;
+    /// 0 disables.
+    #[arg(long, default_value_t = 0, display_order = 41)]
+    pub customize_tt_public_auto_hits: usize,
 }
 
 /// When `app` started, for `run`'s "ready in".
@@ -135,6 +165,22 @@ pub fn app(args: &Args) -> Result<App> {
     customizer.after_settled = args.customize_after_settled;
     customizer.public_hits = args.customize_public_hits;
     customizer.public_per_hour = args.customize_public_per_hour;
+    customizer.tt_files = parse_customize_tt(&args.customize_tt)?;
+    customizer.tt_per_hour = args.customize_tt_per_hour;
+    customizer.tt_public_per_hour = args.customize_tt_public_per_hour;
+    if let Some(gb) = args.customize_tt_keep_free_gb {
+        anyhow::ensure!(gb.is_finite() && gb >= 0.0, "--customize-tt-keep-free-gb is a size in GB");
+        customizer.tt_keep_free = Some((gb * 1e9) as u64);
+    }
+    anyhow::ensure!(
+        (serve::customizer::MIN_TT_FRONTAL_MB..=serve::customizer::MAX_TT_FRONTAL_MB).contains(&args.customize_tt_frontal_mb),
+        "--customize-tt-frontal-mb must be between {} and {} MiB",
+        serve::customizer::MIN_TT_FRONTAL_MB,
+        serve::customizer::MAX_TT_FRONTAL_MB
+    );
+    customizer.tt_frontal_mb = args.customize_tt_frontal_mb;
+    customizer.tt_auto_hits = args.customize_tt_auto_hits;
+    customizer.tt_public_auto_hits = args.customize_tt_public_auto_hits;
     // Keys callers must send (Authorization: Bearer <key>), comma-separated.
     let keys = api_keys()?;
     let mut app = server_app_with(&args.graph, args.lazy_weights, args.transit, !args.no_hierarchy)?
@@ -272,6 +318,59 @@ mod environment_tests {
         .args;
         assert_eq!(disabled_explicit.customize_public_hits, 3);
         assert_eq!(disabled_explicit.customize_public_per_hour, Some(0));
+    }
+
+    #[test]
+    fn customize_tt_flags_default_disabled_and_parse_overrides() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        let defaults = Wrapper::try_parse_from(["serve", "--graph", "region.swmap"]).unwrap().args;
+        assert!(defaults.customize_tt.is_empty());
+        assert_eq!(defaults.customize_tt_per_hour, sidewinder_server::customizer::TT_PER_HOUR);
+        assert_eq!(defaults.customize_tt_public_per_hour, 0);
+        assert_eq!(defaults.customize_tt_keep_free_gb, None);
+        assert_eq!(defaults.customize_tt_frontal_mb, sidewinder_server::customizer::DEFAULT_TT_FRONTAL_MB);
+        assert_eq!(defaults.customize_tt_auto_hits, 0);
+        assert_eq!(defaults.customize_tt_public_auto_hits, 0);
+
+        let custom = Wrapper::try_parse_from([
+            "serve",
+            "--graph",
+            "region.swmap",
+            "--customize-tt",
+            "europe=2",
+            "--customize-tt",
+            "north-america=1",
+            "--customize-tt-per-hour",
+            "4",
+            "--customize-tt-public-per-hour",
+            "1",
+            "--customize-tt-keep-free-gb",
+            "80",
+            "--customize-tt-frontal-mb",
+            "512",
+            "--customize-tt-auto-hits",
+            "10",
+            "--customize-tt-public-auto-hits",
+            "20",
+        ])
+        .unwrap()
+        .args;
+        assert_eq!(custom.customize_tt, vec!["europe=2", "north-america=1"]);
+        assert_eq!(custom.customize_tt_per_hour, 4);
+        assert_eq!(custom.customize_tt_public_per_hour, 1);
+        assert_eq!(custom.customize_tt_keep_free_gb, Some(80.0));
+        assert_eq!(custom.customize_tt_frontal_mb, 512);
+        assert_eq!(custom.customize_tt_auto_hits, 10);
+        assert_eq!(custom.customize_tt_public_auto_hits, 20);
+        let parsed = crate::maps::parse_customize_tt(&custom.customize_tt).unwrap();
+        assert_eq!(parsed.get("europe"), Some(&2));
+        assert_eq!(parsed.get("north-america"), Some(&1));
+        assert!(crate::maps::parse_customize_tt(&["europe=9".to_string()]).is_err());
     }
 
     #[test]

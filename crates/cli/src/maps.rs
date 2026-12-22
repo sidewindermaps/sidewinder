@@ -78,7 +78,24 @@ pub fn customizer_settings(
         after_settled: serve::customizer::AFTER_SETTLED,
         public_hits: 0,
         public_per_hour: None,
+        ..serve::customizer::Settings::default()
     })
+}
+
+/// Parse repeatable `--customize-tt REGION=N` flags into a per-region map.
+pub fn parse_customize_tt(files: &[String]) -> Result<std::collections::HashMap<String, usize>> {
+    let mut by_region = std::collections::HashMap::new();
+    for f in files {
+        let (region, n) = f.split_once('=').with_context(|| format!("--customize-tt {f}: REGION=N"))?;
+        let n: usize = n.parse().with_context(|| format!("--customize-tt {f}: N is a count of files"))?;
+        anyhow::ensure!(
+            n <= serve::customizer::MAX_TT_FILES,
+            "--customize-tt {f}: at most {} files",
+            serve::customizer::MAX_TT_FILES
+        );
+        by_region.insert(region.to_string(), n);
+    }
+    Ok(by_region)
 }
 
 pub fn server_app_with(paths: &[PathBuf], lazy_weights: bool, transit: bool, hierarchy: bool) -> Result<serve::App> {

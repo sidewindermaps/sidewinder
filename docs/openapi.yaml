@@ -507,16 +507,29 @@ paths:
   /v1/profiles/prepare:
     post:
       tags: [System]
-      summary: Request background CCH weight customization for a custom profile
+      summary: Request background CCH weight (and optional turn-table) customization for a custom profile
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StreetChoice"
+              allOf:
+                - $ref: "#/components/schemas/StreetChoice"
+                - type: object
+                  properties:
+                    turnTable:
+                      type: boolean
+                      default: false
+                      description: Request an exact Turn-Table CCH sidecar (`.tt`) in addition to scalar hierarchy weights (`.w`).
+                    sides:
+                      type: boolean
+                      description: Optional walking-sides override (walking mode only; send `false` for an unsided walk turn-table).
+                    region:
+                      type: string
+                      description: Optional target region id to prepare on; when omitted, prepares across every eligible region with customization enabled.
       responses:
         "202":
-          description: Profile identifier and current estimate readiness
+          description: Profile identifier, current estimate readiness, and optional turn-table readiness
           content:
             application/json:
               schema:
@@ -527,6 +540,23 @@ paths:
                   estimate:
                     type: string
                     enum: [own, preparing, shared, none]
+                  turnTable:
+                    type: object
+                    description: Emitted only when `turnTable: true` was sent in the request.
+                    required: [status]
+                    properties:
+                      status:
+                        type: string
+                        enum: [ready, building, queued, refused, disabled, ineligible]
+                      regions:
+                        type: object
+                        additionalProperties:
+                          type: string
+                          enum: [ready, building, queued, refused, disabled]
+                      reason:
+                        type: string
+                      message:
+                        type: string
                   meta: { $ref: "#/components/schemas/Meta" }
         "400":
           $ref: "#/components/responses/BadRequest"

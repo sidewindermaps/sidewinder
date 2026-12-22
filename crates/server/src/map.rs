@@ -87,9 +87,12 @@ pub struct Map {
     /// The hierarchy and its profiles' weights: the estimate for a model they
     /// bound (`potential_for`).
     pub(crate) hierarchy: Option<Arc<Pool>>,
-    /// Custom profiles' own weights, made on demand:
-    /// None unless the region's customizer is on.
+    /// Custom profiles' own weights (and optional `.tt` turn-tables), made on
+    /// demand: None unless the region's customizer is on.
     pub(crate) cache: Option<Arc<customizer::Cache>>,
+    /// True when `--customize-tt` was configured for this region but its `.hier`
+    /// lacked downward topology (`--no-down`), so custom `.tt` was forced off.
+    pub(crate) tt_no_down: bool,
     /// Work out even plain bike weights as the search goes, for maps larger than RAM.
     pub(crate) lazy_weights: bool,
     /// Where lazy built-in models keep their weights as they're worked out:
@@ -153,6 +156,7 @@ impl Map {
             area: (!g.area.is_empty()).then(|| Coverage::from_rows(sidewinder_core::coverage::CELL_DEG, g.area)),
             hierarchy: None,
             cache: None,
+            tt_no_down: false,
             lazy_weights: false,
             weight_pool: None,
             custom_weight_pool: None,
@@ -259,6 +263,11 @@ impl Map {
     /// Exact turn-table CCH for `p` on this map, when loaded.
     pub fn turn_table_for(&self, p: &Params) -> Option<Arc<sidewinder_core::hierarchy::TurnTable>> {
         self.hierarchy.as_ref()?.turn_table_for(self.g, p)
+    }
+
+    /// Whether `p` has a prebuilt static turn-table CCH sidecar beside `.hier`.
+    pub fn has_static_turn_table(&self, p: &Params) -> bool {
+        self.hierarchy.as_ref().is_some_and(|h| h.has_static_turn_table(self.g, p))
     }
 
     /// Symmetric physical-distance CCH sidecar (`SWDIST01`, `<hier>.dist`)

@@ -26,7 +26,9 @@ pub mod query;
 pub mod rphast;
 pub(crate) mod unpack;
 
-pub use customize::{Customized, WriteReport, customize, customize_to_file_with_prep, customize_until, customize_with};
+pub use customize::{
+    Customized, StreamOptions, WriteReport, customize, customize_to_file_with_options, customize_to_file_with_prep, customize_until, customize_with,
+};
 pub use io::{Loaded, load, load_verified, write};
 pub use query::{Outcome, Query, QueryResult};
 pub use rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, metric_eligible, trim_pair};
@@ -92,12 +94,69 @@ pub struct Profile {
     pub car_knobs: Option<crate::car::Knobs>,
 }
 
+/// Why a profile's [`Params`] cannot use a direct Turn-Table CCH sidecar (`.tt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IneligibleReason {
+    /// Walking profile with `sides == true` (per-side sidewalk state space).
+    SidedWalk,
+    /// Driving profile with leg-length-dependent turn cost (`car_turn_per_km > 0` or non-finite).
+    DynamicCarTurns,
+    /// Scofflaw (`alleycat == true`) opens private/liberty ways incompatible with
+    /// public-only (`opened: false`) turn-table CCH.
+    Alleycat,
+    /// Negative or non-finite turn/crossing cost (or negative car knobs).
+    NegativeTurns,
+}
+
+impl IneligibleReason {
+    /// Stable machine-readable reason code for HTTP responses.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SidedWalk => "sided_walk",
+            Self::DynamicCarTurns => "dynamic_car_turns",
+            Self::Alleycat => "alleycat",
+            Self::NegativeTurns => "negative_turns",
+        }
+    }
+
+    /// Human-readable explanation for riders and developers.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SidedWalk => "Turn-table acceleration isn't available for sided walks. Send sides: false for an unsided walk.",
+            Self::DynamicCarTurns => "Turn-table acceleration isn't available for driving profiles with leg-length-dependent turn penalties.",
+            Self::Alleycat => "Turn-table acceleration isn't available for scofflaw profiles.",
+            Self::NegativeTurns => "Turn-table acceleration isn't available for profiles with negative or non-finite turn costs.",
+        }
+    }
+}
+
+/// Checks whether `p` is eligible for direct Turn-Table CCH lookup and customization.
+pub fn check_eligible(p: &Params) -> Result<(), IneligibleReason> {
+    if p.sides {
+        return Err(IneligibleReason::SidedWalk);
+    }
+    if p.alleycat {
+        return Err(IneligibleReason::Alleycat);
+    }
+    if !p.nonnegative_turns() || (p.is_car() && !crate::car::knobs().nonnegative()) {
+        return Err(IneligibleReason::NegativeTurns);
+    }
+    if p.is_car() && (!p.car_turn_per_km.is_finite() || p.car_turn_per_km > 0.0) {
+        return Err(IneligibleReason::DynamicCarTurns);
+    }
+    Ok(())
+}
+
 impl Profile {
     /// Returns the turn-table profile key for `p`, or `None` if `p` cannot be
-    /// represented by a fixed turn-table CCH (negative turn costs or leg-length-
-    /// dependent car turn penalties).
+    /// represented by a fixed turn-table CCH (scofflaw/alleycat, negative turn
+    /// costs, or leg-length-dependent car turn penalties).
+    ///
+    /// Walking `sides` is normalized to `false` here so offline builders can
+    /// customize the unsided table for a walking preset; live queries and
+    /// [`check_eligible`] enforce `!p.sides`.
     pub fn of(_g: &Graph, name: &str, p: &Params) -> Option<Profile> {
-        if !p.nonnegative_turns() {
+        if p.alleycat || !p.nonnegative_turns() {
             return None;
         }
         if p.is_car() && (!p.car_turn_per_km.is_finite() || p.car_turn_per_km > 0.0 || !crate::car::knobs().nonnegative()) {
@@ -372,5 +431,129 @@ impl TurnTable {
     /// Underlying `Arc<Mmap>` if memory-mapped.
     pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
         self.up_node_first.mapping().or_else(|| self.up_weights.mapping())
+    }
+
+    /// Whether any external owner holds a handle to the underlying `.tt` mapping.
+    ///
+    /// Counts every one of the 16 `MappedSlice` fields backed by the same
+    /// `Arc<Mmap>` so internal section references are never mistaken for an
+    /// external in-flight search owner.
+    pub fn is_mapping_shared(&self) -> bool {
+        let Some(m) = self.mapping() else { return false };
+        let internal = usize::from(self.up_node_first.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.down_node_first.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.up_arc_len.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.down_arc_len.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.up_ports.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.up_weights.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.down_ports.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.down_weights.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.up_long.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.down_long.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.up_wide.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.down_wide.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.loop_bits.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.loop_nodes.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.loop_first.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
+            + usize::from(self.loop_entries.mapping().is_some_and(|x| Arc::ptr_eq(x, m)));
+        Arc::strong_count(m) > internal
+    }
+}
+
+#[cfg(test)]
+mod eligibility_and_mapping_tests {
+    use super::*;
+    use crate::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order, stamp_of};
+    use crate::test_support::Network;
+
+    #[test]
+    fn check_eligible_and_profile_of_enforce_all_invariants() {
+        let mut net = Network::new(&[[-900_000_000, 380_000_000], [-899_990_000, 380_000_000]]);
+        net.edge(0, 1);
+        let g = net.build();
+
+        let bike = Params::builtin("safer", None).unwrap();
+        assert_eq!(check_eligible(&bike), Ok(()));
+        assert!(Profile::of(&g, "safer", &bike).is_some());
+
+        let walk_sided = Params::builtin("walk-chill", None).unwrap();
+        assert!(walk_sided.sides);
+        assert_eq!(check_eligible(&walk_sided), Err(IneligibleReason::SidedWalk));
+        assert_eq!(IneligibleReason::SidedWalk.code(), "sided_walk");
+        // Offline builders still normalize sides: false via Profile::of.
+        assert!(Profile::of(&g, "walk-chill", &walk_sided).is_some());
+
+        let mut walk_unsided = walk_sided.clone();
+        walk_unsided.sides = false;
+        assert_eq!(check_eligible(&walk_unsided), Ok(()));
+
+        let scofflaw = Params::builtin("scofflaw", None).unwrap();
+        assert!(scofflaw.alleycat);
+        assert_eq!(check_eligible(&scofflaw), Err(IneligibleReason::Alleycat));
+        assert_eq!(IneligibleReason::Alleycat.code(), "alleycat");
+        assert!(Profile::of(&g, "scofflaw", &scofflaw).is_none(), "Profile::of must reject alleycat");
+
+        let mut car = Params::builtin("car", None).unwrap();
+        assert_eq!(check_eligible(&car), Ok(()));
+        car.car_turn_per_km = 5.0;
+        assert_eq!(check_eligible(&car), Err(IneligibleReason::DynamicCarTurns));
+        assert_eq!(IneligibleReason::DynamicCarTurns.code(), "dynamic_car_turns");
+        assert!(Profile::of(&g, "car", &car).is_none());
+
+        car.car_turn_per_km = f32::NAN;
+        assert_eq!(check_eligible(&car), Err(IneligibleReason::DynamicCarTurns));
+
+        let mut neg = bike.clone();
+        neg.left = -1.0;
+        assert_eq!(check_eligible(&neg), Err(IneligibleReason::NegativeTurns));
+        assert_eq!(IneligibleReason::NegativeTurns.code(), "negative_turns");
+        assert!(Profile::of(&g, "neg", &neg).is_none());
+    }
+
+    #[test]
+    fn is_mapping_shared_counts_all_16_slices_accurately() {
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-900_000_000, 380_010_000],
+            [-899_990_000, 380_010_000],
+            [-899_980_000, 380_010_000],
+        ]);
+        for &(a, b) in &[(0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5)] {
+            net.edge(a, b);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 2, ..Default::default() });
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let down = Arc::new(h.down());
+        let id = h.id();
+        let p = Params::builtin("safer", None).unwrap();
+        let prof = Profile::of(&g, "safer", &p).unwrap();
+        let c = customize(&g, &h, &down, &prof);
+
+        // Owned (non-mmap) table is never mapping-shared.
+        let owned = TurnTable::from_customized(h.clone(), down.clone(), Arc::new(OnceLock::new()), c);
+        assert!(owned.mapping().is_none());
+        assert!(!owned.is_mapping_shared());
+
+        // Mapped `.tt` file holds up to 16 internal clones of the same Arc<Mmap>.
+        let dir = std::env::temp_dir().join(format!("sw-tt-map-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("safer.tt");
+        let c2 = customize(&g, &h, &down, &prof);
+        io::write(&path, &g, &id, &prof, &c2, &json!({"graph": stamp_of(&g)})).unwrap();
+        let loaded = io::load(&path, &g, &id, h, down, Arc::new(OnceLock::new())).unwrap();
+        let table = loaded.table;
+        assert!(table.mapping().is_some());
+        assert!(!table.is_mapping_shared(), "only internal 16 slices hold the mmap");
+        let external = table.mapping().unwrap().clone();
+        assert!(table.is_mapping_shared(), "external Arc<Mmap> clone must be detected");
+        drop(external);
+        assert!(!table.is_mapping_shared(), "dropping external clone restores unshared state");
+        drop(table);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -75,6 +75,10 @@ pub struct RouteBody {
     /// read from a request's JSON.
     #[serde(skip)]
     pub customize: CustomizeAccess,
+    /// Opt-in `.tt` auto-promotion access (`Off` when `--customize-tt-auto-hits`
+    /// and `--customize-tt-public-auto-hits` are both `0`, the default).
+    #[serde(skip)]
+    pub customize_tt: CustomizeAccess,
 }
 
 crate::street_request! { RouteBody => Route }
@@ -230,6 +234,21 @@ impl App {
         // At most one public hit per request per map, so multi-leg routes or
         // legs that are both wide and costly cannot amplify hit counts.
         let mut public_hit_recorded: Vec<*const Map> = Vec::new();
+        if body.customize_tt != CustomizeAccess::Off {
+            let origin = match body.customize_tt {
+                CustomizeAccess::Internal => crate::customizer::Origin::Internal,
+                CustomizeAccess::Public => crate::customizer::Origin::Public,
+                CustomizeAccess::Off => unreachable!(),
+            };
+            let mut tt_hit_recorded: Vec<*const Map> = Vec::new();
+            for &map in &plan {
+                let ptr = map as *const Map;
+                if !tt_hit_recorded.contains(&ptr) {
+                    tt_hit_recorded.push(ptr);
+                    map.record_tt_auto_hit(&p, origin);
+                }
+            }
+        }
         for i in 0..plan.len() {
             let (map, m) = (plan[i], &metrics[i]);
             let mut leg = control.leg_of(drive.as_ref());
@@ -472,6 +491,7 @@ pub(crate) async fn route_handler(
         return *r;
     }
     body.customize = crate::profiles::customize_access(&app, &grant);
+    body.customize_tt = crate::profiles::customize_tt_auto_access(&app, &grant);
     let what = street::log_line("route", &street, body.waypoints.len());
     run_within_limits_bytes(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.route_bytes(&body, control, refs.as_ref(), &street)

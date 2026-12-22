@@ -778,6 +778,7 @@ async fn car_prepare_enforces_driving_gate_and_skips_carless_maps() {
         after_settled: sidewinder_server::customizer::AFTER_SETTLED,
         public_hits: 0,
         public_per_hour: None,
+        ..sidewinder_server::customizer::Settings::default()
     };
     let carless_app = Arc::new(App::of(map).with_customizer(&settings).unwrap());
     let (st, ans) = post(&carless_app, "profiles/prepare", None, body).await;
