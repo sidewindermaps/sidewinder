@@ -923,7 +923,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidewinder"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "sidewinder-build"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "sidewinder-core"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "sidewinder-osm"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "sidewinder-server"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "sidewinder-transit"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",

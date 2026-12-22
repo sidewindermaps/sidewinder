@@ -27,7 +27,7 @@ body:
     attributes:
       label: Sidewinder version / commit
       description: Output of `sidewinder --version` or `git rev-parse --short HEAD`
-      placeholder: "sidewinder 3.2.0"
+      placeholder: "sidewinder 3.2.1"
     validations:
       required: true
   - type: input

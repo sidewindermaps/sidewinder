@@ -4,6 +4,19 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.2.1]
+
+**Supernodal multifrontal scalar/distance and streaming Turn-Table CCH customization, on-demand custom-profile `.tt` sidecars, `/v1/detours` acceleration, car private/destination enclave Turn-Table CCH routing, hierarchy/build speedups, and internal live diagnostics.**
+
+- **Supernodal multifrontal scalar and distance customization (`sidewinder-core`):** Added supernodal multifrontal customization for scalar `SWWGHT04` weights and symmetric physical-distance `SWDIST01` sidecars with stack-safe execution, parallel scaling, and continental-size memory discipline.
+- **Streaming multifrontal Turn-Table CCH (`SWTTCH01`) customizer (`sidewinder-core`, `sidewinder-cli`):** Replaced in-memory turn-table customization with a streaming multifrontal pipeline featuring bounded frontal/contribution-block memory, immediate Unix spill unlinking, and direct atomic section streaming.
+- **Saved custom-profile Turn-Table CCH support (`sidewinder-core`, `sidewinder-server`, `sidewinder-cli`):** Added additive `turnTable`, `sides`, and `region` fields on `POST /v1/profiles/prepare`, lock-free dynamic `Pool` hot-loading, safe two-phase 16-slice eviction, isolated `.w` and `.tt` `SCHED_IDLE` worker lanes with RAII cross-lane memory/disk admission reservations, internal-only `customizer.<region>.turnTables` / `hierarchy.<region>.turnTables*` health fields, and `--customize-tt`, `--customize-tt-per-hour`, `--customize-tt-public-per-hour`, `--customize-tt-keep-free-gb`, `--customize-tt-frontal-mb`, `--customize-tt-auto-hits`, and `--customize-tt-public-auto-hits` CLI flags.
+- **`/v1/detours` acceleration (`sidewinder-core`, `sidewinder-server`):** Added Turn-Table CCH bounded `one_to_many` / `many_to_one` detour queries and parallel hierarchy-pruned `forward_to` / `backward_from` fallback trees bounded by the leg limit, fixing mixed ends-only car stops.
+- **Car private / `access=destination` enclave Turn-Table CCH routing (`sidewinder-core`):** Served car trips touching private or `access=destination` enclaves via Turn-Table CCH with certified enclave boundary expansion and full-path via-ban verification.
+- **Core hierarchy & build speedups (`sidewinder-core`, `sidewinder-cli`):** Added cached `Graph::edge_area_hash`, exact deterministic `AtomicU64` best-cut cutoff in `order.rs`, and raised the default `OrderParams::leaf` from `64` to `256`.
+- **Internal live diagnostics (`sidewinder-server`):** Added lock-free per-thread major page-fault telemetry (`getrusage(RUSAGE_THREAD)` on Linux) and separated route vs. matrix Turn-Table `Outcome` counters on internal `GET /v1/health` and `request telemetry:` logs (omitted on public and keyless health responses).
+- Existing `SWMAP004`/`SWMAP005` graphs, `SWWGHT04`/`SWTTCH01` sidecars, and `SWTRNS04` timetables remain compatible; no rebuild required.
+
 ## [3.2.0]
 
 **Car mode on `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`; `avoidTolls` and `avoidFerries` modifiers; car custom preferences and `blank` profile; and `"car"` in `/v1/coverage`.**
