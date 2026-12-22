@@ -1300,3 +1300,196 @@ async fn tt_review_regressions_keep_free_floor_promotion_meta_not_found_evict_an
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 8. Cross-lane memory and disk admission reservations:
+/// - While `.tt` is active, `.w`'s memory probe receives `w_mem + tt_mem`,
+///   deferring when the combined budget exceeds available RAM and succeeding
+///   when combined fits.
+/// - While `.tt` holds a disk reservation, `.w` defers when `free < w_disk + tt_disk + keep_free`
+///   (while solo fits) and succeeds immediately once `.tt` clears its reservation.
+/// - Reservations reset to `(0, 0)` on both normal completion and panic unwind.
+#[tokio::test]
+async fn tt_cross_lane_memory_and_disk_reservations_prevent_double_booking_and_clear_on_drop() {
+    let dir = scratch("cross-lane-reserve");
+    let g = town();
+
+    // Part A: Cross-lane memory reservation + clear on completion and panic.
+    {
+        let app = served_tt(&dir.join("mem"), 2, 2);
+        let topology = cache(&app).pool.topology();
+        let w_mem = estimated_w_mem_bytes(topology);
+        let tt_mem = estimated_tt_anon_bytes(g, topology, cache(&app).tt_frontal_bytes() as u64);
+        let tt_disk = estimated_tt_bytes(topology).saturating_add(estimated_spill_bytes(topology));
+        assert!(w_mem > 0 && tt_mem > 0 && tt_disk > 0);
+
+        // Allow `.tt` alone, but reject `w_mem + tt_mem` combined!
+        let mem_limit = Arc::new(AtomicU64::new(tt_mem + w_mem - 1));
+        let seen_needs: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+        let limit_hook = mem_limit.clone();
+        let seen_hook = seen_needs.clone();
+        *runner(&app).probe.lock().unwrap() = Arc::new(move |need| {
+            seen_hook.lock().unwrap().push(need);
+            if need > limit_hook.load(Ordering::Relaxed) {
+                Err(format!("need {need} exceeds limit"))
+            } else {
+                Ok(())
+            }
+        });
+
+        let p_tt = wide_bike();
+        let p_w = custom_bike(json!({"parks": 3, "vibrant": 4}));
+        let k_w = profiles::weights_key(g, &p_w);
+
+        let (go_tt, entered_tt) = hold_tt(&app);
+        assert_eq!(cache(&app).request_tt_with_origin(&p_tt, Origin::Internal), TtRequestOutcome::Queued);
+        entered_tt.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // While `.tt` is held mid-build, its reservation must be active.
+        {
+            let res = *runner(&app).admission.lock().unwrap();
+            assert_eq!(res.turn_table, LaneReservation { mem: tt_mem, disk: tt_disk });
+            assert_eq!(res.weights, LaneReservation::default());
+        }
+
+        // Enqueue `.w`: probe MUST see `w_mem + tt_mem` and defer cleanly!
+        assert!(cache(&app).request(&k_w, &p_w));
+        let t = Instant::now();
+        while cache(&app).health()["deferred"].as_u64().unwrap_or(0) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "expected .w to defer under combined memory limit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            seen_needs.lock().unwrap().contains(&(w_mem + tt_mem)),
+            "scalar .w probe must include active .tt memory reservation: {:?}",
+            *seen_needs.lock().unwrap()
+        );
+        assert!(!cache(&app).has_profile(&k_w, &p_w));
+        assert_eq!(
+            runner(&app).admission.lock().unwrap().weights,
+            LaneReservation::default(),
+            "deferred .w must hold zero reservation"
+        );
+
+        // Raise limit to `w_mem + tt_mem`: combined now fits -> `.w` completes while `.tt` is STILL held!
+        mem_limit.store(w_mem + tt_mem, Ordering::Relaxed);
+        {
+            let mut q = runner(&app).queue.lock().unwrap();
+            for j in &mut q.jobs {
+                j.ready = Instant::now();
+            }
+            runner(&app).wake.notify_all();
+        }
+        let t = Instant::now();
+        while runner(&app).preparing_count(app.maps[0].region()) > 0 {
+            assert!(t.elapsed() < Duration::from_secs(15), ".w should succeed once combined memory fits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cache(&app).has_profile(&k_w, &p_w));
+        assert!(!cache(&app).has_tt_profile(&p_tt), ".tt must still be held mid-build after .w completed");
+        {
+            let res = *runner(&app).admission.lock().unwrap();
+            assert_eq!(res.weights, LaneReservation::default(), ".w reservation clears on completion");
+            assert_eq!(res.turn_table, LaneReservation { mem: tt_mem, disk: tt_disk });
+        }
+
+        // Release `.tt` -> completes and zeroes `.tt` reservation!
+        release_tt(&app);
+        drop(go_tt);
+        settle_all(&app);
+        assert!(cache(&app).has_tt_profile(&p_tt));
+        {
+            let res = *runner(&app).admission.lock().unwrap();
+            assert_eq!(res.weights, LaneReservation::default());
+            assert_eq!(res.turn_table, LaneReservation::default());
+        }
+
+        // Panic on `.tt` lane must ALSO zero `.tt` reservation via RAII Drop!
+        let p_panic = custom_bike(json!({"parks": 4, "vibrant": 2}));
+        runner(&app).tt_panic_next.store(true, Ordering::Relaxed);
+        assert_eq!(cache(&app).request_tt_with_origin(&p_panic, Origin::Internal), TtRequestOutcome::Queued);
+        settle_all(&app);
+        assert_eq!(cache(&app).health()["turnTables"]["failed"], 1);
+        assert_eq!(
+            runner(&app).admission.lock().unwrap().turn_table,
+            LaneReservation::default(),
+            "panicked .tt build must clear reservation on Drop"
+        );
+
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    // Part B: Cross-lane disk reservation defers `.w` when `free < w_disk + tt_disk + keep_free`
+    // (even though each fits solo) and succeeds once `.tt` clears its disk reservation.
+    {
+        let pool = write_pool(g, &dir.join("disk-map"), POOL);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let reg = map.region().to_string();
+        let keep_free = 100 << 20; // 100 MiB reserve
+        let s = Settings {
+            dir: dir.join("disk-pot"),
+            files: [(reg.clone(), 2)].into_iter().collect(),
+            tt_files: [(reg.clone(), 2)].into_iter().collect(),
+            keep_free,
+            tt_keep_free: None,
+            tt_frontal_mb: 64,
+            threads: 1,
+            per_hour: 10,
+            tt_per_hour: 10,
+            memory_margin: 0,
+            ..Settings::default()
+        };
+        let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+        *runner(&app).probe.lock().unwrap() = Arc::new(|_| Ok(()));
+
+        let topology = cache(&app).pool.topology();
+        let w_disk = estimated_w_bytes(topology);
+        let tt_disk = estimated_tt_bytes(topology).saturating_add(estimated_spill_bytes(topology));
+        assert!(tt_disk > w_disk);
+        // Enough free space for `.tt` alone or `.w` alone, NOT both simultaneously!
+        let simulated_free = keep_free + tt_disk + (w_disk / 2);
+        *runner(&app).disk_free_override.lock().unwrap() = Some(simulated_free);
+
+        let p_tt = wide_bike();
+        let p_w = custom_bike(json!({"parks": 3, "vibrant": 4}));
+        let k_w = profiles::weights_key(g, &p_w);
+
+        let (go_tt, entered_tt) = hold_tt(&app);
+        assert_eq!(cache(&app).request_tt_with_origin(&p_tt, Origin::Internal), TtRequestOutcome::Queued);
+        entered_tt.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // While `.tt` holds `tt_disk`, `.w` must defer on concurrent disk reserve (NOT refuse!).
+        assert!(cache(&app).request(&k_w, &p_w));
+        let t = Instant::now();
+        while cache(&app).health()["deferred"].as_u64().unwrap_or(0) == 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "expected .w to defer on concurrent disk reserve");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cache(&app).health()["lastDeferred"], "concurrent customization disk reserve");
+        assert_eq!(cache(&app).health()["refused"], 0);
+        assert!(!cache(&app).has_profile(&k_w, &p_w));
+
+        // Let `.tt` finish and drop its disk reservation, then wake `.w` -> succeeds!
+        release_tt(&app);
+        drop(go_tt);
+        let t = Instant::now();
+        while runner(&app).tt_preparing_count(&reg) > 0 {
+            assert!(t.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cache(&app).has_tt_profile(&p_tt));
+        assert_eq!(runner(&app).admission.lock().unwrap().turn_table, LaneReservation::default());
+        {
+            let mut q = runner(&app).queue.lock().unwrap();
+            for j in &mut q.jobs {
+                j.ready = Instant::now();
+            }
+            runner(&app).wake.notify_all();
+        }
+        settle_all(&app);
+        assert!(cache(&app).has_profile(&k_w, &p_w));
+        assert_eq!(cache(&app).health()["refused"], 0);
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

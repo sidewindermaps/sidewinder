@@ -283,6 +283,16 @@ impl TtRequestOutcome {
     }
 }
 
+/// Conservative upper bound on a scalar `.w` file size on disk.
+pub(crate) fn estimated_w_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
+    4 * h.n_arcs() as u64 + (1 << 20)
+}
+
+/// Conservative upper bound on peak incremental RAM during a scalar `.w` build.
+pub(crate) fn estimated_w_mem_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
+    (h.n_arcs() as u64).saturating_mul(BYTES_PER_ARC)
+}
+
 /// Conservative upper bound on final `.tt` file size (~25% headroom over Europe `direct.tt`).
 pub(crate) fn estimated_tt_bytes(h: &sidewinder_core::hierarchy::Hierarchy) -> u64 {
     let n = h.n_states() as u64;
@@ -638,6 +648,57 @@ impl PublicHits {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LaneReservation {
+    mem: u64,
+    disk: u64,
+}
+
+/// Active per-lane RAM and disk reservations so concurrent `.w` and `.tt`
+/// builds never double-count the same free memory or free disk space.
+#[derive(Clone, Copy, Debug, Default)]
+struct LaneReservations {
+    weights: LaneReservation,
+    turn_table: LaneReservation,
+}
+
+impl LaneReservations {
+    fn slot_mut(&mut self, lane: Lane) -> &mut LaneReservation {
+        match lane {
+            Lane::Weights => &mut self.weights,
+            Lane::TurnTable => &mut self.turn_table,
+        }
+    }
+
+    fn other(&self, lane: Lane) -> LaneReservation {
+        match lane {
+            Lane::Weights => self.turn_table,
+            Lane::TurnTable => self.weights,
+        }
+    }
+}
+
+/// RAII guard clearing `lane`'s reserved memory and disk footprint on drop
+/// (normal completion, deferral, refusal, cancellation, or panic).
+struct LaneReservationGuard<'a> {
+    runner: &'a Runner,
+    lane: Lane,
+}
+
+impl LaneReservationGuard<'_> {
+    fn clear_disk(&self) {
+        let mut r = self.runner.admission.lock().unwrap_or_else(PoisonError::into_inner);
+        r.slot_mut(self.lane).disk = 0;
+    }
+}
+
+impl Drop for LaneReservationGuard<'_> {
+    fn drop(&mut self) {
+        let mut r = self.runner.admission.lock().unwrap_or_else(PoisonError::into_inner);
+        *r.slot_mut(self.lane) = LaneReservation::default();
+    }
+}
+
 /// The server's one customizer.
 pub struct Runner {
     queue: Mutex<Queue>,
@@ -648,6 +709,8 @@ pub struct Runner {
     /// Dedicated low-priority rayon pool for `.tt` builds, lazily initialized
     /// only when at least one region enables `--customize-tt`.
     tt_pool: std::sync::OnceLock<rayon::ThreadPool>,
+    /// Atomic cross-lane memory and disk admission reservations.
+    admission: Mutex<LaneReservations>,
     keep_free: u64,
     per_hour: usize,
     public_hits: usize,
@@ -669,6 +732,9 @@ pub struct Runner {
     /// Dedicated `.tt` worker thread, spawned only when at least one region has
     /// `tt_files > 0` so disabled setups spawn zero extra threads.
     tt_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Optional deterministic `free_bytes` override for disk-admission tests.
+    #[cfg(test)]
+    pub(crate) disk_free_override: Mutex<Option<u64>>,
     /// Called before each scalar `.w` level (tests hold a `.w` build here).
     #[cfg(test)]
     pub(crate) at_level: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -749,6 +815,7 @@ impl Runner {
             threads,
             pool,
             tt_pool: std::sync::OnceLock::new(),
+            admission: Mutex::new(LaneReservations::default()),
             keep_free: settings.keep_free,
             per_hour: settings.per_hour,
             public_hits: settings.public_hits,
@@ -769,6 +836,8 @@ impl Runner {
             })),
             thread: Mutex::new(None),
             tt_thread: Mutex::new(None),
+            #[cfg(test)]
+            disk_free_override: Mutex::new(None),
             #[cfg(test)]
             at_level: Mutex::new(None),
             #[cfg(test)]
@@ -1049,6 +1118,52 @@ impl Runner {
         }
     }
 
+    fn dir_free_bytes(&self, dir: &Path) -> Result<u64> {
+        #[cfg(test)]
+        if let Some(v) = *self.disk_free_override.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Ok(v);
+        }
+        free_bytes(dir)
+    }
+
+    fn other_lane_disk(&self, lane: Lane) -> u64 {
+        self.admission.lock().unwrap_or_else(PoisonError::into_inner).other(lane).disk
+    }
+
+    /// Atomically checks memory (with the other lane's active reservation) and
+    /// concurrent disk headroom, then records `lane`'s reservation under an
+    /// RAII guard that clears on return, deferral, cancellation, or panic.
+    fn try_reserve_lane<'a>(
+        &'a self,
+        lane: Lane,
+        own_mem: u64,
+        own_disk: u64,
+        dir: &Path,
+        keep_free: u64,
+        potential_evict_bytes: u64,
+    ) -> Result<LaneReservationGuard<'a>, Made> {
+        let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut guard = self.admission.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = guard.other(lane);
+        if let Err(why) = probe(own_mem.saturating_add(other.mem)) {
+            return Err(Made::Deferred(why));
+        }
+        if other.disk > 0
+            && let Ok(free) = self.dir_free_bytes(dir)
+        {
+            let combined = own_disk.saturating_add(other.disk).saturating_add(keep_free);
+            if free.saturating_add(potential_evict_bytes) < combined {
+                let solo = own_disk.saturating_add(keep_free);
+                if free.saturating_add(potential_evict_bytes) >= solo {
+                    return Err(Made::Deferred("concurrent customization disk reserve".into()));
+                }
+            }
+        }
+        *guard.slot_mut(lane) = LaneReservation { mem: own_mem, disk: own_disk };
+        drop(guard);
+        Ok(LaneReservationGuard { runner: self, lane })
+    }
+
     fn work_lane(self: Arc<Self>, lane: Lane) {
         let pool = match lane {
             Lane::Weights => &self.pool,
@@ -1110,17 +1225,31 @@ impl Runner {
                     if job.first_deferred.is_some_and(|first| first.elapsed() >= MAX_DEFER) {
                         return Made::Refused(job.origin, "deferral expired before start".into());
                     }
-                    let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                    let need_bytes = match job.kind {
-                        JobKind::Weights { .. } => (job.cache.pool.topology().n_arcs() as u64).saturating_mul(BYTES_PER_ARC),
-                        JobKind::TurnTable => estimated_tt_anon_bytes(job.cache.g, job.cache.pool.topology(), job.cache.tt_frontal_bytes() as u64),
+                    let topology = job.cache.pool.topology();
+                    let (own_mem, own_disk, keep_free, potential_evict_bytes) = match job.kind {
+                        JobKind::Weights { mild } => {
+                            let (eff_origin, eff_mild) = self.running_effective(&job.cache.region, &job.key, job.origin, mild);
+                            let evict = job.cache.room(eff_mild, eff_origin).ok().flatten().map_or(0, |(_, b)| b);
+                            (estimated_w_mem_bytes(topology), estimated_w_bytes(topology), self.keep_free, evict)
+                        }
+                        JobKind::TurnTable => {
+                            let eff_origin = self.running_effective_tt(&job.cache.region, &job.key, job.origin);
+                            let evict = job.cache.room_tt(eff_origin).ok().flatten().map_or(0, |(_, b)| b);
+                            (
+                                estimated_tt_anon_bytes(job.cache.g, topology, job.cache.tt_frontal_bytes() as u64),
+                                estimated_tt_bytes(topology).saturating_add(estimated_spill_bytes(topology)),
+                                job.cache.effective_tt_keep_free(self.keep_free),
+                                evict,
+                            )
+                        }
                     };
-                    match probe(need_bytes) {
-                        Ok(()) => match job.kind {
-                            JobKind::Weights { mild } => job.cache.make(&job.key, &job.params, mild, job.origin, self.keep_free, &stop),
-                            JobKind::TurnTable => job.cache.make_tt(&job.key, &job.params, job.origin, self.keep_free, &stop),
-                        },
-                        Err(why) => Made::Deferred(why),
+                    let reservation = match self.try_reserve_lane(lane, own_mem, own_disk, &job.cache.dir, keep_free, potential_evict_bytes) {
+                        Ok(guard) => guard,
+                        Err(made) => return made,
+                    };
+                    match job.kind {
+                        JobKind::Weights { mild } => job.cache.make(&job.key, &job.params, mild, job.origin, self.keep_free, &stop),
+                        JobKind::TurnTable => job.cache.make_tt(&job.key, &job.params, job.origin, self.keep_free, &reservation, &stop),
                     }
                 })
             }))
@@ -2384,7 +2513,7 @@ impl Cache {
             .saturating_add(estimated_spill_bytes(topology))
             .saturating_add(keep_free);
         let potential_free = evict.as_ref().map_or(0, |(_, bytes)| *bytes);
-        if let Ok(free) = free_bytes(&self.dir)
+        if let Ok(free) = self.runner.dir_free_bytes(&self.dir)
             && free.saturating_add(potential_free) < required
         {
             eprintln!(
@@ -2558,20 +2687,25 @@ impl Cache {
         self.request_with_origin(key, p, mild, Origin::Public)
     }
 
-    fn ensure_disk_and_room(&self, origin: Origin, mild: bool, required: u64, only_evict_if_tight: bool) -> Result<(), Made> {
+    fn ensure_disk_and_room(&self, origin: Origin, mild: bool, solo_required: u64, other_disk: u64, only_evict_if_tight: bool) -> Result<(), Made> {
         let evict = self.room(mild, origin).map_err(|why| Made::Refused(origin, why))?;
-        let free = free_bytes(&self.dir).map_err(|e| Made::Failed(format!("{e:#}")))?;
+        let free = self.runner.dir_free_bytes(&self.dir).map_err(|e| Made::Failed(format!("{e:#}")))?;
         let potential_free = evict.as_ref().map_or(0, |e| e.1);
-        if free.saturating_add(potential_free) < required {
+        let required = solo_required.saturating_add(other_disk);
+        if free.saturating_add(potential_free) < solo_required {
             return Err(Made::Refused(origin, "not enough disk after customization and reserve".into()));
+        }
+        if free.saturating_add(potential_free) < required {
+            return Err(Made::Deferred("concurrent customization disk reserve".into()));
         }
         if (!only_evict_if_tight || free < required)
             && let Some((old, _)) = evict
         {
             self.evict(&old, origin, mild).map_err(|why| Made::Refused(origin, why))?;
             // Only the filesystem knows whether the unlinked mapping freed disk.
-            match free_bytes(&self.dir) {
+            match self.runner.dir_free_bytes(&self.dir) {
                 Ok(free) if free >= required => {}
+                Ok(free) if free >= solo_required => return Err(Made::Deferred("concurrent customization disk reserve".into())),
                 Ok(_) => return Err(Made::Refused(origin, "not enough disk actually freed after eviction".into())),
                 Err(e) => return Err(Made::Failed(format!("{e:#}"))),
             }
@@ -2598,13 +2732,14 @@ impl Cache {
             return Made::Failed("customizer requires downward topology in .hier (rebuild without --no-down)".into());
         };
         let topology = self.pool.topology().clone();
-        let need = 4 * topology.n_arcs() as u64 + (1 << 20);
+        let need = estimated_w_bytes(&topology);
         let required = need.saturating_add(keep_free);
+        let other_disk = self.runner.other_lane_disk(Lane::Weights);
         // Room and disk check first so a doomed build doesn't burn CPU. Only
         // pre-evict before customization when disk space actually requires
         // reclaiming the victim up front; otherwise keep warm files intact
         // until customization completes and is ready to write.
-        if let Err(made) = self.ensure_disk_and_room(origin, mild, required, true) {
+        if let Err(made) = self.ensure_disk_and_room(origin, mild, required, other_disk, true) {
             return made;
         }
         let Some(c) = weights::customize_until(self.g, &topology, down, &profile, stop) else {
@@ -2616,7 +2751,8 @@ impl Cache {
         // Re-read running promotion flags before eviction and persisting
         // metadata so an in-flight promotion to `Internal` applies to both.
         let (origin, mild) = self.runner.running_effective(&self.region, key, origin, mild);
-        if let Err(made) = self.ensure_disk_and_room(origin, mild, required, false) {
+        let other_disk = self.runner.other_lane_disk(Lane::Weights);
+        if let Err(made) = self.ensure_disk_and_room(origin, mild, required, other_disk, false) {
             return made;
         }
         let path = self.dir.join(file_name(key));
@@ -2674,19 +2810,24 @@ impl Cache {
         }
     }
 
-    fn ensure_tt_disk_and_room(&self, origin: Origin, required: u64, only_evict_if_tight: bool) -> Result<(), Made> {
+    fn ensure_tt_disk_and_room(&self, origin: Origin, solo_required: u64, other_disk: u64, only_evict_if_tight: bool) -> Result<(), Made> {
         let evict = self.room_tt(origin).map_err(|(_, why)| Made::Refused(origin, why))?;
-        let free = free_bytes(&self.dir).map_err(|e| Made::Failed(format!("{e:#}")))?;
+        let free = self.runner.dir_free_bytes(&self.dir).map_err(|e| Made::Failed(format!("{e:#}")))?;
         let potential_free = evict.as_ref().map_or(0, |e| e.1);
-        if free.saturating_add(potential_free) < required {
+        let required = solo_required.saturating_add(other_disk);
+        if free.saturating_add(potential_free) < solo_required {
             return Err(Made::Refused(origin, "not enough disk after turn-table customization and reserve".into()));
+        }
+        if free.saturating_add(potential_free) < required {
+            return Err(Made::Deferred("concurrent customization disk reserve".into()));
         }
         if (!only_evict_if_tight || free < required)
             && let Some((old, _)) = evict
         {
             self.evict_tt(&old, origin).map_err(|why| Made::Refused(origin, why))?;
-            match free_bytes(&self.dir) {
+            match self.runner.dir_free_bytes(&self.dir) {
                 Ok(free) if free >= required => {}
+                Ok(free) if free >= solo_required => return Err(Made::Deferred("concurrent customization disk reserve".into())),
                 Ok(_) => return Err(Made::Refused(origin, "not enough disk actually freed after turn-table eviction".into())),
                 Err(e) => return Err(Made::Failed(format!("{e:#}"))),
             }
@@ -2696,7 +2837,15 @@ impl Cache {
 
     /// Builds `key`'s `.tt` sidecar via Stage (b)'s streaming multifrontal
     /// engine (on the runner's low-priority pool) and hot-attaches it to `Pool`.
-    fn make_tt(&self, key: &str, params: &Params, origin: Origin, default_keep_free: u64, stop: &(dyn Fn() -> bool + Sync)) -> Made {
+    fn make_tt(
+        &self,
+        key: &str,
+        params: &Params,
+        origin: Origin,
+        default_keep_free: u64,
+        reservation: &LaneReservationGuard<'_>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Made {
         let origin = self.runner.running_effective_tt(&self.region, key, origin);
         if self.tt_files == 0 {
             return Made::Refused(origin, "turn-table customization is disabled".into());
@@ -2726,9 +2875,10 @@ impl Cache {
         let required_build = estimated_tt_bytes(&topology)
             .saturating_add(estimated_spill_bytes(&topology))
             .saturating_add(keep_free);
+        let other_disk = self.runner.other_lane_disk(Lane::TurnTable);
         // Up-front disk & room admission: only pre-evict if disk is actually tight;
         // otherwise keep warm `.tt` files serving during the build.
-        if let Err(made) = self.ensure_tt_disk_and_room(origin, required_build, true) {
+        if let Err(made) = self.ensure_tt_disk_and_room(origin, required_build, other_disk, true) {
             return made;
         }
         // Populate & borrow `Pool::order` off HTTP threads to save 4*n bytes.
@@ -2789,8 +2939,11 @@ impl Cache {
             finalize_meta: Some(&finalize_meta),
         };
         let written = turn_table::customize_to_file_with_options(building.path(), self.g, &topology, &self.pool.id, &profile, &opts, &meta, &tt_stop);
-        // Immediately release spill directory before commit-time disk checks.
+        // Immediately release spill directory and clear `.tt`'s disk reservation
+        // before commit-time checks (`building.path()` is already accounted for
+        // in `free_bytes`, and renaming it into place adds zero bytes).
         drop(spill_dir);
+        reservation.clear_disk();
 
         let report = match written {
             Ok(Some(r)) => r,
@@ -2811,7 +2964,7 @@ impl Cache {
 
         // Commit-time eviction: only evict a warm `.tt` after Stage (b) succeeded.
         let origin = self.runner.running_effective_tt(&self.region, key, origin);
-        if let Err(made) = self.ensure_tt_disk_and_room(origin, keep_free, false) {
+        if let Err(made) = self.ensure_tt_disk_and_room(origin, keep_free, 0, false) {
             return made;
         }
 
@@ -2939,7 +3092,7 @@ impl Cache {
 
     fn clear_metrics(&self) {
         let retired = self.custom.lock().unwrap_or_else(PoisonError::into_inner).take();
-        // Runs only on the worker; no shared mutex is held during munmap.
+        // Runs only on customizer worker lanes; no shared mutex is held during munmap.
         drop(retired);
     }
 

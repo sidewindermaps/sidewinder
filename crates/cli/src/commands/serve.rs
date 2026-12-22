@@ -74,8 +74,9 @@ pub struct Args {
     /// while another process holds an exclusive flock on it, customization defers.
     #[arg(long, display_order = 28)]
     pub customize_lock_file: Option<PathBuf>,
-    /// Low-priority worker threads for on-demand customization; defaults to a
-    /// third of search workers, at least two.
+    /// Low-priority worker threads per active customization lane (scalar `.w`,
+    /// and `.tt` when `--customize-tt` is enabled); defaults to a third of
+    /// search workers, at least two.
     #[arg(long, display_order = 29)]
     pub customize_threads: Option<usize>,
     /// Maximum new on-demand customizations per hour across the server.
@@ -114,7 +115,8 @@ pub struct Args {
     #[arg(long, default_value_t = 0, display_order = 37)]
     pub customize_tt_public_per_hour: usize,
     /// Optional stricter minimum free disk space in GB preserved after `.tt`
-    /// output and transient spill estimates; defaults to `--customize-keep-free-gb`.
+    /// output and transient spill estimates; defaults to `--customize-keep-free-gb`
+    /// (values below `--customize-keep-free-gb` are ignored).
     #[arg(long, value_name = "GB", display_order = 38)]
     pub customize_tt_keep_free_gb: Option<f64>,
     /// Global frontal and contribution-block RAM cap in MiB for on-demand `.tt`
