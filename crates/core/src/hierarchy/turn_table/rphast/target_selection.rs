@@ -4,7 +4,7 @@
 use super::super::prefetch::{PrefetchScratch, prefetch_climb, prefetch_target_selection};
 use super::super::query::{FwdParent, Outcome, ShortcutStep};
 use super::super::unpack::{UnpackCache, UnpackCtx};
-use super::super::{TurnTable, public_weight};
+use super::super::{TurnTable, V1Data, public_weight};
 use super::{DirArcTables, MatrixCell, UnpackTarget, reconstruct_fwd_chain, same_edge_candidate, same_edge_cell, snap_eligible, unpack_and_verify};
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
@@ -74,6 +74,33 @@ impl TurnTableTargetSelection {
         if let Some(reason) = control.stop(0) {
             return Err(reason);
         }
+        let (Some(v1), Some(_down)) = (tt.v1(), tt.down.as_deref()) else {
+            let targets = dsts
+                .iter()
+                .map(|&snap| TargetSpec {
+                    snap,
+                    eligible: false,
+                    fwd: None,
+                    bwd: None,
+                })
+                .collect();
+            return Ok(Self {
+                ranks: Vec::new(),
+                rank_pos: RankMap::with_capacity(0),
+                port_off: vec![0],
+                first_edge: vec![0],
+                edge_src_port: Vec::new(),
+                edge_dst_port: Vec::new(),
+                edge_weight: Vec::new(),
+                edge_from_node: Vec::new(),
+                first_turn: vec![0],
+                turn_in_port: Vec::new(),
+                turn_out_port: Vec::new(),
+                turn_weight: Vec::new(),
+                targets,
+                setup_work: 0,
+            });
+        };
         let h = &*tt.topology;
         let order = tt.order();
         if dsts.is_empty() {
@@ -204,10 +231,10 @@ impl TurnTableTargetSelection {
         let mut edge_weight = Vec::with_capacity(k.saturating_mul(8));
         let mut edge_from_node = Vec::with_capacity(k.saturating_mul(8));
 
-        let dn_tables = DirArcTables::down(tt);
+        let dn_tables = DirArcTables::down(v1);
         for (i, &x) in ranks.iter().enumerate() {
-            let dn_lo = tt.down_node_first[x as usize] as usize;
-            let dn_hi = tt.down_node_first[x as usize + 1] as usize;
+            let dn_lo = v1.down_node_first[x as usize] as usize;
+            let dn_hi = v1.down_node_first[x as usize + 1] as usize;
             if dn_lo < dn_hi {
                 if let Some(reason) = work.settle(settled) {
                     return Err(reason);
@@ -383,6 +410,7 @@ struct RphastFwdNode {
 #[derive(Clone, Copy)]
 struct RphastCtx<'a, 'g> {
     tt: &'a TurnTable,
+    v1: &'a V1Data,
     g: &'g Graph,
     m: &'a Metric<'g>,
     order: &'a [u32],
@@ -517,7 +545,7 @@ impl TurnTableRphastQuery {
         self.prefetch.reset_session();
         let _ = prefetch_climb(tt, g, m, order, &chains, &[], &mut self.prefetch);
 
-        let up_tables = DirArcTables::up(tt);
+        let up_tables = DirArcTables::up(ctx.v1);
 
         loop {
             let x = chains[0].min(chains[1]);
@@ -545,8 +573,8 @@ impl TurnTableRphastQuery {
             }
             *settled += 1;
 
-            let up_lo = tt.up_node_first[x as usize] as usize;
-            let up_hi = tt.up_node_first[x as usize + 1] as usize;
+            let up_lo = ctx.v1.up_node_first[x as usize] as usize;
+            let up_hi = ctx.v1.up_node_first[x as usize + 1] as usize;
             if up_lo >= up_hi {
                 continue;
             }
@@ -769,11 +797,21 @@ impl TurnTableRphastQuery {
         if sel.targets.is_empty() {
             return;
         }
-        if !snap_eligible(g, m, src) {
+        let Some(v1) = tt.v1() else {
+            out.fill(INF);
+            return;
+        };
+        if tt.down.is_none() || !snap_eligible(g, m, src) {
             out.fill(INF);
             return;
         }
-        let ctx = RphastCtx { tt, g, m, order: tt.order() };
+        let ctx = RphastCtx {
+            tt,
+            v1,
+            g,
+            m,
+            order: tt.order(),
+        };
         let control = SearchControl::unlimited();
         let mut work = control.batch();
         let mut settled = 0usize;
@@ -833,9 +871,23 @@ impl TurnTableRphastQuery {
         control: &SearchControl,
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
+        let Some(v1) = tt.v1() else {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        };
+        if tt.down.is_none() {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        }
         self.unpack_cache.clear();
         let use_cache = sel.targets.len() >= 4;
-        let ctx = RphastCtx { tt, g, m, order: tt.order() };
+        let ctx = RphastCtx {
+            tt,
+            v1,
+            g,
+            m,
+            order: tt.order(),
+        };
         let res = self.one_to_many_inner(&ctx, sel, src, control, use_cache, out);
         self.unpack_cache.clear();
         res
@@ -985,9 +1037,23 @@ impl TurnTableRphastQuery {
         if n == 0 {
             return Ok((out, 0));
         }
+        let Some(v1) = tt.v1() else {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok((out, 0));
+        };
+        if tt.down.is_none() {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok((out, 0));
+        }
         self.unpack_cache.clear();
         let use_cache = srcs.len().saturating_mul(n) >= 4;
-        let ctx = RphastCtx { tt, g, m, order: tt.order() };
+        let ctx = RphastCtx {
+            tt,
+            v1,
+            g,
+            m,
+            order: tt.order(),
+        };
         let res = (|| {
             for (row, src) in srcs.iter().enumerate() {
                 let mut row_control = control.clone();

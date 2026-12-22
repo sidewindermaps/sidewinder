@@ -21,7 +21,7 @@
 use super::super::Hierarchy;
 use super::query::{FwdParent, Outcome, ShortcutStep, passes_via_bans, verify_score_and_measure};
 use super::unpack::{ShortcutSpec, UnpackCache, UnpackCtx, unpack_shortcut_with_cache, unpack_turn_loop_with_cache};
-use super::{TurnTable, WIDE_PORT, arc_count, unpack_ports};
+use super::{TurnTable, V1Data, WIDE_PORT, arc_count, unpack_ports};
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
 use crate::search::{MAX_BYTES_KEPT, Snap, portion};
@@ -238,24 +238,24 @@ struct DirArcTables<'a> {
 
 impl<'a> DirArcTables<'a> {
     #[inline]
-    fn up(tt: &'a TurnTable) -> Self {
+    fn up(v1: &'a V1Data) -> Self {
         Self {
-            arc_len: &tt.up_arc_len,
-            ports: &tt.up_ports,
-            weights: &tt.up_weights,
-            long: &tt.up_long,
-            wide: &tt.up_wide,
+            arc_len: &v1.up_arc_len,
+            ports: &v1.up_ports,
+            weights: &v1.up_weights,
+            long: &v1.up_long,
+            wide: &v1.up_wide,
         }
     }
 
     #[inline]
-    fn down(tt: &'a TurnTable) -> Self {
+    fn down(v1: &'a V1Data) -> Self {
         Self {
-            arc_len: &tt.down_arc_len,
-            ports: &tt.down_ports,
-            weights: &tt.down_weights,
-            long: &tt.down_long,
-            wide: &tt.down_wide,
+            arc_len: &v1.down_arc_len,
+            ports: &v1.down_ports,
+            weights: &v1.down_weights,
+            long: &v1.down_long,
+            wide: &v1.down_wide,
         }
     }
 

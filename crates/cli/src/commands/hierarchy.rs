@@ -28,9 +28,15 @@ pub struct Args {
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     customize: Vec<String>,
     /// Built-in profiles to customize as direct Turn-Table CCH sidecars
-    /// (`<hier>.<key_hash>.tt`, `SWTTCH01`), comma-separated.
+    /// (`<hier>.<key_hash>.tt`, `SWTTCH01` or `SWTTCH02`), comma-separated.
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     turn_tables: Vec<String>,
+    /// Turn-table CCH sidecar binary format version (`1` = `SWTTCH01`, `2` = `SWTTCH02`).
+    #[arg(long, default_value_t = 1)]
+    tt_format: u8,
+    /// Elimination-tree subtree size threshold for the `SWTTCH02` hot prefix (`>= 1`).
+    #[arg(long, default_value_t = sidewinder_core::hierarchy::turn_table::DEFAULT_HOT_MIN)]
+    tt_hot_min: u32,
     /// Build the symmetric physical-distance CCH sidecar (`<hier>.dist`, `SWDIST01`).
     #[arg(long)]
     distance: bool,
@@ -97,6 +103,8 @@ pub fn run(args: Args) -> Result<()> {
         no_down,
         customize,
         turn_tables,
+        tt_format,
+        tt_hot_min,
         distance,
         distance_scope,
         no_perfect_prune,
@@ -122,6 +130,8 @@ pub fn run(args: Args) -> Result<()> {
         no_down,
         customize,
         turn_tables,
+        tt_format,
+        tt_hot_min,
         distance,
         distance_scope,
         perfect_prune_tt: !no_perfect_prune,

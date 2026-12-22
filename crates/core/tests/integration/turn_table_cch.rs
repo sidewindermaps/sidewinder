@@ -573,10 +573,7 @@ fn high_degree_wide_ports_and_detour_cap_parity() {
     let pool = build_pool_with_tt(&g, &dir, &["safer", "direct"], true);
     let p_safer = Params::builtin("safer", None).unwrap();
     let tt_safer = pool.turn_table_for(&g, &p_safer).expect("safer turn table");
-    assert!(
-        !tt_safer.up_wide.is_empty() || !tt_safer.down_wide.is_empty(),
-        "20-spoke hub should exercise WIDE_PORT escapes"
-    );
+    assert!(tt_safer.counts().wide_ports > 0, "20-spoke hub should exercise WIDE_PORT escapes");
     let m_base = Metric::lazy(&g, p_safer.clone());
     let m_tt = m_base.clone().with_potential(pool.potential_for(&g, &p_safer)).with_turn_table(Some(tt_safer));
 
@@ -644,7 +641,7 @@ fn p_turn_revisiting_junction_and_self_loop_unpack_exactly() {
         let pool = build_pool_with_tt(&g, &dir, &["direct"], perfect_prune);
         let p = Params::builtin("direct", None).unwrap(); // u_turn = INF!
         let tt = pool.turn_table_for(&g, &p).unwrap();
-        assert!(!tt.loop_nodes.is_empty(), "expected lower-loop overrides for P-turn/self-loop");
+        assert!(tt.counts().loop_nodes > 0, "expected lower-loop overrides for P-turn/self-loop");
 
         let m_base = Metric::lazy(&g, p.clone());
         let m_tt = m_base.clone().with_turn_table(Some(tt));
@@ -746,7 +743,7 @@ fn corrupt_tt_files_rejected_without_panic() {
         mutate(&mut c);
         let path = dir.join(format!("{label}.tt"));
         turn_table::write(&path, &g, &id, &tp, &c, &serde_json::json!({})).unwrap();
-        let res = turn_table::load(&path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new()));
+        let res = turn_table::load(&path, &g, &id, h.clone(), Some(down.clone()), Arc::new(OnceLock::new()));
         assert!(res.is_err(), "corruption case `{label}` must be rejected by io::load");
     };
 
@@ -756,7 +753,7 @@ fn corrupt_tt_files_rejected_without_panic() {
     assert!(base.up_weights.len() >= 2 && base.down_weights.len() >= 2);
     let ok_path = dir.join("valid.tt");
     turn_table::write(&ok_path, &g, &id, &tp, &base, &serde_json::json!({})).unwrap();
-    turn_table::load(&ok_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
+    turn_table::load(&ok_path, &g, &id, h.clone(), Some(down.clone()), Arc::new(OnceLock::new())).unwrap();
 
     // 1. Non-monotonic up_node_first / down_node_first.
     check_rejected("nonmono_up_node_first", &|c| {
@@ -2438,7 +2435,7 @@ fn missouri_car_private_tt_parity_and_bench() {
 
     let t_build = Instant::now();
     let tt = if tt_path.exists() {
-        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
+        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, h.clone(), Some(down.clone()), Arc::new(OnceLock::new())).unwrap();
         loaded.table
     } else {
         let c = turn_table::customize(g, &h, &down, &prof);
@@ -2682,7 +2679,7 @@ fn missouri_multifrontal_streaming_parity_and_determinism() {
         }
 
         // Full O(N) `load_verified` on the streamed `.tt` file!
-        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, Arc::clone(&h), Arc::clone(&down), Arc::new(OnceLock::new()))
+        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, Arc::clone(&h), Some(Arc::clone(&down)), Arc::new(OnceLock::new()))
             .expect("load_verified must pass on streamed Missouri .tt");
 
         let m_base = Metric::lazy(g, params.clone());
@@ -3033,4 +3030,76 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local .swmap graph via SIDEWINDER_BENCH_GRAPH"]
+fn swttch02_build_and_load_verified_bench() {
+    use sidewinder_core::cost::Params;
+    use sidewinder_core::hierarchy;
+    use sidewinder_core::hierarchy::customize::TopologyPrep;
+    use sidewinder_core::hierarchy::turn_table::{self, TtFormat};
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    let graph_path = PathBuf::from(std::env::var("SIDEWINDER_BENCH_GRAPH").expect("set SIDEWINDER_BENCH_GRAPH to .swmap path"));
+    let hier_path = PathBuf::from(format!("{}.hier", graph_path.display()));
+    let work_dir = match std::env::var("SIDEWINDER_BENCH_SCRATCH") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => scratch_dir("swttch02-bench"),
+    };
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let g = Box::leak(Box::new(graph::load(&graph_path).expect("load .swmap")));
+    let h_loaded = hierarchy::load(&hier_path, g).expect("load .swmap.hier");
+    let hierarchy_id = h_loaded.id().to_string();
+    let h = Arc::new(h_loaded.hierarchy);
+    let prep = TopologyPrep::new(&h);
+
+    for name in ["direct", "safer", "car"] {
+        let params = Params::builtin(name, None).unwrap();
+        let prof = turn_table::Profile::of(g, name, &params).unwrap();
+        let tt_path = work_dir.join(format!("v2-{name}.tt"));
+        let rep = turn_table::customize::customize_to_file_with_prep_format(
+            &tt_path,
+            g,
+            &h,
+            &hierarchy_id,
+            &prof,
+            true,
+            TtFormat::V2 {
+                hot_min: turn_table::DEFAULT_HOT_MIN,
+            },
+            &prep,
+            &serde_json::json!({}),
+            Some(&work_dir),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        let t_ver = std::time::Instant::now();
+        let ord_lock = Arc::new(OnceLock::new());
+        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, Arc::clone(&h), None, Arc::clone(&ord_lock)).unwrap();
+        let ver_s = t_ver.elapsed().as_secs_f64();
+        assert_eq!(loaded.table.format_version(), 2);
+        assert!(ord_lock.get().is_none(), "V2 load_verified must not populate order");
+        let pin = loaded.table.hot_pin_ranges().expect("V2 must provide hot_pin_ranges");
+        assert_eq!(pin.records.len(), rep.hot_bytes as usize);
+        if !pin.records.is_empty() {
+            assert_eq!(pin.records.as_ptr() as usize & 4095, 0);
+        }
+        assert!(!loaded.table.is_mapping_shared());
+        let extra = Arc::clone(loaded.table.mapping().unwrap());
+        assert!(loaded.table.is_mapping_shared());
+        drop(extra);
+        assert!(!loaded.table.is_mapping_shared());
+        eprintln!(
+            "SWTTCH02 {name}: file={:.2} MB, hot={} ({:.2} MB), build={:.2}s, load_verified={ver_s:.2}s (OK)",
+            rep.file_bytes as f64 / 1e6,
+            rep.hot_count,
+            rep.hot_bytes as f64 / 1e6,
+            rep.seconds.iter().sum::<f64>(),
+        );
+        let _ = std::fs::remove_file(&tt_path);
+    }
 }

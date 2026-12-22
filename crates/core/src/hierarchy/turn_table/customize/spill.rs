@@ -3,8 +3,9 @@
 //! direct streaming `SWTTCH01` assembly for multifrontal Turn-Table CCH.
 
 use super::super::super::Hierarchy;
-use super::super::io::build_meta_bytes;
-use super::super::{Counts, Entry, LONG_ARC, LoopEntry, MAGIC, Profile, WIDE_PORT, pack_ports};
+use super::super::io::{build_meta_bytes, build_meta_bytes_v2};
+use super::super::v2::{V2_BLOCK_MASK, V2_BLOCK_SIZE, V2_PAGE_ALIGN, VertexDirStats};
+use super::super::{Counts, Entry, LONG_ARC, LoopEntry, MAGIC, MAGIC_V2, Profile, WIDE_PORT, pack_ports};
 use super::{Customized, WriteReport};
 use crate::graph::Graph;
 use crate::sections::Writer;
@@ -1059,6 +1060,11 @@ impl<'a> PosBufWriter<'a> {
     }
 
     #[inline(always)]
+    fn write_u64(&mut self, v: u64) -> Result<()> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline(always)]
     fn write_zeros(&mut self, mut count: usize) -> Result<()> {
         const ZERO_CHUNK: [u8; 256] = [0u8; 256];
         while count > 0 {
@@ -1306,6 +1312,10 @@ pub(crate) fn pack_to_swttch01_file(
         counts,
         seconds: [seconds_pre[0], seconds_pre[1], seconds_pre[2], pack_s],
         peak_spill_bytes,
+        format: 1,
+        hot_count: 0,
+        hot_raw_bytes: 0,
+        hot_bytes: 0,
     }))
 }
 
@@ -1560,5 +1570,567 @@ pub(crate) fn pack_to_discard(
         counts,
         seconds: [seconds_pre[0], seconds_pre[1], seconds_pre[2], pack_s],
         peak_spill_bytes,
+        format: 1,
+        hot_count: 0,
+        hot_raw_bytes: 0,
+        hot_bytes: 0,
+    }))
+}
+
+// ============================================================================
+// Phase 2 -> Phase 3 `SWTTCH02` Pos-Range Output Buckets & Streaming Assembly
+// ============================================================================
+
+/// Shared `pos`-range output buckets for `SWTTCH02` streaming assembly.
+///
+/// Separates the hot prefix (`[0, hot_count)`) and cold tail (`[hot_count, n)`)
+/// into size-balanced buckets (each `<= ~220 MB` even at Europe scale) so Phase 3
+/// streams records in strictly ascending `pos` order with `~265 MiB` active heap.
+pub(crate) struct OutputBucketsV2 {
+    n: usize,
+    hot_count: usize,
+    hot_buckets: usize,
+    hot_width: usize,
+    cold_width: usize,
+    buckets: Vec<Mutex<BucketSink>>,
+    pub(crate) hot_raw_bytes: AtomicU64,
+    pub(crate) cold_raw_bytes: AtomicU64,
+    pub(crate) empty_dirs: AtomicU64,
+    pub(crate) single_dirs: AtomicU64,
+    pub(crate) multi_dirs: AtomicU64,
+    pub(crate) total_up_entries: AtomicU64,
+    pub(crate) total_down_entries: AtomicU64,
+    pub(crate) pruned_entries: AtomicU64,
+    pub(crate) pruned_dirs: AtomicU64,
+    pub(crate) wide_ports: AtomicU64,
+    pub(crate) long_arcs: AtomicU64,
+    pub(crate) loop_nodes: AtomicU64,
+    pub(crate) loop_entries: AtomicU64,
+    tracker: Arc<SpillDiskTracker>,
+}
+
+impl OutputBucketsV2 {
+    pub(crate) fn create(n: usize, hot_count: usize, spill_dir: Option<&Path>, tracker: Arc<SpillDiskTracker>) -> Result<Self> {
+        debug_assert!(hot_count <= n);
+        let cold_count = n - hot_count;
+        let (hot_buckets, hot_width, cold_buckets, cold_width) = if n < 4096 {
+            let hb = usize::from(hot_count > 0);
+            let cb = usize::from(cold_count > 0);
+            (hb, hot_count.max(1), cb, cold_count.max(1))
+        } else {
+            let hb = if hot_count == 0 { 0 } else { hot_count.div_ceil(160_000).clamp(1, 32) };
+            let hw = if hb == 0 { 1 } else { hot_count.div_ceil(hb).max(1) };
+            let cb = if cold_count == 0 { 0 } else { cold_count.min(48) };
+            let cw = if cb == 0 { 1 } else { cold_count.div_ceil(cb).max(1) };
+            (hb, hw, cb, cw)
+        };
+        let total_buckets = hot_buckets + cold_buckets;
+        let mut buckets = Vec::with_capacity(total_buckets);
+        for b in 0..total_buckets {
+            let sink = match spill_dir {
+                None => BucketSink::Memory(Vec::new()),
+                Some(dir) => {
+                    let path = dir.join(format!("out-v2-bucket-{b:02}.tmp"));
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .with_context(|| format!("creating V2 output bucket {}", path.display()))?;
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(&path);
+                    BucketSink::Disk {
+                        file,
+                        #[cfg(not(unix))]
+                        path,
+                        bytes: 0,
+                    }
+                }
+            };
+            buckets.push(Mutex::new(sink));
+        }
+        Ok(Self {
+            n,
+            hot_count,
+            hot_buckets,
+            hot_width,
+            cold_width,
+            buckets,
+            hot_raw_bytes: AtomicU64::new(0),
+            cold_raw_bytes: AtomicU64::new(0),
+            empty_dirs: AtomicU64::new(0),
+            single_dirs: AtomicU64::new(0),
+            multi_dirs: AtomicU64::new(0),
+            total_up_entries: AtomicU64::new(0),
+            total_down_entries: AtomicU64::new(0),
+            pruned_entries: AtomicU64::new(0),
+            pruned_dirs: AtomicU64::new(0),
+            wide_ports: AtomicU64::new(0),
+            long_arcs: AtomicU64::new(0),
+            loop_nodes: AtomicU64::new(0),
+            loop_entries: AtomicU64::new(0),
+            tracker,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn num_buckets(&self) -> usize {
+        self.buckets.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn bucket_of(&self, pos: u32) -> usize {
+        let p = pos as usize;
+        if p < self.hot_count {
+            p / self.hot_width
+        } else {
+            self.hot_buckets + (p - self.hot_count) / self.cold_width
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn bucket_range(&self, b: usize) -> (usize, usize) {
+        if b < self.hot_buckets {
+            let lo = (b * self.hot_width).min(self.hot_count);
+            let hi = ((b + 1) * self.hot_width).min(self.hot_count);
+            (lo, hi)
+        } else {
+            let cb = b - self.hot_buckets;
+            let lo = (self.hot_count + cb * self.cold_width).min(self.n);
+            let hi = (self.hot_count + (cb + 1) * self.cold_width).min(self.n);
+            (lo, hi)
+        }
+    }
+
+    fn append_bucket(&self, b: usize, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.buckets[b].lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            BucketSink::Memory(buf) => buf.extend_from_slice(data),
+            BucketSink::Disk { file, bytes, .. } => {
+                file.write_all(data)?;
+                let len = data.len() as u64;
+                *bytes += len;
+                self.tracker.add(len);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_bucket(&self, b: usize) -> Result<Vec<u8>> {
+        let mut guard = self.buckets[b].lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut *guard, BucketSink::Memory(Vec::new()));
+        drop(guard);
+        match old {
+            BucketSink::Memory(buf) => Ok(buf),
+            BucketSink::Disk {
+                mut file,
+                #[cfg(not(unix))]
+                path,
+                bytes,
+            } => {
+                let mut buf = Vec::with_capacity(bytes as usize);
+                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+                file.read_to_end(&mut buf)?;
+                drop(file);
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(&path);
+                self.tracker.sub(bytes);
+                Ok(buf)
+            }
+        }
+    }
+
+    fn drop_all_buckets(&self) {
+        for b in 0..self.buckets.len() {
+            let mut guard = self.buckets[b].lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::replace(&mut *guard, BucketSink::Memory(Vec::new()));
+            drop(guard);
+            if let BucketSink::Disk {
+                file,
+                #[cfg(not(unix))]
+                path,
+                bytes,
+            } = old
+            {
+                drop(file);
+                #[cfg(not(unix))]
+                let _ = std::fs::remove_file(&path);
+                self.tracker.sub(bytes);
+            }
+        }
+    }
+
+    fn counts(&self, m: usize) -> Counts {
+        Counts {
+            arcs: m as u64,
+            empty_dirs: self.empty_dirs.load(Ordering::Relaxed),
+            single_dirs: self.single_dirs.load(Ordering::Relaxed),
+            multi_dirs: self.multi_dirs.load(Ordering::Relaxed),
+            up_entries: self.total_up_entries.load(Ordering::Relaxed),
+            down_entries: self.total_down_entries.load(Ordering::Relaxed),
+            loop_nodes: self.loop_nodes.load(Ordering::Relaxed),
+            loop_entries: self.loop_entries.load(Ordering::Relaxed),
+            pruned_dirs: self.pruned_dirs.load(Ordering::Relaxed),
+            pruned_entries: self.pruned_entries.load(Ordering::Relaxed),
+            wide_ports: self.wide_ports.load(Ordering::Relaxed),
+            long_arcs: self.long_arcs.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Per-worker buffered writer into [`OutputBucketsV2`].
+pub(crate) struct BucketWriterV2 {
+    bufs: Vec<Vec<u8>>,
+    hot_raw_bytes: u64,
+    cold_raw_bytes: u64,
+    empty_dirs: u64,
+    single_dirs: u64,
+    multi_dirs: u64,
+    up_added: u64,
+    down_added: u64,
+    pruned_entries: u64,
+    pruned_dirs: u64,
+    wide_ports: u64,
+    long_arcs: u64,
+    loop_nodes: u64,
+    loop_entries: u64,
+}
+
+impl BucketWriterV2 {
+    pub(crate) fn new(num_buckets: usize) -> Self {
+        Self {
+            bufs: vec![Vec::new(); num_buckets],
+            hot_raw_bytes: 0,
+            cold_raw_bytes: 0,
+            empty_dirs: 0,
+            single_dirs: 0,
+            multi_dirs: 0,
+            up_added: 0,
+            down_added: 0,
+            pruned_entries: 0,
+            pruned_dirs: 0,
+            wide_ports: 0,
+            long_arcs: 0,
+            loop_nodes: 0,
+            loop_entries: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_pruned(&mut self, entries: u64, dirs: u64) {
+        self.pruned_entries += entries;
+        self.pruned_dirs += dirs;
+    }
+
+    pub(crate) fn write_record(&mut self, pos: u32, is_hot: bool, rec_bytes: &[u8], dir_stats: VertexDirStats, shared: &OutputBucketsV2) -> Result<()> {
+        let rec_len = u32::try_from(rec_bytes.len()).context("single SWTTCH02 record exceeds 4 GiB")?;
+        if is_hot {
+            debug_assert_eq!(rec_bytes.len() % 4, 0, "hot record must be 4-byte padded");
+            self.hot_raw_bytes += u64::from(rec_len);
+        } else {
+            self.cold_raw_bytes += u64::from(rec_len);
+        }
+        self.empty_dirs += dir_stats.empty_dirs;
+        self.single_dirs += dir_stats.single_dirs;
+        self.multi_dirs += dir_stats.multi_dirs;
+        self.up_added += dir_stats.up_entries;
+        self.down_added += dir_stats.down_entries;
+        self.wide_ports += dir_stats.wide_ports;
+        self.long_arcs += dir_stats.long_arcs;
+        self.loop_nodes += dir_stats.loop_nodes;
+        self.loop_entries += dir_stats.loop_entries;
+
+        let b = shared.bucket_of(pos);
+        let buf = &mut self.bufs[b];
+        if buf.capacity() == 0 {
+            buf.reserve(WORKER_BUCKET_BUF_BYTES.min(8192));
+        }
+        buf.extend_from_slice(&pos.to_le_bytes());
+        buf.extend_from_slice(&rec_len.to_le_bytes());
+        buf.extend_from_slice(rec_bytes);
+
+        if buf.len() >= WORKER_BUCKET_BUF_BYTES {
+            shared.append_bucket(b, buf)?;
+            buf.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_all(&mut self, shared: &OutputBucketsV2) -> Result<()> {
+        for (b, buf) in self.bufs.iter_mut().enumerate() {
+            if !buf.is_empty() {
+                shared.append_bucket(b, buf)?;
+                buf.clear();
+            }
+        }
+        if self.hot_raw_bytes > 0 {
+            shared.hot_raw_bytes.fetch_add(self.hot_raw_bytes, Ordering::Relaxed);
+            self.hot_raw_bytes = 0;
+        }
+        if self.cold_raw_bytes > 0 {
+            shared.cold_raw_bytes.fetch_add(self.cold_raw_bytes, Ordering::Relaxed);
+            self.cold_raw_bytes = 0;
+        }
+        if self.empty_dirs > 0 {
+            shared.empty_dirs.fetch_add(self.empty_dirs, Ordering::Relaxed);
+            self.empty_dirs = 0;
+        }
+        if self.single_dirs > 0 {
+            shared.single_dirs.fetch_add(self.single_dirs, Ordering::Relaxed);
+            self.single_dirs = 0;
+        }
+        if self.multi_dirs > 0 {
+            shared.multi_dirs.fetch_add(self.multi_dirs, Ordering::Relaxed);
+            self.multi_dirs = 0;
+        }
+        if self.up_added > 0 {
+            shared.total_up_entries.fetch_add(self.up_added, Ordering::Relaxed);
+            self.up_added = 0;
+        }
+        if self.down_added > 0 {
+            shared.total_down_entries.fetch_add(self.down_added, Ordering::Relaxed);
+            self.down_added = 0;
+        }
+        if self.pruned_entries > 0 {
+            shared.pruned_entries.fetch_add(self.pruned_entries, Ordering::Relaxed);
+            self.pruned_entries = 0;
+        }
+        if self.pruned_dirs > 0 {
+            shared.pruned_dirs.fetch_add(self.pruned_dirs, Ordering::Relaxed);
+            self.pruned_dirs = 0;
+        }
+        if self.wide_ports > 0 {
+            shared.wide_ports.fetch_add(self.wide_ports, Ordering::Relaxed);
+            self.wide_ports = 0;
+        }
+        if self.long_arcs > 0 {
+            shared.long_arcs.fetch_add(self.long_arcs, Ordering::Relaxed);
+            self.long_arcs = 0;
+        }
+        if self.loop_nodes > 0 {
+            shared.loop_nodes.fetch_add(self.loop_nodes, Ordering::Relaxed);
+            self.loop_nodes = 0;
+        }
+        if self.loop_entries > 0 {
+            shared.loop_entries.fetch_add(self.loop_entries, Ordering::Relaxed);
+            self.loop_entries = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Scans one V2 bucket blob linearly and records `(byte_offset, byte_len)` for
+/// every `pos in p_lo..p_hi` into `entries`.
+fn index_v2_bucket_records(bytes: &[u8], p_lo: usize, p_hi: usize, entries: &mut Vec<(u64, u32)>) -> Result<()> {
+    let range_len = p_hi - p_lo;
+    entries.clear();
+    entries.resize(range_len, (u64::MAX, 0));
+    let mut cur = 0usize;
+    let total = bytes.len();
+    while cur < total {
+        ensure!(cur + 8 <= total, "truncated V2 bucket record header");
+        let pos = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[cur + 4..cur + 8].try_into().unwrap());
+        cur += 8;
+        ensure!(pos >= p_lo && pos < p_hi, "V2 record pos {pos} outside bucket [{p_lo}..{p_hi})");
+        let end = cur.checked_add(len as usize).context("V2 bucket record length overflow")?;
+        ensure!(end <= total, "truncated V2 bucket record payload at pos {pos}");
+        ensure!(entries[pos - p_lo].0 == u64::MAX, "duplicate V2 record emitted for pos {pos}");
+        entries[pos - p_lo] = (cur as u64, len);
+        cur = end;
+    }
+    Ok(())
+}
+
+/// Streams all `pos`-range V2 buckets in a single pass directly into an atomic
+/// staged `SWTTCH02` file with a 4 KiB-aligned `records` section.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_to_swttch02_file(
+    path: &Path,
+    g: &Graph,
+    h: &Hierarchy,
+    hierarchy_id: &str,
+    profile: &Profile,
+    hot_min: u32,
+    hot_count: usize,
+    hot_ranks: Vec<u32>,
+    hot_rank_pos: Vec<u32>,
+    buckets: OutputBucketsV2,
+    meta: &Value,
+    finalize_meta: Option<&(dyn Fn(&mut Value) + Sync)>,
+    seconds_pre: [f64; 3],
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WriteReport>> {
+    let t_pack = std::time::Instant::now();
+    let n = h.n_states();
+    let m = h.n_arcs();
+    let hot_raw_bytes = buckets.hot_raw_bytes.load(Ordering::Relaxed);
+    let cold_raw_bytes = buckets.cold_raw_bytes.load(Ordering::Relaxed);
+    let hot_bytes = hot_raw_bytes.next_multiple_of(V2_PAGE_ALIGN as u64);
+    let records_len = hot_bytes.checked_add(cold_raw_bytes).context("SWTTCH02 records size overflow")?;
+    let counts = buckets.counts(m);
+
+    let mut sw = Writer::staged(path, MAGIC_V2, 7)?;
+    sw.write("graph_id", &g.graph_id)?;
+    sw.write("hot_ranks", bytemuck::cast_slice(&hot_ranks))?;
+    sw.write("hot_rank_pos", bytemuck::cast_slice(&hot_rank_pos))?;
+    drop(hot_ranks);
+    drop(hot_rank_pos);
+
+    let n_blocks = n.div_ceil(V2_BLOCK_SIZE);
+    let off_block_off = sw.reserve("block_off", ((n_blocks + 1) * 8) as u64)?;
+    let off_rec_rel = sw.reserve("rec_rel", (n * 4) as u64)?;
+    let off_records = sw.reserve_aligned("records", records_len, V2_PAGE_ALIGN as u64)?;
+
+    let buf_cap = if m >= DISK_SPILL_ARC_THRESHOLD { STREAM_SECTION_BUF_BYTES } else { 64 * 1024 };
+    let mut entries: Vec<(u64, u32)> = Vec::new();
+
+    {
+        let file = sw.file();
+        let mut w_block_off = PosBufWriter::new(file, off_block_off, buf_cap);
+        let mut w_rec_rel = PosBufWriter::new(file, off_rec_rel, buf_cap);
+        let mut w_records = PosBufWriter::new(file, off_records, buf_cap);
+
+        let mut cur_off = 0u64;
+        let mut block_base = 0u64;
+        let mut padded_hot = hot_count == 0;
+
+        for b in 0..buckets.num_buckets() {
+            if stop() {
+                buckets.drop_all_buckets();
+                return Ok(None);
+            }
+            let (p_lo, p_hi) = buckets.bucket_range(b);
+            let bytes = buckets.take_bucket(b)?;
+            index_v2_bucket_records(&bytes, p_lo, p_hi, &mut entries)?;
+
+            for pos in p_lo..p_hi {
+                if ((pos - p_lo) & 16_383) == 0 && stop() {
+                    buckets.drop_all_buckets();
+                    return Ok(None);
+                }
+                if pos == hot_count && !padded_hot {
+                    ensure!(
+                        cur_off == hot_raw_bytes,
+                        "SWTTCH02 hot byte mismatch before cold tail ({cur_off} != {hot_raw_bytes})"
+                    );
+                    if hot_bytes > cur_off {
+                        w_records.write_zeros((hot_bytes - cur_off) as usize)?;
+                        cur_off = hot_bytes;
+                    }
+                    padded_hot = true;
+                }
+                if (pos & V2_BLOCK_MASK) == 0 {
+                    w_block_off.write_u64(cur_off)?;
+                    block_base = cur_off;
+                }
+                let rel = u32::try_from(cur_off - block_base).context("SWTTCH02 64-record block exceeds 4 GiB")?;
+                w_rec_rel.write_u32(rel)?;
+
+                let (off, len) = entries[pos - p_lo];
+                ensure!(off != u64::MAX, "missing SWTTCH02 record at pos {pos}");
+                let s = off as usize;
+                let e = s + len as usize;
+                w_records.write_bytes(&bytes[s..e])?;
+                cur_off += u64::from(len);
+            }
+        }
+
+        // If every junction was hot (`hot_count == n > 0`), append trailing 4 KiB
+        // hot-prefix padding before writing the `block_off` sentinel.
+        if !padded_hot {
+            ensure!(
+                cur_off == hot_raw_bytes,
+                "SWTTCH02 hot byte mismatch at end of records ({cur_off} != {hot_raw_bytes})"
+            );
+            if hot_bytes > cur_off {
+                w_records.write_zeros((hot_bytes - cur_off) as usize)?;
+                cur_off = hot_bytes;
+            }
+        }
+
+        ensure!(cur_off == records_len, "SWTTCH02 total records byte mismatch ({cur_off} != {records_len})");
+        w_block_off.write_u64(cur_off)?;
+        w_block_off.flush()?;
+        w_rec_rel.flush()?;
+        w_records.flush()?;
+    }
+
+    let mut meta_owned = meta.clone();
+    let pack_s_so_far = t_pack.elapsed().as_secs_f64();
+    if meta_owned.get("seconds").is_none() {
+        meta_owned["seconds"] = serde_json::json!({
+            "weights": seconds_pre[0],
+            "bottom_up": seconds_pre[1],
+            "perfect": seconds_pre[2],
+            "pack": pack_s_so_far,
+        });
+    }
+    if let Some(f) = finalize_meta {
+        f(&mut meta_owned);
+    }
+    let meta_bytes = build_meta_bytes_v2(
+        &meta_owned,
+        g,
+        hierarchy_id,
+        profile,
+        n,
+        m,
+        counts,
+        hot_min,
+        hot_count,
+        hot_raw_bytes,
+        hot_bytes,
+    )?;
+    sw.write("meta", &meta_bytes)?;
+
+    let file_bytes = sw.commit()?;
+    let pack_s = t_pack.elapsed().as_secs_f64();
+    let peak_spill_bytes = buckets.tracker.peak();
+
+    Ok(Some(WriteReport {
+        file_bytes,
+        counts,
+        seconds: [seconds_pre[0], seconds_pre[1], seconds_pre[2], pack_s],
+        peak_spill_bytes,
+        format: 2,
+        hot_count: hot_count as u64,
+        hot_raw_bytes,
+        hot_bytes,
+    }))
+}
+
+/// Discards all `SWTTCH02` buckets cleanly and returns exact [`WriteReport`]
+/// stats for `--dry-run`.
+pub(crate) fn pack_v2_to_discard(
+    h: &Hierarchy,
+    hot_count: usize,
+    buckets: OutputBucketsV2,
+    seconds_pre: [f64; 3],
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WriteReport>> {
+    let t_pack = std::time::Instant::now();
+    if stop() {
+        buckets.drop_all_buckets();
+        return Ok(None);
+    }
+    let counts = buckets.counts(h.n_arcs());
+    let hot_raw_bytes = buckets.hot_raw_bytes.load(Ordering::Relaxed);
+    let hot_bytes = hot_raw_bytes.next_multiple_of(V2_PAGE_ALIGN as u64);
+    let peak_spill_bytes = buckets.tracker.peak();
+    buckets.drop_all_buckets();
+    let pack_s = t_pack.elapsed().as_secs_f64();
+    Ok(Some(WriteReport {
+        file_bytes: 0,
+        counts,
+        seconds: [seconds_pre[0], seconds_pre[1], seconds_pre[2], pack_s],
+        peak_spill_bytes,
+        format: 2,
+        hot_count: hot_count as u64,
+        hot_raw_bytes,
+        hot_bytes,
     }))
 }

@@ -26,18 +26,51 @@ pub mod prefetch;
 pub mod query;
 pub mod rphast;
 pub(crate) mod unpack;
+pub(crate) mod v2;
 
 pub use customize::{
-    Customized, StreamOptions, WriteReport, customize, customize_to_file_with_options, customize_to_file_with_prep, customize_until, customize_with,
+    Customized, StreamOptions, WriteReport, customize, customize_dry_run_with_prep, customize_dry_run_with_prep_format, customize_to_file_with_options,
+    customize_to_file_with_prep, customize_to_file_with_prep_format, customize_until, customize_with,
 };
 pub use io::{Loaded, load, load_verified, write};
 pub use query::{Outcome, Query, QueryResult};
 pub use rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, metric_eligible, trim_pair};
+pub use v2::V2PinRanges;
 
-/// The turn-table CCH sidecar magic (`<graph>.hier.<key_hash>.tt`).
+/// The legacy turn-table CCH sidecar magic (`<graph>.hier.<key_hash>.tt`).
 pub const MAGIC: &[u8; 8] = b"SWTTCH01";
-/// Sidecar format version; bumped when any section layout or semantics change.
+/// The hybrid hot/cold turn-table CCH sidecar magic (`<graph>.hier.<key_hash>.tt`).
+pub const MAGIC_V2: &[u8; 8] = b"SWTTCH02";
+/// Legacy sidecar format version (`SWTTCH01`).
 pub const FORMAT: u32 = 1;
+/// Hybrid hot/cold sidecar format version (`SWTTCH02`).
+pub const FORMAT_V2: u32 = 2;
+/// Default elimination-tree subtree size threshold for the `SWTTCH02` hot prefix.
+pub const DEFAULT_HOT_MIN: u32 = 512;
+
+/// Target on-disk format for turn-table CCH customization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TtFormat {
+    /// Column-oriented 18-section format (`SWTTCH01`).
+    #[default]
+    V1,
+    /// Hybrid hot/cold junction-grouped record format (`SWTTCH02`).
+    V2 {
+        /// Elimination-tree subtree size threshold (`>= 1`) for the hot prefix.
+        hot_min: u32,
+    },
+}
+
+impl TtFormat {
+    /// Returns `1` for `SWTTCH01` or `2` for `SWTTCH02`.
+    #[inline]
+    pub const fn version(self) -> u8 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 { .. } => 2,
+        }
+    }
+}
 
 /// Escape sentinel in `up_arc_len` / `down_arc_len` for arcs with >= 255 entries.
 pub(crate) const LONG_ARC: u8 = u8::MAX;
@@ -266,88 +299,44 @@ pub(crate) fn arc_count(len_byte: u8, arc_idx: usize, long: &[[u32; 2]]) -> usiz
     }
 }
 
-/// One customized profile's turn-table CCH, memory-mapped or owned.
-pub struct TurnTable {
-    pub topology: Arc<Hierarchy>,
-    pub down: Arc<Down>,
-    /// Inverse rank map: `order[rank] == graph junction id`, shared across tables.
-    order: Arc<OnceLock<Vec<u32>>>,
+/// Column-oriented `SWTTCH01` section slices.
+pub(crate) struct V1Data {
     /// Per-rank starting offset into `up_ports` / `up_weights` (len `n + 1`).
-    pub up_node_first: MappedSlice<u32>,
+    pub(crate) up_node_first: MappedSlice<u32>,
     /// Per-rank starting offset into `down_ports` / `down_weights` (len `n + 1`).
-    pub down_node_first: MappedSlice<u32>,
+    pub(crate) down_node_first: MappedSlice<u32>,
     /// Per-arc entry count for upward direction `x -> y` (len `m`).
-    pub up_arc_len: MappedSlice<u8>,
+    pub(crate) up_arc_len: MappedSlice<u8>,
     /// Per-arc entry count for downward direction `y -> x` (len `m`).
-    pub down_arc_len: MappedSlice<u8>,
-    pub up_ports: MappedSlice<u8>,
-    pub up_weights: MappedSlice<f32>,
-    pub down_ports: MappedSlice<u8>,
-    pub down_weights: MappedSlice<f32>,
+    pub(crate) down_arc_len: MappedSlice<u8>,
+    pub(crate) up_ports: MappedSlice<u8>,
+    pub(crate) up_weights: MappedSlice<f32>,
+    pub(crate) down_ports: MappedSlice<u8>,
+    pub(crate) down_weights: MappedSlice<f32>,
     /// Sparse escapes for arcs with >= 255 entries: sorted `[arc_idx, len]`.
-    pub up_long: MappedSlice<[u32; 2]>,
-    pub down_long: MappedSlice<[u32; 2]>,
+    pub(crate) up_long: MappedSlice<[u32; 2]>,
+    pub(crate) down_long: MappedSlice<[u32; 2]>,
     /// Sparse escapes for ports not fitting in 4+4 bits: sorted `[entry_idx, (a<<16)|b]`.
-    pub up_wide: MappedSlice<[u32; 2]>,
-    pub down_wide: MappedSlice<[u32; 2]>,
+    pub(crate) up_wide: MappedSlice<[u32; 2]>,
+    pub(crate) down_wide: MappedSlice<[u32; 2]>,
     /// 1 bit per rank `x`: set iff `x` has any strict lower-loop override `T^*_x < T_x`.
-    pub loop_bits: MappedSlice<u32>,
+    pub(crate) loop_bits: MappedSlice<u32>,
     /// Sorted ranks `x` having overrides.
-    pub loop_nodes: MappedSlice<u32>,
+    pub(crate) loop_nodes: MappedSlice<u32>,
     /// CSR offsets into `loop_entries` (len `loop_nodes.len() + 1`).
-    pub loop_first: MappedSlice<u32>,
-    pub loop_entries: MappedSlice<LoopEntry>,
+    pub(crate) loop_first: MappedSlice<u32>,
+    pub(crate) loop_entries: MappedSlice<LoopEntry>,
 }
 
-impl TurnTable {
-    /// Builds a `TurnTable` directly from an in-memory `Customized` result.
-    pub fn from_customized(topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>, c: Customized) -> Self {
-        TurnTable {
-            topology,
-            down,
-            order,
-            up_node_first: MappedSlice::from_vec(c.up_node_first),
-            down_node_first: MappedSlice::from_vec(c.down_node_first),
-            up_arc_len: MappedSlice::from_vec(c.up_arc_len),
-            down_arc_len: MappedSlice::from_vec(c.down_arc_len),
-            up_ports: MappedSlice::from_vec(c.up_ports),
-            up_weights: MappedSlice::from_vec(c.up_weights),
-            down_ports: MappedSlice::from_vec(c.down_ports),
-            down_weights: MappedSlice::from_vec(c.down_weights),
-            up_long: MappedSlice::from_vec(c.up_long),
-            down_long: MappedSlice::from_vec(c.down_long),
-            up_wide: MappedSlice::from_vec(c.up_wide),
-            down_wide: MappedSlice::from_vec(c.down_wide),
-            loop_bits: MappedSlice::from_vec(c.loop_bits),
-            loop_nodes: MappedSlice::from_vec(c.loop_nodes),
-            loop_first: MappedSlice::from_vec(c.loop_first),
-            loop_entries: MappedSlice::from_vec(c.loop_entries),
-        }
-    }
-
-    /// Returns `order[rank] -> graph junction id`, computing it once on demand.
-    #[inline]
-    pub fn order(&self) -> &[u32] {
-        self.order.get_or_init(|| {
-            let n = self.topology.n_states();
-            let mut order = vec![NONE; n];
-            for (v, &r) in self.topology.rank.iter().enumerate() {
-                order[r as usize] = v as u32;
-            }
-            order
-        })
-    }
-
-    /// Whether rank `x` has any strict lower-loop override `T^*_x < T_x`.
+impl V1Data {
     #[inline(always)]
-    pub fn has_loop(&self, x: u32) -> bool {
+    pub(crate) fn has_loop(&self, x: u32) -> bool {
         let word = (x >> 5) as usize;
         self.loop_bits.get(word).is_some_and(|w| w & (1u32 << (x & 31)) != 0)
     }
 
-    /// Sparse lower-loop overrides for rank `x` (empty if `!has_loop(x)`).
     #[inline]
-    pub fn loops_at(&self, x: u32) -> &[LoopEntry] {
+    pub(crate) fn loops_at(&self, x: u32) -> &[LoopEntry] {
         if !self.has_loop(x) {
             return &[];
         }
@@ -361,13 +350,11 @@ impl TurnTable {
         }
     }
 
-    /// Entry slice `(ports_range_start, count)` for arc `arc_idx` belonging to
-    /// lower rank `x` (`upward == true` for `x -> y`, `false` for `y -> x`).
     #[inline]
-    pub(crate) fn arc_entry_range(&self, x: u32, arc_idx: u32, upward: bool) -> (usize, usize) {
-        let lo = self.topology.up_first[x as usize] as usize;
+    pub(crate) fn arc_entry_range(&self, h: &Hierarchy, x: u32, arc_idx: u32, upward: bool) -> (usize, usize) {
+        let lo = h.up_first[x as usize] as usize;
         let idx = arc_idx as usize;
-        debug_assert!(idx >= lo && idx < self.topology.up_first[x as usize + 1] as usize);
+        debug_assert!(idx >= lo && idx < h.up_first[x as usize + 1] as usize);
         let (node_first, arc_len, long) = if upward {
             (&self.up_node_first, &self.up_arc_len, &self.up_long)
         } else {
@@ -387,10 +374,9 @@ impl TurnTable {
         }
     }
 
-    /// Iterates `(a, b, w)` entries for arc `arc_idx` belonging to lower rank `x`.
     #[inline]
-    pub(crate) fn arc_entries(&self, x: u32, arc_idx: u32, upward: bool) -> impl Iterator<Item = Entry> + '_ {
-        let (off, count) = self.arc_entry_range(x, arc_idx, upward);
+    pub(crate) fn arc_entries(&self, h: &Hierarchy, x: u32, arc_idx: u32, upward: bool) -> impl Iterator<Item = Entry> + '_ {
+        let (off, count) = self.arc_entry_range(h, x, arc_idx, upward);
         let (ports, weights, wide) = if upward {
             (&self.up_ports, &self.up_weights, &self.up_wide)
         } else {
@@ -403,9 +389,7 @@ impl TurnTable {
         })
     }
 
-    /// Total bytes in the turn-table sections (excluding shared topology/down/order;
-    /// see [`Self::order_bytes`] and [`super::Pool::bytes`]).
-    pub fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.up_node_first.len() * 4
             + self.down_node_first.len() * 4
             + self.up_arc_len.len()
@@ -424,22 +408,11 @@ impl TurnTable {
             + self.loop_entries.len() * std::mem::size_of::<LoopEntry>()
     }
 
-    /// Heap bytes held by the shared inverse rank table (`order[rank] -> junction`).
-    pub fn order_bytes(&self) -> usize {
-        self.order.get().map_or(0, |o| o.capacity() * std::mem::size_of::<u32>())
-    }
-
-    /// Underlying `Arc<Mmap>` if memory-mapped.
-    pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
+    pub(crate) fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
         self.up_node_first.mapping().or_else(|| self.up_weights.mapping())
     }
 
-    /// Whether any external owner holds a handle to the underlying `.tt` mapping.
-    ///
-    /// Counts every one of the 16 `MappedSlice` fields backed by the same
-    /// `Arc<Mmap>` so internal section references are never mistaken for an
-    /// external in-flight search owner.
-    pub fn is_mapping_shared(&self) -> bool {
+    pub(crate) fn is_mapping_shared(&self) -> bool {
         let Some(m) = self.mapping() else { return false };
         let internal = usize::from(self.up_node_first.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
             + usize::from(self.down_node_first.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
@@ -458,6 +431,181 @@ impl TurnTable {
             + usize::from(self.loop_first.mapping().is_some_and(|x| Arc::ptr_eq(x, m)))
             + usize::from(self.loop_entries.mapping().is_some_and(|x| Arc::ptr_eq(x, m)));
         Arc::strong_count(m) > internal
+    }
+}
+
+pub(crate) enum TurnTableRepr {
+    V1(Box<V1Data>),
+    V2(Box<v2::V2Data>),
+}
+
+/// One customized profile's turn-table CCH (`SWTTCH01` or `SWTTCH02`), memory-mapped or owned.
+pub struct TurnTable {
+    pub topology: Arc<Hierarchy>,
+    /// Downward topology (`Some` for `SWTTCH01`; optional / `None` allowed for `SWTTCH02`).
+    pub down: Option<Arc<Down>>,
+    /// Inverse rank map: `order[rank] == graph junction id`, shared across V1 tables
+    /// (never populated on pure-V2 pools).
+    order: Arc<OnceLock<Vec<u32>>>,
+    pub(crate) counts: Counts,
+    pub(crate) repr: TurnTableRepr,
+}
+
+impl TurnTable {
+    /// Builds a `SWTTCH01` `TurnTable` directly from an in-memory `Customized` result.
+    pub fn from_customized(topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>, c: Customized) -> Self {
+        TurnTable {
+            topology,
+            down: Some(down),
+            order,
+            counts: c.counts,
+            repr: TurnTableRepr::V1(Box::new(V1Data {
+                up_node_first: MappedSlice::from_vec(c.up_node_first),
+                down_node_first: MappedSlice::from_vec(c.down_node_first),
+                up_arc_len: MappedSlice::from_vec(c.up_arc_len),
+                down_arc_len: MappedSlice::from_vec(c.down_arc_len),
+                up_ports: MappedSlice::from_vec(c.up_ports),
+                up_weights: MappedSlice::from_vec(c.up_weights),
+                down_ports: MappedSlice::from_vec(c.down_ports),
+                down_weights: MappedSlice::from_vec(c.down_weights),
+                up_long: MappedSlice::from_vec(c.up_long),
+                down_long: MappedSlice::from_vec(c.down_long),
+                up_wide: MappedSlice::from_vec(c.up_wide),
+                down_wide: MappedSlice::from_vec(c.down_wide),
+                loop_bits: MappedSlice::from_vec(c.loop_bits),
+                loop_nodes: MappedSlice::from_vec(c.loop_nodes),
+                loop_first: MappedSlice::from_vec(c.loop_first),
+                loop_entries: MappedSlice::from_vec(c.loop_entries),
+            })),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn v1(&self) -> Option<&V1Data> {
+        match &self.repr {
+            TurnTableRepr::V1(v1) => Some(v1),
+            TurnTableRepr::V2(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) fn v2(&self) -> Option<&v2::V2Data> {
+        match &self.repr {
+            TurnTableRepr::V1(_) => None,
+            TurnTableRepr::V2(v2) => Some(v2),
+        }
+    }
+
+    /// Format version (`1` for `SWTTCH01`, `2` for `SWTTCH02`).
+    #[inline]
+    pub fn format_version(&self) -> u8 {
+        match &self.repr {
+            TurnTableRepr::V1(_) => 1,
+            TurnTableRepr::V2(_) => 2,
+        }
+    }
+
+    /// Customization statistics recorded in this table's metadata.
+    #[inline]
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// Hot-prefix byte ranges for `sidewinder pin` (`Some` for `SWTTCH02`, `None` for `SWTTCH01`).
+    pub fn hot_pin_ranges(&self) -> Option<V2PinRanges<'_>> {
+        self.v2().map(v2::V2Data::hot_pin_ranges)
+    }
+
+    /// `SWTTCH02` `hot_min` threshold (`None` for `SWTTCH01`).
+    pub fn hot_min(&self) -> Option<u32> {
+        self.v2().map(|v2| v2.hot_min)
+    }
+
+    /// Number of hot junctions in `SWTTCH02` (`None` for `SWTTCH01`).
+    pub fn hot_count(&self) -> Option<usize> {
+        self.v2().map(|v2| v2.hot_count)
+    }
+
+    /// Page-aligned hot-prefix length in bytes for `SWTTCH02` (`None` for `SWTTCH01`).
+    pub fn hot_bytes(&self) -> Option<usize> {
+        self.v2().map(|v2| v2.hot_bytes)
+    }
+
+    /// Returns `order[rank] -> graph junction id`, computing it once on demand.
+    #[inline]
+    pub fn order(&self) -> &[u32] {
+        self.order.get_or_init(|| {
+            let n = self.topology.n_states();
+            let mut order = vec![NONE; n];
+            for (v, &r) in self.topology.rank.iter().enumerate() {
+                order[r as usize] = v as u32;
+            }
+            order
+        })
+    }
+
+    /// Whether rank `x` has any strict lower-loop override `T^*_x < T_x` (`SWTTCH01`).
+    #[inline(always)]
+    pub fn has_loop(&self, x: u32) -> bool {
+        self.v1().is_some_and(|v1| v1.has_loop(x))
+    }
+
+    /// Sparse lower-loop overrides for rank `x` (`SWTTCH01`; empty if `!has_loop(x)`).
+    #[inline]
+    pub fn loops_at(&self, x: u32) -> &[LoopEntry] {
+        self.v1().map_or(&[], |v1| v1.loops_at(x))
+    }
+
+    /// Entry slice `(ports_range_start, count)` for arc `arc_idx` belonging to
+    /// lower rank `x` (`SWTTCH01`).
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn arc_entry_range(&self, x: u32, arc_idx: u32, upward: bool) -> (usize, usize) {
+        self.v1()
+            .expect("arc_entry_range is V1-only")
+            .arc_entry_range(&self.topology, x, arc_idx, upward)
+    }
+
+    /// Iterates `(a, b, w)` entries for arc `arc_idx` belonging to lower rank `x` (`SWTTCH01`).
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn arc_entries(&self, x: u32, arc_idx: u32, upward: bool) -> impl Iterator<Item = Entry> + '_ {
+        self.v1().expect("arc_entries is V1-only").arc_entries(&self.topology, x, arc_idx, upward)
+    }
+
+    /// Total bytes in the turn-table sections (excluding shared topology/down/order;
+    /// see [`Self::order_bytes`] and [`super::Pool::bytes`]).
+    pub fn bytes(&self) -> usize {
+        match &self.repr {
+            TurnTableRepr::V1(v1) => v1.bytes(),
+            TurnTableRepr::V2(v2) => v2.bytes(),
+        }
+    }
+
+    /// Heap bytes held by the shared inverse rank table (`order[rank] -> junction`).
+    pub fn order_bytes(&self) -> usize {
+        self.order.get().map_or(0, |o| o.capacity() * std::mem::size_of::<u32>())
+    }
+
+    /// Underlying `Arc<Mmap>` if memory-mapped.
+    pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
+        match &self.repr {
+            TurnTableRepr::V1(v1) => v1.mapping(),
+            TurnTableRepr::V2(v2) => v2.mapping(),
+        }
+    }
+
+    /// Whether any external owner holds a handle to the underlying `.tt` mapping.
+    ///
+    /// Counts every internal `MappedSlice` backed by the same `Arc<Mmap>` (16
+    /// slices for `SWTTCH01`, 5 slices for `SWTTCH02`) so internal section
+    /// references are never mistaken for an external in-flight search owner.
+    pub fn is_mapping_shared(&self) -> bool {
+        match &self.repr {
+            TurnTableRepr::V1(v1) => v1.is_mapping_shared(),
+            TurnTableRepr::V2(v2) => v2.is_mapping_shared(),
+        }
     }
 }
 
@@ -546,7 +694,7 @@ mod eligibility_and_mapping_tests {
         let path = dir.join("safer.tt");
         let c2 = customize(&g, &h, &down, &prof);
         io::write(&path, &g, &id, &prof, &c2, &json!({"graph": stamp_of(&g)})).unwrap();
-        let loaded = io::load(&path, &g, &id, h, down, Arc::new(OnceLock::new())).unwrap();
+        let loaded = io::load(&path, &g, &id, h, Some(down), Arc::new(OnceLock::new())).unwrap();
         let table = loaded.table;
         assert!(table.mapping().is_some());
         assert!(!table.is_mapping_shared(), "only internal 16 slices hold the mmap");

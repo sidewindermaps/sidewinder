@@ -221,17 +221,18 @@ fn closed_turn_entry(tt: &TurnTable, g: &Graph, m: &Metric, z: u32, node_z: u32,
 }
 
 /// Fast `(offset, count)` for arc `arc_idx` belonging to lower rank `x`,
-/// summing from whichever end of `x`'s upward list is closer.
+/// summing from whichever end of `x`'s upward list is closer (`SWTTCH01`).
 #[inline]
 pub(super) fn arc_entry_range_fast(tt: &TurnTable, x: u32, arc_idx: u32, upward: bool) -> (usize, usize) {
+    let v1 = tt.v1().expect("arc_entry_range_fast is V1-only");
     let h = &*tt.topology;
     let z_first = h.up_first[x as usize] as usize;
     let z_end = h.up_first[x as usize + 1] as usize;
     let idx = arc_idx as usize;
     let (node_first, arc_len, long) = if upward {
-        (&*tt.up_node_first, &*tt.up_arc_len, &*tt.up_long)
+        (&*v1.up_node_first, &*v1.up_arc_len, &*v1.up_long)
     } else {
-        (&*tt.down_node_first, &*tt.down_arc_len, &*tt.down_long)
+        (&*v1.down_node_first, &*v1.down_arc_len, &*v1.down_long)
     };
     if long.is_empty() {
         let cnt = usize::from(arc_len[idx]);
@@ -250,7 +251,7 @@ pub(super) fn arc_entry_range_fast(tt: &TurnTable, x: u32, arc_idx: u32, upward:
         };
         (off, cnt)
     } else {
-        tt.arc_entry_range(x, arc_idx, upward)
+        v1.arc_entry_range(h, x, arc_idx, upward)
     }
 }
 
@@ -578,7 +579,9 @@ fn step_unpack_shortcut(
     // Intersect `down.into(lo)` and `down.into(hi)` (both strictly ascending)
     // in descending rank order so high-rank separator witnesses are found first
     // with sequential L1 reads instead of random `up_head` binary searches.
-    let down = &*tt.down;
+    let (Some(v1), Some(down)) = (tt.v1(), tt.down.as_deref()) else {
+        return Err(());
+    };
     let lo_a = down.first[lo as usize] as usize;
     let lo_b = down.first[lo as usize + 1] as usize;
     let hi_a = down.first[hi as usize] as usize;
@@ -594,13 +597,13 @@ fn step_unpack_shortcut(
     let hi_heads = &hi_heads_all[..hi_len];
     let hi_arcs = &down.arc[hi_a..hi_a + hi_len];
 
-    let dn_ports = &*tt.down_ports;
-    let dn_weights = &*tt.down_weights;
-    let dn_wide = &*tt.down_wide;
-    let up_ports = &*tt.up_ports;
-    let up_weights = &*tt.up_weights;
-    let up_wide = &*tt.up_wide;
-    let single_fast = dn_wide.is_empty() && up_wide.is_empty() && tt.down_long.is_empty() && tt.up_long.is_empty() && a < 16 && b < 16;
+    let dn_ports = &*v1.down_ports;
+    let dn_weights = &*v1.down_weights;
+    let dn_wide = &*v1.down_wide;
+    let up_ports = &*v1.up_ports;
+    let up_weights = &*v1.up_weights;
+    let up_wide = &*v1.up_wide;
+    let single_fast = dn_wide.is_empty() && up_wide.is_empty() && v1.down_long.is_empty() && v1.up_long.is_empty() && a < 16 && b < 16;
 
     let mut i = lo_heads.len();
     let mut j = hi_heads.len();
@@ -627,8 +630,8 @@ fn step_unpack_shortcut(
         let z_lo = lo_arcs[i];
         let z_hi = hi_arcs[j];
         let (z_u_arc, z_v_arc) = if upward { (z_lo, z_hi) } else { (z_hi, z_lo) };
-        let len_u = tt.down_arc_len[z_u_arc as usize];
-        let len_v = tt.up_arc_len[z_v_arc as usize];
+        let len_u = v1.down_arc_len[z_u_arc as usize];
+        let len_v = v1.up_arc_len[z_v_arc as usize];
         if len_u == 0 || len_v == 0 {
             continue;
         }
@@ -885,9 +888,11 @@ fn step_unpack_turn_loop(ctx: &UnpackCtx<'_, '_>, reader: &mut MetricReader<'_, 
         }
     }
 
-    let down = &*tt.down;
+    let (Some(v1), Some(down)) = (tt.v1(), tt.down.as_deref()) else {
+        return Err(());
+    };
     for (w, wz_arc) in down.into(z) {
-        if w >= z || tt.down_arc_len[wz_arc as usize] == 0 || tt.up_arc_len[wz_arc as usize] == 0 {
+        if w >= z || v1.down_arc_len[wz_arc as usize] == 0 || v1.up_arc_len[wz_arc as usize] == 0 {
             continue;
         }
         let node_w = order[w as usize];
@@ -1352,11 +1357,12 @@ mod tests {
             // Verify we hit the intended code path (`single_fast` vs general).
             let z_u_arc = h.up_first[z as usize] + h.up(z).iter().position(|&y| y == r_u).unwrap() as u32;
             let z_v_arc = h.up_first[z as usize] + h.up(z).iter().position(|&y| y == r_v).unwrap() as u32;
+            let v1 = tt.v1().unwrap();
             if add_parallel {
-                assert!(tt.down_arc_len[z_u_arc as usize] >= 2, "expected general path with len_u >= 2");
+                assert!(v1.down_arc_len[z_u_arc as usize] >= 2, "expected general path with len_u >= 2");
             } else {
-                assert_eq!(tt.down_arc_len[z_u_arc as usize], 1, "expected single_fast len_u == 1");
-                assert_eq!(tt.up_arc_len[z_v_arc as usize], 1, "expected single_fast len_v == 1");
+                assert_eq!(v1.down_arc_len[z_u_arc as usize], 1, "expected single_fast len_u == 1");
+                assert_eq!(v1.up_arc_len[z_v_arc as usize], 1, "expected single_fast len_v == 1");
             }
 
             let a = g.out_arcs(0).iter().position(|&de| de == 0).unwrap() as u16;

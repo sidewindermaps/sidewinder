@@ -145,22 +145,13 @@ impl Pool {
                 Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
             }
         }
-        if let Some(ref down) = down {
-            for path in tt_files {
-                match Self::turn_table_profile(&path, g, &pool.id, &topology, down, &order) {
-                    Ok(p) if pool.turn_tables.iter().any(|q| q.key == p.key) => {
-                        pool.refused.push(format!("{}: the same turn-table profile as another file", path.display()));
-                    }
-                    Ok(p) => pool.turn_tables.push(p),
-                    Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
+        for path in tt_files {
+            match Self::turn_table_profile(&path, g, &pool.id, &topology, down.clone(), &order) {
+                Ok(p) if pool.turn_tables.iter().any(|q| q.key == p.key) => {
+                    pool.refused.push(format!("{}: the same turn-table profile as another file", path.display()));
                 }
-            }
-        } else {
-            for path in tt_files {
-                pool.refused.push(format!(
-                    "{}: hierarchy has no downward topology; rebuild without --no-down for turn-table sidecars",
-                    path.display()
-                ));
+                Ok(p) => pool.turn_tables.push(p),
+                Err(e) => pool.refused.push(format!("{}: {e:#}", path.display())),
             }
         }
         let dist_path = distance::path_for(hier);
@@ -170,8 +161,10 @@ impl Pool {
                 Err(e) => pool.refused.push(format!("{}: {e:#}", dist_path.display())),
             }
         }
-        if pool.turn_tables.is_empty() {
-            // Release any temporary inverse rank table built while validating a refused `.tt` file.
+        let has_v1_tt = pool.turn_tables.iter().any(|t| t.table.format_version() == 1);
+        if !has_v1_tt {
+            // Pure-V2 or empty turn-table pool: release any temporary inverse rank
+            // table built while validating a refused V1 file and never force `order`.
             pool.order = Arc::new(OnceLock::new());
         } else if let Err(e) = turn_table::io::ensure_order(&topology, &order) {
             // Corrupt rank permutation in `.hier`: refuse loaded `.tt` sidecars rather than panicking on query.
@@ -188,10 +181,10 @@ impl Pool {
         g: &Graph,
         id: &str,
         topology: &Arc<Hierarchy>,
-        down: &Arc<Down>,
+        down: Option<Arc<Down>>,
         order: &Arc<OnceLock<Vec<u32>>>,
     ) -> Result<PooledTurnTable> {
-        let loaded = turn_table::load(path, g, id, topology.clone(), down.clone(), order.clone())?;
+        let loaded = turn_table::load(path, g, id, topology.clone(), down, order.clone())?;
         let key = &loaded.meta["key"];
         let params: Params = serde_json::from_value(key["params"].clone()).context("turn-table key has no parameters")?;
         let opened = key["opened"].as_bool().context("turn-table key has no opened flag")?;
@@ -303,15 +296,15 @@ impl Pool {
     /// A turn-table CCH sidecar anywhere (the server's on-demand cache),
     /// read and checked as one beside the hierarchy is.
     ///
-    /// Enforces `has_down()` and populates `self.order` on the calling thread
-    /// so subsequent queries never stall building the inverse rank table or
-    /// panic on corrupt ranks.
+    /// For `SWTTCH01`, enforces `has_down()` and populates `self.order` on the
+    /// calling thread. For `SWTTCH02`, loads cleanly even when `down` is absent
+    /// without populating `self.order`.
     pub fn load_turn_table(&self, path: &Path, g: &Graph) -> Result<PooledTurnTable> {
-        let Some(down) = &self.down else {
-            anyhow::bail!("turn-table sidecars require downward topology in .hier (rebuild without --no-down)");
-        };
-        self.ensure_order()?;
-        Self::turn_table_profile(path, g, &self.id, &self.topology, down, &self.order)
+        let loaded = Self::turn_table_profile(path, g, &self.id, &self.topology, self.down.clone(), &self.order)?;
+        if loaded.table.format_version() == 1 {
+            self.ensure_order()?;
+        }
+        Ok(loaded)
     }
 
     /// Hot-attaches a dynamically customized turn-table CCH profile.
@@ -1151,6 +1144,144 @@ mod tests {
         assert!(pool.turn_table_for(&g, &p_custom).is_none());
         assert_eq!(pool.bytes(), base_bytes + pool.order_bytes());
         drop(removed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_format_pool_loads_v1_and_v2_and_serving_hier_loads_v2_without_order() {
+        let g = mixed_town(0x5722_0002, 9);
+        let safer = Params::builtin("safer", None).unwrap();
+        let direct = Params::builtin("direct", None).unwrap();
+        let dir = std::env::temp_dir().join(format!("sidewinder-pool-dual-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let full_dir = dir.join("full");
+        let serv_dir = dir.join("serv");
+        let dyn_dir = dir.join("dyn");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&serv_dir).unwrap();
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let id = h.id();
+        let meta = serde_json::json!({"graph": stamp_of(&g)});
+
+        let full_hier = full_dir.join("town.swmap.hier");
+        let serv_hier = serv_dir.join("town.swmap.hier");
+        h.write_with_down(&down, &full_hier, &meta).unwrap();
+        h.write_serving(&serv_hier, &meta).unwrap();
+
+        // Build V1 `safer` sidecar beside `full.hier`.
+        let tp_safer = turn_table::Profile::of(&g, "safer", &safer).unwrap();
+        let tc_safer = turn_table::customize(&g, &h, &down, &tp_safer);
+        turn_table::write(
+            &turn_table::path_for(&full_hier, &tp_safer),
+            &g,
+            &id,
+            &tp_safer,
+            &tc_safer,
+            &serde_json::json!({}),
+        )
+        .unwrap();
+
+        // Build V2 `direct` sidecars beside BOTH `full.hier` and `serv.hier`.
+        let tp_direct = turn_table::Profile::of(&g, "direct", &direct).unwrap();
+        let v2_opts = turn_table::StreamOptions {
+            spill_parent: Some(&dir),
+            existing_order: Some(&ord),
+            format: turn_table::TtFormat::V2 { hot_min: 4 },
+            ..Default::default()
+        };
+        turn_table::customize_to_file_with_options(
+            &turn_table::path_for(&full_hier, &tp_direct),
+            &g,
+            &h,
+            &id,
+            &tp_direct,
+            &v2_opts,
+            &serde_json::json!({}),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        turn_table::customize_to_file_with_options(
+            &turn_table::path_for(&serv_hier, &tp_direct),
+            &g,
+            &h,
+            &id,
+            &tp_direct,
+            &v2_opts,
+            &serde_json::json!({}),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+
+        // 1. Full pool loads BOTH SWTTCH01 (`safer`) and SWTTCH02 (`direct`) sidecars cleanly.
+        let full_pool = Pool::load(&full_hier, &g).unwrap();
+        assert!(full_pool.has_down());
+        assert_eq!(full_pool.turn_tables.len(), 2);
+        assert!(full_pool.refused.is_empty(), "{:?}", full_pool.refused);
+        let tt_v1 = full_pool.turn_table_for(&g, &safer).expect("V1 safer must load");
+        let tt_v2 = full_pool.turn_table_for(&g, &direct).expect("V2 direct must load");
+        assert_eq!(tt_v1.format_version(), 1);
+        assert_eq!(tt_v2.format_version(), 2);
+        assert!(full_pool.order.get().is_some(), "V1 sidecar requires pool.order");
+
+        // `is_mapping_shared` works accurately for V2.
+        assert!(!tt_v2.is_mapping_shared());
+        let held = Arc::clone(tt_v2.mapping().expect("V2 mapping"));
+        assert!(tt_v2.is_mapping_shared());
+        drop(held);
+        assert!(!tt_v2.is_mapping_shared());
+
+        // 2. `--no-down` serving pool loads SWTTCH02 cleanly WITHOUT populating `pool.order`!
+        let serv_pool = Pool::load(&serv_hier, &g).unwrap();
+        assert!(!serv_pool.has_down());
+        assert!(serv_pool.down.is_none());
+        assert_eq!(serv_pool.turn_tables.len(), 1);
+        assert!(serv_pool.refused.is_empty(), "{:?}", serv_pool.refused);
+        assert!(serv_pool.order.get().is_none(), "pure-V2 pool must NOT allocate pool.order");
+        assert_eq!(serv_pool.order_bytes(), 0);
+        let serv_tt = serv_pool.turn_table_for(&g, &direct).expect("V2 direct must load on --no-down pool");
+        assert_eq!(serv_tt.format_version(), 2);
+        assert!(serv_tt.down.is_none());
+
+        // 3. Dynamic `load_turn_table` on `--no-down` pool accepts V2 without populating `pool.order`.
+        let mut p_custom = preferences::on(&safer, "Safer", r#"{"parks": 1.8}"#).unwrap();
+        p_custom.custom = true;
+        let tp_custom = turn_table::Profile::of(&g, "custom", &p_custom).unwrap();
+        let dyn_v2_path = dyn_dir.join(format!("{}.tt", tp_custom.key_hash()));
+        turn_table::customize_to_file_with_options(&dyn_v2_path, &g, &h, &id, &tp_custom, &v2_opts, &serde_json::json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+        let dyn_loaded = Arc::new(serv_pool.load_turn_table(&dyn_v2_path, &g).unwrap());
+        assert_eq!(dyn_loaded.table.format_version(), 2);
+        assert!(serv_pool.order.get().is_none(), "dynamic V2 load must NOT populate pool.order");
+        serv_pool.insert_turn_table(dyn_loaded);
+        assert!(serv_pool.turn_table_for(&g, &p_custom).is_some());
+
+        // 4. Stage-1 safe query/rphast stubs on V2 cleanly return Ineligible fallback without panicking or allocating order.
+        let m_v2 = Metric::cached(&g, direct.clone()).with_turn_table(Some(Arc::clone(&serv_tt)));
+        let src = snap_at(&g, 0, 0.25);
+        let dst = snap_at(&g, (g.n_edges() - 1) as u32, 0.75);
+        let mut q = turn_table::Query::default();
+        let ctrl = crate::search::SearchControl::default();
+        match q.route(&serv_tt, &g, &m_v2, &src, &dst, &ctrl) {
+            turn_table::QueryResult::Fallback { reason, settled } => {
+                assert_eq!(reason, turn_table::Outcome::Ineligible);
+                assert_eq!(settled, 0);
+            }
+            _ => panic!("expected Stage-1 V2 Ineligible fallback"),
+        }
+        let sel = turn_table::TurnTableTargetSelection::new(&serv_tt, &g, &m_v2, &[dst], &ctrl).unwrap();
+        let mut rphast = turn_table::TurnTableRphastQuery::default();
+        let (mat, _) = rphast.many_to_many(&serv_tt, &g, &m_v2, &sel, &[src], &ctrl).unwrap();
+        assert!(matches!(mat[0], turn_table::MatrixCell::Fallback(turn_table::Outcome::Ineligible)));
+        assert!(serv_pool.order.get().is_none(), "Stage-1 V2 query/rphast stubs must not populate pool.order");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

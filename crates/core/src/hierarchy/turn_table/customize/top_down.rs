@@ -5,12 +5,13 @@
 use super::super::super::Hierarchy;
 use super::super::super::supernode::SupernodeTree;
 use super::super::Entry;
+use super::super::v2::V2EncodeScratch;
 use super::PERFECT_EPS_REL;
 use super::front::{
     ChunkPlan, FrontLayout, FrontTurnsTd, MAX_PAR_DEPTH, StopLatch, WIT_DIRECT, extract_child_perf, map_child_vertices, plan_parallel_split, td_relax_downward,
     td_relax_upward,
 };
-use super::spill::{BucketWriter, LoadedChunk, LoopStore, OutputBuckets, RankSpillBuf, UpwardSpillReader, WitEntry};
+use super::spill::{BucketWriter, BucketWriterV2, LoadedChunk, LoopStore, OutputBuckets, OutputBucketsV2, RankSpillBuf, UpwardSpillReader, WitEntry};
 use crate::cost::Metric;
 use crate::graph::Graph;
 use anyhow::{Result, ensure};
@@ -72,23 +73,36 @@ fn pin_verify_thresh(w: f32) -> f64 {
     f64::from(w) + 1.5 * f64::from(w.abs() * f32::EPSILON).max(1e-7)
 }
 
+/// Phase 2 output sink selector (`SWTTCH01` rank buckets vs `SWTTCH02` pos buckets).
+#[derive(Clone, Copy)]
+pub(crate) enum TopDownOut<'a> {
+    V1(&'a OutputBuckets),
+    V2 {
+        buckets: &'a OutputBucketsV2,
+        rank_to_pos: &'a [u32],
+        hot_count: usize,
+    },
+}
+
 /// Reusable worker pool for Top-Down Phase 2.
 struct TdWorkerPool {
     free: Mutex<Vec<TdWorker>>,
     num_buckets: usize,
+    is_v2: bool,
 }
 
 impl TdWorkerPool {
-    fn new(num_buckets: usize) -> Self {
+    fn new(num_buckets: usize, is_v2: bool) -> Self {
         Self {
             free: Mutex::new(Vec::new()),
             num_buckets,
+            is_v2,
         }
     }
 
     fn checkout(&self) -> TdWorkerGuard<'_> {
         let existing = { self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() };
-        let worker = existing.unwrap_or_else(|| TdWorker::new(self.num_buckets));
+        let worker = existing.unwrap_or_else(|| TdWorker::new(self.num_buckets, self.is_v2));
         TdWorkerGuard {
             pool: self,
             worker: Some(worker),
@@ -127,7 +141,9 @@ impl Drop for TdWorkerGuard<'_> {
 }
 
 struct TdWorker {
-    bucket_writer: BucketWriter,
+    bucket_writer_v1: Option<BucketWriter>,
+    bucket_writer_v2: Option<BucketWriterV2>,
+    v2_enc: V2EncodeScratch,
     layout: FrontLayout,
     rank_buf: RankSpillBuf,
     turns_tmp: Vec<f32>,
@@ -150,13 +166,17 @@ struct TdWorker {
     kept_dn_plain: Vec<Entry>,
     kept_up_wit: Vec<WitEntry>,
     kept_dn_wit: Vec<WitEntry>,
+    kept_up_all_wit: Vec<WitEntry>,
+    kept_dn_all_wit: Vec<WitEntry>,
     poll_ticks: u32,
 }
 
 impl TdWorker {
-    fn new(num_buckets: usize) -> Self {
+    fn new(num_buckets: usize, is_v2: bool) -> Self {
         Self {
-            bucket_writer: BucketWriter::new(num_buckets),
+            bucket_writer_v1: (!is_v2).then(|| BucketWriter::new(num_buckets)),
+            bucket_writer_v2: is_v2.then(|| BucketWriterV2::new(num_buckets)),
+            v2_enc: V2EncodeScratch::default(),
             layout: FrontLayout::default(),
             rank_buf: RankSpillBuf::default(),
             turns_tmp: Vec::new(),
@@ -179,6 +199,8 @@ impl TdWorker {
             kept_dn_plain: Vec::new(),
             kept_up_wit: Vec::new(),
             kept_dn_wit: Vec::new(),
+            kept_up_all_wit: Vec::new(),
+            kept_dn_all_wit: Vec::new(),
             poll_ticks: 0,
         }
     }
@@ -195,7 +217,7 @@ struct TdCtx<'a, 'g> {
     tin: &'a [u32],
     loops: &'a LoopStore,
     upward_spill: &'a UpwardSpillReader,
-    out_buckets: &'a OutputBuckets,
+    out: TopDownOut<'a>,
     latch: &'a StopLatch<'a>,
     workers: TdWorkerPool,
 }
@@ -221,12 +243,16 @@ pub(crate) fn run_top_down(
     plan: &ChunkPlan,
     loops: &LoopStore,
     upward_spill: &UpwardSpillReader,
-    out_buckets: &OutputBuckets,
+    out: TopDownOut<'_>,
     latch: &StopLatch<'_>,
 ) -> Result<Option<()>> {
     if latch.poll() {
         return Ok(None);
     }
+    let (num_buckets, is_v2) = match out {
+        TopDownOut::V1(b) => (b.num_buckets(), false),
+        TopDownOut::V2 { buckets, .. } => (buckets.num_buckets(), true),
+    };
     let tin = build_tin(sn);
     let ctx = TdCtx {
         g,
@@ -239,9 +265,9 @@ pub(crate) fn run_top_down(
         tin: &tin,
         loops,
         upward_spill,
-        out_buckets,
+        out,
         latch,
-        workers: TdWorkerPool::new(out_buckets.num_buckets()),
+        workers: TdWorkerPool::new(num_buckets, is_v2),
     };
 
     let roots = sn.roots();
@@ -250,7 +276,14 @@ pub(crate) fn run_top_down(
     }
 
     for mut w in ctx.workers.into_inner() {
-        w.bucket_writer.flush_all(out_buckets)?;
+        match out {
+            TopDownOut::V1(out_buckets) => {
+                w.bucket_writer_v1.as_mut().expect("v1 bucket_writer").flush_all(out_buckets)?;
+            }
+            TopDownOut::V2 { buckets, .. } => {
+                w.bucket_writer_v2.as_mut().expect("v2 bucket_writer").flush_all(buckets)?;
+            }
+        }
     }
     Ok(Some(()))
 }
@@ -637,20 +670,24 @@ fn solve_supernode(
         if du < 2 {
             if du == 1 {
                 let off_u = worker.layout.off[j + 1] as usize;
-                worker.kept_up_counts.clear();
-                worker.kept_dn_counts.clear();
-                worker.kept_up_plain.clear();
-                worker.kept_dn_plain.clear();
-
                 let u_rank = worker.layout.ranks[j + 1];
                 let bu = &worker.rank_buf.up_entries;
                 let bd = &worker.rank_buf.down_entries;
-                worker.kept_up_counts.push(bu.len() as u32);
-                worker.kept_dn_counts.push(bd.len() as u32);
+                let is_v1 = matches!(ctx.out, TopDownOut::V1(_));
+                if is_v1 {
+                    worker.kept_up_counts.clear();
+                    worker.kept_dn_counts.clear();
+                    worker.kept_up_plain.clear();
+                    worker.kept_dn_plain.clear();
+                    worker.kept_up_counts.push(bu.len() as u32);
+                    worker.kept_dn_counts.push(bd.len() as u32);
+                }
 
                 for &e in bu {
                     m_perf[(off_j + e.a as usize) * p_f + (off_u + e.b as usize)] = e.w;
-                    worker.kept_up_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                    if is_v1 {
+                        worker.kept_up_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                    }
                     if e.z != WIT_DIRECT {
                         push_pin_req(
                             e.z,
@@ -672,7 +709,9 @@ fn solve_supernode(
                 }
                 for &e in bd {
                     m_perf[(off_u + e.a as usize) * p_f + (off_j + e.b as usize)] = e.w;
-                    worker.kept_dn_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                    if is_v1 {
+                        worker.kept_dn_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                    }
                     if e.z != WIT_DIRECT {
                         push_pin_req(
                             e.z,
@@ -692,14 +731,76 @@ fn solve_supernode(
                         );
                     }
                 }
-                worker.bucket_writer.write_vertex(
+                match ctx.out {
+                    TopDownOut::V1(out_buckets) => {
+                        worker.bucket_writer_v1.as_mut().expect("v1 bucket_writer").write_vertex(
+                            x,
+                            &worker.kept_up_counts,
+                            &worker.kept_dn_counts,
+                            &worker.kept_up_plain,
+                            &worker.kept_dn_plain,
+                            out_buckets,
+                        )?;
+                    }
+                    TopDownOut::V2 {
+                        buckets,
+                        rank_to_pos,
+                        hot_count,
+                    } => {
+                        let up_c = [bu.len() as u32];
+                        let dn_c = [bd.len() as u32];
+                        let (x_pos, is_hot, dir_stats) = worker.v2_enc.encode_vertex(
+                            x,
+                            ctx.junction[x as usize],
+                            d_x,
+                            ctx.h.parent[x as usize],
+                            &[u_rank],
+                            &up_c,
+                            &dn_c,
+                            bu,
+                            bd,
+                            t_x_star,
+                            ctx.loops.loops_at(x),
+                            &worker.rank_buf.loop_wits,
+                            rank_to_pos,
+                            hot_count,
+                        )?;
+                        worker
+                            .bucket_writer_v2
+                            .as_mut()
+                            .expect("v2 bucket_writer")
+                            .write_record(x_pos, is_hot, &worker.v2_enc.rec_buf, dir_stats, buckets)?;
+                    }
+                }
+            } else if let TopDownOut::V2 {
+                buckets,
+                rank_to_pos,
+                hot_count,
+            } = ctx.out
+            {
+                // `du == 0` (root): SWTTCH02 still requires a complete record carrying
+                // `node_id`, `deg`, `t_star` (hot), `loops`, and `loop_wits`.
+                let (x_pos, is_hot, dir_stats) = worker.v2_enc.encode_vertex(
                     x,
-                    &worker.kept_up_counts,
-                    &worker.kept_dn_counts,
-                    &worker.kept_up_plain,
-                    &worker.kept_dn_plain,
-                    ctx.out_buckets,
+                    ctx.junction[x as usize],
+                    d_x,
+                    ctx.h.parent[x as usize],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    t_x_star,
+                    ctx.loops.loops_at(x),
+                    &worker.rank_buf.loop_wits,
+                    rank_to_pos,
+                    hot_count,
                 )?;
+                worker
+                    .bucket_writer_v2
+                    .as_mut()
+                    .expect("v2 bucket_writer")
+                    .write_record(x_pos, is_hot, &worker.v2_enc.rec_buf, dir_stats, buckets)?;
             }
 
             // Emit outgoing PinReqs for loop excursions even when `du == 0` or `du == 1`!
@@ -850,10 +951,16 @@ fn solve_supernode(
 
         // 2.4 Filter basic entries against `m_perf` under `(T^*_x, T^*_u)`,
         // retaining every pinned witness unconditionally.
+        let is_v2 = matches!(ctx.out, TopDownOut::V2 { .. });
         worker.kept_up_counts.clear();
         worker.kept_dn_counts.clear();
-        worker.kept_up_plain.clear();
-        worker.kept_dn_plain.clear();
+        if is_v2 {
+            worker.kept_up_all_wit.clear();
+            worker.kept_dn_all_wit.clear();
+        } else {
+            worker.kept_up_plain.clear();
+            worker.kept_dn_plain.clear();
+        }
         worker.kept_up_counts.reserve(du);
         worker.kept_dn_counts.reserve(du);
 
@@ -897,8 +1004,13 @@ fn solve_supernode(
                 }
             }
             worker.kept_up_counts.push(worker.kept_up_wit.len() as u32);
+            if is_v2 {
+                worker.kept_up_all_wit.extend_from_slice(&worker.kept_up_wit);
+            }
             for &e in &worker.kept_up_wit {
-                worker.kept_up_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                if !is_v2 {
+                    worker.kept_up_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                }
                 if e.z != WIT_DIRECT {
                     push_pin_req(
                         e.z,
@@ -949,8 +1061,13 @@ fn solve_supernode(
                 }
             }
             worker.kept_dn_counts.push(worker.kept_dn_wit.len() as u32);
+            if is_v2 {
+                worker.kept_dn_all_wit.extend_from_slice(&worker.kept_dn_wit);
+            }
             for &e in &worker.kept_dn_wit {
-                worker.kept_dn_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                if !is_v2 {
+                    worker.kept_dn_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                }
                 if e.z != WIT_DIRECT {
                     push_pin_req(
                         e.z,
@@ -972,15 +1089,45 @@ fn solve_supernode(
             }
         }
 
-        worker.bucket_writer.add_pruned(pruned_e, pruned_d);
-        worker.bucket_writer.write_vertex(
-            x,
-            &worker.kept_up_counts,
-            &worker.kept_dn_counts,
-            &worker.kept_up_plain,
-            &worker.kept_dn_plain,
-            ctx.out_buckets,
-        )?;
+        match ctx.out {
+            TopDownOut::V1(out_buckets) => {
+                let bw = worker.bucket_writer_v1.as_mut().expect("v1 bucket_writer");
+                bw.add_pruned(pruned_e, pruned_d);
+                bw.write_vertex(
+                    x,
+                    &worker.kept_up_counts,
+                    &worker.kept_dn_counts,
+                    &worker.kept_up_plain,
+                    &worker.kept_dn_plain,
+                    out_buckets,
+                )?;
+            }
+            TopDownOut::V2 {
+                buckets,
+                rank_to_pos,
+                hot_count,
+            } => {
+                let (x_pos, is_hot, dir_stats) = worker.v2_enc.encode_vertex(
+                    x,
+                    ctx.junction[x as usize],
+                    d_x,
+                    ctx.h.parent[x as usize],
+                    &worker.layout.ranks[j + 1..f],
+                    &worker.kept_up_counts,
+                    &worker.kept_dn_counts,
+                    &worker.kept_up_all_wit,
+                    &worker.kept_dn_all_wit,
+                    t_x_star,
+                    ctx.loops.loops_at(x),
+                    &worker.rank_buf.loop_wits,
+                    rank_to_pos,
+                    hot_count,
+                )?;
+                let bw = worker.bucket_writer_v2.as_mut().expect("v2 bucket_writer");
+                bw.add_pruned(pruned_e, pruned_d);
+                bw.write_record(x_pos, is_hot, &worker.v2_enc.rec_buf, dir_stats, buckets)?;
+            }
+        }
 
         // 2.5 Emit outgoing PinReqs for `x`'s `LoopExcursionWit`s.
         for &lw in &worker.rank_buf.loop_wits {

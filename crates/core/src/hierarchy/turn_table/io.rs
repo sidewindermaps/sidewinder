@@ -1,8 +1,10 @@
-//! Disk serialization and memory-mapped loading for `SWTTCH01` sidecars.
+//! Disk serialization and auto-detecting memory-mapped loading for `SWTTCH01`
+//! and `SWTTCH02` turn-table CCH sidecars.
 
 use super::super::weights::stamp_of;
 use super::super::{Down, Hierarchy};
-use super::{Customized, FORMAT, LONG_ARC, LoopEntry, MAGIC, Profile, TurnTable, WIDE_PORT};
+use super::v2::{self, V2_BLOCK_SHIFT, V2_BLOCK_SIZE, V2_PAGE_ALIGN, V2Data};
+use super::{Counts, Customized, FORMAT, FORMAT_V2, LONG_ARC, LoopEntry, MAGIC, MAGIC_V2, Profile, TurnTable, TurnTableRepr, V1Data, WIDE_PORT};
 use crate::graph::{Graph, NONE};
 use crate::sections::MappedSections;
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +21,7 @@ pub(crate) fn build_meta_bytes(
     profile: &Profile,
     junctions: usize,
     arcs: usize,
-    counts: super::Counts,
+    counts: Counts,
 ) -> Result<Vec<u8>> {
     let mut meta = meta.clone();
     meta["format"] = FORMAT.into();
@@ -30,6 +32,38 @@ pub(crate) fn build_meta_bytes(
     meta["junctions"] = junctions.into();
     meta["arcs"] = arcs.into();
     meta["counts"] = serde_json::to_value(counts)?;
+    Ok(serde_json::to_vec(&meta)?)
+}
+
+/// Serializes canonical `SWTTCH02` metadata bytes for streaming V2 assembly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_meta_bytes_v2(
+    meta: &Value,
+    g: &Graph,
+    hierarchy_id: &str,
+    profile: &Profile,
+    junctions: usize,
+    arcs: usize,
+    counts: Counts,
+    hot_min: u32,
+    hot_count: usize,
+    hot_raw_bytes: u64,
+    hot_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut meta = meta.clone();
+    meta["format"] = FORMAT_V2.into();
+    meta["profile"] = profile.name.clone().into();
+    meta["key"] = profile.key();
+    meta["key_hash"] = profile.key_hash().into();
+    meta["stamp"] = stamp_of(g, hierarchy_id);
+    meta["junctions"] = junctions.into();
+    meta["arcs"] = arcs.into();
+    meta["counts"] = serde_json::to_value(counts)?;
+    meta["hot_min"] = hot_min.into();
+    meta["hot_count"] = hot_count.into();
+    meta["hot_raw_bytes"] = hot_raw_bytes.into();
+    meta["hot_bytes"] = hot_bytes.into();
+    meta["block_size"] = V2_BLOCK_SIZE.into();
     Ok(serde_json::to_vec(&meta)?)
 }
 
@@ -79,11 +113,13 @@ pub struct Loaded {
 /// mmap startup stays lazy; call `load_verified` for full O(N) checks.
 const DEEP_VERIFY_NODE_LIMIT: usize = 1_000_000;
 
-/// Maps and validates a `SWTTCH01` sidecar against `g`, `hierarchy_id`, and `topology`.
+/// Maps and validates a `SWTTCH01` or `SWTTCH02` sidecar against `g`,
+/// `hierarchy_id`, and `topology` (auto-detecting format by 8-byte magic).
 ///
-/// Runs full O(N) entry validation automatically for graphs up to `1_000_000`
+/// `down` is required for `SWTTCH01` and optional (`None` allowed) for `SWTTCH02`.
+/// Runs full O(N) validation automatically for graphs up to `1_000_000`
 /// junctions; larger graphs run O(1) structural checks so mmap startup stays lazy.
-pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
+pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Option<Arc<Down>>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
     let ctx = LoadContext {
         g,
         hierarchy_id,
@@ -94,9 +130,16 @@ pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>
     load_inner(path, ctx, DEEP_VERIFY_NODE_LIMIT, false)
 }
 
-/// Like `load`, but always runs full O(N) arc, port, weight, escape-table, and
-/// lower-loop verification regardless of graph size (faulting cold pages).
-pub fn load_verified(path: &Path, g: &Graph, hierarchy_id: &str, topology: Arc<Hierarchy>, down: Arc<Down>, order: Arc<OnceLock<Vec<u32>>>) -> Result<Loaded> {
+/// Like `load`, but always runs full O(N) record/entry verification regardless
+/// of graph size (faulting cold pages).
+pub fn load_verified(
+    path: &Path,
+    g: &Graph,
+    hierarchy_id: &str,
+    topology: Arc<Hierarchy>,
+    down: Option<Arc<Down>>,
+    order: Arc<OnceLock<Vec<u32>>>,
+) -> Result<Loaded> {
     let ctx = LoadContext {
         g,
         hierarchy_id,
@@ -111,39 +154,55 @@ struct LoadContext<'a> {
     g: &'a Graph,
     hierarchy_id: &'a str,
     topology: Arc<Hierarchy>,
-    down: Arc<Down>,
+    down: Option<Arc<Down>>,
     order: Arc<OnceLock<Vec<u32>>>,
 }
 
 fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
-    let LoadContext {
-        g,
-        hierarchy_id,
-        topology,
-        down,
-        order,
-    } = ctx;
-    let secs = MappedSections::open(path, MAGIC)?;
+    let (secs, magic) = MappedSections::open_any(path, &[MAGIC, MAGIC_V2])?;
     let graph_id = secs.get("graph_id").context("no graph_id")?;
     ensure!(
-        graph_id == g.graph_id,
+        graph_id == ctx.g.graph_id,
         "{} was customized for another map or hierarchy (graph_id mismatch); rebuild turn tables",
         path.display()
     );
     let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
-    if meta["format"] != FORMAT {
-        bail!("{} is turn-table format {}, not {FORMAT}", path.display(), meta["format"]);
-    }
-    if meta["stamp"] != stamp_of(g, hierarchy_id) {
+    if meta["stamp"] != stamp_of(ctx.g, ctx.hierarchy_id) {
         bail!(
             "{} was customized for another map, weights version, areas, or hierarchy; rebuild turn tables",
             path.display()
         );
     }
+    let n = ctx.topology.n_states();
+    let m = ctx.topology.n_arcs();
+    ensure!(
+        n == ctx.g.n_nodes(),
+        "{}: topology node count {n} != graph nodes {}",
+        path.display(),
+        ctx.g.n_nodes()
+    );
+    ensure!(meta["junctions"] == n && meta["arcs"] == m, "{}: hierarchy dimensions mismatch", path.display());
+
+    match &magic {
+        m_v1 if m_v1 == MAGIC => load_v1(path, secs, meta, ctx, deep_limit, force_deep),
+        m_v2 if m_v2 == MAGIC_V2 => load_v2(path, secs, meta, ctx, deep_limit, force_deep),
+        _ => unreachable!("open_any validated magic"),
+    }
+}
+
+fn load_v1(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
+    let LoadContext { g, topology, down, order, .. } = ctx;
+    if meta["format"] != FORMAT {
+        bail!("{} is turn-table format {}, not {FORMAT}", path.display(), meta["format"]);
+    }
+    let Some(down) = down else {
+        bail!(
+            "{}: hierarchy has no downward topology; rebuild without --no-down for SWTTCH01 turn-table sidecars (or use SWTTCH02)",
+            path.display()
+        );
+    };
     let n = topology.n_states();
     let m = topology.n_arcs();
-    ensure!(n == g.n_nodes(), "{}: topology node count {n} != graph nodes {}", path.display(), g.n_nodes());
-    ensure!(meta["junctions"] == n && meta["arcs"] == m, "{}: hierarchy dimensions mismatch", path.display());
 
     let up_node_first = secs.slice::<u32>("up_node_first")?;
     let down_node_first = secs.slice::<u32>("down_node_first")?;
@@ -336,26 +395,173 @@ fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: 
         ensure!(li == loop_nodes.len(), "{}: loop_nodes exceed loop_bits length", path.display());
     }
 
+    let counts: Counts = serde_json::from_value(meta["counts"].clone()).unwrap_or_default();
+    let table = Arc::new(TurnTable {
+        topology,
+        down: Some(down),
+        order,
+        counts,
+        repr: TurnTableRepr::V1(Box::new(V1Data {
+            up_node_first,
+            down_node_first,
+            up_arc_len,
+            down_arc_len,
+            up_ports,
+            up_weights,
+            down_ports,
+            down_weights,
+            up_long,
+            down_long,
+            up_wide,
+            down_wide,
+            loop_bits,
+            loop_nodes,
+            loop_first,
+            loop_entries,
+        })),
+    });
+    Ok(Loaded { table, meta })
+}
+
+fn load_v2(path: &Path, secs: MappedSections, meta: Value, ctx: LoadContext<'_>, deep_limit: usize, force_deep: bool) -> Result<Loaded> {
+    let LoadContext { g, topology, down, order, .. } = ctx;
+    if meta["format"] != FORMAT_V2 {
+        bail!("{} is turn-table format {}, not {FORMAT_V2}", path.display(), meta["format"]);
+    }
+    let n = topology.n_states();
+
+    let hot_min_u64 = meta["hot_min"]
+        .as_u64()
+        .with_context(|| format!("{}: missing or invalid SWTTCH02 meta.hot_min", path.display()))?;
+    let hot_min = u32::try_from(hot_min_u64).with_context(|| format!("{}: meta.hot_min overflow", path.display()))?;
+    ensure!(hot_min >= 1, "{}: meta.hot_min must be >= 1", path.display());
+
+    let hot_count = usize::try_from(
+        meta["hot_count"]
+            .as_u64()
+            .with_context(|| format!("{}: missing or invalid SWTTCH02 meta.hot_count", path.display()))?,
+    )
+    .with_context(|| format!("{}: meta.hot_count overflow", path.display()))?;
+    let hot_raw_bytes = usize::try_from(
+        meta["hot_raw_bytes"]
+            .as_u64()
+            .with_context(|| format!("{}: missing or invalid SWTTCH02 meta.hot_raw_bytes", path.display()))?,
+    )
+    .with_context(|| format!("{}: meta.hot_raw_bytes overflow", path.display()))?;
+    let hot_bytes = usize::try_from(
+        meta["hot_bytes"]
+            .as_u64()
+            .with_context(|| format!("{}: missing or invalid SWTTCH02 meta.hot_bytes", path.display()))?,
+    )
+    .with_context(|| format!("{}: meta.hot_bytes overflow", path.display()))?;
+    let block_size = meta["block_size"]
+        .as_u64()
+        .with_context(|| format!("{}: missing or invalid SWTTCH02 meta.block_size", path.display()))?;
+    ensure!(
+        block_size == V2_BLOCK_SIZE as u64,
+        "{}: unsupported SWTTCH02 block_size {block_size} (expected {V2_BLOCK_SIZE})",
+        path.display()
+    );
+
+    let hot_ranks = secs.slice::<u32>("hot_ranks")?;
+    let hot_rank_pos = secs.slice::<u32>("hot_rank_pos")?;
+    let block_off = secs.slice::<u64>("block_off")?;
+    let rec_rel = secs.slice::<u32>("rec_rel")?;
+    let records = secs.slice::<u8>("records")?;
+
+    ensure!(hot_count <= n, "{}: hot_count {hot_count} > n {n}", path.display());
+    ensure!(
+        hot_ranks.len() == hot_count && hot_rank_pos.len() == hot_count,
+        "{}: hot_ranks/hot_rank_pos length mismatch",
+        path.display()
+    );
+    ensure!(
+        block_off.len() == n.div_ceil(V2_BLOCK_SIZE) + 1,
+        "{}: block_off length mismatch (got {}, expected {})",
+        path.display(),
+        block_off.len(),
+        n.div_ceil(V2_BLOCK_SIZE) + 1
+    );
+    ensure!(rec_rel.len() == n, "{}: rec_rel length mismatch", path.display());
+    ensure!(
+        (hot_bytes & (V2_PAGE_ALIGN - 1)) == 0,
+        "{}: hot_bytes {hot_bytes} is not {V2_PAGE_ALIGN}-byte aligned",
+        path.display()
+    );
+    ensure!(
+        hot_raw_bytes <= hot_bytes && hot_bytes <= records.len(),
+        "{}: invalid hot byte bounds (raw={hot_raw_bytes}, aligned={hot_bytes}, records={})",
+        path.display(),
+        records.len()
+    );
+    if hot_count == 0 {
+        ensure!(
+            hot_raw_bytes == 0 && hot_bytes == 0,
+            "{}: hot_count == 0 requires hot_raw_bytes == 0 && hot_bytes == 0",
+            path.display()
+        );
+    } else {
+        ensure!(
+            hot_raw_bytes > 0 && (hot_raw_bytes & 3) == 0 && hot_bytes == hot_raw_bytes.next_multiple_of(V2_PAGE_ALIGN),
+            "{}: invalid hot_raw_bytes={hot_raw_bytes} / hot_bytes={hot_bytes} for hot_count={hot_count}",
+            path.display()
+        );
+    }
+    ensure!(
+        block_off[0] == 0 && *block_off.last().unwrap() == records.len() as u64,
+        "{}: invalid block_off boundary offsets",
+        path.display()
+    );
+    if !records.is_empty() {
+        ensure!(
+            (records.as_ptr() as usize & 3) == 0,
+            "{}: SWTTCH02 records section is not 4-byte aligned",
+            path.display()
+        );
+    }
+    if n > 0 {
+        ensure!(rec_rel[0] == 0, "{}: rec_rel[0] must be 0", path.display());
+    }
+    if hot_count > 0 && hot_count < n {
+        let first_cold = block_off[hot_count >> V2_BLOCK_SHIFT].checked_add(u64::from(rec_rel[hot_count]));
+        ensure!(
+            first_cold == Some(hot_bytes as u64),
+            "{}: first cold record offset {first_cold:?} != hot_bytes {hot_bytes}",
+            path.display()
+        );
+    } else if hot_count == n {
+        ensure!(
+            records.len() == hot_bytes,
+            "{}: hot_count == n requires records.len() ({}) == hot_bytes ({hot_bytes})",
+            path.display(),
+            records.len()
+        );
+    }
+
+    let v2 = V2Data {
+        n,
+        hot_min,
+        hot_count,
+        hot_raw_bytes,
+        hot_bytes,
+        hot_ranks,
+        hot_rank_pos,
+        block_off,
+        rec_rel,
+        records,
+    };
+
+    if force_deep || n <= deep_limit {
+        v2::validate_v2_deep(&v2, g, &topology, path)?;
+    }
+
+    let counts: Counts = serde_json::from_value(meta["counts"].clone()).unwrap_or_default();
     let table = Arc::new(TurnTable {
         topology,
         down,
         order,
-        up_node_first,
-        down_node_first,
-        up_arc_len,
-        down_arc_len,
-        up_ports,
-        up_weights,
-        down_ports,
-        down_weights,
-        up_long,
-        down_long,
-        up_wide,
-        down_wide,
-        loop_bits,
-        loop_nodes,
-        loop_first,
-        loop_entries,
+        counts,
+        repr: TurnTableRepr::V2(Box::new(v2)),
     });
     Ok(Loaded { table, meta })
 }
@@ -481,12 +687,12 @@ mod tests {
             g: &g,
             hierarchy_id: &id,
             topology: h.clone(),
-            down: down.clone(),
+            down: Some(down.clone()),
             order: ord,
         };
         load_inner(&valid_path, ctx(order_lazy.clone()), 0, false).unwrap();
         assert!(order_lazy.get().is_none(), "lazy load > deep_limit must not scan topology.rank");
-        load_verified(&valid_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
+        load_verified(&valid_path, &g, &id, h.clone(), Some(down.clone()), Arc::new(OnceLock::new())).unwrap();
 
         // 2. Corrupt weight (NaN): lazy path skips O(N) weight loop, while load_verified rejects it.
         assert!(!c.up_weights.is_empty(), "test graph must have upward entries");
@@ -495,7 +701,7 @@ mod tests {
         write(&bad_w_path, &g, &id, &prof, &c, &json!({})).unwrap();
         load_inner(&bad_w_path, ctx(Arc::new(OnceLock::new())), 0, false).unwrap();
         assert!(load_inner(&bad_w_path, ctx(Arc::new(OnceLock::new())), 0, true).is_err());
-        assert!(load_verified(&bad_w_path, &g, &id, h.clone(), down.clone(), Arc::new(OnceLock::new())).is_err());
+        assert!(load_verified(&bad_w_path, &g, &id, h.clone(), Some(down.clone()), Arc::new(OnceLock::new())).is_err());
 
         // 3. Structural O(1) corruption (bad boundary offset) is ALWAYS caught even on lazy path.
         c.up_weights[0] = 1.0;
@@ -504,6 +710,295 @@ mod tests {
         let bad_hdr_path = dir.join("bad-boundary.tt");
         write(&bad_hdr_path, &g, &id, &prof, &c, &json!({})).unwrap();
         assert!(load_inner(&bad_hdr_path, ctx(Arc::new(OnceLock::new())), 0, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swttch02_corrupt_file_rejection_never_panics() {
+        let side = 6u32;
+        let nodes: Vec<[i32; 2]> = (0..side * side)
+            .map(|i| [-900_000_000 + (i % side) as i32 * 5_000, 380_000_000 + (i / side) as i32 * 5_000])
+            .collect();
+        let mut net = Network::new(&nodes);
+        for y in 0..side {
+            for x in 0..side {
+                let v = y * side + x;
+                if x + 1 < side {
+                    net.edge(v, v + 1);
+                }
+                if y + 1 < side {
+                    net.edge(v, v + side);
+                }
+            }
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let ord = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 3,
+                ..OrderParams::default()
+            },
+        );
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let id = h.id();
+        let p = Params::builtin("safer", None).unwrap();
+        let prof = turn_table::Profile::of(&g, "safer", &p).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("sw-tt-v2-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("valid-v2.tt");
+        let opts = turn_table::StreamOptions {
+            spill_parent: Some(&dir),
+            existing_order: Some(&ord),
+            format: turn_table::TtFormat::V2 { hot_min: 4 },
+            ..Default::default()
+        };
+        let rep = turn_table::customize_to_file_with_options(&valid_path, &g, &h, &id, &prof, &opts, &json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rep.format, 2);
+        assert!(rep.hot_count >= 2 && (rep.hot_count as usize) < h.n_states());
+
+        // Valid file passes `load_verified` with `down = None` and leaves `order` untouched.
+        let order_cell = Arc::new(OnceLock::new());
+        let ok = load_verified(&valid_path, &g, &id, h.clone(), None, order_cell.clone()).unwrap();
+        assert_eq!(ok.table.format_version(), 2);
+        assert!(order_cell.get().is_none());
+
+        // Extract raw sections to synthesize targeted corruption variants cleanly.
+        let secs = MappedSections::open(&valid_path, MAGIC_V2).unwrap();
+        let base_meta: Value = serde_json::from_slice(&secs.slice::<u8>("meta").unwrap()).unwrap();
+        let base_gid = secs.slice::<u8>("graph_id").unwrap().to_vec();
+        let base_hot_ranks = secs.slice::<u32>("hot_ranks").unwrap().to_vec();
+        let base_hot_rank_pos = secs.slice::<u32>("hot_rank_pos").unwrap().to_vec();
+        let base_block_off = secs.slice::<u64>("block_off").unwrap().to_vec();
+        let base_rec_rel = secs.slice::<u32>("rec_rel").unwrap().to_vec();
+        let base_records = secs.slice::<u8>("records").unwrap().to_vec();
+
+        let write_variant = |name: &str,
+                             magic: &[u8; 8],
+                             meta: &Value,
+                             hot_ranks: &[u32],
+                             hot_rank_pos: &[u32],
+                             block_off: &[u64],
+                             rec_rel: &[u32],
+                             records: &[u8]|
+         -> std::path::PathBuf {
+            let p = dir.join(format!("{name}.tt"));
+            let meta_bytes = serde_json::to_vec(meta).unwrap();
+            let mut w = crate::sections::Writer::staged(&p, magic, 7).unwrap();
+            w.write("graph_id", &base_gid).unwrap();
+            w.write("hot_ranks", bytemuck::cast_slice(hot_ranks)).unwrap();
+            w.write("hot_rank_pos", bytemuck::cast_slice(hot_rank_pos)).unwrap();
+            w.write("block_off", bytemuck::cast_slice(block_off)).unwrap();
+            w.write("rec_rel", bytemuck::cast_slice(rec_rel)).unwrap();
+            let rec_off = w.reserve_aligned("records", records.len() as u64, V2_PAGE_ALIGN as u64).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::write_all_at(w.file(), records, rec_off).unwrap();
+            #[cfg(not(unix))]
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = w.file();
+                f.seek(SeekFrom::Start(rec_off)).unwrap();
+                f.write_all(records).unwrap();
+            }
+            w.write("meta", &meta_bytes).unwrap();
+            w.commit().unwrap();
+            p
+        };
+
+        let assert_rejected = |tag: &str, path: &Path| {
+            let res = load_verified(path, &g, &id, h.clone(), None, Arc::new(OnceLock::new()));
+            assert!(res.is_err(), "corrupt variant '{tag}' must be rejected");
+        };
+
+        // 1. Bad magic.
+        let p = write_variant(
+            "bad-magic",
+            b"SWTTCH99",
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &base_rec_rel,
+            &base_records,
+        );
+        assert_rejected("bad-magic", &p);
+
+        // 2. Wrong meta format version.
+        let mut m = base_meta.clone();
+        m["format"] = json!(1);
+        let p = write_variant(
+            "bad-format",
+            MAGIC_V2,
+            &m,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &base_rec_rel,
+            &base_records,
+        );
+        assert_rejected("bad-format", &p);
+
+        // 3. Unaligned hot_bytes.
+        let mut m = base_meta.clone();
+        m["hot_bytes"] = json!(rep.hot_raw_bytes + 4);
+        let p = write_variant(
+            "unaligned-hot-bytes",
+            MAGIC_V2,
+            &m,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &base_rec_rel,
+            &base_records,
+        );
+        assert_rejected("unaligned-hot-bytes", &p);
+
+        // 4. Unsorted hot_ranks.
+        let mut hr = base_hot_ranks.clone();
+        hr.swap(0, 1);
+        let p = write_variant(
+            "unsorted-hot-ranks",
+            MAGIC_V2,
+            &base_meta,
+            &hr,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &base_rec_rel,
+            &base_records,
+        );
+        assert_rejected("unsorted-hot-ranks", &p);
+
+        // 5. Duplicate hot_rank_pos.
+        let mut hrp = base_hot_rank_pos.clone();
+        hrp[1] = hrp[0];
+        let p = write_variant(
+            "dup-hot-rank-pos",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &hrp,
+            &base_block_off,
+            &base_rec_rel,
+            &base_records,
+        );
+        assert_rejected("dup-hot-rank-pos", &p);
+
+        // 6. Out-of-bounds block_off.
+        let mut bo = base_block_off.clone();
+        *bo.last_mut().unwrap() += 16;
+        let p = write_variant(
+            "oob-block-off",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &bo,
+            &base_rec_rel,
+            &base_records,
+        );
+        assert_rejected("oob-block-off", &p);
+
+        // 7. Out-of-bounds rec_rel.
+        let mut rr = base_rec_rel.clone();
+        rr[1] = u32::MAX;
+        let p = write_variant(
+            "oob-rec-rel",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &rr,
+            &base_records,
+        );
+        assert_rejected("oob-rec-rel", &p);
+
+        // 8. Truncated hot record (shrink rec_rel[1] so pos 0 is cut short).
+        let mut rr = base_rec_rel.clone();
+        rr[1] = rr[1].saturating_sub(4).max(4);
+        let p = write_variant(
+            "trunc-hot-rec",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &rr,
+            &base_records,
+        );
+        assert_rejected("trunc-hot-rec", &p);
+
+        // 9. Truncated cold record (drop final byte of records and update sentinel).
+        let mut recs = base_records.clone();
+        recs.pop();
+        let mut bo = base_block_off.clone();
+        *bo.last_mut().unwrap() = recs.len() as u64;
+        let p = write_variant(
+            "trunc-cold-rec",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &bo,
+            &base_rec_rel,
+            &recs,
+        );
+        assert_rejected("trunc-cold-rec", &p);
+
+        // 10. Non-zero padding between hot_raw_bytes..hot_bytes.
+        if rep.hot_bytes > rep.hot_raw_bytes {
+            let mut recs = base_records.clone();
+            recs[rep.hot_raw_bytes as usize] = 0xAA;
+            let p = write_variant(
+                "nonzero-hot-pad",
+                MAGIC_V2,
+                &base_meta,
+                &base_hot_ranks,
+                &base_hot_rank_pos,
+                &base_block_off,
+                &base_rec_rel,
+                &recs,
+            );
+            assert_rejected("nonzero-hot-pad", &p);
+        }
+
+        // 11. Wrong node_id at pos 0.
+        let mut recs = base_records.clone();
+        let bad_node = (g.n_nodes() as u32) + 5;
+        recs[0..4].copy_from_slice(&bad_node.to_le_bytes());
+        let p = write_variant(
+            "bad-node-id",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &base_rec_rel,
+            &recs,
+        );
+        assert_rejected("bad-node-id", &p);
+
+        // 12. NaN inside hot t_star at pos 0 (byte offset 12 if no parent_inline/large_counts).
+        let mut recs = base_records.clone();
+        // Pos 0 is root (parent_pos == NONE, small deg) so t_star starts at byte 12.
+        recs[12..16].copy_from_slice(&f32::NAN.to_le_bytes());
+        let p = write_variant(
+            "nan-t-star",
+            MAGIC_V2,
+            &base_meta,
+            &base_hot_ranks,
+            &base_hot_rank_pos,
+            &base_block_off,
+            &base_rec_rel,
+            &recs,
+        );
+        assert_rejected("nan-t-star", &p);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

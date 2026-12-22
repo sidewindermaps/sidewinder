@@ -683,10 +683,7 @@ fn wide_port_hub_and_neighboring_low_degree_junctions_match_exact_search() {
     let down = Arc::new(h.down());
     let p = Params::builtin("safer", None).unwrap();
     let tt = build_turn_table(&g, h, down, "safer", &p, true);
-    assert!(
-        !tt.up_wide.is_empty() || !tt.down_wide.is_empty(),
-        "20-spoke hub must exercise WIDE_PORT escapes"
-    );
+    assert!(tt.counts().wide_ports > 0, "20-spoke hub must exercise WIDE_PORT escapes");
     let m = Metric::lazy(&g, p).with_turn_table(Some(tt.clone()));
 
     let mut rng = Rng(0x571D_E016);

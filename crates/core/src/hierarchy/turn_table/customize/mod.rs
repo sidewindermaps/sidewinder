@@ -31,7 +31,8 @@
 use super::super::customize::TopologyPrep;
 use super::super::supernode::SupernodeTree;
 use super::super::{Down, Hierarchy};
-use super::{Counts, Entry, LoopEntry, Profile, public_weight};
+use super::v2;
+use super::{Counts, Entry, LoopEntry, Profile, TtFormat, public_weight};
 use crate::cost::Metric;
 use crate::graph::Graph;
 use anyhow::Result;
@@ -41,13 +42,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-mod bottom_up;
-mod front;
-mod spill;
+pub(crate) mod bottom_up;
+pub(crate) mod front;
+pub(crate) mod spill;
 mod top_down;
 
+use bottom_up::BottomUpDirectOut;
 use front::{ChunkPlan, PlanConfig, StopLatch};
-use spill::{LoopStore, OutputBuckets, SpillDiskTracker, SpillMode, TempSpillDir};
+use spill::{LoopStore, OutputBuckets, OutputBucketsV2, SpillDiskTracker, SpillMode, TempSpillDir};
+use top_down::TopDownOut;
 
 /// Safety tolerance for top-down perfect pruning so 1-ULP `f32` rounding and
 /// exact ties never drop a witness required during shortcut unpacking.
@@ -85,16 +88,25 @@ pub struct Customized {
 }
 
 /// Summary report returned by streaming [`customize_to_file_with_prep`],
-/// [`customize_to_file_with_options`], and [`customize_dry_run_with_prep`].
+/// [`customize_to_file_with_prep_format`], [`customize_to_file_with_options`],
+/// and [`customize_dry_run_with_prep`].
 #[derive(Clone, Debug)]
 pub struct WriteReport {
-    /// Final `SWTTCH01` file size in bytes (`0` for dry-run).
+    /// Final `.tt` file size in bytes (`0` for dry-run).
     pub file_bytes: u64,
     pub counts: Counts,
     /// Seconds: `[dir_weights, bottom_up, top_down_perfect, pack_and_write]`.
     pub seconds: [f64; 4],
     /// Peak temporary spill bytes simultaneously present on disk (`0` for in-memory spill).
     pub peak_spill_bytes: u64,
+    /// Sidecar format version (`1` for `SWTTCH01`, `2` for `SWTTCH02`).
+    pub format: u8,
+    /// Number of hot junctions (`0` for `SWTTCH01`).
+    pub hot_count: u64,
+    /// Unpadded hot-prefix byte length (`0` for `SWTTCH01`).
+    pub hot_raw_bytes: u64,
+    /// 4 KiB-aligned hot-prefix byte length (`0` for `SWTTCH01`).
+    pub hot_bytes: u64,
 }
 
 /// Options for live-server streaming `.tt` customization via
@@ -112,6 +124,8 @@ pub struct StreamOptions<'a> {
     pub existing_order: Option<&'a [u32]>,
     /// Whether to run top-down perfect customization pruning (default `true`).
     pub perfect_prune: bool,
+    /// Target on-disk sidecar format (`TtFormat::V1` default, or `TtFormat::V2 { hot_min }`).
+    pub format: TtFormat,
     /// Optional hook invoked right before writing the `"meta"` section at the
     /// end of Phase 3 (used by live serving hosts to persist any mid-build
     /// metadata updates such as a public-to-internal promotion).
@@ -125,6 +139,7 @@ impl std::fmt::Debug for StreamOptions<'_> {
             .field("spill_parent", &self.spill_parent)
             .field("existing_order_len", &self.existing_order.map(<[u32]>::len))
             .field("perfect_prune", &self.perfect_prune)
+            .field("format", &self.format)
             .field("finalize_meta", &self.finalize_meta.is_some())
             .finish()
     }
@@ -137,6 +152,7 @@ impl Default for StreamOptions<'_> {
             spill_parent: None,
             existing_order: None,
             perfect_prune: true,
+            format: TtFormat::V1,
             finalize_meta: None,
         }
     }
@@ -207,15 +223,35 @@ pub fn customize_to_file_with_prep(
     spill_dir: Option<&Path>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
+    customize_to_file_with_prep_format(path, g, h, hierarchy_id, profile, perfect_prune, TtFormat::V1, prep, meta, spill_dir, stop)
+}
+
+/// Like [`customize_to_file_with_prep`], writing either `SWTTCH01` (`TtFormat::V1`)
+/// or `SWTTCH02` (`TtFormat::V2 { hot_min }`).
+#[allow(clippy::too_many_arguments)]
+pub fn customize_to_file_with_prep_format(
+    path: &Path,
+    g: &Graph,
+    h: &Hierarchy,
+    hierarchy_id: &str,
+    profile: &Profile,
+    perfect_prune: bool,
+    format: TtFormat,
+    prep: &TopologyPrep,
+    meta: &Value,
+    spill_dir: Option<&Path>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WriteReport>> {
     let default_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let spill_parent = spill_dir.unwrap_or(default_parent);
-    customize_to_file_configured(
+    customize_to_file_configured_format(
         path,
         g,
         h,
         hierarchy_id,
         profile,
         perfect_prune,
+        format,
         prep,
         meta,
         SpillMode::Auto,
@@ -227,11 +263,10 @@ pub fn customize_to_file_with_prep(
 
 /// Customizes `profile` on `h` via the streaming multifrontal engine with
 /// explicit live-host memory/spill options ([`StreamOptions`]) and writes the
-/// resulting `SWTTCH01` sidecar atomically to `path`.
+/// resulting `SWTTCH01` or `SWTTCH02` sidecar atomically to `path`.
 ///
-/// Builds a transient [`SupernodeTree`] (dropping it before Phase 3 packing)
-/// and borrows [`StreamOptions::existing_order`] when supplied to avoid
-/// allocating a second inverse rank vector on serving hosts.
+/// Builds a transient [`SupernodeTree`] (and transient inverse rank table when
+/// `existing_order` is `None`), dropping both before Phase 3 streaming assembly.
 ///
 /// Returns `Ok(None)` if cancelled by `stop`.
 #[allow(clippy::too_many_arguments)]
@@ -254,61 +289,98 @@ pub fn customize_to_file_with_options(
         max_frontal_budget: opts.frontal_budget_bytes.max(1),
         ..PlanConfig::default()
     };
-    let owned_order: Vec<u32>;
-    let junction: &[u32] = match opts.existing_order {
-        Some(order) => {
-            anyhow::ensure!(order.len() == h.n_states(), "existing_order length mismatch");
-            order
-        }
-        None => {
-            let n = h.n_states();
-            let mut j = vec![0u32; n];
-            for (v, &r) in h.rank.iter().enumerate() {
-                j[r as usize] = v as u32;
+    let ready = {
+        let owned_order: Vec<u32>;
+        let junction: &[u32] = match opts.existing_order {
+            Some(order) => {
+                anyhow::ensure!(order.len() == h.n_states(), "existing_order length mismatch");
+                order
             }
-            owned_order = j;
-            &owned_order
-        }
+            None => {
+                let n = h.n_states();
+                let mut j = vec![0u32; n];
+                for (v, &r) in h.rank.iter().enumerate() {
+                    j[r as usize] = v as u32;
+                }
+                owned_order = j;
+                &owned_order
+            }
+        };
+        let sn = SupernodeTree::new(h);
+        let Some(ready) = run_phases_0_to_2_any(
+            g,
+            h,
+            profile,
+            opts.perfect_prune,
+            opts.format,
+            junction,
+            &sn,
+            SpillMode::Auto,
+            Some(spill_parent),
+            false,
+            plan_cfg,
+            stop,
+        )?
+        else {
+            return Ok(None);
+        };
+        ready
     };
-    let sn = SupernodeTree::new(h);
-    let Some(ready) = run_phases_0_to_2_with(
-        g,
-        h,
-        profile,
-        opts.perfect_prune,
-        junction,
-        &sn,
-        SpillMode::Auto,
-        Some(spill_parent),
-        false,
-        plan_cfg,
-        stop,
-    )?
-    else {
-        return Ok(None);
-    };
-    drop(sn);
-    spill::pack_to_swttch01_file(
-        path,
-        g,
-        h,
-        hierarchy_id,
-        profile,
-        ready.buckets,
-        ready.loops,
-        meta,
-        opts.finalize_meta,
-        ready.seconds_pre,
-        stop,
-    )
+    match ready {
+        Phase2ReadyAny::V1(r) => spill::pack_to_swttch01_file(
+            path,
+            g,
+            h,
+            hierarchy_id,
+            profile,
+            r.buckets,
+            r.loops,
+            meta,
+            opts.finalize_meta,
+            r.seconds_pre,
+            stop,
+        ),
+        Phase2ReadyAny::V2(r) => spill::pack_to_swttch02_file(
+            path,
+            g,
+            h,
+            hierarchy_id,
+            profile,
+            r.hot_min,
+            r.hot_count,
+            r.hot_ranks,
+            r.hot_rank_pos,
+            r.buckets,
+            meta,
+            opts.finalize_meta,
+            r.seconds_pre,
+            stop,
+        ),
+    }
 }
 
-/// Outputs of Phases 0–2 ready to be streamed into Phase 3.
+/// Outputs of Phases 0–2 ready to be streamed into Phase 3 (`SWTTCH01`).
 struct Phase2Ready {
     buckets: OutputBuckets,
     loops: LoopStore,
     seconds_pre: [f64; 3],
     _spill_guard: Option<TempSpillDir>,
+}
+
+/// Outputs of Phases 0–2 ready to be streamed into Phase 3 (`SWTTCH02`).
+struct Phase2ReadyV2 {
+    hot_min: u32,
+    hot_count: usize,
+    hot_ranks: Vec<u32>,
+    hot_rank_pos: Vec<u32>,
+    buckets: OutputBucketsV2,
+    seconds_pre: [f64; 3],
+    _spill_guard: Option<TempSpillDir>,
+}
+
+enum Phase2ReadyAny {
+    V1(Phase2Ready),
+    V2(Phase2ReadyV2),
 }
 
 /// Runs the streaming multifrontal customizer to compute exact [`Counts`] and
@@ -324,12 +396,29 @@ pub fn customize_dry_run_with_prep(
     spill_dir: &Path,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
-    let Some(ready) = run_phases_0_to_2(
+    customize_dry_run_with_prep_format(g, h, profile, perfect_prune, TtFormat::V1, prep, spill_dir, stop)
+}
+
+/// Like [`customize_dry_run_with_prep`], targeting either `SWTTCH01` or `SWTTCH02`.
+#[allow(clippy::too_many_arguments)]
+pub fn customize_dry_run_with_prep_format(
+    g: &Graph,
+    h: &Hierarchy,
+    profile: &Profile,
+    perfect_prune: bool,
+    format: TtFormat,
+    prep: &TopologyPrep,
+    spill_dir: &Path,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WriteReport>> {
+    let Some(ready) = run_phases_0_to_2_any(
         g,
         h,
         profile,
         perfect_prune,
-        prep,
+        format,
+        &prep.junction,
+        prep.supernodes(),
         SpillMode::Auto,
         Some(spill_dir),
         true,
@@ -339,9 +428,13 @@ pub fn customize_dry_run_with_prep(
     else {
         return Ok(None);
     };
-    spill::pack_to_discard(h, ready.buckets, ready.loops, ready.seconds_pre, stop)
+    match ready {
+        Phase2ReadyAny::V1(r) => spill::pack_to_discard(h, r.buckets, r.loops, r.seconds_pre, stop),
+        Phase2ReadyAny::V2(r) => spill::pack_v2_to_discard(h, r.hot_count, r.buckets, r.seconds_pre, stop),
+    }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn customize_to_file_configured(
     path: &Path,
@@ -357,22 +450,75 @@ fn customize_to_file_configured(
     plan_cfg: PlanConfig,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
-    let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, Some(spill_parent), false, plan_cfg, stop)? else {
-        return Ok(None);
-    };
-    spill::pack_to_swttch01_file(
+    customize_to_file_configured_format(
         path,
         g,
         h,
         hierarchy_id,
         profile,
-        ready.buckets,
-        ready.loops,
+        perfect_prune,
+        TtFormat::V1,
+        prep,
         meta,
-        None,
-        ready.seconds_pre,
+        spill_mode,
+        spill_parent,
+        plan_cfg,
         stop,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn customize_to_file_configured_format(
+    path: &Path,
+    g: &Graph,
+    h: &Hierarchy,
+    hierarchy_id: &str,
+    profile: &Profile,
+    perfect_prune: bool,
+    format: TtFormat,
+    prep: &TopologyPrep,
+    meta: &Value,
+    spill_mode: SpillMode,
+    spill_parent: &Path,
+    plan_cfg: PlanConfig,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<WriteReport>> {
+    let Some(ready) = run_phases_0_to_2_any(
+        g,
+        h,
+        profile,
+        perfect_prune,
+        format,
+        &prep.junction,
+        prep.supernodes(),
+        spill_mode,
+        Some(spill_parent),
+        false,
+        plan_cfg,
+        stop,
+    )?
+    else {
+        return Ok(None);
+    };
+    match ready {
+        Phase2ReadyAny::V1(r) => spill::pack_to_swttch01_file(path, g, h, hierarchy_id, profile, r.buckets, r.loops, meta, None, r.seconds_pre, stop),
+        Phase2ReadyAny::V2(r) => spill::pack_to_swttch02_file(
+            path,
+            g,
+            h,
+            hierarchy_id,
+            profile,
+            r.hot_min,
+            r.hot_count,
+            r.hot_ranks,
+            r.hot_rank_pos,
+            r.buckets,
+            meta,
+            None,
+            r.seconds_pre,
+            stop,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,49 +542,36 @@ fn customize_inner(
             &owned_prep
         }
     };
-    let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, spill_parent, false, plan_cfg, stop)? else {
+    let Some(Phase2ReadyAny::V1(ready)) = run_phases_0_to_2_any(
+        g,
+        h,
+        profile,
+        perfect_prune,
+        TtFormat::V1,
+        &prep.junction,
+        prep.supernodes(),
+        spill_mode,
+        spill_parent,
+        false,
+        plan_cfg,
+        stop,
+    )?
+    else {
         return Ok(None);
     };
     spill::pack_to_customized(h, ready.buckets, ready.loops, ready.seconds_pre, stop)
 }
 
-/// Runs Phases 0, 1, and 2, returning Phase-3 inputs plus the RAII
-/// [`TempSpillDir`] guard (if disk spill is active) that stays alive until
-/// Phase 3 finishes consuming and deleting all output buckets.
+/// Runs Phases 0, 1, and 2 for either `SWTTCH01` or `SWTTCH02`, releasing all
+/// Phase-0/1/2 working structures (`plan`, `dir_weights`, `upward_spill`, and
+/// for V2 `rank_to_pos` + `loops`) before returning Phase-3 inputs.
 #[allow(clippy::too_many_arguments)]
-fn run_phases_0_to_2(
+fn run_phases_0_to_2_any(
     g: &Graph,
     h: &Hierarchy,
     profile: &Profile,
     perfect_prune: bool,
-    prep: &TopologyPrep,
-    spill_mode: SpillMode,
-    spill_parent: Option<&Path>,
-    fallback_temp_dir: bool,
-    plan_cfg: PlanConfig,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<Phase2Ready>> {
-    run_phases_0_to_2_with(
-        g,
-        h,
-        profile,
-        perfect_prune,
-        &prep.junction,
-        prep.supernodes(),
-        spill_mode,
-        spill_parent,
-        fallback_temp_dir,
-        plan_cfg,
-        stop,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_phases_0_to_2_with(
-    g: &Graph,
-    h: &Hierarchy,
-    profile: &Profile,
-    perfect_prune: bool,
+    format: TtFormat,
     junction: &[u32],
     sn: &SupernodeTree,
     spill_mode: SpillMode,
@@ -446,7 +579,7 @@ fn run_phases_0_to_2_with(
     fallback_temp_dir: bool,
     plan_cfg: PlanConfig,
     stop: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<Phase2Ready>> {
+) -> Result<Option<Phase2ReadyAny>> {
     let n = h.n_states();
     let num_arcs = h.n_arcs();
     assert_eq!(n, g.n_nodes(), "hierarchy size mismatch");
@@ -474,7 +607,8 @@ fn run_phases_0_to_2_with(
     }
 
     // Phase 0b: supernode chunking & memory-budget plan (zero `.hier` `down_*` reads!).
-    let plan = ChunkPlan::build(g, h, junction, sn, perfect_prune, plan_cfg);
+    let record_wit = perfect_prune || matches!(format, TtFormat::V2 { .. });
+    let plan = ChunkPlan::build(g, h, junction, sn, record_wit, plan_cfg);
 
     let use_disk = spill_mode.use_disk(num_arcs);
     let temp_dir = if use_disk {
@@ -490,53 +624,203 @@ fn run_phases_0_to_2_with(
     };
     let spill_path = temp_dir.as_ref().map(TempSpillDir::path);
     let tracker = Arc::new(SpillDiskTracker::default());
-    let out_buckets = OutputBuckets::create(n, spill_path, Arc::clone(&tracker))?;
 
-    // Phase 1: Bottom-Up supernodal multifrontal elimination.
-    let t1 = Instant::now();
-    let bu_buckets = (!perfect_prune).then_some(&out_buckets);
-    let Some(bu_out) = bottom_up::run_bottom_up(
-        g,
-        &m,
-        &dir_weights,
-        h,
-        junction,
-        sn,
-        &plan,
-        perfect_prune,
-        bu_buckets,
-        spill_path,
-        Arc::clone(&tracker),
-        &latch,
-    )?
-    else {
-        return Ok(None);
-    };
-    let bottom_s = t1.elapsed().as_secs_f64();
+    match format {
+        TtFormat::V1 => {
+            let out_buckets = OutputBuckets::create(n, spill_path, Arc::clone(&tracker))?;
+            let t1 = Instant::now();
+            let direct_out = if perfect_prune {
+                BottomUpDirectOut::None
+            } else {
+                BottomUpDirectOut::V1(&out_buckets)
+            };
+            let Some(bu_out) = bottom_up::run_bottom_up(
+                g,
+                &m,
+                &dir_weights,
+                h,
+                junction,
+                sn,
+                &plan,
+                perfect_prune,
+                direct_out,
+                spill_path,
+                Arc::clone(&tracker),
+                &latch,
+            )?
+            else {
+                return Ok(None);
+            };
+            let bottom_s = t1.elapsed().as_secs_f64();
 
-    // Phase 2: Top-Down supernodal perfect customization & witness pinning.
-    let t2 = Instant::now();
-    let loops = bu_out.loops;
-    if let Some(upward_spill) = bu_out.upward_spill {
-        let res = top_down::run_top_down(g, &m, &dir_weights, h, junction, sn, &plan, &loops, &upward_spill, &out_buckets, &latch)?;
-        // Immediately unlink all upward spill shards before Phase 3 begins!
-        upward_spill.unlink_all();
-        if res.is_none() {
-            return Ok(None);
+            let t2 = Instant::now();
+            let loops = bu_out.loops;
+            if let Some(upward_spill) = bu_out.upward_spill {
+                let res = top_down::run_top_down(
+                    g,
+                    &m,
+                    &dir_weights,
+                    h,
+                    junction,
+                    sn,
+                    &plan,
+                    &loops,
+                    &upward_spill,
+                    TopDownOut::V1(&out_buckets),
+                    &latch,
+                )?;
+                upward_spill.unlink_all();
+                if res.is_none() {
+                    return Ok(None);
+                }
+            }
+            let perfect_s = if perfect_prune { t2.elapsed().as_secs_f64() } else { 0.0 };
+
+            drop(plan);
+            drop(dir_weights);
+
+            Ok(Some(Phase2ReadyAny::V1(Phase2Ready {
+                buckets: out_buckets,
+                loops,
+                seconds_pre: [weights_s, bottom_s, perfect_s],
+                _spill_guard: temp_dir,
+            })))
+        }
+        TtFormat::V2 { hot_min } => {
+            anyhow::ensure!(hot_min >= 1, "SWTTCH02 hot_min must be at least 1");
+            if perfect_prune {
+                // Phase 1 runs BEFORE allocating `rank_to_pos` (0 B Phase-1 heap overhead!).
+                let t1 = Instant::now();
+                let Some(bu_out) = bottom_up::run_bottom_up(
+                    g,
+                    &m,
+                    &dir_weights,
+                    h,
+                    junction,
+                    sn,
+                    &plan,
+                    true,
+                    BottomUpDirectOut::None,
+                    spill_path,
+                    Arc::clone(&tracker),
+                    &latch,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let bottom_s = t1.elapsed().as_secs_f64();
+
+                if latch.poll() {
+                    if let Some(upward_spill) = bu_out.upward_spill {
+                        upward_spill.unlink_all();
+                    }
+                    return Ok(None);
+                }
+
+                // Build hybrid order (`sub_size` dropped before allocating `rank_to_pos`).
+                let t2 = Instant::now();
+                let layout = v2::compute_v2_layout(h, hot_min);
+                let out_buckets_v2 = OutputBucketsV2::create(n, layout.hot_count, spill_path, Arc::clone(&tracker))?;
+                let loops = bu_out.loops;
+                let upward_spill = bu_out.upward_spill.expect("upward_spill required for perfect_prune");
+                let res = top_down::run_top_down(
+                    g,
+                    &m,
+                    &dir_weights,
+                    h,
+                    junction,
+                    sn,
+                    &plan,
+                    &loops,
+                    &upward_spill,
+                    TopDownOut::V2 {
+                        buckets: &out_buckets_v2,
+                        rank_to_pos: &layout.rank_to_pos,
+                        hot_count: layout.hot_count,
+                    },
+                    &latch,
+                )?;
+                upward_spill.unlink_all();
+                if res.is_none() {
+                    return Ok(None);
+                }
+                let perfect_s = t2.elapsed().as_secs_f64();
+
+                // Reclaim `plan`, `dir_weights`, `loops`, and `rank_to_pos` BEFORE Phase 3!
+                drop(plan);
+                drop(dir_weights);
+                drop(loops);
+                let v2::V2Layout {
+                    hot_min,
+                    hot_count,
+                    rank_to_pos,
+                    hot_ranks,
+                    hot_rank_pos,
+                } = layout;
+                drop(rank_to_pos);
+
+                Ok(Some(Phase2ReadyAny::V2(Phase2ReadyV2 {
+                    hot_min,
+                    hot_count,
+                    hot_ranks,
+                    hot_rank_pos,
+                    buckets: out_buckets_v2,
+                    seconds_pre: [weights_s, bottom_s, perfect_s],
+                    _spill_guard: temp_dir,
+                })))
+            } else {
+                // `--no-perfect-prune` + V2: build hybrid order before Phase 1 and encode
+                // complete V2 records directly from bottom-up pivot elimination.
+                let t1 = Instant::now();
+                let layout = v2::compute_v2_layout(h, hot_min);
+                let out_buckets_v2 = OutputBucketsV2::create(n, layout.hot_count, spill_path, Arc::clone(&tracker))?;
+                let Some(bu_out) = bottom_up::run_bottom_up(
+                    g,
+                    &m,
+                    &dir_weights,
+                    h,
+                    junction,
+                    sn,
+                    &plan,
+                    false,
+                    BottomUpDirectOut::V2 {
+                        buckets: &out_buckets_v2,
+                        rank_to_pos: &layout.rank_to_pos,
+                        hot_count: layout.hot_count,
+                    },
+                    spill_path,
+                    Arc::clone(&tracker),
+                    &latch,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let bottom_s = t1.elapsed().as_secs_f64();
+
+                drop(bu_out);
+                drop(plan);
+                drop(dir_weights);
+                let v2::V2Layout {
+                    hot_min,
+                    hot_count,
+                    rank_to_pos,
+                    hot_ranks,
+                    hot_rank_pos,
+                } = layout;
+                drop(rank_to_pos);
+
+                Ok(Some(Phase2ReadyAny::V2(Phase2ReadyV2 {
+                    hot_min,
+                    hot_count,
+                    hot_ranks,
+                    hot_rank_pos,
+                    buckets: out_buckets_v2,
+                    seconds_pre: [weights_s, bottom_s, 0.0],
+                    _spill_guard: temp_dir,
+                })))
+            }
         }
     }
-    let perfect_s = if perfect_prune { t2.elapsed().as_secs_f64() } else { 0.0 };
-
-    // Explicitly release Phase-0/1/2 working memory before Phase 3 packing.
-    drop(plan);
-    drop(dir_weights);
-
-    Ok(Some(Phase2Ready {
-        buckets: out_buckets,
-        loops,
-        seconds_pre: [weights_s, bottom_s, perfect_s],
-        _spill_guard: temp_dir,
-    }))
 }
 
 /// Fills `mat` (`d * d` in `f64`) with raw turn costs `T_v[p, q]`, masking out
@@ -878,7 +1162,15 @@ mod tests {
                 b_mem, b_stream,
                 "streaming SWTTCH01 writer must be byte-identical to io::write (perfect={perfect_prune})"
             );
-            io::load_verified(&p_stream, &g, &id, Arc::clone(&h), Arc::clone(&down), Arc::new(std::sync::OnceLock::new())).unwrap();
+            io::load_verified(
+                &p_stream,
+                &g,
+                &id,
+                Arc::clone(&h),
+                Some(Arc::clone(&down)),
+                Arc::new(std::sync::OnceLock::new()),
+            )
+            .unwrap();
 
             // Verify zero leaked spill directories or partial files!
             let leaked = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).any(|e| {
@@ -1013,7 +1305,15 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     assert!(rep.file_bytes > 0);
-                    let loaded = io::load_verified(&tt_path, &g_t, &id, Arc::clone(&h_t), Arc::clone(&d_t), Arc::new(std::sync::OnceLock::new())).unwrap();
+                    let loaded = io::load_verified(
+                        &tt_path,
+                        &g_t,
+                        &id,
+                        Arc::clone(&h_t),
+                        Some(Arc::clone(&d_t)),
+                        Arc::new(std::sync::OnceLock::new()),
+                    )
+                    .unwrap();
                     // Verify top shortcut unpacks cleanly across all 20,000+ levels.
                     let m_base = Metric::lazy(&g_t, p.clone());
                     let m_tt = m_base.clone().with_turn_table(Some(loaded.table));
@@ -1563,7 +1863,15 @@ mod tests {
                         .unwrap();
                     assert!(rep.file_bytes > 0);
                     assert!(rep.peak_spill_bytes > 0);
-                    let loaded = io::load_verified(&tt_path, &g_t, &id, Arc::clone(&h_t), Arc::clone(&d_t), Arc::new(std::sync::OnceLock::new())).unwrap();
+                    let loaded = io::load_verified(
+                        &tt_path,
+                        &g_t,
+                        &id,
+                        Arc::clone(&h_t),
+                        Some(Arc::clone(&d_t)),
+                        Arc::new(std::sync::OnceLock::new()),
+                    )
+                    .unwrap();
                     let m_tt = m_base.clone().with_turn_table(Some(loaded.table));
                     let mut s_tt = crate::search::Search::new(&g_t);
                     let got = s_tt.route(&g_t, &m_tt, &sa, &sb).expect("TT-CCH must find route");
@@ -1748,7 +2056,7 @@ mod tests {
         assert_eq!(b_disk, std::fs::read(&p_inmem).unwrap());
         assert_no_leaks(&dir);
 
-        let loaded = io::load_verified(&p_disk, &g, &id, Arc::clone(&h), Arc::clone(&down), Arc::new(std::sync::OnceLock::new())).unwrap();
+        let loaded = io::load_verified(&p_disk, &g, &id, Arc::clone(&h), Some(Arc::clone(&down)), Arc::new(std::sync::OnceLock::new())).unwrap();
         let m_base = Metric::lazy(&g, p);
         let m_tt = m_base.clone().with_turn_table(Some(loaded.table));
         let mut s_astar = crate::search::Search::new(&g);
@@ -1804,6 +2112,7 @@ mod tests {
             spill_parent: Some(&dir),
             existing_order: Some(&order),
             perfect_prune: true,
+            format: TtFormat::V1,
             finalize_meta: None,
         };
         let r_opts = customize_to_file_with_options(&p_opts, &g, &h, &id, &profile, &opts, &fixed_meta, &|| false)
@@ -1812,6 +2121,357 @@ mod tests {
         assert_eq!(r_prep.counts, r_opts.counts);
         assert_eq!(std::fs::read(&p_prep).unwrap(), std::fs::read(&p_opts).unwrap());
         assert_no_leaks(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swttch02_streaming_memory_disk_determinism_cancellation_and_edge_hot_mins() {
+        use crate::kinds::N_TURN_BAN;
+
+        // 10x10 grid with chords, a turn ban, and a self-loop so V2 exercises
+        // shortcuts, WIT_DIRECT, loops, loop_wits, du==0, du==1, and hot+cold records.
+        let side = 10usize;
+        let mut coords = Vec::with_capacity(side * side);
+        for y in 0..side {
+            for x in 0..side {
+                coords.push([-900_000_000 + x as i32 * 8_000, 380_000_000 + y as i32 * 8_000]);
+            }
+        }
+        let mut net = Network::new(&coords);
+        for y in 0..side {
+            for x in 0..side {
+                let v = (y * side + x) as u32;
+                if x + 1 < side {
+                    net.edge(v, v + 1);
+                }
+                if y + 1 < side {
+                    net.edge(v, v + side as u32);
+                }
+                if x + 1 < side && y + 1 < side && (x + y) % 3 == 0 {
+                    net.edge(v, v + side as u32 + 1);
+                }
+            }
+        }
+        // Self-loop at center node (5, 5) = 55.
+        let c55 = coords[55];
+        let sl = net.edge(55, 55);
+        sl.shape = vec![c55, [c55[0] + 1_500, c55[1]], [c55[0] + 1_500, c55[1] + 1_500], c55];
+        let mut g = net.build();
+        let outs_44 = g.out_arcs(44).to_vec();
+        if outs_44.len() >= 2 {
+            let mut flags = g.node_flags.to_vec();
+            flags[44] |= u32::from(N_TURN_BAN);
+            g.node_flags = keep_static(flags);
+            g.turn_bans = keep_static(vec![[outs_44[0] ^ 1, outs_44[1]]]);
+            g.graph_id = crate::graph::compute_graph_id(&g);
+        }
+
+        let j = Junctions::of(&g);
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let id = h.id();
+        let prep = TopologyPrep::with_order(&h, order.clone());
+        let p = Params::builtin("safer", None).unwrap();
+        let prof = Profile::of(&g, "safer", &p).unwrap();
+
+        let dir = temp_test_dir("v2-stream");
+        let fixed_meta = serde_json::json!({"seconds": null});
+
+        // 1. Memory vs Disk & 1/2/4/8-thread determinism across perfect_prune in [false, true]
+        //    and hot_min in [1 (all hot), 4 (mixed), 10_000 (all cold)].
+        for hot_min in [1u32, 4, 10_000] {
+            let fmt = TtFormat::V2 { hot_min };
+            for perfect_prune in [false, true] {
+                let run_v2 = |threads: usize, mode: SpillMode, tag: &str| -> (WriteReport, Vec<u8>, std::path::PathBuf) {
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                    let dst = dir.join(format!("v2-hm{hot_min}-pp{perfect_prune}-{tag}.tt"));
+                    let rep = pool
+                        .install(|| {
+                            customize_to_file_configured_format(
+                                &dst,
+                                &g,
+                                &h,
+                                &id,
+                                &prof,
+                                perfect_prune,
+                                fmt,
+                                &prep,
+                                &fixed_meta,
+                                mode,
+                                &dir,
+                                PlanConfig::default(),
+                                &|| false,
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert_no_leaks(&dir);
+                    let bytes = std::fs::read(&dst).unwrap();
+                    (rep, bytes, dst)
+                };
+
+                let (r_mem, b_mem, p_mem) = run_v2(1, SpillMode::Memory, "t1-mem");
+                assert_eq!(r_mem.format, 2);
+                assert_eq!(r_mem.file_bytes, b_mem.len() as u64);
+                if hot_min == 1 {
+                    assert_eq!(r_mem.hot_count as usize, h.n_states());
+                    assert!(r_mem.hot_bytes > 0 && (r_mem.hot_bytes & 4095) == 0);
+                } else if hot_min == 10_000 {
+                    assert_eq!(r_mem.hot_count, 0);
+                    assert_eq!(r_mem.hot_raw_bytes, 0);
+                    assert_eq!(r_mem.hot_bytes, 0);
+                } else {
+                    assert!(r_mem.hot_count > 0 && (r_mem.hot_count as usize) < h.n_states());
+                    assert!((r_mem.hot_bytes & 4095) == 0 && r_mem.hot_bytes >= r_mem.hot_raw_bytes);
+                }
+
+                // Determinism across 1, 2, 4, 8 threads in forced Disk spill mode.
+                for threads in [1usize, 2, 4, 8] {
+                    let (r_disk, b_disk, _) = run_v2(threads, SpillMode::Disk, &format!("t{threads}-disk"));
+                    assert_eq!(r_disk.counts, r_mem.counts);
+                    assert_eq!(r_disk.hot_count, r_mem.hot_count);
+                    assert_eq!(r_disk.hot_raw_bytes, r_mem.hot_raw_bytes);
+                    assert_eq!(r_disk.hot_bytes, r_mem.hot_bytes);
+                    assert!(r_disk.peak_spill_bytes > 0, "forced Disk spill must record spill bytes");
+                    assert_eq!(b_disk, b_mem, "V2 output mismatch at {threads} threads (hm={hot_min}, pp={perfect_prune})");
+                }
+
+                // `customize_to_file_with_options` (without pre-built order) must match byte-for-byte.
+                let p_opts = dir.join(format!("v2-opts-hm{hot_min}-pp{perfect_prune}.tt"));
+                let opts = StreamOptions {
+                    frontal_budget_bytes: 64 << 20,
+                    spill_parent: Some(&dir),
+                    existing_order: None,
+                    perfect_prune,
+                    format: fmt,
+                    finalize_meta: None,
+                };
+                let r_opts = customize_to_file_with_options(&p_opts, &g, &h, &id, &prof, &opts, &fixed_meta, &|| false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(r_opts.counts, r_mem.counts);
+                assert_eq!(std::fs::read(&p_opts).unwrap(), b_mem);
+
+                // Dry-run matches exact counts and hot stats without writing files.
+                let r_dry = customize_dry_run_with_prep_format(&g, &h, &prof, perfect_prune, fmt, &prep, &dir, &|| false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(r_dry.file_bytes, 0);
+                assert_eq!(r_dry.format, 2);
+                assert_eq!(r_dry.counts, r_mem.counts);
+                assert_eq!(r_dry.hot_count, r_mem.hot_count);
+                assert_eq!(r_dry.hot_raw_bytes, r_mem.hot_raw_bytes);
+                assert_eq!(r_dry.hot_bytes, r_mem.hot_bytes);
+
+                // `load_verified` succeeds with BOTH `down = None` and `down = Some(...)`,
+                // without populating `order`, and checks `hot_pin_ranges` + `is_mapping_shared`.
+                let ord_lock = Arc::new(std::sync::OnceLock::new());
+                let loaded_no_down = io::load_verified(&p_mem, &g, &id, Arc::clone(&h), None, Arc::clone(&ord_lock)).unwrap();
+                assert!(ord_lock.get().is_none(), "V2 load_verified must not populate order");
+                assert_eq!(loaded_no_down.table.format_version(), 2);
+                assert_eq!(loaded_no_down.table.hot_count(), Some(r_mem.hot_count as usize));
+                assert_eq!(loaded_no_down.table.hot_bytes(), Some(r_mem.hot_bytes as usize));
+                let pin = loaded_no_down.table.hot_pin_ranges().expect("V2 must provide hot_pin_ranges");
+                assert_eq!(pin.records.len(), r_mem.hot_bytes as usize);
+                if !pin.records.is_empty() {
+                    assert_eq!(pin.records.as_ptr() as usize & 4095, 0, "hot records slice must be 4 KiB page-aligned");
+                }
+                assert!(!loaded_no_down.table.is_mapping_shared());
+                let extra_map = Arc::clone(loaded_no_down.table.mapping().expect("mapped V2 file"));
+                assert!(loaded_no_down.table.is_mapping_shared());
+                drop(extra_map);
+                assert!(!loaded_no_down.table.is_mapping_shared());
+
+                let _loaded_with_down =
+                    io::load_verified(&p_mem, &g, &id, Arc::clone(&h), Some(Arc::clone(&down)), Arc::new(std::sync::OnceLock::new())).unwrap();
+            }
+        }
+
+        // 2. Cancellation across all phases leaves 0 leaked spill/partial files.
+        let cfg = PlanConfig {
+            max_frontal_budget: 256 * 1024,
+            par_min_tris: 16,
+            big_frontal: 8,
+            chunk_max_sns: 4,
+            par_row_threshold: 8,
+        };
+        for limit in [0usize, 1, 2, 5, 15, 40] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let dst = dir.join(format!("v2-cancelled-{limit}.tt"));
+            let res = customize_to_file_configured_format(
+                &dst,
+                &g,
+                &h,
+                &id,
+                &prof,
+                true,
+                TtFormat::V2 { hot_min: 4 },
+                &prep,
+                &fixed_meta,
+                SpillMode::Disk,
+                &dir,
+                cfg,
+                &|| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limit,
+            )
+            .unwrap();
+            if res.is_none() {
+                assert!(!dst.exists(), "cancelled V2 run must not publish destination file");
+            }
+            assert_no_leaks(&dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swttch02_forced_disk_streaming_exercises_wide_port_and_long_arc() {
+        use crate::kinds::N_TURN_BAN;
+
+        // Same 17-spoke WIDE_PORT + LONG_ARC topology as V1 test, built in V2
+        // across both all-hot (`hot_min = 1`) and all-cold (`hot_min = 1000`).
+        const K: usize = 17;
+        let z = 0u32;
+        let u = 1u32;
+        let v = 2u32;
+        let mut nodes = vec![[0, 0], [-10_000, 0], [10_000, 0]];
+        for i in 0..K {
+            nodes.push([-20_000, (i as i32 - 8) * 1_000]);
+        }
+        for j in 0..K {
+            nodes.push([20_000, (j as i32 - 8) * 1_000]);
+        }
+        let mut net = Network::new(&nodes);
+        for i in 0..K {
+            let s = net.edge(u, z);
+            set_unit_bike(s);
+            s.shape = vec![nodes[u as usize], [-5_000, (i as i32 - 8) * 200], nodes[z as usize]];
+        }
+        for j in 0..K {
+            let s = net.edge(z, v);
+            set_unit_bike(s);
+            s.shape = vec![nodes[z as usize], [5_000, (j as i32 - 8) * 200], nodes[v as usize]];
+        }
+        for i in 0..K {
+            set_unit_bike(net.edge(3 + i as u32, u));
+        }
+        for j in 0..K {
+            set_unit_bike(net.edge(v, 3 + (K + j) as u32));
+        }
+        let mut g = net.build();
+        let mut lens: Vec<f32> = (0..g.n_edges()).map(|e| g.edge_len(e)).collect();
+        for i in 0..K {
+            lens[i] = 100.0 + i as f32 * 3.0;
+            lens[K + i] = 100.0 + i as f32 * 5.0;
+        }
+        g.set_v4_edge_len(keep_static(lens));
+        let mut flags = g.node_flags.to_vec();
+        flags[u as usize] |= u32::from(N_TURN_BAN);
+        flags[v as usize] |= u32::from(N_TURN_BAN);
+        g.node_flags = keep_static(flags);
+        let mut bans: Vec<[u32; 2]> = Vec::new();
+        let u_outs = g.out_arcs(u).to_vec();
+        for i in 0..K {
+            let fi_in = 2 * (2 * K + i) as u32;
+            let fi_out = fi_in ^ 1;
+            let sp_out = 2 * i as u32;
+            let sp_in = sp_out ^ 1;
+            for &out_de in &u_outs {
+                if out_de != sp_out {
+                    bans.push([fi_in, out_de]);
+                }
+                if out_de != fi_out {
+                    bans.push([sp_in, out_de]);
+                }
+            }
+        }
+        let v_outs = g.out_arcs(v).to_vec();
+        for j in 0..K {
+            let sp_in = 2 * (K + j) as u32;
+            let sp_out = sp_in ^ 1;
+            let ej_out = 2 * (3 * K + j) as u32;
+            let ej_in = ej_out ^ 1;
+            for &out_de in &v_outs {
+                if out_de != ej_out {
+                    bans.push([sp_in, out_de]);
+                }
+                if out_de != sp_out {
+                    bans.push([ej_in, out_de]);
+                }
+            }
+        }
+        bans.sort_unstable();
+        bans.dedup();
+        g.turn_bans = keep_static(bans);
+        g.graph_id = crate::graph::compute_graph_id(&g);
+
+        let j = Junctions::of(&g);
+        let mut order: Vec<u32> = Vec::with_capacity(nodes.len());
+        order.extend(3..nodes.len() as u32);
+        order.push(z);
+        order.push(u);
+        order.push(v);
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let id = h.id();
+        let prep = TopologyPrep::with_order(&h, order);
+        let mut p = Params::builtin("direct", None).unwrap();
+        p.distance_influence = 0.0;
+        let prof = Profile::of(&g, "direct", &p).unwrap();
+
+        let dir = temp_test_dir("v2-wide-long");
+        let fixed_meta = serde_json::json!({"seconds": null});
+
+        for hot_min in [1u32, 1_000] {
+            let fmt = TtFormat::V2 { hot_min };
+            let p_disk = dir.join(format!("disk-{hot_min}.tt"));
+            let p_mem = dir.join(format!("mem-{hot_min}.tt"));
+            let rep_disk = customize_to_file_configured_format(
+                &p_disk,
+                &g,
+                &h,
+                &id,
+                &prof,
+                true,
+                fmt,
+                &prep,
+                &fixed_meta,
+                SpillMode::Disk,
+                &dir,
+                PlanConfig::default(),
+                &|| false,
+            )
+            .unwrap()
+            .unwrap();
+            let rep_mem = customize_to_file_configured_format(
+                &p_mem,
+                &g,
+                &h,
+                &id,
+                &prof,
+                true,
+                fmt,
+                &prep,
+                &fixed_meta,
+                SpillMode::Memory,
+                &dir,
+                PlanConfig::default(),
+                &|| false,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(rep_disk.counts.long_arcs >= 2, "expected >= 2 LONG_ARC dirs (hm={hot_min})");
+            assert!(rep_disk.counts.wide_ports >= 64, "expected >= 64 WIDE_PORT entries (hm={hot_min})");
+            assert_eq!(rep_disk.counts, rep_mem.counts);
+            assert_eq!(std::fs::read(&p_disk).unwrap(), std::fs::read(&p_mem).unwrap());
+            io::load_verified(&p_disk, &g, &id, Arc::clone(&h), None, Arc::new(std::sync::OnceLock::new())).unwrap();
+            assert_no_leaks(&dir);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

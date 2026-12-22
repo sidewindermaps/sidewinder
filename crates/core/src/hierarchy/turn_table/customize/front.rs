@@ -136,12 +136,12 @@ impl ChunkPlan {
     const SMALL_PEAK_BYTES: u64 = 256 * 1024;
     const SMALL_CB_BYTES: u64 = 64 * 1024;
 
-    pub(crate) fn build(g: &Graph, h: &Hierarchy, junction: &[u32], sn: &SupernodeTree, perfect_prune: bool, cfg: PlanConfig) -> Self {
+    pub(crate) fn build(g: &Graph, h: &Hierarchy, junction: &[u32], sn: &SupernodeTree, record_wit: bool, cfg: PlanConfig) -> Self {
         let n_sn = sn.n_supernodes();
         let mut is_chunk_root = vec![0u64; n_sn.div_ceil(64)];
         let mut chunk_cnt = vec![0u16; n_sn];
         let mut big_mem: HashMap<u32, BigSnMem> = HashMap::new();
-        let cell_bytes_bu = if perfect_prune { 8u64 } else { 4u64 };
+        let cell_bytes_bu = if record_wit { 8u64 } else { 4u64 };
 
         for s in 0..n_sn {
             let su = s as u32;

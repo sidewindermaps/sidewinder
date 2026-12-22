@@ -747,12 +747,15 @@ fn probe_coldness(tt: &TurnTable, g: &Graph, order: &[u32], fwd_seeds: &[u32], b
         return Coldness::default();
     }
 
+    let Some(v1) = tt.v1() else {
+        return Coldness::default();
+    };
     let h = &*tt.topology;
     let page = page_size();
     let mut probes = ProbeSet::new(page);
     let mut cold = Coldness::default();
     let tt_mapped = tt.mapping().is_some();
-    let tt_rel = tt.up_node_first.mincore_reliable();
+    let tt_rel = v1.up_node_first.mincore_reliable();
     let hier_mapped = h.up_head.mapping().is_some() || h.up_first.mapping().is_some();
     let hier_rel = h.up_first.mincore_reliable();
     let sw_rel = g.mincore_reliable;
@@ -764,7 +767,7 @@ fn probe_coldness(tt: &TurnTable, g: &Graph, order: &[u32], fwd_seeds: &[u32], b
 
     if tt_mapped {
         if let Some(r) = rf {
-            let Some((is_cold, has_up)) = probe_csr_rank(&mut probes, &tt.up_node_first, &tt.up_weights, r, tt_rel) else {
+            let Some((is_cold, has_up)) = probe_csr_rank(&mut probes, &v1.up_node_first, &v1.up_weights, r, tt_rel) else {
                 return Coldness::default();
             };
             rf_active_sw = has_up || rf == rb;
@@ -775,7 +778,7 @@ fn probe_coldness(tt: &TurnTable, g: &Graph, order: &[u32], fwd_seeds: &[u32], b
         if !cold.hier_or_tt
             && let Some(r) = rb
         {
-            let Some((is_cold, has_dn)) = probe_csr_rank(&mut probes, &tt.down_node_first, &tt.down_weights, r, tt_rel) else {
+            let Some((is_cold, has_dn)) = probe_csr_rank(&mut probes, &v1.down_node_first, &v1.down_weights, r, tt_rel) else {
                 return Coldness::default();
             };
             rb_active_sw = has_dn || rf == rb;
@@ -887,7 +890,9 @@ pub(super) fn probe_unpack_coldness(tt: &TurnTable, g: &Graph, order: &[u32], st
         }
     }
 
-    let down = &*tt.down;
+    let Some(down) = tt.down.as_deref() else {
+        return Coldness::default();
+    };
     let down_mapped = down.first.mapping().is_some();
     let down_rel = down.first.mincore_reliable();
     let sw_rel = g.mincore_reliable;
@@ -1129,12 +1134,15 @@ fn probe_target_selection_coldness(tt: &TurnTable, g: &Graph, order: &[u32], sam
     if is_force_cold() {
         return Coldness { hier_or_tt: true, swmap: true };
     }
+    let Some(v1) = tt.v1() else {
+        return Coldness::default();
+    };
     let h = &*tt.topology;
     let page = page_size();
     let mut probes = ProbeSet::new(page);
     let mut cold = Coldness::default();
     let tt_mapped = tt.mapping().is_some();
-    let tt_rel = tt.down_node_first.mincore_reliable();
+    let tt_rel = v1.down_node_first.mincore_reliable();
     let hier_mapped = h.up_head.mapping().is_some() || h.up_first.mapping().is_some();
     let hier_rel = h.up_first.mincore_reliable();
     let sw_rel = g.mincore_reliable;
@@ -1145,7 +1153,7 @@ fn probe_target_selection_coldness(tt: &TurnTable, g: &Graph, order: &[u32], sam
         }
         let mut active_sw = !tt_mapped;
         if tt_mapped && !cold.hier_or_tt {
-            let Some((is_cold, has_dn)) = probe_csr_rank(&mut probes, &tt.down_node_first, &tt.down_weights, r, tt_rel) else {
+            let Some((is_cold, has_dn)) = probe_csr_rank(&mut probes, &v1.down_node_first, &v1.down_weights, r, tt_rel) else {
                 return Coldness::default();
             };
             active_sw = has_dn;
@@ -1279,12 +1287,15 @@ fn push_way_arrays(ranges: &mut Vec<PageRange>, g: &Graph, way: usize, is_car: b
 
 /// Executes the staged prefetch waves for `(rank, dir_mask)` entries in `sc.ranks`.
 fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Coldness, sc: &mut PrefetchScratch) -> (usize, usize) {
+    let Some(v1) = tt.v1() else {
+        return (0, 0);
+    };
     let h = &*tt.topology;
     let n_states = h.n_states().max(1);
     let page = page_size();
     let mut total_calls = 0usize;
     let mut total_bytes = 0usize;
-    let has_loops = !tt.loop_nodes.is_empty();
+    let has_loops = !v1.loop_nodes.is_empty();
 
     // Wave 1: rank-indexed CSR offsets, loop_bits, 1-page interpolated loop_nodes,
     // and node-indexed `.swmap` headers (`first_out`, `node_flags`).
@@ -1294,16 +1305,16 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
         if cold.hier_or_tt {
             push_mapped_range(&mut sc.ranges, &h.up_first, xi, xi + 2, page);
             if mask & DIR_FWD != 0 {
-                push_mapped_range(&mut sc.ranges, &tt.up_node_first, xi, xi + 2, page);
+                push_mapped_range(&mut sc.ranges, &v1.up_node_first, xi, xi + 2, page);
             }
             if mask & DIR_BWD != 0 {
-                push_mapped_range(&mut sc.ranges, &tt.down_node_first, xi, xi + 2, page);
+                push_mapped_range(&mut sc.ranges, &v1.down_node_first, xi, xi + 2, page);
             }
-            push_mapped_range(&mut sc.ranges, &tt.loop_bits, xi >> 5, (xi >> 5) + 1, page);
+            push_mapped_range(&mut sc.ranges, &v1.loop_bits, xi >> 5, (xi >> 5) + 1, page);
             if has_loops {
-                let est = ((xi as u64 * tt.loop_nodes.len() as u64) / n_states as u64) as usize;
-                let idx = est.min(tt.loop_nodes.len() - 1);
-                push_mapped_range(&mut sc.ranges, &tt.loop_nodes, idx, idx + 1, page);
+                let est = ((xi as u64 * v1.loop_nodes.len() as u64) / n_states as u64) as usize;
+                let idx = est.min(v1.loop_nodes.len() - 1);
+                push_mapped_range(&mut sc.ranges, &v1.loop_nodes, idx, idx + 1, page);
             }
         }
         if cold.swmap {
@@ -1332,21 +1343,21 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
             let mut has_up = false;
             let mut has_dn = false;
             if mask & DIR_FWD != 0 {
-                let up_lo = tt.up_node_first[xi] as usize;
-                let up_hi = tt.up_node_first[xi + 1] as usize;
+                let up_lo = v1.up_node_first[xi] as usize;
+                let up_hi = v1.up_node_first[xi + 1] as usize;
                 if up_lo < up_hi {
                     has_up = true;
-                    push_mapped_range(&mut sc.ranges, &tt.up_ports, up_lo, up_hi, page);
-                    push_mapped_range(&mut sc.ranges, &tt.up_weights, up_lo, up_hi, page);
+                    push_mapped_range(&mut sc.ranges, &v1.up_ports, up_lo, up_hi, page);
+                    push_mapped_range(&mut sc.ranges, &v1.up_weights, up_lo, up_hi, page);
                 }
             }
             if mask & DIR_BWD != 0 {
-                let dn_lo = tt.down_node_first[xi] as usize;
-                let dn_hi = tt.down_node_first[xi + 1] as usize;
+                let dn_lo = v1.down_node_first[xi] as usize;
+                let dn_hi = v1.down_node_first[xi + 1] as usize;
                 if dn_lo < dn_hi {
                     has_dn = true;
-                    push_mapped_range(&mut sc.ranges, &tt.down_ports, dn_lo, dn_hi, page);
-                    push_mapped_range(&mut sc.ranges, &tt.down_weights, dn_lo, dn_hi, page);
+                    push_mapped_range(&mut sc.ranges, &v1.down_ports, dn_lo, dn_hi, page);
+                    push_mapped_range(&mut sc.ranges, &v1.down_weights, dn_lo, dn_hi, page);
                 }
             }
             if has_up || has_dn {
@@ -1355,20 +1366,20 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
                 if arc_lo < arc_hi {
                     push_mapped_range(&mut sc.ranges, &h.up_head, arc_lo, arc_hi, page);
                     if has_up {
-                        push_mapped_range(&mut sc.ranges, &tt.up_arc_len, arc_lo, arc_hi, page);
+                        push_mapped_range(&mut sc.ranges, &v1.up_arc_len, arc_lo, arc_hi, page);
                     }
                     if has_dn {
-                        push_mapped_range(&mut sc.ranges, &tt.down_arc_len, arc_lo, arc_hi, page);
+                        push_mapped_range(&mut sc.ranges, &v1.down_arc_len, arc_lo, arc_hi, page);
                     }
                 }
             }
             rank_active = has_up || has_dn || mask == DIR_BOTH;
             if rank_active
                 && has_loops
-                && tt.has_loop(x)
-                && let Some(idx) = find_loop_index(&tt.loop_nodes, x, &mut loop_cursor)
+                && v1.has_loop(x)
+                && let Some(idx) = find_loop_index(&v1.loop_nodes, x, &mut loop_cursor)
             {
-                push_mapped_range(&mut sc.ranges, &tt.loop_first, idx, idx + 2, page);
+                push_mapped_range(&mut sc.ranges, &v1.loop_first, idx, idx + 2, page);
                 sc.loop_idxs.push(idx);
             }
         }
@@ -1396,9 +1407,9 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
     sc.edges.clear();
     if cold.hier_or_tt && !sc.loop_idxs.is_empty() {
         for &idx in &sc.loop_idxs {
-            let lo = tt.loop_first[idx] as usize;
-            let hi = tt.loop_first[idx + 1] as usize;
-            push_mapped_range(&mut sc.ranges, &tt.loop_entries, lo, hi, page);
+            let lo = v1.loop_first[idx] as usize;
+            let hi = v1.loop_first[idx + 1] as usize;
+            push_mapped_range(&mut sc.ranges, &v1.loop_entries, lo, hi, page);
         }
     }
     if cold.swmap && !sc.active_nodes.is_empty() {
@@ -1502,11 +1513,12 @@ fn push_loop_nodes_top_levels(ranges: &mut Vec<PageRange>, loop_nodes: &MappedSl
 /// per shortcut without synchronously touching later candidates.
 #[inline]
 fn witness_matches_ports(tt: &TurnTable, z: u32, z_u_arc: u32, z_v_arc: u32, a: u16, b: u16, expected_w: f32) -> bool {
+    let v1 = tt.v1().expect("witness_matches_ports is V1-only");
     let bound_w = f64::from(expected_w) * (1.0 + 1e-5) + 1e-5;
     let (off_u, cnt_u) = super::unpack::arc_entry_range_fast(tt, z, z_u_arc, false);
-    let dn_ports = &*tt.down_ports;
-    let dn_weights = &*tt.down_weights;
-    let dn_wide = &*tt.down_wide;
+    let dn_ports = &*v1.down_ports;
+    let dn_weights = &*v1.down_weights;
+    let dn_wide = &*v1.down_wide;
     let mut min_w1 = f64::INFINITY;
     if dn_wide.is_empty() {
         if a >= 16 {
@@ -1536,9 +1548,9 @@ fn witness_matches_ports(tt: &TurnTable, z: u32, z_u_arc: u32, z_v_arc: u32, a: 
         return false;
     }
     let (off_v, cnt_v) = super::unpack::arc_entry_range_fast(tt, z, z_v_arc, true);
-    let up_ports = &*tt.up_ports;
-    let up_weights = &*tt.up_weights;
-    let up_wide = &*tt.up_wide;
+    let up_ports = &*v1.up_ports;
+    let up_weights = &*v1.up_weights;
+    let up_wide = &*v1.up_wide;
     if up_wide.is_empty() {
         if b >= 16 {
             return false;
@@ -1572,9 +1584,11 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
     if !is_enabled() || !cold.any() || tasks.is_empty() || sc.budget_exhausted() {
         return;
     }
+    let (Some(v1), Some(down)) = (tt.v1(), tt.down.as_deref()) else {
+        return;
+    };
     sc.ensure_session();
     let page = page_size();
-    let down = &*tt.down;
     let h = &*tt.topology;
     let is_car = m.is_car();
 
@@ -1603,7 +1617,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
             UnpackTask::TurnLoop { z, .. } => {
                 let zi = z as usize;
                 push_mapped_range(&mut sc.ranges, &down.first, zi, zi + 2, page);
-                push_mapped_range(&mut sc.ranges, &tt.loop_bits, zi >> 5, (zi >> 5) + 1, page);
+                push_mapped_range(&mut sc.ranges, &v1.loop_bits, zi >> 5, (zi >> 5) + 1, page);
                 if cold.swmap {
                     let v = order[zi] as usize;
                     push_slice_range(&mut sc.ranges, g.first_out, v, v + 2, None, page);
@@ -1723,10 +1737,10 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
     }
 
     let n_states = h.n_states().max(1);
-    let has_loops = !tt.loop_nodes.is_empty();
-    let m_arcs = tt.down_arc_len.len();
+    let has_loops = !v1.loop_nodes.is_empty();
+    let m_arcs = v1.down_arc_len.len();
     if has_loops {
-        push_loop_nodes_top_levels(&mut sc.ranges, &tt.loop_nodes, page);
+        push_loop_nodes_top_levels(&mut sc.ranges, &v1.loop_nodes, page);
     }
     for &(_, z, z_u_arc, z_v_arc) in &sc.unpack_witnesses {
         let zi = z as usize;
@@ -1734,16 +1748,16 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         let va = z_v_arc as usize;
         // Include a ±128-byte local window around `ua`/`va` so `arc_entry_range_fast`
         // sums `arc_len[z_first..z_end]` without extra faults in Wave C2.
-        push_mapped_range(&mut sc.ranges, &tt.down_arc_len, ua.saturating_sub(128), (ua + 128).min(m_arcs), page);
-        push_mapped_range(&mut sc.ranges, &tt.up_arc_len, va.saturating_sub(128), (va + 128).min(m_arcs), page);
+        push_mapped_range(&mut sc.ranges, &v1.down_arc_len, ua.saturating_sub(128), (ua + 128).min(m_arcs), page);
+        push_mapped_range(&mut sc.ranges, &v1.up_arc_len, va.saturating_sub(128), (va + 128).min(m_arcs), page);
         push_mapped_range(&mut sc.ranges, &h.up_first, zi, zi + 2, page);
-        push_mapped_range(&mut sc.ranges, &tt.down_node_first, zi, zi + 2, page);
-        push_mapped_range(&mut sc.ranges, &tt.up_node_first, zi, zi + 2, page);
-        push_mapped_range(&mut sc.ranges, &tt.loop_bits, zi >> 5, (zi >> 5) + 1, page);
+        push_mapped_range(&mut sc.ranges, &v1.down_node_first, zi, zi + 2, page);
+        push_mapped_range(&mut sc.ranges, &v1.up_node_first, zi, zi + 2, page);
+        push_mapped_range(&mut sc.ranges, &v1.loop_bits, zi >> 5, (zi >> 5) + 1, page);
         if has_loops {
-            let est = ((zi as u64 * tt.loop_nodes.len() as u64) / n_states as u64) as usize;
-            let idx = est.min(tt.loop_nodes.len() - 1);
-            push_mapped_range(&mut sc.ranges, &tt.loop_nodes, idx, idx + 1, page);
+            let est = ((zi as u64 * v1.loop_nodes.len() as u64) / n_states as u64) as usize;
+            let idx = est.min(v1.loop_nodes.len() - 1);
+            push_mapped_range(&mut sc.ranges, &v1.loop_nodes, idx, idx + 1, page);
         }
     }
     let _ = sc.flush();
@@ -1771,7 +1785,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
         let ua = z_u_arc as usize;
         let va = z_v_arc as usize;
-        if tt.down_arc_len[ua] == 0 || tt.up_arc_len[va] == 0 {
+        if v1.down_arc_len[ua] == 0 || v1.up_arc_len[va] == 0 {
             continue;
         }
         sc.unpack_witnesses[write] = cand;
@@ -1780,20 +1794,20 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
 
         let (off_u, cnt_u) = super::unpack::arc_entry_range_fast(tt, z, z_u_arc, false);
         if cnt_u > 0 {
-            push_mapped_range(&mut sc.ranges, &tt.down_ports, off_u, off_u + cnt_u, page);
-            push_mapped_range(&mut sc.ranges, &tt.down_weights, off_u, off_u + cnt_u, page);
+            push_mapped_range(&mut sc.ranges, &v1.down_ports, off_u, off_u + cnt_u, page);
+            push_mapped_range(&mut sc.ranges, &v1.down_weights, off_u, off_u + cnt_u, page);
         }
         let (off_v, cnt_v) = super::unpack::arc_entry_range_fast(tt, z, z_v_arc, true);
         if cnt_v > 0 {
-            push_mapped_range(&mut sc.ranges, &tt.up_ports, off_v, off_v + cnt_v, page);
-            push_mapped_range(&mut sc.ranges, &tt.up_weights, off_v, off_v + cnt_v, page);
+            push_mapped_range(&mut sc.ranges, &v1.up_ports, off_v, off_v + cnt_v, page);
+            push_mapped_range(&mut sc.ranges, &v1.up_weights, off_v, off_v + cnt_v, page);
         }
-        if has_loops && tt.has_loop(z) {
+        if has_loops && v1.has_loop(z) {
             any_loop_cand = true;
             if kept_for_task == 1
-                && let Ok(idx) = tt.loop_nodes.binary_search(&z)
+                && let Ok(idx) = v1.loop_nodes.binary_search(&z)
             {
-                push_mapped_range(&mut sc.ranges, &tt.loop_first, idx, idx + 2, page);
+                push_mapped_range(&mut sc.ranges, &v1.loop_first, idx, idx + 2, page);
             }
         }
         if cold.swmap && kept_for_task == 1 {
@@ -1830,12 +1844,12 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
         matched_task = task_idx;
         if has_loops
-            && tt.has_loop(z)
-            && let Ok(idx) = tt.loop_nodes.binary_search(&z)
+            && v1.has_loop(z)
+            && let Ok(idx) = v1.loop_nodes.binary_search(&z)
         {
-            let lo = tt.loop_first[idx] as usize;
-            let hi = tt.loop_first[idx + 1] as usize;
-            push_mapped_range(&mut sc.ranges, &tt.loop_entries, lo, hi, page);
+            let lo = v1.loop_first[idx] as usize;
+            let hi = v1.loop_first[idx + 1] as usize;
+            push_mapped_range(&mut sc.ranges, &v1.loop_entries, lo, hi, page);
         }
         if cold.swmap {
             let vi = order[z as usize] as usize;

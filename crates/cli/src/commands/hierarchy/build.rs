@@ -34,6 +34,8 @@ pub struct Args {
     pub no_down: bool,
     pub customize: Vec<String>,
     pub turn_tables: Vec<String>,
+    pub tt_format: u8,
+    pub tt_hot_min: u32,
     pub distance: bool,
     pub distance_scope: Option<String>,
     pub perfect_prune_tt: bool,
@@ -95,9 +97,15 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         a.within.is_none() && !a.collapse,
         "--within and --collapse measure the turn-expanded hierarchy: add --expanded"
     );
+    anyhow::ensure!(a.tt_hot_min >= 1, "--tt-hot-min must be at least 1");
+    let tt_format = match a.tt_format {
+        1 => turn_table::TtFormat::V1,
+        2 => turn_table::TtFormat::V2 { hot_min: a.tt_hot_min },
+        other => anyhow::bail!("--tt-format must be 1 or 2, got {other}"),
+    };
     anyhow::ensure!(
-        !(a.no_down && !a.turn_tables.is_empty()),
-        "--no-down cannot be combined with --turn-tables (turn-table sidecars require downward topology in .hier)"
+        !(a.no_down && !a.turn_tables.is_empty() && tt_format == turn_table::TtFormat::V1),
+        "--no-down cannot be combined with --turn-tables for --tt-format 1 (SWTTCH01 turn-table sidecars require downward topology in .hier; use --tt-format 2)"
     );
     anyhow::ensure!(
         !(a.no_down && a.from_hier.is_some()),
@@ -127,8 +135,8 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         let loaded = hierarchy::load(existing, &g)?;
         let has_down = loaded.has_down();
         anyhow::ensure!(
-            tt_profiles.is_empty() || has_down,
-            "{}: hierarchy has no downward topology; rebuild without --no-down before building --turn-tables",
+            tt_profiles.is_empty() || has_down || tt_format != turn_table::TtFormat::V1,
+            "{}: hierarchy has no downward topology; rebuild without --no-down before building --turn-tables (or pass --tt-format 2)",
             existing.display()
         );
         let id = loaded.id().to_string();
@@ -342,7 +350,9 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         let spill_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
         let (report, bytes) = if a.dry_run {
             let report = pool
-                .install(|| turn_table::customize::customize_dry_run_with_prep(&g, h, &profile, a.perfect_prune_tt, prep, spill_parent, &|| false))?
+                .install(|| {
+                    turn_table::customize::customize_dry_run_with_prep_format(&g, h, &profile, a.perfect_prune_tt, tt_format, prep, spill_parent, &|| false)
+                })?
                 .expect("never stopped");
             (report, None)
         } else {
@@ -353,13 +363,14 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             });
             let report = pool
                 .install(|| {
-                    turn_table::customize::customize_to_file_with_prep(
+                    turn_table::customize::customize_to_file_with_prep_format(
                         &path,
                         &g,
                         h,
                         &id,
                         &profile,
                         a.perfect_prune_tt,
+                        tt_format,
                         prep,
                         &meta,
                         Some(spill_parent),
@@ -372,8 +383,14 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         };
         let dirs = 2.0 * arcs as f64;
         let total_entries = report.counts.up_entries + report.counts.down_entries;
+        let hot_note = if report.format == 2 {
+            format!(", hot {} ({:.1} MB)", report.hot_count, report.hot_bytes as f64 / 1e6)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "turn-table: {name} customized (perfect {}): weights {:.2} s, bottom-up {:.2} s, perfect {:.2} s, pack+write {:.2} s; {:.2} entries/dir ({:.1}% empty, {:.1}% single, {:.1}% multi), {} loop nodes ({} entries), peak spill {:.1} MB, peak RSS {:.0} MB{}",
+            "turn-table: {name} customized (v{}, perfect {}): weights {:.2} s, bottom-up {:.2} s, perfect {:.2} s, pack+write {:.2} s; {:.2} entries/dir ({:.1}% empty, {:.1}% single, {:.1}% multi), {} loop nodes ({} entries){hot_note}, peak spill {:.1} MB, peak RSS {:.0} MB{}",
+            report.format,
             a.perfect_prune_tt,
             report.seconds[0],
             report.seconds[1],
@@ -389,9 +406,10 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             peak_rss() as f64 / 1e6,
             bytes.map_or(String::new(), |b| format!("; wrote {} ({:.1} MB)", path.display(), b as f64 / 1e6)),
         );
-        tt_out.push(json!({
+        let mut entry = json!({
             "profile": name,
             "key_hash": profile.key_hash(),
+            "format": report.format,
             "perfect_pruned": a.perfect_prune_tt,
             "seconds": {
                 "weights": report.seconds[0],
@@ -406,7 +424,14 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             "entries_per_dir": total_entries as f64 / dirs,
             "peak_spill_bytes": report.peak_spill_bytes,
             "peak_rss_bytes": peak_rss(),
-        }));
+        });
+        if report.format == 2 {
+            entry["hot_min"] = json!(a.tt_hot_min);
+            entry["hot_count"] = json!(report.hot_count);
+            entry["hot_raw_bytes"] = json!(report.hot_raw_bytes);
+            entry["hot_bytes"] = json!(report.hot_bytes);
+        }
+        tt_out.push(entry);
     }
     let distance_out = if a.distance {
         let prep = prep.as_ref().expect("prep initialized for distance");
@@ -732,6 +757,8 @@ mod tests {
             no_down: false,
             customize: Vec::new(),
             turn_tables: Vec::new(),
+            tt_format: 1,
+            tt_hot_min: turn_table::DEFAULT_HOT_MIN,
             perfect_prune_tt: true,
             distance: false,
             distance_scope: None,
@@ -886,6 +913,76 @@ mod tests {
             assert_eq!(fu.as_slice(), su.as_slice());
             assert_eq!(fd.as_slice(), sd.as_slice());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tt_format_2_flags_and_no_down_combinations() {
+        let (dir, map_path) = fixture("tt-v2");
+        let g = graph::load(&map_path).unwrap();
+
+        // 1. Invalid `--tt-format` and `--tt-hot-min 0` fail fast.
+        let mut a = base_args(&map_path);
+        a.tt_format = 3;
+        assert!(run(a).is_err());
+
+        let mut a = base_args(&map_path);
+        a.tt_hot_min = 0;
+        assert!(run(a).is_err());
+
+        // 2. `--no-down --turn-tables safer --tt-format 2 --tt-hot-min 4` succeeds and produces
+        //    a serving `.hier` (`has_down = false`) + `SWTTCH02` `.tt` loadable without `order`.
+        let serv_hier = dir.join("serv-v2.swmap.hier");
+        let mut a = base_args(&map_path);
+        a.no_down = true;
+        a.out = Some(serv_hier.clone());
+        a.turn_tables = vec!["safer".into()];
+        a.tt_format = 2;
+        a.tt_hot_min = 4;
+        let summary = run_junction(a).unwrap();
+        assert_eq!(summary["hierarchy"]["has_down"], json!(false));
+        assert_eq!(summary["hierarchy"]["bytes"]["down"], json!(0));
+        assert_eq!(summary["turn_tables"][0]["format"], json!(2));
+        assert!(summary["turn_tables"][0]["hot_count"].as_u64().unwrap() > 0);
+        assert!(summary["turn_tables"][0]["file_bytes"].as_u64().unwrap() > 0);
+
+        let pool = hierarchy::Pool::load(&serv_hier, &g).unwrap();
+        assert!(!pool.has_down());
+        assert_eq!(pool.turn_tables.len(), 1);
+        assert!(pool.refused.is_empty(), "{:?}", pool.refused);
+        assert!(pool.order.get().is_none());
+        assert_eq!(pool.order_bytes(), 0);
+        let safer = cost::Params::builtin("safer", None).unwrap();
+        assert_eq!(pool.turn_table_for(&g, &safer).unwrap().format_version(), 2);
+
+        // 3. `--from-hier <serv.hier> --turn-tables direct --tt-format 2` succeeds.
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(serv_hier.clone());
+        a.turn_tables = vec!["direct".into()];
+        a.tt_format = 2;
+        a.tt_hot_min = 4;
+        let summary2 = run_junction(a).unwrap();
+        assert_eq!(summary2["hierarchy"]["has_down"], json!(false));
+        assert_eq!(summary2["turn_tables"][0]["format"], json!(2));
+
+        let pool2 = hierarchy::Pool::load(&serv_hier, &g).unwrap();
+        assert!(!pool2.has_down());
+        assert_eq!(pool2.turn_tables.len(), 2);
+        assert!(pool2.refused.is_empty(), "{:?}", pool2.refused);
+        assert!(pool2.order.get().is_none());
+
+        // 4. `--from-hier <serv.hier> --turn-tables car --tt-format 2 --dry-run` succeeds without writing.
+        let mut a = base_args(&map_path);
+        a.from_hier = Some(serv_hier.clone());
+        a.turn_tables = vec!["car".into()];
+        a.tt_format = 2;
+        a.tt_hot_min = 4;
+        a.dry_run = true;
+        let dry_summary = run_junction(a).unwrap();
+        assert_eq!(dry_summary["turn_tables"][0]["format"], json!(2));
+        assert_eq!(dry_summary["turn_tables"][0]["file"], json!(null));
+        assert_eq!(dry_summary["turn_tables"][0]["file_bytes"], json!(null));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

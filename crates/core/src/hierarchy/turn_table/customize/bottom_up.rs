@@ -6,14 +6,15 @@
 
 use super::super::super::Hierarchy;
 use super::super::super::supernode::SupernodeTree;
+use super::super::v2::V2EncodeScratch;
 use super::super::{Entry, LoopEntry};
 use super::front::{
     ChunkPlan, ContribBlock, FrontLayout, FrontTurnsBu, MAX_PAR_DEPTH, SchurScratch, StopLatch, TurnCache, WIT_DIRECT, WIT_NONE, bu_schur_update,
     build_child_port_map, extract_contrib_block, plan_parallel_split, scatter_contrib_block,
 };
 use super::spill::{
-    BucketWriter, ChunkBuilder, LocalLoops, LoopExcursionWit, LoopStore, OutputBuckets, SpillDiskTracker, SpillEntry, UpwardShardRead, UpwardShardWriter,
-    UpwardSpillReader, WitEntry,
+    BucketWriter, BucketWriterV2, ChunkBuilder, LocalLoops, LoopExcursionWit, LoopStore, OutputBuckets, OutputBucketsV2, SpillDiskTracker, SpillEntry,
+    UpwardShardRead, UpwardShardWriter, UpwardSpillReader, WitEntry,
 };
 use super::{PruneScratch, pin_thresh, prune_local};
 use crate::cost::Metric;
@@ -27,11 +28,26 @@ use std::sync::{Arc, Mutex};
 /// (`<= 128 × 128 × 8 B = 128 KiB`) instead of allocating a fresh `Vec`.
 const SMALL_FRONT_PORTS: usize = 128;
 
+/// Direct output sink when `perfect_prune == false` (no Phase 2).
+#[derive(Clone, Copy)]
+pub(crate) enum BottomUpDirectOut<'a> {
+    /// Phase 1 spills upward shards for Phase 2 (`perfect_prune == true`).
+    None,
+    /// Write V1 plain entries directly into rank-range buckets.
+    V1(&'a OutputBuckets),
+    /// Encode complete `SWTTCH02` records directly into `pos`-range buckets.
+    V2 {
+        buckets: &'a OutputBucketsV2,
+        rank_to_pos: &'a [u32],
+        hot_count: usize,
+    },
+}
+
 /// Result of Phase 1 bottom-up customization.
 pub(crate) struct BottomUpOut {
     pub(crate) loops: LoopStore,
     /// `Some` when `perfect_prune == true`, `None` when Phase 1 wrote directly
-    /// into Phase 3's `OutputBuckets`.
+    /// into Phase 3's output buckets.
     pub(crate) upward_spill: Option<UpwardSpillReader>,
 }
 
@@ -99,7 +115,10 @@ impl<W> Drop for WorkerGuard<'_, W> {
 struct BuWorker {
     shard_id: u16,
     shard: Option<UpwardShardWriter>,
-    bucket_writer: Option<BucketWriter>,
+    bucket_writer_v1: Option<BucketWriter>,
+    bucket_writer_v2: Option<BucketWriterV2>,
+    v2_enc: V2EncodeScratch,
+    cur_loops: Vec<LoopEntry>,
     spill_entries: Vec<SpillEntry>,
     local_loops: LocalLoops,
     turn_cache: TurnCache,
@@ -135,17 +154,24 @@ struct BuWorker {
 }
 
 impl BuWorker {
-    fn create(shard_id: u16, perfect_prune: bool, spill_dir: Option<&Path>, tracker: Arc<SpillDiskTracker>, num_buckets: usize) -> Result<Self> {
+    fn create(shard_id: u16, perfect_prune: bool, direct_out: BottomUpDirectOut<'_>, spill_dir: Option<&Path>, tracker: Arc<SpillDiskTracker>) -> Result<Self> {
         let shard = if perfect_prune {
             Some(UpwardShardWriter::create(shard_id, spill_dir, tracker)?)
         } else {
             None
         };
-        let bucket_writer = (!perfect_prune).then(|| BucketWriter::new(num_buckets));
+        let (bucket_writer_v1, bucket_writer_v2) = match direct_out {
+            BottomUpDirectOut::None => (None, None),
+            BottomUpDirectOut::V1(b) => (Some(BucketWriter::new(b.num_buckets())), None),
+            BottomUpDirectOut::V2 { buckets, .. } => (None, Some(BucketWriterV2::new(buckets.num_buckets()))),
+        };
         Ok(Self {
             shard_id,
             shard,
-            bucket_writer,
+            bucket_writer_v1,
+            bucket_writer_v2,
+            v2_enc: V2EncodeScratch::default(),
+            cur_loops: Vec::new(),
             spill_entries: Vec::new(),
             local_loops: LocalLoops::default(),
             turn_cache: TurnCache::default(),
@@ -206,7 +232,7 @@ struct BuCtx<'a, 'g> {
     sn: &'a SupernodeTree,
     plan: &'a ChunkPlan,
     perfect_prune: bool,
-    out_buckets: Option<&'a OutputBuckets>,
+    direct_out: BottomUpDirectOut<'a>,
     spill_dir: Option<&'a Path>,
     tracker: Arc<SpillDiskTracker>,
     latch: &'a StopLatch<'a>,
@@ -215,9 +241,8 @@ struct BuCtx<'a, 'g> {
 
 impl<'a, 'g> BuCtx<'a, 'g> {
     fn checkout_worker(&self) -> Result<WorkerGuard<'_, BuWorker>> {
-        let num_buckets = self.out_buckets.map_or(0, OutputBuckets::num_buckets);
         self.workers
-            .checkout(|id| BuWorker::create(id, self.perfect_prune, self.spill_dir, Arc::clone(&self.tracker), num_buckets))
+            .checkout(|id| BuWorker::create(id, self.perfect_prune, self.direct_out, self.spill_dir, Arc::clone(&self.tracker)))
     }
 }
 
@@ -233,7 +258,7 @@ pub(crate) fn run_bottom_up(
     sn: &SupernodeTree,
     plan: &ChunkPlan,
     perfect_prune: bool,
-    out_buckets: Option<&OutputBuckets>,
+    direct_out: BottomUpDirectOut<'_>,
     spill_dir: Option<&Path>,
     tracker: Arc<SpillDiskTracker>,
     latch: &StopLatch<'_>,
@@ -248,7 +273,7 @@ pub(crate) fn run_bottom_up(
         sn,
         plan,
         perfect_prune,
-        out_buckets,
+        direct_out,
         spill_dir,
         tracker,
         latch,
@@ -270,8 +295,17 @@ pub(crate) fn run_bottom_up(
     for (idx, mut w) in workers.into_iter().enumerate() {
         debug_assert_eq!(w.shard_id as usize, idx);
         local_loops.push(w.local_loops);
-        if let Some(mut bw) = w.bucket_writer {
-            bw.flush_all(out_buckets.expect("out_buckets required when !perfect_prune"))?;
+        if let Some(mut bw) = w.bucket_writer_v1 {
+            let BottomUpDirectOut::V1(out_buckets) = direct_out else {
+                unreachable!("v1 bucket_writer requires BottomUpDirectOut::V1");
+            };
+            bw.flush_all(out_buckets)?;
+        }
+        if let Some(mut bw) = w.bucket_writer_v2 {
+            let BottomUpDirectOut::V2 { buckets, .. } = direct_out else {
+                unreachable!("v2 bucket_writer requires BottomUpDirectOut::V2");
+            };
+            bw.flush_all(buckets)?;
         }
         if let Some(shard) = w.shard.take() {
             shards.push(shard.finish()?);
@@ -279,7 +313,11 @@ pub(crate) fn run_bottom_up(
         }
     }
 
-    let loops = LoopStore::merge(n, local_loops);
+    let loops = if matches!(direct_out, BottomUpDirectOut::V2 { .. }) {
+        LoopStore::merge(0, Vec::new())
+    } else {
+        LoopStore::merge(n, local_loops)
+    };
     let upward_spill = perfect_prune.then(|| UpwardSpillReader::new(shards, spill_index));
     Ok(Some(BottomUpOut { loops, upward_spill }))
 }
@@ -549,7 +587,8 @@ fn eliminate_supernode(
     let p_f = worker.layout.p_f;
     let first = worker.layout.first;
     let sep = ctx.sn.separator(ctx.h, sn_id);
-    let record_wit = ctx.perfect_prune;
+    let direct_v2 = matches!(ctx.direct_out, BottomUpDirectOut::V2 { .. });
+    let record_wit = ctx.perfect_prune || direct_v2;
 
     // Reuse worker's small scratch buffer for small fronts; allocate fresh for
     // large fronts so memory is reclaimed immediately on return.
@@ -676,6 +715,7 @@ fn eliminate_supernode(
         }
 
         worker.loop_wits.clear();
+        worker.cur_loops.clear();
         let has_closed_overrides = if has_loop_ex {
             worker.l_p.clear();
             worker.l_p.resize(d_p * d_p, f64::INFINITY);
@@ -698,7 +738,9 @@ fn eliminate_supernode(
                     let idx = le.p as usize * d_p + le.q as usize;
                     worker.t_p_star[idx] = worker.t_p_star[idx].min(f64::from(le.w));
                 }
-                worker.local_loops.push(p, &loops_p);
+                if !direct_v2 {
+                    worker.local_loops.push(p, &loops_p);
+                }
                 if record_wit {
                     extract_loop_excursion_wits(
                         d_p,
@@ -715,6 +757,9 @@ fn eliminate_supernode(
                         &mut worker.loop_wit_seen,
                         &mut worker.loop_wits,
                     );
+                }
+                if direct_v2 {
+                    worker.cur_loops = loops_p;
                 }
                 true
             } else {
@@ -872,14 +917,48 @@ fn eliminate_supernode(
                 &worker.loop_wits,
             );
         } else {
-            worker.bucket_writer.as_mut().expect("bucket_writer required").write_vertex(
-                p,
-                &worker.up_counts,
-                &worker.dn_counts,
-                &worker.rank_up_plain,
-                &worker.rank_dn_plain,
-                ctx.out_buckets.expect("out_buckets required"),
-            )?;
+            match ctx.direct_out {
+                BottomUpDirectOut::V1(out_buckets) => {
+                    worker.bucket_writer_v1.as_mut().expect("v1 bucket_writer required").write_vertex(
+                        p,
+                        &worker.up_counts,
+                        &worker.dn_counts,
+                        &worker.rank_up_plain,
+                        &worker.rank_dn_plain,
+                        out_buckets,
+                    )?;
+                }
+                BottomUpDirectOut::V2 {
+                    buckets,
+                    rank_to_pos,
+                    hot_count,
+                } => {
+                    let (x_pos, is_hot, dir_stats) = worker.v2_enc.encode_vertex(
+                        p,
+                        v_p,
+                        d_p,
+                        ctx.h.parent[p as usize],
+                        &worker.layout.ranks[a + 1..f],
+                        &worker.up_counts,
+                        &worker.dn_counts,
+                        &worker.rank_up_wit,
+                        &worker.rank_dn_wit,
+                        t_p_eff,
+                        &worker.cur_loops,
+                        &worker.loop_wits,
+                        rank_to_pos,
+                        hot_count,
+                    )?;
+                    worker.bucket_writer_v2.as_mut().expect("v2 bucket_writer required").write_record(
+                        x_pos,
+                        is_hot,
+                        &worker.v2_enc.rec_buf,
+                        dir_stats,
+                        buckets,
+                    )?;
+                }
+                BottomUpDirectOut::None => unreachable!("direct_out required when !perfect_prune"),
+            }
         }
 
         // 3.3 Adaptive dense-SIMD / sparse-row Schur complement update on `M[R, R]`.

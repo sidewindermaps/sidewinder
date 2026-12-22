@@ -60,14 +60,22 @@ impl Writer {
 
     /// Reserve a section for writing in place; its start is cache-line aligned.
     pub fn reserve(&mut self, name: &str, len: u64) -> Result<u64> {
+        self.reserve_aligned(name, len, 64)
+    }
+
+    /// Reserve a section aligned to `align` bytes (power of two; clamped to at
+    /// least 64 bytes) for writing in place.
+    pub fn reserve_aligned(&mut self, name: &str, len: u64, align: u64) -> Result<u64> {
         validate_section_name(name)?;
+        ensure!(align.is_power_of_two(), "section alignment {align} must be a power of two");
         if self.table.len() == self.capacity {
             bail!("excess section {name}");
         }
         if self.table.iter().any(|s| s.0 == name) {
             bail!("duplicate section name: {name}");
         }
-        let off = self.end.checked_add(63).context("section offset overflow")? & !63;
+        let mask = align.max(64) - 1;
+        let off = self.end.checked_add(mask).context("section offset overflow")? & !mask;
         self.end = off.checked_add(len).context("section too large")?;
         self.file.set_len(self.end)?;
         self.table.push((name.to_owned(), off, len));
@@ -210,14 +218,22 @@ impl StagedWriter {
     /// Reserves a 64-byte-aligned section range and returns the byte offset
     /// where the section starts.
     pub fn reserve(&mut self, name: &str, len: u64) -> Result<u64> {
+        self.reserve_aligned(name, len, 64)
+    }
+
+    /// Reserves a section range aligned to `align` bytes (power of two; clamped
+    /// to at least 64 bytes) and returns the byte offset where it starts.
+    pub fn reserve_aligned(&mut self, name: &str, len: u64, align: u64) -> Result<u64> {
         validate_section_name(name)?;
+        ensure!(align.is_power_of_two(), "section alignment {align} must be a power of two");
         if self.table.len() == self.capacity {
             bail!("excess section {name}");
         }
         if self.table.iter().any(|s| s.0 == name) {
             bail!("duplicate section name: {name}");
         }
-        let off = self.end.checked_add(63).context("section offset overflow")? & !63;
+        let mask = align.max(64) - 1;
+        let off = self.end.checked_add(mask).context("section offset overflow")? & !mask;
         self.end = off.checked_add(len).context("section too large")?;
         self.table.push((name.to_owned(), off, len));
         Ok(off)
@@ -989,6 +1005,38 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().contains(".partial."));
         assert!(!has_partial);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reserve_aligned_and_open_any_dual_magic() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-aligned-open-any-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_v2 = dir.join("v2.tt");
+        let mut sw = Writer::staged(&p_v2, b"SWTTCH02", 3).unwrap();
+        assert!(sw.reserve_aligned("bad_zero", 16, 0).is_err());
+        assert!(sw.reserve_aligned("bad_nonpow2", 16, 3000).is_err());
+        sw.write("hdr", &[1u8; 16]).unwrap();
+        let rec_payload = vec![0xCDu8; 8192];
+        let rec_off = sw.reserve_aligned("records", rec_payload.len() as u64, 4096).unwrap();
+        assert_eq!(rec_off % 4096, 0, "records section must be 4 KiB-aligned on disk");
+        sw.file().write_all_at(&rec_payload, rec_off).unwrap();
+        sw.write("meta", b"{\"format\":2}").unwrap();
+        sw.commit().unwrap();
+
+        let (mapped, magic) = MappedSections::open_any(&p_v2, &[b"SWTTCH01", b"SWTTCH02"]).unwrap();
+        assert_eq!(&magic, b"SWTTCH02");
+        let rec = mapped.bytes_slice("records").unwrap();
+        assert_eq!(rec.as_ptr() as usize % 4096, 0, "mapped records slice must be 4 KiB-aligned");
+        assert_eq!(rec.as_slice(), rec_payload.as_slice());
+        assert_eq!(mapped.get("meta"), Some(b"{\"format\":2}".as_slice()));
+
+        // Reject unsupported magic cleanly.
+        assert!(MappedSections::open_any(&p_v2, &[b"SWTTCH01"]).is_err());
+
+        drop((rec, mapped));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

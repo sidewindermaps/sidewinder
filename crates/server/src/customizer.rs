@@ -2936,6 +2936,7 @@ impl Cache {
             spill_parent: Some(spill_dir.path()),
             existing_order: Some(existing_order),
             perfect_prune: true,
+            format: turn_table::TtFormat::V1,
             finalize_meta: Some(&finalize_meta),
         };
         let written = turn_table::customize_to_file_with_options(building.path(), self.g, &topology, &self.pool.id, &profile, &opts, &meta, &tt_stop);

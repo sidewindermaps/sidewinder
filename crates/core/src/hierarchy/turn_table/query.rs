@@ -5,7 +5,7 @@ use super::super::rank_map::CompactRankMap;
 use super::enclave::{EnclavePlan, EnclaveSeed};
 use super::prefetch::{Coldness, PrefetchScratch, prefetch_climb, probe_unpack_coldness};
 use super::unpack::{ShortcutTask, UnpackCtx, UnpackScratch, UnpackTask, public_weight_fast, run_unpack, run_unpack_cold};
-use super::{LoopEntry, TurnTable, WIDE_PORT, arc_count, unpack_ports};
+use super::{LoopEntry, TurnTable, V1Data, WIDE_PORT, arc_count, unpack_ports};
 use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
 use crate::graph::{Graph, NONE};
@@ -266,6 +266,7 @@ struct MeetState {
 #[derive(Clone, Copy)]
 struct NodeCtx<'a, 'g> {
     tt: &'a TurnTable,
+    v1: &'a V1Data,
     g: &'g Graph,
     m: &'a Metric<'g>,
     order: &'a [u32],
@@ -497,6 +498,18 @@ impl Query {
     /// termination, unpacks the optimal route, checks via-bans, and verifies
     /// exact `Metric` cost.
     pub fn route(&mut self, tt: &TurnTable, g: &Graph, m: &Metric, src: &Snap, dst: &Snap, control: &SearchControl) -> QueryResult {
+        let Some(v1) = tt.v1() else {
+            return QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0,
+            };
+        };
+        if tt.down.is_none() {
+            return QueryResult::Fallback {
+                reason: Outcome::Ineligible,
+                settled: 0,
+            };
+        }
         let h = &*tt.topology;
         let order = tt.order();
         let is_car = m.is_car();
@@ -641,13 +654,13 @@ impl Query {
 
             let can_meet = f_active && b_packed != NONE && f_min_at_x + self.bwd.nodes[b_id].min_dist < state.best;
             let (up_lo, up_hi) = if f_active {
-                (tt.up_node_first[x as usize] as usize, tt.up_node_first[x as usize + 1] as usize)
+                (v1.up_node_first[x as usize] as usize, v1.up_node_first[x as usize + 1] as usize)
             } else {
                 (0, 0)
             };
             let need_f = f_active && (can_meet || up_lo < up_hi);
             let (dn_lo, dn_hi) = if b_active {
-                (tt.down_node_first[x as usize] as usize, tt.down_node_first[x as usize + 1] as usize)
+                (v1.down_node_first[x as usize] as usize, v1.down_node_first[x as usize + 1] as usize)
             } else {
                 (0, 0)
             };
@@ -658,11 +671,12 @@ impl Query {
 
             let arcs = g.out_arcs(order[x as usize]);
             let d = arcs.len();
-            let loops = loops_at_cursor(tt, x, &mut loop_cursor);
+            let loops = loops_at_cursor(v1, x, &mut loop_cursor);
             let use_mask = d <= 16;
             let full_mask = if use_mask { ((1u32 << d) - 1) as u16 } else { 0 };
             let node = NodeCtx {
                 tt,
+                v1,
                 g,
                 m,
                 order,
@@ -682,7 +696,7 @@ impl Query {
             };
             if share_turns {
                 self.init_bwd_turn_bufs(d, loops, b_lo, prune_f, state.best);
-                shared.p_mask_b = collect_port_mask::<false>(&tt.down_ports, &tt.down_wide, dn_lo, dn_hi, full_mask);
+                shared.p_mask_b = collect_port_mask::<false>(&v1.down_ports, &v1.down_wide, dn_lo, dn_hi, full_mask);
                 for q in 0..d {
                     if self.bwd.dist[b_lo + q] + prune_f < state.best {
                         shared.q_mask_b |= 1u16 << q;
@@ -1044,6 +1058,7 @@ impl Query {
     fn climb_forward_and_meet(&mut self, node: &NodeCtx<'_, '_>, args: FwdStepArgs, shared: &mut SharedTurnPrep, state: &mut MeetState) {
         let d = node.arcs.len();
         let tt = node.tt;
+        let v1 = node.v1;
         let h = &*tt.topology;
         let mut prune_b = args.prune_b;
 
@@ -1068,7 +1083,7 @@ impl Query {
 
         let mut q_mask = 0u16;
         if node.use_mask {
-            q_mask = collect_port_mask::<true>(&tt.up_ports, &tt.up_wide, args.up_lo, args.up_hi, node.full_mask);
+            q_mask = collect_port_mask::<true>(&v1.up_ports, &v1.up_wide, args.up_lo, args.up_hi, node.full_mask);
             if args.can_meet && q_mask != node.full_mask {
                 for q in 0..d {
                     if args.f_min_at_x + self.bwd.dist[args.b_lo + q] < state.best {
@@ -1224,11 +1239,11 @@ impl Query {
             let ups = h.up(node.x);
             let arc_slice = ArcSlice {
                 ups,
-                lens: &tt.up_arc_len[arc_lo..arc_lo + ups.len()],
-                ports: &tt.up_ports,
-                weights: &tt.up_weights,
-                long: &tt.up_long,
-                wide: &tt.up_wide,
+                lens: &v1.up_arc_len[arc_lo..arc_lo + ups.len()],
+                ports: &v1.up_ports,
+                weights: &v1.up_weights,
+                long: &v1.up_long,
+                wide: &v1.up_wide,
                 arc_lo,
                 start_e_idx: args.up_lo,
             };
@@ -1260,7 +1275,7 @@ impl Query {
                     },
                 );
             };
-            if tt.up_long.is_empty() && tt.up_wide.is_empty() {
+            if v1.up_long.is_empty() && v1.up_wide.is_empty() {
                 relax_arcs::<true>(arc_slice, relax_entry);
             } else {
                 relax_arcs::<false>(arc_slice, relax_entry);
@@ -1274,6 +1289,7 @@ impl Query {
         }
         let d = node.arcs.len();
         let tt = node.tt;
+        let v1 = node.v1;
         let h = &*tt.topology;
         let mut p_mask_b = shared.p_mask_b;
         let mut q_mask_b = shared.q_mask_b;
@@ -1281,7 +1297,7 @@ impl Query {
         if !shared.share_turns {
             self.init_bwd_turn_bufs(d, node.loops, args.b_lo, args.prune_f, state.best);
             if node.use_mask {
-                p_mask_b = collect_port_mask::<false>(&tt.down_ports, &tt.down_wide, args.dn_lo, args.dn_hi, node.full_mask);
+                p_mask_b = collect_port_mask::<false>(&v1.down_ports, &v1.down_wide, args.dn_lo, args.dn_hi, node.full_mask);
                 for q in 0..d {
                     if self.bwd.dist[args.b_lo + q] + args.prune_f < state.best {
                         q_mask_b |= 1u16 << q;
@@ -1342,11 +1358,11 @@ impl Query {
             let ups = h.up(node.x);
             let arc_slice = ArcSlice {
                 ups,
-                lens: &tt.down_arc_len[arc_lo..arc_lo + ups.len()],
-                ports: &tt.down_ports,
-                weights: &tt.down_weights,
-                long: &tt.down_long,
-                wide: &tt.down_wide,
+                lens: &v1.down_arc_len[arc_lo..arc_lo + ups.len()],
+                ports: &v1.down_ports,
+                weights: &v1.down_weights,
+                long: &v1.down_long,
+                wide: &v1.down_wide,
                 arc_lo,
                 start_e_idx: args.dn_lo,
             };
@@ -1379,7 +1395,7 @@ impl Query {
                     },
                 );
             };
-            if tt.down_long.is_empty() && tt.down_wide.is_empty() {
+            if v1.down_long.is_empty() && v1.down_wide.is_empty() {
                 relax_arcs::<true>(arc_slice, relax_entry);
             } else {
                 relax_arcs::<false>(arc_slice, relax_entry);
@@ -1559,11 +1575,11 @@ impl Query {
 /// Monotonic-rank loop lookup using exponential galloping from `cursor`.
 /// Caller must visit ranks `x` in strictly ascending order.
 #[inline]
-fn loops_at_cursor<'a>(tt: &'a TurnTable, x: u32, cursor: &mut usize) -> &'a [LoopEntry] {
-    if !tt.has_loop(x) {
+fn loops_at_cursor<'a>(v1: &'a V1Data, x: u32, cursor: &mut usize) -> &'a [LoopEntry] {
+    if !v1.has_loop(x) {
         return &[];
     }
-    let nodes = &*tt.loop_nodes;
+    let nodes = &*v1.loop_nodes;
     let rest = &nodes[*cursor..];
     let mut lo = 0usize;
     let mut step = 1usize;
@@ -1576,9 +1592,9 @@ fn loops_at_cursor<'a>(tt: &'a TurnTable, x: u32, cursor: &mut usize) -> &'a [Lo
         Ok(rel) => {
             let i = *cursor + lo + rel;
             *cursor = i + 1;
-            let a = tt.loop_first[i] as usize;
-            let b = tt.loop_first[i + 1] as usize;
-            &tt.loop_entries[a..b]
+            let a = v1.loop_first[i] as usize;
+            let b = v1.loop_first[i + 1] as usize;
+            &v1.loop_entries[a..b]
         }
         Err(_) => &[],
     }
@@ -1765,7 +1781,7 @@ mod tests {
 
         let mut cursor = 0usize;
         for x in 0..h.n_states() as u32 {
-            assert_eq!(loops_at_cursor(&tt, x, &mut cursor), tt.loops_at(x), "mismatch at rank {x}");
+            assert_eq!(loops_at_cursor(tt.v1().unwrap(), x, &mut cursor), tt.loops_at(x), "mismatch at rank {x}");
         }
     }
 }

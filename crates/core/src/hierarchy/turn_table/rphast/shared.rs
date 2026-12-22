@@ -3,7 +3,7 @@
 use super::super::prefetch::{PrefetchScratch, prefetch_climb};
 use super::super::query::{BwdParent, FwdParent, Outcome, ShortcutStep};
 use super::super::unpack::{UnpackCache, UnpackCtx};
-use super::super::{TurnTable, public_weight};
+use super::super::{TurnTable, V1Data, public_weight};
 use super::{DirArcTables, MatrixCell, UnpackTarget, reconstruct_fwd_chain, same_edge_candidate, same_edge_cell, snap_eligible, unpack_and_verify};
 use crate::cost::{INF, Metric};
 use crate::graph::{Graph, NONE};
@@ -27,6 +27,7 @@ struct SharedBwdNode {
 
 struct SharedQueryCtx<'a, 'g> {
     tt: &'a TurnTable,
+    v1: &'a V1Data,
     g: &'g Graph,
     m: &'a Metric<'g>,
 }
@@ -303,10 +304,11 @@ impl SharedForwardQuery {
         }
         self.nodes_f[f_id].min_out = min_out;
 
-        let up_lo = tt.up_node_first[x as usize] as usize;
-        let up_hi = tt.up_node_first[x as usize + 1] as usize;
+        let v1 = ctx.v1;
+        let up_lo = v1.up_node_first[x as usize] as usize;
+        let up_hi = v1.up_node_first[x as usize + 1] as usize;
         if up_lo < up_hi && min_out < max_cost {
-            DirArcTables::up(tt).scan_arcs_each(
+            DirArcTables::up(v1).scan_arcs_each(
                 h,
                 x,
                 up_lo,
@@ -385,8 +387,9 @@ impl SharedForwardQuery {
         }
         *settled += 1;
 
-        let dn_lo = tt.down_node_first[x as usize] as usize;
-        let dn_hi = tt.down_node_first[x as usize + 1] as usize;
+        let v1 = ctx.v1;
+        let dn_lo = v1.down_node_first[x as usize] as usize;
+        let dn_hi = v1.down_node_first[x as usize + 1] as usize;
         if dn_lo >= dn_hi {
             return Ok(());
         }
@@ -395,7 +398,7 @@ impl SharedForwardQuery {
         let arcs = g.out_arcs(v);
         let d = arcs.len();
         let b_lo = self.nodes_b[b_id].dist_off as usize;
-        let dn_tables = DirArcTables::down(tt);
+        let dn_tables = DirArcTables::down(v1);
 
         self.in_b.clear();
         self.in_b.resize(d, INF);
@@ -511,7 +514,15 @@ impl SharedForwardQuery {
         control: &SearchControl,
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
-        let ctx = SharedQueryCtx { tt, g, m };
+        let Some(v1) = tt.v1() else {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        };
+        if tt.down.is_none() {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        }
+        let ctx = SharedQueryCtx { tt, v1, g, m };
         let res = self.one_to_many_inner(&ctx, src, dsts, max_cost, control, out);
         self.unpack_cache.clear();
         res
@@ -548,7 +559,15 @@ impl SharedForwardQuery {
         control: &SearchControl,
         out: &mut [MatrixCell],
     ) -> Result<usize, SearchStopped> {
-        let ctx = SharedQueryCtx { tt, g, m };
+        let Some(v1) = tt.v1() else {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        };
+        if tt.down.is_none() {
+            out.fill(MatrixCell::Fallback(Outcome::Ineligible));
+            return Ok(0);
+        }
+        let ctx = SharedQueryCtx { tt, v1, g, m };
         let res = self.many_to_one_inner(&ctx, srcs, dst, max_cost, control, out);
         self.unpack_cache.clear();
         res
@@ -780,10 +799,11 @@ impl SharedForwardQuery {
                 // Relax downward arcs `y -> x` only if higher ranks can still meet `src`.
                 let higher_fwd_possible = self.next_fwd_rank() != NONE || x < self.max_fwd_rank;
                 if higher_fwd_possible && self.nodes_b[b_id].min_dist < best {
-                    let dn_lo = tt.down_node_first[x as usize] as usize;
-                    let dn_hi = tt.down_node_first[x as usize + 1] as usize;
+                    let v1 = ctx.v1;
+                    let dn_lo = v1.down_node_first[x as usize] as usize;
+                    let dn_hi = v1.down_node_first[x as usize + 1] as usize;
                     if dn_lo < dn_hi {
-                        let dn_tables = DirArcTables::down(tt);
+                        let dn_tables = DirArcTables::down(v1);
                         self.in_b.clear();
                         self.in_b.resize(d, INF);
                         self.best_out_q.clear();
@@ -1011,7 +1031,7 @@ impl SharedForwardQuery {
 
         let mut settled = 0usize;
         let mut work = control.batch();
-        let up_tables = DirArcTables::up(tt);
+        let up_tables = DirArcTables::up(ctx.v1);
 
         for (src, cell) in srcs.iter().zip(out.iter_mut()) {
             if !snap_eligible(g, m, src) {
@@ -1125,9 +1145,10 @@ impl SharedForwardQuery {
                 }
                 settled += 1;
 
+                let v1 = ctx.v1;
                 let b_id = self.slot_b.get(x);
-                let up_lo = tt.up_node_first[x as usize] as usize;
-                let up_hi = tt.up_node_first[x as usize + 1] as usize;
+                let up_lo = v1.up_node_first[x as usize] as usize;
+                let up_hi = v1.up_node_first[x as usize + 1] as usize;
                 let higher_bwd_possible = self.next_bwd_rank() != NONE || x < self.max_bwd_rank;
                 let can_push_up = higher_bwd_possible && up_lo < up_hi && self.nodes_f[f_id].min_dist < best;
                 if b_id == NONE && !can_push_up {
