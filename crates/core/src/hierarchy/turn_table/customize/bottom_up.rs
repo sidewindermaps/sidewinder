@@ -307,7 +307,7 @@ fn eval_bu_roots(ctx: &BuCtx<'_, '_>, roots: &[u32], budget: usize, par_depth: u
     }
 
     for &r in roots {
-        if eval_bu_subtree(ctx, r, budget, par_depth)?.is_none() {
+        if eval_bu_subtree(ctx, r, budget, par_depth + 1)?.is_none() {
             return Ok(None);
         }
     }
@@ -341,7 +341,7 @@ fn eval_bu_children(ctx: &BuCtx<'_, '_>, children: &[u32], budget: usize, par_de
     let mut held_bytes = 0usize;
     for &c in children {
         let child_budget = budget.saturating_sub(held_bytes);
-        let Some(cb) = eval_bu_subtree(ctx, c, child_budget, par_depth)? else {
+        let Some(cb) = eval_bu_subtree(ctx, c, child_budget, par_depth + 1)? else {
             return Ok(None);
         };
         held_bytes = held_bytes.saturating_add(cb.val.len() * 4 + cb.wit.len() * 4);
@@ -350,9 +350,10 @@ fn eval_bu_children(ctx: &BuCtx<'_, '_>, children: &[u32], budget: usize, par_de
     Ok(Some(out))
 }
 
-/// Evaluates one supernode subtree bottom-up, unrolling single-child big spines
-/// iteratively and switching to the explicit heap-stack evaluator for small
-/// subtrees or when `par_depth >= MAX_PAR_DEPTH`.
+/// Evaluates one supernode subtree bottom-up, iteratively unrolling spines with
+/// a single heavy child (including arbitrary pendant light siblings) and
+/// switching to the explicit heap-stack evaluator for small subtrees or when
+/// `par_depth >= MAX_PAR_DEPTH`.
 fn eval_bu_subtree(ctx: &BuCtx<'_, '_>, sn_id: u32, budget: usize, par_depth: u32) -> Result<Option<ContribBlock>> {
     if ctx.latch.is_stopped() {
         return Ok(None);
@@ -362,50 +363,77 @@ fn eval_bu_subtree(ctx: &BuCtx<'_, '_>, sn_id: u32, budget: usize, par_depth: u3
         return eval_bu_iterative(ctx, &mut worker, sn_id);
     }
 
-    // Unroll single-child big supernode spines iteratively on the heap so even
-    // a 50,000-node comb chain consumes O(1) OS thread stack.
+    // Unroll single-heavy-child spines (with any number of light pendant
+    // siblings whose combined work stays below `par_min_tris`) iteratively on
+    // the heap so arbitrary comb/pendant trees consume O(1) OS stack.
     let mut spine: Vec<u32> = Vec::new();
     let mut cur = sn_id;
     while ctx.plan.is_big(cur) {
         let ch = ctx.sn.children(cur);
-        if ch.len() == 1 && ctx.plan.is_big(ch[0]) {
-            spine.push(cur);
-            cur = ch[0];
-        } else {
-            break;
+        let n_big = ch.partition_point(|&c| ctx.plan.is_big(c));
+        if n_big == 1 {
+            let light_tris: u64 = ch[1..].iter().map(|&c| ctx.sn.subtree_tris(c)).sum();
+            if ch.len() == 1 || light_tris < ctx.plan.cfg.par_min_tris {
+                spine.push(cur);
+                cur = ch[0];
+                continue;
+            }
         }
+        break;
     }
 
     let children = ctx.sn.children(cur);
     let Some(mut child_cbs) = eval_bu_children(ctx, children, budget, par_depth)? else {
         return Ok(None);
     };
-    let mut cur_cb = {
-        let mut worker = ctx.checkout_worker()?;
-        let mut cb = eliminate_solo_big(ctx, &mut worker, cur, &mut child_cbs)?;
-        drop(child_cbs);
-        // Unwind the spine bottom-up using the SAME checked-out worker (zero mutex churn).
-        while let Some(anc) = spine.pop() {
-            if ctx.latch.poll() {
-                return Ok(None);
-            }
-            let mut one = [cb];
-            cb = eliminate_solo_big(ctx, &mut worker, anc, &mut one)?;
-        }
-        cb
+    let mut worker = ctx.checkout_worker()?;
+    let Some(mut cur_cb) = eliminate_solo_big(ctx, &mut worker, cur, &mut child_cbs)? else {
+        return Ok(None);
     };
-    let _ = &mut cur_cb;
+    drop(child_cbs);
+
+    // Unwind the spine bottom-up using the SAME checked-out worker, evaluating
+    // any pendant light siblings iteratively in exact canonical child order.
+    while let Some(anc) = spine.pop() {
+        if ctx.latch.poll() {
+            return Ok(None);
+        }
+        let ch = ctx.sn.children(anc);
+        if ch.len() == 1 {
+            let mut one = [cur_cb];
+            let Some(next_cb) = eliminate_solo_big(ctx, &mut worker, anc, &mut one)? else {
+                return Ok(None);
+            };
+            cur_cb = next_cb;
+        } else {
+            let mut all_cbs = Vec::with_capacity(ch.len());
+            all_cbs.push(cur_cb);
+            for &light_c in &ch[1..] {
+                let Some(lcb) = eval_bu_iterative(ctx, &mut worker, light_c)? else {
+                    return Ok(None);
+                };
+                all_cbs.push(lcb);
+            }
+            let Some(next_cb) = eliminate_solo_big(ctx, &mut worker, anc, &mut all_cbs)? else {
+                return Ok(None);
+            };
+            cur_cb = next_cb;
+        }
+    }
 
     Ok(Some(cur_cb))
 }
 
 /// Eliminates a solo big supernode (`is_chunk_root == true`, `n_records == 1`)
 /// and flushes its solo upward spill record immediately.
-fn eliminate_solo_big(ctx: &BuCtx<'_, '_>, worker: &mut BuWorker, sn_id: u32, child_cbs: &mut [ContribBlock]) -> Result<ContribBlock> {
+fn eliminate_solo_big(ctx: &BuCtx<'_, '_>, worker: &mut BuWorker, sn_id: u32, child_cbs: &mut [ContribBlock]) -> Result<Option<ContribBlock>> {
     debug_assert!(ctx.plan.is_chunk_root(sn_id));
     if ctx.perfect_prune {
         let mut chunk_builder = worker.pop_chunk_builder();
-        let cb = eliminate_supernode(ctx, worker, sn_id, child_cbs, Some(&mut chunk_builder))?;
+        let Some(cb) = eliminate_supernode(ctx, worker, sn_id, child_cbs, Some(&mut chunk_builder))? else {
+            worker.recycle_chunk_builder(chunk_builder);
+            return Ok(None);
+        };
         chunk_builder.flush_to_shard(
             sn_id,
             worker.shard.as_mut().expect("shard required for perfect_prune"),
@@ -413,7 +441,7 @@ fn eliminate_solo_big(ctx: &BuCtx<'_, '_>, worker: &mut BuWorker, sn_id: u32, ch
             &mut worker.header_scratch,
         )?;
         worker.recycle_chunk_builder(chunk_builder);
-        Ok(cb)
+        Ok(Some(cb))
     } else {
         eliminate_supernode(ctx, worker, sn_id, child_cbs, None)
     }
@@ -469,7 +497,12 @@ fn eval_bu_iterative(ctx: &BuCtx<'_, '_>, worker: &mut BuWorker, root_sn: u32) -
             });
         } else {
             let frame = frames.pop().unwrap();
-            let cb = eliminate_supernode(ctx, worker, frame.sn, &mut cb_stack[frame.cb_mark..], chunk_stack.last_mut())?;
+            let Some(cb) = eliminate_supernode(ctx, worker, frame.sn, &mut cb_stack[frame.cb_mark..], chunk_stack.last_mut())? else {
+                for builder in chunk_stack {
+                    worker.recycle_chunk_builder(builder);
+                }
+                return Ok(None);
+            };
             cb_stack.truncate(frame.cb_mark);
 
             if frame.started_chunk && ctx.perfect_prune {
@@ -508,7 +541,7 @@ fn eliminate_supernode(
     sn_id: u32,
     child_cbs: &mut [ContribBlock],
     mut chunk_builder: Option<&mut ChunkBuilder>,
-) -> Result<ContribBlock> {
+) -> Result<Option<ContribBlock>> {
     worker.layout.init(ctx.g, ctx.h, ctx.junction, ctx.sn, sn_id);
     let k = worker.layout.k;
     let f = worker.layout.f;
@@ -612,6 +645,9 @@ fn eliminate_supernode(
     }
 
     for a in 0..k {
+        if p_f >= 128 && (a & 15) == 0 && ctx.latch.poll() {
+            return Ok(None);
+        }
         let p = first + a as u32;
         let v_p = ctx.junction[p as usize];
         let arcs_p = ctx.g.out_arcs(v_p);
@@ -867,7 +903,7 @@ fn eliminate_supernode(
     }
 
     // Step 4: Extract `CB_S` (`P_U × P_U`) and drop frontal matrix (`big_val`/`big_wit`).
-    Ok(extract_contrib_block(front_val, front_wit, p_s, p_f, record_wit))
+    Ok(Some(extract_contrib_block(front_val, front_wit, p_s, p_f, record_wit)))
 }
 
 /// Computes `T^*_x` from raw `T_x` and lower excursions `loop_ex`, returning

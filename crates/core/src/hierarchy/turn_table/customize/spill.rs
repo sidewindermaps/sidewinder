@@ -126,6 +126,16 @@ impl TempSpillDir {
         anyhow::bail!("could not allocate unique spill directory in {}", parent.display())
     }
 
+    /// Creates a spill directory under `parent`, falling back to
+    /// [`std::env::temp_dir`] when `parent` does not exist or is not writable
+    /// (used by `--dry-run` on read-only output directories).
+    pub(crate) fn create_in_or_temp(parent: &Path) -> Result<Self> {
+        match Self::create_in(parent) {
+            Ok(d) => Ok(d),
+            Err(_) => Self::create_in(&std::env::temp_dir()),
+        }
+    }
+
     #[inline]
     pub(crate) fn path(&self) -> &Path {
         &self.path
@@ -332,6 +342,7 @@ pub(crate) enum UpwardShardWriter {
     Disk {
         shard_id: u16,
         writer: BufWriter<File>,
+        #[cfg(not(unix))]
         path: PathBuf,
         written: u64,
         tracker: Arc<SpillDiskTracker>,
@@ -350,9 +361,14 @@ impl UpwardShardWriter {
                     .create_new(true)
                     .open(&path)
                     .with_context(|| format!("creating upward spill shard {}", path.display()))?;
+                // Unlink immediately on Unix while holding the open FD so even
+                // SIGKILL / OOM leaves zero leaked spill files on disk.
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&path);
                 Ok(UpwardShardWriter::Disk {
                     shard_id,
                     writer: BufWriter::with_capacity(UPWARD_SHARD_BUF_BYTES, file),
+                    #[cfg(not(unix))]
                     path,
                     written: 0,
                     tracker,
@@ -397,6 +413,7 @@ impl UpwardShardWriter {
             UpwardShardWriter::Memory { buf, .. } => Ok(UpwardShardRead::Memory(buf)),
             UpwardShardWriter::Disk {
                 mut writer,
+                #[cfg(not(unix))]
                 path,
                 written,
                 tracker,
@@ -404,7 +421,13 @@ impl UpwardShardWriter {
             } => {
                 writer.flush()?;
                 let file = writer.into_inner().map_err(|e| e.into_error())?;
-                Ok(UpwardShardRead::Disk { file, path, written, tracker })
+                Ok(UpwardShardRead::Disk {
+                    file,
+                    #[cfg(not(unix))]
+                    path,
+                    written,
+                    tracker,
+                })
             }
         }
     }
@@ -414,6 +437,7 @@ pub(crate) enum UpwardShardRead {
     Memory(Vec<u8>),
     Disk {
         file: File,
+        #[cfg(not(unix))]
         path: PathBuf,
         written: u64,
         tracker: Arc<SpillDiskTracker>,
@@ -456,12 +480,20 @@ impl UpwardSpillReader {
         LoadedChunk::from_bytes(bytes)
     }
 
-    /// Closes all upward shard files and immediately deletes them from disk to
-    /// reclaim spill space before Phase 3 begins.
+    /// Closes all upward shard file handles (immediately reclaiming unlinked
+    /// blocks on Unix and removing files on non-Unix) before Phase 3 begins.
     pub(crate) fn unlink_all(self) {
         for shard in self.shards {
-            if let UpwardShardRead::Disk { file, path, written, tracker } = shard {
+            if let UpwardShardRead::Disk {
+                file,
+                #[cfg(not(unix))]
+                path,
+                written,
+                tracker,
+            } = shard
+            {
                 drop(file);
+                #[cfg(not(unix))]
                 let _ = std::fs::remove_file(&path);
                 tracker.sub(written);
             }
@@ -694,7 +726,12 @@ impl ChunkBuilder {
 
 enum BucketSink {
     Memory(Vec<u8>),
-    Disk { file: File, path: PathBuf, bytes: u64 },
+    Disk {
+        file: File,
+        #[cfg(not(unix))]
+        path: PathBuf,
+        bytes: u64,
+    },
 }
 
 /// Shared rank-range output bucket sink (`B = 64` for large graphs, `1` for
@@ -729,7 +766,14 @@ impl OutputBuckets {
                         .create_new(true)
                         .open(&path)
                         .with_context(|| format!("creating output bucket {}", path.display()))?;
-                    BucketSink::Disk { file, path, bytes: 0 }
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(&path);
+                    BucketSink::Disk {
+                        file,
+                        #[cfg(not(unix))]
+                        path,
+                        bytes: 0,
+                    }
                 }
             };
             buckets.push(Mutex::new(sink));
@@ -781,19 +825,25 @@ impl OutputBuckets {
         Ok(())
     }
 
-    /// Reads bucket `b` completely into RAM and immediately unlinks its temp
-    /// file on disk.
+    /// Reads bucket `b` completely into RAM and immediately releases its
+    /// underlying disk blocks.
     fn take_bucket(&self, b: usize) -> Result<Vec<u8>> {
         let mut guard = self.buckets[b].lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut *guard, BucketSink::Memory(Vec::new()));
         drop(guard);
         match old {
             BucketSink::Memory(buf) => Ok(buf),
-            BucketSink::Disk { mut file, path, bytes } => {
+            BucketSink::Disk {
+                mut file,
+                #[cfg(not(unix))]
+                path,
+                bytes,
+            } => {
                 let mut buf = Vec::with_capacity(bytes as usize);
                 std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
                 file.read_to_end(&mut buf)?;
                 drop(file);
+                #[cfg(not(unix))]
                 let _ = std::fs::remove_file(&path);
                 self.tracker.sub(bytes);
                 Ok(buf)
@@ -1103,6 +1153,9 @@ pub(crate) fn pack_to_swttch01_file(
             index_bucket_records(&bytes, h, lo_b, hi_b, &mut rec_off);
 
             for x in lo_b..hi_b {
+                if ((x - lo_b) & 16_383) == 0 && stop() {
+                    return Ok(None);
+                }
                 w_up_nf.write_u32(up_written as u32)?;
                 w_dn_nf.write_u32(dn_written as u32)?;
                 let arc_lo = h.up_first[x] as usize;
@@ -1303,6 +1356,9 @@ pub(crate) fn pack_to_customized(
         index_bucket_records(&bytes, h, lo_b, hi_b, &mut rec_off);
 
         for x in lo_b..hi_b {
+            if ((x - lo_b) & 16_383) == 0 && stop() {
+                return Ok(None);
+            }
             up_node_first.push(up_weights.len() as u32);
             down_node_first.push(down_weights.len() as u32);
             let arc_lo = h.up_first[x] as usize;
@@ -1458,6 +1514,9 @@ pub(crate) fn pack_to_discard(
         let bytes = buckets.take_bucket(b)?;
         index_bucket_records(&bytes, h, lo_b, hi_b, &mut rec_off);
         for x in lo_b..hi_b {
+            if ((x - lo_b) & 16_383) == 0 && stop() {
+                return Ok(None);
+            }
             let du = (h.up_first[x + 1] - h.up_first[x]) as usize;
             let off = rec_off[x - lo_b];
             if off == u64::MAX {

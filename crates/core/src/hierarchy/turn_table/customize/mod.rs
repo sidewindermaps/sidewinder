@@ -208,6 +208,7 @@ pub fn customize_dry_run_with_prep(
         prep,
         SpillMode::Auto,
         Some(spill_dir),
+        true,
         PlanConfig::default(),
         stop,
     )?
@@ -232,7 +233,7 @@ fn customize_to_file_configured(
     plan_cfg: PlanConfig,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
-    let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, Some(spill_parent), plan_cfg, stop)? else {
+    let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, Some(spill_parent), false, plan_cfg, stop)? else {
         return Ok(None);
     };
     spill::pack_to_swttch01_file(path, g, h, hierarchy_id, profile, ready.buckets, ready.loops, meta, ready.seconds_pre, stop)
@@ -259,7 +260,7 @@ fn customize_inner(
             &owned_prep
         }
     };
-    let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, spill_parent, plan_cfg, stop)? else {
+    let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, spill_parent, false, plan_cfg, stop)? else {
         return Ok(None);
     };
     spill::pack_to_customized(h, ready.buckets, ready.loops, ready.seconds_pre, stop)
@@ -277,6 +278,7 @@ fn run_phases_0_to_2(
     prep: &TopologyPrep,
     spill_mode: SpillMode,
     spill_parent: Option<&Path>,
+    fallback_temp_dir: bool,
     plan_cfg: PlanConfig,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Phase2Ready>> {
@@ -313,7 +315,12 @@ fn run_phases_0_to_2(
     let use_disk = spill_mode.use_disk(num_arcs);
     let temp_dir = if use_disk {
         let parent = spill_parent.unwrap_or_else(|| Path::new("."));
-        Some(TempSpillDir::create_in(parent)?)
+        let dir = if fallback_temp_dir {
+            TempSpillDir::create_in_or_temp(parent)?
+        } else {
+            TempSpillDir::create_in(parent)?
+        };
+        Some(dir)
     } else {
         None
     };
@@ -1227,5 +1234,375 @@ mod tests {
             let c = customize_with(&g, &h, &down, &prof, true, &|| false).unwrap();
             assert_route_matches_astar(&g, h, down, c, p, at(&g, 0, 0.5), at(&g, 4, 0.5));
         }
+    }
+
+    #[test]
+    fn deep_4k_comb_with_pendants_on_2mb_stack() {
+        // Regression test for spines where every big node has 1 heavy spine child
+        // PLUS a light pendant sibling (or 2 big children with sequential fallback).
+        // Must complete cleanly on an explicit 2 MiB OS thread stack + 2 MiB Rayon
+        // pool with `perfect_prune = true` and forced `SpillMode::Disk`.
+        const CHAIN: usize = 4_100;
+        let n_pendants = CHAIN - 5; // attached at chain nodes 3..(CHAIN - 2)
+        let total_nodes = CHAIN + 2 * n_pendants;
+        let mut nodes: Vec<[i32; 2]> = Vec::with_capacity(total_nodes);
+        for i in 0..CHAIN {
+            nodes.push([i as i32 * 100, 0]);
+        }
+        for i in 3..(CHAIN - 2) {
+            nodes.push([i as i32 * 100 - 20, 100]); // a_i
+            nodes.push([i as i32 * 100 + 20, 100]); // b_i
+        }
+        let mut net = Network::new(&nodes);
+        for i in 0..(CHAIN - 1) as u32 {
+            set_unit_bike(net.edge(i, i + 1));
+        }
+        for k in 0..n_pendants {
+            let i = (3 + k) as u32;
+            let a = (CHAIN + 2 * k) as u32;
+            let b = a + 1;
+            set_unit_bike(net.edge(i, a));
+            set_unit_bike(net.edge(a, b));
+            set_unit_bike(net.edge(b, i));
+        }
+        let mut g = net.build();
+        let mut p_base = Params::builtin("direct", None).unwrap();
+        p_base.distance_influence = 0.0;
+        let probe = Metric::lazy(&g, p_base.clone());
+        let per_m = probe.weight(0) / g.edge_len(0);
+        let mut unit_len = 1.0 / per_m;
+        let n_edges = g.n_edges();
+        g.set_v4_edge_len(keep_static(vec![unit_len; n_edges]));
+        while Metric::lazy(&g, p_base.clone()).weight(0) > 1.0 {
+            unit_len = unit_len.next_down();
+            g.set_v4_edge_len(keep_static(vec![unit_len; n_edges]));
+        }
+        while Metric::lazy(&g, p_base.clone()).weight(0) < 1.0 {
+            unit_len = unit_len.next_up();
+            g.set_v4_edge_len(keep_static(vec![unit_len; n_edges]));
+        }
+        // Keep pendant triangle edges slightly heavier than chain unit edges so
+        // shortest path along the chain stays exact while still exercising
+        // pendant elimination and loop excursions at every spine node.
+        let mut lens = vec![unit_len; n_edges];
+        for l in &mut lens[(CHAIN - 1)..] {
+            *l = unit_len * 4.0;
+        }
+        g.set_v4_edge_len(keep_static(lens));
+        g.graph_id = crate::graph::compute_graph_id(&g);
+        let g = Arc::new(g);
+        let j = Junctions::of(&g);
+
+        // Contraction order:
+        // - chain endpoints 0 and CHAIN-1
+        // - every pendant pair (a_i, b_i) -> 2-rank leaf supernode with subtree_tris == 16
+        // - chain interior 2..(CHAIN-2) -> comb spine where each i >= 3 has 2 children
+        //   [sn(i-1), sn(a_i..=b_i)]
+        // - top anchors 1 and CHAIN-2
+        let mut order: Vec<u32> = Vec::with_capacity(total_nodes);
+        order.push(0);
+        order.push((CHAIN - 1) as u32);
+        for k in 0..n_pendants {
+            let a = (CHAIN + 2 * k) as u32;
+            order.push(a);
+            order.push(a + 1);
+        }
+        order.extend(2..(CHAIN - 2) as u32);
+        order.push(1);
+        order.push((CHAIN - 2) as u32);
+
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let prep = Arc::new(TopologyPrep::with_order(&h, order));
+        let sn = prep.supernodes();
+
+        // Mode 1: single-heavy-child + light pendant sibling unrolling.
+        let cfg_unroll = PlanConfig {
+            par_min_tris: 64,
+            ..PlanConfig::default()
+        };
+        let plan_unroll = ChunkPlan::build(&g, &h, &prep.junction, sn, true, cfg_unroll);
+        let unroll_nodes = (0..sn.n_supernodes() as u32)
+            .filter(|&s| {
+                if !plan_unroll.is_big(s) {
+                    return false;
+                }
+                let ch = sn.children(s);
+                ch.len() == 2 && ch.partition_point(|&c| plan_unroll.is_big(c)) == 1
+            })
+            .count();
+        assert!(
+            unroll_nodes > 3_500,
+            "expected > 3,500 big spine nodes with 1 heavy + 1 light pendant child, got {unroll_nodes}"
+        );
+
+        // Mode 2: both children big + tiny budget forcing sequential fallback
+        // to hit `par_depth == MAX_PAR_DEPTH` backstop cleanly.
+        let cfg_backstop = PlanConfig {
+            par_min_tris: 16,
+            max_frontal_budget: 1,
+            ..PlanConfig::default()
+        };
+        let plan_backstop = ChunkPlan::build(&g, &h, &prep.junction, sn, true, cfg_backstop);
+        let backstop_nodes = (0..sn.n_supernodes() as u32)
+            .filter(|&s| {
+                if !plan_backstop.is_big(s) {
+                    return false;
+                }
+                let ch = sn.children(s);
+                ch.len() == 2 && ch.partition_point(|&c| plan_backstop.is_big(c)) == 2
+            })
+            .count();
+        assert!(
+            backstop_nodes > 3_500,
+            "expected > 3,500 big spine nodes with 2 big children for sequential fallback test, got {backstop_nodes}"
+        );
+
+        let g_t = Arc::clone(&g);
+        let h_t = Arc::clone(&h);
+        let d_t = Arc::clone(&down);
+        let prep_t = Arc::clone(&prep);
+        let handle = std::thread::Builder::new()
+            .name("comb-pendants-2mb".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let dir = temp_test_dir("comb-pendants");
+                let id = h_t.id();
+                let prof = Profile::of(&g_t, "direct", &p_base).unwrap();
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(2 * 1024 * 1024).build().unwrap();
+                let m_base = Metric::lazy(&g_t, p_base.clone());
+                let sa = crate::test_support::at(&g_t, 0, 0.25);
+                let sb = crate::test_support::at(&g_t, (CHAIN - 2) as u32, 0.75);
+                let mut s_astar = crate::search::Search::new(&g_t);
+                let want = s_astar.route(&g_t, &m_base, &sa, &sb).expect("A* must find route");
+
+                for (tag, cfg) in [("unroll", cfg_unroll), ("backstop", cfg_backstop)] {
+                    let tt_path = dir.join(format!("comb-{tag}.tt"));
+                    let rep = pool
+                        .install(|| {
+                            customize_to_file_configured(
+                                &tt_path,
+                                &g_t,
+                                &h_t,
+                                &id,
+                                &prof,
+                                true,
+                                &prep_t,
+                                &serde_json::json!({}),
+                                SpillMode::Disk,
+                                &dir,
+                                cfg,
+                                &|| false,
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert!(rep.file_bytes > 0);
+                    assert!(rep.peak_spill_bytes > 0);
+                    let loaded = io::load_verified(&tt_path, &g_t, &id, Arc::clone(&h_t), Arc::clone(&d_t), Arc::new(std::sync::OnceLock::new())).unwrap();
+                    let m_tt = m_base.clone().with_turn_table(Some(loaded.table));
+                    let mut s_tt = crate::search::Search::new(&g_t);
+                    let got = s_tt.route(&g_t, &m_tt, &sa, &sb).expect("TT-CCH must find route");
+                    assert_eq!(s_tt.last_turn_table, super::super::Outcome::Used);
+                    assert_eq!(got.des.len(), CHAIN - 1);
+                    let rel = (f64::from(got.weight) - f64::from(want.weight)).abs() / f64::from(want.weight).max(1.0);
+                    assert!(rel < 1e-4, "{tag}: weight mismatch tt={} vs astar={}", got.weight, want.weight);
+                    assert_no_leaks(&dir);
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .unwrap();
+        handle.join().expect("4k comb-with-pendants must not overflow 2 MiB stack");
+    }
+
+    #[test]
+    fn forced_disk_streaming_exercises_wide_port_and_long_arc() {
+        use crate::kinds::N_TURN_BAN;
+        use crate::test_support::at;
+
+        // 17 parallel spokes u <-> z and 17 parallel spokes z <-> v, plus 17
+        // feeders at u and 17 exits at v, with turn bans coupling feeder_i ->
+        // spoke_i at u and spoke_j -> exit_j at v. Contracting z before u and v
+        // yields 17 * 17 = 289 surviving entries (>= LONG_ARC = 255) on BOTH
+        // upward u -> v and downward v -> u, with port indices >= 16 exercising
+        // WIDE_PORT in both directions.
+        const K: usize = 17;
+        let z = 0u32;
+        let u = 1u32;
+        let v = 2u32;
+        let mut nodes = vec![[0, 0], [-10_000, 0], [10_000, 0]];
+        for i in 0..K {
+            nodes.push([-20_000, (i as i32 - 8) * 1_000]); // feeder f_i
+        }
+        for j in 0..K {
+            nodes.push([20_000, (j as i32 - 8) * 1_000]); // exit e_j
+        }
+        let mut net = Network::new(&nodes);
+        // Edges 0..K: u <-> z
+        for i in 0..K {
+            let s = net.edge(u, z);
+            set_unit_bike(s);
+            s.shape = vec![nodes[u as usize], [-5_000, (i as i32 - 8) * 200], nodes[z as usize]];
+        }
+        // Edges K..2*K: z <-> v
+        for j in 0..K {
+            let s = net.edge(z, v);
+            set_unit_bike(s);
+            s.shape = vec![nodes[z as usize], [5_000, (j as i32 - 8) * 200], nodes[v as usize]];
+        }
+        // Edges 2*K..3*K: f_i <-> u
+        for i in 0..K {
+            let fi = 3 + i as u32;
+            set_unit_bike(net.edge(fi, u));
+        }
+        // Edges 3*K..4*K: v <-> e_j
+        for j in 0..K {
+            let ej = 3 + (K + j) as u32;
+            set_unit_bike(net.edge(v, ej));
+        }
+
+        let mut g = net.build();
+        // Give each spoke a distinct weight so no ties collapse ambiguity.
+        let mut lens: Vec<f32> = (0..g.n_edges()).map(|e| g.edge_len(e)).collect();
+        for i in 0..K {
+            lens[i] = 100.0 + i as f32 * 3.0;
+            lens[K + i] = 100.0 + i as f32 * 5.0;
+        }
+        g.set_v4_edge_len(keep_static(lens));
+
+        // Turn bans at u and v: couple feeder_i <-> spoke_i at u and spoke_j <-> exit_j at v.
+        let mut flags = g.node_flags.to_vec();
+        flags[u as usize] |= u32::from(N_TURN_BAN);
+        flags[v as usize] |= u32::from(N_TURN_BAN);
+        g.node_flags = keep_static(flags);
+
+        let mut bans: Vec<[u32; 2]> = Vec::new();
+        let u_outs = g.out_arcs(u).to_vec();
+        for i in 0..K {
+            let fi_in = 2 * (2 * K + i) as u32; // f_i -> u
+            let fi_out = fi_in ^ 1; // u -> f_i
+            let sp_out = 2 * i as u32; // u -> z
+            let sp_in = sp_out ^ 1; // z -> u
+            for &out_de in &u_outs {
+                if out_de != sp_out {
+                    bans.push([fi_in, out_de]);
+                }
+                if out_de != fi_out {
+                    bans.push([sp_in, out_de]);
+                }
+            }
+        }
+        let v_outs = g.out_arcs(v).to_vec();
+        for j in 0..K {
+            let sp_in = 2 * (K + j) as u32; // z -> v
+            let sp_out = sp_in ^ 1; // v -> z
+            let ej_out = 2 * (3 * K + j) as u32; // v -> e_j
+            let ej_in = ej_out ^ 1; // e_j -> v
+            for &out_de in &v_outs {
+                if out_de != ej_out {
+                    bans.push([sp_in, out_de]);
+                }
+                if out_de != sp_out {
+                    bans.push([ej_in, out_de]);
+                }
+            }
+        }
+        bans.sort_unstable();
+        bans.dedup();
+        g.turn_bans = keep_static(bans);
+        g.graph_id = crate::graph::compute_graph_id(&g);
+
+        let j = Junctions::of(&g);
+        let mut order: Vec<u32> = Vec::with_capacity(nodes.len());
+        order.extend(3..nodes.len() as u32);
+        order.push(z);
+        order.push(u);
+        order.push(v);
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let id = h.id();
+        let prep = TopologyPrep::with_order(&h, order);
+        let mut p = Params::builtin("direct", None).unwrap();
+        p.distance_influence = 0.0;
+        let prof = Profile::of(&g, "direct", &p).unwrap();
+
+        let dir = temp_test_dir("wide-long");
+        let fixed_meta = serde_json::json!({"seconds": null});
+        let p_disk = dir.join("disk.tt");
+        let p_mem = dir.join("mem.tt");
+        let p_inmem = dir.join("inmem.tt");
+        let rep_disk = customize_to_file_configured(
+            &p_disk,
+            &g,
+            &h,
+            &id,
+            &prof,
+            true,
+            &prep,
+            &fixed_meta,
+            SpillMode::Disk,
+            &dir,
+            PlanConfig::default(),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        let rep_mem = customize_to_file_configured(
+            &p_mem,
+            &g,
+            &h,
+            &id,
+            &prof,
+            true,
+            &prep,
+            &fixed_meta,
+            SpillMode::Memory,
+            &dir,
+            PlanConfig::default(),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        let c_inmem = customize_inner(&g, &h, &down, &prof, true, Some(&prep), SpillMode::Memory, None, PlanConfig::default(), &|| {
+            false
+        })
+        .unwrap()
+        .unwrap();
+        io::write(&p_inmem, &g, &id, &prof, &c_inmem, &fixed_meta).unwrap();
+
+        assert!(rep_disk.counts.long_arcs >= 2, "expected >= 2 LONG_ARC dirs, got {}", rep_disk.counts.long_arcs);
+        assert!(
+            rep_disk.counts.wide_ports >= 64,
+            "expected >= 64 WIDE_PORT entries, got {}",
+            rep_disk.counts.wide_ports
+        );
+        assert!(rep_disk.peak_spill_bytes > 0, "expected forced Disk spill bytes > 0");
+        assert_eq!(rep_disk.counts, rep_mem.counts);
+        assert_eq!(rep_disk.counts, c_inmem.counts);
+        let b_disk = std::fs::read(&p_disk).unwrap();
+        assert_eq!(b_disk, std::fs::read(&p_mem).unwrap());
+        assert_eq!(b_disk, std::fs::read(&p_inmem).unwrap());
+        assert_no_leaks(&dir);
+
+        let loaded = io::load_verified(&p_disk, &g, &id, Arc::clone(&h), Arc::clone(&down), Arc::new(std::sync::OnceLock::new())).unwrap();
+        let m_base = Metric::lazy(&g, p);
+        let m_tt = m_base.clone().with_turn_table(Some(loaded.table));
+        let mut s_astar = crate::search::Search::new(&g);
+        let mut s_tt = crate::search::Search::new(&g);
+        // Verify routes hitting low, boundary (15), and WIDE_PORT (16) ports in both directions.
+        for i in [0usize, 7, 15, 16] {
+            for j in [0usize, 8, 15, 16] {
+                let fe = (2 * K + i) as u32;
+                let ee = (3 * K + j) as u32;
+                for (sa, sb) in [(at(&g, fe, 0.3), at(&g, ee, 0.7)), (at(&g, ee, 0.3), at(&g, fe, 0.7))] {
+                    let want = s_astar.route(&g, &m_base, &sa, &sb).expect("A* must find route");
+                    let got = s_tt.route(&g, &m_tt, &sa, &sb).expect("TT-CCH must find route");
+                    assert_eq!(s_tt.last_turn_table, super::super::Outcome::Used);
+                    let rel = (f64::from(got.weight) - f64::from(want.weight)).abs() / f64::from(want.weight).max(1.0);
+                    assert!(rel < 1e-4, "mismatch ({i},{j}): tt={} vs astar={}", got.weight, want.weight);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

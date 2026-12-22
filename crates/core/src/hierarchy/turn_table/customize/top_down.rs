@@ -13,7 +13,7 @@ use super::front::{
 use super::spill::{BucketWriter, LoadedChunk, LoopStore, OutputBuckets, RankSpillBuf, UpwardSpillReader, WitEntry};
 use crate::cost::Metric;
 use crate::graph::Graph;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -24,7 +24,7 @@ const SMALL_FRONT_PORTS: usize = 128;
 const PIN_UP_BIT: u16 = 0x8000;
 const PIN_PORT_MASK: u16 = 0x7FFF;
 
-/// Subtree-routed witness pin request (`20 bytes`).
+/// Subtree-routed witness pin request (`24 bytes`, `#[repr(C)]`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct PinReq {
@@ -68,7 +68,7 @@ fn build_tin(sn: &SupernodeTree) -> Vec<u32> {
 }
 
 #[inline(always)]
-fn pin_thresh_assert(w: f32) -> f64 {
+fn pin_verify_thresh(w: f32) -> f64 {
     f64::from(w) + 1.5 * f64::from(w.abs() * f32::EPSILON).max(1e-7)
 }
 
@@ -276,7 +276,7 @@ fn eval_td_roots(ctx: &TdCtx<'_, '_>, roots: &[u32], budget: usize, par_depth: u
     }
 
     for &r in roots {
-        if eval_td_subtree(ctx, r, Vec::new(), FrontTurnsTd::empty(), Vec::new(), budget, par_depth)?.is_none() {
+        if eval_td_subtree(ctx, r, Vec::new(), FrontTurnsTd::empty(), Vec::new(), budget, par_depth + 1)?.is_none() {
             return Ok(None);
         }
     }
@@ -310,16 +310,17 @@ fn eval_td_children(ctx: &TdCtx<'_, '_>, children: &[u32], mut inputs: Vec<TdChi
     for (&c, inp) in children.iter().zip(inputs) {
         rem_bytes = rem_bytes.saturating_sub(inp.perf.len() * 4);
         let child_budget = budget.saturating_sub(rem_bytes);
-        if eval_td_subtree(ctx, c, inp.perf, inp.turns, inp.pins, child_budget, par_depth)?.is_none() {
+        if eval_td_subtree(ctx, c, inp.perf, inp.turns, inp.pins, child_budget, par_depth + 1)?.is_none() {
             return Ok(None);
         }
     }
     Ok(Some(()))
 }
 
-/// Evaluates one supernode subtree top-down, tail-looping along single-child
-/// big spines and switching to the explicit heap-stack iterative evaluator for
-/// small subtrees or when `par_depth >= MAX_PAR_DEPTH`.
+/// Evaluates one supernode subtree top-down, tail-looping along spines with
+/// a single heavy child (including arbitrary pendant light siblings) and
+/// switching to the explicit heap-stack iterative evaluator for small subtrees
+/// or when `par_depth >= MAX_PAR_DEPTH`.
 fn eval_td_subtree(
     ctx: &TdCtx<'_, '_>,
     mut sn_id: u32,
@@ -329,8 +330,8 @@ fn eval_td_subtree(
     budget: usize,
     par_depth: u32,
 ) -> Result<Option<()>> {
-    // Check out one worker for the entire single-child spine (zero mutex churn),
-    // dropping it before any multi-way child recursion or `rayon::join`.
+    // Check out one worker for the entire spine (zero mutex churn), dropping it
+    // before any multi-way child recursion or `rayon::join`.
     let mut worker = ctx.workers.checkout();
     loop {
         if ctx.latch.is_stopped() {
@@ -347,25 +348,39 @@ fn eval_td_subtree(
         // its children are chunk roots, so load and drop the solo chunk cleanly.
         debug_assert!(ctx.plan.is_chunk_root(sn_id));
         let chunk = ctx.upward_spill.load_chunk(sn_id)?;
-        let mut child_inputs = solve_supernode(ctx, &mut worker, sn_id, parent_perf, parent_turns, incoming_pins, &chunk)?;
+        let Some(mut child_inputs) = solve_supernode(ctx, &mut worker, sn_id, parent_perf, parent_turns, incoming_pins, &chunk)? else {
+            return Ok(None);
+        };
         drop(chunk);
 
         let children = ctx.sn.children(sn_id);
-        match children.len() {
-            0 => return Ok(Some(())),
-            1 => {
-                // Tail-loop on single-child big spine: O(1) OS thread stack.
-                let only = child_inputs.pop().unwrap();
-                sn_id = children[0];
-                parent_perf = only.perf;
-                parent_turns = only.turns;
-                incoming_pins = only.pins;
-            }
-            _ => {
-                drop(worker);
-                return eval_td_children(ctx, children, child_inputs, budget, par_depth);
-            }
+        if children.is_empty() {
+            return Ok(Some(()));
         }
+        let n_big = children.partition_point(|&c| ctx.plan.is_big(c));
+        let light_tris: u64 = if children.len() > 1 && n_big == 1 {
+            children[1..].iter().map(|&c| ctx.sn.subtree_tris(c)).sum()
+        } else {
+            0
+        };
+        if children.len() == 1 || (n_big == 1 && light_tris < ctx.plan.cfg.par_min_tris) {
+            // Evaluate any light pendant siblings iteratively on this worker
+            // before tail-looping into the single heavy child (`children[0]`),
+            // freeing each light child's input immediately.
+            for (&light_c, inp) in children[1..].iter().zip(child_inputs.drain(1..)) {
+                if eval_td_iterative(ctx, &mut worker, light_c, inp.perf, inp.turns, inp.pins)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            let heavy = child_inputs.pop().unwrap();
+            sn_id = children[0];
+            parent_perf = heavy.perf;
+            parent_turns = heavy.turns;
+            incoming_pins = heavy.pins;
+            continue;
+        }
+        drop(worker);
+        return eval_td_children(ctx, children, child_inputs, budget, par_depth);
     }
 }
 
@@ -408,7 +423,9 @@ fn eval_td_iterative(
             Some(c) => c,
             None => Rc::new(ctx.upward_spill.load_chunk(task.sn)?),
         };
-        let mut child_inputs = solve_supernode(ctx, worker, task.sn, task.perf, task.turns, task.pins, &chunk)?;
+        let Some(mut child_inputs) = solve_supernode(ctx, worker, task.sn, task.perf, task.turns, task.pins, &chunk)? else {
+            return Ok(None);
+        };
         let children = ctx.sn.children(task.sn);
         debug_assert_eq!(children.len(), child_inputs.len());
 
@@ -473,7 +490,7 @@ fn solve_supernode(
     parent_turns: FrontTurnsTd,
     incoming_pins: Vec<PinReq>,
     chunk: &LoadedChunk,
-) -> Result<Vec<TdChildInput>> {
+) -> Result<Option<Vec<TdChildInput>>> {
     worker.layout.init(ctx.g, ctx.h, ctx.junction, ctx.sn, sn_id);
     let k = worker.layout.k;
     let f = worker.layout.f;
@@ -540,6 +557,9 @@ fn solve_supernode(
 
     // Step 2: Solve `s_{k-1}, ..., s_0` in descending rank order.
     for j in (0..k).rev() {
+        if p_f >= 128 && (j & 15) == 0 && ctx.latch.poll() {
+            return Ok(None);
+        }
         let x = first + j as u32;
         let d_x = usize::from(worker.layout.deg[j]);
         let off_j = worker.layout.off[j] as usize;
@@ -599,17 +619,15 @@ fn solve_supernode(
                         }
                     }
                 }
-                debug_assert!(
-                    best_cost.is_finite() && best_cost <= pin_thresh_assert(req.w),
+                ensure!(
+                    best_i1 != usize::MAX && best_cost.is_finite() && best_cost <= pin_verify_thresh(req.w),
                     "missing lower witness at z={x} for ({}->{}, upward={upward}, a={a}, b={b}, w={}): best={best_cost}",
                     req.x,
                     req.y,
                     req.w
                 );
-                if best_i1 != usize::MAX {
-                    worker.pin_dn[dn_lo + best_i1] = true;
-                    worker.pin_up[up_lo + best_i2] = true;
-                }
+                worker.pin_dn[dn_lo + best_i1] = true;
+                worker.pin_up[up_lo + best_i2] = true;
             }
         }
 
@@ -993,7 +1011,7 @@ fn solve_supernode(
     let r = children.len();
     if r == 0 {
         debug_assert!(desc_pins.is_empty(), "leaf supernode {sn_id} emitted descendant pins");
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let mut per_child_pins: Vec<Vec<PinReq>> = if desc_pins.is_empty() {
@@ -1038,7 +1056,7 @@ fn solve_supernode(
 
     drop(front_turns);
     drop(big_m_perf);
-    Ok(out)
+    Ok(Some(out))
 }
 
 #[inline(always)]
