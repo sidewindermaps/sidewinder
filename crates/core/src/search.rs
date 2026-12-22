@@ -752,10 +752,6 @@ impl Search {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         };
-        if m.is_car() && (crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some()) {
-            self.last_turn_table = Outcome::Ineligible;
-            return TurnTableAttempt::Fallback(0);
-        }
         if let Some(reason) = self.control.stop(0) {
             self.stopped = Some(reason);
             self.gave_up = reason == SearchStopped::Exhausted;
@@ -773,9 +769,14 @@ impl Search {
                 TurnTableAttempt::Done(Some(found))
             }
             QueryResult::NoRoute { settled } => {
-                if m.is_car() && !crate::car::Ends::of(m, src.edge, dst.edge).is_empty() {
-                    self.last_turn_table = Outcome::NoPublicRoute;
-                    return TurnTableAttempt::Fallback(settled);
+                if m.is_car() {
+                    let ends = crate::car::Ends::of(m, src.edge, dst.edge);
+                    let already_covered = (crate::car::area_of(g, src.edge).is_some() || crate::car::area_of(g, dst.edge).is_some())
+                        && ends == crate::car::Ends::at(g, src.edge, dst.edge);
+                    if !ends.is_empty() && !already_covered {
+                        self.last_turn_table = Outcome::NoPublicRoute;
+                        return TurnTableAttempt::Fallback(settled);
+                    }
                 }
                 self.settled = settled;
                 self.last_turn_table = Outcome::Used;

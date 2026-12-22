@@ -2,11 +2,15 @@
 //! lower-triangle witness unpacking, and exact via-ban verification.
 
 use super::super::rank_map::CompactRankMap;
+use super::enclave::{EnclavePlan, EnclaveSeed};
 use super::unpack::{ShortcutTask, UnpackCtx, UnpackScratch, UnpackTask, public_weight_fast, run_unpack};
 use super::{LoopEntry, TurnTable, WIDE_PORT, arc_count, unpack_ports};
+use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
 use crate::graph::{Graph, NONE};
 use crate::search::{Found, SearchControl, SearchStopped, Snap, portion};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 /// Outcome of attempting a Turn-Table CCH query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +241,8 @@ struct SeedState {
     best: f32,
     same_edge_de: Option<u32>,
     chains: [u32; 4],
+    extra_heap: BinaryHeap<Reverse<u32>>,
+    last_rank: u32,
     active_f: usize,
     active_b: usize,
 }
@@ -302,6 +308,7 @@ struct UnpackTarget<'a> {
     meet: (u32, u16, u16),
     best: f32,
     settled: usize,
+    enclave: Option<&'a EnclavePlan>,
 }
 
 struct ArcSlice<'a> {
@@ -380,6 +387,24 @@ fn relax_arcs<const FAST: bool>(arcs: ArcSlice<'_>, mut relax_entry: impl FnMut(
         }
         e_idx += cnt;
     }
+}
+
+#[inline]
+fn pop_lowest_rank_heap(parent: &[u32], heap: &mut BinaryHeap<Reverse<u32>>, last_rank: &mut u32) -> u32 {
+    let x = loop {
+        let Some(Reverse(cand)) = heap.pop() else {
+            return NONE;
+        };
+        if cand != *last_rank {
+            *last_rank = cand;
+            break cand;
+        }
+    };
+    let next_p = parent[x as usize];
+    if next_p != NONE {
+        heap.push(Reverse(next_p));
+    }
+    x
 }
 
 #[inline]
@@ -472,7 +497,24 @@ impl Query {
         let mut reader = m.fast_reader();
         self.reset();
 
-        let seed = self.seed_snap_ends(tt, g, is_car, &mut reader, src, dst);
+        let enclave = if is_car && (car::area_of(g, src.edge).is_some() || car::area_of(g, dst.edge).is_some()) {
+            let Some(plan) = super::enclave::prepare(tt, g, m, &mut reader, src, dst) else {
+                return QueryResult::Fallback {
+                    reason: Outcome::Ineligible,
+                    settled: 0,
+                };
+            };
+            Some(plan)
+        } else {
+            None
+        };
+
+        let mut seed = if let Some(ref plan) = enclave {
+            self.seed_enclave_ends(tt, g, plan, src, dst)
+        } else {
+            self.seed_snap_ends(tt, g, is_car, &mut reader, src, dst)
+        };
+        let use_heap = enclave.is_some();
         let mut chains = seed.chains;
         let mut state = MeetState {
             best: seed.best,
@@ -508,7 +550,11 @@ impl Query {
             let prune_b = if state.best.is_finite() { state.min_b } else { 0.0 };
             let mut prune_f = if state.best.is_finite() { state.min_f } else { 0.0 };
 
-            let x = pop_lowest_rank(&h.parent, &mut chains);
+            let x = if use_heap {
+                pop_lowest_rank_heap(&h.parent, &mut seed.extra_heap, &mut seed.last_rank)
+            } else {
+                pop_lowest_rank(&h.parent, &mut chains)
+            };
             if x == NONE {
                 break;
             }
@@ -657,6 +703,63 @@ impl Query {
             });
         }
 
+        // For enclave queries, check whether a direct enclave-only path or a
+        // single-public-edge bridge won (or tied) without needing TT-CCH meet.
+        if let Some(ref plan) = enclave {
+            let mut best_direct: Option<(f32, bool)> = None;
+            if let Some((c, _)) = plan.direct_enc
+                && c <= state.best
+                && state.meet.is_none_or(|_| c <= state.best)
+            {
+                best_direct = Some((c, true));
+            }
+            if let Some((c, _, _)) = plan.single_pub
+                && c <= state.best
+                && best_direct.is_none_or(|(b, _)| c < b)
+            {
+                best_direct = Some((c, false));
+            }
+            if let Some((cand_cost, is_enc_only)) = best_direct {
+                let mut des = Vec::new();
+                if is_enc_only {
+                    let (_, node) = plan.direct_enc.unwrap();
+                    plan.prefix_edges(node, &mut des);
+                } else {
+                    let (_, fi, bi) = plan.single_pub.unwrap();
+                    let fs = &plan.fwd_seeds[fi];
+                    let bs = &plan.bwd_seeds[bi];
+                    plan.prefix_edges(fs.enc_node, &mut des);
+                    des.push(fs.de);
+                    plan.suffix_edges(bs.enc_node, &mut des);
+                }
+                if m.has_via_bans() && !passes_via_bans(g, is_car, &des) {
+                    return QueryResult::Fallback {
+                        reason: Outcome::ViaBanFallback,
+                        settled: state.settled,
+                    };
+                }
+                let vtarget = VerifyTarget {
+                    src,
+                    dst,
+                    des: &des,
+                    cch_cost: cand_cost,
+                };
+                let Some(exact_weight) = verify_and_score_inner::<false>(g, m, is_car, Some(&plan.ends), &mut reader, vtarget).map(|(c, _, _)| c) else {
+                    return QueryResult::Fallback {
+                        reason: Outcome::UnpackFallback,
+                        settled: state.settled,
+                    };
+                };
+                return QueryResult::Found(Found {
+                    weight: exact_weight,
+                    des,
+                    sides: Vec::new(),
+                    same_edge: false,
+                    settled: state.settled,
+                });
+            }
+        }
+
         let Some(meet) = state.meet else {
             return QueryResult::NoRoute { settled: state.settled };
         };
@@ -669,6 +772,7 @@ impl Query {
             meet,
             best: state.best,
             settled: state.settled,
+            enclave: enclave.as_ref(),
         };
         self.unpack_best_meeting(&ctx, &mut reader, target)
     }
@@ -786,6 +890,97 @@ impl Query {
             best,
             same_edge_de,
             chains,
+            extra_heap: BinaryHeap::new(),
+            last_rank: NONE,
+            active_f,
+            active_b,
+        }
+    }
+
+    fn seed_enclave_ends(&mut self, tt: &TurnTable, g: &Graph, plan: &EnclavePlan, src: &Snap, dst: &Snap) -> SeedState {
+        let order = tt.order();
+        let mut best = INF;
+        let mut same_edge_de: Option<u32> = None;
+
+        if let Some((c, de)) = plan.same_edge {
+            best = c;
+            same_edge_de = Some(de);
+        }
+        if let Some((c, _)) = plan.direct_enc
+            && c < best
+        {
+            best = c;
+            same_edge_de = None;
+        }
+        if let Some((c, _, _)) = plan.single_pub
+            && c < best
+        {
+            best = c;
+            same_edge_de = None;
+        }
+
+        let mut extra_heap = BinaryHeap::with_capacity(plan.fwd_seeds.len() + plan.bwd_seeds.len());
+        let mut active_f = 0usize;
+        let mut active_b = 0usize;
+
+        for (idx, fs) in plan.fwd_seeds.iter().enumerate() {
+            if fs.seed_cost >= best {
+                continue;
+            }
+            let (id, off) = self.fwd.ensure(fs.rank, FwdParent::EMPTY, g, order);
+            if fs.seed_cost < self.fwd.dist[off + fs.port as usize] {
+                self.fwd.dist[off + fs.port as usize] = fs.seed_cost;
+                self.fwd.parent[off + fs.port as usize] = FwdParent {
+                    from_rank: NONE,
+                    w: 0.0,
+                    from_in_port: 0,
+                    from_out_port: idx as u16,
+                };
+                if fs.seed_cost < self.fwd.nodes[id].min_dist {
+                    self.fwd.nodes[id].min_dist = fs.seed_cost;
+                }
+                if !self.fwd.nodes[id].counted {
+                    self.fwd.nodes[id].counted = true;
+                    active_f += 1;
+                }
+            }
+            extra_heap.push(Reverse(fs.rank));
+        }
+
+        for (idx, bs) in plan.bwd_seeds.iter().enumerate() {
+            if bs.seed_cost >= best {
+                continue;
+            }
+            let (id, off) = self.bwd.ensure(bs.rank, BwdParent::EMPTY, g, order);
+            if bs.seed_cost < self.bwd.dist[off + bs.port as usize] {
+                self.bwd.dist[off + bs.port as usize] = bs.seed_cost;
+                self.bwd.parent[off + bs.port as usize] = BwdParent {
+                    to_rank: NONE,
+                    w: 0.0,
+                    to_in_port: idx as u16,
+                    to_out_port: 0,
+                };
+                if bs.seed_cost < self.bwd.nodes[id].min_dist {
+                    self.bwd.nodes[id].min_dist = bs.seed_cost;
+                }
+                if !self.bwd.nodes[id].counted {
+                    self.bwd.nodes[id].counted = true;
+                    active_b += 1;
+                }
+            }
+            extra_heap.push(Reverse(bs.rank));
+        }
+
+        SeedState {
+            sf: src.edge * 2,
+            sb: src.edge * 2 + 1,
+            tf: dst.edge * 2,
+            tb: dst.edge * 2 + 1,
+            best,
+            same_edge_de,
+            chains: [NONE; 4],
+            extra_heap,
+            last_rank: NONE,
             active_f,
             active_b,
         }
@@ -1165,11 +1360,16 @@ impl Query {
         self.fwd_chain.clear();
         let mut cur_r = meet_rank;
         let mut cur_in = meet_in;
-        let start_de = loop {
+        let (start_de, start_enc_node) = loop {
             let (_, off) = unpack_node_ref(self.fwd.slot.get(cur_r), &self.fwd.nodes);
             let p = self.fwd.parent[off + cur_in as usize];
             if p.from_rank == NONE {
-                break if p.from_out_port == 0 { sf } else { sb };
+                break if let Some(plan) = target.enclave {
+                    let s: &EnclaveSeed = &plan.fwd_seeds[p.from_out_port as usize];
+                    (s.de, s.enc_node)
+                } else {
+                    (if p.from_out_port == 0 { sf } else { sb }, NONE)
+                };
             }
             self.fwd_chain.push(ShortcutStep {
                 u: p.from_rank,
@@ -1188,11 +1388,16 @@ impl Query {
         self.bwd_chain.clear();
         let mut cur_r = meet_rank;
         let mut cur_out = meet_out;
-        let end_de = loop {
+        let (end_de, end_enc_node) = loop {
             let (_, off) = unpack_node_ref(self.bwd.slot.get(cur_r), &self.bwd.nodes);
             let p = self.bwd.parent[off + cur_out as usize];
             if p.to_rank == NONE {
-                break if p.to_in_port == 0 { tf } else { tb };
+                break if let Some(plan) = target.enclave {
+                    let s: &EnclaveSeed = &plan.bwd_seeds[p.to_in_port as usize];
+                    (s.de, s.enc_node)
+                } else {
+                    (if p.to_in_port == 0 { tf } else { tb }, NONE)
+                };
             }
             self.bwd_chain.push(ShortcutStep {
                 u: cur_r,
@@ -1211,6 +1416,9 @@ impl Query {
         // work stack (immune to stack overflow on tall elimination trees).
         let (tt, g, order) = (ctx.tt, ctx.g, ctx.order);
         let mut des = Vec::with_capacity(128);
+        if let Some(plan) = target.enclave {
+            plan.prefix_edges(start_enc_node, &mut des);
+        }
         des.push(start_de);
         self.unpack.stack.clear();
         for step in &self.fwd_chain {
@@ -1267,6 +1475,9 @@ impl Query {
             };
         }
         des.push(end_de);
+        if let Some(plan) = target.enclave {
+            plan.suffix_edges(end_enc_node, &mut des);
+        }
 
         if ctx.m.has_via_bans() && !passes_via_bans(g, ctx.is_car, &des) {
             return QueryResult::Fallback {
@@ -1281,7 +1492,8 @@ impl Query {
             des: &des,
             cch_cost: target.best,
         };
-        let Some(exact_weight) = verify_and_score_with_reader(g, ctx.m, ctx.is_car, reader, vtarget) else {
+        let ends = target.enclave.map(|p| &p.ends);
+        let Some(exact_weight) = verify_and_score_inner::<false>(g, ctx.m, ctx.is_car, ends, reader, vtarget).map(|(c, _, _)| c) else {
             return QueryResult::Fallback {
                 reason: Outcome::UnpackFallback,
                 settled,
@@ -1351,6 +1563,16 @@ struct VerifyTarget<'a> {
     cch_cost: f32,
 }
 
+#[inline(always)]
+fn verify_edge_weight(g: &Graph, is_car: bool, ends: Option<&car::Ends>, reader: &mut MetricReader<'_, '_>, de: u32) -> f32 {
+    if let Some(e) = ends {
+        let w = reader.weight(de);
+        if w.is_finite() && e.admits(g, de) { w } else { INF }
+    } else {
+        public_weight_fast(g, is_car, reader, de)
+    }
+}
+
 /// Recomputes exact `f32` route cost matching `Search::route` and verifies every
 /// edge, junction continuity, turn cost, and `f64` agreement with `cch_cost`.
 /// When `MEASURE` is true, also accumulates exact `(distance_m, duration_s)`
@@ -1359,6 +1581,7 @@ fn verify_and_score_inner<const MEASURE: bool>(
     g: &Graph,
     m: &Metric,
     is_car: bool,
+    ends: Option<&car::Ends>,
     reader: &mut MetricReader<'_, '_>,
     target: VerifyTarget<'_>,
 ) -> Option<(f32, f64, f64)> {
@@ -1366,7 +1589,7 @@ fn verify_and_score_inner<const MEASURE: bool>(
     if des.len() < 2 || des[0] >> 1 != src.edge || *des.last()? >> 1 != dst.edge {
         return None;
     }
-    let w0 = public_weight_fast(g, is_car, reader, des[0]);
+    let w0 = verify_edge_weight(g, is_car, ends, reader, des[0]);
     if !w0.is_finite() {
         return None;
     }
@@ -1385,7 +1608,7 @@ fn verify_and_score_inner<const MEASURE: bool>(
             return None;
         }
         let t = m.turn(prev, next);
-        let w = public_weight_fast(g, is_car, reader, next);
+        let w = verify_edge_weight(g, is_car, ends, reader, next);
         if !t.is_finite() || !w.is_finite() {
             return None;
         }
@@ -1406,7 +1629,7 @@ fn verify_and_score_inner<const MEASURE: bool>(
             return None;
         }
         let t = m.turn(prev, next);
-        let w = public_weight_fast(g, is_car, reader, next);
+        let w = verify_edge_weight(g, is_car, ends, reader, next);
         if !t.is_finite() || !w.is_finite() {
             return None;
         }
@@ -1434,13 +1657,7 @@ fn verify_and_score_inner<const MEASURE: bool>(
 
 pub(crate) fn verify_score_and_measure(g: &Graph, m: &Metric, src: &Snap, dst: &Snap, des: &[u32], cch_cost: f32) -> Option<(f32, f64, f64)> {
     let mut reader = m.fast_reader();
-    verify_and_score_inner::<true>(g, m, m.is_car(), &mut reader, VerifyTarget { src, dst, des, cch_cost })
-}
-
-/// Recomputes exact `f32` route cost matching `Search::route` and verifies every
-/// edge, junction continuity, turn cost, and agreement with the CCH cost `cch_cost`.
-fn verify_and_score_with_reader(g: &Graph, m: &Metric, is_car: bool, reader: &mut MetricReader<'_, '_>, target: VerifyTarget<'_>) -> Option<f32> {
-    verify_and_score_inner::<false>(g, m, is_car, reader, target).map(|(cost, _, _)| cost)
+    verify_and_score_inner::<true>(g, m, m.is_car(), None, &mut reader, VerifyTarget { src, dst, des, cch_cost })
 }
 
 #[cfg(test)]

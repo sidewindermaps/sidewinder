@@ -1445,3 +1445,654 @@ fn query_memory_compact_and_order_eagerly_loaded() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir_no_tt);
 }
+
+#[test]
+fn car_enclave_single_boundary_driveway_and_same_enclave() {
+    // Public road 0-1-2-3 with a single-boundary dead-end private driveway 1-4-5.
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_970_000, 380_000_000],
+        [-899_990_000, 380_002_000],
+        [-899_990_000, 380_004_000],
+    ]);
+    net.edge(0, 1); // e0 public
+    net.edge(1, 2); // e1 public
+    net.edge(2, 3); // e2 public
+    net.edge(1, 4); // e3 CAR_ENDS_ONLY (area 1)
+    net.edge(4, 5); // e4 CAR_ENDS_ONLY (area 1)
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[3, 1], [4, 1]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-driveway");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let pub_a = at(&g, 0, 0.4);
+    let pub_b = at(&g, 2, 0.6);
+    let priv_1 = at(&g, 3, 0.5);
+    let priv_2 = at(&g, 4, 0.7);
+    let priv_2_back = at(&g, 4, 0.2);
+
+    for (label, s, d) in [
+        ("src private -> dst public", &priv_2, &pub_b),
+        ("src public -> dst private", &pub_a, &priv_2),
+        ("same enclave multi-edge", &priv_1, &priv_2),
+        ("same enclave reverse multi-edge", &priv_2, &priv_1),
+        ("same private edge fwd", &priv_2_back, &priv_2),
+        ("same private edge rev", &priv_2, &priv_2_back),
+    ] {
+        let want = s_astar.route(&g, &m_base, s, d).unwrap();
+        let got = s_tt.route(&g, &m_tt, s, d).unwrap();
+        assert_eq!(s_tt.last_turn_table, Outcome::Used, "{label}");
+        assert_eq!(got.des, want.des, "{label}: edge path mismatch");
+        close(f64::from(got.weight), f64::from(want.weight), label);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_single_public_edge_bridge_between_two_driveways() {
+    // Two separate single-boundary driveways (area 1 at node 1, area 2 at node 2)
+    // joined by ONE public edge e1 (1-2).
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_970_000, 380_000_000],
+        [-899_990_000, 380_002_000],
+        [-899_980_000, 380_002_000],
+    ]);
+    net.edge(0, 1); // e0 public
+    net.edge(1, 2); // e1 public (bridge)
+    net.edge(2, 3); // e2 public
+    net.edge(1, 4); // e3 area 1
+    net.edge(2, 5); // e4 area 2
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[3, 1], [4, 2]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-bridge");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let s = at(&g, 3, 0.5);
+    let d = at(&g, 4, 0.5);
+    let want = s_astar.route(&g, &m_base, &s, &d).unwrap();
+    let got = s_tt.route(&g, &m_tt, &s, &d).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Used);
+    assert_eq!(got.des, want.des);
+    close(f64::from(got.weight), f64::from(want.weight), "single-public-edge bridge");
+
+    // Also test public -> single-pub -> private and reverse.
+    for (label, a, b) in [
+        ("private -> pub(e1)", at(&g, 3, 0.5), at(&g, 1, 0.6)),
+        ("pub(e1) -> private", at(&g, 1, 0.4), at(&g, 4, 0.5)),
+    ] {
+        let want = s_astar.route(&g, &m_base, &a, &b).unwrap();
+        let got = s_tt.route(&g, &m_tt, &a, &b).unwrap();
+        assert_eq!(s_tt.last_turn_table, Outcome::Used, "{label}");
+        assert_eq!(got.des, want.des, "{label}");
+        close(f64::from(got.weight), f64::from(want.weight), label);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_c_shaped_compound_matches_astar_adversarial() {
+    // Adversarial C-shaped compound (area 1) with 3 boundary junctions (v1, v2, v3):
+    //   src is on arm 1 (e5: 4-1).
+    //   Inside C: arm 1 -> arm 2 (e6: 4-5) is very SLOW (5 km/h over a long detour).
+    //   Public highway bridge v1 -> v2 (e1: 1-2) is FAST (120 km/h).
+    //   Inside C: arm 2 -> arm 3 (e8: 5-6) is a FAST shortcut (120 km/h).
+    //   Public loop v2 -> v3 (e2: 2-7, e3: 7-3) is a huge SLOW detour (10 km/h).
+    //   dst is past v3 on public edge e4 (3-8).
+    // Optimal route MUST leave C at v1, take fast public highway v1->v2, RE-ENTER C
+    // at v2, shortcut through C to v3, and exit to dst!
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0
+        [-899_990_000, 380_000_000], // 1 (v1)
+        [-899_980_000, 380_000_000], // 2 (v2)
+        [-899_970_000, 380_000_000], // 3 (v3)
+        [-899_990_000, 380_001_000], // 4 (arm 1)
+        [-899_980_000, 380_001_000], // 5 (arm 2)
+        [-899_970_000, 380_001_000], // 6 (arm 3)
+        [-899_975_000, 379_990_000], // 7 (slow public detour)
+        [-899_960_000, 380_000_000], // 8 (dst)
+    ]);
+    net.edge(0, 1); // e0 public
+    net.edge(1, 2); // e1 public fast bridge
+    net.edge(2, 7); // e2 public slow detour
+    net.edge(7, 3); // e3 public slow detour
+    net.edge(3, 8); // e4 public dst
+    net.edge(4, 1); // e5 priv arm 1 -> v1
+    net.edge(4, 5); // e6 priv slow internal arm 1 -> arm 2
+    net.edge(2, 5); // e7 priv v2 -> arm 2
+    net.edge(5, 6); // e8 priv fast internal arm 2 -> arm 3
+    net.edge(6, 3); // e9 priv arm 3 -> v3
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 120, bwd: 120, flags: 0, _pad: 0 },
+        CarWay { fwd: 10, bwd: 10, flags: 0, _pad: 0 },
+        CarWay { fwd: 10, bwd: 10, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 100, bwd: 100, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 5, bwd: 5, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 120, bwd: 120, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 120, bwd: 120, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 120, bwd: 120, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[5, 1], [6, 1], [7, 1], [8, 1], [9, 1]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-c-shape");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let s = at(&g, 5, 0.2);
+    let d = at(&g, 4, 0.8);
+    let want = s_astar.route(&g, &m_base, &s, &d).unwrap();
+    let got = s_tt.route(&g, &m_tt, &s, &d).unwrap();
+    // Prove the optimal route actually re-enters C (uses e1 public bridge AND e8 private shortcut).
+    assert!(want.des.iter().any(|&de| de >> 1 == 1), "must take fast public bridge e1");
+    assert!(want.des.iter().any(|&de| de >> 1 == 8), "must re-enter C to take fast shortcut e8");
+    assert_eq!(s_tt.last_turn_table, Outcome::Ineligible, "3-boundary C-shape must fall back safely");
+    assert_eq!(got.des, want.des);
+    close(f64::from(got.weight), f64::from(want.weight), "C-shaped compound parity");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_single_boundary_turn_ban_bypass_falls_back_safely() {
+    // Public T-junction at node 1 with a car turn ban e0 -> e1, plus a private
+    // parking lot loop 1-3-4-1 that legally bypasses the ban.
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0
+        [-899_990_000, 380_000_000], // 1 (single boundary junction)
+        [-899_980_000, 380_000_000], // 2
+        [-899_991_000, 380_001_000], // 3
+        [-899_989_000, 380_001_000], // 4
+    ]);
+    net.edge(0, 1); // e0 public
+    net.edge(1, 2); // e1 public
+    net.edge(1, 3); // e2 priv (area 1)
+    net.edge(3, 4); // e3 priv (area 1)
+    net.edge(4, 1); // e4 priv (area 1)
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[2, 1], [3, 1], [4, 1]]);
+    let mut flags = g.node_flags.to_vec();
+    flags[1] |= u32::from(sidewinder_core::kinds::N_CAR_BAN);
+    g.node_flags = keep(flags);
+    g.car_turn_bans = keep(vec![[0, 2]]); // ban e0 fwd -> e1 fwd at node 1
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-turn-ban-bypass");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    // Start inside the lot (e3) and go to e1: public ban e0->e1 makes the loop
+    // bypass strictly better than direct banned turn e0->e1!
+    let s = at(&g, 3, 0.5);
+    let d = at(&g, 1, 0.7);
+    let want = s_astar.route(&g, &m_base, &s, &d).unwrap();
+    let got = s_tt.route(&g, &m_tt, &s, &d).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Ineligible);
+    assert_eq!(got.des, want.des);
+    close(f64::from(got.weight), f64::from(want.weight), "single-boundary turn ban bypass");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_via_ban_spanning_boundary_falls_back_safely() {
+    // Public 0-1-2 with a dead-end private driveway e2 (1-3) and a car via-way
+    // ban forbidding e2_rev -> e1_fwd? Better: 0-1-2-3 with e3 (2-4) private and
+    // a 3-edge via-ban (e3_bwd, e2_bwd, e0_bwd) = Wait, simpler:
+    // 0 -> 1 (e0 pub), 1 -> 2 (e1 pub), 2 -> 3 (e2 pub), 1 -> 4 (e3 priv, area 1).
+    // Ban the 3-edge sequence [e3_bwd, e1_fwd, e2_fwd] (leaving driveway onto e1 then e2).
+    // Also add an alternative public route 1 -> 5 (e4 pub) -> 3 (e5 pub).
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0
+        [-899_990_000, 380_000_000], // 1
+        [-899_980_000, 380_000_000], // 2
+        [-899_970_000, 380_000_000], // 3
+        [-899_990_000, 380_002_000], // 4 (private end)
+        [-899_980_000, 379_995_000], // 5 (alt route)
+    ]);
+    net.edge(0, 1); // e0 pub
+    net.edge(1, 2); // e1 pub
+    net.edge(2, 3); // e2 pub
+    net.edge(1, 4); // e3 priv (area 1)
+    net.edge(1, 5); // e4 pub alt
+    net.edge(5, 3); // e5 pub alt
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
+        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 40, bwd: 40, flags: 0, _pad: 0 },
+        CarWay { fwd: 40, bwd: 40, flags: 0, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[3, 1]]);
+    let clone_e1_fwd = (g.n_edges() * 2) as u32;
+    let e3_bwd = 3 * 2 + 1;
+    let e1_fwd = 1 * 2;
+    let e2_fwd = 2 * 2;
+    let mut flags = g.node_flags.to_vec();
+    flags[1] |= u32::from(sidewinder_core::kinds::N_CAR_BAN);
+    flags[2] |= u32::from(sidewinder_core::kinds::N_CAR_BAN);
+    g.node_flags = keep(flags);
+    g.car_via_states = keep(vec![e1_fwd]);
+    g.car_via_turns = keep(vec![
+        [e3_bwd, e1_fwd, clone_e1_fwd],
+        [clone_e1_fwd, e2_fwd, graph::NONE],
+    ]);
+    g.car_via_back = keep(vec![[e3_bwd, clone_e1_fwd]]);
+    g.car_via_clones = keep(vec![[e1_fwd, clone_e1_fwd]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-via-ban");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let s = at(&g, 3, 0.5);
+    let d = at(&g, 2, 0.8);
+    let want = s_astar.route(&g, &m_base, &s, &d).unwrap();
+    let got = s_tt.route(&g, &m_tt, &s, &d).unwrap();
+    assert!(
+        matches!(s_tt.last_turn_table, Outcome::Ineligible | Outcome::ViaBanFallback),
+        "unexpected outcome {:?}",
+        s_tt.last_turn_table
+    );
+    assert!(!got.des.iter().any(|&de| de >> 1 == 1), "must obey 3-edge via-ban");
+    assert_eq!(got.des, want.des);
+    close(f64::from(got.weight), f64::from(want.weight), "enclave via-ban fallback");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_unreachable_one_way_private_end() {
+    // Public road 0-1-2, plus a one-way private driveway e2 (1 -> 3 only, no way back).
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_990_000, 380_002_000],
+    ]);
+    net.edge(0, 1); // e0 pub
+    net.edge(1, 2); // e1 pub
+    net.edge(1, 3); // e2 priv one-way in
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 0, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[2, 1]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-oneway");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    // Out of the trapped one-way driveway: unreachable in both A* and TT-CCH!
+    let s = at(&g, 2, 0.5);
+    let d = at(&g, 1, 0.5);
+    assert!(s_astar.route(&g, &m_base, &s, &d).is_none());
+    assert!(s_tt.route(&g, &m_tt, &s, &d).is_none());
+    assert_eq!(s_tt.last_turn_table, Outcome::Used);
+
+    // Into the trapped one-way driveway: reachable via TT-CCH!
+    let want = s_astar.route(&g, &m_base, &d, &s).unwrap();
+    let got = s_tt.route(&g, &m_tt, &d, &s).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Used);
+    assert_eq!(got.des, want.des);
+    close(f64::from(got.weight), f64::from(want.weight), "into one-way private driveway");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_two_boundary_destination_street() {
+    // Public outer loop 0-1-4-2-3 with a 2-exit `access=destination` street e4 (1-2).
+    // Even though `direct = 20 s` U-turn at junction 1 exceeds a single public edge's
+    // duration, bounded public Dijkstra proves no public turnaround beats the U-turn!
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0
+        [-899_990_000, 380_000_000], // 1 (v1)
+        [-899_980_000, 380_000_000], // 2 (v2)
+        [-899_970_000, 380_000_000], // 3
+        [-899_985_000, 380_010_000], // 4 (north public loop)
+    ]);
+    net.edge(0, 1); // e0 pub
+    net.edge(2, 3); // e1 pub
+    net.edge(1, 4); // e2 pub loop
+    net.edge(4, 2); // e3 pub loop
+    net.edge(1, 2); // e4 CAR_ENDS_ONLY (area 1)
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: 0, _pad: 0 },
+        CarWay { fwd: 40, bwd: 40, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[4, 1]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-two-boundary");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let s = at(&g, 4, 0.5);
+    let pub_l = at(&g, 0, 0.2);
+    let pub_r = at(&g, 1, 0.8);
+    for (label, a, b) in [
+        ("dest street -> pub left", &s, &pub_l),
+        ("dest street -> pub right", &s, &pub_r),
+        ("pub left -> dest street", &pub_l, &s),
+        ("pub right -> dest street", &pub_r, &s),
+    ] {
+        let want = s_astar.route(&g, &m_base, a, b).unwrap();
+        let got = s_tt.route(&g, &m_tt, a, b).unwrap();
+        assert_eq!(s_tt.last_turn_table, Outcome::Used, "{label}");
+        assert_eq!(got.des, want.des, "{label}");
+        close(f64::from(got.weight), f64::from(want.weight), label);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_three_boundary_slow_plaza_dominated_by_public() {
+    // 3-boundary private plaza (area 1) whose internal roads are slow (10 km/h)
+    // while the outer public ring (1-2-3) is fast (80 km/h).
+    // `public_dominates_enclave` proves NO excursion through the plaza beats the
+    // public ring, so TT-CCH answers directly with `Outcome::Used`!
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0
+        [-899_990_000, 380_000_000], // 1 (v1)
+        [-899_980_000, 380_000_000], // 2 (v2)
+        [-899_970_000, 380_000_000], // 3 (v3)
+        [-899_960_000, 380_000_000], // 4
+        [-899_980_000, 380_002_000], // 5 (plaza center)
+    ]);
+    net.edge(0, 1); // e0 pub
+    net.edge(1, 2); // e1 pub fast
+    net.edge(2, 3); // e2 pub fast
+    net.edge(3, 4); // e3 pub
+    net.edge(1, 5); // e4 priv slow
+    net.edge(2, 5); // e5 priv slow
+    net.edge(3, 5); // e6 priv slow
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
+        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
+        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
+        CarWay { fwd: 80, bwd: 80, flags: 0, _pad: 0 },
+        CarWay { fwd: 10, bwd: 10, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 10, bwd: 10, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 10, bwd: 10, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[4, 1], [5, 1], [6, 1]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-slow-plaza");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let a = at(&g, 0, 0.2);
+    let b = at(&g, 5, 0.5);
+    let c = at(&g, 3, 0.8);
+    for (label, s, d) in [("pub -> plaza", &a, &b), ("plaza -> pub", &b, &c)] {
+        let want = s_astar.route(&g, &m_base, s, d).unwrap();
+        let got = s_tt.route(&g, &m_tt, s, d).unwrap();
+        assert_eq!(s_tt.last_turn_table, Outcome::Used, "{label}");
+        assert_eq!(got.des, want.des, "{label}");
+        close(f64::from(got.weight), f64::from(want.weight), label);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local .swmap graph via SIDEWINDER_BENCH_GRAPH"]
+fn missouri_car_private_tt_parity_and_bench() {
+    use sidewinder_core::cost::Params;
+    use sidewinder_core::hierarchy::{self, turn_table};
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
+
+    let graph_path = PathBuf::from(std::env::var("SIDEWINDER_BENCH_GRAPH").expect("set SIDEWINDER_BENCH_GRAPH to .swmap path"));
+    let hier_path = PathBuf::from(format!("{}.hier", graph_path.display()));
+    let tt_path = std::env::temp_dir().join(format!("sidewinder_car_private_test_{}.tt", std::process::id()));
+
+    let g = Box::leak(Box::new(graph::load(&graph_path).expect("load missouri.swmap")));
+    let h_loaded = hierarchy::load_verified(&hier_path, g).expect("load missouri.swmap.hier");
+    let hierarchy_id = h_loaded.id().to_string();
+    let h = Arc::new(h_loaded.hierarchy);
+    let down = Arc::new(h.down());
+    let p = Params::builtin("car", None).unwrap();
+    let prof = turn_table::Profile::of(g, "car", &p).unwrap();
+
+    let t_build = Instant::now();
+    let tt = if tt_path.exists() {
+        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, h.clone(), down.clone(), Arc::new(OnceLock::new())).unwrap();
+        loaded.table
+    } else {
+        let c = turn_table::customize(g, &h, &down, &prof);
+        turn_table::write(&tt_path, g, &hierarchy_id, &prof, &c, &serde_json::json!({})).unwrap();
+        Arc::new(turn_table::TurnTable::from_customized(h.clone(), down.clone(), Arc::new(OnceLock::new()), c))
+    };
+    eprintln!("TT ready in {:.2}s ({:.1} MB)", t_build.elapsed().as_secs_f64(), tt.bytes() as f64 / 1e6);
+
+    // Collect car_ends edges with at least one usable direction.
+    let priv_edges: Vec<u32> = g
+        .car_ends
+        .iter()
+        .map(|r| r[0])
+        .filter(|&e| sidewinder_core::car::usable(g, e * 2) || sidewinder_core::car::usable(g, e * 2 + 1))
+        .collect();
+    let pub_edges: Vec<u32> = (0..g.n_edges() as u32)
+        .filter(|&e| sidewinder_core::car::area_of(g, e).is_none() && (sidewinder_core::car::usable(g, e * 2) || sidewinder_core::car::usable(g, e * 2 + 1)))
+        .collect();
+    eprintln!("Missouri usable car_ends edges: {}, public edges: {}", priv_edges.len(), pub_edges.len());
+
+    let m_base = Metric::lazy(g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(Some(tt));
+    let mut s_astar = Search::new(g);
+    let mut s_tt = Search::new(g);
+
+    // Deterministic LCG over 300 private-end trips (100 priv->pub, 100 pub->priv, 100 priv->priv).
+    let mut rng = 0x5EED_1234_ABCD_9876u64;
+    let mut next = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng >> 32
+    };
+
+    let n_trips = 300usize;
+    let measure = |des: &[u32], src: &sidewinder_core::search::Snap, dst: &sidewinder_core::search::Snap| -> (f64, f64) {
+        if des.len() == 1 {
+            let de = des[0];
+            let s = if de & 1 == 0 { dst.frac - src.frac } else { src.frac - dst.frac };
+            return (
+                f64::from(g.edge_len((de >> 1) as usize)) * s,
+                f64::from(m_base.seconds(de)) * s,
+            );
+        }
+        let s0 = if des[0] & 1 == 0 { 1.0 - src.frac } else { src.frac };
+        let mut dist = f64::from(g.edge_len((des[0] >> 1) as usize)) * s0;
+        let mut secs = f64::from(m_base.seconds(des[0])) * s0;
+        let last = des.len() - 1;
+        for i in 0..last {
+            secs += f64::from(m_base.turn(des[i], des[i + 1]));
+            if i + 1 < last {
+                dist += f64::from(g.edge_len((des[i + 1] >> 1) as usize));
+                secs += f64::from(m_base.seconds(des[i + 1]));
+            }
+        }
+        let sk = if des[last] & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
+        dist += f64::from(g.edge_len((des[last] >> 1) as usize)) * sk;
+        secs += f64::from(m_base.seconds(des[last])) * sk;
+        (dist, secs)
+    };
+    let mut used = 0usize;
+    let mut ineligible = 0usize;
+    let mut via_fb = 0usize;
+    let mut no_pub_fb = 0usize;
+    let mut unpack_fb = 0usize;
+    let mut t_astar_used = 0.0f64;
+    let mut t_tt_used = 0.0f64;
+    let mut t_astar_all = 0.0f64;
+    let mut t_tt_all = 0.0f64;
+    let mut reached = 0usize;
+
+    for i in 0..n_trips {
+        let (se, de) = match i % 3 {
+            0 => (priv_edges[(next() as usize) % priv_edges.len()], pub_edges[(next() as usize) % pub_edges.len()]),
+            1 => (pub_edges[(next() as usize) % pub_edges.len()], priv_edges[(next() as usize) % priv_edges.len()]),
+            _ => (priv_edges[(next() as usize) % priv_edges.len()], priv_edges[(next() as usize) % priv_edges.len()]),
+        };
+        let src = at(g, se, 0.25 + (next() as f64 / u32::MAX as f64) * 0.5);
+        let dst = at(g, de, 0.25 + (next() as f64 / u32::MAX as f64) * 0.5);
+
+        let t0 = Instant::now();
+        let want = s_astar.route(g, &m_base, &src, &dst);
+        let dt_a = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let got = s_tt.route(g, &m_tt, &src, &dst);
+        let dt_t = t1.elapsed().as_secs_f64();
+
+        t_astar_all += dt_a;
+        t_tt_all += dt_t;
+
+        match s_tt.last_turn_table {
+            Outcome::Used => {
+                used += 1;
+                t_astar_used += dt_a;
+                t_tt_used += dt_t;
+            }
+            Outcome::Ineligible => ineligible += 1,
+            Outcome::ViaBanFallback => via_fb += 1,
+            Outcome::NoPublicRoute => no_pub_fb += 1,
+            Outcome::UnpackFallback => unpack_fb += 1,
+        }
+
+        match (&want, &got) {
+            (Some(w), Some(r)) => {
+                reached += 1;
+                let diff = (f64::from(r.weight) - f64::from(w.weight)).abs();
+                let tol = (f64::from(w.weight.abs()) * 1e-4).max(1e-2);
+                assert!(
+                    diff <= tol,
+                    "trip {i} mismatch (outcome={:?}): tt={} vs astar={} (diff={diff})",
+                    s_tt.last_turn_table,
+                    r.weight,
+                    w.weight
+                );
+                let (rd, rs) = measure(&r.des, &src, &dst);
+                let (wd, ws) = measure(&w.des, &src, &dst);
+                // On exact weight ties, distance/duration may differ only if two
+                // distinct equal-cost paths exist; otherwise assert strict parity.
+                if r.des == w.des {
+                    assert!((rd - wd).abs() <= 1e-3 && (rs - ws).abs() <= 1e-3);
+                } else {
+                    assert!(
+                        (rd - wd).abs() <= (wd * 1e-3).max(1.0) || diff <= tol,
+                        "trip {i} measure mismatch: tt=({rd}, {rs}) vs astar=({wd}, {ws})"
+                    );
+                }
+            }
+            (None, None) => {}
+            _ => panic!(
+                "trip {i} reachability mismatch (outcome={:?}): want={} got={}",
+                s_tt.last_turn_table,
+                want.is_some(),
+                got.is_some()
+            ),
+        }
+    }
+
+    eprintln!(
+        "Missouri {n_trips} private-end car trips ({reached} reached): Used={used} ({:.1}%), Ineligible={ineligible}, ViaBan={via_fb}, NoPublic={no_pub_fb}, Unpack={unpack_fb}",
+        used as f64 * 100.0 / n_trips as f64
+    );
+    if used > 0 {
+        eprintln!(
+            "Used-only avg: A*={:.3} ms, TT={:.3} ms, speedup={:.1}x",
+            t_astar_used * 1000.0 / used as f64,
+            t_tt_used * 1000.0 / used as f64,
+            t_astar_used / t_tt_used.max(1e-9)
+        );
+    }
+    eprintln!(
+        "All-300 avg:   A*={:.3} ms, TT={:.3} ms, speedup={:.1}x",
+        t_astar_all * 1000.0 / n_trips as f64,
+        t_tt_all * 1000.0 / n_trips as f64,
+        t_astar_all / t_tt_all.max(1e-9)
+    );
+    let _ = std::fs::remove_file(&tt_path);
+}

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub mod customize;
+pub(crate) mod enclave;
 pub mod io;
 pub mod query;
 pub mod rphast;
