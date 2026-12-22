@@ -12,7 +12,8 @@
 //! 2. Sub-millisecond exact distance lower-bound proofs in
 //!    `plan::distance::longer_than` via bidirectional elimination-tree search.
 
-use super::customize::{HEAVY_TRIANGLES, Potentials, TopologyPrep, basic_level_parallel};
+use super::customize::{HEAVY_TRIANGLES, Potentials, TopologyPrep};
+use super::multifrontal;
 use super::weights::{self, ArcWeights};
 use super::{Down, Hierarchy, Junctions};
 use crate::cost::{Metric, Params};
@@ -161,22 +162,18 @@ fn encode_symmetric(w: &[AtomicU64]) -> (Vec<u16>, u64, u64) {
 }
 
 /// Symmetric basic CCH customization: one `AtomicU64` per arc (half the builder
-/// RAM of directed `customize::basic`), pulling lower triangles `z < x < y`
-/// level by level from leaves to roots.
+/// RAM of directed `customize::basic`), using dense multifrontal elimination
+/// over `prep.supernodes`.
 fn basic_symmetric(
     h: &Hierarchy,
-    down: &Down,
+    _down: &Down,
     j: &Junctions,
     stretch_len: &[f32],
     heavy: usize,
     prep: &TopologyPrep,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<AtomicU64>> {
-    assert_eq!(stretch_len.len(), j.n_stretches());
-    basic_level_parallel(h, down, j, heavy, prep, stop, |de| {
-        let len = stretch_len[(de >> 1) as usize];
-        len.is_finite().then(|| f64::from(len))
-    })
+    multifrontal::basic_symmetric(h, j, stretch_len, &prep.junction, &prep.supernodes, heavy, stop)
 }
 
 /// Computes undirected stretch lengths in metres for `scope` (`INF` where excluded).

@@ -42,17 +42,20 @@ use std::path::{Path, PathBuf};
 
 pub mod customize;
 pub mod distance;
+mod multifrontal;
 mod order;
 pub mod pool;
 mod rank_map;
 pub mod reuse;
 pub mod rphast;
+pub mod supernode;
 pub mod turn_table;
 pub mod weights;
 pub use customize::{Estimate, Potentials};
 pub use order::{Lift, OrderParams, junction_order, order};
 pub use pool::Pool;
 pub use rphast::{NodeRphastQuery, NodeTargetSelection};
+pub use supernode::{SupernodeStats, SupernodeTree};
 pub use turn_table::TurnTable;
 
 /// The `.hier` file: `graph_id`, rank, the upward arcs, optional downward

@@ -876,18 +876,31 @@ fn pruning_is_the_same_on_any_number_of_threads_and_stops() {
             assert!(got == one, "{threads} threads, heavy from {heavy}");
         }
     }
-    let levels = customize::levels(&h).0.len() - 1;
-    for at in [0, 1, levels - 1, levels, levels + 1, 2 * levels - 1] {
+    // Single-threaded deterministic cooperative cancellation check across both passes.
+    let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let total_polls = AtomicUsize::new(0);
+    let count_stop = || {
+        total_polls.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    assert!(single.install(|| customize::pruned_until(&h, &down, &j, &w, 0, &count_stop)).is_some());
+    let polls = total_polls.into_inner();
+    assert!(polls >= 2, "expected cooperative stop checks across both passes, got {polls}");
+    for at in [0, 1, polls / 2, polls - 1] {
         let asked = AtomicUsize::new(0);
         let stop = || asked.fetch_add(1, Ordering::Relaxed) >= at;
         assert!(
-            customize::pruned_until(&h, &down, &j, &w, 0, &stop).is_none(),
-            "stopped at level {at} of {levels} each way"
+            single.install(|| customize::pruned_until(&h, &down, &j, &w, 0, &stop)).is_none(),
+            "stopped at poll {at} of {polls}"
         );
     }
     let asked = AtomicUsize::new(0);
-    let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 2 * levels;
-    assert!(customize::pruned_until(&h, &down, &j, &w, 0, &stop).is_some());
+    let stop = || asked.fetch_add(1, Ordering::Relaxed) >= polls;
+    assert!(single.install(|| customize::pruned_until(&h, &down, &j, &w, 0, &stop)).is_some());
+    // Multi-threaded immediate and early cancellation.
+    assert!(customize::pruned_until(&h, &down, &j, &w, 0, &|| true).is_none());
+    let asked = AtomicUsize::new(0);
+    assert!(customize::pruned_until(&h, &down, &j, &w, 0, &|| asked.fetch_add(1, Ordering::Relaxed) >= 1).is_none());
 }
 
 /// A weights file holds the codes it was written with, names its profile,

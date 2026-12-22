@@ -20,13 +20,17 @@
 //! (`weights::encode`), or to f32 for tests and measurements. A stored
 //! weight is never more than the real cost of a path it stands for.
 
+use super::multifrontal;
+use super::supernode::SupernodeTree;
 use super::weights::{self, ArcWeights};
 use super::{Down, Hierarchy, Junctions};
 use crate::cost::INF;
 use crate::graph::NONE;
 use rayon::prelude::*;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// `a + b`, rounded down to the f32 below the exact sum.
 #[inline]
@@ -125,16 +129,19 @@ pub fn exact_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], he
 }
 
 /// Topology-derived data shared across profile customizations on the same
-/// [`Hierarchy`]: the elimination-tree level CSR and the inverse rank map
-/// (`junction[rank] == junction_id`).
+/// [`Hierarchy`]: the elimination-tree level CSR, the inverse rank map
+/// (`junction[rank] == junction_id`), and the supernodal elimination-tree
+/// decomposition.
 pub struct TopologyPrep {
     pub(crate) level_first: Vec<u32>,
     pub(crate) level_items: Vec<u32>,
     pub(crate) junction: Vec<u32>,
+    pub(crate) supernodes: SupernodeTree,
 }
 
 impl TopologyPrep {
-    /// Computes elimination-tree levels and the inverse rank permutation for `h`.
+    /// Computes elimination-tree levels, supernodal decomposition, and the
+    /// inverse rank permutation for `h`.
     pub fn new(h: &Hierarchy) -> Self {
         let n = h.n_states();
         let mut junction = vec![0u32; n];
@@ -144,8 +151,8 @@ impl TopologyPrep {
         Self::with_order(h, junction)
     }
 
-    /// Computes elimination-tree levels for `h`, reusing an existing inverse
-    /// rank permutation (`order[rank] == junction_id`).
+    /// Computes elimination-tree levels and supernodal decomposition for `h`,
+    /// reusing an existing inverse rank permutation (`order[rank] == junction_id`).
     pub fn with_order(h: &Hierarchy, order: Vec<u32>) -> Self {
         assert_eq!(order.len(), h.n_states(), "order length mismatch");
         debug_assert!(
@@ -155,11 +162,12 @@ impl TopologyPrep {
                 .all(|(r, &v)| (v as usize) < h.rank.len() && h.rank[v as usize] == r as u32),
             "order is not the inverse of h.rank"
         );
-        let (level_first, level_items) = levels(h);
+        let ((level_first, level_items), supernodes) = rayon::join(|| levels(h), || SupernodeTree::new(h));
         Self {
             level_first,
             level_items,
             junction: order,
+            supernodes,
         }
     }
 
@@ -167,9 +175,14 @@ impl TopologyPrep {
     pub fn n_levels(&self) -> usize {
         self.level_first.len().saturating_sub(1)
     }
+
+    /// Supernodal elimination-tree decomposition for `h`.
+    pub fn supernodes(&self) -> &SupernodeTree {
+        &self.supernodes
+    }
 }
 
-/// `exact`, asking `stop` before each level of the elimination tree: None
+/// `exact`, asking `stop` cooperatively during customization: None
 /// once it says stop (the server's customizer, cancelled by a shutdown).
 /// What was done is dropped.
 pub fn exact_until(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f64; 2]>> {
@@ -198,16 +211,13 @@ pub fn exact_until_with_prep(
 /// `exact`'s weights as they're worked out: f64 bits, each arc's own.
 type Shared = Vec<[AtomicU64; 2]>;
 
-/// Basic customization into `Shared`, using precomputed topology data.
-fn basic(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize, prep: &TopologyPrep, stop: &(dyn Fn() -> bool + Sync)) -> Option<Shared> {
-    assert_eq!(weights.len(), j.n_stretches() * 2);
-    basic_level_parallel(h, down, j, heavy, prep, stop, |de| {
-        Some([f64::from(weights[de as usize]), f64::from(weights[(de ^ 1) as usize])])
-    })
+/// Basic customization into `Shared`, using precomputed supernodal topology data.
+fn basic(h: &Hierarchy, _down: &Down, j: &Junctions, weights: &[f32], heavy: usize, prep: &TopologyPrep, stop: &(dyn Fn() -> bool + Sync)) -> Option<Shared> {
+    multifrontal::basic_directed(h, j, weights, &prep.junction, &prep.supernodes, heavy, stop)
 }
 
-/// Cell storage abstraction for [`basic_level_parallel`], instantiated for
-/// directed `[f64; 2]` weights and symmetric `f64` distances.
+/// Legacy level-by-level cell storage abstraction kept for bit-exact parity tests.
+#[cfg(test)]
 pub(crate) trait BasicCell: Copy + Send + Sync {
     type Atomic: Send + Sync;
     const INF: Self;
@@ -219,6 +229,7 @@ pub(crate) trait BasicCell: Copy + Send + Sync {
     fn is_inf(self) -> bool;
 }
 
+#[cfg(test)]
 impl BasicCell for [f64; 2] {
     type Atomic = [AtomicU64; 2];
     const INF: Self = [f64::INFINITY; 2];
@@ -258,6 +269,7 @@ impl BasicCell for [f64; 2] {
     }
 }
 
+#[cfg(test)]
 impl BasicCell for f64 {
     type Atomic = AtomicU64;
     const INF: Self = f64::INFINITY;
@@ -293,9 +305,9 @@ impl BasicCell for f64 {
     }
 }
 
-/// Level-parallel bottom-up basic CCH triangle-pulling driver shared across
-/// directed weight customization (`[f64; 2]`) and symmetric distance
-/// customization (`f64`).
+/// Legacy level-parallel bottom-up basic CCH triangle-pulling reference kept
+/// under `#[cfg(test)]` to prove bit-exact parity of the multifrontal engine.
+#[cfg(test)]
 pub(crate) fn basic_level_parallel<W: BasicCell>(
     h: &Hierarchy,
     down: &Down,
@@ -414,13 +426,15 @@ pub const HEAVY_TRIANGLES: usize = 1 << 12;
 /// Perfect customization (Dibbelt, Strasser and Wagner's section
 /// 3.3): every arc's weight each way is the cheapest way between its ends
 /// through any junctions at all (`[up, down]`, INF where there is none).
-/// `exact`, then a pass down the elimination tree's levels, root first.
+/// `exact`, then a multifrontal pass back down the supernode tree, root first.
 #[doc(hidden)]
 pub fn perfect_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], heavy: usize) -> Vec<[f64; 2]> {
     let prep = TopologyPrep::new(h);
     let w = basic(h, down, j, weights, heavy, &prep, &|| false).expect("never stopped");
-    perfect(h, &w, heavy, &prep.level_first, &prep.level_items, &|| false).expect("never stopped");
-    w.into_iter().map(|[a, b]| [unmarked(a.into_inner()), unmarked(b.into_inner())]).collect()
+    multifrontal::perfect_directed(h, &prep.supernodes, &w, false, heavy, &|| false).expect("never stopped");
+    w.into_iter()
+        .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
+        .collect()
 }
 
 /// `exact`'s weights with every direction a cheaper way through higher
@@ -462,9 +476,13 @@ pub fn pruned_until_with_prep(
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<(Vec<[f64; 2]>, u64)> {
     let w = basic(h, down, j, weights, heavy, prep, stop)?;
-    let dropped = perfect(h, &w, heavy, &prep.level_first, &prep.level_items, stop)?;
-    let kept = |bits: u64| if bits & SIGN != 0 { f64::INFINITY } else { f64::from_bits(bits) };
-    Some((w.into_iter().map(|[a, b]| [kept(a.into_inner()), kept(b.into_inner())]).collect(), dropped))
+    let dropped = multifrontal::perfect_directed(h, &prep.supernodes, &w, true, heavy, stop)?;
+    Some((
+        w.into_iter()
+            .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
+            .collect(),
+        dropped,
+    ))
 }
 
 /// `pruned_until`, never stopped.
@@ -472,33 +490,22 @@ pub fn pruned_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], h
     pruned_until(h, down, j, weights, heavy, &|| false).expect("never stopped")
 }
 
-/// The f64 sign bit: weights are never negative, so in `perfect` it marks
-/// a direction beaten through higher junctions (including -0.0, beaten at
-/// nothing).
+/// The f64 sign bit: weights are never negative, so in the legacy `perfect`
+/// reference it marks a direction beaten through higher junctions.
+#[cfg(test)]
 const SIGN: u64 = 1 << 63;
 
-/// A weight from `perfect`'s bits, marked or not.
+/// A weight from the legacy `perfect` reference's bits, marked or not.
+#[cfg(test)]
 #[inline(always)]
 fn unmarked(bits: u64) -> f64 {
     f64::from_bits(bits & !SIGN)
 }
 
-/// The pass down: `w` from `exact` to perfect, in place, each direction
-/// that changed marked (`SIGN`); how many changed from a finite weight.
-/// None once `stop` says stop, before a level.
-///
-/// A junction `x` works out only its own upward arcs, from their weights
-/// from `exact` and the arcs among its upper neighbours (a clique), all
-/// its ancestors and on higher levels, perfect by then: the cheapest way
-/// from `x` to an upper neighbour `v` leaves `x`'s cells first at some
-/// upper neighbour `u` (`v` itself if never), by a way through lower
-/// junctions only, which `exact`'s `x`-`u` is, then takes the cheapest way
-/// from `u` to `v`, perfect `u`-`v`; and back alike. So every triangle
-/// `x < u < v` once, each way: `x`-`v` through `u` and `x`-`u` through `v`.
-/// A junction with many triangles (`heavy` or more) does them in parallel,
-/// each task into its own copy, as `exact` does; the least is the same in
-/// any order.
-fn perfect(h: &Hierarchy, w: &[[AtomicU64; 2]], heavy: usize, first: &[u32], items: &[u32], stop: &(dyn Fn() -> bool + Sync)) -> Option<u64> {
+/// Legacy level-by-level top-down perfect customization reference kept under
+/// `#[cfg(test)]` to prove bit-exact parity of the multifrontal engine.
+#[cfg(test)]
+fn perfect_level_parallel(h: &Hierarchy, w: &[[AtomicU64; 2]], heavy: usize, first: &[u32], items: &[u32], stop: &(dyn Fn() -> bool + Sync)) -> Option<u64> {
     let load = |idx: usize| -> [f64; 2] {
         let pair = &w[idx];
         [unmarked(pair[0].load(Ordering::Relaxed)), unmarked(pair[1].load(Ordering::Relaxed))]
@@ -780,5 +787,273 @@ mod tests {
                 assert_eq!([a[0].to_bits(), a[1].to_bits()], [b[0].to_bits(), b[1].to_bits()]);
             }
         }
+    }
+
+    fn legacy_exact(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], prep: &TopologyPrep) -> Vec<[f64; 2]> {
+        let w = basic_level_parallel(h, down, j, HEAVY_TRIANGLES, prep, &|| false, |de| {
+            Some([f64::from(weights[de as usize]), f64::from(weights[(de ^ 1) as usize])])
+        })
+        .unwrap();
+        w.into_iter()
+            .map(|[a, b]| [f64::from_bits(a.into_inner()), f64::from_bits(b.into_inner())])
+            .collect()
+    }
+
+    fn legacy_perfect_and_pruned(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], prep: &TopologyPrep) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, u64) {
+        let w = basic_level_parallel(h, down, j, HEAVY_TRIANGLES, prep, &|| false, |de| {
+            Some([f64::from(weights[de as usize]), f64::from(weights[(de ^ 1) as usize])])
+        })
+        .unwrap();
+        let dropped = perfect_level_parallel(h, &w, HEAVY_TRIANGLES, &prep.level_first, &prep.level_items, &|| false).unwrap();
+        let kept = |bits: u64| if bits & SIGN != 0 { f64::INFINITY } else { f64::from_bits(bits) };
+        let mut perf = Vec::with_capacity(w.len());
+        let mut pruned = Vec::with_capacity(w.len());
+        for [a, b] in w {
+            let (ab, bb) = (a.into_inner(), b.into_inner());
+            perf.push([unmarked(ab), unmarked(bb)]);
+            pruned.push([kept(ab), kept(bb)]);
+        }
+        (perf, pruned, dropped)
+    }
+
+    fn legacy_symmetric(h: &Hierarchy, down: &Down, j: &Junctions, stretch_len: &[f32], prep: &TopologyPrep) -> Vec<f64> {
+        let w = basic_level_parallel(h, down, j, HEAVY_TRIANGLES, prep, &|| false, |de| {
+            let len = stretch_len[(de >> 1) as usize];
+            len.is_finite().then(|| f64::from(len))
+        })
+        .unwrap();
+        w.into_iter().map(|a| f64::from_bits(a.into_inner())).collect()
+    }
+
+    fn assert_dir_bit_equal(a: &[[f64; 2]], b: &[[f64; 2]], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: length mismatch");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(
+                [x[0].to_bits(), x[1].to_bits()],
+                [y[0].to_bits(), y[1].to_bits()],
+                "{ctx}: arc {i} mismatch: got {x:?} vs ref {y:?}"
+            );
+        }
+    }
+
+    fn assert_sym_bit_equal(a: &[f64], b: &[f64], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: length mismatch");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{ctx}: arc {i} mismatch: got {x} vs ref {y}");
+        }
+    }
+
+    struct OwnedJunctions {
+        coord: Vec<[i32; 2]>,
+        first_out: Vec<u32>,
+        arc_de: Vec<u32>,
+        from: Vec<u32>,
+        to: Vec<u32>,
+    }
+
+    impl OwnedJunctions {
+        fn build(n: usize, edges: &[(u32, u32)], coords: Option<Vec<[i32; 2]>>) -> Self {
+            let coord = coords.unwrap_or_else(|| (0..n).map(|i| [(i as i32) * 100, ((i * 7) % 13) as i32 * 100]).collect());
+            let mut from = Vec::with_capacity(edges.len());
+            let mut to = Vec::with_capacity(edges.len());
+            let mut lists = vec![Vec::new(); n];
+            for &(a, b) in edges {
+                let e = from.len() as u32;
+                from.push(a);
+                to.push(b);
+                lists[a as usize].push(e * 2);
+                lists[b as usize].push(e * 2 + 1);
+            }
+            let mut first_out = vec![0u32];
+            let mut arc_de = Vec::new();
+            for l in lists {
+                arc_de.extend(l);
+                first_out.push(arc_de.len() as u32);
+            }
+            Self {
+                coord,
+                first_out,
+                arc_de,
+                from,
+                to,
+            }
+        }
+
+        fn as_junctions(&self) -> Junctions<'_> {
+            Junctions {
+                coord: &self.coord,
+                first_out: &self.first_out,
+                arc_de: &self.arc_de,
+                edges: JunctionEdges::V4 {
+                    from: &self.from,
+                    to: &self.to,
+                },
+            }
+        }
+    }
+
+    fn check_all_modes_parity(j: &Junctions<'_>, order: &[u32], dir_w: &[f32], sym_len: &[f32], tag: &str) {
+        let h = junction_hierarchy(j, order).unwrap();
+        let down = h.down();
+        let prep = TopologyPrep::new(&h);
+
+        let ref_ex = legacy_exact(&h, &down, j, dir_w, &prep);
+        let (ref_perf, ref_pruned, ref_dropped) = legacy_perfect_and_pruned(&h, &down, j, dir_w, &prep);
+        let ref_sym = legacy_symmetric(&h, &down, j, sym_len, &prep);
+
+        for threads in [1usize, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for heavy in [0usize, HEAVY_TRIANGLES, usize::MAX] {
+                let ctx = format!("{tag} threads={threads} heavy={heavy}");
+                let (got_ex, got_perf, (got_pruned, got_dropped), got_sym) = pool.install(|| {
+                    let ex = exact_until_with_prep(&h, &down, j, dir_w, heavy, &prep, &|| false).unwrap();
+                    let perf = perfect_with(&h, &down, j, dir_w, heavy);
+                    let pr = pruned_until_with_prep(&h, &down, j, dir_w, heavy, &prep, &|| false).unwrap();
+                    let sym_atoms = multifrontal::basic_symmetric(&h, j, sym_len, &prep.junction, &prep.supernodes, heavy, &|| false).unwrap();
+                    let sym: Vec<f64> = sym_atoms.into_iter().map(|a| f64::from_bits(a.into_inner())).collect();
+                    (ex, perf, pr, sym)
+                });
+                assert_dir_bit_equal(&got_ex, &ref_ex, &format!("{ctx} exact"));
+                assert_dir_bit_equal(&got_perf, &ref_perf, &format!("{ctx} perfect"));
+                assert_eq!(got_dropped, ref_dropped, "{ctx} pruned dropped count");
+                assert_dir_bit_equal(&got_pruned, &ref_pruned, &format!("{ctx} pruned"));
+                assert_sym_bit_equal(&got_sym, &ref_sym, &format!("{ctx} symmetric"));
+            }
+        }
+    }
+
+    #[test]
+    fn multifrontal_edge_cases_bit_exact_vs_reference() {
+        // 1. Empty graph.
+        {
+            let oj = OwnedJunctions::build(0, &[], None);
+            check_all_modes_parity(&oj.as_junctions(), &[], &[], &[], "empty");
+        }
+
+        // 2. Single node (with a self-loop).
+        {
+            let oj = OwnedJunctions::build(1, &[(0, 0)], None);
+            check_all_modes_parity(&oj.as_junctions(), &[0], &[3.5, 4.5], &[3.5], "single-self-loop");
+        }
+
+        // 3. Disconnected multi-component graph with parallel stretches, self-loops,
+        //    asymmetric one-ways, INF weights, and 0.0 weights.
+        {
+            let edges = vec![
+                // Component A: K5 with parallel stretches and self-loops
+                (0, 1),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (0, 4),
+                (1, 2),
+                (1, 3),
+                (1, 4),
+                (2, 3),
+                (2, 4),
+                (3, 4),
+                (2, 2),
+                // Component B: isolated vertex 5
+                // Component C: asymmetric chain with parallel zero-weight edge
+                (6, 7),
+                (7, 8),
+                (7, 8),
+                (8, 9),
+                (6, 9),
+                // Component D: single edge
+                (10, 11),
+            ];
+            let oj = OwnedJunctions::build(12, &edges, None);
+            let order: Vec<u32> = (0..12).collect();
+            let dir_w: Vec<f32> = (0..edges.len() * 2)
+                .map(|i| match i % 7 {
+                    0 => INF,
+                    1 => 0.0,
+                    2 => 0.125,
+                    3 => 17.75,
+                    4 => INF,
+                    5 => 1.333_333_4,
+                    _ => 42.0 + (i as f32) * 0.1,
+                })
+                .collect();
+            let sym_len: Vec<f32> = (0..edges.len())
+                .map(|i| match i % 5 {
+                    0 => INF,
+                    1 => 0.0,
+                    _ => 5.25 + (i as f32) * 1.1,
+                })
+                .collect();
+            check_all_modes_parity(&oj.as_junctions(), &order, &dir_w, &sym_len, "disconnected-parallel-oneway-zero-inf");
+        }
+
+        // 4. Larger grid with wide supernodes (exercises 4-pivot blocking & side children).
+        {
+            let side = 18usize;
+            let mut coords = Vec::with_capacity(side * side);
+            let mut edges = Vec::new();
+            for y in 0..side {
+                for x in 0..side {
+                    coords.push([(x as i32) * 1000, (y as i32) * 1000]);
+                    let v = (y * side + x) as u32;
+                    if x + 1 < side {
+                        edges.push((v, v + 1));
+                    }
+                    if y + 1 < side {
+                        edges.push((v, v + side as u32));
+                    }
+                    if x + 1 < side && y + 1 < side && (x + y) % 5 == 0 {
+                        edges.push((v, v + side as u32 + 1));
+                    }
+                }
+            }
+            let oj = OwnedJunctions::build(side * side, &edges, Some(coords));
+            let j = oj.as_junctions();
+            let order = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+            let mut state = 0x1234_5678u64;
+            let mut next_w = || -> f32 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                match state % 13 {
+                    0 => INF,
+                    1 => 0.0,
+                    _ => ((state % 997) as f32) * 0.37 + 0.1,
+                }
+            };
+            let dir_w: Vec<f32> = (0..edges.len() * 2).map(|_| next_w()).collect();
+            let sym_len: Vec<f32> = (0..edges.len()).map(|_| next_w()).collect();
+            check_all_modes_parity(&j, &order, &dir_w, &sym_len, "grid-18x18");
+        }
+    }
+
+    #[test]
+    fn multifrontal_cancellation_returns_none() {
+        let side = 12usize;
+        let mut coords = Vec::with_capacity(side * side);
+        let mut edges = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                coords.push([(x as i32) * 1000, (y as i32) * 1000]);
+                let v = (y * side + x) as u32;
+                if x + 1 < side {
+                    edges.push((v, v + 1));
+                }
+                if y + 1 < side {
+                    edges.push((v, v + side as u32));
+                }
+            }
+        }
+        let oj = OwnedJunctions::build(side * side, &edges, Some(coords));
+        let j = oj.as_junctions();
+        let order = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &order).unwrap();
+        let down = h.down();
+        let prep = TopologyPrep::with_order(&h, order);
+        let dir_w = vec![1.5f32; edges.len() * 2];
+        let sym_len = vec![10.0f32; edges.len()];
+
+        assert!(exact_until_with_prep(&h, &down, &j, &dir_w, 0, &prep, &|| true).is_none());
+        assert!(pruned_until_with_prep(&h, &down, &j, &dir_w, 0, &prep, &|| true).is_none());
+        assert!(multifrontal::basic_symmetric(&h, &j, &sym_len, &prep.junction, &prep.supernodes, 0, &|| true).is_none());
     }
 }
