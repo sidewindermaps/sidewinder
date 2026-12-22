@@ -1523,6 +1523,11 @@ fn legacy_health(maps: &[LegacyHealthMap]) -> Value {
                 "walk": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
                 "car": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
             },
+            "matrixTurnTable": {
+                "bike": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                "walk": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                "car": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+            },
         },
         "maps": maps.iter().map(|m| json!({
             "region": m.region,

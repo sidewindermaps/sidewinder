@@ -99,31 +99,43 @@ fn outcome_rank(outcome: Outcome) -> u8 {
 }
 
 thread_local! {
-    static REQUEST_TT: Cell<Option<Outcome>> = const { Cell::new(None) };
+    /// `None` outside an active admitted request; `Some(None)` while active
+    /// with no Turn-Table outcome yet; `Some(Some(outcome))` once recorded.
+    static REQUEST_TT: Cell<Option<Option<Outcome>>> = const { Cell::new(None) };
 }
 
-/// Clears the calling worker thread's per-request Turn-Table CCH outcome slot.
-pub(crate) fn reset_request_tt() {
+/// Activates the calling worker thread's per-request Turn-Table outcome slot.
+pub(crate) fn enter_request_tt() {
+    REQUEST_TT.with(|cell| cell.set(Some(None)));
+}
+
+/// Clears and deactivates the calling worker thread's per-request Turn-Table slot.
+pub(crate) fn exit_request_tt() {
     REQUEST_TT.with(|cell| cell.set(None));
 }
 
-/// Records an outcome into the calling worker thread's request log slot,
-/// keeping the highest-priority outcome seen during the request.
+/// Records an outcome into the calling worker thread's active request log slot,
+/// keeping the highest-priority outcome seen during the request. Calls outside
+/// an active admitted request scope are ignored so TLS stays clean.
 fn record_request_tt(outcome: Outcome) {
     REQUEST_TT.with(|cell| {
-        let replace = match cell.get() {
+        let Some(current) = cell.get() else {
+            return;
+        };
+        let replace = match current {
             None => true,
-            Some(prev) => outcome_rank(outcome) >= outcome_rank(prev),
+            Some(prev) => outcome_rank(outcome) > outcome_rank(prev),
         };
         if replace {
-            cell.set(Some(outcome));
+            cell.set(Some(Some(outcome)));
         }
     });
 }
 
-/// Takes and clears the calling worker thread's per-request Turn-Table outcome.
+/// Takes the recorded outcome (if any) and deactivates the calling worker
+/// thread's per-request Turn-Table outcome slot.
 pub(crate) fn take_request_tt() -> Option<Outcome> {
-    REQUEST_TT.with(|cell| cell.replace(None))
+    REQUEST_TT.with(|cell| cell.replace(None)).flatten()
 }
 
 /// Per-request telemetry captured on the blocking worker thread for logging.
@@ -194,13 +206,38 @@ impl OutcomeCounters {
     }
 }
 
+#[derive(Default)]
+struct ModeOutcomeCounters {
+    bike: OutcomeCounters,
+    walk: OutcomeCounters,
+    car: OutcomeCounters,
+}
+
+impl ModeOutcomeCounters {
+    fn record(&self, mode: &str, outcome: Outcome) {
+        let counters = match mode {
+            "walk" | "foot" => &self.walk,
+            "car" => &self.car,
+            _ => &self.bike,
+        };
+        counters.record(outcome);
+    }
+
+    fn snapshot(&self) -> TurnTableSnapshot {
+        TurnTableSnapshot {
+            bike: self.bike.snapshot(),
+            walk: self.walk.snapshot(),
+            car: self.car.snapshot(),
+        }
+    }
+}
+
 /// Process-wide lock-free telemetry owned by `App` and shared with each `Map`.
 #[derive(Default)]
 pub(crate) struct Telemetry {
     faults: FaultCounters,
-    tt_bike: OutcomeCounters,
-    tt_walk: OutcomeCounters,
-    tt_car: OutcomeCounters,
+    tt_route: ModeOutcomeCounters,
+    tt_matrix: ModeOutcomeCounters,
 }
 
 impl Telemetry {
@@ -224,15 +261,18 @@ impl Telemetry {
         self.faults.buckets[bucket_index(f.majflt)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Records a Turn-Table CCH dispatch outcome for `mode` (`"bike"`, `"walk"`,
-    /// or `"car"`) and updates the calling worker thread's request log slot.
+    /// Records a single-leg/route Turn-Table CCH dispatch outcome for `mode`
+    /// (`"bike"`, `"walk"`, or `"car"`) and updates the active request log slot.
     pub(crate) fn record_turn_table(&self, mode: &str, outcome: Outcome) {
-        let counters = match mode {
-            "walk" | "foot" => &self.tt_walk,
-            "car" => &self.tt_car,
-            _ => &self.tt_bike,
-        };
-        counters.record(outcome);
+        self.tt_route.record(mode, outcome);
+        record_request_tt(outcome);
+    }
+
+    /// Records a matrix-cell Turn-Table CCH outcome for `mode` (`"bike"`,
+    /// `"walk"`, or `"car"`) separately from single-leg route counters, and
+    /// updates the active request log slot.
+    pub(crate) fn record_matrix_turn_table(&self, mode: &str, outcome: Outcome) {
+        self.tt_matrix.record(mode, outcome);
         record_request_tt(outcome);
     }
 
@@ -257,11 +297,8 @@ impl Telemetry {
                     gt_1000: self.faults.buckets[4].load(Ordering::Relaxed),
                 },
             },
-            turn_table: TurnTableSnapshot {
-                bike: self.tt_bike.snapshot(),
-                walk: self.tt_walk.snapshot(),
-                car: self.tt_car.snapshot(),
-            },
+            turn_table: self.tt_route.snapshot(),
+            matrix_turn_table: self.tt_matrix.snapshot(),
         }
     }
 
@@ -276,6 +313,7 @@ pub(crate) struct Snapshot {
     pub(crate) thread_rusage_supported: bool,
     pub(crate) page_faults: FaultSnapshot,
     pub(crate) turn_table: TurnTableSnapshot,
+    pub(crate) matrix_turn_table: TurnTableSnapshot,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -407,12 +445,21 @@ mod tests {
     #[test]
     fn turn_table_counters_and_request_log_priority() {
         let t = Telemetry::default();
-        reset_request_tt();
+        // Outside an active admitted request scope, TLS must stay untouched.
+        exit_request_tt();
+        t.record_turn_table("bike", Outcome::ViaBanFallback);
+        assert_eq!(take_request_tt(), None);
+
+        enter_request_tt();
+        // No stale outcome leaked from the earlier unscoped call.
+        assert_eq!(take_request_tt(), None);
+
+        enter_request_tt();
         t.record_turn_table("bike", Outcome::Ineligible);
         assert_eq!(take_request_tt(), Some(Outcome::Ineligible));
         assert_eq!(take_request_tt(), None);
 
-        reset_request_tt();
+        enter_request_tt();
         t.record_turn_table("bike", Outcome::Used);
         t.record_turn_table("bike", Outcome::ViaBanFallback);
         // Subsequent retries or legs must not mask the fallback.
@@ -420,24 +467,24 @@ mod tests {
         t.record_turn_table("bike", Outcome::Ineligible);
         assert_eq!(take_request_tt(), Some(Outcome::ViaBanFallback));
 
-        reset_request_tt();
+        enter_request_tt();
         t.record_turn_table("walk", Outcome::UnpackFallback);
-        t.record_turn_table("car", Outcome::NoPublicRoute);
+        t.record_matrix_turn_table("car", Outcome::NoPublicRoute);
         assert_eq!(take_request_tt(), Some(Outcome::UnpackFallback));
 
-        let tt = t.snapshot().turn_table;
+        let snap = t.snapshot();
         assert_eq!(
-            tt.bike,
+            snap.turn_table.bike,
             OutcomeSnapshot {
                 used: 2,
-                via_ban_fallback: 1,
+                via_ban_fallback: 2,
                 ineligible: 2,
                 no_public_route: 0,
                 unpack_fallback: 0,
             }
         );
         assert_eq!(
-            tt.walk,
+            snap.turn_table.walk,
             OutcomeSnapshot {
                 used: 0,
                 via_ban_fallback: 0,
@@ -447,7 +494,17 @@ mod tests {
             }
         );
         assert_eq!(
-            tt.car,
+            snap.turn_table.car,
+            OutcomeSnapshot {
+                used: 0,
+                via_ban_fallback: 0,
+                ineligible: 0,
+                no_public_route: 0,
+                unpack_fallback: 0,
+            }
+        );
+        assert_eq!(
+            snap.matrix_turn_table.car,
             OutcomeSnapshot {
                 used: 0,
                 via_ban_fallback: 0,
@@ -456,6 +513,7 @@ mod tests {
                 unpack_fallback: 0,
             }
         );
+        assert_eq!(snap.matrix_turn_table.bike.used, 0);
     }
 
     #[test]
@@ -509,6 +567,11 @@ mod tests {
                     }
                 },
                 "turnTable": {
+                    "bike": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                    "walk": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                    "car": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
+                },
+                "matrixTurnTable": {
                     "bike": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
                     "walk": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },
                     "car": { "used": 0, "viaBanFallback": 0, "ineligible": 0, "noPublicRoute": 0, "unpackFallback": 0 },

@@ -202,9 +202,13 @@ fn matrix_turn_table_records_via_ban_fallback_and_used() {
     app.matrix_with_engine(&body, MatrixEngine::TurnTableShared).unwrap();
 
     let h = app.health();
-    let bike = &h["telemetry"]["turnTable"]["bike"];
-    assert_eq!(bike["viaBanFallback"], 1, "{h}");
-    assert_eq!(bike["used"], 1, "{h}");
+    let matrix_bike = &h["telemetry"]["matrixTurnTable"]["bike"];
+    assert_eq!(matrix_bike["viaBanFallback"], 1, "{h}");
+    assert_eq!(matrix_bike["used"], 1, "{h}");
+    // Single-leg route counters must stay isolated from matrix cell counts.
+    let route_bike = &h["telemetry"]["turnTable"]["bike"];
+    assert_eq!(route_bike["viaBanFallback"], 0, "{h}");
+    assert_eq!(route_bike["used"], 0, "{h}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

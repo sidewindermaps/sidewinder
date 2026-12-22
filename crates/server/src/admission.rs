@@ -391,12 +391,15 @@ pub(crate) async fn run_within_limits_bytes(
         Executed::Admitted(r, work, tel) => {
             let suffix = tel.log_suffix();
             match &r {
-                Ok(JsonBytes { distance: Some(d), .. }) => eprintln!("{what}: {d} m in {} ms{suffix}", ms(started)),
-                Ok(JsonBytes { work: Some(w), .. }) => eprintln!("{what}: {w} settled in {} ms{suffix}", ms(started)),
-                Ok(_) => eprintln!("{what}: ok in {} ms{suffix}", ms(started)),
-                Err(p) => eprintln!("{what}: {} {} in {} ms{suffix}", p.status, p.code, ms(started)),
+                Ok(JsonBytes { distance: Some(d), .. }) => eprintln!("{what}: {d} m in {} ms", ms(started)),
+                Ok(JsonBytes { work: Some(w), .. }) => eprintln!("{what}: {w} settled in {} ms", ms(started)),
+                Ok(_) => eprintln!("{what}: ok in {} ms", ms(started)),
+                Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
             }
             eprintln!("request work: {} settled", work.used());
+            if !suffix.is_empty() {
+                eprintln!("request telemetry: {what}{suffix}");
+            }
             r.map(|jb| jb.bytes)
         }
         Executed::Busy(p) => Err(p),
@@ -475,7 +478,7 @@ async fn execute_within_limits<T: Send + 'static>(
                 if !self.finished {
                     let faults = crate::telemetry::fault_delta(self.faults_before, crate::telemetry::thread_rusage());
                     self.telemetry.record_request(elapsed_us, faults);
-                    crate::telemetry::reset_request_tt();
+                    crate::telemetry::exit_request_tt();
                 }
                 if let Some(m) = &self.metered {
                     m.ticket
@@ -484,7 +487,7 @@ async fn execute_within_limits<T: Send + 'static>(
             }
         }
         let faults_before = crate::telemetry::thread_rusage();
-        crate::telemetry::reset_request_tt();
+        crate::telemetry::enter_request_tt();
         let mut record = WorkRecord {
             metered,
             control: control.clone(),
@@ -528,11 +531,14 @@ pub async fn search_within_limits(
         Executed::Admitted(r, work, tel) => {
             let suffix = tel.log_suffix();
             match &r {
-                Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms{suffix}", v["distance"], ms(started)),
-                Ok(v) => eprintln!("{what}: {} settled in {} ms{suffix}", v["meta"]["work"], ms(started)),
-                Err(p) => eprintln!("{what}: {} {} in {} ms{suffix}", p.status, p.code, ms(started)),
+                Ok(v) if v.get("distance").is_some() => eprintln!("{what}: {} m in {} ms", v["distance"], ms(started)),
+                Ok(v) => eprintln!("{what}: {} settled in {} ms", v["meta"]["work"], ms(started)),
+                Err(p) => eprintln!("{what}: {} {} in {} ms", p.status, p.code, ms(started)),
             }
             eprintln!("request work: {} settled", work.used());
+            if !suffix.is_empty() {
+                eprintln!("request telemetry: {what}{suffix}");
+            }
             r
         }
         Executed::Busy(p) => Err(p),
