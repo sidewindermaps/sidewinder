@@ -336,12 +336,12 @@ pub fn write_atomic(path: &Path, magic: &[u8; 8], secs: &[(&str, &[u8])]) -> Res
     Ok(bytes)
 }
 
-fn page_size() -> usize {
+pub(crate) fn page_size() -> usize {
     static PAGE: OnceLock<usize> = OnceLock::new();
     *PAGE.get_or_init(|| {
         // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-constant OS setting.
         let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        assert!(p > 0, "sysconf(_SC_PAGESIZE) returned non-positive {p}");
+        assert!(p > 0 && (p as usize).is_power_of_two(), "sysconf(_SC_PAGESIZE) returned invalid {p}");
         p as usize
     })
 }
@@ -597,6 +597,19 @@ impl<T: Pod> MappedSlice<T> {
     pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
         match &self._owner {
             SliceOwner::Mapped(m) => Some(m),
+            SliceOwner::Static | SliceOwner::Owned(_) => None,
+        }
+    }
+
+    /// Returns the backing `Mmap`'s `[base, end)` address bounds if this slice
+    /// is memory-mapped (`None` for static or heap-owned slices).
+    #[inline]
+    pub fn mmap_bounds(&self) -> Option<(usize, usize)> {
+        match &self._owner {
+            SliceOwner::Mapped(m) => {
+                let base = m.as_ptr() as usize;
+                Some((base, base + m.len()))
+            }
             SliceOwner::Static | SliceOwner::Owned(_) => None,
         }
     }

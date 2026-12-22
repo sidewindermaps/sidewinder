@@ -844,6 +844,12 @@ impl<'g> Metric<'g> {
         self.car
     }
 
+    /// Whether any busy or crossing turn price is active on this metric.
+    #[inline]
+    pub(crate) fn has_busy_turns(&self) -> bool {
+        self.busy_turns
+    }
+
     /// Whether a search under this model reads via-way bans: the car's own,
     /// or the bike's (walkers ignore bans).
     pub fn has_via_bans(&self) -> bool {

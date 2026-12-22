@@ -3,7 +3,8 @@
 
 use super::super::rank_map::CompactRankMap;
 use super::enclave::{EnclavePlan, EnclaveSeed};
-use super::unpack::{ShortcutTask, UnpackCtx, UnpackScratch, UnpackTask, public_weight_fast, run_unpack};
+use super::prefetch::{Coldness, PrefetchScratch, prefetch_climb};
+use super::unpack::{ShortcutTask, UnpackCtx, UnpackScratch, UnpackTask, public_weight_fast, run_unpack, run_unpack_cold};
 use super::{LoopEntry, TurnTable, WIDE_PORT, arc_count, unpack_ports};
 use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
@@ -241,6 +242,8 @@ struct SeedState {
     best: f32,
     same_edge_de: Option<u32>,
     chains: [u32; 4],
+    fwd_seeds: [u32; 2],
+    bwd_seeds: [u32; 2],
     extra_heap: BinaryHeap<Reverse<u32>>,
     last_rank: u32,
     active_f: usize,
@@ -308,6 +311,7 @@ struct UnpackTarget<'a> {
     meet: (u32, u16, u16),
     best: f32,
     settled: usize,
+    cold: Coldness,
     enclave: Option<&'a EnclavePlan>,
 }
 
@@ -449,6 +453,7 @@ pub struct Query {
     fwd_chain: Vec<ShortcutStep>,
     bwd_chain: Vec<ShortcutStep>,
     unpack: UnpackScratch,
+    prefetch: PrefetchScratch,
 }
 
 impl Query {
@@ -459,6 +464,7 @@ impl Query {
             + (self.best_in_p.capacity() + self.best_out_q.capacity()) * 2
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
             + self.unpack.bytes()
+            + self.prefetch.bytes()
     }
 
     pub fn trim(&mut self) {
@@ -520,6 +526,17 @@ impl Query {
             self.seed_snap_ends(tt, g, is_car, &mut reader, src, dst)
         };
         let use_heap = enclave.is_some();
+        let cold = if seed.active_f > 0 && seed.active_b > 0 {
+            if let Some(ref plan) = enclave {
+                let fwd_s: Vec<u32> = plan.fwd_seeds.iter().map(|s| s.rank).collect();
+                let bwd_s: Vec<u32> = plan.bwd_seeds.iter().map(|s| s.rank).collect();
+                prefetch_climb(tt, g, m, order, &fwd_s, &bwd_s, &mut self.prefetch).cold
+            } else {
+                prefetch_climb(tt, g, m, order, &seed.fwd_seeds, &seed.bwd_seeds, &mut self.prefetch).cold
+            }
+        } else {
+            Coldness::default()
+        };
         let mut chains = seed.chains;
         let mut state = MeetState {
             best: seed.best,
@@ -621,12 +638,18 @@ impl Query {
             }
             state.settled += 1;
 
-            let up_lo = tt.up_node_first[x as usize] as usize;
-            let up_hi = tt.up_node_first[x as usize + 1] as usize;
             let can_meet = f_active && b_packed != NONE && f_min_at_x + self.bwd.nodes[b_id].min_dist < state.best;
+            let (up_lo, up_hi) = if f_active {
+                (tt.up_node_first[x as usize] as usize, tt.up_node_first[x as usize + 1] as usize)
+            } else {
+                (0, 0)
+            };
             let need_f = f_active && (can_meet || up_lo < up_hi);
-            let dn_lo = tt.down_node_first[x as usize] as usize;
-            let dn_hi = tt.down_node_first[x as usize + 1] as usize;
+            let (dn_lo, dn_hi) = if b_active {
+                (tt.down_node_first[x as usize] as usize, tt.down_node_first[x as usize + 1] as usize)
+            } else {
+                (0, 0)
+            };
             let need_b = b_active && dn_lo < dn_hi;
             if !need_f && !need_b {
                 continue;
@@ -776,6 +799,7 @@ impl Query {
             meet,
             best: state.best,
             settled: state.settled,
+            cold,
             enclave: enclave.as_ref(),
         };
         self.unpack_best_meeting(&ctx, &mut reader, target)
@@ -879,6 +903,9 @@ impl Query {
             chains[2 + idx] = r;
         }
 
+        let fwd_seeds = [chains[0], chains[1]];
+        let bwd_seeds = [chains[2], chains[3]];
+
         // Deduplicate initial cursors so coincident chains advance once.
         for i in 0..4 {
             if chains[i] != NONE && chains[..i].contains(&chains[i]) {
@@ -894,6 +921,8 @@ impl Query {
             best,
             same_edge_de,
             chains,
+            fwd_seeds,
+            bwd_seeds,
             extra_heap: BinaryHeap::new(),
             last_rank: NONE,
             active_f,
@@ -983,6 +1012,8 @@ impl Query {
             best,
             same_edge_de,
             chains: [NONE; 4],
+            fwd_seeds: [NONE; 2],
+            bwd_seeds: [NONE; 2],
             extra_heap,
             last_rank: NONE,
             active_f,
@@ -1472,7 +1503,12 @@ impl Query {
         }
         self.unpack.stack.reverse();
 
-        if run_unpack(ctx, reader, &mut self.unpack, None, &mut des).is_err() {
+        let unpack_res = if target.cold.any() {
+            run_unpack_cold(ctx, reader, &mut self.unpack, &mut self.prefetch, target.cold, &mut des)
+        } else {
+            run_unpack(ctx, reader, &mut self.unpack, None, &mut des)
+        };
+        if unpack_res.is_err() {
             return QueryResult::Fallback {
                 reason: Outcome::UnpackFallback,
                 settled,

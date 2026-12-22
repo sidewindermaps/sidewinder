@@ -1,6 +1,7 @@
 //! Turn-Table Restricted PHAST (RPHAST) target selection and matrix query for
 //! `M × N` and large `1 × N` queries on `SWTTCH01`.
 
+use super::super::prefetch::{PrefetchScratch, prefetch_climb, prefetch_target_selection};
 use super::super::query::{FwdParent, Outcome, ShortcutStep};
 use super::super::unpack::{UnpackCache, UnpackCtx};
 use super::super::{TurnTable, public_weight};
@@ -157,6 +158,7 @@ impl TurnTableTargetSelection {
         }
 
         ranks.sort_unstable_by(|a, b| b.cmp(a));
+        let _ = prefetch_target_selection(tt, g, m, order, &ranks);
         let k = ranks.len();
         let mut rank_pos = RankMap::with_capacity(k);
         for (i, &r) in ranks.iter().enumerate() {
@@ -405,6 +407,7 @@ pub struct TurnTableRphastQuery {
     bwd_chain: Vec<ShortcutStep>,
     unpack_cache: UnpackCache,
     des: Vec<u32>,
+    prefetch: PrefetchScratch,
 }
 
 impl TurnTableRphastQuery {
@@ -425,6 +428,7 @@ impl TurnTableRphastQuery {
             + self.node_seeded.capacity()
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
             + self.unpack_cache.bytes()
+            + self.prefetch.bytes()
     }
 
     pub fn trim(&mut self) {
@@ -510,6 +514,7 @@ impl TurnTableRphastQuery {
         if chains[0] != NONE && chains[0] == chains[1] {
             chains[1] = NONE;
         }
+        let _ = prefetch_climb(tt, g, m, order, &chains, &[], &mut self.prefetch);
 
         let up_tables = DirArcTables::up(tt);
 

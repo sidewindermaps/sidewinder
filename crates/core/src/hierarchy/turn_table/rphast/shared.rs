@@ -1,5 +1,6 @@
 //! Lazy incremental shared-forward-climb Turn-Table CCH for `1 × N` matrix queries.
 
+use super::super::prefetch::{PrefetchScratch, prefetch_climb};
 use super::super::query::{BwdParent, FwdParent, Outcome, ShortcutStep};
 use super::super::unpack::{UnpackCache, UnpackCtx};
 use super::super::{TurnTable, public_weight};
@@ -56,6 +57,7 @@ pub struct SharedForwardQuery {
     bwd_chain: Vec<ShortcutStep>,
     unpack_cache: UnpackCache,
     des: Vec<u32>,
+    prefetch: PrefetchScratch,
 }
 
 impl Default for SharedForwardQuery {
@@ -84,6 +86,7 @@ impl Default for SharedForwardQuery {
             bwd_chain: Vec::new(),
             unpack_cache: UnpackCache::default(),
             des: Vec::new(),
+            prefetch: PrefetchScratch::default(),
         }
     }
 }
@@ -101,6 +104,7 @@ impl SharedForwardQuery {
             + (self.fwd_chain.capacity() + self.bwd_chain.capacity()) * std::mem::size_of::<ShortcutStep>()
             + self.unpack_cache.bytes()
             + self.des.capacity() * 4
+            + self.prefetch.bytes()
     }
 
     pub fn trim(&mut self) {
@@ -241,6 +245,7 @@ impl SharedForwardQuery {
         if self.chains_f[0] != NONE && self.chains_f[0] == self.chains_f[1] {
             self.chains_f[1] = NONE;
         }
+        let _ = prefetch_climb(tt, g, m, order, &self.chains_f, &[], &mut self.prefetch);
 
         let f_id = self.slot_f.get(x);
         if f_id == NONE {
@@ -367,6 +372,7 @@ impl SharedForwardQuery {
         if self.chains_b[0] != NONE && self.chains_b[0] == self.chains_b[1] {
             self.chains_b[1] = NONE;
         }
+        let _ = prefetch_climb(tt, g, m, order, &[], &self.chains_b, &mut self.prefetch);
 
         let b_id = self.slot_b.get(x);
         if b_id == NONE {
@@ -617,6 +623,7 @@ impl SharedForwardQuery {
         if self.chains_f[0] != NONE && self.chains_f[0] == self.chains_f[1] {
             self.chains_f[1] = NONE;
         }
+        let _ = prefetch_climb(tt, g, m, order, &self.chains_f, &[], &mut self.prefetch);
 
         let mut settled = 0usize;
         let mut work = control.batch();
@@ -677,6 +684,9 @@ impl SharedForwardQuery {
             }
             if chains_b[0] != NONE && chains_b[0] == chains_b[1] {
                 chains_b[1] = NONE;
+            }
+            if active_b > 0 {
+                let _ = prefetch_climb(tt, g, m, order, &[], &chains_b, &mut self.prefetch);
             }
 
             let mut meet: Option<(u32, u16, u16)> = None;
@@ -997,6 +1007,7 @@ impl SharedForwardQuery {
         if self.chains_b[0] != NONE && self.chains_b[0] == self.chains_b[1] {
             self.chains_b[1] = NONE;
         }
+        let _ = prefetch_climb(tt, g, m, order, &[], &self.chains_b, &mut self.prefetch);
 
         let mut settled = 0usize;
         let mut work = control.batch();
@@ -1058,6 +1069,9 @@ impl SharedForwardQuery {
             }
             if chains_f[0] != NONE && chains_f[0] == chains_f[1] {
                 chains_f[1] = NONE;
+            }
+            if active_f > 0 {
+                let _ = prefetch_climb(tt, g, m, order, &chains_f, &[], &mut self.prefetch);
             }
 
             let mut meet: Option<(u32, u16, u16)> = None;

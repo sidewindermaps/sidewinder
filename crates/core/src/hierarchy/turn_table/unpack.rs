@@ -1,5 +1,6 @@
 //! Iterative heap-backed shortcut and lower-loop witness unpacking for Turn-Table CCH.
 
+use super::prefetch::{Coldness, MAX_UNPACK_WAVES, PrefetchScratch, prefetch_unpack_wave};
 use super::{Entry, LoopEntry, TurnTable, unpack_ports};
 use crate::cost::{INF, Metric, MetricReader};
 use crate::graph::Graph;
@@ -298,6 +299,118 @@ pub(super) fn run_unpack(
             UnpackTask::TurnLoop { z, p, q } => step_unpack_turn_loop(ctx, reader, z, p, q, sc)?,
         }
     }
+    Ok(())
+}
+
+/// Level-by-level wavefront shortcut unpacker used only when the climb
+/// detected cold pages (`cold.any()`) and no unpack cache is active.
+///
+/// Expands all shortcuts at the current tree level after issuing batched
+/// `MADV_WILLNEED` prefetch waves across `down` and witness `.tt`/`.swmap`
+/// entries, emitting the exact same directed edge sequence as [`run_unpack`].
+pub(super) fn run_unpack_cold(
+    ctx: &UnpackCtx<'_, '_>,
+    reader: &mut MetricReader<'_, '_>,
+    sc: &mut UnpackScratch,
+    pf: &mut PrefetchScratch,
+    cold: Coldness,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let max_edges = ctx.g.n_edges().saturating_mul(4).clamp(4096, 1_000_000);
+    let max_steps = max_edges.saturating_mul(8).min(8_000_000);
+    let mut steps = 0usize;
+    let mut wave = 0usize;
+
+    pf.unpack_cur.clear();
+    pf.unpack_cur.extend(sc.stack.drain(..).rev());
+
+    while !pf.unpack_cur.is_empty() {
+        // Stream leading completed edges directly into `out` so they are never
+        // copied across subsequent levels.
+        let mut start = 0usize;
+        while start < pf.unpack_cur.len() {
+            if let UnpackTask::EmitEdge(de) = pf.unpack_cur[start] {
+                steps += 1;
+                if steps > max_steps || out.len() >= max_edges {
+                    return Err(());
+                }
+                out.push(de);
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        if start == pf.unpack_cur.len() {
+            break;
+        }
+
+        // After `MAX_UNPACK_WAVES` levels (e.g. pathological deep comb trees),
+        // hand remaining tasks back to ordinary DFS unpacking.
+        if wave >= MAX_UNPACK_WAVES {
+            sc.stack.clear();
+            sc.stack.extend(pf.unpack_cur[start..].iter().copied().rev());
+            pf.unpack_cur.clear();
+            return run_unpack(ctx, reader, sc, None, out);
+        }
+
+        // Split-borrow `pf` by taking `unpack_cur` temporarily so
+        // `prefetch_unpack_wave` can reuse `pf.ranges` and `pf.unpack_witnesses`
+        // with zero allocations.
+        let cur = std::mem::take(&mut pf.unpack_cur);
+        prefetch_unpack_wave(ctx.tt, ctx.g, ctx.m, ctx.order, cold, &cur[start..], pf);
+
+        pf.unpack_next.clear();
+        for &task in &cur[start..] {
+            match task {
+                UnpackTask::EmitEdge(de) => {
+                    pf.unpack_next.push(UnpackTask::EmitEdge(de));
+                }
+                UnpackTask::FinishCache { .. } => {}
+                UnpackTask::Shortcut(st) => {
+                    steps += 1;
+                    if steps > max_steps || out.len().saturating_add(pf.unpack_next.len()) > max_edges {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    sc.stack.clear();
+                    pf.unpack_emitted.clear();
+                    if step_unpack_shortcut(ctx, reader, st, false, max_edges, sc, &mut pf.unpack_emitted).is_err() {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    for &de in &pf.unpack_emitted {
+                        pf.unpack_next.push(UnpackTask::EmitEdge(de));
+                    }
+                    pf.unpack_next.extend(sc.stack.drain(..).rev());
+                }
+                UnpackTask::TurnLoop { z, p, q } => {
+                    steps += 1;
+                    if steps > max_steps || out.len().saturating_add(pf.unpack_next.len()) > max_edges {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    sc.stack.clear();
+                    if step_unpack_turn_loop(ctx, reader, z, p, q, sc).is_err() {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
+                    pf.unpack_next.extend(sc.stack.drain(..).rev());
+                }
+            }
+            if pf.unpack_next.len() > MAX_UNPACK_STACK {
+                pf.unpack_cur = cur;
+                return Err(());
+            }
+        }
+
+        pf.unpack_cur = cur;
+        std::mem::swap(&mut pf.unpack_cur, &mut pf.unpack_next);
+        pf.unpack_next.clear();
+        wave += 1;
+    }
+
+    pf.unpack_cur.clear();
+    pf.unpack_next.clear();
     Ok(())
 }
 
@@ -1242,5 +1355,157 @@ mod tests {
                 "shortcut must unpack the strictly cheaper self-loop excursion (add_parallel={add_parallel})"
             );
         }
+    }
+
+    #[test]
+    fn run_unpack_cold_matches_run_unpack_across_loops_and_deep_handoff() {
+        // 1. Deep comb chain (> MAX_UNPACK_WAVES = 32) verifying wavefront-to-DFS
+        //    handoff produces bit-for-bit identical directed edges.
+        const N: usize = 96;
+        let nodes: Vec<[i32; 2]> = (0..N).map(|i| [i as i32 * 50, 0]).collect();
+        let mut net = Network::new(&nodes);
+        for i in 0..(N - 1) as u32 {
+            net.edge(i, i + 1);
+        }
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let mut order: Vec<u32> = Vec::with_capacity(N);
+        order.push(0);
+        order.push((N - 1) as u32);
+        order.extend(2..(N - 2) as u32);
+        order.push(1);
+        order.push((N - 2) as u32);
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let p = Params::builtin("direct", None).unwrap();
+        let prof = turn_table::Profile::of(&g, "direct", &p).unwrap();
+        let c = turn_table::customize_with(&g, &h, &down, &prof, false, &|| false).unwrap();
+        let tt = TurnTable::from_customized(h.clone(), down, Arc::new(OnceLock::new()), c);
+        let m = Metric::lazy(&g, p);
+        let ctx = UnpackCtx::new(&tt, &g, &m, tt.order());
+
+        let r_start = h.rank[1];
+        let r_end = h.rank[N - 2];
+        let arc_idx = h.up_first[r_start as usize] + h.up(r_start).iter().position(|&y| y == r_end).unwrap() as u32;
+        let entry = tt.arc_entries(r_start, arc_idx, true).next().unwrap();
+        let task = UnpackTask::Shortcut(ShortcutTask::from_spec(
+            &g,
+            tt.order(),
+            ShortcutSpec {
+                u: r_start,
+                v: r_end,
+                a: entry.a,
+                b: entry.b,
+                expected_w: entry.w,
+                upward: true,
+            },
+        ));
+
+        let mut reader = m.fast_reader();
+        let mut sc_dfs = UnpackScratch::default();
+        let mut out_dfs = Vec::new();
+        sc_dfs.stack.push(task);
+        run_unpack(&ctx, &mut reader, &mut sc_dfs, None, &mut out_dfs).unwrap();
+
+        let mut sc_cold = UnpackScratch::default();
+        let mut pf = PrefetchScratch::default();
+        let mut out_cold = Vec::new();
+        sc_cold.stack.push(task);
+        run_unpack_cold(
+            &ctx,
+            &mut reader,
+            &mut sc_cold,
+            &mut pf,
+            Coldness { hier_or_tt: true, swmap: true },
+            &mut out_cold,
+        )
+        .unwrap();
+
+        assert_eq!(out_cold.len(), N - 3);
+        assert_eq!(out_cold, out_dfs, "cold wavefront unpack + DFS handoff must match run_unpack bit-for-bit");
+
+        // 2. Self-loop + parallel-edge TurnLoop/Shortcut graph verifying exact parity.
+        let mut lnet = Network::new(&[
+            [-900_010_000, 380_000_000],
+            [-900_000_000, 380_000_000],
+            [-900_000_000, 380_010_000],
+            [-900_020_000, 380_000_000],
+            [-900_000_000, 380_020_000],
+        ]);
+        let set_u = |s: &mut crate::test_support::Street| {
+            s.way.bike_speed_fwd = 3.6;
+            s.way.bike_speed_bwd = 3.6;
+            s.way.bike_priority = 1.0;
+        };
+        set_u(lnet.edge(0, 1));
+        set_u(lnet.edge(1, 2));
+        {
+            let n1 = lnet.nodes[1];
+            let sl = lnet.edge(1, 1);
+            set_u(sl);
+            sl.shape = vec![n1, [-899_995_000, 380_000_000], [-899_995_000, 379_995_000], [-900_000_000, 379_995_000], n1];
+        }
+        set_u(lnet.edge(3, 0));
+        set_u(lnet.edge(2, 4));
+        let mut lg = lnet.build();
+        let mut lp = Params::builtin("direct", None).unwrap();
+        lp.distance_influence = 0.0;
+        lp.turns = true;
+        lp.left = 100.0;
+        lp.right = 100.0;
+        lp.sharp_extra = 0.0;
+        let lprobe = Metric::lazy(&lg, lp.clone());
+        let lper_m = lprobe.weight(4) / lg.edge_len(2);
+        let loop_len = (lprobe.turn(0, 2) - 5.0) / lper_m;
+        lg.set_v4_edge_len(Box::leak(vec![200.0f32, 200.0, loop_len, 10.0, 10.0].into_boxed_slice()));
+        lg.graph_id = crate::graph::compute_graph_id(&lg);
+
+        let lm = Metric::lazy(&lg, lp.clone());
+        let lj = Junctions::of(&lg);
+        let lh = Arc::new(junction_hierarchy(&lj, &[3, 4, 1, 0, 2]).unwrap());
+        let ldown = Arc::new(lh.down());
+        let lprof = turn_table::Profile::of(&lg, "direct", &lp).unwrap();
+        let lc = turn_table::customize_with(&lg, &lh, &ldown, &lprof, false, &|| false).unwrap();
+        let ltt = TurnTable::from_customized(lh.clone(), ldown, Arc::new(OnceLock::new()), lc);
+        let lctx = UnpackCtx::new(&ltt, &lg, &lm, ltt.order());
+
+        let ru = lh.rank[0];
+        let rv = lh.rank[2];
+        let a = lg.out_arcs(0).iter().position(|&de| de == 0).unwrap() as u16;
+        let b = lg.out_arcs(2).iter().position(|&de| de == 3).unwrap() as u16;
+        let uv_arc = lh.up_first[ru as usize] + lh.up(ru).iter().position(|&y| y == rv).unwrap() as u32;
+        let le = ltt.arc_entries(ru, uv_arc, true).find(|e| e.a == a && e.b == b).unwrap();
+        let ltask = UnpackTask::Shortcut(ShortcutTask::from_spec(
+            &lg,
+            ltt.order(),
+            ShortcutSpec {
+                u: ru,
+                v: rv,
+                a,
+                b,
+                expected_w: le.w,
+                upward: true,
+            },
+        ));
+        let mut lreader = lm.fast_reader();
+        let mut lout_dfs = Vec::new();
+        sc_dfs.stack.clear();
+        sc_dfs.stack.push(ltask);
+        run_unpack(&lctx, &mut lreader, &mut sc_dfs, None, &mut lout_dfs).unwrap();
+
+        let mut lout_cold = Vec::new();
+        sc_cold.stack.clear();
+        sc_cold.stack.push(ltask);
+        run_unpack_cold(
+            &lctx,
+            &mut lreader,
+            &mut sc_cold,
+            &mut pf,
+            Coldness { hier_or_tt: true, swmap: true },
+            &mut lout_cold,
+        )
+        .unwrap();
+        assert_eq!(lout_cold, vec![0, 4, 2]);
+        assert_eq!(lout_cold, lout_dfs);
     }
 }

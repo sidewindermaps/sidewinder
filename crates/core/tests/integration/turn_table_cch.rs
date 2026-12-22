@@ -2815,3 +2815,180 @@ fn missouri_multifrontal_streaming_parity_and_determinism() {
     assert!(leaked.is_empty(), "leaked temp files in work_dir: {leaked:?}");
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
+    use sidewinder_core::hierarchy::turn_table::{
+        MatrixCell, Query, QueryResult, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, prefetch,
+    };
+    use sidewinder_core::search::SearchControl;
+
+    struct RestorePrefetch;
+    impl Drop for RestorePrefetch {
+        fn drop(&mut self) {
+            prefetch::set_enabled(true);
+        }
+    }
+    let _guard = RestorePrefetch;
+
+    let g = adversarial_graph(707, 10);
+    let dir = scratch_dir("prefetch-parity");
+    let profiles = ["direct", "safer", "car"];
+    let pool = build_pool_with_tt(&g, &dir, &profiles, true);
+    let ctrl = SearchControl::unlimited();
+    let ne = g.n_edges() as u32;
+    let mut rng = Rng(0x7070_CAFE_1234);
+
+    let pairs: Vec<_> = (0..60)
+        .map(|i| {
+            let (ea, eb) = if i < 6 {
+                let e = rng.next(ne);
+                (e, e)
+            } else {
+                (rng.next(ne), rng.next(ne))
+            };
+            (at(&g, ea, rng.frac()), at(&g, eb, rng.frac()))
+        })
+        .collect();
+    let sources: Vec<_> = (0..8).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+    let targets: Vec<_> = (0..12).map(|_| at(&g, rng.next(ne), rng.frac())).collect();
+
+    let assert_cell_eq = |ctx: &str, a: MatrixCell, b: MatrixCell| match (a, b) {
+        (
+            MatrixCell::Reached {
+                cost: ca,
+                distance: da,
+                duration: ta,
+            },
+            MatrixCell::Reached {
+                cost: cb,
+                distance: db,
+                duration: tb,
+            },
+        ) => {
+            assert_eq!(ca.to_bits(), cb.to_bits(), "{ctx}: cost bits differ");
+            assert_eq!(da.to_bits(), db.to_bits(), "{ctx}: distance bits differ");
+            assert_eq!(ta.to_bits(), tb.to_bits(), "{ctx}: duration bits differ");
+        }
+        (MatrixCell::Unreachable, MatrixCell::Unreachable) => {}
+        (MatrixCell::Fallback(ra), MatrixCell::Fallback(rb)) => assert_eq!(ra, rb, "{ctx}: fallback differs"),
+        _ => panic!("{ctx}: matrix cell variant mismatch: {a:?} vs {b:?}"),
+    };
+
+    #[cfg(unix)]
+    let evict_tt_hier = |tt: &sidewinder_core::hierarchy::TurnTable| {
+        let evict = |bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let start = bytes.as_ptr() as usize & !(page - 1);
+                let len = bytes.as_ptr() as usize + bytes.len() - start;
+                #[cfg(target_os = "macos")]
+                let _ = libc::msync(start as *mut libc::c_void, len, libc::MS_INVALIDATE);
+                let _ = libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED);
+            }
+        };
+        if let Some(m) = tt.mapping() {
+            evict(&m[..]);
+        }
+        if let Some(m) = tt.topology.up_head.mapping() {
+            evict(&m[..]);
+        }
+    };
+
+    for &name in &profiles {
+        let p = Params::builtin(name, None).unwrap();
+        let tt = pool.turn_table_for(&g, &p).expect("mapped .tt loaded");
+        assert!(tt.mapping().is_some(), "expected mmap-backed .tt file");
+        assert!(tt.topology.up_head.mapping().is_some(), "expected mmap-backed .hier file");
+        let m = Metric::lazy(&g, p).with_turn_table(Some(tt.clone()));
+
+        let mut q_off = Query::default();
+        let mut q_on = Query::default();
+        for (i, (sa, sb)) in pairs.iter().enumerate() {
+            prefetch::set_enabled(false);
+            let r_off = q_off.route(&tt, &g, &m, sa, sb, &ctrl);
+            #[cfg(unix)]
+            if i % 10 == 0 {
+                evict_tt_hier(&tt);
+            }
+            prefetch::set_enabled(true);
+            let r_on = q_on.route(&tt, &g, &m, sa, sb, &ctrl);
+            match (r_off, r_on) {
+                (QueryResult::Found(a), QueryResult::Found(b)) => {
+                    assert_eq!(a.weight.to_bits(), b.weight.to_bits(), "{name} pair {i} weight");
+                    assert_eq!(a.des, b.des, "{name} pair {i} des");
+                    assert_eq!(a.same_edge, b.same_edge, "{name} pair {i} same_edge");
+                    assert_eq!(a.settled, b.settled, "{name} pair {i} settled");
+                }
+                (QueryResult::NoRoute { settled: a }, QueryResult::NoRoute { settled: b }) => {
+                    assert_eq!(a, b, "{name} pair {i} NoRoute settled");
+                }
+                (QueryResult::Fallback { reason: ra, settled: sa_cnt }, QueryResult::Fallback { reason: rb, settled: sb_cnt }) => {
+                    assert_eq!((ra, sa_cnt), (rb, sb_cnt), "{name} pair {i} Fallback");
+                }
+                (QueryResult::Stopped { reason: ra, settled: sa_cnt }, QueryResult::Stopped { reason: rb, settled: sb_cnt }) => {
+                    assert_eq!((ra, sa_cnt), (rb, sb_cnt), "{name} pair {i} Stopped");
+                }
+                (a, b) => panic!(
+                    "{name} pair {i} variant mismatch: {:?} vs {:?}",
+                    std::mem::discriminant(&a),
+                    std::mem::discriminant(&b)
+                ),
+            }
+        }
+
+        // SharedForwardQuery one_to_many & many_to_one parity.
+        let mut shared_off = SharedForwardQuery::default();
+        let mut shared_on = SharedForwardQuery::default();
+        let mut cells_off = vec![MatrixCell::Unreachable; targets.len()];
+        let mut cells_on = vec![MatrixCell::Unreachable; targets.len()];
+        for (si, src) in sources.iter().enumerate() {
+            prefetch::set_enabled(false);
+            shared_off.one_to_many(&tt, &g, &m, src, &targets, &ctrl, &mut cells_off).unwrap();
+            prefetch::set_enabled(true);
+            shared_on.one_to_many(&tt, &g, &m, src, &targets, &ctrl, &mut cells_on).unwrap();
+            for ti in 0..targets.len() {
+                assert_cell_eq(&format!("{name} shared 1xN ({si},{ti})"), cells_off[ti], cells_on[ti]);
+            }
+        }
+        let mut m2o_off = vec![MatrixCell::Unreachable; sources.len()];
+        let mut m2o_on = vec![MatrixCell::Unreachable; sources.len()];
+        for (ti, dst) in targets.iter().enumerate() {
+            prefetch::set_enabled(false);
+            shared_off.many_to_one(&tt, &g, &m, &sources, dst, &ctrl, &mut m2o_off).unwrap();
+            prefetch::set_enabled(true);
+            shared_on.many_to_one(&tt, &g, &m, &sources, dst, &ctrl, &mut m2o_on).unwrap();
+            for si in 0..sources.len() {
+                assert_cell_eq(&format!("{name} shared Nx1 ({si},{ti})"), m2o_off[si], m2o_on[si]);
+            }
+        }
+
+        // TurnTableTargetSelection + TurnTableRphastQuery parity.
+        prefetch::set_enabled(false);
+        let sel_off = TurnTableTargetSelection::new(&tt, &g, &m, &targets, &ctrl).unwrap();
+        prefetch::set_enabled(true);
+        let sel_on = TurnTableTargetSelection::new(&tt, &g, &m, &targets, &ctrl).unwrap();
+
+        let mut rp_off = TurnTableRphastQuery::default();
+        let mut rp_on = TurnTableRphastQuery::default();
+        let mut costs_off = vec![0.0f32; targets.len()];
+        let mut costs_on = vec![0.0f32; targets.len()];
+        for (si, src) in sources.iter().enumerate() {
+            prefetch::set_enabled(false);
+            rp_off.one_to_many(&tt, &g, &m, &sel_off, src, &ctrl, &mut cells_off).unwrap();
+            rp_off.one_to_many_costs(&tt, &g, &m, &sel_off, src, &mut costs_off);
+            prefetch::set_enabled(true);
+            rp_on.one_to_many(&tt, &g, &m, &sel_on, src, &ctrl, &mut cells_on).unwrap();
+            rp_on.one_to_many_costs(&tt, &g, &m, &sel_on, src, &mut costs_on);
+            for ti in 0..targets.len() {
+                assert_cell_eq(&format!("{name} rphast 1xN ({si},{ti})"), cells_off[ti], cells_on[ti]);
+                assert_eq!(costs_off[ti].to_bits(), costs_on[ti].to_bits(), "{name} rphast cost ({si},{ti})");
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
