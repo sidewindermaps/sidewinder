@@ -41,7 +41,9 @@ const PAR_FRONT_CHUNK_ELEMS: usize = 1 << 14;
 /// is strictly associative and commutative.
 #[inline(always)]
 fn weight_f64(w: f32) -> f64 {
-    f64::from(w) + 0.0
+    // Use an explicit zero check rather than `+ 0.0`, which LLVM can elide when
+    // feeding directly into `f64::min` (`llvm.minnum`) in release builds.
+    if w == 0.0 { 0.0 } else { f64::from(w) }
 }
 
 /// Cooperative cancellation latch ensuring `stop` is never invoked concurrently
