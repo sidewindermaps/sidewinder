@@ -2,7 +2,7 @@
 
 Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and car routing. Every routing endpoint shares the same street-choice fields (**`mode`**, **`profile`**, **`preferences`**, **`modifiers`**) and response envelope (`meta`, `attribution`, `profile`, and GeoJSON `geometry`). A machine-readable OpenAPI 3.1 schema lives in [openapi.yaml](openapi.yaml), and release history is in [CHANGELOG.md](../CHANGELOG.md).
 
-**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.2.1`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
+**Versions.** `/v1` is the API stability boundary and remains compatible for clients following this document. `version` in `/v1/health`, `engine.version` in `/v1/coverage`, and every response's `meta.version` is the engine version (`3.2.2`); it bumps whenever a change alters answers on the same graph, so caches keyed on `(version, maps[].builtAt)` never serve stale routes. Additive changes (new response fields, optional request fields, or new endpoints) do not change `/v1`.
 
 ## The basics
 
@@ -527,7 +527,7 @@ route in place, without proving that it meets the detour cap.
   "classes": [[0, 6, "footway", "quiet"], [6, 7, "residential", "quiet"], [7, 16, "service", "quiet"], ...],
   "infra": [[63, 105, "path", ""], [110, 124, "sharrow", "Southwest Avenue"], ...],
   "crossings": [{"index": 7, "coord": [-90.32367, 38.61252], "street": "Manchester Road", "light": false, "kind": "cross", "class": "secondary", "lanes": 2, "maxspeed": 48.3}, ...],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 18.1, "work": 65588, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1059,7 +1059,7 @@ that answer's `infra` and `crossings` on the same map.
   "infra": [[12, 40, "paint", "South Grand Boulevard"], [52, 61, "path", ""]],
   "crossings": [{"index": 57, "coord": [-90.24327, 38.60358], "street": "Arsenal Street", "light": true, "kind": "cross", "class": "tertiary", "lanes": null, "maxspeed": null}],
   "unmatched": [[88, 97]],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 4.1, "work": 3120, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1301,7 +1301,7 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 {
   "distance": 6982, "duration": 1519,
   "stops": [{"extraDistance": 0, "extraDuration": 0}, null, {"extraDistance": 376, "extraDuration": 64}],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 80, "work": 488300, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-12T20:21:35Z"}]}
 }
 ```
 
@@ -1328,7 +1328,7 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 ```json
 {
   "results": [{"duration": 412, "distance": 1580}, null],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 61.2, "work": 184233, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
 }
 ```
 
@@ -1366,7 +1366,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
     {"duration": 1800, "area": {"type": "MultiPolygon", "coordinates": [...]}}
   ],
   "complete": true,
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 744.3, "work": 1945919, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]}
 }
 ```
 
@@ -1519,7 +1519,7 @@ Plans public transit trips combining scheduled rides (RAPTOR) with street access
     {"source": "copernicus-dem", "credit": "Elevation: Copernicus DEM", "licence": "Copernicus-DEM", "url": "...", "notice": "..."},
     {"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}
   ],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 48.2, "work": 21450, "maps": [...], "transit": {...}}
 }
 ```
 
@@ -1556,7 +1556,7 @@ Returns the upcoming departures (within 24 hours of `time`) for lines serving st
     }
   ],
   "attribution": [{"source": "transit:stl", "feed": "stl", "credit": "...", "licence": "..."}],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 1.4, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 1.4, "maps": []}
 }
 ```
 
@@ -1586,7 +1586,7 @@ Lists each loaded region's transit timetable build window and feed credits/licen
       ]
     }
   ],
-  "meta": {"engine": "sidewinder", "version": "3.2.1", "ms": 0.2, "maps": []}
+  "meta": {"engine": "sidewinder", "version": "3.2.2", "ms": 0.2, "maps": []}
 }
 ```
 
@@ -1707,7 +1707,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.2.1",
+  "ok": true, "engine": "sidewinder", "version": "3.2.2",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
@@ -1813,7 +1813,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
     "validUntil": "2026-11-18",
     "builtAt": "2026-11-05T05:21:00Z"
   },
-  "engine": {"name": "sidewinder", "version": "3.2.1"}
+  "engine": {"name": "sidewinder", "version": "3.2.2"}
 }
 ```
 
@@ -1847,7 +1847,7 @@ Malformed or out-of-range coordinates, invalid `rows` values, duplicate or unkno
       }
     }
   },
-  "engine": {"name": "sidewinder", "version": "3.2.1"}
+  "engine": {"name": "sidewinder", "version": "3.2.2"}
 }
 ```
 

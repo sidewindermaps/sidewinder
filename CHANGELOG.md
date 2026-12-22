@@ -4,6 +4,14 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.2.2]
+
+**Batched `MADV_WILLNEED` cold-trip prefetching for Turn-Table CCH queries and resumable street access trees across transit widening limits.**
+
+- **Batched `MADV_WILLNEED` cold-trip prefetching (`sidewinder-core`):** Added warm-gated climb and wavefront unpack prefetching across `TurnTable` `Query`, `SharedForwardQuery`, `TurnTableTargetSelection`, and `TurnTableRphastQuery` with automatic Linux `mincore` ownership/writeability detection and `RUSAGE_THREAD` `ru_majflt` fallback, 128 KiB Linux readahead chunking, a 16,384-slot cold-only advised-page dedup cache, a 64 MiB per-query cap with early DFS handoff, and the `SIDEWINDER_TT_PREFETCH` toggle (`0` warm-path regression, `0 B` extra disk, bit-identical routes).
+- **Resumable transit street trees and shared-transit access reuse (`sidewinder-core`, `sidewinder-server`):** Added exact Phase-1 + Phase-2-rollback + `limit_rim` resumable widening (`forward_within_resumable`, `backward_within_resumable`, `widen_within`), RAII `TransitTrees` reused across `[ACCESS_S, ACCESS_WIDE_S, ACCESS_LONG_S]`, and `WalkEndsCache` reusing plain `Ends` across shared and plain passes in `transit_with_share` (zero-diff parity).
+- Existing `SWMAP004`/`SWMAP005`, `SWWGHT04`/`SWTTCH01`, `SWDIST01`, and `SWTRNS04` files remain 100% compatible; no rebuild required.
+
 ## [3.2.1]
 
 **Supernodal multifrontal scalar/distance and streaming Turn-Table CCH customization, on-demand custom-profile `.tt` sidecars, `/v1/detours` acceleration, car private/destination enclave Turn-Table CCH routing, hierarchy/build speedups, and internal live diagnostics.**
