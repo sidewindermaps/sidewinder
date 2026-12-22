@@ -160,6 +160,8 @@ impl UnpackScratch {
         self.stack.capacity() * std::mem::size_of::<UnpackTask>()
             + (self.left.capacity() + self.right.capacity()) * std::mem::size_of::<(u16, f32)>()
             + (self.left_v2.capacity() + self.right_v2.capacity()) * std::mem::size_of::<(u16, f32, u32)>()
+            + self.cold_unpack.bytes()
+            + self.cold_loop_z.bytes()
             + (self.loop_t_raw.capacity() + self.loop_cost.capacity()) * std::mem::size_of::<f64>()
             + self.loop_turns.capacity() * std::mem::size_of::<f32>()
             + self.loop_wit.capacity() * std::mem::size_of::<LoopWitness>()
@@ -1491,6 +1493,9 @@ fn step_unpack_shortcut_v2(
             return Err(());
         }
 
+        if (sc.cold_unpack.node_id as usize) >= g.n_nodes() {
+            return Err(());
+        }
         let arcs_z = g.out_arcs(sc.cold_unpack.node_id);
         let loops = &sc.cold_unpack.loops;
         for &(p_z, w1, mid1) in &sc.left_v2 {
@@ -1589,7 +1594,7 @@ fn step_unpack_turn_loop_v2(
         };
         (sc.cold_loop_z.node_id, le.w, None)
     };
-    if !target_w.is_finite() || target_w < 0.0 {
+    if !target_w.is_finite() || target_w < 0.0 || (node_z as usize) >= g.n_nodes() {
         return Err(());
     }
 
@@ -1720,6 +1725,9 @@ fn step_unpack_turn_loop_v2(
             for idx in up_off..up_off + uc {
                 let (ea, eb, _) = sc.cold_unpack.up_ports[idx];
                 sc.loop_up_v2.push((ea, eb, sc.cold_unpack.up_weights[idx], sc.cold_unpack.up_mids[idx]));
+            }
+            if (sc.cold_unpack.node_id as usize) >= g.n_nodes() {
+                continue;
             }
             let arcs_w = g.out_arcs(sc.cold_unpack.node_id);
             let loops_w = &sc.cold_unpack.loops;

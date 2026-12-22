@@ -1584,14 +1584,14 @@ pub(crate) fn pack_to_discard(
 /// Shared `pos`-range output buckets for `SWTTCH02` streaming assembly.
 ///
 /// Separates the hot prefix (`[0, hot_count)`) and cold tail (`[hot_count, n)`)
-/// into size-balanced buckets (each `<= ~220 MB` even at Europe scale) so Phase 3
-/// streams records in strictly ascending `pos` order with `~265 MiB` active heap.
+/// into byte-balanced buckets (splitting `[0, hot_count)` and `[hot_count, n)`
+/// by per-vertex estimated record bytes rather than uniform record counts so
+/// high-degree top separators are spread across buckets at `<= ~250 MiB` each
+/// even at Europe scale).
 pub(crate) struct OutputBucketsV2 {
-    n: usize,
-    hot_count: usize,
-    hot_buckets: usize,
-    hot_width: usize,
-    cold_width: usize,
+    /// Strictly increasing bucket boundaries (`len = num_buckets + 1`), with
+    /// `bounds[0] == 0`, `bounds[hot_buckets] == hot_count`, `bounds[last] == n`.
+    bounds: Vec<usize>,
     buckets: Vec<Mutex<BucketSink>>,
     pub(crate) hot_raw_bytes: AtomicU64,
     pub(crate) cold_raw_bytes: AtomicU64,
@@ -1609,22 +1609,104 @@ pub(crate) struct OutputBucketsV2 {
     tracker: Arc<SpillDiskTracker>,
 }
 
+/// Target per-bucket byte weight for Phase 3 V2 assembly (200 MiB).
+const V2_TARGET_BUCKET_BYTES: u64 = 200 * 1024 * 1024;
+/// Maximum hot and cold Phase 3 output buckets (`<= 128` open files total,
+/// safely below default macOS 256-FD limits while keeping Europe buckets
+/// `<= ~250 MiB`).
+const V2_MAX_HOT_BUCKETS: usize = 32;
+const V2_MAX_COLD_BUCKETS: usize = 96;
+
+/// Splits a contiguous `pos` subrange `[base, base + weights.len())` into
+/// byte-balanced non-empty bucket boundaries (appending each bucket's upper
+/// bound to `out`).
+fn append_weight_balanced_bounds(weights: &[u32], base: usize, max_buckets: usize, target_bytes: u64, out: &mut Vec<usize>) {
+    let len = weights.len();
+    if len == 0 {
+        return;
+    }
+    let total: u64 = weights.iter().map(|&w| u64::from(w)).sum();
+    let k = (total.div_ceil(target_bytes.max(1)) as usize).clamp(1, max_buckets.max(1)).min(len);
+    if k == 1 {
+        out.push(base + len);
+        return;
+    }
+    let mut acc = 0u64;
+    let mut emitted = 0usize;
+    let mut prev_cut = 0usize;
+    for (i, &w) in weights.iter().enumerate() {
+        acc += u64::from(w);
+        let remaining_items = len - (i + 1);
+        let remaining_buckets = k - 1 - emitted;
+        // Cut as soon as cumulative weight reaches the next target share, while
+        // guaranteeing every remaining bucket gets at least 1 record.
+        let threshold = (u128::from(total) * (emitted as u128 + 1)) / (k as u128);
+        if emitted + 1 < k && (i + 1) > prev_cut && (u128::from(acc) >= threshold || remaining_items == remaining_buckets) {
+            out.push(base + i + 1);
+            prev_cut = i + 1;
+            emitted += 1;
+            if emitted + 1 == k {
+                break;
+            }
+        }
+    }
+    out.push(base + len);
+}
+
+/// Computes strictly increasing byte-balanced `pos` bucket boundaries for the
+/// hot prefix `[0, hot_count)` and cold tail `[hot_count, n)`.
+fn compute_v2_bucket_bounds(est_bytes: &[u32], hot_count: usize, max_hot: usize, max_cold: usize, target_bytes: u64) -> Vec<usize> {
+    let n = est_bytes.len();
+    debug_assert!(hot_count <= n);
+    let mut bounds = Vec::with_capacity(max_hot + max_cold + 1);
+    bounds.push(0);
+    append_weight_balanced_bounds(&est_bytes[..hot_count], 0, max_hot, target_bytes, &mut bounds);
+    append_weight_balanced_bounds(&est_bytes[hot_count..], hot_count, max_cold, target_bytes, &mut bounds);
+    debug_assert_eq!(bounds.last().copied(), Some(n));
+    bounds
+}
+
 impl OutputBucketsV2 {
-    pub(crate) fn create(n: usize, hot_count: usize, spill_dir: Option<&Path>, tracker: Arc<SpillDiskTracker>) -> Result<Self> {
+    pub(crate) fn create(
+        g: &Graph,
+        h: &Hierarchy,
+        junction: &[u32],
+        rank_to_pos: &[u32],
+        hot_count: usize,
+        spill_dir: Option<&Path>,
+        tracker: Arc<SpillDiskTracker>,
+    ) -> Result<Self> {
+        let n = h.n_states();
         debug_assert!(hot_count <= n);
-        let cold_count = n - hot_count;
-        let (hot_buckets, hot_width, cold_buckets, cold_width) = if n < 4096 {
-            let hb = usize::from(hot_count > 0);
-            let cb = usize::from(cold_count > 0);
-            (hb, hot_count.max(1), cb, cold_count.max(1))
+        debug_assert_eq!(rank_to_pos.len(), n);
+        let bounds = if n < 4096 {
+            let mut b = Vec::with_capacity(3);
+            b.push(0);
+            if hot_count > 0 {
+                b.push(hot_count);
+            }
+            if hot_count < n {
+                b.push(n);
+            }
+            b
         } else {
-            let hb = if hot_count == 0 { 0 } else { hot_count.div_ceil(160_000).clamp(1, 32) };
-            let hw = if hb == 0 { 1 } else { hot_count.div_ceil(hb).max(1) };
-            let cb = if cold_count == 0 { 0 } else { cold_count.min(48) };
-            let cw = if cb == 0 { 1 } else { cold_count.div_ceil(cb).max(1) };
-            (hb, hw, cb, cw)
+            let mut est_bytes = vec![0u32; n];
+            for x in 0..n {
+                let pos = rank_to_pos[x] as usize;
+                let du = u64::from(h.up_first[x + 1] - h.up_first[x]);
+                let est = if pos < hot_count {
+                    let deg = g.out_arcs(junction[x]).len() as u64;
+                    64u64
+                        .saturating_add(du.saturating_mul(24))
+                        .saturating_add(deg.saturating_mul(deg).saturating_mul(4))
+                } else {
+                    32u64.saturating_add(du.saturating_mul(16))
+                };
+                est_bytes[pos] = est.min(u64::from(u32::MAX)) as u32;
+            }
+            compute_v2_bucket_bounds(&est_bytes, hot_count, V2_MAX_HOT_BUCKETS, V2_MAX_COLD_BUCKETS, V2_TARGET_BUCKET_BYTES)
         };
-        let total_buckets = hot_buckets + cold_buckets;
+        let total_buckets = bounds.len().saturating_sub(1);
         let mut buckets = Vec::with_capacity(total_buckets);
         for b in 0..total_buckets {
             let sink = match spill_dir {
@@ -1650,11 +1732,7 @@ impl OutputBucketsV2 {
             buckets.push(Mutex::new(sink));
         }
         Ok(Self {
-            n,
-            hot_count,
-            hot_buckets,
-            hot_width,
-            cold_width,
+            bounds,
             buckets,
             hot_raw_bytes: AtomicU64::new(0),
             cold_raw_bytes: AtomicU64::new(0),
@@ -1680,26 +1758,12 @@ impl OutputBucketsV2 {
 
     #[inline(always)]
     pub(crate) fn bucket_of(&self, pos: u32) -> usize {
-        let p = pos as usize;
-        if p < self.hot_count {
-            p / self.hot_width
-        } else {
-            self.hot_buckets + (p - self.hot_count) / self.cold_width
-        }
+        self.bounds.partition_point(|&b| b <= pos as usize) - 1
     }
 
     #[inline(always)]
     pub(crate) fn bucket_range(&self, b: usize) -> (usize, usize) {
-        if b < self.hot_buckets {
-            let lo = (b * self.hot_width).min(self.hot_count);
-            let hi = ((b + 1) * self.hot_width).min(self.hot_count);
-            (lo, hi)
-        } else {
-            let cb = b - self.hot_buckets;
-            let lo = (self.hot_count + cb * self.cold_width).min(self.n);
-            let hi = (self.hot_count + (cb + 1) * self.cold_width).min(self.n);
-            (lo, hi)
-        }
+        (self.bounds[b], self.bounds[b + 1])
     }
 
     fn append_bucket(&self, b: usize, data: &[u8]) -> Result<()> {
@@ -2133,4 +2197,42 @@ pub(crate) fn pack_v2_to_discard(
         hot_raw_bytes,
         hot_bytes,
     }))
+}
+
+#[cfg(test)]
+mod v2_bucket_tests {
+    use super::*;
+
+    #[test]
+    fn byte_balanced_v2_buckets_spread_heavy_top_separators() {
+        // Simulate heavily front-loaded top separators: first 100 hot nodes are 50x heavier
+        // than the remaining 900 hot nodes, plus 2000 cold nodes.
+        let hot_count = 1000usize;
+        let cold_count = 2000usize;
+        let mut est = Vec::with_capacity(hot_count + cold_count);
+        for i in 0..hot_count {
+            est.push(if i < 100 { 50_000u32 } else { 1_000u32 });
+        }
+        est.extend(std::iter::repeat_n(500u32, cold_count));
+        let bounds = compute_v2_bucket_bounds(&est, hot_count, 32, 96, 1_000_000);
+        assert_eq!(bounds[0], 0);
+        assert_eq!(*bounds.last().unwrap(), hot_count + cold_count);
+        assert!(bounds.contains(&hot_count), "hot/cold boundary must be exact: {bounds:?}");
+        for w in bounds.windows(2) {
+            assert!(w[0] < w[1], "bucket bounds must be strictly increasing: {bounds:?}");
+        }
+        let hot_split_idx = bounds.iter().position(|&b| b == hot_count).unwrap();
+        assert!(hot_split_idx >= 4, "expected >= 4 hot buckets, got {hot_split_idx}");
+        let b0_count = bounds[1] - bounds[0];
+        let b_last_hot_count = bounds[hot_split_idx] - bounds[hot_split_idx - 1];
+        assert!(
+            b0_count < b_last_hot_count / 5,
+            "heavy top-separator bucket 0 ({b0_count} recs) must hold far fewer records than lighter last hot bucket ({b_last_hot_count} recs)"
+        );
+        // Every hot bucket's byte weight must stay within 1.5x of target (~1 MB).
+        for b in 0..hot_split_idx {
+            let sum: u64 = est[bounds[b]..bounds[b + 1]].iter().map(|&x| u64::from(x)).sum();
+            assert!(sum <= 1_500_000, "hot bucket {b} weight {sum} exceeded 1.5x target");
+        }
+    }
 }

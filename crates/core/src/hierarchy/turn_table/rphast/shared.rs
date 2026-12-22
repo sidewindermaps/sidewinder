@@ -18,6 +18,7 @@ struct SharedFwdNode {
     off: u32,
     min_dist: f32,
     min_out: f32,
+    deg: u16,
     counted: bool,
 }
 
@@ -25,6 +26,7 @@ struct SharedFwdNode {
 struct SharedBwdNode {
     dist_off: u32,
     min_dist: f32,
+    deg: u16,
     counted: bool,
 }
 
@@ -195,6 +197,7 @@ impl SharedForwardQuery {
             off,
             min_dist: INF,
             min_out: INF,
+            deg: deg as u16,
             counted: false,
         });
         self.dist_f.resize(self.dist_f.len() + deg, INF);
@@ -220,6 +223,7 @@ impl SharedForwardQuery {
         self.nodes_b.push(SharedBwdNode {
             dist_off,
             min_dist: INF,
+            deg: deg as u16,
             counted: false,
         });
         self.dist_b.resize(self.dist_b.len() + deg, INF);
@@ -1381,6 +1385,7 @@ impl SharedForwardQuery {
             off,
             min_dist: INF,
             min_out: INF,
+            deg: deg as u16,
             counted: false,
         });
         self.dist_f.resize(self.dist_f.len() + deg, INF);
@@ -1406,6 +1411,7 @@ impl SharedForwardQuery {
         self.nodes_b.push(SharedBwdNode {
             dist_off,
             min_dist: INF,
+            deg: deg as u16,
             counted: false,
         });
         self.dist_b.resize(self.dist_b.len() + deg, INF);
@@ -1471,6 +1477,7 @@ impl SharedForwardQuery {
         }
         *settled += 1;
         let f_lo = self.nodes_f[f_id].off as usize;
+        let f_deg = self.nodes_f[f_id].deg as usize;
 
         if v2.is_hot(x_pos) {
             let Some(rec) = v2.hot_climb(x_pos) else {
@@ -1478,6 +1485,9 @@ impl SharedForwardQuery {
             };
             Self::advance_pair_pos1(&mut self.chains_f, x1, rec.parent_pos);
             let d = rec.deg;
+            if d != f_deg {
+                return Ok(false);
+            }
             let t_star = rec.t_star;
             for p in 0..d {
                 let df = self.dist_f[f_lo + p];
@@ -1507,6 +1517,9 @@ impl SharedForwardQuery {
                 let ok = rec.scan_arcs::<true, (u32, Option<usize>), ()>(
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                        if a >= d {
+                            return Err(());
+                        }
                         let of = self.out_f[f_lo + a];
                         if of >= max_cost {
                             return Ok(());
@@ -1524,6 +1537,9 @@ impl SharedForwardQuery {
                                 id
                             }
                         };
+                        if b >= self.nodes_f[y_id].deg as usize {
+                            return Err(());
+                        }
                         let y_off = self.nodes_f[y_id].off as usize;
                         if cand < self.dist_f[y_off + b] {
                             self.dist_f[y_off + b] = cand;
@@ -1549,9 +1565,12 @@ impl SharedForwardQuery {
                 return Ok(false);
             };
             Self::advance_pair_pos1(&mut self.chains_f, x1, cold_rec.parent_pos);
+            if (cold_rec.node_id as usize) >= g.n_nodes() {
+                return Ok(false);
+            }
             let arcs = g.out_arcs(cold_rec.node_id);
             let d = arcs.len();
-            if d != cold_rec.deg {
+            if d != cold_rec.deg || d != f_deg {
                 return Ok(false);
             }
             for p in 0..d {
@@ -1571,10 +1590,14 @@ impl SharedForwardQuery {
                 }
             }
             for &le in cold_rec.loops {
-                let df = self.dist_f[f_lo + le.p as usize];
+                let p = le.p as usize;
+                let q = le.q as usize;
+                if p >= d || q >= d {
+                    return Ok(false);
+                }
+                let df = self.dist_f[f_lo + p];
                 if df < max_cost {
                     let c = df + le.w;
-                    let q = le.q as usize;
                     if c < max_cost && c < self.out_f[f_lo + q] {
                         self.out_f[f_lo + q] = c;
                         self.best_in_p[f_lo + q] = le.p;
@@ -1593,6 +1616,9 @@ impl SharedForwardQuery {
                 let ok = cold_rec.scan_arcs::<true, (u32, Option<usize>), ()>(
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                        if a >= d {
+                            return Err(());
+                        }
                         let of = self.out_f[f_lo + a];
                         if of >= max_cost {
                             return Ok(());
@@ -1610,6 +1636,9 @@ impl SharedForwardQuery {
                                 id
                             }
                         };
+                        if b >= self.nodes_f[y_id].deg as usize {
+                            return Err(());
+                        }
                         let y_off = self.nodes_f[y_id].off as usize;
                         if cand < self.dist_f[y_off + b] {
                             self.dist_f[y_off + b] = cand;
@@ -1662,6 +1691,7 @@ impl SharedForwardQuery {
         }
         *settled += 1;
         let b_lo = self.nodes_b[b_id].dist_off as usize;
+        let b_deg = self.nodes_b[b_id].deg as usize;
 
         if v2.is_hot(x_pos) {
             let Some(rec) = v2.hot_climb(x_pos) else {
@@ -1672,6 +1702,9 @@ impl SharedForwardQuery {
                 return Ok(true);
             }
             let d = rec.deg;
+            if d != b_deg {
+                return Ok(false);
+            }
             let t_star = rec.t_star;
             self.in_b.clear();
             self.in_b.resize(d, INF);
@@ -1700,6 +1733,9 @@ impl SharedForwardQuery {
                 let ok = rec.scan_arcs::<false, (u32, Option<usize>), ()>(
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                        if b >= d {
+                            return Err(());
+                        }
                         let ib = self.in_b[b];
                         if ib >= max_cost {
                             return Ok(());
@@ -1717,6 +1753,9 @@ impl SharedForwardQuery {
                                 id
                             }
                         };
+                        if a >= self.nodes_b[y_id].deg as usize {
+                            return Err(());
+                        }
                         let y_off = self.nodes_b[y_id].dist_off as usize;
                         if cand < self.dist_b[y_off + a] {
                             self.dist_b[y_off + a] = cand;
@@ -1745,9 +1784,12 @@ impl SharedForwardQuery {
             if cold_rec.tot_dn == 0 {
                 return Ok(true);
             }
+            if (cold_rec.node_id as usize) >= g.n_nodes() {
+                return Ok(false);
+            }
             let arcs = g.out_arcs(cold_rec.node_id);
             let d = arcs.len();
-            if d != cold_rec.deg {
+            if d != cold_rec.deg || d != b_deg {
                 return Ok(false);
             }
             self.in_b.clear();
@@ -1778,10 +1820,14 @@ impl SharedForwardQuery {
                 self.best_out_q[p] = best_q;
             }
             for &le in cold_rec.loops {
-                let db = self.dist_b[b_lo + le.q as usize];
+                let p = le.p as usize;
+                let q = le.q as usize;
+                if p >= d || q >= d {
+                    return Ok(false);
+                }
+                let db = self.dist_b[b_lo + q];
                 if db < max_cost {
                     let c = le.w + db;
-                    let p = le.p as usize;
                     if c < self.in_b[p] {
                         self.in_b[p] = c;
                         self.best_out_q[p] = le.q;
@@ -1792,6 +1838,9 @@ impl SharedForwardQuery {
                 let ok = cold_rec.scan_arcs::<false, (u32, Option<usize>), ()>(
                     |y_pos| Some((y_pos, None)),
                     |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                        if b >= d {
+                            return Err(());
+                        }
                         let ib = self.in_b[b];
                         if ib >= max_cost {
                             return Ok(());
@@ -1809,6 +1858,9 @@ impl SharedForwardQuery {
                                 id
                             }
                         };
+                        if a >= self.nodes_b[y_id].deg as usize {
+                            return Err(());
+                        }
                         let y_off = self.nodes_b[y_id].dist_off as usize;
                         if cand < self.dist_b[y_off + a] {
                             self.dist_b[y_off + a] = cand;
@@ -2031,6 +2083,7 @@ impl SharedForwardQuery {
                 }
                 settled += 1;
                 let b_lo = self.nodes_b[b_id].dist_off as usize;
+                let b_deg = self.nodes_b[b_id].deg as usize;
                 let higher_fwd_possible = self.next_fwd_pos1() != 0 || x_pos > self.min_fwd_pos;
                 let fwd_done = self.next_fwd_pos1() == 0;
                 let min_f_pos = self.min_fwd_pos;
@@ -2042,11 +2095,19 @@ impl SharedForwardQuery {
                     };
                     Self::advance_pair_pos1(&mut chains_b1, x1, rec.parent_pos);
                     let d = rec.deg;
+                    if d != b_deg {
+                        corrupt = true;
+                        break;
+                    }
 
                     // Check meeting against shared forward state at `x_pos`.
                     let f_id = self.slot_f.get(x_pos);
                     if f_id != NONE {
                         let f_slot = self.nodes_f[f_id as usize];
+                        if f_slot.deg as usize != d {
+                            corrupt = true;
+                            break;
+                        }
                         if f_slot.min_out + self.nodes_b[b_id].min_dist < best {
                             let f_lo = f_slot.off as usize;
                             let mut best_improved = false;
@@ -2103,6 +2164,9 @@ impl SharedForwardQuery {
                             let ok = rec.scan_arcs::<false, (u32, Option<usize>), ()>(
                                 |y_pos| if fwd_done && y_pos < min_f_pos { None } else { Some((y_pos, None)) },
                                 |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                                    if b >= d {
+                                        return Err(());
+                                    }
                                     let ib = self.in_b[b];
                                     if ib >= best {
                                         return Ok(());
@@ -2120,6 +2184,9 @@ impl SharedForwardQuery {
                                             id
                                         }
                                     };
+                                    if a >= self.nodes_b[y_id].deg as usize {
+                                        return Err(());
+                                    }
                                     let y_off = self.nodes_b[y_id].dist_off as usize;
                                     if cand < self.dist_b[y_off + a] {
                                         self.dist_b[y_off + a] = cand;
@@ -2153,9 +2220,13 @@ impl SharedForwardQuery {
                         break;
                     };
                     Self::advance_pair_pos1(&mut chains_b1, x1, cold_rec.parent_pos);
+                    if (cold_rec.node_id as usize) >= g.n_nodes() {
+                        corrupt = true;
+                        break;
+                    }
                     let arcs = g.out_arcs(cold_rec.node_id);
                     let d = arcs.len();
-                    if d != cold_rec.deg {
+                    if d != cold_rec.deg || d != b_deg {
                         corrupt = true;
                         break;
                     }
@@ -2163,6 +2234,10 @@ impl SharedForwardQuery {
                     let f_id = self.slot_f.get(x_pos);
                     if f_id != NONE {
                         let f_slot = self.nodes_f[f_id as usize];
+                        if f_slot.deg as usize != d {
+                            corrupt = true;
+                            break;
+                        }
                         if f_slot.min_out + self.nodes_b[b_id].min_dist < best {
                             let f_lo = f_slot.off as usize;
                             let mut best_improved = false;
@@ -2218,20 +2293,31 @@ impl SharedForwardQuery {
                             self.best_out_q[p] = best_q;
                         }
                         for &le in cold_rec.loops {
-                            let db = self.dist_b[b_lo + le.q as usize];
+                            let p = le.p as usize;
+                            let q = le.q as usize;
+                            if p >= d || q >= d {
+                                corrupt = true;
+                                break;
+                            }
+                            let db = self.dist_b[b_lo + q];
                             if db < best {
                                 let c = le.w + db;
-                                let p = le.p as usize;
                                 if c < self.in_b[p] {
                                     self.in_b[p] = c;
                                     self.best_out_q[p] = le.q;
                                 }
                             }
                         }
+                        if corrupt {
+                            break;
+                        }
                         if self.in_b.iter().any(|&c| c < best) {
                             let ok = cold_rec.scan_arcs::<false, (u32, Option<usize>), ()>(
                                 |y_pos| if fwd_done && y_pos < min_f_pos { None } else { Some((y_pos, None)) },
                                 |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                                    if b >= d {
+                                        return Err(());
+                                    }
                                     let ib = self.in_b[b];
                                     if ib >= best {
                                         return Ok(());
@@ -2249,6 +2335,9 @@ impl SharedForwardQuery {
                                             id
                                         }
                                     };
+                                    if a >= self.nodes_b[y_id].deg as usize {
+                                        return Err(());
+                                    }
                                     let y_off = self.nodes_b[y_id].dist_off as usize;
                                     if cand < self.dist_b[y_off + a] {
                                         self.dist_b[y_off + a] = cand;
@@ -2546,6 +2635,7 @@ impl SharedForwardQuery {
                 }
                 settled += 1;
                 let f_lo = self.nodes_f[f_id].off as usize;
+                let f_deg = self.nodes_f[f_id].deg as usize;
                 let b_id = self.slot_b.get(x_pos);
                 let higher_bwd_possible = self.next_bwd_pos1() != 0 || x_pos > self.min_bwd_pos;
                 let bwd_done = self.next_bwd_pos1() == 0;
@@ -2562,6 +2652,10 @@ impl SharedForwardQuery {
                         continue;
                     }
                     let d = rec.deg;
+                    if d != f_deg || (b_id != NONE && self.nodes_b[b_id as usize].deg as usize != d) {
+                        corrupt = true;
+                        break;
+                    }
                     let t_star = rec.t_star;
 
                     self.out_f.clear();
@@ -2618,6 +2712,9 @@ impl SharedForwardQuery {
                         let ok = rec.scan_arcs::<true, (u32, Option<usize>), ()>(
                             |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
                             |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                                if a >= d {
+                                    return Err(());
+                                }
                                 let of = self.out_f[a];
                                 if of >= best {
                                     return Ok(());
@@ -2635,6 +2732,9 @@ impl SharedForwardQuery {
                                         id
                                     }
                                 };
+                                if b >= self.nodes_f[y_id].deg as usize {
+                                    return Err(());
+                                }
                                 let y_off = self.nodes_f[y_id].off as usize;
                                 if cand < self.dist_f[y_off + b] {
                                     self.dist_f[y_off + b] = cand;
@@ -2671,9 +2771,13 @@ impl SharedForwardQuery {
                     if b_id == NONE && !can_push_up {
                         continue;
                     }
+                    if (cold_rec.node_id as usize) >= g.n_nodes() {
+                        corrupt = true;
+                        break;
+                    }
                     let arcs = g.out_arcs(cold_rec.node_id);
                     let d = arcs.len();
-                    if d != cold_rec.deg {
+                    if d != cold_rec.deg || d != f_deg || (b_id != NONE && self.nodes_b[b_id as usize].deg as usize != d) {
                         corrupt = true;
                         break;
                     }
@@ -2699,15 +2803,23 @@ impl SharedForwardQuery {
                         }
                     }
                     for &le in cold_rec.loops {
-                        let df = self.dist_f[f_lo + le.p as usize];
+                        let p = le.p as usize;
+                        let q = le.q as usize;
+                        if p >= d || q >= d {
+                            corrupt = true;
+                            break;
+                        }
+                        let df = self.dist_f[f_lo + p];
                         if df < best {
                             let c = df + le.w;
-                            let q = le.q as usize;
                             if c < best && c < self.out_f[q] {
                                 self.out_f[q] = c;
                                 self.best_in_p[q] = le.p;
                             }
                         }
+                    }
+                    if corrupt {
+                        break;
                     }
 
                     if b_id != NONE {
@@ -2743,6 +2855,9 @@ impl SharedForwardQuery {
                         let ok = cold_rec.scan_arcs::<true, (u32, Option<usize>), ()>(
                             |y_pos| if bwd_done && y_pos < min_b_pos { None } else { Some((y_pos, None)) },
                             |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                                if a >= d {
+                                    return Err(());
+                                }
                                 let of = self.out_f[a];
                                 if of >= best {
                                     return Ok(());
@@ -2760,6 +2875,9 @@ impl SharedForwardQuery {
                                         id
                                     }
                                 };
+                                if b >= self.nodes_f[y_id].deg as usize {
+                                    return Err(());
+                                }
                                 let y_off = self.nodes_f[y_id].off as usize;
                                 if cand < self.dist_f[y_off + b] {
                                     self.dist_f[y_off + b] = cand;

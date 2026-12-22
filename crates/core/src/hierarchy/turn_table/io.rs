@@ -1002,4 +1002,325 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Lazy-loaded (`>1M`-node path, `deep_limit = 0, force_deep = false`) corrupt
+    /// `SWTTCH02` files must never panic or hang during `Query::route`,
+    /// `SharedForwardQuery`, `TurnTableTargetSelection::new`, or `TurnTableRphastQuery`.
+    #[test]
+    fn lazy_v2_corrupt_records_never_panic_or_hang() {
+        use super::super::customize::{StreamOptions, customize_to_file_with_options};
+        use super::super::{MatrixCell, Query, QueryResult, SharedForwardQuery, TtFormat, TurnTableRphastQuery, TurnTableTargetSelection};
+        use crate::cost::{Metric, Params};
+        use crate::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order};
+        use crate::kinds::N_TURN_BAN;
+        use crate::search::SearchControl;
+        use crate::test_support::{Network, at};
+
+        // 5x5 grid with a P-turn loop so both hot and cold records + loop entries exist.
+        let side = 5u32;
+        let nodes: Vec<[i32; 2]> = (0..side * side)
+            .map(|i| [-900_000_000 + (i % side) as i32 * 4000, 380_000_000 + (i / side) as i32 * 4000])
+            .collect();
+        let mut net = Network::new(&nodes);
+        for y in 0..side {
+            for x in 0..side {
+                let v = y * side + x;
+                if x + 1 < side {
+                    net.edge(v, v + 1);
+                }
+                if y + 1 < side {
+                    net.edge(v, v + side);
+                }
+            }
+        }
+        // Add a self-loop on node 0 so it becomes a loop-bearing cold record.
+        let p0 = nodes[0];
+        let sl = net.edge(0, 0);
+        sl.shape = vec![p0, [p0[0] - 500, p0[1]], [p0[0] - 500, p0[1] - 500], p0];
+        let mut g = net.build();
+        let mut flags = g.node_flags.to_vec();
+        flags[6] |= u32::from(N_TURN_BAN);
+        g.node_flags = Box::leak(flags.into_boxed_slice());
+        let arcs6 = g.out_arcs(6);
+        g.turn_bans = Box::leak(vec![[arcs6[0] ^ 1, arcs6[1]]].into_boxed_slice());
+        g.graph_id = crate::graph::compute_graph_id(&g);
+
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 2, ..Default::default() });
+        let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+        let id = h.id();
+        let params = Params::builtin("direct", None).unwrap();
+        let prof = Profile::of(&g, "direct", &params).unwrap();
+        let dir = std::env::temp_dir().join(format!("sw-v2-lazy-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.tt");
+        let opts = StreamOptions {
+            perfect_prune: true,
+            format: TtFormat::V2 { hot_min: 5 },
+            ..Default::default()
+        };
+        customize_to_file_with_options(&base_path, &g, &h, &id, &prof, &opts, &serde_json::json!({}), &|| false)
+            .unwrap()
+            .unwrap();
+
+        let secs = MappedSections::open(&base_path, MAGIC_V2).unwrap();
+        let base_meta = secs.get("meta").unwrap().to_vec();
+        let base_hot_ranks: Vec<u32> = secs.get_pod("hot_ranks").unwrap().to_vec();
+        let base_hot_rank_pos: Vec<u32> = secs.get_pod("hot_rank_pos").unwrap().to_vec();
+        let base_block_off: Vec<u64> = secs.get_pod("block_off").unwrap().to_vec();
+        let base_rec_rel: Vec<u32> = secs.get_pod("rec_rel").unwrap().to_vec();
+        let base_records = secs.get("records").unwrap().to_vec();
+        let base_loaded = load_verified(&base_path, &g, &id, Arc::clone(&h), None, Arc::new(OnceLock::new())).unwrap();
+        let base_v2 = base_loaded.table.v2().unwrap();
+        let hot_count = base_v2.hot_count;
+        let n = base_v2.n;
+        assert!(hot_count >= 2 && hot_count < n, "need both hot and cold records");
+
+        let write_mutated_with_index = |tag: &str, block_off: &[u64], rec_rel: &[u32], recs: &[u8]| {
+            let p = dir.join(format!("{tag}.tt"));
+            let mut w = crate::sections::Writer::staged(&p, MAGIC_V2, 7).unwrap();
+            w.write("graph_id", &g.graph_id).unwrap();
+            w.write("hot_ranks", bytemuck::cast_slice(&base_hot_ranks)).unwrap();
+            w.write("hot_rank_pos", bytemuck::cast_slice(&base_hot_rank_pos)).unwrap();
+            w.write("block_off", bytemuck::cast_slice(block_off)).unwrap();
+            w.write("rec_rel", bytemuck::cast_slice(rec_rel)).unwrap();
+            let rec_off = w.reserve_aligned("records", recs.len() as u64, V2_PAGE_ALIGN as u64).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::write_all_at(w.file(), recs, rec_off).unwrap();
+            #[cfg(not(unix))]
+            {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = w.file();
+                f.seek(SeekFrom::Start(rec_off)).unwrap();
+                f.write_all(recs).unwrap();
+            }
+            w.write("meta", &base_meta).unwrap();
+            w.commit().unwrap();
+            p
+        };
+        let write_mutated = |tag: &str, recs: &[u8]| write_mutated_with_index(tag, &base_block_off, &base_rec_rel, recs);
+
+        let snap_for_pos = |pos: u32| -> crate::search::Snap {
+            let nid = base_v2.record_node_id(pos).unwrap();
+            let de = g.out_arcs(nid).first().copied().expect("connected node has outgoing arc");
+            at(&g, de / 2, 0.0)
+        };
+
+        let exercise_lazy = |tag: &str, path: &Path, focus_pos: Option<u32>| {
+            let ctx = LoadContext {
+                g: &g,
+                hierarchy_id: &id,
+                topology: Arc::clone(&h),
+                down: None,
+                order: Arc::new(OnceLock::new()),
+            };
+            let loaded = load_inner(path, ctx, 0, false).expect("lazy load skips deep scan");
+            let tt = loaded.table;
+            let m = Metric::lazy(&g, params.clone()).with_turn_table(Some(Arc::clone(&tt)));
+            let ctrl = SearchControl::unlimited();
+            let mut snaps: Vec<_> = (0..g.n_edges() as u32).step_by(3).map(|e| at(&g, e, 0.5)).collect();
+            if let Some(pos) = focus_pos {
+                snaps.insert(0, snap_for_pos(pos));
+            }
+            let mut q = Query::default();
+            let mut saw_fallback = false;
+            for (i, a) in snaps.iter().enumerate() {
+                for b in snaps.iter().skip(i + 1).take(4) {
+                    let res = q.route(&tt, &g, &m, a, b, &ctrl);
+                    if matches!(res, QueryResult::Fallback { .. }) {
+                        saw_fallback = true;
+                    }
+                }
+            }
+            let mut sh = SharedForwardQuery::default();
+            let mut cells = vec![MatrixCell::Unreachable; snaps.len()];
+            let _ = sh.one_to_many(&tt, &g, &m, &snaps[0], &snaps, &ctrl, &mut cells);
+            let _ = sh.many_to_one(&tt, &g, &m, &snaps, &snaps[0], &ctrl, &mut cells);
+            let sel = TurnTableTargetSelection::new(&tt, &g, &m, &snaps, &ctrl).expect("no panic/hang in TargetSelection");
+            let mut rp = TurnTableRphastQuery::default();
+            let mut costs = vec![0.0f32; snaps.len()];
+            let _ = rp.one_to_many(&tt, &g, &m, &sel, &snaps[0], &ctrl, &mut cells);
+            rp.one_to_many_costs(&tt, &g, &m, &sel, &snaps[0], &mut costs);
+            assert!(
+                saw_fallback || sel.n_selected_nodes() == 0,
+                "corrupt case '{tag}' must be detected (fallback) rather than silently skipped"
+            );
+        };
+
+        // Case 1: Hot record `parent_pos >= x_pos` (self-loop in up_head_pos[live_up - 1]).
+        {
+            let mut recs = base_records.clone();
+            let pos = 1u32;
+            let (s, e) = base_v2.record_range(pos);
+            let hv = base_v2.hot_climb(pos).unwrap();
+            assert!(hv.live_up > 0, "pos 1 must have live_up > 0");
+            let off = hv.up_head_pos.as_ptr() as usize - base_v2.records.as_ptr() as usize + (hv.live_up - 1) * 4;
+            assert!(off + 4 <= e && off >= s);
+            recs[off..off + 4].copy_from_slice(&pos.to_le_bytes());
+            let p = write_mutated("hot-parent-cycle", &recs);
+            exercise_lazy("hot-parent-cycle", &p, Some(pos));
+        }
+
+        // Case 2: Cold record `FLAG_PARENT_INLINE` with `parent_pos == x_pos` (self-loop).
+        {
+            let mut recs = base_records.clone();
+            let pos = hot_count as u32;
+            let (s, e) = base_v2.record_range(pos);
+            assert!(e - s >= 10, "cold record must be at least 10 bytes");
+            recs[s + 4] |= v2::FLAG_PARENT_INLINE;
+            recs[s + 6..s + 10].copy_from_slice(&pos.to_le_bytes());
+            let p = write_mutated("cold-parent-cycle", &recs);
+            exercise_lazy("cold-parent-cycle", &p, Some(pos));
+        }
+
+        // Case 3: Hot record with mismatched `arc_lens` sum (`!= tot_up`).
+        {
+            let mut recs = base_records.clone();
+            let pos = 1u32;
+            let hv = base_v2.hot_climb(pos).unwrap();
+            assert!(hv.live_up > 0);
+            let off = hv.arc_lens.as_ptr() as usize - base_v2.records.as_ptr() as usize;
+            recs[off] = 0xEE; // 14 up + 14 down != header tot_up/tot_dn
+            let p = write_mutated("hot-bad-arclens", &recs);
+            exercise_lazy("hot-bad-arclens", &p, Some(pos));
+        }
+
+        // Case 4: Out-of-range `node_id >= g.n_nodes()` on both hot & cold records.
+        {
+            let mut recs = base_records.clone();
+            let bad_nid = (g.n_nodes() as u32) + 99;
+            for pos in [1u32, hot_count as u32, (n - 1) as u32] {
+                let (s, _) = base_v2.record_range(pos);
+                recs[s..s + 4].copy_from_slice(&bad_nid.to_le_bytes());
+            }
+            let p = write_mutated("oob-node-id", &recs);
+            exercise_lazy("oob-node-id", &p, Some(hot_count as u32));
+        }
+
+        // Case 5: Corrupt out-of-range port bytes (`0x7F` / high port >= deg) on hot & cold records.
+        {
+            let mut recs = base_records.clone();
+            let mut mutated_hot = None;
+            for pos in 1..hot_count as u32 {
+                if let Some(hv) = base_v2.hot_climb(pos)
+                    && !hv.up_ports.is_empty()
+                {
+                    let off = hv.up_ports.as_ptr() as usize - base_v2.records.as_ptr() as usize;
+                    recs[off] = 0x7F;
+                    mutated_hot = Some(pos);
+                    break;
+                }
+            }
+            let mut cbuf = v2::ColdClimbBuf::default();
+            let mut mutated_cold = None;
+            for pos in hot_count as u32..n as u32 {
+                if let Some(cv) = base_v2.cold_climb(pos, &mut cbuf)
+                    && !cv.up_ports.is_empty()
+                {
+                    let off = cv.up_ports.as_ptr() as usize - base_v2.records.as_ptr() as usize;
+                    recs[off] = 0x7F;
+                    mutated_cold = Some(pos);
+                    break;
+                }
+            }
+            assert!(mutated_hot.is_some() && mutated_cold.is_some(), "must mutate both hot and cold ports");
+            let p = write_mutated("oob-arc-ports", &recs);
+            exercise_lazy("oob-arc-ports", &p, mutated_cold);
+        }
+
+        // Case 6: Out-of-range loop ports (`p = 14, q = 14 >= deg`) on a cold record.
+        {
+            assert!(n <= v2::V2_BLOCK_SIZE, "test graph fits in a single record block");
+            let pos = hot_count as u32;
+            assert!((pos as usize) + 1 < n, "need a witness pos > cold pos");
+            let (s, e) = base_v2.record_range(pos);
+            let mut dec = v2::ColdRecordDecoded::default();
+            v2::decode_cold_record(pos, &base_records[s..e], &mut dec).unwrap();
+            let mut arcs = Vec::with_capacity(dec.up_head_pos.len());
+            let mut up_entries = Vec::with_capacity(dec.up_weights.len());
+            let mut dn_entries = Vec::with_capacity(dec.dn_weights.len());
+            let (mut up_lo, mut dn_lo) = (0usize, 0usize);
+            for (idx, &y_pos) in dec.up_head_pos.iter().enumerate() {
+                let (uc, dc) = dec.arc_lens[idx];
+                arcs.push(v2::V2ArcRange {
+                    y_pos,
+                    up_lo,
+                    up_hi: up_lo + uc,
+                    dn_lo,
+                    dn_hi: dn_lo + dc,
+                });
+                up_lo += uc;
+                dn_lo += dc;
+            }
+            for i in 0..dec.up_weights.len() {
+                let (a, b, _) = dec.up_ports[i];
+                up_entries.push(v2::V2Entry {
+                    a,
+                    b,
+                    w: dec.up_weights[i],
+                    mid_pos: dec.up_mids[i],
+                });
+            }
+            for i in 0..dec.dn_weights.len() {
+                let (a, b, _) = dec.dn_ports[i];
+                dn_entries.push(v2::V2Entry {
+                    a,
+                    b,
+                    w: dec.dn_weights[i],
+                    mid_pos: dec.dn_mids[i],
+                });
+            }
+            let sentinel_w = 12345.0f32;
+            let raw_loops = vec![super::LoopEntry { p: 0, q: 0, w: sentinel_w }];
+            let raw_loop_wits = vec![pos + 1];
+            let mut new_rec = Vec::new();
+            v2::encode_cold_record(
+                pos,
+                dec.node_id,
+                dec.deg,
+                dec.parent_pos,
+                &arcs,
+                &up_entries,
+                &dn_entries,
+                &raw_loops,
+                &raw_loop_wits,
+                &mut new_rec,
+            )
+            .unwrap();
+            // Locate the encoded compact loop `[p|q<<4 = 0x00, sentinel_w_le_bytes]` and corrupt `(p, q)` to `(14, 14) >= deg`.
+            let mut needle = [0u8; 5];
+            needle[1..5].copy_from_slice(&sentinel_w.to_le_bytes());
+            let loop_pq_off = new_rec.windows(5).rposition(|w| w == needle).expect("encoded loop entry must be present");
+            new_rec[loop_pq_off] = 0xEE;
+            let mut recs = Vec::with_capacity(base_records.len() + new_rec.len());
+            recs.extend_from_slice(&base_records[..s]);
+            recs.extend_from_slice(&new_rec);
+            recs.extend_from_slice(&base_records[e..]);
+            let delta = new_rec.len() as isize - (e - s) as isize;
+            let mut rec_rel = base_rec_rel.clone();
+            for rel in &mut rec_rel[(pos as usize + 1)..] {
+                *rel = (*rel as isize + delta) as u32;
+            }
+            let mut block_off = base_block_off.clone();
+            block_off[1] = (block_off[1] as isize + delta) as u64;
+            let p = write_mutated_with_index("oob-cold-loop-ports", &block_off, &rec_rel, &recs);
+            exercise_lazy("oob-cold-loop-ports", &p, Some(pos));
+        }
+
+        // Case 7: Corrupt header `deg` mismatch on cold seed record.
+        {
+            let mut recs = base_records.clone();
+            let pos = (n - 1) as u32;
+            let (s, _) = base_v2.record_range(pos);
+            let orig_deg = (recs[s + 4] & 0x07) as u16;
+            let bad_deg = if orig_deg == 1 { 2u8 } else { 1u8 };
+            recs[s + 4] = (recs[s + 4] & !0x07) | bad_deg;
+            let p = write_mutated("bad-header-deg", &recs);
+            exercise_lazy("bad-header-deg", &p, Some(pos));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

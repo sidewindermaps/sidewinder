@@ -385,6 +385,7 @@ impl TurnTableTargetSelection {
         }
         let mut raw_targets: Vec<(Snap, bool, Option<RawEnd>, Option<RawEnd>)> = Vec::with_capacity(dsts.len());
 
+        let mut corrupt = false;
         for &dst in dsts {
             if control.is_cancelled() {
                 return Err(SearchStopped::Cancelled);
@@ -396,7 +397,7 @@ impl TurnTableTargetSelection {
             }
             let et = dst.edge;
             let (tf, tb) = (et * 2, et * 2 + 1);
-            let mut resolve_end = |de: u32, share: f64| -> Result<Option<RawEnd>, SearchStopped> {
+            let mut resolve_end = |de: u32, share: f64, is_corrupt: &mut bool| -> Result<Option<RawEnd>, SearchStopped> {
                 let w = public_weight(g, m, de);
                 if !w.is_finite() {
                     return Ok(None);
@@ -414,6 +415,7 @@ impl TurnTableTargetSelection {
                     settled += 1;
                     positions.push(x);
                     let Some(par) = v2.record_parent_pos(x) else {
+                        *is_corrupt = true;
                         return Ok(None);
                     };
                     x = par;
@@ -425,8 +427,14 @@ impl TurnTableTargetSelection {
                     cost: portion(w, share),
                 }))
             };
-            let fwd = resolve_end(tf, dst.frac)?;
-            let bwd = resolve_end(tb, 1.0 - dst.frac)?;
+            let fwd = resolve_end(tf, dst.frac, &mut corrupt)?;
+            if corrupt {
+                return Ok(Self::empty_selection(true, dsts));
+            }
+            let bwd = resolve_end(tb, 1.0 - dst.frac, &mut corrupt)?;
+            if corrupt {
+                return Ok(Self::empty_selection(true, dsts));
+            }
             raw_targets.push((dst, true, fwd, bwd));
         }
         drop(seen);
@@ -460,6 +468,11 @@ impl TurnTableTargetSelection {
             let mut map_end = |raw: Option<RawEnd>| -> Option<TargetEnd> {
                 let raw = raw?;
                 let node = rank_pos.get(raw.pos);
+                let node_deg = (port_off[node as usize + 1] - port_off[node as usize]) as usize;
+                if usize::from(raw.local_port) >= node_deg {
+                    corrupt = true;
+                    return None;
+                }
                 let flat_port = port_off[node as usize] + u32::from(raw.local_port);
                 needed_out[flat_port as usize] = true;
                 Some(TargetEnd {
@@ -472,6 +485,9 @@ impl TurnTableTargetSelection {
             };
             let fwd = map_end(fwd);
             let bwd = map_end(bwd);
+            if corrupt {
+                return Ok(Self::empty_selection(true, dsts));
+            }
             targets.push(TargetSpec { snap, eligible, fwd, bwd });
         }
 
@@ -485,29 +501,45 @@ impl TurnTableTargetSelection {
         let mut edge_from_node = Vec::with_capacity(k.saturating_mul(8));
         let mut cold_buf = ColdClimbBuf::default();
 
+        enum ScanErr {
+            Stopped(SearchStopped),
+            Corrupt,
+        }
+
         for (i, &x_pos) in positions.iter().enumerate() {
             let dst_base = port_off[i];
+            let dst_deg = (port_off[i + 1] - dst_base) as usize;
             if v2.is_hot(x_pos) {
                 let Some(rec) = v2.hot_climb(x_pos) else {
                     return Ok(Self::empty_selection(true, dsts));
                 };
+                if rec.deg != dst_deg {
+                    return Ok(Self::empty_selection(true, dsts));
+                }
                 if rec.tot_dn > 0 {
                     if let Some(reason) = work.settle(settled) {
                         return Err(reason);
                     }
                     settled += 1;
-                    rec.scan_arcs::<false, (u32, u32), SearchStopped>(
+                    let mut missing_ancestor = false;
+                    let res = rec.scan_arcs::<false, (u32, u32, usize), ScanErr>(
                         |y_pos| {
                             let from_node = rank_pos.get(y_pos);
                             if from_node == NONE || (from_node as usize) >= i {
+                                missing_ancestor = true;
                                 return None;
                             }
-                            Some((from_node, port_off[from_node as usize]))
+                            let src_base = port_off[from_node as usize];
+                            let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+                            Some((from_node, src_base, src_deg))
                         },
-                        |&mut (from_node, src_base), idx, a, b, w_arc| {
+                        |&mut (from_node, src_base, src_deg), idx, a, b, w_arc| {
+                            if a >= src_deg || b >= dst_deg {
+                                return Err(ScanErr::Corrupt);
+                            }
                             if idx & 63 == 63 {
                                 if let Some(reason) = work.settle(settled) {
-                                    return Err(reason);
+                                    return Err(ScanErr::Stopped(reason));
                                 }
                                 settled += 1;
                             }
@@ -519,7 +551,12 @@ impl TurnTableTargetSelection {
                             edge_from_node.push(from_node);
                             Ok(())
                         },
-                    )?;
+                    );
+                    match res {
+                        Ok(()) if !missing_ancestor => {}
+                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(true, dsts)),
+                        Err(ScanErr::Stopped(reason)) => return Err(reason),
+                    }
                 } else if i & 63 == 0 && control.is_cancelled() {
                     return Err(SearchStopped::Cancelled);
                 }
@@ -527,23 +564,33 @@ impl TurnTableTargetSelection {
                 let Some(cold_rec) = v2.cold_climb(x_pos, &mut cold_buf) else {
                     return Ok(Self::empty_selection(true, dsts));
                 };
+                if cold_rec.deg != dst_deg {
+                    return Ok(Self::empty_selection(true, dsts));
+                }
                 if cold_rec.tot_dn > 0 {
                     if let Some(reason) = work.settle(settled) {
                         return Err(reason);
                     }
                     settled += 1;
-                    cold_rec.scan_arcs::<false, (u32, u32), SearchStopped>(
+                    let mut missing_ancestor = false;
+                    let res = cold_rec.scan_arcs::<false, (u32, u32, usize), ScanErr>(
                         |y_pos| {
                             let from_node = rank_pos.get(y_pos);
                             if from_node == NONE || (from_node as usize) >= i {
+                                missing_ancestor = true;
                                 return None;
                             }
-                            Some((from_node, port_off[from_node as usize]))
+                            let src_base = port_off[from_node as usize];
+                            let src_deg = (port_off[from_node as usize + 1] - src_base) as usize;
+                            Some((from_node, src_base, src_deg))
                         },
-                        |&mut (from_node, src_base), idx, a, b, w_arc| {
+                        |&mut (from_node, src_base, src_deg), idx, a, b, w_arc| {
+                            if a >= src_deg || b >= dst_deg {
+                                return Err(ScanErr::Corrupt);
+                            }
                             if idx & 63 == 63 {
                                 if let Some(reason) = work.settle(settled) {
-                                    return Err(reason);
+                                    return Err(ScanErr::Stopped(reason));
                                 }
                                 settled += 1;
                             }
@@ -555,7 +602,12 @@ impl TurnTableTargetSelection {
                             edge_from_node.push(from_node);
                             Ok(())
                         },
-                    )?;
+                    );
+                    match res {
+                        Ok(()) if !missing_ancestor => {}
+                        Ok(()) | Err(ScanErr::Corrupt) => return Ok(Self::empty_selection(true, dsts)),
+                        Err(ScanErr::Stopped(reason)) => return Err(reason),
+                    }
                 } else if i & 63 == 0 && control.is_cancelled() {
                     return Err(SearchStopped::Cancelled);
                 }
@@ -602,8 +654,11 @@ impl TurnTableTargetSelection {
                     let Some(cold_rec) = v2.cold_climb(x_pos, &mut cold_buf) else {
                         return Ok(Self::empty_selection(true, dsts));
                     };
+                    if (cold_rec.node_id as usize) >= g.n_nodes() {
+                        return Ok(Self::empty_selection(true, dsts));
+                    }
                     let arcs = g.out_arcs(cold_rec.node_id);
-                    if arcs.len() != d {
+                    if arcs.len() != d || cold_rec.deg != d {
                         return Ok(Self::empty_selection(true, dsts));
                     }
                     if cold_rec.loops.is_empty() {
@@ -719,6 +774,7 @@ impl TurnTableTargetSelection {
 struct RphastFwdNode {
     rank: u32,
     dist_off: u32,
+    deg: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -810,7 +866,11 @@ impl TurnTableRphastQuery {
         let id = self.nodes_f.len();
         let dist_off = self.dist_f.len() as u32;
         self.slot_f.insert(r, id as u32);
-        self.nodes_f.push(RphastFwdNode { rank: r, dist_off });
+        self.nodes_f.push(RphastFwdNode {
+            rank: r,
+            dist_off,
+            deg: deg as u16,
+        });
         self.dist_f.resize(self.dist_f.len() + deg, INF);
         if TRACK_PARENTS {
             self.parent_f.resize(self.parent_f.len() + deg, FwdParent::EMPTY);
@@ -1080,6 +1140,7 @@ impl TurnTableRphastQuery {
             }
             *settled += 1;
             let f_lo = self.nodes_f[f_id as usize].dist_off as usize;
+            let f_deg = self.nodes_f[f_id as usize].deg as usize;
 
             if v2.is_hot(x_pos) {
                 let Some(rec) = v2.hot_climb(x_pos) else {
@@ -1091,6 +1152,10 @@ impl TurnTableRphastQuery {
                     continue;
                 }
                 let d = rec.deg;
+                if d != f_deg {
+                    ok = false;
+                    break;
+                }
                 let t_star = rec.t_star;
                 self.out_f_tmp.clear();
                 self.out_f_tmp.resize(d, INF);
@@ -1123,6 +1188,9 @@ impl TurnTableRphastQuery {
                     .scan_arcs::<true, (u32, Option<usize>), ()>(
                         |y_pos| Some((y_pos, None)),
                         |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                            if a >= d {
+                                return Err(());
+                            }
                             let of = self.out_f_tmp[a];
                             if !of.is_finite() {
                                 return Ok(());
@@ -1140,6 +1208,9 @@ impl TurnTableRphastQuery {
                                     id
                                 }
                             };
+                            if b >= self.nodes_f[y_id].deg as usize {
+                                return Err(());
+                            }
                             let y_off = self.nodes_f[y_id].dist_off as usize;
                             if cand < self.dist_f[y_off + b] {
                                 self.dist_f[y_off + b] = cand;
@@ -1169,9 +1240,13 @@ impl TurnTableRphastQuery {
                 if cold_rec.tot_up == 0 {
                     continue;
                 }
+                if (cold_rec.node_id as usize) >= g.n_nodes() {
+                    ok = false;
+                    break;
+                }
                 let arcs = g.out_arcs(cold_rec.node_id);
                 let d = arcs.len();
-                if d != cold_rec.deg {
+                if d != cold_rec.deg || d != f_deg {
                     ok = false;
                     break;
                 }
@@ -1207,10 +1282,15 @@ impl TurnTableRphastQuery {
                     }
                 }
                 for &le in cold_rec.loops {
-                    let df = self.dist_f[f_lo + le.p as usize];
+                    let p = le.p as usize;
+                    let q = le.q as usize;
+                    if p >= d || q >= d {
+                        ok = false;
+                        break;
+                    }
+                    let df = self.dist_f[f_lo + p];
                     if df.is_finite() {
                         let c = df + le.w;
-                        let q = le.q as usize;
                         if c < self.out_f_tmp[q] {
                             self.out_f_tmp[q] = c;
                             if TRACK_PARENTS {
@@ -1219,6 +1299,9 @@ impl TurnTableRphastQuery {
                         }
                     }
                 }
+                if !ok {
+                    break;
+                }
                 if !self.out_f_tmp.iter().any(|c| c.is_finite()) {
                     continue;
                 }
@@ -1226,6 +1309,9 @@ impl TurnTableRphastQuery {
                     .scan_arcs::<true, (u32, Option<usize>), ()>(
                         |y_pos| Some((y_pos, None)),
                         |&mut (y_pos, ref mut y_id_cache), _idx, a, b, w_arc| {
+                            if a >= d {
+                                return Err(());
+                            }
                             let of = self.out_f_tmp[a];
                             if !of.is_finite() {
                                 return Ok(());
@@ -1243,6 +1329,9 @@ impl TurnTableRphastQuery {
                                     id
                                 }
                             };
+                            if b >= self.nodes_f[y_id].deg as usize {
+                                return Err(());
+                            }
                             let y_off = self.nodes_f[y_id].dist_off as usize;
                             if cand < self.dist_f[y_off + b] {
                                 self.dist_f[y_off + b] = cand;

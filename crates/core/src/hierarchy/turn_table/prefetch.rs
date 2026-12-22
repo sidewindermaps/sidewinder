@@ -1414,6 +1414,9 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
         }
     }
     if cold.swmap && !sc.active_nodes.is_empty() {
+        let n_nodes = g.n_nodes();
+        sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+        sc.edges.retain(|&v| (v as usize) < n_nodes);
         for &v in &sc.active_nodes {
             let vi = v as usize;
             let a_lo = g.first_out[vi] as usize;
@@ -1892,7 +1895,8 @@ fn probe_v2_record(probes: &mut ProbeSet, v2: &V2Data, pos: u32, tt_rel: bool) -
         return Some((true, None));
     }
     let node_id = if start + 4 <= end {
-        Some(u32::from_le_bytes(v2.records[start..start + 4].try_into().unwrap()))
+        let nid = u32::from_le_bytes(v2.records[start..start + 4].try_into().unwrap());
+        ((nid as usize) < v2.n).then_some(nid)
     } else {
         None
     };
@@ -1973,7 +1977,7 @@ fn probe_coldness_v2(v2: &V2Data, g: &Graph, fwd_pos: &[u32], bwd_pos: &[u32]) -
     if let Some(p) = pf
         && !v2.is_hot(p)
         && let Some(v) = pf_node
-        && v != NONE
+        && (v as usize) < g.n_nodes()
     {
         match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
             Some(false) => cold.swmap = true,
@@ -1986,7 +1990,7 @@ fn probe_coldness_v2(v2: &V2Data, g: &Graph, fwd_pos: &[u32], bwd_pos: &[u32]) -
         && Some(p) != pf
         && !v2.is_hot(p)
         && let Some(v) = pb_node
-        && v != NONE
+        && (v as usize) < g.n_nodes()
     {
         match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
             Some(false) => cold.swmap = true,
@@ -2010,7 +2014,15 @@ fn prefetch_cold_swmap_nodes(g: &Graph, m: &Metric, sc: &mut PrefetchScratch) ->
     let mut total_bytes = 0usize;
 
     // Wave 1: `first_out` + `node_flags`.
+    let n_nodes = g.n_nodes();
+    sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+    if sc.active_nodes.is_empty() {
+        return (0, 0);
+    }
     sc.ranges.clear();
+    let n_nodes = g.n_nodes();
+    sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+    sc.edges.retain(|&v| (v as usize) < n_nodes);
     for &v in &sc.active_nodes {
         let vi = v as usize;
         push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
@@ -2024,6 +2036,9 @@ fn prefetch_cold_swmap_nodes(g: &Graph, m: &Metric, sc: &mut PrefetchScratch) ->
     }
 
     // Wave 2: `arc_de`.
+    let n_nodes = g.n_nodes();
+    sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+    sc.edges.retain(|&v| (v as usize) < n_nodes);
     for &v in &sc.active_nodes {
         let vi = v as usize;
         let a_lo = g.first_out[vi] as usize;
@@ -2042,6 +2057,9 @@ fn prefetch_cold_swmap_nodes(g: &Graph, m: &Metric, sc: &mut PrefetchScratch) ->
     let busy_turns = m.has_busy_turns();
     let need_ways = is_car || busy_turns;
     sc.edges.clear();
+    let n_nodes = g.n_nodes();
+    sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+    sc.edges.retain(|&v| (v as usize) < n_nodes);
     for &v in &sc.active_nodes {
         let vi = v as usize;
         let a_lo = g.first_out[vi] as usize;
@@ -2263,12 +2281,16 @@ pub(super) fn prefetch_climb_v2(
         let mut hf_ranks = [NONE; 8];
         let mut hb_ranks = [NONE; 8];
         for i in 0..n_hf {
-            if let Some(nid) = v2.record_node_id(hot_fwd[i]) {
+            if let Some(nid) = v2.record_node_id(hot_fwd[i])
+                && (nid as usize) < h.rank.len()
+            {
                 hf_ranks[i] = h.rank[nid as usize];
             }
         }
         for i in 0..n_hb {
-            if let Some(nid) = v2.record_node_id(hot_bwd[i]) {
+            if let Some(nid) = v2.record_node_id(hot_bwd[i])
+                && (nid as usize) < h.rank.len()
+            {
                 hb_ranks[i] = h.rank[nid as usize];
             }
         }
@@ -2364,7 +2386,7 @@ pub(super) fn prefetch_target_selection_v2(v2: &V2Data, g: &Graph, m: &Metric, p
             if !c.swmap
                 && !v2.is_hot(p)
                 && let Some(v) = nid
-                && v != NONE
+                && (v as usize) < g.n_nodes()
             {
                 match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
                     Some(false) => c.swmap = true,
@@ -2518,7 +2540,7 @@ pub(super) fn probe_unpack_coldness_v2(v2: &V2Data, g: &Graph, stack: &[UnpackTa
         if !cold.swmap
             && !v2.is_hot(mid_pos)
             && let Some(v) = nid
-            && v != NONE
+            && (v as usize) < g.n_nodes()
         {
             match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
                 Some(false) => cold.swmap = true,
@@ -2542,7 +2564,7 @@ pub(super) fn probe_unpack_coldness_v2(v2: &V2Data, g: &Graph, stack: &[UnpackTa
         };
         if !cold.swmap
             && let Some(v) = nid
-            && v != NONE
+            && (v as usize) < g.n_nodes()
         {
             match probes.probe_elem(g.first_out, v as usize, sw_rel) {
                 Some(false) => cold.swmap = true,
@@ -2686,6 +2708,9 @@ pub(super) fn prefetch_unpack_wave_v2(v2: &V2Data, g: &Graph, m: &Metric, cold: 
         }
     }
 
+    let n_nodes = g.n_nodes();
+    sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+    sc.edges.retain(|&v| (v as usize) < n_nodes);
     for &v in &sc.active_nodes {
         let vi = v as usize;
         push_slice_range(&mut sc.ranges, g.first_out, vi, vi + 2, None, page);
@@ -2707,6 +2732,9 @@ pub(super) fn prefetch_unpack_wave_v2(v2: &V2Data, g: &Graph, m: &Metric, cold: 
             let a_hi = g.first_out[vi + 1] as usize;
             push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
         }
+        let n_nodes = g.n_nodes();
+        sc.active_nodes.retain(|&v| (v as usize) < n_nodes);
+        sc.edges.retain(|&v| (v as usize) < n_nodes);
         for &v in &sc.active_nodes {
             let vi = v as usize;
             let a_lo = g.first_out[vi] as usize;

@@ -1128,10 +1128,14 @@ impl Query {
         self.best_out_q.clear();
         self.best_out_q.resize(d, 0);
         for &le in loops {
-            let db = self.bwd.dist[b_lo + le.q as usize];
+            let p = le.p as usize;
+            let q = le.q as usize;
+            if p >= d || q >= d {
+                continue;
+            }
+            let db = self.bwd.dist[b_lo + q];
             if db + prune_f < best {
                 let c = le.w + db;
-                let p = le.p as usize;
                 if c < self.in_b[p] {
                     self.in_b[p] = c;
                     self.best_out_q[p] = le.q;
@@ -1849,6 +1853,10 @@ impl Query {
                     corrupt = true;
                     break;
                 };
+                if (f_active && rec.deg != self.fwd.nodes[f_id].deg as usize) || (b_packed != NONE && rec.deg != self.bwd.nodes[b_id].deg as usize) {
+                    corrupt = true;
+                    break;
+                }
                 if use_heap {
                     if rec.parent_pos != NONE {
                         seed.extra_heap.push(rec.parent_pos);
@@ -1926,9 +1934,13 @@ impl Query {
                 if !need_f && !need_b {
                     continue;
                 }
+                if (cold_rec.node_id as usize) >= g.n_nodes() {
+                    corrupt = true;
+                    break;
+                }
                 let arcs = g.out_arcs(cold_rec.node_id);
                 let d = arcs.len();
-                if d != cold_rec.deg {
+                if d != cold_rec.deg || (f_active && d != self.fwd.nodes[f_id].deg as usize) || (b_packed != NONE && d != self.bwd.nodes[b_id].deg as usize) {
                     corrupt = true;
                     break;
                 }
@@ -2547,10 +2559,14 @@ impl Query {
         self.best_in_p.resize(d, 0);
 
         for &le in node.rec.loops {
-            let df = self.fwd.dist[args.f_lo + le.p as usize];
+            let p = le.p as usize;
+            let q = le.q as usize;
+            if p >= d || q >= d {
+                return Err(());
+            }
+            let df = self.fwd.dist[args.f_lo + p];
             if df + prune_b < state.best {
                 let c = df + le.w;
-                let q = le.q as usize;
                 if c < self.out_f[q] {
                     self.out_f[q] = c;
                     self.best_in_p[q] = le.p;

@@ -720,7 +720,7 @@ fn run_phases_0_to_2_any(
                 // Build hybrid order (`sub_size` dropped before allocating `rank_to_pos`).
                 let t2 = Instant::now();
                 let layout = v2::compute_v2_layout(h, hot_min);
-                let out_buckets_v2 = OutputBucketsV2::create(n, layout.hot_count, spill_path, Arc::clone(&tracker))?;
+                let out_buckets_v2 = OutputBucketsV2::create(g, h, junction, &layout.rank_to_pos, layout.hot_count, spill_path, Arc::clone(&tracker))?;
                 let loops = bu_out.loops;
                 let upward_spill = bu_out.upward_spill.expect("upward_spill required for perfect_prune");
                 let res = top_down::run_top_down(
@@ -773,7 +773,7 @@ fn run_phases_0_to_2_any(
                 // complete V2 records directly from bottom-up pivot elimination.
                 let t1 = Instant::now();
                 let layout = v2::compute_v2_layout(h, hot_min);
-                let out_buckets_v2 = OutputBucketsV2::create(n, layout.hot_count, spill_path, Arc::clone(&tracker))?;
+                let out_buckets_v2 = OutputBucketsV2::create(g, h, junction, &layout.rank_to_pos, layout.hot_count, spill_path, Arc::clone(&tracker))?;
                 let Some(bu_out) = bottom_up::run_bottom_up(
                     g,
                     &m,

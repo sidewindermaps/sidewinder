@@ -142,11 +142,13 @@ impl V2Data {
     }
 
     /// Panic-free graph junction id (`node_id`) embedded at byte `+0` of record `pos`.
+    /// Rejects out-of-range ids (`>= self.n`) so lazy-loaded corrupt files never panic.
     #[inline(always)]
     pub(crate) fn record_node_id(&self, pos: u32) -> Option<u32> {
         let slice = self.record_bytes_checked(pos)?;
         let head = slice.get(0..4)?;
-        Some(u32::from_le_bytes(head.try_into().unwrap()))
+        let nid = u32::from_le_bytes(head.try_into().unwrap());
+        (usize::try_from(nid).ok()? < self.n).then_some(nid)
     }
 
     /// Panic-free `FLAG_HAS_LOOPS` check on byte `+4` of record `pos`.
@@ -191,7 +193,8 @@ impl V2Data {
                 return None;
             }
             if parent_inline {
-                return Some(u32::from_le_bytes(slice.get(12..16)?.try_into().unwrap()));
+                let p = u32::from_le_bytes(slice.get(12..16)?.try_into().unwrap());
+                return (p == NONE || p < pos).then_some(p);
             }
             if live_up_u8 == 0 {
                 return Some(NONE);
@@ -229,10 +232,12 @@ impl V2Data {
             let t_star_bytes = deg.checked_mul(deg)?.checked_mul(4)?;
             let last_head_off = cur.checked_add(t_star_bytes)?.checked_add((live_up - 1).checked_mul(4)?)?;
             let b = slice.get(last_head_off..last_head_off + 4)?;
-            Some(u32::from_le_bytes(b.try_into().unwrap()))
+            let p = u32::from_le_bytes(b.try_into().unwrap());
+            (p == NONE || p < pos).then_some(p)
         } else {
             if parent_inline {
-                return Some(u32::from_le_bytes(slice.get(6..10)?.try_into().unwrap()));
+                let p = u32::from_le_bytes(slice.get(6..10)?.try_into().unwrap());
+                return (p == NONE || p < pos).then_some(p);
             }
             if live_up_u8 == 0 {
                 return Some(NONE);
@@ -277,7 +282,7 @@ impl V2Data {
             return None;
         }
         let raw = self.record_bytes_checked(pos)?;
-        HotClimbView::parse(raw)
+        HotClimbView::parse(pos, self.n as u32, raw)
     }
 
     /// Decodes the climb payload of a cold record (`pos >= hot_count`) into `buf`
@@ -288,7 +293,7 @@ impl V2Data {
             return None;
         }
         let raw = self.record_bytes_checked(pos)?;
-        ColdClimbView::parse(pos, raw, buf)
+        ColdClimbView::parse(pos, self.n as u32, raw, buf)
     }
 
     /// Returns `(n_loops, loops_bytes)` for a cold record with `FLAG_HAS_LOOPS`,
@@ -418,18 +423,25 @@ impl V2Data {
     }
 
     /// Contiguous byte slices for the pinned hot working set.
+    ///
+    /// Includes `rec_rel[..=(hot_count).min(rec_rel.len() - 1)]` so the end-offset
+    /// read for the final hot record (`hot_count - 1`) stays resident too.
     pub(crate) fn hot_pin_ranges(&self) -> V2PinRanges<'_> {
-        let block_off_hot: &[u8] = if self.hot_count == 0 {
-            &[]
+        let (block_off_hot, rec_rel_hot): (&[u8], &[u8]) = if self.hot_count == 0 {
+            (&[], &[])
         } else {
             let hot_blocks = self.hot_count.div_ceil(V2_BLOCK_SIZE);
-            bytemuck::cast_slice(&self.block_off[..hot_blocks + 1])
+            let rel_end = (self.hot_count + 1).min(self.rec_rel.len());
+            (
+                bytemuck::cast_slice(&self.block_off[..hot_blocks + 1]),
+                bytemuck::cast_slice(&self.rec_rel[..rel_end]),
+            )
         };
         V2PinRanges {
             hot_ranks: bytemuck::cast_slice(&self.hot_ranks),
             hot_rank_pos: bytemuck::cast_slice(&self.hot_rank_pos),
             block_off: block_off_hot,
-            rec_rel: bytemuck::cast_slice(&self.rec_rel[..self.hot_count]),
+            rec_rel: rec_rel_hot,
             records: &self.records[..self.hot_bytes],
         }
     }
@@ -1679,6 +1691,16 @@ pub(crate) struct ColdRecordDecoded {
     pub(crate) loop_wits: Vec<u32>,
 }
 
+impl ColdRecordDecoded {
+    pub(crate) fn bytes(&self) -> usize {
+        (self.up_head_pos.capacity() + self.up_mids.capacity() + self.dn_mids.capacity() + self.loop_wits.capacity()) * 4
+            + self.arc_lens.capacity() * std::mem::size_of::<(usize, usize)>()
+            + (self.up_ports.capacity() + self.dn_ports.capacity()) * std::mem::size_of::<(u16, u16, bool)>()
+            + (self.up_weights.capacity() + self.dn_weights.capacity()) * 4
+            + self.loops.capacity() * std::mem::size_of::<LoopEntry>()
+    }
+}
+
 /// Strictly decodes one byte-packed **Cold Record** at position `x_pos` into `out`,
 /// returning the exact number of bytes consumed.
 pub(crate) fn decode_cold_record(x_pos: u32, bytes: &[u8], out: &mut ColdRecordDecoded) -> Result<usize> {
@@ -1753,6 +1775,10 @@ pub(crate) fn decode_cold_record(x_pos: u32, bytes: &[u8], out: &mut ColdRecordD
     }
 
     out.parent_pos = if parent_inline {
+        ensure!(
+            inline_parent == NONE || inline_parent < x_pos,
+            "cold inline parent_pos={inline_parent} >= x_pos={x_pos}"
+        );
         inline_parent
     } else if live_up > 0 {
         out.up_head_pos[0]
@@ -1853,6 +1879,9 @@ fn decode_one_port(code: u8, wide_ports: &[u8], wide_cur: &mut usize) -> Option<
     let is_sc = (code & PORT_SHORTCUT_BIT) != 0;
     let val = code & PORT_VALUE_MASK;
     if val != PORT_WIDE_ESCAPE {
+        if val >= 0x40 {
+            return None;
+        }
         Some((u16::from(val >> 3), u16::from(val & 0x07), is_sc))
     } else {
         let end = wide_cur.checked_add(4)?;
@@ -1939,11 +1968,14 @@ pub(crate) struct HotClimbView<'a> {
 
 impl<'a> HotClimbView<'a> {
     #[inline]
-    pub(crate) fn parse(raw: &'a [u8]) -> Option<Self> {
+    pub(crate) fn parse(x_pos: u32, n: u32, raw: &'a [u8]) -> Option<Self> {
         if (raw.as_ptr() as usize & 3) != 0 || raw.len() < 12 {
             return None;
         }
         let node_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if node_id >= n {
+            return None;
+        }
         let flags_deg = raw[4];
         let live_up_u8 = raw[5];
         let n_loops_u8 = raw[6];
@@ -2045,21 +2077,50 @@ impl<'a> HotClimbView<'a> {
         } else {
             NONE
         };
+        if parent_pos != NONE && parent_pos >= x_pos {
+            return None;
+        }
+        if live_up > 0 {
+            if up_head_pos[live_up - 1] >= x_pos {
+                return None;
+            }
+            for w in up_head_pos.windows(2) {
+                if w[0] >= w[1] {
+                    return None;
+                }
+            }
+        }
 
         let al_end = cur.checked_add(live_up)?;
         let arc_lens = raw.get(cur..al_end)?;
         cur = al_end;
 
         let ext_start = cur;
-        if has_long_arc {
+        let mut sum_up = 0usize;
+        let mut sum_dn = 0usize;
+        if !has_long_arc {
             for &b in arc_lens {
-                if (b & 0x0F) == 15 {
-                    let _ = read_long_arc_ext_opt(raw, &mut cur)?;
-                }
-                if (b >> 4) == 15 {
-                    let _ = read_long_arc_ext_opt(raw, &mut cur)?;
-                }
+                sum_up += usize::from(b & 0x0F);
+                sum_dn += usize::from(b >> 4);
             }
+        } else {
+            for &b in arc_lens {
+                let uc = if (b & 0x0F) == 15 {
+                    read_long_arc_ext_opt(raw, &mut cur)?
+                } else {
+                    usize::from(b & 0x0F)
+                };
+                let dc = if (b >> 4) == 15 {
+                    read_long_arc_ext_opt(raw, &mut cur)?
+                } else {
+                    usize::from(b >> 4)
+                };
+                sum_up = sum_up.checked_add(uc)?;
+                sum_dn = sum_dn.checked_add(dc)?;
+            }
+        }
+        if sum_up != tot_up || sum_dn != tot_dn {
+            return None;
         }
         let arc_long_ext = &raw[ext_start..cur];
 
@@ -2419,11 +2480,14 @@ pub(crate) struct ColdClimbView<'a> {
 
 impl<'a> ColdClimbView<'a> {
     #[inline]
-    pub(crate) fn parse(x_pos: u32, bytes: &'a [u8], buf: &'a mut ColdClimbBuf) -> Option<Self> {
+    pub(crate) fn parse(x_pos: u32, n: u32, bytes: &'a [u8], buf: &'a mut ColdClimbBuf) -> Option<Self> {
         if bytes.len() < 6 {
             return None;
         }
         let node_id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if node_id >= n {
+            return None;
+        }
         let flags_deg = bytes[4];
         let live_up_u8 = bytes[5];
 
@@ -2484,6 +2548,9 @@ impl<'a> ColdClimbView<'a> {
         }
 
         let parent_pos = if parent_inline {
+            if inline_parent != NONE && inline_parent >= x_pos {
+                return None;
+            }
             inline_parent
         } else if live_up > 0 {
             buf.up_head_pos[0]
@@ -2551,6 +2618,11 @@ impl<'a> ColdClimbView<'a> {
         buf.loops.clear();
         if has_loops {
             decode_compact_loops_into(bytes, &mut cur, n_loops, &mut buf.loops).ok()?;
+            for &le in &buf.loops {
+                if (le.p as usize) >= deg || (le.q as usize) >= deg || !le.w.is_finite() || le.w < 0.0 {
+                    return None;
+                }
+            }
         }
 
         Some(Self {
@@ -2578,6 +2650,7 @@ impl<'a> ColdClimbView<'a> {
     }
 
     /// Collects a `u16` bitmask of active `a` ports (`UP == true`) or `b` ports (`UP == false`).
+    /// Always masks the returned bits with `full_mask` so corrupt ports never set bits `>= deg`.
     #[inline(always)]
     pub(crate) fn collect_port_mask<const UP: bool>(&self, full_mask: u16) -> u16 {
         let ports = if UP { self.up_ports } else { self.down_ports };
@@ -2585,10 +2658,13 @@ impl<'a> ColdClimbView<'a> {
         if (self.flags_deg & FLAG_WIDE_PORTS) == 0 {
             for &code in ports {
                 let val = code & PORT_VALUE_MASK;
+                if val >= 0x40 {
+                    continue;
+                }
                 let port = if UP { val >> 3 } else { val & 0x07 };
                 mask |= 1u16 << port;
-                if mask == full_mask {
-                    break;
+                if (mask & full_mask) == full_mask {
+                    return full_mask;
                 }
             }
         } else {
@@ -2600,13 +2676,13 @@ impl<'a> ColdClimbView<'a> {
                 let port = if UP { a } else { b };
                 if port < 16 {
                     mask |= 1u16 << port;
-                    if mask == full_mask {
-                        break;
+                    if (mask & full_mask) == full_mask {
+                        return full_mask;
                     }
                 }
             }
         }
-        mask
+        mask & full_mask
     }
 
     #[inline(always)]

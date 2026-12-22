@@ -24,9 +24,9 @@ A built routing graph is `<name>.swmap`; every sidecar built for it sits alongsi
 |---|---|---|
 | `<graph>.swmap` | `build`, `upgrade` | The routing graph (`SWMAP004` default, or `SWMAP005` hot/cold layout via `build --format 5` / `sidewinder upgrade`): junctions, stretches, way attributes, Hilbert-ordered geometry, elevation, snapping index, crossings, turn restrictions, coverage grid, and JSON `meta` (`sidewinder info` inspects it) |
 | `<graph>.swmap.areas` | `areas` | Walk and Explore areas: busy corridors, parks, vibrant blocks, sights, and inferred names for unnamed paths/crosswalks |
-| `<graph>.swmap.hier` | `hierarchy` | Profile-independent junction order (nested dissection) and contraction shortcuts shared by every mode and profile (`--no-down` omits downward topology on serving graphs without on-demand customization or `.tt` sidecars) |
+| `<graph>.swmap.hier` | `hierarchy` | Profile-independent junction order (nested dissection) and contraction shortcuts shared by every mode and profile (`--no-down` omits downward topology on serving graphs without on-demand customization or `SWTTCH01` `.tt` sidecars; `SWTTCH02` `.tt` sidecars are fully compatible with `--no-down`) |
 | `<graph>.swmap.hier.<16 hex>` | `hierarchy --customize` | One profile's customized `u16` potential weights on the hierarchy, named by canonical SHA-256 hash of its parameters |
-| `<graph>.swmap.hier.<16 hex>.tt` | `hierarchy --turn-tables` | Direct node-level Turn-Table CCH sidecar (`SWTTCH01`), storing non-dominated port-to-port weights and compact lower-loop closures on the shared `.hier` topology |
+| `<graph>.swmap.hier.<16 hex>.tt` | `hierarchy --turn-tables` | Direct node-level Turn-Table CCH sidecar (`SWTTCH01` via `--tt-format 1`, default; or `SWTTCH02` locality-first hot/cold format via `--tt-format 2 [--tt-hot-min N]`, which embeds closed turn tables and `O(1)` witness pointers and runs on `--no-down` hierarchies without `Pool::order`) |
 | `<graph>.swmap.hier.dist` | `hierarchy --distance` | Symmetric physical-distance CCH sidecar (`SWDIST01`), storing one `u16` downward-rounded length per arc on the shared `.hier` topology for network-distance lower bounds |
 | `<graph>.swmap.transit` | `transit build`, `transit link` | Linked public transit timetable (`transit link` re-links an existing timetable to a newer graph build) |
 | `<order>.order` | `hierarchy --order-file` | Optional saved junction order reused across daily OSM updates when topology drift stays within tolerance |
@@ -35,7 +35,7 @@ A built routing graph is `<name>.swmap`; every sidecar built for it sits alongsi
 
 The graph and all its sidecars share one container layout (`crates/core/src/sections.rs`):
 
-- An 8-byte format magic (`SWMAP004`, `SWMAP005`, `SWAREA04`, `SWHIER04`, `SWWGHT04`, `SWTTCH01`, `SWDIST01`, `SWORD004`, `SWTRNS04`, `SWPLAC04`)
+- An 8-byte format magic (`SWMAP004`, `SWMAP005`, `SWAREA04`, `SWHIER04`, `SWWGHT04`, `SWTTCH01`, `SWTTCH02`, `SWDIST01`, `SWORD004`, `SWTRNS04`, `SWPLAC04`)
 - A section count (`u64`, little-endian)
 - A table of 32-byte section entries: 16-byte NUL-padded ASCII name, `u64` byte offset, `u64` byte length
 - Section payloads aligned to 64-byte cache-line boundaries; `.swmap` and its sidecars store the 16-byte SHA-256 `graph_id` digest in a dedicated `graph_id` section (checked on load against the `.swmap`)
@@ -49,7 +49,8 @@ The server memory-maps each file read-only and casts sections in place via `byte
 | `SWAREA04` | `<graph>.swmap.areas` |
 | `SWHIER04` | `<graph>.swmap.hier` |
 | `SWWGHT04` | `<graph>.swmap.hier.<hash>` |
-| `SWTTCH01` | `<graph>.swmap.hier.<hash>.tt` |
+| `SWTTCH01` | `<graph>.swmap.hier.<hash>.tt` (turn-table CCH v1, default) |
+| `SWTTCH02` | `<graph>.swmap.hier.<hash>.tt` (turn-table CCH v2 locality-first hot/cold layout via `--tt-format 2 [--tt-hot-min N]`, `--no-down` compatible) |
 | `SWDIST01` | `<graph>.swmap.hier.dist` |
 | `SWORD004` | Saved junction order (`hierarchy --order-file`) |
 | `SWTRNS04` | `<graph>.swmap.transit` |
