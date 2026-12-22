@@ -1755,9 +1755,8 @@ fn running_public_job_promoted_to_internal_persists_defers_and_never_poisons_int
             origin: Origin::Public,
             key: k_exp.clone(),
             params: p_exp.clone(),
-            queued: Instant::now() - Duration::from_secs(7200),
             ready: Instant::now(),
-            deferred: false,
+            first_deferred: Some(Instant::now() - Duration::from_secs(7200)),
         });
     }
     release(&app);

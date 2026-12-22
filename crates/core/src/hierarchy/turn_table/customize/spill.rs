@@ -1091,6 +1091,7 @@ pub(crate) fn pack_to_swttch01_file(
     buckets: OutputBuckets,
     loops: LoopStore,
     meta: &Value,
+    finalize_meta: Option<&(dyn Fn(&mut Value) + Sync)>,
     seconds_pre: [f64; 3],
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<WriteReport>> {
@@ -1289,6 +1290,9 @@ pub(crate) fn pack_to_swttch01_file(
             "perfect": seconds_pre[2],
             "pack": pack_s_so_far,
         });
+    }
+    if let Some(f) = finalize_meta {
+        f(&mut meta_owned);
     }
     let meta_bytes = build_meta_bytes(&meta_owned, g, hierarchy_id, profile, n, m, counts)?;
     sw.write("meta", &meta_bytes)?;

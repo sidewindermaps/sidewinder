@@ -11,16 +11,20 @@
 //!   hour's customizations (`mild_per_hour`), and its file only ever evicts
 //!   another mild one's: files found at start-up count as wide.
 //!
-//! - **The runner:** one customization at a time on the whole server, on a
-//!   small rayon pool of its own whose threads run at the lowest priority
-//!   (`SCHED_IDLE` and nice 19 on Linux, background on macOS). A bounded
-//!   queue (`QUEUE`), one entry per region and weights key: a key already
-//!   queued or running isn't queued again. At most `per_hour` new ones an
-//!   hour on the whole server. By default (`public_hits == 0`), only internal
-//!   keys ask for them; when `public_hits > 0`, eligible public keys may
-//!   queue profiles directly via `POST /v1/profiles/prepare` or promote
-//!   repeated profiles via qualifying `/v1/route` hits within isolated
-//!   public hourly, mild, queue, priority, and cache-eviction limits.
+//! - **The runner:** dedicated worker lanes for scalar `.w` builds and
+//!   (when `--customize-tt` is enabled on at least one region) turn-table `.tt`
+//!   builds, each on a small rayon pool whose threads run at the lowest
+//!   priority (`SCHED_IDLE` and nice 19 on Linux, background on macOS), so a
+//!   multi-minute `.tt` build never blocks an incoming scalar `.w` build and
+//!   disabled setups spawn zero extra `.tt` threads. Each lane has its own
+//!   bounded queue (`QUEUE` / `TT_QUEUE`), one entry per region and weights
+//!   key: a key already queued or running isn't queued again. At most
+//!   `per_hour` new scalar ones (and `tt_per_hour` new `.tt` ones) an hour on
+//!   the whole server. By default (`public_hits == 0`), only internal keys ask
+//!   for them; when `public_hits > 0`, eligible public keys may queue profiles
+//!   directly via `POST /v1/profiles/prepare` or promote repeated profiles via
+//!   qualifying `/v1/route` hits within isolated public hourly, mild, queue,
+//!   priority, and cache-eviction limits.
 //! - **Cancellation:** a shutdown (a map swap is a restart) stops what's
 //!   running at its next level of the elimination tree; a panic marks its
 //!   key failed.
@@ -194,6 +198,7 @@ pub enum TtRefusal {
     QueueFull,
     HourlyLimit,
     PublicLimit,
+    CacheFull,
     InUse,
     DiskFull,
     Cooldown,
@@ -210,6 +215,7 @@ impl TtRefusal {
             Self::QueueFull => "queue_full",
             Self::HourlyLimit => "hourly_limit",
             Self::PublicLimit => "public_limit",
+            Self::CacheFull => "cache_full",
             Self::InUse => "in_use",
             Self::DiskFull => "disk_full",
             Self::Cooldown => "cooldown",
@@ -226,6 +232,7 @@ impl TtRefusal {
             Self::QueueFull => "The turn-table customization queue is full. Try again later.",
             Self::HourlyLimit => "This hour's turn-table customization limit has been reached. Try again later.",
             Self::PublicLimit => "This hour's public turn-table customization limit has been reached. Try again later.",
+            Self::CacheFull => "All turn-table cache slots are held by internal profiles. Try again later.",
             Self::InUse => "All cached turn-tables are in active use. Try again later.",
             Self::DiskFull => "Not enough free disk space to build a turn-table right now.",
             Self::Cooldown => "This profile's turn-table was refused recently. Try again in a few minutes.",
@@ -447,6 +454,13 @@ impl Settings {
     }
 }
 
+/// Which worker lane executes a customization job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Weights,
+    TurnTable,
+}
+
 /// Which artifact a runner job builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JobKind {
@@ -463,15 +477,15 @@ struct Job {
     origin: Origin,
     key: String,
     params: Params,
-    queued: Instant,
     ready: Instant,
-    /// True once this job has been deferred mid-flight (waiting on lock/memory).
-    deferred: bool,
+    /// Timestamp of this job's first deferral (external lock or memory
+    /// pressure). `MAX_DEFER` is measured from here rather than enqueue time
+    /// so normal queue wait never expires a fresh job before it starts.
+    first_deferred: Option<Instant>,
 }
 
 impl Job {
-    /// Lower number runs first.
-    /// ALL scalar `.w` builds strictly preempt ALL queued `.tt` builds.
+    /// Lower number runs first within its worker lane.
     fn priority(&self) -> u8 {
         match (self.kind, self.origin) {
             (JobKind::Weights { mild: false }, Origin::Internal) => 0,
@@ -481,11 +495,6 @@ impl Job {
             (JobKind::TurnTable, Origin::Internal) => 4,
             (JobKind::TurnTable, Origin::Public) => 5,
         }
-    }
-
-    #[inline]
-    fn is_tt(&self) -> bool {
-        matches!(self.kind, JobKind::TurnTable)
     }
 }
 
@@ -502,7 +511,6 @@ struct TtAccepted {
 
 struct Running {
     region: String,
-    kind: JobKind,
     key: String,
     profile_key: Value,
     promoted_internal: bool,
@@ -511,13 +519,48 @@ struct Running {
 
 #[derive(Default)]
 struct Queue {
+    /// Scalar `.w` queue, served by the scalar worker lane.
     jobs: VecDeque<Job>,
-    /// The region, kind, hash, and complete normalized key being made now.
+    /// The scalar `.w` job currently running.
     running: Option<Running>,
+    /// Turn-table `.tt` queue, served by the dedicated `.tt` worker lane.
+    tt_jobs: VecDeque<Job>,
+    /// The turn-table `.tt` job currently running.
+    running_tt: Option<Running>,
     /// When each scalar `.w` customization of the last hour was queued.
     accepted: VecDeque<Accepted>,
     /// When each turn-table `.tt` customization of the last hour was queued.
     tt_accepted: VecDeque<TtAccepted>,
+}
+
+impl Queue {
+    fn lane_jobs(&self, lane: Lane) -> &VecDeque<Job> {
+        match lane {
+            Lane::Weights => &self.jobs,
+            Lane::TurnTable => &self.tt_jobs,
+        }
+    }
+
+    fn lane_jobs_mut(&mut self, lane: Lane) -> &mut VecDeque<Job> {
+        match lane {
+            Lane::Weights => &mut self.jobs,
+            Lane::TurnTable => &mut self.tt_jobs,
+        }
+    }
+
+    fn lane_running(&self, lane: Lane) -> Option<&Running> {
+        match lane {
+            Lane::Weights => self.running.as_ref(),
+            Lane::TurnTable => self.running_tt.as_ref(),
+        }
+    }
+
+    fn lane_running_mut(&mut self, lane: Lane) -> &mut Option<Running> {
+        match lane {
+            Lane::Weights => &mut self.running,
+            Lane::TurnTable => &mut self.running_tt,
+        }
+    }
 }
 
 struct PublicHitEntry {
@@ -600,7 +643,11 @@ pub struct Runner {
     queue: Mutex<Queue>,
     wake: Condvar,
     stop: AtomicBool,
+    threads: usize,
     pool: rayon::ThreadPool,
+    /// Dedicated low-priority rayon pool for `.tt` builds, lazily initialized
+    /// only when at least one region enables `--customize-tt`.
+    tt_pool: std::sync::OnceLock<rayon::ThreadPool>,
     keep_free: u64,
     per_hour: usize,
     public_hits: usize,
@@ -619,12 +666,21 @@ pub struct Runner {
     after_settled: AtomicUsize,
     probe: Mutex<Probe>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Called before each level (tests hold a customization here).
+    /// Dedicated `.tt` worker thread, spawned only when at least one region has
+    /// `tt_files > 0` so disabled setups spawn zero extra threads.
+    tt_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Called before each scalar `.w` level (tests hold a `.w` build here).
     #[cfg(test)]
     pub(crate) at_level: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// Panics at the next level (tests).
+    /// Panics at the next scalar `.w` level (tests).
     #[cfg(test)]
     pub(crate) panic_next: AtomicBool,
+    /// Called inside the `.tt` lane's stop check (tests hold a `.tt` build here).
+    #[cfg(test)]
+    pub(crate) tt_at_level: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Panics at the next `.tt` stop check (tests).
+    #[cfg(test)]
+    pub(crate) tt_panic_next: AtomicBool,
 }
 
 /// Lowers the calling thread's priority as far as it goes: the
@@ -675,8 +731,9 @@ impl Runner {
     }
 
     pub(crate) fn start_from_settings(settings: &Settings) -> Result<Arc<Runner>> {
+        let threads = settings.threads.max(1);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(settings.threads.max(1))
+            .num_threads(threads)
             .thread_name(|i| format!("customizer-{i}"))
             .start_handler(|_| lower_priority())
             .build()?;
@@ -689,7 +746,9 @@ impl Runner {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
+            threads,
             pool,
+            tt_pool: std::sync::OnceLock::new(),
             keep_free: settings.keep_free,
             per_hour: settings.per_hour,
             public_hits: settings.public_hits,
@@ -709,15 +768,45 @@ impl Runner {
                 probe::check(lock_file_probe.as_deref(), need_bytes.saturating_add(margin))
             })),
             thread: Mutex::new(None),
+            tt_thread: Mutex::new(None),
             #[cfg(test)]
             at_level: Mutex::new(None),
             #[cfg(test)]
             panic_next: AtomicBool::new(false),
+            #[cfg(test)]
+            tt_at_level: Mutex::new(None),
+            #[cfg(test)]
+            tt_panic_next: AtomicBool::new(false),
         });
         let worker = runner.clone();
-        let handle = std::thread::Builder::new().name("customizer".into()).spawn(move || worker.work())?;
+        let handle = std::thread::Builder::new()
+            .name("customizer".into())
+            .spawn(move || worker.work_lane(Lane::Weights))?;
         *runner.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
         Ok(runner)
+    }
+
+    /// Lazily spawns the dedicated `.tt` worker lane and its low-priority rayon
+    /// pool the first time a region opens with `tt_files > 0`.
+    pub(crate) fn ensure_tt_worker(self: &Arc<Self>) -> Result<()> {
+        let mut guard = self.tt_thread.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some() || self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if self.tt_pool.get().is_none() {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(self.threads)
+                .thread_name(|i| format!("customizer-tt-{i}"))
+                .start_handler(|_| lower_priority())
+                .build()?;
+            let _ = self.tt_pool.set(pool);
+        }
+        let worker = self.clone();
+        let handle = std::thread::Builder::new()
+            .name("customizer-tt".into())
+            .spawn(move || worker.work_lane(Lane::TurnTable))?;
+        *guard = Some(handle);
+        Ok(())
     }
 
     /// Overrides the mid-build `rebuild.lock` check interval for `.tt` builds (tests).
@@ -815,7 +904,7 @@ impl Runner {
     fn running_effective(&self, region: &str, key: &str, origin: Origin, mild: bool) -> (Origin, bool) {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         match &q.running {
-            Some(r) if matches!(r.kind, JobKind::Weights { .. }) && r.region == region && r.key == key => (
+            Some(r) if r.region == region && r.key == key => (
                 if r.promoted_internal { Origin::Internal } else { origin },
                 if r.promoted_wide { false } else { mild },
             ),
@@ -827,15 +916,14 @@ impl Runner {
     /// matches `(region, key)`, incorporating any in-flight internal promotion.
     fn running_effective_tt(&self, region: &str, key: &str, origin: Origin) -> Origin {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        match &q.running {
-            Some(r) if r.kind == JobKind::TurnTable && r.region == region && r.key == key && r.promoted_internal => Origin::Internal,
+        match &q.running_tt {
+            Some(r) if r.region == region && r.key == key && r.promoted_internal => Origin::Internal,
             _ => origin,
         }
     }
 
     fn try_upgrade_locked(q: &mut Queue, region: &str, key: &str, profile_key: &Value, mild: bool, origin: Origin) -> Option<bool> {
         if let Some(r) = q.running.as_mut()
-            && matches!(r.kind, JobKind::Weights { .. })
             && r.region == region
             && r.key == key
         {
@@ -850,7 +938,7 @@ impl Runner {
             }
             return Some(true);
         }
-        if let Some(pos) = q.jobs.iter().position(|j| !j.is_tt() && j.cache.region == region && j.key == key) {
+        if let Some(pos) = q.jobs.iter().position(|j| j.cache.region == region && j.key == key) {
             if weights::Profile::of(q.jobs[pos].cache.g, "", &q.jobs[pos].params).key() != *profile_key {
                 return Some(false);
             }
@@ -873,8 +961,7 @@ impl Runner {
     }
 
     fn try_upgrade_tt_locked(q: &mut Queue, region: &str, key: &str, profile_key: &Value, origin: Origin) -> Option<Result<TtJobState, TtRefusal>> {
-        if let Some(r) = q.running.as_mut()
-            && r.kind == JobKind::TurnTable
+        if let Some(r) = q.running_tt.as_mut()
             && r.region == region
             && r.key == key
         {
@@ -886,16 +973,20 @@ impl Runner {
             }
             return Some(Ok(TtJobState::Building));
         }
-        if let Some(pos) = q.jobs.iter().position(|j| j.is_tt() && j.cache.region == region && j.key == key) {
-            let queued_key = turn_table::Profile::of(q.jobs[pos].cache.g, "", &q.jobs[pos].params).map(|p| p.key());
+        if let Some(pos) = q.tt_jobs.iter().position(|j| j.cache.region == region && j.key == key) {
+            let queued_key = turn_table::Profile::of(q.tt_jobs[pos].cache.g, "", &q.tt_jobs[pos].params).map(|p| p.key());
             if queued_key.as_ref() != Some(profile_key) {
                 return Some(Err(TtRefusal::HashCollision));
             }
-            let state = if q.jobs[pos].deferred { TtJobState::Building } else { TtJobState::Queued };
-            if origin == Origin::Internal && q.jobs[pos].origin == Origin::Public {
-                let mut job = q.jobs.remove(pos).unwrap();
+            let state = if q.tt_jobs[pos].first_deferred.is_some() {
+                TtJobState::Building
+            } else {
+                TtJobState::Queued
+            };
+            if origin == Origin::Internal && q.tt_jobs[pos].origin == Origin::Public {
+                let mut job = q.tt_jobs.remove(pos).unwrap();
                 job.origin = Origin::Internal;
-                Self::insert_job(&mut q.jobs, job);
+                Self::insert_job(&mut q.tt_jobs, job);
             }
             return Some(Ok(state));
         }
@@ -916,16 +1007,16 @@ impl Runner {
         Self::try_upgrade_tt_locked(&mut q, region, key, profile_key, origin)
     }
 
-    fn finish_public_refusal(&self, job: Job, why: String, defer: bool) {
+    fn finish_public_refusal(&self, lane: Lane, job: Job, why: String, defer: bool) {
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(job) = self.try_requeue_promoted_internal(&mut q, job, defer) {
+        if let Some(job) = self.try_requeue_promoted_internal(&mut q, lane, job, defer) {
             drop(q);
             // Record refusal under `Origin::Public` so a public refusal
             // never poisons internal cooldown tables.
             job.cache.finished_kind(job.kind, &job.key, Origin::Public, Made::Refused(Origin::Public, why));
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.try_requeue_promoted_internal(&mut q, job, defer).is_some() {
-                q.running = None;
+            if self.try_requeue_promoted_internal(&mut q, lane, job, defer).is_some() {
+                *q.lane_running_mut(lane) = None;
             }
         }
     }
@@ -937,11 +1028,11 @@ impl Runner {
     }
 
     /// If `job` is a public job promoted to internal while running (and the
-    /// runner is not stopping), re-queues it as `Origin::Internal` and returns
-    /// `None`; otherwise returns `Some(job)` unchanged.
-    fn try_requeue_promoted_internal(&self, q: &mut Queue, mut job: Job, defer: bool) -> Option<Job> {
-        if job.origin == Origin::Public && q.running.as_ref().is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
-            if let Some(r) = q.running.take()
+    /// runner is not stopping), re-queues it as `Origin::Internal` on its lane
+    /// and returns `None`; otherwise returns `Some(job)` unchanged.
+    fn try_requeue_promoted_internal(&self, q: &mut Queue, lane: Lane, mut job: Job, defer: bool) -> Option<Job> {
+        if job.origin == Origin::Public && q.lane_running(lane).is_some_and(|r| r.promoted_internal) && !self.stop.load(Ordering::Relaxed) {
+            if let Some(r) = q.lane_running_mut(lane).take()
                 && r.promoted_wide
                 && let JobKind::Weights { mild } = &mut job.kind
             {
@@ -949,16 +1040,20 @@ impl Runner {
             }
             let now = Instant::now();
             job.origin = Origin::Internal;
-            job.queued = now;
+            job.first_deferred = None;
             job.ready = if defer { now + DEFER_FOR } else { now };
-            Self::insert_job(&mut q.jobs, job);
+            Self::insert_job(q.lane_jobs_mut(lane), job);
             None
         } else {
             Some(job)
         }
     }
 
-    fn work(self: Arc<Self>) {
+    fn work_lane(self: Arc<Self>, lane: Lane) {
+        let pool = match lane {
+            Lane::Weights => &self.pool,
+            Lane::TurnTable => self.tt_pool.get().expect("tt_pool initialized before tt worker spawn"),
+        };
         loop {
             let job = {
                 let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -967,15 +1062,14 @@ impl Runner {
                         return;
                     }
                     let now = Instant::now();
-                    if let Some(i) = q.jobs.iter().position(|j| j.ready <= now) {
-                        let job = q.jobs.remove(i).unwrap();
+                    if let Some(i) = q.lane_jobs(lane).iter().position(|j| j.ready <= now) {
+                        let job = q.lane_jobs_mut(lane).remove(i).unwrap();
                         let profile_key = match job.kind {
                             JobKind::Weights { .. } => weights::Profile::of(job.cache.g, "", &job.params).key(),
                             JobKind::TurnTable => turn_table::Profile::of(job.cache.g, "", &job.params).map_or(Value::Null, |p| p.key()),
                         };
-                        q.running = Some(Running {
+                        *q.lane_running_mut(lane) = Some(Running {
                             region: job.cache.region.clone(),
-                            kind: job.kind,
                             key: job.key.clone(),
                             profile_key,
                             promoted_internal: false,
@@ -983,7 +1077,12 @@ impl Runner {
                         });
                         break job;
                     }
-                    let wait = q.jobs.iter().map(|j| j.ready.saturating_duration_since(now)).min().unwrap_or(DEFER_FOR);
+                    let wait = q
+                        .lane_jobs(lane)
+                        .iter()
+                        .map(|j| j.ready.saturating_duration_since(now))
+                        .min()
+                        .unwrap_or(DEFER_FOR);
                     q = self.wake.wait_timeout(q, wait).unwrap_or_else(PoisonError::into_inner).0;
                 }
             };
@@ -991,11 +1090,15 @@ impl Runner {
                 #[cfg(test)]
                 {
                     // Not held while the hook runs: a test releases it.
-                    let hook = self.at_level.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    let (hook_slot, panic_flag) = match lane {
+                        Lane::Weights => (&self.at_level, &self.panic_next),
+                        Lane::TurnTable => (&self.tt_at_level, &self.tt_panic_next),
+                    };
+                    let hook = hook_slot.lock().unwrap_or_else(PoisonError::into_inner).clone();
                     if let Some(hook) = hook {
                         hook();
                     }
-                    if self.panic_next.swap(false, Ordering::Relaxed) {
+                    if panic_flag.swap(false, Ordering::Relaxed) {
                         panic!("a test's panic");
                     }
                 }
@@ -1003,8 +1106,8 @@ impl Runner {
             };
             // A panic fails the key; it never leaves it `preparing`.
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.pool.install(|| {
-                    if job.queued.elapsed() >= MAX_DEFER {
+                pool.install(|| {
+                    if job.first_deferred.is_some_and(|first| first.elapsed() >= MAX_DEFER) {
                         return Made::Refused(job.origin, "deferral expired before start".into());
                     }
                     let probe = self.probe.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -1034,14 +1137,17 @@ impl Runner {
                         JobKind::Weights { .. } => job.cache.deferred(&why),
                         JobKind::TurnTable => job.cache.tt_deferred(&why),
                     }
-                    if job.queued.elapsed() < MAX_DEFER && !self.stop.load(Ordering::Relaxed) {
-                        // Read in-flight promotion flags and clear `q.running` atomically
-                        // under the same mutex so no promotion can be lost on re-queue.
+                    let now = Instant::now();
+                    let first = job.first_deferred.unwrap_or(now);
+                    if now.saturating_duration_since(first) < MAX_DEFER && !self.stop.load(Ordering::Relaxed) {
+                        // Read in-flight promotion flags and clear the lane's
+                        // running slot atomically under the same mutex so no
+                        // promotion can be lost on re-queue.
                         let mut job = job;
-                        job.deferred = true;
-                        job.ready = (Instant::now() + DEFER_FOR).min(job.queued + MAX_DEFER);
+                        job.first_deferred = Some(first);
+                        job.ready = (now + DEFER_FOR).min(first + MAX_DEFER);
                         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(r) = q.running.take() {
+                        if let Some(r) = q.lane_running_mut(lane).take() {
                             if r.promoted_internal {
                                 job.origin = Origin::Internal;
                             }
@@ -1051,25 +1157,25 @@ impl Runner {
                                 *mild = false;
                             }
                         }
-                        Self::insert_job(&mut q.jobs, job);
+                        Self::insert_job(q.lane_jobs_mut(lane), job);
                     } else if job.origin == Origin::Public {
-                        self.finish_public_refusal(job, format!("deferral expired: {why}"), true);
+                        self.finish_public_refusal(lane, job, format!("deferral expired: {why}"), true);
                     } else {
                         job.cache
                             .finished_kind(job.kind, &job.key, job.origin, Made::Refused(job.origin, format!("deferral expired: {why}")));
-                        self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
+                        *self.queue.lock().unwrap_or_else(PoisonError::into_inner).lane_running_mut(lane) = None;
                     }
                 }
                 Made::Refused(Origin::Public, why) => {
                     // Never poison internal cooldown tables with a public-only refusal.
                     // If an internal caller promoted this running public job mid-flight,
                     // atomically re-queue it once as `Origin::Internal` instead.
-                    self.finish_public_refusal(job, why, false);
+                    self.finish_public_refusal(lane, job, why, false);
                 }
                 Made::Done { seconds, bytes, origin } => {
                     let (promoted_internal, promoted_wide) = {
                         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        q.running.as_ref().map_or((false, false), |r| (r.promoted_internal, r.promoted_wide))
+                        q.lane_running(lane).map_or((false, false), |r| (r.promoted_internal, r.promoted_wide))
                     };
                     let final_origin = if promoted_internal { Origin::Internal } else { origin };
                     match job.kind {
@@ -1091,10 +1197,10 @@ impl Runner {
                             origin: final_origin,
                         },
                     );
-                    // Catch any promotion that landed between `finished_kind()` and clearing `q.running`.
+                    // Catch any promotion that landed between `finished_kind()` and clearing the running slot.
                     let late = {
                         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        q.running.take().map(|r| (r.promoted_internal, r.promoted_wide))
+                        q.lane_running_mut(lane).take().map(|r| (r.promoted_internal, r.promoted_wide))
                     };
                     if let Some((pi, pw)) = late {
                         match job.kind {
@@ -1110,7 +1216,7 @@ impl Runner {
                         _ => job.origin,
                     };
                     job.cache.finished_kind(job.kind, &job.key, origin, other);
-                    self.queue.lock().unwrap_or_else(PoisonError::into_inner).running = None;
+                    *self.queue.lock().unwrap_or_else(PoisonError::into_inner).lane_running_mut(lane) = None;
                 }
             }
             self.wake.notify_all();
@@ -1132,10 +1238,10 @@ impl Runner {
             Some(false) => return Err("another profile occupies this queued hash"),
             None => {}
         }
-        if q.jobs.iter().filter(|j| !j.is_tt()).count() >= QUEUE {
+        if q.jobs.len() >= QUEUE {
             return Err("the queue is full");
         }
-        if origin == Origin::Public && q.jobs.iter().filter(|j| !j.is_tt() && j.origin == Origin::Public).count() >= PUBLIC_QUEUE {
+        if origin == Origin::Public && q.jobs.iter().filter(|j| j.origin == Origin::Public).count() >= PUBLIC_QUEUE {
             return Err("the public customization queue is full");
         }
         let hour = Duration::from_secs(3600);
@@ -1164,17 +1270,16 @@ impl Runner {
                 origin,
                 key: key.to_string(),
                 params: params.clone(),
-                queued: now,
                 ready: now,
-                deferred: false,
+                first_deferred: None,
             },
         );
         self.wake.notify_all();
         Ok(())
     }
 
-    /// Queues a `.tt` turn-table build under isolated `.tt` queue and hourly
-    /// budgets, strictly below scalar `.w` priority.
+    /// Queues a `.tt` turn-table build on the dedicated `.tt` worker lane under
+    /// isolated `.tt` queue and hourly budgets.
     fn enqueue_tt(&self, cache: &Arc<Cache>, key: &str, params: &Params, profile_key: &Value, origin: Origin) -> Result<TtJobState, TtRefusal> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(TtRefusal::QueueFull);
@@ -1186,10 +1291,10 @@ impl Runner {
         if let Some(res) = Self::try_upgrade_tt_locked(&mut q, &cache.region, key, profile_key, origin) {
             return res;
         }
-        if q.jobs.iter().filter(|j| j.is_tt()).count() >= TT_QUEUE {
+        if q.tt_jobs.len() >= TT_QUEUE {
             return Err(TtRefusal::QueueFull);
         }
-        if origin == Origin::Public && q.jobs.iter().filter(|j| j.is_tt() && j.origin == Origin::Public).count() >= TT_PUBLIC_QUEUE {
+        if origin == Origin::Public && q.tt_jobs.iter().filter(|j| j.origin == Origin::Public).count() >= TT_PUBLIC_QUEUE {
             return Err(TtRefusal::QueueFull);
         }
         let hour = Duration::from_secs(3600);
@@ -1205,16 +1310,15 @@ impl Runner {
         let now = Instant::now();
         q.tt_accepted.push_back(TtAccepted { at: now, origin });
         Self::insert_job(
-            &mut q.jobs,
+            &mut q.tt_jobs,
             Job {
                 cache: cache.clone(),
                 kind: JobKind::TurnTable,
                 origin,
                 key: key.to_string(),
                 params: params.clone(),
-                queued: now,
                 ready: now,
-                deferred: false,
+                first_deferred: None,
             },
         );
         self.wake.notify_all();
@@ -1222,19 +1326,14 @@ impl Runner {
     }
 
     fn holds(q: &Queue, region: &str, key: &str) -> bool {
-        q.running
-            .as_ref()
-            .is_some_and(|r| !matches!(r.kind, JobKind::TurnTable) && r.region == region && r.key == key)
-            || q.jobs.iter().any(|j| !j.is_tt() && j.cache.region == region && j.key == key)
+        q.running.as_ref().is_some_and(|r| r.region == region && r.key == key) || q.jobs.iter().any(|j| j.cache.region == region && j.key == key)
     }
 
     fn holds_profile(q: &Queue, region: &str, hash: &str, key: &Value) -> bool {
-        q.running
-            .as_ref()
-            .is_some_and(|r| !matches!(r.kind, JobKind::TurnTable) && r.region == region && r.key == hash && r.profile_key == *key)
+        q.running.as_ref().is_some_and(|r| r.region == region && r.key == hash && r.profile_key == *key)
             || q.jobs
                 .iter()
-                .any(|j| !j.is_tt() && j.cache.region == region && j.key == hash && weights::Profile::of(j.cache.g, "", &j.params).key() == *key)
+                .any(|j| j.cache.region == region && j.key == hash && weights::Profile::of(j.cache.g, "", &j.params).key() == *key)
     }
 
     /// Whether scalar `.w` `key` is queued or being made for `region`.
@@ -1245,54 +1344,55 @@ impl Runner {
     /// Scalar `.w` keys queued or being made for `region`.
     pub fn preparing_count(&self, region: &str) -> usize {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        q.jobs.iter().filter(|j| !j.is_tt() && j.cache.region == region).count()
-            + usize::from(q.running.as_ref().is_some_and(|r| !matches!(r.kind, JobKind::TurnTable) && r.region == region))
+        q.jobs.iter().filter(|j| j.cache.region == region).count() + usize::from(q.running.as_ref().is_some_and(|r| r.region == region))
     }
 
     /// Turn-table `.tt` keys queued or being made for `region`.
     pub fn tt_preparing_count(&self, region: &str) -> usize {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        q.jobs.iter().filter(|j| j.is_tt() && j.cache.region == region).count()
-            + usize::from(q.running.as_ref().is_some_and(|r| r.kind == JobKind::TurnTable && r.region == region))
+        q.tt_jobs.iter().filter(|j| j.cache.region == region).count() + usize::from(q.running_tt.as_ref().is_some_and(|r| r.region == region))
     }
 
     /// `(queued_count, is_building_now)` for `.tt` jobs on `region` (for `/v1/health`).
     pub fn tt_queued_and_building(&self, region: &str) -> (usize, bool) {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let queued = q.jobs.iter().filter(|j| j.is_tt() && j.cache.region == region).count();
-        let building = q.running.as_ref().is_some_and(|r| r.kind == JobKind::TurnTable && r.region == region);
+        let queued = q.tt_jobs.iter().filter(|j| j.cache.region == region).count();
+        let building = q.running_tt.as_ref().is_some_and(|r| r.region == region);
         (queued, building)
     }
 
     /// Whether `.tt` `(region, hash, profile_key)` is queued or actively building.
     pub fn tt_job_state(&self, region: &str, hash: &str, profile_key: &Value) -> Option<TtJobState> {
         let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        if q.running
+        if q.running_tt
             .as_ref()
-            .is_some_and(|r| r.kind == JobKind::TurnTable && r.region == region && r.key == hash && r.profile_key == *profile_key)
+            .is_some_and(|r| r.region == region && r.key == hash && r.profile_key == *profile_key)
         {
             return Some(TtJobState::Building);
         }
-        q.jobs
+        q.tt_jobs
             .iter()
-            .find(|j| {
-                j.is_tt()
-                    && j.cache.region == region
-                    && j.key == hash
-                    && turn_table::Profile::of(j.cache.g, "", &j.params).is_some_and(|p| p.key() == *profile_key)
+            .find(|j| j.cache.region == region && j.key == hash && turn_table::Profile::of(j.cache.g, "", &j.params).is_some_and(|p| p.key() == *profile_key))
+            .map(|j| {
+                if j.first_deferred.is_some() {
+                    TtJobState::Building
+                } else {
+                    TtJobState::Queued
+                }
             })
-            .map(|j| if j.deferred { TtJobState::Building } else { TtJobState::Queued })
     }
 
-    /// Stops: the queue is dropped, and what's running stops at its next
-    /// level, its file deleted. Waits up to `wait` for it.
+    /// Stops: both queues are dropped, and any running `.w` or `.tt` build
+    /// stops at its next cooperative check, its partial files deleted. Waits
+    /// up to `wait` for both worker lanes.
     pub fn shutdown(&self, wait: Duration) {
         self.stop.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + wait;
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         q.jobs.clear();
+        q.tt_jobs.clear();
         self.wake.notify_all();
-        while q.running.is_some() {
+        while q.running.is_some() || q.running_tt.is_some() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
@@ -1301,6 +1401,9 @@ impl Runner {
         }
         drop(q);
         if let Some(h) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tt_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = h.join();
         }
     }
@@ -1746,6 +1849,9 @@ impl Cache {
                 origin,
             });
         }
+        if tt_files > 0 {
+            runner.ensure_tt_worker()?;
+        }
         let initial_tt_count = tt_entries.list.len();
         let cache = Arc::new(Cache {
             region: region.to_string(),
@@ -1787,6 +1893,13 @@ impl Cache {
 
     pub fn tt_frontal_bytes(&self) -> usize {
         self.tt_frontal_mb << 20
+    }
+
+    /// Effective minimum free disk floor for `.tt` builds: optional
+    /// `--customize-tt-keep-free-gb` can only tighten (never loosen) the global
+    /// `--customize-keep-free-gb` floor.
+    fn effective_tt_keep_free(&self, default_keep_free: u64) -> u64 {
+        self.tt_keep_free.map_or(default_keep_free, |v| v.max(default_keep_free))
     }
 
     /// Shortens scalar `IN_USE` (tests).
@@ -2129,10 +2242,10 @@ impl Cache {
         if eligible.is_empty() {
             return match origin {
                 Origin::Public => Err((
-                    TtRefusal::PublicLimit,
+                    TtRefusal::CacheFull,
                     format!("all {} turn-tables are internal profiles', kept from a public one", self.tt_files),
                 )),
-                Origin::Internal => Err((TtRefusal::InUse, "turn-table cache holds 0 files".into())),
+                Origin::Internal => Err((TtRefusal::CacheFull, "turn-table cache holds 0 files".into())),
             };
         }
         let in_use = Duration::from_millis(self.tt_in_use_ms.load(Ordering::Relaxed));
@@ -2266,7 +2379,7 @@ impl Cache {
         };
         // Non-evicting up-front disk headroom check so doomed builds don't consume queue or hourly slots.
         let topology = self.pool.topology();
-        let keep_free = self.tt_keep_free.unwrap_or(self.runner.keep_free);
+        let keep_free = self.effective_tt_keep_free(self.runner.keep_free);
         let required = estimated_tt_bytes(topology)
             .saturating_add(estimated_spill_bytes(topology))
             .saturating_add(keep_free);
@@ -2609,7 +2722,7 @@ impl Cache {
         }
         let started = Instant::now();
         let topology = self.pool.topology().clone();
-        let keep_free = self.tt_keep_free.unwrap_or(default_keep_free);
+        let keep_free = self.effective_tt_keep_free(default_keep_free);
         let required_build = estimated_tt_bytes(&topology)
             .saturating_add(estimated_spill_bytes(&topology))
             .saturating_add(keep_free);
@@ -2664,11 +2777,16 @@ impl Cache {
             "by": "server",
             "origin": meta_origin.as_str(),
         });
+        let finalize_meta = |m: &mut Value| {
+            let effective = self.runner.running_effective_tt(&self.region, key, origin);
+            m["origin"] = json!(effective.as_str());
+        };
         let opts = turn_table::StreamOptions {
             frontal_budget_bytes: self.tt_frontal_bytes(),
             spill_parent: Some(spill_dir.path()),
             existing_order: Some(existing_order),
             perfect_prune: true,
+            finalize_meta: Some(&finalize_meta),
         };
         let written = turn_table::customize_to_file_with_options(building.path(), self.g, &topology, &self.pool.id, &profile, &opts, &meta, &tt_stop);
         // Immediately release spill directory before commit-time disk checks.
@@ -2791,16 +2909,20 @@ impl Cache {
                 return Err(why);
             }
         };
-        if let Err(err) = std::fs::remove_file(&gone.pooled.path) {
-            let restored = gone.pooled.clone();
-            {
-                let mut e = self.tt_entries.lock().unwrap_or_else(PoisonError::into_inner);
-                e.list.push(gone);
-                self.tt_count.store(e.list.len(), Ordering::Release);
+        match std::fs::remove_file(&gone.pooled.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let restored = gone.pooled.clone();
+                {
+                    let mut e = self.tt_entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    e.list.push(gone);
+                    self.tt_count.store(e.list.len(), Ordering::Release);
+                }
+                self.pool.insert_turn_table(restored);
+                self.changed();
+                return Err(format!("unlink: {err}"));
             }
-            self.pool.insert_turn_table(restored);
-            self.changed();
-            return Err(format!("unlink: {err}"));
         }
         drop(gone);
         self.changed();
@@ -2844,11 +2966,15 @@ impl Cache {
             }
             e.list.remove(i)
         };
-        if let Err(e) = std::fs::remove_file(&gone.pooled.path) {
-            // No new cache entry can be inserted by another worker. Keep
-            // the file tracked if unlink failed; it reclaimed no disk.
-            self.entries.lock().unwrap_or_else(PoisonError::into_inner).list.push(gone);
-            return Err(format!("unlink: {e}"));
+        match std::fs::remove_file(&gone.pooled.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // No new cache entry can be inserted by another worker. Keep
+                // the file tracked if unlink failed; it reclaimed no disk.
+                self.entries.lock().unwrap_or_else(PoisonError::into_inner).list.push(gone);
+                return Err(format!("unlink: {e}"));
+            }
         }
         drop(gone);
         self.changed();
@@ -3107,7 +3233,7 @@ mod review_tests {
         let job = q.jobs.front_mut().unwrap();
         job.ready = Instant::now();
         if expire {
-            job.queued = Instant::now() - MAX_DEFER;
+            job.first_deferred = Some(Instant::now() - MAX_DEFER);
         }
         cache.runner.wake.notify_all();
     }
@@ -3356,9 +3482,8 @@ mod review_tests {
                 origin: Origin::Public,
                 key: hash.clone(),
                 params: p.clone(),
-                queued: deadline - MAX_DEFER,
                 ready: now,
-                deferred: false,
+                first_deferred: Some(deadline - MAX_DEFER),
             });
             cache.runner.wake.notify_all();
         }

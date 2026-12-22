@@ -1420,7 +1420,7 @@ A rider or driver saved a custom profile: make its long-trip data now, so its fi
 {"id": "p2-1e6a360d01227905", "estimate": "preparing"}
 ```
 
-When `turnTable: true` is sent, the 202 response keeps `id`, `estimate` (scalar `.w` readiness, still queued ahead of `.tt` so A* speeds up immediately), and `meta`, and adds `"turnTable"`:
+When `turnTable: true` is sent, the 202 response keeps `id`, `estimate` (scalar `.w` readiness, run on its own dedicated worker lane so a `.tt` build never delays `.w`), and `meta`, and adds `"turnTable"`:
 
 ```json
 {
@@ -1436,7 +1436,7 @@ When `turnTable: true` is sent, the 202 response keeps `id`, `estimate` (scalar 
 }
 ```
 
-`turnTable.status` aggregates the worst state across target regions: `ready` (prebuilt or cached `.tt` actively serving), `building` (currently building or waiting on an external lock/memory probe), `queued` (waiting behind scalar `.w` or earlier `.tt` jobs), `refused` (with `reason` such as `not_in_plan`, `public_disabled`, `not_custom`, `queue_full`, `hourly_limit`, `public_limit`, `in_use`, `disk_full`, `cooldown`, `failed_cooldown`, or `hash_collision`, plus `message`), `disabled` (`custom_tt_disabled` or `no_down_topology`), or `ineligible` (`sided_walk`, `dynamic_car_turns`, `alleycat`, or `negative_turns`, checked before quota checks).
+`turnTable.status` aggregates the worst state across target regions: `ready` (prebuilt or cached `.tt` actively serving), `building` (currently building or waiting on an external lock/memory probe), `queued` (waiting behind earlier `.tt` jobs on the turn-table worker lane), `refused` (with `reason` such as `not_in_plan`, `public_disabled`, `not_custom`, `queue_full`, `hourly_limit`, `public_limit`, `cache_full`, `in_use`, `disk_full`, `cooldown`, `failed_cooldown`, or `hash_collision`, plus `message`), `disabled` (`custom_tt_disabled` or `no_down_topology`), or `ineligible` (`sided_walk`, `dynamic_car_turns`, `alleycat`, or `negative_turns`, checked before quota checks).
 
 (Missouri, 2026-11-11: `{"mode": "bike", "profile": "safer", "preferences": {"parks": 5, "vibrant": 5}}`; the same request two seconds later answered `own`. North America would take a minute or two.)
 
@@ -1743,11 +1743,11 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 - `modes`: each mode's profiles, preferences, and which preferences each profile accepts (`takes`). `modes.car` appears whenever driving is available (always on keyless local servers, for internal keys, and whenever a plan enables driving).
 - `maps`: one entry per loaded regional map, with `region`, `builtAt`, `osmAsOf`, `coverage`, and `transit` where a timetable is loaded. Maps built with car roads add `carRoads: true` (indicating `rampCrossings` is populated).
 
-Internal health (a valid key on an internal plan) adds, to each `maps` entry, `source`, `elevation`, `junctions`, `stretches`, `resident`, `estimate`, and `driving: true` where car facts exist; and at the top level `clientStore` (`"current"` or `"last-good"`), `hierarchy`, and (when `--customize` is enabled) `customizer`. Non-internal keys and keyless requests receive public health; duplicate `Authorization` headers receive 401.
+Internal health (a valid key on an internal plan) adds, to each `maps` entry, `source`, `elevation`, `junctions`, `stretches`, `resident`, `estimate`, and `driving: true` where car facts exist; and at the top level `clientStore` (`"current"` or `"last-good"`), `hierarchy`, and (when `--customize` or `--customize-tt` is enabled) `customizer`. Non-internal keys and keyless requests receive public health; duplicate `Authorization` headers receive 401.
 
 `estimate` (internal only) reports the long-trip heuristic active per model on that map (e.g. `"safer hierarchy own, direct hierarchy own, ..."` or `"straight line"`).
 
-`customizer` (internal only) appears when on-demand customization is enabled: per region, `{"files": 2, "cached": 1, "preparing": 0, "made": 3, "refused": 0, "failed": 0}`.
+`customizer` (internal only) appears when on-demand customization is enabled: per region, `{"files": 2, "cached": 1, "publicCached": 0, "preparing": 0, "made": 3, "publicMade": 0, "deferred": 0, "lastDeferred": null, "refused": 0, "publicRefused": 0, "failed": 0}`. When `--customize-tt` is enabled for a region, its `customizer.<region>` entry adds `turnTables` (`{"files", "cached", "publicCached", "queued", "building", "bytes", "frontalBudgetMb", "made", "publicMade", "deferred", "lastDeferred", "refused", "publicRefused", "failed"}`) and its `hierarchy.<region>` entry adds `turnTablesCached` and `turnTablesPreparing`. When `--customize-tt` is off (the default), those fields are omitted.
 
 **Coverage rows (`?coverage=1` / `?coverage=0`):** For public and keyless requests, `maps[].coverage` (and `maps[].transit.coverage`) omits `rows` by default, keeping `bbox` and `cell` so `GET /v1/health` stays lightweight for monitors and load balancers; pass `?coverage=1` (or `?coverage=true`) to include the run-length encoded 0.1° `rows` array (`[y, x_from, x_to]`). For authenticated internal keys, `rows` is included by default unless `?coverage=0` or `?coverage=false` is passed.
 

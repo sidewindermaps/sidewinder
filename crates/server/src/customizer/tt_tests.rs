@@ -62,19 +62,19 @@ fn settle_all(app: &App) {
     }
 }
 
-fn hold(app: &App) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+fn hold_tt(app: &App) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let (in_tx, in_rx) = mpsc::channel::<()>();
     let go_rx = Mutex::new(go_rx);
-    *runner(app).at_level.lock().unwrap() = Some(Arc::new(move || {
+    *runner(app).tt_at_level.lock().unwrap() = Some(Arc::new(move || {
         let _ = in_tx.send(());
         let _ = go_rx.lock().unwrap().recv();
     }));
     (go_tx, in_rx)
 }
 
-fn release(app: &App) {
-    *runner(app).at_level.lock().unwrap() = None;
+fn release_tt(app: &App) {
+    *runner(app).tt_at_level.lock().unwrap() = None;
 }
 
 async fn call(app: &Arc<App>, path: &str, body: Value) -> (u16, Value) {
@@ -290,6 +290,10 @@ async fn tt_disabled_preserves_health_and_prepare_contract_and_validates_fields(
     let dir = scratch("compat");
     let app_scalar_only = served_tt(&dir.join("scalar-only"), 2, 0);
     let region = app_scalar_only.maps[0].region().to_string();
+
+    // When `tt_files == 0`, no `.tt` worker thread or rayon pool is spawned.
+    assert!(runner(&app_scalar_only).tt_thread.lock().unwrap().is_none());
+    assert!(runner(&app_scalar_only).tt_pool.get().is_none());
 
     // When `tt_files == 0`, internal health omits `turnTables` and `turnTablesCached`/`Preparing`.
     let h = app_scalar_only.health();
@@ -510,15 +514,18 @@ async fn tt_eligibility_refusals_unsided_walk_and_no_down_hierarchy() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 4. Strict scalar-before-`.tt` priority AND public vs internal `.tt` isolation
-/// (`Capability::CUSTOMIZE`, `tt_public_per_hour`, `TT_PUBLIC_QUEUE`, eviction protection,
-/// and in-flight internal promotion).
+/// 4. Dedicated two-lane execution (running `.tt` never blocks `.w`), `.tt`
+/// internal-before-public priority, and public vs internal `.tt` isolation
+/// (`Capability::CUSTOMIZE`, `tt_public_per_hour`, `TT_PUBLIC_QUEUE`, eviction
+/// protection, and in-flight internal promotion).
 #[tokio::test]
-async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
+async fn tt_two_lane_nonblocking_priority_and_public_internal_isolation() {
     let dir = scratch("priority-isolation");
     let g = town();
 
-    // Part A: Strict queue priority — ALL scalar `.w` (even Public mild!) run BEFORE Internal `.tt`!
+    // Part A: A running `.tt` job on the `.tt` lane MUST NOT block an incoming
+    // scalar `.w` job (even with `threads == 1`), and within the `.tt` lane
+    // internal `.tt` jobs outrank public `.tt` jobs.
     let pool = write_pool(g, &dir.join("prio-map"), POOL);
     let map = Map::new(g).with_hierarchy(Some(pool));
     let region = map.region().to_string();
@@ -532,7 +539,7 @@ async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
         public_hits: 1,
         public_per_hour: Some(4),
         tt_per_hour: 6,
-        tt_public_per_hour: 2,
+        tt_public_per_hour: 3,
         tt_keep_free: Some(0),
         tt_frontal_mb: 64,
         memory_margin: 0,
@@ -541,45 +548,56 @@ async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
     let app = Arc::new(App::of(map).with_customizer(&settings).unwrap());
     cache(&app).set_in_use(Duration::ZERO);
     cache(&app).set_tt_in_use(Duration::ZERO);
+    assert!(runner(&app).tt_thread.lock().unwrap().is_some());
+    assert!(runner(&app).tt_pool.get().is_some());
 
-    let (go, entered) = hold(&app);
-    let blocker = custom_bike(json!({"parks": 1.1}));
-    let k_blocker = profiles::weights_key(g, &blocker);
-    assert!(cache(&app).request(&k_blocker, &blocker));
-    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Start and hold a running Public `.tt` job mid-build.
+    let (go_tt, entered_tt) = hold_tt(&app);
+    let p_tt_run = custom_bike(json!({"parks": 2, "vibrant": 2}));
+    assert_eq!(cache(&app).request_tt_with_origin(&p_tt_run, Origin::Public), TtRequestOutcome::Queued);
+    entered_tt.recv_timeout(Duration::from_secs(10)).unwrap();
 
-    // Enqueue Internal `.tt` FIRST, then Public mild `.w`, then Internal wide `.w`!
-    let p_tt = custom_bike(json!({"parks": 5, "vibrant": 5}));
-    let p_pub_mild = custom_bike(json!({"parks": 1.4}));
+    // While the `.tt` job is actively blocked mid-build, enqueue scalar `.w`
+    // jobs (Internal wide + Public mild) and verify BOTH complete immediately
+    // WITHOUT waiting for `.tt` to finish!
     let p_int_wide = custom_bike(json!({"parks": 4.5, "vibrant": 4.5}));
-    assert_eq!(cache(&app).request_tt_with_origin(&p_tt, Origin::Internal), TtRequestOutcome::Queued);
-    assert!(cache(&app).request_with_origin(&profiles::weights_key(g, &p_pub_mild), &p_pub_mild, true, Origin::Public));
-    assert!(cache(&app).request_with_origin(&profiles::weights_key(g, &p_int_wide), &p_int_wide, false, Origin::Internal));
-
-    // Verify exact queue order: Internal wide `.w` (prio 0) -> Public mild `.w` (prio 3) -> Internal `.tt` (prio 4)!
-    {
-        let q = runner(&app).queue.lock().unwrap();
-        let kinds: Vec<(JobKind, Origin)> = q.jobs.iter().map(|j| (j.kind, j.origin)).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                (JobKind::Weights { mild: false }, Origin::Internal),
-                (JobKind::Weights { mild: true }, Origin::Public),
-                (JobKind::TurnTable, Origin::Internal),
-            ]
-        );
-    }
-
-    // Also record runtime execution order via `at_level` (no blocking) to verify
-    // both scalar `.w` jobs actually execute before `.tt`.
+    let p_pub_mild = custom_bike(json!({"parks": 1.4}));
     let k_int_wide = profiles::weights_key(g, &p_int_wide);
     let k_pub_mild = profiles::weights_key(g, &p_pub_mild);
-    let k_tt = tt_hash(g, &p_tt);
-    let ran: Arc<Mutex<Vec<(JobKind, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    assert!(cache(&app).request_with_origin(&k_int_wide, &p_int_wide, false, Origin::Internal));
+    assert!(cache(&app).request_with_origin(&k_pub_mild, &p_pub_mild, true, Origin::Public));
+    let t = Instant::now();
+    while runner(&app).preparing_count(&region) > 0 {
+        assert!(t.elapsed() < Duration::from_secs(15), "scalar .w must not wait behind running .tt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cache(&app).has_profile(&k_int_wide, &p_int_wide));
+    assert!(cache(&app).has_profile(&k_pub_mild, &p_pub_mild));
+    assert!(
+        !cache(&app).has_tt_profile(&p_tt_run),
+        "held .tt must still be mid-build after scalar .w completed"
+    );
+
+    // Enqueue Public `.tt` FIRST, then Internal `.tt` -> Internal must jump ahead in `q.tt_jobs`!
+    let p_tt_pub = custom_bike(json!({"parks": 3, "vibrant": 2}));
+    let p_tt_int = custom_bike(json!({"parks": 5, "vibrant": 5}));
+    let k_tt_pub = tt_hash(g, &p_tt_pub);
+    let k_tt_int = tt_hash(g, &p_tt_int);
+    assert_ne!(k_tt_pub, k_tt_int);
+    assert_eq!(cache(&app).request_tt_with_origin(&p_tt_pub, Origin::Public), TtRequestOutcome::Queued);
+    assert_eq!(cache(&app).request_tt_with_origin(&p_tt_int, Origin::Internal), TtRequestOutcome::Queued);
+    {
+        let q = runner(&app).queue.lock().unwrap();
+        let kinds: Vec<(JobKind, Origin)> = q.tt_jobs.iter().map(|j| (j.kind, j.origin)).collect();
+        assert_eq!(kinds, vec![(JobKind::TurnTable, Origin::Internal), (JobKind::TurnTable, Origin::Public),]);
+    }
+
+    // Record `.tt` lane execution order to confirm Internal runs before Public.
+    let ran: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let ran_hook = ran.clone();
     let r_hook = runner(&app).clone();
-    *runner(&app).at_level.lock().unwrap() = Some(Arc::new(move || {
-        let cur = r_hook.queue.lock().unwrap().running.as_ref().map(|r| (r.kind, r.key.clone()));
+    *runner(&app).tt_at_level.lock().unwrap() = Some(Arc::new(move || {
+        let cur = r_hook.queue.lock().unwrap().running_tt.as_ref().map(|r| r.key.clone());
         if let Some(item) = cur {
             let mut log = ran_hook.lock().unwrap();
             if log.last() != Some(&item) {
@@ -587,25 +605,18 @@ async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
             }
         }
     }));
-    drop(go);
+    drop(go_tt);
     settle_all(&app);
-    release(&app);
+    release_tt(&app);
     {
         let log = ran.lock().unwrap();
-        let p_wide = log
-            .iter()
-            .position(|x| x == &(JobKind::Weights { mild: false }, k_int_wide.clone()))
-            .expect("internal wide .w ran");
-        let p_mild = log
-            .iter()
-            .position(|x| x == &(JobKind::Weights { mild: true }, k_pub_mild.clone()))
-            .expect("public mild .w ran");
-        let p_t = log.iter().position(|x| x == &(JobKind::TurnTable, k_tt.clone())).expect("internal .tt ran");
-        assert!(p_wide < p_mild && p_mild < p_t, "expected wide .w < mild .w < .tt: {log:?}");
+        let p_int = log.iter().position(|k| k == &k_tt_int).expect("internal .tt ran");
+        let p_pub = log.iter().position(|k| k == &k_tt_pub).expect("public .tt ran");
+        assert!(p_int < p_pub, "expected internal .tt before public .tt: {log:?}");
     }
-    assert!(cache(&app).has_tt_profile(&p_tt));
-    assert!(cache(&app).has_profile(&profiles::weights_key(g, &p_pub_mild), &p_pub_mild));
-    assert!(cache(&app).has_profile(&profiles::weights_key(g, &p_int_wide), &p_int_wide));
+    assert!(cache(&app).has_tt_profile(&p_tt_run));
+    assert!(cache(&app).has_tt_profile(&p_tt_int));
+    assert!(cache(&app).has_tt_profile(&p_tt_pub));
     runner(&app).shutdown(Duration::from_secs(5));
 
     // Part B: Capability::CUSTOMIZE gate + `tt_public_per_hour == 0` default refusal + no LRU mutation.
@@ -746,7 +757,11 @@ async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
     )
     .await;
     assert_eq!(r4["turnTable"]["status"], "refused", "{r4}");
-    assert_eq!(r4["turnTable"]["reason"], "public_limit", "{r4}");
+    assert_eq!(r4["turnTable"]["reason"], "cache_full", "{r4}");
+    assert!(
+        r4["turnTable"]["message"].as_str().unwrap_or("").contains("internal"),
+        "cache_full message must explain internal cache occupancy: {r4}"
+    );
     assert!(cache(&app3).has_tt_profile(&p2), "internal .tt must stay protected from public");
     assert!(!cache(&app3).has_tt_profile(&p3));
     runner(&app3).shutdown(Duration::from_secs(5));
@@ -770,9 +785,9 @@ async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
         ..Settings::default()
     };
     let app4 = Arc::new(App::of(map4).with_customizer(&s4).unwrap());
-    let (go, entered) = hold(&app4);
+    let (go, entered) = hold_tt(&app4);
     let blk = custom_bike(json!({"parks": 1.1}));
-    assert!(cache(&app4).request(&profiles::weights_key(g, &blk), &blk));
+    assert_eq!(cache(&app4).request_tt_with_origin(&blk, Origin::Internal), TtRequestOutcome::Queued);
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
 
     let qa = custom_bike(json!({"parks": 2, "vibrant": 2}));
@@ -793,7 +808,7 @@ async fn tt_strict_priority_scalar_preempts_tt_and_public_internal_isolation() {
     assert_eq!(cache(&app4).request_tt_with_origin(&qd, Origin::Internal), TtRequestOutcome::Queued);
     // Internal promotes queued public `qa` to Internal!
     assert_eq!(cache(&app4).request_tt_with_origin(&qa, Origin::Internal), TtRequestOutcome::Queued);
-    release(&app4);
+    release_tt(&app4);
     drop(go);
     settle_all(&app4);
     assert_eq!(cache(&app4).tt_origin_of(&tt_hash(g, &qa)), Some(Origin::Internal));
@@ -931,7 +946,7 @@ async fn tt_disk_panic_cancel_sweep_reload_lock_yield_and_auto_hits() {
         // Panic on replacement `.tt` build.
         let p_b = custom_bike(json!({"parks": 4.4, "vibrant": 4.4}));
         let h_b = tt_hash(g, &p_b);
-        runner(&app).panic_next.store(true, Ordering::Relaxed);
+        runner(&app).tt_panic_next.store(true, Ordering::Relaxed);
         assert_eq!(cache(&app).request_tt_with_origin(&p_b, Origin::Internal), TtRequestOutcome::Queued);
         settle_all(&app);
         assert_eq!(cache(&app).health()["turnTables"]["failed"], 1);
@@ -945,13 +960,13 @@ async fn tt_disk_panic_cancel_sweep_reload_lock_yield_and_auto_hits() {
 
         // Shutdown cancellation mid-build preserves warm `.tt` and leaves zero spill/building debris.
         let p_c = custom_bike(json!({"parks": 3.7, "vibrant": 3.7}));
-        let (go, entered) = hold(&app);
+        let (go, entered) = hold_tt(&app);
         assert_eq!(cache(&app).request_tt_with_origin(&p_c, Origin::Internal), TtRequestOutcome::Queued);
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         let r = runner(&app).clone();
         let stopper = std::thread::spawn(move || r.shutdown(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
-        release(&app);
+        release_tt(&app);
         drop(go);
         stopper.join().unwrap();
 
@@ -1027,14 +1042,14 @@ async fn tt_disk_panic_cancel_sweep_reload_lock_yield_and_auto_hits() {
         runner(&app).set_tt_lock_check_interval(Duration::ZERO);
         let p = wide_bike();
 
-        let (go, entered) = hold(&app);
+        let (go, entered) = hold_tt(&app);
         assert_eq!(cache(&app).request_tt_with_origin(&p, Origin::Internal), TtRequestOutcome::Queued);
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        // Acquire exclusive flock while Stage (b) is mid-build, then release `at_level`.
+        // Acquire exclusive flock while Stage (b) is mid-build, then release `tt_at_level`.
         let held_lock = std::fs::File::open(&lock_path).unwrap();
         assert!(probe::try_lock_exclusive(&held_lock));
-        release(&app);
+        release_tt(&app);
         drop(go);
 
         // Wait until the `.tt` job yields cooperatively and re-queues as deferred.
@@ -1061,7 +1076,7 @@ async fn tt_disk_panic_cancel_sweep_reload_lock_yield_and_auto_hits() {
         drop(held_lock);
         {
             let mut q = runner(&app).queue.lock().unwrap();
-            for j in &mut q.jobs {
+            for j in &mut q.tt_jobs {
                 j.ready = Instant::now();
             }
             runner(&app).wake.notify_all();
@@ -1101,6 +1116,185 @@ async fn tt_disk_panic_cancel_sweep_reload_lock_yield_and_auto_hits() {
         assert_eq!(st, 200);
         settle_all(&app);
         assert_eq!(cache(&app).tt_len(), 1, "2nd hit reaching threshold must promote .tt");
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 7. Review regression tests:
+/// - `tt_keep_free` never loosens the global `keep_free` floor (`.max(keep_free)`).
+/// - Mid-build public->internal `.tt` promotion persists `"origin": "internal"` on disk
+///   and reloads as `Origin::Internal` after restart.
+/// - Eviction treats `ErrorKind::NotFound` on `remove_file` as success for both `.tt` and `.w`.
+/// - `MAX_DEFER` is measured from `first_deferred` (never queue wait time).
+#[tokio::test]
+async fn tt_review_regressions_keep_free_floor_promotion_meta_not_found_evict_and_first_deferred() {
+    let dir = scratch("review-regressions");
+    let g = town();
+
+    // 1. `tt_keep_free` cannot loosen global `keep_free` floor.
+    {
+        let pool = write_pool(g, &dir.join("floor-map"), POOL);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let reg = map.region().to_string();
+        let s = Settings {
+            dir: dir.join("floor-pot"),
+            files: [(reg.clone(), 2)].into_iter().collect(),
+            tt_files: [(reg, 2)].into_iter().collect(),
+            keep_free: u64::MAX,
+            tt_keep_free: Some(0), // Must NOT override stricter `keep_free`!
+            threads: 1,
+            memory_margin: 0,
+            ..Settings::default()
+        };
+        let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+        let p = wide_bike();
+        assert_eq!(
+            cache(&app).request_tt_with_origin(&p, Origin::Internal),
+            TtRequestOutcome::Refused(TtRefusal::DiskFull),
+            "tt_keep_free must never weaken global keep_free"
+        );
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    // 2. Mid-build public->internal `.tt` promotion persists `"origin": "internal"` to disk
+    //    and reloads as `Origin::Internal` across restart.
+    {
+        let pool = write_pool(g, &dir.join("promo-map"), POOL);
+        let map = Map::new(g).with_hierarchy(Some(pool));
+        let reg = map.region().to_string();
+        let s = Settings {
+            dir: dir.join("promo-pot"),
+            files: [(reg.clone(), 2)].into_iter().collect(),
+            tt_files: [(reg.clone(), 2)].into_iter().collect(),
+            keep_free: 0,
+            tt_keep_free: Some(0),
+            tt_per_hour: 4,
+            tt_public_per_hour: 2,
+            tt_frontal_mb: 64,
+            threads: 1,
+            memory_margin: 0,
+            ..Settings::default()
+        };
+        let app = Arc::new(App::of(map).with_customizer(&s).unwrap());
+        let p = wide_bike();
+        let h = tt_hash(g, &p);
+
+        let (go, entered) = hold_tt(&app);
+        assert_eq!(cache(&app).request_tt_with_origin(&p, Origin::Public), TtRequestOutcome::Queued);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Promote mid-build to Internal!
+        assert_eq!(cache(&app).request_tt_with_origin(&p, Origin::Internal), TtRequestOutcome::Building);
+        release_tt(&app);
+        drop(go);
+        settle_all(&app);
+
+        assert_eq!(cache(&app).tt_origin_of(&h), Some(Origin::Internal));
+        let path = cache(&app).dir().join(tt_file_name(&h));
+        assert_eq!(
+            read_origin(&path, turn_table::MAGIC),
+            Origin::Internal,
+            "mid-build promoted .tt must persist origin=internal on disk"
+        );
+        runner(&app).shutdown(Duration::from_secs(5));
+
+        // Reload on a fresh Cache to confirm persisted internal origin survives restart.
+        let hier = dir.join("promo-map").join("town.swmap.hier");
+        let reloaded_pool = Arc::new(sidewinder_core::hierarchy::Pool::load(&hier, g).unwrap());
+        let new_runner = Runner::start(1, 0, usize::MAX).unwrap();
+        let (reopened, _) = Cache::open_with_tt(
+            &reg,
+            &dir.join("promo-pot"),
+            2,
+            TtCacheConfig {
+                files: 2,
+                keep_free: Some(0),
+                frontal_mb: 64,
+            },
+            g,
+            reloaded_pool,
+            new_runner.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(reopened.tt_origin_of(&h), Some(Origin::Internal));
+        new_runner.shutdown(Duration::from_secs(5));
+    }
+
+    // 3. `ErrorKind::NotFound` during eviction `remove_file` completes eviction cleanly
+    //    for both `.tt` and `.w` instead of rolling back and wedging eviction.
+    {
+        let app = served_tt(&dir.join("notfound-evict"), 1, 1);
+        let p = wide_bike();
+        let w_key = profiles::weights_key(g, &p);
+        let t_key = tt_hash(g, &p);
+        assert!(cache(&app).request(&w_key, &p));
+        assert_eq!(cache(&app).request_tt_with_origin(&p, Origin::Internal), TtRequestOutcome::Queued);
+        settle_all(&app);
+        assert!(cache(&app).has_profile(&w_key, &p));
+        assert!(cache(&app).has_tt_profile(&p));
+
+        // Simulate an operator deleting both files on disk before eviction runs.
+        std::fs::remove_file(cache(&app).dir().join(file_name(&w_key))).unwrap();
+        std::fs::remove_file(cache(&app).dir().join(tt_file_name(&t_key))).unwrap();
+
+        assert!(
+            cache(&app).evict(&w_key, Origin::Internal, false).is_ok(),
+            "NotFound during .w eviction must succeed"
+        );
+        assert!(!cache(&app).has(&w_key));
+        assert!(
+            cache(&app).evict_tt(&t_key, Origin::Internal).is_ok(),
+            "NotFound during .tt eviction must succeed"
+        );
+        assert!(!cache(&app).has_tt(&t_key));
+        assert!(app.maps[0].turn_table_for(&p).is_none());
+        runner(&app).shutdown(Duration::from_secs(5));
+    }
+
+    // 4. `MAX_DEFER` is measured from `first_deferred`, so a fresh `.tt` job that
+    //    only waited in queue (never deferred yet) builds cleanly, while a job
+    //    whose `first_deferred` exceeded `MAX_DEFER` refuses without failing.
+    {
+        let app = served_tt(&dir.join("first-deferred"), 2, 2);
+        let p_fresh = custom_bike(json!({"parks": 2, "vibrant": 3}));
+        let h_fresh = tt_hash(g, &p_fresh);
+        let p_exp = custom_bike(json!({"parks": 4, "vibrant": 3}));
+        let h_exp = tt_hash(g, &p_exp);
+        {
+            let mut q = runner(&app).queue.lock().unwrap();
+            // Fresh job with `ready` in the past (simulating long queue wait) and `first_deferred: None`.
+            q.tt_jobs.push_back(Job {
+                cache: cache(&app).clone(),
+                kind: JobKind::TurnTable,
+                origin: Origin::Internal,
+                key: h_fresh.clone(),
+                params: p_fresh.clone(),
+                ready: Instant::now() - Duration::from_secs(7200),
+                first_deferred: None,
+            });
+            // Already-deferred job whose `first_deferred` exceeded `MAX_DEFER`.
+            q.tt_jobs.push_back(Job {
+                cache: cache(&app).clone(),
+                kind: JobKind::TurnTable,
+                origin: Origin::Internal,
+                key: h_exp.clone(),
+                params: p_exp.clone(),
+                ready: Instant::now(),
+                first_deferred: Some(Instant::now() - MAX_DEFER - Duration::from_secs(1)),
+            });
+            runner(&app).wake.notify_all();
+        }
+        settle_all(&app);
+        assert!(
+            cache(&app).has_tt_profile(&p_fresh),
+            "long queue wait without prior deferral must never expire a fresh job"
+        );
+        assert!(!cache(&app).has_tt_profile(&p_exp), "expired first_deferred job must be refused");
+        assert_eq!(cache(&app).health()["turnTables"]["failed"], 0);
+        assert_eq!(cache(&app).health()["turnTables"]["refused"], 1);
         runner(&app).shutdown(Duration::from_secs(5));
     }
 

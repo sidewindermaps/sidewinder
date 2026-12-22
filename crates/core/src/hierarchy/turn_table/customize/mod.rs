@@ -99,7 +99,7 @@ pub struct WriteReport {
 
 /// Options for live-server streaming `.tt` customization via
 /// [`customize_to_file_with_options`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct StreamOptions<'a> {
     /// Global frontal + contribution-block RAM budget across worker threads in
     /// bytes (builder default: `2 GiB`; live serving host default: `384 MiB`).
@@ -112,6 +112,22 @@ pub struct StreamOptions<'a> {
     pub existing_order: Option<&'a [u32]>,
     /// Whether to run top-down perfect customization pruning (default `true`).
     pub perfect_prune: bool,
+    /// Optional hook invoked right before writing the `"meta"` section at the
+    /// end of Phase 3 (used by live serving hosts to persist any mid-build
+    /// metadata updates such as a public-to-internal promotion).
+    pub finalize_meta: Option<&'a (dyn Fn(&mut Value) + Sync)>,
+}
+
+impl std::fmt::Debug for StreamOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamOptions")
+            .field("frontal_budget_bytes", &self.frontal_budget_bytes)
+            .field("spill_parent", &self.spill_parent)
+            .field("existing_order_len", &self.existing_order.map(<[u32]>::len))
+            .field("perfect_prune", &self.perfect_prune)
+            .field("finalize_meta", &self.finalize_meta.is_some())
+            .finish()
+    }
 }
 
 impl Default for StreamOptions<'_> {
@@ -121,6 +137,7 @@ impl Default for StreamOptions<'_> {
             spill_parent: None,
             existing_order: None,
             perfect_prune: true,
+            finalize_meta: None,
         }
     }
 }
@@ -271,7 +288,19 @@ pub fn customize_to_file_with_options(
         return Ok(None);
     };
     drop(sn);
-    spill::pack_to_swttch01_file(path, g, h, hierarchy_id, profile, ready.buckets, ready.loops, meta, ready.seconds_pre, stop)
+    spill::pack_to_swttch01_file(
+        path,
+        g,
+        h,
+        hierarchy_id,
+        profile,
+        ready.buckets,
+        ready.loops,
+        meta,
+        opts.finalize_meta,
+        ready.seconds_pre,
+        stop,
+    )
 }
 
 /// Outputs of Phases 0–2 ready to be streamed into Phase 3.
@@ -331,7 +360,19 @@ fn customize_to_file_configured(
     let Some(ready) = run_phases_0_to_2(g, h, profile, perfect_prune, prep, spill_mode, Some(spill_parent), false, plan_cfg, stop)? else {
         return Ok(None);
     };
-    spill::pack_to_swttch01_file(path, g, h, hierarchy_id, profile, ready.buckets, ready.loops, meta, ready.seconds_pre, stop)
+    spill::pack_to_swttch01_file(
+        path,
+        g,
+        h,
+        hierarchy_id,
+        profile,
+        ready.buckets,
+        ready.loops,
+        meta,
+        None,
+        ready.seconds_pre,
+        stop,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1763,6 +1804,7 @@ mod tests {
             spill_parent: Some(&dir),
             existing_order: Some(&order),
             perfect_prune: true,
+            finalize_meta: None,
         };
         let r_opts = customize_to_file_with_options(&p_opts, &g, &h, &id, &profile, &opts, &fixed_meta, &|| false)
             .unwrap()
