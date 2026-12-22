@@ -8,7 +8,7 @@ use crate::sha256;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// What an unnamed path is to the streets around it: the street it runs beside
 /// and for how far, and the street it crosses. Name ids are 0 for none.
@@ -326,6 +326,7 @@ impl Graph {
         // Every check passed; promote the areas mapping once.
         let leaked = secs.into_leaked();
         self.edge_area = leaked["edge_area"];
+        self.edge_area_hash_cache = OnceLock::new();
         self.path_names = leaked.get("path_names").filter(|b| !b.is_empty()).map_or(&[][..], |b| bytemuck::cast_slice(b));
         self.sights = leaked.get("sights").filter(|b| !b.is_empty()).map_or(&[][..], |b| bytemuck::cast_slice(b));
         self.parks = parks;

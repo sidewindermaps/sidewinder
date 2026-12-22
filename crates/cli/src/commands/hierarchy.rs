@@ -50,7 +50,7 @@ pub struct Args {
     #[arg(long)]
     prune_dominated: bool,
     /// Cells of at most this many junctions are ordered by minimum degree.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 256)]
     leaf: usize,
     /// Each end's share of a cell held as a flow's sources or sinks.
     #[arg(long, default_value_t = 0.25)]

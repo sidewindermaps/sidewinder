@@ -764,6 +764,7 @@ fn build_from_map(found: &HashMap<String, &'static [u8]>, is_v5: bool, require_c
         meta: get("meta")?,
         snap: opt("snap"),
         edge_area: &[],
+        edge_area_hash_cache: OnceLock::new(),
         path_names: &[],
         parks: None,
         sights: &[],

@@ -36,6 +36,7 @@ use super::{Junctions, Union};
 use crate::graph::NONE;
 use rayon::prelude::*;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How the junction graph's dissection is lifted to states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +77,7 @@ impl Default for OrderParams {
     fn default() -> Self {
         OrderParams {
             lift: Lift::Stretch,
-            leaf: 64,
+            leaf: 256,
             balance: 0.25,
         }
     }
@@ -380,6 +381,63 @@ fn partition_roles(key: &[f64], q: usize) -> Vec<u8> {
     role
 }
 
+/// Provable upper bound on the edge-cut flow achievable by any separator of
+/// cost at most `cost`, used to abort Dinic early without affecting the
+/// winning direction or tie-breaking:
+/// - `Places::States(_, Lift::Stretch)`: `cost == entries.len() == flow` (exact).
+/// - `Places::States(u, Lift::Junction)`: each vertex weight `arriving(u, v)` is
+///   at least `cell.entries(v).len()`, so `cost >= entries.len() == flow`.
+/// - `Places::Junctions`: a vertex cover of size `k` touches at most the sum
+///   of the `k` largest vertex degrees in the cell.
+enum DegreeBound {
+    Exact,
+    Histogram(Vec<usize>),
+    MaxDeg(u64),
+}
+
+impl DegreeBound {
+    fn of(places: Places, cell: &Cell) -> DegreeBound {
+        match places {
+            Places::States(..) => DegreeBound::Exact,
+            Places::Junctions => {
+                let n = cell.n();
+                let mut max_d = 0usize;
+                for v in 0..n {
+                    max_d = max_d.max(cell.entries(v).len());
+                }
+                if max_d > 1024 {
+                    return DegreeBound::MaxDeg(max_d as u64);
+                }
+                let mut hist = vec![0usize; max_d + 1];
+                for v in 0..n {
+                    hist[cell.entries(v).len()] += 1;
+                }
+                DegreeBound::Histogram(hist)
+            }
+        }
+    }
+
+    fn flow_upper_bound(&self, cost: u64) -> u64 {
+        match self {
+            DegreeBound::Exact => cost,
+            DegreeBound::MaxDeg(d) => cost.saturating_mul(*d),
+            DegreeBound::Histogram(hist) => {
+                let mut remaining = cost;
+                let mut sum = 0u64;
+                for (d, &count) in hist.iter().enumerate().rev() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = remaining.min(count as u64);
+                    sum = sum.saturating_add(take.saturating_mul(d as u64));
+                    remaining -= take;
+                }
+                sum
+            }
+        }
+    }
+}
+
 fn best_cut(j: &Junctions, places: Places, cell: &Cell, p: &OrderParams) -> Cut {
     let n = cell.n();
     let lat = cell.ids.iter().map(|&v| f64::from(j.coord[v as usize][1])).sum::<f64>() / n as f64 * 1e-7;
@@ -387,7 +445,9 @@ fn best_cut(j: &Junctions, places: Places, cell: &Cell, p: &OrderParams) -> Cut 
     let d = std::f64::consts::FRAC_1_SQRT_2;
     let directions = [[1.0, 0.0], [0.0, 1.0], [d, d], [d, -d]];
     let q = ((n as f64 * p.balance) as usize).max(1);
-    let cuts: Vec<Cut> = (0..4)
+    let bound = DegreeBound::of(places, cell);
+    let best_flow_limit = AtomicU64::new(u64::MAX);
+    let cuts: Vec<Option<Cut>> = (0..4)
         .into_par_iter()
         .map(|i| {
             let [a, b] = directions[i];
@@ -401,17 +461,22 @@ fn best_cut(j: &Junctions, places: Places, cell: &Cell, p: &OrderParams) -> Cut 
                 .collect();
             let role = partition_roles(&key, q);
             drop(key);
-            cut_between(places, cell, &role)
+            let cut = cut_between(places, cell, &role, Some(&best_flow_limit))?;
+            // Strict `>` pruning guarantees every direction tied for minimum
+            // cost survives, so `(cost, larger, dir_idx)` tie-breaking stays
+            // bit-identical across thread schedules.
+            best_flow_limit.fetch_min(bound.flow_upper_bound(cut.cost), Ordering::Relaxed);
+            Some(cut)
         })
         .collect();
-    cuts.into_iter().min_by_key(|c| (c.cost, c.larger)).unwrap()
+    cuts.into_iter().flatten().min_by_key(|c| (c.cost, c.larger)).unwrap()
 }
 
 const SOURCE: u8 = 1;
 const SINK: u8 = 2;
 
-fn cut_between(places: Places, cell: &Cell, role: &[u8]) -> Cut {
-    let source = source_side(cell, role);
+fn cut_between(places: Places, cell: &Cell, role: &[u8], limit: Option<&AtomicU64>) -> Option<Cut> {
+    let source = source_side(cell, role, limit)?;
     let mut entries = Vec::new();
     for v in 0..cell.n() {
         if source[v] {
@@ -424,19 +489,20 @@ fn cut_between(places: Places, cell: &Cell, role: &[u8]) -> Cut {
         Places::States(u, Lift::Junction) => lightest_cover(cell, &entries, |v| arriving(u, v)),
         Places::Junctions => lightest_cover(cell, &entries, |_| 1),
     };
-    Cut {
+    Some(Cut {
         larger: a.max(cell.n() - a),
         source,
         entries,
         cover,
         cost,
-    }
+    })
 }
 
 /// Dinic's maximum flow from the sources to the sinks, a unit of capacity
 /// each way along every stretch; returns the junctions still reachable from
-/// the sources when it's done (the minimum cut's sources' side).
-fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
+/// the sources when it's done (the minimum cut's sources' side), or `None` if
+/// pushed flow strictly exceeds `limit`.
+fn source_side(cell: &Cell, role: &[u8], limit: Option<&AtomicU64>) -> Option<Vec<bool>> {
     let n = cell.n();
     debug_assert_eq!(role.len(), n);
     let mut sources_count = 0usize;
@@ -450,7 +516,7 @@ fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
         }
     }
     if boundary_sources.is_empty() {
-        return role.iter().map(|&r| r == SOURCE).collect();
+        return Some(role.iter().map(|&r| r == SOURCE).collect());
     }
     let interior_sources = sources_count - boundary_sources.len();
     let mut flow = vec![0i8; cell.adj.len()];
@@ -458,7 +524,11 @@ fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
     let mut next = vec![0u32; n];
     let mut queue: Vec<u32> = Vec::with_capacity(n - interior_sources);
     let mut path: Vec<u32> = Vec::new();
+    let mut pushed = 0u64;
     loop {
+        if limit.is_some_and(|l| pushed > l.load(Ordering::Relaxed)) {
+            return None;
+        }
         // Levels by breadth-first search over what can still carry flow.
         // Mark every SOURCE at level 0 so interior sources stay reachable in
         // the final cut and never accept incoming relaxations; only boundary
@@ -488,7 +558,7 @@ fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
             }
         }
         if sink == NONE {
-            return level.iter().map(|&l| l != NONE).collect();
+            return Some(level.iter().map(|&l| l != NONE).collect());
         }
         // A blocking flow along the levels, by depth-first search. Interior
         // sources have only level-0 neighbours, so they have no outgoing
@@ -502,6 +572,10 @@ fn source_side(cell: &Cell, role: &[u8]) -> Vec<bool> {
                     for &i in &path {
                         flow[i as usize] += 1;
                         flow[cell.twin[i as usize] as usize] -= 1;
+                    }
+                    pushed += 1;
+                    if limit.is_some_and(|l| pushed > l.load(Ordering::Relaxed)) {
+                        return None;
                     }
                     path.clear();
                     v = s as usize;
@@ -1039,7 +1113,11 @@ mod tests {
                 let key: Vec<f64> = coords.iter().map(|c| f64::from(c[0]) * dir[0] + f64::from(c[1]) * dir[1]).collect();
                 for q in [1, n / 4, n / 2] {
                     let role = partition_roles(&key, q);
-                    assert_eq!(source_side(&cell, &role), reference_source_side(&cell, &role), "grid {w}x{h} q={q}");
+                    assert_eq!(
+                        source_side(&cell, &role, None).unwrap(),
+                        reference_source_side(&cell, &role),
+                        "grid {w}x{h} q={q}"
+                    );
                 }
             }
         }
@@ -1076,7 +1154,11 @@ mod tests {
             vec![SOURCE, SOURCE, SOURCE, 0, 0, 0, 0, 0, 0, 0, 0, 0], // sources with no sinks
         ];
         for (idx, role) in roles.iter().enumerate() {
-            assert_eq!(source_side(&cell, role), reference_source_side(&cell, role), "edge case {idx}");
+            assert_eq!(
+                source_side(&cell, role, None).unwrap(),
+                reference_source_side(&cell, role),
+                "edge case {idx}"
+            );
         }
     }
 
@@ -1189,5 +1271,226 @@ mod tests {
         let mut sorted = o1;
         sorted.sort_unstable();
         assert_eq!(sorted, (0..coords.len() as u32).collect::<Vec<_>>());
+    }
+
+    fn reference_best_cut(j: &Junctions, places: Places, cell: &Cell, p: &OrderParams) -> Cut {
+        let n = cell.n();
+        let lat = cell.ids.iter().map(|&v| f64::from(j.coord[v as usize][1])).sum::<f64>() / n as f64 * 1e-7;
+        let k = lat.to_radians().cos();
+        let d = std::f64::consts::FRAC_1_SQRT_2;
+        let directions = [[1.0, 0.0], [0.0, 1.0], [d, d], [d, -d]];
+        let q = ((n as f64 * p.balance) as usize).max(1);
+        directions
+            .iter()
+            .map(|&[a, b]| {
+                let key: Vec<f64> = cell
+                    .ids
+                    .iter()
+                    .map(|&v| {
+                        let c = j.coord[v as usize];
+                        (f64::from(c[0]) * k) * a + f64::from(c[1]) * b
+                    })
+                    .collect();
+                let role = partition_roles(&key, q);
+                cut_between(places, cell, &role, None).unwrap()
+            })
+            .min_by_key(|c| (c.cost, c.larger))
+            .unwrap()
+    }
+
+    fn reference_dissect(j: &Junctions, places: Places, cell: Cell, p: &OrderParams) -> Vec<u32> {
+        if cell.n() <= p.leaf {
+            return leaf(j, places, &cell, p);
+        }
+        let (comp, count) = cell.components();
+        if count > 1 {
+            let pieces = cell.split(&comp, count);
+            drop(cell);
+            return pieces.into_iter().flat_map(|c| reference_dissect(j, places, c, p)).collect();
+        }
+        let cut = reference_best_cut(j, places, &cell, p);
+        let mut separator = Vec::new();
+        let part: Vec<u32> = match places {
+            Places::States(u, Lift::Stretch) => {
+                let mut stretches: Vec<u32> = cut.entries.iter().map(|&i| cell.de[i as usize] >> 1).collect();
+                stretches.sort_unstable();
+                for s in stretches {
+                    u.stretch_states(s, &mut separator);
+                }
+                cut.source.iter().map(|&s| if s { 0 } else { 1 }).collect()
+            }
+            Places::States(_, Lift::Junction) | Places::Junctions => {
+                let mut junctions: Vec<u32> = cut.cover.iter().map(|&v| cell.ids[v as usize]).collect();
+                junctions.sort_unstable();
+                match places {
+                    Places::States(u, _) => {
+                        for v in junctions {
+                            u.arrivals(v, &mut separator);
+                        }
+                    }
+                    Places::Junctions => separator = junctions,
+                }
+                let mut part: Vec<u32> = cut.source.iter().map(|&s| if s { 0 } else { 1 }).collect();
+                for &v in &cut.cover {
+                    part[v as usize] = NONE;
+                }
+                part
+            }
+        };
+        let mut sides = cell.split(&part, 2);
+        drop(cell);
+        let (b, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+        let mut out = reference_dissect(j, places, a, p);
+        out.extend(reference_dissect(j, places, b, p));
+        out.extend(separator);
+        out
+    }
+
+    #[test]
+    fn order_params_default_leaf_is_256() {
+        assert_eq!(OrderParams::default().leaf, 256);
+    }
+
+    #[test]
+    fn source_side_aborts_strictly_above_limit_and_keeps_ties() {
+        let (coords, edges) = grid_graph(60, 6);
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let cell = Cell::whole(&j);
+        let q = (cell.n() as f64 * 0.25) as usize;
+
+        // Horizontal split has cut flow 60; vertical split has cut flow 6.
+        let horiz_key: Vec<f64> = coords.iter().map(|c| f64::from(c[1])).collect();
+        let horiz_role = partition_roles(&horiz_key, q);
+        let exact_bound = AtomicU64::new(6);
+        assert!(source_side(&cell, &horiz_role, Some(&exact_bound)).is_none());
+
+        // Vertical split has cut flow == 6; strict `>` must keep it intact.
+        let vert_key: Vec<f64> = coords.iter().map(|c| f64::from(c[0])).collect();
+        let vert_role = partition_roles(&vert_key, q);
+        let want = source_side(&cell, &vert_role, None).unwrap();
+        let got = source_side(&cell, &vert_role, Some(&exact_bound)).unwrap();
+        assert_eq!(got, want);
+        // Limit 5 strictly below flow 6 must abort.
+        let tight_bound = AtomicU64::new(5);
+        assert!(source_side(&cell, &vert_role, Some(&tight_bound)).is_none());
+    }
+
+    #[test]
+    fn best_cut_cutoff_matches_uncut_across_shapes_and_threads() {
+        // Case 1: elongated grid where one axis cut is tiny and perpendicular is huge.
+        let elongated = grid_graph(80, 6);
+        // Case 2: high-degree hub where vertex cover cost (1) is far below edge cut flow.
+        let mut hub_coords = vec![[0, 0]];
+        let mut hub_edges = Vec::new();
+        for i in 0..24u32 {
+            let side = if i < 12 { -1000 } else { 1000 };
+            hub_coords.push([side, ((i % 12) as i32 - 6) * 1000]);
+            hub_edges.push((0, i + 1));
+        }
+        // Add a few cross edges on each side so cells stay connected.
+        for i in 1..12u32 {
+            hub_edges.push((i, i + 1));
+        }
+        for i in 13..24u32 {
+            hub_edges.push((i, i + 1));
+        }
+        // Case 3: bridged grids + parallel edges + disconnected island.
+        let (mut mixed_coords, mut mixed_edges) = grid_graph(14, 10);
+        let base = mixed_coords.len() as u32;
+        let (c2, e2) = grid_graph(10, 6);
+        for c in c2 {
+            mixed_coords.push([c[0] + 16_000, c[1]]);
+        }
+        for (a, b) in e2 {
+            mixed_edges.push((a + base, b + base));
+        }
+        mixed_edges.push((13, base));
+        mixed_edges.push((13, base)); // parallel bridge
+        mixed_edges.push((0, 0)); // self-loop
+        let p = OrderParams {
+            leaf: 8,
+            balance: 0.25,
+            ..OrderParams::default()
+        };
+
+        for (name, (coords, edges)) in [
+            ("elongated_80x6", elongated),
+            ("hub_star", (hub_coords, hub_edges)),
+            ("mixed_parallel", (mixed_coords, mixed_edges)),
+        ] {
+            let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+            let j = Junctions {
+                coord: &coords,
+                first_out: &first_out,
+                arc_de: &arc_de,
+                edges: JunctionEdges::V4 {
+                    from: &edge_from,
+                    to: &edge_to,
+                },
+            };
+            let want_cut = reference_best_cut(&j, Places::Junctions, &Cell::whole(&j), &p);
+            let want_order = reference_dissect(&j, Places::Junctions, Cell::whole(&j), &p);
+            for threads in [1, 2, 4, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let got_cut = pool.install(|| best_cut(&j, Places::Junctions, &Cell::whole(&j), &p));
+                assert_eq!(got_cut.cost, want_cut.cost, "{name} t={threads}");
+                assert_eq!(got_cut.larger, want_cut.larger, "{name} t={threads}");
+                assert_eq!(got_cut.source, want_cut.source, "{name} t={threads}");
+                assert_eq!(got_cut.entries, want_cut.entries, "{name} t={threads}");
+                assert_eq!(got_cut.cover, want_cut.cover, "{name} t={threads}");
+
+                let got_order = pool.install(|| junction_order(&j, &p));
+                assert_eq!(got_order, want_order, "{name} order mismatch t={threads}");
+            }
+        }
+    }
+
+    #[test]
+    fn state_order_cutoff_matches_uncut_for_both_lifts() {
+        let mut net = crate::test_support::Network::new(&{
+            let mut cs = Vec::new();
+            for y in 0..4i32 {
+                for x in 0..24i32 {
+                    cs.push([x * 1000, y * 1000]);
+                }
+            }
+            cs
+        });
+        for y in 0..4u32 {
+            for x in 0..24u32 {
+                let v = y * 24 + x;
+                if x + 1 < 24 {
+                    net.edge(v, v + 1);
+                }
+                if y + 1 < 4 {
+                    net.edge(v, v + 24);
+                }
+            }
+        }
+        let g = net.build();
+        let u = Union::from_graph(&g).unwrap();
+        let j = u.junctions();
+        for lift in [Lift::Stretch, Lift::Junction] {
+            let p = OrderParams {
+                lift,
+                leaf: 8,
+                balance: 0.25,
+            };
+            let want = reference_dissect(&j, Places::States(&u, lift), Cell::whole(&j), &p);
+            for threads in [1, 2, 4, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let got = pool.install(|| order(&u, &p));
+                assert_eq!(got, want, "lift={lift:?} t={threads}");
+            }
+        }
     }
 }

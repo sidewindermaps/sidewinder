@@ -241,7 +241,7 @@ pub fn path_for(hierarchy: &Path, profile: &Profile) -> PathBuf {
 /// What a weights file is checked against when it's read: the map's
 /// canonical `graph_id`, weights version, areas digest, and the hierarchy id.
 pub fn stamp_of(g: &Graph, hierarchy_id: &str) -> Value {
-    let area_hash = crate::sha256::hex(&crate::sha256::digest(g.edge_area)[..16]);
+    let area_hash = g.edge_area_hash();
     json!({
         "graph_id": g.graph_id_hex(),
         "weights_version": crate::cost::WEIGHTS_VERSION,
@@ -515,5 +515,28 @@ mod tests {
                 pruned: 0,
             }
         );
+    }
+
+    #[test]
+    fn stamp_of_caches_and_matches_raw_edge_area_digest() {
+        let mut g = Graph::empty();
+        g.edge_area = &[1u8, 2, 3, 4, 5];
+        let expected = crate::sha256::hex(&crate::sha256::digest(g.edge_area)[..16]);
+        let h1 = g.edge_area_hash();
+        assert_eq!(h1.as_ref(), expected);
+        assert!(matches!(h1, std::borrow::Cow::Borrowed(_)));
+
+        let s1 = stamp_of(&g, "hier-id");
+        let s2 = stamp_of(&g, "hier-id");
+        assert_eq!(s1["areas_hash"], expected);
+        assert_eq!(s1, s2);
+        assert!(matches!(g.edge_area_hash(), std::borrow::Cow::Borrowed(_)));
+
+        // Direct replacement of `edge_area` never serves a stale digest.
+        g.edge_area = &[9u8, 8, 7];
+        let expected2 = crate::sha256::hex(&crate::sha256::digest(g.edge_area)[..16]);
+        assert_ne!(expected, expected2);
+        assert_eq!(stamp_of(&g, "hier-id")["areas_hash"], expected2);
+        assert!(matches!(g.edge_area_hash(), std::borrow::Cow::Owned(_)));
     }
 }

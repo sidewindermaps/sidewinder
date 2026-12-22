@@ -130,6 +130,10 @@ pub struct Graph {
     /// `AREA_VIBRANT_EXPLORE`, and the sight grade `AREA_SIGHT`), from the
     /// `.areas` file beside the graph; empty when there's none.
     pub edge_area: &'static [u8],
+    /// Cached 32-char hex SHA-256 prefix (first 16 bytes) of `edge_area`, keyed
+    /// by `(ptr, len)` so replacing `edge_area` directly never serves a stale digest.
+    #[doc(hidden)]
+    pub edge_area_hash_cache: OnceLock<(usize, usize, String)>,
     /// Unnamed paths' streets, by stretch (sorted), from the same file.
     pub path_names: &'static [PathName],
     pub parks: Option<Arc<crate::parks::Parks>>,
@@ -207,6 +211,7 @@ impl Clone for Graph {
             meta: self.meta,
             snap: self.snap,
             edge_area: self.edge_area,
+            edge_area_hash_cache: OnceLock::new(),
             path_names: self.path_names,
             parks: self.parks.clone(),
             sights: self.sights,
@@ -284,6 +289,7 @@ impl Graph {
             meta: &[],
             snap: &[],
             edge_area: &[],
+            edge_area_hash_cache: OnceLock::new(),
             path_names: &[],
             parks: None,
             sights: &[],
@@ -297,6 +303,27 @@ impl Graph {
     /// The canonical 32-character lowercase hex string for this graph's `graph_id`.
     pub fn graph_id_hex(&self) -> String {
         sha256::hex(&self.graph_id)
+    }
+
+    /// Canonical 32-character lowercase hex SHA-256 prefix (first 16 bytes) of
+    /// `edge_area`, cached once per graph for the current slice.
+    pub fn edge_area_hash(&self) -> std::borrow::Cow<'_, str> {
+        let key = (
+            if self.edge_area.is_empty() {
+                0
+            } else {
+                self.edge_area.as_ptr() as usize
+            },
+            self.edge_area.len(),
+        );
+        let cached = self.edge_area_hash_cache.get_or_init(|| {
+            (key.0, key.1, sha256::hex(&sha256::digest(self.edge_area)[..16]))
+        });
+        if (cached.0, cached.1) == key {
+            std::borrow::Cow::Borrowed(&cached.2)
+        } else {
+            std::borrow::Cow::Owned(sha256::hex(&sha256::digest(self.edge_area)[..16]))
+        }
     }
 
     /// Explicit ferry metadata for a way, when present.
