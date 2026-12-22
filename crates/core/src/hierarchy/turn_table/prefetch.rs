@@ -73,10 +73,17 @@ const DIR_FWD: u8 = 1;
 const DIR_BWD: u8 = 2;
 const DIR_BOTH: u8 = DIR_FWD | DIR_BWD;
 
-/// Maximum coalesced `madvise(MADV_WILLNEED)` syscalls issued in one wave.
+/// Maximum coalesced `madvise(MADV_WILLNEED)` ranges issued in one wave.
 pub(crate) const MAX_PREFETCH_RANGES: usize = 2_048;
 /// Maximum total bytes prefetched in one wave (32 MiB).
 pub(crate) const MAX_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total bytes prefetched across all waves of a single query/matrix
+/// session (64 MiB), preventing page-cache thrashing in tight cgroups.
+pub(crate) const MAX_QUERY_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum bytes passed to a single Linux `madvise(MADV_WILLNEED)` syscall so
+/// `force_page_cache_ra` does not silently truncate tails past ~128 KiB.
+#[cfg(all(unix, not(target_os = "macos")))]
+const MAX_LINUX_MADVISE_BYTES: usize = 128 * 1024;
 /// Minimum and maximum elimination-tree ranks prefetched above the src/dst
 /// LCA on a bidirectional climb (`lca.clamp(MIN, MAX)` scales prefetch depth
 /// cleanly with trip distance while avoiding continental top-separator
@@ -102,9 +109,60 @@ const SEEN_PAGE_MASK: usize = SEEN_PAGE_SLOTS - 1;
 /// Enables or disables Turn-Table CCH cold-trip prefetching process-wide.
 ///
 /// Primarily intended for A/B benchmarks and tests; defaults to enabled unless
-/// `SIDEWINDER_TT_PREFETCH` is set to `0`/`false`/`off`/`no`.
+/// `SIDEWINDER_TT_PREFETCH` is set to `0`/`false`/`off`/`no`. Re-enabling also
+/// clears any previously latched `EPERM`/`ENOSYS` denial state.
 pub fn set_enabled(enabled: bool) {
+    if enabled {
+        SYSCALL_DENIED.store(false, Ordering::Relaxed);
+    }
     ENABLED.store(if enabled { STATE_ENABLED } else { STATE_DISABLED }, Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static FORCE_COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Thread-local RAII guard that forces Turn-Table CCH warm gates to report
+/// coldness so tests can exercise cold climb and unpack prefetch paths
+/// deterministically (including on Linux where `MADV_DONTNEED` does not evict
+/// clean file-backed page cache pages).
+#[cfg(any(test, feature = "test-support"))]
+pub struct ForceColdGuard {
+    prev: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ForceColdGuard {
+    fn drop(&mut self) {
+        FORCE_COLD.with(|c| c.set(self.prev));
+    }
+}
+
+/// Forces Turn-Table CCH cold prefetching on the calling thread until the
+/// returned guard is dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub fn force_cold_guard() -> ForceColdGuard {
+    let prev = FORCE_COLD.with(|c| c.replace(true));
+    ForceColdGuard { prev }
+}
+
+/// Sets the calling thread's forced-cold test override directly.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_force_cold(force: bool) {
+    FORCE_COLD.with(|c| c.set(force));
+}
+
+#[inline(always)]
+fn is_force_cold() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        FORCE_COLD.with(std::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        false
+    }
 }
 
 /// Returns whether Turn-Table CCH cold-trip prefetching is currently enabled.
@@ -168,9 +226,15 @@ pub(super) struct PrefetchScratch {
     active_nodes: Vec<u32>,
     loop_idxs: Vec<usize>,
     ranges: Vec<PageRange>,
-    /// Direct-mapped cache of page addresses already advised during this cold query
-    /// so later climb/unpack waves never re-issue redundant `madvise` syscalls.
+    /// Direct-mapped cache of page addresses already advised during this cold
+    /// query/matrix session so later climb/unpack waves never re-issue
+    /// redundant `madvise` syscalls.
     advised_pages: Vec<usize>,
+    /// Cumulative bytes issued across all waves in the current query session.
+    query_bytes: usize,
+    /// Whether `advised_pages` and `query_bytes` have been initialized for the
+    /// current query/matrix session (lazy so warm queries do 0 allocations).
+    session_active: bool,
     edges: Vec<u32>,
     pub(super) unpack_cur: Vec<UnpackTask>,
     pub(super) unpack_next: Vec<UnpackTask>,
@@ -192,26 +256,55 @@ impl PrefetchScratch {
             + self.unpack_witnesses.capacity() * std::mem::size_of::<(u32, u32, u32, u32)>()
     }
 
-    fn reset_advised(&mut self) {
-        if self.advised_pages.len() != SEEN_PAGE_SLOTS {
-            self.advised_pages.resize(SEEN_PAGE_SLOTS, 0);
-        } else {
-            self.advised_pages.fill(0);
+    /// Marks the start of a new query or matrix request without allocating.
+    /// The first cold wave in this session lazily resets `advised_pages` and
+    /// `query_bytes`, and subsequent waves/targets in the same session share them.
+    #[inline]
+    pub(super) fn reset_session(&mut self) {
+        self.session_active = false;
+    }
+
+    /// Lazily initializes `advised_pages` and `query_bytes` on the first cold
+    /// wave of the active query/matrix session.
+    fn ensure_session(&mut self) {
+        if !self.session_active {
+            if self.advised_pages.len() != SEEN_PAGE_SLOTS {
+                self.advised_pages.resize(SEEN_PAGE_SLOTS, 0);
+            } else {
+                self.advised_pages.fill(0);
+            }
+            self.query_bytes = 0;
+            self.session_active = true;
         }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> (usize, usize) {
+        flush_wave_dedup_with_caps(
+            &mut self.ranges,
+            &mut self.advised_pages,
+            &mut self.query_bytes,
+            MAX_PREFETCH_BYTES,
+            MAX_QUERY_PREFETCH_BYTES,
+        )
     }
 }
 
 #[inline]
-fn mark_page_advised(advised: &mut [usize], page_addr: usize, page_shift: u32) -> bool {
-    if advised.len() != SEEN_PAGE_SLOTS {
-        return true;
-    }
-    let idx = ((page_addr >> page_shift).wrapping_mul(0x9e37_79b9_7f4a_7c15usize)) & SEEN_PAGE_MASK;
-    if advised[idx] == page_addr {
-        false
-    } else {
-        advised[idx] = page_addr;
-        true
+fn page_slot(page_addr: usize, page_shift: u32) -> usize {
+    let key = (page_addr >> page_shift) as u64;
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) as usize) & SEEN_PAGE_MASK
+}
+
+#[inline]
+fn is_page_advised(advised: &[usize], page_addr: usize, page_shift: u32) -> bool {
+    advised.len() == SEEN_PAGE_SLOTS && advised[page_slot(page_addr, page_shift)] == page_addr
+}
+
+#[inline]
+fn record_page_advised(advised: &mut [usize], page_addr: usize, page_shift: u32) {
+    if advised.len() == SEEN_PAGE_SLOTS {
+        advised[page_slot(page_addr, page_shift)] = page_addr;
     }
 }
 
@@ -256,61 +349,82 @@ pub(crate) fn is_page_resident(_page_addr: usize, _page: usize) -> Option<bool> 
     Some(true)
 }
 
+/// Returns the calling thread's cumulative major page fault count (`ru_majflt`)
+/// on Linux (`RUSAGE_THREAD`), or `None` if unsupported or denied.
+#[cfg(target_os = "linux")]
+#[inline]
+fn thread_major_faults() -> Option<i64> {
+    // SAFETY: `ru` is initialized by `getrusage` when it returns 0.
+    unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_THREAD, &mut ru) == 0 {
+            // `c_long` is `i64` on 64-bit Linux and `i32` on 32-bit Linux.
+            #[allow(clippy::unnecessary_cast)]
+            Some(ru.ru_majflt as i64)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn thread_major_faults() -> Option<i64> {
+    None
+}
+
 /// Advises the OS kernel to begin readahead for `[range.start, range.end)`.
 ///
-/// On Linux (and non-macOS Unix), issues a single coalesced `madvise` call so
-/// the kernel submits merged asynchronous readahead bios. On macOS, XNU's
-/// `vm_map_willneed` only uses the asynchronous `advisory_read` fast path when
-/// `len <= page_size` (larger lengths fall back to synchronous cluster I/O),
-/// so multi-page coalesced ranges are chunked into `page_size` async calls.
+/// Chunks contiguous ranges to stay inside each OS's optimal asynchronous
+/// readahead window:
+/// - On Linux (and non-macOS Unix): chunks to `<= 128 KiB` so `force_page_cache_ra`
+///   never truncates tails past `max(io_pages, ra_pages)`.
+/// - On macOS: chunks to `page_size` (16 KiB on arm64) so XNU's `vm_map_willneed`
+///   stays on the asynchronous `advisory_read` fast path instead of falling back
+///   to synchronous cluster I/O.
 ///
-/// Returns `Some(syscalls_issued)` on success or benign error, or `None` if
-/// the syscall was rejected with `EPERM`/`ENOSYS` (so the caller stops issuing
-/// further calls in this wave).
+/// Marks only pages whose `madvise` chunk actually executed in `advised` and
+/// returns `(syscalls_issued, bytes_issued, denied)`.
 #[cfg(unix)]
 #[inline]
-pub(crate) fn madvise_willneed(range: PageRange) -> Option<usize> {
+pub(crate) fn madvise_willneed_chunked(range: PageRange, advised: &mut [usize], page: usize, page_shift: u32) -> (usize, usize, bool) {
     debug_assert!(range.start != 0 && range.start < range.end);
     #[cfg(target_os = "macos")]
-    {
-        let page = page_size();
-        let mut addr = range.start;
-        let mut syscalls = 0usize;
-        while addr < range.end {
-            let len = (range.end - addr).min(page);
-            // SAFETY: `[addr, addr + len)` is a sub-range of `range`, which was
-            // constructed from live slice element bounds, aligned down to the
-            // owning page start, and clamped strictly inside the slice or
-            // backing `Mmap` bounds. `MADV_WILLNEED` is purely advisory.
-            let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
-            if rc != 0 && is_denied_errno() {
-                SYSCALL_DENIED.store(true, Ordering::Relaxed);
-                return None;
-            }
-            syscalls += 1;
-            addr += page;
-        }
-        Some(syscalls)
-    }
+    let max_chunk = page;
     #[cfg(not(target_os = "macos"))]
-    {
-        // SAFETY: `range` was constructed from live slice element bounds, aligned
-        // down to the owning page start and clamped strictly inside the slice or
-        // backing `Mmap` bounds. `MADV_WILLNEED` is purely advisory read-ahead and
-        // never modifies mapped memory contents.
-        let rc = unsafe { libc::madvise(range.start as *mut libc::c_void, range.end - range.start, libc::MADV_WILLNEED) };
+    let max_chunk = MAX_LINUX_MADVISE_BYTES.max(page);
+
+    let mut addr = range.start;
+    let mut syscalls = 0usize;
+    let mut issued_bytes = 0usize;
+    while addr < range.end {
+        let len = (range.end - addr).min(max_chunk);
+        // SAFETY: `[addr, addr + len)` is a sub-range of `range`, aligned to
+        // the owning live mapped page and clamped within the backing `Mmap`
+        // bounds (or live slice end when unmapped). `MADV_WILLNEED` is purely
+        // advisory read-ahead and never modifies mapped memory contents.
+        let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
         if rc != 0 && is_denied_errno() {
             SYSCALL_DENIED.store(true, Ordering::Relaxed);
-            return None;
+            return (syscalls, issued_bytes, true);
         }
-        Some(1)
+        syscalls += 1;
+        issued_bytes += len;
+        let mut p = addr;
+        let chunk_end = addr + len;
+        while p < chunk_end {
+            record_page_advised(advised, p, page_shift);
+            p += page;
+        }
+        addr = chunk_end;
     }
+    (syscalls, issued_bytes, false)
 }
 
 #[cfg(not(unix))]
 #[inline]
-pub(crate) fn madvise_willneed(_range: PageRange) -> Option<usize> {
-    Some(0)
+pub(crate) fn madvise_willneed_chunked(_range: PageRange, _advised: &mut [usize], _page: usize, _page_shift: u32) -> (usize, usize, bool) {
+    (0, 0, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,11 +504,22 @@ pub(crate) fn coalesce_ranges(ranges: &mut Vec<PageRange>) {
     ranges.truncate(write + 1);
 }
 
-/// Coalesces `ranges`, filters out pages already advised earlier in this query,
-/// enforces per-wave call and byte caps, issues `madvise(MADV_WILLNEED)`, and
-/// clears `ranges` (preserving capacity).
-pub(crate) fn flush_wave_dedup(ranges: &mut Vec<PageRange>, advised: &mut [usize]) -> (usize, usize) {
+/// Coalesces `ranges`, filters out pages already advised earlier in this
+/// session, enforces per-wave call/byte caps and per-query total byte caps,
+/// issues chunked `madvise(MADV_WILLNEED)` marking `advised` ONLY for issued
+/// bytes, and clears `ranges` (preserving capacity).
+pub(crate) fn flush_wave_dedup_with_caps(
+    ranges: &mut Vec<PageRange>,
+    advised: &mut [usize],
+    query_bytes: &mut usize,
+    max_wave_bytes: usize,
+    max_query_bytes: usize,
+) -> (usize, usize) {
     if ranges.is_empty() {
+        return (0, 0);
+    }
+    if *query_bytes >= max_query_bytes || max_wave_bytes == 0 {
+        ranges.clear();
         return (0, 0);
     }
     coalesce_ranges(ranges);
@@ -402,22 +527,48 @@ pub(crate) fn flush_wave_dedup(ranges: &mut Vec<PageRange>, advised: &mut [usize
     let page_shift = page.trailing_zeros();
     let mut coalesced = 0usize;
     let mut syscalls = 0usize;
-    let mut total_bytes = 0usize;
+    let mut wave_bytes = 0usize;
     let t0 = std::time::Instant::now();
 
+    let issue_run = |start: usize,
+                     end: usize,
+                     advised: &mut [usize],
+                     coalesced: &mut usize,
+                     syscalls: &mut usize,
+                     wave_bytes: &mut usize,
+                     query_bytes: &mut usize|
+     -> bool {
+        if *coalesced >= MAX_PREFETCH_RANGES || *wave_bytes >= max_wave_bytes || *query_bytes >= max_query_bytes {
+            return false;
+        }
+        let budget = (max_wave_bytes - *wave_bytes).min(max_query_bytes - *query_bytes);
+        let len = (end - start).min(budget);
+        if len == 0 {
+            return false;
+        }
+        let (issued_calls, issued_bytes, denied) = madvise_willneed_chunked(PageRange { start, end: start + len }, advised, page, page_shift);
+        if issued_bytes > 0 {
+            *coalesced += 1;
+            *syscalls += issued_calls;
+            *wave_bytes += issued_bytes;
+            *query_bytes += issued_bytes;
+        }
+        !denied && *coalesced < MAX_PREFETCH_RANGES && *wave_bytes < max_wave_bytes && *query_bytes < max_query_bytes
+    };
+
     'outer: for &r in ranges.iter() {
-        if coalesced >= MAX_PREFETCH_RANGES || total_bytes >= MAX_PREFETCH_BYTES {
+        if coalesced >= MAX_PREFETCH_RANGES || wave_bytes >= max_wave_bytes || *query_bytes >= max_query_bytes {
             break;
         }
-        // Walk page-by-page within `r`, collecting maximal sub-runs of pages
-        // not yet advised in this query (preserving contiguous multi-page
-        // intervals on Linux while skipping duplicates across waves).
+        // Walk page-by-page within `r` WITHOUT marking `advised` ahead of time,
+        // collecting maximal un-advised sub-runs and marking ONLY bytes actually
+        // issued inside `madvise_willneed_chunked`.
         let mut cur_start = 0usize;
         let mut cur_end = 0usize;
         let mut addr = r.start;
         while addr < r.end {
             let next_end = (addr + page).min(r.end);
-            if mark_page_advised(advised, addr, page_shift) {
+            if !is_page_advised(advised, addr, page_shift) {
                 if cur_start == 0 {
                     cur_start = addr;
                     cur_end = next_end;
@@ -425,40 +576,16 @@ pub(crate) fn flush_wave_dedup(ranges: &mut Vec<PageRange>, advised: &mut [usize
                     cur_end = next_end;
                 }
             } else if cur_start != 0 {
-                let len = (cur_end - cur_start).min(MAX_PREFETCH_BYTES - total_bytes);
-                if len == 0 {
-                    break 'outer;
-                }
-                let Some(issued) = madvise_willneed(PageRange {
-                    start: cur_start,
-                    end: cur_start + len,
-                }) else {
-                    break 'outer;
-                };
-                coalesced += 1;
-                syscalls += issued;
-                total_bytes += len;
+                let keep_going = issue_run(cur_start, cur_end, advised, &mut coalesced, &mut syscalls, &mut wave_bytes, query_bytes);
                 cur_start = 0;
-                if coalesced >= MAX_PREFETCH_RANGES || total_bytes >= MAX_PREFETCH_BYTES {
+                if !keep_going {
                     break 'outer;
                 }
             }
             addr += page;
         }
-        if cur_start != 0 {
-            let len = (cur_end - cur_start).min(MAX_PREFETCH_BYTES - total_bytes);
-            if len == 0 {
-                break 'outer;
-            }
-            let Some(issued) = madvise_willneed(PageRange {
-                start: cur_start,
-                end: cur_start + len,
-            }) else {
-                break 'outer;
-            };
-            coalesced += 1;
-            syscalls += issued;
-            total_bytes += len;
+        if cur_start != 0 && !issue_run(cur_start, cur_end, advised, &mut coalesced, &mut syscalls, &mut wave_bytes, query_bytes) {
+            break 'outer;
         }
     }
     ranges.clear();
@@ -466,39 +593,53 @@ pub(crate) fn flush_wave_dedup(ranges: &mut Vec<PageRange>, advised: &mut [usize
         STAT_WAVES.fetch_add(1, Ordering::Relaxed);
         STAT_COALESCED_RANGES.fetch_add(coalesced as u64, Ordering::Relaxed);
         STAT_MADVISE_CALLS.fetch_add(syscalls as u64, Ordering::Relaxed);
-        STAT_BYTES.fetch_add(total_bytes as u64, Ordering::Relaxed);
+        STAT_BYTES.fetch_add(wave_bytes as u64, Ordering::Relaxed);
         STAT_MADVISE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    (coalesced, total_bytes)
+    (coalesced, wave_bytes)
 }
 
 /// Coalesces and flushes `ranges` without cross-wave deduplication.
 #[cfg(test)]
 pub(crate) fn flush_wave(ranges: &mut Vec<PageRange>) -> (usize, usize) {
-    flush_wave_dedup(ranges, &mut [])
+    let mut qb = 0usize;
+    flush_wave_dedup_with_caps(ranges, &mut [], &mut qb, MAX_PREFETCH_BYTES, MAX_QUERY_PREFETCH_BYTES)
 }
 
 // ---------------------------------------------------------------------------
-// Zero-regression warm gate (`mincore` sampling)
+// Zero-regression warm gate (`mincore` sampling + Linux `ru_majflt` fallback)
 // ---------------------------------------------------------------------------
 
 struct ProbeSet {
     page: usize,
-    seen: [usize; 8],
+    seen: [usize; 16],
     len: usize,
+    last_majflt: Option<i64>,
 }
 
 impl ProbeSet {
     #[inline]
     fn new(page: usize) -> Self {
-        Self { page, seen: [0; 8], len: 0 }
+        Self {
+            page,
+            seen: [0; 16],
+            len: 0,
+            last_majflt: None,
+        }
     }
 
-    /// Probes the page holding `slice[idx]` without dereferencing it.
-    /// Returns `Some(true)` if resident (or already probed resident), `Some(false)`
-    /// if non-resident, or `None` on syscall error.
+    /// Probes residency of the page holding `slice[idx]`.
+    ///
+    /// When `mincore_ok` is `true`, uses `mincore(2)` without dereferencing
+    /// `slice[idx]`. When `mincore_ok` is `false` (Linux >= 5.0 unowned
+    /// read-only mappings where `mincore` masks all pages to resident), samples
+    /// `RUSAGE_THREAD` `ru_majflt` across a read of `slice[idx]`.
+    ///
+    /// Returns `Some(true)` if resident (or already probed resident),
+    /// `Some(false)` if non-resident / major-faulted, or `None` if `mincore`
+    /// itself failed with an OS error.
     #[inline]
-    fn probe_elem<T>(&mut self, slice: &[T], idx: usize) -> Option<bool> {
+    fn probe_elem<T: Copy>(&mut self, slice: &[T], idx: usize, mincore_ok: bool) -> Option<bool> {
         if idx >= slice.len() || std::mem::size_of::<T>() == 0 {
             return Some(true);
         }
@@ -513,17 +654,54 @@ impl ProbeSet {
             self.seen[self.len] = page_addr;
             self.len += 1;
         }
-        is_page_resident(page_addr, self.page)
+        if mincore_ok {
+            is_page_resident(page_addr, self.page)
+        } else {
+            let Some(before) = self.last_majflt.or_else(thread_major_faults) else {
+                return Some(true);
+            };
+            let _ = std::hint::black_box(slice[idx]);
+            let Some(after) = thread_major_faults() else {
+                return Some(true);
+            };
+            self.last_majflt = Some(after);
+            Some(after <= before)
+        }
     }
 }
 
-/// Probes 3-5 pages that are (a) NEVER touched by `seed_snap_ends` and
-/// (b) GUARANTEED to be read on iteration 1 of every warm run of this exact
-/// trip, preventing both false warms on cold trips and false colds on warm trips.
+/// Probes a `(node_first, payload)` CSR pair for rank `r` WITHOUT dereferencing
+/// `node_first[r]` before checking its residency (closing the empty-seed blind
+/// spot). Returns `Some((is_cold, has_entries))` or `None` on syscall error.
+#[inline]
+fn probe_csr_rank<T: Copy>(probes: &mut ProbeSet, first: &[u32], payload: &[T], r: u32, mincore_ok: bool) -> Option<(bool, bool)> {
+    let ri = r as usize;
+    if ri + 1 >= first.len() {
+        return Some((false, false));
+    }
+    if !probes.probe_elem(first, ri, mincore_ok)? {
+        return Some((true, true));
+    }
+    let lo = first[ri] as usize;
+    let hi = first[ri + 1] as usize;
+    if lo < hi {
+        let resident = probes.probe_elem(payload, lo, mincore_ok)?;
+        Some((!resident, true))
+    } else {
+        Some((false, false))
+    }
+}
+
+/// Probes a small representative set of seed pages across `.tt`, `.hier`, and
+/// `.swmap` that are (a) NEVER touched by `seed_snap_ends` and (b) GUARANTEED
+/// to be read on iteration 1 of every warm run of this query.
 ///
-/// Warm path cost: ~3-4 unique `mincore` calls (~2 us on macOS, <1 us on Linux)
-/// with zero heap allocations.
+/// Warm path cost: a handful of unique `mincore` (or `RUSAGE_THREAD` on
+/// unowned read-only Linux files) checks with zero heap allocations.
 fn probe_coldness(tt: &TurnTable, g: &Graph, order: &[u32], fwd_seeds: &[u32], bwd_seeds: &[u32]) -> Coldness {
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
     let rf = fwd_seeds.iter().copied().filter(|&r| r != NONE).min();
     let rb = bwd_seeds.iter().copied().filter(|&r| r != NONE).min();
     if rf.is_none() && rb.is_none() {
@@ -535,103 +713,209 @@ fn probe_coldness(tt: &TurnTable, g: &Graph, order: &[u32], fwd_seeds: &[u32], b
     let mut probes = ProbeSet::new(page);
     let mut cold = Coldness::default();
     let tt_mapped = tt.mapping().is_some();
-    let hier_mapped = h.up_head.mapping().is_some();
+    let tt_rel = tt.up_node_first.mincore_reliable();
+    let hier_mapped = h.up_head.mapping().is_some() || h.up_first.mapping().is_some();
+    let hier_rel = h.up_first.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
 
-    // 1. Probe `.tt` + `.hier` on seed ranks (short-circuiting on first miss).
-    //    Reading `node_first[r]` when warm costs ~2 ns (0 syscalls) and lets us
-    //    probe the huge `up_weights` / `down_weights` sections directly.
-    let mut rf_has_up = false;
-    let mut rb_has_dn = false;
+    // 1. Probe `.tt` forward & backward seeds (`node_first` BEFORE reading it,
+    //    then `weights[lo]` if non-empty).
+    let mut rf_active_sw = !tt_mapped;
+    let mut rb_active_sw = !tt_mapped;
 
     if tt_mapped {
         if let Some(r) = rf {
-            let ri = r as usize;
-            let lo = tt.up_node_first[ri] as usize;
-            let hi = tt.up_node_first[ri + 1] as usize;
-            rf_has_up = lo < hi;
-            let res = if rf_has_up {
-                probes.probe_elem(&tt.up_weights, lo)
-            } else {
-                probes.probe_elem(&tt.up_node_first, ri)
+            let Some((is_cold, has_up)) = probe_csr_rank(&mut probes, &tt.up_node_first, &tt.up_weights, r, tt_rel) else {
+                return Coldness::default();
             };
-            match res {
-                Some(false) => cold.hier_or_tt = true,
-                None => return Coldness::default(),
-                Some(true) => {}
+            rf_active_sw = has_up || rf == rb;
+            if is_cold {
+                cold.hier_or_tt = true;
             }
         }
         if !cold.hier_or_tt
             && let Some(r) = rb
         {
-            let ri = r as usize;
-            let lo = tt.down_node_first[ri] as usize;
-            let hi = tt.down_node_first[ri + 1] as usize;
-            rb_has_dn = lo < hi;
-            let res = if rb_has_dn {
-                probes.probe_elem(&tt.down_weights, lo)
-            } else {
-                probes.probe_elem(&tt.down_node_first, ri)
+            let Some((is_cold, has_dn)) = probe_csr_rank(&mut probes, &tt.down_node_first, &tt.down_weights, r, tt_rel) else {
+                return Coldness::default();
             };
-            match res {
-                Some(false) => cold.hier_or_tt = true,
-                None => return Coldness::default(),
-                Some(true) => {}
+            rb_active_sw = has_dn || rf == rb;
+            if is_cold {
+                cold.hier_or_tt = true;
             }
         }
     }
 
-    if !cold.hier_or_tt && !tt_mapped && hier_mapped {
-        let probe_r = rf.or(rb);
-        if let Some(r) = probe_r {
-            let ri = r as usize;
-            let arc_lo = h.up_first[ri] as usize;
-            let arc_hi = h.up_first[ri + 1] as usize;
-            let res = if arc_lo < arc_hi {
-                probes.probe_elem(&h.up_head, arc_lo)
-            } else {
-                probes.probe_elem(&h.up_first, ri)
+    // 2. Independently probe `.hier` (`up_first` -> `up_head`) even when `.tt`
+    //    was mapped and resident (`.hier` is a separate file).
+    if !cold.hier_or_tt && hier_mapped {
+        if let Some(r) = rf
+            && (!tt_mapped || rf_active_sw)
+        {
+            let Some((is_cold, _)) = probe_csr_rank(&mut probes, &h.up_first, &h.up_head, r, hier_rel) else {
+                return Coldness::default();
             };
-            match res {
-                Some(false) => cold.hier_or_tt = true,
-                None => return Coldness::default(),
-                Some(true) => {}
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+        if !cold.hier_or_tt
+            && let Some(r) = rb
+            && Some(r) != rf
+            && (!tt_mapped || rb_active_sw)
+        {
+            let Some((is_cold, _)) = probe_csr_rank(&mut probes, &h.up_first, &h.up_head, r, hier_rel) else {
+                return Coldness::default();
+            };
+            if is_cold {
+                cold.hier_or_tt = true;
             }
         }
     }
 
-    // 2. Independently probe `.swmap` using `g.node_flags[order[r]]`.
-    //    `seed_snap_ends` NEVER reads `node_flags`, whereas `turns_from_allowed`
-    //    ALWAYS reads `g.node_flags[order[r]]` on iteration 1 for every active
-    //    seed (bike, walk, and car alike). Checking `rf` (or `rb` if `rf` is
-    //    absent/empty) keeps the warm gate at <= 3 `mincore` calls total.
-    let sw_r = if rf.is_some() && (!tt_mapped || rf_has_up || rb.is_none()) {
-        rf
-    } else if rb.is_some() && (!tt_mapped || rb_has_dn) {
-        rb
-    } else {
-        None
-    };
-    if let Some(r) = sw_r
+    // 3. Independently probe `.swmap` `node_flags[order[r]]` for BOTH active
+    //    origin (`rf`) and destination (`rb`) seeds even when `.tt`/`.hier`
+    //    were warm (catches warm-city -> cold-town destination pages).
+    let check_rf_sw = cold.hier_or_tt || rf_active_sw;
+    let check_rb_sw = cold.hier_or_tt || rb_active_sw;
+    if check_rf_sw
+        && let Some(r) = rf
         && let Some(&v) = order.get(r as usize)
         && v != NONE
     {
-        match probes.probe_elem(g.node_flags, v as usize) {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
             Some(false) => cold.swmap = true,
             None => return Coldness::default(),
             Some(true) => {}
         }
     }
-    // If `.tt`/`.hier` already tested cold (so we are off the warm path) and
-    // `sw_r` was warm (e.g. half-cold trip from a warm city to a cold town),
-    // also probe the destination seed's `.swmap` page at zero warm-path cost.
-    if cold.hier_or_tt
-        && !cold.swmap
+    if !cold.swmap
+        && check_rb_sw
         && let Some(r) = rb
-        && Some(r) != sw_r
+        && Some(r) != rf
         && let Some(&v) = order.get(r as usize)
         && v != NONE
     {
-        match probes.probe_elem(g.node_flags, v as usize) {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+            Some(false) => cold.swmap = true,
+            None => return Coldness::default(),
+            Some(true) => {}
+        }
+    }
+
+    cold
+}
+
+/// Independent warm gate before shortcut unpacking (called only when the climb
+/// tested warm) so warm-ends / cold-middle trips or cold `.hier` `down_*`
+/// sections still trigger batched wavefront unpacking (`run_unpack_cold`).
+pub(super) fn probe_unpack_coldness(tt: &TurnTable, g: &Graph, order: &[u32], stack: &[UnpackTask]) -> Coldness {
+    if !is_enabled() || stack.is_empty() {
+        return Coldness::default();
+    }
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
+
+    // Collect up to 2 representative non-leaf shortcuts (prioritizing the
+    // middle of the shortcut chain near `meet_rank`, where warm-ends /
+    // cold-middle cold pages live) plus at most 1 direct leaf edge.
+    let mut non_leaf = [None; 2];
+    let mut direct_leaf_e: Option<usize> = None;
+    let mid = stack.len() / 2;
+    for offset in 0..stack.len() {
+        let idx = if offset % 2 == 0 {
+            mid.saturating_add(offset / 2)
+        } else {
+            mid.saturating_sub(offset / 2 + 1)
+        };
+        let Some(&task) = stack.get(idx) else {
+            continue;
+        };
+        if let UnpackTask::Shortcut(s) = task {
+            if s.first_de == s.last_de {
+                if direct_leaf_e.is_none() {
+                    direct_leaf_e = Some((s.first_de >> 1) as usize);
+                }
+            } else if non_leaf[0].is_none() {
+                non_leaf[0] = Some(s);
+            } else if non_leaf[1].is_none() {
+                non_leaf[1] = Some(s);
+                if direct_leaf_e.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let down = &*tt.down;
+    let down_mapped = down.first.mapping().is_some();
+    let down_rel = down.first.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let mut cold = Coldness::default();
+    let mut sampled_child_z: Option<u32> = None;
+
+    if down_mapped {
+        for s in non_leaf.into_iter().flatten() {
+            let lo = if s.upward { s.u } else { s.v } as usize;
+            let hi = if s.upward { s.v } else { s.u } as usize;
+            for r in [lo, hi] {
+                if cold.hier_or_tt {
+                    break;
+                }
+                let Some(first_res) = probes.probe_elem(&down.first, r, down_rel) else {
+                    return Coldness::default();
+                };
+                if !first_res {
+                    cold.hier_or_tt = true;
+                    break;
+                }
+                let a = down.first[r] as usize;
+                let b = down.first[r + 1] as usize;
+                if a < b {
+                    // `step_unpack_shortcut` ALWAYS reads `down.head[b - 1]`
+                    // first (descending scan), guaranteeing zero false colds.
+                    let Some(head_res) = probes.probe_elem(&down.head, b - 1, down_rel) else {
+                        return Coldness::default();
+                    };
+                    if !head_res {
+                        cold.hier_or_tt = true;
+                        break;
+                    }
+                    if sampled_child_z.is_none() {
+                        sampled_child_z = Some(down.head[b - 1]);
+                    }
+                }
+            }
+            if cold.hier_or_tt {
+                break;
+            }
+        }
+    }
+
+    if let Some(e) = direct_leaf_e {
+        let res = match g.layout {
+            GraphLayout::V5 { edges_hot, .. } => probes.probe_elem(edges_hot, e, sw_rel),
+            GraphLayout::V4 { edge_len, .. } => probes.probe_elem(edge_len, e, sw_rel),
+        };
+        match res {
+            Some(false) => cold.swmap = true,
+            None => return Coldness::default(),
+            Some(true) => {}
+        }
+    }
+
+    // If `down_*` already tested cold (off the warm path), also check a middle
+    // child's `.swmap` `node_flags` at zero warm-path cost.
+    if cold.hier_or_tt
+        && !cold.swmap
+        && let Some(z) = sampled_child_z
+        && let Some(&v) = order.get(z as usize)
+        && v != NONE
+    {
+        match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
             Some(false) => cold.swmap = true,
             None => return Coldness::default(),
             Some(true) => {}
@@ -787,7 +1071,7 @@ pub(super) fn prefetch_climb(
     }
 
     let h = &*tt.topology;
-    sc.reset_advised();
+    sc.ensure_session();
     let _lca = collect_climb_ranks(&h.parent, fwd_seeds, bwd_seeds, &mut sc.ranks);
     if sc.ranks.is_empty() {
         return PrefetchReport { cold, calls: 0, bytes: 0 };
@@ -797,19 +1081,76 @@ pub(super) fn prefetch_climb(
     PrefetchReport { cold, calls, bytes }
 }
 
+/// Probes ALL sampled ranks in `samples` across `.tt`, `.hier`, and `.swmap`
+/// (instead of collapsing to `.min()`) for `TurnTableTargetSelection::new`.
+fn probe_target_selection_coldness(tt: &TurnTable, g: &Graph, order: &[u32], samples: &[u32]) -> Coldness {
+    if is_force_cold() {
+        return Coldness { hier_or_tt: true, swmap: true };
+    }
+    let h = &*tt.topology;
+    let page = page_size();
+    let mut probes = ProbeSet::new(page);
+    let mut cold = Coldness::default();
+    let tt_mapped = tt.mapping().is_some();
+    let tt_rel = tt.down_node_first.mincore_reliable();
+    let hier_mapped = h.up_head.mapping().is_some() || h.up_first.mapping().is_some();
+    let hier_rel = h.up_first.mincore_reliable();
+    let sw_rel = g.mincore_reliable;
+
+    for &r in samples {
+        if r == NONE {
+            continue;
+        }
+        let mut active_sw = !tt_mapped;
+        if tt_mapped && !cold.hier_or_tt {
+            let Some((is_cold, has_dn)) = probe_csr_rank(&mut probes, &tt.down_node_first, &tt.down_weights, r, tt_rel) else {
+                return Coldness::default();
+            };
+            active_sw = has_dn;
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+        if hier_mapped && !cold.hier_or_tt {
+            let Some((is_cold, _)) = probe_csr_rank(&mut probes, &h.up_first, &h.up_head, r, hier_rel) else {
+                return Coldness::default();
+            };
+            if is_cold {
+                cold.hier_or_tt = true;
+            }
+        }
+        if !cold.swmap
+            && (cold.hier_or_tt || active_sw)
+            && let Some(&v) = order.get(r as usize)
+            && v != NONE
+        {
+            match probes.probe_elem(g.node_flags, v as usize, sw_rel) {
+                Some(false) => cold.swmap = true,
+                None => return Coldness::default(),
+                Some(true) => {}
+            }
+        }
+        if cold.hier_or_tt && cold.swmap {
+            break;
+        }
+    }
+    cold
+}
+
 /// Prefetches `.hier`, `.tt` (downward), and `.swmap` arrays for an already-collected
 /// descending rank list in `TurnTableTargetSelection::new`.
 pub(super) fn prefetch_target_selection(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], ranks: &[u32]) -> PrefetchReport {
     if !is_enabled() || ranks.is_empty() {
         return PrefetchReport::default();
     }
-    let sample_b = [ranks[0], ranks[ranks.len() / 2], *ranks.last().unwrap()];
-    let cold = probe_coldness(tt, g, order, &[], &sample_b);
+    let len = ranks.len();
+    let samples = [ranks[0], ranks[len / 3], ranks[(len * 2) / 3], ranks[len - 1]];
+    let cold = probe_target_selection_coldness(tt, g, order, &samples);
     if !cold.any() {
         return PrefetchReport::default();
     }
     let mut sc = PrefetchScratch::default();
-    sc.reset_advised();
+    sc.ensure_session();
     // `ranks` is descending; iterate ascending so loop cursor galloping works in order.
     sc.ranks.extend(ranks.iter().rev().take(MAX_RANKS_UNIDIR).map(|&r| (r, DIR_BWD)));
     let (calls, bytes) = run_rank_waves(tt, g, m, order, cold, &mut sc);
@@ -926,7 +1267,7 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
             push_slice_range(&mut sc.ranges, g.node_flags, v, v + 1, None, page);
         }
     }
-    let (c, b) = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let (c, b) = sc.flush();
     total_calls += c;
     total_bytes += b;
 
@@ -992,7 +1333,7 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
             sc.active_nodes.push(v);
         }
     }
-    let (c, b) = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let (c, b) = sc.flush();
     total_calls += c;
     total_bytes += b;
 
@@ -1060,7 +1401,7 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
             }
         }
     }
-    let (c, b) = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let (c, b) = sc.flush();
     total_calls += c;
     total_bytes += b;
 
@@ -1070,7 +1411,7 @@ fn run_rank_waves(tt: &TurnTable, g: &Graph, m: &Metric, order: &[u32], cold: Co
             let way = g.edge_way(e_u32 as usize) as usize;
             push_way_arrays(&mut sc.ranges, g, way, is_car, page);
         }
-        let (c, b) = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+        let (c, b) = sc.flush();
         total_calls += c;
         total_bytes += b;
     }
@@ -1177,6 +1518,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
     if !is_enabled() || !cold.any() || tasks.is_empty() {
         return;
     }
+    sc.ensure_session();
     let page = page_size();
     let down = &*tt.down;
     let h = &*tt.topology;
@@ -1217,7 +1559,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
             UnpackTask::EmitEdge(_) | UnpackTask::FinishCache { .. } => {}
         }
     }
-    let _ = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let _ = sc.flush();
 
     if !has_shortcuts {
         if cold.swmap && !sc.edges.is_empty() {
@@ -1225,7 +1567,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
                 let way = g.edge_way(e_u32 as usize) as usize;
                 push_way_arrays(&mut sc.ranges, g, way, is_car, page);
             }
-            let _ = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+            let _ = sc.flush();
         }
         return;
     }
@@ -1257,7 +1599,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
             push_way_arrays(&mut sc.ranges, g, way, is_car, page);
         }
     }
-    let _ = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let _ = sc.flush();
 
     // Wave C1: intersect `down.head[lo]` & `down.head[hi]` descending to collect
     // up to `MAX_WITNESS_RAW_PROBES` common lower neighbors per shortcut,
@@ -1344,7 +1686,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
             push_mapped_range(&mut sc.ranges, &tt.loop_nodes, idx, idx + 1, page);
         }
     }
-    let _ = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let _ = sc.flush();
 
     // Wave C2: filter out empty (`len_u == 0 || len_v == 0`) arcs FIRST, retain
     // up to `MAX_WITNESS_NONEMPTY` non-empty candidates per shortcut, prefetch
@@ -1398,7 +1740,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
         }
     }
     sc.unpack_witnesses.truncate(write);
-    let _ = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let _ = sc.flush();
 
     // If `.swmap` is warm and no kept witness has a lower loop, `step_unpack_shortcut`
     // already has every cold page prefetched — skip Wave C3 completely!
@@ -1436,7 +1778,7 @@ pub(super) fn prefetch_unpack_wave(tt: &TurnTable, g: &Graph, m: &Metric, order:
             push_slice_range(&mut sc.ranges, g.arc_de, a_lo, a_hi, None, page);
         }
     }
-    let _ = flush_wave_dedup(&mut sc.ranges, &mut sc.advised_pages);
+    let _ = sc.flush();
 }
 
 #[cfg(test)]
@@ -1634,38 +1976,113 @@ mod tests {
         let bounds = Some((base, base + len));
 
         let mut sc = PrefetchScratch::default();
-        sc.reset_advised();
+        sc.ensure_session();
 
         // Wave 1: advise pages 0..6 -> 1 coalesced range, 6 pages.
         let mut ranges = Vec::new();
         push_slice_range(&mut ranges, &mmap[..], 0, 6 * page, bounds, page);
-        let (c1, b1) = flush_wave_dedup(&mut ranges, &mut sc.advised_pages);
+        let (c1, b1) = flush_wave_dedup_with_caps(
+            &mut ranges,
+            &mut sc.advised_pages,
+            &mut sc.query_bytes,
+            MAX_PREFETCH_BYTES,
+            MAX_QUERY_PREFETCH_BYTES,
+        );
         assert_eq!((c1, b1), (1, 6 * page));
+        assert_eq!(sc.query_bytes, 6 * page);
         assert!(ranges.is_empty());
 
         // Wave 2: advise overlapping pages 4..10 -> pages 4..6 skipped, 6..10 advised.
         push_slice_range(&mut ranges, &mmap[..], 4 * page, 10 * page, bounds, page);
-        let (c2, b2) = flush_wave_dedup(&mut ranges, &mut sc.advised_pages);
+        let (c2, b2) = flush_wave_dedup_with_caps(
+            &mut ranges,
+            &mut sc.advised_pages,
+            &mut sc.query_bytes,
+            MAX_PREFETCH_BYTES,
+            MAX_QUERY_PREFETCH_BYTES,
+        );
         assert_eq!((c2, b2), (1, 4 * page));
+        assert_eq!(sc.query_bytes, 10 * page);
 
         // Wave 3: re-advise pages 0..10 -> completely deduplicated (0 calls, 0 bytes).
         push_slice_range(&mut ranges, &mmap[..], 0, 10 * page, bounds, page);
-        let (c3, b3) = flush_wave_dedup(&mut ranges, &mut sc.advised_pages);
+        let (c3, b3) = flush_wave_dedup_with_caps(
+            &mut ranges,
+            &mut sc.advised_pages,
+            &mut sc.query_bytes,
+            MAX_PREFETCH_BYTES,
+            MAX_QUERY_PREFETCH_BYTES,
+        );
         assert_eq!((c3, b3), (0, 0));
 
         // Wave 4: clear pages 2 and 3 from the cache and advise 0..16 -> splits cleanly
         // into two maximal un-advised sub-runs: [2..4) and [10..16).
         for p in [2usize, 3usize] {
             let addr = base + p * page;
-            let idx = ((addr >> page_shift).wrapping_mul(0x9e37_79b9_7f4a_7c15usize)) & SEEN_PAGE_MASK;
-            sc.advised_pages[idx] = 0;
+            sc.advised_pages[page_slot(addr, page_shift)] = 0;
         }
         push_slice_range(&mut ranges, &mmap[..], 0, len, bounds, page);
-        let (c4, b4) = flush_wave_dedup(&mut ranges, &mut sc.advised_pages);
+        let (c4, b4) = flush_wave_dedup_with_caps(
+            &mut ranges,
+            &mut sc.advised_pages,
+            &mut sc.query_bytes,
+            MAX_PREFETCH_BYTES,
+            MAX_QUERY_PREFETCH_BYTES,
+        );
         assert_eq!((c4, b4), (2, 8 * page));
+        assert_eq!(sc.query_bytes, 18 * page);
+
+        // Wave 5: verify byte-cap truncation does NOT mark un-issued tail pages
+        // as advised and enforces per-query total byte caps across waves.
+        sc.reset_session();
+        sc.ensure_session();
+        push_slice_range(&mut ranges, &mmap[..], 0, 8 * page, bounds, page);
+        let (c5, b5) = flush_wave_dedup_with_caps(&mut ranges, &mut sc.advised_pages, &mut sc.query_bytes, 3 * page, 5 * page);
+        assert_eq!((c5, b5), (1, 3 * page));
+        assert_eq!(sc.query_bytes, 3 * page);
+        assert!(is_page_advised(&sc.advised_pages, base + 2 * page, page_shift));
+        assert!(
+            !is_page_advised(&sc.advised_pages, base + 3 * page, page_shift),
+            "truncated tail page must not be marked advised"
+        );
+        // Next wave has 2 pages of per-query budget left (5 - 3 = 2); tail pages
+        // 3..5 get issued, and 5..8 remain un-advised.
+        push_slice_range(&mut ranges, &mmap[..], 0, 8 * page, bounds, page);
+        let (c6, b6) = flush_wave_dedup_with_caps(&mut ranges, &mut sc.advised_pages, &mut sc.query_bytes, 4 * page, 5 * page);
+        assert_eq!((c6, b6), (1, 2 * page));
+        assert_eq!(sc.query_bytes, 5 * page);
+        assert!(is_page_advised(&sc.advised_pages, base + 4 * page, page_shift));
+        assert!(!is_page_advised(&sc.advised_pages, base + 5 * page, page_shift));
+        // Further waves in this session hit the per-query byte cap immediately.
+        push_slice_range(&mut ranges, &mmap[..], 5 * page, 8 * page, bounds, page);
+        let (c7, b7) = flush_wave_dedup_with_caps(&mut ranges, &mut sc.advised_pages, &mut sc.query_bytes, 4 * page, 5 * page);
+        assert_eq!((c7, b7), (0, 0));
 
         drop(mmap);
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn force_cold_guard_restores_previous_state() {
+        assert!(!is_force_cold());
+        {
+            let _g1 = force_cold_guard();
+            assert!(is_force_cold());
+            {
+                let _g2 = force_cold_guard();
+                assert!(is_force_cold());
+            }
+            assert!(is_force_cold());
+        }
+        assert!(!is_force_cold());
+    }
+
+    #[test]
+    fn set_enabled_true_clears_latched_syscall_denial() {
+        SYSCALL_DENIED.store(true, Ordering::Relaxed);
+        set_enabled(true);
+        assert!(!SYSCALL_DENIED.load(Ordering::Relaxed));
+        assert!(is_enabled());
     }
 }

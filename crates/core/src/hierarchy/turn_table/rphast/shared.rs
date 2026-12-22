@@ -245,7 +245,6 @@ impl SharedForwardQuery {
         if self.chains_f[0] != NONE && self.chains_f[0] == self.chains_f[1] {
             self.chains_f[1] = NONE;
         }
-        let _ = prefetch_climb(tt, g, m, order, &self.chains_f, &[], &mut self.prefetch);
 
         let f_id = self.slot_f.get(x);
         if f_id == NONE {
@@ -372,7 +371,6 @@ impl SharedForwardQuery {
         if self.chains_b[0] != NONE && self.chains_b[0] == self.chains_b[1] {
             self.chains_b[1] = NONE;
         }
-        let _ = prefetch_climb(tt, g, m, order, &[], &self.chains_b, &mut self.prefetch);
 
         let b_id = self.slot_b.get(x);
         if b_id == NONE {
@@ -623,6 +621,7 @@ impl SharedForwardQuery {
         if self.chains_f[0] != NONE && self.chains_f[0] == self.chains_f[1] {
             self.chains_f[1] = NONE;
         }
+        self.prefetch.reset_session();
         let _ = prefetch_climb(tt, g, m, order, &self.chains_f, &[], &mut self.prefetch);
 
         let mut settled = 0usize;
@@ -1007,6 +1006,7 @@ impl SharedForwardQuery {
         if self.chains_b[0] != NONE && self.chains_b[0] == self.chains_b[1] {
             self.chains_b[1] = NONE;
         }
+        self.prefetch.reset_session();
         let _ = prefetch_climb(tt, g, m, order, &[], &self.chains_b, &mut self.prefetch);
 
         let mut settled = 0usize;

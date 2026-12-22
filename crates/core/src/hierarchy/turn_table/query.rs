@@ -3,7 +3,7 @@
 
 use super::super::rank_map::CompactRankMap;
 use super::enclave::{EnclavePlan, EnclaveSeed};
-use super::prefetch::{Coldness, PrefetchScratch, prefetch_climb};
+use super::prefetch::{Coldness, PrefetchScratch, prefetch_climb, probe_unpack_coldness};
 use super::unpack::{ShortcutTask, UnpackCtx, UnpackScratch, UnpackTask, public_weight_fast, run_unpack, run_unpack_cold};
 use super::{LoopEntry, TurnTable, WIDE_PORT, arc_count, unpack_ports};
 use crate::car;
@@ -526,6 +526,7 @@ impl Query {
             self.seed_snap_ends(tt, g, is_car, &mut reader, src, dst)
         };
         let use_heap = enclave.is_some();
+        self.prefetch.reset_session();
         let cold = if seed.active_f > 0 && seed.active_b > 0 {
             if let Some(ref plan) = enclave {
                 let fwd_s: Vec<u32> = plan.fwd_seeds.iter().map(|s| s.rank).collect();
@@ -1503,8 +1504,13 @@ impl Query {
         }
         self.unpack.stack.reverse();
 
-        let unpack_res = if target.cold.any() {
-            run_unpack_cold(ctx, reader, &mut self.unpack, &mut self.prefetch, target.cold, &mut des)
+        let unpack_cold = if target.cold.any() {
+            target.cold
+        } else {
+            probe_unpack_coldness(tt, g, order, &self.unpack.stack)
+        };
+        let unpack_res = if unpack_cold.any() {
+            run_unpack_cold(ctx, reader, &mut self.unpack, &mut self.prefetch, unpack_cold, &mut des)
         } else {
             run_unpack(ctx, reader, &mut self.unpack, None, &mut des)
         };

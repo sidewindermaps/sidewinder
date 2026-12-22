@@ -151,6 +151,10 @@ pub struct Graph {
     pub default_nearby_stops: OnceLock<NearbyStops>,
     #[doc(hidden)]
     pub custom_nearby_stops: Mutex<Vec<(u32, NearbyStops)>>,
+    /// Whether `mincore(2)` reliably reports residency for this graph's `.swmap`
+    /// mapping (`false` on Linux >= 5.0 for unowned read-only mappings).
+    #[doc(hidden)]
+    pub mincore_reliable: bool,
 }
 
 impl Clone for Graph {
@@ -219,6 +223,7 @@ impl Clone for Graph {
             custom_nearby_signals: Mutex::new(Vec::new()),
             default_nearby_stops: OnceLock::new(),
             custom_nearby_stops: Mutex::new(Vec::new()),
+            mincore_reliable: self.mincore_reliable,
         }
     }
 }
@@ -297,6 +302,7 @@ impl Graph {
             custom_nearby_signals: Mutex::new(Vec::new()),
             default_nearby_stops: OnceLock::new(),
             custom_nearby_stops: Mutex::new(Vec::new()),
+            mincore_reliable: true,
         }
     }
 

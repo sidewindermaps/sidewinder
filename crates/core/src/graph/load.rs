@@ -36,9 +36,11 @@ pub fn load_verified(path: &Path) -> Result<Graph> {
 fn load_inner(path: &Path, force_deep: bool) -> Result<Graph> {
     let (secs, magic) = MappedSections::open_any(path, &[MAGIC, MAGIC_V5])?;
     let is_v5 = &magic == MAGIC_V5;
+    let mincore_reliable = secs.mincore_reliable();
     validate_mapped_sections(&secs, is_v5, true, force_deep).with_context(|| format!("reading {}", path.display()))?;
     let found = secs.into_leaked();
-    let g = build_from_map(&found, is_v5, true).with_context(|| format!("reading {}", path.display()))?;
+    let mut g = build_from_map(&found, is_v5, true).with_context(|| format!("reading {}", path.display()))?;
+    g.mincore_reliable = mincore_reliable;
     Ok(g.with_areas(path))
 }
 
@@ -772,5 +774,6 @@ fn build_from_map(found: &HashMap<String, &'static [u8]>, is_v5: bool, require_c
         custom_nearby_signals: Mutex::new(Vec::new()),
         default_nearby_stops: OnceLock::new(),
         custom_nearby_stops: Mutex::new(Vec::new()),
+        mincore_reliable: true,
     })
 }

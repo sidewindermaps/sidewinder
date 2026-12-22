@@ -404,6 +404,39 @@ pub fn parse_table(bytes: &[u8], magic: &[u8; 8]) -> Result<Vec<(String, Range<u
     Ok(out)
 }
 
+/// Returns whether `mincore(2)` reliably reports residency for `file`.
+///
+/// On Linux >= 5.0 (CVE-2019-5489), `mincore(2)` masks all pages as resident
+/// without error whenever the calling process neither owns the file (`euid ==
+/// st_uid`) nor has write permission (`W_OK`, which also fails on read-only
+/// bind mounts).
+fn file_mincore_reliable(file: &std::fs::File, path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: `st` is initialized by `fstat` when it returns 0; `geteuid` is always safe.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(file.as_raw_fd(), &mut st) == 0 && st.st_uid == libc::geteuid() {
+                return true;
+            }
+        }
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            // SAFETY: `cpath` is NUL-terminated; `access(..., W_OK)` checks write
+            // access including read-only mounts (`EROFS`).
+            return unsafe { libc::access(cpath.as_ptr(), libc::W_OK) == 0 };
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, path);
+        true
+    }
+}
+
 /// A memory-mapped sections file owning its `Arc<memmap2::Mmap>` alongside its
 /// validated section table.
 ///
@@ -413,6 +446,7 @@ pub fn parse_table(bytes: &[u8], magic: &[u8; 8]) -> Result<Vec<(String, Range<u
 pub struct MappedSections {
     map: Arc<memmap2::Mmap>,
     table: Vec<(String, Range<usize>)>,
+    mincore_reliable: bool,
 }
 
 impl MappedSections {
@@ -420,12 +454,13 @@ impl MappedSections {
     /// mapping is dropped without leaking.
     pub fn open(path: &Path, magic: &[u8; 8]) -> Result<Self> {
         let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mincore_reliable = file_mincore_reliable(&file, path);
         // SAFETY: Sidewinder treats mapped binary files as immutable snapshots
         // written atomically via temp-file rename and never modified in place
         // while mapped.
         let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }.with_context(|| format!("mapping {}", path.display()))?);
         let table = parse_table(&map[..], magic).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Self { map, table })
+        Ok(Self { map, table, mincore_reliable })
     }
 
     /// Opens, memory-maps, and validates a sections file matching any accepted
@@ -433,6 +468,7 @@ impl MappedSections {
     /// On any error the mapping is dropped without leaking.
     pub fn open_any(path: &Path, magics: &[&[u8; 8]]) -> Result<(Self, [u8; 8])> {
         let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mincore_reliable = file_mincore_reliable(&file, path);
         // SAFETY: Sidewinder treats mapped binary files as immutable snapshots
         // written atomically via temp-file rename and never modified in place
         // while mapped.
@@ -451,7 +487,13 @@ impl MappedSections {
             )
         })?;
         let table = parse_table(&map[..], matched).with_context(|| format!("reading {}", path.display()))?;
-        Ok((Self { map, table }, header))
+        Ok((Self { map, table, mincore_reliable }, header))
+    }
+
+    /// Whether `mincore(2)` reliably reports page residency for this mapping.
+    #[inline]
+    pub fn mincore_reliable(&self) -> bool {
+        self.mincore_reliable
     }
 
     pub fn get(&self, name: &str) -> Option<&[u8]> {
@@ -473,12 +515,12 @@ impl MappedSections {
             .find(|(n, _)| n == name)
             .map(|(_, r)| r.clone())
             .with_context(|| format!("missing section {name}"))?;
-        MappedSlice::from_mmap(Arc::clone(&self.map), range).with_context(|| format!("section {name}"))
+        MappedSlice::from_mmap_with_mincore(Arc::clone(&self.map), range, self.mincore_reliable).with_context(|| format!("section {name}"))
     }
 
     pub fn bytes_slice(&self, name: &str) -> Option<MappedSlice<u8>> {
         let range = self.table.iter().find(|(n, _)| n == name).map(|(_, r)| r.clone())?;
-        MappedSlice::from_mmap(Arc::clone(&self.map), range).ok()
+        MappedSlice::from_mmap_with_mincore(Arc::clone(&self.map), range, self.mincore_reliable).ok()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
@@ -499,7 +541,7 @@ impl MappedSections {
 enum SliceOwner<T: Pod> {
     Static,
     Owned(Arc<[T]>),
-    Mapped(Arc<memmap2::Mmap>),
+    Mapped(Arc<memmap2::Mmap>, bool),
 }
 
 impl<T: Pod> Clone for SliceOwner<T> {
@@ -507,7 +549,7 @@ impl<T: Pod> Clone for SliceOwner<T> {
         match self {
             SliceOwner::Static => SliceOwner::Static,
             SliceOwner::Owned(a) => SliceOwner::Owned(Arc::clone(a)),
-            SliceOwner::Mapped(m) => SliceOwner::Mapped(Arc::clone(m)),
+            SliceOwner::Mapped(m, reliable) => SliceOwner::Mapped(Arc::clone(m), *reliable),
         }
     }
 }
@@ -570,6 +612,10 @@ impl<T: Pod> MappedSlice<T> {
     }
 
     pub fn from_mmap(map: Arc<memmap2::Mmap>, range: Range<usize>) -> Result<Self> {
+        Self::from_mmap_with_mincore(map, range, true)
+    }
+
+    pub(crate) fn from_mmap_with_mincore(map: Arc<memmap2::Mmap>, range: Range<usize>, mincore_reliable: bool) -> Result<Self> {
         let bytes = map.get(range).context("mapped slice range out of bounds")?;
         if bytes.is_empty() {
             return Ok(Self::empty());
@@ -580,7 +626,7 @@ impl<T: Pod> MappedSlice<T> {
         Ok(Self {
             ptr,
             len,
-            _owner: SliceOwner::Mapped(map),
+            _owner: SliceOwner::Mapped(map, mincore_reliable),
         })
     }
 
@@ -596,7 +642,7 @@ impl<T: Pod> MappedSlice<T> {
     /// Returns the underlying `Arc<Mmap>` if this slice is memory-mapped.
     pub fn mapping(&self) -> Option<&Arc<memmap2::Mmap>> {
         match &self._owner {
-            SliceOwner::Mapped(m) => Some(m),
+            SliceOwner::Mapped(m, _) => Some(m),
             SliceOwner::Static | SliceOwner::Owned(_) => None,
         }
     }
@@ -606,11 +652,21 @@ impl<T: Pod> MappedSlice<T> {
     #[inline]
     pub fn mmap_bounds(&self) -> Option<(usize, usize)> {
         match &self._owner {
-            SliceOwner::Mapped(m) => {
+            SliceOwner::Mapped(m, _) => {
                 let base = m.as_ptr() as usize;
                 Some((base, base + m.len()))
             }
             SliceOwner::Static | SliceOwner::Owned(_) => None,
+        }
+    }
+
+    /// Whether `mincore(2)` reliably reports page residency for this slice's
+    /// backing mapping (`true` for non-mapped slices or non-Linux targets).
+    #[inline]
+    pub fn mincore_reliable(&self) -> bool {
+        match &self._owner {
+            SliceOwner::Mapped(_, reliable) => *reliable,
+            SliceOwner::Static | SliceOwner::Owned(_) => true,
         }
     }
 }

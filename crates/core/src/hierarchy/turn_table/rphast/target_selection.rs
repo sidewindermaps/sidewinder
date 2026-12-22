@@ -514,6 +514,7 @@ impl TurnTableRphastQuery {
         if chains[0] != NONE && chains[0] == chains[1] {
             chains[1] = NONE;
         }
+        self.prefetch.reset_session();
         let _ = prefetch_climb(tt, g, m, order, &chains, &[], &mut self.prefetch);
 
         let up_tables = DirArcTables::up(tt);

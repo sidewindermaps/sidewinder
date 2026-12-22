@@ -260,16 +260,27 @@ pub(super) fn run_unpack(
     ctx: &UnpackCtx<'_, '_>,
     reader: &mut MetricReader<'_, '_>,
     sc: &mut UnpackScratch,
+    cache: Option<CacheRef<'_>>,
+    out: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let mut steps = 0usize;
+    run_unpack_inner(ctx, reader, sc, cache, &mut steps, out)
+}
+
+fn run_unpack_inner(
+    ctx: &UnpackCtx<'_, '_>,
+    reader: &mut MetricReader<'_, '_>,
+    sc: &mut UnpackScratch,
     mut cache: Option<CacheRef<'_>>,
+    steps: &mut usize,
     out: &mut Vec<u32>,
 ) -> Result<(), ()> {
     let max_edges = ctx.g.n_edges().saturating_mul(4).clamp(4096, 1_000_000);
     let max_steps = max_edges.saturating_mul(8).min(8_000_000);
-    let mut steps = 0usize;
 
     while let Some(task) = sc.stack.pop() {
-        steps += 1;
-        if steps > max_steps || out.len() > max_edges || sc.stack.len() > MAX_UNPACK_STACK {
+        *steps += 1;
+        if *steps > max_steps || out.len() > max_edges || sc.stack.len() > MAX_UNPACK_STACK {
             return Err(());
         }
         match task {
@@ -302,8 +313,9 @@ pub(super) fn run_unpack(
     Ok(())
 }
 
-/// Level-by-level wavefront shortcut unpacker used only when the climb
-/// detected cold pages (`cold.any()`) and no unpack cache is active.
+/// Level-by-level wavefront shortcut unpacker used only when the climb or
+/// unpack warm-gate detected cold pages (`cold.any()`) and no unpack cache is
+/// active.
 ///
 /// Expands all shortcuts at the current tree level after issuing batched
 /// `MADV_WILLNEED` prefetch waves across `down` and witness `.tt`/`.swmap`
@@ -345,12 +357,13 @@ pub(super) fn run_unpack_cold(
         }
 
         // After `MAX_UNPACK_WAVES` levels (e.g. pathological deep comb trees),
-        // hand remaining tasks back to ordinary DFS unpacking.
+        // hand remaining tasks back to ordinary DFS unpacking while carrying
+        // `steps` continuously so total work enforces the exact same cap.
         if wave >= MAX_UNPACK_WAVES {
             sc.stack.clear();
             sc.stack.extend(pf.unpack_cur[start..].iter().copied().rev());
             pf.unpack_cur.clear();
-            return run_unpack(ctx, reader, sc, None, out);
+            return run_unpack_inner(ctx, reader, sc, None, &mut steps, out);
         }
 
         // Split-borrow `pf` by taking `unpack_cur` temporarily so
@@ -360,15 +373,22 @@ pub(super) fn run_unpack_cold(
         prefetch_unpack_wave(ctx.tt, ctx.g, ctx.m, ctx.order, cold, &cur[start..], pf);
 
         pf.unpack_next.clear();
+        let mut pending_work = 0usize;
+        let mut pending_emitted = 0usize;
         for &task in &cur[start..] {
             match task {
                 UnpackTask::EmitEdge(de) => {
+                    pending_emitted += 1;
+                    if out.len().saturating_add(pending_emitted) > max_edges {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
                     pf.unpack_next.push(UnpackTask::EmitEdge(de));
                 }
                 UnpackTask::FinishCache { .. } => {}
                 UnpackTask::Shortcut(st) => {
                     steps += 1;
-                    if steps > max_steps || out.len().saturating_add(pf.unpack_next.len()) > max_edges {
+                    if steps > max_steps {
                         pf.unpack_cur = cur;
                         return Err(());
                     }
@@ -378,14 +398,26 @@ pub(super) fn run_unpack_cold(
                         pf.unpack_cur = cur;
                         return Err(());
                     }
+                    pending_emitted += pf.unpack_emitted.len();
+                    if out.len().saturating_add(pending_emitted) > max_edges {
+                        pf.unpack_cur = cur;
+                        return Err(());
+                    }
                     for &de in &pf.unpack_emitted {
                         pf.unpack_next.push(UnpackTask::EmitEdge(de));
                     }
-                    pf.unpack_next.extend(sc.stack.drain(..).rev());
+                    for child in sc.stack.drain(..).rev() {
+                        if matches!(child, UnpackTask::EmitEdge(_)) {
+                            pending_emitted += 1;
+                        } else {
+                            pending_work += 1;
+                        }
+                        pf.unpack_next.push(child);
+                    }
                 }
                 UnpackTask::TurnLoop { z, p, q } => {
                     steps += 1;
-                    if steps > max_steps || out.len().saturating_add(pf.unpack_next.len()) > max_edges {
+                    if steps > max_steps {
                         pf.unpack_cur = cur;
                         return Err(());
                     }
@@ -394,10 +426,20 @@ pub(super) fn run_unpack_cold(
                         pf.unpack_cur = cur;
                         return Err(());
                     }
-                    pf.unpack_next.extend(sc.stack.drain(..).rev());
+                    for child in sc.stack.drain(..).rev() {
+                        if matches!(child, UnpackTask::EmitEdge(_)) {
+                            pending_emitted += 1;
+                        } else {
+                            pending_work += 1;
+                        }
+                        pf.unpack_next.push(child);
+                    }
                 }
             }
-            if pf.unpack_next.len() > MAX_UNPACK_STACK {
+            // Enforce `MAX_UNPACK_STACK` on pending work (non-`EmitEdge` tasks)
+            // rather than buffered completed edges so long routes can never
+            // falsely trigger `UnpackFallback` when DFS `run_unpack` succeeds.
+            if pending_work > MAX_UNPACK_STACK || out.len().saturating_add(pending_emitted) > max_edges {
                 pf.unpack_cur = cur;
                 return Err(());
             }

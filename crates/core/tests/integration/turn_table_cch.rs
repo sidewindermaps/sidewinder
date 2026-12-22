@@ -2898,6 +2898,12 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
         }
     };
 
+    // Force coldness on this thread so EVERY climb, unpack, SharedForwardQuery,
+    // TurnTableTargetSelection, and TurnTableRphastQuery prefetch path executes
+    // deterministically (including on Linux CI where MADV_DONTNEED does not evict
+    // clean file-backed page cache pages).
+    let _force_cold = prefetch::force_cold_guard();
+
     for &name in &profiles {
         let p = Params::builtin(name, None).unwrap();
         let tt = pool.turn_table_for(&g, &p).expect("mapped .tt loaded");
@@ -2907,6 +2913,7 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
 
         let mut q_off = Query::default();
         let mut q_on = Query::default();
+        let before_query = prefetch::stats();
         for (i, (sa, sb)) in pairs.iter().enumerate() {
             prefetch::set_enabled(false);
             let r_off = q_off.route(&tt, &g, &m, sa, sb, &ctrl);
@@ -2939,12 +2946,21 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
                 ),
             }
         }
+        let after_query = prefetch::stats();
+        #[cfg(unix)]
+        {
+            assert!(
+                after_query.waves > before_query.waves && after_query.bytes > before_query.bytes,
+                "{name}: forced-cold Query::route must emit prefetch waves and bytes: {before_query:?} -> {after_query:?}"
+            );
+        }
 
-        // SharedForwardQuery one_to_many & many_to_one parity.
+        // SharedForwardQuery one_to_many & many_to_one parity + real cold stats.
         let mut shared_off = SharedForwardQuery::default();
         let mut shared_on = SharedForwardQuery::default();
         let mut cells_off = vec![MatrixCell::Unreachable; targets.len()];
         let mut cells_on = vec![MatrixCell::Unreachable; targets.len()];
+        let before_shared = prefetch::stats();
         for (si, src) in sources.iter().enumerate() {
             prefetch::set_enabled(false);
             shared_off.one_to_many(&tt, &g, &m, src, &targets, &ctrl, &mut cells_off).unwrap();
@@ -2965,17 +2981,35 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
                 assert_cell_eq(&format!("{name} shared Nx1 ({si},{ti})"), m2o_off[si], m2o_on[si]);
             }
         }
+        let after_shared = prefetch::stats();
+        #[cfg(unix)]
+        {
+            assert!(
+                after_shared.waves > before_shared.waves && after_shared.bytes > before_shared.bytes,
+                "{name}: forced-cold SharedForwardQuery must emit prefetch waves and bytes: {before_shared:?} -> {after_shared:?}"
+            );
+        }
 
-        // TurnTableTargetSelection + TurnTableRphastQuery parity.
+        // TurnTableTargetSelection + TurnTableRphastQuery parity + real cold stats.
+        let before_sel = prefetch::stats();
         prefetch::set_enabled(false);
         let sel_off = TurnTableTargetSelection::new(&tt, &g, &m, &targets, &ctrl).unwrap();
         prefetch::set_enabled(true);
         let sel_on = TurnTableTargetSelection::new(&tt, &g, &m, &targets, &ctrl).unwrap();
+        let after_sel = prefetch::stats();
+        #[cfg(unix)]
+        {
+            assert!(
+                after_sel.waves > before_sel.waves && after_sel.bytes > before_sel.bytes,
+                "{name}: forced-cold TurnTableTargetSelection must emit prefetch waves and bytes: {before_sel:?} -> {after_sel:?}"
+            );
+        }
 
         let mut rp_off = TurnTableRphastQuery::default();
         let mut rp_on = TurnTableRphastQuery::default();
         let mut costs_off = vec![0.0f32; targets.len()];
         let mut costs_on = vec![0.0f32; targets.len()];
+        let before_rp = prefetch::stats();
         for (si, src) in sources.iter().enumerate() {
             prefetch::set_enabled(false);
             rp_off.one_to_many(&tt, &g, &m, &sel_off, src, &ctrl, &mut cells_off).unwrap();
@@ -2987,6 +3021,14 @@ fn cold_prefetch_parity_query_shared_and_rphast_on_mmap() {
                 assert_cell_eq(&format!("{name} rphast 1xN ({si},{ti})"), cells_off[ti], cells_on[ti]);
                 assert_eq!(costs_off[ti].to_bits(), costs_on[ti].to_bits(), "{name} rphast cost ({si},{ti})");
             }
+        }
+        let after_rp = prefetch::stats();
+        #[cfg(unix)]
+        {
+            assert!(
+                after_rp.waves > before_rp.waves && after_rp.bytes > before_rp.bytes,
+                "{name}: forced-cold TurnTableRphastQuery must emit prefetch waves and bytes: {before_rp:?} -> {after_rp:?}"
+            );
         }
     }
 
