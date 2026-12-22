@@ -21,7 +21,7 @@ pub(crate) const AT_STOP_M: f64 = 40.0;
 pub(crate) const LEG_WORK: usize = 400_000;
 
 /// Stops the rider reaches from (or to) a point, with the rider's seconds.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Ends {
     pub(crate) links: HashMap<u32, sidewinder_transit::tt::LinkRec>,
     pub(crate) stops: Vec<(u32, u32)>,
@@ -66,6 +66,98 @@ pub(crate) struct TransitWayAsk<'a> {
     pub(crate) control: &'a SearchControl,
 }
 
+/// Checked-out `(forward, backward)` street trees reused across widening
+/// access limits and always returned to `map.trees` on drop.
+pub(crate) struct TransitTrees<'a> {
+    map: &'a Map,
+    trees: Option<(Tree, Tree)>,
+    grown: bool,
+}
+
+impl<'a> TransitTrees<'a> {
+    pub(crate) fn checkout(map: &'a Map) -> Self {
+        let pair = map
+            .trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(map.g), Tree::new(map.g)));
+        Self {
+            map,
+            trees: Some(pair),
+            grown: false,
+        }
+    }
+}
+
+impl Drop for TransitTrees<'_> {
+    fn drop(&mut self) {
+        if let Some((fwd, bwd)) = self.trees.take() {
+            self.map.return_trees(fwd, bwd);
+        }
+    }
+}
+
+pub(crate) struct TransitPairAsk<'a> {
+    pub(crate) a: [f64; 2],
+    pub(crate) src: &'a Snap,
+    pub(crate) b: [f64; 2],
+    pub(crate) dst: &'a Snap,
+    pub(crate) walk_fwd: TransitEndsWalk,
+    pub(crate) walk_bwd: TransitEndsWalk,
+    pub(crate) max_limit: f64,
+    pub(crate) parallel: bool,
+}
+
+fn ends_from_tree(ctx: &TransitEndsCtx<'_>, tree: &Tree, at: [f64; 2], src: &Snap, walk: TransitEndsWalk) -> Ends {
+    let (map, tr, m) = (ctx.map, ctx.tr, ctx.m);
+    let TransitEndsWalk {
+        forward,
+        limit,
+        pace,
+        nominal,
+        buffer,
+    } = walk;
+    let g = map.g;
+    let bike = !m.p.foot;
+    let nominal_limit = (limit * pace / nominal) as f32;
+    let candidates = tr.near(src.point, top_speed(&m.p) * f64::from(nominal_limit) + 50.0);
+    let mut stops: Vec<(u32, u32)> = Vec::new();
+    let mut links = HashMap::new();
+    for (s, _) in candidates {
+        let best = tr
+            .tt
+            .stop_links(s, bike)
+            .filter_map(|l| {
+                let snap = link::snap_of(g, &l);
+                let found = if forward { tree.to_point(g, m, &snap) } else { tree.from_point(g, m, &snap) };
+                found.and_then(|(_, _, secs)| {
+                    let ride = f64::from(secs) * nominal / pace;
+                    (ride <= limit).then_some((ride + f64::from(l.extra), l))
+                })
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((secs, l)) = best {
+            stops.push((s, (secs + buffer).round() as u32));
+            links.insert(s, l);
+        }
+    }
+    // At the stop already (within 40 m): no way to it and nothing to
+    // find, as a client has it (NEAR_M).
+    for (s, _) in tr.near(at, AT_STOP_M) {
+        match stops.iter_mut().find(|x| x.0 == s) {
+            Some(x) => x.1 = 0,
+            None => stops.push((s, 0)),
+        }
+    }
+    Ends {
+        links,
+        stops,
+        settled: tree.settled,
+        shares: HashMap::new(),
+    }
+}
+
 impl App {
     /// The tree from the start (`forward`) or into the finish, read at every
     /// stop in reach.
@@ -77,77 +169,67 @@ impl App {
     /// `transit_ends` from `at` snapped already (`src`), as a planner that
     /// grows trees from the same ends more than once snaps them once.
     pub(crate) fn transit_ends_from(&self, ctx: &TransitEndsCtx<'_>, at: [f64; 2], src: &Snap, walk: TransitEndsWalk) -> Result<Ends, Problem> {
-        let (map, tr, m, control) = (ctx.map, ctx.tr, ctx.m, ctx.control);
-        let TransitEndsWalk {
-            forward,
-            limit,
-            pace,
-            nominal,
-            buffer,
-        } = walk;
+        let (map, m, control) = (ctx.map, ctx.m, ctx.control);
         let g = map.g;
-        let bike = !m.p.foot;
-        let mut stops: Vec<(u32, u32)> = Vec::new();
-        let mut links = HashMap::new();
-        let settled;
-        {
-            let nominal_limit = (limit * pace / nominal) as f32;
-            let candidates = tr.near(src.point, top_speed(&m.p) * f64::from(nominal_limit) + 50.0);
-            let (mut fwd, mut bwd) = map
-                .trees
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop()
-                .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
-            let tree = if forward { &mut fwd } else { &mut bwd };
-            tree.control = control.clone();
-            // Only what's in time, and a rim: a route the rider's model
-            // prices far above its time (a long busy road) doesn't draw the
-            // tree across the map proving cheaper routes past it too slow.
-            if forward {
-                tree.forward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+        let nominal_limit = (walk.limit * walk.pace / walk.nominal) as f32;
+        let mut pooled = TransitTrees::checkout(map);
+        let (fwd, bwd) = pooled.trees.as_mut().unwrap();
+        let tree = if walk.forward { fwd } else { bwd };
+        tree.control = control.clone();
+        // Only what's in time, and a rim: a route the rider's model
+        // prices far above its time (a long busy road) doesn't draw the
+        // tree across the map proving cheaper routes past it too slow.
+        if walk.forward {
+            tree.forward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+        } else {
+            tree.backward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+        }
+        if let Err(reason) = tree.result() {
+            return Err(stopped(reason));
+        }
+        Ok(ends_from_tree(ctx, tree, at, src, walk))
+    }
+
+    /// Grow or widen a checked-out `(forward, backward)` tree pair in lockstep
+    /// to `ask.walk_fwd.limit` (resuming from the previous limit when `trees`
+    /// has already been grown) and read reachable stops from both ends.
+    pub(crate) fn transit_ends_pair(&self, ctx: &TransitEndsCtx<'_>, trees: &mut TransitTrees<'_>, ask: &TransitPairAsk<'_>) -> Result<(Ends, Ends), Problem> {
+        let (fwd, bwd) = trees.trees.as_mut().unwrap();
+        let resuming = trees.grown;
+        let nominal_limit = (ask.walk_fwd.limit * ask.walk_fwd.pace / ask.walk_fwd.nominal) as f32;
+        let nominal_max = (ask.max_limit * ask.walk_fwd.pace / ask.walk_fwd.nominal) as f32;
+        let mut run_fwd = || -> Result<Ends, Problem> {
+            fwd.control = ctx.control.clone();
+            if resuming {
+                fwd.widen_within(ctx.map.g, ctx.m, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+            } else if ask.max_limit > ask.walk_fwd.limit {
+                fwd.forward_within_resumable(ctx.map.g, ctx.m, ask.src, nominal_limit, nominal_max, crate::isochrone::WIDEN_UNTIL);
             } else {
-                tree.backward_within(g, m, src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+                fwd.forward_within(ctx.map.g, ctx.m, ask.src, nominal_limit, crate::isochrone::WIDEN_UNTIL);
             }
-            if let Err(reason) = tree.result() {
-                map.return_trees(fwd, bwd);
+            if let Err(reason) = fwd.result() {
                 return Err(stopped(reason));
             }
-            for (s, _) in candidates {
-                let best = tr
-                    .tt
-                    .stop_links(s, bike)
-                    .filter_map(|l| {
-                        let snap = link::snap_of(g, &l);
-                        let found = if forward { tree.to_point(g, m, &snap) } else { tree.from_point(g, m, &snap) };
-                        found.and_then(|(_, _, secs)| {
-                            let ride = f64::from(secs) * nominal / pace;
-                            (ride <= limit).then_some((ride + f64::from(l.extra), l))
-                        })
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some((secs, l)) = best {
-                    stops.push((s, (secs + buffer).round() as u32));
-                    links.insert(s, l);
-                }
+            Ok(ends_from_tree(ctx, fwd, ask.a, ask.src, ask.walk_fwd))
+        };
+        let mut run_bwd = || -> Result<Ends, Problem> {
+            bwd.control = ctx.control.clone();
+            if resuming {
+                bwd.widen_within(ctx.map.g, ctx.m, nominal_limit, crate::isochrone::WIDEN_UNTIL);
+            } else if ask.max_limit > ask.walk_bwd.limit {
+                bwd.backward_within_resumable(ctx.map.g, ctx.m, ask.dst, nominal_limit, nominal_max, crate::isochrone::WIDEN_UNTIL);
+            } else {
+                bwd.backward_within(ctx.map.g, ctx.m, ask.dst, nominal_limit, crate::isochrone::WIDEN_UNTIL);
             }
-            settled = tree.settled;
-            map.return_trees(fwd, bwd);
-        }
-        // At the stop already (within 40 m): no way to it and nothing to
-        // find, as a client has it (NEAR_M).
-        for (s, _) in tr.near(at, AT_STOP_M) {
-            match stops.iter_mut().find(|x| x.0 == s) {
-                Some(x) => x.1 = 0,
-                None => stops.push((s, 0)),
+            if let Err(reason) = bwd.result() {
+                return Err(stopped(reason));
             }
-        }
-        Ok(Ends {
-            links,
-            stops,
-            settled,
-            shares: HashMap::new(),
-        })
+            Ok(ends_from_tree(ctx, bwd, ask.b, ask.dst, ask.walk_bwd))
+        };
+        let (there, back) = if ask.parallel { self.join(run_fwd, run_bwd) } else { (run_fwd(), run_bwd()) };
+        let (there, back) = (there?, back?);
+        trees.grown = true;
+        Ok((there, back))
     }
 
     /// A way to or from the rides, routed as `/v1/route` routes it.

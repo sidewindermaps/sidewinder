@@ -60,6 +60,14 @@ fn trees_fit(control: &SearchControl) -> bool {
     control.work.remaining() >= 2 * (crate::isochrone::WIDEN_UNTIL + sidewinder_core::search::WORK_CHUNK)
 }
 
+/// Pre-merge plain street trees and `Ends` reused across the shared and plain
+/// passes of `transit_with_share`. Dropping returns any checked-out trees.
+#[derive(Default)]
+pub(super) struct WalkEndsCache<'a> {
+    trees: Option<crate::journey::ways::TransitTrees<'a>>,
+    by_limit: Vec<(f64, Ends, Ends)>,
+}
+
 impl App {
     /// Draw a stored footpath on the exact links and model used at build time.
     /// Rider settings and endpoint snapping apply only to access and egress.
@@ -128,26 +136,28 @@ impl App {
         share: Option<&crate::journey::Body>,
     ) -> Result<Value, Problem> {
         let Some(_) = share else {
-            return self.transit_with_share_impl::<PUBLIC>(body, control, None);
+            return self.transit_with_share_impl::<PUBLIC>(body, control, None, None);
         };
         let started = Instant::now();
-        let shared = self.transit_with_share_impl::<PUBLIC>(body, control, share);
+        let mut walk_cache = WalkEndsCache::default();
+        let shared = self.transit_with_share_impl::<PUBLIC>(body, control, share, Some(&mut walk_cache));
         match &shared {
             Err(e) if e.code != "no_share" && e.code != "no_transit" => return shared,
             _ => {}
         }
-        let plain = self.transit_with_share_impl::<PUBLIC>(body, control, None);
+        let plain = self.transit_with_share_impl::<PUBLIC>(body, control, None, Some(&mut walk_cache));
         if shared.is_err() {
             control.request_result().map_err(stopped)?;
         }
         merge_share_answers(body, shared, plain, started)
     }
 
-    pub(super) fn transit_with_share_impl<const PUBLIC: bool>(
-        &self,
+    pub(super) fn transit_with_share_impl<'a, const PUBLIC: bool>(
+        &'a self,
         body: &TransitBody,
         control: &SearchControl,
         share: Option<&crate::journey::Body>,
+        mut walk_cache: Option<&mut WalkEndsCache<'a>>,
     ) -> Result<Value, Problem> {
         let started = Instant::now();
         let a = point(&body.from)?;
@@ -209,9 +219,11 @@ impl App {
         let mut runs = 0;
         let (mut trees_ms, mut raptor_ms) = (0.0, 0.0);
         let limits: &[f64] = if bike { &[ACCESS_S] } else { &[ACCESS_S, ACCESS_WIDE_S, ACCESS_LONG_S] };
+        let max_limit = *limits.last().unwrap();
         let mut tried = 0.0;
         // The ends are snapped once, for every limit's trees.
         let (src, dst) = (map.snap_point(&m, a)?, map.snap_point(&m, b)?);
+        let mut local_trees: Option<crate::journey::ways::TransitTrees<'_>> = None;
         for &limit in limits {
             // A longer walk is offered only when it gets the rider there half
             // an hour sooner (below), and a walk longer than the last limit
@@ -244,10 +256,32 @@ impl App {
                 buffer: 0.0,
                 ..walk_fwd
             };
-            let there = || self.transit_ends_from(&ends_ctx, a, &src, walk_fwd);
-            let back = || self.transit_ends_from(&ends_ctx, b, &dst, walk_bwd);
-            let (there, back) = if trees_fit(control) { self.join(there, back) } else { (there(), back()) };
-            let (mut there, mut back) = (there?, back?);
+            let pair_ask = crate::journey::ways::TransitPairAsk {
+                a,
+                src: &src,
+                b,
+                dst: &dst,
+                walk_fwd,
+                walk_bwd,
+                max_limit,
+                parallel: trees_fit(control),
+            };
+            let (mut there, mut back) = if let Some(cache) = walk_cache.as_deref_mut() {
+                if let Some((_, cached_there, cached_back)) = cache.by_limit.iter().find(|(l, _, _)| *l == limit) {
+                    control.request_result().map_err(stopped)?;
+                    (cached_there.clone(), cached_back.clone())
+                } else {
+                    let trees = cache.trees.get_or_insert_with(|| crate::journey::ways::TransitTrees::checkout(map));
+                    let pair = self.transit_ends_pair(&ends_ctx, trees, &pair_ask)?;
+                    if share.is_some() {
+                        cache.by_limit.push((limit, pair.0.clone(), pair.1.clone()));
+                    }
+                    pair
+                }
+            } else {
+                let trees = local_trees.get_or_insert_with(|| crate::journey::ways::TransitTrees::checkout(map));
+                self.transit_ends_pair(&ends_ctx, trees, &pair_ask)?
+            };
             if let Some(shared) = &shared {
                 shared.merge(&mut there, true, buffer);
                 shared.merge(&mut back, false, 0.0);
@@ -313,6 +347,14 @@ impl App {
             if bike || tried_wide {
                 break;
             }
+        }
+        // Return pooled trees before leg routing (unless `shared` still needs
+        // them for the upcoming `plain` pass of `transit_with_share`).
+        drop(local_trees);
+        if share.is_none()
+            && let Some(cache) = walk_cache
+        {
+            cache.trees = None;
         }
         control.request_result().map_err(stopped)?;
         if found.is_empty() {

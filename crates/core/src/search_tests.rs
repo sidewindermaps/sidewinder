@@ -861,3 +861,284 @@ fn tree_state_split_cost_meta_reset_and_parallel_timed_streets() {
     assert_eq!(s_seq.work, s_par.work);
     assert_eq!(s_seq.settled, s_par.settled);
 }
+
+fn assert_tree_state_exact(resumed: &Tree, fresh: &Tree, g: &Graph, m: &Metric, forward: bool, label: &str) {
+    let mut a: Vec<(u32, (u32, u32, u32))> = resumed.reached().map(|(id, (c, l, t))| (id, (c.to_bits(), l.to_bits(), t.to_bits()))).collect();
+    let mut b: Vec<(u32, (u32, u32, u32))> = fresh.reached().map(|(id, (c, l, t))| (id, (c.to_bits(), l.to_bits(), t.to_bits()))).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    assert_eq!(a, b, "{label}: reached states mismatch ({} vs {})", a.len(), b.len());
+    for e in 0..g.n_edges() as u32 {
+        for frac in [0.05, 0.5, 0.95] {
+            let snap = at(g, e, frac);
+            let ra = if forward {
+                resumed.to_point(g, m, &snap)
+            } else {
+                resumed.from_point(g, m, &snap)
+            };
+            let rb = if forward {
+                fresh.to_point(g, m, &snap)
+            } else {
+                fresh.from_point(g, m, &snap)
+            };
+            assert_eq!(
+                ra.map(|(c, l, t)| (c.to_bits(), l.to_bits(), t.to_bits())),
+                rb.map(|(c, l, t)| (c.to_bits(), l.to_bits(), t.to_bits())),
+                "{label}: point mismatch on edge {e} frac {frac}"
+            );
+        }
+    }
+}
+
+#[test]
+fn within_resume_matches_fresh_bit_for_bit_across_profiles_sides_via_oneways_and_avoid() {
+    // Grid with busy arterial, quiet residential, park edges, one-way street, and via-ban.
+    let side = 10u32;
+    let mut nodes = Vec::with_capacity((side * side) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            nodes.push([-902_000_000 + (x as i32) * 1400, 386_000_000 + (y as i32) * 1400]);
+        }
+    }
+    let mut net = Network::new(&nodes);
+    for y in 0..side {
+        for x in 0..side {
+            let u = y * side + x;
+            if x + 1 < side {
+                let e = net.edge(u, u + 1);
+                if y == 4 {
+                    e.way.level = crate::kinds::BUSY;
+                } else if y == 2 {
+                    e.way.flags &= !crate::graph::W_BIKE_BWD;
+                    e.way.foot &= !crate::graph::FOOT_BWD;
+                } else if y == 6 {
+                    e.area = crate::graph::AREA_PARK;
+                }
+            }
+            if y + 1 < side {
+                let e = net.edge(u, u + side);
+                if x == 5 {
+                    e.way.level = crate::kinds::MODERATE;
+                }
+            }
+        }
+    }
+    let mut g = net.build();
+    // Install a via-way ban on the grid to exercise VIA = true.
+    let ban_chain = vec![0u32, 2, 4];
+    let ex = crate::via_bans::expand(&[ban_chain], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut flags = g.node_flags.to_vec();
+    for v in ex.junctions {
+        flags[v as usize] |= u32::from(N_VIA_BAN);
+    }
+    g.node_flags = flags.leak();
+    g.via_states = ex.states.leak();
+    g.via_turns = ex.turns.leak();
+    g.via_back = ex.back.leak();
+    g.via_clones = ex.clones.leak();
+
+    let mut chill_sided = Params::builtin("walk-chill", None).unwrap();
+    chill_sided.sides = true;
+    let mut chill_unsided = Params::builtin("walk-chill", None).unwrap();
+    chill_unsided.sides = false;
+    let mut direct_unsided = Params::builtin("walk-direct", None).unwrap();
+    direct_unsided.sides = false;
+    let mut explore_sided = Params::builtin("walk-explore", None).unwrap();
+    explore_sided.sides = true;
+    let bike_safer = Params::builtin("safer", None).unwrap();
+
+    // Avoid overlay adding heavy penalties to interior edges.
+    let overlay = Arc::new(crate::cost::Overlay::new(vec![(10, 5000.0), (25, 250.0), (42, 10_000.0)]));
+    let avoid_direct = Metric::lazy(&g, direct_unsided.clone()).with_overlay(overlay.clone());
+    let avoid_chill_sided = Metric::lazy(&g, chill_sided.clone()).with_overlay(overlay);
+
+    let cases: Vec<(&str, Metric)> = vec![
+        ("walk-direct", Metric::cached(&g, direct_unsided)),
+        ("walk-chill-unsided", Metric::cached(&g, chill_unsided)),
+        ("walk-chill-sided", Metric::cached(&g, chill_sided)),
+        ("walk-explore-sided", Metric::cached(&g, explore_sided)),
+        ("bike-safer-via", Metric::cached(&g, bike_safer)),
+        ("avoid-direct", avoid_direct),
+        ("avoid-chill-sided", avoid_chill_sided),
+    ];
+
+    let limits = [200.0f32, 500.0, 1100.0];
+    let max_limit = *limits.last().unwrap();
+    let src = at(&g, 12, 0.37);
+
+    for (name, m) in &cases {
+        for forward in [true, false] {
+            let mut resumed = Tree::new(&g);
+            let ctl_res = SearchControl::request();
+            resumed.control = ctl_res.clone();
+
+            let mut total_resumed = 0usize;
+            let mut total_fresh = 0usize;
+
+            for (idx, &sec) in limits.iter().enumerate() {
+                if idx == 0 {
+                    if forward {
+                        resumed.forward_within_resumable(&g, m, &src, sec, max_limit, usize::MAX);
+                    } else {
+                        resumed.backward_within_resumable(&g, m, &src, sec, max_limit, usize::MAX);
+                    }
+                } else {
+                    resumed.widen_within(&g, m, sec, usize::MAX);
+                }
+                assert!(resumed.result().is_ok());
+                total_resumed += resumed.settled;
+
+                let mut fresh = Tree::new(&g);
+                if forward {
+                    fresh.forward_within(&g, m, &src, sec, usize::MAX);
+                } else {
+                    fresh.backward_within(&g, m, &src, sec, usize::MAX);
+                }
+                total_fresh += fresh.settled;
+
+                let tag = format!("{name} fwd={forward} sec={sec}");
+                assert_tree_state_exact(&resumed, &fresh, &g, m, forward, &tag);
+            }
+            assert_eq!(ctl_res.work.used(), total_resumed, "{name} fwd={forward}: work budget matches settled");
+            assert!(
+                total_resumed < total_fresh,
+                "{name} fwd={forward}: resumed ({total_resumed}) must be strictly less than fresh ({total_fresh})"
+            );
+            resumed.trim();
+            assert!(resumed.within_resume.is_none());
+        }
+    }
+}
+
+#[test]
+fn within_resume_phase2_rollback_prevents_ghost_states_and_handles_multilevel_jump() {
+    // Adversarial diamond graph:
+    //   0 -> 1 -> 2 -> 3: short busy arterial (fast time, very high walk-chill cost)
+    //   0 -> 4 -> 5 -> 6 -> 1: longer park detour (slower time > s1*1.1 and > s2*1.1,
+    //     lower walk-chill cost than 0 -> 1!)
+    // At s1: park detour is pruned before reaching node 1; busy arterial reaches 1, 2, 3 in Phase 2.
+    // At s2: park detour reaches node 1 cheaper than the busy arterial, WITH time > s2*1.1,
+    //   so in a fresh s2 search node 1's outgoing edge 1->2 is pruned and 2->3 is NEVER reached.
+    // Phase-2 rollback MUST clear ghost states 2 and 3 so resumed s1->s2 matches fresh s2 bit-for-bit,
+    // and then s2->s3 expands through 1 to reach 2 and 3 identically to fresh s3!
+    let mut net = Network::new(&[
+        [0, 0],           // 0
+        [3_000, 0],       // 1 (~330 m busy road: ~240 s, walk-chill cost ~1300)
+        [5_000, 0],       // 2
+        [7_000, 0],       // 3
+        [0, 3_000],       // 4
+        [3_000, 6_000],   // 5
+        [6_000, 3_000],   // 6 (park detour ~1100 m: ~790 s, walk-chill cost ~770 < 1300!)
+        [0, -12_000],     // 7 (single very long edge jumping from s1 past s2*1.1 into s3)
+        [2_000, -12_000], // 8
+    ]);
+    net.edge(0, 1).way.level = crate::kinds::BUSY;
+    net.edge(1, 2);
+    net.edge(2, 3);
+    for (a, b) in [(0, 4), (4, 5), (5, 6), (6, 1)] {
+        let e = net.edge(a, b);
+        e.area = crate::graph::AREA_PARK;
+    }
+    net.edge(0, 7).area = crate::graph::AREA_PARK;
+    net.edge(7, 8);
+    let g = net.build();
+
+    let mut chill = Params::builtin("walk-chill", None).unwrap();
+    chill.sides = false;
+    let m = Metric::cached(&g, chill);
+    let src = at(&g, 0, 0.05);
+
+    // Choose s1, s2, s3 so park detour beats busy arterial on cost while exceeding s2 * 1.1!
+    let limits = [450.0f32, 680.0, 2000.0];
+    let max_limit = *limits.last().unwrap();
+
+    for forward in [true, false] {
+        let mut resumed = Tree::new(&g);
+        for (idx, &sec) in limits.iter().enumerate() {
+            if idx == 0 {
+                if forward {
+                    resumed.forward_within_resumable(&g, &m, &src, sec, max_limit, usize::MAX);
+                } else {
+                    resumed.backward_within_resumable(&g, &m, &src, sec, max_limit, usize::MAX);
+                }
+            } else {
+                resumed.widen_within(&g, &m, sec, usize::MAX);
+            }
+            let mut fresh = Tree::new(&g);
+            if forward {
+                fresh.forward_within(&g, &m, &src, sec, usize::MAX);
+            } else {
+                fresh.backward_within(&g, &m, &src, sec, usize::MAX);
+            }
+            assert_tree_state_exact(&resumed, &fresh, &g, &m, forward, &format!("adversarial fwd={forward} sec={sec}"));
+        }
+    }
+}
+
+#[test]
+fn within_resume_respects_budget_exhaustion_and_cancellation() {
+    let g = seed_network();
+    let m = Metric::cached(&g, Params::builtin("walk-chill", None).unwrap());
+    let src = at(&g, 0, 0.25);
+
+    for forward in [true, false] {
+        // 1. Small logical budget cap: resumed must match fresh at exact same budget.
+        for budget in [1usize, 3, 6] {
+            let mut resumed = Tree::new(&g);
+            if forward {
+                resumed.forward_within_resumable(&g, &m, &src, 5.0, 500.0, budget);
+            } else {
+                resumed.backward_within_resumable(&g, &m, &src, 5.0, 500.0, budget);
+            }
+            resumed.widen_within(&g, &m, 500.0, budget);
+            assert!(resumed.result().is_ok());
+
+            let mut fresh = Tree::new(&g);
+            if forward {
+                fresh.forward_within(&g, &m, &src, 500.0, budget);
+            } else {
+                fresh.backward_within(&g, &m, &src, 500.0, budget);
+            }
+            assert_tree_state_exact(&resumed, &fresh, &g, &m, forward, &format!("budget={budget} fwd={forward}"));
+        }
+
+        // 2. Cancellation before widen_within must immediately report Cancelled.
+        let ctl = SearchControl::request();
+        let mut t = Tree::new(&g);
+        t.control = ctl.clone();
+        if forward {
+            t.forward_within_resumable(&g, &m, &src, 5.0, 500.0, usize::MAX);
+        } else {
+            t.backward_within_resumable(&g, &m, &src, 5.0, 500.0, usize::MAX);
+        }
+        assert!(t.result().is_ok());
+        ctl.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        t.widen_within(&g, &m, 500.0, usize::MAX);
+        assert_eq!(t.result(), Err(SearchStopped::Cancelled));
+        assert_eq!(t.settled, 0);
+
+        // 3. Work budget exhaustion during widen_within must report Exhausted.
+        let mut probe = Tree::new(&g);
+        if forward {
+            probe.forward_within(&g, &m, &src, 5.0, usize::MAX);
+        } else {
+            probe.backward_within(&g, &m, &src, 5.0, usize::MAX);
+        }
+        let s1_work = probe.settled;
+        let tight = SearchControl {
+            work: std::sync::Arc::new(WorkBudget::new(s1_work + 1)),
+            ..SearchControl::default()
+        };
+        let mut t = Tree::new(&g);
+        t.control = tight.clone();
+        if forward {
+            t.forward_within_resumable(&g, &m, &src, 5.0, 500.0, usize::MAX);
+        } else {
+            t.backward_within_resumable(&g, &m, &src, 5.0, 500.0, usize::MAX);
+        }
+        assert!(t.result().is_ok());
+        t.widen_within(&g, &m, 500.0, usize::MAX);
+        assert_eq!(t.result(), Err(SearchStopped::Exhausted));
+        assert_eq!(tight.work.used(), s1_work + 1);
+    }
+}

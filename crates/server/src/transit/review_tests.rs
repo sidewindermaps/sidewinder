@@ -655,3 +655,258 @@ fn trips_answer_the_same_with_idle_workers_helping_or_none() {
         "helpers give their workers back"
     );
 }
+
+#[test]
+fn resumable_transit_trees_match_fresh_ends_reduce_work_and_never_leak_pool() {
+    use crate::journey::ways::{TransitPairAsk, TransitTrees};
+    use sidewinder_core::search::{SearchStopped, Tree, WorkBudget};
+
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let g = Box::leak(Box::new(
+        sidewinder_build::build(
+            sidewinder_build::osm::Extract::read(&fixtures.join("tower-grove.osm.pbf"), &std::env::temp_dir()).unwrap(),
+            None,
+        )
+        .unwrap()
+        .0,
+    ));
+    let ledger = sidewinder_transit::ledger::Ledger::read(&fixtures.join("transit/feeds.json")).unwrap();
+    let tables = sidewinder_transit::build::region(
+        &ledger,
+        "fixture",
+        &fixtures.join("transit"),
+        g,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        false,
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("resume-pool-{}.transit", getrandom::u64().unwrap()));
+    tables.write(&path).unwrap();
+    let tr = Transit::load(&path, g).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let app = App::of(Map::new(g).with_transit(tr)).with_transit();
+    let map = &app.maps[0];
+    let tr = map.transit.as_ref().unwrap();
+    // Seed pool with 1 tree pair so we can detect any leak.
+    map.return_trees(Tree::new(g), Tree::new(g));
+    let initial_pool = map.trees.lock().unwrap().len();
+    assert_eq!(initial_pool, 1);
+
+    let a = [-90.2495, 38.6020];
+    let b = [-90.2385, 38.6065];
+    let pace = super::pace(false, None);
+    let nominal = 5.0 / 3.6;
+    // Scale limits to fit inside the tower-grove fixture while exercising all 3 widening stages.
+    let limits = [300.0, 650.0, 1200.0];
+    let max_limit = *limits.last().unwrap();
+
+    for (profile, sides) in [("direct", false), ("chill", false), ("chill", true), ("explore", true)] {
+        let mut p = app.metric("walk", profile).p.clone();
+        p.sides = sides;
+        let m = sidewinder_core::cost::Metric::lazy(g, p);
+        let src = map.snap_point(&m, a).unwrap();
+        let dst = map.snap_point(&m, b).unwrap();
+
+        let ctl_res = SearchControl::request();
+        let ctl_ref = SearchControl::request();
+        let ctx_res = TransitEndsCtx {
+            map,
+            tr,
+            m: &m,
+            control: &ctl_res,
+        };
+        let ctx_ref = TransitEndsCtx {
+            map,
+            tr,
+            m: &m,
+            control: &ctl_ref,
+        };
+
+        let mut resumed_settled = 0usize;
+        let mut fresh_settled = 0usize;
+        {
+            let mut trees = TransitTrees::checkout(map);
+            for &limit in &limits {
+                let walk_fwd = TransitEndsWalk {
+                    forward: true,
+                    limit,
+                    pace,
+                    nominal,
+                    buffer: BUFFER_FOOT_S,
+                };
+                let walk_bwd = TransitEndsWalk {
+                    forward: false,
+                    buffer: 0.0,
+                    ..walk_fwd
+                };
+                let pair_ask = TransitPairAsk {
+                    a,
+                    src: &src,
+                    b,
+                    dst: &dst,
+                    walk_fwd,
+                    walk_bwd,
+                    max_limit,
+                    parallel: true,
+                };
+                let (res_there, res_back) = app.transit_ends_pair(&ctx_res, &mut trees, &pair_ask).unwrap();
+                let ref_there = app.transit_ends_from(&ctx_ref, a, &src, walk_fwd).unwrap();
+                let ref_back = app.transit_ends_from(&ctx_ref, b, &dst, walk_bwd).unwrap();
+
+                let links_key = |links: &HashMap<u32, sidewinder_transit::tt::LinkRec>| {
+                    let mut v: Vec<_> = links.iter().map(|(&s, l)| (s, l.edge, l.seg, l.t.to_bits(), l.extra, l.dist)).collect();
+                    v.sort_unstable();
+                    v
+                };
+                assert_eq!(res_there.stops, ref_there.stops, "{profile} sides={sides} limit={limit} fwd stops");
+                assert_eq!(
+                    links_key(&res_there.links),
+                    links_key(&ref_there.links),
+                    "{profile} sides={sides} limit={limit} fwd links"
+                );
+                assert_eq!(res_back.stops, ref_back.stops, "{profile} sides={sides} limit={limit} bwd stops");
+                assert_eq!(
+                    links_key(&res_back.links),
+                    links_key(&ref_back.links),
+                    "{profile} sides={sides} limit={limit} bwd links"
+                );
+                resumed_settled += res_there.settled + res_back.settled;
+                fresh_settled += ref_there.settled + ref_back.settled;
+            }
+        }
+        assert!(
+            resumed_settled < fresh_settled,
+            "{profile} sides={sides}: resumed ({resumed_settled}) must be strictly less than fresh ({fresh_settled})"
+        );
+        assert_eq!(ctl_res.work.used(), resumed_settled);
+        assert_eq!(ctl_ref.work.used(), fresh_settled);
+        assert!(map.trees.lock().unwrap().len() >= initial_pool, "trees must be returned to pool after success");
+    }
+
+    // Pool return on cancellation and work exhaustion inside transit_controlled.
+    let before_err_pool = map.trees.lock().unwrap().len();
+    let body: TransitBody = crate::street::read(json!({
+        "from": a,
+        "to": b,
+        "departAt": "2026-11-02T07:20:00-06:00"
+    }))
+    .unwrap();
+
+    let cancelled = SearchControl::request();
+    cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = app.transit_controlled::<false>(&body, &cancelled).unwrap_err();
+    assert_eq!(err.code, stopped(SearchStopped::Cancelled).code);
+    assert_eq!(map.trees.lock().unwrap().len(), before_err_pool, "trees leaked on cancel");
+
+    let exhausted = SearchControl {
+        work: Arc::new(WorkBudget::new(10)),
+        ..SearchControl::default()
+    };
+    let err = app.transit_controlled::<false>(&body, &exhausted).unwrap_err();
+    assert_eq!(err.code, stopped(SearchStopped::Exhausted).code);
+    assert_eq!(map.trees.lock().unwrap().len(), before_err_pool, "trees leaked on exhaustion");
+}
+
+#[test]
+fn transit_with_share_reuses_walk_ends_across_shared_and_plain_passes() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let g = Box::leak(Box::new(
+        sidewinder_build::build(
+            sidewinder_build::osm::Extract::read(&fixtures.join("tower-grove.osm.pbf"), &std::env::temp_dir()).unwrap(),
+            None,
+        )
+        .unwrap()
+        .0,
+    ));
+    let ledger = sidewinder_transit::ledger::Ledger::read(&fixtures.join("transit/feeds.json")).unwrap();
+    let tables = sidewinder_transit::build::region(
+        &ledger,
+        "fixture",
+        &fixtures.join("transit"),
+        g,
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        false,
+    )
+    .unwrap();
+    let tt_path = std::env::temp_dir().join(format!("share-cache-{}.transit", getrandom::u64().unwrap()));
+    tables.write(&tt_path).unwrap();
+    let tr = Transit::load(&tt_path, g).unwrap();
+    std::fs::remove_file(&tt_path).unwrap();
+
+    let share_path = std::env::temp_dir().join(format!("share-cache-{}.json", getrandom::u64().unwrap()));
+    std::fs::write(
+        &share_path,
+        json!({
+            "builtAt": "2026-11-01T00:00:00Z",
+            "systems": [{
+                "id": "fixture-bike",
+                "name": "Fixture Bike",
+                "url": "https://example.org/bike",
+                "clients": "public",
+                "credit": "Fixture Bike Share",
+                "licence": {"kind": "CC0-1.0", "checked": "2026-11-01", "by": "test"},
+                "fetchedAt": "2026-11-01T00:00:00Z",
+                "offers": ["classic", "electric"],
+                "unlock": 30,
+                "dockTime": 30,
+                "docks": [
+                    {"id": "d-west", "name": "West Dock", "at": [-90.2625, 38.6062], "capacity": 10, "rental": {}},
+                    {"id": "d-grand", "name": "Grand Dock", "at": [-90.2436, 38.6062], "capacity": 10, "rental": {}}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let app = App::of(Map::new(g).with_transit(tr))
+        .with_transit()
+        .with_share(vec![share_path.clone()])
+        .unwrap();
+    std::fs::remove_file(&share_path).unwrap();
+
+    let journey_json = json!({
+        "from": [-90.2625, 38.6062],
+        "to": [-90.2440, 38.6175],
+        "modes": ["transit", "share"],
+        "take": ["train", "bus"],
+        "walk": {"profile": "chill"},
+        "bike": {"profile": "safer"},
+        "departAt": "2026-11-02T07:20:00-06:00",
+        "options": 3
+    });
+    let share_body = crate::journey::read(journey_json, None).unwrap();
+    let mut transit_body: TransitBody = crate::street::read(json!({
+        "from": [-90.2625, 38.6062],
+        "to": [-90.2440, 38.6175],
+        "take": ["train", "bus"],
+        "mode": "walk",
+        "profile": "chill",
+        "departAt": "2026-11-02T07:20:00-06:00",
+        "options": 3
+    }))
+    .unwrap();
+    transit_body.bike = share_body.bike_choice();
+
+    let before_pool = app.maps[0].trees.lock().unwrap().len();
+    let ctl_cached = SearchControl::request();
+    let cached_ans = app.transit_with_share::<false>(&transit_body, &ctl_cached, Some(&share_body)).unwrap();
+    assert!(
+        app.maps[0].trees.lock().unwrap().len() >= before_pool,
+        "transit_with_share must return pooled trees"
+    );
+
+    // Compare against running shared and plain passes with separate (uncached) invocations.
+    let ctl_sep = SearchControl::request();
+    let sep_shared = app.transit_with_share_impl::<false>(&transit_body, &ctl_sep, Some(&share_body), None).unwrap();
+    let sep_plain = app.transit_with_share_impl::<false>(&transit_body, &ctl_sep, None, None).unwrap();
+    let sep_ans = super::trip::merge_share_answers(&transit_body, Ok(sep_shared), Ok(sep_plain), Instant::now()).unwrap();
+
+    assert_eq!(untimed(cached_ans), untimed(sep_ans));
+    assert!(
+        ctl_cached.work.used() < ctl_sep.work.used(),
+        "cached transit_with_share work ({}) must be strictly less than uncached ({})",
+        ctl_cached.work.used(),
+        ctl_sep.work.used()
+    );
+}

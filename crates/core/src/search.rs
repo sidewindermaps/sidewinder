@@ -1795,6 +1795,9 @@ pub struct TreeSearch<const LABELS: bool> {
     stopped: Option<SearchStopped>,
     /// A reach search paused before its own end (`forward_time_reach`), for `resume`.
     paused: Option<Paused>,
+    /// Saved pre-prune frontier of a resumable `forward_within` / `backward_within`
+    /// search, for `widen_within`.
+    within_resume: Option<Box<WithinResume>>,
     /// The least cost the last search left queued: everything cheaper is final.
     frontier: f32,
     /// Optional ends-only car areas override for the next tree search.
@@ -2151,6 +2154,86 @@ fn time_share(seconds: f32, remaining: f32) -> f32 {
     if seconds > 0.0 { (remaining / seconds).min(1.0) } else { 1.0 }
 }
 
+/// A Phase-1 arc (or seed) crossing the current time bound whose `time_share`
+/// can grow when `widen_within` raises the time bound up to `max_seconds`.
+#[derive(Clone, Copy)]
+struct LimitArc {
+    before: f32,
+    w: f32,
+    t_enter: f32,
+    secs: f32,
+}
+
+/// Saved frontier of a resumable `forward_within` / `backward_within` search.
+///
+/// While every popped direction satisfies `t <= seconds * WITHIN_SLACK` (Phase 1),
+/// exploration is bit-for-bit identical to any wider search. At the first
+/// direction with `t > seconds * WITHIN_SLACK`, Phase 1's heap, `limit`, and
+/// settled count are snapshotted, and subsequent Phase-2 `state` mutations are
+/// logged in `phase2_undo`. On `widen_within`, Phase 2 is rolled back in reverse,
+/// `limit` is recomputed from `limit_rim`, and Dijkstra continues identically to
+/// a fresh search at the wider bound.
+struct WithinResume {
+    forward: bool,
+    seconds: f32,
+    max_seconds: f32,
+    heap: Oct<u32>,
+    first_pruned: Option<(f32, u32)>,
+    limit: f32,
+    settled: usize,
+    limit_rim: Vec<LimitArc>,
+    phase2_undo: Vec<(u32, f32, f32, f32)>,
+}
+
+impl WithinResume {
+    fn bytes(&self) -> usize {
+        self.heap.bytes()
+            + self.limit_rim.capacity() * std::mem::size_of::<LimitArc>()
+            + self.phase2_undo.capacity() * std::mem::size_of::<(u32, f32, f32, f32)>()
+    }
+}
+
+struct WithinRun {
+    max_seconds: f32,
+    logical_settled: usize,
+    first_pruned: Option<(f32, u32)>,
+    limit_rim: Vec<LimitArc>,
+}
+
+struct WithinFinish {
+    forward: bool,
+    seconds: f32,
+    max_seconds: f32,
+    limit: f32,
+    logical_settled: usize,
+    in_phase2: bool,
+    snap_heap: Option<Oct<u32>>,
+    first_pruned: Option<(f32, u32)>,
+    phase1_limit: f32,
+    phase1_settled: usize,
+    limit_rim: Vec<LimitArc>,
+    phase2_undo: Vec<(u32, f32, f32, f32)>,
+}
+
+/// Bit-for-bit copy of a valid `Oct<u32>` without mutating its array order.
+fn clone_oct(heap: &mut Oct<u32>) -> Oct<u32> {
+    let mut copy = Oct::new();
+    heap.rekey(|k, v| {
+        copy.push(k, v);
+        (k, v)
+    });
+    copy
+}
+
+#[inline(always)]
+fn set_tree_state<const RESUMABLE: bool>(state: &mut TreeState, in_phase2: bool, undo: &mut Vec<(u32, f32, f32, f32)>, id: u32, val: (f32, f32, f32)) {
+    if RESUMABLE && in_phase2 {
+        let (oc, ol, ot) = state.get(id);
+        undo.push((id, oc, ol, ot));
+    }
+    state.set(id, val);
+}
+
 struct ForwardSpec {
     bound: ForwardBound,
     pending: Option<HashSet<u32>>,
@@ -2172,6 +2255,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             control: SearchControl::default(),
             stopped: None,
             paused: None,
+            within_resume: None,
             frontier: INF,
             car_ends: None,
             active_car_ends: crate::car::Ends::empty(),
@@ -2253,6 +2337,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             + self.heap.bytes()
             + self.turns.capacity() * std::mem::size_of::<f32>()
             + self.tree_pot.as_ref().map_or(0, |p| p.bytes())
+            + self.within_resume.as_ref().map_or(0, |r| r.bytes())
     }
 
     /// Discard oversized state after consuming the tree, before pooling it.
@@ -2262,6 +2347,12 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         self.active_car_ends = crate::car::Ends::empty();
         if let Some(paused) = self.paused.take() {
             self.heap = paused.heap;
+            self.heap.clear();
+        }
+        if let Some(resume) = self.within_resume.take() {
+            if resume.heap.bytes() > self.heap.bytes() {
+                self.heap = resume.heap;
+            }
             self.heap.clear();
         }
         if self.bytes() > MAX_BYTES_KEPT {
@@ -2485,17 +2576,86 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
 
     fn run_dispatch(&mut self, g: &Graph, m: &Metric, paused: Paused, early: Option<Early>) {
         if m.sided() {
-            self.run::<false, true, false>(g, m, paused, early, None)
+            self.run::<false, true, false, false>(g, m, paused, early, None, None)
         } else if m.is_car() {
             if m.has_via_bans() {
-                self.run::<true, false, true>(g, m, paused, early, None)
+                self.run::<true, false, true, false>(g, m, paused, early, None, None)
             } else {
-                self.run::<false, false, true>(g, m, paused, early, None)
+                self.run::<false, false, true, false>(g, m, paused, early, None, None)
             }
         } else if m.has_via_bans() {
-            self.run::<true, false, false>(g, m, paused, early, None)
+            self.run::<true, false, false, false>(g, m, paused, early, None, None)
         } else {
-            self.run::<false, false, false>(g, m, paused, early, None)
+            self.run::<false, false, false, false>(g, m, paused, early, None, None)
+        }
+    }
+
+    fn run_dispatch_resumable(&mut self, g: &Graph, m: &Metric, paused: Paused, within: WithinRun) {
+        if m.sided() {
+            self.run::<false, true, false, true>(g, m, paused, None, None, Some(within))
+        } else if m.is_car() {
+            if m.has_via_bans() {
+                self.run::<true, false, true, true>(g, m, paused, None, None, Some(within))
+            } else {
+                self.run::<false, false, true, true>(g, m, paused, None, None, Some(within))
+            }
+        } else if m.has_via_bans() {
+            self.run::<true, false, false, true>(g, m, paused, None, None, Some(within))
+        } else {
+            self.run::<false, false, false, true>(g, m, paused, None, None, Some(within))
+        }
+    }
+
+    fn run_backward_dispatch_resumable(&mut self, g: &Graph, m: &Metric, paused: Paused, within: WithinRun) {
+        let Paused { heap, limit, bound, cap, .. } = paused;
+        if m.sided() {
+            self.run_backward::<false, true, false, true>(g, m, heap, [0.0, 0.0], limit, bound, cap, None, Some(within))
+        } else if m.is_car() {
+            if m.has_via_bans() {
+                self.run_backward::<true, false, true, true>(g, m, heap, [0.0, 0.0], limit, bound, cap, None, Some(within))
+            } else {
+                self.run_backward::<false, false, true, true>(g, m, heap, [0.0, 0.0], limit, bound, cap, None, Some(within))
+            }
+        } else if m.has_via_bans() {
+            self.run_backward::<true, false, false, true>(g, m, heap, [0.0, 0.0], limit, bound, cap, None, Some(within))
+        } else {
+            self.run_backward::<false, false, false, true>(g, m, heap, [0.0, 0.0], limit, bound, cap, None, Some(within))
+        }
+    }
+
+    fn finish_within(&mut self, mut heap: Oct<u32>, fin: WithinFinish) {
+        if fin.max_seconds > fin.seconds {
+            if fin.in_phase2 {
+                self.within_resume = Some(Box::new(WithinResume {
+                    forward: fin.forward,
+                    seconds: fin.seconds,
+                    max_seconds: fin.max_seconds,
+                    heap: fin.snap_heap.unwrap(),
+                    first_pruned: fin.first_pruned,
+                    limit: fin.phase1_limit,
+                    settled: fin.phase1_settled,
+                    limit_rim: fin.limit_rim,
+                    phase2_undo: fin.phase2_undo,
+                }));
+                heap.clear();
+                self.heap = heap;
+            } else {
+                self.within_resume = Some(Box::new(WithinResume {
+                    forward: fin.forward,
+                    seconds: fin.seconds,
+                    max_seconds: fin.max_seconds,
+                    heap,
+                    first_pruned: fin.first_pruned,
+                    limit: fin.limit,
+                    settled: fin.logical_settled,
+                    limit_rim: fin.limit_rim,
+                    phase2_undo: Vec::new(),
+                }));
+            }
+        } else {
+            self.within_resume = None;
+            heap.clear();
+            self.heap = heap;
         }
     }
 
@@ -2620,27 +2780,44 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
 
     fn forward_bounded_with_ends(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], spec: ForwardSpec, car_ends: crate::car::Ends) {
         if m.sided() {
-            self.forward_with::<false, true, false>(g, m, seeds, spec, car_ends)
+            self.forward_with::<false, true, false, false>(g, m, seeds, spec, car_ends, 0.0)
         } else if m.is_car() {
             if m.has_via_bans() {
-                self.forward_with::<true, false, true>(g, m, seeds, spec, car_ends)
+                self.forward_with::<true, false, true, false>(g, m, seeds, spec, car_ends, 0.0)
             } else {
-                self.forward_with::<false, false, true>(g, m, seeds, spec, car_ends)
+                self.forward_with::<false, false, true, false>(g, m, seeds, spec, car_ends, 0.0)
             }
         } else if m.has_via_bans() {
-            self.forward_with::<true, false, false>(g, m, seeds, spec, car_ends)
+            self.forward_with::<true, false, false, false>(g, m, seeds, spec, car_ends, 0.0)
         } else {
-            self.forward_with::<false, false, false>(g, m, seeds, spec, car_ends)
+            self.forward_with::<false, false, false, false>(g, m, seeds, spec, car_ends, 0.0)
         }
     }
 
-    fn forward_with<const VIA: bool, const SIDES: bool, const CAR: bool>(
+    fn forward_bounded_with_ends_resumable(&mut self, g: &Graph, m: &Metric, seeds: &[Seed], spec: ForwardSpec, car_ends: crate::car::Ends, max_seconds: f32) {
+        if m.sided() {
+            self.forward_with::<false, true, false, true>(g, m, seeds, spec, car_ends, max_seconds)
+        } else if m.is_car() {
+            if m.has_via_bans() {
+                self.forward_with::<true, false, true, true>(g, m, seeds, spec, car_ends, max_seconds)
+            } else {
+                self.forward_with::<false, false, true, true>(g, m, seeds, spec, car_ends, max_seconds)
+            }
+        } else if m.has_via_bans() {
+            self.forward_with::<true, false, false, true>(g, m, seeds, spec, car_ends, max_seconds)
+        } else {
+            self.forward_with::<false, false, false, true>(g, m, seeds, spec, car_ends, max_seconds)
+        }
+    }
+
+    fn forward_with<const VIA: bool, const SIDES: bool, const CAR: bool, const RESUMABLE: bool>(
         &mut self,
         g: &Graph,
         m: &Metric,
         seeds: &[Seed],
         spec: ForwardSpec,
         car_ends: crate::car::Ends,
+        max_seconds: f32,
     ) {
         let ForwardSpec {
             bound,
@@ -2691,6 +2868,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         self.pairs.begin();
         let mut heap = std::mem::take(&mut self.heap);
         heap.clear();
+        let mut limit_rim = Vec::new();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let src = &seed.snap;
             let el = g.edge_len(src.edge as usize);
@@ -2709,11 +2887,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let d = if LABELS { seed.cost + part } else { part };
                         let t = if LABELS { seed.seconds + time } else { time };
                         if let ForwardBound::Time(seconds) = bound {
-                            limit = limit.max(if LABELS {
-                                seed.cost + part * time_share(time, (seconds - seed.seconds).max(0.0))
+                            if LABELS {
+                                limit = limit.max(seed.cost + part * time_share(time, (seconds - seed.seconds).max(0.0)));
                             } else {
-                                d * time_share(t, seconds)
-                            });
+                                let ts = time_share(t, seconds);
+                                limit = limit.max(d * ts);
+                                if RESUMABLE && max_seconds > seconds && ts < 1.0 {
+                                    limit_rim.push(LimitArc {
+                                        before: 0.0,
+                                        w: d,
+                                        t_enter: 0.0,
+                                        secs: t,
+                                    });
+                                }
+                            }
                         }
                         if LABELS && d >= self.get(id) {
                             continue;
@@ -2731,7 +2918,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 }
             }
         }
-        self.run::<VIA, SIDES, CAR>(
+        let within = RESUMABLE.then_some(WithinRun {
+            max_seconds,
+            logical_settled: 0,
+            first_pruned: None,
+            limit_rim,
+        });
+        self.run::<VIA, SIDES, CAR, RESUMABLE>(
             g,
             m,
             Paused {
@@ -2743,6 +2936,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             },
             early,
             tree_pot.as_deref_mut(),
+            within,
         );
         if tree_pot.is_some() {
             self.tree_pot = tree_pot;
@@ -2750,13 +2944,14 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     }
 
     /// The loop of `forward_with`, from wherever it stands.
-    fn run<const VIA: bool, const SIDES: bool, const CAR: bool>(
+    fn run<const VIA: bool, const SIDES: bool, const CAR: bool, const RESUMABLE: bool>(
         &mut self,
         g: &Graph,
         m: &Metric,
         at: Paused,
         mut early: Option<Early>,
         mut pot: Option<&mut TreePotentials>,
+        within: Option<WithinRun>,
     ) {
         let Paused {
             mut heap,
@@ -2765,6 +2960,24 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             mut pending,
             mut cap,
         } = at;
+        let (within_max, mut logical_settled, mut first_pruned, mut limit_rim) = if RESUMABLE {
+            let w = within.unwrap();
+            (w.max_seconds, w.logical_settled, w.first_pruned, w.limit_rim)
+        } else {
+            (0.0, 0, None, Vec::new())
+        };
+        let within_seconds = match bound {
+            ForwardBound::Time(s) => s,
+            ForwardBound::Trip { .. } => 0.0,
+        };
+        let record_resume = RESUMABLE && within_max > within_seconds;
+        let mut in_phase2 = false;
+        let mut snap_heap: Option<Oct<u32>> = None;
+        let mut snap_first_pruned: Option<(f32, u32)> = None;
+        let mut phase1_limit = limit;
+        let mut phase1_settled = logical_settled;
+        let mut phase2_undo: Vec<(u32, f32, f32, f32)> = Vec::new();
+
         let mut bounded_at = None;
         let control = self.control.clone();
         let mut work = control.batch();
@@ -2781,11 +2994,37 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             // exactly as if it hadn't paused.
             // Or at the cost cap or the budget, short of the bound: `widen`
             // goes on from there.
-            let next = heap.peek_key().unwrap_or(INF);
-            let capped = (next > cap.at || self.settled >= cap.budget) && next <= limit;
+            let next = if RESUMABLE {
+                first_pruned.map_or_else(|| heap.peek_key().unwrap_or(INF), |(k, _)| k)
+            } else {
+                heap.peek_key().unwrap_or(INF)
+            };
+            let cur_settled = if RESUMABLE { logical_settled } else { self.settled };
+            let capped = (next > cap.at || cur_settled >= cap.budget) && next <= limit;
             if capped || early.as_mut().is_some_and(|e| self.near_points_final(g, m, e, next)) {
                 if capped || LABELS {
                     self.frontier = next;
+                }
+                if RESUMABLE {
+                    drop(work);
+                    self.finish_within(
+                        heap,
+                        WithinFinish {
+                            forward: true,
+                            seconds: within_seconds,
+                            max_seconds: within_max,
+                            limit,
+                            logical_settled,
+                            in_phase2,
+                            snap_heap,
+                            first_pruned: if in_phase2 { snap_first_pruned } else { first_pruned },
+                            phase1_limit,
+                            phase1_settled,
+                            limit_rim,
+                            phase2_undo,
+                        },
+                    );
+                    return;
                 }
                 self.paused = Some(Paused {
                     heap,
@@ -2796,23 +3035,42 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 });
                 return;
             }
-            let Some((key, de)) = heap.pop() else { break };
-            if self.control.is_cancelled() {
-                self.stopped = Some(SearchStopped::Cancelled);
-                heap.clear();
-                self.heap = heap;
-                return;
+            if RESUMABLE {
+                if next == INF {
+                    break;
+                }
+                if self.control.is_cancelled() {
+                    self.stopped = Some(SearchStopped::Cancelled);
+                    heap.clear();
+                    self.heap = heap;
+                    return;
+                }
+                if next > limit {
+                    bounded_at = Some(next);
+                    break;
+                }
             }
-            if key > limit {
-                bounded_at = Some(key);
+            let Some((key, de)) = (if RESUMABLE { first_pruned.take().or_else(|| heap.pop()) } else { heap.pop() }) else {
                 break;
+            };
+            if !RESUMABLE {
+                if self.control.is_cancelled() {
+                    self.stopped = Some(SearchStopped::Cancelled);
+                    heap.clear();
+                    self.heap = heap;
+                    return;
+                }
+                if key > limit {
+                    bounded_at = Some(key);
+                    break;
+                }
             }
             let d = self.state.cost(de);
             if key > d {
                 continue;
             }
             let (l, t) = self.state.meta_of(de);
-            self.stopped = work.settle(self.settled);
+            self.stopped = work.settle(if RESUMABLE { logical_settled } else { self.settled });
             if self.stopped.is_some() {
                 if LABELS {
                     self.frontier = key;
@@ -2821,7 +3079,17 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 self.heap = heap;
                 return;
             }
+            if RESUMABLE && record_resume && !in_phase2 && t > within_seconds * cap.prune {
+                snap_heap = Some(clone_oct(&mut heap));
+                snap_first_pruned = Some((key, de));
+                phase1_limit = limit;
+                phase1_settled = logical_settled;
+                in_phase2 = true;
+            }
             self.settled += 1;
+            if RESUMABLE {
+                logical_settled += 1;
+            }
             // Labelled trees keep near targets only in Early: emptying them
             // must pause before the next settle, after expanding this state.
             if LABELS && let Some(e) = &mut early {
@@ -2856,6 +3124,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             {
                 continue;
             }
+            let record_rim = RESUMABLE && record_resume && !in_phase2;
             if SIDES {
                 let (physical, side) = sides::decode(g, de);
                 let v = g.head(physical);
@@ -2891,10 +3160,17 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let before = d + turn;
                         let nd = before + w;
                         if let ForwardBound::Time(seconds) = bound
-                            && t <= seconds
                             && nd.is_finite()
                         {
-                            limit = limit.max(before + w * time_share(secs, seconds - t));
+                            if t <= seconds {
+                                let ts = time_share(secs, seconds - t);
+                                limit = limit.max(before + w * ts);
+                                if record_rim && ts < 1.0 && nd > limit {
+                                    limit_rim.push(LimitArc { before, w, t_enter: t, secs });
+                                }
+                            } else if record_rim && t <= within_max && nd > limit {
+                                limit_rim.push(LimitArc { before, w, t_enter: t, secs });
+                            }
                         }
                         let next = sides::id(g, arc, os);
                         if nd < self.state.cost(next) {
@@ -2904,7 +3180,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             };
                             if within {
                                 Self::copy_label(&mut self.seeds, de, next);
-                                self.state.set(next, (nd, l + el, t + secs));
+                                set_tree_state::<RESUMABLE>(&mut self.state, in_phase2, &mut phase2_undo, next, (nd, l + el, t + secs));
                                 heap.push(nd, next);
                             }
                         }
@@ -2916,6 +3192,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 let arcs = g.out_arcs(v);
                 let via_turns = if VIA { via.turns_at(de, v) } else { &[] };
                 let time_bound = match bound {
+                    ForwardBound::Time(_) if record_rim && t <= within_max => Some(within_max),
                     ForwardBound::Time(seconds) if t <= seconds => Some(seconds),
                     _ => None,
                 };
@@ -2970,19 +3247,38 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let nd = before + w;
                         let mut car_t_enter = None;
                         if let ForwardBound::Time(seconds) = bound
-                            && t <= seconds
                             && nd.is_finite()
                         {
-                            let t_enter = if CAR {
-                                let turn_secs = if car_prefers_turns { m.car_turn_seconds(physical, arc) } else { turn };
-                                let te = t + turn_secs;
-                                car_t_enter = Some(te);
-                                te
-                            } else {
-                                t
-                            };
-                            if t_enter <= seconds {
-                                limit = limit.max(before + w * time_share(secs, seconds - t_enter));
+                            if t <= seconds {
+                                let t_enter = if CAR {
+                                    let turn_secs = if car_prefers_turns { m.car_turn_seconds(physical, arc) } else { turn };
+                                    let te = t + turn_secs;
+                                    car_t_enter = Some(te);
+                                    te
+                                } else {
+                                    t
+                                };
+                                if t_enter <= seconds {
+                                    let ts = time_share(secs, seconds - t_enter);
+                                    limit = limit.max(before + w * ts);
+                                    if record_rim && ts < 1.0 && nd > limit {
+                                        limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                    }
+                                } else if record_rim && t_enter <= within_max && nd > limit {
+                                    limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                }
+                            } else if record_rim && t <= within_max && nd > limit {
+                                let t_enter = if CAR {
+                                    let turn_secs = if car_prefers_turns { m.car_turn_seconds(physical, arc) } else { turn };
+                                    let te = t + turn_secs;
+                                    car_t_enter = Some(te);
+                                    te
+                                } else {
+                                    t
+                                };
+                                if t_enter <= within_max {
+                                    limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                }
                             }
                         }
                         let label = if label.is_nan() { self.state.cost(arc) } else { label };
@@ -3002,7 +3298,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                                 } else {
                                     t + secs
                                 };
-                                self.state.set(arc, (nd, l + g.edge_len((arc >> 1) as usize), nt));
+                                set_tree_state::<RESUMABLE>(&mut self.state, in_phase2, &mut phase2_undo, arc, (nd, l + g.edge_len((arc >> 1) as usize), nt));
                                 heap.push(nd, arc);
                             }
                         }
@@ -3030,19 +3326,38 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let nd = before + w;
                         let mut car_t_enter = None;
                         if let ForwardBound::Time(seconds) = bound
-                            && t <= seconds
                             && nd.is_finite()
                         {
-                            let t_enter = if CAR {
-                                let turn_secs = if car_prefers_turns { m.car_turn_seconds(physical, arc) } else { turn };
-                                let te = t + turn_secs;
-                                car_t_enter = Some(te);
-                                te
-                            } else {
-                                t
-                            };
-                            if t_enter <= seconds {
-                                limit = limit.max(before + w * time_share(secs, seconds - t_enter));
+                            if t <= seconds {
+                                let t_enter = if CAR {
+                                    let turn_secs = if car_prefers_turns { m.car_turn_seconds(physical, arc) } else { turn };
+                                    let te = t + turn_secs;
+                                    car_t_enter = Some(te);
+                                    te
+                                } else {
+                                    t
+                                };
+                                if t_enter <= seconds {
+                                    let ts = time_share(secs, seconds - t_enter);
+                                    limit = limit.max(before + w * ts);
+                                    if record_rim && ts < 1.0 && nd > limit {
+                                        limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                    }
+                                } else if record_rim && t_enter <= within_max && nd > limit {
+                                    limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                }
+                            } else if record_rim && t <= within_max && nd > limit {
+                                let t_enter = if CAR {
+                                    let turn_secs = if car_prefers_turns { m.car_turn_seconds(physical, arc) } else { turn };
+                                    let te = t + turn_secs;
+                                    car_t_enter = Some(te);
+                                    te
+                                } else {
+                                    t
+                                };
+                                if t_enter <= within_max {
+                                    limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                }
                             }
                         }
                         if nd < self.state.cost(next) {
@@ -3061,7 +3376,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                                 } else {
                                     t + secs
                                 };
-                                self.state.set(next, (nd, l + g.edge_len((arc >> 1) as usize), nt));
+                                set_tree_state::<RESUMABLE>(
+                                    &mut self.state,
+                                    in_phase2,
+                                    &mut phase2_undo,
+                                    next,
+                                    (nd, l + g.edge_len((arc >> 1) as usize), nt),
+                                );
                                 heap.push(nd, next);
                             }
                         }
@@ -3070,9 +3391,35 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             }
         }
         drop(work);
-        self.frontier = bounded_at.unwrap_or_else(|| heap.peek_key().unwrap_or(INF));
-        heap.clear();
-        self.heap = heap;
+        self.frontier = bounded_at.unwrap_or_else(|| {
+            if RESUMABLE {
+                first_pruned.map_or_else(|| heap.peek_key().unwrap_or(INF), |(k, _)| k)
+            } else {
+                heap.peek_key().unwrap_or(INF)
+            }
+        });
+        if RESUMABLE {
+            self.finish_within(
+                heap,
+                WithinFinish {
+                    forward: true,
+                    seconds: within_seconds,
+                    max_seconds: within_max,
+                    limit,
+                    logical_settled,
+                    in_phase2,
+                    snap_heap,
+                    first_pruned: if in_phase2 { snap_first_pruned } else { first_pruned },
+                    phase1_limit,
+                    phase1_settled,
+                    limit_rim,
+                    phase2_undo,
+                },
+            );
+        } else {
+            heap.clear();
+            self.heap = heap;
+        }
     }
 
     /// Backward into `dst`: the cost from the start of each direction,
@@ -3124,30 +3471,57 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         pot_target: Option<Snap>,
     ) {
         if m.sided() {
-            self.backward_with::<false, true, false>(g, m, seeds, bound, cap, car_ends, pot_target)
+            self.backward_with::<false, true, false, false>(g, m, seeds, bound, cap, car_ends, pot_target, 0.0)
         } else if m.is_car() {
             if m.has_via_bans() {
-                self.backward_with::<true, false, true>(g, m, seeds, bound, cap, car_ends, pot_target)
+                self.backward_with::<true, false, true, false>(g, m, seeds, bound, cap, car_ends, pot_target, 0.0)
             } else {
-                self.backward_with::<false, false, true>(g, m, seeds, bound, cap, car_ends, pot_target)
+                self.backward_with::<false, false, true, false>(g, m, seeds, bound, cap, car_ends, pot_target, 0.0)
             }
         } else if m.has_via_bans() {
-            self.backward_with::<true, false, false>(g, m, seeds, bound, cap, car_ends, pot_target)
+            self.backward_with::<true, false, false, false>(g, m, seeds, bound, cap, car_ends, pot_target, 0.0)
         } else {
-            self.backward_with::<false, false, false>(g, m, seeds, bound, cap, car_ends, pot_target)
+            self.backward_with::<false, false, false, false>(g, m, seeds, bound, cap, car_ends, pot_target, 0.0)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn backward_with<const VIA: bool, const SIDES: bool, const CAR: bool>(
+    fn backward_bounded_with_ends_resumable(
         &mut self,
         g: &Graph,
         m: &Metric,
         seeds: &[Seed],
         bound: ForwardBound,
-        mut cap: Cap,
+        cap: Cap,
+        car_ends: crate::car::Ends,
+        max_seconds: f32,
+    ) {
+        if m.sided() {
+            self.backward_with::<false, true, false, true>(g, m, seeds, bound, cap, car_ends, None, max_seconds)
+        } else if m.is_car() {
+            if m.has_via_bans() {
+                self.backward_with::<true, false, true, true>(g, m, seeds, bound, cap, car_ends, None, max_seconds)
+            } else {
+                self.backward_with::<false, false, true, true>(g, m, seeds, bound, cap, car_ends, None, max_seconds)
+            }
+        } else if m.has_via_bans() {
+            self.backward_with::<true, false, false, true>(g, m, seeds, bound, cap, car_ends, None, max_seconds)
+        } else {
+            self.backward_with::<false, false, false, true>(g, m, seeds, bound, cap, car_ends, None, max_seconds)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn backward_with<const VIA: bool, const SIDES: bool, const CAR: bool, const RESUMABLE: bool>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        seeds: &[Seed],
+        bound: ForwardBound,
+        cap: Cap,
         car_ends: crate::car::Ends,
         pot_target: Option<Snap>,
+        max_seconds: f32,
     ) {
         let (origin, mut limit) = match bound {
             ForwardBound::Trip { goal, cost } => (goal, cost),
@@ -3187,6 +3561,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         self.pairs.begin();
         let mut heap = std::mem::take(&mut self.heap);
         heap.clear();
+        let mut limit_rim = Vec::new();
         for (seed_index, seed) in seeds.iter().enumerate() {
             let dst = &seed.snap;
             let el = g.edge_len(dst.edge as usize);
@@ -3203,11 +3578,20 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         let d = if LABELS { seed.cost + part } else { part };
                         let t = if LABELS { seed.seconds + time } else { time };
                         if let ForwardBound::Time(seconds) = bound {
-                            limit = limit.max(if LABELS {
-                                seed.cost + part * time_share(time, (seconds - seed.seconds).max(0.0))
+                            if LABELS {
+                                limit = limit.max(seed.cost + part * time_share(time, (seconds - seed.seconds).max(0.0)));
                             } else {
-                                d * time_share(time, seconds)
-                            });
+                                let ts = time_share(t, seconds);
+                                limit = limit.max(d * ts);
+                                if RESUMABLE && max_seconds > seconds && ts < 1.0 {
+                                    limit_rim.push(LimitArc {
+                                        before: 0.0,
+                                        w: d,
+                                        t_enter: 0.0,
+                                        secs: t,
+                                    });
+                                }
+                            }
                         }
                         for state in via.states::<VIA>(de) {
                             let state = if SIDES { sides::id(g, de, side) } else { state };
@@ -3228,37 +3612,108 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 }
             }
         }
+        let within = RESUMABLE.then_some(WithinRun {
+            max_seconds,
+            logical_settled: 0,
+            first_pruned: None,
+            limit_rim,
+        });
+        self.run_backward::<VIA, SIDES, CAR, RESUMABLE>(g, m, heap, origin, limit, bound, cap, tree_pot.as_deref_mut(), within);
+        if tree_pot.is_some() {
+            self.tree_pot = tree_pot;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_backward<const VIA: bool, const SIDES: bool, const CAR: bool, const RESUMABLE: bool>(
+        &mut self,
+        g: &Graph,
+        m: &Metric,
+        mut heap: Oct<u32>,
+        origin: [f64; 2],
+        mut limit: f32,
+        bound: ForwardBound,
+        mut cap: Cap,
+        mut pot: Option<&mut TreePotentials>,
+        within: Option<WithinRun>,
+    ) {
+        let (within_max, mut logical_settled, mut first_pruned, mut limit_rim) = if RESUMABLE {
+            let w = within.unwrap();
+            (w.max_seconds, w.logical_settled, w.first_pruned, w.limit_rim)
+        } else {
+            (0.0, 0, None, Vec::new())
+        };
+        let within_seconds = match bound {
+            ForwardBound::Time(s) => s,
+            ForwardBound::Trip { .. } => 0.0,
+        };
+        let record_resume = RESUMABLE && within_max > within_seconds;
+        let mut in_phase2 = false;
+        let mut snap_heap: Option<Oct<u32>> = None;
+        let mut snap_first_pruned: Option<(f32, u32)> = None;
+        let mut phase1_limit = limit;
+        let mut phase1_settled = logical_settled;
+        let mut phase2_undo: Vec<(u32, f32, f32, f32)> = Vec::new();
+
+        let via = g.via_tables(CAR);
         let control = self.control.clone();
         let mut work = control.batch();
         let mut reader = m.fast_reader();
         let paged = reader.is_paged();
         let nonnegative_turns = m.nonnegative_turns();
         let car_prefers_turns = CAR && (m.p.car_turn_extra != 0.0 || m.p.car_bend_extra != 0.0);
-        let mut pot = tree_pot.as_deref_mut();
-        while let Some((key, de)) = heap.pop() {
-            if self.control.is_cancelled() {
-                self.stopped = Some(SearchStopped::Cancelled);
-                heap.clear();
-                self.heap = heap;
-                self.tree_pot = tree_pot;
-                return;
+        loop {
+            if RESUMABLE {
+                let next = first_pruned.map_or_else(|| heap.peek_key().unwrap_or(INF), |(k, _)| k);
+                if next == INF {
+                    break;
+                }
+                if self.control.is_cancelled() {
+                    self.stopped = Some(SearchStopped::Cancelled);
+                    heap.clear();
+                    self.heap = heap;
+                    return;
+                }
+                if next > limit || next > cap.at || logical_settled >= cap.budget {
+                    break;
+                }
             }
-            if key > limit || key > cap.at || self.settled >= cap.budget {
+            let Some((key, de)) = (if RESUMABLE { first_pruned.take().or_else(|| heap.pop()) } else { heap.pop() }) else {
                 break;
+            };
+            if !RESUMABLE {
+                if self.control.is_cancelled() {
+                    self.stopped = Some(SearchStopped::Cancelled);
+                    heap.clear();
+                    self.heap = heap;
+                    return;
+                }
+                if key > limit || key > cap.at || self.settled >= cap.budget {
+                    break;
+                }
             }
             let d = self.state.cost(de);
             if key > d {
                 continue;
             }
             let (l, t) = self.state.meta_of(de);
-            self.stopped = work.settle(self.settled);
+            self.stopped = work.settle(if RESUMABLE { logical_settled } else { self.settled });
             if self.stopped.is_some() {
                 heap.clear();
                 self.heap = heap;
-                self.tree_pot = tree_pot;
                 return;
             }
+            if RESUMABLE && record_resume && !in_phase2 && t > within_seconds * cap.prune {
+                snap_heap = Some(clone_oct(&mut heap));
+                snap_first_pruned = Some((key, de));
+                phase1_limit = limit;
+                phase1_settled = logical_settled;
+                in_phase2 = true;
+            }
             self.settled += 1;
+            if RESUMABLE {
+                logical_settled += 1;
+            }
             if let ForwardBound::Time(seconds) = bound
                 && cap.at == INF
                 && cap.factor < INF
@@ -3277,6 +3732,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             {
                 continue;
             }
+            let record_rim = RESUMABLE && record_resume && !in_phase2;
             let (physical, side) = if SIDES {
                 sides::decode(g, de)
             } else {
@@ -3327,7 +3783,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     if !turn.is_finite() {
                         continue;
                     }
-                    let nd = d + turn + w;
+                    let before = d + turn;
+                    let nd = before + w;
                     let mut car_t_enter = None;
                     let within = match bound {
                         ForwardBound::Trip { .. } => nd < prev_cost && trip_within(g, m, &mut pot, g.tail(arc), origin, nd, limit),
@@ -3335,17 +3792,37 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             // As forward_time: every in-time route has an
                             // in-time part next to the finish; cover all of
                             // the next street that fits.
-                            if t <= seconds && nd.is_finite() {
-                                let t_enter = if CAR {
-                                    let turn_secs = if car_prefers_turns { m.car_turn_seconds(arc, physical) } else { turn };
-                                    let te = t + turn_secs;
-                                    car_t_enter = Some(te);
-                                    te
-                                } else {
-                                    t
-                                };
-                                if t_enter <= seconds {
-                                    limit = limit.max(d + turn + w * time_share(secs, seconds - t_enter));
+                            if nd.is_finite() {
+                                if t <= seconds {
+                                    let t_enter = if CAR {
+                                        let turn_secs = if car_prefers_turns { m.car_turn_seconds(arc, physical) } else { turn };
+                                        let te = t + turn_secs;
+                                        car_t_enter = Some(te);
+                                        te
+                                    } else {
+                                        t
+                                    };
+                                    if t_enter <= seconds {
+                                        let ts = time_share(secs, seconds - t_enter);
+                                        limit = limit.max(before + w * ts);
+                                        if record_rim && ts < 1.0 && nd > limit {
+                                            limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                        }
+                                    } else if record_rim && t_enter <= within_max && nd > limit {
+                                        limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                    }
+                                } else if record_rim && t <= within_max && nd > limit {
+                                    let t_enter = if CAR {
+                                        let turn_secs = if car_prefers_turns { m.car_turn_seconds(arc, physical) } else { turn };
+                                        let te = t + turn_secs;
+                                        car_t_enter = Some(te);
+                                        te
+                                    } else {
+                                        t
+                                    };
+                                    if t_enter <= within_max {
+                                        limit_rim.push(LimitArc { before, w, t_enter, secs });
+                                    }
                                 }
                             }
                             nd < prev_cost
@@ -3362,17 +3839,40 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         } else {
                             t + secs
                         };
-                        self.state.set(state, (nd, l + g.edge_len((arc >> 1) as usize), nt));
+                        set_tree_state::<RESUMABLE>(
+                            &mut self.state,
+                            in_phase2,
+                            &mut phase2_undo,
+                            state,
+                            (nd, l + g.edge_len((arc >> 1) as usize), nt),
+                        );
                         heap.push(nd, state);
                     }
                 }
             }
         }
         drop(work);
-        heap.clear();
-        self.heap = heap;
-        if tree_pot.is_some() {
-            self.tree_pot = tree_pot;
+        if RESUMABLE {
+            self.finish_within(
+                heap,
+                WithinFinish {
+                    forward: false,
+                    seconds: within_seconds,
+                    max_seconds: within_max,
+                    limit,
+                    logical_settled,
+                    in_phase2,
+                    snap_heap,
+                    first_pruned: if in_phase2 { snap_first_pruned } else { first_pruned },
+                    phase1_limit,
+                    phase1_settled,
+                    limit_rim,
+                    phase2_undo,
+                },
+            );
+        } else {
+            heap.clear();
+            self.heap = heap;
         }
     }
 
@@ -3533,6 +4033,117 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             }
         }
         best
+    }
+}
+
+impl TreeSearch<false> {
+    /// Like `forward_within`, retaining the exact pre-prune frontier so
+    /// `widen_within` can raise `seconds` up to `max_seconds` without
+    /// re-settling directions already finalized before the first time prune.
+    pub fn forward_within_resumable(&mut self, g: &Graph, m: &Metric, src: &Snap, seconds: f32, max_seconds: f32, budget: usize) {
+        let max_seconds = max_seconds.max(seconds);
+        let seed = [Seed::zero(*src)];
+        let car_ends = self.take_car_ends(m, &seed, true);
+        let spec = ForwardSpec {
+            bound: ForwardBound::Time(seconds),
+            pending: None,
+            early: None,
+            cap: Cap::within(budget),
+            pot_target: None,
+        };
+        if max_seconds > seconds {
+            self.forward_bounded_with_ends_resumable(g, m, &seed, spec, car_ends, max_seconds);
+        } else {
+            self.forward_bounded_with_ends(g, m, &seed, spec, car_ends);
+        }
+    }
+
+    /// Like `backward_within`, retaining the exact pre-prune frontier so
+    /// `widen_within` can raise `seconds` up to `max_seconds`.
+    pub fn backward_within_resumable(&mut self, g: &Graph, m: &Metric, dst: &Snap, seconds: f32, max_seconds: f32, budget: usize) {
+        let max_seconds = max_seconds.max(seconds);
+        let seed = [Seed::zero(*dst)];
+        let car_ends = self.take_car_ends(m, &seed, false);
+        let bound = ForwardBound::Time(seconds);
+        let cap = Cap::within(budget);
+        if max_seconds > seconds {
+            self.backward_bounded_with_ends_resumable(g, m, &seed, bound, cap, car_ends, max_seconds);
+        } else {
+            self.backward_bounded_with_ends(g, m, &seed, bound, cap, car_ends, None);
+        }
+    }
+
+    /// Widen a resumable `forward_within_resumable` or `backward_within_resumable`
+    /// search to a larger time bound `seconds <= max_seconds` (with total logical
+    /// settle cap `budget`), producing bit-for-bit identical tree state to a fresh
+    /// `forward_within` / `backward_within` at `seconds`.
+    ///
+    /// `self.settled` records only the new directions settled during this call
+    /// (the work charged to `self.control` by this widening step).
+    pub fn widen_within(&mut self, g: &Graph, m: &Metric, seconds: f32, budget: usize) {
+        self.settled = 0;
+        let Some(resume) = self.within_resume.take() else {
+            return;
+        };
+        let WithinResume {
+            forward,
+            seconds: prev_seconds,
+            max_seconds,
+            heap,
+            first_pruned,
+            mut limit,
+            settled: logical_settled,
+            limit_rim,
+            phase2_undo,
+        } = *resume;
+        assert!(
+            seconds >= prev_seconds && seconds <= max_seconds,
+            "widen_within seconds ({seconds}) must lie in [{prev_seconds}, {max_seconds}]"
+        );
+        self.stopped = self.control.stop(0);
+        if self.stopped.is_some() {
+            return;
+        }
+        for (id, oc, ol, ot) in phase2_undo.into_iter().rev() {
+            if oc < INF {
+                self.state.set(id, (oc, ol, ot));
+            } else {
+                self.state.cost.set(id, INF);
+            }
+        }
+        let record_next = max_seconds > seconds;
+        let mut next_rim = if record_next { Vec::with_capacity(limit_rim.len()) } else { Vec::new() };
+        for arc in limit_rim {
+            if arc.t_enter <= seconds {
+                let ts = time_share(arc.secs, seconds - arc.t_enter);
+                limit = limit.max(arc.before + arc.w * ts);
+                if record_next && ts < 1.0 && arc.before + arc.w > limit {
+                    next_rim.push(arc);
+                }
+            } else if record_next && arc.before + arc.w > limit {
+                next_rim.push(arc);
+            }
+        }
+        let bound = ForwardBound::Time(seconds);
+        let cap = Cap::within(budget);
+        let within = WithinRun {
+            max_seconds,
+            logical_settled,
+            first_pruned,
+            limit_rim: next_rim,
+        };
+        let paused = Paused {
+            heap,
+            limit,
+            bound,
+            pending: None,
+            cap,
+        };
+        if forward {
+            self.run_dispatch_resumable(g, m, paused, within);
+        } else {
+            self.run_backward_dispatch_resumable(g, m, paused, within);
+        }
     }
 }
 
