@@ -32,7 +32,8 @@ jobs:
       - run: cargo clippy --locked --release --all-targets --features sidewinder/tools -- -D warnings
       - run: cargo test --locked --release
       - name: Check release licenses
-        run: python3 scripts/package-licenses.py "$RUNNER_TEMP/licenses" "$(rustc -vV | sed -n 's/^host: //p')"
+        run: |
+          python3 scripts/package-licenses.py "$RUNNER_TEMP/licenses" "$(rustc -vV | sed -n 's/^host: //p')"
       - run: cargo test --locked --release -p sidewinder --features tools
 
   macos:
@@ -48,7 +49,8 @@ jobs:
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked --release
       - name: Check release licenses
-        run: python3 scripts/package-licenses.py "$RUNNER_TEMP/licenses" "$(rustc -vV | sed -n 's/^host: //p')"
+        run: |
+          python3 scripts/package-licenses.py "$RUNNER_TEMP/licenses" "$(rustc -vV | sed -n 's/^host: //p')"
 
   msrv:
     name: MSRV (Rust 1.88)
