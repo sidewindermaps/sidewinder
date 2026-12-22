@@ -260,9 +260,10 @@ fn customize_inner(
             }
         };
         assert_eq!(prep.junction.len(), n, "topology prep size mismatch");
-        assert_eq!(prep.level_items.len(), n, "topology prep level items mismatch");
+        let (level_first, level_items) = prep.levels(h);
+        assert_eq!(level_items.len(), n, "topology prep level items mismatch");
         assert!(
-            !prep.level_first.is_empty() && prep.level_first[0] == 0 && *prep.level_first.last().unwrap() as usize == n,
+            !level_first.is_empty() && level_first[0] == 0 && *level_first.last().unwrap() as usize == n,
             "topology prep level bounds mismatch"
         );
         let input = PhaseInput {

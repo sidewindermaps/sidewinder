@@ -65,17 +65,20 @@ pub struct SupernodeTree {
     /// Children CSR offsets (length `n_supernodes + 1`).
     pub child_first: Vec<u32>,
     /// Child supernode IDs, each supernode's slice ordered by descending
-    /// `subtree_tris` (ties broken by ascending supernode ID).
+    /// `subtree_work` (ties broken by ascending supernode ID).
     pub children: Vec<u32>,
     /// Root supernode IDs (`parent_sn[r] == NONE`), ordered by descending
-    /// `subtree_tris` (ties broken by ascending supernode ID).
+    /// `subtree_work` (ties broken by ascending supernode ID).
     pub roots: Vec<u32>,
-    /// Lower triangles (`z < x < y`) eliminated in each supernode's entire
-    /// subtree (including itself), saturating at `u32::MAX` (4.29B) to keep
-    /// continental-scale metadata compact.
-    pub subtree_tris: Vec<u32>,
+    /// Scaled subtree triangle work (`exact_subtree_tris.div_ceil(WORK_SCALE)`,
+    /// saturating at `u32::MAX`), representing up to `68.7B` lower triangles
+    /// without saturating on continental hierarchies while staying `4 B/sn`.
+    pub subtree_work: Vec<u32>,
     /// Exact total lower triangles across the entire hierarchy.
     pub total_tris: u64,
+    /// Maximum elimination-tree depth (longest path from any root to a leaf,
+    /// equal to the number of elimination-tree levels; `0` for an empty graph).
+    pub max_depth: u32,
 }
 
 /// Summary statistics for a [`SupernodeTree`].
@@ -84,6 +87,7 @@ pub struct SupernodeStats {
     pub n_ranks: usize,
     pub n_supernodes: usize,
     pub n_roots: usize,
+    pub max_depth: u32,
     pub max_width: usize,
     pub max_separator: usize,
     pub max_frontal: usize,
@@ -94,6 +98,9 @@ pub struct SupernodeStats {
 }
 
 impl SupernodeTree {
+    /// Triangle-count divisor for [`Self::subtree_work`] (`u32::MAX * 16 ≈ 68.7B`).
+    pub const WORK_SCALE: u64 = 16;
+
     /// Builds the supernodal elimination-tree decomposition of `h` in `O(N + M)`.
     pub fn new(h: &Hierarchy) -> Self {
         let n = h.n_states();
@@ -104,14 +111,15 @@ impl SupernodeTree {
                 child_first: vec![0],
                 children: Vec::new(),
                 roots: Vec::new(),
-                subtree_tris: Vec::new(),
+                subtree_work: Vec::new(),
                 total_tris: 0,
+                max_depth: 0,
             };
         }
 
         // 1. Partition 0..n into maximal consecutive supernode runs.
-        // On road graphs ~90%+ of supernodes are small, so reserving `n + 1`
-        // avoids a large reallocation copy; we shrink only if significantly smaller.
+        //    Reserve `n + 1` to avoid repeated reallocations, then trim spare
+        //    capacity once `n_sn` is known.
         let mut rank_first = Vec::with_capacity(n + 1);
         let mut sn_of_rank = vec![0u32; n];
         rank_first.push(0u32);
@@ -137,18 +145,34 @@ impl SupernodeTree {
             prev_hi = next_hi;
         }
         rank_first.push(n as u32);
-        if rank_first.len() * 4 < rank_first.capacity() * 3 {
-            rank_first.shrink_to_fit();
-        }
+        rank_first.shrink_to_fit();
 
         let n_sn = rank_first.len() - 1;
 
-        // 2. Link parent supernodes, count children, and accumulate subtree_tris
-        //    in a single bottom-up pass (0..n_sn is already topological).
+        // 2. Link parent supernodes and count children, then drop `sn_of_rank`
+        //    immediately before allocating exact subtree triangle accumulators.
         let mut parent_sn = vec![NONE; n_sn];
         let mut child_first = vec![0u32; n_sn + 1];
-        let mut subtree_tris = vec![0u32; n_sn];
         let mut roots = Vec::new();
+        for s in 0..n_sn {
+            let last = rank_first[s + 1] - 1;
+            let p = parent[last as usize];
+            if p != NONE && (p as usize) > (last as usize) && (p as usize) < n {
+                let psn = sn_of_rank[p as usize];
+                debug_assert!(psn as usize > s, "supernode parent must have strictly higher id");
+                parent_sn[s] = psn;
+                child_first[psn as usize + 1] += 1;
+            } else {
+                roots.push(s as u32);
+            }
+        }
+        drop(sn_of_rank);
+
+        // 3. Accumulate exact u64 subtree triangle counts bottom-up (0..n_sn is
+        //    topological) and compress to scaled u32 work (`div_ceil(16)`),
+        //    preserving exact heavy-first ordering up to 68.7B triangles.
+        let mut exact_sub = vec![0u64; n_sn];
+        let mut subtree_work = vec![0u32; n_sn];
         let mut total_tris = 0u64;
         for s in 0..n_sn {
             let first = rank_first[s];
@@ -158,24 +182,40 @@ impl SupernodeTree {
             let m = (up_first[last as usize + 1] - up_first[last as usize]) as u64;
             let own_tris = choose3(k + m) - choose3(m);
             total_tris += own_tris;
-            let own_sat = own_tris.min(u64::from(u32::MAX)) as u32;
-            let sub = subtree_tris[s].saturating_add(own_sat);
-            subtree_tris[s] = sub;
+            let sub = exact_sub[s] + own_tris;
+            exact_sub[s] = sub;
+            subtree_work[s] = sub.div_ceil(Self::WORK_SCALE).min(u64::from(u32::MAX)) as u32;
 
-            let p = parent[last as usize];
-            if p != NONE && (p as usize) > (last as usize) && (p as usize) < n {
-                let psn = sn_of_rank[p as usize];
-                debug_assert!(psn as usize > s, "supernode parent must have strictly higher id");
-                parent_sn[s] = psn;
-                child_first[psn as usize + 1] += 1;
-                subtree_tris[psn as usize] = subtree_tris[psn as usize].saturating_add(sub);
-            } else {
-                roots.push(s as u32);
+            let psn = parent_sn[s];
+            if psn != NONE {
+                exact_sub[psn as usize] += sub;
             }
         }
-        drop(sn_of_rank);
+        drop(exact_sub);
 
-        // 3. Build children CSR.
+        // 4. Compute exact elimination-tree max depth in a top-down linear pass
+        //    using only a transient `depth_last` array.
+        let mut depth_last = vec![0u32; n_sn];
+        let mut max_depth = 0u32;
+        for s in (0..n_sn).rev() {
+            let first = rank_first[s];
+            let end = rank_first[s + 1];
+            let last = end - 1;
+            let psn = parent_sn[s];
+            let d_last = if psn == NONE {
+                1
+            } else {
+                let p_rank = parent[last as usize];
+                let p_last = rank_first[psn as usize + 1] - 1;
+                depth_last[psn as usize] + (p_last - p_rank) + 1
+            };
+            depth_last[s] = d_last;
+            max_depth = max_depth.max(d_last + (last - first));
+        }
+        drop(depth_last);
+
+        // 5. Build children CSR and sort each child list + `roots` by descending
+        //    `subtree_work` (ties broken by ascending supernode ID).
         let mut acc = 0u32;
         for c in &mut child_first {
             acc += *c;
@@ -192,8 +232,6 @@ impl SupernodeTree {
         }
         drop(at);
 
-        // 4. Sort each child list and `roots` by descending `subtree_tris` so
-        //    heavy subtrees are scheduled first and stack depth stays small.
         for s in 0..n_sn {
             let lo = child_first[s] as usize;
             let hi = child_first[s + 1] as usize;
@@ -201,15 +239,15 @@ impl SupernodeTree {
             if len == 2 {
                 let a = children[lo];
                 let b = children[lo + 1];
-                if subtree_tris[b as usize] > subtree_tris[a as usize] {
+                if subtree_work[b as usize] > subtree_work[a as usize] {
                     children[lo] = b;
                     children[lo + 1] = a;
                 }
             } else if len > 2 {
-                children[lo..hi].sort_unstable_by(|&a, &b| subtree_tris[b as usize].cmp(&subtree_tris[a as usize]).then_with(|| a.cmp(&b)));
+                children[lo..hi].sort_unstable_by(|&a, &b| subtree_work[b as usize].cmp(&subtree_work[a as usize]).then_with(|| a.cmp(&b)));
             }
         }
-        roots.sort_unstable_by(|&a, &b| subtree_tris[b as usize].cmp(&subtree_tris[a as usize]).then_with(|| a.cmp(&b)));
+        roots.sort_unstable_by(|&a, &b| subtree_work[b as usize].cmp(&subtree_work[a as usize]).then_with(|| a.cmp(&b)));
 
         Self {
             rank_first,
@@ -217,8 +255,9 @@ impl SupernodeTree {
             child_first,
             children,
             roots,
-            subtree_tris,
+            subtree_work,
             total_tris,
+            max_depth,
         }
     }
 
@@ -296,7 +335,7 @@ impl SupernodeTree {
         self.parent_sn[sn as usize]
     }
 
-    /// Child supernode IDs of `sn`, ordered by descending `subtree_tris`.
+    /// Child supernode IDs of `sn`, ordered by descending `subtree_work`.
     #[inline(always)]
     pub fn children(&self, sn: u32) -> &[u32] {
         let lo = self.child_first[sn as usize] as usize;
@@ -304,22 +343,29 @@ impl SupernodeTree {
         &self.children[lo..hi]
     }
 
-    /// Root supernode IDs, ordered by descending `subtree_tris`.
+    /// Root supernode IDs, ordered by descending `subtree_work`.
     #[inline(always)]
     pub fn roots(&self) -> &[u32] {
         &self.roots
     }
 
-    /// Lower triangles eliminated in `sn`'s subtree (including `sn`), saturating at `u32::MAX`.
+    /// Estimated lower triangles eliminated in `sn`'s subtree (including `sn`),
+    /// rounded up to a multiple of [`Self::WORK_SCALE`] (`0` iff exact count is `0`).
     #[inline(always)]
     pub fn subtree_tris(&self, sn: u32) -> u64 {
-        u64::from(self.subtree_tris[sn as usize])
+        u64::from(self.subtree_work[sn as usize]) * Self::WORK_SCALE
     }
 
     /// Exact total lower triangles across all connected components.
     #[inline]
     pub fn total_tris(&self) -> u64 {
         self.total_tris
+    }
+
+    /// Maximum elimination-tree depth (equals the number of elimination-tree levels).
+    #[inline]
+    pub fn max_depth(&self) -> u32 {
+        self.max_depth
     }
 
     /// Maps an elimination rank back to its owning supernode ID in `O(log S)`.
@@ -335,7 +381,7 @@ impl SupernodeTree {
             + self.child_first.len() * 4
             + self.children.len() * 4
             + self.roots.len() * 4
-            + self.subtree_tris.len() * 4
+            + self.subtree_work.len() * 4
     }
 
     /// Computes summary statistics for diagnostics and benchmarking.
@@ -344,6 +390,7 @@ impl SupernodeTree {
             n_ranks: self.n_ranks(),
             n_supernodes: self.n_supernodes(),
             n_roots: self.roots.len(),
+            max_depth: self.max_depth,
             bytes: self.bytes(),
             ..SupernodeStats::default()
         };
@@ -370,7 +417,7 @@ impl SupernodeTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hierarchy::{JunctionEdges, Junctions, OrderParams, junction_hierarchy, junction_order};
+    use crate::hierarchy::{JunctionEdges, Junctions, OrderParams, customize, junction_hierarchy, junction_order};
 
     fn make_hierarchy(n: usize, edges: &[(u32, u32)], order: &[u32]) -> Hierarchy {
         let coords = vec![[0i32, 0]; n];
@@ -406,6 +453,9 @@ mod tests {
         assert_eq!(*tree.rank_first.last().unwrap() as usize, n);
         assert_eq!(tree.child_first[0], 0);
         assert_eq!(*tree.child_first.last().unwrap() as usize, tree.children.len());
+        assert_eq!(tree.max_depth() as usize, customize::levels(h).0.len() - 1);
+        assert_eq!(tree.max_depth(), h.depth().0);
+        assert_eq!(tree.stats(h).max_depth, tree.max_depth());
 
         let mut total_children = 0usize;
         let mut total_arcs = 0usize;
@@ -435,7 +485,7 @@ mod tests {
             let ch = tree.children(s);
             total_children += ch.len();
             for pair in ch.windows(2) {
-                assert!(tree.subtree_tris(pair[0]) >= tree.subtree_tris(pair[1]));
+                assert!(tree.subtree_work[pair[0] as usize] >= tree.subtree_work[pair[1] as usize]);
             }
         }
         assert_eq!(total_arcs, h.n_arcs());
@@ -459,6 +509,7 @@ mod tests {
         assert_eq!(t.n_supernodes(), 0);
         assert_eq!(t.roots().len(), 0);
         assert_eq!(t.total_tris(), 0);
+        assert_eq!(t.max_depth(), 0);
 
         let single = make_hierarchy(1, &[], &[0]);
         let t = SupernodeTree::new(&single);

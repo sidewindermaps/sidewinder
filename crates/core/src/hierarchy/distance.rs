@@ -216,7 +216,7 @@ pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, scope: Scope) -> Customi
     customize_until(g, h, down, scope, &|| false).expect("never stopped")
 }
 
-/// Customizes physical distances on `h` for `scope`, polling `stop` before each level.
+/// Customizes physical distances on `h` for `scope`, polling `stop` cooperatively.
 pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, scope: Scope, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
     let prep = TopologyPrep::new(h);
     customize_with_prep(g, h, down, &prep, scope, stop)

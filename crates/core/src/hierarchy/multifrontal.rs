@@ -7,8 +7,14 @@
 //! - Bottom-up symmetric customization (`basic_symmetric`, `f64` per arc)
 //! - Top-down perfect / pruned customization (`perfect_directed`)
 //!
+//! All sequential traversals use explicit heap-allocated DFS stacks and parallel
+//! dispatchers unroll single-heavy-child spines iteratively with a bounded
+//! multi-way fork depth, guaranteeing O(1) / bounded OS stack usage even on
+//! pathologically deep elimination trees.
+//!
 //! Every arc weight is 100% bit-for-bit identical (`f64::to_bits()`) to the
-//! level-by-level sparse reference on any number of Rayon threads.
+//! level-by-level sparse reference on any number of Rayon threads (with `-0.0`
+//! normalized to `+0.0`).
 
 use super::supernode::{SupernodeTree, tri_len, tri_row_start};
 use super::{Hierarchy, Junctions};
@@ -21,9 +27,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// reusable stack workspace with zero per-supernode heap allocations.
 const PAR_SUBTREE_TRIS: u64 = 1 << 15;
 
+/// Maximum genuine multi-way parallel fork depth before switching to the
+/// iterative sequential evaluator (bounds OS stack usage on pathological graphs
+/// even under `par_subtree_tris = 0`).
+const MAX_PAR_DEPTH: u32 = 64;
+
 /// Minimum element count per leaf task when splitting a huge frontal matrix's
 /// trailing rows across threads via `rayon::join`.
 const PAR_FRONT_CHUNK_ELEMS: usize = 1 << 14;
+
+/// Converts a non-negative `f32` weight to `f64`, normalizing `-0.0` to `+0.0`
+/// (preserving `+INF` and every positive finite value bit-for-bit) so `f64::min`
+/// is strictly associative and commutative.
+#[inline(always)]
+fn weight_f64(w: f32) -> f64 {
+    f64::from(w) + 0.0
+}
 
 /// Cooperative cancellation latch ensuring `stop` is never invoked concurrently
 /// by multiple Rayon threads while keeping hot-path polling to a relaxed load.
@@ -68,6 +87,13 @@ impl<'a> StopLatch<'a> {
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
+}
+
+/// Explicit stack frame for iterative post-order bottom-up traversal.
+struct BottomUpFrame {
+    sn: u32,
+    cb_mark: usize,
+    next_child: usize,
 }
 
 /// Finds `target` in sorted separator `sep`, using a branch-light linear scan
@@ -215,45 +241,6 @@ fn split_tri_row_mid(f: usize, r_lo: usize, r_hi: usize) -> usize {
     f - 1 - rem_mid
 }
 
-// ============================================================================
-// Directed Bottom-Up Multifrontal Customization (`[f64; 2]` per arc)
-// ============================================================================
-
-struct DirectedCtx<'a> {
-    h: &'a Hierarchy,
-    j: &'a Junctions<'a>,
-    weights: &'a [f32],
-    junction: &'a [u32],
-    tree: &'a SupernodeTree,
-    w: &'a [[AtomicU64; 2]],
-    heavy: usize,
-    latch: &'a StopLatch<'a>,
-}
-
-#[derive(Default)]
-struct DirectedScratch {
-    cb_up: Vec<f64>,
-    cb_dn: Vec<f64>,
-    front_up: Vec<f64>,
-    front_dn: Vec<f64>,
-    map: Vec<u32>,
-}
-
-struct DirectedCb {
-    up: Vec<f64>,
-    dn: Vec<f64>,
-}
-
-impl DirectedCb {
-    #[inline]
-    fn empty() -> Self {
-        Self {
-            up: Vec::new(),
-            dn: Vec::new(),
-        }
-    }
-}
-
 /// Relaxes one row slice `dst` against a single pivot row `src` shifted by `c`.
 #[inline(always)]
 fn relax_row_1(dst: &mut [f64], c: f64, src: &[f64]) {
@@ -279,6 +266,47 @@ fn relax_row_4(dst: &mut [f64], c: [f64; 4], s: [&[f64]; 4]) {
         relax_row_1(dst, c1, s1);
         relax_row_1(dst, c2, s2);
         relax_row_1(dst, c3, s3);
+    }
+}
+
+// ============================================================================
+// Directed Bottom-Up Multifrontal Customization (`[f64; 2]` per arc)
+// ============================================================================
+
+struct DirectedCtx<'a> {
+    h: &'a Hierarchy,
+    j: &'a Junctions<'a>,
+    weights: &'a [f32],
+    junction: &'a [u32],
+    tree: &'a SupernodeTree,
+    w: &'a [[AtomicU64; 2]],
+    heavy: usize,
+    par_subtree_tris: u64,
+    latch: &'a StopLatch<'a>,
+}
+
+#[derive(Default)]
+struct DirectedScratch {
+    cb_up: Vec<f64>,
+    cb_dn: Vec<f64>,
+    front_up: Vec<f64>,
+    front_dn: Vec<f64>,
+    map: Vec<u32>,
+    frames: Vec<BottomUpFrame>,
+}
+
+struct DirectedCb {
+    up: Vec<f64>,
+    dn: Vec<f64>,
+}
+
+impl DirectedCb {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            up: Vec::new(),
+            dn: Vec::new(),
+        }
     }
 }
 
@@ -583,8 +611,8 @@ fn seed_directed_frontal(ctx: &DirectedCtx<'_>, first: u32, end: u32, sep: &[u32
                     (end - x - 1) as usize + find_in_sep(sep, r).expect("a stretch missing from the hierarchy")
                 };
                 let idx = row_off + col_rel;
-                front_up[idx] = front_up[idx].min(f64::from(ctx.weights[de as usize]));
-                front_dn[idx] = front_dn[idx].min(f64::from(ctx.weights[(de ^ 1) as usize]));
+                front_up[idx] = front_up[idx].min(weight_f64(ctx.weights[de as usize]));
+                front_dn[idx] = front_dn[idx].min(weight_f64(ctx.weights[(de ^ 1) as usize]));
             }
         }
     }
@@ -600,9 +628,10 @@ fn store_directed_arcs(ctx: &DirectedCtx<'_>, first: u32, split: usize, front_up
     }
 }
 
-/// Evaluates `sn`'s subtree sequentially, appending `sn`'s contribution block
-/// onto `scratch.cb_up`/`scratch.cb_dn` (when `sn` has a parent and `m >= 2`).
-fn eval_directed_seq(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScratch, tick: &mut u32) -> bool {
+/// Evaluates a leaf supernode (`children.is_empty()`), pushing its contribution
+/// block onto `scratch.cb_up`/`scratch.cb_dn` if `has_parent && m >= 2`.
+#[inline]
+fn eval_directed_leaf(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScratch, tick: &mut u32) -> bool {
     *tick = tick.wrapping_add(1);
     if (*tick & 255) == 0 && ctx.latch.poll() {
         return false;
@@ -613,57 +642,24 @@ fn eval_directed_seq(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScrat
     let k = (end - first) as usize;
     let sep = ctx.h.up(end - 1);
     let m = sep.len();
-    let children = ctx.tree.children(sn);
     let has_parent = ctx.tree.parent(sn) != NONE;
 
-    // Fast path 1: single root vertex with no upward arcs.
     if k == 1 && m == 0 {
-        let cb_mark = scratch.cb_up.len();
-        for &c in children {
-            if !eval_directed_seq(ctx, c, scratch, tick) {
-                return false;
-            }
-        }
-        scratch.cb_up.truncate(cb_mark);
-        scratch.cb_dn.truncate(cb_mark);
         return true;
     }
 
-    // Fast path 2: single vertex with 1 upward arc (F = 2, cb_len = 0).
     if k == 1 && m == 1 {
         let x = first;
         let p = sep[0];
         let mut u0 = f64::INFINITY;
         let mut d0 = f64::INFINITY;
-        if !children.is_empty() {
-            let cb_mark = scratch.cb_up.len();
-            for &c in children {
-                if !eval_directed_seq(ctx, c, scratch, tick) {
-                    return false;
-                }
-            }
-            let mut cursor = cb_mark;
-            for &c in children {
-                let u_c = ctx.h.up(ctx.tree.last_rank(c));
-                let clen = tri_len(u_c.len());
-                if clen > 0 {
-                    if u_c.len() == 2 && u_c[0] == x && u_c[1] == p {
-                        u0 = u0.min(scratch.cb_up[cursor]);
-                        d0 = d0.min(scratch.cb_dn[cursor]);
-                    }
-                    cursor += clen;
-                }
-            }
-            scratch.cb_up.truncate(cb_mark);
-            scratch.cb_dn.truncate(cb_mark);
-        }
         let v = ctx.junction[x as usize];
         for &de in ctx.j.out_arcs(v) {
             let r = ctx.h.rank[ctx.j.head(de) as usize];
             if r > x {
                 assert_eq!(r, p, "a stretch missing from the hierarchy");
-                u0 = u0.min(f64::from(ctx.weights[de as usize]));
-                d0 = d0.min(f64::from(ctx.weights[(de ^ 1) as usize]));
+                u0 = u0.min(weight_f64(ctx.weights[de as usize]));
+                d0 = d0.min(weight_f64(ctx.weights[(de ^ 1) as usize]));
             }
         }
         let arc_lo = ctx.h.up_first[x as usize] as usize;
@@ -672,8 +668,7 @@ fn eval_directed_seq(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScrat
         return true;
     }
 
-    // Fast path 3: leaf single vertex with small separator (no child scatters, no frontal fill).
-    if k == 1 && children.is_empty() && m <= 16 {
+    if k == 1 && m <= 16 {
         let x = first;
         let mut own_u = [f64::INFINITY; 16];
         let mut own_d = [f64::INFINITY; 16];
@@ -682,8 +677,8 @@ fn eval_directed_seq(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScrat
             let r = ctx.h.rank[ctx.j.head(de) as usize];
             if r > x {
                 let pos = find_in_sep(sep, r).expect("a stretch missing from the hierarchy");
-                own_u[pos] = own_u[pos].min(f64::from(ctx.weights[de as usize]));
-                own_d[pos] = own_d[pos].min(f64::from(ctx.weights[(de ^ 1) as usize]));
+                own_u[pos] = own_u[pos].min(weight_f64(ctx.weights[de as usize]));
+                own_d[pos] = own_d[pos].min(weight_f64(ctx.weights[(de ^ 1) as usize]));
             }
         }
         let arc_lo = ctx.h.up_first[x as usize] as usize;
@@ -707,12 +702,82 @@ fn eval_directed_seq(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScrat
         return true;
     }
 
-    // General path: evaluate children onto stack, assemble frontal matrix, eliminate, push CB.
-    let cb_mark = scratch.cb_up.len();
-    for &c in children {
-        if !eval_directed_seq(ctx, c, scratch, tick) {
-            return false;
+    let f = k + m;
+    let tlen = tri_len(f);
+    let split = tri_row_start(f, k);
+    scratch.front_up.clear();
+    scratch.front_up.resize(tlen, f64::INFINITY);
+    scratch.front_dn.clear();
+    scratch.front_dn.resize(tlen, f64::INFINITY);
+    seed_directed_frontal(ctx, first, end, sep, f, &mut scratch.front_up, &mut scratch.front_dn);
+
+    if !eliminate_directed(f, k, &mut scratch.front_up, &mut scratch.front_dn, ctx.heavy, ctx.latch) {
+        return false;
+    }
+    store_directed_arcs(ctx, first, split, &scratch.front_up, &scratch.front_dn);
+
+    if has_parent && split < tlen {
+        scratch.cb_up.extend_from_slice(&scratch.front_up[split..tlen]);
+        scratch.cb_dn.extend_from_slice(&scratch.front_dn[split..tlen]);
+    }
+    true
+}
+
+/// Finishes an internal supernode once all of its children have pushed their
+/// contribution blocks onto `scratch.cb_up[cb_mark..]`.
+#[inline]
+fn finish_directed_internal(ctx: &DirectedCtx<'_>, sn: u32, cb_mark: usize, scratch: &mut DirectedScratch, tick: &mut u32) -> bool {
+    *tick = tick.wrapping_add(1);
+    if (*tick & 255) == 0 && ctx.latch.poll() {
+        return false;
+    }
+
+    let first = ctx.tree.first_rank(sn);
+    let end = ctx.tree.end_rank(sn);
+    let k = (end - first) as usize;
+    let sep = ctx.h.up(end - 1);
+    let m = sep.len();
+    let children = ctx.tree.children(sn);
+    let has_parent = ctx.tree.parent(sn) != NONE;
+
+    if k == 1 && m == 0 {
+        scratch.cb_up.truncate(cb_mark);
+        scratch.cb_dn.truncate(cb_mark);
+        return true;
+    }
+
+    if k == 1 && m == 1 {
+        let x = first;
+        let p = sep[0];
+        let mut u0 = f64::INFINITY;
+        let mut d0 = f64::INFINITY;
+        let mut cursor = cb_mark;
+        for &c in children {
+            let u_c = ctx.h.up(ctx.tree.last_rank(c));
+            let clen = tri_len(u_c.len());
+            if clen > 0 {
+                if u_c.len() == 2 && u_c[0] == x && u_c[1] == p {
+                    u0 = u0.min(scratch.cb_up[cursor]);
+                    d0 = d0.min(scratch.cb_dn[cursor]);
+                }
+                cursor += clen;
+            }
         }
+        scratch.cb_up.truncate(cb_mark);
+        scratch.cb_dn.truncate(cb_mark);
+        let v = ctx.junction[x as usize];
+        for &de in ctx.j.out_arcs(v) {
+            let r = ctx.h.rank[ctx.j.head(de) as usize];
+            if r > x {
+                assert_eq!(r, p, "a stretch missing from the hierarchy");
+                u0 = u0.min(weight_f64(ctx.weights[de as usize]));
+                d0 = d0.min(weight_f64(ctx.weights[(de ^ 1) as usize]));
+            }
+        }
+        let arc_lo = ctx.h.up_first[x as usize] as usize;
+        ctx.w[arc_lo][0].store(u0.to_bits(), Ordering::Relaxed);
+        ctx.w[arc_lo][1].store(d0.to_bits(), Ordering::Relaxed);
+        return true;
     }
 
     let f = k + m;
@@ -761,24 +826,51 @@ fn eval_directed_seq(ctx: &DirectedCtx<'_>, sn: u32, scratch: &mut DirectedScrat
     true
 }
 
-/// Evaluates `sn`'s subtree in parallel across heavy branches, returning `sn`'s
-/// contribution block (`None` on cancellation).
-fn eval_directed_par(ctx: &DirectedCtx<'_>, sn: u32) -> Option<DirectedCb> {
-    if ctx.latch.poll() {
-        return None;
+/// Evaluates `root_sn`'s entire subtree sequentially using an explicit heap DFS
+/// stack (O(1) OS call stack frames at any tree depth), appending `root_sn`'s
+/// contribution block onto `scratch.cb_up`/`scratch.cb_dn`.
+fn eval_directed_seq(ctx: &DirectedCtx<'_>, root_sn: u32, scratch: &mut DirectedScratch, tick: &mut u32) -> bool {
+    if ctx.tree.children(root_sn).is_empty() {
+        return eval_directed_leaf(ctx, root_sn, scratch, tick);
     }
-    if ctx.tree.subtree_tris(sn) < PAR_SUBTREE_TRIS {
-        let mut scratch = DirectedScratch::default();
-        let mut tick = 0u32;
-        if !eval_directed_seq(ctx, sn, &mut scratch, &mut tick) {
-            return None;
+    scratch.frames.clear();
+    scratch.frames.push(BottomUpFrame {
+        sn: root_sn,
+        cb_mark: scratch.cb_up.len(),
+        next_child: 0,
+    });
+    while let Some(frame) = scratch.frames.last_mut() {
+        let sn = frame.sn;
+        let children = ctx.tree.children(sn);
+        if frame.next_child < children.len() {
+            let c = children[frame.next_child];
+            frame.next_child += 1;
+            if ctx.tree.children(c).is_empty() {
+                if !eval_directed_leaf(ctx, c, scratch, tick) {
+                    return false;
+                }
+            } else {
+                let mark = scratch.cb_up.len();
+                scratch.frames.push(BottomUpFrame {
+                    sn: c,
+                    cb_mark: mark,
+                    next_child: 0,
+                });
+            }
+        } else {
+            let frame = scratch.frames.pop().unwrap();
+            if !finish_directed_internal(ctx, frame.sn, frame.cb_mark, scratch, tick) {
+                return false;
+            }
         }
-        return Some(DirectedCb {
-            up: scratch.cb_up,
-            dn: scratch.cb_dn,
-        });
     }
+    true
+}
 
+/// Evaluates one spine supernode whose sole heavy child `children[0]` already
+/// produced `heavy0_cb`, using reusable `scratch` to avoid per-node allocations
+/// along deep single-child spines.
+fn finish_directed_spine_node(ctx: &DirectedCtx<'_>, sn: u32, heavy0_cb: DirectedCb, scratch: &mut DirectedScratch, tick: &mut u32) -> Option<DirectedCb> {
     let first = ctx.tree.first_rank(sn);
     let end = ctx.tree.end_rank(sn);
     let k = (end - first) as usize;
@@ -790,9 +882,93 @@ fn eval_directed_par(ctx: &DirectedCtx<'_>, sn: u32) -> Option<DirectedCb> {
     let children = ctx.tree.children(sn);
     let has_parent = ctx.tree.parent(sn) != NONE;
 
-    let n_heavy = children.partition_point(|&c| ctx.tree.subtree_tris(c) >= PAR_SUBTREE_TRIS);
+    scratch.cb_up.clear();
+    scratch.cb_dn.clear();
+    for &c in &children[1..] {
+        if !eval_directed_seq(ctx, c, scratch, tick) {
+            return None;
+        }
+    }
+
+    scratch.front_up.clear();
+    scratch.front_up.resize(tlen, f64::INFINITY);
+    scratch.front_dn.clear();
+    scratch.front_dn.resize(tlen, f64::INFINITY);
+
+    seed_directed_frontal(ctx, first, end, sep, f, &mut scratch.front_up, &mut scratch.front_dn);
+
+    if !heavy0_cb.up.is_empty() {
+        let u_c0 = ctx.h.up(ctx.tree.last_rank(children[0]));
+        scatter_directed(
+            first,
+            end,
+            sep,
+            f,
+            u_c0,
+            &heavy0_cb.up,
+            &heavy0_cb.dn,
+            &mut scratch.front_up,
+            &mut scratch.front_dn,
+            &mut scratch.map,
+        );
+    }
+    drop(heavy0_cb);
+
+    let mut cursor = 0usize;
+    for &c in &children[1..] {
+        let u_c = ctx.h.up(ctx.tree.last_rank(c));
+        let clen = tri_len(u_c.len());
+        if clen > 0 {
+            scatter_directed(
+                first,
+                end,
+                sep,
+                f,
+                u_c,
+                &scratch.cb_up[cursor..cursor + clen],
+                &scratch.cb_dn[cursor..cursor + clen],
+                &mut scratch.front_up,
+                &mut scratch.front_dn,
+                &mut scratch.map,
+            );
+            cursor += clen;
+        }
+    }
+    scratch.cb_up.clear();
+    scratch.cb_dn.clear();
+
+    if !eliminate_directed(f, k, &mut scratch.front_up, &mut scratch.front_dn, ctx.heavy, ctx.latch) {
+        return None;
+    }
+    store_directed_arcs(ctx, first, split, &scratch.front_up, &scratch.front_dn);
+
+    if has_parent && split < tlen {
+        Some(DirectedCb {
+            up: scratch.front_up[split..tlen].to_vec(),
+            dn: scratch.front_dn[split..tlen].to_vec(),
+        })
+    } else {
+        Some(DirectedCb::empty())
+    }
+}
+
+/// Forks parallel children of `sn` (`n_heavy` heavy children, possibly plus
+/// light children) at recursion depth `par_depth`, then assembles and eliminates `sn`.
+fn eval_directed_par_fork(ctx: &DirectedCtx<'_>, sn: u32, n_heavy: usize, par_depth: u32) -> Option<DirectedCb> {
+    let first = ctx.tree.first_rank(sn);
+    let end = ctx.tree.end_rank(sn);
+    let k = (end - first) as usize;
+    let sep = ctx.h.up(end - 1);
+    let m = sep.len();
+    let f = k + m;
+    let tlen = tri_len(f);
+    let split = tri_row_start(f, k);
+    let children = ctx.tree.children(sn);
+    let has_parent = ctx.tree.parent(sn) != NONE;
+
     let heavy_children = &children[..n_heavy];
     let light_children = &children[n_heavy..];
+    let next_depth = par_depth + 1;
 
     let eval_light = || -> Option<DirectedScratch> {
         let mut scratch = DirectedScratch::default();
@@ -808,29 +984,45 @@ fn eval_directed_par(ctx: &DirectedCtx<'_>, sn: u32) -> Option<DirectedCb> {
     let (heavy_cbs, light_scratch): (Vec<DirectedCb>, Option<DirectedScratch>) = match (n_heavy, light_children.is_empty()) {
         (0, true) => (Vec::new(), None),
         (0, false) => (Vec::new(), Some(eval_light()?)),
-        (1, true) => (vec![eval_directed_par(ctx, heavy_children[0])?], None),
+        (1, true) => (vec![eval_directed_par(ctx, heavy_children[0], next_depth)?], None),
         (1, false) => {
-            let (h0, ls) = rayon::join(|| eval_directed_par(ctx, heavy_children[0]), eval_light);
+            let (h0, ls) = rayon::join(|| eval_directed_par(ctx, heavy_children[0], next_depth), eval_light);
             (vec![h0?], Some(ls?))
         }
         (2, true) => {
-            let (h0, h1) = rayon::join(|| eval_directed_par(ctx, heavy_children[0]), || eval_directed_par(ctx, heavy_children[1]));
+            let (h0, h1) = rayon::join(
+                || eval_directed_par(ctx, heavy_children[0], next_depth),
+                || eval_directed_par(ctx, heavy_children[1], next_depth),
+            );
             (vec![h0?, h1?], None)
         }
         (2, false) => {
             let ((h0, h1), ls) = rayon::join(
-                || rayon::join(|| eval_directed_par(ctx, heavy_children[0]), || eval_directed_par(ctx, heavy_children[1])),
+                || {
+                    rayon::join(
+                        || eval_directed_par(ctx, heavy_children[0], next_depth),
+                        || eval_directed_par(ctx, heavy_children[1], next_depth),
+                    )
+                },
                 eval_light,
             );
             (vec![h0?, h1?], Some(ls?))
         }
         (_, true) => {
-            let cbs = heavy_children.par_iter().map(|&c| eval_directed_par(ctx, c)).collect::<Option<Vec<_>>>()?;
+            let cbs = heavy_children
+                .par_iter()
+                .map(|&c| eval_directed_par(ctx, c, next_depth))
+                .collect::<Option<Vec<_>>>()?;
             (cbs, None)
         }
         (_, false) => {
             let (cbs, ls) = rayon::join(
-                || heavy_children.par_iter().map(|&c| eval_directed_par(ctx, c)).collect::<Option<Vec<_>>>(),
+                || {
+                    heavy_children
+                        .par_iter()
+                        .map(|&c| eval_directed_par(ctx, c, next_depth))
+                        .collect::<Option<Vec<_>>>()
+                },
                 eval_light,
             );
             (cbs?, Some(ls?))
@@ -892,6 +1084,54 @@ fn eval_directed_par(ctx: &DirectedCtx<'_>, sn: u32) -> Option<DirectedCb> {
     }
 }
 
+/// Evaluates `start_sn`'s subtree in parallel across heavy branches while
+/// iteratively unrolling single-heavy-child spines and bounding recursion depth
+/// at `MAX_PAR_DEPTH`.
+fn eval_directed_par(ctx: &DirectedCtx<'_>, start_sn: u32, par_depth: u32) -> Option<DirectedCb> {
+    let mut spine: Vec<u32> = Vec::new();
+    let mut cur = start_sn;
+    let mut cur_cb = loop {
+        if ctx.latch.poll() {
+            return None;
+        }
+        if par_depth >= MAX_PAR_DEPTH || ctx.tree.subtree_tris(cur) < ctx.par_subtree_tris {
+            let mut scratch = DirectedScratch::default();
+            let mut tick = 0u32;
+            if !eval_directed_seq(ctx, cur, &mut scratch, &mut tick) {
+                return None;
+            }
+            break DirectedCb {
+                up: scratch.cb_up,
+                dn: scratch.cb_dn,
+            };
+        }
+        let children = ctx.tree.children(cur);
+        let n_heavy = children.partition_point(|&c| ctx.tree.subtree_tris(c) >= ctx.par_subtree_tris);
+        if n_heavy == 1 {
+            let light_tris: u64 = children[1..].iter().map(|&c| ctx.tree.subtree_tris(c)).sum();
+            if children.len() == 1 || light_tris < ctx.par_subtree_tris {
+                spine.push(cur);
+                cur = children[0];
+                continue;
+            }
+        }
+        break eval_directed_par_fork(ctx, cur, n_heavy, par_depth)?;
+    };
+
+    if !spine.is_empty() {
+        let mut scratch = DirectedScratch::default();
+        let mut tick = 0u32;
+        while let Some(sn) = spine.pop() {
+            tick = tick.wrapping_add(1);
+            if (tick & 255) == 0 && ctx.latch.poll() {
+                return None;
+            }
+            cur_cb = finish_directed_spine_node(ctx, sn, cur_cb, &mut scratch, &mut tick)?;
+        }
+    }
+    Some(cur_cb)
+}
+
 /// Multifrontal bottom-up directed basic customization (`[f64; 2]` per arc).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn basic_directed(
@@ -901,6 +1141,35 @@ pub(crate) fn basic_directed(
     junction: &[u32],
     tree: &SupernodeTree,
     heavy: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<[AtomicU64; 2]>> {
+    basic_directed_inner(h, j, weights, junction, tree, heavy, PAR_SUBTREE_TRIS, stop)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn basic_directed_with_par(
+    h: &Hierarchy,
+    j: &Junctions<'_>,
+    weights: &[f32],
+    junction: &[u32],
+    tree: &SupernodeTree,
+    heavy: usize,
+    par_subtree_tris: u64,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<[AtomicU64; 2]>> {
+    basic_directed_inner(h, j, weights, junction, tree, heavy, par_subtree_tris, stop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn basic_directed_inner(
+    h: &Hierarchy,
+    j: &Junctions<'_>,
+    weights: &[f32],
+    junction: &[u32],
+    tree: &SupernodeTree,
+    heavy: usize,
+    par_subtree_tris: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<[AtomicU64; 2]>> {
     let n = h.n_states();
@@ -916,13 +1185,8 @@ pub(crate) fn basic_directed(
 
     let n_arcs = h.n_arcs();
     assert_eq!(h.up_first[n] as usize, n_arcs, "hierarchy up_first bounds mismatch");
-    // Every arc in 0..n_arcs belongs to exactly one supernode and is written before
-    // `Some(w)` is returned, so lazy zero-initialized allocation avoids touching the
-    // entire output buffer twice.
-    let w: Vec<[AtomicU64; 2]> = vec![[0u64; 2]; n_arcs]
-        .into_iter()
-        .map(|[a, b]| [AtomicU64::new(a), AtomicU64::new(b)])
-        .collect();
+    let inf = f64::INFINITY.to_bits();
+    let w: Vec<[AtomicU64; 2]> = (0..n_arcs).into_par_iter().map(|_| [AtomicU64::new(inf), AtomicU64::new(inf)]).collect();
     if tree.is_empty() {
         return Some(w);
     }
@@ -935,19 +1199,20 @@ pub(crate) fn basic_directed(
         tree,
         w: &w,
         heavy,
+        par_subtree_tris,
         latch: &latch,
     };
 
     let roots = tree.roots();
-    let n_heavy = roots.partition_point(|&r| tree.subtree_tris(r) >= PAR_SUBTREE_TRIS);
+    let n_heavy = roots.partition_point(|&r| tree.subtree_tris(r) >= par_subtree_tris);
     let heavy_roots = &roots[..n_heavy];
     let light_roots = &roots[n_heavy..];
 
     let run_heavy = || -> bool {
         if heavy_roots.len() == 1 {
-            eval_directed_par(&ctx, heavy_roots[0]).is_some()
+            eval_directed_par(&ctx, heavy_roots[0], 0).is_some()
         } else {
-            heavy_roots.par_iter().all(|&r| eval_directed_par(&ctx, r).is_some())
+            heavy_roots.par_iter().all(|&r| eval_directed_par(&ctx, r, 0).is_some())
         }
     };
     let run_light = || -> bool {
@@ -992,6 +1257,7 @@ struct SymmetricCtx<'a> {
     tree: &'a SupernodeTree,
     w: &'a [AtomicU64],
     heavy: usize,
+    par_subtree_tris: u64,
     latch: &'a StopLatch<'a>,
 }
 
@@ -1000,6 +1266,7 @@ struct SymmetricScratch {
     cb: Vec<f64>,
     front: Vec<f64>,
     map: Vec<u32>,
+    frames: Vec<BottomUpFrame>,
 }
 
 #[inline]
@@ -1205,7 +1472,7 @@ fn seed_symmetric_frontal(ctx: &SymmetricCtx<'_>, first: u32, end: u32, sep: &[u
                         (end - x - 1) as usize + find_in_sep(sep, r).expect("a stretch missing from the hierarchy")
                     };
                     let idx = row_off + col_rel;
-                    front[idx] = front[idx].min(f64::from(len));
+                    front[idx] = front[idx].min(weight_f64(len));
                 }
             }
         }
@@ -1220,7 +1487,8 @@ fn store_symmetric_arcs(ctx: &SymmetricCtx<'_>, first: u32, split: usize, front:
     }
 }
 
-fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricScratch, tick: &mut u32) -> bool {
+#[inline]
+fn eval_symmetric_leaf(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricScratch, tick: &mut u32) -> bool {
     *tick = tick.wrapping_add(1);
     if (*tick & 255) == 0 && ctx.latch.poll() {
         return false;
@@ -1231,17 +1499,9 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
     let k = (end - first) as usize;
     let sep = ctx.h.up(end - 1);
     let m = sep.len();
-    let children = ctx.tree.children(sn);
     let has_parent = ctx.tree.parent(sn) != NONE;
 
     if k == 1 && m == 0 {
-        let cb_mark = scratch.cb.len();
-        for &c in children {
-            if !eval_symmetric_seq(ctx, c, scratch, tick) {
-                return false;
-            }
-        }
-        scratch.cb.truncate(cb_mark);
         return true;
     }
 
@@ -1249,26 +1509,6 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
         let x = first;
         let p = sep[0];
         let mut v0 = f64::INFINITY;
-        if !children.is_empty() {
-            let cb_mark = scratch.cb.len();
-            for &c in children {
-                if !eval_symmetric_seq(ctx, c, scratch, tick) {
-                    return false;
-                }
-            }
-            let mut cursor = cb_mark;
-            for &c in children {
-                let u_c = ctx.h.up(ctx.tree.last_rank(c));
-                let clen = tri_len(u_c.len());
-                if clen > 0 {
-                    if u_c.len() == 2 && u_c[0] == x && u_c[1] == p {
-                        v0 = v0.min(scratch.cb[cursor]);
-                    }
-                    cursor += clen;
-                }
-            }
-            scratch.cb.truncate(cb_mark);
-        }
         let v = ctx.junction[x as usize];
         for &de in ctx.j.out_arcs(v) {
             let r = ctx.h.rank[ctx.j.head(de) as usize];
@@ -1276,7 +1516,7 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
                 let len = ctx.stretch_len[(de >> 1) as usize];
                 if len.is_finite() {
                     assert_eq!(r, p, "a stretch missing from the hierarchy");
-                    v0 = v0.min(f64::from(len));
+                    v0 = v0.min(weight_f64(len));
                 }
             }
         }
@@ -1285,7 +1525,7 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
         return true;
     }
 
-    if k == 1 && children.is_empty() && m <= 16 {
+    if k == 1 && m <= 16 {
         let x = first;
         let mut own = [f64::INFINITY; 16];
         let v = ctx.junction[x as usize];
@@ -1295,13 +1535,13 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
                 let len = ctx.stretch_len[(de >> 1) as usize];
                 if len.is_finite() {
                     let pos = find_in_sep(sep, r).expect("a stretch missing from the hierarchy");
-                    own[pos] = own[pos].min(f64::from(len));
+                    own[pos] = own[pos].min(weight_f64(len));
                 }
             }
         }
         let arc_lo = ctx.h.up_first[x as usize] as usize;
-        for i in 0..m {
-            ctx.w[arc_lo + i].store(own[i].to_bits(), Ordering::Relaxed);
+        for (dst, &val) in ctx.w[arc_lo..arc_lo + m].iter().zip(&own[..m]) {
+            dst.store(val.to_bits(), Ordering::Relaxed);
         }
         if has_parent {
             let clen = tri_len(m);
@@ -1316,11 +1556,74 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
         return true;
     }
 
-    let cb_mark = scratch.cb.len();
-    for &c in children {
-        if !eval_symmetric_seq(ctx, c, scratch, tick) {
-            return false;
+    let f = k + m;
+    let tlen = tri_len(f);
+    let split = tri_row_start(f, k);
+    scratch.front.clear();
+    scratch.front.resize(tlen, f64::INFINITY);
+    seed_symmetric_frontal(ctx, first, end, sep, f, &mut scratch.front);
+
+    if !eliminate_symmetric(f, k, &mut scratch.front, ctx.heavy, ctx.latch) {
+        return false;
+    }
+    store_symmetric_arcs(ctx, first, split, &scratch.front);
+
+    if has_parent && split < tlen {
+        scratch.cb.extend_from_slice(&scratch.front[split..tlen]);
+    }
+    true
+}
+
+#[inline]
+fn finish_symmetric_internal(ctx: &SymmetricCtx<'_>, sn: u32, cb_mark: usize, scratch: &mut SymmetricScratch, tick: &mut u32) -> bool {
+    *tick = tick.wrapping_add(1);
+    if (*tick & 255) == 0 && ctx.latch.poll() {
+        return false;
+    }
+
+    let first = ctx.tree.first_rank(sn);
+    let end = ctx.tree.end_rank(sn);
+    let k = (end - first) as usize;
+    let sep = ctx.h.up(end - 1);
+    let m = sep.len();
+    let children = ctx.tree.children(sn);
+    let has_parent = ctx.tree.parent(sn) != NONE;
+
+    if k == 1 && m == 0 {
+        scratch.cb.truncate(cb_mark);
+        return true;
+    }
+
+    if k == 1 && m == 1 {
+        let x = first;
+        let p = sep[0];
+        let mut v0 = f64::INFINITY;
+        let mut cursor = cb_mark;
+        for &c in children {
+            let u_c = ctx.h.up(ctx.tree.last_rank(c));
+            let clen = tri_len(u_c.len());
+            if clen > 0 {
+                if u_c.len() == 2 && u_c[0] == x && u_c[1] == p {
+                    v0 = v0.min(scratch.cb[cursor]);
+                }
+                cursor += clen;
+            }
         }
+        scratch.cb.truncate(cb_mark);
+        let v = ctx.junction[x as usize];
+        for &de in ctx.j.out_arcs(v) {
+            let r = ctx.h.rank[ctx.j.head(de) as usize];
+            if r > x {
+                let len = ctx.stretch_len[(de >> 1) as usize];
+                if len.is_finite() {
+                    assert_eq!(r, p, "a stretch missing from the hierarchy");
+                    v0 = v0.min(weight_f64(len));
+                }
+            }
+        }
+        let arc_lo = ctx.h.up_first[x as usize] as usize;
+        ctx.w[arc_lo].store(v0.to_bits(), Ordering::Relaxed);
+        return true;
     }
 
     let f = k + m;
@@ -1363,19 +1666,47 @@ fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, sn: u32, scratch: &mut SymmetricSc
     true
 }
 
-fn eval_symmetric_par(ctx: &SymmetricCtx<'_>, sn: u32) -> Option<Vec<f64>> {
-    if ctx.latch.poll() {
-        return None;
+/// Evaluates `root_sn`'s entire subtree sequentially using an explicit heap DFS
+/// stack (O(1) OS call stack frames at any tree depth).
+fn eval_symmetric_seq(ctx: &SymmetricCtx<'_>, root_sn: u32, scratch: &mut SymmetricScratch, tick: &mut u32) -> bool {
+    if ctx.tree.children(root_sn).is_empty() {
+        return eval_symmetric_leaf(ctx, root_sn, scratch, tick);
     }
-    if ctx.tree.subtree_tris(sn) < PAR_SUBTREE_TRIS {
-        let mut scratch = SymmetricScratch::default();
-        let mut tick = 0u32;
-        if !eval_symmetric_seq(ctx, sn, &mut scratch, &mut tick) {
-            return None;
+    scratch.frames.clear();
+    scratch.frames.push(BottomUpFrame {
+        sn: root_sn,
+        cb_mark: scratch.cb.len(),
+        next_child: 0,
+    });
+    while let Some(frame) = scratch.frames.last_mut() {
+        let sn = frame.sn;
+        let children = ctx.tree.children(sn);
+        if frame.next_child < children.len() {
+            let c = children[frame.next_child];
+            frame.next_child += 1;
+            if ctx.tree.children(c).is_empty() {
+                if !eval_symmetric_leaf(ctx, c, scratch, tick) {
+                    return false;
+                }
+            } else {
+                let mark = scratch.cb.len();
+                scratch.frames.push(BottomUpFrame {
+                    sn: c,
+                    cb_mark: mark,
+                    next_child: 0,
+                });
+            }
+        } else {
+            let frame = scratch.frames.pop().unwrap();
+            if !finish_symmetric_internal(ctx, frame.sn, frame.cb_mark, scratch, tick) {
+                return false;
+            }
         }
-        return Some(scratch.cb);
     }
+    true
+}
 
+fn finish_symmetric_spine_node(ctx: &SymmetricCtx<'_>, sn: u32, heavy0_cb: Vec<f64>, scratch: &mut SymmetricScratch, tick: &mut u32) -> Option<Vec<f64>> {
     let first = ctx.tree.first_rank(sn);
     let end = ctx.tree.end_rank(sn);
     let k = (end - first) as usize;
@@ -1387,9 +1718,70 @@ fn eval_symmetric_par(ctx: &SymmetricCtx<'_>, sn: u32) -> Option<Vec<f64>> {
     let children = ctx.tree.children(sn);
     let has_parent = ctx.tree.parent(sn) != NONE;
 
-    let n_heavy = children.partition_point(|&c| ctx.tree.subtree_tris(c) >= PAR_SUBTREE_TRIS);
+    scratch.cb.clear();
+    for &c in &children[1..] {
+        if !eval_symmetric_seq(ctx, c, scratch, tick) {
+            return None;
+        }
+    }
+
+    scratch.front.clear();
+    scratch.front.resize(tlen, f64::INFINITY);
+    seed_symmetric_frontal(ctx, first, end, sep, f, &mut scratch.front);
+
+    if !heavy0_cb.is_empty() {
+        let u_c0 = ctx.h.up(ctx.tree.last_rank(children[0]));
+        scatter_symmetric(first, end, sep, f, u_c0, &heavy0_cb, &mut scratch.front, &mut scratch.map);
+    }
+    drop(heavy0_cb);
+
+    let mut cursor = 0usize;
+    for &c in &children[1..] {
+        let u_c = ctx.h.up(ctx.tree.last_rank(c));
+        let clen = tri_len(u_c.len());
+        if clen > 0 {
+            scatter_symmetric(
+                first,
+                end,
+                sep,
+                f,
+                u_c,
+                &scratch.cb[cursor..cursor + clen],
+                &mut scratch.front,
+                &mut scratch.map,
+            );
+            cursor += clen;
+        }
+    }
+    scratch.cb.clear();
+
+    if !eliminate_symmetric(f, k, &mut scratch.front, ctx.heavy, ctx.latch) {
+        return None;
+    }
+    store_symmetric_arcs(ctx, first, split, &scratch.front);
+
+    if has_parent && split < tlen {
+        Some(scratch.front[split..tlen].to_vec())
+    } else {
+        Some(Vec::new())
+    }
+}
+
+fn eval_symmetric_par_fork(ctx: &SymmetricCtx<'_>, sn: u32, n_heavy: usize, par_depth: u32) -> Option<Vec<f64>> {
+    let first = ctx.tree.first_rank(sn);
+    let end = ctx.tree.end_rank(sn);
+    let k = (end - first) as usize;
+    let sep = ctx.h.up(end - 1);
+    let m = sep.len();
+    let f = k + m;
+    let tlen = tri_len(f);
+    let split = tri_row_start(f, k);
+    let children = ctx.tree.children(sn);
+    let has_parent = ctx.tree.parent(sn) != NONE;
+
     let heavy_children = &children[..n_heavy];
     let light_children = &children[n_heavy..];
+    let next_depth = par_depth + 1;
 
     let eval_light = || -> Option<SymmetricScratch> {
         let mut scratch = SymmetricScratch::default();
@@ -1405,29 +1797,45 @@ fn eval_symmetric_par(ctx: &SymmetricCtx<'_>, sn: u32) -> Option<Vec<f64>> {
     let (heavy_cbs, light_scratch): (Vec<Vec<f64>>, Option<SymmetricScratch>) = match (n_heavy, light_children.is_empty()) {
         (0, true) => (Vec::new(), None),
         (0, false) => (Vec::new(), Some(eval_light()?)),
-        (1, true) => (vec![eval_symmetric_par(ctx, heavy_children[0])?], None),
+        (1, true) => (vec![eval_symmetric_par(ctx, heavy_children[0], next_depth)?], None),
         (1, false) => {
-            let (h0, ls) = rayon::join(|| eval_symmetric_par(ctx, heavy_children[0]), eval_light);
+            let (h0, ls) = rayon::join(|| eval_symmetric_par(ctx, heavy_children[0], next_depth), eval_light);
             (vec![h0?], Some(ls?))
         }
         (2, true) => {
-            let (h0, h1) = rayon::join(|| eval_symmetric_par(ctx, heavy_children[0]), || eval_symmetric_par(ctx, heavy_children[1]));
+            let (h0, h1) = rayon::join(
+                || eval_symmetric_par(ctx, heavy_children[0], next_depth),
+                || eval_symmetric_par(ctx, heavy_children[1], next_depth),
+            );
             (vec![h0?, h1?], None)
         }
         (2, false) => {
             let ((h0, h1), ls) = rayon::join(
-                || rayon::join(|| eval_symmetric_par(ctx, heavy_children[0]), || eval_symmetric_par(ctx, heavy_children[1])),
+                || {
+                    rayon::join(
+                        || eval_symmetric_par(ctx, heavy_children[0], next_depth),
+                        || eval_symmetric_par(ctx, heavy_children[1], next_depth),
+                    )
+                },
                 eval_light,
             );
             (vec![h0?, h1?], Some(ls?))
         }
         (_, true) => {
-            let cbs = heavy_children.par_iter().map(|&c| eval_symmetric_par(ctx, c)).collect::<Option<Vec<_>>>()?;
+            let cbs = heavy_children
+                .par_iter()
+                .map(|&c| eval_symmetric_par(ctx, c, next_depth))
+                .collect::<Option<Vec<_>>>()?;
             (cbs, None)
         }
         (_, false) => {
             let (cbs, ls) = rayon::join(
-                || heavy_children.par_iter().map(|&c| eval_symmetric_par(ctx, c)).collect::<Option<Vec<_>>>(),
+                || {
+                    heavy_children
+                        .par_iter()
+                        .map(|&c| eval_symmetric_par(ctx, c, next_depth))
+                        .collect::<Option<Vec<_>>>()
+                },
                 eval_light,
             );
             (cbs?, Some(ls?))
@@ -1473,6 +1881,48 @@ fn eval_symmetric_par(ctx: &SymmetricCtx<'_>, sn: u32) -> Option<Vec<f64>> {
     }
 }
 
+fn eval_symmetric_par(ctx: &SymmetricCtx<'_>, start_sn: u32, par_depth: u32) -> Option<Vec<f64>> {
+    let mut spine: Vec<u32> = Vec::new();
+    let mut cur = start_sn;
+    let mut cur_cb = loop {
+        if ctx.latch.poll() {
+            return None;
+        }
+        if par_depth >= MAX_PAR_DEPTH || ctx.tree.subtree_tris(cur) < ctx.par_subtree_tris {
+            let mut scratch = SymmetricScratch::default();
+            let mut tick = 0u32;
+            if !eval_symmetric_seq(ctx, cur, &mut scratch, &mut tick) {
+                return None;
+            }
+            break scratch.cb;
+        }
+        let children = ctx.tree.children(cur);
+        let n_heavy = children.partition_point(|&c| ctx.tree.subtree_tris(c) >= ctx.par_subtree_tris);
+        if n_heavy == 1 {
+            let light_tris: u64 = children[1..].iter().map(|&c| ctx.tree.subtree_tris(c)).sum();
+            if children.len() == 1 || light_tris < ctx.par_subtree_tris {
+                spine.push(cur);
+                cur = children[0];
+                continue;
+            }
+        }
+        break eval_symmetric_par_fork(ctx, cur, n_heavy, par_depth)?;
+    };
+
+    if !spine.is_empty() {
+        let mut scratch = SymmetricScratch::default();
+        let mut tick = 0u32;
+        while let Some(sn) = spine.pop() {
+            tick = tick.wrapping_add(1);
+            if (tick & 255) == 0 && ctx.latch.poll() {
+                return None;
+            }
+            cur_cb = finish_symmetric_spine_node(ctx, sn, cur_cb, &mut scratch, &mut tick)?;
+        }
+    }
+    Some(cur_cb)
+}
+
 /// Multifrontal bottom-up symmetric basic customization (`f64` per arc, `SWDIST01`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn basic_symmetric(
@@ -1482,6 +1932,35 @@ pub(crate) fn basic_symmetric(
     junction: &[u32],
     tree: &SupernodeTree,
     heavy: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<AtomicU64>> {
+    basic_symmetric_inner(h, j, stretch_len, junction, tree, heavy, PAR_SUBTREE_TRIS, stop)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn basic_symmetric_with_par(
+    h: &Hierarchy,
+    j: &Junctions<'_>,
+    stretch_len: &[f32],
+    junction: &[u32],
+    tree: &SupernodeTree,
+    heavy: usize,
+    par_subtree_tris: u64,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<AtomicU64>> {
+    basic_symmetric_inner(h, j, stretch_len, junction, tree, heavy, par_subtree_tris, stop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn basic_symmetric_inner(
+    h: &Hierarchy,
+    j: &Junctions<'_>,
+    stretch_len: &[f32],
+    junction: &[u32],
+    tree: &SupernodeTree,
+    heavy: usize,
+    par_subtree_tris: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Vec<AtomicU64>> {
     let n = h.n_states();
@@ -1497,7 +1976,8 @@ pub(crate) fn basic_symmetric(
 
     let n_arcs = h.n_arcs();
     assert_eq!(h.up_first[n] as usize, n_arcs, "hierarchy up_first bounds mismatch");
-    let w: Vec<AtomicU64> = vec![0u64; n_arcs].into_iter().map(AtomicU64::new).collect();
+    let inf = f64::INFINITY.to_bits();
+    let w: Vec<AtomicU64> = (0..n_arcs).into_par_iter().map(|_| AtomicU64::new(inf)).collect();
     if tree.is_empty() {
         return Some(w);
     }
@@ -1510,19 +1990,20 @@ pub(crate) fn basic_symmetric(
         tree,
         w: &w,
         heavy,
+        par_subtree_tris,
         latch: &latch,
     };
 
     let roots = tree.roots();
-    let n_heavy = roots.partition_point(|&r| tree.subtree_tris(r) >= PAR_SUBTREE_TRIS);
+    let n_heavy = roots.partition_point(|&r| tree.subtree_tris(r) >= par_subtree_tris);
     let heavy_roots = &roots[..n_heavy];
     let light_roots = &roots[n_heavy..];
 
     let run_heavy = || -> bool {
         if heavy_roots.len() == 1 {
-            eval_symmetric_par(&ctx, heavy_roots[0]).is_some()
+            eval_symmetric_par(&ctx, heavy_roots[0], 0).is_some()
         } else {
-            heavy_roots.par_iter().all(|&r| eval_symmetric_par(&ctx, r).is_some())
+            heavy_roots.par_iter().all(|&r| eval_symmetric_par(&ctx, r, 0).is_some())
         }
     };
     let run_light = || -> bool {
@@ -1564,6 +2045,7 @@ struct PerfectCtx<'a> {
     w: &'a [[AtomicU64; 2]],
     prune: bool,
     heavy: usize,
+    par_subtree_tris: u64,
     latch: &'a StopLatch<'a>,
 }
 
@@ -1580,6 +2062,8 @@ struct PerfectScratch {
     best_dn: Vec<f64>,
     /// Reusable child-to-parent index map.
     map: Vec<u32>,
+    /// Explicit LIFO supernode stack matching `sep_up`/`sep_dn` 1-to-1.
+    todo: Vec<u32>,
 }
 
 /// Gathers a child's `m_c × m_c` packed upper-triangular perfect separator
@@ -1839,263 +2323,293 @@ fn compute_perfect_frontal(
     Some(changed)
 }
 
-/// Evaluates `sn` and its entire subtree top-down sequentially.
-/// On entry, the top `tri_len(m)` entries of `scratch.sep_up`/`scratch.sep_dn`
-/// hold `sn`'s parent-supplied perfect separator matrix `P_{U_sn}`, which this
-/// function pops before recursing into `sn`'s children.
-fn eval_perfect_seq(ctx: &PerfectCtx<'_>, sn: u32, scratch: &mut PerfectScratch, tick: &mut u32) -> Option<u64> {
-    *tick = tick.wrapping_add(1);
-    if (*tick & 255) == 0 && ctx.latch.poll() {
-        return None;
-    }
+/// Evaluates `root_sn` and its entire subtree top-down iteratively (O(1) OS call
+/// stack frames at any tree depth). On entry, the top `tri_len(m)` entries of
+/// `scratch.sep_up`/`scratch.sep_dn` hold `root_sn`'s parent-supplied perfect
+/// separator matrix `P_{U_root}`, which this function consumes before returning.
+fn eval_perfect_seq(ctx: &PerfectCtx<'_>, root_sn: u32, scratch: &mut PerfectScratch, tick: &mut u32) -> Option<u64> {
+    scratch.todo.clear();
+    scratch.todo.push(root_sn);
+    let mut total_changed = 0u64;
 
-    let first = ctx.tree.first_rank(sn);
-    let end = ctx.tree.end_rank(sn);
-    let k = (end - first) as usize;
-    let sep = ctx.h.up(end - 1);
-    let m = sep.len();
-    let f = k + m;
-    let split = tri_row_start(f, k);
-    let sep_len = tri_len(m);
-    let tlen = split + sep_len;
-    let children = ctx.tree.children(sn);
+    while let Some(sn) = scratch.todo.pop() {
+        *tick = tick.wrapping_add(1);
+        if (*tick & 255) == 0 && ctx.latch.poll() {
+            return None;
+        }
 
-    let sep_base = scratch.sep_up.len() - sep_len;
+        let first = ctx.tree.first_rank(sn);
+        let end = ctx.tree.end_rank(sn);
+        let k = (end - first) as usize;
+        let sep = ctx.h.up(end - 1);
+        let m = sep.len();
+        let f = k + m;
+        let split = tri_row_start(f, k);
+        let sep_len = tri_len(m);
+        let tlen = split + sep_len;
+        let children = ctx.tree.children(sn);
+        let sep_base = scratch.sep_up.len() - sep_len;
 
-    // Fast path: leaf single vertex needs no frontal copy — relax directly against `sep_up`/`sep_dn`.
-    if k == 1 && children.is_empty() {
-        if m < 2 {
+        // Fast path: leaf single vertex needs no frontal copy — relax directly against `sep_up`/`sep_dn`.
+        if k == 1 && children.is_empty() {
+            if m < 2 {
+                scratch.sep_up.truncate(sep_base);
+                scratch.sep_dn.truncate(sep_base);
+                continue;
+            }
+            let arc_lo = ctx.h.up_first[first as usize] as usize;
+            let w_row = &ctx.w[arc_lo..arc_lo + m];
+            scratch.front_up.clear();
+            scratch.front_dn.clear();
+            for pair in w_row {
+                scratch.front_up.push(f64::from_bits(pair[0].load(Ordering::Relaxed)));
+                scratch.front_dn.push(f64::from_bits(pair[1].load(Ordering::Relaxed)));
+            }
+            relax_perfect_row(
+                m,
+                &scratch.front_up,
+                &scratch.front_dn,
+                &scratch.sep_up[sep_base..],
+                &scratch.sep_dn[sep_base..],
+                &mut scratch.best_up,
+                &mut scratch.best_dn,
+                ctx.heavy,
+            );
             scratch.sep_up.truncate(sep_base);
             scratch.sep_dn.truncate(sep_base);
-            return Some(0);
+            for idx in 0..m {
+                let was_u = scratch.front_up[idx];
+                let now_u = scratch.best_up[idx];
+                if now_u < was_u {
+                    total_changed += u64::from(was_u.is_finite());
+                    let out_u = if ctx.prune { f64::INFINITY } else { now_u };
+                    w_row[idx][0].store(out_u.to_bits(), Ordering::Relaxed);
+                }
+                let was_d = scratch.front_dn[idx];
+                let now_d = scratch.best_dn[idx];
+                if now_d < was_d {
+                    total_changed += u64::from(was_d.is_finite());
+                    let out_d = if ctx.prune { f64::INFINITY } else { now_d };
+                    w_row[idx][1].store(out_d.to_bits(), Ordering::Relaxed);
+                }
+            }
+            continue;
         }
-        let arc_lo = ctx.h.up_first[first as usize] as usize;
-        let w_row = &ctx.w[arc_lo..arc_lo + m];
+
+        // Load `sn`'s basic arcs [0..split] and pop its perfect separator [split..tlen].
         scratch.front_up.clear();
+        scratch.front_up.reserve(tlen);
         scratch.front_dn.clear();
-        for pair in w_row {
+        scratch.front_dn.reserve(tlen);
+        let arc_lo = ctx.h.up_first[first as usize] as usize;
+        for pair in &ctx.w[arc_lo..arc_lo + split] {
             scratch.front_up.push(f64::from_bits(pair[0].load(Ordering::Relaxed)));
             scratch.front_dn.push(f64::from_bits(pair[1].load(Ordering::Relaxed)));
         }
-        relax_perfect_row(
-            m,
-            &scratch.front_up,
-            &scratch.front_dn,
-            &scratch.sep_up[sep_base..],
-            &scratch.sep_dn[sep_base..],
-            &mut scratch.best_up,
-            &mut scratch.best_dn,
-            ctx.heavy,
-        );
+        scratch.front_up.extend_from_slice(&scratch.sep_up[sep_base..]);
+        scratch.front_dn.extend_from_slice(&scratch.sep_dn[sep_base..]);
         scratch.sep_up.truncate(sep_base);
         scratch.sep_dn.truncate(sep_base);
-        let mut changed = 0u64;
-        for idx in 0..m {
-            let was_u = scratch.front_up[idx];
-            let now_u = scratch.best_up[idx];
-            if now_u < was_u {
-                changed += u64::from(was_u.is_finite());
-                let out_u = if ctx.prune { f64::INFINITY } else { now_u };
-                w_row[idx][0].store(out_u.to_bits(), Ordering::Relaxed);
-            }
-            let was_d = scratch.front_dn[idx];
-            let now_d = scratch.best_dn[idx];
-            if now_d < was_d {
-                changed += u64::from(was_d.is_finite());
-                let out_d = if ctx.prune { f64::INFINITY } else { now_d };
-                w_row[idx][1].store(out_d.to_bits(), Ordering::Relaxed);
-            }
-        }
-        return Some(changed);
-    }
 
-    // Load `sn`'s basic arcs [0..split] and pop its perfect separator [split..tlen].
-    scratch.front_up.clear();
-    scratch.front_up.reserve(tlen);
-    scratch.front_dn.clear();
-    scratch.front_dn.reserve(tlen);
-    let arc_lo = ctx.h.up_first[first as usize] as usize;
-    for pair in &ctx.w[arc_lo..arc_lo + split] {
-        scratch.front_up.push(f64::from_bits(pair[0].load(Ordering::Relaxed)));
-        scratch.front_dn.push(f64::from_bits(pair[1].load(Ordering::Relaxed)));
-    }
-    scratch.front_up.extend_from_slice(&scratch.sep_up[sep_base..]);
-    scratch.front_dn.extend_from_slice(&scratch.sep_dn[sep_base..]);
-    scratch.sep_up.truncate(sep_base);
-    scratch.sep_dn.truncate(sep_base);
-
-    let mut total_changed = compute_perfect_frontal(
-        ctx,
-        first,
-        k,
-        f,
-        &mut scratch.front_up,
-        &mut scratch.front_dn,
-        &mut scratch.best_up,
-        &mut scratch.best_dn,
-    )?;
-
-    if children.is_empty() {
-        return Some(total_changed);
-    }
-
-    // Push children's gathered separator blocks in REVERSE order so the heaviest
-    // child (children[0]) sits on top of the stack and is popped/freed first!
-    for &c in children.iter().rev() {
-        let u_c = ctx.h.up(ctx.tree.last_rank(c));
-        gather_perfect_sep(
+        total_changed += compute_perfect_frontal(
+            ctx,
             first,
-            end,
-            sep,
+            k,
             f,
-            u_c,
-            &scratch.front_up,
-            &scratch.front_dn,
-            &mut scratch.sep_up,
-            &mut scratch.sep_dn,
-            &mut scratch.map,
-        );
+            &mut scratch.front_up,
+            &mut scratch.front_dn,
+            &mut scratch.best_up,
+            &mut scratch.best_dn,
+        )?;
+
+        // Push children and their gathered separator blocks in REVERSE order so
+        // the heaviest child (`children[0]`) sits on top of both LIFO stacks
+        // and is popped/freed first.
+        for &c in children.iter().rev() {
+            let u_c = ctx.h.up(ctx.tree.last_rank(c));
+            gather_perfect_sep(
+                first,
+                end,
+                sep,
+                f,
+                u_c,
+                &scratch.front_up,
+                &scratch.front_dn,
+                &mut scratch.sep_up,
+                &mut scratch.sep_dn,
+                &mut scratch.map,
+            );
+            scratch.todo.push(c);
+        }
     }
 
-    // `front_up`/`front_dn` are no longer needed and will be reused by children.
-    for &c in children {
-        total_changed += eval_perfect_seq(ctx, c, scratch, tick)?;
-    }
     Some(total_changed)
 }
 
-/// Evaluates `sn` and its subtree top-down in parallel across heavy branches.
-fn eval_perfect_par(ctx: &PerfectCtx<'_>, sn: u32, parent_sep: DirectedCb) -> Option<u64> {
-    if ctx.latch.poll() {
-        return None;
-    }
-    if ctx.tree.subtree_tris(sn) < PAR_SUBTREE_TRIS {
-        let mut scratch = PerfectScratch {
-            sep_up: parent_sep.up,
-            sep_dn: parent_sep.dn,
-            ..PerfectScratch::default()
-        };
-        let mut tick = 0u32;
-        return eval_perfect_seq(ctx, sn, &mut scratch, &mut tick);
-    }
+/// Evaluates `start_sn` and its subtree top-down in parallel across heavy
+/// branches, tail-looping down single-heavy-child spines and bounding parallel
+/// fork depth at `MAX_PAR_DEPTH`.
+fn eval_perfect_par(ctx: &PerfectCtx<'_>, start_sn: u32, parent_sep: DirectedCb, par_depth: u32) -> Option<u64> {
+    let mut cur = start_sn;
+    let mut cur_sep = parent_sep;
+    let mut acc_changed = 0u64;
+    let mut spine_tick = 0u32;
 
-    let first = ctx.tree.first_rank(sn);
-    let end = ctx.tree.end_rank(sn);
-    let k = (end - first) as usize;
-    let sep = ctx.h.up(end - 1);
-    let m = sep.len();
-    let f = k + m;
-    let split = tri_row_start(f, k);
-    let sep_len = tri_len(m);
-    let tlen = split + sep_len;
-    debug_assert_eq!(parent_sep.up.len(), sep_len);
+    loop {
+        spine_tick = spine_tick.wrapping_add(1);
+        if (spine_tick == 1 || (spine_tick & 255) == 0) && ctx.latch.poll() {
+            return None;
+        }
+        if par_depth >= MAX_PAR_DEPTH || ctx.tree.subtree_tris(cur) < ctx.par_subtree_tris {
+            let mut scratch = PerfectScratch {
+                sep_up: cur_sep.up,
+                sep_dn: cur_sep.dn,
+                ..PerfectScratch::default()
+            };
+            let mut tick = 0u32;
+            return Some(acc_changed + eval_perfect_seq(ctx, cur, &mut scratch, &mut tick)?);
+        }
 
-    let mut front_up = Vec::with_capacity(tlen);
-    let mut front_dn = Vec::with_capacity(tlen);
-    let arc_lo = ctx.h.up_first[first as usize] as usize;
-    for pair in &ctx.w[arc_lo..arc_lo + split] {
-        front_up.push(f64::from_bits(pair[0].load(Ordering::Relaxed)));
-        front_dn.push(f64::from_bits(pair[1].load(Ordering::Relaxed)));
-    }
-    front_up.extend_from_slice(&parent_sep.up);
-    front_dn.extend_from_slice(&parent_sep.dn);
-    drop(parent_sep);
+        let first = ctx.tree.first_rank(cur);
+        let end = ctx.tree.end_rank(cur);
+        let k = (end - first) as usize;
+        let sep = ctx.h.up(end - 1);
+        let m = sep.len();
+        let f = k + m;
+        let split = tri_row_start(f, k);
+        let sep_len = tri_len(m);
+        let tlen = split + sep_len;
+        debug_assert_eq!(cur_sep.up.len(), sep_len);
 
-    let mut best_u = Vec::new();
-    let mut best_d = Vec::new();
-    let own_changed = compute_perfect_frontal(ctx, first, k, f, &mut front_up, &mut front_dn, &mut best_u, &mut best_d)?;
-    drop((best_u, best_d));
+        let mut front_up = Vec::with_capacity(tlen);
+        let mut front_dn = Vec::with_capacity(tlen);
+        let arc_lo = ctx.h.up_first[first as usize] as usize;
+        for pair in &ctx.w[arc_lo..arc_lo + split] {
+            front_up.push(f64::from_bits(pair[0].load(Ordering::Relaxed)));
+            front_dn.push(f64::from_bits(pair[1].load(Ordering::Relaxed)));
+        }
+        front_up.extend_from_slice(&cur_sep.up);
+        front_dn.extend_from_slice(&cur_sep.dn);
+        drop(cur_sep);
 
-    let children = ctx.tree.children(sn);
-    if children.is_empty() {
-        return Some(own_changed);
-    }
+        let mut best_u = Vec::new();
+        let mut best_d = Vec::new();
+        acc_changed += compute_perfect_frontal(ctx, first, k, f, &mut front_up, &mut front_dn, &mut best_u, &mut best_d)?;
+        drop((best_u, best_d));
 
-    let n_heavy = children.partition_point(|&c| ctx.tree.subtree_tris(c) >= PAR_SUBTREE_TRIS);
-    let heavy_children = &children[..n_heavy];
-    let light_children = &children[n_heavy..];
+        let children = ctx.tree.children(cur);
+        if children.is_empty() {
+            return Some(acc_changed);
+        }
 
-    let mut map = Vec::new();
-    let mut heavy_seps = Vec::with_capacity(n_heavy);
-    for &c in heavy_children {
-        let u_c = ctx.h.up(ctx.tree.last_rank(c));
-        let mut su = Vec::new();
-        let mut sd = Vec::new();
-        gather_perfect_sep(first, end, sep, f, u_c, &front_up, &front_dn, &mut su, &mut sd, &mut map);
-        heavy_seps.push(DirectedCb { up: su, dn: sd });
-    }
+        let n_heavy = children.partition_point(|&c| ctx.tree.subtree_tris(c) >= ctx.par_subtree_tris);
+        let heavy_children = &children[..n_heavy];
+        let light_children = &children[n_heavy..];
 
-    let light_scratch = if !light_children.is_empty() {
-        let mut ls = PerfectScratch::default();
-        for &c in light_children.iter().rev() {
+        let mut map = Vec::new();
+        let mut heavy_seps = Vec::with_capacity(n_heavy);
+        for &c in heavy_children {
             let u_c = ctx.h.up(ctx.tree.last_rank(c));
-            gather_perfect_sep(first, end, sep, f, u_c, &front_up, &front_dn, &mut ls.sep_up, &mut ls.sep_dn, &mut map);
+            let mut su = Vec::new();
+            let mut sd = Vec::new();
+            gather_perfect_sep(first, end, sep, f, u_c, &front_up, &front_dn, &mut su, &mut sd, &mut map);
+            heavy_seps.push(DirectedCb { up: su, dn: sd });
         }
-        Some(ls)
-    } else {
-        None
-    };
 
-    // Free `sn`'s frontal matrix BEFORE recursing into children so peak RAM stays O(1) along deep chains.
-    drop((front_up, front_dn, map));
+        let light_scratch = if !light_children.is_empty() {
+            let mut ls = PerfectScratch::default();
+            for &c in light_children.iter().rev() {
+                let u_c = ctx.h.up(ctx.tree.last_rank(c));
+                gather_perfect_sep(first, end, sep, f, u_c, &front_up, &front_dn, &mut ls.sep_up, &mut ls.sep_dn, &mut map);
+            }
+            Some(ls)
+        } else {
+            None
+        };
 
-    let run_light = move |mut ls: PerfectScratch| -> Option<u64> {
-        let mut sum = 0u64;
-        let mut tick = 0u32;
-        for &c in light_children {
-            sum += eval_perfect_seq(ctx, c, &mut ls, &mut tick)?;
-        }
-        Some(sum)
-    };
+        // Free `cur`'s frontal matrix BEFORE recursing into children so peak RAM stays O(1) along deep chains.
+        drop((front_up, front_dn, map));
 
-    let child_changed = match (n_heavy, light_scratch) {
-        (0, None) => 0,
-        (0, Some(ls)) => run_light(ls)?,
-        (1, None) => {
-            let s0 = heavy_seps.pop().unwrap();
-            eval_perfect_par(ctx, heavy_children[0], s0)?
-        }
-        (1, Some(ls)) => {
-            let s0 = heavy_seps.pop().unwrap();
-            let (a, b) = rayon::join(|| eval_perfect_par(ctx, heavy_children[0], s0), || run_light(ls));
-            a? + b?
-        }
-        (2, None) => {
-            let s1 = heavy_seps.pop().unwrap();
-            let s0 = heavy_seps.pop().unwrap();
-            let (a, b) = rayon::join(|| eval_perfect_par(ctx, heavy_children[0], s0), || eval_perfect_par(ctx, heavy_children[1], s1));
-            a? + b?
-        }
-        (2, Some(ls)) => {
-            let s1 = heavy_seps.pop().unwrap();
-            let s0 = heavy_seps.pop().unwrap();
-            let ((a, b), c) = rayon::join(
-                || rayon::join(|| eval_perfect_par(ctx, heavy_children[0], s0), || eval_perfect_par(ctx, heavy_children[1], s1)),
-                || run_light(ls),
-            );
-            a? + b? + c?
-        }
-        (_, None) => heavy_children
-            .par_iter()
-            .zip(heavy_seps.into_par_iter())
-            .map(|(&c, s)| eval_perfect_par(ctx, c, s))
-            .try_reduce(|| 0u64, |a, b| Some(a + b))?,
-        (_, Some(ls)) => {
-            let (a, b) = rayon::join(
-                || {
-                    heavy_children
-                        .par_iter()
-                        .zip(heavy_seps.into_par_iter())
-                        .map(|(&c, s)| eval_perfect_par(ctx, c, s))
-                        .try_reduce(|| 0u64, |a, b| Some(a + b))
-                },
-                || run_light(ls),
-            );
-            a? + b?
-        }
-    };
+        let run_light = move |mut ls: PerfectScratch| -> Option<u64> {
+            let mut sum = 0u64;
+            let mut tick = 0u32;
+            for &c in light_children {
+                sum += eval_perfect_seq(ctx, c, &mut ls, &mut tick)?;
+            }
+            Some(sum)
+        };
 
-    Some(own_changed + child_changed)
+        // Tail-loop down single-heavy-child spines with no or small light siblings (zero stack growth).
+        if n_heavy == 1 {
+            let light_tris: u64 = light_children.iter().map(|&c| ctx.tree.subtree_tris(c)).sum();
+            if light_scratch.is_none() || light_tris < ctx.par_subtree_tris {
+                if let Some(ls) = light_scratch {
+                    acc_changed += run_light(ls)?;
+                }
+                cur = heavy_children[0];
+                cur_sep = heavy_seps.pop().unwrap();
+                continue;
+            }
+        }
+
+        let next_depth = par_depth + 1;
+        let child_changed = match (n_heavy, light_scratch) {
+            (0, None) => 0,
+            (0, Some(ls)) => run_light(ls)?,
+            (1, None) => {
+                let s0 = heavy_seps.pop().unwrap();
+                eval_perfect_par(ctx, heavy_children[0], s0, next_depth)?
+            }
+            (1, Some(ls)) => {
+                let s0 = heavy_seps.pop().unwrap();
+                let (a, b) = rayon::join(|| eval_perfect_par(ctx, heavy_children[0], s0, next_depth), || run_light(ls));
+                a? + b?
+            }
+            (2, None) => {
+                let s1 = heavy_seps.pop().unwrap();
+                let s0 = heavy_seps.pop().unwrap();
+                let (a, b) = rayon::join(
+                    || eval_perfect_par(ctx, heavy_children[0], s0, next_depth),
+                    || eval_perfect_par(ctx, heavy_children[1], s1, next_depth),
+                );
+                a? + b?
+            }
+            (2, Some(ls)) => {
+                let s1 = heavy_seps.pop().unwrap();
+                let s0 = heavy_seps.pop().unwrap();
+                let ((a, b), c) = rayon::join(
+                    || {
+                        rayon::join(
+                            || eval_perfect_par(ctx, heavy_children[0], s0, next_depth),
+                            || eval_perfect_par(ctx, heavy_children[1], s1, next_depth),
+                        )
+                    },
+                    || run_light(ls),
+                );
+                a? + b? + c?
+            }
+            (_, None) => heavy_children
+                .par_iter()
+                .zip(heavy_seps.into_par_iter())
+                .map(|(&c, s)| eval_perfect_par(ctx, c, s, next_depth))
+                .try_reduce(|| 0u64, |a, b| Some(a + b))?,
+            (_, Some(ls)) => {
+                let (a, b) = rayon::join(
+                    || {
+                        heavy_children
+                            .par_iter()
+                            .zip(heavy_seps.into_par_iter())
+                            .map(|(&c, s)| eval_perfect_par(ctx, c, s, next_depth))
+                            .try_reduce(|| 0u64, |a, b| Some(a + b))
+                    },
+                    || run_light(ls),
+                );
+                a? + b?
+            }
+        };
+
+        return Some(acc_changed + child_changed);
+    }
 }
 
 /// Multifrontal top-down perfect / pruned customization pass.
@@ -2111,6 +2625,31 @@ pub(crate) fn perfect_directed(
     w: &[[AtomicU64; 2]],
     prune: bool,
     heavy: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<u64> {
+    perfect_directed_inner(h, tree, w, prune, heavy, PAR_SUBTREE_TRIS, stop)
+}
+
+#[cfg(test)]
+pub(crate) fn perfect_directed_with_par(
+    h: &Hierarchy,
+    tree: &SupernodeTree,
+    w: &[[AtomicU64; 2]],
+    prune: bool,
+    heavy: usize,
+    par_subtree_tris: u64,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<u64> {
+    perfect_directed_inner(h, tree, w, prune, heavy, par_subtree_tris, stop)
+}
+
+fn perfect_directed_inner(
+    h: &Hierarchy,
+    tree: &SupernodeTree,
+    w: &[[AtomicU64; 2]],
+    prune: bool,
+    heavy: usize,
+    par_subtree_tris: u64,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<u64> {
     assert_eq!(tree.n_ranks(), h.n_states(), "topology prep supernode mismatch");
@@ -2130,11 +2669,12 @@ pub(crate) fn perfect_directed(
         w,
         prune,
         heavy,
+        par_subtree_tris,
         latch: &latch,
     };
 
     let roots = tree.roots();
-    let n_heavy = roots.partition_point(|&r| tree.subtree_tris(r) >= PAR_SUBTREE_TRIS);
+    let n_heavy = roots.partition_point(|&r| tree.subtree_tris(r) >= par_subtree_tris);
     let heavy_roots = &roots[..n_heavy];
     let light_roots = &roots[n_heavy..];
 
@@ -2149,6 +2689,7 @@ pub(crate) fn perfect_directed(
                     up: vec![f64::INFINITY; sep_len],
                     dn: vec![f64::INFINITY; sep_len],
                 },
+                0,
             )
         } else {
             heavy_roots
@@ -2162,6 +2703,7 @@ pub(crate) fn perfect_directed(
                             up: vec![f64::INFINITY; sep_len],
                             dn: vec![f64::INFINITY; sep_len],
                         },
+                        0,
                     )
                 })
                 .try_reduce(|| 0u64, |a, b| Some(a + b))

@@ -266,7 +266,7 @@ pub fn customize(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile) -> Cu
     customize_until(g, h, down, profile, &|| false).expect("never stopped")
 }
 
-/// `customize`, asking `stop` before each level of the triangles: None once
+/// `customize`, polling `stop` cooperatively during customization: None once
 /// it says stop (the server's customizer).
 pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile, stop: &(dyn Fn() -> bool + Sync)) -> Option<Customized> {
     customize_with(g, h, down, profile, false, stop)
@@ -274,7 +274,7 @@ pub fn customize_until(g: &Graph, h: &Hierarchy, down: &Down, profile: &Profile,
 
 /// `customize_until`; with `prune`, every direction a cheaper way through
 /// higher junctions beats is stored as no way (`customize::pruned_until`),
-/// `stop` asked before each level back down too.
+/// polling `stop` cooperatively on the pass back down too.
 ///
 /// Off by default: on Missouri it drops 20-30% of the finite directions
 /// for about 1.85 times the triangles' time, but the potentials and routes

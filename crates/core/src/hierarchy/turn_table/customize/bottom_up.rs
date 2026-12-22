@@ -49,8 +49,7 @@ pub(super) fn run_bottom_up(input: &PhaseInput<'_, '_>, stop: &(dyn Fn() -> bool
     let n = input.h.n_states();
     let num_arcs = input.h.n_arcs();
     let junction = &input.prep.junction;
-    let first = &input.prep.level_first;
-    let items = &input.prep.level_items;
+    let (first, items) = input.prep.levels(input.h);
 
     let mut basic_up_arena = PagedArena::<Entry>::new();
     let mut basic_down_arena = PagedArena::<Entry>::new();

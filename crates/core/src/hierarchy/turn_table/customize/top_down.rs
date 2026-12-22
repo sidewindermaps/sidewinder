@@ -42,8 +42,7 @@ struct TopDownCtx<'a, 'g> {
 pub(super) fn run_top_down(input: &PhaseInput<'_, '_>, bottom: &mut BottomState, stop: &(dyn Fn() -> bool + Sync)) -> Option<TopDownState> {
     let num_arcs = input.h.n_arcs();
     let junction = &input.prep.junction;
-    let first = &input.prep.level_first;
-    let items = &input.prep.level_items;
+    let (first, items) = input.prep.levels(input.h);
 
     let mut pruned_entries = 0u64;
     let mut pruned_dirs = 0u64;
