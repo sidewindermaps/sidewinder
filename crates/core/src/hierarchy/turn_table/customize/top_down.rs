@@ -1,322 +1,1137 @@
-//! Phase 2 of turn-table CCH customization: top-down perfect customization,
-//! witness pinning (`PinBits`), and dominated-entry pruning.
+//! Phase 2 of streaming multifrontal Turn-Table CCH customization:
+//! pre-order supernodal perfect customization, `tin`-routed transitive witness
+//! pinning (`PinReq`), dominated-entry pruning, and rank-range bucket output.
 
-use super::super::{Entry, LoopEntry};
-use super::{
-    BottomState, Composed, CustomizeCtx, LEVEL_BATCH, PERFECT_EPS_REL, PagedArena, PhaseInput, PinBits, PruneScratch, SPAN_ALT_ARENA, compose_with_turn,
-    fill_closed_turns, fill_raw_turns, get_span, pin_thresh, prune_local, relax_composed_then_entries, relax_entries_then_composed,
+use super::super::super::Hierarchy;
+use super::super::super::supernode::SupernodeTree;
+use super::super::Entry;
+use super::PERFECT_EPS_REL;
+use super::front::{
+    ChunkPlan, FrontLayout, FrontTurnsTd, MAX_PAR_DEPTH, StopLatch, WIT_DIRECT, extract_child_perf, map_child_vertices, plan_parallel_split, td_relax_downward,
+    td_relax_upward,
 };
-use crate::hierarchy::customize::{HEAVY_ARCS, HEAVY_TRIANGLES};
-use rayon::prelude::*;
+use super::spill::{BucketWriter, LoadedChunk, LoopStore, OutputBuckets, RankSpillBuf, UpwardSpillReader, WitEntry};
+use crate::cost::Metric;
+use crate::graph::Graph;
+use anyhow::Result;
+use std::rc::Rc;
+use std::sync::Mutex;
 
-pub(super) struct TopDownState {
-    pub(super) final_up_arena: PagedArena<Entry>,
-    pub(super) final_down_arena: PagedArena<Entry>,
-    pub(super) pruned_entries: u64,
-    pub(super) pruned_dirs: u64,
-}
+/// Threshold below which a supernode reuses the worker's small `m_perf` buffer
+/// (`<= 128 × 128 × 4 B = 64 KiB`) instead of allocating a fresh `Vec`.
+const SMALL_FRONT_PORTS: usize = 128;
 
-impl TopDownState {
-    pub(super) fn empty() -> Self {
-        Self {
-            final_up_arena: PagedArena::new(),
-            final_down_arena: PagedArena::new(),
-            pruned_entries: 0,
-            pruned_dirs: 0,
-        }
-    }
-}
+const PIN_UP_BIT: u16 = 0x8000;
+const PIN_PORT_MASK: u16 = 0x7FFF;
 
-/// Shared read-only context for Phase-2 top-down perfect customization.
-#[derive(Clone, Copy)]
-struct TopDownCtx<'a, 'g> {
-    base: CustomizeCtx<'a, 'g>,
-    perf_up_arena: &'a PagedArena<Entry>,
-    perf_down_arena: &'a PagedArena<Entry>,
-    perf_up_span: &'a [u64],
-    perf_down_span: &'a [u64],
-    pin_up: &'a PinBits,
-    pin_down: &'a PinBits,
-}
-
-pub(super) fn run_top_down(input: &PhaseInput<'_, '_>, bottom: &mut BottomState, stop: &(dyn Fn() -> bool + Sync)) -> Option<TopDownState> {
-    let num_arcs = input.h.n_arcs();
-    let junction = &input.prep.junction;
-    let (first, items) = input.prep.levels(input.h);
-
-    let mut pruned_entries = 0u64;
-    let mut pruned_dirs = 0u64;
-    let mut final_up_arena = PagedArena::<Entry>::new();
-    let mut final_down_arena = PagedArena::<Entry>::new();
-
-    let mut perf_up_arena = PagedArena::<Entry>::new();
-    let mut perf_down_arena = PagedArena::<Entry>::new();
-    let mut perf_up_span = vec![0u64; num_arcs];
-    let mut perf_down_span = vec![0u64; num_arcs];
-    let mut pin_up = PinBits::for_arena(&bottom.basic_up_arena);
-    let mut pin_down = PinBits::for_arena(&bottom.basic_down_arena);
-
-    for l in (0..first.len() - 1).rev() {
-        if stop() {
-            return None;
-        }
-        let level = &items[first[l] as usize..first[l + 1] as usize];
-        for batch in level.chunks(LEVEL_BATCH) {
-            let level_out: Vec<NodeTopOut> = {
-                let ctx = TopDownCtx {
-                    base: CustomizeCtx {
-                        g: input.g,
-                        m: input.m,
-                        dir_weights: input.dir_weights,
-                        h: input.h,
-                        down: input.down,
-                        junction,
-                        basic_up_arena: &bottom.basic_up_arena,
-                        basic_down_arena: &bottom.basic_down_arena,
-                        basic_up_span: &bottom.basic_up_span,
-                        basic_down_span: &bottom.basic_down_span,
-                        loop_arena: &bottom.loop_arena,
-                        loop_span: &bottom.loop_span,
-                    },
-                    perf_up_arena: &perf_up_arena,
-                    perf_down_arena: &perf_down_arena,
-                    perf_up_span: &perf_up_span,
-                    perf_down_span: &perf_down_span,
-                    pin_up: &pin_up,
-                    pin_down: &pin_down,
-                };
-                batch
-                    .par_iter()
-                    .map_init(TopScratch::default, |sc, &x| ctx.customize_node_top_down(x, sc))
-                    .collect()
-            };
-
-            for out in level_out {
-                let x = out.x;
-                let lo = input.h.up_first[x as usize] as usize;
-                let du = input.h.up_first[x as usize + 1] as usize - lo;
-                pruned_entries += out.pruned_entries;
-                pruned_dirs += out.pruned_dirs;
-                for (span, idx) in out.pins_up {
-                    pin_up.pin(span, idx as usize);
-                }
-                for (span, idx) in out.pins_down {
-                    pin_down.pin(span, idx as usize);
-                }
-                if out.unchanged {
-                    for i in 0..du {
-                        perf_up_span[lo + i] = bottom.basic_up_span[lo + i] | SPAN_ALT_ARENA;
-                        perf_down_span[lo + i] = bottom.basic_down_span[lo + i] | SPAN_ALT_ARENA;
-                    }
-                } else {
-                    for i in 0..du {
-                        let pu_lo = out.perf_up_off[i] as usize;
-                        let pu_hi = out.perf_up_off[i + 1] as usize;
-                        perf_up_span[lo + i] = perf_up_arena.push_slice(&out.perf_up_entries[pu_lo..pu_hi]);
-                        let pd_lo = out.perf_down_off[i] as usize;
-                        let pd_hi = out.perf_down_off[i + 1] as usize;
-                        perf_down_span[lo + i] = perf_down_arena.push_slice(&out.perf_down_entries[pd_lo..pd_hi]);
-
-                        let ku_lo = out.kept_up_off[i] as usize;
-                        let ku_hi = out.kept_up_off[i + 1] as usize;
-                        let ku = &out.kept_up_entries[ku_lo..ku_hi];
-                        let orig_u_len = (bottom.basic_up_span[lo + i] & 0xFFFF) as usize;
-                        if ku.is_empty() {
-                            bottom.basic_up_span[lo + i] = 0;
-                        } else if ku.len() < orig_u_len {
-                            bottom.basic_up_span[lo + i] = final_up_arena.push_slice(ku) | SPAN_ALT_ARENA;
-                        }
-
-                        let kd_lo = out.kept_down_off[i] as usize;
-                        let kd_hi = out.kept_down_off[i + 1] as usize;
-                        let kd = &out.kept_down_entries[kd_lo..kd_hi];
-                        let orig_d_len = (bottom.basic_down_span[lo + i] & 0xFFFF) as usize;
-                        if kd.is_empty() {
-                            bottom.basic_down_span[lo + i] = 0;
-                        } else if kd.len() < orig_d_len {
-                            bottom.basic_down_span[lo + i] = final_down_arena.push_slice(kd) | SPAN_ALT_ARENA;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Some(TopDownState {
-        final_up_arena,
-        final_down_arena,
-        pruned_entries,
-        pruned_dirs,
-    })
-}
-
-#[derive(Clone, Copy)]
-struct NeedWitness {
-    a: u16,
-    b: u16,
-    pin_thresh: f64,
-}
-
-#[derive(Clone, Copy)]
-struct WitnessPick {
-    hit: bool,
-    cand: f64,
+/// Subtree-routed witness pin request (`20 bytes`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct PinReq {
+    /// Target lower vertex rank `< x`.
     z: u32,
-    arc_down: u32,
-    idx_down: u16,
-    arc_up: u32,
-    idx_up: u16,
+    /// DFS pre-order timestamp `tin[supernode_of(z)]` for O(1) subtree routing.
+    z_tin: u32,
+    /// Lower higher-endpoint rank (`x > z`).
+    x: u32,
+    /// Upper higher-endpoint rank (`y > x` for shortcut; `y == x` for loop excursion).
+    y: u32,
+    /// Expected shortcut or loop-excursion weight.
+    w: f32,
+    /// Bit 15: `1` = upward (`x -> z -> y` or loop `x -> z -> x`), `0` = downward (`y -> z -> x`);
+    /// bits 0..15: start port `a`.
+    a_dir: u16,
+    /// Arrival port `b`.
+    b: u16,
 }
 
-impl WitnessPick {
-    const NONE: Self = Self {
-        hit: false,
-        cand: f64::INFINITY,
-        z: 0,
-        arc_down: 0,
-        idx_down: 0,
-        arc_up: 0,
-        idx_up: 0,
+/// Computes DFS pre-order timestamps `tin[0..n_sn]` visiting `sn.roots()` and
+/// `sn.children(s)` in exact stored order using an explicit heap stack (`O(1)`
+/// OS stack, zero `tout` array).
+fn build_tin(sn: &SupernodeTree) -> Vec<u32> {
+    let n_sn = sn.n_supernodes();
+    let mut tin = vec![0u32; n_sn];
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    for &r in sn.roots().iter().rev() {
+        stack.push(r);
+    }
+    let mut clock = 0u32;
+    while let Some(s) = stack.pop() {
+        tin[s as usize] = clock;
+        clock += 1;
+        for &c in sn.children(s).iter().rev() {
+            stack.push(c);
+        }
+    }
+    debug_assert_eq!(clock as usize, n_sn);
+    tin
+}
+
+#[inline(always)]
+fn pin_thresh_assert(w: f32) -> f64 {
+    f64::from(w) + 1.5 * f64::from(w.abs() * f32::EPSILON).max(1e-7)
+}
+
+/// Reusable worker pool for Top-Down Phase 2.
+struct TdWorkerPool {
+    free: Mutex<Vec<TdWorker>>,
+    num_buckets: usize,
+}
+
+impl TdWorkerPool {
+    fn new(num_buckets: usize) -> Self {
+        Self {
+            free: Mutex::new(Vec::new()),
+            num_buckets,
+        }
+    }
+
+    fn checkout(&self) -> TdWorkerGuard<'_> {
+        let existing = { self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() };
+        let worker = existing.unwrap_or_else(|| TdWorker::new(self.num_buckets));
+        TdWorkerGuard {
+            pool: self,
+            worker: Some(worker),
+        }
+    }
+
+    fn into_inner(self) -> Vec<TdWorker> {
+        self.free.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct TdWorkerGuard<'a> {
+    pool: &'a TdWorkerPool,
+    worker: Option<TdWorker>,
+}
+
+impl std::ops::Deref for TdWorkerGuard<'_> {
+    type Target = TdWorker;
+    fn deref(&self) -> &TdWorker {
+        self.worker.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for TdWorkerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut TdWorker {
+        self.worker.as_mut().unwrap()
+    }
+}
+
+impl Drop for TdWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(w) = self.worker.take() {
+            self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(w);
+        }
+    }
+}
+
+struct TdWorker {
+    bucket_writer: BucketWriter,
+    layout: FrontLayout,
+    rank_buf: RankSpillBuf,
+    turns_tmp: Vec<f32>,
+    mat_tmp: Vec<f64>,
+    small_m_perf: Vec<f32>,
+    xu_rows: Vec<Vec<(u32, f32)>>,
+    xu_off: Vec<u32>,
+    xu_pairs: Vec<(u32, f32)>,
+    u_in_to_x_by_k: Vec<f32>,
+    u_in_to_x_t: Vec<f32>,
+    active_k: Vec<u32>,
+    acc_f64: Vec<f64>,
+    a_pb: Vec<f64>,
+    m_perf_f64: Vec<f64>,
+    pin_up: Vec<bool>,
+    pin_dn: Vec<bool>,
+    kept_up_counts: Vec<u32>,
+    kept_dn_counts: Vec<u32>,
+    kept_up_plain: Vec<Entry>,
+    kept_dn_plain: Vec<Entry>,
+    kept_up_wit: Vec<WitEntry>,
+    kept_dn_wit: Vec<WitEntry>,
+    poll_ticks: u32,
+}
+
+impl TdWorker {
+    fn new(num_buckets: usize) -> Self {
+        Self {
+            bucket_writer: BucketWriter::new(num_buckets),
+            layout: FrontLayout::default(),
+            rank_buf: RankSpillBuf::default(),
+            turns_tmp: Vec::new(),
+            mat_tmp: Vec::new(),
+            small_m_perf: Vec::new(),
+            xu_rows: Vec::new(),
+            xu_off: Vec::new(),
+            xu_pairs: Vec::new(),
+            u_in_to_x_by_k: Vec::new(),
+            u_in_to_x_t: Vec::new(),
+            active_k: Vec::new(),
+            acc_f64: Vec::new(),
+            a_pb: Vec::new(),
+            m_perf_f64: Vec::new(),
+            pin_up: Vec::new(),
+            pin_dn: Vec::new(),
+            kept_up_counts: Vec::new(),
+            kept_dn_counts: Vec::new(),
+            kept_up_plain: Vec::new(),
+            kept_dn_plain: Vec::new(),
+            kept_up_wit: Vec::new(),
+            kept_dn_wit: Vec::new(),
+            poll_ticks: 0,
+        }
+    }
+}
+
+struct TdCtx<'a, 'g> {
+    g: &'g Graph,
+    m: &'a Metric<'g>,
+    dir_weights: &'a [f32],
+    h: &'a Hierarchy,
+    junction: &'a [u32],
+    sn: &'a SupernodeTree,
+    plan: &'a ChunkPlan,
+    tin: &'a [u32],
+    loops: &'a LoopStore,
+    upward_spill: &'a UpwardSpillReader,
+    out_buckets: &'a OutputBuckets,
+    latch: &'a StopLatch<'a>,
+    workers: TdWorkerPool,
+}
+
+/// Inputs handed down from a parent supernode `S` to one child supernode `C`.
+struct TdChildInput {
+    perf: Vec<f32>,
+    turns: FrontTurnsTd,
+    pins: Vec<PinReq>,
+}
+
+/// Runs Phase 2 top-down supernodal perfect customization and witness pinning
+/// across all supernode roots, streaming surviving entries into `out_buckets`.
+/// Returns `Ok(None)` if cancelled via `latch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_top_down(
+    g: &Graph,
+    m: &Metric<'_>,
+    dir_weights: &[f32],
+    h: &Hierarchy,
+    junction: &[u32],
+    sn: &SupernodeTree,
+    plan: &ChunkPlan,
+    loops: &LoopStore,
+    upward_spill: &UpwardSpillReader,
+    out_buckets: &OutputBuckets,
+    latch: &StopLatch<'_>,
+) -> Result<Option<()>> {
+    if latch.poll() {
+        return Ok(None);
+    }
+    let tin = build_tin(sn);
+    let ctx = TdCtx {
+        g,
+        m,
+        dir_weights,
+        h,
+        junction,
+        sn,
+        plan,
+        tin: &tin,
+        loops,
+        upward_spill,
+        out_buckets,
+        latch,
+        workers: TdWorkerPool::new(out_buckets.num_buckets()),
     };
 
-    #[inline(always)]
-    fn is_valid(&self) -> bool {
-        self.cand.is_finite()
+    let roots = sn.roots();
+    if eval_td_roots(&ctx, roots, plan.cfg.max_frontal_budget, 0)?.is_none() {
+        return Ok(None);
     }
 
-    /// Deterministic witness order matching `unpack_shortcut`'s reverse-`z` scan:
-    /// any `hit` (`cand <= pin_thresh`) beats a non-hit; among hits, higher `z`
-    /// wins (then smaller `(idx_down, idx_up)`); among non-hits, smaller `cand`
-    /// wins (then higher `z`, then smaller `(idx_down, idx_up)`).
-    #[inline]
-    fn prefer(self, other: Self) -> Self {
-        if !other.is_valid() {
-            return self;
+    for mut w in ctx.workers.into_inner() {
+        w.bucket_writer.flush_all(out_buckets)?;
+    }
+    Ok(Some(()))
+}
+
+fn eval_td_roots(ctx: &TdCtx<'_, '_>, roots: &[u32], budget: usize, par_depth: u32) -> Result<Option<()>> {
+    if ctx.latch.poll() {
+        return Ok(None);
+    }
+    if roots.is_empty() {
+        return Ok(Some(()));
+    }
+    if par_depth < MAX_PAR_DEPTH
+        && let Some(split) = plan_parallel_split(roots, ctx.sn, ctx.plan, budget, false)
+    {
+        let (l, r) = rayon::join(
+            || eval_td_roots(ctx, &roots[..split.mid], split.left_budget, par_depth + 1),
+            || eval_td_roots(ctx, &roots[split.mid..], split.right_budget, par_depth + 1),
+        );
+        return match (l?, r?) {
+            (Some(()), Some(())) => Ok(Some(())),
+            _ => Ok(None),
+        };
+    }
+
+    for &r in roots {
+        if eval_td_subtree(ctx, r, Vec::new(), FrontTurnsTd::empty(), Vec::new(), budget, par_depth)?.is_none() {
+            return Ok(None);
         }
-        if !self.is_valid() {
-            return other;
+    }
+    Ok(Some(()))
+}
+
+fn eval_td_children(ctx: &TdCtx<'_, '_>, children: &[u32], mut inputs: Vec<TdChildInput>, budget: usize, par_depth: u32) -> Result<Option<()>> {
+    debug_assert_eq!(children.len(), inputs.len());
+    if ctx.latch.poll() {
+        return Ok(None);
+    }
+    if children.is_empty() {
+        return Ok(Some(()));
+    }
+    if par_depth < MAX_PAR_DEPTH
+        && let Some(split) = plan_parallel_split(children, ctx.sn, ctx.plan, budget, false)
+    {
+        let right_inputs = inputs.split_off(split.mid);
+        let left_inputs = inputs;
+        let (l, r) = rayon::join(
+            || eval_td_children(ctx, &children[..split.mid], left_inputs, split.left_budget, par_depth + 1),
+            || eval_td_children(ctx, &children[split.mid..], right_inputs, split.right_budget, par_depth + 1),
+        );
+        return match (l?, r?) {
+            (Some(()), Some(())) => Ok(Some(())),
+            _ => Ok(None),
+        };
+    }
+
+    let mut rem_bytes: usize = inputs.iter().map(|inp| inp.perf.len() * 4).sum();
+    for (&c, inp) in children.iter().zip(inputs) {
+        rem_bytes = rem_bytes.saturating_sub(inp.perf.len() * 4);
+        let child_budget = budget.saturating_sub(rem_bytes);
+        if eval_td_subtree(ctx, c, inp.perf, inp.turns, inp.pins, child_budget, par_depth)?.is_none() {
+            return Ok(None);
         }
-        let tie_other_wins = (other.z, std::cmp::Reverse((other.idx_down, other.idx_up))) > (self.z, std::cmp::Reverse((self.idx_down, self.idx_up)));
-        match (self.hit, other.hit) {
-            (true, false) => self,
-            (false, true) => other,
-            (true, true) => {
-                if tie_other_wins {
-                    other
-                } else {
-                    self
-                }
+    }
+    Ok(Some(()))
+}
+
+/// Evaluates one supernode subtree top-down, tail-looping along single-child
+/// big spines and switching to the explicit heap-stack iterative evaluator for
+/// small subtrees or when `par_depth >= MAX_PAR_DEPTH`.
+fn eval_td_subtree(
+    ctx: &TdCtx<'_, '_>,
+    mut sn_id: u32,
+    mut parent_perf: Vec<f32>,
+    mut parent_turns: FrontTurnsTd,
+    mut incoming_pins: Vec<PinReq>,
+    budget: usize,
+    par_depth: u32,
+) -> Result<Option<()>> {
+    // Check out one worker for the entire single-child spine (zero mutex churn),
+    // dropping it before any multi-way child recursion or `rayon::join`.
+    let mut worker = ctx.workers.checkout();
+    loop {
+        if ctx.latch.is_stopped() {
+            return Ok(None);
+        }
+        if !ctx.plan.is_big(sn_id) || par_depth >= MAX_PAR_DEPTH {
+            return eval_td_iterative(ctx, &mut worker, sn_id, parent_perf, parent_turns, incoming_pins);
+        }
+        if ctx.latch.poll() {
+            return Ok(None);
+        }
+
+        // Every big supernode is a solo chunk root (`n_records == 1`) and all
+        // its children are chunk roots, so load and drop the solo chunk cleanly.
+        debug_assert!(ctx.plan.is_chunk_root(sn_id));
+        let chunk = ctx.upward_spill.load_chunk(sn_id)?;
+        let mut child_inputs = solve_supernode(ctx, &mut worker, sn_id, parent_perf, parent_turns, incoming_pins, &chunk)?;
+        drop(chunk);
+
+        let children = ctx.sn.children(sn_id);
+        match children.len() {
+            0 => return Ok(Some(())),
+            1 => {
+                // Tail-loop on single-child big spine: O(1) OS thread stack.
+                let only = child_inputs.pop().unwrap();
+                sn_id = children[0];
+                parent_perf = only.perf;
+                parent_turns = only.turns;
+                incoming_pins = only.pins;
             }
-            (false, false) => match other.cand.total_cmp(&self.cand) {
-                std::cmp::Ordering::Less => other,
-                std::cmp::Ordering::Greater => self,
-                std::cmp::Ordering::Equal => {
-                    if tie_other_wins {
-                        other
-                    } else {
-                        self
+            _ => {
+                drop(worker);
+                return eval_td_children(ctx, children, child_inputs, budget, par_depth);
+            }
+        }
+    }
+}
+
+struct TdIterTask {
+    sn: u32,
+    perf: Vec<f32>,
+    turns: FrontTurnsTd,
+    pins: Vec<PinReq>,
+    chunk: Option<Rc<LoadedChunk>>,
+}
+
+/// Explicit heap-stack iterative pre-order evaluator (`O(1)` OS call stack).
+/// Non-chunk-root children share their parent's `Rc<LoadedChunk>` and run
+/// before chunk-root children so at most one chunk (`<= 80 KB`) stays live.
+fn eval_td_iterative(
+    ctx: &TdCtx<'_, '_>,
+    worker: &mut TdWorker,
+    root_sn: u32,
+    root_perf: Vec<f32>,
+    root_turns: FrontTurnsTd,
+    root_pins: Vec<PinReq>,
+) -> Result<Option<()>> {
+    debug_assert!(ctx.plan.is_chunk_root(root_sn));
+    let mut stack: Vec<TdIterTask> = Vec::with_capacity(64);
+    stack.push(TdIterTask {
+        sn: root_sn,
+        perf: root_perf,
+        turns: root_turns,
+        pins: root_pins,
+        chunk: None,
+    });
+
+    while let Some(task) = stack.pop() {
+        worker.poll_ticks = worker.poll_ticks.wrapping_add(1);
+        if (worker.poll_ticks & 255) == 0 && ctx.latch.poll() {
+            return Ok(None);
+        }
+
+        let chunk: Rc<LoadedChunk> = match task.chunk {
+            Some(c) => c,
+            None => Rc::new(ctx.upward_spill.load_chunk(task.sn)?),
+        };
+        let mut child_inputs = solve_supernode(ctx, worker, task.sn, task.perf, task.turns, task.pins, &chunk)?;
+        let children = ctx.sn.children(task.sn);
+        debug_assert_eq!(children.len(), child_inputs.len());
+
+        // Fast path for single child (most common): zero intermediate Vecs!
+        if children.len() == 1 {
+            let c = children[0];
+            let inp = child_inputs.pop().unwrap();
+            let c_chunk = (!ctx.plan.is_chunk_root(c)).then_some(chunk);
+            stack.push(TdIterTask {
+                sn: c,
+                perf: inp.perf,
+                turns: inp.turns,
+                pins: inp.pins,
+                chunk: c_chunk,
+            });
+            continue;
+        }
+
+        // Push chunk-root children FIRST (with `chunk: None`), then in-chunk
+        // children LAST (sharing `Rc<LoadedChunk>`), so in-chunk descendants
+        // finish and drop `chunk` before any chunk-root child loads a new chunk.
+        let mut opts: Vec<Option<TdChildInput>> = child_inputs.into_iter().map(Some).collect();
+        for i in (0..children.len()).rev() {
+            let c = children[i];
+            if ctx.plan.is_chunk_root(c) {
+                let inp = opts[i].take().unwrap();
+                stack.push(TdIterTask {
+                    sn: c,
+                    perf: inp.perf,
+                    turns: inp.turns,
+                    pins: inp.pins,
+                    chunk: None,
+                });
+            }
+        }
+        for i in (0..children.len()).rev() {
+            if let Some(inp) = opts[i].take() {
+                stack.push(TdIterTask {
+                    sn: children[i],
+                    perf: inp.perf,
+                    turns: inp.turns,
+                    pins: inp.pins,
+                    chunk: Some(Rc::clone(&chunk)),
+                });
+            }
+        }
+    }
+
+    Ok(Some(()))
+}
+
+/// Solves one supernode `S = [s_0 .. s_{k-1}]` in descending rank order,
+/// resolving incoming pins locally, pruning basic entries against `M_perf`,
+/// streaming survivors into `OutputBuckets`, routing outgoing `PinReq`s, and
+/// extracting child inputs before dropping `M_perf` and `FrontTurnsTd`.
+#[allow(clippy::too_many_arguments)]
+fn solve_supernode(
+    ctx: &TdCtx<'_, '_>,
+    worker: &mut TdWorker,
+    sn_id: u32,
+    parent_perf: Vec<f32>,
+    parent_turns: FrontTurnsTd,
+    incoming_pins: Vec<PinReq>,
+    chunk: &LoadedChunk,
+) -> Result<Vec<TdChildInput>> {
+    worker.layout.init(ctx.g, ctx.h, ctx.junction, ctx.sn, sn_id);
+    let k = worker.layout.k;
+    let f = worker.layout.f;
+    let p_s = worker.layout.p_s;
+    let p_u = worker.layout.p_u;
+    let p_f = worker.layout.p_f;
+    let first = worker.layout.first;
+    let end = worker.layout.end;
+    let sep = ctx.sn.separator(ctx.h, sn_id);
+    let tin_s = ctx.tin[sn_id as usize];
+
+    // Step 1: Allocate `m_perf` (`p_f × p_f`), seed trailing `parent_perf`, drop `parent_perf`.
+    let use_small = p_f <= SMALL_FRONT_PORTS;
+    let cells = p_f * p_f;
+    let mut big_m_perf = if use_small { Vec::new() } else { vec![f32::INFINITY; cells] };
+    let m_perf: &mut [f32] = if use_small {
+        worker.small_m_perf.clear();
+        worker.small_m_perf.resize(cells, f32::INFINITY);
+        &mut worker.small_m_perf
+    } else {
+        &mut big_m_perf
+    };
+    if p_u > 0 {
+        debug_assert_eq!(parent_perf.len(), p_u * p_u);
+        for i in 0..p_u {
+            let dst = (p_s + i) * p_f + p_s;
+            m_perf[dst..dst + p_u].copy_from_slice(&parent_perf[i * p_u..(i + 1) * p_u]);
+        }
+    }
+    drop(parent_perf);
+
+    // Build closed turn tables `FrontTurnsTd` once for `S` (forwarding `parent_turns` for `U_S`).
+    let front_turns = FrontTurnsTd::build_for_supernode(
+        &worker.layout,
+        parent_turns,
+        ctx.g,
+        ctx.m,
+        ctx.dir_weights,
+        ctx.loops,
+        ctx.junction,
+        &mut worker.mat_tmp,
+        &mut worker.turns_tmp,
+    );
+
+    // Partition `incoming_pins` into `own_pins[0..k]` and `desc_pins`.
+    let mut own_pins: Vec<Vec<PinReq>> = Vec::new();
+    let mut desc_pins: Vec<PinReq> = Vec::new();
+    if !incoming_pins.is_empty() {
+        for req in incoming_pins {
+            if req.z_tin == tin_s {
+                if own_pins.is_empty() {
+                    own_pins.resize_with(k, Vec::new);
+                }
+                let idx = (req.z - first) as usize;
+                debug_assert!(idx < k);
+                own_pins[idx].push(req);
+            } else {
+                desc_pins.push(req);
+            }
+        }
+    }
+
+    let sn_bytes = chunk.supernode_record(sn_id);
+
+    // Step 2: Solve `s_{k-1}, ..., s_0` in descending rank order.
+    for j in (0..k).rev() {
+        let x = first + j as u32;
+        let d_x = usize::from(worker.layout.deg[j]);
+        let off_j = worker.layout.off[j] as usize;
+        let r_start = worker.layout.off[j + 1] as usize;
+        let du = f - (j + 1);
+        let p_a = p_f - r_start;
+
+        worker.rank_buf.decode(sn_bytes, k, j, du);
+
+        // 2.1 Resolve incoming witness pins for `x`.
+        let t_x_star = front_turns.get(j);
+        worker.pin_up.clear();
+        worker.pin_dn.clear();
+        let has_own_pins = !own_pins.is_empty() && !own_pins[j].is_empty();
+        if has_own_pins {
+            worker.pin_up.resize(worker.rank_buf.up_entries.len(), false);
+            worker.pin_dn.resize(worker.rank_buf.down_entries.len(), false);
+            let pins_for_x = std::mem::take(&mut own_pins[j]);
+            for req in pins_for_x {
+                debug_assert_eq!(req.z, x);
+                let ix = pos_in_up_of_rank(x, end, sep, req.x);
+                let iy = if req.y == req.x { ix } else { pos_in_up_of_rank(x, end, sep, req.y) };
+                let upward = (req.a_dir & PIN_UP_BIT) != 0;
+                let a = req.a_dir & PIN_PORT_MASK;
+                let b = req.b;
+                let (i_dn, i_up) = if upward { (ix, iy) } else { (iy, ix) };
+
+                let dn_lo = worker.rank_buf.down_off[i_dn] as usize;
+                let dn_hi = worker.rank_buf.down_off[i_dn + 1] as usize;
+                let up_lo = worker.rank_buf.up_off[i_up] as usize;
+                let up_hi = worker.rank_buf.up_off[i_up + 1] as usize;
+                let dn_slice = &worker.rank_buf.down_entries[dn_lo..dn_hi];
+                let up_slice = &worker.rank_buf.up_entries[up_lo..up_hi];
+
+                let mut best_cost = f64::INFINITY;
+                let mut best_i1 = usize::MAX;
+                let mut best_i2 = usize::MAX;
+                for (i1, &e1) in dn_slice.iter().enumerate() {
+                    if e1.a != a {
+                        continue;
+                    }
+                    let w1 = f64::from(e1.w);
+                    let t_row = &t_x_star[e1.b as usize * d_x..(e1.b as usize + 1) * d_x];
+                    for (i2, &e2) in up_slice.iter().enumerate() {
+                        if e2.b != b {
+                            continue;
+                        }
+                        let t = t_row[e2.a as usize];
+                        if !t.is_finite() {
+                            continue;
+                        }
+                        let cost = w1 + t + f64::from(e2.w);
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_i1 = i1;
+                            best_i2 = i2;
+                        }
                     }
                 }
-            },
+                debug_assert!(
+                    best_cost.is_finite() && best_cost <= pin_thresh_assert(req.w),
+                    "missing lower witness at z={x} for ({}->{}, upward={upward}, a={a}, b={b}, w={}): best={best_cost}",
+                    req.x,
+                    req.y,
+                    req.w
+                );
+                if best_i1 != usize::MAX {
+                    worker.pin_dn[dn_lo + best_i1] = true;
+                    worker.pin_up[up_lo + best_i2] = true;
+                }
+            }
         }
+
+        // 2.2 Fast path when `du < 2`: no upper triangles exist (`W_perf == W_basic`),
+        // keep all entries unpruned, seed `m_perf` if `du == 1`, and STILL emit
+        // outgoing `PinReq`s for all non-direct entries and `LoopExcursionWit`s!
+        if du < 2 {
+            if du == 1 {
+                let off_u = worker.layout.off[j + 1] as usize;
+                worker.kept_up_counts.clear();
+                worker.kept_dn_counts.clear();
+                worker.kept_up_plain.clear();
+                worker.kept_dn_plain.clear();
+
+                let u_rank = worker.layout.ranks[j + 1];
+                let bu = &worker.rank_buf.up_entries;
+                let bd = &worker.rank_buf.down_entries;
+                worker.kept_up_counts.push(bu.len() as u32);
+                worker.kept_dn_counts.push(bd.len() as u32);
+
+                for &e in bu {
+                    m_perf[(off_j + e.a as usize) * p_f + (off_u + e.b as usize)] = e.w;
+                    worker.kept_up_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                    if e.z != WIT_DIRECT {
+                        push_pin_req(
+                            e.z,
+                            x,
+                            u_rank,
+                            e.w,
+                            e.a | PIN_UP_BIT,
+                            e.b,
+                            ctx.sn,
+                            ctx.tin,
+                            tin_s,
+                            first,
+                            k,
+                            j,
+                            &mut own_pins,
+                            &mut desc_pins,
+                        );
+                    }
+                }
+                for &e in bd {
+                    m_perf[(off_u + e.a as usize) * p_f + (off_j + e.b as usize)] = e.w;
+                    worker.kept_dn_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                    if e.z != WIT_DIRECT {
+                        push_pin_req(
+                            e.z,
+                            x,
+                            u_rank,
+                            e.w,
+                            e.a,
+                            e.b,
+                            ctx.sn,
+                            ctx.tin,
+                            tin_s,
+                            first,
+                            k,
+                            j,
+                            &mut own_pins,
+                            &mut desc_pins,
+                        );
+                    }
+                }
+                worker.bucket_writer.write_vertex(
+                    x,
+                    &worker.kept_up_counts,
+                    &worker.kept_dn_counts,
+                    &worker.kept_up_plain,
+                    &worker.kept_dn_plain,
+                    ctx.out_buckets,
+                )?;
+            }
+
+            // Emit outgoing PinReqs for loop excursions even when `du == 0` or `du == 1`!
+            for &lw in &worker.rank_buf.loop_wits {
+                if lw.z != WIT_DIRECT {
+                    push_pin_req(
+                        lw.z,
+                        x,
+                        x,
+                        lw.w,
+                        lw.qi | PIN_UP_BIT,
+                        lw.pi,
+                        ctx.sn,
+                        ctx.tin,
+                        tin_s,
+                        first,
+                        k,
+                        j,
+                        &mut own_pins,
+                        &mut desc_pins,
+                    );
+                }
+            }
+            continue;
+        }
+
+        // 2.3 Dense-sparse tropical matrix-vector solve (`du >= 2`).
+        if worker.xu_rows.len() < d_x {
+            worker.xu_rows.resize_with(d_x, Vec::new);
+        }
+        for row in &mut worker.xu_rows[..d_x] {
+            row.clear();
+        }
+        worker.active_k.clear();
+        worker.u_in_to_x_by_k.clear();
+
+        for arc_i in 0..du {
+            let u_local = j + 1 + arc_i;
+            let d_u = usize::from(worker.layout.deg[u_local]);
+            if d_x == 0 || d_u == 0 {
+                continue;
+            }
+            let off_u = worker.layout.off[u_local] as usize;
+            let u_rel = off_u - r_start;
+            let t_u = front_turns.get(u_local);
+
+            let u_lo = worker.rank_buf.up_off[arc_i] as usize;
+            let u_hi = worker.rank_buf.up_off[arc_i + 1] as usize;
+            let bu = &worker.rank_buf.up_entries[u_lo..u_hi];
+            if !bu.is_empty() {
+                worker.acc_f64.clear();
+                worker.acc_f64.resize(d_x * d_u, f64::INFINITY);
+                for &e in bu {
+                    m_perf[(off_j + e.a as usize) * p_f + (off_u + e.b as usize)] = e.w;
+                    let w1 = f64::from(e.w);
+                    let t_row = &t_u[e.b as usize * d_u..(e.b as usize + 1) * d_u];
+                    let dst_row = &mut worker.acc_f64[e.a as usize * d_u..(e.a as usize + 1) * d_u];
+                    for (acc_c, &tv) in dst_row.iter_mut().zip(t_row.iter()) {
+                        if tv.is_finite() {
+                            let c = w1 + tv;
+                            if c < *acc_c {
+                                *acc_c = c;
+                            }
+                        }
+                    }
+                }
+                for a_x in 0..d_x {
+                    let src = &worker.acc_f64[a_x * d_u..(a_x + 1) * d_u];
+                    let dst_vec = &mut worker.xu_rows[a_x];
+                    for (q_u, &v) in src.iter().enumerate() {
+                        if v.is_finite() {
+                            dst_vec.push(((u_rel + q_u) as u32, v as f32));
+                        }
+                    }
+                }
+            }
+
+            let d_lo = worker.rank_buf.down_off[arc_i] as usize;
+            let d_hi = worker.rank_buf.down_off[arc_i + 1] as usize;
+            let bd = &worker.rank_buf.down_entries[d_lo..d_hi];
+            if !bd.is_empty() {
+                worker.acc_f64.clear();
+                worker.acc_f64.resize(d_u * d_x, f64::INFINITY);
+                for &e in bd {
+                    m_perf[(off_u + e.a as usize) * p_f + (off_j + e.b as usize)] = e.w;
+                    let w2 = f64::from(e.w);
+                    let q_u = e.a as usize;
+                    let b_x = e.b as usize;
+                    for p_u in 0..d_u {
+                        let tv = t_u[p_u * d_u + q_u];
+                        if tv.is_finite() {
+                            let c = tv + w2;
+                            let idx = p_u * d_x + b_x;
+                            if c < worker.acc_f64[idx] {
+                                worker.acc_f64[idx] = c;
+                            }
+                        }
+                    }
+                }
+                for p_u in 0..d_u {
+                    let row = &worker.acc_f64[p_u * d_x..(p_u + 1) * d_x];
+                    if row.iter().any(|v| v.is_finite()) {
+                        worker.active_k.push((u_rel + p_u) as u32);
+                        for &v in row {
+                            worker.u_in_to_x_by_k.push(v as f32);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Flatten per-port sparse `X_to_U_out` pairs.
+        worker.xu_off.clear();
+        worker.xu_pairs.clear();
+        worker.xu_off.push(0);
+        for row in &worker.xu_rows[..d_x] {
+            worker.xu_pairs.extend_from_slice(row);
+            worker.xu_off.push(worker.xu_pairs.len() as u32);
+        }
+
+        // Populate transposed dense `u_in_to_x_t` ONLY when density >= 1/8 triggers the
+        // branchless 4-way SIMD dot-min path.
+        if worker.active_k.len() * 8 >= p_a && !worker.active_k.is_empty() {
+            worker.u_in_to_x_t.clear();
+            worker.u_in_to_x_t.resize(d_x * p_a, f32::INFINITY);
+            for (ki, &k_col) in worker.active_k.iter().enumerate() {
+                let k = k_col as usize;
+                let src = &worker.u_in_to_x_by_k[ki * d_x..(ki + 1) * d_x];
+                for (b_x, &v) in src.iter().enumerate() {
+                    worker.u_in_to_x_t[b_x * p_a + k] = v;
+                }
+            }
+        }
+
+        let par_row = ctx.plan.cfg.par_row_threshold;
+        td_relax_upward(m_perf, p_f, off_j, d_x, r_start, &worker.xu_off, &worker.xu_pairs, par_row);
+        td_relax_downward(
+            m_perf,
+            p_f,
+            off_j,
+            d_x,
+            r_start,
+            &worker.active_k,
+            &worker.u_in_to_x_by_k,
+            &worker.u_in_to_x_t,
+            par_row,
+        );
+
+        // 2.4 Filter basic entries against `m_perf` under `(T^*_x, T^*_u)`,
+        // retaining every pinned witness unconditionally.
+        worker.kept_up_counts.clear();
+        worker.kept_dn_counts.clear();
+        worker.kept_up_plain.clear();
+        worker.kept_dn_plain.clear();
+        worker.kept_up_counts.reserve(du);
+        worker.kept_dn_counts.reserve(du);
+
+        let mut pruned_e = 0u64;
+        let mut pruned_d = 0u64;
+
+        for arc_i in 0..du {
+            let u_local = j + 1 + arc_i;
+            let u_rank = worker.layout.ranks[u_local];
+            let d_u = usize::from(worker.layout.deg[u_local]);
+            let off_u = worker.layout.off[u_local] as usize;
+            let t_u = front_turns.get(u_local);
+
+            let u_lo = worker.rank_buf.up_off[arc_i] as usize;
+            let u_hi = worker.rank_buf.up_off[arc_i + 1] as usize;
+            let bu = &worker.rank_buf.up_entries[u_lo..u_hi];
+
+            worker.kept_up_wit.clear();
+            if !bu.is_empty() {
+                let pin_slice = if has_own_pins { Some(&worker.pin_up[u_lo..u_hi]) } else { None };
+                if pin_slice.is_some_and(|ps| ps.iter().all(|&b| b)) {
+                    worker.kept_up_wit.extend_from_slice(bu);
+                } else {
+                    let (de, dd) = filter_basic_against_perfect_block(
+                        bu,
+                        pin_slice,
+                        m_perf,
+                        p_f,
+                        off_j,
+                        off_u,
+                        d_x,
+                        d_u,
+                        t_x_star,
+                        t_u,
+                        &mut worker.a_pb,
+                        &mut worker.m_perf_f64,
+                        &mut worker.kept_up_wit,
+                    );
+                    pruned_e += de;
+                    pruned_d += dd;
+                }
+            }
+            worker.kept_up_counts.push(worker.kept_up_wit.len() as u32);
+            for &e in &worker.kept_up_wit {
+                worker.kept_up_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                if e.z != WIT_DIRECT {
+                    push_pin_req(
+                        e.z,
+                        x,
+                        u_rank,
+                        e.w,
+                        e.a | PIN_UP_BIT,
+                        e.b,
+                        ctx.sn,
+                        ctx.tin,
+                        tin_s,
+                        first,
+                        k,
+                        j,
+                        &mut own_pins,
+                        &mut desc_pins,
+                    );
+                }
+            }
+
+            let d_lo = worker.rank_buf.down_off[arc_i] as usize;
+            let d_hi = worker.rank_buf.down_off[arc_i + 1] as usize;
+            let bd = &worker.rank_buf.down_entries[d_lo..d_hi];
+
+            worker.kept_dn_wit.clear();
+            if !bd.is_empty() {
+                let pin_slice = if has_own_pins { Some(&worker.pin_dn[d_lo..d_hi]) } else { None };
+                if pin_slice.is_some_and(|ps| ps.iter().all(|&b| b)) {
+                    worker.kept_dn_wit.extend_from_slice(bd);
+                } else {
+                    let (de, dd) = filter_basic_against_perfect_block(
+                        bd,
+                        pin_slice,
+                        m_perf,
+                        p_f,
+                        off_u,
+                        off_j,
+                        d_u,
+                        d_x,
+                        t_u,
+                        t_x_star,
+                        &mut worker.a_pb,
+                        &mut worker.m_perf_f64,
+                        &mut worker.kept_dn_wit,
+                    );
+                    pruned_e += de;
+                    pruned_d += dd;
+                }
+            }
+            worker.kept_dn_counts.push(worker.kept_dn_wit.len() as u32);
+            for &e in &worker.kept_dn_wit {
+                worker.kept_dn_plain.push(Entry { a: e.a, b: e.b, w: e.w });
+                if e.z != WIT_DIRECT {
+                    push_pin_req(
+                        e.z,
+                        x,
+                        u_rank,
+                        e.w,
+                        e.a,
+                        e.b,
+                        ctx.sn,
+                        ctx.tin,
+                        tin_s,
+                        first,
+                        k,
+                        j,
+                        &mut own_pins,
+                        &mut desc_pins,
+                    );
+                }
+            }
+        }
+
+        worker.bucket_writer.add_pruned(pruned_e, pruned_d);
+        worker.bucket_writer.write_vertex(
+            x,
+            &worker.kept_up_counts,
+            &worker.kept_dn_counts,
+            &worker.kept_up_plain,
+            &worker.kept_dn_plain,
+            ctx.out_buckets,
+        )?;
+
+        // 2.5 Emit outgoing PinReqs for `x`'s `LoopExcursionWit`s.
+        for &lw in &worker.rank_buf.loop_wits {
+            if lw.z != WIT_DIRECT {
+                push_pin_req(
+                    lw.z,
+                    x,
+                    x,
+                    lw.w,
+                    lw.qi | PIN_UP_BIT,
+                    lw.pi,
+                    ctx.sn,
+                    ctx.tin,
+                    tin_s,
+                    first,
+                    k,
+                    j,
+                    &mut own_pins,
+                    &mut desc_pins,
+                );
+            }
+        }
+    }
+
+    // Step 3: Partition `desc_pins` to children via `tin`, extract `child_perf`
+    // and `child_turns`, and DROP `m_perf` and `front_turns` before returning!
+    let children = ctx.sn.children(sn_id);
+    let r = children.len();
+    if r == 0 {
+        debug_assert!(desc_pins.is_empty(), "leaf supernode {sn_id} emitted descendant pins");
+        return Ok(Vec::new());
+    }
+
+    let mut per_child_pins: Vec<Vec<PinReq>> = if desc_pins.is_empty() {
+        (0..r).map(|_| Vec::new()).collect()
+    } else if r == 1 {
+        vec![desc_pins]
+    } else if r == 2 {
+        let split_tin = ctx.tin[children[1] as usize];
+        let mut b0 = Vec::new();
+        let mut b1 = Vec::new();
+        for req in desc_pins {
+            if req.z_tin < split_tin {
+                b0.push(req);
+            } else {
+                b1.push(req);
+            }
+        }
+        vec![b0, b1]
+    } else {
+        let mut buckets: Vec<Vec<PinReq>> = (0..r).map(|_| Vec::new()).collect();
+        for req in desc_pins {
+            let ci = children.partition_point(|&c| ctx.tin[c as usize] <= req.z_tin);
+            debug_assert!(ci > 0 && ci <= r, "PinReq z={} z_tin={} fell outside children of sn={sn_id}", req.z, req.z_tin);
+            buckets[ci - 1].push(req);
+        }
+        buckets
+    };
+
+    let mut out = Vec::with_capacity(r);
+    for (ci, &c) in children.iter().enumerate() {
+        let u_c = ctx.sn.separator(ctx.h, c);
+        let v_map = map_child_vertices(first, end, sep, f, u_c);
+        let c_perf = extract_child_perf(m_perf, &worker.layout, &v_map);
+        let c_turns = front_turns.extract_child(&v_map, f);
+        let c_pins = std::mem::take(&mut per_child_pins[ci]);
+        out.push(TdChildInput {
+            perf: c_perf,
+            turns: c_turns,
+            pins: c_pins,
+        });
+    }
+
+    drop(front_turns);
+    drop(big_m_perf);
+    Ok(out)
+}
+
+#[inline(always)]
+fn pos_in_up_of_rank(z: u32, end: u32, sep: &[u32], target: u32) -> usize {
+    debug_assert!(target > z);
+    if target < end {
+        (target - z - 1) as usize
+    } else {
+        let inside_after = (end - z - 1) as usize;
+        let sep_pos = if sep.len() <= 16 {
+            sep.iter().position(|&v| v == target).expect("PinReq target missing from separator")
+        } else {
+            sep.binary_search(&target).expect("PinReq target missing from separator")
+        };
+        inside_after + sep_pos
     }
 }
 
-#[derive(Clone, Copy)]
-enum LoopPinWit {
-    None,
-    SelfLoop,
-    Excursion { zx: u32, idx_down: u16, idx_up: u16 },
-}
-
-#[derive(Default)]
-struct TopScratch {
-    turns: Vec<f32>,
-    t_x: Vec<f64>,
-    tmp_t: Vec<f64>,
-    tmp_xu: Vec<Composed>,
-    tmp_ux: Vec<Composed>,
-    t_ups_off: Vec<usize>,
-    t_ups: Vec<f64>,
-    x_to_u_off: Vec<usize>,
-    x_to_u_out: Vec<Composed>,
-    u_in_to_x_off: Vec<usize>,
-    u_in_to_x: Vec<Composed>,
-    arc_off: Vec<usize>,
-    perf_up: Vec<f64>,
-    perf_down: Vec<f64>,
-    a_pb: Vec<f64>,
-    m_perf: Vec<f64>,
-    prune_sc: PruneScratch,
-    // Witness-pinning scratch buffers.
-    need_up_off: Vec<usize>,
-    need_up: Vec<NeedWitness>,
-    need_down_off: Vec<usize>,
-    need_down: Vec<NeedWitness>,
-    best_up: Vec<WitnessPick>,
-    best_down: Vec<WitnessPick>,
-    rem_up: Vec<u32>,
-    rem_down: Vec<u32>,
-    loop_cost: Vec<f64>,
-    loop_wit: Vec<LoopPinWit>,
-    loop_dist: Vec<(f64, u32)>,
-    loop_prev: Vec<usize>,
-    loop_visited: Vec<bool>,
-}
-
-struct NodeTopOut {
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_pin_req(
+    z: u32,
     x: u32,
-    unchanged: bool,
-    pruned_entries: u64,
-    pruned_dirs: u64,
-    perf_up_off: Vec<u32>,
-    perf_up_entries: Vec<Entry>,
-    perf_down_off: Vec<u32>,
-    perf_down_entries: Vec<Entry>,
-    kept_up_off: Vec<u32>,
-    kept_up_entries: Vec<Entry>,
-    kept_down_off: Vec<u32>,
-    kept_down_entries: Vec<Entry>,
-    pins_up: Vec<(u64, u16)>,
-    pins_down: Vec<(u64, u16)>,
+    y: u32,
+    w: f32,
+    a_dir: u16,
+    b: u16,
+    sn: &SupernodeTree,
+    tin: &[u32],
+    tin_s: u32,
+    first: u32,
+    k: usize,
+    cur_j: usize,
+    own_pins: &mut Vec<Vec<PinReq>>,
+    desc_pins: &mut Vec<PinReq>,
+) {
+    debug_assert!(z < x, "witness rank {z} must be strictly below {x}");
+    let z_tin = tin[sn.supernode_of(z) as usize];
+    let req = PinReq { z, z_tin, x, y, w, a_dir, b };
+    if z_tin == tin_s {
+        if own_pins.is_empty() {
+            own_pins.resize_with(k, Vec::new);
+        }
+        let target_j = (z - first) as usize;
+        debug_assert!(target_j < cur_j, "intra-supernode pin must target strictly lower rank");
+        own_pins[target_j].push(req);
+    } else {
+        desc_pins.push(req);
+    }
 }
 
-struct PerfectMat<'a> {
-    mat: &'a [f64],
+/// Filters `basic` entries directly against block `m_perf[row_off..row_off+d_u, col_off..col_off+d_v]`
+/// under `(t_u, t_v)` with tolerance `PERFECT_EPS_REL`, unconditionally retaining any
+/// entry marked in `pins`. Uses stack scratch when `d_u * d_v <= 16`.
+#[allow(clippy::too_many_arguments)]
+fn filter_basic_against_perfect_block(
+    basic: &[WitEntry],
+    pins: Option<&[bool]>,
+    m_perf_full: &[f32],
+    p_f: usize,
+    row_off: usize,
+    col_off: usize,
     d_u: usize,
     d_v: usize,
-    t_u: &'a [f64],
-    t_v: &'a [f64],
-}
-
-/// Filters `basic` entries against exact `perf.mat` under `(perf.t_u, perf.t_v)` with
-/// strict tolerance `PERFECT_EPS_REL`, unconditionally retaining any entry
-/// pinned as a lower witness by a higher surviving shortcut or loop override.
-fn filter_basic_against_perfect(
-    basic: &[Entry],
-    span: u64,
-    pins: &PinBits,
-    perf: &PerfectMat<'_>,
-    a_pb: &mut Vec<f64>,
-    m_perf: &mut Vec<f64>,
-    out: &mut Vec<Entry>,
+    t_u: &[f64],
+    t_v: &[f64],
+    a_pb_heap: &mut Vec<f64>,
+    m_perf_heap: &mut Vec<f64>,
+    out: &mut Vec<WitEntry>,
 ) -> (u64, u64) {
     if basic.is_empty() {
         return (0, 0);
     }
-    let (d_u, d_v, t_u, t_v) = (perf.d_u, perf.d_v, perf.t_u, perf.t_v);
-    // Compute `M_perf[p, q] = min_{a, b} (t_u[p, a] + perf.mat[a, b] + t_v[b, q])`.
-    m_perf.clear();
-    m_perf.resize(d_u * d_v, f64::INFINITY);
-    // Factor via `A[p, b] = min_a (t_u[p, a] + perf.mat[a, b])`.
-    a_pb.clear();
-    a_pb.resize(d_u * d_v, f64::INFINITY);
+    let cells = d_u * d_v;
+    let mut a_pb_stack = [f64::INFINITY; 16];
+    let mut m_perf_stack = [f64::INFINITY; 16];
+    let (a_pb, m_perf): (&mut [f64], &mut [f64]) = if cells <= 16 {
+        (&mut a_pb_stack[..cells], &mut m_perf_stack[..cells])
+    } else {
+        a_pb_heap.clear();
+        a_pb_heap.resize(cells, f64::INFINITY);
+        m_perf_heap.clear();
+        m_perf_heap.resize(cells, f64::INFINITY);
+        (a_pb_heap.as_mut_slice(), m_perf_heap.as_mut_slice())
+    };
+
     for a in 0..d_u {
-        let p_row = &perf.mat[a * d_v..(a + 1) * d_v];
-        for (b, &w) in p_row.iter().enumerate() {
-            if !w.is_finite() {
+        let p_row = &m_perf_full[(row_off + a) * p_f + col_off..(row_off + a) * p_f + col_off + d_v];
+        for (b, &wf) in p_row.iter().enumerate() {
+            if !wf.is_finite() {
                 continue;
             }
+            let w = f64::from(wf);
             for p in 0..d_u {
                 let tu = t_u[p * d_u + a];
                 if tu.is_finite() {
@@ -350,7 +1165,7 @@ fn filter_basic_against_perfect(
 
     let before = out.len();
     for (idx, &e) in basic.iter().enumerate() {
-        if pins.is_pinned(span, idx) {
+        if pins.is_some_and(|p| p[idx]) {
             out.push(e);
             continue;
         }
@@ -386,805 +1201,4 @@ fn filter_basic_against_perfect(
     let dropped_entries = (basic.len() - kept) as u64;
     let dropped_dir = u64::from(kept == 0);
     (dropped_entries, dropped_dir)
-}
-
-struct UpperComposed<'a> {
-    arc_off: &'a [usize],
-    x_to_u_off: &'a [usize],
-    x_to_u_out: &'a [Composed],
-    u_in_to_x_off: &'a [usize],
-    u_in_to_x: &'a [Composed],
-}
-
-impl TopDownCtx<'_, '_> {
-    fn pull_upper_pair(&self, up: &[u32], d_x: usize, comp: &UpperComposed<'_>, i: usize, perf_up: &mut [f64], perf_down: &mut [f64]) {
-        let u = up[i];
-        let d_u = self.base.g.out_arcs(self.base.junction[u as usize]).len();
-        let xu_out = &comp.x_to_u_out[comp.x_to_u_off[i]..comp.x_to_u_off[i + 1]];
-        let ux_in = &comp.u_in_to_x[comp.u_in_to_x_off[i]..comp.u_in_to_x_off[i + 1]];
-        let off_i = comp.arc_off[i];
-
-        let ups_u = self.base.h.up(u);
-        let lo_u = self.base.h.up_first[u as usize] as usize;
-        let mut k = 0usize;
-
-        for (j, &v) in up.iter().enumerate().skip(i + 1) {
-            let xv_out = &comp.x_to_u_out[comp.x_to_u_off[j]..comp.x_to_u_off[j + 1]];
-            let vx_in = &comp.u_in_to_x[comp.u_in_to_x_off[j]..comp.u_in_to_x_off[j + 1]];
-            if xu_out.is_empty() && ux_in.is_empty() && xv_out.is_empty() && vx_in.is_empty() {
-                continue;
-            }
-            k += ups_u[k..].partition_point(|&t| t < v);
-            if k >= ups_u.len() || ups_u[k] != v {
-                continue;
-            }
-            let uv = lo_u + k;
-            let w_uv = get_span(self.perf_up_arena, self.base.basic_up_arena, self.perf_up_span[uv]);
-            let w_vu = get_span(self.perf_down_arena, self.base.basic_down_arena, self.perf_down_span[uv]);
-            let d_v = self.base.g.out_arcs(self.base.junction[v as usize]).len();
-            let off_j = comp.arc_off[j];
-
-            // 1. x -> u -> v into perf_up[j]
-            if !xu_out.is_empty() && !w_uv.is_empty() {
-                relax_composed_then_entries(xu_out, w_uv, d_v, &mut perf_up[off_j..off_j + d_x * d_v]);
-            }
-            // 2. v -> u -> x into perf_down[j]
-            if !w_vu.is_empty() && !ux_in.is_empty() {
-                relax_entries_then_composed(w_vu, ux_in, d_x, &mut perf_down[off_j..off_j + d_v * d_x]);
-            }
-            // 3. x -> v -> u into perf_up[i]
-            if !xv_out.is_empty() && !w_vu.is_empty() {
-                relax_composed_then_entries(xv_out, w_vu, d_u, &mut perf_up[off_i..off_i + d_x * d_u]);
-            }
-            // 4. u -> v -> x into perf_down[i]
-            if !w_uv.is_empty() && !vx_in.is_empty() {
-                relax_entries_then_composed(w_uv, vx_in, d_x, &mut perf_down[off_i..off_i + d_u * d_x]);
-            }
-        }
-    }
-
-    fn customize_node_top_down(&self, x: u32, sc: &mut TopScratch) -> NodeTopOut {
-        let base = &self.base;
-        let up = base.h.up(x);
-        let du = up.len();
-        let has_lower = base.down.first[x as usize] < base.down.first[x as usize + 1];
-        let loops_x = base.loop_arena.get(base.loop_span[x as usize]);
-        let mut pins_up = Vec::new();
-        let mut pins_down = Vec::new();
-
-        if du < 2 {
-            if has_lower {
-                base.pin_shortcut_witnesses(x, None, sc, &mut pins_up, &mut pins_down);
-                if !loops_x.is_empty() {
-                    base.pin_loop_witnesses(x, loops_x, sc, &mut pins_up, &mut pins_down);
-                }
-            }
-            return NodeTopOut {
-                x,
-                unchanged: true,
-                pruned_entries: 0,
-                pruned_dirs: 0,
-                perf_up_off: Vec::new(),
-                perf_up_entries: Vec::new(),
-                perf_down_off: Vec::new(),
-                perf_down_entries: Vec::new(),
-                kept_up_off: Vec::new(),
-                kept_up_entries: Vec::new(),
-                kept_down_off: Vec::new(),
-                kept_down_entries: Vec::new(),
-                pins_up,
-                pins_down,
-            };
-        }
-
-        let lo = base.h.up_first[x as usize] as usize;
-        let v_x = base.junction[x as usize];
-        let d_x = base.g.out_arcs(v_x).len();
-
-        sc.arc_off.clear();
-        sc.t_ups_off.clear();
-        sc.t_ups.clear();
-        sc.x_to_u_off.clear();
-        sc.x_to_u_out.clear();
-        sc.u_in_to_x_off.clear();
-        sc.u_in_to_x.clear();
-
-        let mut total_cells = 0usize;
-        for (i, &u) in up.iter().enumerate() {
-            let v_u = base.junction[u as usize];
-            let d_u = base.g.out_arcs(v_u).len();
-            sc.arc_off.push(total_cells);
-            total_cells += d_x * d_u;
-
-            sc.t_ups_off.push(sc.t_ups.len());
-            fill_closed_turns(
-                base.g,
-                base.m,
-                base.dir_weights,
-                base.loop_arena.get(base.loop_span[u as usize]),
-                v_u,
-                &mut sc.tmp_t,
-                &mut sc.turns,
-            );
-            sc.t_ups.extend_from_slice(&sc.tmp_t);
-
-            let w_xu = base.basic_up_arena.get(base.basic_up_span[lo + i]);
-            let w_ux = base.basic_down_arena.get(base.basic_down_span[lo + i]);
-            compose_with_turn(w_xu, w_ux, &sc.tmp_t, d_u, d_x, &mut sc.tmp_xu, &mut sc.tmp_ux);
-            sc.x_to_u_off.push(sc.x_to_u_out.len());
-            sc.x_to_u_out.extend_from_slice(&sc.tmp_xu);
-            sc.u_in_to_x_off.push(sc.u_in_to_x.len());
-            sc.u_in_to_x.extend_from_slice(&sc.tmp_ux);
-        }
-        sc.arc_off.push(total_cells);
-        sc.t_ups_off.push(sc.t_ups.len());
-        sc.x_to_u_off.push(sc.x_to_u_out.len());
-        sc.u_in_to_x_off.push(sc.u_in_to_x.len());
-
-        sc.perf_up.clear();
-        sc.perf_up.resize(total_cells, f64::INFINITY);
-        sc.perf_down.clear();
-        sc.perf_down.resize(total_cells, f64::INFINITY);
-
-        for (i, &u) in up.iter().enumerate() {
-            let d_u = base.g.out_arcs(base.junction[u as usize]).len();
-            let off = sc.arc_off[i];
-            for &e in base.basic_up_arena.get(base.basic_up_span[lo + i]) {
-                sc.perf_up[off + e.a as usize * d_u + e.b as usize] = f64::from(e.w);
-            }
-            for &e in base.basic_down_arena.get(base.basic_down_span[lo + i]) {
-                sc.perf_down[off + e.a as usize * d_x + e.b as usize] = f64::from(e.w);
-            }
-        }
-
-        if du * (du - 1) / 2 >= HEAVY_TRIANGLES {
-            let comp = UpperComposed {
-                arc_off: &sc.arc_off,
-                x_to_u_off: &sc.x_to_u_off,
-                x_to_u_out: &sc.x_to_u_out,
-                u_in_to_x_off: &sc.u_in_to_x_off,
-                u_in_to_x: &sc.u_in_to_x,
-            };
-            let (p_up, p_down) = (0..du - 1)
-                .into_par_iter()
-                .with_min_len(16)
-                .fold(
-                    || (vec![f64::INFINITY; total_cells], vec![f64::INFINITY; total_cells]),
-                    |(mut o_up, mut o_down), i| {
-                        self.pull_upper_pair(up, d_x, &comp, i, &mut o_up, &mut o_down);
-                        (o_up, o_down)
-                    },
-                )
-                .reduce(
-                    || (vec![f64::INFINITY; total_cells], vec![f64::INFINITY; total_cells]),
-                    |(mut au, mut ad), (bu, bd)| {
-                        for (a, b) in au.iter_mut().zip(&bu) {
-                            *a = a.min(*b);
-                        }
-                        for (a, b) in ad.iter_mut().zip(&bd) {
-                            *a = a.min(*b);
-                        }
-                        (au, ad)
-                    },
-                );
-            for (a, b) in sc.perf_up.iter_mut().zip(&p_up) {
-                *a = a.min(*b);
-            }
-            for (a, b) in sc.perf_down.iter_mut().zip(&p_down) {
-                *a = a.min(*b);
-            }
-        } else {
-            let comp = UpperComposed {
-                arc_off: &sc.arc_off,
-                x_to_u_off: &sc.x_to_u_off,
-                x_to_u_out: &sc.x_to_u_out,
-                u_in_to_x_off: &sc.u_in_to_x_off,
-                u_in_to_x: &sc.u_in_to_x,
-            };
-            for i in 0..du - 1 {
-                self.pull_upper_pair(up, d_x, &comp, i, &mut sc.perf_up, &mut sc.perf_down);
-            }
-        }
-
-        fill_closed_turns(base.g, base.m, base.dir_weights, loops_x, v_x, &mut sc.t_x, &mut sc.turns);
-
-        let mut perf_up_off = Vec::with_capacity(du + 1);
-        let mut perf_down_off = Vec::with_capacity(du + 1);
-        let mut perf_up_entries = Vec::with_capacity(du * 2);
-        let mut perf_down_entries = Vec::with_capacity(du * 2);
-        let mut kept_up_off = Vec::with_capacity(du + 1);
-        let mut kept_down_off = Vec::with_capacity(du + 1);
-        let mut kept_up_entries = Vec::with_capacity(du * 2);
-        let mut kept_down_entries = Vec::with_capacity(du * 2);
-        perf_up_off.push(0u32);
-        perf_down_off.push(0u32);
-        kept_up_off.push(0u32);
-        kept_down_off.push(0u32);
-
-        let mut pruned_entries = 0u64;
-        let mut pruned_dirs = 0u64;
-
-        for (i, &u) in up.iter().enumerate() {
-            let d_u = base.g.out_arcs(base.junction[u as usize]).len();
-            let off = sc.arc_off[i];
-            let t_u = &sc.t_ups[sc.t_ups_off[i]..sc.t_ups_off[i + 1]];
-            let pu_mat = &sc.perf_up[off..off + d_x * d_u];
-            let pd_mat = &sc.perf_down[off..off + d_u * d_x];
-
-            prune_local(pu_mat, d_x, d_u, &sc.t_x, Some(t_u), &mut sc.prune_sc, &mut perf_up_entries);
-            prune_local(pd_mat, d_u, d_x, t_u, Some(&sc.t_x), &mut sc.prune_sc, &mut perf_down_entries);
-
-            let bu_span = base.basic_up_span[lo + i];
-            let bd_span = base.basic_down_span[lo + i];
-            let bu = base.basic_up_arena.get(bu_span);
-            let bd = base.basic_down_arena.get(bd_span);
-            let pu = PerfectMat {
-                mat: pu_mat,
-                d_u: d_x,
-                d_v: d_u,
-                t_u: &sc.t_x,
-                t_v: t_u,
-            };
-            let pd = PerfectMat {
-                mat: pd_mat,
-                d_u,
-                d_v: d_x,
-                t_u,
-                t_v: &sc.t_x,
-            };
-            let (de_u, dd_u) = filter_basic_against_perfect(bu, bu_span, self.pin_up, &pu, &mut sc.a_pb, &mut sc.m_perf, &mut kept_up_entries);
-            let (de_d, dd_d) = filter_basic_against_perfect(bd, bd_span, self.pin_down, &pd, &mut sc.a_pb, &mut sc.m_perf, &mut kept_down_entries);
-            pruned_entries += de_u + de_d;
-            pruned_dirs += dd_u + dd_d;
-
-            perf_up_off.push(perf_up_entries.len() as u32);
-            perf_down_off.push(perf_down_entries.len() as u32);
-            kept_up_off.push(kept_up_entries.len() as u32);
-            kept_down_off.push(kept_down_entries.len() as u32);
-        }
-
-        if has_lower {
-            let kept = KeptArcEntries {
-                up_off: &kept_up_off,
-                up_entries: &kept_up_entries,
-                down_off: &kept_down_off,
-                down_entries: &kept_down_entries,
-            };
-            base.pin_shortcut_witnesses(x, Some(kept), sc, &mut pins_up, &mut pins_down);
-            if !loops_x.is_empty() {
-                base.pin_loop_witnesses(x, loops_x, sc, &mut pins_up, &mut pins_down);
-            }
-        }
-
-        NodeTopOut {
-            x,
-            unchanged: false,
-            pruned_entries,
-            pruned_dirs,
-            perf_up_off,
-            perf_up_entries,
-            perf_down_off,
-            perf_down_entries,
-            kept_up_off,
-            kept_up_entries,
-            kept_down_off,
-            kept_down_entries,
-            pins_up,
-            pins_down,
-        }
-    }
-}
-
-struct WitnessNeeds<'a> {
-    up: &'a [u32],
-    up_off: &'a [usize],
-    up_items: &'a [NeedWitness],
-    down_off: &'a [usize],
-    down_items: &'a [NeedWitness],
-}
-
-struct WitnessScanBufs<'a> {
-    best_up: &'a mut [WitnessPick],
-    best_down: &'a mut [WitnessPick],
-    rem: Option<(&'a mut [u32], &'a mut [u32], &'a mut usize)>,
-    t_z: &'a mut Vec<f64>,
-    turns: &'a mut Vec<f32>,
-}
-
-#[derive(Clone, Copy)]
-struct KeptArcEntries<'a> {
-    up_off: &'a [u32],
-    up_entries: &'a [Entry],
-    down_off: &'a [u32],
-    down_entries: &'a [Entry],
-}
-
-struct WitnessDirPair<'a> {
-    arc_down: u32,
-    w_down: &'a [Entry],
-    arc_up: u32,
-    w_up: &'a [Entry],
-}
-
-struct RemCounters<'a> {
-    per_arc: &'a mut u32,
-    total: &'a mut usize,
-}
-
-#[inline]
-fn scan_witness_dir(
-    z: u32,
-    d_z: usize,
-    t_z: &[f64],
-    pair: WitnessDirPair<'_>,
-    needs: &[NeedWitness],
-    best: &mut [WitnessPick],
-    mut rem: Option<RemCounters<'_>>,
-) {
-    for (ni, &need) in needs.iter().enumerate() {
-        if best[ni].hit && best[ni].z >= z {
-            continue;
-        }
-        'pair: for (i1, &e1) in pair.w_down.iter().enumerate() {
-            if e1.a != need.a {
-                continue;
-            }
-            let w1 = f64::from(e1.w);
-            if w1 > need.pin_thresh && w1 >= best[ni].cand {
-                continue;
-            }
-            let row_t = &t_z[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
-            for (i2, &e2) in pair.w_up.iter().enumerate() {
-                if e2.b != need.b {
-                    continue;
-                }
-                let sum_w = w1 + f64::from(e2.w);
-                if sum_w > need.pin_thresh && sum_w >= best[ni].cand {
-                    continue;
-                }
-                let t = row_t[e2.a as usize];
-                if !t.is_finite() {
-                    continue;
-                }
-                let cand = sum_w + t;
-                let hit = cand <= need.pin_thresh;
-                let pick = WitnessPick {
-                    hit,
-                    cand,
-                    z,
-                    arc_down: pair.arc_down,
-                    idx_down: i1 as u16,
-                    arc_up: pair.arc_up,
-                    idx_up: i2 as u16,
-                };
-                let was_hit = best[ni].hit;
-                best[ni] = best[ni].prefer(pick);
-                if hit {
-                    if !was_hit && let Some(r) = rem.as_mut() {
-                        *r.per_arc -= 1;
-                        *r.total -= 1;
-                    }
-                    break 'pair;
-                }
-            }
-        }
-    }
-}
-
-impl CustomizeCtx<'_, '_> {
-    /// Scans one lower neighbor `z` of `x` (arc `zx`) to update witness picks for
-    /// surviving non-direct shortcuts on `x -> y` (`need_up`) and `y -> x` (`need_down`).
-    fn scan_witness_neighbor(&self, needs: &WitnessNeeds<'_>, z: u32, zx: u32, bufs: &mut WitnessScanBufs<'_>) {
-        let w_xz = self.basic_down_arena.get(self.basic_down_span[zx as usize]);
-        let w_zx = self.basic_up_arena.get(self.basic_up_span[zx as usize]);
-        if w_xz.is_empty() && w_zx.is_empty() {
-            return;
-        }
-        let end = self.h.up_first[z as usize + 1] as usize;
-        let mut k = 0usize;
-        let mut t_z_ready = false;
-        let v_z = self.junction[z as usize];
-        let d_z = self.g.out_arcs(v_z).len();
-
-        for zy in zx as usize + 1..end {
-            let y = self.h.up_head[zy];
-            k += needs.up[k..].partition_point(|&t| t < y);
-            if k >= needs.up.len() || needs.up[k] != y {
-                continue;
-            }
-            let u_lo = needs.up_off[k];
-            let u_hi = needs.up_off[k + 1];
-            let d_lo = needs.down_off[k];
-            let d_hi = needs.down_off[k + 1];
-            let want_u = u_lo < u_hi && !w_xz.is_empty() && bufs.rem.as_ref().is_none_or(|r| r.0[k] > 0);
-            let want_d = d_lo < d_hi && !w_zx.is_empty() && bufs.rem.as_ref().is_none_or(|r| r.1[k] > 0);
-            if !want_u && !want_d {
-                continue;
-            }
-            let w_zy = if want_u { self.basic_up_arena.get(self.basic_up_span[zy]) } else { &[] };
-            let w_yz = if want_d { self.basic_down_arena.get(self.basic_down_span[zy]) } else { &[] };
-            if w_zy.is_empty() && w_yz.is_empty() {
-                continue;
-            }
-            if !t_z_ready {
-                fill_closed_turns(
-                    self.g,
-                    self.m,
-                    self.dir_weights,
-                    self.loop_arena.get(self.loop_span[z as usize]),
-                    v_z,
-                    bufs.t_z,
-                    bufs.turns,
-                );
-                t_z_ready = true;
-            }
-            if !w_zy.is_empty() {
-                let rem = bufs.rem.as_mut().map(|r| RemCounters {
-                    per_arc: &mut r.0[k],
-                    total: &mut *r.2,
-                });
-                scan_witness_dir(
-                    z,
-                    d_z,
-                    bufs.t_z,
-                    WitnessDirPair {
-                        arc_down: zx,
-                        w_down: w_xz,
-                        arc_up: zy as u32,
-                        w_up: w_zy,
-                    },
-                    &needs.up_items[u_lo..u_hi],
-                    &mut bufs.best_up[u_lo..u_hi],
-                    rem,
-                );
-            }
-            if !w_yz.is_empty() {
-                let rem = bufs.rem.as_mut().map(|r| RemCounters {
-                    per_arc: &mut r.1[k],
-                    total: &mut *r.2,
-                });
-                scan_witness_dir(
-                    z,
-                    d_z,
-                    bufs.t_z,
-                    WitnessDirPair {
-                        arc_down: zy as u32,
-                        w_down: w_yz,
-                        arc_up: zx,
-                        w_up: w_zx,
-                    },
-                    &needs.down_items[d_lo..d_hi],
-                    &mut bufs.best_down[d_lo..d_hi],
-                    rem,
-                );
-            }
-        }
-    }
-
-    /// Pins one exact lower-triangle witness `(basic_down[zx], basic_up[zy])` for every
-    /// surviving non-direct entry on `x`'s upward and downward arcs, guaranteeing Phase 2
-    /// never deletes a lower witness required by `unpack_shortcut`. `kept == None` reads
-    /// the unchanged Phase-1 basic slices directly.
-    fn pin_shortcut_witnesses(
-        &self,
-        x: u32,
-        kept: Option<KeptArcEntries<'_>>,
-        sc: &mut TopScratch,
-        pins_up: &mut Vec<(u64, u16)>,
-        pins_down: &mut Vec<(u64, u16)>,
-    ) {
-        let up = self.h.up(x);
-        let du = up.len();
-        if du == 0 {
-            return;
-        }
-        let lo = self.h.up_first[x as usize] as usize;
-        let arcs_x = self.g.out_arcs(self.junction[x as usize]);
-
-        sc.need_up_off.clear();
-        sc.need_up.clear();
-        sc.need_down_off.clear();
-        sc.need_down.clear();
-        sc.rem_up.clear();
-        sc.rem_down.clear();
-        sc.need_up_off.reserve(du + 1);
-        sc.need_down_off.reserve(du + 1);
-
-        for (i, &u) in up.iter().enumerate() {
-            let arcs_u = self.g.out_arcs(self.junction[u as usize]);
-            sc.need_up_off.push(sc.need_up.len());
-            let u_slice = match kept {
-                None => self.basic_up_arena.get(self.basic_up_span[lo + i]),
-                Some(k) => &k.up_entries[k.up_off[i] as usize..k.up_off[i + 1] as usize],
-            };
-            let u_start = sc.need_up.len();
-            for &e in u_slice {
-                let thresh = pin_thresh(e.w);
-                let first_de = arcs_x[e.a as usize];
-                let last_de = arcs_u[e.b as usize] ^ 1;
-                if first_de == last_de && self.dir_weights[first_de as usize].is_finite() && f64::from(self.dir_weights[first_de as usize]) <= thresh {
-                    continue;
-                }
-                sc.need_up.push(NeedWitness {
-                    a: e.a,
-                    b: e.b,
-                    pin_thresh: thresh,
-                });
-            }
-            sc.rem_up.push((sc.need_up.len() - u_start) as u32);
-
-            sc.need_down_off.push(sc.need_down.len());
-            let d_slice = match kept {
-                None => self.basic_down_arena.get(self.basic_down_span[lo + i]),
-                Some(k) => &k.down_entries[k.down_off[i] as usize..k.down_off[i + 1] as usize],
-            };
-            let d_start = sc.need_down.len();
-            for &e in d_slice {
-                let thresh = pin_thresh(e.w);
-                let first_de = arcs_u[e.a as usize];
-                let last_de = arcs_x[e.b as usize] ^ 1;
-                if first_de == last_de && self.dir_weights[first_de as usize].is_finite() && f64::from(self.dir_weights[first_de as usize]) <= thresh {
-                    continue;
-                }
-                sc.need_down.push(NeedWitness {
-                    a: e.a,
-                    b: e.b,
-                    pin_thresh: thresh,
-                });
-            }
-            sc.rem_down.push((sc.need_down.len() - d_start) as u32);
-        }
-        sc.need_up_off.push(sc.need_up.len());
-        sc.need_down_off.push(sc.need_down.len());
-
-        let mut total_rem = sc.need_up.len() + sc.need_down.len();
-        if total_rem == 0 {
-            return;
-        }
-
-        let (dl, dh) = (self.down.first[x as usize] as usize, self.down.first[x as usize + 1] as usize);
-        let work: usize = if dh - dl < HEAVY_ARCS {
-            0
-        } else {
-            (dl..dh)
-                .map(|i| self.h.up_first[self.down.head[i] as usize + 1] as usize - self.down.arc[i] as usize - 1)
-                .sum()
-        };
-
-        if work >= HEAVY_TRIANGLES {
-            let nu = sc.need_up.len();
-            let nd = sc.need_down.len();
-            let needs = WitnessNeeds {
-                up,
-                up_off: &sc.need_up_off,
-                up_items: &sc.need_up,
-                down_off: &sc.need_down_off,
-                down_items: &sc.need_down,
-            };
-            let (p_up, p_down) = (dl..dh)
-                .into_par_iter()
-                .with_min_len(16)
-                .fold(
-                    || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd], Vec::new(), Vec::new()),
-                    |(mut b_up, mut b_down, mut t_z, mut turns), di| {
-                        let mut bufs = WitnessScanBufs {
-                            best_up: &mut b_up,
-                            best_down: &mut b_down,
-                            rem: None,
-                            t_z: &mut t_z,
-                            turns: &mut turns,
-                        };
-                        self.scan_witness_neighbor(&needs, self.down.head[di], self.down.arc[di], &mut bufs);
-                        (b_up, b_down, t_z, turns)
-                    },
-                )
-                .map(|(u, d, _, _)| (u, d))
-                .reduce(
-                    || (vec![WitnessPick::NONE; nu], vec![WitnessPick::NONE; nd]),
-                    |(mut au, mut ad), (bu, bd)| {
-                        for (a, b) in au.iter_mut().zip(bu) {
-                            *a = a.prefer(b);
-                        }
-                        for (a, b) in ad.iter_mut().zip(bd) {
-                            *a = a.prefer(b);
-                        }
-                        (au, ad)
-                    },
-                );
-            for pick in p_up.into_iter().chain(p_down) {
-                debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
-                if pick.is_valid() {
-                    pins_down.push((self.basic_down_span[pick.arc_down as usize], pick.idx_down));
-                    pins_up.push((self.basic_up_span[pick.arc_up as usize], pick.idx_up));
-                }
-            }
-        } else {
-            sc.best_up.clear();
-            sc.best_up.resize(sc.need_up.len(), WitnessPick::NONE);
-            sc.best_down.clear();
-            sc.best_down.resize(sc.need_down.len(), WitnessPick::NONE);
-            let needs = WitnessNeeds {
-                up,
-                up_off: &sc.need_up_off,
-                up_items: &sc.need_up,
-                down_off: &sc.need_down_off,
-                down_items: &sc.need_down,
-            };
-            let mut bufs = WitnessScanBufs {
-                best_up: &mut sc.best_up,
-                best_down: &mut sc.best_down,
-                rem: Some((&mut sc.rem_up, &mut sc.rem_down, &mut total_rem)),
-                t_z: &mut sc.tmp_t,
-                turns: &mut sc.turns,
-            };
-            for di in (dl..dh).rev() {
-                if bufs.rem.as_ref().is_some_and(|r| *r.2 == 0) {
-                    break;
-                }
-                self.scan_witness_neighbor(&needs, self.down.head[di], self.down.arc[di], &mut bufs);
-            }
-            for &pick in sc.best_up.iter().chain(&sc.best_down) {
-                debug_assert!(pick.is_valid(), "surviving non-direct entry missing lower witness");
-                if pick.is_valid() {
-                    pins_down.push((self.basic_down_span[pick.arc_down as usize], pick.idx_down));
-                    pins_up.push((self.basic_up_span[pick.arc_up as usize], pick.idx_up));
-                }
-            }
-        }
-    }
-
-    /// Pins every lower excursion `(basic_down[zx], basic_up[zx])` used by the
-    /// optimal loop path for each `LoopEntry` at `x`, preventing Phase 2 from
-    /// deleting witnesses needed by `unpack_turn_loop`.
-    fn pin_loop_witnesses(&self, x: u32, loops_x: &[LoopEntry], sc: &mut TopScratch, pins_up: &mut Vec<(u64, u16)>, pins_down: &mut Vec<(u64, u16)>) {
-        let v_x = self.junction[x as usize];
-        let arcs_x = self.g.out_arcs(v_x);
-        let d_x = arcs_x.len();
-        fill_raw_turns(self.g, self.m, self.dir_weights, v_x, &mut sc.t_x, &mut sc.turns);
-
-        sc.loop_cost.clear();
-        sc.loop_cost.resize(d_x * d_x, f64::INFINITY);
-        sc.loop_wit.clear();
-        sc.loop_wit.resize(d_x * d_x, LoopPinWit::None);
-
-        for (qi, &de) in arcs_x.iter().enumerate() {
-            if self.g.head(de) == v_x {
-                let w = self.dir_weights[de as usize];
-                if w.is_finite()
-                    && let Some(pi) = arcs_x.iter().position(|&other| other == de ^ 1)
-                {
-                    let idx = qi * d_x + pi;
-                    if f64::from(w) < sc.loop_cost[idx] {
-                        sc.loop_cost[idx] = f64::from(w);
-                        sc.loop_wit[idx] = LoopPinWit::SelfLoop;
-                    }
-                }
-            }
-        }
-
-        let (dl, dh) = (self.down.first[x as usize] as usize, self.down.first[x as usize + 1] as usize);
-        for di in dl..dh {
-            let z = self.down.head[di];
-            let zx = self.down.arc[di];
-            let w_xz = self.basic_down_arena.get(self.basic_down_span[zx as usize]);
-            let w_zx = self.basic_up_arena.get(self.basic_up_span[zx as usize]);
-            if w_xz.is_empty() || w_zx.is_empty() {
-                continue;
-            }
-            let v_z = self.junction[z as usize];
-            let d_z = self.g.out_arcs(v_z).len();
-            fill_closed_turns(
-                self.g,
-                self.m,
-                self.dir_weights,
-                self.loop_arena.get(self.loop_span[z as usize]),
-                v_z,
-                &mut sc.tmp_t,
-                &mut sc.turns,
-            );
-            for (i1, &e1) in w_xz.iter().enumerate() {
-                let row_t = &sc.tmp_t[e1.b as usize * d_z..(e1.b as usize + 1) * d_z];
-                let w1 = f64::from(e1.w);
-                let base = e1.a as usize * d_x;
-                for (i2, &e2) in w_zx.iter().enumerate() {
-                    let t = row_t[e2.a as usize];
-                    if !t.is_finite() {
-                        continue;
-                    }
-                    let cand = w1 + t + f64::from(e2.w);
-                    let idx = base + e2.b as usize;
-                    if cand < sc.loop_cost[idx] {
-                        sc.loop_cost[idx] = cand;
-                        sc.loop_wit[idx] = LoopPinWit::Excursion {
-                            zx,
-                            idx_down: i1 as u16,
-                            idx_up: i2 as u16,
-                        };
-                    }
-                }
-            }
-        }
-
-        let nv = 2 * d_x;
-        let mut i = 0;
-        while i < loops_x.len() {
-            let p = loops_x[i].p as usize;
-            let mut j = i + 1;
-            while j < loops_x.len() && loops_x[j].p as usize == p {
-                j += 1;
-            }
-
-            sc.loop_dist.clear();
-            sc.loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
-            sc.loop_prev.clear();
-            sc.loop_prev.resize(nv, usize::MAX);
-            sc.loop_visited.clear();
-            sc.loop_visited.resize(nv, false);
-            sc.loop_dist[p] = (0.0, 0);
-
-            for _ in 0..nv {
-                let mut best_u = usize::MAX;
-                let mut best_d = (f64::INFINITY, u32::MAX);
-                for u in 0..nv {
-                    if !sc.loop_visited[u] && (sc.loop_dist[u].0 < best_d.0 || (sc.loop_dist[u].0 == best_d.0 && sc.loop_dist[u].1 < best_d.1)) {
-                        best_d = sc.loop_dist[u];
-                        best_u = u;
-                    }
-                }
-                if best_u == usize::MAX || !best_d.0.is_finite() {
-                    break;
-                }
-                sc.loop_visited[best_u] = true;
-                if best_u < d_x {
-                    let row = &sc.t_x[best_u * d_x..(best_u + 1) * d_x];
-                    for (qi, &t) in row.iter().enumerate() {
-                        if !t.is_finite() {
-                            continue;
-                        }
-                        let cand = (best_d.0 + t, best_d.1 + 1);
-                        let dst_v = d_x + qi;
-                        if cand.0 < sc.loop_dist[dst_v].0 || (cand.0 == sc.loop_dist[dst_v].0 && cand.1 < sc.loop_dist[dst_v].1) {
-                            sc.loop_dist[dst_v] = cand;
-                            sc.loop_prev[dst_v] = best_u;
-                        }
-                    }
-                } else {
-                    let qi = best_u - d_x;
-                    let row = &sc.loop_cost[qi * d_x..(qi + 1) * d_x];
-                    for (pi, &l) in row.iter().enumerate() {
-                        if !l.is_finite() {
-                            continue;
-                        }
-                        let cand = (best_d.0 + l, best_d.1 + 1);
-                        if cand.0 < sc.loop_dist[pi].0 || (cand.0 == sc.loop_dist[pi].0 && cand.1 < sc.loop_dist[pi].1) {
-                            sc.loop_dist[pi] = cand;
-                            sc.loop_prev[pi] = best_u;
-                        }
-                    }
-                }
-            }
-
-            for le in &loops_x[i..j] {
-                let mut cur = d_x + le.q as usize;
-                let mut hops = 0usize;
-                while cur != p && cur != usize::MAX && hops <= nv {
-                    let prev = sc.loop_prev[cur];
-                    if prev == usize::MAX {
-                        break;
-                    }
-                    if prev >= d_x && cur < d_x {
-                        let qi = prev - d_x;
-                        let pi = cur;
-                        if let LoopPinWit::Excursion { zx, idx_down, idx_up } = sc.loop_wit[qi * d_x + pi] {
-                            pins_down.push((self.basic_down_span[zx as usize], idx_down));
-                            pins_up.push((self.basic_up_span[zx as usize], idx_up));
-                        }
-                    }
-                    cur = prev;
-                    hops += 1;
-                }
-            }
-            i = j;
-        }
-    }
 }

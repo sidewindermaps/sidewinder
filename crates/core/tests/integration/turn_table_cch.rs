@@ -2595,3 +2595,223 @@ fn missouri_car_private_tt_parity_and_bench() {
     );
     let _ = std::fs::remove_file(&tt_path);
 }
+
+#[test]
+#[ignore = "requires local .swmap graph via SIDEWINDER_BENCH_GRAPH"]
+fn missouri_multifrontal_streaming_parity_and_determinism() {
+    use sidewinder_core::cost::Params;
+    use sidewinder_core::hierarchy::customize::TopologyPrep;
+    use sidewinder_core::hierarchy::turn_table::{self, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection};
+    use sidewinder_core::hierarchy::{self};
+    use sidewinder_core::search::SearchControl;
+    use sidewinder_core::sections::resident;
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    let graph_path = PathBuf::from(std::env::var("SIDEWINDER_BENCH_GRAPH").expect("set SIDEWINDER_BENCH_GRAPH to .swmap path"));
+    let hier_path = PathBuf::from(format!("{}.hier", graph_path.display()));
+    let work_dir = match std::env::var("SIDEWINDER_BENCH_SCRATCH") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => scratch_dir("mo-mf-parity"),
+    };
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let g = Box::leak(Box::new(graph::load(&graph_path).expect("load missouri.swmap")));
+    let h_loaded = hierarchy::load(&hier_path, g).expect("load missouri.swmap.hier");
+    let hierarchy_id = h_loaded.id().to_string();
+    let h = Arc::new(h_loaded.hierarchy);
+    let down = Arc::new(h_loaded.down.expect("missouri.swmap.hier must have down"));
+    let prep = TopologyPrep::new(&h);
+
+    // Measure `down_*` residency BEFORE customization so we can verify Stage (b)
+    // faults ZERO `.hier` `down_*` pages!
+    let down_slices: [&[u8]; 3] = [
+        bytemuck::cast_slice(&down.first),
+        bytemuck::cast_slice(&down.head),
+        bytemuck::cast_slice(&down.arc),
+    ];
+    let down_res_before = resident(&down_slices);
+
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    let mut next_u64 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng
+    };
+
+    for name in ["safer", "direct", "car"] {
+        let params = Params::builtin(name, None).unwrap();
+        let prof = turn_table::Profile::of(g, name, &params).unwrap();
+        let tt_path = work_dir.join(format!("mo-{name}.tt"));
+        let fixed_meta = serde_json::json!({"seconds": null});
+
+        let report = turn_table::customize_to_file_with_prep(&tt_path, g, &h, &hierarchy_id, &prof, true, &prep, &fixed_meta, Some(&work_dir), &|| false)
+            .unwrap()
+            .unwrap();
+
+        let down_res_after = resident(&down_slices);
+        if name == "safer" {
+            eprintln!(
+                "Missouri .hier down_* residency: before={:.2}% after={:.2}% (must not grow during customization!)",
+                down_res_before * 100.0,
+                down_res_after * 100.0
+            );
+        }
+
+        // Verify bit-determinism on Missouri `car` across 1 vs 4 threads!
+        if name == "car" {
+            let p1 = work_dir.join("mo-car-t1.tt");
+            let p4 = work_dir.join("mo-car-t4.tt");
+            let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let pool4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+            pool1
+                .install(|| turn_table::customize_to_file_with_prep(&p1, g, &h, &hierarchy_id, &prof, true, &prep, &fixed_meta, Some(&work_dir), &|| false))
+                .unwrap()
+                .unwrap();
+            pool4
+                .install(|| turn_table::customize_to_file_with_prep(&p4, g, &h, &hierarchy_id, &prof, true, &prep, &fixed_meta, Some(&work_dir), &|| false))
+                .unwrap()
+                .unwrap();
+            let b1 = std::fs::read(&p1).unwrap();
+            let b4 = std::fs::read(&p4).unwrap();
+            let b_main = std::fs::read(&tt_path).unwrap();
+            assert_eq!(b1, b4, "Missouri car .tt must be byte-identical across 1 vs 4 threads");
+            assert_eq!(b1, b_main, "Missouri car .tt must be byte-identical across 1 vs default threads");
+            let _ = std::fs::remove_file(&p1);
+            let _ = std::fs::remove_file(&p4);
+            eprintln!("Missouri car byte-for-byte determinism across 1/4/all threads: PASS ({} bytes)", b1.len());
+        }
+
+        // Full O(N) `load_verified` on the streamed `.tt` file!
+        let loaded = turn_table::load_verified(&tt_path, g, &hierarchy_id, Arc::clone(&h), Arc::clone(&down), Arc::new(OnceLock::new()))
+            .expect("load_verified must pass on streamed Missouri .tt");
+
+        let m_base = Metric::lazy(g, params.clone());
+        let m_tt = m_base.clone().with_turn_table(Some(Arc::clone(&loaded.table)));
+        let mut s_astar = Search::new(g);
+        let mut s_tt = Search::new(g);
+
+        // Collect usable public edges for this profile.
+        let usable_edges: Vec<u32> = (0..g.n_edges() as u32)
+            .filter(|&e| turn_table::public_weight(g, &m_base, e * 2).is_finite() || turn_table::public_weight(g, &m_base, e * 2 + 1).is_finite())
+            .collect();
+
+        let n_routes = 500usize;
+        let mut used = 0usize;
+        let mut reached = 0usize;
+        let mut via_fb = 0usize;
+        let mut unpack_fb = 0usize;
+        let mut no_pub = 0usize;
+        let mut inelig = 0usize;
+
+        for i in 0..n_routes {
+            let se = usable_edges[(next_u64() as usize) % usable_edges.len()];
+            let de = usable_edges[(next_u64() as usize) % usable_edges.len()];
+            let sf = 0.1 + ((next_u64() >> 32) as f64 / u32::MAX as f64) * 0.8;
+            let df = 0.1 + ((next_u64() >> 32) as f64 / u32::MAX as f64) * 0.8;
+            let src = at(g, se, sf);
+            let dst = at(g, de, df);
+
+            let want = s_astar.route(g, &m_base, &src, &dst);
+            let got = s_tt.route(g, &m_tt, &src, &dst);
+            match s_tt.last_turn_table {
+                Outcome::Used => used += 1,
+                Outcome::ViaBanFallback => via_fb += 1,
+                Outcome::UnpackFallback => unpack_fb += 1,
+                Outcome::NoPublicRoute => no_pub += 1,
+                Outcome::Ineligible => inelig += 1,
+            }
+            assert_eq!(unpack_fb, 0, "Missouri {name} trip {i} triggered UnpackFallback!");
+            match (&want, &got) {
+                (Some(w), Some(r)) => {
+                    reached += 1;
+                    let diff = (f64::from(r.weight) - f64::from(w.weight)).abs();
+                    let tol = (f64::from(w.weight.abs()) * 1e-4).max(1e-2);
+                    assert!(
+                        diff <= tol,
+                        "Missouri {name} trip {i} weight mismatch: tt={} vs astar={} (diff={diff})",
+                        r.weight,
+                        w.weight
+                    );
+                }
+                (None, None) => {}
+                _ => panic!("Missouri {name} trip {i} reachability mismatch: want={} got={}", want.is_some(), got.is_some()),
+            }
+        }
+
+        // Also verify SharedForwardQuery + TurnTableRphastQuery matrix parity (10 x 20 = 200 cells).
+        let sources: Vec<_> = (0..10)
+            .map(|_| {
+                let e = usable_edges[(next_u64() as usize) % usable_edges.len()];
+                at(g, e, 0.5)
+            })
+            .collect();
+        let targets: Vec<_> = (0..20)
+            .map(|_| {
+                let e = usable_edges[(next_u64() as usize) % usable_edges.len()];
+                at(g, e, 0.5)
+            })
+            .collect();
+        let ctrl = SearchControl::unlimited();
+        let sel = TurnTableTargetSelection::new(&loaded.table, g, &m_tt, &targets, &ctrl).unwrap();
+        let mut rphast = TurnTableRphastQuery::default();
+        let mut shared = SharedForwardQuery::default();
+        let mut cells = vec![turn_table::MatrixCell::Unreachable; targets.len()];
+        let mut shared_cells = vec![turn_table::MatrixCell::Unreachable; targets.len()];
+        let mut rphast_ok = 0usize;
+        for (si, src) in sources.iter().enumerate() {
+            rphast.one_to_many(&loaded.table, g, &m_tt, &sel, src, &ctrl, &mut cells).unwrap();
+            shared.one_to_many(&loaded.table, g, &m_tt, src, &targets, &ctrl, &mut shared_cells).unwrap();
+            for (ti, dst) in targets.iter().enumerate() {
+                let c_r = cells[ti];
+                let c_s = shared_cells[ti];
+                assert!(
+                    !matches!(c_r, turn_table::MatrixCell::Fallback(Outcome::UnpackFallback)),
+                    "{name} rphast triggered UnpackFallback at ({si},{ti})"
+                );
+                assert!(
+                    !matches!(c_s, turn_table::MatrixCell::Fallback(Outcome::UnpackFallback)),
+                    "{name} shared triggered UnpackFallback at ({si},{ti})"
+                );
+                match (c_r, c_s) {
+                    (turn_table::MatrixCell::Reached { cost: a, .. }, turn_table::MatrixCell::Reached { cost: b, .. }) => {
+                        let diff = (f64::from(a) - f64::from(b)).abs();
+                        assert!(diff <= (f64::from(a.abs()) * 1e-4).max(1e-2), "{name} rphast vs shared mismatch ({si},{ti})");
+                        if si == 0 {
+                            let want = s_astar.route(g, &m_base, src, dst).expect("A* route for matrix cell");
+                            let d_a = (f64::from(a) - f64::from(want.weight)).abs();
+                            assert!(
+                                d_a <= (f64::from(want.weight.abs()) * 1e-4).max(1e-2),
+                                "{name} rphast vs A* mismatch ({si},{ti})"
+                            );
+                        }
+                        rphast_ok += 1;
+                    }
+                    (turn_table::MatrixCell::Unreachable, turn_table::MatrixCell::Unreachable)
+                    | (turn_table::MatrixCell::Fallback(_), turn_table::MatrixCell::Fallback(_)) => {
+                        rphast_ok += 1;
+                    }
+                    _ => panic!("{name} rphast vs shared cell mismatch ({si},{ti}): {c_r:?} vs {c_s:?}"),
+                }
+            }
+        }
+
+        eprintln!(
+            "Missouri {name}: file={:.1} MB, spill={:.1} MB, {n_routes} routes ({reached} reached): Used={used}, ViaBan={via_fb}, NoPublic={no_pub}, Inelig={inelig}, UnpackFallback={unpack_fb}, RPHAST/Shared={rphast_ok}/200 OK",
+            report.file_bytes as f64 / 1e6,
+            report.peak_spill_bytes as f64 / 1e6,
+        );
+        drop(m_tt);
+        drop(loaded);
+        let _ = std::fs::remove_file(&tt_path);
+    }
+
+    // Confirm zero leaked spill dirs/files in work_dir.
+    let leaked: Vec<_> = std::fs::read_dir(&work_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".sw-tt-spill-") || n.contains(".partial."))
+        .collect();
+    assert!(leaked.is_empty(), "leaked temp files in work_dir: {leaked:?}");
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

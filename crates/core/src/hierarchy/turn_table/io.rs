@@ -10,18 +10,40 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-/// Writes a customized turn-table CCH sidecar atomically; returns file bytes.
-pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &Customized, meta: &Value) -> Result<u64> {
+/// Serializes canonical `SWTTCH01` metadata bytes shared by [`write`] and
+/// streaming [`super::customize::customize_to_file_with_prep`].
+pub(crate) fn build_meta_bytes(
+    meta: &Value,
+    g: &Graph,
+    hierarchy_id: &str,
+    profile: &Profile,
+    junctions: usize,
+    arcs: usize,
+    counts: super::Counts,
+) -> Result<Vec<u8>> {
     let mut meta = meta.clone();
     meta["format"] = FORMAT.into();
     meta["profile"] = profile.name.clone().into();
     meta["key"] = profile.key();
     meta["key_hash"] = profile.key_hash().into();
     meta["stamp"] = stamp_of(g, hierarchy_id);
-    meta["junctions"] = (c.up_node_first.len().saturating_sub(1)).into();
-    meta["arcs"] = c.up_arc_len.len().into();
-    meta["counts"] = serde_json::to_value(c.counts)?;
-    let meta = serde_json::to_vec(&meta)?;
+    meta["junctions"] = junctions.into();
+    meta["arcs"] = arcs.into();
+    meta["counts"] = serde_json::to_value(counts)?;
+    Ok(serde_json::to_vec(&meta)?)
+}
+
+/// Writes a customized turn-table CCH sidecar atomically; returns file bytes.
+pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &Customized, meta: &Value) -> Result<u64> {
+    let meta = build_meta_bytes(
+        meta,
+        g,
+        hierarchy_id,
+        profile,
+        c.up_node_first.len().saturating_sub(1),
+        c.up_arc_len.len(),
+        c.counts,
+    )?;
     let secs: [(&str, &[u8]); 18] = [
         ("graph_id", &g.graph_id),
         ("up_node_first", bytemuck::cast_slice(&c.up_node_first)),

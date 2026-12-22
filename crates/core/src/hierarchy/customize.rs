@@ -28,10 +28,12 @@ use super::{Down, Hierarchy, Junctions};
 use crate::cost::INF;
 use crate::graph::NONE;
 use rayon::prelude::*;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
 
 /// `a + b`, rounded down to the f32 below the exact sum.
 #[inline]
@@ -130,11 +132,10 @@ pub fn exact_with(h: &Hierarchy, down: &Down, j: &Junctions, weights: &[f32], he
 }
 
 /// Topology-derived data shared across profile customizations on the same
-/// [`Hierarchy`]: the inverse rank map (`junction[rank] == junction_id`),
-/// the supernodal elimination-tree decomposition, and lazily cached
-/// elimination-tree levels (computed on demand only when requested by
-/// level-by-level callers such as Turn-Table CCH customization).
+/// [`Hierarchy`]: the inverse rank map (`junction[rank] == junction_id`) and
+/// the supernodal elimination-tree decomposition.
 pub struct TopologyPrep {
+    #[cfg(test)]
     levels: OnceLock<(Vec<u32>, Vec<u32>)>,
     pub(crate) junction: Vec<u32>,
     pub(crate) supernodes: SupernodeTree,
@@ -165,6 +166,7 @@ impl TopologyPrep {
         );
         let supernodes = SupernodeTree::new(h);
         Self {
+            #[cfg(test)]
             levels: OnceLock::new(),
             junction: order,
             supernodes,
@@ -182,6 +184,7 @@ impl TopologyPrep {
     }
 
     /// Lazily computes and caches `(level_first, level_items)` for `h`.
+    #[cfg(test)]
     pub(crate) fn levels(&self, h: &Hierarchy) -> &(Vec<u32>, Vec<u32>) {
         self.levels.get_or_init(|| levels(h))
     }
@@ -424,6 +427,7 @@ pub(crate) fn basic_level_parallel<W: BasicCell>(
 
 /// A junction with this many arcs below it or more is weighed for pulling
 /// in parallel; with this many lower triangles or more, it is.
+#[cfg(test)]
 pub(crate) const HEAVY_ARCS: usize = 32;
 pub const HEAVY_TRIANGLES: usize = 1 << 12;
 

@@ -338,39 +338,54 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             anyhow::bail!("{name}: cannot build a fixed turn-table CCH for this profile");
         };
         let prep = prep.as_ref().expect("prep initialized for turn-table profiles");
-        let down = down.as_ref().expect("down initialized for turn-table profiles");
-        let c = pool
-            .install(|| turn_table::customize::customize_with_prep(&g, h, down, &profile, a.perfect_prune_tt, prep, &|| false))
-            .expect("never stopped");
         let path = turn_table::path_for(&out, &profile);
-        let t = Instant::now();
-        let bytes = if a.dry_run {
-            None
+        let spill_parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        let (report, bytes) = if a.dry_run {
+            let report = pool
+                .install(|| turn_table::customize::customize_dry_run_with_prep(&g, h, &profile, a.perfect_prune_tt, prep, spill_parent, &|| false))?
+                .expect("never stopped");
+            (report, None)
         } else {
             let meta = json!({
-                "seconds": {"weights": c.seconds[0], "bottom_up": c.seconds[1], "perfect": c.seconds[2], "pack": c.seconds[3]},
                 "perfect_pruned": a.perfect_prune_tt,
                 "threads": threads,
                 "version": env!("CARGO_PKG_VERSION"),
             });
-            Some(turn_table::write(&path, &g, &id, &profile, &c, &meta)?)
+            let report = pool
+                .install(|| {
+                    turn_table::customize::customize_to_file_with_prep(
+                        &path,
+                        &g,
+                        h,
+                        &id,
+                        &profile,
+                        a.perfect_prune_tt,
+                        prep,
+                        &meta,
+                        Some(spill_parent),
+                        &|| false,
+                    )
+                })?
+                .expect("never stopped");
+            let file_bytes = report.file_bytes;
+            (report, Some(file_bytes))
         };
-        let write_s = t.elapsed().as_secs_f64();
         let dirs = 2.0 * arcs as f64;
-        let total_entries = c.counts.up_entries + c.counts.down_entries;
+        let total_entries = report.counts.up_entries + report.counts.down_entries;
         eprintln!(
-            "turn-table: {name} customized (perfect {}): weights {:.2} s, bottom-up {:.2} s, perfect {:.2} s, pack {:.2} s, write {write_s:.2} s; {:.2} entries/dir ({:.1}% empty, {:.1}% single, {:.1}% multi), {} loop nodes ({} entries), peak RSS {:.0} MB{}",
+            "turn-table: {name} customized (perfect {}): weights {:.2} s, bottom-up {:.2} s, perfect {:.2} s, pack+write {:.2} s; {:.2} entries/dir ({:.1}% empty, {:.1}% single, {:.1}% multi), {} loop nodes ({} entries), peak spill {:.1} MB, peak RSS {:.0} MB{}",
             a.perfect_prune_tt,
-            c.seconds[0],
-            c.seconds[1],
-            c.seconds[2],
-            c.seconds[3],
+            report.seconds[0],
+            report.seconds[1],
+            report.seconds[2],
+            report.seconds[3],
             total_entries as f64 / dirs,
-            c.counts.empty_dirs as f64 / dirs * 100.0,
-            c.counts.single_dirs as f64 / dirs * 100.0,
-            c.counts.multi_dirs as f64 / dirs * 100.0,
-            c.counts.loop_nodes,
-            c.counts.loop_entries,
+            report.counts.empty_dirs as f64 / dirs * 100.0,
+            report.counts.single_dirs as f64 / dirs * 100.0,
+            report.counts.multi_dirs as f64 / dirs * 100.0,
+            report.counts.loop_nodes,
+            report.counts.loop_entries,
+            report.peak_spill_bytes as f64 / 1e6,
             peak_rss() as f64 / 1e6,
             bytes.map_or(String::new(), |b| format!("; wrote {} ({:.1} MB)", path.display(), b as f64 / 1e6)),
         );
@@ -378,11 +393,18 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             "profile": name,
             "key_hash": profile.key_hash(),
             "perfect_pruned": a.perfect_prune_tt,
-            "seconds": {"weights": c.seconds[0], "bottom_up": c.seconds[1], "perfect": c.seconds[2], "pack": c.seconds[3], "write": write_s},
+            "seconds": {
+                "weights": report.seconds[0],
+                "bottom_up": report.seconds[1],
+                "perfect": report.seconds[2],
+                "pack": report.seconds[3],
+                "write": 0.0,
+            },
             "file": bytes.map(|_| path.display().to_string()),
             "file_bytes": bytes,
-            "counts": c.counts,
+            "counts": report.counts,
             "entries_per_dir": total_entries as f64 / dirs,
+            "peak_spill_bytes": report.peak_spill_bytes,
             "peak_rss_bytes": peak_rss(),
         }));
     }

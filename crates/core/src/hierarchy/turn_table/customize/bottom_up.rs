@@ -1,374 +1,881 @@
-//! Phase 1 of turn-table CCH customization: bottom-up level-parallel
-//! triangle pulling, lower-loop turn closure `T^*_x`, and local dominance pruning.
+//! Phase 1 of streaming multifrontal Turn-Table CCH customization:
+//! post-order supernodal elimination over dense port-expanded frontal matrices,
+//! integrated diagonal lower-loop closure `T^*_p`, `LoopExcursionWit` extraction,
+//! in-place local dominance pruning, adaptive dense-SIMD / sparse-row Schur
+//! complement updates, and sharded upward spilling.
 
+use super::super::super::Hierarchy;
+use super::super::super::supernode::SupernodeTree;
 use super::super::{Entry, LoopEntry};
-use super::{
-    BottomState, Composed, CustomizeCtx, LEVEL_BATCH, PagedArena, PhaseInput, PruneScratch, compose_with_turn, fill_closed_turns, fill_raw_turns, prune_local,
-    relax_composed_then_entries, relax_entries_then_composed,
+use super::front::{
+    ChunkPlan, ContribBlock, FrontLayout, FrontTurnsBu, MAX_PAR_DEPTH, SchurScratch, StopLatch, TurnCache, WIT_DIRECT, WIT_NONE, bu_schur_update,
+    build_child_port_map, extract_contrib_block, plan_parallel_split, scatter_contrib_block,
 };
-use crate::hierarchy::customize::{HEAVY_ARCS, HEAVY_TRIANGLES};
-use rayon::prelude::*;
+use super::spill::{
+    BucketWriter, ChunkBuilder, LocalLoops, LoopExcursionWit, LoopStore, OutputBuckets, SpillDiskTracker, SpillEntry, UpwardShardRead, UpwardShardWriter,
+    UpwardSpillReader, WitEntry,
+};
+use super::{PruneScratch, pin_thresh, prune_local};
+use crate::cost::Metric;
+use crate::graph::Graph;
+use anyhow::Result;
+use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
-struct BottomScratch {
-    turns: Vec<f32>,
-    t_x_raw: Vec<f64>,
-    t_x_star: Vec<f64>,
-    t_z: Vec<f64>,
-    t_y: Vec<f64>,
-    loop_ex: Vec<f64>,
-    step_mat: Vec<f64>,
-    arc_off: Vec<usize>,
-    own_up: Vec<f64>,
-    own_down: Vec<f64>,
-    x_to_z_out: Vec<Composed>,
-    z_in_to_x: Vec<Composed>,
+/// Threshold below which a supernode reuses the worker's small frontal buffer
+/// (`<= 128 × 128 × 8 B = 128 KiB`) instead of allocating a fresh `Vec`.
+const SMALL_FRONT_PORTS: usize = 128;
+
+/// Result of Phase 1 bottom-up customization.
+pub(crate) struct BottomUpOut {
+    pub(crate) loops: LoopStore,
+    /// `Some` when `perfect_prune == true`, `None` when Phase 1 wrote directly
+    /// into Phase 3's `OutputBuckets`.
+    pub(crate) upward_spill: Option<UpwardSpillReader>,
+}
+
+/// Lock-amortized pool of reusable worker states (at most `T` workers created
+/// across any number of parallel forks).
+struct WorkerPool<W> {
+    free: Mutex<Vec<W>>,
+    next_id: AtomicU16,
+}
+
+impl<W> WorkerPool<W> {
+    fn new() -> Self {
+        Self {
+            free: Mutex::new(Vec::new()),
+            next_id: AtomicU16::new(0),
+        }
+    }
+
+    fn checkout(&self, make: impl FnOnce(u16) -> Result<W>) -> Result<WorkerGuard<'_, W>> {
+        let existing = { self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() };
+        let worker = match existing {
+            Some(w) => w,
+            None => {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                make(id)?
+            }
+        };
+        Ok(WorkerGuard {
+            pool: self,
+            worker: Some(worker),
+        })
+    }
+
+    fn into_inner(self) -> Vec<W> {
+        self.free.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct WorkerGuard<'a, W> {
+    pool: &'a WorkerPool<W>,
+    worker: Option<W>,
+}
+
+impl<W> std::ops::Deref for WorkerGuard<'_, W> {
+    type Target = W;
+    fn deref(&self) -> &W {
+        self.worker.as_ref().unwrap()
+    }
+}
+
+impl<W> std::ops::DerefMut for WorkerGuard<'_, W> {
+    fn deref_mut(&mut self) -> &mut W {
+        self.worker.as_mut().unwrap()
+    }
+}
+
+impl<W> Drop for WorkerGuard<'_, W> {
+    fn drop(&mut self) {
+        if let Some(w) = self.worker.take() {
+            self.pool.free.lock().unwrap_or_else(|e| e.into_inner()).push(w);
+        }
+    }
+}
+
+struct BuWorker {
+    shard_id: u16,
+    shard: Option<UpwardShardWriter>,
+    bucket_writer: Option<BucketWriter>,
+    spill_entries: Vec<SpillEntry>,
+    local_loops: LocalLoops,
+    turn_cache: TurnCache,
+    layout: FrontLayout,
+    front_turns: FrontTurnsBu,
+    schur_sc: SchurScratch,
     prune_sc: PruneScratch,
+    small_val: Vec<f32>,
+    small_wit: Vec<u32>,
+    t_p_raw: Vec<f64>,
+    t_p_star: Vec<f64>,
+    l_p: Vec<f64>,
+    step_mat: Vec<f64>,
+    loop_dist: Vec<(f64, u32)>,
+    loop_prev: Vec<usize>,
+    loop_visited: Vec<bool>,
+    loop_wits: Vec<LoopExcursionWit>,
+    loop_wit_seen: Vec<bool>,
+    up_mat: Vec<f64>,
+    dn_mat: Vec<f64>,
+    kept_up: Vec<Entry>,
+    kept_dn: Vec<Entry>,
+    up_counts: Vec<u32>,
+    dn_counts: Vec<u32>,
+    rank_up_wit: Vec<WitEntry>,
+    rank_dn_wit: Vec<WitEntry>,
+    rank_up_plain: Vec<Entry>,
+    rank_dn_plain: Vec<Entry>,
+    map_p: Vec<u32>,
+    header_scratch: Vec<u8>,
+    chunk_pool: Vec<ChunkBuilder>,
+    poll_ticks: u32,
 }
 
-struct NodeBottomOut {
-    x: u32,
-    loops: Vec<LoopEntry>,
-    up_off: Vec<u32>,
-    up_entries: Vec<Entry>,
-    down_off: Vec<u32>,
-    down_entries: Vec<Entry>,
-}
+impl BuWorker {
+    fn create(shard_id: u16, perfect_prune: bool, spill_dir: Option<&Path>, tracker: Arc<SpillDiskTracker>, num_buckets: usize) -> Result<Self> {
+        let shard = if perfect_prune {
+            Some(UpwardShardWriter::create(shard_id, spill_dir, tracker)?)
+        } else {
+            None
+        };
+        let bucket_writer = (!perfect_prune).then(|| BucketWriter::new(num_buckets));
+        Ok(Self {
+            shard_id,
+            shard,
+            bucket_writer,
+            spill_entries: Vec::new(),
+            local_loops: LocalLoops::default(),
+            turn_cache: TurnCache::default(),
+            layout: FrontLayout::default(),
+            front_turns: FrontTurnsBu::default(),
+            schur_sc: SchurScratch::default(),
+            prune_sc: PruneScratch::default(),
+            small_val: Vec::new(),
+            small_wit: Vec::new(),
+            t_p_raw: Vec::new(),
+            t_p_star: Vec::new(),
+            l_p: Vec::new(),
+            step_mat: Vec::new(),
+            loop_dist: Vec::new(),
+            loop_prev: Vec::new(),
+            loop_visited: Vec::new(),
+            loop_wits: Vec::new(),
+            loop_wit_seen: Vec::new(),
+            up_mat: Vec::new(),
+            dn_mat: Vec::new(),
+            kept_up: Vec::new(),
+            kept_dn: Vec::new(),
+            up_counts: Vec::new(),
+            dn_counts: Vec::new(),
+            rank_up_wit: Vec::new(),
+            rank_dn_wit: Vec::new(),
+            rank_up_plain: Vec::new(),
+            rank_dn_plain: Vec::new(),
+            map_p: Vec::new(),
+            header_scratch: Vec::new(),
+            chunk_pool: Vec::new(),
+            poll_ticks: 0,
+        })
+    }
 
-struct LowerPullBufs<'a> {
-    own_up: &'a mut [f64],
-    own_down: &'a mut [f64],
-    loop_ex: &'a mut [f64],
-    t_z: &'a mut Vec<f64>,
-    turns: &'a mut Vec<f32>,
-    x_to_z_out: &'a mut Vec<Composed>,
-    z_in_to_x: &'a mut Vec<Composed>,
-}
+    #[inline]
+    fn pop_chunk_builder(&mut self) -> ChunkBuilder {
+        let mut cb = self.chunk_pool.pop().unwrap_or_default();
+        cb.clear();
+        cb
+    }
 
-pub(super) fn run_bottom_up(input: &PhaseInput<'_, '_>, stop: &(dyn Fn() -> bool + Sync)) -> Option<BottomState> {
-    let n = input.h.n_states();
-    let num_arcs = input.h.n_arcs();
-    let junction = &input.prep.junction;
-    let (first, items) = input.prep.levels(input.h);
-
-    let mut basic_up_arena = PagedArena::<Entry>::new();
-    let mut basic_down_arena = PagedArena::<Entry>::new();
-    let mut basic_up_span = vec![0u64; num_arcs];
-    let mut basic_down_span = vec![0u64; num_arcs];
-
-    let mut loop_arena = PagedArena::<LoopEntry>::new();
-    let mut loop_span = vec![0u64; n];
-
-    for l in 0..first.len() - 1 {
-        if stop() {
-            return None;
+    #[inline]
+    fn recycle_chunk_builder(&mut self, mut cb: ChunkBuilder) {
+        cb.clear();
+        if self.chunk_pool.len() < 16 {
+            self.chunk_pool.push(cb);
         }
-        let level = &items[first[l] as usize..first[l + 1] as usize];
-        for batch in level.chunks(LEVEL_BATCH) {
-            let level_out: Vec<NodeBottomOut> = {
-                let ctx = CustomizeCtx {
-                    g: input.g,
-                    m: input.m,
-                    dir_weights: input.dir_weights,
-                    h: input.h,
-                    down: input.down,
-                    junction,
-                    basic_up_arena: &basic_up_arena,
-                    basic_down_arena: &basic_down_arena,
-                    basic_up_span: &basic_up_span,
-                    basic_down_span: &basic_down_span,
-                    loop_arena: &loop_arena,
-                    loop_span: &loop_span,
-                };
-                batch
-                    .par_iter()
-                    .map_init(BottomScratch::default, |sc, &x| ctx.customize_node_bottom_up(x, sc))
-                    .collect()
-            };
+    }
+}
 
-            for out in level_out {
-                let x = out.x;
-                if !out.loops.is_empty() {
-                    loop_span[x as usize] = loop_arena.push_slice(&out.loops);
-                }
-                let lo = input.h.up_first[x as usize] as usize;
-                let du = input.h.up_first[x as usize + 1] as usize - lo;
-                for i in 0..du {
-                    let u_lo = out.up_off[i] as usize;
-                    let u_hi = out.up_off[i + 1] as usize;
-                    basic_up_span[lo + i] = basic_up_arena.push_slice(&out.up_entries[u_lo..u_hi]);
-                    let d_lo = out.down_off[i] as usize;
-                    let d_hi = out.down_off[i + 1] as usize;
-                    basic_down_span[lo + i] = basic_down_arena.push_slice(&out.down_entries[d_lo..d_hi]);
-                }
-            }
+struct BuCtx<'a, 'g> {
+    g: &'g Graph,
+    m: &'a Metric<'g>,
+    dir_weights: &'a [f32],
+    h: &'a Hierarchy,
+    junction: &'a [u32],
+    sn: &'a SupernodeTree,
+    plan: &'a ChunkPlan,
+    perfect_prune: bool,
+    out_buckets: Option<&'a OutputBuckets>,
+    spill_dir: Option<&'a Path>,
+    tracker: Arc<SpillDiskTracker>,
+    latch: &'a StopLatch<'a>,
+    workers: WorkerPool<BuWorker>,
+}
+
+impl<'a, 'g> BuCtx<'a, 'g> {
+    fn checkout_worker(&self) -> Result<WorkerGuard<'_, BuWorker>> {
+        let num_buckets = self.out_buckets.map_or(0, OutputBuckets::num_buckets);
+        self.workers
+            .checkout(|id| BuWorker::create(id, self.perfect_prune, self.spill_dir, Arc::clone(&self.tracker), num_buckets))
+    }
+}
+
+/// Runs Phase 1 multifrontal bottom-up elimination across all supernode roots.
+/// Returns `Ok(None)` if cancelled via `latch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_bottom_up(
+    g: &Graph,
+    m: &Metric<'_>,
+    dir_weights: &[f32],
+    h: &Hierarchy,
+    junction: &[u32],
+    sn: &SupernodeTree,
+    plan: &ChunkPlan,
+    perfect_prune: bool,
+    out_buckets: Option<&OutputBuckets>,
+    spill_dir: Option<&Path>,
+    tracker: Arc<SpillDiskTracker>,
+    latch: &StopLatch<'_>,
+) -> Result<Option<BottomUpOut>> {
+    let n = h.n_states();
+    let ctx = BuCtx {
+        g,
+        m,
+        dir_weights,
+        h,
+        junction,
+        sn,
+        plan,
+        perfect_prune,
+        out_buckets,
+        spill_dir,
+        tracker,
+        latch,
+        workers: WorkerPool::new(),
+    };
+
+    let roots = sn.roots();
+    if eval_bu_roots(&ctx, roots, plan.cfg.max_frontal_budget, 0)?.is_none() {
+        return Ok(None);
+    }
+
+    let mut workers = ctx.workers.into_inner();
+    workers.sort_unstable_by_key(|w| w.shard_id);
+
+    let mut local_loops = Vec::with_capacity(workers.len());
+    let mut shards: Vec<UpwardShardRead> = Vec::with_capacity(workers.len());
+    let mut spill_index: Vec<SpillEntry> = Vec::new();
+
+    for (idx, mut w) in workers.into_iter().enumerate() {
+        debug_assert_eq!(w.shard_id as usize, idx);
+        local_loops.push(w.local_loops);
+        if let Some(mut bw) = w.bucket_writer {
+            bw.flush_all(out_buckets.expect("out_buckets required when !perfect_prune"))?;
+        }
+        if let Some(shard) = w.shard.take() {
+            shards.push(shard.finish()?);
+            spill_index.extend(w.spill_entries);
         }
     }
 
-    Some(BottomState {
-        basic_up_arena,
-        basic_down_arena,
-        basic_up_span,
-        basic_down_span,
-        loop_arena,
-        loop_span,
-    })
+    let loops = LoopStore::merge(n, local_loops);
+    let upward_spill = perfect_prune.then(|| UpwardSpillReader::new(shards, spill_index));
+    Ok(Some(BottomUpOut { loops, upward_spill }))
 }
 
-impl CustomizeCtx<'_, '_> {
-    /// Pulls all lower triangles through one lower neighbor `z` of `x` (arc `zx`),
-    /// and updates `loop_ex` for the excursion `x -> z -> x`.
-    fn pull_lower_neighbor(&self, up: &[u32], d_x: usize, arc_off: &[usize], z: u32, zx: u32, bufs: &mut LowerPullBufs<'_>) {
-        let w_xz = self.basic_down_arena.get(self.basic_down_span[zx as usize]);
-        let w_zx = self.basic_up_arena.get(self.basic_up_span[zx as usize]);
-        if w_xz.is_empty() && w_zx.is_empty() {
-            return;
-        }
-        let v_z = self.junction[z as usize];
-        let d_z = self.g.out_arcs(v_z).len();
-        fill_closed_turns(
-            self.g,
-            self.m,
-            self.dir_weights,
-            self.loop_arena.get(self.loop_span[z as usize]),
-            v_z,
-            bufs.t_z,
-            bufs.turns,
+/// Evaluates a slice of root supernodes (which return empty CBs) with bounded
+/// recursive concurrency.
+fn eval_bu_roots(ctx: &BuCtx<'_, '_>, roots: &[u32], budget: usize, par_depth: u32) -> Result<Option<()>> {
+    if ctx.latch.poll() {
+        return Ok(None);
+    }
+    if roots.is_empty() {
+        return Ok(Some(()));
+    }
+    if par_depth < MAX_PAR_DEPTH
+        && let Some(split) = plan_parallel_split(roots, ctx.sn, ctx.plan, budget, true)
+    {
+        let (l, r) = rayon::join(
+            || eval_bu_roots(ctx, &roots[..split.mid], split.left_budget, par_depth + 1),
+            || eval_bu_roots(ctx, &roots[split.mid..], split.right_budget, par_depth + 1),
         );
-        compose_with_turn(w_xz, w_zx, bufs.t_z, d_z, d_x, bufs.x_to_z_out, bufs.z_in_to_x);
+        return match (l?, r?) {
+            (Some(()), Some(())) => Ok(Some(())),
+            _ => Ok(None),
+        };
+    }
 
-        // Lower excursion `x -> z -> x`: `(q', q_z) in x_to_z_out` + `(q_z, p') in w_zx`.
-        if !bufs.x_to_z_out.is_empty() && !w_zx.is_empty() {
-            relax_composed_then_entries(bufs.x_to_z_out, w_zx, d_x, bufs.loop_ex);
+    for &r in roots {
+        if eval_bu_subtree(ctx, r, budget, par_depth)?.is_none() {
+            return Ok(None);
         }
+    }
+    Ok(Some(()))
+}
 
-        if bufs.x_to_z_out.is_empty() && bufs.z_in_to_x.is_empty() {
-            return;
-        }
-        let end = self.h.up_first[z as usize + 1] as usize;
-        let mut k = 0usize;
-        for zy in zx as usize + 1..end {
-            let y = self.h.up_head[zy];
-            k += up[k..].partition_point(|&t| t < y);
-            if k >= up.len() || up[k] != y {
-                continue;
-            }
-            let d_y = self.g.out_arcs(self.junction[y as usize]).len();
-            let off = arc_off[k];
-            if !bufs.x_to_z_out.is_empty() {
-                let w_zy = self.basic_up_arena.get(self.basic_up_span[zy]);
-                if !w_zy.is_empty() {
-                    relax_composed_then_entries(bufs.x_to_z_out, w_zy, d_y, &mut bufs.own_up[off..off + d_x * d_y]);
-                }
-            }
-            if !bufs.z_in_to_x.is_empty() {
-                let w_yz = self.basic_down_arena.get(self.basic_down_span[zy]);
-                if !w_yz.is_empty() {
-                    relax_entries_then_composed(w_yz, bufs.z_in_to_x, d_x, &mut bufs.own_down[off..off + d_y * d_x]);
-                }
-            }
+/// Evaluates a slice of child supernodes in deterministic canonical order,
+/// optionally splitting into two parallel halves when within `budget`.
+fn eval_bu_children(ctx: &BuCtx<'_, '_>, children: &[u32], budget: usize, par_depth: u32) -> Result<Option<Vec<ContribBlock>>> {
+    if ctx.latch.poll() {
+        return Ok(None);
+    }
+    if children.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if par_depth < MAX_PAR_DEPTH
+        && let Some(split) = plan_parallel_split(children, ctx.sn, ctx.plan, budget, true)
+    {
+        let (l, r) = rayon::join(
+            || eval_bu_children(ctx, &children[..split.mid], split.left_budget, par_depth + 1),
+            || eval_bu_children(ctx, &children[split.mid..], split.right_budget, par_depth + 1),
+        );
+        let (Some(mut left_cbs), Some(right_cbs)) = (l?, r?) else {
+            return Ok(None);
+        };
+        left_cbs.extend(right_cbs);
+        return Ok(Some(left_cbs));
+    }
+
+    let mut out = Vec::with_capacity(children.len());
+    let mut held_bytes = 0usize;
+    for &c in children {
+        let child_budget = budget.saturating_sub(held_bytes);
+        let Some(cb) = eval_bu_subtree(ctx, c, child_budget, par_depth)? else {
+            return Ok(None);
+        };
+        held_bytes = held_bytes.saturating_add(cb.val.len() * 4 + cb.wit.len() * 4);
+        out.push(cb);
+    }
+    Ok(Some(out))
+}
+
+/// Evaluates one supernode subtree bottom-up, unrolling single-child big spines
+/// iteratively and switching to the explicit heap-stack evaluator for small
+/// subtrees or when `par_depth >= MAX_PAR_DEPTH`.
+fn eval_bu_subtree(ctx: &BuCtx<'_, '_>, sn_id: u32, budget: usize, par_depth: u32) -> Result<Option<ContribBlock>> {
+    if ctx.latch.is_stopped() {
+        return Ok(None);
+    }
+    if !ctx.plan.is_big(sn_id) || par_depth >= MAX_PAR_DEPTH {
+        let mut worker = ctx.checkout_worker()?;
+        return eval_bu_iterative(ctx, &mut worker, sn_id);
+    }
+
+    // Unroll single-child big supernode spines iteratively on the heap so even
+    // a 50,000-node comb chain consumes O(1) OS thread stack.
+    let mut spine: Vec<u32> = Vec::new();
+    let mut cur = sn_id;
+    while ctx.plan.is_big(cur) {
+        let ch = ctx.sn.children(cur);
+        if ch.len() == 1 && ctx.plan.is_big(ch[0]) {
+            spine.push(cur);
+            cur = ch[0];
+        } else {
+            break;
         }
     }
 
-    fn customize_node_bottom_up(&self, x: u32, sc: &mut BottomScratch) -> NodeBottomOut {
-        let v_x = self.junction[x as usize];
-        let arcs_x = self.g.out_arcs(v_x);
-        let d_x = arcs_x.len();
-        let up = self.h.up(x);
-        let du = up.len();
-
-        sc.arc_off.clear();
-        sc.arc_off.reserve(du + 1);
-        let mut total_cells = 0usize;
-        for &y in up {
-            sc.arc_off.push(total_cells);
-            total_cells += d_x * self.g.out_arcs(self.junction[y as usize]).len();
+    let children = ctx.sn.children(cur);
+    let Some(mut child_cbs) = eval_bu_children(ctx, children, budget, par_depth)? else {
+        return Ok(None);
+    };
+    let mut cur_cb = {
+        let mut worker = ctx.checkout_worker()?;
+        let mut cb = eliminate_solo_big(ctx, &mut worker, cur, &mut child_cbs)?;
+        drop(child_cbs);
+        // Unwind the spine bottom-up using the SAME checked-out worker (zero mutex churn).
+        while let Some(anc) = spine.pop() {
+            if ctx.latch.poll() {
+                return Ok(None);
+            }
+            let mut one = [cb];
+            cb = eliminate_solo_big(ctx, &mut worker, anc, &mut one)?;
         }
-        sc.arc_off.push(total_cells);
+        cb
+    };
+    let _ = &mut cur_cb;
 
-        sc.own_up.clear();
-        sc.own_up.resize(total_cells, f64::INFINITY);
-        sc.own_down.clear();
-        sc.own_down.resize(total_cells, f64::INFINITY);
-        sc.loop_ex.clear();
-        sc.loop_ex.resize(d_x * d_x, f64::INFINITY);
+    Ok(Some(cur_cb))
+}
 
-        // Seed original stretches from `v_x` (to higher junctions or self-loops).
-        for (a, &de) in arcs_x.iter().enumerate() {
-            let head_v = self.g.head(de);
+/// Eliminates a solo big supernode (`is_chunk_root == true`, `n_records == 1`)
+/// and flushes its solo upward spill record immediately.
+fn eliminate_solo_big(ctx: &BuCtx<'_, '_>, worker: &mut BuWorker, sn_id: u32, child_cbs: &mut [ContribBlock]) -> Result<ContribBlock> {
+    debug_assert!(ctx.plan.is_chunk_root(sn_id));
+    if ctx.perfect_prune {
+        let mut chunk_builder = worker.pop_chunk_builder();
+        let cb = eliminate_supernode(ctx, worker, sn_id, child_cbs, Some(&mut chunk_builder))?;
+        chunk_builder.flush_to_shard(
+            sn_id,
+            worker.shard.as_mut().expect("shard required for perfect_prune"),
+            &mut worker.spill_entries,
+            &mut worker.header_scratch,
+        )?;
+        worker.recycle_chunk_builder(chunk_builder);
+        Ok(cb)
+    } else {
+        eliminate_supernode(ctx, worker, sn_id, child_cbs, None)
+    }
+}
+
+struct BuFrame {
+    sn: u32,
+    next_child: usize,
+    cb_mark: usize,
+    started_chunk: bool,
+}
+
+/// Explicit heap-stack iterative post-order evaluator (`O(1)` OS call stack),
+/// handling arbitrary tree depths and chunk boundaries (`<= 512` supernodes).
+fn eval_bu_iterative(ctx: &BuCtx<'_, '_>, worker: &mut BuWorker, root_sn: u32) -> Result<Option<ContribBlock>> {
+    debug_assert!(ctx.plan.is_chunk_root(root_sn));
+    let mut frames: Vec<BuFrame> = Vec::with_capacity(64);
+    let mut cb_stack: Vec<ContribBlock> = Vec::with_capacity(64);
+    let mut chunk_stack: Vec<ChunkBuilder> = Vec::with_capacity(8);
+
+    if ctx.perfect_prune {
+        chunk_stack.push(worker.pop_chunk_builder());
+    }
+    frames.push(BuFrame {
+        sn: root_sn,
+        next_child: 0,
+        cb_mark: 0,
+        started_chunk: true,
+    });
+
+    while let Some(top) = frames.last_mut() {
+        worker.poll_ticks = worker.poll_ticks.wrapping_add(1);
+        if (worker.poll_ticks & 255) == 0 && ctx.latch.poll() {
+            for cb in chunk_stack {
+                worker.recycle_chunk_builder(cb);
+            }
+            return Ok(None);
+        }
+
+        let children = ctx.sn.children(top.sn);
+        if top.next_child < children.len() {
+            let c = children[top.next_child];
+            top.next_child += 1;
+            let c_starts = ctx.plan.is_chunk_root(c);
+            if c_starts && ctx.perfect_prune {
+                chunk_stack.push(worker.pop_chunk_builder());
+            }
+            frames.push(BuFrame {
+                sn: c,
+                next_child: 0,
+                cb_mark: cb_stack.len(),
+                started_chunk: c_starts,
+            });
+        } else {
+            let frame = frames.pop().unwrap();
+            let cb = eliminate_supernode(ctx, worker, frame.sn, &mut cb_stack[frame.cb_mark..], chunk_stack.last_mut())?;
+            cb_stack.truncate(frame.cb_mark);
+
+            if frame.started_chunk && ctx.perfect_prune {
+                let mut builder = chunk_stack.pop().unwrap();
+                builder.flush_to_shard(
+                    frame.sn,
+                    worker.shard.as_mut().expect("shard required for perfect_prune"),
+                    &mut worker.spill_entries,
+                    &mut worker.header_scratch,
+                )?;
+                worker.recycle_chunk_builder(builder);
+            }
+
+            if frames.is_empty() {
+                return Ok(Some(cb));
+            }
+            cb_stack.push(cb);
+        }
+    }
+
+    Ok(Some(ContribBlock::empty()))
+}
+
+/// Core per-supernode bottom-up elimination:
+/// 1. Scatter children's contribution blocks in canonical order (dropping each immediately).
+/// 2. Seed direct original stretches and self-loops (`<=` + `WIT_DIRECT`).
+/// 3. Eliminate pivots `s_0 .. s_{k-1}` in ascending order:
+///    - Close `T^*_p` on diagonal block `M[p, p]` + re-apply `f32`-rounded `LoopEntry.w`.
+///    - Extract deduplicated `LoopExcursionWit`s via exact `(cost, hops)` Dijkstra.
+///    - In-place `prune_local` on `M[p, y]` and `M[y, p]` BEFORE Schur complement, spilling kept entries.
+///    - Adaptive dense-SIMD / sparse-row Schur complement update on `M[R, R]`.
+/// 4. Extract `CB_S` (`P_U × P_U`) and drop frontal matrix.
+fn eliminate_supernode(
+    ctx: &BuCtx<'_, '_>,
+    worker: &mut BuWorker,
+    sn_id: u32,
+    child_cbs: &mut [ContribBlock],
+    mut chunk_builder: Option<&mut ChunkBuilder>,
+) -> Result<ContribBlock> {
+    worker.layout.init(ctx.g, ctx.h, ctx.junction, ctx.sn, sn_id);
+    let k = worker.layout.k;
+    let f = worker.layout.f;
+    let p_s = worker.layout.p_s;
+    let p_f = worker.layout.p_f;
+    let first = worker.layout.first;
+    let sep = ctx.sn.separator(ctx.h, sn_id);
+    let record_wit = ctx.perfect_prune;
+
+    // Reuse worker's small scratch buffer for small fronts; allocate fresh for
+    // large fronts so memory is reclaimed immediately on return.
+    let use_small = p_f <= SMALL_FRONT_PORTS;
+    let cells = p_f * p_f;
+    let mut big_val;
+    let mut big_wit;
+    let (front_val, front_wit): (&mut [f32], &mut [u32]) = if use_small {
+        worker.small_val.clear();
+        worker.small_val.resize(cells, f32::INFINITY);
+        if record_wit {
+            worker.small_wit.clear();
+            worker.small_wit.resize(cells, WIT_NONE);
+        }
+        (&mut worker.small_val, &mut worker.small_wit)
+    } else {
+        big_val = vec![f32::INFINITY; cells];
+        big_wit = if record_wit { vec![WIT_NONE; cells] } else { Vec::new() };
+        (&mut big_val, &mut big_wit)
+    };
+
+    // Step 1: Scatter child contribution blocks in fixed canonical order and drop each immediately.
+    let children = ctx.sn.children(sn_id);
+    debug_assert_eq!(children.len(), child_cbs.len());
+    for (ci, cb) in child_cbs.iter_mut().enumerate() {
+        if cb.p_u > 0 {
+            let u_c = ctx.sn.separator(ctx.h, children[ci]);
+            let pmap = build_child_port_map(&worker.layout, sep, u_c, &mut worker.map_p);
+            scatter_contrib_block(front_val, front_wit, p_f, cb, pmap, record_wit);
+        }
+        cb.val = Vec::new();
+        cb.wit = Vec::new();
+        cb.p_u = 0;
+    }
+
+    // Step 2: Seed direct stretches and direct self-loops of `S` (`<=` gives direct priority on ties).
+    for a in 0..k {
+        let x = first + a as u32;
+        let v_x = ctx.junction[x as usize];
+        let arcs_x = ctx.g.out_arcs(v_x);
+        let off_a = worker.layout.off[a] as usize;
+        for (port_a, &de) in arcs_x.iter().enumerate() {
+            let head_v = ctx.g.head(de);
             if head_v == v_x {
-                let w = self.dir_weights[de as usize];
-                if w.is_finite() {
-                    // Self-loop stretch `de` leaves on port `a` and arrives on port `p` where `arcs_x[p] == de ^ 1`.
-                    if let Some(p) = arcs_x.iter().position(|&other| other == de ^ 1) {
-                        let idx = a * d_x + p;
-                        sc.loop_ex[idx] = sc.loop_ex[idx].min(f64::from(w));
+                let w = ctx.dir_weights[de as usize];
+                if w.is_finite()
+                    && let Some(port_p) = arcs_x.iter().position(|&other| other == de ^ 1)
+                {
+                    let idx = (off_a + port_a) * p_f + (off_a + port_p);
+                    if w <= front_val[idx] {
+                        front_val[idx] = w;
+                        if record_wit {
+                            front_wit[idx] = WIT_DIRECT;
+                        }
                     }
                 }
                 continue;
             }
-            let r = self.h.rank[head_v as usize];
+            let r = ctx.h.rank[head_v as usize];
             if r > x {
-                let i = up.binary_search(&r).expect("stretch missing from hierarchy");
-                let arcs_y = self.g.out_arcs(head_v);
-                let d_y = arcs_y.len();
-                let b = arcs_y.iter().position(|&other| other == de ^ 1).expect("reverse arc missing");
-                let off = sc.arc_off[i];
-                let wf = self.dir_weights[de as usize];
+                let b = worker.layout.local_of_rank(sep, r);
+                let off_b = worker.layout.off[b] as usize;
+                let arcs_y = ctx.g.out_arcs(head_v);
+                let port_b = arcs_y.iter().position(|&other| other == de ^ 1).expect("reverse arc missing");
+                let wf = ctx.dir_weights[de as usize];
                 if wf.is_finite() {
-                    let idx = off + a * d_y + b;
-                    sc.own_up[idx] = sc.own_up[idx].min(f64::from(wf));
+                    let idx = (off_a + port_a) * p_f + (off_b + port_b);
+                    if wf <= front_val[idx] {
+                        front_val[idx] = wf;
+                        if record_wit {
+                            front_wit[idx] = WIT_DIRECT;
+                        }
+                    }
                 }
-                let wb = self.dir_weights[(de ^ 1) as usize];
+                let wb = ctx.dir_weights[(de ^ 1) as usize];
                 if wb.is_finite() {
-                    let idx = off + b * d_x + a;
-                    sc.own_down[idx] = sc.own_down[idx].min(f64::from(wb));
+                    let idx = (off_b + port_b) * p_f + (off_a + port_a);
+                    if wb <= front_val[idx] {
+                        front_val[idx] = wb;
+                        if record_wit {
+                            front_wit[idx] = WIT_DIRECT;
+                        }
+                    }
                 }
             }
-        }
-
-        // Pull lower triangles `x -> z -> y`, `y -> z -> x`, and excursions `x -> z -> x`.
-        let (dl, dh) = (self.down.first[x as usize] as usize, self.down.first[x as usize + 1] as usize);
-        let work: usize = if dh - dl < HEAVY_ARCS {
-            0
-        } else {
-            (dl..dh)
-                .map(|i| self.h.up_first[self.down.head[i] as usize + 1] as usize - self.down.arc[i] as usize - 1)
-                .sum()
-        };
-
-        if dh > dl && work >= HEAVY_TRIANGLES {
-            let arc_off = &sc.arc_off;
-            let (p_up, p_down, p_loop) = (dl..dh)
-                .into_par_iter()
-                .with_min_len(16)
-                .fold(
-                    || {
-                        (
-                            vec![f64::INFINITY; total_cells],
-                            vec![f64::INFINITY; total_cells],
-                            vec![f64::INFINITY; d_x * d_x],
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    },
-                    |(mut o_up, mut o_down, mut l_ex, mut t_z, mut turns, mut xz_out, mut zx_in), i| {
-                        let mut bufs = LowerPullBufs {
-                            own_up: &mut o_up,
-                            own_down: &mut o_down,
-                            loop_ex: &mut l_ex,
-                            t_z: &mut t_z,
-                            turns: &mut turns,
-                            x_to_z_out: &mut xz_out,
-                            z_in_to_x: &mut zx_in,
-                        };
-                        self.pull_lower_neighbor(up, d_x, arc_off, self.down.head[i], self.down.arc[i], &mut bufs);
-                        (o_up, o_down, l_ex, t_z, turns, xz_out, zx_in)
-                    },
-                )
-                .map(|(u, d, l, _, _, _, _)| (u, d, l))
-                .reduce(
-                    || {
-                        (
-                            vec![f64::INFINITY; total_cells],
-                            vec![f64::INFINITY; total_cells],
-                            vec![f64::INFINITY; d_x * d_x],
-                        )
-                    },
-                    |(mut au, mut ad, mut al), (bu, bd, bl)| {
-                        for (a, b) in au.iter_mut().zip(&bu) {
-                            *a = a.min(*b);
-                        }
-                        for (a, b) in ad.iter_mut().zip(&bd) {
-                            *a = a.min(*b);
-                        }
-                        for (a, b) in al.iter_mut().zip(&bl) {
-                            *a = a.min(*b);
-                        }
-                        (au, ad, al)
-                    },
-                );
-            for (a, b) in sc.own_up.iter_mut().zip(&p_up) {
-                *a = a.min(*b);
-            }
-            for (a, b) in sc.own_down.iter_mut().zip(&p_down) {
-                *a = a.min(*b);
-            }
-            for (a, b) in sc.loop_ex.iter_mut().zip(&p_loop) {
-                *a = a.min(*b);
-            }
-        } else {
-            let arc_off = &sc.arc_off;
-            let mut bufs = LowerPullBufs {
-                own_up: &mut sc.own_up,
-                own_down: &mut sc.own_down,
-                loop_ex: &mut sc.loop_ex,
-                t_z: &mut sc.t_z,
-                turns: &mut sc.turns,
-                x_to_z_out: &mut sc.x_to_z_out,
-                z_in_to_x: &mut sc.z_in_to_x,
-            };
-            for i in dl..dh {
-                self.pull_lower_neighbor(up, d_x, arc_off, self.down.head[i], self.down.arc[i], &mut bufs);
-            }
-        }
-
-        // Compute raw `T_x` and close it with `loop_ex` into `T^*_x`.
-        fill_raw_turns(self.g, self.m, self.dir_weights, v_x, &mut sc.t_x_raw, &mut sc.turns);
-        let loops = close_turn_table(&sc.t_x_raw, &sc.loop_ex, d_x, &mut sc.t_x_star, &mut sc.step_mat);
-
-        // Locally dominance-prune each arc direction.
-        let mut up_off = Vec::with_capacity(du + 1);
-        let mut down_off = Vec::with_capacity(du + 1);
-        let mut up_entries = Vec::with_capacity(du * 2);
-        let mut down_entries = Vec::with_capacity(du * 2);
-        up_off.push(0u32);
-        down_off.push(0u32);
-
-        for (i, &y) in up.iter().enumerate() {
-            let v_y = self.junction[y as usize];
-            let d_y = self.g.out_arcs(v_y).len();
-            let off = sc.arc_off[i];
-            let up_mat = &sc.own_up[off..off + d_x * d_y];
-            let down_mat = &sc.own_down[off..off + d_y * d_x];
-
-            let up_fin = up_mat.iter().filter(|w| w.is_finite()).count();
-            let down_fin = down_mat.iter().filter(|w| w.is_finite()).count();
-            let need_ty = up_fin >= 2 || down_fin >= 1;
-            if need_ty {
-                fill_raw_turns(self.g, self.m, self.dir_weights, v_y, &mut sc.t_y, &mut sc.turns);
-            }
-            let ty_opt = need_ty.then_some(sc.t_y.as_slice());
-
-            if up_fin > 0 {
-                prune_local(up_mat, d_x, d_y, &sc.t_x_star, ty_opt, &mut sc.prune_sc, &mut up_entries);
-            }
-            if down_fin > 0 {
-                prune_local(down_mat, d_y, d_x, sc.t_y.as_slice(), Some(&sc.t_x_star), &mut sc.prune_sc, &mut down_entries);
-            }
-            up_off.push(up_entries.len() as u32);
-            down_off.push(down_entries.len() as u32);
-        }
-
-        NodeBottomOut {
-            x,
-            loops,
-            up_off,
-            up_entries,
-            down_off,
-            down_entries,
         }
     }
+
+    // Step 3: Eliminate pivots `s_0 .. s_{k-1}` in ascending order.
+    worker.front_turns.reset(f);
+    if let Some(cb_b) = chunk_builder.as_deref_mut() {
+        cb_b.begin_supernode(sn_id, k);
+    }
+
+    for a in 0..k {
+        let p = first + a as u32;
+        let v_p = ctx.junction[p as usize];
+        let arcs_p = ctx.g.out_arcs(v_p);
+        let d_p = usize::from(worker.layout.deg[a]);
+        let off_a = worker.layout.off[a] as usize;
+        let r_start = worker.layout.off[a + 1] as usize;
+        let du = f - (a + 1);
+
+        // 3.1 Lower-loop turn closure `T^*_p` on diagonal block `M[p, p]`.
+        worker.t_p_raw.clear();
+        if d_p > 0 {
+            let raw_slice = worker
+                .front_turns
+                .get_or_compute(a, v_p, d_p, ctx.g, ctx.m, ctx.dir_weights, &mut worker.turn_cache);
+            worker.t_p_raw.extend_from_slice(raw_slice);
+        }
+        let mut has_loop_ex = false;
+        if d_p > 0 {
+            'scan_diag: for qi in 0..d_p {
+                let row = &front_val[(off_a + qi) * p_f + off_a..(off_a + qi) * p_f + off_a + d_p];
+                if row.iter().any(|v| v.is_finite()) {
+                    has_loop_ex = true;
+                    break 'scan_diag;
+                }
+            }
+        }
+
+        worker.loop_wits.clear();
+        let has_closed_overrides = if has_loop_ex {
+            worker.l_p.clear();
+            worker.l_p.resize(d_p * d_p, f64::INFINITY);
+            for qi in 0..d_p {
+                let row = &front_val[(off_a + qi) * p_f + off_a..(off_a + qi) * p_f + off_a + d_p];
+                let dst = &mut worker.l_p[qi * d_p..(qi + 1) * d_p];
+                for (d_cell, &v) in dst.iter_mut().zip(row.iter()) {
+                    *d_cell = f64::from(v);
+                }
+            }
+
+            let loops_p = close_turn_table(&worker.t_p_raw, &worker.l_p, d_p, &mut worker.t_p_star, &mut worker.step_mat);
+            if !loops_p.is_empty() {
+                // Critical f32-rounding invariant: re-materialize `t_p_star` from raw +
+                // `f32`-rounded `LoopEntry.w` before local pruning and Schur complement
+                // so Phase 1 matches `fill_closed_turns` and `unpack.rs` bit-for-bit.
+                worker.t_p_star.clear();
+                worker.t_p_star.extend_from_slice(&worker.t_p_raw);
+                for &le in &loops_p {
+                    let idx = le.p as usize * d_p + le.q as usize;
+                    worker.t_p_star[idx] = worker.t_p_star[idx].min(f64::from(le.w));
+                }
+                worker.local_loops.push(p, &loops_p);
+                if record_wit {
+                    extract_loop_excursion_wits(
+                        d_p,
+                        off_a,
+                        p_f,
+                        front_val,
+                        front_wit,
+                        &worker.t_p_raw,
+                        &worker.l_p,
+                        &loops_p,
+                        &mut worker.loop_dist,
+                        &mut worker.loop_prev,
+                        &mut worker.loop_visited,
+                        &mut worker.loop_wit_seen,
+                        &mut worker.loop_wits,
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let t_p_eff: &[f64] = if has_closed_overrides { &worker.t_p_star } else { &worker.t_p_raw };
+
+        // 3.2 In-place local dominance pruning of `p`'s arcs BEFORE Schur complement.
+        worker.up_counts.clear();
+        worker.dn_counts.clear();
+        worker.up_counts.reserve(du);
+        worker.dn_counts.reserve(du);
+        if record_wit {
+            worker.rank_up_wit.clear();
+            worker.rank_dn_wit.clear();
+        } else {
+            worker.rank_up_plain.clear();
+            worker.rank_dn_plain.clear();
+        }
+
+        for b in (a + 1)..f {
+            let y = worker.layout.ranks[b];
+            let v_y = ctx.junction[y as usize];
+            let d_y = usize::from(worker.layout.deg[b]);
+            let off_b = worker.layout.off[b] as usize;
+
+            if d_p == 0 || d_y == 0 {
+                worker.up_counts.push(0);
+                worker.dn_counts.push(0);
+                continue;
+            }
+
+            worker.up_mat.clear();
+            worker.up_mat.resize(d_p * d_y, f64::INFINITY);
+            let mut up_fin = 0usize;
+            for i_p in 0..d_p {
+                let src = &front_val[(off_a + i_p) * p_f + off_b..(off_a + i_p) * p_f + off_b + d_y];
+                let dst = &mut worker.up_mat[i_p * d_y..(i_p + 1) * d_y];
+                for (dc, &v) in dst.iter_mut().zip(src.iter()) {
+                    if v.is_finite() {
+                        *dc = f64::from(v);
+                        up_fin += 1;
+                    }
+                }
+            }
+
+            worker.dn_mat.clear();
+            worker.dn_mat.resize(d_y * d_p, f64::INFINITY);
+            let mut dn_fin = 0usize;
+            for i_y in 0..d_y {
+                let src = &front_val[(off_b + i_y) * p_f + off_a..(off_b + i_y) * p_f + off_a + d_p];
+                let dst = &mut worker.dn_mat[i_y * d_p..(i_y + 1) * d_p];
+                for (dc, &v) in dst.iter_mut().zip(src.iter()) {
+                    if v.is_finite() {
+                        *dc = f64::from(v);
+                        dn_fin += 1;
+                    }
+                }
+            }
+
+            if up_fin == 0 && dn_fin == 0 {
+                worker.up_counts.push(0);
+                worker.dn_counts.push(0);
+                continue;
+            }
+
+            let need_ty = up_fin >= 2 || dn_fin >= 1;
+            let ty_opt: Option<&[f64]> = if need_ty {
+                Some(
+                    worker
+                        .front_turns
+                        .get_or_compute(b, v_y, d_y, ctx.g, ctx.m, ctx.dir_weights, &mut worker.turn_cache),
+                )
+            } else {
+                None
+            };
+
+            worker.kept_up.clear();
+            if up_fin > 0 {
+                prune_local(&worker.up_mat, d_p, d_y, t_p_eff, ty_opt, &mut worker.prune_sc, &mut worker.kept_up);
+                if worker.kept_up.len() < up_fin {
+                    for i_p in 0..d_p {
+                        front_val[(off_a + i_p) * p_f + off_b..(off_a + i_p) * p_f + off_b + d_y].fill(f32::INFINITY);
+                    }
+                    for &e in &worker.kept_up {
+                        front_val[(off_a + e.a as usize) * p_f + (off_b + e.b as usize)] = e.w;
+                    }
+                }
+            }
+
+            worker.kept_dn.clear();
+            if dn_fin > 0 {
+                let t_y = ty_opt.expect("need_ty is true when dn_fin >= 1");
+                prune_local(&worker.dn_mat, d_y, d_p, t_y, Some(t_p_eff), &mut worker.prune_sc, &mut worker.kept_dn);
+                if worker.kept_dn.len() < dn_fin {
+                    for i_y in 0..d_y {
+                        front_val[(off_b + i_y) * p_f + off_a..(off_b + i_y) * p_f + off_a + d_p].fill(f32::INFINITY);
+                    }
+                    for &e in &worker.kept_dn {
+                        front_val[(off_b + e.a as usize) * p_f + (off_a + e.b as usize)] = e.w;
+                    }
+                }
+            }
+
+            worker.up_counts.push(worker.kept_up.len() as u32);
+            worker.dn_counts.push(worker.kept_dn.len() as u32);
+
+            if record_wit {
+                let arcs_y = ctx.g.out_arcs(v_y);
+                for &e in &worker.kept_up {
+                    let first_de = arcs_p[e.a as usize];
+                    let last_de = arcs_y[e.b as usize] ^ 1;
+                    let is_direct = first_de == last_de
+                        && ctx.dir_weights[first_de as usize].is_finite()
+                        && f64::from(ctx.dir_weights[first_de as usize]) <= pin_thresh(e.w);
+                    let z = if is_direct {
+                        WIT_DIRECT
+                    } else {
+                        let wz = front_wit[(off_a + e.a as usize) * p_f + (off_b + e.b as usize)];
+                        debug_assert_ne!(wz, WIT_NONE, "finite upward cell missing witness at p={p} y={y}");
+                        wz
+                    };
+                    worker.rank_up_wit.push(WitEntry { a: e.a, b: e.b, w: e.w, z });
+                }
+                for &e in &worker.kept_dn {
+                    let first_de = arcs_y[e.a as usize];
+                    let last_de = arcs_p[e.b as usize] ^ 1;
+                    let is_direct = first_de == last_de
+                        && ctx.dir_weights[first_de as usize].is_finite()
+                        && f64::from(ctx.dir_weights[first_de as usize]) <= pin_thresh(e.w);
+                    let z = if is_direct {
+                        WIT_DIRECT
+                    } else {
+                        let wz = front_wit[(off_b + e.a as usize) * p_f + (off_a + e.b as usize)];
+                        debug_assert_ne!(wz, WIT_NONE, "finite downward cell missing witness at p={p} y={y}");
+                        wz
+                    };
+                    worker.rank_dn_wit.push(WitEntry { a: e.a, b: e.b, w: e.w, z });
+                }
+            } else {
+                worker.rank_up_plain.extend_from_slice(&worker.kept_up);
+                worker.rank_dn_plain.extend_from_slice(&worker.kept_dn);
+            }
+        }
+
+        if let Some(cb_b) = chunk_builder.as_deref_mut() {
+            cb_b.write_rank(
+                &worker.up_counts,
+                &worker.dn_counts,
+                &worker.rank_up_wit,
+                &worker.rank_dn_wit,
+                &worker.loop_wits,
+            );
+        } else {
+            worker.bucket_writer.as_mut().expect("bucket_writer required").write_vertex(
+                p,
+                &worker.up_counts,
+                &worker.dn_counts,
+                &worker.rank_up_plain,
+                &worker.rank_dn_plain,
+                ctx.out_buckets.expect("out_buckets required"),
+            )?;
+        }
+
+        // 3.3 Adaptive dense-SIMD / sparse-row Schur complement update on `M[R, R]`.
+        bu_schur_update(
+            front_val,
+            front_wit,
+            p_f,
+            off_a,
+            d_p,
+            r_start,
+            t_p_eff,
+            p,
+            record_wit,
+            ctx.plan.cfg.par_row_threshold,
+            &mut worker.schur_sc,
+        );
+    }
+
+    if let Some(cb_b) = chunk_builder {
+        cb_b.finish_supernode();
+    }
+
+    // Step 4: Extract `CB_S` (`P_U × P_U`) and drop frontal matrix (`big_val`/`big_wit`).
+    Ok(extract_contrib_block(front_val, front_wit, p_s, p_f, record_wit))
 }
 
 /// Computes `T^*_x` from raw `T_x` and lower excursions `loop_ex`, returning
 /// only strict overrides `(closed as f32) < (raw as f32)`.
-fn close_turn_table(t_raw: &[f64], loop_ex: &[f64], d: usize, t_star: &mut Vec<f64>, step_mat: &mut Vec<f64>) -> Vec<LoopEntry> {
+pub(crate) fn close_turn_table(t_raw: &[f64], loop_ex: &[f64], d: usize, t_star: &mut Vec<f64>, step_mat: &mut Vec<f64>) -> Vec<LoopEntry> {
     t_star.clear();
     t_star.extend_from_slice(t_raw);
-    if !loop_ex.iter().any(|w| w.is_finite()) {
+    if d == 0 || !loop_ex.iter().any(|w| w.is_finite()) {
         return Vec::new();
     }
     // `e[p, p']` = min cost from arriving `p` to arriving `p'` via >= 0 excursions.
@@ -424,13 +931,129 @@ fn close_turn_table(t_raw: &[f64], loop_ex: &[f64], d: usize, t_star: &mut Vec<f
             t_star[p * d + q] = best;
             let raw = t_raw[p * d + q];
             if best.is_finite() && (!raw.is_finite() || (best as f32) < (raw as f32)) {
-                overrides.push(LoopEntry {
-                    p: p as u16,
-                    q: q as u16,
-                    w: best as f32,
-                });
+                let mut w = best as f32;
+                if w == 0.0 {
+                    w = 0.0;
+                }
+                overrides.push(LoopEntry { p: p as u16, q: q as u16, w });
             }
         }
     }
     overrides
+}
+
+/// Runs the exact `(cost, hops)` `2 * d_p`-node Dijkstra matching
+/// `unpack::step_unpack_turn_loop` to extract deduplicated non-direct lower
+/// excursion witnesses `(z, qi, pi, w)` needed to unpack every `LoopEntry` at `p`.
+#[allow(clippy::too_many_arguments)]
+fn extract_loop_excursion_wits(
+    d_p: usize,
+    off_a: usize,
+    p_f: usize,
+    front_val: &[f32],
+    front_wit: &[u32],
+    t_raw: &[f64],
+    l_p: &[f64],
+    loops_p: &[LoopEntry],
+    loop_dist: &mut Vec<(f64, u32)>,
+    loop_prev: &mut Vec<usize>,
+    loop_visited: &mut Vec<bool>,
+    seen: &mut Vec<bool>,
+    out: &mut Vec<LoopExcursionWit>,
+) {
+    let nv = 2 * d_p;
+    seen.clear();
+    seen.resize(d_p * d_p, false);
+
+    let mut i = 0usize;
+    while i < loops_p.len() {
+        let p = loops_p[i].p as usize;
+        let mut j = i + 1;
+        while j < loops_p.len() && loops_p[j].p as usize == p {
+            j += 1;
+        }
+
+        loop_dist.clear();
+        loop_dist.resize(nv, (f64::INFINITY, u32::MAX));
+        loop_prev.clear();
+        loop_prev.resize(nv, usize::MAX);
+        loop_visited.clear();
+        loop_visited.resize(nv, false);
+        loop_dist[p] = (0.0, 0);
+
+        for _ in 0..nv {
+            let mut best_u = usize::MAX;
+            let mut best_d = (f64::INFINITY, u32::MAX);
+            for u in 0..nv {
+                if !loop_visited[u] && (loop_dist[u].0 < best_d.0 || (loop_dist[u].0 == best_d.0 && loop_dist[u].1 < best_d.1)) {
+                    best_d = loop_dist[u];
+                    best_u = u;
+                }
+            }
+            if best_u == usize::MAX || !best_d.0.is_finite() {
+                break;
+            }
+            loop_visited[best_u] = true;
+            if best_u < d_p {
+                let row = &t_raw[best_u * d_p..(best_u + 1) * d_p];
+                for (qi, &t) in row.iter().enumerate() {
+                    if !t.is_finite() {
+                        continue;
+                    }
+                    let cand = (best_d.0 + t, best_d.1 + 1);
+                    let dst_v = d_p + qi;
+                    if cand.0 < loop_dist[dst_v].0 || (cand.0 == loop_dist[dst_v].0 && cand.1 < loop_dist[dst_v].1) {
+                        loop_dist[dst_v] = cand;
+                        loop_prev[dst_v] = best_u;
+                    }
+                }
+            } else {
+                let qi = best_u - d_p;
+                let row = &l_p[qi * d_p..(qi + 1) * d_p];
+                for (pi, &l) in row.iter().enumerate() {
+                    if !l.is_finite() {
+                        continue;
+                    }
+                    let cand = (best_d.0 + l, best_d.1 + 1);
+                    if cand.0 < loop_dist[pi].0 || (cand.0 == loop_dist[pi].0 && cand.1 < loop_dist[pi].1) {
+                        loop_dist[pi] = cand;
+                        loop_prev[pi] = best_u;
+                    }
+                }
+            }
+        }
+
+        for le in &loops_p[i..j] {
+            let mut cur = d_p + le.q as usize;
+            let mut hops = 0usize;
+            while cur != p && cur != usize::MAX && hops <= nv {
+                let prev = loop_prev[cur];
+                if prev == usize::MAX {
+                    break;
+                }
+                if prev >= d_p && cur < d_p {
+                    let qi = prev - d_p;
+                    let pi = cur;
+                    let flat = qi * d_p + pi;
+                    if !seen[flat] {
+                        seen[flat] = true;
+                        let cell = (off_a + qi) * p_f + (off_a + pi);
+                        let z = front_wit[cell];
+                        if z != WIT_DIRECT {
+                            debug_assert_ne!(z, WIT_NONE, "loop excursion missing witness");
+                            out.push(LoopExcursionWit {
+                                z,
+                                qi: qi as u16,
+                                pi: pi as u16,
+                                w: front_val[cell],
+                            });
+                        }
+                    }
+                }
+                cur = prev;
+                hops += 1;
+            }
+        }
+        i = j;
+    }
 }

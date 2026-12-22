@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,13 @@ impl Writer {
             table: Vec::new(),
             end,
         })
+    }
+
+    /// Creates a streaming sections writer backed by a sibling [`StagedFile`]
+    /// beside `dst`. Call [`StagedWriter::commit`] to publish the header, sync,
+    /// and atomically rename into place.
+    pub fn staged(dst: &Path, magic: &[u8; 8], sections: usize) -> Result<StagedWriter> {
+        StagedWriter::new(dst, magic, sections)
     }
 
     /// Reserve a section for writing in place; its start is cache-line aligned.
@@ -164,6 +172,92 @@ impl Drop for StagedFile {
         if !self.committed {
             let _ = std::fs::remove_file(&self.tmp);
         }
+    }
+}
+
+/// A streaming sections writer backed by an atomic sibling [`StagedFile`].
+///
+/// Sections are reserved on 64-byte boundaries via [`reserve`](Self::reserve),
+/// populated via positional I/O on [`file`](Self::file) or whole-slice
+/// [`write`](Self::write), and published atomically on [`commit`](Self::commit).
+/// Dropping an uncommitted `StagedWriter` removes the temporary file without
+/// touching the destination path.
+pub struct StagedWriter {
+    staged: StagedFile,
+    dest: PathBuf,
+    magic: [u8; 8],
+    capacity: usize,
+    table: Vec<(String, u64, u64)>,
+    end: u64,
+}
+
+impl StagedWriter {
+    pub fn new(dst: &Path, magic: &[u8; 8], sections: usize) -> Result<Self> {
+        ensure!(sections <= MAX_SECTIONS, "too many sections: {sections} (limit {MAX_SECTIONS})");
+        let table_bytes = (sections as u64).checked_mul(32).context("too many sections")?;
+        let end = 16u64.checked_add(table_bytes).context("too many sections")?;
+        let staged = StagedFile::create(dst)?;
+        Ok(Self {
+            staged,
+            dest: dst.to_path_buf(),
+            magic: *magic,
+            capacity: sections,
+            table: Vec::with_capacity(sections),
+            end,
+        })
+    }
+
+    /// Reserves a 64-byte-aligned section range and returns the byte offset
+    /// where the section starts.
+    pub fn reserve(&mut self, name: &str, len: u64) -> Result<u64> {
+        validate_section_name(name)?;
+        if self.table.len() == self.capacity {
+            bail!("excess section {name}");
+        }
+        if self.table.iter().any(|s| s.0 == name) {
+            bail!("duplicate section name: {name}");
+        }
+        let off = self.end.checked_add(63).context("section offset overflow")? & !63;
+        self.end = off.checked_add(len).context("section too large")?;
+        self.table.push((name.to_owned(), off, len));
+        Ok(off)
+    }
+
+    /// Returns the underlying open file handle for positional writes (`FileExt`).
+    pub fn file(&self) -> &std::fs::File {
+        self.staged.file().expect("StagedWriter holds an open StagedFile until commit")
+    }
+
+    /// Reserves `name` and writes `bytes` into it via positional I/O.
+    pub fn write(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let off = self.reserve(name, bytes.len() as u64)?;
+        if !bytes.is_empty() {
+            self.file().write_all_at(bytes, off)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the section table header, syncs the file, and atomically replaces
+    /// the destination path; returns the total file size in bytes.
+    pub fn commit(self) -> Result<u64> {
+        if self.table.len() != self.capacity {
+            bail!("not all file sections have been written ({} of {})", self.table.len(), self.capacity);
+        }
+        let mut header = Vec::with_capacity(16 + 32 * self.table.len());
+        header.extend_from_slice(&self.magic);
+        header.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
+        for (name, off, len) in &self.table {
+            let mut n = [0u8; 16];
+            n[..name.len()].copy_from_slice(name.as_bytes());
+            header.extend_from_slice(&n);
+            header.extend_from_slice(&off.to_le_bytes());
+            header.extend_from_slice(&len.to_le_bytes());
+        }
+        self.file().write_all_at(&header, 0)?;
+        self.file().set_len(self.end)?;
+        let end = self.end;
+        self.staged.commit(&self.dest)?;
+        Ok(end)
     }
 }
 
@@ -772,6 +866,54 @@ mod tests {
         assert!(w.reserve("third", 4).is_err());
         w.finish().unwrap();
 
+        let has_partial = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".partial."));
+        assert!(!has_partial);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_writer_is_byte_identical_to_write_atomic_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!("sidewinder-staged-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p_atomic = dir.join("atomic.sw");
+        let p_staged = dir.join("staged.sw");
+        let payload_a: Vec<u8> = (0..137u8).collect();
+        let payload_b: Vec<u8> = vec![0xAB; 4099];
+        let payload_empty: &[u8] = &[];
+        let payload_meta = b"{\"ok\":true}";
+
+        let sz_atomic = write_atomic(
+            &p_atomic,
+            b"SWTTCH01",
+            &[("a", &payload_a), ("b", &payload_b), ("empty", payload_empty), ("meta", payload_meta)],
+        )
+        .unwrap();
+
+        let mut sw = Writer::staged(&p_staged, b"SWTTCH01", 4).unwrap();
+        let off_a = sw.reserve("a", payload_a.len() as u64).unwrap();
+        sw.file().write_all_at(&payload_a, off_a).unwrap();
+        let off_b = sw.reserve("b", payload_b.len() as u64).unwrap();
+        sw.file().write_all_at(&payload_b[..1000], off_b).unwrap();
+        sw.file().write_all_at(&payload_b[1000..], off_b + 1000).unwrap();
+        sw.write("empty", payload_empty).unwrap();
+        sw.write("meta", payload_meta).unwrap();
+        let sz_staged = sw.commit().unwrap();
+
+        assert_eq!(sz_staged, sz_atomic);
+        assert_eq!(std::fs::read(&p_staged).unwrap(), std::fs::read(&p_atomic).unwrap());
+
+        // Dropping an uncommitted StagedWriter must remove its temp file and preserve existing dst.
+        {
+            let mut aborted = Writer::staged(&p_staged, b"SWTTCH01", 2).unwrap();
+            aborted.write("a", b"corrupt").unwrap();
+        }
+        assert_eq!(std::fs::read(&p_staged).unwrap(), std::fs::read(&p_atomic).unwrap());
         let has_partial = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())

@@ -26,7 +26,7 @@ pub mod query;
 pub mod rphast;
 pub(crate) mod unpack;
 
-pub use customize::{Customized, customize, customize_until, customize_with};
+pub use customize::{Customized, WriteReport, customize, customize_to_file_with_prep, customize_until, customize_with};
 pub use io::{Loaded, load, load_verified, write};
 pub use query::{Outcome, Query, QueryResult};
 pub use rphast::{MatrixCell, SharedForwardQuery, TurnTableRphastQuery, TurnTableTargetSelection, metric_eligible, trim_pair};
