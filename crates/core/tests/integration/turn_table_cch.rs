@@ -1917,6 +1917,189 @@ fn car_enclave_three_boundary_slow_plaza_dominated_by_public() {
 }
 
 #[test]
+fn car_enclave_case_iii_public_loop_through_car_ban_node() {
+    // Regression test (Critical #1):
+    // 2-boundary `access=destination` street e0 (1-2, area 1) with:
+    // - A tiny, very fast public turnaround loop at node 1: 1 -> 4 -> 5 -> 1
+    //   (total cost < 20 s U-turn!), passing through node 4 which carries
+    //   `N_CAR_BAN` for an unrelated pair ban on a dead-end spur 4-6.
+    // - Skipping `N_CAR_BAN` in `bounded_public_arrivals` would hide the legal
+    //   public loop and falsely certify Case III.
+    // - A slow outer public road 2 -> 7 -> 1 forces any car on e0 heading to 1
+    //   to turn around at 1; the fast loop through node 4 strictly beats a 20 s
+    //   U-turn at 1 and re-enters e0!
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0 (unused stub west of 1)
+        [-899_990_000, 380_000_000], // 1 (v1)
+        [-899_980_000, 380_000_000], // 2 (v2)
+        [-899_970_000, 380_000_000], // 3 (dst east of v2)
+        [-899_990_500, 380_000_500], // 4 (N_CAR_BAN node on fast public loop)
+        [-899_989_500, 380_000_500], // 5 (fast public loop)
+        [-899_991_000, 380_001_000], // 6 (unrelated spur for pair ban)
+        [-899_985_000, 379_980_000], // 7 (slow public bypass 1-7-2)
+    ]);
+    net.edge(1, 2); // e0 CAR_ENDS_ONLY (area 1)
+    net.edge(2, 3); // e1 pub dst
+    net.edge(1, 4); // e2 pub one-way loop (1->4)
+    net.edge(4, 5); // e3 pub one-way loop (4->5)
+    net.edge(5, 1); // e4 pub one-way loop (5->1)
+    net.edge(4, 6); // e5 pub unrelated spur
+    net.edge(1, 7); // e6 pub slow bypass
+    net.edge(7, 2); // e7 pub slow bypass
+    net.edge(0, 1); // e8 pub west stub
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 140, bwd: 0, flags: 0, _pad: 0 },
+        CarWay { fwd: 140, bwd: 0, flags: 0, _pad: 0 },
+        CarWay { fwd: 140, bwd: 0, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: 0, _pad: 0 },
+        CarWay { fwd: 20, bwd: 20, flags: 0, _pad: 0 },
+        CarWay { fwd: 20, bwd: 20, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[0, 1]]);
+    let mut flags = g.node_flags.to_vec();
+    flags[4] |= u32::from(N_CAR_BAN);
+    g.node_flags = keep(flags);
+    // Unrelated pair ban e2_fwd (4) -> e5_fwd (10) at node 4 (does NOT block e2_fwd -> e3_fwd!).
+    g.car_turn_bans = keep(vec![[4, 10]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-case-iii-ban");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    // Confirm Case III loop (e2->e3->e4) is genuinely legal and cheaper than a 20 s U-turn.
+    let mut c_loop = m_base.turn(1, 4) + m_base.weight(4) + m_base.turn(4, 6) + m_base.weight(6) + m_base.turn(6, 8) + m_base.weight(8) + m_base.turn(8, 0);
+    assert!(c_loop.is_finite());
+    c_loop = c_loop.min(f32::MAX);
+    assert!(
+        c_loop < m_base.turn(1, 0),
+        "test precondition: public loop ({c_loop}) through N_CAR_BAN node 4 must beat direct U-turn ({})",
+        m_base.turn(1, 0)
+    );
+
+    let s = at(&g, 0, 0.5);
+    let d = at(&g, 1, 0.8);
+    for (label, a, b) in [("e0 -> e1", &s, &d), ("e1 -> e0", &d, &s)] {
+        let want = s_astar.route(&g, &m_base, a, b).unwrap();
+        let got = s_tt.route(&g, &m_tt, a, b).unwrap();
+        assert_eq!(
+            s_tt.last_turn_table,
+            Outcome::Ineligible,
+            "{label}: Case III must see public loop through N_CAR_BAN node 4 and refuse certification"
+        );
+        assert_eq!(got.des, want.des, "{label}: path mismatch");
+        close(f64::from(got.weight), f64::from(want.weight), label);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_public_shut_in_pocket_opens_extra_area() {
+    // Regression test (Critical #2):
+    // `src` is on a PUBLIC one-way edge e0 (0->1, area_of == None) whose only
+    // exit is through private area 1 (e1: 1->2), so `car::Ends::from(m, e0)`
+    // opens area 1 via `shut_in`!
+    // `dst` is in a separate private area 2 (e3: 3->4), connected by public e2 (2->3).
+    // `Ends::at(g, e0, e3) == {2}`, while `Ends::of(m, e0, e3) == {1, 2}`!
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000], // 0
+        [-899_990_000, 380_000_000], // 1
+        [-899_980_000, 380_000_000], // 2
+        [-899_970_000, 380_000_000], // 3
+        [-899_960_000, 380_000_000], // 4
+    ]);
+    net.edge(0, 1); // e0 public one-way into area 1
+    net.edge(1, 2); // e1 CAR_ENDS_ONLY (area 1)
+    net.edge(2, 3); // e2 public
+    net.edge(3, 4); // e3 CAR_ENDS_ONLY (area 2)
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 0, flags: 0, _pad: 0 },
+        CarWay { fwd: 40, bwd: 40, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 40, bwd: 40, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[1, 1], [3, 2]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-shut-in-extra");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_base = Metric::lazy(&g, p.clone());
+    let m_tt = m_base.clone().with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_astar = Search::new(&g);
+    let mut s_tt = Search::new(&g);
+
+    let s = at(&g, 0, 0.5);
+    let d = at(&g, 3, 0.5);
+    let want = s_astar.route(&g, &m_base, &s, &d).unwrap();
+    let got = s_tt.route(&g, &m_tt, &s, &d).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Ineligible, "shut_in extra area must fall back to A*");
+    assert_eq!(got.des, want.des);
+    close(f64::from(got.weight), f64::from(want.weight), "public shut-in pocket -> area 2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn car_enclave_respects_search_control_and_charges_settled() {
+    // Regression test (Major #4):
+    // Enclave preparation must obey `SearchControl` cancellation/budget and
+    // charge its Dijkstra pops to `settled`.
+    let mut net = Network::new(&[
+        [-900_000_000, 380_000_000],
+        [-899_990_000, 380_000_000],
+        [-899_980_000, 380_000_000],
+        [-899_990_000, 380_002_000],
+        [-899_990_000, 380_004_000],
+    ]);
+    net.edge(0, 1); // e0 pub
+    net.edge(1, 2); // e1 pub
+    net.edge(1, 3); // e2 priv (area 1)
+    net.edge(3, 4); // e3 priv (area 1)
+    let mut g = net.build();
+    g.car_ways = keep(vec![
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+        CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+    ]);
+    g.car_ends = keep(vec![[2, 1], [3, 1]]);
+    g.graph_id = graph::compute_graph_id(&g);
+
+    let dir = scratch_dir("car-enclave-control");
+    let pool = build_pool_with_tt(&g, &dir, &["car"], true);
+    let p = Params::builtin("car", None).unwrap();
+    let m_tt = Metric::lazy(&g, p.clone()).with_turn_table(pool.turn_table_for(&g, &p));
+    let mut s_tt = Search::new(&g);
+
+    let s = at(&g, 3, 0.5);
+    let d = at(&g, 1, 0.5);
+
+    // Normal run must charge enclave Dijkstra pops into `settled`.
+    let got = s_tt.route(&g, &m_tt, &s, &d).unwrap();
+    assert_eq!(s_tt.last_turn_table, Outcome::Used);
+    assert!(got.settled > 0, "enclave preparation must charge settled work");
+
+    // Exhausted budget must stop cleanly inside enclave preparation.
+    let mut s_capped = Search::new(&g);
+    s_capped.control = sidewinder_core::search::SearchControl::unlimited().shared(1);
+    assert!(s_capped.route(&g, &m_tt, &s, &d).is_none());
+    assert_eq!(s_capped.stopped, Some(sidewinder_core::search::SearchStopped::Exhausted));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore = "requires local .swmap graph via SIDEWINDER_BENCH_GRAPH"]
 fn missouri_car_private_tt_parity_and_bench() {
     use sidewinder_core::cost::Params;

@@ -36,7 +36,7 @@ use crate::car;
 use crate::cost::{INF, Metric, MetricReader};
 use crate::graph::{Graph, NONE};
 use crate::kinds::{N_BLOCKS_CAR, N_CAR_BAN};
-use crate::search::portion;
+use crate::search::{SearchControl, SearchStopped, WorkBatch, portion};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -46,15 +46,55 @@ const MAX_ENCLAVE_EDGES: usize = 512;
 const MAX_ENCLAVE_DIRS: usize = MAX_ENCLAVE_EDGES * 2;
 /// Safety cap on forward or backward public boundary seeds passed to TT-CCH.
 const MAX_ENCLAVE_SEEDS: usize = 64;
-/// Safety cap on Dijkstra pops during local enclave expansions.
+/// Safety cap on Dijkstra pops during each local enclave expansion.
 const MAX_ENCLAVE_POPS: usize = 2048;
 /// Safety cap on public-graph Dijkstra pops when proving dominance / Case III.
 const MAX_PUB_CERT_POPS: usize = 512;
+/// Aggregate safety cap on all Dijkstra pops across certification and expansion.
+const MAX_TOTAL_ENCLAVE_POPS: usize = 16_384;
 /// Safety cap on boundary junctions for general `public_dominates_enclave`.
 const MAX_DOM_BOUNDARIES: usize = 16;
 
 /// Rounding margin for proving a lower bound dominates a direct turn cost.
 const CERT_EPS: f64 = 1e-4;
+
+/// Result of preparing a car enclave query with `SearchControl` accounting.
+pub(crate) enum PrepareResult {
+    Ready { plan: EnclavePlan, settled: usize },
+    Ineligible { settled: usize },
+    Stopped { reason: SearchStopped, settled: usize },
+}
+
+enum Abort {
+    Ineligible,
+    Stopped(SearchStopped),
+}
+
+struct Budget<'a> {
+    work: WorkBatch<'a>,
+    pops: usize,
+}
+
+impl<'a> Budget<'a> {
+    fn new(control: &'a SearchControl) -> Self {
+        Self {
+            work: control.batch(),
+            pops: 0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self) -> Result<(), Abort> {
+        if let Some(reason) = self.work.settle(self.pops) {
+            return Err(Abort::Stopped(reason));
+        }
+        self.pops += 1;
+        if self.pops > MAX_TOTAL_ENCLAVE_POPS {
+            return Err(Abort::Ineligible);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct PathNode {
@@ -188,7 +228,8 @@ fn closed_turn_at(tt: &TurnTable, g: &Graph, m: &Metric, v: u32, p_in: u32, q_ou
 
 /// Checks whether a car query starting on `src` and/or ending on `dst` inside
 /// `g.car_ends` can be answered soundly by `TurnTable`, returning the expanded
-/// boundary seeds and direct candidates, or `None` to fall back to A*.
+/// boundary seeds and direct candidates, `Ineligible` to fall back to A*, or
+/// `Stopped` if `control` cancels or exhausts the work budget.
 pub(crate) fn prepare(
     tt: &TurnTable,
     g: &Graph,
@@ -196,35 +237,51 @@ pub(crate) fn prepare(
     reader: &mut MetricReader<'_, '_>,
     src: &crate::search::Snap,
     dst: &crate::search::Snap,
-) -> Option<EnclavePlan> {
+    control: &SearchControl,
+) -> PrepareResult {
+    let mut budget = Budget::new(control);
+    match prepare_inner(tt, g, m, reader, src, dst, &mut budget) {
+        Ok(plan) => PrepareResult::Ready {
+            plan,
+            settled: budget.pops,
+        },
+        Err(Abort::Ineligible) => PrepareResult::Ineligible { settled: budget.pops },
+        Err(Abort::Stopped(reason)) => PrepareResult::Stopped {
+            reason,
+            settled: budget.pops,
+        },
+    }
+}
+
+fn prepare_inner(
+    tt: &TurnTable,
+    g: &Graph,
+    m: &Metric,
+    reader: &mut MetricReader<'_, '_>,
+    src: &crate::search::Snap,
+    dst: &crate::search::Snap,
+    budget: &mut Budget<'_>,
+) -> Result<EnclavePlan, Abort> {
     let src_area = car::area_of(g, src.edge);
     let dst_area = car::area_of(g, dst.edge);
     debug_assert!(src_area.is_some() || dst_area.is_some());
 
-    // Include `shut_in` for any end that lies in `car_ends` and has a public
-    // direction (cheap because enclosed pockets are small).
-    let mut ends = car::Ends::at(g, src.edge, dst.edge);
-    if src_area.is_some() && has_public_dir(g, m, src.edge) {
-        let extra = car::Ends::from(m, src.edge);
-        if extra != car::Ends::at(g, src.edge, NONE) {
-            ends = car::Ends::of(m, src.edge, dst.edge);
-        }
-    }
-    if dst_area.is_some() && has_public_dir(g, m, dst.edge) {
-        let extra = car::Ends::to(m, dst.edge);
-        if extra != car::Ends::at(g, NONE, dst.edge) {
-            ends = car::Ends::of(m, src.edge, dst.edge);
-        }
+    // A public end inside a one-way public pocket can still unlock extra areas
+    // via `car::shut_in`; require full `Ends::of == Ends::at` so no extra area
+    // goes uncertified.
+    let ends = car::Ends::at(g, src.edge, dst.edge);
+    if car::Ends::of(m, src.edge, dst.edge) != ends {
+        return Err(Abort::Ineligible);
     }
 
     // Collect the opened enclave edge component(s) and certify shortcut-freedom
     // independently per connected component before running expansion.
-    let components = collect_enclave_components(g, &ends, src.edge, dst.edge)?;
+    let components = collect_enclave_components(g, &ends, src.edge, dst.edge).ok_or(Abort::Ineligible)?;
     for comp in &components {
         let src_in_c = comp.contains(&src.edge);
         let dst_in_c = comp.contains(&dst.edge);
-        if !certify_no_reentry(tt, g, m, reader, &ends, comp, src_in_c, dst_in_c) {
-            return None;
+        if !certify_no_reentry(tt, g, m, reader, &ends, comp, src_in_c, dst_in_c, budget)? {
+            return Err(Abort::Ineligible);
         }
     }
 
@@ -251,19 +308,19 @@ pub(crate) fn prepare(
     let mut direct_enc: Option<(f32, u32)> = None;
 
     let fwd_seeds = if src_area.is_some() {
-        expand_enclave_fwd(tt, g, m, reader, &ends, src, dst, &mut fwd_arena, &mut direct_enc)?
+        expand_enclave_fwd(tt, g, m, reader, &ends, src, dst, &mut fwd_arena, &mut direct_enc, budget)?
     } else {
         raw_snap_seeds_fwd(tt, g, &ends, reader, src)
     };
 
     let bwd_seeds = if dst_area.is_some() {
-        expand_enclave_bwd(tt, g, m, reader, &ends, dst, &mut bwd_arena)?
+        expand_enclave_bwd(tt, g, m, reader, &ends, dst, &mut bwd_arena, budget)?
     } else {
         raw_snap_seeds_bwd(tt, g, &ends, reader, dst)
     };
 
     if fwd_seeds.len() > MAX_ENCLAVE_SEEDS || bwd_seeds.len() > MAX_ENCLAVE_SEEDS {
-        return None;
+        return Err(Abort::Ineligible);
     }
 
     // Check single-public-edge bridges (`fwd_seed.de == bwd_seed.de`) because
@@ -296,7 +353,7 @@ pub(crate) fn prepare(
         }
     }
 
-    Some(EnclavePlan {
+    Ok(EnclavePlan {
         ends,
         fwd_seeds,
         bwd_seeds,
@@ -306,13 +363,6 @@ pub(crate) fn prepare(
         direct_enc,
         single_pub,
     })
-}
-
-#[inline]
-fn has_public_dir(g: &Graph, m: &Metric, e: u32) -> bool {
-    [e * 2, e * 2 + 1]
-        .into_iter()
-        .any(|de| m.usable(de) && car::way(g, de).is_none_or(|c| !car::ends_only(c, de)))
 }
 
 fn raw_snap_seeds_fwd(
@@ -390,7 +440,8 @@ fn expand_enclave_fwd(
     dst: &crate::search::Snap,
     arena: &mut Vec<PathNode>,
     direct_enc: &mut Option<(f32, u32)>,
-) -> Option<Vec<EnclaveSeed>> {
+    budget: &mut Budget<'_>,
+) -> Result<Vec<EnclaveSeed>, Abort> {
     let mut dist: HashMap<u32, f32> = HashMap::new();
     let mut pub_best: HashMap<u32, (f32, f32, u32)> = HashMap::new();
     let mut heap = BinaryHeap::new();
@@ -415,9 +466,10 @@ fn expand_enclave_fwd(
         if dist.get(&item.de).copied().is_none_or(|d| item.cost > d) {
             continue;
         }
+        budget.tick()?;
         pops += 1;
         if pops > MAX_ENCLAVE_POPS || dist.len() > MAX_ENCLAVE_DIRS {
-            return None;
+            return Err(Abort::Ineligible);
         }
 
         let v = g.head(item.de);
@@ -435,7 +487,7 @@ fn expand_enclave_fwd(
                 if next_de >> 1 == dst.edge {
                     let share = if next_de & 1 == 0 { dst.frac } else { 1.0 - dst.frac };
                     let arrive = ext_cost + portion(w, share);
-                    if direct_enc.is_none_or(|(b, _)| arrive < b) {
+                    if arrive.is_finite() && direct_enc.is_none_or(|(b, _)| arrive < b) {
                         let node = arena.len() as u32;
                         arena.push(PathNode { de: next_de, parent: item.node });
                         *direct_enc = Some((arrive, node));
@@ -457,7 +509,7 @@ fn expand_enclave_fwd(
                 if pub_best.get(&next_de).is_none_or(|&(b, _, _)| seed_cost < b) {
                     pub_best.insert(next_de, (seed_cost, ext_cost, item.node));
                     if pub_best.len() > MAX_ENCLAVE_SEEDS {
-                        return None;
+                        return Err(Abort::Ineligible);
                     }
                 }
             }
@@ -479,11 +531,13 @@ fn expand_enclave_fwd(
             enc_node,
         });
     }
-    Some(seeds)
+    seeds.sort_unstable_by_key(|s| s.de);
+    Ok(seeds)
 }
 
 /// Backward bounded Dijkstra from `dst` through `E_enc`, recording public
 /// boundary entry seeds (`E_pub_out`).
+#[allow(clippy::too_many_arguments)]
 fn expand_enclave_bwd(
     tt: &TurnTable,
     g: &Graph,
@@ -492,7 +546,8 @@ fn expand_enclave_bwd(
     ends: &car::Ends,
     dst: &crate::search::Snap,
     arena: &mut Vec<PathNode>,
-) -> Option<Vec<EnclaveSeed>> {
+    budget: &mut Budget<'_>,
+) -> Result<Vec<EnclaveSeed>, Abort> {
     let mut dist: HashMap<u32, f32> = HashMap::new();
     let mut pub_best: HashMap<u32, (f32, f32, u32)> = HashMap::new();
     let mut heap = BinaryHeap::new();
@@ -516,9 +571,10 @@ fn expand_enclave_bwd(
         if dist.get(&item.de).copied().is_none_or(|d| item.cost > d) {
             continue;
         }
+        budget.tick()?;
         pops += 1;
         if pops > MAX_ENCLAVE_POPS || dist.len() > MAX_ENCLAVE_DIRS {
-            return None;
+            return Err(Abort::Ineligible);
         }
 
         let v = g.tail(item.de);
@@ -553,7 +609,7 @@ fn expand_enclave_bwd(
                 if pub_best.get(&prev_de).is_none_or(|&(b, _, _)| seed_cost < b) {
                     pub_best.insert(prev_de, (seed_cost, ext_cost, item.node));
                     if pub_best.len() > MAX_ENCLAVE_SEEDS {
-                        return None;
+                        return Err(Abort::Ineligible);
                     }
                 }
             }
@@ -575,7 +631,8 @@ fn expand_enclave_bwd(
             enc_node,
         });
     }
-    Some(seeds)
+    seeds.sort_unstable_by_key(|s| s.de);
+    Ok(seeds)
 }
 
 /// Collects undirected connected components of stretches belonging to the
@@ -624,34 +681,37 @@ fn collect_enclave_components(g: &Graph, ends: &car::Ends, src_edge: u32, dst_ed
     Some(components)
 }
 
-/// Computes shortest costs inside `E_enc` starting right after entering `start_de`
-/// (i.e. including `w(start_de)`) to the head of every reachable exit direction `e_out`.
+/// Computes shortest costs inside `E_enc` in `f64` starting right after
+/// entering `start_de` (i.e. including `w(start_de)`) to the head of every
+/// reachable exit direction `e_out`.
 fn enclave_dists_from(
     g: &Graph,
     m: &Metric,
     reader: &mut MetricReader<'_, '_>,
     ends: &car::Ends,
     start_de: u32,
-) -> Option<HashMap<u32, f32>> {
-    let w0 = admitted_weight(g, ends, reader, start_de);
+    budget: &mut Budget<'_>,
+) -> Result<HashMap<u32, f64>, Abort> {
+    let w0 = f64::from(admitted_weight(g, ends, reader, start_de));
     if !w0.is_finite() {
-        return Some(HashMap::new());
+        return Ok(HashMap::new());
     }
-    let mut dist: HashMap<u32, f32> = HashMap::new();
-    let mut heap: BinaryHeap<(Reverse<u32>, u32)> = BinaryHeap::new();
-    // Use `f32::to_bits()` only for nonnegative floats (monotone with `total_cmp`!).
+    let mut dist: HashMap<u32, f64> = HashMap::new();
+    let mut heap: BinaryHeap<(Reverse<u64>, u32)> = BinaryHeap::new();
+    // Use `f64::to_bits()` only for nonnegative floats (monotone with `total_cmp`).
     dist.insert(start_de, w0);
     heap.push((Reverse(w0.max(0.0).to_bits()), start_de));
     let mut turns = Vec::new();
     let mut pops = 0usize;
     while let Some((Reverse(bits), de)) = heap.pop() {
-        let d = f32::from_bits(bits);
+        let d = f64::from_bits(bits);
         if dist.get(&de).copied().is_none_or(|cur| d > cur) {
             continue;
         }
+        budget.tick()?;
         pops += 1;
         if pops > MAX_ENCLAVE_POPS || dist.len() > MAX_ENCLAVE_DIRS {
-            return None;
+            return Err(Abort::Ineligible);
         }
         let v = g.head(de);
         m.turns_from(de, &mut turns);
@@ -663,14 +723,14 @@ fn enclave_dists_from(
             if !w.is_finite() {
                 continue;
             }
-            let cand = d + t + w;
+            let cand = d + f64::from(t) + f64::from(w);
             if dist.get(&next_de).copied().is_none_or(|cur| cand < cur) {
                 dist.insert(next_de, cand);
                 heap.push((Reverse(cand.max(0.0).to_bits()), next_de));
             }
         }
     }
-    Some(dist)
+    Ok(dist)
 }
 
 #[derive(Default)]
@@ -698,7 +758,8 @@ fn certify_no_reentry(
     enc_edges: &[u32],
     src_in_enc: bool,
     dst_in_enc: bool,
-) -> bool {
+    budget: &mut Budget<'_>,
+) -> Result<bool, Abort> {
     let mut nodes_set: HashSet<u32> = HashSet::new();
     for &e in enc_edges {
         nodes_set.insert(g.head(e * 2));
@@ -767,17 +828,15 @@ fn certify_no_reentry(
 
     // Check A: zero entry or zero exit -> re-entry is impossible.
     if v_in.is_empty() || v_out.is_empty() {
-        return true;
+        return Ok(true);
     }
 
     // Compute internal enclave distances from every `e_in` at every entry junction.
-    let mut enc_dists: HashMap<u32, HashMap<u32, f32>> = HashMap::new();
+    let mut enc_dists: HashMap<u32, HashMap<u32, f64>> = HashMap::new();
     let mut any_connected = false;
     for &vi in &v_in {
         for &e_in in &boundaries[&vi].enc_in {
-            let Some(dmap) = enclave_dists_from(g, m, reader, ends, e_in) else {
-                return false;
-            };
+            let dmap = enclave_dists_from(g, m, reader, ends, e_in, budget)?;
             if !any_connected {
                 for &vo in &v_out {
                     if boundaries[&vo].enc_out.iter().any(|eo| dmap.contains_key(eo)) {
@@ -791,7 +850,7 @@ fn certify_no_reentry(
     }
     // Check C0: no directed enclave path connects any public entry to any public exit.
     if !any_connected {
-        return true;
+        return Ok(true);
     }
 
     // Multi-edge via-bans at any boundary junction could make a direct public
@@ -801,15 +860,15 @@ fn certify_no_reentry(
             .keys()
             .any(|&v| g.node_flags[v as usize] & u32::from(N_CAR_BAN) != 0)
     {
-        return false;
+        return Ok(false);
     }
 
     // Check B: single boundary junction (`V_in == V_out == {v}`).
     if v_in.len() == 1 && v_out.len() == 1 && v_in[0] == v_out[0] {
         if check_single_junction_no_shortcut(tt, g, m, v_in[0], &boundaries[&v_in[0]], &enc_dists) {
-            return true;
+            return Ok(true);
         }
-        return public_dominates_enclave(g, m, reader, ends, &boundaries, &enc_dists);
+        return public_dominates_enclave(g, m, reader, ends, &boundaries, &enc_dists, budget);
     }
 
     // Check C: `|V_in ∪ V_out| == 2` (or single-entry / single-exit).
@@ -833,7 +892,7 @@ fn certify_no_reentry(
             ok = false;
         }
         // Check Case III (`e_out -> P1 -> e_in` cycle at one junction).
-        if ok && !check_case_iii(g, m, reader, ends, &boundaries, &v_all) {
+        if ok && !check_case_iii(g, m, reader, ends, &boundaries, &v_all, budget)? {
             ok = false;
         }
         // Check Case IV (`v_a == v_d`, only possible when both `src` and `dst` are in `E_enc`).
@@ -841,9 +900,9 @@ fn certify_no_reentry(
             ok = false;
         }
         if ok {
-            return true;
+            return Ok(true);
         }
-        return public_dominates_enclave(g, m, reader, ends, &boundaries, &enc_dists);
+        return public_dominates_enclave(g, m, reader, ends, &boundaries, &enc_dists, budget);
     }
 
     // Single-entry (with 2+ exits) or single-exit (with 2+ entries).
@@ -853,7 +912,7 @@ fn certify_no_reentry(
         let ok_junc = b.pub_out.is_empty() || check_single_junction_no_shortcut(tt, g, m, v, b, &enc_dists);
         let ok_ii = !dst_in_enc || check_case_ii(g, m, &boundaries, &enc_dists, &[v]);
         if ok_junc && ok_ii {
-            return true;
+            return Ok(true);
         }
     }
     if v_out.len() == 1 && !dst_in_enc {
@@ -862,14 +921,14 @@ fn certify_no_reentry(
         let ok_junc = b.pub_in.is_empty() || check_single_junction_no_shortcut(tt, g, m, v, b, &enc_dists);
         let ok_i = !src_in_enc || check_case_i(g, m, &boundaries, &enc_dists, &[v]);
         if ok_junc && ok_i {
-            return true;
+            return Ok(true);
         }
     }
 
     // General check for 3+ boundary enclaves (or when fast checks fail):
     // prove via tiny bounded public Dijkstra that every `p -> C+ -> q` excursion
     // is dominated by a legal public path `p -> P* -> q`.
-    public_dominates_enclave(g, m, reader, ends, &boundaries, &enc_dists)
+    public_dominates_enclave(g, m, reader, ends, &boundaries, &enc_dists, budget)
 }
 
 /// Theorem 1 at junction `v`: no excursion `p ∈ pub_in -> E_enc+ -> q ∈ pub_out`
@@ -880,7 +939,7 @@ fn check_single_junction_no_shortcut(
     m: &Metric,
     v: u32,
     b: &Boundary,
-    enc_dists: &HashMap<u32, HashMap<u32, f32>>,
+    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
 ) -> bool {
     for &p in &b.pub_in {
         for &q in &b.pub_out {
@@ -899,7 +958,7 @@ fn check_single_junction_no_shortcut(
                     if !t_out.is_finite() {
                         continue;
                     }
-                    let c = f64::from(t_in) + f64::from(dc) + f64::from(t_out);
+                    let c = f64::from(t_in) + dc + f64::from(t_out);
                     if c < min_enc {
                         min_enc = c;
                     }
@@ -913,7 +972,7 @@ fn check_single_junction_no_shortcut(
             } else {
                 closed_turn_at(tt, g, m, v, p, q)
             };
-            if !pub_turn.is_finite() || min_enc + CERT_EPS < f64::from(pub_turn) {
+            if !pub_turn.is_finite() || min_enc < f64::from(pub_turn) + CERT_EPS {
                 return false;
             }
         }
@@ -927,7 +986,7 @@ fn check_case_i(
     _g: &Graph,
     m: &Metric,
     boundaries: &HashMap<u32, Boundary>,
-    enc_dists: &HashMap<u32, HashMap<u32, f32>>,
+    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
     check_vs: &[u32],
 ) -> bool {
     for &v in check_vs {
@@ -949,7 +1008,7 @@ fn check_case_i(
                         .iter()
                         .map(|&p| f64::from(m.turn(p, e_in)))
                         .fold(f64::INFINITY, f64::min);
-                    let c = min_tin + f64::from(dc);
+                    let c = min_tin + dc;
                     if c < min_entry_to_e2 {
                         min_entry_to_e2 = c;
                     }
@@ -990,7 +1049,7 @@ fn check_case_ii(
     _g: &Graph,
     m: &Metric,
     boundaries: &HashMap<u32, Boundary>,
-    enc_dists: &HashMap<u32, HashMap<u32, f32>>,
+    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
     check_vs: &[u32],
 ) -> bool {
     for &v in check_vs {
@@ -1010,7 +1069,7 @@ fn check_case_ii(
                         .iter()
                         .map(|&q| f64::from(m.turn(e_out, q)))
                         .fold(f64::INFINITY, f64::min);
-                    let c = f64::from(dc) + min_tout;
+                    let c = dc + min_tout;
                     if c < min_e1_to_exit {
                         min_e1_to_exit = c;
                     }
@@ -1056,7 +1115,8 @@ fn check_case_iii(
     ends: &car::Ends,
     boundaries: &HashMap<u32, Boundary>,
     check_vs: &[u32],
-) -> bool {
+    budget: &mut Budget<'_>,
+) -> Result<bool, Abort> {
     for &v in check_vs {
         let bv = &boundaries[&v];
         if bv.pub_in.is_empty() || bv.pub_out.is_empty() {
@@ -1085,7 +1145,7 @@ fn check_case_iii(
                 }
                 let direct = m.turn(e_out, e_in);
                 if !direct.is_finite() {
-                    return false;
+                    return Ok(false);
                 }
                 if f64::from(direct) + CERT_EPS > min_leave + min_enter {
                     need_exact = true;
@@ -1098,34 +1158,35 @@ fn check_case_iii(
             continue;
         }
         // Run a bounded public Dijkstra from each `q ∈ pub_out(v)` (skipping
-        // `E_enc` and `N_CAR_BAN` nodes) to prove no public cycle `e_out -> q -> ... -> p -> e_in`
-        // strictly beats `m.turn(e_out, e_in)`.
+        // `E_enc`, NOT `N_CAR_BAN`, since ignoring multi-edge via-bans in a
+        // non-existence check is conservatively sound) to prove no public cycle
+        // `e_out -> q -> ... -> p -> e_in` beats `m.turn(e_out, e_in)`.
         let pub_in_set: HashSet<u32> = bv.pub_in.iter().copied().collect();
-        for (&e_out, &budget) in &max_budget {
-            let Some(arrivals) = bounded_public_arrivals(g, m, reader, ends, e_out, &bv.pub_out, &pub_in_set, budget) else {
-                return false;
+        for (&e_out, &limit) in &max_budget {
+            let Some(arrivals) = bounded_public_arrivals(g, m, reader, ends, e_out, &bv.pub_out, &pub_in_set, limit, budget)? else {
+                return Ok(false);
             };
             for &e_in in &bv.enc_in {
                 let direct = m.turn(e_out, e_in);
                 if !direct.is_finite() {
-                    return false;
+                    return Ok(false);
                 }
                 for (&p, &dist_to_p) in &arrivals {
                     let t_in = m.turn(p, e_in);
                     if t_in.is_finite() && dist_to_p + f64::from(t_in) < f64::from(direct) + CERT_EPS {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// Runs a bounded Dijkstra strictly on public edges (`!is_enc_dir`) starting at
 /// `start_de` (cost `0.0` at `head(start_de)`), recording the shortest cost up to
 /// finishing each `target ∈ targets` whose total cost is `< limit`.
-/// Returns `None` if the pop cap is hit before exhausting `< limit`.
+/// Returns `Ok(None)` if the per-search pop cap is hit before exhausting `< limit`.
 #[allow(clippy::too_many_arguments)]
 fn bounded_public_arrivals(
     g: &Graph,
@@ -1136,12 +1197,12 @@ fn bounded_public_arrivals(
     allowed_first: &[u32],
     targets: &HashSet<u32>,
     limit: f64,
-) -> Option<HashMap<u32, f64>> {
+    budget: &mut Budget<'_>,
+) -> Result<Option<HashMap<u32, f64>>, Abort> {
     let mut dist: HashMap<u32, f64> = HashMap::new();
     let mut heap: BinaryHeap<(Reverse<u64>, u32)> = BinaryHeap::new();
     let mut hits: HashMap<u32, f64> = HashMap::new();
     let mut turns = Vec::new();
-    let check_ban = m.has_via_bans();
 
     for &first in allowed_first {
         if is_enc_dir(g, ends, first) {
@@ -1174,14 +1235,12 @@ fn bounded_public_arrivals(
         if d >= limit {
             break;
         }
+        budget.tick()?;
         pops += 1;
         if pops > MAX_PUB_CERT_POPS {
-            return None;
+            return Ok(None);
         }
         let v = g.head(de);
-        if check_ban && g.node_flags[v as usize] & u32::from(N_CAR_BAN) != 0 {
-            continue;
-        }
         m.turns_from(de, &mut turns);
         for (&next_de, &t) in g.out_arcs(v).iter().zip(&turns) {
             if !t.is_finite() || is_enc_dir(g, ends, next_de) {
@@ -1204,7 +1263,7 @@ fn bounded_public_arrivals(
             }
         }
     }
-    Some(hits)
+    Ok(Some(hits))
 }
 
 /// Proves via bounded public-graph Dijkstra that every enclave excursion
@@ -1216,29 +1275,21 @@ fn public_dominates_enclave(
     reader: &mut MetricReader<'_, '_>,
     ends: &car::Ends,
     boundaries: &HashMap<u32, Boundary>,
-    enc_dists: &HashMap<u32, HashMap<u32, f32>>,
-) -> bool {
+    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
+    budget: &mut Budget<'_>,
+) -> Result<bool, Abort> {
     if boundaries.len() > MAX_DOM_BOUNDARIES {
-        return false;
+        return Ok(false);
     }
     let check_ban = m.has_via_bans();
     let mut turns = Vec::new();
-    let mut all_pub_out: Vec<u32> = Vec::new();
-    for b in boundaries.values() {
-        all_pub_out.extend_from_slice(&b.pub_out);
-    }
-    all_pub_out.sort_unstable();
-    all_pub_out.dedup();
-    if all_pub_out.is_empty() {
-        return true;
-    }
 
-    for (&vi, bi) in boundaries {
+    for bi in boundaries.values() {
         for &p in &bi.pub_in {
             // Compute tightest enclave cost from right after `p` to right before each `q`.
             let mut targets: HashMap<u32, f64> = HashMap::new();
             let mut max_need = 0.0f64;
-            for (&_vo, bo) in boundaries {
+            for bo in boundaries.values() {
                 for &q in &bo.pub_out {
                     let mut best_enc = f64::INFINITY;
                     for &e_in in &bi.enc_in {
@@ -1255,7 +1306,7 @@ fn public_dominates_enclave(
                             if !t_out.is_finite() {
                                 continue;
                             }
-                            let c = f64::from(t_in) + f64::from(dc) + f64::from(t_out);
+                            let c = f64::from(t_in) + dc + f64::from(t_out);
                             if c < best_enc {
                                 best_enc = c;
                             }
@@ -1264,7 +1315,7 @@ fn public_dominates_enclave(
                     if best_enc.is_finite() {
                         let need = best_enc - CERT_EPS;
                         if need < 0.0 {
-                            return false;
+                            return Ok(false);
                         }
                         targets.insert(q, need);
                         if need > max_need {
@@ -1276,7 +1327,6 @@ fn public_dominates_enclave(
             if targets.is_empty() {
                 continue;
             }
-            let _ = vi;
             // Bounded Dijkstra strictly on public edges starting right after `p`,
             // measuring cost strictly before each target `q`.
             let mut remaining = targets.len();
@@ -1325,9 +1375,10 @@ fn public_dominates_enclave(
                 if d > max_need {
                     break;
                 }
+                budget.tick()?;
                 pops += 1;
                 if pops > MAX_PUB_CERT_POPS {
-                    return false;
+                    return Ok(false);
                 }
                 let v = g.head(de);
                 if check_ban && g.node_flags[v as usize] & u32::from(N_CAR_BAN) != 0 {
@@ -1363,11 +1414,11 @@ fn public_dominates_enclave(
                 }
             }
             if remaining > 0 {
-                return false;
+                return Ok(false);
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// Case IV (`v_a == v_d = v`): `e_out -> P1 -> C_mid -> P2 -> e_in` cannot beat
@@ -1378,7 +1429,7 @@ fn check_case_iv(
     reader: &mut MetricReader<'_, '_>,
     ends: &car::Ends,
     boundaries: &HashMap<u32, Boundary>,
-    enc_dists: &HashMap<u32, HashMap<u32, f32>>,
+    enc_dists: &HashMap<u32, HashMap<u32, f64>>,
     check_vs: &[u32],
 ) -> bool {
     // Lower bound on any `P1` exit-to-entry `C_mid` traversal.
@@ -1400,7 +1451,7 @@ fn check_case_iv(
                         .iter()
                         .map(|&q| f64::from(m.turn(e_out, q)))
                         .fold(f64::INFINITY, f64::min);
-                    let c = min_tin + f64::from(dc) + min_tout;
+                    let c = min_tin + dc + min_tout;
                     if c < min_c_mid {
                         min_c_mid = c;
                     }
@@ -1443,4 +1494,92 @@ fn check_case_iv(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::car::{CAR_ENDS_ONLY, CarWay};
+    use crate::cost::Params;
+    use crate::hierarchy::{Junctions, junction_hierarchy, turn_table};
+    use crate::test_support::Network;
+    use std::sync::{Arc, OnceLock};
+
+    #[test]
+    fn cert_eps_sign_rejects_ties_and_near_ties() {
+        // Single-boundary parking loop 1-3-1 (area 1) meeting public road 0-1-2.
+        let mut net = Network::new(&[
+            [-900_000_000, 380_000_000],
+            [-899_990_000, 380_000_000],
+            [-899_980_000, 380_000_000],
+            [-899_990_000, 380_001_000],
+        ]);
+        net.edge(0, 1); // e0 pub
+        net.edge(1, 2); // e1 pub
+        net.edge(1, 3); // e2 priv
+        let mut g = net.build();
+        g.car_ways = Box::leak(
+            vec![
+                CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+                CarWay { fwd: 50, bwd: 50, flags: 0, _pad: 0 },
+                CarWay { fwd: 30, bwd: 30, flags: CAR_ENDS_ONLY, _pad: 0 },
+            ]
+            .into_boxed_slice(),
+        );
+        g.car_ends = Box::leak(vec![[2, 1]].into_boxed_slice());
+        let j = Junctions::of(&g);
+        let order: Vec<u32> = (0..g.n_nodes() as u32).collect();
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+        let down = Arc::new(h.down());
+        let p = Params::builtin("car", None).unwrap();
+        let prof = turn_table::Profile::of(&g, "car", &p).unwrap();
+        let c = turn_table::customize_with(&g, &h, &down, &prof, true, &|| false).unwrap();
+        let tt = TurnTable::from_customized(h, down, Arc::new(OnceLock::new()), c);
+        let m = Metric::lazy(&g, p);
+
+        // Public straight turn e0_fwd(0) -> e1_fwd(2) at junction 1.
+        let p_in = 0u32;
+        let q_out = 2u32;
+        let e_in = 4u32; // e2_fwd (1->3)
+        let e_out = 5u32; // e2_bwd (3->1)
+        let pub_t = f64::from(m.turn(p_in, q_out));
+        let t_in = f64::from(m.turn(p_in, e_in));
+        let t_out = f64::from(m.turn(e_out, q_out));
+        let b = Boundary {
+            pub_in: vec![p_in],
+            pub_out: vec![q_out],
+            enc_in: vec![e_in],
+            enc_out: vec![e_out],
+        };
+
+        let make_dists = |dc: f64| {
+            let mut inner = HashMap::new();
+            inner.insert(e_out, dc);
+            let mut outer = HashMap::new();
+            outer.insert(e_in, inner);
+            outer
+        };
+
+        // Exact tie (`min_enc == pub_t`) must be rejected.
+        let tie_dc = pub_t - t_in - t_out;
+        assert!(!check_single_junction_no_shortcut(&tt, &g, &m, 1, &b, &make_dists(tie_dc)));
+        // Near-tie (`min_enc == pub_t + 0.5 * CERT_EPS`) must be rejected.
+        assert!(!check_single_junction_no_shortcut(
+            &tt,
+            &g,
+            &m,
+            1,
+            &b,
+            &make_dists(tie_dc + 0.5 * CERT_EPS)
+        ));
+        // Strictly more expensive (`min_enc == pub_t + 2.0 * CERT_EPS`) must pass.
+        assert!(check_single_junction_no_shortcut(
+            &tt,
+            &g,
+            &m,
+            1,
+            &b,
+            &make_dists(tie_dc + 2.0 * CERT_EPS)
+        ));
+    }
 }

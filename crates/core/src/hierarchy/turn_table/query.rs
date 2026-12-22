@@ -497,16 +497,21 @@ impl Query {
         let mut reader = m.fast_reader();
         self.reset();
 
-        let enclave = if is_car && (car::area_of(g, src.edge).is_some() || car::area_of(g, dst.edge).is_some()) {
-            let Some(plan) = super::enclave::prepare(tt, g, m, &mut reader, src, dst) else {
-                return QueryResult::Fallback {
-                    reason: Outcome::Ineligible,
-                    settled: 0,
-                };
-            };
-            Some(plan)
+        let (enclave, enclave_settled) = if is_car && (car::area_of(g, src.edge).is_some() || car::area_of(g, dst.edge).is_some()) {
+            match super::enclave::prepare(tt, g, m, &mut reader, src, dst, control) {
+                super::enclave::PrepareResult::Ready { plan, settled } => (Some(plan), settled),
+                super::enclave::PrepareResult::Ineligible { settled } => {
+                    return QueryResult::Fallback {
+                        reason: Outcome::Ineligible,
+                        settled,
+                    };
+                }
+                super::enclave::PrepareResult::Stopped { reason, settled } => {
+                    return QueryResult::Stopped { reason, settled };
+                }
+            }
         } else {
-            None
+            (None, 0)
         };
 
         let mut seed = if let Some(ref plan) = enclave {
@@ -526,7 +531,7 @@ impl Query {
             min_b: INF,
             min_f_dirty: true,
             min_b_dirty: true,
-            settled: 0,
+            settled: enclave_settled,
         };
 
         let mut work = control.batch();
@@ -709,7 +714,6 @@ impl Query {
             let mut best_direct: Option<(f32, bool)> = None;
             if let Some((c, _)) = plan.direct_enc
                 && c <= state.best
-                && state.meet.is_none_or(|_| c <= state.best)
             {
                 best_direct = Some((c, true));
             }
