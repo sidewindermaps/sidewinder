@@ -16,7 +16,7 @@ Sidewinder serves one HTTP API under `/v1` for bike, walk, public transit, and c
 - **Plan limits:** authenticated POST endpoints and metered search GET endpoints (`/v1/transit/board`) are rate- and quota-limited. A client can have a requests-per-second token bucket, a daily UTC request quota and a concurrent-request cap. Null limits are unlimited. Exceeding any one returns 429 `rate_limited` and an integer `Retry-After` header: seconds to the next token, seconds to UTC midnight, or 1 for concurrency. Authentication comes first, then client limits, any pools an admission extension adds, global admission, and upload. Global overload still returns 503 `busy`. Every 429 and 503 `busy` is metered but does not spend the daily quota. Health GETs and unmetered metadata GETs (`/v1/coverage`, `/v1/transit/sources`) never consume limits or usage; only internal plans receive health's internal statistics.
 - **Monthly limits:** a plan from an admission extension can also have a calendar-month quota (UTC), counted on the same requests as the daily one and reset at 00:00 UTC on the 1st. Past it, a plan either refuses, with 429 `monthly_limit` and `Retry-After` set to the seconds until 00:00 UTC on the 1st, or keeps answering and counts on. The month is checked before the day, so a refused request gets the later reset. A refusal doesn't spend the month. Keys in the client store and the environment never meet it.
 - **Feature gates:** a plan from an admission extension can leave out features: an endpoint (isochrones, matrices, loops, sketches, annotate, detours, transit, or mounted extension endpoints) or something a request asks for (pass-by points, `passPlaces`, `preferences`, `modifiers`, a route leg of 25 km or more between two stops in a straight line, `transit` or `share` in a journey's `modes`). A request using one its plan leaves out answers 403 `not_in_plan`, with the feature's stable id in `feature` beside `code` and `message`. Where a request uses two, it names the first in that order. An endpoint's gate comes after the key and before the plan's limits, so its refusal spends no rate, daily or monthly count; a request's comes once its body is read, and gives the day's and month's count back. `preferences` and `modifiers` count as sent when present and not null. Routes and snaps with a built-in profile, and health, are never gated. Keys in the client store and the environment are never gated.
-- **Size limits:** a plan from an admission extension can cap a size below the engine's own limit. One so far: `matrix_points`, the points in one `/v1/matrix` request (the engine's own limit is 200). Past it, the request answers 403 `plan_limit`, with the size's id in `limit` and the plan's most in `max` beside `code` and `message`: `{"code": "plan_limit", "message": "Your plan's matrix takes up to 25 points at a time.", "limit": "matrix_points", "max": 25}`. It's checked once the body is read, before any search, and gives the day's and month's count back. Keys in the client store and the environment, and any key whose plan sets no cap, meet only the engine's own limit.
+- **Size limits:** a plan from an admission extension can cap a size below the engine's own limit. One so far: `matrix_points`, the points per axis in one `/v1/matrix` request (`to.len()` for single-origin `from`/`to`, or `max(origins.len(), destinations.len())` for rectangular `origins`/`destinations`; the engine's own limit is 200 per axis and 2,500 pairs). Past it, the request answers 403 `plan_limit`, with the size's id in `limit` and the plan's most in `max` beside `code` and `message`: `{"code": "plan_limit", "message": "Your plan's matrix takes up to 25 points at a time.", "limit": "matrix_points", "max": 25}` (or `"Your plan's matrix takes up to 25 origins or destinations at a time."` for rectangular requests). It's checked once the body is read, before any search, and gives the day's and month's count back. Keys in the client store and the environment, and any key whose plan sets no cap, meet only the engine's own limit.
 - **An unknown path** answers 404 `not_found`, "There's no such endpoint." (Every `/v2` path and the old reach path among them, since 1.0.0.)
 
 ### Errors
@@ -1375,7 +1375,9 @@ This says how much each stop on a list adds to a trip. It runs two searches howe
 
 ## POST /v1/matrix
 
-How long a traveller takes from one point to each of many: a chaser catching a group ride ahead of it, who's closest, what's on the way.
+Travel times and distances across streets: either one-to-many (`from` and `to`) or a rectangular `N × M` matrix (`origins` and `destinations`, including `N × 1` reverse matrices such as many homes to one office).
+
+**One-to-many (`from` / `to`):**
 
 ```json
 {
@@ -1393,12 +1395,32 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 }
 ```
 
-- `to` is 1 to 200 `[lng, lat]`, or fewer where the key's plan caps a matrix's points (403 `plan_limit`; see Size limits, at the top). The answer's `results` are in the same order: seconds and metres along the route the traveller would take under that street choice, so they agree with `/v1/route` for the same two points. Points are placed as a route places them, private streets included ([Private streets](#private-streets), since 1.1.2): a point in a gated estate other than the start's gets its route's own search, one extra search each. The exceptions, by design: a point 200-500 m from a street (null here, routed there), more than 8 points needing the distance cap's check (below), and a point a route moves off an island of the map (1.1.1), which is null here.
-- A point is `null` when it's off every map, more than 200 m from a street or path the traveller can use, or more than `maxDuration` seconds away. A point that can't be read (not a `[lng, lat]` pair, or outside -180 to 180 and -90 to 90) is refused, as `/v1/route` refuses one: 400 `bad_request`, "A point is off the map." Before 1.6.0 it was `null`.
+**Rectangular `N × M` (`origins` / `destinations`):**
+
+```json
+{
+  "origins": [[-90.2555, 38.6075], [-90.2440, 38.6150]],
+  "destinations": [[-90.2440, 38.6150], [-90.2300, 38.6200]],
+  "mode": "bike", "profile": "safer",
+  "maxDuration": 1800
+}
+```
+
+```json
+{
+  "durations": [[412, null], [0, 380]],
+  "distances": [[1580, null], [0, 1420]],
+  "meta": {"engine": "sidewinder", "version": "3.3.0", "ms": 24.1, "work": 92140, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "2026-10-13T20:21:31Z"}]}
+}
+```
+
+- Send either `from` and `to` (1D `results`) or `origins` and `destinations` (2D `durations` and `distances`, row-major `origins.len() × destinations.len()`). Mixing `from`/`to` with `origins`/`destinations`, sending explicit `null` for any of them, or omitting one half answers 400 `bad_request`.
+- `to` is 1 to 200 `[lng, lat]`. For rectangular requests, `origins` is 1 to 200 `[lng, lat]`, `destinations` is 1 to 200 `[lng, lat]`, and `origins.len() × destinations.len()` is at most 2,500 pairs. A plan's `matrix_points` limit caps `to.len()` for single-origin requests and `max(origins.len(), destinations.len())` for rectangular requests (403 `plan_limit`; see Size limits, at the top).
+- Answers agree with `/v1/route` for each `(origin, destination)` pair under the same street choice, respecting one-way streets, directional bike lanes, turn and crossing penalties, elevation grades, walking sides, `avoid`, and private streets ([Private streets](#private-streets)). The exceptions, by design: points 200–500 m from a street (`null` here, routed there), slices with more than 8 unique snapped points needing Safer's distance-cap check (below; rectangular matrices count unique snapped points per slice and evaluate each slice atomically within a 64-check total cap), and points a route moves off an island of the map, which are `null` here.
+- A cell is `null` when its origin or destination is off every map (or no single loaded map covers both endpoints), more than 200 m from a street or path the traveller can use, unreachable, or more than `maxDuration` seconds away. In single-origin mode `from` must be on a map and within 500 m of a street (422 `off_map` or `not_near`); in rectangular mode pairs are grouped by the loaded map covering both endpoints (preferring the origin's owner, and driving-capable maps for `mode: "car"`), off-map or cross-region cells are `null`, and 422 `off_map` is returned only when no origin or destination is on any eligible map. Any unreadable coordinate (not `[lng, lat]` or outside -180..180 / -90..90) is refused with 400 `bad_request`.
 - `maxDuration` is seconds, 1800 by default and at most 3600. A larger value counts as 3600.
-- `from` must be on the map and near a street, or the answer is the usual error: 422 `off_map` or `not_near`.
 - The street choice (Scofflaw and `mode: "car"` included) is as for `/v1/route`, as are keys and the other errors.
-- One call shares an outward search from `from` (or uses Turn-Table CCH / RPHAST or CCH-guided A* when available). It stops once every point's answer is final, or at the time bound. A point partway along a street is final once both ways onto the street are, so a point on a busy road Safer avoids doesn't wait for the far end of that road.
+- Searches dispatch along the smaller axis so `N × 1` reverse matrices are as fast as `1 × N` forward matrices: Turn-Table RPHAST (`N × M` target selection + downward sweeps) and shared forward/backward climbs (`one_to_many` / `many_to_one`) run when `.tt` is available, with CCH-guided A* and forward/backward bounded `Tree` searches (`forward_time_reach` / `backward_time_reach`) as automatic fallbacks. Large matrices borrow only idle helper workers above the server's reserved worker headroom so primary `/v1/route` traffic is never starved.
 - A point that even a straight line at the profile's top speed can't reach in time (150 km/h by car, a ferry's 30 km/h by bike, 15 km/h on foot) is null at once: the search doesn't look for it. A call whose points are all that far away costs no search at all.
 - **Car mode:** enforces the `driving` gate, returns `422 off_map` on graphs without car ways, uses `admission.car` and the 16M car work budget, includes physical car turn delays and private-access `car::Ends` (routing targets in unrelated private areas per pair), routes `fewer-turns` per pair for exact parity with `/v1/route`, and preserves Turn-Table RPHAST acceleration for plain `fastest`.
 - Since 2026-10-23 a call whose points are all final early can answer where it used to run out of work and answer 422 `search_exhausted`; the points it answers are the same as before. Points' times and distances never changed.
@@ -1409,11 +1431,12 @@ How long a traveller takes from one point to each of many: a chaser catching a g
 
 ## POST /v1/isochrone
 
-Where a traveller can get from a point within a few times: an area per band, as a GeoJSON MultiPolygon. "Where can I get in 10, 20 or 30 minutes from here".
+Where a traveller can get from a point — or where they can reach that point from — within a few times: an area per band, as a GeoJSON MultiPolygon. "Where can I get in 10, 20 or 30 minutes from here" (`direction: "from"`, default) or "where can I reach this office from in 10, 20 or 30 minutes" (`direction: "to"`).
 
 ```json
 {
   "from": [-87.6278, 41.8819],
+  "direction": "from",
   "mode": "bike", "profile": "safer",
   "bands": [600, 1200, 1800]
 }
@@ -1432,7 +1455,8 @@ Where a traveller can get from a point within a few times: an area per band, as 
 ```
 
 - `bands` are 1 to 3 times in seconds, each more than 0 and at most 3600; 600, 1200 and 1800 when left out. Anything else answers 400 `bad_request`. The answer's bands are in the order sent.
-- `from`, the street choice (Scofflaw and `mode: "car"` included), `sides` and `avoid` are as for `/v1/matrix`, and so are keys and errors: 422 `off_map` or `not_near` for the start, 422 `search_exhausted`, 503 `busy`.
+- `direction` is optional: `"from"` (default, outward from `from`) or `"to"` (reverse isochrone: places from which a traveller can reach `from` within each band). Any other value answers 400 `bad_request`. When `direction` is `"to"`, the backward street search evaluates one-way streets, directional bike lanes, turn and crossing penalties, elevation grades, walking sides, and car private-end admission in the actual travel direction toward `from`, so a point `A` that routes to `from` in `t` seconds is inside every band `>= t` (and excluded when a one-way or uphill climb pushes `A → from` past the band even if `from → A` would fit).
+- `from`, the street choice (Scofflaw and `mode: "car"` included), `sides` and `avoid` are as for `/v1/matrix`, and so are keys and errors: 422 `off_map` or `not_near` for the anchor point, 422 `search_exhausted`, 503 `busy`.
 - **What's shaded:** the streets and paths the traveller can use, as far along each as the route Sidewinder would give them gets in time (the same search and times as `/v1/matrix`; a street reached partway counts up to where the time runs out), and the ground round them. Round a street the area reaches up to 100 m by bike (50 m on foot, 300 m by car), less near the band's edge: as far as there's time left to go at riding pace, 18 km/h (walking pace, 5 km/h; urban driving pace, 54 km/h), and never onto ground nearer a street nobody reaches in time. Blocks fill in; water, rail yards, parks without paths and anything else past that stay out, as holes. Holes under a hectare (a quarter on foot, 5 hectares by car) are filled. A ferry's water isn't shaded; the streets past it are, when the crossing fits in time.
 - **Car mode:** enforces the `driving` gate, returns `422 off_map` on graphs without car ways, shares `admission.car` (acquired before the isochrone slot so queued car isochrones never block bike or walk isochrones) and the 16M car work budget, enforces `car::Ends`, and scales `fewer-turns` turn penalties once from the longest band's driving horizon (`longest × 15 m/s`, up to the 300 s turn cap). Because `fewer-turns` uses one horizon turn price across the whole band instead of each destination's individual straight-line leg distance, a short-leg point near the band edge can occasionally sit just outside a `fewer-turns` isochrone even though `/v1/route` reaches it in time with a lower short-leg turn price.
 - **Nothing reachable is left out:** a street point `/v1/route` or `/v1/matrix` answers within a band's time is inside that band's area. Two things take care:
@@ -1444,7 +1468,7 @@ Where a traveller can get from a point within a few times: an area per band, as 
 - **Shape:** each band's area holds the shorter bands' (they're simplified together). Rings are closed, outer rings anticlockwise and holes clockwise (RFC 7946), and no ring crosses another. Coordinates are on a lattice of 1e-5 degrees (about a metre), and outlines are checked for crossing, or coming within 3 steps of each other, on that lattice, so rounding can't break the nesting. The start (snapped to its street) is in every band, so even a band of a few seconds is a small area round it. An area that crosses the antimeridian comes in two pieces, cut at 180 degrees, each in ordinary longitudes; one at a pole stops at 90 degrees.
 - **Size:** outlines are simplified to within 20 m by bike (10 m on foot, 60 m by car), on a 25 m grid (10 m on foot, 120 m by car). A band of more than 2,000 points is drawn again on bigger cells, so a band is at most about 2,000 points (roughly 45 KB). Three bands of 30 minutes by bike come to 28-57 KB in dense cities, on foot 19-28 KB.
 - **Cost:** the search settles at most 1 million directions, and Safer by bike up to about a million more for its cap (the fastest times and Direct's routes). Three bands of 30 minutes by bike typically take 0.3–0.8 s locally, on foot 0.05–0.3 s. At most a third of the server's search workers run isochrones concurrently; more wait, then answer 503 `busy` (5 s after upload, parsing, slot and search together). Dropping the request cancels the search and polygon extraction.
-- **Calling and caching:** ask when the overlay is turned on, and again when the rider has moved well away from the last answer's point (a few hundred metres). Round `from` to about 100 m first (three decimals of latitude, and of longitude at mid-latitudes), and key the cache on the rounded point, `mode`, `profile`, `preferences`, `modifiers`, `sides`, `avoid`, `bands`, the answer's `meta.version` and the region's `builtAt` (the answer's `meta.maps[].builtAt`, or `/v1/health`). The answer is the same for the same request on the same build. Draw the longest band first and the shortest on top.
+- **Calling and caching:** ask when the overlay is turned on, and again when the rider has moved well away from the last answer's point (a few hundred metres). Round `from` to about 100 m first (three decimals of latitude, and of longitude at mid-latitudes), and key the cache on the rounded point, `direction`, `mode`, `profile`, `preferences`, `modifiers`, `sides`, `avoid`, `bands`, the answer's `meta.version` and the region's `builtAt` (the answer's `meta.maps[].builtAt`, or `/v1/health`). The answer is the same for the same request on the same build. Draw the longest band first and the shortest on top.
 
 
 ## Long trips and `estimate`

@@ -11,6 +11,7 @@ mod crossings_bench;
 mod cues;
 mod hierarchy;
 mod loop_places;
+mod matrix_and_reverse_isochrone;
 mod openapi_contract;
 mod paths;
 mod place_list;

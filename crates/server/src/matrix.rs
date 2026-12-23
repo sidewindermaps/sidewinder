@@ -3,6 +3,8 @@
 //! available, with automatic `Tree` fallback and Safer's distance cap checked
 //! point by point.
 
+mod rect;
+
 use crate::admission::{queue_started, run_within_limits};
 use crate::detours::{MAX_STOPS, STOP_SNAP_M};
 use crate::map::Map;
@@ -55,12 +57,28 @@ pub enum MatrixEngine {
     TurnTableRphast,
 }
 
-/// Travel times from one point to many (`POST /v1/matrix`).
+/// Deserializes an optional field that must NOT be explicit JSON `null` when present.
+fn deserialize_some<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+/// Travel times from one point to many (`from`/`to`), or a rectangular matrix
+/// (`origins`/`destinations`), on `POST /v1/matrix`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MatrixBody {
-    pub from: Vec<f64>,
-    pub to: Vec<Vec<f64>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub from: Option<Vec<f64>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub to: Option<Vec<Vec<f64>>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub origins: Option<Vec<Vec<f64>>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub destinations: Option<Vec<Vec<f64>>>,
     #[serde(default)]
     /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
@@ -73,6 +91,35 @@ pub struct MatrixBody {
     /// Opt-in `.tt` auto-promotion access (`Off` when auto-hit thresholds are `0`).
     #[serde(skip)]
     pub customize_tt: crate::customizer::CustomizeAccess,
+}
+
+enum MatrixShape<'a> {
+    Single { from: &'a [f64], to: &'a [Vec<f64>] },
+    Rect { origins: &'a [Vec<f64>], destinations: &'a [Vec<f64>] },
+}
+
+impl MatrixBody {
+    fn shape(&self) -> Result<MatrixShape<'_>, Problem> {
+        let has_single = self.from.is_some() || self.to.is_some();
+        let has_rect = self.origins.is_some() || self.destinations.is_some();
+        if has_single && has_rect {
+            return Err(Problem::bad(
+                "Couldn't read that request: send either from and to, or origins and destinations, not both.",
+            ));
+        }
+        if has_rect {
+            match (self.origins.as_deref(), self.destinations.as_deref()) {
+                (Some(origins), Some(destinations)) => Ok(MatrixShape::Rect { origins, destinations }),
+                _ => Err(Problem::bad("Couldn't read that request: send both origins and destinations.")),
+            }
+        } else {
+            match (self.from.as_deref(), self.to.as_deref()) {
+                (Some(from), Some(to)) => Ok(MatrixShape::Single { from, to }),
+                (None, None) => Err(Problem::bad("Couldn't read that request: send from and to, or origins and destinations.")),
+                _ => Err(Problem::bad("Couldn't read that request: send both from and to.")),
+            }
+        }
+    }
 }
 
 crate::street_request! { MatrixBody => Matrix }
@@ -361,9 +408,15 @@ impl App {
     }
 
     fn matrix_controlled_with_engine(&self, body: &MatrixBody, control: &SearchControl, engine: MatrixEngine) -> Result<Value, Problem> {
+        let (raw_from, raw_to) = match body.shape()? {
+            MatrixShape::Single { from, to } => (from, to),
+            MatrixShape::Rect { origins, destinations } => {
+                return self.matrix_rectangular_controlled_with_engine(body, origins, destinations, control, engine);
+            }
+        };
         let started = Instant::now();
-        let from = point(&body.from)?;
-        if !(1..=MAX_STOPS).contains(&body.to.len()) {
+        let from = point(raw_from)?;
+        if !(1..=MAX_STOPS).contains(&raw_to.len()) {
             return Err(Problem::bad(format!("A matrix works with 1 to {MAX_STOPS} points at a time.")));
         }
         if !(body.max_duration >= 0.0 && body.max_duration.is_finite()) {
@@ -371,7 +424,7 @@ impl App {
         }
         // A point that can't be read is the request's fault, as on
         // `/v1/route`; one that's readable but off every map is null.
-        let to = body.to.iter().map(|p| point(p)).collect::<Result<Vec<_>, _>>()?;
+        let to = raw_to.iter().map(|p| point(p)).collect::<Result<Vec<_>, _>>()?;
         let max_time = body.max_duration.min(MAX_TIME_S);
         let mut p = body.street().params.clone();
         if body.sides == Some(true) && !p.foot {
@@ -1340,6 +1393,11 @@ pub(crate) async fn matrix_handler(
         Ok(b) => b,
         Err(r) => return *r,
     };
+    let (plan_points, log_items, is_rect) = match body.shape() {
+        Ok(MatrixShape::Single { to, .. }) => (to.len(), to.len(), false),
+        Ok(MatrixShape::Rect { origins, destinations }) => (origins.len().max(destinations.len()), origins.len().saturating_mul(destinations.len()), true),
+        Err(p) => return crate::answer(Err(p)),
+    };
     let street = body.street().clone();
     let car = street.mode == "car";
     if car {
@@ -1351,15 +1409,19 @@ pub(crate) async fn matrix_handler(
     if let Err(r) = crate::gates::check(&app, &grant, &uses) {
         return *r;
     }
-    // A plan's own most points, before any search; the engine's own limit
-    // (`MAX_STOPS`) is checked with the rest of the request.
-    if let Err(r) = crate::gates::size(&app, &grant, crate::gates::Size::MATRIX_POINTS, body.to.len(), |most| {
-        format!("Your plan's matrix takes up to {most} points at a time.")
+    // A plan's own most points, before any search; the engine's own limits
+    // (`MAX_STOPS` per axis, `MAX_MATRIX_PAIRS` pairs) are checked with the rest of the request.
+    if let Err(r) = crate::gates::size(&app, &grant, crate::gates::Size::MATRIX_POINTS, plan_points, |most| {
+        if is_rect {
+            format!("Your plan's matrix takes up to {most} origins or destinations at a time.")
+        } else {
+            format!("Your plan's matrix takes up to {most} points at a time.")
+        }
     }) {
         return *r;
     }
     body.customize_tt = crate::profiles::customize_tt_auto_access(&app, &grant);
-    let what = street::log_line("matrix", &street, body.to.len());
+    let what = street::log_line("matrix", &street, log_items);
     run_within_limits(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
         app.matrix_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
     })

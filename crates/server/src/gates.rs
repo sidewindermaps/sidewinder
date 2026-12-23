@@ -50,7 +50,8 @@ impl Capability {
 pub struct Size(pub &'static str);
 
 impl Size {
-    /// Points in one `/v1/matrix` request (`to`).
+    /// Points per axis in one `/v1/matrix` request (`to.len()` for single-origin,
+    /// `max(origins.len(), destinations.len())` for rectangular).
     pub const MATRIX_POINTS: Size = Size("matrix_points");
 }
 

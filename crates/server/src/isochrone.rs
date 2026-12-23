@@ -77,11 +77,30 @@ pub const CAR: Shape = Shape {
     min_hole: 50_000.0,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IsochroneDirection {
+    #[default]
+    From,
+    To,
+}
+
+fn deserialize_direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IsochroneDirection, D::Error> {
+    let s = String::deserialize(d)?;
+    match s.as_str() {
+        "from" => Ok(IsochroneDirection::From),
+        "to" => Ok(IsochroneDirection::To),
+        _ => Err(serde::de::Error::custom("direction is \"from\" or \"to\".")),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub struct IsochroneBody {
     pub from: Vec<f64>,
+    #[serde(default, deserialize_with = "deserialize_direction")]
+    /// Travel direction: `"from"` (default, outward from `from`) or `"to"` (inward toward `from`).
+    pub direction: IsochroneDirection,
     #[serde(default)]
     /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
@@ -140,10 +159,14 @@ impl Drop for AbortGuard<'_> {
     }
 }
 
-/// Run the forward search and widening loop, reusing `Earliest`'s pages across
-/// iterations and returning the final `Earliest` table for `timed_streets`.
-fn search_and_widen(g: &Graph, m: &Metric, src: &Snap, longest: f32, fwd: &mut Tree) -> Result<(Vec<(usize, f64)>, Earliest), SearchStopped> {
-    fwd.forward_time_capped(g, m, src, longest, CAP, WIDEN_UNTIL);
+/// Run the forward or backward search and widening loop, reusing `Earliest`'s
+/// pages across iterations and returning the final `Earliest` table for `timed_streets`.
+fn search_and_widen(g: &Graph, m: &Metric, src: &Snap, longest: f32, backward: bool, fwd: &mut Tree) -> Result<(Vec<(usize, f64)>, Earliest), SearchStopped> {
+    if backward {
+        fwd.backward_time_capped(g, m, src, longest, CAP, WIDEN_UNTIL);
+    } else {
+        fwd.forward_time_capped(g, m, src, longest, CAP, WIDEN_UNTIL);
+    }
     let mut stages = Vec::new();
     let mut last = f64::INFINITY;
     let mut earliest: Option<Earliest> = None;
@@ -162,7 +185,7 @@ fn search_and_widen(g: &Graph, m: &Metric, src: &Snap, longest: f32, fwd: &mut T
 }
 
 /// Inputs for `timed`: the graph, metric, optional `direct` metric for
-/// Safer's distance cap, snapped start, longest band in seconds, and grid shape.
+/// Safer's distance cap, snapped anchor point, longest band in seconds, and grid shape.
 pub struct TimedInput<'a, 'b> {
     pub g: &'a Graph,
     pub m: &'a Metric<'b>,
@@ -176,10 +199,16 @@ pub struct TimedInput<'a, 'b> {
 /// `fwd` searches `m` from `src` to `longest` seconds, and `aux` Direct's
 /// model for Safer's distance cap (`direct`, when `m` has the cap).
 pub fn timed(input: &TimedInput<'_, '_>, fwd: &mut Tree, aux: &mut Tree) -> Result<Timing, SearchStopped> {
-    timed_with(None, input, fwd, aux)
+    timed_with(None, input, false, fwd, aux)
 }
 
-fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, fwd: &mut Tree, aux: &mut Tree) -> Result<Timing, SearchStopped> {
+/// Reverse isochrone mirror of [`timed`]: places from which a traveller can
+/// reach `input.src` within `input.longest` seconds.
+pub fn timed_backward(input: &TimedInput<'_, '_>, fwd: &mut Tree, aux: &mut Tree) -> Result<Timing, SearchStopped> {
+    timed_with(None, input, true, fwd, aux)
+}
+
+fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, backward: bool, fwd: &mut Tree, aux: &mut Tree) -> Result<Timing, SearchStopped> {
     let TimedInput {
         g,
         m,
@@ -208,11 +237,21 @@ fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, fwd: &mut Tree, aux
             ..fwd.control.with_abort(scope_abort.clone())
         };
         let aux_base = fwd.control.with_abort(scope_abort.clone());
-        let car_ends = m.is_car().then(|| sidewinder_core::car::Ends::from(m, src.edge));
+        let car_ends = m.is_car().then(|| {
+            if backward {
+                sidewinder_core::car::Ends::to(m, src.edge)
+            } else {
+                sidewinder_core::car::Ends::from(m, src.edge)
+            }
+        });
         let (main_res, helper_fastest, helper_ran_aux) = std::thread::scope(|s| {
             let helper = s.spawn(|| {
                 let _worker = worker;
-                let fastest = Fastest::new_with_ends(g, m, src, longest, car_ends.as_ref(), &fastest_control);
+                let fastest = if backward {
+                    Fastest::new_backward_with_ends(g, m, src, longest, car_ends.as_ref(), &fastest_control)
+                } else {
+                    Fastest::new_with_ends(g, m, src, longest, car_ends.as_ref(), &fastest_control)
+                };
                 let mut ran_aux = false;
                 if fastest.stopped.is_none() && !aux_base.is_cancelled() {
                     let aux_limit = DIRECT_UNTIL.min(initial_remaining.saturating_sub(fastest.settled));
@@ -221,7 +260,11 @@ fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, fwd: &mut Tree, aux
                             work: Arc::new(WorkBudget::new(aux_limit)),
                             ..aux_base
                         };
-                        aux.forward_time_capped(g, d_metric, src, longest, CAP, DIRECT_UNTIL);
+                        if backward {
+                            aux.backward_time_capped(g, d_metric, src, longest, CAP, DIRECT_UNTIL);
+                        } else {
+                            aux.forward_time_capped(g, d_metric, src, longest, CAP, DIRECT_UNTIL);
+                        }
                         ran_aux = true;
                     }
                 }
@@ -231,7 +274,7 @@ fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, fwd: &mut Tree, aux
                 flag: &scope_abort,
                 armed: true,
             };
-            let main_res = search_and_widen(g, m, src, longest, fwd);
+            let main_res = search_and_widen(g, m, src, longest, backward, fwd);
             if main_res.is_ok() {
                 abort_guard.armed = false;
             }
@@ -253,7 +296,7 @@ fn timed_with(app: Option<&App>, input: &TimedInput<'_, '_>, fwd: &mut Tree, aux
         }
         (stages, earliest, Some(helper_fastest), helper_ran_aux)
     } else {
-        let (stages, earliest) = search_and_widen(g, m, src, longest, fwd)?;
+        let (stages, earliest) = search_and_widen(g, m, src, longest, backward, fwd)?;
         (stages, earliest, None, false)
     };
     fwd.control.request_result()?;
@@ -320,6 +363,7 @@ impl App {
     pub(super) fn isochrone_controlled(&self, body: &IsochroneBody, control: &SearchControl) -> Result<Value, Problem> {
         let started = Instant::now();
         let from = point(&body.from)?;
+        let backward = body.direction == IsochroneDirection::To;
         if !(1..=MAX_BANDS).contains(&body.bands.len()) || !body.bands.iter().all(|&b| b.is_finite() && b > 0.0 && b <= MAX_BAND_S) {
             return Err(Problem::bad("Bands are 1 to 3 times in seconds, each more than 0 and at most 3600."));
         }
@@ -373,7 +417,11 @@ impl App {
             .unwrap_or_else(|| (Tree::new(g), Tree::new(g)));
         fwd.control = control.clone();
         if p.is_car() {
-            fwd.set_car_ends(sidewinder_core::car::Ends::from(&m, src.edge));
+            fwd.set_car_ends(if backward {
+                sidewinder_core::car::Ends::to(&m, src.edge)
+            } else {
+                sidewinder_core::car::Ends::from(&m, src.edge)
+            });
         }
         let input = TimedInput {
             g,
@@ -383,7 +431,7 @@ impl App {
             longest,
             shape: &shape,
         };
-        let timing = timed_with(Some(self), &input, &mut fwd, &mut aux);
+        let timing = timed_with(Some(self), &input, backward, &mut fwd, &mut aux);
         map.return_trees(fwd, aux);
         let timing = timing.map_err(stopped)?;
         let bands: Vec<f32> = body.bands.iter().map(|&b| b as f32).collect();
@@ -654,7 +702,7 @@ mod tests {
             };
             let (mut fwd_p, mut aux_p) = (Tree::new(g), Tree::new(g));
             fwd_p.control = par_ctrl.clone();
-            let par = timed_with(Some(&app), &input, &mut fwd_p, &mut aux_p).unwrap();
+            let par = timed_with(Some(&app), &input, false, &mut fwd_p, &mut aux_p).unwrap();
             assert_eq!(par_ctrl.work.used(), w_seq, "parallel work.used diverged at {longest}s");
             assert_eq!(par.settled, seq.settled);
             assert_eq!(par.sampled.work, seq.sampled.work);
@@ -684,7 +732,10 @@ mod tests {
             };
             let (mut fwd_pf, mut aux_pf) = (Tree::new(g), Tree::new(g));
             fwd_pf.control = par_fail_ctrl.clone();
-            assert_eq!(timed_with(Some(&app), &input, &mut fwd_pf, &mut aux_pf).err(), Some(SearchStopped::Exhausted));
+            assert_eq!(
+                timed_with(Some(&app), &input, false, &mut fwd_pf, &mut aux_pf).err(),
+                Some(SearchStopped::Exhausted)
+            );
             assert_eq!(par_fail_ctrl.work.used(), seq_fail_ctrl.work.used());
             assert_eq!(app.admission.search.available_permits(), 3);
         }
@@ -726,7 +777,7 @@ mod tests {
                 longest: 3600.0,
                 shape: &BIKE,
             };
-            let res = timed_with(Some(&app), &input, &mut fwd, &mut aux);
+            let res = timed_with(Some(&app), &input, false, &mut fwd, &mut aux);
             done.store(true, AtomicOrdering::Relaxed);
             watcher.join().unwrap();
             res
@@ -757,7 +808,7 @@ mod tests {
                 longest: 600.0,
                 shape: &BIKE,
             };
-            let err = timed_with(Some(&app), &input, &mut fwd, &mut aux).err();
+            let err = timed_with(Some(&app), &input, false, &mut fwd, &mut aux).err();
             assert_eq!(err, Some(SearchStopped::Exhausted));
             assert!(!control.cancelled.load(AtomicOrdering::Relaxed), "caller cancelled flag was mutated");
             assert_eq!(control.work.used(), 15);

@@ -227,6 +227,34 @@ async fn openapi_matches_live_snap_matrix_isochrone_and_health_contracts() {
         matrix_path.contains(r##"avoid: { $ref: "#/components/schemas/AvoidResponse" }"##),
         "{matrix_path}"
     );
+    assert!(matrix_path.contains("durations:"), "{matrix_path}");
+    assert!(matrix_path.contains("distances:"), "{matrix_path}");
+    let matrix_req = schema_block(&yaml, "MatrixRequest");
+    assert!(matrix_req.contains("origins:"), "{matrix_req}");
+    assert!(matrix_req.contains("destinations:"), "{matrix_req}");
+    assert!(matrix_req.contains("not:"), "MatrixRequest.oneOf must disallow mixing branches:\n{matrix_req}");
+
+    // Live rectangular `/v1/matrix` response matches OpenAPI (`durations`, `distances`, `avoid`).
+    let (status, rect_matrix) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({"origins": [A, B], "destinations": [B, A], "avoid": [{"id": "h1", "point": [-90.253, 38.606]}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rect_matrix}");
+    assert_eq!(rect_matrix["durations"].as_array().unwrap().len(), 2);
+    assert_eq!(rect_matrix["distances"].as_array().unwrap().len(), 2);
+    assert!(rect_matrix.get("results").is_none(), "{rect_matrix}");
+    assert!(rect_matrix["avoid"]["matched"].is_array(), "{rect_matrix}");
+
+    // Explicit `null` for `from`/`to`/`origins`/`destinations` or `direction` is rejected with 400.
+    for bad in [
+        json!({"from": null, "origins": [A], "destinations": [B]}),
+        json!({"from": A, "to": [B], "origins": null}),
+    ] {
+        let (status, err) = post_json(&app, "/v1/matrix", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    }
 
     let (status, iso) = post_json(
         &app,
@@ -238,6 +266,17 @@ async fn openapi_matches_live_snap_matrix_isochrone_and_health_contracts() {
     assert!(iso["avoid"]["matched"].is_array(), "{iso}");
     let iso_path = path_block(&yaml, "/v1/isochrone");
     assert!(iso_path.contains(r##"avoid: { $ref: "#/components/schemas/AvoidResponse" }"##), "{iso_path}");
+    let iso_req = schema_block(&yaml, "IsochroneRequest");
+    assert!(iso_req.contains("direction:"), "{iso_req}");
+    assert!(iso_req.contains("enum: [from, to]"), "{iso_req}");
+
+    // Live reverse `/v1/isochrone` (`direction: "to"`) matches OpenAPI and rejects invalid directions.
+    let (status, rev_iso) = post_json(&app, "/v1/isochrone", json!({"from": A, "direction": "to", "bands": [300]})).await;
+    assert_eq!(status, StatusCode::OK, "{rev_iso}");
+    assert!(rev_iso["bands"].is_array() && rev_iso["complete"].is_boolean(), "{rev_iso}");
+    let (status, bad_dir) = post_json(&app, "/v1/isochrone", json!({"from": A, "direction": "both", "bands": [300]})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_dir}");
+    assert_eq!(bad_dir["code"], "bad_request");
 
     // `/v1/health` emits `Cache-Control: private, no-cache` and `Vary: Authorization, Origin`.
     let res = router(app).oneshot(Request::get("/v1/health").body(Body::empty()).unwrap()).await.unwrap();
