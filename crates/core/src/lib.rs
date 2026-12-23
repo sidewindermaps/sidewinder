@@ -36,6 +36,7 @@ pub mod sha256;
 pub mod sketch;
 pub mod snap;
 pub mod summary;
+pub mod tradeoffs;
 pub mod via_bans;
 pub mod weight_cache;
 

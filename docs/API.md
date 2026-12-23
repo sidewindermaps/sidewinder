@@ -58,7 +58,7 @@ Every endpoint that plans on streets (route, snap, loop, sketch, detours, matrix
 
 | Field | Means |
 |---|---|
-| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on `/v1/route`, `/v1/compare`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`. |
+| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on `/v1/route`, `/v1/compare`, `/v1/tradeoffs`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`. |
 | `profile` | A built-in's id or `blank`, by mode (below). Absent: `safer` by bike, `chill` on foot, `fastest` by car, `explore` for a loop. |
 | `preferences` | Optional. An object of numbers, each from 0.2 to 5 (below). Absent, `null` or `{}`: the profile exactly. |
 | `modifiers` | Optional. `newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`, each `true` or `false` (below). |
@@ -212,7 +212,7 @@ Every successful answer has, beside its own fields:
 
   | Answers | `attribution` |
   |---|---|
-  | `route`, `compare`, `loop`, `sketch` | OSM, Copernicus DEM (when the map has elevation); a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
+  | `route`, `compare`, `tradeoffs`, `loop`, `sketch` | OSM, Copernicus DEM (when the map has elevation); a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
   | `snap`, `annotate`, `detours`, `matrix`, `isochrone` | OSM |
   | `POST /v1/transit` | OSM, Copernicus DEM (when the map has elevation), and the feeds of the options returned |
   | `POST /v1/journey` | OSM, Copernicus DEM (when the map has elevation), the feeds of any transit rides, and the share systems of the returned options |
@@ -457,6 +457,8 @@ as any field it doesn't take.
 | `explain` | Optional boolean, default `false`. When `true`, includes an `explanation` object breaking down how the active cost model priced the route's stretches and turns. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
 | `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. Requires `steps: true`. |
+| `optimize` | Optional objective when paired with `budget`: `comfort`, `scenic`, or `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, or `flat` for `car`. Refused (`400 bad_request`) without `budget` or for another mode. Defaults to `comfort` (bike/walk) or `no-highways` (car) when `budget` is sent alone. |
+| `budget` | Optional duration-budget object `{relativeTo, extraDuration, maxDuration, compareBaseline}`: sweeps an approximate Pareto ladder for `optimize` and returns the single highest-objective non-dominated route whose measured duration stays within budget (at least one of `extraDuration` in `0..=7200` s or `maxDuration` in `1..=86400` s is required; `relativeTo` defaults to `direct` for bike/walk and `fastest` for car; `compareBaseline` defaults to `true`). Cannot be combined with `profile` (send `budget.relativeTo` instead), `passPlaces`, or custom `preferences`; the answer's `profile` echoes `budget.relativeTo`. Returns `422 no_route` if no route fits within an absolute `maxDuration`. |
 
 **Islands of the map.** Some pieces of the map join nothing else in OpenStreetMap's data: an airport terminal's walkways, a quarry's or a campus's roads behind a gap in the mapping. A point there snaps to the piece, as any point snaps to its nearest street, and a trip within the piece is planned within it. When a leg can't be joined and one of its ends is on such a piece (under 5,000 stretches, without the leg's other end), that end is moved to the nearest street off it within 500 m of the point asked for, and the leg is searched again. The route's line then starts (or ends) at the moved point, so a client can show the gap between the point asked for and the line's first (or last) coordinate. A stop the leg before already ended at isn't moved; nor is an end with no other street within 500 m, which answers `no_route` as before. Drives are unchanged. `/v1/snap` doesn't move points: it has no other end to judge by. `/v1/matrix`, `/v1/detours`, loops and isochrones don't either.
 
@@ -567,6 +569,8 @@ route in place, without proving that it meets the detour cap.
 | `liberties` | Scofflaw only: `{kind, from, to, distance, street}` for each stretch the route takes that a normal bike route wouldn't. `kind` is `wrong_way`, `footway`, `alley`, `private`, `pedestrian` or `stairs`; `from` and `to` are indexes into the returned line (`geometry.coordinates` or the decoded polyline); `distance` is metres; `street` is the way's name, or the street an unnamed sidewalk runs beside, or `""`. Next stretches of the same kind and street are one entry. An empty list when there are none. |
 | `summary` | Omitted when `summary: false`. Standardized measured route facts computed as a pure post-pass: `distance` (m), `duration` (s), `ascent` (m), `descent` (m), `turns` (significant turn count matching `steps`), `traffic` (`quiet`, `moderate`, `busy`, each `{meters, share}` summing to `distance`), `infra` (`protected`, `path`, `painted`, `unprotectedBusy`, `other`, each `{meters, share}` summing to `distance`), `crossings` (`{total, signalized, unsignalized, busySignalized, busyUnsignalized, moderateSignalized, moderateUnsignalized}`), `surfaces` (`paved`, `unpaved`, `unmapped`, each `{meters, share}` summing to `distance`; unmapped OSM surface tags stay under `unmapped` and are never lumped into `unpaved`), and `parks` (`{meters, share}`). |
 | `explanation` | Only when `explain: true`. Cost-model evaluation of the returned route derived directly from the active profile's metric: `physicalDuration` (s), `generalizedCost` (modeled cost seconds), `totalPenalty` (`generalizedCost - physicalDuration`), `factors` (`roadClass`, `busyness`, `infra`, `crossings`, `turns`, `hills`, `parksAndVibrant`, `detour`, `modifiers`, `avoid` — positive for penalties, negative for bonuses), and `topStretches[]` (up to five highest-penalty stretches with `street`, `roadClass`, `traffic`, `infra`, `from`, `to`, `distance`, `duration`, `generalizedCost`, `penaltySeconds`, `primaryFactor`). |
+| `budget` | Only when `budget` was requested: `{optimize, relativeTo, baselineDuration, budgetDuration, extraDuration, objectiveScore, baselineObjectiveScore, metrics, evaluated, frontierSize}` reporting the baseline duration, time spent within budget, normalized `0..=100` objective score (higher is better), and measured objective-specific `metrics`. |
+| `baselineComparison` | Only when `budget` was requested with `compareBaseline: true` (default): structured `RouteComparison` (same shape as `/v1/compare`'s `comparison`) measuring how the chosen budgeted route differs from the `relativeTo` baseline, with divergence corridor spans pinned before geometry simplification. |
 
 With `cues`, a turn step can carry `ordinal` and `landmark`, and its `text` says them where its way has no name ([Cues](#cues-which-opening-and-whats-at-the-corner)).
 
@@ -999,6 +1003,59 @@ uses the driving concurrency pool. Feature gates (`preferences`, `modifiers`,
   - `delta`: measured `candidate - baseline` totals reconciling directly against `candidate.summary - baseline.summary`: `distance`, `duration`, `ascent`, `descent`, `turns`, `busyMeters`, `protectedMeters`, `pathMeters`, `unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `unsignalizedCrossings`, `signalizedCrossings`, `parkMeters`. Note that `divergences[]` isolates corridor differences where the two routes depart and rejoin, while top-level `delta` also captures mode, speed, or classification differences along shared stretches (e.g. bike vs. walk on the same street).
   - `divergences[]`: each corridor where `candidate` departs from `baseline` and rejoins, reporting `startCoord`, `endCoord`, `baselineSpan` (`[from, to]` on `baseline`'s geometry), `candidateSpan` (`[from, to]` on `candidate`'s geometry), `baselineStreets`, `candidateStreets`, and exact measured deltas (`durationDelta`, `distanceDelta`, `busyMetersDelta`, `unprotectedBusyDelta`, `unsignalizedCrossingsDelta`, `signalizedCrossingsDelta`, `parkMetersDelta`, `ascentDelta`).
 - `attribution` and `meta`: combined credits (including any `ref` or landmark source credits), maps, lookup/routing timing (`meta.ms`), and total `work` across both routes.
+
+
+## POST /v1/tradeoffs
+
+Sweeps an **approximate Pareto frontier** trading travel time against a chosen
+objective (`comfort`, `scenic`, `flat`, `no-highways`, or `fewer-turns`),
+powering interactive "Comfort vs. Time" sliders without exact NP-hard RCSP
+overhead.
+
+```json
+{
+  "waypoints": [[-90.2595, 38.6076], [-90.2470, 38.6052]],
+  "mode": "bike",
+  "optimize": "comfort",
+  "maxExtraDuration": 600,
+  "maxOptions": 5
+}
+```
+
+| Field | Means |
+|---|---|
+| `waypoints` | Required. 2 to 30 waypoints (coordinates, pass-by objects, stop headings, or `ref` stops). |
+| `mode` | Optional. `bike` (default), `walk`, or `car`. Car requests enforce the driving gate and shared car work budget (`car::REQUEST_WORK`). |
+| `optimize` | Required. Objective to optimize: `comfort`, `scenic`, or `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, or `flat` for `car`. Cross-mode combinations answer `400 bad_request`. |
+| `relativeTo` | Optional baseline profile for the mode. Defaults to `direct` (`bike`, `walk`) or `fastest` (`car`). |
+| `maxExtraDuration` | Optional upper bound on extra seconds above the baseline route (`0..=7200`). When neither `maxExtraDuration` nor `maxDuration` is given, defaults to +50% of baseline duration clamped to `60..=600` s. |
+| `maxDuration` | Optional absolute duration ceiling in seconds (`1..=86400`), alone or alongside `maxExtraDuration`. Answers `422 no_route` if no route fits. |
+| `maxOptions` | Optional integer in `2..=6` (default `5`): maximum number of non-dominated options returned. |
+| `modifiers`, `sides`, `avoid` | Optional mode modifiers, walking sides, and avoid heads-ups (point, polygon, and `hard: true` exclusions), applied consistently across baseline and every sweep rung. |
+| `geometry`, `steps`, `classes`, `infra`, `crossings`, `summary`, `explain`, `rampCrossings`, `parkNames`, `cues` | Optional formatting toggles applied to `baseline` and every entry in `options`, with the same defaults and validation as `/v1/route`. |
+
+Unknown fields and explicit `null` values on typed fields answer `400 bad_request`.
+
+**How it works:** the engine first routes the `relativeTo` baseline (hitting
+prebuilt turn-table CCH sidecars when loaded) to establish baseline duration
+and a fixed per-trip objective scale, then evaluates a curated ladder of 6
+parameterized profiles interpolating from baseline (`alpha = 0`) to strong
+objective preference (`alpha = 1`), followed by up to 2 adaptive binary-search
+refinement steps near the duration ceiling (or largest frontier gap). Every
+candidate is measured on its unpacked route for physical duration and exact
+physical objective metrics, filtered strictly to the duration ceiling,
+deduplicated by edge sequence, and pruned for strict Pareto dominance.
+
+**The answer** returns `{baseline, options, optimize, relativeTo, attribution, meta}` (plus top-level `refs` when `waypoints` includes `ref` stops):
+
+- `baseline`: shaped route for `relativeTo` (top-level `attribution` and `meta` are hoisted, as on `/v1/compare`).
+- `options[]`: strictly ordered, non-dominated trade-off curve (from fastest to highest objective, at most `maxOptions` entries; may contain fewer entries—including 1—when fewer non-dominated routes exist within budget). Every consecutive pair satisfies `options[i].summary.duration < options[i+1].summary.duration` and `options[i].objectiveScore < options[i+1].objectiveScore`. Each entry carries:
+  - all standard route fields (`distance`, `duration`, `ascent`, `descent`, `geometry`, `steps`, `classes`, `infra`, `crossings`, `summary`, optional `explanation`, `avoid`, `passes`, `profile`, `refs`),
+  - `extraDuration`: seconds above `baseline.summary.duration`,
+  - `objectiveScore`: normalized `0..=100` score (strictly higher is better),
+  - `metrics`: objective-specific measured facts (`unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `scenicShare`, `parkMeters`, `vibrantMeters`, `ascentMeters`, `motorwayMeters`, `trunkMeters`, `turns`, etc.),
+  - `comparison`: structured `RouteComparison` against `baseline`, with divergence split/rejoin vertices pinned on both `baseline` and each option prior to RDP simplification.
+- `attribution` and `meta`: combined credits, maps, elapsed `ms`, and total `work` across baseline and all sweep/refinement searches.
 
 
 ## POST /v1/sketch

@@ -14,6 +14,7 @@ public_paths! {
     JOURNEY = "/v1/journey",
     ROUTE = "/v1/route",
     COMPARE = "/v1/compare",
+    TRADEOFFS = "/v1/tradeoffs",
     SNAP = "/v1/snap",
     LOOP = "/v1/loop",
     SKETCH = "/v1/sketch",

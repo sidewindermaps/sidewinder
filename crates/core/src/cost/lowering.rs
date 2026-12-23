@@ -405,6 +405,11 @@ pub(super) fn car_lowering_parts(s: &Params, t: &Params, with_turns: bool, allow
     if !s.class_dials[ALLEY].is_finite() || !t.class_dials[ALLEY].is_finite() {
         return None;
     }
+    let s_hills = if s.hills == "avoid" { s.hills_strength } else { 0.0 };
+    let t_hills = if t.hills == "avoid" { t.hills_strength } else { 0.0 };
+    if !s_hills.is_finite() || !t_hills.is_finite() || s_hills < 0.0 || t_hills < 0.0 || t_hills < s_hills {
+        return None;
+    }
     let mut class_rise = 1.0f32;
     for rc in 0..20usize {
         let (ds, dt) = (s.class_dials[rc], t.class_dials[rc]);

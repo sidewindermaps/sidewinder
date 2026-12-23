@@ -76,6 +76,7 @@ mod route;
 
 mod sketch;
 mod snap;
+pub mod tradeoffs;
 pub mod transit;
 pub mod trip_end;
 pub use annotate::{AnnotateBody, audit_crossings_for_group, remap_group, unmatched_spans};
@@ -89,6 +90,7 @@ pub use matrix::{MatrixBody, top_speed};
 pub use route::RouteBody;
 pub use sketch::SketchBody;
 pub use snap::SnapBody;
+pub use tradeoffs::{BudgetRequest, TradeoffsBody};
 pub use transit::{Transit, TransitBody};
 
 // What the endpoints share: the street choice, avoid areas, pass-by points,
@@ -734,6 +736,7 @@ fn keyed_routes(app: &App) -> Routes {
         .route(endpoint(paths::COVERAGE).get().optional_key(), get(coverage::coverage_handler))
         .route(endpoint(paths::ROUTE), post(route::route_handler))
         .route(endpoint(paths::COMPARE), post(compare::handler))
+        .route(endpoint(paths::TRADEOFFS), post(tradeoffs::handler))
         .route(endpoint(paths::JOURNEY), post(journey::handler))
         .route(endpoint(paths::SNAP), post(snap::snap_handler))
         .route(endpoint(paths::LOOP).gated(Capability::LOOP), post(loops::handler))

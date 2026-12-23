@@ -11,6 +11,7 @@ use sidewinder_core::preferences::{self, Preferences, Resolved};
 pub enum Endpoint {
     Route,
     Compare,
+    Tradeoffs,
     Snap,
     Loop,
     Sketch,
@@ -28,6 +29,7 @@ impl Endpoint {
         match self {
             Endpoint::Route => "route",
             Endpoint::Compare => "compare",
+            Endpoint::Tradeoffs => "tradeoffs",
             Endpoint::Snap => "snap",
             Endpoint::Loop => "loop",
             Endpoint::Sketch => "sketch",
@@ -59,7 +61,14 @@ impl Endpoint {
     fn drives(self) -> bool {
         matches!(
             self,
-            Endpoint::Route | Endpoint::Compare | Endpoint::Snap | Endpoint::Matrix | Endpoint::Isochrone | Endpoint::Detours | Endpoint::Prepare
+            Endpoint::Route
+                | Endpoint::Compare
+                | Endpoint::Tradeoffs
+                | Endpoint::Snap
+                | Endpoint::Matrix
+                | Endpoint::Isochrone
+                | Endpoint::Detours
+                | Endpoint::Prepare
         )
     }
 }
@@ -69,6 +78,7 @@ impl Endpoint {
 pub trait Request: DeserializeOwned {
     const ENDPOINT: Endpoint;
     fn resolved(&mut self, street: Resolved);
+    fn set_explicit_profile(&mut self, _explicit: bool) {}
 }
 
 /// A request's street choice, once read: `street::read` sets it.
@@ -87,9 +97,11 @@ pub(crate) fn read_tuned<B: Request>(body: Value, walk: Option<&HashMap<String, 
     let Value::Object(mut v) = body else {
         return Err(Problem::bad("Couldn't read that request: it isn't a JSON object."));
     };
+    let explicit_profile = v.contains_key("profile");
     let street = choice(&mut v, B::ENDPOINT, walk)?;
     let mut b: B = fields(Value::Object(v), B::ENDPOINT.name())?;
     b.resolved(street);
+    b.set_explicit_profile(explicit_profile);
     Ok(b)
 }
 
@@ -99,9 +111,12 @@ pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, 
     let mut top = Vec::new();
     if let Value::Object(o) = &v {
         top = o.keys().cloned().collect();
-        if matches!(request, "route" | "compare") {
+        if matches!(request, "route" | "compare" | "tradeoffs") {
             for key in ["steps", "crossings"] {
                 if o.get(key).is_some_and(Value::is_number) {
+                    if request == "tradeoffs" {
+                        return Err(Problem::bad(format!("{key} is true or false.")));
+                    }
                     return Err(Problem::bad(format!(
                         "{key} is true or false; to send the {key} preference, put it in preferences, like {{\"preferences\": {{\"{key}\": 2}}}}."
                     )));
@@ -147,7 +162,7 @@ pub(crate) fn unreadable_field(e: &str, request: &str, top: &[String]) -> Proble
         && let Some(name) = rest.split('`').next()
         && top.iter().any(|k| k == name)
     {
-        if preferences::is_name(name) {
+        if request != "tradeoffs" && preferences::is_name(name) {
             return Problem::bad(format!(
                 "{name} is a preference: send it in preferences, like {{\"preferences\": {{\"{name}\": 2}}}}."
             ));

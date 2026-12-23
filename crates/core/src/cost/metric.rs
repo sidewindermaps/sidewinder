@@ -1153,6 +1153,11 @@ impl<'g> Metric<'g> {
             }
         };
         let secs = len / (f32::from(v) / 3.6);
+        let climb = if self.decided.hills == Hills::Avoid && self.p.hills_strength > 0.0 {
+            self.g.climb(de).0.max(0.0) * self.p.hills_strength
+        } else {
+            0.0
+        };
         let extra = if has_extra {
             match rc {
                 RoadClass::Motorway => self.p.car_motorway_extra,
@@ -1163,7 +1168,7 @@ impl<'g> Metric<'g> {
             0.0
         };
         if !has_priority {
-            return (secs + secs * extra + len * self.p.distance_influence / 1000.0, secs);
+            return (secs + secs * extra + climb + len * self.p.distance_influence / 1000.0, secs);
         }
         let mut pr = if self.decided.class_dials { self.p.class_dials[rc as usize] } else { 1.0 };
         if flags & crate::car::CAR_TOLL != 0 {
@@ -1176,7 +1181,7 @@ impl<'g> Metric<'g> {
             return (INF, INF);
         }
         let base = if extra != 0.0 { secs + secs * extra } else { secs };
-        let w = base / pr + len * self.p.distance_influence / 1000.0;
+        let w = base / pr + climb + len * self.p.distance_influence / 1000.0;
         if w.is_finite() && w >= 0.0 && secs.is_finite() && secs >= 0.0 {
             (w, secs)
         } else {

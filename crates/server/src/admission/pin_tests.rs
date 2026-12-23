@@ -196,6 +196,7 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
         get_plain(paths::COVERAGE, None),
         post(paths::ROUTE, None),
         post(paths::COMPARE, None),
+        post(paths::TRADEOFFS, None),
         post(paths::JOURNEY, None),
         post(paths::SNAP, None),
         post(paths::LOOP, Some(C::LOOP)),
@@ -244,7 +245,18 @@ async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
     let app = fixture_app();
     let router = router(app.clone());
     let _worker = app.admission.search.clone().acquire_owned().await.unwrap();
-    for endpoint in ["route", "compare", "snap", "loop", "sketch", "annotate", "matrix", "detours", "isochrone"] {
+    for endpoint in [
+        "route",
+        "compare",
+        "tradeoffs",
+        "snap",
+        "loop",
+        "sketch",
+        "annotate",
+        "matrix",
+        "detours",
+        "isochrone",
+    ] {
         for auth in [None, Some(""), Some("Bearer "), Some("Bearer wrong"), Some("Basic fixture-secret")] {
             let mut request = Request::post(format!("/v1/{endpoint}"));
             if let Some(auth) = auth {
