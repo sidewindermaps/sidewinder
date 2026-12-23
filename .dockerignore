@@ -5,9 +5,13 @@ bench
 docs
 examples
 guard
-tests
+tests/*
+!tests/fixtures
+tests/fixtures/*
+!tests/fixtures/tower-grove.osm.pbf
 *.swmap*
 *.osm.pbf
+!tests/fixtures/tower-grove.osm.pbf
 *.tif
 *.geojson
 !crates/build/borders/countries.geojson

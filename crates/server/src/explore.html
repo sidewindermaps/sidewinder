@@ -1,0 +1,2084 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sidewinder Local Explorer</title>
+  <style>
+    :root {
+      --bg: #0e1318;
+      --panel: #151c24;
+      --surface: #1b242f;
+      --border: #283444;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #3fb950;
+      --accent-dim: #238636;
+      --blue: #58a6ff;
+      --warn: #d29922;
+      --danger: #f85149;
+      --orange: #f0883e;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      height: 100vh;
+      width: 100vw;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    header {
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand {
+      min-width: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .header-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .btn {
+      font: inherit;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.active {
+      background: #1f3326;
+      border-color: var(--accent);
+      color: #8ce99a;
+    }
+    .btn.primary {
+      background: var(--accent-dim);
+      border-color: #2ea043;
+      color: #fff;
+      font-weight: 500;
+    }
+    .btn.primary:hover { background: #2ea043; }
+    .btn.small {
+      font-size: 11px;
+      padding: 3px 7px;
+    }
+    .auth-bar {
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: #11171e;
+      display: none;
+      gap: 6px;
+      align-items: center;
+    }
+    .auth-bar.open { display: flex; }
+    .auth-bar input {
+      flex: 1;
+      min-width: 0;
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border-bottom: 1px solid var(--border);
+      background: #11171e;
+    }
+    .tab {
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      color: var(--muted);
+      padding: 9px 4px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab:hover { color: var(--text); }
+    .tab.active {
+      color: var(--text);
+      border-bottom-color: var(--accent);
+      background: var(--panel);
+    }
+    .scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 14px 18px;
+    }
+    .section {
+      margin-bottom: 12px;
+    }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin: 0 0 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 8px;
+    }
+    .pill {
+      font: inherit;
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .pill:hover { border-color: var(--accent); }
+    .pill.active {
+      background: #1d3524;
+      border-color: var(--accent);
+      color: #8ce99a;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    input[type="text"], input[type="password"], select {
+      font: inherit;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .slider-row {
+      display: grid;
+      grid-template-columns: 96px 1fr 36px;
+      align-items: center;
+      gap: 8px;
+      margin: 5px 0;
+      font-size: 12px;
+    }
+    .slider-row .lbl { color: var(--muted); }
+    .slider-row .val {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      font-size: 11px;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      margin: 0;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .stat {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 8px;
+    }
+    .stat .val {
+      font-size: 15px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat .lbl {
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 10px;
+    }
+    .chip {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .chip.good { border-color: var(--accent); color: #8ce99a; }
+    .chip.warn { border-color: var(--warn); color: #f0c05a; }
+    .chip.bad { border-color: var(--danger); color: #ff9a95; }
+    .error {
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(248, 81, 73, 0.12);
+      border: 1px solid var(--danger);
+      color: #ff9a95;
+      font-size: 12px;
+      display: none;
+    }
+    .card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 9px 10px;
+      margin-bottom: 8px;
+    }
+    .card-click {
+      cursor: pointer;
+    }
+    .card-click:hover { border-color: var(--blue); }
+    .card-click.selected { border-color: var(--accent); background: #132119; }
+    .delta-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .delta-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 8px;
+    }
+    .delta-item .val {
+      font-size: 14px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .delta-item .lbl {
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .delta-good { color: #8ce99a; }
+    .delta-bad { color: #ff9a95; }
+    .delta-neutral { color: var(--text); }
+    .step {
+      padding: 6px 0;
+      border-bottom: 1px solid #1f2a37;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .step .dist {
+      color: var(--muted);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .checkbox-row {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin: 6px 0 8px;
+      font-size: 12px;
+    }
+    .checkbox-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+    }
+    .file-box {
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      background: var(--bg);
+      margin-bottom: 8px;
+    }
+    .file-box input[type="file"] {
+      width: 100%;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .main-stage {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .map-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      background: #0b1016;
+      overflow: hidden;
+    }
+    #map-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .map-controls {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      z-index: 4;
+    }
+    .map-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 6px;
+      background: rgba(21, 28, 36, 0.92);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .map-btn:hover { border-color: var(--accent); }
+    .map-legend {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      background: rgba(21, 28, 36, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      z-index: 4;
+      pointer-events: none;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .swatch {
+      width: 12px;
+      height: 3px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .swatch.dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+    .map-attrib {
+      position: absolute;
+      right: 12px;
+      bottom: 12px;
+      background: rgba(14, 19, 24, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 7px;
+      font-size: 10px;
+      color: var(--muted);
+      z-index: 4;
+    }
+    .map-hint {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      background: rgba(21, 28, 36, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 11px;
+      color: var(--muted);
+      z-index: 4;
+      pointer-events: none;
+    }
+    .tooltip {
+      position: absolute;
+      z-index: 6;
+      background: rgba(14, 19, 24, 0.96);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 11px;
+      color: var(--text);
+      pointer-events: none;
+      max-width: 240px;
+      display: none;
+    }
+    .inspector {
+      height: 240px;
+      border-top: 1px solid var(--border);
+      background: #0d1117;
+      display: none;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .inspector.open { display: flex; }
+    .inspector-bar {
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      background: #131922;
+    }
+    .inspector-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    .inspector-cols {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+    }
+    .inspector-pane {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-right: 1px solid var(--border);
+    }
+    .inspector-pane:last-child { border-right: 0; }
+    .inspector-pane h3 {
+      margin: 0;
+      padding: 4px 10px;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      border-bottom: 1px solid #1d2633;
+    }
+    .inspector pre {
+      margin: 0;
+      padding: 8px 10px;
+      overflow: auto;
+      flex: 1;
+      font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #c9d1d9;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .muted { color: var(--muted); }
+    .hidden { display: none !important; }
+    @media (max-width: 860px) {
+      .layout {
+        grid-template-columns: 1fr;
+        grid-template-rows: 48vh 52vh;
+      }
+      aside {
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .inspector-cols { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside>
+      <header>
+        <div class="brand">
+          <h1>Sidewinder <span id="ver-badge" class="badge">local</span></h1>
+          <p id="region-status" class="subtitle">Connecting to local server...</p>
+        </div>
+        <div class="header-actions">
+          <button id="auth-toggle" class="btn small" type="button" title="Optional Bearer API key">Key</button>
+          <button id="api-toggle" class="btn small" type="button">&lt;/&gt; API</button>
+        </div>
+      </header>
+      <div id="auth-bar" class="auth-bar">
+        <input id="api-key" type="password" placeholder="Optional Bearer token" autocomplete="off" />
+        <button id="auth-apply" class="btn small" type="button">Apply</button>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="route" type="button">Route</button>
+        <button class="tab" data-tab="compare" type="button">Compare</button>
+        <button class="tab" data-tab="tradeoffs" type="button">Trade-offs</button>
+        <button class="tab" data-tab="audit" type="button">Audit GPX</button>
+      </nav>
+      <div class="scroll">
+        <div id="error" class="error"></div>
+
+        <!-- ROUTE TAB -->
+        <div id="panel-route">
+          <div class="section">
+            <div class="section-title">
+              <span>Profile</span>
+              <span id="coord-label" class="muted"></span>
+            </div>
+            <div class="presets" id="preset-bar">
+              <button class="pill active" data-mode="bike" data-profile="safer" type="button">safer</button>
+              <button class="pill" data-mode="bike" data-profile="direct" type="button">direct</button>
+              <button class="pill" data-mode="bike" data-profile="explore" type="button">explore</button>
+              <button class="pill" data-mode="walk" data-profile="chill" type="button">walk-chill</button>
+              <button class="pill" data-mode="car" data-profile="fastest" type="button">car</button>
+            </div>
+            <div class="row">
+              <label class="field">
+                Mode
+                <select id="route-mode">
+                  <option value="bike" selected>bike</option>
+                  <option value="walk">walk</option>
+                  <option value="car">car</option>
+                </select>
+              </label>
+              <label class="field">
+                Profile
+                <select id="route-profile"></select>
+              </label>
+            </div>
+            <div class="row">
+              <button id="btn-swap" class="btn" type="button">Swap A / B</button>
+              <button id="btn-reset-demo" class="btn" type="button">Sample route</button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="section-title">
+              <span>Preferences (0.2 to 5.0)</span>
+              <button id="btn-reset-prefs" class="btn small" type="button">Reset</button>
+            </div>
+            <div id="prefs-sliders"></div>
+          </div>
+
+          <div class="stats">
+            <div class="stat"><div id="st-dist" class="val">-</div><div class="lbl">Distance</div></div>
+            <div class="stat"><div id="st-dur" class="val">-</div><div class="lbl">Duration</div></div>
+            <div class="stat"><div id="st-climb" class="val">-</div><div class="lbl">Ascent</div></div>
+          </div>
+          <div id="route-chips" class="chips"></div>
+          <div class="section-title"><span>Turn-by-turn steps</span></div>
+          <div id="route-steps"></div>
+        </div>
+
+        <!-- COMPARE TAB -->
+        <div id="panel-compare" class="hidden">
+          <div class="section">
+            <div class="section-title"><span>Baseline vs Candidate</span></div>
+            <div class="row">
+              <label class="field">
+                Mode
+                <select id="cmp-mode">
+                  <option value="bike" selected>bike</option>
+                  <option value="walk">walk</option>
+                  <option value="car">car</option>
+                </select>
+              </label>
+              <label class="field">
+                Baseline
+                <select id="cmp-base"></select>
+              </label>
+            </div>
+            <div class="row">
+              <label class="field">
+                Candidate
+                <select id="cmp-cand"></select>
+              </label>
+              <label class="field">
+                Action
+                <button id="btn-run-compare" class="btn primary" type="button">Compare routes</button>
+              </label>
+            </div>
+          </div>
+          <div id="cmp-summary"></div>
+          <div id="cmp-divergences"></div>
+        </div>
+
+        <!-- TRADEOFFS TAB -->
+        <div id="panel-tradeoffs" class="hidden">
+          <div class="section">
+            <div class="section-title"><span>Pareto frontier</span></div>
+            <div class="row">
+              <label class="field">
+                Mode
+                <select id="to-mode">
+                  <option value="bike" selected>bike</option>
+                  <option value="walk">walk</option>
+                  <option value="car">car</option>
+                </select>
+              </label>
+              <label class="field">
+                Objective
+                <select id="to-obj"></select>
+              </label>
+            </div>
+            <div class="slider-row">
+              <span class="lbl">Max detour</span>
+              <input id="to-max-extra" type="range" min="60" max="600" step="30" value="300" />
+              <span id="to-max-extra-val" class="val">5m</span>
+            </div>
+            <button id="btn-run-tradeoffs" class="btn primary" style="width:100%;margin-top:4px" type="button">Compute frontier</button>
+          </div>
+          <div id="to-slider-box" class="card hidden">
+            <div class="section-title" style="margin-bottom:4px">
+              <span>Selected option</span>
+              <span id="to-idx-label" class="muted"></span>
+            </div>
+            <input id="to-frontier-slider" type="range" min="0" max="0" step="1" value="0" />
+            <div id="to-selected-info" style="margin-top:8px"></div>
+          </div>
+          <div id="to-options-list"></div>
+        </div>
+
+        <!-- AUDIT GPX TAB -->
+        <div id="panel-audit" class="hidden">
+          <div class="section">
+            <div class="section-title"><span>Track input</span></div>
+            <div class="file-box">
+              <input id="gpx-file" type="file" accept=".gpx,application/gpx+xml,text/xml,.xml" />
+              <div style="margin-top:8px;display:flex;gap:6px">
+                <button id="btn-audit-current" class="btn primary" style="flex:1" type="button">Audit current route</button>
+              </div>
+            </div>
+            <div class="row">
+              <label class="field">
+                Mode
+                <select id="aud-mode">
+                  <option value="bike" selected>bike</option>
+                  <option value="walk">walk</option>
+                </select>
+              </label>
+              <label class="field">
+                Profile
+                <select id="aud-profile">
+                  <option value="safer" selected>safer</option>
+                  <option value="direct">direct</option>
+                  <option value="explore">explore</option>
+                </select>
+              </label>
+            </div>
+            <div class="checkbox-row">
+              <label><input id="aud-audit" type="checkbox" checked /> Audit hotspots</label>
+              <label><input id="aud-repair" type="checkbox" checked /> Repair bypasses</label>
+            </div>
+          </div>
+          <div id="aud-summary"></div>
+          <div id="aud-hotspots"></div>
+          <div id="aud-repairs"></div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-stage">
+      <div class="map-wrap">
+        <canvas id="map-canvas"></canvas>
+        <div id="map-hint" class="map-hint">Click map to set A and B, or drag pins.</div>
+        <div class="map-controls">
+          <button id="zoom-in" class="map-btn" type="button" title="Zoom in">+</button>
+          <button id="zoom-out" class="map-btn" type="button" title="Zoom out">-</button>
+          <button id="zoom-fit" class="map-btn" type="button" title="Fit map" style="font-size:11px">Fit</button>
+        </div>
+        <div id="map-legend" class="map-legend">
+          <span class="legend-item"><span class="swatch" style="background:#3fb950"></span>Path / protected</span>
+          <span class="legend-item"><span class="swatch" style="background:#58a6ff"></span>Bike lane</span>
+          <span class="legend-item"><span class="swatch" style="background:#d29922"></span>Shared</span>
+          <span class="legend-item"><span class="swatch dot" style="background:#3fb950"></span>Lit crossing</span>
+          <span class="legend-item"><span class="swatch dot" style="background:#f85149"></span>Unlit crossing</span>
+        </div>
+        <div id="map-attrib" class="map-attrib">Map data &copy; OpenStreetMap contributors</div>
+        <div id="tooltip" class="tooltip"></div>
+      </div>
+
+      <section id="inspector" class="inspector">
+        <div class="inspector-bar">
+          <div class="inspector-meta">
+            <span id="insp-method">-</span>
+            <span id="insp-status" class="badge">idle</span>
+            <span id="insp-time" class="muted"></span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button id="insp-copy-curl" class="btn small" type="button">Copy curl</button>
+            <button id="insp-close" class="btn small" type="button">Close</button>
+          </div>
+        </div>
+        <div class="inspector-cols">
+          <div class="inspector-pane">
+            <h3>Request</h3>
+            <pre id="insp-req">Make a request to inspect the JSON payload.</pre>
+          </div>
+          <div class="inspector-pane">
+            <h3>Response</h3>
+            <pre id="insp-res"></pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const TOWER_GROVE_A = [-90.2410, 38.6020];
+      const TOWER_GROVE_B = [-90.2650, 38.6105];
+
+      const PROFILES = {
+        bike: ["safer", "direct", "explore", "scofflaw"],
+        walk: ["chill", "direct", "explore"],
+        car: ["fastest", "no-highways", "fewer-turns"],
+      };
+
+      const OBJECTIVES = {
+        bike: ["comfort", "scenic", "flat"],
+        walk: ["comfort", "scenic", "flat"],
+        car: ["no-highways", "fewer-turns", "flat"],
+      };
+
+      const PREF_DEFS = {
+        bike: [
+          { key: "busy", label: "Busy streets" },
+          { key: "crossings", label: "Crossings" },
+          { key: "cycleways", label: "Bike lanes" },
+          { key: "parks", label: "Parks" },
+          { key: "hills", label: "Hills" },
+        ],
+        walk: [
+          { key: "busy", label: "Busy streets" },
+          { key: "crossings", label: "Crossings" },
+          { key: "parks", label: "Parks" },
+          { key: "sidewalks", label: "Sidewalks" },
+          { key: "hills", label: "Hills" },
+        ],
+        car: [
+          { key: "motorways", label: "Highways" },
+          { key: "turns", label: "Turns" },
+          { key: "tolls", label: "Tolls" },
+        ],
+      };
+
+      const PREF_STEPS = [0.2, 0.3, 0.5, 0.7, 1.0, 1.4, 2.0, 3.0, 5.0];
+
+      const state = {
+        tab: "route",
+        health: null,
+        coverageBbox: null,
+        hasTowerGrove: false,
+        start: null,
+        end: null,
+        prefs: {},
+        routeData: null,
+        compareData: null,
+        tradeoffsData: null,
+        tradeoffIndex: 0,
+        auditLine: null,
+        auditData: null,
+        lastApi: null,
+        hoverTargets: [],
+        tilesOffline: false,
+      };
+
+      // --- Lightweight Canvas Web Mercator Slippy Map ---
+      const canvas = document.getElementById("map-canvas");
+      const ctx = canvas.getContext("2d");
+      const tooltipEl = document.getElementById("tooltip");
+      const mapView = {
+        lon: -90.2516,
+        lat: 38.6058,
+        zoom: 14.5,
+        width: 800,
+        height: 600,
+        dpr: Math.min(window.devicePixelRatio || 1, 2),
+      };
+      const tileCache = new Map();
+      const MAX_TILES = 160;
+      let tileFailedCount = 0;
+      let tileLoadedCount = 0;
+
+      function lonToWorldX(lon, z) {
+        return ((lon + 180) / 360) * 256 * Math.pow(2, z);
+      }
+      function latToWorldY(lat, z) {
+        const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+        const rad = (clamped * Math.PI) / 180;
+        return ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * 256 * Math.pow(2, z);
+      }
+      function worldXToLon(x, z) {
+        return (x / (256 * Math.pow(2, z))) * 360 - 180;
+      }
+      function worldYToLat(y, z) {
+        const n = Math.PI - (2 * Math.PI * y) / (256 * Math.pow(2, z));
+        return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+      }
+      function project(lon, lat) {
+        const cx = lonToWorldX(mapView.lon, mapView.zoom);
+        const cy = latToWorldY(mapView.lat, mapView.zoom);
+        return [
+          lonToWorldX(lon, mapView.zoom) - cx + mapView.width / 2,
+          latToWorldY(lat, mapView.zoom) - cy + mapView.height / 2,
+        ];
+      }
+      function unproject(px, py) {
+        const cx = lonToWorldX(mapView.lon, mapView.zoom);
+        const cy = latToWorldY(mapView.lat, mapView.zoom);
+        const lon = worldXToLon(cx + px - mapView.width / 2, mapView.zoom);
+        const lat = worldYToLat(cy + py - mapView.height / 2, mapView.zoom);
+        return [Number(lon.toFixed(6)), Number(lat.toFixed(6))];
+      }
+
+      function fitBbox(bbox, padPx = 56) {
+        if (!bbox || bbox.length !== 4) return;
+        const [west, south, east, north] = bbox;
+        if (!(east >= west && north >= south)) return;
+        mapView.lon = (west + east) / 2;
+        mapView.lat = (south + north) / 2;
+        const w = Math.max(120, mapView.width - padPx * 2);
+        const h = Math.max(120, mapView.height - padPx * 2);
+        if (east - west < 1e-5 && north - south < 1e-5) {
+          mapView.zoom = 15;
+          drawMap();
+          return;
+        }
+        let bestZ = 16;
+        for (let z = 17; z >= 2; z -= 0.25) {
+          const dx = Math.abs(lonToWorldX(east, z) - lonToWorldX(west, z));
+          const dy = Math.abs(latToWorldY(south, z) - latToWorldY(north, z));
+          if (dx <= w && dy <= h) {
+            bestZ = z;
+            break;
+          }
+        }
+        mapView.zoom = Math.max(2, Math.min(16.5, bestZ));
+        drawMap();
+      }
+
+      function fitCoords(coords) {
+        if (!Array.isArray(coords) || coords.length === 0) return;
+        let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+        for (const c of coords) {
+          if (!Array.isArray(c) || c.length < 2) continue;
+          if (c[0] < west) west = c[0];
+          if (c[0] > east) east = c[0];
+          if (c[1] < south) south = c[1];
+          if (c[1] > north) north = c[1];
+        }
+        if (Number.isFinite(west)) fitBbox([west, south, east, north]);
+      }
+
+      function getTile(z, x, y) {
+        const key = `${z}/${x}/${y}`;
+        if (tileCache.has(key)) return tileCache.get(key);
+        if (tileCache.size >= MAX_TILES) {
+          const firstKey = tileCache.keys().next().value;
+          tileCache.delete(firstKey);
+        }
+        const entry = { img: null, state: "loading" };
+        tileCache.set(key, entry);
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+          entry.img = img;
+          entry.state = "ready";
+          tileLoadedCount++;
+          state.tilesOffline = false;
+          drawMap();
+        };
+        img.onerror = () => {
+          entry.state = "error";
+          tileFailedCount++;
+          if (tileLoadedCount === 0 && tileFailedCount >= 4) {
+            state.tilesOffline = true;
+          }
+          drawMap();
+        };
+        img.src = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+        return entry;
+      }
+
+      function drawGridFallback() {
+        ctx.fillStyle = "#0b1016";
+        ctx.fillRect(0, 0, mapView.width, mapView.height);
+        ctx.strokeStyle = "#17212e";
+        ctx.lineWidth = 1;
+        const step = 48;
+        for (let x = 0; x < mapView.width; x += step) {
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, mapView.height);
+          ctx.stroke();
+        }
+        for (let y = 0; y < mapView.height; y += step) {
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(mapView.width, y);
+          ctx.stroke();
+        }
+      }
+
+      function drawBasemap() {
+        drawGridFallback();
+        const tz = Math.max(2, Math.min(18, Math.round(mapView.zoom)));
+        const scale = Math.pow(2, mapView.zoom - tz);
+        const tilePx = 256 * scale;
+        const cx = lonToWorldX(mapView.lon, mapView.zoom);
+        const cy = latToWorldY(mapView.lat, mapView.zoom);
+        const left = cx - mapView.width / 2;
+        const top = cy - mapView.height / 2;
+        const n = Math.pow(2, tz);
+        const x0 = Math.floor(left / tilePx);
+        const x1 = Math.floor((left + mapView.width) / tilePx);
+        const y0 = Math.max(0, Math.floor(top / tilePx));
+        const y1 = Math.min(n - 1, Math.floor((top + mapView.height) / tilePx));
+
+        ctx.save();
+        ctx.globalAlpha = 0.85;
+        for (let ty = y0; ty <= y1; ty++) {
+          for (let tx = x0; tx <= x1; tx++) {
+            const wx = ((tx % n) + n) % n;
+            const entry = getTile(tz, wx, ty);
+            if (entry.state === "ready" && entry.img) {
+              const dx = tx * tilePx - left;
+              const dy = ty * tilePx - top;
+              ctx.drawImage(entry.img, dx, dy, tilePx + 0.5, tilePx + 0.5);
+            }
+          }
+        }
+        ctx.restore();
+        if (tileLoadedCount > 0) {
+          // Slight tint so colored route overlays remain high contrast.
+          ctx.fillStyle = "rgba(10, 15, 22, 0.24)";
+          ctx.fillRect(0, 0, mapView.width, mapView.height);
+        }
+      }
+
+      function drawLine(coords, color, width, dash = null, alpha = 1.0) {
+        if (!Array.isArray(coords) || coords.length < 2) return;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        if (dash) ctx.setLineDash(dash);
+        ctx.beginPath();
+        for (let i = 0; i < coords.length; i++) {
+          const [x, y] = project(coords[i][0], coords[i][1]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawRouteStyled(route, options = {}) {
+        const coords = route && route.geometry && Array.isArray(route.geometry.coordinates)
+          ? route.geometry.coordinates
+          : [];
+        if (coords.length < 2) return;
+        const baseColor = options.baseColor || "#8b9bb0";
+        const width = options.width || 5;
+        drawLine(coords, "#0b1016", width + 3.5, null, options.alpha ?? 0.85);
+        drawLine(coords, baseColor, width, options.dash || null, options.alpha ?? 1.0);
+
+        if (options.infra !== false && Array.isArray(route.infra)) {
+          for (const span of route.infra) {
+            if (!Array.isArray(span) || span.length < 3) continue;
+            const from = Math.max(0, Number(span[0]) | 0);
+            const to = Math.min(coords.length - 1, Number(span[1]) | 0);
+            const kind = span[2] || "";
+            if (to <= from) continue;
+            let color = "#3fb950";
+            if (kind === "paint" || kind === "lane") color = "#58a6ff";
+            else if (kind === "sharrow" || kind === "shared") color = "#d29922";
+            drawLine(coords.slice(from, to + 1), color, width + 0.5, null, options.alpha ?? 1.0);
+          }
+        }
+        if (options.crossings !== false && Array.isArray(route.crossings)) {
+          for (const c of route.crossings) {
+            if (!Array.isArray(c.coord) || c.coord.length < 2) continue;
+            const [x, y] = project(c.coord[0], c.coord[1]);
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+            ctx.fillStyle = c.light ? "#3fb950" : "#f85149";
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "#0e1318";
+            ctx.stroke();
+            ctx.restore();
+            state.hoverTargets.push({
+              x, y, r: 9,
+              title: `${c.light ? "Signalized" : "Unsignalized"} crossing`,
+              detail: [c.street || "Unnamed street", c.class, c.lanes ? `${c.lanes} lanes` : "", c.maxspeed ? `${Math.round(c.maxspeed)} km/h` : ""].filter(Boolean).join(" / "),
+            });
+          }
+        }
+      }
+
+      function drawPin(coord, label, color) {
+        if (!coord) return;
+        const [x, y] = project(coord[0], coord[1]);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(x, y, 11, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = "#0b1016";
+        ctx.stroke();
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 11px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, x, y + 0.5);
+        ctx.restore();
+      }
+
+      function drawMap() {
+        state.hoverTargets = [];
+        drawBasemap();
+
+        if (state.coverageBbox) {
+          const [w, s, e, n] = state.coverageBbox;
+          drawLine([[w, s], [e, s], [e, n], [w, n], [w, s]], "#388bfd", 1.25, [5, 5], 0.45);
+        }
+
+        if (state.tab === "route" && state.routeData) {
+          drawRouteStyled(state.routeData);
+        } else if (state.tab === "compare" && state.compareData) {
+          drawRouteStyled(state.compareData.baseline, {
+            baseColor: "#f0883e",
+            width: 4.5,
+            dash: [8, 6],
+            infra: false,
+            crossings: false,
+            alpha: 0.9,
+          });
+          drawRouteStyled(state.compareData.candidate, { width: 5.5 });
+        } else if (state.tab === "tradeoffs" && state.tradeoffsData) {
+          const opts = state.tradeoffsData.options || [];
+          opts.forEach((opt, idx) => {
+            if (idx !== state.tradeoffIndex) {
+              drawRouteStyled(opt, {
+                baseColor: "#58a6ff",
+                width: 3.5,
+                infra: false,
+                crossings: false,
+                alpha: 0.4,
+              });
+            }
+          });
+          if (opts[state.tradeoffIndex]) {
+            drawRouteStyled(opts[state.tradeoffIndex], { width: 5.5 });
+          }
+        } else if (state.tab === "audit") {
+          if (state.auditLine && state.auditLine.length >= 2) {
+            drawLine(state.auditLine, "#0b1016", 7.5, null, 0.7);
+            drawLine(state.auditLine, "#f0883e", 4, [7, 5], 0.9);
+          }
+          if (state.auditData) {
+            const rep = state.auditData.repairedGeometry;
+            if (rep && Array.isArray(rep.coordinates) && rep.coordinates.length >= 2) {
+              drawLine(rep.coordinates, "#0b1016", 8.5, null, 0.85);
+              drawLine(rep.coordinates, "#3fb950", 5, null, 1.0);
+            }
+            const hotspots = Array.isArray(state.auditData.hotspots) ? state.auditData.hotspots : [];
+            for (const h of hotspots) {
+              if (!Array.isArray(h.coord)) continue;
+              const [x, y] = project(h.coord[0], h.coord[1]);
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(x, y, 9, 0, Math.PI * 2);
+              ctx.fillStyle = h.severity === "high" ? "#f85149" : "#d29922";
+              ctx.fill();
+              ctx.lineWidth = 2;
+              ctx.strokeStyle = "#0e1318";
+              ctx.stroke();
+              ctx.fillStyle = "#fff";
+              ctx.font = "bold 10px -apple-system, sans-serif";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(String(h.rank || "!"), x, y + 0.5);
+              ctx.restore();
+              state.hoverTargets.push({
+                x, y, r: 11,
+                title: `#${h.rank} ${String(h.kind || "").replace(/_/g, " ")} (${h.severity})`,
+                detail: `${h.street || "Unnamed street"} (${fmtDist(h.distance || 0)})`,
+              });
+            }
+          }
+        }
+
+        if (state.tab !== "audit") {
+          drawPin(state.start, "A", "#2ea043");
+          drawPin(state.end, "B", "#f85149");
+        }
+        document.getElementById("map-attrib").textContent = state.tilesOffline
+          ? "Offline canvas mode (OpenStreetMap graph)"
+          : "Map data \u00a9 OpenStreetMap contributors";
+      }
+
+      function resizeCanvas() {
+        const rect = canvas.parentElement.getBoundingClientRect();
+        mapView.width = Math.max(1, Math.floor(rect.width));
+        mapView.height = Math.max(1, Math.floor(rect.height));
+        mapView.dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(mapView.width * mapView.dpr);
+        canvas.height = Math.floor(mapView.height * mapView.dpr);
+        ctx.setTransform(mapView.dpr, 0, 0, mapView.dpr, 0, 0);
+        drawMap();
+      }
+      window.addEventListener("resize", resizeCanvas);
+
+      // Pointer interactions: drag map, drag A/B pins, click to place pins, hover tooltips
+      let dragMode = null; // "pan" | "start" | "end"
+      let dragStartPx = null;
+      let dragMoved = false;
+      let panOrigin = null;
+
+      function hitPin(px, py) {
+        if (state.tab === "audit") return null;
+        for (const [key, pt] of [["start", state.start], ["end", state.end]]) {
+          if (!pt) continue;
+          const [x, y] = project(pt[0], pt[1]);
+          if (Math.hypot(px - x, py - y) <= 16) return key;
+        }
+        return null;
+      }
+
+      canvas.addEventListener("pointerdown", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const px = e.clientX - rect.left;
+        const py = e.clientY - rect.top;
+        canvas.setPointerCapture(e.pointerId);
+        dragStartPx = [px, py];
+        dragMoved = false;
+        const pin = hitPin(px, py);
+        if (pin) {
+          dragMode = pin;
+          canvas.style.cursor = "grabbing";
+        } else {
+          dragMode = "pan";
+          panOrigin = {
+            cx: lonToWorldX(mapView.lon, mapView.zoom),
+            cy: latToWorldY(mapView.lat, mapView.zoom),
+          };
+          canvas.style.cursor = "grabbing";
+        }
+      });
+
+      canvas.addEventListener("pointermove", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const px = e.clientX - rect.left;
+        const py = e.clientY - rect.top;
+        if (dragMode) {
+          const dx = px - dragStartPx[0];
+          const dy = py - dragStartPx[1];
+          if (Math.hypot(dx, dy) > 4) dragMoved = true;
+          if (dragMode === "pan") {
+            mapView.lon = worldXToLon(panOrigin.cx - dx, mapView.zoom);
+            mapView.lat = worldYToLat(panOrigin.cy - dy, mapView.zoom);
+            drawMap();
+          } else if (dragMode === "start" || dragMode === "end") {
+            const pt = unproject(px, py);
+            state[dragMode] = pt;
+            updateCoordLabel();
+            drawMap();
+          }
+          tooltipEl.style.display = "none";
+          return;
+        }
+        const pin = hitPin(px, py);
+        canvas.style.cursor = pin ? "grab" : "crosshair";
+        const hit = state.hoverTargets.find((t) => Math.hypot(px - t.x, py - t.y) <= t.r);
+        if (hit) {
+          tooltipEl.innerHTML = `<strong>${esc(hit.title)}</strong><div class="muted">${esc(hit.detail)}</div>`;
+          tooltipEl.style.left = `${Math.min(mapView.width - 220, px + 12)}px`;
+          tooltipEl.style.top = `${Math.max(8, py - 24)}px`;
+          tooltipEl.style.display = "block";
+        } else {
+          tooltipEl.style.display = "none";
+        }
+      });
+
+      canvas.addEventListener("pointerup", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const px = e.clientX - rect.left;
+        const py = e.clientY - rect.top;
+        const mode = dragMode;
+        const moved = dragMoved;
+        dragMode = null;
+        canvas.style.cursor = "crosshair";
+        if (moved && (mode === "start" || mode === "end")) {
+          runActiveTab();
+          return;
+        }
+        if (!moved && state.tab !== "audit") {
+          const pt = unproject(px, py);
+          if (!state.start) {
+            state.start = pt;
+          } else if (!state.end) {
+            state.end = pt;
+            runActiveTab();
+          } else {
+            state.start = state.end;
+            state.end = pt;
+            runActiveTab();
+          }
+          updateCoordLabel();
+          drawMap();
+        }
+      });
+
+      canvas.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        const px = e.clientX - rect.left;
+        const py = e.clientY - rect.top;
+        const before = unproject(px, py);
+        const delta = e.deltaY < 0 ? 0.6 : -0.6;
+        mapView.zoom = Math.max(2, Math.min(18, mapView.zoom + delta));
+        const afterPx = project(before[0], before[1]);
+        const cx = lonToWorldX(mapView.lon, mapView.zoom) + (afterPx[0] - px);
+        const cy = latToWorldY(mapView.lat, mapView.zoom) + (afterPx[1] - py);
+        mapView.lon = worldXToLon(cx, mapView.zoom);
+        mapView.lat = worldYToLat(cy, mapView.zoom);
+        drawMap();
+      }, { passive: false });
+
+      document.getElementById("zoom-in").addEventListener("click", () => {
+        mapView.zoom = Math.min(18, mapView.zoom + 1);
+        drawMap();
+      });
+      document.getElementById("zoom-out").addEventListener("click", () => {
+        mapView.zoom = Math.max(2, mapView.zoom - 1);
+        drawMap();
+      });
+      document.getElementById("zoom-fit").addEventListener("click", () => {
+        if (state.tab === "route" && state.routeData?.geometry?.coordinates) {
+          fitCoords(state.routeData.geometry.coordinates);
+        } else if (state.tab === "compare" && state.compareData?.candidate?.geometry?.coordinates) {
+          fitCoords([
+            ...state.compareData.baseline.geometry.coordinates,
+            ...state.compareData.candidate.geometry.coordinates,
+          ]);
+        } else if (state.tab === "tradeoffs" && state.tradeoffsData?.options?.[state.tradeoffIndex]?.geometry?.coordinates) {
+          fitCoords(state.tradeoffsData.options[state.tradeoffIndex].geometry.coordinates);
+        } else if (state.tab === "audit" && state.auditLine?.length) {
+          fitCoords(state.auditLine);
+        } else if (state.coverageBbox) {
+          fitBbox(state.coverageBbox);
+        }
+      });
+
+      // --- Helpers ---
+      function esc(s) {
+        return String(s ?? "").replace(/[&<>"']/g, (ch) => (
+          { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+        ));
+      }
+      function fmtDist(m) {
+        if (typeof m !== "number" || !Number.isFinite(m)) return "-";
+        return Math.abs(m) >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
+      }
+      function fmtDur(s) {
+        if (typeof s !== "number" || !Number.isFinite(s)) return "-";
+        const abs = Math.abs(Math.round(s));
+        const sign = s < 0 ? "-" : "";
+        if (abs < 60) return `${sign}${abs} s`;
+        const m = Math.floor(abs / 60);
+        const rem = abs % 60;
+        return rem ? `${sign}${m}m ${rem}s` : `${sign}${m}m`;
+      }
+      function fmtSigned(n, unit = "") {
+        if (typeof n !== "number" || !Number.isFinite(n)) return "-";
+        if (Math.abs(n) < 0.05) return `0${unit}`;
+        return `${n > 0 ? "+" : ""}${Math.round(n)}${unit}`;
+      }
+      function showError(msg) {
+        const el = document.getElementById("error");
+        el.textContent = msg || "";
+        el.style.display = msg ? "block" : "none";
+      }
+      function updateCoordLabel() {
+        const el = document.getElementById("coord-label");
+        if (state.start && state.end) {
+          el.textContent = `A/B set`;
+        } else if (state.start) {
+          el.textContent = `Click map for B`;
+        } else {
+          el.textContent = `Click map for A`;
+        }
+      }
+      function authHeaders(extra = {}) {
+        const headers = { ...extra };
+        const key = document.getElementById("api-key").value.trim();
+        if (key) headers.Authorization = `Bearer ${key}`;
+        return headers;
+      }
+
+      async function apiFetch(method, path, body = null) {
+        const t0 = performance.now();
+        const opts = { method, headers: authHeaders(body ? { "Content-Type": "application/json" } : {}) };
+        if (body !== null) opts.body = JSON.stringify(body);
+        const res = await fetch(path, opts);
+        const elapsed = performance.now() - t0;
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = { message: `HTTP ${res.status}` };
+        }
+        state.lastApi = { method, path, body, status: res.status, elapsed, data };
+        renderInspector();
+        if (!res.ok) {
+          throw new Error(`${data.code || res.status}: ${data.message || "Request failed"}`);
+        }
+        return data;
+      }
+
+      function renderInspector() {
+        const item = state.lastApi;
+        if (!item) return;
+        document.getElementById("insp-method").textContent = `${item.method} ${item.path}`;
+        const st = document.getElementById("insp-status");
+        st.textContent = `HTTP ${item.status}`;
+        st.style.color = item.status < 300 ? "#8ce99a" : "#ff9a95";
+        document.getElementById("insp-time").textContent = `${item.elapsed.toFixed(1)} ms`;
+        document.getElementById("insp-req").textContent = item.body ? JSON.stringify(item.body, null, 2) : "(no request body)";
+        const raw = JSON.stringify(item.data, null, 2);
+        document.getElementById("insp-res").textContent = raw.length > 18000
+          ? raw.slice(0, 18000) + `\n... (${raw.length.toLocaleString()} bytes total)`
+          : raw;
+      }
+
+      document.getElementById("insp-copy-curl").addEventListener("click", () => {
+        const item = state.lastApi;
+        if (!item) return;
+        const url = `${window.location.origin}${item.path}`;
+        const parts = [`curl -s -X ${item.method} '${url}'`];
+        const key = document.getElementById("api-key").value.trim();
+        if (key) parts.push(`-H 'Authorization: Bearer ${key}'`);
+        if (item.body) {
+          parts.push(`-H 'Content-Type: application/json'`);
+          parts.push(`-d '${JSON.stringify(item.body)}'`);
+        }
+        navigator.clipboard?.writeText(parts.join(" \\\n  ")).catch(() => {});
+      });
+
+      document.getElementById("api-toggle").addEventListener("click", () => {
+        const el = document.getElementById("inspector");
+        el.classList.toggle("open");
+        document.getElementById("api-toggle").classList.toggle("active", el.classList.contains("open"));
+        resizeCanvas();
+      });
+      document.getElementById("insp-close").addEventListener("click", () => {
+        document.getElementById("inspector").classList.remove("open");
+        document.getElementById("api-toggle").classList.remove("active");
+        resizeCanvas();
+      });
+      document.getElementById("auth-toggle").addEventListener("click", () => {
+        document.getElementById("auth-bar").classList.toggle("open");
+      });
+      document.getElementById("auth-apply").addEventListener("click", () => {
+        initHealth();
+      });
+
+      // --- Tabs ---
+      document.querySelectorAll(".tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.tab = btn.dataset.tab;
+          document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+          ["route", "compare", "tradeoffs", "audit"].forEach((name) => {
+            document.getElementById(`panel-${name}`).classList.toggle("hidden", name !== state.tab);
+          });
+          updateLegend();
+          runActiveTab();
+          drawMap();
+        });
+      });
+
+      function updateLegend() {
+        const legend = document.getElementById("map-legend");
+        if (state.tab === "compare") {
+          legend.innerHTML = `
+            <span class="legend-item"><span class="swatch" style="background:#f0883e"></span>Baseline</span>
+            <span class="legend-item"><span class="swatch" style="background:#3fb950"></span>Candidate</span>
+            <span class="legend-item"><span class="swatch dot" style="background:#f85149"></span>Unlit crossing</span>
+          `;
+        } else if (state.tab === "audit") {
+          legend.innerHTML = `
+            <span class="legend-item"><span class="swatch" style="background:#f0883e"></span>Input track</span>
+            <span class="legend-item"><span class="swatch" style="background:#3fb950"></span>Repaired bypass</span>
+            <span class="legend-item"><span class="swatch dot" style="background:#f85149"></span>High hotspot</span>
+            <span class="legend-item"><span class="swatch dot" style="background:#d29922"></span>Medium hotspot</span>
+          `;
+        } else {
+          legend.innerHTML = `
+            <span class="legend-item"><span class="swatch" style="background:#3fb950"></span>Path / protected</span>
+            <span class="legend-item"><span class="swatch" style="background:#58a6ff"></span>Bike lane</span>
+            <span class="legend-item"><span class="swatch" style="background:#d29922"></span>Shared</span>
+            <span class="legend-item"><span class="swatch dot" style="background:#3fb950"></span>Lit crossing</span>
+            <span class="legend-item"><span class="swatch dot" style="background:#f85149"></span>Unlit crossing</span>
+          `;
+        }
+      }
+
+      // --- Route controls ---
+      const routeModeEl = document.getElementById("route-mode");
+      const routeProfileEl = document.getElementById("route-profile");
+
+      function populateSelect(el, items, selected) {
+        el.replaceChildren(...items.map((v) => {
+          const opt = document.createElement("option");
+          opt.value = v;
+          opt.textContent = v;
+          if (v === selected) opt.selected = true;
+          return opt;
+        }));
+      }
+
+      function renderPrefSliders() {
+        const mode = routeModeEl.value;
+        const defs = PREF_DEFS[mode] || [];
+        const wrap = document.getElementById("prefs-sliders");
+        wrap.innerHTML = "";
+        for (const def of defs) {
+          const cur = state.prefs[def.key] ?? 1.0;
+          const idx = PREF_STEPS.reduce((best, v, i) => (
+            Math.abs(v - cur) < Math.abs(PREF_STEPS[best] - cur) ? i : best
+          ), 4);
+          const row = document.createElement("div");
+          row.className = "slider-row";
+          const lbl = document.createElement("span");
+          lbl.className = "lbl";
+          lbl.textContent = def.label;
+          const input = document.createElement("input");
+          input.type = "range";
+          input.min = "0";
+          input.max = String(PREF_STEPS.length - 1);
+          input.step = "1";
+          input.value = String(idx);
+          const val = document.createElement("span");
+          val.className = "val";
+          val.textContent = `${PREF_STEPS[idx].toFixed(1)}x`;
+          input.addEventListener("input", () => {
+            const v = PREF_STEPS[Number(input.value)];
+            val.textContent = `${v.toFixed(1)}x`;
+            if (Math.abs(v - 1.0) < 1e-6) delete state.prefs[def.key];
+            else state.prefs[def.key] = v;
+          });
+          input.addEventListener("change", () => runRoute());
+          row.append(lbl, input, val);
+          wrap.append(row);
+        }
+      }
+
+      function syncRouteProfiles(preferred = null) {
+        const mode = routeModeEl.value;
+        const list = PROFILES[mode] || ["safer"];
+        populateSelect(routeProfileEl, list, preferred && list.includes(preferred) ? preferred : list[0]);
+        state.prefs = {};
+        renderPrefSliders();
+        syncPresetHighlight();
+      }
+
+      function syncPresetHighlight() {
+        const m = routeModeEl.value;
+        const p = routeProfileEl.value;
+        document.querySelectorAll("#preset-bar .pill").forEach((pill) => {
+          pill.classList.toggle("active", pill.dataset.mode === m && pill.dataset.profile === p);
+        });
+      }
+
+      document.querySelectorAll("#preset-bar .pill").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          routeModeEl.value = pill.dataset.mode;
+          syncRouteProfiles(pill.dataset.profile);
+          runRoute();
+        });
+      });
+
+      routeModeEl.addEventListener("change", () => {
+        syncRouteProfiles();
+        runRoute();
+      });
+      routeProfileEl.addEventListener("change", () => {
+        syncPresetHighlight();
+        runRoute();
+      });
+      document.getElementById("btn-reset-prefs").addEventListener("click", () => {
+        state.prefs = {};
+        renderPrefSliders();
+        runRoute();
+      });
+      document.getElementById("btn-swap").addEventListener("click", () => {
+        if (!state.start || !state.end) return;
+        const tmp = state.start;
+        state.start = state.end;
+        state.end = tmp;
+        runActiveTab();
+      });
+      document.getElementById("btn-reset-demo").addEventListener("click", () => {
+        pickDefaultWaypoints(true);
+      });
+
+      async function runRoute() {
+        if (!state.start || !state.end) return;
+        showError("");
+        const mode = routeModeEl.value;
+        const body = {
+          waypoints: [state.start, state.end],
+          mode,
+          profile: routeProfileEl.value,
+        };
+        if (Object.keys(state.prefs).length > 0) {
+          body.preferences = { ...state.prefs };
+        }
+        if (mode !== "car") {
+          body.cues = ["ordinal", "landmark"];
+        }
+        try {
+          const data = await apiFetch("POST", "/v1/route", body);
+          state.routeData = data;
+          renderRoutePanel(data);
+          drawMap();
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function renderRoutePanel(data) {
+        document.getElementById("st-dist").textContent = fmtDist(data.distance);
+        document.getElementById("st-dur").textContent = fmtDur(data.duration);
+        document.getElementById("st-climb").textContent = `+${Math.round(data.ascent || 0)} m`;
+
+        const crossings = Array.isArray(data.crossings) ? data.crossings : [];
+        const unlit = crossings.filter((c) => !c.light).length;
+        const lit = crossings.length - unlit;
+        const chips = [];
+        if (data.meta && typeof data.meta.ms === "number") {
+          chips.push(`<span class="chip good">${data.meta.ms.toFixed(1)} ms</span>`);
+        }
+        if (data.meta && typeof data.meta.work === "number") {
+          chips.push(`<span class="chip">${data.meta.work.toLocaleString()} settled</span>`);
+        }
+        chips.push(`<span class="chip">${lit} lit crossing${lit === 1 ? "" : "s"}</span>`);
+        chips.push(`<span class="chip ${unlit ? "warn" : "good"}">${unlit} unlit crossing${unlit === 1 ? "" : "s"}</span>`);
+        if (data.summary?.traffic?.busy) {
+          const pct = Math.round((data.summary.traffic.busy.share || 0) * 100);
+          chips.push(`<span class="chip ${pct > 25 ? "warn" : ""}">${pct}% busy streets</span>`);
+        }
+        document.getElementById("route-chips").innerHTML = chips.join("");
+
+        const steps = Array.isArray(data.steps) ? data.steps : [];
+        document.getElementById("route-steps").innerHTML = steps.map((s) => `
+          <div class="step">
+            <span>${esc(s.text || s.street || s.maneuver || "Continue")}</span>
+            <span class="dist">${esc(fmtDist(s.distance || 0))}</span>
+          </div>
+        `).join("") || `<div class="muted">No turn steps returned.</div>`;
+      }
+
+      // --- Compare controls ---
+      const cmpModeEl = document.getElementById("cmp-mode");
+      const cmpBaseEl = document.getElementById("cmp-base");
+      const cmpCandEl = document.getElementById("cmp-cand");
+
+      function syncCompareSelects() {
+        const mode = cmpModeEl.value;
+        const list = PROFILES[mode] || ["direct", "safer"];
+        const defBase = mode === "car" ? "fastest" : "direct";
+        const defCand = mode === "car" ? "no-highways" : mode === "walk" ? "chill" : "safer";
+        populateSelect(cmpBaseEl, list, defBase);
+        populateSelect(cmpCandEl, list, defCand);
+      }
+      cmpModeEl.addEventListener("change", () => {
+        syncCompareSelects();
+        runCompare();
+      });
+      document.getElementById("btn-run-compare").addEventListener("click", runCompare);
+
+      async function runCompare() {
+        if (!state.start || !state.end) return;
+        showError("");
+        const mode = cmpModeEl.value;
+        const body = {
+          waypoints: [state.start, state.end],
+          baseline: { mode, profile: cmpBaseEl.value },
+          candidate: { mode, profile: cmpCandEl.value },
+        };
+        try {
+          const data = await apiFetch("POST", "/v1/compare", body);
+          state.compareData = data;
+          renderComparePanel(data);
+          drawMap();
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function deltaClass(val, lowerIsBetter = true) {
+        if (Math.abs(val) < 0.05) return "delta-neutral";
+        return (val < 0) === lowerIsBetter ? "delta-good" : "delta-bad";
+      }
+
+      function renderComparePanel(data) {
+        const d = data.comparison?.delta || {};
+        const b = data.baseline || {};
+        const c = data.candidate || {};
+        const sharedPct = Math.round((data.comparison?.sharedShare || 0) * 100);
+        const protDelta = (d.protectedMeters || 0) + (d.pathMeters || 0);
+        document.getElementById("cmp-summary").innerHTML = `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px">
+              <span style="color:#f0883e">Baseline (${esc(cmpBaseEl.value)}): ${fmtDist(b.distance)}, ${fmtDur(b.duration)}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:12px">
+              <span style="color:#3fb950">Candidate (${esc(cmpCandEl.value)}): ${fmtDist(c.distance)}, ${fmtDur(c.duration)}</span>
+            </div>
+            <div class="muted" style="font-size:11px;margin-top:5px">Shared corridor: ${sharedPct}% (${fmtDist(data.comparison?.sharedDistance || 0)})</div>
+          </div>
+          <div class="delta-grid">
+            <div class="delta-item">
+              <div class="val ${deltaClass(d.duration || 0, true)}">${fmtDur(d.duration || 0)}</div>
+              <div class="lbl">Duration delta</div>
+            </div>
+            <div class="delta-item">
+              <div class="val ${deltaClass(d.distance || 0, true)}">${fmtSigned(d.distance || 0, " m")}</div>
+              <div class="lbl">Distance delta</div>
+            </div>
+            <div class="delta-item">
+              <div class="val ${deltaClass(d.unsignalizedCrossings || 0, true)}">${fmtSigned(d.unsignalizedCrossings || 0)}</div>
+              <div class="lbl">Unlit crossings</div>
+            </div>
+            <div class="delta-item">
+              <div class="val ${deltaClass(d.busyMeters || 0, true)}">${fmtSigned(d.busyMeters || 0, " m")}</div>
+              <div class="lbl">Busy street delta</div>
+            </div>
+            <div class="delta-item">
+              <div class="val ${deltaClass(d.unprotectedBusyMeters || 0, true)}">${fmtSigned(d.unprotectedBusyMeters || 0, " m")}</div>
+              <div class="lbl">Unprotected busy</div>
+            </div>
+            <div class="delta-item">
+              <div class="val ${deltaClass(protDelta, false)}">${fmtSigned(protDelta, " m")}</div>
+              <div class="lbl">Path + protected</div>
+            </div>
+          </div>
+        `;
+        const divs = data.comparison?.divergences || [];
+        document.getElementById("cmp-divergences").innerHTML = divs.length
+          ? `<div class="section-title"><span>Divergent corridors (${divs.length})</span></div>` +
+            divs.map((div, i) => `
+              <div class="card">
+                <div style="font-size:12px;font-weight:500">Split ${i + 1}: ${fmtSigned(div.durationDelta, " s")}, ${fmtSigned(div.busyMetersDelta, " m")} busy</div>
+                <div class="muted" style="font-size:11px;margin-top:3px">Baseline: ${esc((div.baselineStreets || []).join(", ") || "Unnamed")}</div>
+                <div style="font-size:11px;color:#8ce99a">Candidate: ${esc((div.candidateStreets || []).join(", ") || "Unnamed")}</div>
+              </div>
+            `).join("")
+          : `<div class="muted">Both profiles selected the same corridor.</div>`;
+      }
+
+      // --- Trade-offs controls ---
+      const toModeEl = document.getElementById("to-mode");
+      const toObjEl = document.getElementById("to-obj");
+      const toMaxExtraEl = document.getElementById("to-max-extra");
+      const toSliderEl = document.getElementById("to-frontier-slider");
+
+      function syncTradeoffObjectives() {
+        const list = OBJECTIVES[toModeEl.value] || ["comfort"];
+        populateSelect(toObjEl, list, list[0]);
+      }
+      toModeEl.addEventListener("change", () => {
+        syncTradeoffObjectives();
+        runTradeoffs();
+      });
+      toMaxExtraEl.addEventListener("input", () => {
+        document.getElementById("to-max-extra-val").textContent = fmtDur(Number(toMaxExtraEl.value));
+      });
+      document.getElementById("btn-run-tradeoffs").addEventListener("click", runTradeoffs);
+      toSliderEl.addEventListener("input", () => {
+        state.tradeoffIndex = Number(toSliderEl.value);
+        renderTradeoffsSelection();
+        drawMap();
+      });
+
+      async function runTradeoffs() {
+        if (!state.start || !state.end) return;
+        showError("");
+        const body = {
+          waypoints: [state.start, state.end],
+          mode: toModeEl.value,
+          optimize: toObjEl.value,
+          maxExtraDuration: Number(toMaxExtraEl.value),
+          maxOptions: 6,
+        };
+        try {
+          const data = await apiFetch("POST", "/v1/tradeoffs", body);
+          state.tradeoffsData = data;
+          const opts = data.options || [];
+          state.tradeoffIndex = Math.min(state.tradeoffIndex, Math.max(0, opts.length - 1));
+          renderTradeoffsPanel(data);
+          drawMap();
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function renderTradeoffsPanel(data) {
+        const opts = data.options || [];
+        const box = document.getElementById("to-slider-box");
+        if (opts.length === 0) {
+          box.classList.add("hidden");
+          document.getElementById("to-options-list").innerHTML = `<div class="muted">No trade-off options returned.</div>`;
+          return;
+        }
+        box.classList.remove("hidden");
+        toSliderEl.min = "0";
+        toSliderEl.max = String(opts.length - 1);
+        toSliderEl.value = String(state.tradeoffIndex);
+        renderTradeoffsSelection();
+      }
+
+      function renderTradeoffsSelection() {
+        const opts = state.tradeoffsData?.options || [];
+        const opt = opts[state.tradeoffIndex];
+        if (!opt) return;
+        document.getElementById("to-idx-label").textContent = `Option ${state.tradeoffIndex + 1} of ${opts.length}`;
+        const d = opt.comparison?.delta || {};
+        document.getElementById("to-selected-info").innerHTML = `
+          <div style="font-size:13px;font-weight:600">${fmtDist(opt.distance)} / ${fmtDur(opt.duration)} (${opt.extraDuration > 0 ? "+" + fmtDur(opt.extraDuration) : "baseline"})</div>
+          <div class="chips" style="margin:6px 0 0">
+            <span class="chip good">score ${Number(opt.objectiveScore ?? 0).toFixed(2)}</span>
+            <span class="chip">${fmtSigned(d.busyMeters || 0, " m")} busy</span>
+            <span class="chip">${fmtSigned(d.unsignalizedCrossings || 0)} unlit crossings</span>
+          </div>
+        `;
+        const listEl = document.getElementById("to-options-list");
+        listEl.innerHTML = opts.map((o, idx) => {
+          const delta = o.comparison?.delta || {};
+          return `
+            <div class="card card-click ${idx === state.tradeoffIndex ? "selected" : ""}" data-opt-idx="${idx}">
+              <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:500">
+                <span>Option ${idx + 1}: ${fmtDur(o.duration)} (${o.extraDuration > 0 ? "+" + fmtDur(o.extraDuration) : "fastest"})</span>
+                <span class="muted">score ${Number(o.objectiveScore ?? 0).toFixed(2)}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:3px">
+                ${fmtDist(o.distance)} / busy ${fmtSigned(delta.busyMeters || 0, " m")} / unlit ${fmtSigned(delta.unsignalizedCrossings || 0)}
+              </div>
+            </div>
+          `;
+        }).join("");
+        listEl.querySelectorAll("[data-opt-idx]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.tradeoffIndex = Number(el.dataset.optIdx);
+            toSliderEl.value = String(state.tradeoffIndex);
+            renderTradeoffsSelection();
+            drawMap();
+          });
+        });
+      }
+
+      // --- Audit & Repair (GPX) ---
+      const audModeEl = document.getElementById("aud-mode");
+      const audProfileEl = document.getElementById("aud-profile");
+      audModeEl.addEventListener("change", () => {
+        const list = PROFILES[audModeEl.value] || ["safer"];
+        populateSelect(audProfileEl, list, list[0]);
+      });
+
+      function parseGpxText(xmlText) {
+        const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+        if (doc.querySelector("parsererror")) {
+          throw new Error("Could not parse GPX XML file.");
+        }
+        const nodes = [...doc.querySelectorAll("trkpt, rtept")];
+        const coords = [];
+        for (const n of nodes) {
+          const lat = Number(n.getAttribute("lat"));
+          const lon = Number(n.getAttribute("lon"));
+          if (Number.isFinite(lat) && Number.isFinite(lon)) {
+            coords.push([lon, lat]);
+          }
+        }
+        if (coords.length < 2) {
+          throw new Error("GPX file needs at least two track or route points.");
+        }
+        return coords;
+      }
+
+      document.getElementById("gpx-file").addEventListener("change", async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        showError("");
+        try {
+          const text = await file.text();
+          state.auditLine = parseGpxText(text);
+          fitCoords(state.auditLine);
+          await runAudit(state.auditLine);
+        } catch (err) {
+          showError(err.message);
+        }
+      });
+
+      document.getElementById("btn-audit-current").addEventListener("click", async () => {
+        showError("");
+        let line = state.routeData?.geometry?.coordinates?.map((c) => [c[0], c[1]]);
+        if (!line || line.length < 2) {
+          if (state.start && state.end) {
+            try {
+              const direct = await apiFetch("POST", "/v1/route", {
+                waypoints: [state.start, state.end],
+                mode: audModeEl.value,
+                profile: "direct",
+              });
+              line = direct.geometry?.coordinates?.map((c) => [c[0], c[1]]);
+            } catch (err) {
+              showError(err.message);
+              return;
+            }
+          }
+        }
+        if (!line || line.length < 2) {
+          showError("Place a route or upload a GPX file first.");
+          return;
+        }
+        state.auditLine = line;
+        fitCoords(line);
+        await runAudit(line);
+      });
+
+      async function runAudit(line) {
+        if (!line || line.length < 2) return;
+        showError("");
+        const body = {
+          line,
+          mode: audModeEl.value,
+          profile: audProfileEl.value,
+          audit: document.getElementById("aud-audit").checked,
+          repair: document.getElementById("aud-repair").checked,
+        };
+        try {
+          const data = await apiFetch("POST", "/v1/annotate", body);
+          state.auditData = data;
+          renderAuditPanel(data);
+          drawMap();
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function renderAuditPanel(data) {
+        const matchedPct = Math.round((data.matchedShare ?? data.matched ?? 1) * 100);
+        const hotspots = Array.isArray(data.hotspots) ? data.hotspots : [];
+        const repairs = Array.isArray(data.repairs) ? data.repairs : [];
+        const rs = data.repairSummary || null;
+
+        let summaryHtml = `
+          <div class="chips">
+            <span class="chip good">${matchedPct}% matched</span>
+            <span class="chip ${hotspots.length ? "warn" : "good"}">${hotspots.length} hotspot${hotspots.length === 1 ? "" : "s"}</span>
+            <span class="chip ${repairs.length ? "good" : ""}">${repairs.length} repair${repairs.length === 1 ? "" : "s"}</span>
+          </div>
+        `;
+        if (rs) {
+          summaryHtml += `
+            <div class="card">
+              <div style="font-size:12px;font-weight:600">Repair summary</div>
+              <div class="muted" style="font-size:11px;margin-top:3px">
+                Fixes applied: ${rs.fixCount ?? repairs.length} / Extra time: ${fmtDur(rs.totalExtraDuration ?? 0)} / Busy avoided: ${fmtDist(rs.busyMetersAvoided ?? 0)} / Unlit crossings avoided: ${rs.unsignalizedCrossingsAvoided ?? 0}
+              </div>
+            </div>
+          `;
+        }
+        document.getElementById("aud-summary").innerHTML = summaryHtml;
+
+        document.getElementById("aud-hotspots").innerHTML = hotspots.length
+          ? `<div class="section-title"><span>Hotspots</span></div>` +
+            hotspots.map((h, i) => `
+              <div class="card card-click" data-hotspot-idx="${i}">
+                <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:500">
+                  <span>#${h.rank} ${esc(String(h.kind || "").replace(/_/g, " "))}</span>
+                  <span class="chip ${h.severity === "high" ? "bad" : "warn"}">${esc(h.severity)}</span>
+                </div>
+                <div class="muted" style="font-size:11px;margin-top:3px">
+                  ${esc(h.street || "Unnamed street")} (${fmtDist(h.distance || 0)})
+                </div>
+              </div>
+            `).join("")
+          : `<div class="muted">No hazard hotspots flagged on this track.</div>`;
+
+        document.querySelectorAll("[data-hotspot-idx]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const h = hotspots[Number(el.dataset.hotspotIdx)];
+            if (h && Array.isArray(h.coord)) {
+              mapView.lon = h.coord[0];
+              mapView.lat = h.coord[1];
+              mapView.zoom = Math.max(mapView.zoom, 16);
+              drawMap();
+            }
+          });
+        });
+
+        document.getElementById("aud-repairs").innerHTML = repairs.length
+          ? `<div class="section-title" style="margin-top:8px"><span>Suggested bypasses</span></div>` +
+            repairs.map((r, i) => `
+              <div class="card">
+                <div style="font-size:12px;font-weight:500;color:#8ce99a">Fix ${i + 1}: ${fmtSigned(r.delta?.duration ?? 0, " s")}, ${fmtSigned(r.delta?.busyMeters ?? 0, " m")} busy</div>
+                <div class="muted" style="font-size:11px;margin-top:3px">
+                  ${esc(r.street || "Local bypass")} (${esc(String(r.hotspotKind || "").replace(/_/g, " "))})
+                </div>
+              </div>
+            `).join("")
+          : "";
+      }
+
+      function runActiveTab() {
+        if (state.tab === "route") runRoute();
+        else if (state.tab === "compare") runCompare();
+        else if (state.tab === "tradeoffs") runTradeoffs();
+      }
+
+      function bboxContains(bbox, pt) {
+        return bbox && pt[0] >= bbox[0] && pt[0] <= bbox[2] && pt[1] >= bbox[1] && pt[1] <= bbox[3];
+      }
+
+      async function pickDefaultWaypoints(forceFit = false) {
+        if (state.hasTowerGrove) {
+          state.start = [...TOWER_GROVE_A];
+          state.end = [...TOWER_GROVE_B];
+          updateCoordLabel();
+          fitCoords([state.start, state.end]);
+          await runActiveTab();
+          return;
+        }
+        if (!state.coverageBbox) return;
+        const [w, s, e, n] = state.coverageBbox;
+        if (forceFit) fitBbox(state.coverageBbox);
+        const cx = (w + e) / 2;
+        const cy = (s + n) / 2;
+        const spanX = Math.min(0.015, (e - w) * 0.18);
+        const spanY = Math.min(0.010, (n - s) * 0.18);
+        const candA = [Number((cx - spanX).toFixed(6)), Number((cy - spanY).toFixed(6))];
+        const candB = [Number((cx + spanX).toFixed(6)), Number((cy + spanY).toFixed(6))];
+        try {
+          const [snapA, snapB] = await Promise.all([
+            apiFetch("POST", "/v1/snap", { point: candA, mode: "bike", maxDistance: 50 }),
+            apiFetch("POST", "/v1/snap", { point: candB, mode: "bike", maxDistance: 50 }),
+          ]);
+          if (Array.isArray(snapA.point) && Array.isArray(snapB.point)) {
+            state.start = snapA.point;
+            state.end = snapB.point;
+            updateCoordLabel();
+            fitCoords([state.start, state.end]);
+            await runActiveTab();
+          }
+        } catch {
+          // Leave map centered on coverage bbox for manual clicks.
+          drawMap();
+        }
+      }
+
+      async function initHealth() {
+        showError("");
+        try {
+          const data = await apiFetch("GET", "/v1/health");
+          state.health = data;
+          document.getElementById("ver-badge").textContent = `v${data.version || ""}`;
+          const maps = Array.isArray(data.maps) ? data.maps : [];
+          const names = maps.map((m) => m.region).filter(Boolean);
+          document.getElementById("region-status").textContent = names.length
+            ? `Loaded: ${names.join(", ")}`
+            : "Connected to local Sidewinder server";
+
+          let union = null;
+          for (const m of maps) {
+            const b = m.coverage?.bbox;
+            if (Array.isArray(b) && b.length === 4) {
+              if (!union) union = [...b];
+              else {
+                union[0] = Math.min(union[0], b[0]);
+                union[1] = Math.min(union[1], b[1]);
+                union[2] = Math.max(union[2], b[2]);
+                union[3] = Math.max(union[3], b[3]);
+              }
+            }
+          }
+          state.coverageBbox = union;
+          state.hasTowerGrove = Boolean(
+            union && bboxContains(union, TOWER_GROVE_A) && bboxContains(union, TOWER_GROVE_B)
+          );
+          if (union) fitBbox(union);
+          await pickDefaultWaypoints(false);
+        } catch (err) {
+          document.getElementById("region-status").textContent = "Server error";
+          showError(err.message);
+        }
+      }
+
+      // Boot
+      syncRouteProfiles("safer");
+      syncCompareSelects();
+      syncTradeoffObjectives();
+      updateLegend();
+      resizeCanvas();
+      initHealth();
+    })();
+  </script>
+</body>
+</html>

@@ -20,7 +20,7 @@ pub struct Args {
     #[arg(long, display_order = 6)]
     pub usage_dir: Option<PathBuf>,
     /// Graph file to serve; repeat for multiple regions.
-    #[arg(long, required = true, display_order = 7)]
+    #[arg(long, required_unless_present = "graphs", display_order = 7)]
     pub graph: Vec<PathBuf>,
     /// The address to listen on: this machine only by default; 0.0.0.0 for every interface.
     #[arg(long, default_value = "127.0.0.1", display_order = 8)]
@@ -132,6 +132,21 @@ pub struct Args {
     /// 0 disables.
     #[arg(long, default_value_t = 0, display_order = 41)]
     pub customize_tt_public_auto_hits: usize,
+    /// Mount the embedded interactive local viewer at `/`, `/explore`, and `/demo`.
+    #[arg(long, display_order = 42)]
+    pub explore: bool,
+    /// Graph files to serve (shorthand for repeating `--graph`).
+    #[arg(value_name = "GRAPH", display_order = 43)]
+    pub graphs: Vec<PathBuf>,
+}
+
+impl Args {
+    /// All graph paths provided via `--graph` and positional arguments, in order.
+    pub fn graph_paths(&self) -> Vec<PathBuf> {
+        let mut out = self.graph.clone();
+        out.extend(self.graphs.iter().cloned());
+        out
+    }
 }
 
 /// When `app` started, for `run`'s "ready in".
@@ -185,9 +200,13 @@ pub fn app(args: &Args) -> Result<App> {
     customizer.tt_public_auto_hits = args.customize_tt_public_auto_hits;
     // Keys callers must send (Authorization: Bearer <key>), comma-separated.
     let keys = api_keys()?;
-    let mut app = server_app_with(&args.graph, args.lazy_weights, args.transit, !args.no_hierarchy)?
+    let graphs = args.graph_paths();
+    let mut app = server_app_with(&graphs, args.lazy_weights, args.transit, !args.no_hierarchy)?
         .with_keys(keys)
         .with_usage_dir(args.usage_dir.clone().or_else(clients::usage_dir))?;
+    if args.explore {
+        app = app.with_explore();
+    }
     if let Some(path) = &args.clients {
         app = app.with_clients(path.clone())?;
     }
@@ -398,5 +417,30 @@ mod environment_tests {
             );
             assert!(seen.insert(order), "duplicate display_order {order} on flag --{}", arg.get_id());
         }
+    }
+
+    #[test]
+    fn serve_accepts_explore_flag_and_positional_graphs() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        let parsed = Wrapper::try_parse_from(["serve", "a.swmap", "b.swmap", "--explore"]).unwrap().args;
+        assert!(parsed.explore);
+        assert_eq!(
+            parsed.graph_paths(),
+            vec![std::path::PathBuf::from("a.swmap"), std::path::PathBuf::from("b.swmap")]
+        );
+
+        let mixed = Wrapper::try_parse_from(["serve", "--graph", "a.swmap", "b.swmap"]).unwrap().args;
+        assert!(!mixed.explore);
+        assert_eq!(
+            mixed.graph_paths(),
+            vec![std::path::PathBuf::from("a.swmap"), std::path::PathBuf::from("b.swmap")]
+        );
+
+        assert!(Wrapper::try_parse_from(["serve", "--explore"]).is_err());
     }
 }

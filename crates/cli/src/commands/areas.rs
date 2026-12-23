@@ -9,15 +9,15 @@ use std::time::Instant;
 pub struct Args {
     /// Built graph file to compute areas for.
     #[arg(long)]
-    graph: PathBuf,
+    pub graph: PathBuf,
     /// OpenStreetMap `.osm.pbf` extract the graph was built from.
     #[arg(long)]
-    pbf: PathBuf,
+    pub pbf: PathBuf,
     /// Optional binary "areas places" file (`SWPLAC04`, docs/FILES.md) supplying
     /// sights and independent vibrant places. Unreadable files are logged and
     /// skipped so areas fall back to the OSM extract alone.
     #[arg(long)]
-    places: Option<PathBuf>,
+    pub places: Option<PathBuf>,
 }
 
 pub fn run(args: Args) -> Result<()> {

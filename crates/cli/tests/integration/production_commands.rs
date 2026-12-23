@@ -58,8 +58,11 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
             "--port",
             "--workers",
             "--place-list",
+            "--explore",
         ],
     ),
+    (&["demo"], &["--port", "--host", "--no-open", "--dir"]),
+    (&["build-region"], &["--out", "--dem", "--dem-dir", "--profiles", "--format", "--no-places"]),
     (&["pin"], &["--graph", "--warm", "--once", "--no-lock"]),
     (
         &["transit", "build"],
@@ -103,6 +106,8 @@ const LISTED: &[&str] = &[
     "clients",
     "usage",
     "upgrade",
+    "demo",
+    "build-region",
 ];
 
 fn help(bin: &str, args: &[&str]) -> String {

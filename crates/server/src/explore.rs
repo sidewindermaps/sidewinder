@@ -1,0 +1,53 @@
+//! Embedded zero-credential local routing viewer served at `/`, `/explore`,
+//! and `/demo` when `--explore` or `sidewinder demo` is enabled.
+
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+const EXPLORE_HTML: &str = include_str!("explore.html");
+
+/// Serves the self-contained interactive explorer HTML page.
+pub(crate) async fn handler() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        EXPLORE_HTML,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{App, router, test_util};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn explore_disabled_by_default_returns_404_on_root() {
+        let app = Arc::new(App::new(test_util::fixture_graph()).with_workers(1));
+        let r = router(app);
+        for path in ["/", "/explore", "/demo"] {
+            let res = r.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn explore_enabled_serves_html_on_root_explore_and_demo() {
+        let app = Arc::new(App::new(test_util::fixture_graph()).with_workers(1).with_explore());
+        let r = router(app);
+        for path in ["/", "/explore", "/demo"] {
+            let res = r.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            assert_eq!(res.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
+            let bytes = to_bytes(res.into_body(), 256 * 1024).await.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("<!doctype html>"), "{path}");
+            assert!(text.contains("/v1/compare"), "{path}");
+            assert!(text.contains("/v1/tradeoffs"), "{path}");
+            assert!(text.contains("/v1/annotate"), "{path}");
+        }
+    }
+}

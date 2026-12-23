@@ -100,7 +100,38 @@ OSRM CH is faster on 8 km city bike `direct` (0.62 vs. 0.71 ms) and large `N×N`
 
 ## Quick start
 
-[`examples/quickstart.sh`](examples/quickstart.sh) compiles the bundled St. Louis Tower Grove Park extract (`tests/fixtures/tower-grove.osm.pbf`), runs a bike route on the CLI and over HTTP (port `8780`), and stops the server:
+### Install and run the 15-second local demo
+
+Install with Homebrew (macOS and Linux):
+
+```sh
+brew install sidewindermaps/tap/sidewinder
+sidewinder demo
+```
+
+`sidewinder demo` compiles the bundled Tower Grove Park OpenStreetMap extract in under a second into a local cache, starts the HTTP `/v1` API on `http://127.0.0.1:8780/`, and opens an embedded zero-credential viewer (route, compare, Pareto trade-offs, GPX audit and repair, and an API inspector). Pass `--no-open` in headless environments or `--port <PORT>` to change the port.
+
+Other install options:
+
+- **Prebuilt release tarballs**: download `sidewinder-v<version>-<target>.tar.gz` (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/sidewindermaps/sidewinder/releases).
+- **From source with Cargo**:
+
+```sh
+cargo install --git https://github.com/sidewindermaps/sidewinder sidewinder
+```
+
+### Build and explore any region
+
+Download any Geofabrik extract by slug or HTTPS URL, compile the graph, areas, contraction hierarchy, and OSM places, and launch the local viewer:
+
+```sh
+sidewinder build-region missouri --out ./maps
+sidewinder serve ./maps/missouri.swmap --place-list ./maps/missouri.places.geojson --explore
+```
+
+Pass `--dem` to download Copernicus GLO-30 elevation tiles and include climbs and grades. Supported slugs include US states (`missouri`, `rhode-island`, `california`), countries (`netherlands`, `monaco`, `japan`), Geofabrik paths (`europe/germany/berlin`), and direct HTTPS `.osm.pbf` URLs.
+
+From a source checkout, [`examples/quickstart.sh`](examples/quickstart.sh) also runs a scripted CLI and HTTP smoke check on the bundled extract:
 
 ```sh
 ./examples/quickstart.sh

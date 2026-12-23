@@ -2,9 +2,11 @@
 pub mod annotate;
 pub mod areas;
 pub mod build;
+pub mod build_region;
 pub mod busy_streets;
 pub mod cells;
 pub mod clients;
+pub mod demo;
 pub mod extract_places;
 pub mod fetch_dem;
 pub mod hierarchy;
@@ -74,6 +76,12 @@ pub enum Command {
     /// Match a GPX track onto a graph and report distance, duration, busyness, infra, and crossings.
     #[command(display_order = 18)]
     Annotate(annotate::Args),
+    /// Compile the bundled Tower Grove Park extract and open the local interactive viewer.
+    #[command(display_order = 19)]
+    Demo(demo::Args),
+    /// Download a regional OpenStreetMap extract and build its graph, areas, hierarchy, and places.
+    #[command(name = "build-region", display_order = 20)]
+    BuildRegion(build_region::Args),
 }
 
 /// Runs one of `Command`'s subcommands.
@@ -96,5 +104,7 @@ pub fn run(cmd: Command) -> anyhow::Result<()> {
         Command::Usage(args) => usage::run(args),
         Command::Upgrade(args) => upgrade::run(args),
         Command::Annotate(args) => annotate::run(args),
+        Command::Demo(args) => demo::run(args),
+        Command::BuildRegion(args) => build_region::run(args),
     }
 }
