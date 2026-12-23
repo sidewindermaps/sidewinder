@@ -608,6 +608,7 @@ mod tests {
             ("loop", json!({"from":a,"distance":2000})),
             ("sketch", json!({"line":[a,b]})),
             ("annotate", json!({"line":[a,b]})),
+            ("annotate_repair", json!({"line":[a,b],"repair":true})),
             ("matrix", json!({"from":a,"to":[b]})),
             ("detours", json!({"from":a,"to":b,"stops":[b]})),
             ("isochrone", json!({"from":a,"bands":[60]})),
@@ -624,7 +625,7 @@ mod tests {
                 "isochrone" => app.isochrone_controlled(&crate::street::read(body).unwrap(), &control),
                 "loop" => app.loop_controlled(&crate::street::read(body).unwrap(), &control),
                 "sketch" => app.sketch_controlled(&crate::street::read(body).unwrap(), &control),
-                "annotate" => app.annotate_controlled(&crate::street::read(body).unwrap(), &control),
+                "annotate" | "annotate_repair" => app.annotate_controlled(&crate::street::read(body).unwrap(), &control),
                 _ => unreachable!(),
             };
             let error = result.unwrap_err();

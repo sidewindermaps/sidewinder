@@ -195,6 +195,7 @@ impl RoughNames {
 
 /// Sparse nonnegative costs (or hard `INF` exclusions) per physical stretch,
 /// shared by request views and detour-cap retries. Both directions pay the same addition.
+#[derive(Clone)]
 pub struct Overlay {
     penalties: std::collections::HashMap<u32, f32>,
 }
@@ -216,6 +217,24 @@ impl Overlay {
         }
         for e in blocked {
             combined.insert(e, INF);
+        }
+        Self { penalties: combined }
+    }
+
+    /// Combines two overlays, keeping any `INF` hard block and summing finite penalties.
+    pub fn merged_with(&self, other: &Overlay) -> Self {
+        let mut combined = self.penalties.clone();
+        for (&e, &p) in &other.penalties {
+            match combined.get_mut(&e) {
+                Some(cur) if *cur == INF || p == INF => *cur = INF,
+                Some(cur) => {
+                    let sum = *cur + p;
+                    *cur = if sum.is_finite() { sum } else { f32::MAX };
+                }
+                None => {
+                    combined.insert(e, p);
+                }
+            }
         }
         Self { penalties: combined }
     }
@@ -802,6 +821,19 @@ impl<'g> Metric<'g> {
     pub fn with_overlay(&self, overlay: Arc<Overlay>) -> Self {
         Self {
             overlay: Some(overlay),
+            ..self.clone()
+        }
+    }
+
+    /// A request view that merges `extra` onto any existing overlay, preserving
+    /// hard `INF` exclusions and summing finite penalties.
+    pub fn with_extra_overlay(&self, extra: &Overlay) -> Self {
+        let merged = match &self.overlay {
+            Some(existing) => existing.merged_with(extra),
+            None => extra.clone(),
+        };
+        Self {
+            overlay: Some(Arc::new(merged)),
             ..self.clone()
         }
     }

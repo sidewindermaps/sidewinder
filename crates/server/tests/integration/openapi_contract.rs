@@ -527,3 +527,70 @@ fn openapi_info_version_matches_crate_version() {
         "docs/openapi.yaml info.version drifted from Cargo.toml",
     );
 }
+
+#[tokio::test]
+async fn openapi_matches_live_annotate_audit_and_repair_contracts() {
+    let yaml = openapi();
+    let annotate_path = path_block(&yaml, "/v1/annotate");
+    for field in ["hotspots:", "repairs:", "repairSummary:", "repairedGeometry:"] {
+        assert!(annotate_path.contains(field), "/v1/annotate missing `{field}`:\n{annotate_path}");
+    }
+    let req_block = schema_block(&yaml, "AnnotateRequest");
+    for field in ["audit:", "maxHotspots:", "repair:", "maxFixes:", "maxExtraDuration:", "maxFixExtraDuration:"] {
+        assert!(req_block.contains(field), "AnnotateRequest missing `{field}`:\n{req_block}");
+    }
+    for schema in ["Hotspot", "RepairDelta", "RepairEntry", "RepairSummary"] {
+        let _ = schema_block(&yaml, schema);
+    }
+
+    let app = Arc::new(App::new(graph()));
+    let (status, route) = post_json(&app, "/v1/route", json!({"waypoints": [A, B], "mode": "bike", "profile": "direct"})).await;
+    assert_eq!(status, StatusCode::OK, "{route}");
+    let coords = &route["geometry"]["coordinates"];
+
+    let (status, resp) = post_json(
+        &app,
+        "/v1/annotate",
+        json!({"line": coords, "mode": "bike", "profile": "direct", "audit": true, "repair": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert!(resp["hotspots"].is_array());
+    assert!(resp["repairs"].is_array());
+    assert!(resp["repairSummary"].is_object());
+    assert!(resp["repairedGeometry"]["coordinates"].is_array());
+    for h in resp["hotspots"].as_array().unwrap() {
+        for key in [
+            "id",
+            "rank",
+            "kind",
+            "severity",
+            "score",
+            "street",
+            "inputSpan",
+            "coord",
+            "bbox",
+            "distance",
+            "duration",
+        ] {
+            assert!(h.get(key).is_some(), "hotspot missing {key}: {h}");
+        }
+    }
+    for key in [
+        "busyMetersAvoided",
+        "fixCount",
+        "summary",
+        "totalExtraDistance",
+        "totalExtraDuration",
+        "unprotectedBusyMetersAvoided",
+        "unsignalizedCrossingsAvoided",
+    ] {
+        assert!(resp["repairSummary"].get(key).is_some(), "repairSummary missing {key}: {resp}");
+    }
+    let (status, err) = post_json(&app, "/v1/annotate", json!({"line": coords, "audit": null})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], "bad_request");
+    let (status, err) = post_json(&app, "/v1/annotate", json!({"line": coords, "repair": {"maxFixes": 9}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    assert_eq!(err["code"], "bad_request");
+}

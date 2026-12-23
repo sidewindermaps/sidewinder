@@ -77,11 +77,22 @@ fn unescape_xml(s: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Formats a GPX 1.1 document following XSD element order (`metadata`, `wpt*`, `rte*`, `trk*`).
+/// Formats a GPX 1.1 document with one `<trkseg>`, following XSD element order.
 pub fn format_gpx(name: &str, points: &[GpxPoint], waypoints: &[GpxWaypoint], route_pts: &[GpxWaypoint]) -> String {
+    if points.is_empty() {
+        format_gpx_segments(name, &[], waypoints, route_pts)
+    } else {
+        format_gpx_segments(name, std::slice::from_ref(&points), waypoints, route_pts)
+    }
+}
+
+/// Formats a GPX 1.1 document preserving separate `<trkseg>` blocks and
+/// omitting empty segments (and `<trk>` entirely when all segments are empty).
+pub fn format_gpx_segments(name: &str, segments: &[&[GpxPoint]], waypoints: &[GpxWaypoint], route_pts: &[GpxWaypoint]) -> String {
     use std::fmt::Write;
     let esc_name = escape_xml(name);
-    let mut xml = String::with_capacity(256 + points.len() * 64 + (waypoints.len() + route_pts.len()) * 80);
+    let total_pts: usize = segments.iter().map(|s| s.len()).sum();
+    let mut xml = String::with_capacity(256 + total_pts * 64 + (waypoints.len() + route_pts.len()) * 80);
     xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <gpx version=\"1.1\" creator=\"sidewinder\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
@@ -117,21 +128,30 @@ pub fn format_gpx(name: &str, points: &[GpxPoint], waypoints: &[GpxWaypoint], ro
         }
         xml.push_str("  </rte>\n");
     }
-    let _ = writeln!(xml, "  <trk>\n    <name>{esc_name}</name>\n    <trkseg>");
-    for pt in points {
-        if !pt.lat.is_finite() || !pt.lon.is_finite() {
-            continue;
-        }
-        match pt.ele.filter(|z| z.is_finite()) {
-            Some(z) => {
-                let _ = writeln!(xml, "      <trkpt lat=\"{:.7}\" lon=\"{:.7}\"><ele>{z:.1}</ele></trkpt>", pt.lat, pt.lon);
+    let non_empty: Vec<Vec<&GpxPoint>> = segments
+        .iter()
+        .map(|seg| seg.iter().filter(|pt| pt.lat.is_finite() && pt.lon.is_finite()).collect())
+        .filter(|seg: &Vec<&GpxPoint>| !seg.is_empty())
+        .collect();
+    if !non_empty.is_empty() {
+        let _ = writeln!(xml, "  <trk>\n    <name>{esc_name}</name>");
+        for seg in non_empty {
+            xml.push_str("    <trkseg>\n");
+            for pt in seg {
+                match pt.ele.filter(|z| z.is_finite()) {
+                    Some(z) => {
+                        let _ = writeln!(xml, "      <trkpt lat=\"{:.7}\" lon=\"{:.7}\"><ele>{z:.1}</ele></trkpt>", pt.lat, pt.lon);
+                    }
+                    None => {
+                        let _ = writeln!(xml, "      <trkpt lat=\"{:.7}\" lon=\"{:.7}\"/>", pt.lat, pt.lon);
+                    }
+                }
             }
-            None => {
-                let _ = writeln!(xml, "      <trkpt lat=\"{:.7}\" lon=\"{:.7}\"/>", pt.lat, pt.lon);
-            }
+            xml.push_str("    </trkseg>\n");
         }
+        xml.push_str("  </trk>\n");
     }
-    xml.push_str("    </trkseg>\n  </trk>\n</gpx>\n");
+    xml.push_str("</gpx>\n");
     xml
 }
 

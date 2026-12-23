@@ -163,5 +163,110 @@ fn route_gpx_export_round_trips_through_annotate_and_rejects_bad_gpx() {
     assert_eq!(ov["unmatched"], serde_json::json!([[mid, mid + 1]]), "{ov}");
     assert!(ov["matched"].as_f64().unwrap() < 1.0, "{ov}");
 
+    // CLI --audit, --repair, and --gpx-out on a direct bike route.
+    let direct_gpx = dir.join("direct.gpx");
+    let direct_route = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["route", "--graph"])
+        .arg(&graph_path)
+        .args([
+            "--mode",
+            "bike",
+            "--profile",
+            "direct",
+            "--from",
+            "-90.2590,38.6076",
+            "--to",
+            "-90.2470,38.6052",
+            "--gpx",
+        ])
+        .arg(&direct_gpx)
+        .output()
+        .unwrap();
+    assert!(direct_route.status.success(), "{}", String::from_utf8_lossy(&direct_route.stderr));
+    let repaired_gpx = dir.join("repaired.gpx");
+    let audit_out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["annotate", "--graph"])
+        .arg(&graph_path)
+        .args([
+            "--mode",
+            "bike",
+            "--profile",
+            "direct",
+            "--audit",
+            "--max-hotspots",
+            "5",
+            "--repair",
+            "--max-fixes",
+            "2",
+            "--max-extra-duration",
+            "300",
+            "--json",
+            "--gpx",
+        ])
+        .arg(&direct_gpx)
+        .args(["--gpx-out"])
+        .arg(&repaired_gpx)
+        .output()
+        .unwrap();
+    assert!(audit_out.status.success(), "{}", String::from_utf8_lossy(&audit_out.stderr));
+    let av: Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    assert!(av["hotspots"].is_array() && av["hotspots"].as_array().unwrap().len() <= 5, "{av}");
+    assert!(av["repairs"].is_array() && av["repairSummary"].is_object(), "{av}");
+    let rep_xml = std::fs::read_to_string(&repaired_gpx).unwrap();
+    assert!(rep_xml.contains("<trkseg>"), "{rep_xml}");
+    assert!(sidewinder_cli::gpx::parse_gpx_segments(&rep_xml).unwrap().len() == 1);
+
+    // Multi-segment --gpx-out preserves separate <trkseg> blocks across unmatched gaps.
+    let seg_a = &pts[..mid / 2];
+    let seg_b = &pts[mid..];
+    let mut multi_gap_gpx = String::from(r#"<?xml version="1.0"?><gpx version="1.1"><trk><trkseg>"#);
+    for &[lon, lat] in seg_a {
+        multi_gap_gpx.push_str(&format!(r#"<trkpt lat="{lat:.7}" lon="{lon:.7}"/>"#));
+    }
+    multi_gap_gpx.push_str("</trkseg><trkseg>");
+    for &[lon, lat] in seg_b {
+        multi_gap_gpx.push_str(&format!(r#"<trkpt lat="{lat:.7}" lon="{lon:.7}"/>"#));
+    }
+    multi_gap_gpx.push_str("</trkseg></trk></gpx>");
+    let multi_in = dir.join("multi_in.gpx");
+    let multi_out = dir.join("multi_out.gpx");
+    std::fs::write(&multi_in, multi_gap_gpx).unwrap();
+    let multi_res = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["annotate", "--graph"])
+        .arg(&graph_path)
+        .args(["--mode", "bike", "--profile", "safer", "--gpx"])
+        .arg(&multi_in)
+        .args(["--gpx-out"])
+        .arg(&multi_out)
+        .output()
+        .unwrap();
+    assert!(multi_res.status.success(), "{}", String::from_utf8_lossy(&multi_res.stderr));
+    let multi_xml = std::fs::read_to_string(&multi_out).unwrap();
+    assert_eq!(multi_xml.matches("<trkseg>").count(), 2, "expected 2 <trkseg> blocks: {multi_xml}");
+
+    // 0%-matched GPX writes valid GPX without empty <trkseg></trkseg>.
+    let zero_in = dir.join("zero_in.gpx");
+    let zero_out = dir.join("zero_out.gpx");
+    std::fs::write(
+        &zero_in,
+        r#"<?xml version="1.0"?><gpx version="1.1"><trk><trkseg><trkpt lat="0.0" lon="0.0"/><trkpt lat="0.001" lon="0.001"/></trkseg></trk></gpx>"#,
+    )
+    .unwrap();
+    let zero_res = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["annotate", "--graph"])
+        .arg(&graph_path)
+        .args(["--mode", "bike", "--profile", "safer", "--json", "--gpx"])
+        .arg(&zero_in)
+        .args(["--gpx-out"])
+        .arg(&zero_out)
+        .output()
+        .unwrap();
+    assert!(zero_res.status.success(), "{}", String::from_utf8_lossy(&zero_res.stderr));
+    let zv: Value = serde_json::from_slice(&zero_res.stdout).unwrap();
+    assert_eq!(zv["matched"], 0.0, "{zv}");
+    let zero_xml = std::fs::read_to_string(&zero_out).unwrap();
+    assert!(zero_xml.contains("<gpx version=\"1.1\""), "{zero_xml}");
+    assert!(!zero_xml.contains("<trkseg>"), "0%-matched GPX must not emit empty <trkseg>: {zero_xml}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -367,6 +367,18 @@ paths:
                       items: { type: integer }
                   summary:
                     $ref: "#/components/schemas/RouteSummary"
+                  hotspots:
+                    type: array
+                    items: { $ref: "#/components/schemas/Hotspot" }
+                  repairs:
+                    type: array
+                    items: { $ref: "#/components/schemas/RepairEntry" }
+                  repairSummary:
+                    $ref: "#/components/schemas/RepairSummary"
+                  repairedGeometry:
+                    oneOf:
+                      - $ref: "#/components/schemas/GeoJsonLineString"
+                      - { type: string }
                   profile: { $ref: "#/components/schemas/ProfileEcho" }
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
@@ -1359,6 +1371,30 @@ components:
               items: { $ref: "#/components/schemas/LngLat" }
             rampCrossings: { type: boolean, default: false }
             summary: { type: boolean, default: true }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+            audit:
+              description: Opt-in route hazard auditing (defaults to `false`).
+              oneOf:
+                - { type: boolean, default: false }
+                - type: object
+                  additionalProperties: false
+                  properties:
+                    maxHotspots: { type: integer, minimum: 1, maximum: 20, default: 10 }
+            repair:
+              description: Opt-in local bypass repair (defaults to `false`).
+              oneOf:
+                - { type: boolean, default: false }
+                - type: object
+                  additionalProperties: false
+                  properties:
+                    maxFixes: { type: integer, minimum: 1, maximum: 5, default: 3 }
+                    maxExtraDuration: { type: number, minimum: 0, maximum: 1800, default: 420 }
+                    maxFixExtraDuration: { type: number, minimum: 0, maximum: 600, default: 180 }
+                    profile:
+                      type: string
+                      enum: [safer, direct, explore, chill, blank]
+                    geometry: { type: string, enum: [geojson, polyline, polyline6], default: geojson }
+                    steps: { type: boolean, default: false }
 
     DetoursRequest:
       allOf:
@@ -2017,3 +2053,80 @@ components:
           type: object
           additionalProperties: { $ref: "#/components/schemas/CoverageRegionEntry" }
         engine: { $ref: "#/components/schemas/CoverageEngine" }
+
+    Hotspot:
+      type: object
+      required: [id, rank, kind, severity, score, street, inputSpan, coord, bbox, distance, duration]
+      properties:
+        id: { type: string }
+        rank: { type: integer, minimum: 1 }
+        kind:
+          type: string
+          enum: [unprotected_busy, unsignalized_crossing, steps, rough_surface, steep_climb]
+        severity:
+          type: string
+          enum: [high, medium]
+        score: { type: number }
+        street: { type: string }
+        inputSpan:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { type: integer, minimum: 0 }
+        coord: { $ref: "#/components/schemas/LngLat2" }
+        bbox: { type: array, minItems: 4, maxItems: 4, items: { type: number } }
+        distance: { type: number }
+        duration: { type: number }
+        lanes: { type: integer }
+        maxspeed: { type: number }
+        surface: { type: string }
+        gradePct: { type: number }
+        ascent: { type: number }
+
+    RepairDelta:
+      type: object
+      required: [ascent, busyMeters, distance, duration, unprotectedBusyMeters, unsignalizedBusyCrossings]
+      properties:
+        ascent: { type: number }
+        busyMeters: { type: number }
+        distance: { type: number }
+        duration: { type: number }
+        unprotectedBusyMeters: { type: number }
+        unsignalizedBusyCrossings: { type: integer }
+
+    RepairEntry:
+      type: object
+      required: [hotspotId, hotspotKind, street, replaceSpan, originalSummary, bypassSummary, delta, geometry]
+      properties:
+        hotspotId: { type: string }
+        hotspotKind:
+          type: string
+          enum: [unprotected_busy, unsignalized_crossing, steps, rough_surface, steep_climb]
+        street: { type: string }
+        replaceSpan:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items: { type: integer, minimum: 0 }
+        originalSummary: { $ref: "#/components/schemas/RouteSummary" }
+        bypassSummary: { $ref: "#/components/schemas/RouteSummary" }
+        delta: { $ref: "#/components/schemas/RepairDelta" }
+        geometry:
+          oneOf:
+            - $ref: "#/components/schemas/GeoJsonLineString"
+            - { type: string }
+        steps:
+          type: array
+          items: { $ref: "#/components/schemas/Step" }
+
+    RepairSummary:
+      type: object
+      required: [busyMetersAvoided, fixCount, summary, totalExtraDistance, totalExtraDuration, unprotectedBusyMetersAvoided, unsignalizedCrossingsAvoided]
+      properties:
+        busyMetersAvoided: { type: number }
+        fixCount: { type: integer, minimum: 0 }
+        summary: { $ref: "#/components/schemas/RouteSummary" }
+        totalExtraDistance: { type: number }
+        totalExtraDuration: { type: number }
+        unprotectedBusyMetersAvoided: { type: number }
+        unsignalizedCrossingsAvoided: { type: integer }

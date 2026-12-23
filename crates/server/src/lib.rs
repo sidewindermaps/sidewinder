@@ -59,7 +59,7 @@ mod telemetry;
 pub use admission::{AllowedMethod, Endpoint, QueueKind};
 pub use family::{Family, Mount};
 pub use map::{DEFAULT_REGION, Map};
-pub use shape::{GeometryFormat, Leg, piece_traffic_label, shape, shape_legs, shape_legs_kept, shape_with_cues};
+pub use shape::{GeometryFormat, Leg, piece_traffic_label, shape, shape_legs, shape_legs_kept, shape_legs_kept_with_levels, shape_with_cues};
 
 // The endpoints, a family a module: each its request, checks, handler and answer.
 mod annotate;
@@ -78,7 +78,7 @@ mod sketch;
 mod snap;
 pub mod transit;
 pub mod trip_end;
-pub use annotate::{AnnotateBody, remap_group, unmatched_spans};
+pub use annotate::{AnnotateBody, audit_crossings_for_group, remap_group, unmatched_spans};
 pub use compare::{CompareBody, CompareSpec};
 pub use detours::DetoursBody;
 pub use isochrone::IsochroneBody;

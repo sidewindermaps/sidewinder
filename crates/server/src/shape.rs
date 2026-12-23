@@ -782,12 +782,20 @@ pub fn shape_legs(p: &Params, legs: &[Leg]) -> Value {
 /// As `shape_legs`, with the index into the legs' joined line of each kept
 /// answer coordinate (the legs' points in order, a shared stop once).
 pub fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool) -> (Value, Vec<usize>) {
+    let (v, kept, _) = shape_legs_kept_with_levels(p, legs, ramp_crossings);
+    (v, kept)
+}
+
+/// As `shape_legs_kept`, also returning `(raw_coord_index, light, level)` aligned
+/// 1:1 with `answer.crossings` so callers can build exact `AuditCrossing` entries.
+pub fn shape_legs_kept_with_levels(p: &Params, legs: &[Leg], ramp_crossings: bool) -> (Value, Vec<usize>, Vec<(usize, bool, u8)>) {
     let opts = ShapeOptions {
         ramp_crossings,
         ..ShapeOptions::default()
     };
-    let (answer, kept, _, _) = shape_legs_typed(p, legs, opts, false, |_, _, _| {});
-    (serde_json::to_value(&answer).expect("shaped route"), kept)
+    let full = shape_legs_full(p, legs, opts, false, &[], false, |_, _, _| {});
+    let raw_crossings = full.raw_crossings.unwrap_or_default();
+    (serde_json::to_value(&full.answer).expect("shaped route"), full.kept, raw_crossings)
 }
 
 /// Full output from `shape_legs_full` for callers (like `/v1/compare`) that need
