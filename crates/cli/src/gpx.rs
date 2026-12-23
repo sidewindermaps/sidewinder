@@ -248,9 +248,9 @@ pub fn parse_gpx_segments(xml: &str) -> Result<Vec<Vec<[f64; 2]>>> {
         rte_segs.push(loose_rte);
     }
 
-    let trk_count: usize = trk_segs.iter().map(Vec::len).sum();
-    let chosen = if trk_count >= 2 { trk_segs } else { rte_segs };
-    let chosen: Vec<Vec<[f64; 2]>> = chosen.into_iter().filter(|s| s.len() >= 2).collect();
+    trk_segs.retain(|s| s.len() >= 2);
+    rte_segs.retain(|s| s.len() >= 2);
+    let chosen = if !trk_segs.is_empty() { trk_segs } else { rte_segs };
     if chosen.is_empty() {
         bail!("GPX file needs at least 2 <trkpt> or <rtept> coordinates");
     }
@@ -443,6 +443,16 @@ mod tests {
               </gpx:rte>\n\
             </gpx:gpx>";
         assert_eq!(parse_gpx(complex).unwrap(), vec![[-90.25, 38.6], [-90.24, 38.61]]);
+
+        // Two singleton <trkseg> blocks still fall back to a valid multi-point <rte>.
+        let two_singletons = r#"<gpx>
+            <trk>
+              <trkseg><trkpt lat="0" lon="0"/></trkseg>
+              <trkseg><trkpt lat="1" lon="1"/></trkseg>
+            </trk>
+            <rte><rtept lat="38.60" lon="-90.25"/><rtept lat="38.61" lon="-90.24"/></rte>
+        </gpx>"#;
+        assert_eq!(parse_gpx(two_singletons).unwrap(), vec![[-90.25, 38.6], [-90.24, 38.61]]);
 
         // Multi-segment track preserves separate <trkseg> blocks without flattening.
         let multi = r#"<gpx><trk>

@@ -596,6 +596,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn off_islands_never_teleports_across_short_hard_barrier() {
+        use sidewinder_core::test_support::Network;
+        // Small west side (< 5,000 edges) linked to a large east side by a 100 m bridge
+        // (edge 2: x = 0.0010..0.0020), plus an east-side street running 100 m north of `a`
+        // (within 500 m SNAP_M). If `off_islands` checked the overlaid metric, it would mistake
+        // the west side for a disconnected island and teleport `a` north onto the east side.
+        let mut nodes = vec![
+            [0, 0],        // 0
+            [10000, 0],    // 1 (west bridgehead)
+            [20000, 0],    // 2 (east bridgehead, ~110 m away < 500 m)
+            [80000, 0],    // 3 (far east destination > 500 m)
+            [0, 1000],     // 4 (east-connected street ~110 m north of `a`)
+            [20000, 1000], // 5
+        ];
+        for k in 0..210 {
+            nodes.push([-(k + 1) * 500, 0]);
+        }
+        for k in 0..210 {
+            nodes.push([80000 + (k + 1) * 500, 0]);
+        }
+        let mut n = Network::new(&nodes);
+        n.edge(0, 1); // 0 (west)
+        n.edge(2, 3); // 1 (east)
+        n.edge(1, 2); // 2 (100 m bridge)
+        n.edge(4, 5); // 3 (east-connected street 110 m north of `a`)
+        n.edge(5, 2); // 4 (connects node 4/5 strictly to east side)
+        for k in 0..209 {
+            n.edge(6 + k, 7 + k);
+        }
+        n.edge(0, 6);
+        for k in 0..209 {
+            n.edge(216 + k, 217 + k);
+        }
+        n.edge(3, 216);
+        let g: &'static Graph = Box::leak(Box::new(n.build()));
+        let app = Arc::new(App::of(Map::new(g)));
+
+        let (a, b) = ([0.0005, 0.0], [0.0075, 0.0]);
+        let bridge_poly = json!([[0.0012, -0.0004], [0.0018, -0.0004], [0.0018, 0.0004], [0.0012, 0.0004]]);
+        // Unblocked: routes across edge 2 cleanly.
+        let (st, ok) = post(&app, "route", &json!({"waypoints": [a, b]})).await;
+        assert_eq!(st, 200, "{ok}");
+        // Hard-blocked: must return 422 no_route rather than teleporting `a` 110 m north onto edge 3.
+        let (st, cut) = post(
+            &app,
+            "route",
+            &json!({"waypoints": [a, b], "avoid": [{"id": "br", "polygon": bridge_poly, "hard": true}]}),
+        )
+        .await;
+        assert_eq!((st, cut["code"].as_str()), (422, Some("no_route")), "{cut}");
+    }
+
+    #[tokio::test]
     async fn hard_barrier_does_not_teleport_via_off_islands_and_covers_all_avoid_endpoints() {
         use sidewinder_core::test_support::Network;
         // East/west halves linked by a single bridge (edge 2) across a 600 m gap (> 500 m SNAP_M),

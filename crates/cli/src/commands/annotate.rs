@@ -76,15 +76,26 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut all_points: Vec<[f64; 2]> = Vec::new();
     let mut all_runs: Vec<matching::Run> = Vec::new();
+    let mut unmatched: Vec<[usize; 2]> = Vec::new();
     for seg in &segments {
         let seg_len: f64 = seg.windows(2).map(|w| haversine(w[0], w[1])).sum();
-        let offset = all_points.len() as f64;
+        let offset_idx = all_points.len();
+        let offset = offset_idx as f64;
         all_points.extend_from_slice(seg);
         if seg_len < 1.0 {
+            if seg.len() >= 2 {
+                unmatched.push([offset_idx, offset_idx + seg.len() - 1]);
+            }
             continue;
         }
         let matched = matching::match_line(&g, &m, &snapper, seg, &SearchControl::request(), Some(&mut search))
             .map_err(|_| anyhow::anyhow!("matching stopped before finishing"))?;
+        // Compute unmatched spans per segment so a break between <trkseg> blocks
+        // never creates a phantom unmatched span across the segment boundary.
+        let seg_spans: Vec<(f64, f64)> = matched.runs.iter().map(|r| (r.from, r.to)).collect();
+        for [a, b] in unmatched_spans(&seg_spans, seg.len()) {
+            unmatched.push([offset_idx + a, offset_idx + b]);
+        }
         for (idx, mut run) in matched.runs.into_iter().enumerate() {
             if idx == 0 {
                 // Never join consecutive matches across separate GPX `<trkseg>` / `<rte>` segments.
@@ -148,7 +159,6 @@ pub fn run(args: Args) -> Result<()> {
     }
     all_crossings.sort_by_key(|c| c["index"].as_u64());
 
-    let unmatched = unmatched_spans(&all_runs.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(), all_points.len());
     let matched_m: f64 = all_runs.iter().map(|r| r.to_m - r.from_m).sum();
     let share = if unmatched.is_empty() {
         1.0
