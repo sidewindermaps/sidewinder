@@ -45,6 +45,17 @@ pub struct Snap {
     pub dist_m: f32,
     /// Original query point; None means the centreline (either side within 2 m).
     pub original: Option<[f64; 2]>,
+    /// Optional heading restriction: `Some(0)` allows only `edge * 2` (forward),
+    /// `Some(1)` only `edge * 2 + 1` (backward), and `None` allows either direction.
+    pub dir: Option<u8>,
+}
+
+impl Snap {
+    /// Whether this snap permits starting or finishing on directed edge `de`.
+    #[inline]
+    pub fn allows(&self, de: u32) -> bool {
+        self.dir.is_none_or(|d| (de & 1) as u8 == d)
+    }
 }
 
 /// How many directions one search may settle before giving up. Missouri's
@@ -744,7 +755,7 @@ impl Search {
     /// fall back to A* while preserving the TT-CCH settle count in telemetry.
     fn try_turn_table(&mut self, g: &Graph, m: &Metric, src: &Snap, dst: &Snap) -> TurnTableAttempt {
         use crate::hierarchy::turn_table::{Outcome, QueryResult};
-        if self.disable_turn_tables {
+        if self.disable_turn_tables || src.dir.is_some() || dst.dir.is_some() {
             self.last_turn_table = Outcome::Ineligible;
             return TurnTableAttempt::Fallback(0);
         }
@@ -1054,7 +1065,12 @@ impl Search {
         } else {
             None
         };
-        let seeds = pot.map(|_| [(enter_f, partial(et * 2, dst.frac)), (enter_b, partial(et * 2 + 1, 1.0 - dst.frac))]);
+        let seeds = pot.map(|_| {
+            [
+                (enter_f, if dst.allows(tf) { partial(tf, dst.frac) } else { INF }),
+                (enter_b, if dst.allows(tb) { partial(tb, 1.0 - dst.frac) } else { INF }),
+            ]
+        });
         // A way on to the finish runs at least the straight line to it, less
         // the last stretch (whose share the potential's seeds already carry):
         // what an estimate's weight a metre is added for (`cost::bound`).
@@ -1095,7 +1111,7 @@ impl Search {
                 // secondary bound pays zero per-node overhead in the A* loop.
                 let (mut s1, mut s2) = (INF, INF);
                 for (de, v) in [(es * 2, he_s.to), (es * 2 + 1, he_s.from)] {
-                    if !m.usable(de) {
+                    if !m.usable(de) || !src.allows(de) {
                         continue;
                     }
                     let rem_m = if e.per_m > 0.0 || e2.per_m > 0.0 {
@@ -1143,7 +1159,11 @@ impl Search {
         // Reuse `blend_scratch` whenever neither `blend` nor `secondary` is active;
         // allocate `dist_scratch` only when both `secondary` and `dist` run together.
         let dist_q: &std::cell::RefCell<potential::Query> = if blend.is_none() && !use_secondary { blend_scratch } else { dist_scratch };
-        let (uf, ub) = if dist_eligible { (m.usable(tf), m.usable(tb)) } else { (false, false) };
+        let (uf, ub) = if dist_eligible {
+            (m.usable(tf) && dst.allows(tf), m.usable(tb) && dst.allows(tb))
+        } else {
+            (false, false)
+        };
         let d_seeds = [(enter_f, if uf { 0.0f32 } else { INF }), (enter_b, if ub { 0.0f32 } else { INF })];
         let min_last_m = if dist_eligible {
             let sf_share = dst.frac.clamp(0.0, 1.0);
@@ -1177,7 +1197,7 @@ impl Search {
             drop(qd);
             let (mut cur_src, mut new_src) = (INF, INF);
             for (de, v) in [(es * 2, he_s.to), (es * 2 + 1, he_s.from)] {
-                if !m.usable(de) {
+                if !m.usable(de) || !src.allows(de) {
                     continue;
                 }
                 let hav_m = haversine(g.coord(v), target);
@@ -1356,7 +1376,7 @@ impl Search {
         let barred = |from: u32, arc: u32| M::STAGED && (arc == from ^ 1 || !machine.allows(arc));
         if SIDES {
             for (de, share) in [(sf, 1.0 - src.frac), (sb, src.frac)] {
-                if !m.usable(de) || (M::STAGED && !machine.allows(de)) {
+                if !m.usable(de) || !src.allows(de) || (M::STAGED && !machine.allows(de)) {
                     continue;
                 }
                 let (lo, hi) = seeded(de);
@@ -1365,6 +1385,7 @@ impl Search {
                     let id = sides::id(g, de, side);
                     let w = weight(de) * sides::factor(m, de, side);
                     if es == et
+                        && dst.allows(de)
                         && ((de == sf && dst.frac >= src.frac) || (de == sb && dst.frac <= src.frac))
                         && target_sides[(de & 1) as usize].contains(&side)
                         && passed_along(de)
@@ -1383,11 +1404,11 @@ impl Search {
         } else {
             let allowed = |de: u32| !M::STAGED || machine.allows(de);
             if es == et {
-                if dst.frac >= src.frac && m.usable(sf) && allowed(sf) && passed_along(sf) {
+                if dst.frac >= src.frac && m.usable(sf) && src.allows(sf) && dst.allows(sf) && allowed(sf) && passed_along(sf) {
                     best = portion(weight(sf), dst.frac - src.frac);
                     best_end = Some((NONE, start, sf));
                 }
-                if dst.frac <= src.frac && m.usable(sb) && allowed(sb) && passed_along(sb) {
+                if dst.frac <= src.frac && m.usable(sb) && src.allows(sb) && dst.allows(sb) && allowed(sb) && passed_along(sb) {
                     let c = portion(weight(sb), src.frac - dst.frac);
                     if c < best {
                         best = c;
@@ -1396,7 +1417,7 @@ impl Search {
                 }
             }
             for (de, share) in [(sf, 1.0 - src.frac), (sb, src.frac)] {
-                if m.usable(de) && allowed(de) {
+                if m.usable(de) && src.allows(de) && allowed(de) {
                     let (lo, hi) = seeded(de);
                     let stage = machine.after(start, de, lo, hi);
                     let d = portion(weight(de), share);
@@ -1505,7 +1526,7 @@ impl Search {
                         }
                         let w = w * sides::factor(m, arc, os);
                         let next = sides::id(g, arc, os);
-                        if arc >> 1 == et && target_sides[(arc & 1) as usize].contains(&os) && {
+                        if arc >> 1 == et && dst.allows(arc) && target_sides[(arc & 1) as usize].contains(&os) && {
                             let (lo, hi) = finishing(arc);
                             machine.done(machine.after(stage, arc, lo, hi))
                         } {
@@ -1529,14 +1550,14 @@ impl Search {
                     let (lo, hi) = finishing(arc);
                     !barred(physical, arc) && machine.done(machine.after(stage, arc, lo, hi))
                 };
-                if v == enter_f && wf.is_finite() && via.next_state::<VIA>(de, tf) != NONE && finishes(tf) {
+                if v == enter_f && wf.is_finite() && dst.allows(tf) && via.next_state::<VIA>(de, tf) != NONE && finishes(tf) {
                     let c = d + m.turn(physical, tf) + portion(wf, dst.frac);
                     if c < best {
                         best = c;
                         best_end = Some((de, stage, tf));
                     }
                 }
-                if v == enter_b && wb.is_finite() && via.next_state::<VIA>(de, tb) != NONE && finishes(tb) {
+                if v == enter_b && wb.is_finite() && dst.allows(tb) && via.next_state::<VIA>(de, tb) != NONE && finishes(tb) {
                     let c = d + m.turn(physical, tb) + portion(wb, 1.0 - dst.frac);
                     if c < best {
                         best = c;

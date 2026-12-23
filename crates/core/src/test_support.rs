@@ -192,6 +192,7 @@ pub fn at(g: &Graph, edge: u32, fraction: f64) -> Snap {
                 seg: i as u32,
                 dist_m: 0.0,
                 original: None,
+                dir: None,
                 point: [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])],
             };
         }

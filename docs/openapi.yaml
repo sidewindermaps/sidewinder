@@ -1021,13 +1021,25 @@ components:
 
     AvoidEntry:
       type: object
-      required: [id, point]
+      required: [id]
       additionalProperties: false
+      oneOf:
+        - required: [point]
+          not: { required: [polygon] }
+        - required: [polygon]
+          not: { required: [point, radius] }
       properties:
         id: { type: string, minLength: 1, maxLength: 64 }
         point: { $ref: "#/components/schemas/LngLat2" }
+        polygon:
+          type: array
+          minItems: 3
+          maxItems: 64
+          description: "Open or closed ring of `[lng, lat]` vertices (bbox span <= 25 km, area 1 m^2 to 100 km^2)"
+          items: { $ref: "#/components/schemas/LngLat2" }
         radius: { type: number, minimum: 1, maximum: 50, default: 15 }
         penalty: { type: number, minimum: 0, maximum: 3600, default: 120 }
+        hard: { type: boolean, default: false, description: "Strictly exclude matching stretches instead of adding a soft penalty" }
         mode: { type: string, enum: [bike, walk, car] }
 
     AvoidResponse:
@@ -1082,6 +1094,8 @@ components:
             maxExtraDuration: { type: number, minimum: 0, maximum: 3600 }
             id: { type: string, maxLength: 64 }
             place: { type: string, minLength: 1, maxLength: 128 }
+            heading: { type: number, minimum: 0, exclusiveMaximum: 360, description: "Stops only: compass heading in degrees clockwise from true north" }
+            headingTolerance: { type: number, exclusiveMinimum: 0, maximum: 180, default: 45, description: "Stops only; requires `heading`" }
         - type: object
           required: [ref]
           additionalProperties: false
@@ -1139,6 +1153,8 @@ components:
             point: { $ref: "#/components/schemas/LngLat2" }
             maxDistance: { type: number, exclusiveMinimum: 0, maximum: 50 }
             kind: { type: string, enum: [street, path] }
+            heading: { type: number, minimum: 0, exclusiveMaximum: 360, description: "Compass heading in degrees clockwise from true north" }
+            headingTolerance: { type: number, exclusiveMinimum: 0, maximum: 180, default: 45, description: "Allowed heading difference in degrees; requires `heading`" }
 
     SnapResponse:
       type: object
@@ -1146,6 +1162,7 @@ components:
       properties:
         point: { $ref: "#/components/schemas/LngLat2" }
         distance: { type: number }
+        bearing: { type: number, minimum: 0, exclusiveMaximum: 360, description: "Matched directed edge travel bearing (present when `heading` is supplied)" }
         profile: { $ref: "#/components/schemas/ProfileEcho" }
         attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
         meta: { $ref: "#/components/schemas/Meta" }

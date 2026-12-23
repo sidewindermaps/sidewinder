@@ -172,7 +172,7 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     // on cross-state legs) provided Direct either has no via-bans (cannot fall
     // back to A*) or carries a valid hierarchy potential (so a rare ViaBanFallback
     // runs potential-guided Direct A*, never unguided straight-line A*).
-    let mut dm = if turn_table_eligible(m, single_leg, search.disable_turn_tables) {
+    let mut dm = if a.dir.is_none() && b.dir.is_none() && turn_table_eligible(m, single_leg, search.disable_turn_tables) {
         Some(metric_for(direct.clone()))
     } else {
         None

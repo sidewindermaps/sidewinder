@@ -31,6 +31,7 @@ fn snap(g: &Graph, id: i64, frac: f64) -> Snap {
         seg: 0,
         dist_m: 0.0,
         original: None,
+        dir: None,
     }
 }
 fn routes(g: &Graph, model: &str) -> bool {

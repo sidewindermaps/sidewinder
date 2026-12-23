@@ -314,11 +314,14 @@ name a private street as any other; its sidewalks are unknown to `sides`.
 
 ### Heads-ups: `avoid`
 
-The six route-search endpoints accept optional `avoid`, a list of up to 64 heads-ups:
+The six route-search endpoints accept optional `avoid`, a list of up to 64
+point or polygon entries:
 
 ```json
-{"avoid": [{"id": "spot:123", "point": [-90.25, 38.61],
-            "radius": 15, "penalty": 120, "mode": "bike"}]}
+{"avoid": [
+  {"id": "spot:123", "point": [-90.25, 38.61], "radius": 15, "penalty": 120, "mode": "bike"},
+  {"id": "zone:bridge", "polygon": [[-90.251, 38.609], [-90.249, 38.609], [-90.249, 38.611], [-90.251, 38.611], [-90.251, 38.609]], "hard": true}
+]}
 ```
 
 Each entry has only these fields:
@@ -326,9 +329,11 @@ Each entry has only these fields:
 | Field | Means |
 |---|---|
 | `id` | Required string, 1–64 characters. Returned unchanged. |
-| `point` | Required pair `[lng, lat]`, on Earth. Exactly two finite numbers. |
-| `radius` | Finite metres, 1–50 inclusive; default 15. |
-| `penalty` | Finite cost, 0–3600 inclusive; default 120. Seconds on an ideal street, like turn costs. |
+| `point` | Point entry: pair `[lng, lat]`, on Earth. Exactly two finite numbers. Supply either `point` or `polygon`, not both. |
+| `radius` | Point entries only. Finite metres, 1–50 inclusive; default 15. |
+| `polygon` | Polygon entry: 3 to 64 finite `[lng, lat]` vertices (open or GeoJSON closed ring). Bounding box width and height must each be at most 25 km, and area must be between 1 m² and 100 km². Supply either `point` or `polygon`, not both. |
+| `penalty` | Finite cost, 0–3600 inclusive; default 120. Seconds on an ideal street, like turn costs. Ignored when `hard: true`. |
+| `hard` | Optional boolean, default `false`. When `true`, matched stretches are strictly excluded instead of penalized (usable on both points and polygons, across bike, walk, and car). |
 | `mode` | Optional `bike`, `walk` or `car`; omitted applies to all modes. Other-mode entries are ignored. |
 
 Invalid entries, extra entry fields, more than 64 entries, wrong types or
@@ -336,16 +341,23 @@ Invalid entries, extra entry fields, more than 64 entries, wrong types or
 "Couldn't read that request: ..."}`. Other ordinary request fields
 retain their existing handling. An empty `avoid` list is valid.
 
-On each searched map, a heads-up matches **every usable stretch** whose
-geometry passes within its radius, in either direction. Parallel streets,
+On each searched map, a point entry matches **every usable stretch** whose
+geometry passes within its radius, and a polygon entry matches **every usable
+stretch** whose geometry intersects the polygon (endpoint inside, crossing the
+boundary, or touching the boundary), in either direction. Parallel streets,
 the far carriageway and bridges at the same location can all match.
-Penalties from different entries add. Each traversal pays the stretch's
+Penalties from different soft entries add. Each traversal pays the stretch's
 addition once; a partial first or last stretch pays its travelled share.
-These are soft preferences: endpoints snap as before, and a route can still
-take the affected street when going round costs more. The addition changes
-route choice, never reported moving time, distance, climbing or instructions
-for the same travelled path. The client filters visibility, moderation and
-expiry before sending; Sidewinder keeps no reports and reads no note text.
+Soft entries (`hard: false`) are preferences: endpoints snap as before, and a
+route can still take the affected street when going round costs more. Hard
+exclusions (`hard: true`) forbid traversing and snapping onto matched stretches
+(returning 422 `no_route` if all paths are blocked, or 422 `not_near` if no
+unblocked street remains within snap range), and bypass Turn-Table CCH shortcuts
+so exclusions are enforced identically across bike, walk, and car on routes,
+matrices, isochrones, detours, loops, and sketches. Additions never change
+reported moving time, distance, climbing or instructions for the same travelled
+path. The client filters visibility, moderation and expiry before sending;
+Sidewinder keeps no reports and reads no note text.
 
 Requests that supply `avoid` get an additive object, including empty lists:
 
@@ -390,8 +402,10 @@ small radius; Sidewinder checks that target against the routable map.
 | `maxDistance` | Required finite radius in metres, greater than 0 and at most 50. |
 | `mode`, `profile`, `preferences`, `modifiers` | The same defaults, settings and validation as `/v1/route`. |
 | `kind` | Optional `street` or `path`. Omitted means either. `path` includes cycleways, footways, paths, pedestrian ways, steps, bridleways, platforms and corridors. `street` includes the other road classes and living streets. Tracks accept either kind: a base map can draw them as roads, while a designated-bike overlay draws them as trails. |
+| `heading` | Optional compass heading in degrees `[0, 360)`, clockwise from true north. Restricts snapping to usable directed edges whose travel bearing at the projected segment lies within `headingTolerance` of `heading`. |
+| `headingTolerance` | Optional tolerance in degrees `(0, 180]`, default `45`. Requires `heading`. |
 
-The answer is `{"point": [lng, lat], "distance": metres}`, with `attribution`, `meta` and `profile`. `point` lies on
+The answer is `{"point": [lng, lat], "distance": metres}`, with `attribution`, `meta` and `profile` (plus `bearing`, the matched edge's travel bearing in degrees `[0, 360)`, when `heading` is supplied). `point` lies on
 the selected graph geometry and `distance` is its distance from the requested
 point, no greater than `maxDistance`. This keeps the ordinary snapping rules:
 profile access, small disconnected islands, closed gates, motorway/trunk,
@@ -400,11 +414,13 @@ access, as `/v1/route` does; it does not enable placing a point on an otherwise
 forbidden endpoint.
 
 The projection is checked again with ordinary `/v1/route` snapping on the
-same map and with the same settings. If that would move it, or switch the
+same map and with the same settings (and the same `heading` / `headingTolerance`
+when supplied). If that would move it, or switch the
 requested kind, the request answers 422 `not_near`. A kind filter therefore
 cannot put a waypoint behind a closed gate that routing would snap away from.
-No matching way within the radius also answers `not_near`; no map answers
-422 `off_map`. Invalid coordinates, radius, kind or settings answer
+No matching way within the radius (or within `headingTolerance` when `heading`
+is set) also answers `not_near`; no map answers 422 `off_map`. Invalid
+coordinates, radius, kind, heading, headingTolerance or settings answer
 400 `bad_request`.
 
 This establishes an endpoint, not a route to another endpoint. Clients must
@@ -463,6 +479,8 @@ A waypoint is `[lng, lat]`, a stop, or an object:
 | `maxExtraDuration` | Pass-by points only. Seconds, 0 to 3,600: drop the point if passing it adds more than this to the route's time. Without it, a point the route can pass is always passed. |
 | `id` | Pass-by points only. A string of at most 64 characters, the client's own name for the point, echoed in its `passes` entry. |
 | `place` | Pass-by points only (1.1.0). A place id from the server's active place source (or an alias resolved by a custom `PlaceSource`), 1 to 128 characters, echoed in its `passes` entry. Where the place source for the region holding the point has that place's outline (a park, a campus), the point is passed within `within` of the outline's edge, or inside it, as `passPlaces` passes it; otherwise at `point`, as without it. An unknown or closed place, or a place source that can't be read, is passed at `point`: never an error. This is how a client keeps the places `passPlaces` picked as the rider goes (below). |
+| `heading` | Stops only (`pass` omitted or `false`). Optional compass heading in degrees `[0, 360)`, clockwise from true north. Restricts snapping and start/arrival edge directions to those aligned within `headingTolerance` of `heading`, avoiding wrong-way carriageway snaps and spurious U-turns on divided streets. |
+| `headingTolerance` | Stops only. Optional tolerance in degrees `(0, 180]`, default `45`. Requires `heading`. |
 
 A pass-by point is **passed, not reached**: the route counts as passing it once its line comes within `within` metres, from whichever street is cheapest under the route's profile, and it goes on without stopping. Its heading and turn history carry across the point (it is one leg with the stops either side), and it gets no step: no "Waypoint" step and no U-turn. Pass-by points between two stops are passed in the order given, each after the one before. The route never rides back along its way to pass one: it never turns back on a street, and a way out and back round a block is searched again with the way back closed. Stops behave as they always have.
 

@@ -552,6 +552,7 @@ fn one_labelled_seed_equals_the_existing_tree() {
                 seg: 0,
                 dist_m: 0.0,
                 original: None,
+                dir: None,
             };
             let seed = Seed {
                 snap,

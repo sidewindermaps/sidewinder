@@ -97,6 +97,7 @@ fn the_built_network_routes_each_traveller_around_their_closure() {
                 seg: 0,
                 dist_m: 0.0,
                 original: None,
+                dir: None,
             }
         };
         for model in ["safer", "direct", "explore", "scofflaw", "walk-direct"] {

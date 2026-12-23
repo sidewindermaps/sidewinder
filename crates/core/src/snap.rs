@@ -12,7 +12,7 @@
 //! to rebuild when a server starts, and about 1 byte of memory per stretch.
 
 use crate::cost::{self, Metric};
-use crate::geo::{haversine, interpolate, to_deg};
+use crate::geo::{bearing, haversine, interpolate, longitude_delta, to_deg};
 use crate::graph::{self, Graph};
 use crate::kinds::RoadClass;
 use crate::search::Snap;
@@ -25,7 +25,268 @@ const LEAF: usize = 16;
 const FANOUT: usize = 16;
 /// Islands under this many usable stretches are never snapped to.
 pub const MIN_NETWORK_EDGES: u32 = 200;
+/// Default angular tolerance around a requested waypoint heading, degrees.
+pub const DEFAULT_HEADING_TOLERANCE_DEG: f64 = 45.0;
+/// Maximum vertices accepted in an avoid polygon ring (open or closed).
+pub const MAX_AVOID_POLYGON_VERTICES: usize = 64;
+/// Maximum local width or height of an avoid polygon bounding box, metres.
+pub const MAX_AVOID_POLYGON_SPAN_M: f64 = 25_000.0;
+/// Minimum planar area of a non-degenerate avoid polygon, square metres.
+pub const MIN_AVOID_POLYGON_AREA_M2: f64 = 1.0;
+/// Maximum planar area of an avoid polygon, square metres (100 km^2).
+pub const MAX_AVOID_POLYGON_AREA_M2: f64 = 100_000_000.0;
 const MAGIC: u32 = 0x32504e53; // "SNP2"
+
+/// Optional compass heading constraint for endpoint snapping.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadingFilter {
+    /// Compass heading in degrees `[0, 360)`, clockwise from true north.
+    pub heading: f64,
+    /// Allowed angular difference in degrees `(0, 180]`.
+    pub tolerance: f64,
+}
+
+/// Shortest angular difference in degrees `[0, 180]` between two compass bearings.
+#[inline]
+pub fn angular_diff_deg(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// Travel bearing (degrees `[0, 360)`) of directed edge `de` at geometry segment `seg`.
+/// Scans neighboring segments if the projected segment is degenerate (zero length).
+pub fn segment_bearing(g: &Graph, de: u32, seg: u32) -> Option<f64> {
+    let pts = g.edge_points((de >> 1) as usize);
+    if pts.len() < 2 {
+        return None;
+    }
+    let last_seg = pts.len() - 2;
+    let idx = (seg as usize).min(last_seg);
+    let forward = de & 1 == 0;
+    let try_seg = |i: usize| {
+        let (a, b) = if forward { (pts[i], pts[i + 1]) } else { (pts[i + 1], pts[i]) };
+        (a != b).then(|| bearing([to_deg(a[0]), to_deg(a[1])], [to_deg(b[0]), to_deg(b[1])]))
+    };
+    if let Some(b) = try_seg(idx) {
+        return Some(b);
+    }
+    for step in 1..=last_seg {
+        if let Some(i) = idx.checked_add(step).filter(|&i| i <= last_seg)
+            && let Some(b) = try_seg(i)
+        {
+            return Some(b);
+        }
+        if let Some(i) = idx.checked_sub(step)
+            && let Some(b) = try_seg(i)
+        {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// Representative travel bearing (degrees `[0, 360)`) at `snap` for API responses.
+/// Honors `snap.dir` when restricted; otherwise prefers the usable direction closest
+/// to `heading` (if supplied) or the first usable direction.
+pub fn matched_bearing(g: &Graph, m: &Metric, snap: &Snap, heading: Option<HeadingFilter>) -> Option<f64> {
+    if let Some(d) = snap.dir {
+        return segment_bearing(g, snap.edge * 2 + u32::from(d), snap.seg);
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for de in [snap.edge * 2, snap.edge * 2 + 1] {
+        let usable = if m.p.alleycat {
+            cost::bike_usable(g, de) || (m.rider_view().is_some() && cost::opened_bike_usable(g, de))
+        } else {
+            m.usable(de)
+        };
+        if !usable {
+            continue;
+        }
+        let Some(b) = segment_bearing(g, de, snap.seg) else {
+            continue;
+        };
+        let score = heading.map_or(0.0, |h| angular_diff_deg(b, h.heading));
+        if best.is_none_or(|(s, _)| score < s) {
+            best = Some((score, b));
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
+/// Validated polygon projected into local metres around `origin`.
+struct LocalPolygon {
+    origin: [f64; 2],
+    cos_lat: f64,
+    verts: Vec<[f64; 2]>,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl LocalPolygon {
+    fn new(ring: &[[f64; 2]]) -> std::result::Result<Self, &'static str> {
+        if ring.len() < 3 {
+            return Err("an avoid polygon needs at least 3 vertices.");
+        }
+        if ring.len() > MAX_AVOID_POLYGON_VERTICES {
+            return Err("an avoid polygon accepts at most 64 vertices.");
+        }
+        for p in ring {
+            if !(-180.0..=180.0).contains(&p[0]) || !(-90.0..=90.0).contains(&p[1]) {
+                return Err("an avoid polygon vertex must be [longitude, latitude] on Earth.");
+            }
+        }
+        let raw = if ring.len() >= 2 && ring.last() == Some(&ring[0]) {
+            &ring[..ring.len() - 1]
+        } else {
+            ring
+        };
+        if raw.len() < 3 {
+            return Err("an avoid polygon needs at least 3 distinct vertices.");
+        }
+        let origin = raw[0];
+        let mean_lat = raw.iter().map(|p| p[1]).sum::<f64>() / raw.len() as f64;
+        let cos_lat = mean_lat.to_radians().cos().abs().max(1e-6);
+        let mx = cos_lat * 111_320.0;
+        let my = 110_540.0;
+        let mut verts = Vec::with_capacity(raw.len());
+        let (mut min_dx, mut max_dx) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for p in raw {
+            let dx_deg = longitude_delta(origin[0], p[0]);
+            min_dx = min_dx.min(dx_deg);
+            max_dx = max_dx.max(dx_deg);
+            let x = dx_deg * mx;
+            let y = (p[1] - origin[1]) * my;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            verts.push([x, y]);
+        }
+        if max_dx - min_dx > 180.0 {
+            return Err("an avoid polygon cannot span more than 180 degrees of longitude.");
+        }
+        if max_x - min_x > MAX_AVOID_POLYGON_SPAN_M || max_y - min_y > MAX_AVOID_POLYGON_SPAN_M {
+            return Err("an avoid polygon bounding box must be at most 25 km across.");
+        }
+        let mut area2 = 0.0;
+        for i in 0..verts.len() {
+            let a = verts[i];
+            let b = verts[(i + 1) % verts.len()];
+            area2 += a[0] * b[1] - b[0] * a[1];
+        }
+        let area = area2.abs() * 0.5;
+        if !area.is_finite() || area < MIN_AVOID_POLYGON_AREA_M2 {
+            return Err("an avoid polygon must enclose at least 1 square metre.");
+        }
+        if area > MAX_AVOID_POLYGON_AREA_M2 {
+            return Err("an avoid polygon area must be at most 100 square kilometres.");
+        }
+        Ok(Self {
+            origin,
+            cos_lat,
+            verts,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        })
+    }
+
+    fn intersects_edge(&self, g: &Graph, e: u32) -> bool {
+        let pts = g.edge_points(e as usize);
+        if pts.is_empty() {
+            return false;
+        }
+        let mx = self.cos_lat * 111_320.0;
+        let my = 110_540.0;
+        if pts.len() == 1 {
+            let p = [
+                longitude_delta(self.origin[0], to_deg(pts[0][0])) * mx,
+                (to_deg(pts[0][1]) - self.origin[1]) * my,
+            ];
+            return p[0] >= self.min_x && p[0] <= self.max_x && p[1] >= self.min_y && p[1] <= self.max_y && point_in_polygon(p, &self.verts);
+        }
+        for w in pts.windows(2) {
+            let lon0 = to_deg(w[0][0]);
+            let lon1 = to_deg(w[1][0]);
+            let ax = longitude_delta(self.origin[0], lon0) * mx;
+            let ay = (to_deg(w[0][1]) - self.origin[1]) * my;
+            let bx = ax + longitude_delta(lon0, lon1) * mx;
+            let by = (to_deg(w[1][1]) - self.origin[1]) * my;
+            if ax.max(bx) < self.min_x - 1e-9 || ax.min(bx) > self.max_x + 1e-9 || ay.max(by) < self.min_y - 1e-9 || ay.min(by) > self.max_y + 1e-9 {
+                continue;
+            }
+            let a = [ax, ay];
+            let b = [bx, by];
+            if point_in_polygon(a, &self.verts) || point_in_polygon(b, &self.verts) {
+                return true;
+            }
+            for i in 0..self.verts.len() {
+                if segments_intersect(a, b, self.verts[i], self.verts[(i + 1) % self.verts.len()]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Validates an avoid polygon ring against vertex, span, and area limits.
+pub fn validate_polygon(ring: &[[f64; 2]]) -> std::result::Result<(), &'static str> {
+    LocalPolygon::new(ring).map(|_| ())
+}
+
+#[inline]
+fn cross_2d(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+#[inline]
+fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    const EPS: f64 = 1e-9;
+    let scale = (a[0] - b[0]).hypot(a[1] - b[1]).max(1.0);
+    cross_2d(a, b, p).abs() <= EPS * scale
+        && p[0] >= a[0].min(b[0]) - EPS
+        && p[0] <= a[0].max(b[0]) + EPS
+        && p[1] >= a[1].min(b[1]) - EPS
+        && p[1] <= a[1].max(b[1]) + EPS
+}
+
+fn point_in_polygon(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if point_on_segment(p, a, b) {
+            return true;
+        }
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x_int = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    const EPS: f64 = 1e-9;
+    let s1 = (a[0] - b[0]).hypot(a[1] - b[1]).max(1.0);
+    let s2 = (c[0] - d[0]).hypot(c[1] - d[1]).max(1.0);
+    let d1 = cross_2d(a, b, c);
+    let d2 = cross_2d(a, b, d);
+    let d3 = cross_2d(c, d, a);
+    let d4 = cross_2d(c, d, b);
+    if ((d1 > EPS * s1 && d2 < -EPS * s1) || (d1 < -EPS * s1 && d2 > EPS * s1)) && ((d3 > EPS * s2 && d4 < -EPS * s2) || (d3 < -EPS * s2 && d4 > EPS * s2)) {
+        return true;
+    }
+    point_on_segment(c, a, b) || point_on_segment(d, a, b) || point_on_segment(a, c, d) || point_on_segment(b, c, d)
+}
 
 /// The visible kind of way a map tap selected. Tracks can be drawn as rough
 /// roads or as designated bike trails, so either kind can select one.
@@ -297,7 +558,38 @@ impl Snapper {
         }
     }
 
+    fn dir_usable(&self, g: &Graph, m: &Metric, de: u32) -> bool {
+        if m.is_blocked(de >> 1) {
+            return false;
+        }
+        if m.is_car() {
+            return m.usable(de);
+        }
+        let opened = m.rider_view().is_some();
+        if m.p.alleycat {
+            cost::bike_usable(g, de) || (opened && cost::opened_bike_usable(g, de))
+        } else {
+            m.usable(de)
+        }
+    }
+
+    /// Returns the allowed direction restriction for `e` at segment `seg` when
+    /// matching `h`, or `None` if neither usable direction lies within tolerance.
+    fn matching_dir(&self, g: &Graph, m: &Metric, e: u32, seg: u32, h: HeadingFilter) -> Option<Option<u8>> {
+        let fwd_ok = self.dir_usable(g, m, e * 2) && segment_bearing(g, e * 2, seg).is_some_and(|b| angular_diff_deg(b, h.heading) <= h.tolerance);
+        let bwd_ok = self.dir_usable(g, m, e * 2 + 1) && segment_bearing(g, e * 2 + 1, seg).is_some_and(|b| angular_diff_deg(b, h.heading) <= h.tolerance);
+        match (fwd_ok, bwd_ok) {
+            (true, true) => Some(None),
+            (true, false) => Some(Some(0)),
+            (false, true) => Some(Some(1)),
+            (false, false) => None,
+        }
+    }
+
     fn snappable(&self, g: &Graph, m: &Metric, e: u32) -> bool {
+        if m.is_blocked(e) {
+            return false;
+        }
         if m.is_car() {
             // A drive starts and ends on a street: trunks are streets in much
             // of the world, but not motorways or their ramps, tunnels or
@@ -416,17 +708,86 @@ impl Snapper {
         found
     }
 
+    /// Every model-usable stretch whose geometry intersects `ring` (in either
+    /// direction), sorted. Keeps tunnels, ferries, small islands and Alleycat-only
+    /// ways, matching `within_radius`. Returns an empty list for invalid polygons.
+    pub fn within_polygon(&self, g: &Graph, m: &Metric, ring: &[[f64; 2]]) -> Vec<u32> {
+        let Ok(poly) = LocalPolygon::new(ring) else {
+            return Vec::new();
+        };
+        if self.levels.is_empty() || self.n_edges == 0 {
+            return Vec::new();
+        }
+        let ox = poly.origin[0] * 1e7;
+        let oy = poly.origin[1] * 1e7;
+        let kx = poly.cos_lat * 111_320.0 * 1e-7;
+        let ky = 110_540.0 * 1e-7;
+        let box_overlaps = |b: &BoxI| {
+            let by0 = (b[1] as f64 - oy) * ky;
+            let by1 = (b[3] as f64 - oy) * ky;
+            if by1 < poly.min_y || by0 > poly.max_y {
+                return false;
+            }
+            if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
+                return true;
+            }
+            [-3.6e9, 0.0, 3.6e9].into_iter().any(|shift| {
+                let bx0 = (b[0] as f64 + shift - ox) * kx;
+                let bx1 = (b[2] as f64 + shift - ox) * kx;
+                bx1 >= poly.min_x && bx0 <= poly.max_x
+            })
+        };
+        let mut found = Vec::new();
+        let top = self.levels.len() - 1;
+        let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
+        while let Some((level, idx)) = pending.pop() {
+            if !box_overlaps(&self.levels[level][idx]) {
+                continue;
+            }
+            if level == 0 {
+                for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
+                    let e = e as u32;
+                    if (m.usable(e * 2) || m.usable(e * 2 + 1)) && poly.intersects_edge(g, e) {
+                        found.push(e);
+                    }
+                }
+            } else {
+                pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
     /// The nearest usable stretch within `max_m` metres.
     pub fn snap(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64) -> Option<Snap> {
         self.snap_filtered(g, m, p, max_m, &|_| true)
+    }
+
+    /// The nearest usable stretch within `max_m` metres matching `heading`, when supplied.
+    pub fn snap_with_heading(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, heading: Option<HeadingFilter>) -> Option<Snap> {
+        self.snap_filtered_heading(g, m, p, max_m, &|_| true, heading)
     }
 
     /// A map-selected kind of way, under the ordinary endpoint rules. The
     /// returned projection must stay put when /route snaps it without a kind.
     /// In particular, a class filter cannot bypass the closed-gate heuristic.
     pub fn snap_kind(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, kind: Option<SnapKind>) -> Option<Snap> {
-        let snapped = self.snap_filtered(g, m, p, max_m, &|e| kind.is_none_or(|kind| kind.matches(g.way_hot_of(e * 2).rc())))?;
-        let routed = self.snap(g, m, snapped.point, crate::plan::SNAP_M)?;
+        self.snap_kind_with_heading(g, m, p, max_m, kind, None)
+    }
+
+    /// Like `snap_kind`, optionally restricting candidates to edges aligned with `heading`.
+    pub fn snap_kind_with_heading(
+        &self,
+        g: &Graph,
+        m: &Metric,
+        p: [f64; 2],
+        max_m: f64,
+        kind: Option<SnapKind>,
+        heading: Option<HeadingFilter>,
+    ) -> Option<Snap> {
+        let snapped = self.snap_filtered_heading(g, m, p, max_m, &|e| kind.is_none_or(|kind| kind.matches(g.way_hot_of(e * 2).rc())), heading)?;
+        let routed = self.snap_with_heading(g, m, snapped.point, crate::plan::SNAP_M, heading)?;
         if haversine(snapped.point, routed.point) > 0.01 || kind.is_some_and(|kind| !kind.matches(g.way_hot_of(routed.edge * 2).rc())) {
             return None;
         }
@@ -460,10 +821,30 @@ impl Snapper {
     /// (a stop shared with the leg before stays where that leg ended). None
     /// when neither end moves; a moved end's `dist_m` is from the point asked.
     pub fn off_islands(&self, g: &Graph, snap: &Metric, search: &Metric, a: &Snap, b: &Snap, move_a: bool) -> Option<(Snap, Snap)> {
+        self.off_islands_with_heading(g, snap, search, a, b, move_a, None, None)
+    }
+
+    /// Like `off_islands`, keeping optional heading constraints on moved ends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn off_islands_with_heading(
+        &self,
+        g: &Graph,
+        snap: &Metric,
+        search: &Metric,
+        a: &Snap,
+        b: &Snap,
+        move_a: bool,
+        heading_a: Option<HeadingFilter>,
+        heading_b: Option<HeadingFilter>,
+    ) -> Option<(Snap, Snap)> {
         let shut_in = |s: &Snap, other: &Snap| island_of(g, search, s.edge).filter(|piece| !piece.contains(&other.edge));
-        let moved = |s: &Snap, other: &Snap, piece| self.off_island(g, snap, search, s.original.unwrap_or(s.point), other.edge, piece);
-        let na = if move_a { shut_in(a, b).and_then(|piece| moved(a, b, piece)) } else { None };
-        let nb = shut_in(b, a).and_then(|piece| moved(b, a, piece));
+        let moved = |s: &Snap, other: &Snap, piece, h| self.off_island(g, snap, search, s.original.unwrap_or(s.point), other.edge, piece, h);
+        let na = if move_a {
+            shut_in(a, b).and_then(|piece| moved(a, b, piece, heading_a))
+        } else {
+            None
+        };
+        let nb = shut_in(b, a).and_then(|piece| moved(b, a, piece, heading_b));
         if na.is_none() && nb.is_none() {
             return None;
         }
@@ -473,9 +854,19 @@ impl Snapper {
     /// The nearest snap to `p` off `piece`, within `ISLAND_MOVE_M`, on a
     /// large piece (`island_of`) or the one holding stretch `other`; other
     /// small pieces found on the way are passed over.
-    fn off_island(&self, g: &Graph, snap: &Metric, search: &Metric, p: [f64; 2], other: u32, mut piece: HashSet<u32>) -> Option<Snap> {
+    #[allow(clippy::too_many_arguments)]
+    fn off_island(
+        &self,
+        g: &Graph,
+        snap: &Metric,
+        search: &Metric,
+        p: [f64; 2],
+        other: u32,
+        mut piece: HashSet<u32>,
+        heading: Option<HeadingFilter>,
+    ) -> Option<Snap> {
         for _ in 0..ISLAND_TRIES {
-            let s = self.snap_filtered(g, snap, p, ISLAND_MOVE_M, &|e| !piece.contains(&e))?;
+            let s = self.snap_filtered_heading(g, snap, p, ISLAND_MOVE_M, &|e| !piece.contains(&e), heading)?;
             match island_of(g, search, s.edge) {
                 Some(small) if !small.contains(&other) => piece.extend(small),
                 _ => return Some(s),
@@ -485,6 +876,18 @@ impl Snapper {
     }
 
     fn snap_filtered(&self, g: &Graph, m: &Metric, p: [f64; 2], max_m: f64, keep: &dyn Fn(u32) -> bool) -> Option<Snap> {
+        self.snap_filtered_heading(g, m, p, max_m, keep, None)
+    }
+
+    fn snap_filtered_heading(
+        &self,
+        g: &Graph,
+        m: &Metric,
+        p: [f64; 2],
+        max_m: f64,
+        keep: &dyn Fn(u32) -> bool,
+        heading: Option<HeadingFilter>,
+    ) -> Option<Snap> {
         let proj = LocalProjection::new(self, p, max_m)?;
         let top = self.levels.len() - 1;
         let mut heap = BinaryHeap::new();
@@ -497,8 +900,9 @@ impl Snapper {
         }
         // The nearest, and the others within SHUT_IN_ALT_M of it, in case the
         // nearest is shut in (`shut_in`).
-        let mut found: Vec<(f64, (u32, u32, f64))> = Vec::new();
-        let nearest = |found: &[(f64, (u32, u32, f64))]| found.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        type SnapHit = (f64, (u32, u32, f64), Option<u8>);
+        let mut found: Vec<SnapHit> = Vec::new();
+        let nearest = |found: &[SnapHit]| found.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
         while let Some(Item { d, level, idx }) = heap.pop() {
             if d > max_m || d > nearest(&found) + SHUT_IN_ALT_M {
                 break;
@@ -512,7 +916,14 @@ impl Snapper {
                     if dist > max_m || dist > nearest(&found) + SHUT_IN_ALT_M || !self.snappable(g, m, e as u32) || !keep(e as u32) {
                         continue;
                     }
-                    found.push((dist, (e as u32, seg, t)));
+                    let dir = match heading {
+                        Some(h) => match self.matching_dir(g, m, e as u32, seg, h) {
+                            Some(d) => d,
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    found.push((dist, (e as u32, seg, t), dir));
                 }
             } else {
                 let below = &self.levels[level as usize - 1];
@@ -529,9 +940,11 @@ impl Snapper {
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         let nearest_d = found.first()?.0;
         found.retain(|c| c.0 <= nearest_d + SHUT_IN_ALT_M);
-        let (dist, (e, seg, t)) = found[shut_in(g, m, &found)];
+        let plain: Vec<(f64, (u32, u32, f64))> = found.iter().map(|&(d, k, _)| (d, k)).collect();
+        let (dist, (e, seg, t), dir) = found[shut_in(g, m, &plain)];
         Some(Snap {
             original: Some(p),
+            dir,
             ..snap_at(g, e, seg, t, dist)
         })
     }
@@ -814,6 +1227,7 @@ pub fn snap_at(g: &Graph, e: u32, seg: u32, t: f64, dist: f64) -> Snap {
         seg,
         dist_m: dist as f32,
         original: None,
+        dir: None,
     }
 }
 

@@ -193,22 +193,36 @@ impl RoughNames {
     }
 }
 
-/// Sparse nonnegative costs per physical stretch, shared by request views
-/// and detour-cap retries. Both directions pay the same addition.
+/// Sparse nonnegative costs (or hard `INF` exclusions) per physical stretch,
+/// shared by request views and detour-cap retries. Both directions pay the same addition.
 pub struct Overlay {
     penalties: std::collections::HashMap<u32, f32>,
 }
 
 impl Overlay {
     pub fn new(penalties: Vec<(u32, f32)>) -> Self {
+        Self::with_blocked(penalties, Vec::new())
+    }
+
+    /// Creates an overlay with finite nonnegative penalties and hard-blocked
+    /// edges whose traversal weight becomes `INF` in both directions.
+    pub fn with_blocked(penalties: Vec<(u32, f32)>, blocked: Vec<u32>) -> Self {
         assert!(penalties.iter().all(|(_, p)| p.is_finite() && *p >= 0.0));
-        let mut combined = std::collections::HashMap::with_capacity(penalties.len());
+        let mut combined = std::collections::HashMap::with_capacity(penalties.len() + blocked.len());
         for (e, p) in penalties.into_iter().filter(|&(_, p)| p > 0.0) {
             let cost = combined.entry(e).or_insert(0.0f32);
             *cost += p;
             assert!(cost.is_finite());
         }
+        for e in blocked {
+            combined.insert(e, INF);
+        }
         Self { penalties: combined }
+    }
+
+    #[inline]
+    pub fn is_blocked(&self, edge: u32) -> bool {
+        self.penalties.get(&edge) == Some(&INF)
     }
 
     #[inline]
@@ -427,6 +441,12 @@ impl<'g> Metric<'g> {
     #[inline]
     pub fn has_overlay(&self) -> bool {
         self.overlay.is_some()
+    }
+
+    /// Whether a physical stretch is hard-excluded by this metric's overlay.
+    #[inline]
+    pub fn is_blocked(&self, edge: u32) -> bool {
+        self.overlay.as_deref().is_some_and(|o| o.is_blocked(edge))
     }
 
     /// The hierarchy's estimate for this model (`hierarchy::Pool::potential_for`):

@@ -26,6 +26,7 @@ fn snap(g: &Graph, way: i64) -> Snap {
         seg: 0,
         dist_m: 0.0,
         original: None,
+        dir: None,
     }
 }
 #[test]

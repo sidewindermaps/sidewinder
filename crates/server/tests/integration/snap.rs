@@ -158,3 +158,156 @@ async fn snap_uses_the_existing_bearer_key_middleware() {
     }
     assert_eq!(call(app, "snap", request(), Some("test-key")).await.0, 200);
 }
+
+fn divided_graph() -> &'static graph::Graph {
+    static DIV: OnceLock<&'static graph::Graph> = OnceLock::new();
+    DIV.get_or_init(|| {
+        // Two-way street block with divided one-way north/south avenue in the middle:
+        // x = +0.0001 (1000) goes north only (0 -> 1); x = -0.0001 (-1000) goes south only (2 -> 3).
+        let mut nodes = vec![
+            [1000, 0],      // 0
+            [1000, 20000],  // 1
+            [-1000, 20000], // 2
+            [-1000, 0],     // 3
+            [1000, 10000],  // 4
+            [20000, 10000], // 5
+            [20000, 20000], // 6
+            [20000, 0],     // 7
+        ];
+        for k in 0..210 {
+            nodes.push([20000 + (k + 1) * 500, 0]);
+        }
+        let mut n = support::Network::new(&nodes);
+        // NB one-way: 0 -> 4 -> 1
+        {
+            let e = n.edge(0, 4);
+            e.way.flags = graph::W_BIKE | graph::W_BIKE_FWD;
+            e.way.foot = 0;
+        }
+        {
+            let e = n.edge(4, 1);
+            e.way.flags = graph::W_BIKE | graph::W_BIKE_FWD;
+            e.way.foot = 0;
+        }
+        // SB one-way: 2 -> 3
+        {
+            let e = n.edge(2, 3);
+            e.way.flags = graph::W_BIKE | graph::W_BIKE_FWD;
+            e.way.foot = 0;
+        }
+        // Two-way connectors forming a loop
+        n.edge(1, 2);
+        n.edge(3, 0);
+        n.edge(4, 5);
+        n.edge(5, 6);
+        n.edge(6, 1);
+        n.edge(5, 7);
+        n.edge(7, 0);
+        for k in 0..209 {
+            n.edge(8 + k, 9 + k);
+        }
+        n.edge(7, 8);
+        Box::leak(Box::new(n.build()))
+    })
+}
+
+#[tokio::test]
+async fn heading_snaps_to_matching_divided_carriageway_and_prevents_wrong_way_start() {
+    let app = Arc::new(App::new(divided_graph()));
+
+    // Between NB (x=+0.0001) and SB (x=-0.0001) carriageways.
+    let (status, nb) = call(
+        app.clone(),
+        "snap",
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 0, "headingTolerance": 45}),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{nb}");
+    assert!(nb["point"][0].as_f64().unwrap() > 0.0, "expected northbound carriageway: {nb}");
+    let bearing = nb["bearing"].as_f64().unwrap();
+    assert!(bearing < 1.0 || bearing > 359.0, "expected ~0 deg bearing: {nb}");
+
+    let (status, sb) = call(
+        app.clone(),
+        "snap",
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 180, "headingTolerance": 45}),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{sb}");
+    assert!(sb["point"][0].as_f64().unwrap() < 0.0, "expected southbound carriageway: {sb}");
+    assert!((sb["bearing"].as_f64().unwrap() - 180.0).abs() < 1.0, "{sb}");
+
+    let (status, miss) = call(
+        app.clone(),
+        "snap",
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 90, "headingTolerance": 30}),
+        None,
+    )
+    .await;
+    assert_eq!((status, miss["code"].as_str()), (422, Some("not_near")));
+
+    // On two-way east-west edge (7 <-> 0, eastbound 90 deg, westbound 270 deg):
+    // starting near x=0.0010 facing east (90 deg) toward a destination behind at x=0.0005
+    // must depart eastbound (increasing longitude) rather than riding backward west.
+    let (status, route_eb) = call(
+        app.clone(),
+        "route",
+        json!({
+            "waypoints": [
+                {"point": [0.0010, 0.0], "heading": 90, "headingTolerance": 30},
+                [0.0005, 0.0]
+            ]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{route_eb}");
+    let coords = route_eb["geometry"]["coordinates"].as_array().unwrap();
+    assert!(coords.len() >= 3, "{route_eb}");
+    assert!(
+        coords[1][0].as_f64().unwrap() > coords[0][0].as_f64().unwrap(),
+        "must depart eastbound without reversing: {coords:?}"
+    );
+    assert!(route_eb["distance"].as_f64().unwrap() > 200.0, "must loop around block: {route_eb}");
+
+    // Without heading, direct westbound hop on the same edge is ~55 m.
+    let (status, route_plain) = call(app, "route", json!({"waypoints": [[0.0010, 0.0], [0.0005, 0.0]]}), None).await;
+    assert_eq!(status, 200, "{route_plain}");
+    assert!(route_plain["distance"].as_f64().unwrap() < 80.0, "{route_plain}");
+}
+
+#[tokio::test]
+async fn validates_heading_and_heading_tolerance_on_snap_and_route() {
+    let app = Arc::new(App::new(divided_graph()));
+    for bad in [
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": -0.1}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 360.0}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 0.0, "headingTolerance": 0.0}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 0.0, "headingTolerance": 180.1}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "headingTolerance": 45.0}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": "north"}),
+    ] {
+        let (status, err) = call(app.clone(), "snap", bad.clone(), None).await;
+        assert_eq!((status, err["code"].as_str()), (400, Some("bad_request")), "{bad}: {err}");
+    }
+    for bad_wp in [
+        json!([{"point": [0.0, 0.0005], "heading": 360.0}, [0.0005, 0.0]]),
+        json!([{"point": [0.0, 0.0005], "headingTolerance": 30.0}, [0.0005, 0.0]]),
+        json!([[0.0, 0.0005], {"point": [0.0005, 0.0], "pass": true, "heading": 90.0}, [0.001, 0.0]]),
+        json!([{"point": [0.0, 0.0005], "unknownField": 1}, [0.0005, 0.0]]),
+    ] {
+        let (status, err) = call(app.clone(), "route", json!({"waypoints": bad_wp}), None).await;
+        assert_eq!((status, err["code"].as_str()), (400, Some("bad_request")), "{bad_wp}: {err}");
+    }
+    let mut direct = sidewinder_server::street::read::<SnapBody>(json!({"point": [0.0, 0.0005], "maxDistance": 25})).unwrap();
+    for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        direct.heading = Some(v);
+        direct.heading_tolerance = None;
+        assert_eq!(app.snap(&direct).unwrap_err().status, 400);
+        direct.heading = Some(0.0);
+        direct.heading_tolerance = Some(v);
+        assert_eq!(app.snap(&direct).unwrap_err().status, 400);
+    }
+}

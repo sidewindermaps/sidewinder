@@ -269,3 +269,217 @@ fn endpoint_snap_does_not_prune_short_arcs_hidden_by_legacy_boxes() {
     }
     assert!(s.snap(&g, &m, [0.0, -16.8], 1000.0).is_none(), "no false Greenwich segment");
 }
+
+#[test]
+fn polygon_matching_covers_interior_crossing_boundary_and_dateline() {
+    use sidewinder_core::snap::validate_polygon;
+    let mut n = Network::new(&[
+        [0, 0],           // 0
+        [10000, 0],       // 1: edge 0 lies wholly outside then crosses [2000..8000]
+        [4000, 2000],     // 2
+        [6000, 2000],     // 3: edge 1 wholly inside box [2000..8000, 1000..3000]
+        [0, 5000],        // 4
+        [10000, 5000],    // 5: edge 2 wholly outside
+        [0, 3000],        // 6
+        [2000, 3000],     // 7: edge 3 touches north boundary
+        [1799990000, 0],  // 8
+        [-1799990000, 0], // 9: edge 4 crosses antimeridian
+    ]);
+    n.edge(0, 1); // 0
+    n.edge(2, 3); // 1
+    n.edge(4, 5); // 2
+    n.edge(6, 7); // 3
+    n.edge(8, 9); // 4
+    let g = n.build();
+    let m = Metric::cached(&g, plain());
+    let s = Snapper::new(&g);
+
+    // Open ring crossing edge 0 (both endpoints outside!), enclosing edge 1, touching edge 3.
+    let poly = [[0.0002, -0.0001], [0.0008, -0.0001], [0.0008, 0.0003], [0.0002, 0.0003]];
+    assert!(validate_polygon(&poly).is_ok());
+    assert_eq!(s.within_polygon(&g, &m, &poly), vec![0, 1, 3]);
+
+    // Closed GeoJSON ring gives identical match.
+    let closed = [poly[0], poly[1], poly[2], poly[3], poly[0]];
+    assert_eq!(s.within_polygon(&g, &m, &closed), vec![0, 1, 3]);
+
+    // Antimeridian polygon matches edge 4 cleanly.
+    let seam = [
+        [179.9995, -0.001],
+        [-179.9995, -0.001],
+        [-179.9995, 0.001],
+        [179.9995, 0.001],
+        [179.9995, -0.001],
+    ];
+    assert!(validate_polygon(&seam).is_ok());
+    assert_eq!(s.within_polygon(&g, &m, &seam), vec![4]);
+
+    // Validation bounds: too few, too many, degenerate area, >25 km span, >100 km^2 area.
+    assert!(validate_polygon(&[[0.0, 0.0], [0.001, 0.0]]).is_err());
+    assert!(validate_polygon(&[[0.0, 0.0], [0.001, 0.0], [0.0, 0.0]]).is_err());
+    assert!(validate_polygon(&[[0.0, 0.0], [0.001, 0.0], [0.002, 0.0]]).is_err());
+    let too_many: Vec<[f64; 2]> = (0..65)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 65.0;
+            [0.001 * a.cos(), 0.001 * a.sin()]
+        })
+        .collect();
+    assert!(validate_polygon(&too_many).is_err());
+    // 30 km tall x 0.1 km wide -> exceeds 25 km bbox span cap.
+    assert!(validate_polygon(&[[0.0, 0.0], [0.001, 0.0], [0.001, 0.3], [0.0, 0.3]]).is_err());
+    // ~15 km x 15 km -> ~225 km^2 > 100 km^2 area cap.
+    assert!(validate_polygon(&[[0.0, 0.0], [0.15, 0.0], [0.15, 0.15], [0.0, 0.15]]).is_err());
+}
+
+#[test]
+fn hard_exclusions_block_turn_table_cch_shortcuts_and_match_dijkstra() {
+    use sidewinder_core::hierarchy::{Junctions, OrderParams, TurnTable, junction_hierarchy, junction_order, turn_table};
+    use std::sync::OnceLock;
+
+    // Two islands linked by a primary bridge (edge 2: node 1 -> 2) and a longer detour (edges 3..5).
+    let mut n = Network::new(&[
+        [0, 0],        // 0
+        [10000, 0],    // 1
+        [20000, 0],    // 2
+        [30000, 0],    // 3
+        [10000, 5000], // 4
+        [20000, 5000], // 5
+    ]);
+    n.edge(0, 1); // 0
+    n.edge(2, 3); // 1
+    n.edge(1, 2); // 2 (direct bridge)
+    n.edge(1, 4); // 3 (detour)
+    n.edge(4, 5); // 4 (detour)
+    n.edge(5, 2); // 5 (detour)
+    let g = n.build();
+
+    let j = Junctions::of(&g);
+    let ord = junction_order(
+        &j,
+        &OrderParams {
+            leaf: 2,
+            ..OrderParams::default()
+        },
+    );
+    let h = Arc::new(junction_hierarchy(&j, &ord).unwrap());
+    let down = Arc::new(h.down());
+    let p = plain();
+    let tp = turn_table::Profile::of(&g, "direct", &p).unwrap();
+    let tc = turn_table::customize(&g, &h, &down, &tp);
+    let tt = Arc::new(TurnTable::from_customized(h, down, Arc::new(OnceLock::new()), tc));
+
+    let base = Metric::cached(&g, p).with_turn_table(Some(tt));
+    let (a, b) = (at(&g, 0, 0.2), at(&g, 1, 0.8));
+
+    // Unblocked route uses TT-CCH and takes bridge edge 2.
+    let mut search = Search::new(&g);
+    let unblocked = search.route(&g, &base, &a, &b).unwrap();
+    assert_eq!(search.last_turn_table, turn_table::Outcome::Used);
+    assert!(unblocked.des.iter().any(|de| de >> 1 == 2));
+
+    // Hard-block bridge edge 2: TT-CCH MUST be bypassed, route detours via 3,4,5 and matches Dijkstra.
+    let detour_m = base.with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![2])));
+    assert!(detour_m.is_blocked(2));
+    assert!(!detour_m.usable(4) && !detour_m.usable(5));
+    let detoured = search.route(&g, &detour_m, &a, &b).unwrap();
+    assert_eq!(search.last_turn_table, turn_table::Outcome::Ineligible);
+    assert!(!detoured.des.iter().any(|de| de >> 1 == 2));
+    assert!(detoured.des.iter().any(|de| de >> 1 == 4));
+    close(
+        f64::from(detoured.weight),
+        dijkstra(&g, &detour_m, &a, &b).unwrap(),
+        "hard detour matches dijkstra",
+    );
+
+    // Hard-block both bridge edge 2 and detour edge 4: disconnected -> None.
+    let cut_m = base.with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![2, 4])));
+    assert!(search.route(&g, &cut_m, &a, &b).is_none());
+    assert_eq!(search.last_turn_table, turn_table::Outcome::Ineligible);
+    assert!(dijkstra(&g, &cut_m, &a, &b).is_none());
+}
+
+#[test]
+fn heading_snap_distinguishes_divided_oneways_and_two_way_directions() {
+    use sidewinder_core::snap::{HeadingFilter, angular_diff_deg, segment_bearing};
+
+    // Divided north/south boulevard with separate one-way carriageways 20 m apart,
+    // plus a loop connector at the north end so routing can circulate.
+    let mut nodes = vec![[1000, 0], [1000, 10000], [-1000, 10000], [-1000, 0]];
+    // Add enough edges to exceed MIN_NETWORK_EDGES (200) so snapping keeps them.
+    for k in 0..210 {
+        nodes.push([1000 + (k + 1) * 100, 10000]);
+    }
+    let mut n = Network::new(&nodes);
+    let nb = n.edge(0, 1); // edge 0: northbound only (bearing ~0)
+    nb.way.flags = graph::W_BIKE | graph::W_BIKE_FWD; // forward only
+    nb.way.foot = 0; // no pushing against traffic
+    let sb = n.edge(2, 3); // edge 1: southbound only (bearing ~180)
+    sb.way.flags = graph::W_BIKE | graph::W_BIKE_FWD; // forward only (2 -> 3)
+    sb.way.foot = 0; // no pushing against traffic
+    n.edge(1, 2); // edge 2: north connector
+    n.edge(3, 0); // edge 3: south connector
+    for k in 0..209 {
+        n.edge(4 + k, 5 + k);
+    }
+    n.edge(1, 4);
+    let g = n.build();
+    let m = Metric::cached(&g, plain());
+    let s = Snapper::new(&g);
+
+    assert!(angular_diff_deg(segment_bearing(&g, 0, 0).unwrap(), 0.0) < 1.0);
+    assert!(angular_diff_deg(segment_bearing(&g, 2, 0).unwrap(), 180.0) < 1.0);
+
+    let mid = [0.0, 0.0005];
+    let north = s
+        .snap_with_heading(&g, &m, mid, 50.0, Some(HeadingFilter { heading: 0.0, tolerance: 45.0 }))
+        .unwrap();
+    assert_eq!(north.edge, 0);
+    assert_eq!(north.dir, Some(0));
+
+    let south = s
+        .snap_with_heading(
+            &g,
+            &m,
+            mid,
+            50.0,
+            Some(HeadingFilter {
+                heading: 180.0,
+                tolerance: 45.0,
+            }),
+        )
+        .unwrap();
+    assert_eq!(south.edge, 1);
+    assert_eq!(south.dir, Some(0));
+
+    // Perpendicular heading (east = 90 deg) with 45 deg tolerance matches neither carriageway.
+    assert!(
+        s.snap_with_heading(
+            &g,
+            &m,
+            mid,
+            50.0,
+            Some(HeadingFilter {
+                heading: 90.0,
+                tolerance: 45.0
+            })
+        )
+        .is_none()
+    );
+
+    // On a two-way street (edge 2: east-west at north end, node 1 -> 2 is westbound ~270 deg),
+    // heading east restricts dir to Some(1) (reverse direction 2 -> 1).
+    let eb = s
+        .snap_with_heading(
+            &g,
+            &m,
+            [0.0, 0.001],
+            20.0,
+            Some(HeadingFilter {
+                heading: 90.0,
+                tolerance: 45.0,
+            }),
+        )
+        .unwrap();
+    assert_eq!(eb.edge, 2);
+    assert_eq!(eb.dir, Some(1));
+}
