@@ -1,0 +1,1369 @@
+//! Budget-constrained routing (`POST /v1/route` with `budget`) and Pareto
+//! trade-off frontier sweeps (`POST /v1/tradeoffs`).
+//!
+//! Both surfaces share one approximate Pareto sweep engine: evaluate the
+//! baseline route (`direct` for bike/walk, `fastest` for car) to establish
+//! exact duration and objective reference scales, sweep a curated ladder of
+//! parameterized profiles (`tradeoffs::LADDER_ALPHAS`) with optional
+//! binary-search refinement near the duration ceiling, measure every candidate
+//! on the unpacked route, and strictly prune duplicates and dominated options.
+
+use crate::admission::{JsonBytes, before_search, queue_started, run_within_limits_bytes};
+use crate::cues::{Cue, Cues};
+use crate::customizer::CustomizeAccess;
+use crate::gates::Capability;
+use crate::route::RouteBody;
+use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, ShapedMeta, shape_legs_full};
+use crate::{App, Avoid, DISCONNECTED_MAPS, Map, Problem, QUEUE_WAIT, Waypoint, cues, gates, pass_by, profiles, refs, street};
+use axum::Json;
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::response::Response;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use sidewinder_core::compare::{self, RouteComparison};
+use sidewinder_core::cost::{Metric, Params};
+use sidewinder_core::graph;
+use sidewinder_core::plan;
+use sidewinder_core::preferences::{Mode, Modifiers, Resolved};
+use sidewinder_core::route::Route;
+use sidewinder_core::search::{SearchControl, Snap};
+use sidewinder_core::summary::{RouteSummary, SummaryLeg, summarize_legs_with_overrides};
+use sidewinder_core::tradeoffs::{
+    LADDER_ALPHAS, Objective, ObjectiveEval, ObjectiveMetrics, ObjectiveScale, ParetoEntry, downsample_frontier, evaluate_objective, params_for_alpha,
+    prune_pareto, route_edge_signature,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+const MAX_EXTRA_DURATION_S: f64 = 7200.0;
+const MIN_MAX_DURATION_S: f64 = 1.0;
+const MAX_MAX_DURATION_S: f64 = 86400.0;
+const DEFAULT_MAX_OPTIONS: usize = 5;
+const MIN_OPTIONS: usize = 2;
+const MAX_OPTIONS: usize = 6;
+const DEFAULT_FRONTIER_MIN_EXTRA_S: f64 = 60.0;
+const DEFAULT_FRONTIER_MAX_EXTRA_S: f64 = 600.0;
+
+#[inline]
+fn tenth(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0 + 0.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Deserializes an optional field while rejecting explicit JSON `null` values
+/// with a `400 bad_request`.
+pub(crate) fn optional_some<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Duration-budget constraint for `POST /v1/route`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BudgetRequest {
+    /// Baseline profile id (defaults to `"direct"` for bike/walk, `"fastest"` for car).
+    #[serde(default, deserialize_with = "optional_some")]
+    pub relative_to: Option<String>,
+    /// Allowed extra duration above the baseline route, in seconds (`0..=7200`).
+    #[serde(default, deserialize_with = "optional_some")]
+    pub extra_duration: Option<f64>,
+    /// Absolute duration ceiling, in seconds (`1..=86400`).
+    #[serde(default, deserialize_with = "optional_some")]
+    pub max_duration: Option<f64>,
+    /// Include structured `baselineComparison` against the baseline route (default `true`).
+    #[serde(default = "default_true")]
+    pub compare_baseline: bool,
+}
+
+impl BudgetRequest {
+    pub fn validate(&self) -> Result<(), Problem> {
+        if self.extra_duration.is_none() && self.max_duration.is_none() {
+            return Err(Problem::bad("budget requires extraDuration, maxDuration, or both."));
+        }
+        if let Some(extra) = self.extra_duration
+            && (!extra.is_finite() || !(0.0..=MAX_EXTRA_DURATION_S).contains(&extra))
+        {
+            return Err(Problem::bad(format!(
+                "budget.extraDuration must be a finite number from 0 to {MAX_EXTRA_DURATION_S} seconds."
+            )));
+        }
+        if let Some(max_d) = self.max_duration
+            && (!max_d.is_finite() || !(MIN_MAX_DURATION_S..=MAX_MAX_DURATION_S).contains(&max_d))
+        {
+            return Err(Problem::bad(format!(
+                "budget.maxDuration must be a finite number from {MIN_MAX_DURATION_S} to {MAX_MAX_DURATION_S} seconds."
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Metadata attached to `POST /v1/route` responses when `budget` is requested.
+/// Fields follow ASCII camelCase order.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetMeta {
+    pub baseline_duration: f64,
+    pub baseline_objective_score: f64,
+    pub budget_duration: f64,
+    pub evaluated: usize,
+    pub extra_duration: f64,
+    pub frontier_size: usize,
+    pub metrics: ObjectiveMetrics,
+    pub objective_score: f64,
+    pub optimize: Objective,
+    pub relative_to: String,
+}
+
+/// Request body for `POST /v1/tradeoffs`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TradeoffsBody {
+    pub waypoints: Vec<Waypoint>,
+    pub optimize: Objective,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub relative_to: Option<String>,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub max_extra_duration: Option<f64>,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub max_duration: Option<f64>,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub max_options: Option<usize>,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub sides: Option<bool>,
+    #[serde(default)]
+    pub avoid: Avoid,
+    #[serde(default)]
+    pub park_names: bool,
+    #[serde(default)]
+    pub ramp_crossings: bool,
+    #[serde(default)]
+    pub geometry: GeometryFormat,
+    #[serde(default = "default_true")]
+    pub steps: bool,
+    #[serde(default = "default_true")]
+    pub classes: bool,
+    #[serde(default = "default_true")]
+    pub infra: bool,
+    #[serde(default = "default_true")]
+    pub crossings: bool,
+    #[serde(default = "default_true")]
+    pub summary: bool,
+    #[serde(default)]
+    pub explain: bool,
+    #[serde(default)]
+    pub cues: Vec<Cue>,
+    /// Resolved baseline street choice (set by `tradeoffs::read`).
+    #[serde(skip)]
+    pub street: Option<Resolved>,
+    #[serde(skip)]
+    pub customize: CustomizeAccess,
+    #[serde(skip)]
+    pub customize_tt: CustomizeAccess,
+}
+
+impl TradeoffsBody {
+    pub fn street(&self) -> &Resolved {
+        street::of(&self.street)
+    }
+}
+
+/// Parse and strictly validate a `POST /v1/tradeoffs` JSON body.
+pub fn read(body: Value) -> Result<TradeoffsBody, Problem> {
+    read_tuned(body, None)
+}
+
+pub(crate) fn read_tuned(body: Value, walk: Option<&HashMap<String, Params>>) -> Result<TradeoffsBody, Problem> {
+    let Value::Object(mut v) = body else {
+        return Err(Problem::bad("Couldn't read that request: it isn't a JSON object."));
+    };
+    let mode = match v.remove("mode") {
+        None => "bike".to_string(),
+        Some(Value::String(m)) => m,
+        Some(_) => return Err(Problem::bad("mode is bike, walk or car.")),
+    };
+    let Some(pref_mode) = Mode::from_name(&mode) else {
+        return Err(Problem::bad(format!("There's no {mode} mode.")));
+    };
+    let modifiers = match v.remove("modifiers") {
+        None => Modifiers::default(),
+        Some(Value::Null) => return Err(Problem::bad("modifiers is an object, like {\"newRider\": true}.")),
+        Some(raw) => street::modifiers(Some(raw))?,
+    };
+    modifiers.validate(&mode).map_err(Problem::bad)?;
+
+    let mut parsed: TradeoffsBody = street::fields(Value::Object(v), "tradeoffs")?;
+    parsed.optimize.validate_for_mode(pref_mode).map_err(Problem::bad)?;
+    if let Some(extra) = parsed.max_extra_duration
+        && (!extra.is_finite() || !(0.0..=MAX_EXTRA_DURATION_S).contains(&extra))
+    {
+        return Err(Problem::bad(format!(
+            "maxExtraDuration must be a finite number from 0 to {MAX_EXTRA_DURATION_S} seconds."
+        )));
+    }
+    if let Some(max_d) = parsed.max_duration
+        && (!max_d.is_finite() || !(MIN_MAX_DURATION_S..=MAX_MAX_DURATION_S).contains(&max_d))
+    {
+        return Err(Problem::bad(format!(
+            "maxDuration must be a finite number from {MIN_MAX_DURATION_S} to {MAX_MAX_DURATION_S} seconds."
+        )));
+    }
+    if let Some(max_opts) = parsed.max_options
+        && !(MIN_OPTIONS..=MAX_OPTIONS).contains(&max_opts)
+    {
+        return Err(Problem::bad(format!("maxOptions must be an integer from {MIN_OPTIONS} to {MAX_OPTIONS}.")));
+    }
+
+    let baseline_profile = parsed.relative_to.as_deref().unwrap_or_else(|| Objective::default_baseline_profile(pref_mode));
+    let resolved = street::resolve(&mode, baseline_profile, None, modifiers, street::Endpoint::Tradeoffs, walk)?;
+    if parsed.sides == Some(true) && !resolved.params.foot {
+        return Err(Problem::bad("Sides is a walking setting."));
+    }
+    parsed.street = Some(resolved);
+    Ok(parsed)
+}
+
+/// Validates `optimize` / `budget` on `POST /v1/route` and resolves the baseline spec.
+pub(crate) fn validate_route_budget(body: &RouteBody, walk: Option<&HashMap<String, Params>>) -> Result<Option<(Objective, Resolved)>, Problem> {
+    match (&body.optimize, &body.budget) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(Problem::bad("optimize on /v1/route requires budget (or use POST /v1/tradeoffs).")),
+        (opt, Some(budget)) => {
+            budget.validate()?;
+            if body.pass_places.is_some() {
+                return Err(Problem::bad("budget cannot be combined with passPlaces."));
+            }
+            let st = body.street();
+            if !st.preferences.is_empty() {
+                return Err(Problem::bad("budget cannot be combined with custom preferences."));
+            }
+            let mode = Mode::of(&st.params);
+            let objective = opt.unwrap_or_else(|| Objective::default_for_mode(mode));
+            objective.validate_for_mode(mode).map_err(Problem::bad)?;
+            let baseline_profile = budget.relative_to.as_deref().unwrap_or_else(|| Objective::default_baseline_profile(mode));
+            let resolved = street::resolve(mode.as_str(), baseline_profile, None, st.modifiers, street::Endpoint::Route, walk)?;
+            Ok(Some((objective, resolved)))
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TradeoffOption<'a> {
+    comparison: RouteComparison,
+    extra_duration: f64,
+    metrics: ObjectiveMetrics,
+    objective_score: f64,
+    #[serde(flatten)]
+    route: RouteAnswer<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TradeoffsAnswer<'a> {
+    attribution: Attribution,
+    baseline: RouteAnswer<'a>,
+    meta: ShapedMeta<'a>,
+    optimize: Objective,
+    options: Vec<TradeoffOption<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refs: Option<&'a [Value]>,
+    relative_to: &'a str,
+}
+
+struct RoutedCandidate {
+    params: Params,
+    routes: Vec<Route>,
+    metrics: Vec<Arc<Metric<'static>>>,
+    outcomes: Vec<Vec<pass_by::Outcome>>,
+    resolved_avoid: HashMap<usize, crate::avoid::Resolved>,
+    summary: RouteSummary,
+    raw_duration: f64,
+    settled: usize,
+    cap_skipped: bool,
+}
+
+struct CandidateRun {
+    candidate: RoutedCandidate,
+    initial_ends: Vec<(Snap, Snap)>,
+    relocated_island: bool,
+}
+
+struct SweepResult {
+    baseline: RoutedCandidate,
+    baseline_eval: ObjectiveEval,
+    frontier: Vec<ParetoEntry<RoutedCandidate>>,
+    evaluated: usize,
+    total_settled: usize,
+    any_cap_skipped: bool,
+    budget_duration: f64,
+}
+
+fn make_legs<'a>(plan: &[&'a Map], cand: &'a RoutedCandidate) -> Vec<Leg<'a>> {
+    plan.iter()
+        .zip(&cand.metrics)
+        .zip(&cand.routes)
+        .map(|((map, m), route)| Leg {
+            g: map.g,
+            m: m.as_ref(),
+            crossings: &map.crossings,
+            route,
+        })
+        .collect()
+}
+
+fn to_summary_legs<'a>(legs: &[Leg<'a>]) -> Vec<SummaryLeg<'a>> {
+    legs.iter()
+        .map(|l| SummaryLeg {
+            g: l.g,
+            m: l.m,
+            crossings: l.crossings,
+            route: l.route,
+        })
+        .collect()
+}
+
+fn seam_gaps(routes: &[Route]) -> (f64, f64) {
+    let mut gap_m = 0.0;
+    for w in routes.windows(2) {
+        if let (Some(&a), Some(&b)) = (w[0].coords.last(), w[1].coords.first())
+            && a != b
+        {
+            gap_m += graph::haversine(a, b);
+        }
+    }
+    (gap_m, gap_m / 1.4)
+}
+
+fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &Params, public_hit_recorded: &mut Vec<*const Map>) {
+    match customize {
+        CustomizeAccess::Off => {}
+        CustomizeAccess::Internal => {
+            map.prepare(p);
+        }
+        CustomizeAccess::Public => {
+            let ptr = map as *const Map;
+            if !public_hit_recorded.contains(&ptr) {
+                public_hit_recorded.push(ptr);
+                map.record_public_hit(p);
+            }
+        }
+    }
+}
+
+fn can_reuse_ends(ends: &[(Snap, Snap)], metrics: &[Arc<Metric<'static>>]) -> bool {
+    metrics
+        .iter()
+        .zip(ends)
+        .all(|(m, (a, b))| (m.usable(a.edge * 2) || m.usable(a.edge * 2 + 1)) && (m.usable(b.edge * 2) || m.usable(b.edge * 2 + 1)))
+}
+
+struct SweepRequest<'a> {
+    mode: Mode,
+    objective: Objective,
+    base_resolved: &'a Resolved,
+    sides: Option<bool>,
+    points: &'a [[f64; 2]],
+    headings: &'a [Option<sidewinder_core::snap::HeadingFilter>],
+    pass_bys: &'a [pass_by::PassBy],
+    avoid: &'a Avoid,
+    plan: &'a [&'a Map],
+    extra_duration: Option<f64>,
+    max_duration: Option<f64>,
+    default_extra_for_frontier: bool,
+    target_options: Option<usize>,
+    customize: CustomizeAccess,
+    customize_tt: CustomizeAccess,
+}
+
+impl App {
+    /// POST /v1/tradeoffs.
+    pub fn tradeoffs(&self, body: &TradeoffsBody) -> Result<Value, Problem> {
+        self.tradeoffs_controlled(body, &SearchControl::request())
+    }
+
+    pub(crate) fn tradeoffs_controlled(&self, body: &TradeoffsBody, control: &SearchControl) -> Result<Value, Problem> {
+        self.tradeoffs_run(body, control, None, false, |answer| Ok(serde_json::to_value(answer).expect("tradeoffs answer")))
+    }
+
+    pub(crate) fn tradeoffs_bytes(&self, body: &TradeoffsBody, control: &SearchControl, resolved_refs: Option<&refs::Refs>) -> Result<JsonBytes, Problem> {
+        self.tradeoffs_run(body, control, resolved_refs, true, |answer| {
+            let mut cap = answer.baseline.estimated_json_bytes() + 2048;
+            for opt in &answer.options {
+                cap += opt.route.estimated_json_bytes() + 1024;
+            }
+            let mut buf = Vec::with_capacity(cap);
+            serde_json::to_writer(&mut buf, answer).map_err(|_| Problem::new(500, "internal", "Couldn't compute trade-offs. Try again in a moment."))?;
+            let max_dist = answer.options.iter().map(|o| o.route.distance).fold(answer.baseline.distance, i64::max);
+            Ok(JsonBytes {
+                bytes: buf,
+                distance: Some(max_dist),
+                work: answer.meta.work,
+            })
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_candidate<'a>(
+        &'a self,
+        p: Params,
+        avoid: &Avoid,
+        points: &[[f64; 2]],
+        headings: &[Option<sidewinder_core::snap::HeadingFilter>],
+        pass_bys: &[pass_by::PassBy],
+        plan: &[&'a Map],
+        control: &SearchControl,
+        drive_budget: Option<&SearchControl>,
+        customize: CustomizeAccess,
+        customize_tt: CustomizeAccess,
+        public_hit_recorded: &mut Vec<*const Map>,
+        tt_hit_recorded: &mut Vec<*const Map>,
+        reuse_ends: Option<&[(Snap, Snap)]>,
+    ) -> Result<CandidateRun, Problem> {
+        let mut resolved_avoid = HashMap::new();
+        for &map in plan {
+            let key = map as *const Map as usize;
+            if let std::collections::hash_map::Entry::Vacant(e) = resolved_avoid.entry(key) {
+                e.insert(avoid.resolve_for_route_controlled(map, &p, control)?);
+            }
+        }
+        let metrics: Vec<Arc<Metric<'static>>> = plan.iter().map(|&map| resolved_avoid[&(map as *const Map as usize)].metric.clone()).collect();
+
+        let mut ends: Vec<(Snap, Snap)> = match reuse_ends {
+            Some(prev) if can_reuse_ends(prev, &metrics) => prev.to_vec(),
+            _ => {
+                let mut ends: Vec<(Snap, Snap)> = Vec::with_capacity(plan.len());
+                for (i, w) in points.windows(2).enumerate() {
+                    let (map, m) = (plan[i], &metrics[i]);
+                    let a = match ends.last() {
+                        Some(&(_, b)) if std::ptr::eq(plan[i - 1], map) => b,
+                        _ => map.snap_point_heading(m, w[0], headings[i])?,
+                    };
+                    if let Some(&(_, previous)) = ends.last()
+                        && !std::ptr::eq(plan[i - 1].g, map.g)
+                        && graph::haversine(previous.point, a.point) > 50.0
+                    {
+                        return Err(Problem::new(422, "disconnected_maps", DISCONNECTED_MAPS));
+                    }
+                    ends.push((a, map.snap_point_heading(m, w[1], headings[i + 1])?));
+                }
+                ends
+            }
+        };
+        let initial_ends = ends.clone();
+        let mut relocated_island = false;
+
+        if customize_tt != CustomizeAccess::Off {
+            let origin = match customize_tt {
+                CustomizeAccess::Internal => crate::customizer::Origin::Internal,
+                CustomizeAccess::Public => crate::customizer::Origin::Public,
+                CustomizeAccess::Off => unreachable!(),
+            };
+            for &map in plan {
+                let ptr = map as *const Map;
+                if !tt_hit_recorded.contains(&ptr) {
+                    tt_hit_recorded.push(ptr);
+                    map.record_tt_auto_hit(&p, origin);
+                }
+            }
+        }
+
+        let mut routes = Vec::with_capacity(plan.len());
+        let mut final_metrics = Vec::with_capacity(plan.len());
+        let mut outcomes = Vec::with_capacity(plan.len());
+
+        for i in 0..plan.len() {
+            let (map, m) = (plan[i], &metrics[i]);
+            let mut leg = control.leg_of(if p.is_car() { drive_budget } else { None });
+            let (a, b) = ends[i];
+            if profiles::preparing_leg(map, &m.p, a.point, b.point) {
+                leg.max_settled = leg.max_settled.max(profiles::PREPARING_SETTLED);
+                notify_customizer(customize, map, &m.p, public_hit_recorded);
+            }
+            let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
+            let search = |a: &Snap, b: &Snap| {
+                let leg_metric = map.leg_metric(m, a, b);
+                let (found, first) = if passing.is_empty() {
+                    let (found, ladder) = map.search_capped_with(&leg_metric, a, b, &leg, None, usize::MAX);
+                    (found.map(|(r, m)| (r, m, Vec::new())), ladder.first)
+                } else {
+                    map.search_passing_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK)
+                };
+                (found, leg_metric, first)
+            };
+            let (mut found, mut _leg_metric, mut first) = search(&a, &b);
+            if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() {
+                let move_a = i == 0 || !std::ptr::eq(plan[i - 1], map);
+                let opened = map.opened(m);
+                if let Some((na, nb)) =
+                    map.snapper
+                        .off_islands_with_heading(map.g, opened.as_ref().unwrap_or(m), &_leg_metric, &a, &b, move_a, headings[i], headings[i + 1])
+                    && let (again @ Ok(_), again_metric, again_first) = search(&na, &nb)
+                {
+                    (found, _leg_metric) = (again, again_metric);
+                    first = first.max(again_first);
+                    ends[i] = (na, nb);
+                    relocated_island = true;
+                    if i + 1 < plan.len() && std::ptr::eq(plan[i + 1], map) {
+                        ends[i + 1].0 = nb;
+                    }
+                }
+            }
+            if customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
+                notify_customizer(customize, map, &m.p, public_hit_recorded);
+            }
+            profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
+            let (r, m_out, o) = found?;
+            routes.push(r);
+            final_metrics.push(m_out);
+            outcomes.push(o);
+        }
+
+        let (gap_m, gap_s) = seam_gaps(&routes);
+        let raw_duration = routes.iter().map(|r| r.time).sum::<f64>() + gap_s;
+        let summary_legs: Vec<SummaryLeg<'_>> = plan
+            .iter()
+            .zip(&final_metrics)
+            .zip(&routes)
+            .map(|((map, m), route)| SummaryLeg {
+                g: map.g,
+                m: m.as_ref(),
+                crossings: &map.crossings,
+                route,
+            })
+            .collect();
+        let summary = summarize_legs_with_overrides(&summary_legs, gap_m, gap_s, None, None);
+        let settled = routes.iter().map(|r| r.settled).sum();
+        let cap_skipped = routes.iter().any(|r| r.cap_skipped);
+
+        Ok(CandidateRun {
+            candidate: RoutedCandidate {
+                params: p,
+                routes,
+                metrics: final_metrics,
+                outcomes,
+                resolved_avoid,
+                summary,
+                raw_duration,
+                settled,
+                cap_skipped,
+            },
+            initial_ends,
+            relocated_island,
+        })
+    }
+
+    fn sweep_pareto(&self, req: &SweepRequest<'_>, control: &SearchControl) -> Result<SweepResult, Problem> {
+        let mut base_params = req.base_resolved.params.clone();
+        if let Some(sides) = req.sides {
+            base_params.sides = sides;
+        }
+        let modifiers = req.base_resolved.modifiers;
+
+        // Shared car work allowance across baseline + all sweep + refinement searches.
+        let drive = base_params
+            .is_car()
+            .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
+        let mut public_hit_recorded: Vec<*const Map> = Vec::new();
+        let mut tt_hit_recorded: Vec<*const Map> = Vec::new();
+
+        // 1. Baseline search (alpha = 0.0; uses fast prebuilt `.tt` when loaded).
+        let CandidateRun {
+            candidate: baseline,
+            initial_ends: base_ends,
+            relocated_island: relocated,
+        } = self.route_candidate(
+            base_params.clone(),
+            req.avoid,
+            req.points,
+            req.headings,
+            req.pass_bys,
+            req.plan,
+            control,
+            drive.as_ref(),
+            req.customize,
+            req.customize_tt,
+            &mut public_hit_recorded,
+            &mut tt_hit_recorded,
+            None,
+        )?;
+        let reuse = (!relocated).then_some(base_ends.as_slice());
+
+        let scale = ObjectiveScale::from_summary(&baseline.summary);
+        let eval_candidate = |cand: &RoutedCandidate| -> ObjectiveEval {
+            let slegs: Vec<SummaryLeg<'_>> = req
+                .plan
+                .iter()
+                .zip(&cand.metrics)
+                .zip(&cand.routes)
+                .map(|((map, m), route)| SummaryLeg {
+                    g: map.g,
+                    m: m.as_ref(),
+                    crossings: &map.crossings,
+                    route,
+                })
+                .collect();
+            evaluate_objective(req.mode, req.objective, &slegs, &cand.summary, scale)
+        };
+        let baseline_eval = eval_candidate(&baseline);
+        let base_sig = route_edge_signature(&baseline.routes);
+
+        // Compute exact budget ceiling from baseline duration + extraDuration and/or maxDuration.
+        let effective_extra = match (req.extra_duration, req.max_duration) {
+            (Some(e), _) => Some(e),
+            (None, None) if req.default_extra_for_frontier => {
+                Some((baseline.summary.duration * 0.5).clamp(DEFAULT_FRONTIER_MIN_EXTRA_S, DEFAULT_FRONTIER_MAX_EXTRA_S))
+            }
+            (None, _) => None,
+        };
+        let mut raw_ceiling = f64::INFINITY;
+        let mut emitted_ceiling = f64::INFINITY;
+        if let Some(extra) = effective_extra {
+            raw_ceiling = raw_ceiling.min(baseline.raw_duration + extra);
+            emitted_ceiling = emitted_ceiling.min(tenth(baseline.summary.duration + extra));
+        }
+        if let Some(max_d) = req.max_duration {
+            raw_ceiling = raw_ceiling.min(max_d);
+            emitted_ceiling = emitted_ceiling.min(max_d);
+        }
+        let fits = |cand: &RoutedCandidate| -> bool { cand.raw_duration <= raw_ceiling + 1e-9 && cand.summary.duration <= emitted_ceiling + 1e-9 };
+
+        let mut total_settled = baseline.settled;
+        let mut any_cap_skipped = baseline.cap_skipped;
+        let mut evaluated = 1usize;
+
+        // Track candidate pool (excluding baseline clone until final assembly so we
+        // don't clone `RoutedCandidate` unnecessarily).
+        let mut sweep_entries: Vec<ParetoEntry<Option<RoutedCandidate>>> = Vec::new();
+        let baseline_fits = fits(&baseline);
+        sweep_entries.push(ParetoEntry {
+            duration: baseline.summary.duration,
+            raw_duration: baseline.raw_duration,
+            eval: baseline_eval.clone(),
+            signature: base_sig,
+            alpha: 0.0,
+            payload: None, // Sentinel representing `baseline`.
+        });
+
+        let mut run_alpha = |alpha: f64,
+                             p: Params,
+                             entries: &mut Vec<ParetoEntry<Option<RoutedCandidate>>>,
+                             evaluated: &mut usize,
+                             total_settled: &mut usize,
+                             any_cap_skipped: &mut bool|
+         -> Result<(f64, bool, bool), Problem> {
+            let cand = self
+                .route_candidate(
+                    p,
+                    req.avoid,
+                    req.points,
+                    req.headings,
+                    req.pass_bys,
+                    req.plan,
+                    control,
+                    drive.as_ref(),
+                    req.customize,
+                    req.customize_tt,
+                    &mut public_hit_recorded,
+                    &mut tt_hit_recorded,
+                    reuse,
+                )?
+                .candidate;
+            *evaluated += 1;
+            *total_settled += cand.settled;
+            *any_cap_skipped |= cand.cap_skipped;
+            let ev = eval_candidate(&cand);
+            let dur = cand.summary.duration;
+            let ok = fits(&cand);
+            let opt = ev.optimal;
+            let sig = route_edge_signature(&cand.routes);
+            entries.push(ParetoEntry {
+                duration: dur,
+                raw_duration: cand.raw_duration,
+                eval: ev,
+                signature: sig,
+                alpha,
+                payload: Some(cand),
+            });
+            Ok((dur, ok, opt))
+        };
+
+        // If an absolute `maxDuration` was violated by a non-fastest baseline (e.g. `relativeTo: "safer"`),
+        // also check the mode's fastest profile (`direct`/`fastest`) so we don't miss a feasible route.
+        let fastest_id = Objective::default_baseline_profile(req.mode);
+        if !baseline_fits && req.max_duration.is_some() && req.base_resolved.start != fastest_id {
+            let fastest_res = street::resolve(
+                req.mode.as_str(),
+                fastest_id,
+                None,
+                modifiers,
+                street::Endpoint::Tradeoffs,
+                self.walk_params.as_ref(),
+            )?;
+            let mut fp = fastest_res.params;
+            if let Some(sides) = req.sides {
+                fp.sides = sides;
+            }
+            let _ = run_alpha(0.0, fp, &mut sweep_entries, &mut evaluated, &mut total_settled, &mut any_cap_skipped)?;
+        }
+
+        // 2. Curated ladder sweep (skip if baseline is already optimal & within budget,
+        // or if zero extra duration was allowed and baseline already fits).
+        let skip_ladder = baseline_fits && (baseline_eval.optimal || effective_extra == Some(0.0));
+        if !skip_ladder {
+            let mut last_feasible_alpha = 0.0f64;
+            let mut last_feasible_dur = baseline.summary.duration;
+            let mut has_feasible = baseline_fits;
+            let mut first_over: Option<f64> = None;
+
+            for &alpha in &LADDER_ALPHAS {
+                let p = params_for_alpha(&base_params, req.mode, modifiers, req.objective, alpha);
+                let (dur, ok, opt) = run_alpha(alpha, p, &mut sweep_entries, &mut evaluated, &mut total_settled, &mut any_cap_skipped)?;
+                if ok {
+                    has_feasible = true;
+                    last_feasible_alpha = alpha;
+                    last_feasible_dur = dur;
+                    if opt {
+                        break;
+                    }
+                } else {
+                    first_over = Some(alpha);
+                    break;
+                }
+            }
+
+            // 3. Adaptive binary-search refinement (1–2 steps) around the budget ceiling
+            // when a meaningful duration gap remains between the last feasible rung and
+            // the first over-budget rung.
+            if let Some(mut hi) = first_over
+                && has_feasible
+                && hi > last_feasible_alpha + 1e-4
+            {
+                let mut lo = last_feasible_alpha;
+                let mut best_dur = last_feasible_dur;
+                let total_allowance = (emitted_ceiling - baseline.summary.duration).max(1.0);
+                for _ in 0..2 {
+                    let gap = emitted_ceiling - best_dur;
+                    if gap <= 5.0 || gap <= 0.05 * total_allowance || (hi - lo) <= 0.02 {
+                        break;
+                    }
+                    let mid = 0.5 * (lo + hi);
+                    let p = params_for_alpha(&base_params, req.mode, modifiers, req.objective, mid);
+                    let (dur, ok, opt) = run_alpha(mid, p, &mut sweep_entries, &mut evaluated, &mut total_settled, &mut any_cap_skipped)?;
+                    if ok {
+                        lo = mid;
+                        best_dur = dur;
+                        if opt {
+                            break;
+                        }
+                    } else {
+                        hi = mid;
+                    }
+                }
+            } else if let Some(target) = req.target_options {
+                // Frontier mode with no budget overflow: if the frontier has fewer than `target`
+                // distinct feasible points and a large duration jump between two adjacent points,
+                // run one midpoint bisection to smooth the slider curve.
+                let mut feasible_preview: Vec<(f64, f64, f64, &Vec<u32>)> = sweep_entries
+                    .iter()
+                    .filter(|e| e.raw_duration <= raw_ceiling + 1e-9 && e.duration <= emitted_ceiling + 1e-9)
+                    .map(|e| (e.duration, e.eval.score, e.alpha, &e.signature))
+                    .collect();
+                feasible_preview.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+                let mut dedup_preview: Vec<(f64, f64, f64)> = Vec::new();
+                for (d, s, a, _) in feasible_preview {
+                    match dedup_preview.last() {
+                        None => dedup_preview.push((d, s, a)),
+                        Some(&(pd, ps, _)) if d > pd && s > ps => dedup_preview.push((d, s, a)),
+                        _ => {}
+                    }
+                }
+                if dedup_preview.len() >= 2 && dedup_preview.len() < target {
+                    let best_gap = dedup_preview
+                        .windows(2)
+                        .filter(|w| (w[1].2 - w[0].2).abs() > 0.05 && (w[1].0 - w[0].0) > 10.0)
+                        .max_by(|a, b| (a[1].0 - a[0].0).total_cmp(&(b[1].0 - b[0].0)));
+                    if let Some(w) = best_gap {
+                        let mid = 0.5 * (w[0].2 + w[1].2);
+                        let p = params_for_alpha(&base_params, req.mode, modifiers, req.objective, mid);
+                        let _ = run_alpha(mid, p, &mut sweep_entries, &mut evaluated, &mut total_settled, &mut any_cap_skipped)?;
+                    }
+                }
+            }
+        }
+
+        // 4. Filter strictly to budget-compliant candidates and prune dominated / duplicate routes.
+        let feasible: Vec<ParetoEntry<Option<RoutedCandidate>>> = sweep_entries
+            .into_iter()
+            .filter(|e| e.raw_duration <= raw_ceiling + 1e-9 && e.duration <= emitted_ceiling + 1e-9)
+            .collect();
+
+        if feasible.is_empty() {
+            let cap_s = tenth(req.max_duration.unwrap_or(emitted_ceiling));
+            return Err(Problem::new(422, "no_route", format!("No route fits within the {cap_s} s duration budget.")));
+        }
+
+        let pruned = prune_pareto(feasible);
+        let frontier: Vec<ParetoEntry<RoutedCandidate>> = pruned
+            .into_iter()
+            .map(|e| {
+                let payload = match e.payload {
+                    Some(c) => c,
+                    None => RoutedCandidate {
+                        params: baseline.params.clone(),
+                        routes: baseline.routes.clone(),
+                        metrics: baseline.metrics.clone(),
+                        outcomes: baseline.outcomes.clone(),
+                        resolved_avoid: baseline.resolved_avoid.iter().map(|(&k, v)| (k, v.clone())).collect(),
+                        summary: baseline.summary.clone(),
+                        raw_duration: baseline.raw_duration,
+                        settled: baseline.settled,
+                        cap_skipped: baseline.cap_skipped,
+                    },
+                };
+                ParetoEntry {
+                    duration: e.duration,
+                    raw_duration: e.raw_duration,
+                    eval: e.eval,
+                    signature: e.signature,
+                    alpha: e.alpha,
+                    payload,
+                }
+            })
+            .collect();
+
+        let budget_duration = if emitted_ceiling.is_finite() {
+            tenth(emitted_ceiling)
+        } else {
+            baseline.summary.duration
+        };
+
+        Ok(SweepResult {
+            baseline,
+            baseline_eval,
+            frontier,
+            evaluated,
+            total_settled,
+            any_cap_skipped,
+            budget_duration,
+        })
+    }
+
+    fn plan_for_tradeoffs<'a>(&'a self, points: &[[f64; 2]], p: &Params) -> Result<Vec<&'a Map>, Problem> {
+        let far = |i: usize| p.is_car() && plan::car_leg_too_far(points[i], points[i + 1]);
+        let plan = match self.plan(points) {
+            Err(_) if (0..points.len() - 1).any(far) => {
+                return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
+            }
+            plan => plan?,
+        };
+        if p.is_car() {
+            if (0..points.len() - 1).any(|i| plan::car_leg_too_far(points[i], points[i + 1]) && !plan[i].drives_far(p)) {
+                return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
+            }
+            if plan.iter().any(|map| map.g.car_ways.is_empty()) {
+                return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// `POST /v1/route` when `budget` is specified: returns a single standard
+    /// `RouteAnswer` for the highest-objective non-dominated route within budget,
+    /// carrying `budget` metadata and optional `baselineComparison`.
+    pub(crate) fn route_budget_run<T>(
+        &self,
+        body: &RouteBody,
+        control: &SearchControl,
+        resolved_refs: Option<&refs::Refs>,
+        with_profile: bool,
+        finish: impl FnOnce(&RouteAnswer<'_>, f64) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
+        let started = Instant::now();
+        let Some((objective, base_resolved)) = validate_route_budget(body, self.walk_params.as_ref())? else {
+            unreachable!("route_budget_run called without budget or optimize");
+        };
+        let budget = body.budget.as_ref().expect("validated budget");
+
+        let pass_by::ReadWaypoints {
+            stops: points,
+            headings,
+            passes: mut pass_bys,
+        } = pass_by::read(&body.waypoints, crate::route::MAX_POINTS)?;
+
+        if body.sides == Some(true) && !base_resolved.params.foot {
+            return Err(Problem::bad("Sides is a walking setting."));
+        }
+        pass_by::refuse_drive(&pass_bys, base_resolved.params.is_car())?;
+        let cues = Cues::of(&body.cues);
+        cues::refuse(base_resolved.params.is_car(), cues)?;
+        if !body.steps && !body.cues.is_empty() {
+            return Err(Problem::bad("cues requires steps: true."));
+        }
+        if !body.crossings && body.ramp_crossings {
+            return Err(Problem::bad("rampCrossings requires crossings: true."));
+        }
+
+        if let Some(source) = &self.place_source {
+            for pb in pass_bys.iter_mut() {
+                if let Some(asked) = &pb.place
+                    && let Some((point, polygons)) = source.outline(pb.point, asked)
+                {
+                    pb.outline = crate::pass_places::Outline::new(point, polygons).map(Arc::new);
+                }
+            }
+        }
+
+        let plan = self.plan_for_tradeoffs(&points, &base_resolved.params)?;
+        let mode = Mode::of(&base_resolved.params);
+
+        let sweep = self.sweep_pareto(
+            &SweepRequest {
+                mode,
+                objective,
+                base_resolved: &base_resolved,
+                sides: body.sides,
+                points: &points,
+                headings: &headings,
+                pass_bys: &pass_bys,
+                avoid: &body.avoid,
+                plan: &plan,
+                extra_duration: budget.extra_duration,
+                max_duration: budget.max_duration,
+                default_extra_for_frontier: false,
+                target_options: None,
+                customize: body.customize,
+                customize_tt: body.customize_tt,
+            },
+            control,
+        )?;
+
+        let frontier_size = sweep.frontier.len();
+        let best_entry = sweep.frontier.last().expect("non-empty feasible frontier");
+        let best = &best_entry.payload;
+
+        let opts = ShapeOptions {
+            geometry: body.geometry,
+            steps: body.steps,
+            classes: body.classes,
+            infra: body.infra,
+            crossings: body.crossings,
+            summary: body.summary,
+            explain: body.explain,
+            ramp_crossings: body.ramp_crossings,
+            park_names: body.park_names,
+            cues,
+        };
+
+        let legs_best = make_legs(&plan, best);
+        let summary_legs_best = to_summary_legs(&legs_best);
+
+        let (mut full_best, baseline_comparison) = if budget.compare_baseline {
+            let legs_base = make_legs(&plan, &sweep.baseline);
+            let summary_legs_base = to_summary_legs(&legs_base);
+            let (pins_base, pins_best) = compare::divergence_pin_indices(&summary_legs_base, &summary_legs_best);
+
+            let full_base = shape_legs_full(&sweep.baseline.params, &legs_base, opts, true, &pins_base, false, |_, _, _| {});
+            let full_best = shape_legs_full(&best.params, &legs_best, opts, true, &pins_best, false, |answer, kept, _| {
+                if !pass_bys.is_empty() {
+                    answer.passes = Some(pass_by::answer(&pass_bys, &best.outcomes, &best.routes, kept));
+                }
+            });
+            let sum_base = full_base.summary.as_ref().expect("always_compute_summary");
+            let sum_best = full_best.summary.as_ref().expect("always_compute_summary");
+            let mut cmp = compare::compare_legs_with_summaries(
+                &summary_legs_base,
+                sum_base,
+                full_base.raw_crossings.as_deref(),
+                &summary_legs_best,
+                sum_best,
+                full_best.raw_crossings.as_deref(),
+            );
+            cmp.remap_spans(&full_base.at, &full_best.at);
+            (full_best, Some(cmp))
+        } else {
+            let full_best = shape_legs_full(&best.params, &legs_best, opts, true, &[], false, |answer, kept, _| {
+                if !pass_bys.is_empty() {
+                    answer.passes = Some(pass_by::answer(&pass_bys, &best.outcomes, &best.routes, kept));
+                }
+            });
+            (full_best, None)
+        };
+
+        let landmarks = cues.landmark.then(|| {
+            let steps = full_best.answer.steps.as_deref_mut().unwrap_or(&mut []);
+            self.landmarks_typed(&full_best.line, steps, &full_best.corners)
+        });
+
+        let mut attribution = Attribution::Static(crate::elevation_attribution_ref(&plan));
+        let mut meta = self.meta_typed(started, Some(sweep.total_settled), &plan);
+        if sweep.any_cap_skipped {
+            meta.detour_cap_skipped = Some(true);
+        }
+        if let Some(landmarks) = landmarks {
+            landmarks.apply(&mut meta, &mut attribution);
+        }
+
+        let resolved_refs_vec: Vec<_> = plan
+            .iter()
+            .zip(&best.routes)
+            .map(|(&map, r)| (&best.resolved_avoid[&(map as *const Map as usize)], Some(r)))
+            .collect();
+        full_best.answer.avoid = body.avoid.response(&resolved_refs_vec, true);
+        full_best.answer.attribution = Some(attribution);
+        full_best.answer.meta = Some(meta);
+        full_best.answer.baseline_comparison = baseline_comparison;
+        full_best.answer.budget = Some(BudgetMeta {
+            baseline_duration: sweep.baseline.summary.duration,
+            baseline_objective_score: sweep.baseline_eval.score,
+            budget_duration: sweep.budget_duration,
+            evaluated: sweep.evaluated,
+            extra_duration: tenth(best.summary.duration - sweep.baseline.summary.duration),
+            frontier_size,
+            metrics: best_entry.eval.metrics.clone(),
+            objective_score: best_entry.eval.score,
+            optimize: objective,
+            relative_to: base_resolved.start.to_string(),
+        });
+
+        if let Some(refs) = resolved_refs {
+            refs.apply(&mut full_best.answer);
+        }
+        if with_profile {
+            let regions: Vec<String> = full_best
+                .answer
+                .meta
+                .as_ref()
+                .and_then(|m| m.maps.as_ref())
+                .into_iter()
+                .flatten()
+                .map(|m| m.region.to_string())
+                .collect();
+            full_best.answer.profile = Some(street::echo(self, &base_resolved, &regions));
+        }
+
+        let cost = best.routes.iter().map(|r| f64::from(r.weight)).sum();
+        finish(&full_best.answer, cost)
+    }
+
+    fn tradeoffs_run<T>(
+        &self,
+        body: &TradeoffsBody,
+        control: &SearchControl,
+        resolved_refs: Option<&refs::Refs>,
+        with_profiles: bool,
+        finish: impl FnOnce(&TradeoffsAnswer<'_>) -> Result<T, Problem>,
+    ) -> Result<T, Problem> {
+        let started = Instant::now();
+        let pass_by::ReadWaypoints {
+            stops: points,
+            headings,
+            passes: mut pass_bys,
+        } = pass_by::read(&body.waypoints, crate::route::MAX_POINTS)?;
+        let base_resolved = body.street();
+        let base_p = &base_resolved.params;
+
+        if body.sides == Some(true) && !base_p.foot {
+            return Err(Problem::bad("Sides is a walking setting."));
+        }
+        pass_by::refuse_drive(&pass_bys, base_p.is_car())?;
+        let cues = Cues::of(&body.cues);
+        cues::refuse(base_p.is_car(), cues)?;
+        if !body.steps && !body.cues.is_empty() {
+            return Err(Problem::bad("cues requires steps: true."));
+        }
+        if !body.crossings && body.ramp_crossings {
+            return Err(Problem::bad("rampCrossings requires crossings: true."));
+        }
+
+        if let Some(source) = &self.place_source {
+            for pb in pass_bys.iter_mut() {
+                if let Some(asked) = &pb.place
+                    && let Some((point, polygons)) = source.outline(pb.point, asked)
+                {
+                    pb.outline = crate::pass_places::Outline::new(point, polygons).map(Arc::new);
+                }
+            }
+        }
+
+        let plan = self.plan_for_tradeoffs(&points, base_p)?;
+        let mode = Mode::of(base_p);
+        let max_options = body.max_options.unwrap_or(DEFAULT_MAX_OPTIONS);
+
+        let sweep = self.sweep_pareto(
+            &SweepRequest {
+                mode,
+                objective: body.optimize,
+                base_resolved,
+                sides: body.sides,
+                points: &points,
+                headings: &headings,
+                pass_bys: &pass_bys,
+                avoid: &body.avoid,
+                plan: &plan,
+                extra_duration: body.max_extra_duration,
+                max_duration: body.max_duration,
+                default_extra_for_frontier: true,
+                target_options: Some(max_options),
+                customize: body.customize,
+                customize_tt: body.customize_tt,
+            },
+            control,
+        )?;
+
+        let selected = downsample_frontier(sweep.frontier, max_options);
+
+        let opts = ShapeOptions {
+            geometry: body.geometry,
+            steps: body.steps,
+            classes: body.classes,
+            infra: body.infra,
+            crossings: body.crossings,
+            summary: body.summary,
+            explain: body.explain,
+            ramp_crossings: body.ramp_crossings,
+            park_names: body.park_names,
+            cues,
+        };
+
+        let legs_base = make_legs(&plan, &sweep.baseline);
+        let summary_legs_base = to_summary_legs(&legs_base);
+
+        // Compute pre-RDP divergence pin indices for every option against baseline,
+        // and pin the union on baseline so every option's `baselineSpan` stays exact.
+        let mut all_base_pins: Vec<usize> = Vec::new();
+        let mut per_opt_pins: Vec<Vec<usize>> = Vec::with_capacity(selected.len());
+        let opt_legs_list: Vec<Vec<Leg<'_>>> = selected.iter().map(|e| make_legs(&plan, &e.payload)).collect();
+        let opt_summary_legs_list: Vec<Vec<SummaryLeg<'_>>> = opt_legs_list.iter().map(|l| to_summary_legs(l)).collect();
+
+        for slegs in &opt_summary_legs_list {
+            let (pb, po) = compare::divergence_pin_indices(&summary_legs_base, slegs);
+            all_base_pins.extend_from_slice(&pb);
+            per_opt_pins.push(po);
+        }
+        all_base_pins.sort_unstable();
+        all_base_pins.dedup();
+
+        let mut full_base = shape_legs_full(&sweep.baseline.params, &legs_base, opts, true, &all_base_pins, false, |answer, kept, _| {
+            if !pass_bys.is_empty() {
+                answer.passes = Some(pass_by::answer(&pass_bys, &sweep.baseline.outcomes, &sweep.baseline.routes, kept));
+            }
+        });
+        let sum_base = full_base.summary.as_ref().expect("always_compute_summary");
+
+        let mut attribution = Attribution::Static(crate::elevation_attribution_ref(&plan));
+        let mut meta = self.meta_typed(started, Some(sweep.total_settled), &plan);
+        if sweep.any_cap_skipped {
+            meta.detour_cap_skipped = Some(true);
+        }
+
+        if cues.landmark {
+            let lm = self.landmarks_typed(&full_base.line, full_base.answer.steps.as_deref_mut().unwrap_or(&mut []), &full_base.corners);
+            lm.apply(&mut meta, &mut attribution);
+        }
+
+        let base_avoid_refs: Vec<_> = plan
+            .iter()
+            .zip(&sweep.baseline.routes)
+            .map(|(&map, r)| (&sweep.baseline.resolved_avoid[&(map as *const Map as usize)], Some(r)))
+            .collect();
+        full_base.answer.avoid = body.avoid.response(&base_avoid_refs, true);
+
+        let regions: Vec<String> = meta.maps.as_ref().into_iter().flatten().map(|m| m.region.to_string()).collect();
+        let echoed_profile = with_profiles.then(|| street::echo(self, base_resolved, &regions));
+
+        let top_refs = if let Some(r) = resolved_refs {
+            r.apply_top(&mut meta, &mut attribution);
+            full_base.answer.refs = Some(r.entries());
+            Some(r.entries())
+        } else {
+            None
+        };
+        if let Some(prof) = &echoed_profile {
+            full_base.answer.profile = Some(prof.clone());
+        }
+
+        let mut options = Vec::with_capacity(selected.len());
+        for (idx, entry) in selected.iter().enumerate() {
+            let cand = &entry.payload;
+            let mut full_opt = shape_legs_full(&cand.params, &opt_legs_list[idx], opts, true, &per_opt_pins[idx], false, |answer, kept, _| {
+                if !pass_bys.is_empty() {
+                    answer.passes = Some(pass_by::answer(&pass_bys, &cand.outcomes, &cand.routes, kept));
+                }
+            });
+            let sum_opt = full_opt.summary.as_ref().expect("always_compute_summary");
+            let mut cmp = compare::compare_legs_with_summaries(
+                &summary_legs_base,
+                sum_base,
+                full_base.raw_crossings.as_deref(),
+                &opt_summary_legs_list[idx],
+                sum_opt,
+                full_opt.raw_crossings.as_deref(),
+            );
+            cmp.remap_spans(&full_base.at, &full_opt.at);
+
+            if cues.landmark {
+                let lm = self.landmarks_typed(&full_opt.line, full_opt.answer.steps.as_deref_mut().unwrap_or(&mut []), &full_opt.corners);
+                lm.apply(&mut meta, &mut attribution);
+            }
+
+            let opt_avoid_refs: Vec<_> = plan
+                .iter()
+                .zip(&cand.routes)
+                .map(|(&map, r)| (&cand.resolved_avoid[&(map as *const Map as usize)], Some(r)))
+                .collect();
+            full_opt.answer.avoid = body.avoid.response(&opt_avoid_refs, true);
+            if let Some(r) = resolved_refs {
+                full_opt.answer.refs = Some(r.entries());
+            }
+            if let Some(prof) = &echoed_profile {
+                full_opt.answer.profile = Some(prof.clone());
+            }
+
+            options.push(TradeoffOption {
+                comparison: cmp,
+                extra_duration: tenth(sum_opt.duration - sum_base.duration),
+                metrics: entry.eval.metrics.clone(),
+                objective_score: entry.eval.score,
+                route: full_opt.answer,
+            });
+        }
+
+        let answer = TradeoffsAnswer {
+            attribution,
+            baseline: full_base.answer,
+            meta,
+            optimize: body.optimize,
+            options,
+            refs: top_refs,
+            relative_to: base_resolved.start,
+        };
+        finish(&answer)
+    }
+}
+
+pub(crate) async fn handler(
+    State(app): State<Arc<App>>,
+    axum::Extension(grant): axum::Extension<gates::Grant>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let raw = match crate::json_body(body) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let mut uses = gates::street_uses(&raw);
+    let mut body = match read_tuned(raw, app.walk_params.as_ref()) {
+        Ok(b) => b,
+        Err(p) => return crate::answer(Err(p)),
+    };
+    let street = body.street().clone();
+    let car = street.mode == "car";
+    if car {
+        match gates::driving(&app, &grant) {
+            Ok(driving) => uses.extend(driving),
+            Err(r) => return *r,
+        }
+    }
+    if body.waypoints.iter().any(|w| matches!(w, Waypoint::Object(o) if o.pass)) {
+        uses.push(Capability::PASS_BY);
+    }
+    let what = format!(
+        "tradeoffs {}/{} {} {} items",
+        street.mode,
+        street.start,
+        body.optimize.as_str(),
+        body.waypoints.len()
+    );
+    let resolved_refs = if refs::asked(&body.waypoints).next().is_some() {
+        let more = match app.ref_uses(&body.waypoints) {
+            Ok(more) => more,
+            Err(p) => return refs::refused(&what, p),
+        };
+        for c in more {
+            if !uses.contains(&c) {
+                uses.push(c);
+            }
+        }
+        if let Err(r) = gates::check(&app, &grant, &uses) {
+            return *r;
+        }
+        let mut p = street.params.clone();
+        if let Some(sides) = body.sides {
+            p.sides = sides;
+        }
+        let looking = app.clone();
+        let resolved = before_search(move || {
+            let refs = looking.resolve_refs(&mut body.waypoints, &p);
+            (body, refs)
+        })
+        .await;
+        match resolved {
+            Some((read, Ok(r))) => {
+                body = read;
+                Some(r)
+            }
+            Some((_, Err(p))) => return refs::refused(&what, p),
+            None => return refs::refused(&what, refs::fault()),
+        }
+    } else {
+        None
+    };
+    let stops: Vec<[f64; 2]> = body
+        .waypoints
+        .iter()
+        .filter(|w| !matches!(w, Waypoint::Object(o) if o.pass))
+        .filter_map(|w| crate::point(w.coords()).ok())
+        .collect();
+    if gates::long_leg(&stops, &street.params) {
+        uses.push(Capability::LONG_TRIPS);
+    }
+    if let Err(r) = gates::check(&app, &grant, &uses) {
+        return *r;
+    }
+    body.customize = crate::profiles::customize_access(&app, &grant);
+    body.customize_tt = crate::profiles::customize_tt_auto_access(&app, &grant);
+    run_within_limits_bytes(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
+        app.tradeoffs_bytes(&body, control, resolved_refs.as_ref())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::fixture_graph;
+    use serde_json::json;
+    use sidewinder_core::search::WorkBudget;
+
+    #[test]
+    fn tradeoffs_car_honors_single_shared_work_budget() {
+        let app = App::new(fixture_graph());
+        let body = read(json!({
+            "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+            "mode": "car",
+            "optimize": "fewer-turns"
+        }))
+        .unwrap();
+        let full = app.tradeoffs(&body).unwrap();
+        let total_work = full["meta"]["work"].as_u64().unwrap() as usize;
+        assert!(total_work >= 20, "expected meaningful car search work: {total_work}");
+
+        let limit = total_work / 2;
+        let control = SearchControl {
+            work: Arc::new(WorkBudget::new(limit)),
+            ..SearchControl::default()
+        };
+        let err = app.tradeoffs_controlled(&body, &control).unwrap_err();
+        assert_eq!(err.code, "search_exhausted");
+        assert!(
+            control.work.used() <= limit,
+            "shared car budget exceeded: used {} > limit {}",
+            control.work.used(),
+            limit
+        );
+    }
+}

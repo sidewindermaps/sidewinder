@@ -196,6 +196,7 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
         get_plain(paths::COVERAGE, None),
         post(paths::ROUTE, None),
         post(paths::COMPARE, None),
+        post(paths::TRADEOFFS, None),
         post(paths::JOURNEY, None),
         post(paths::SNAP, None),
         post(paths::LOOP, Some(C::LOOP)),

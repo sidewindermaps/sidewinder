@@ -73,6 +73,12 @@ pub struct RouteBody {
     /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<Cue>,
+    /// Trade-off objective when paired with `budget` (`comfort`, `scenic`, `flat`, `no-highways`, `fewer-turns`).
+    #[serde(default, deserialize_with = "crate::tradeoffs::optional_some")]
+    pub optimize: Option<sidewinder_core::tradeoffs::Objective>,
+    /// Optional duration-budget constraint returning the highest-objective non-dominated route within budget.
+    #[serde(default, deserialize_with = "crate::tradeoffs::optional_some")]
+    pub budget: Option<crate::tradeoffs::BudgetRequest>,
     /// The street choice, resolved (`street::read`).
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
@@ -150,6 +156,9 @@ impl App {
         street: Option<&sidewinder_core::preferences::Resolved>,
         finish: impl FnOnce(&RouteAnswer<'_>, f64) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
+        if body.budget.is_some() || body.optimize.is_some() {
+            return self.route_budget_run(body, control, refs, street.is_some(), finish);
+        }
         let started = Instant::now();
         // The stops make the legs; pass-by points ride on them.
         let pass_by::ReadWaypoints {
@@ -437,7 +446,11 @@ pub(crate) async fn route_handler(
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let street = body.street().clone();
+    let budget_baseline = match crate::tradeoffs::validate_route_budget(&body, app.walk_params.as_ref()) {
+        Ok(b) => b.map(|(_, r)| r),
+        Err(p) => return crate::answer(Err(p)),
+    };
+    let street = budget_baseline.unwrap_or_else(|| body.street().clone());
     let car = street.mode == "car";
     if car {
         match gates::driving(&app, &grant) {
@@ -605,6 +618,7 @@ mod tests {
         for (endpoint, body) in [
             ("route", json!({"waypoints":[a,b]})),
             ("compare", json!({"waypoints":[a,b],"baseline":{},"candidate":{"profile":"direct"}})),
+            ("tradeoffs", json!({"waypoints":[a,b],"optimize":"comfort"})),
             ("loop", json!({"from":a,"distance":2000})),
             ("sketch", json!({"line":[a,b]})),
             ("annotate", json!({"line":[a,b]})),
@@ -619,6 +633,7 @@ mod tests {
             let result = match endpoint {
                 "route" => app.route_controlled(&crate::street::read(body).unwrap(), &control),
                 "compare" => app.compare_controlled(&crate::compare::read(body).unwrap(), &control),
+                "tradeoffs" => app.tradeoffs_controlled(&crate::tradeoffs::read(body).unwrap(), &control),
                 "matrix" => app.matrix_controlled(&crate::street::read(body).unwrap(), &control),
                 "detours" => app.detours_controlled(&crate::street::read(body).unwrap(), &control),
                 "isochrone" => app.isochrone_controlled(&crate::street::read(body).unwrap(), &control),

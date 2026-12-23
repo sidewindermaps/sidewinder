@@ -246,7 +246,7 @@ pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<ReadWayp
 }
 
 /// What became of a pass-by point on its leg.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(crate) struct Outcome {
     /// The index of the leg's piece it's passed on.
     pub(crate) piece: Option<usize>,

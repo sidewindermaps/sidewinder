@@ -97,6 +97,7 @@ fn validate(entries: &[Entry]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(super) struct Resolved {
     pub metric: Arc<Metric<'static>>,
     // Entry order is request order, including ignored and zero-cost entries.

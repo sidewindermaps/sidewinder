@@ -11,6 +11,7 @@ use sidewinder_core::preferences::{self, Preferences, Resolved};
 pub enum Endpoint {
     Route,
     Compare,
+    Tradeoffs,
     Snap,
     Loop,
     Sketch,
@@ -28,6 +29,7 @@ impl Endpoint {
         match self {
             Endpoint::Route => "route",
             Endpoint::Compare => "compare",
+            Endpoint::Tradeoffs => "tradeoffs",
             Endpoint::Snap => "snap",
             Endpoint::Loop => "loop",
             Endpoint::Sketch => "sketch",
@@ -59,7 +61,14 @@ impl Endpoint {
     fn drives(self) -> bool {
         matches!(
             self,
-            Endpoint::Route | Endpoint::Compare | Endpoint::Snap | Endpoint::Matrix | Endpoint::Isochrone | Endpoint::Detours | Endpoint::Prepare
+            Endpoint::Route
+                | Endpoint::Compare
+                | Endpoint::Tradeoffs
+                | Endpoint::Snap
+                | Endpoint::Matrix
+                | Endpoint::Isochrone
+                | Endpoint::Detours
+                | Endpoint::Prepare
         )
     }
 }
@@ -99,7 +108,7 @@ pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, 
     let mut top = Vec::new();
     if let Value::Object(o) = &v {
         top = o.keys().cloned().collect();
-        if matches!(request, "route" | "compare") {
+        if matches!(request, "route" | "compare" | "tradeoffs") {
             for key in ["steps", "crossings"] {
                 if o.get(key).is_some_and(Value::is_number) {
                     return Err(Problem::bad(format!(

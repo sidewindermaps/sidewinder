@@ -218,6 +218,42 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /v1/tradeoffs:
+    post:
+      tags: [Routing]
+      summary: Compute an approximate Pareto trade-off frontier between travel time and a routing objective
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TradeoffsRequest"
+      responses:
+        "200":
+          description: Baseline route alongside a strictly ordered, non-dominated trade-off curve
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TradeoffsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /v1/snap:
     post:
       tags: [Routing]
@@ -1056,7 +1092,7 @@ components:
         mode:
           type: string
           enum: [bike, walk, car]
-          description: Travel mode. Defaults to `walk` on `/v1/transit` and `bike` on all other street endpoints; `car` is accepted on `/v1/route`, `/v1/compare`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`.
+          description: Travel mode. Defaults to `walk` on `/v1/transit` and `bike` on all other street endpoints; `car` is accepted on `/v1/route`, `/v1/compare`, `/v1/tradeoffs`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`.
         profile:
           type: string
           description: Built-in profile for the mode (e.g. `safer`, `direct`, `explore`, `scofflaw`, `chill`, `fastest`, `no-highways`, `fewer-turns`, or `blank`).
@@ -1212,6 +1248,148 @@ components:
               type: boolean
               default: false
               description: "Include opt-in cost-model breakdown `explanation`."
+            optimize:
+              $ref: "#/components/schemas/TradeoffObjective"
+            budget:
+              $ref: "#/components/schemas/BudgetRequest"
+
+    TradeoffObjective:
+      type: string
+      enum: [comfort, scenic, flat, no-highways, fewer-turns]
+      description: "Optimization objective (`comfort`, `scenic`, `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, `flat` for `car`)."
+
+    BudgetRequest:
+      type: object
+      additionalProperties: false
+      description: "Duration-budget constraint returning the single highest-objective non-dominated route within budget. Requires `extraDuration`, `maxDuration`, or both."
+      properties:
+        relativeTo:
+          type: string
+          description: "Baseline profile id (defaults to `direct` for bike/walk, `fastest` for car)."
+        extraDuration:
+          type: number
+          minimum: 0
+          maximum: 7200
+          description: "Maximum extra seconds allowed above the baseline route."
+        maxDuration:
+          type: number
+          minimum: 1
+          maximum: 86400
+          description: "Absolute duration ceiling in seconds."
+        compareBaseline:
+          type: boolean
+          default: true
+          description: "Include `baselineComparison` against the baseline route."
+
+    ObjectiveMetrics:
+      type: object
+      description: "Measured physical route metrics for the requested optimization objective."
+      properties:
+        ascentMeters: { type: number }
+        busyMeters: { type: number }
+        fastRoadMeters: { type: number }
+        highwayShare: { type: number, minimum: 0, maximum: 1 }
+        missingSidewalkMeters: { type: number }
+        moderateMeters: { type: number }
+        motorwayMeters: { type: number }
+        paintedBusyMeters: { type: number }
+        parkMeters: { type: number }
+        pathMeters: { type: number }
+        penalty: { type: number }
+        scenicShare: { type: number, minimum: 0, maximum: 1 }
+        signalizedBusyCrossings: { type: integer, minimum: 0 }
+        steepClimbMeters: { type: number }
+        trunkMeters: { type: number }
+        turns: { type: integer, minimum: 0 }
+        unprotectedBusyMeters: { type: number }
+        unsignalizedBusyCrossings: { type: integer, minimum: 0 }
+        unsignalizedModerateCrossings: { type: integer, minimum: 0 }
+        vibrantMeters: { type: number }
+
+    BudgetMeta:
+      type: object
+      required:
+        - optimize
+        - relativeTo
+        - baselineDuration
+        - budgetDuration
+        - extraDuration
+        - objectiveScore
+        - baselineObjectiveScore
+        - metrics
+        - evaluated
+        - frontierSize
+      properties:
+        optimize: { $ref: "#/components/schemas/TradeoffObjective" }
+        relativeTo: { type: string }
+        baselineDuration: { type: number }
+        budgetDuration: { type: number }
+        extraDuration: { type: number }
+        objectiveScore: { type: number, minimum: 0, maximum: 100 }
+        baselineObjectiveScore: { type: number, minimum: 0, maximum: 100 }
+        metrics: { $ref: "#/components/schemas/ObjectiveMetrics" }
+        evaluated: { type: integer, minimum: 1 }
+        frontierSize: { type: integer, minimum: 1 }
+
+    TradeoffsRequest:
+      type: object
+      required: [waypoints, optimize]
+      additionalProperties: false
+      properties:
+        waypoints:
+          type: array
+          minItems: 2
+          maxItems: 30
+          items: { $ref: "#/components/schemas/Waypoint" }
+        mode:
+          type: string
+          enum: [bike, walk, car]
+          default: bike
+        optimize: { $ref: "#/components/schemas/TradeoffObjective" }
+        relativeTo:
+          type: string
+          description: "Baseline profile id (defaults to `direct` for bike/walk, `fastest` for car)."
+        maxExtraDuration:
+          type: number
+          minimum: 0
+          maximum: 7200
+          description: "Maximum extra seconds above baseline (defaults to +50% of baseline clamped to `60..=600` s when neither `maxExtraDuration` nor `maxDuration` is set)."
+        maxDuration:
+          type: number
+          minimum: 1
+          maximum: 86400
+          description: "Optional absolute duration ceiling in seconds."
+        maxOptions:
+          type: integer
+          minimum: 2
+          maximum: 6
+          default: 5
+        modifiers:
+          type: object
+          additionalProperties: false
+          properties:
+            newRider: { type: boolean }
+            cargo: { type: boolean }
+            stepFree: { type: boolean }
+            avoidTolls: { type: boolean }
+            avoidFerries: { type: boolean }
+        sides: { type: boolean }
+        avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+        parkNames: { type: boolean, default: false }
+        rampCrossings: { type: boolean, default: false }
+        geometry:
+          type: string
+          enum: [geojson, polyline, polyline6]
+          default: geojson
+        steps: { type: boolean, default: true }
+        classes: { type: boolean, default: true }
+        infra: { type: boolean, default: true }
+        crossings: { type: boolean, default: true }
+        summary: { type: boolean, default: true }
+        explain: { type: boolean, default: false }
+        cues:
+          type: array
+          items: { type: string, enum: [ordinal, landmark] }
 
     CompareSpec:
       allOf:
@@ -1860,12 +2038,41 @@ components:
         attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
         meta: { $ref: "#/components/schemas/Meta" }
 
+    TradeoffOption:
+      allOf:
+        - $ref: "#/components/schemas/ComparedRouteResponse"
+        - type: object
+          required: [extraDuration, objectiveScore, metrics, comparison]
+          properties:
+            extraDuration: { type: number }
+            objectiveScore: { type: number, minimum: 0, maximum: 100 }
+            metrics: { $ref: "#/components/schemas/ObjectiveMetrics" }
+            comparison: { $ref: "#/components/schemas/RouteComparison" }
+
+    TradeoffsResponse:
+      type: object
+      required: [baseline, options, optimize, relativeTo, attribution, meta]
+      properties:
+        baseline: { $ref: "#/components/schemas/ComparedRouteResponse" }
+        options:
+          type: array
+          items: { $ref: "#/components/schemas/TradeoffOption" }
+        optimize: { $ref: "#/components/schemas/TradeoffObjective" }
+        relativeTo: { type: string }
+        refs:
+          type: array
+          items: { type: object }
+        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        meta: { $ref: "#/components/schemas/Meta" }
+
     RouteResponse:
       allOf:
         - $ref: "#/components/schemas/ComparedRouteResponse"
         - type: object
           required: [attribution, meta]
           properties:
+            budget: { $ref: "#/components/schemas/BudgetMeta" }
+            baselineComparison: { $ref: "#/components/schemas/RouteComparison" }
             attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
             meta: { $ref: "#/components/schemas/Meta" }
 

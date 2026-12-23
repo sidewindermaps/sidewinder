@@ -359,6 +359,9 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         let [c_rc, _, _, _, c_mod, _] = decompose_priority(base_with_extra, [f_rc, 1.0, 1.0, 1.0, f_mod, 1.0]);
         out.road_class = phys_secs * extra + c_rc;
         out.modifiers = c_mod;
+        if d.hills == Hills::Avoid && p.hills_strength > 0.0 {
+            out.hills = f64::from(g.climb(de).0.max(0.0) * p.hills_strength) * frac;
+        }
         let avoid_cost = f64::from(m.overlay_penalty(de >> 1)) * frac;
         out.avoid = avoid_cost;
         let gen_cost = phys_secs + out.sum();

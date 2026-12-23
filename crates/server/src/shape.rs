@@ -673,6 +673,10 @@ pub(crate) struct RouteAnswer<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avoid: Option<AvoidAnswer<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_comparison: Option<sidewinder_core::compare::RouteComparison>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::tradeoffs::BudgetMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub classes: Option<Vec<ShapedClass<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crossings: Option<Vec<ShapedCrossing>>,
@@ -718,7 +722,9 @@ impl RouteAnswer<'_> {
         let crossings = self.crossings.as_ref().map_or(0, |v| v.len() * 170);
         let summary = if self.summary.is_some() { 512 } else { 0 };
         let explanation = if self.explanation.is_some() { 1024 } else { 0 };
-        geom + steps + classes + infra + crossings + summary + explanation + 2048
+        let budget = if self.budget.is_some() { 512 } else { 0 };
+        let baseline_comparison = if self.baseline_comparison.is_some() { 1024 } else { 0 };
+        geom + steps + classes + infra + crossings + summary + explanation + budget + baseline_comparison + 2048
     }
 
     pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
@@ -1521,6 +1527,8 @@ pub(crate) fn shape_legs_full<'a>(
         passes: None,
         pass_places: None,
         avoid: None,
+        baseline_comparison: None,
+        budget: None,
         refs: None,
         attribution: None,
         meta: None,
