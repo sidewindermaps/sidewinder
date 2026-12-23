@@ -1218,6 +1218,7 @@ impl<'a, 'c, 'g> EdgeSampler<'a, 'c, 'g> {
                     seg,
                     dist_m: 0.0,
                     original: None,
+                    dir: None,
                 };
                 match self.tree.to_point(g, m, &here).filter(|&(c, _, _)| c < next) {
                     Some((_, d, t)) => (t, true, d),
@@ -1336,6 +1337,7 @@ impl<'a, 'c, 'g> EdgeSampler<'a, 'c, 'g> {
                                 seg,
                                 dist_m: 0.0,
                                 original: None,
+                                dir: None,
                             };
                             let direct_m = self.cap.direct_metres(&q, here, &mut edge_direct, &mut self.direct_reader);
                             m_f64 > crate::plan::detour_limit(&m.p, direct_m)
@@ -1470,6 +1472,7 @@ mod tests {
                 seg: 0,
                 dist_m: 0.0,
                 original: None,
+                dir: None,
             };
             let fastest = Fastest::new(&g2, &m, &src, 600.0, &control);
             assert!(!m.usable(0));
@@ -1524,6 +1527,7 @@ mod tests {
             seg: 0,
             dist_m: 0.0,
             original: None,
+            dir: None,
         };
 
         // Small graph: 1 page of `Pages<f32>` (`n_edges * 2 < 4096`).
@@ -1569,6 +1573,7 @@ mod tests {
             seg: 0,
             dist_m: 0.0,
             original: None,
+            dir: None,
         };
         let short_how = Sampling {
             seconds: 60.0,
@@ -1868,6 +1873,7 @@ mod tests {
             seg: 0,
             dist_m: 0.0,
             original: None,
+            dir: None,
         };
         let mut tree = Tree::new(&g);
         tree.forward_time(&g, &car, &src, 600.0);

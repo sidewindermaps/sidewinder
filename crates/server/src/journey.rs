@@ -257,8 +257,8 @@ impl App {
         if systems.is_empty() {
             return Err(no_share());
         }
-        let fm = avoid.resolve(map, &foot).metric;
-        let bm = avoid.resolve(map, &bike).metric;
+        let fm = avoid.resolve_for_route_controlled(map, &foot, control)?.metric;
+        let bm = avoid.resolve_for_route_controlled(map, &bike, control)?.metric;
         let src = map.snap_point(&fm, a)?;
         let dst = map.snap_point(&fm, b)?;
         let tree_start = Instant::now();

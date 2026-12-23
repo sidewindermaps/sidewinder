@@ -989,6 +989,7 @@ fn car_preferences_and_modifiers_match_dijkstra_under_car_hierarchy() {
             point,
             dist_m: 0.0,
             original: None,
+            dir: None,
         }
     };
     let pairs = [(snap_at(0, 0.2), snap_at((g.n_edges() - 1) as u32, 0.8)), (snap_at(5, 0.5), snap_at(45, 0.5))];

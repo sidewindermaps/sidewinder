@@ -716,6 +716,7 @@ mod tests {
             seg: 0,
             dist_m: 0.0,
             original: None,
+            dir: None,
         }
     }
 

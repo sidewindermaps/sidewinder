@@ -1,6 +1,7 @@
 //! `sidewinder route`: one route, with its turns.
+use crate::gpx::{self, GpxPoint, GpxWaypoint};
 use crate::maps::{load_hierarchy, rider_rule};
-use crate::{parse_point, peak_rss_mb};
+use crate::{PartGuard, parse_point, peak_rss_mb, unique_part_path};
 use anyhow::Result;
 use sidewinder_core::cost;
 use sidewinder_core::graph;
@@ -45,6 +46,9 @@ pub struct Args {
     /// Destination coordinate as `lon,lat` in decimal degrees.
     #[arg(long, allow_hyphen_values = true)]
     to: String,
+    /// Optional path to write the planned route as GPX 1.1.
+    #[arg(long)]
+    gpx: Option<PathBuf>,
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -58,6 +62,7 @@ pub fn run(args: Args) -> Result<()> {
         modifiers,
         from,
         to,
+        gpx: gpx_out,
     } = args;
     let p = if model.is_some() || (mode.is_none() && profile.is_none() && modifiers.is_none()) {
         anyhow::ensure!(
@@ -115,8 +120,56 @@ pub fn run(args: Args) -> Result<()> {
         t_snap,
         peak_rss_mb()
     );
-    for i in instructions::instructions(&g, p.leg.as_ref().unwrap_or(&m), &r) {
+    let steps = instructions::instructions(&g, p.leg.as_ref().unwrap_or(&m), &r);
+    for i in &steps {
         println!("  {:>6.0} m  [{:>3}] {}", i.distance, i.sign, i.text());
+    }
+    if let Some(out_path) = gpx_out {
+        let pts: Vec<GpxPoint> = r
+            .coords
+            .iter()
+            .enumerate()
+            .map(|(idx, &[lon, lat])| GpxPoint {
+                lon,
+                lat,
+                ele: r.ele.get(idx).copied(),
+            })
+            .collect();
+        let mut waypoints = Vec::new();
+        if let Some(&[lon, lat]) = r.coords.first() {
+            waypoints.push(GpxWaypoint {
+                lon,
+                lat,
+                name: Some("Start".into()),
+            });
+        }
+        if let Some(&[lon, lat]) = r.coords.last() {
+            waypoints.push(GpxWaypoint {
+                lon,
+                lat,
+                name: Some("Finish".into()),
+            });
+        }
+        let route_pts: Vec<GpxWaypoint> = steps
+            .iter()
+            .filter_map(|step| {
+                let &[lon, lat] = r.coords.get(step.from)?;
+                Some(GpxWaypoint {
+                    lon,
+                    lat,
+                    name: Some(step.text()),
+                })
+            })
+            .collect();
+        let title = format!("Sidewinder route ({dist})");
+        let xml = gpx::format_gpx(&title, &pts, &waypoints, &route_pts);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut part = PartGuard::new(unique_part_path(&out_path, "route.gpx"));
+        std::fs::write(part.path(), xml)?;
+        std::fs::rename(part.path(), &out_path)?;
+        part.disarm();
     }
 
     Ok(())

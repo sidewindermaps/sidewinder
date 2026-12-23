@@ -232,8 +232,8 @@ impl App {
         if let Some(sides) = body.sides {
             foot.sides = sides;
         }
-        let fm = avoid.resolve(map, &foot).metric;
-        let bm = avoid.resolve(map, &body.bike().params).metric;
+        let fm = avoid.resolve_for_route_controlled(map, &foot, control)?.metric;
+        let bm = avoid.resolve_for_route_controlled(map, &body.bike().params, control)?.metric;
         let snapshot = self
             .share
             .as_ref()

@@ -146,7 +146,11 @@ impl App {
     ) -> Result<T, Problem> {
         let started = Instant::now();
         // The stops make the legs; pass-by points ride on them.
-        let (points, mut pass_bys) = pass_by::read(&body.waypoints, MAX_POINTS)?;
+        let pass_by::ReadWaypoints {
+            stops: points,
+            headings,
+            passes: mut pass_bys,
+        } = pass_by::read(&body.waypoints, MAX_POINTS)?;
         let mut p = body.street().params.clone();
         if body.sides == Some(true) && !p.foot {
             return Err(Problem::bad("Sides is a walking setting."));
@@ -205,9 +209,10 @@ impl App {
         // Resolve once on each searched map, even when several legs use it.
         let mut resolved = HashMap::new();
         for &map in &plan {
-            resolved
-                .entry(map as *const Map as usize)
-                .or_insert_with(|| body.avoid.resolve_for_route(map, &p));
+            let key = map as *const Map as usize;
+            if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(key) {
+                slot.insert(body.avoid.resolve_for_route_controlled(map, &p, control)?);
+            }
         }
         let resolved: Vec<_> = plan.iter().map(|&map| &resolved[&(map as *const Map as usize)]).collect();
         let metrics: Vec<_> = resolved.iter().map(|r| r.metric.clone()).collect();
@@ -218,7 +223,7 @@ impl App {
             let (map, m) = (plan[i], &metrics[i]);
             let a = match ends.last() {
                 Some(&(_, b)) if std::ptr::eq(plan[i - 1], map) => b,
-                _ => map.snap_point(m, w[0])?,
+                _ => map.snap_point_heading(m, w[0], headings[i])?,
             };
             if let Some(&(_, previous)) = ends.last()
                 && !std::ptr::eq(plan[i - 1].g, map.g)
@@ -226,7 +231,7 @@ impl App {
             {
                 return Err(Problem::new(422, "disconnected_maps", DISCONNECTED_MAPS));
             }
-            ends.push((a, map.snap_point(m, w[1])?));
+            ends.push((a, map.snap_point_heading(m, w[1], headings[i + 1])?));
         }
         let mut leg_controls = Vec::with_capacity(plan.len());
         let mut leg_metrics = Vec::with_capacity(plan.len());
@@ -278,7 +283,9 @@ impl App {
             if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() {
                 let move_a = i == 0 || !std::ptr::eq(plan[i - 1], map);
                 let opened = map.opened(m);
-                if let Some((na, nb)) = map.snapper.off_islands(map.g, opened.as_ref().unwrap_or(m), &leg_metric, &a, &b, move_a)
+                if let Some((na, nb)) =
+                    map.snapper
+                        .off_islands_with_heading(map.g, opened.as_ref().unwrap_or(m), &leg_metric, &a, &b, move_a, headings[i], headings[i + 1])
                     && let (again @ Ok(_), again_metric, again_first) = search(&na, &nb)
                 {
                     (found, leg_metric) = (again, again_metric);

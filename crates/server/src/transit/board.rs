@@ -139,7 +139,7 @@ impl App {
         let tr = map.transit.as_ref().unwrap();
         let allowed = |route: u32| !PUBLIC || tr.public_routes[route as usize];
         let p = self.builtin("walk", "direct");
-        let m = crate::avoid::Avoid::default().resolve(map, &p).metric;
+        let m = map.metric(&p);
         let ctx = TransitEndsCtx { map, tr, m: &m, control };
         let mut access = self.transit_ends(
             &ctx,

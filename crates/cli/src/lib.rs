@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod answers;
 pub mod commands;
+pub mod gpx;
 pub mod maps;
 
 /// Removes an incomplete `.part` file on drop unless disarmed after atomic rename.

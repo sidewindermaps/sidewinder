@@ -83,7 +83,7 @@ impl App {
         let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
         let maps = self.plan(&[from, from])?;
         let map = maps[0];
-        let resolved = body.avoid.resolve(map, &p);
+        let resolved = body.avoid.resolve_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let start = map.snap(&m, from)?;
         let mut search = map

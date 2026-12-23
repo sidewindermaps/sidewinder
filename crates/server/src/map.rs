@@ -192,8 +192,16 @@ impl Map {
 
     /// A route's point, snapped as `/v1/route` and `/v1/snap` place it.
     pub(crate) fn snap_point(&self, m: &Metric<'static>, p: [f64; 2]) -> Result<Snap, Problem> {
+        self.snap_point_heading(m, p, None)
+    }
+
+    /// A route's point, snapped with an optional compass heading filter.
+    pub(crate) fn snap_point_heading(&self, m: &Metric<'static>, p: [f64; 2], heading: Option<sidewinder_core::snap::HeadingFilter>) -> Result<Snap, Problem> {
         let opened = self.opened(m);
-        self.snap(opened.as_ref().unwrap_or(m), p)
+        let snap_m = opened.as_ref().unwrap_or(m);
+        self.snapper
+            .snap_with_heading(self.g, snap_m, p, SNAP_M, heading)
+            .ok_or_else(|| Problem::new(422, "not_near", NOT_NEAR))
     }
 
     /// A leg's model: with private streets open in its ends' areas.

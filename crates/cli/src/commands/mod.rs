@@ -1,4 +1,5 @@
 //! Engine subcommands exposed by the `sidewinder` CLI and reusable as a library.
+pub mod annotate;
 pub mod areas;
 pub mod build;
 pub mod busy_streets;
@@ -70,6 +71,9 @@ pub enum Command {
     /// Convert a v4 `.swmap` graph (and optional `.areas` sidecar) to the v5 hot/cold layout.
     #[command(display_order = 17)]
     Upgrade(upgrade::Args),
+    /// Match a GPX track onto a graph and report distance, duration, busyness, infra, and crossings.
+    #[command(display_order = 18)]
+    Annotate(annotate::Args),
 }
 
 /// Runs one of `Command`'s subcommands.
@@ -91,5 +95,6 @@ pub fn run(cmd: Command) -> anyhow::Result<()> {
         Command::Clients(args) => clients::run(args),
         Command::Usage(args) => usage::run(args),
         Command::Upgrade(args) => upgrade::run(args),
+        Command::Annotate(args) => annotate::run(args),
     }
 }

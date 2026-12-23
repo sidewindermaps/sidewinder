@@ -406,7 +406,7 @@ impl App {
         let g = map.g;
         // Points are placed, and private streets opened at the ends, as
         // `/v1/route` does them.
-        let resolved = body.avoid.resolve_for_route(map, &p);
+        let resolved = body.avoid.resolve_for_route_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let src = map.snap_point(&m, from)?;
         let opened = map.opened(&m);

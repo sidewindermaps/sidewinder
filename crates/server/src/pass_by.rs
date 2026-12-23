@@ -19,6 +19,7 @@ use sidewinder_core::cost::Metric;
 use sidewinder_core::pass::{Pass, Passes};
 use sidewinder_core::route::Route;
 use sidewinder_core::search::{SearchControl, Snap};
+use sidewinder_core::snap::HeadingFilter;
 use std::sync::Arc;
 
 /// At most this many pass-by points in a request (within its 30 waypoints).
@@ -88,6 +89,16 @@ pub struct WaypointObject {
     /// A places id: passed at its outline's edge where the places
     /// index has one, else at `point`; echoed in its `passes` entry.
     pub place: Option<String>,
+    /// Stop-only compass heading in degrees `[0, 360)`, clockwise from true north.
+    #[serde(default, deserialize_with = "optional_f64")]
+    pub heading: Option<f64>,
+    /// Stop-only heading tolerance in degrees `(0, 180]`, default `45`.
+    #[serde(default, deserialize_with = "optional_f64")]
+    pub heading_tolerance: Option<f64>,
+}
+
+fn optional_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
 }
 
 impl Waypoint {
@@ -155,10 +166,16 @@ pub(crate) fn sized(points: usize, max_points: usize) -> Result<(), Problem> {
     Ok(())
 }
 
-/// A request's waypoints read: its stops' points, which make the legs, and
-/// its pass-by points. Every point is read before anything else is checked,
-/// and a request of stops alone is checked as it always was.
-pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<(Vec<[f64; 2]>, Vec<PassBy>), Problem> {
+/// Parsed stops, optional per-stop heading filters, and pass-by points.
+pub(crate) struct ReadWaypoints {
+    pub stops: Vec<[f64; 2]>,
+    pub headings: Vec<Option<HeadingFilter>>,
+    pub passes: Vec<PassBy>,
+}
+
+/// A request's waypoints read: its stops' points (with optional heading filters),
+/// which make the legs, and its pass-by points.
+pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<ReadWaypoints, Problem> {
     // A stop given by ref is a point by now, wherever refs are looked up.
     if waypoints.iter().any(|w| matches!(w, Waypoint::Ref(_))) {
         return Err(crate::refs::no_source());
@@ -166,10 +183,12 @@ pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<(Vec<[f6
     let points = waypoints.iter().map(|w| point(w.coords())).collect::<Result<Vec<_>, _>>()?;
     sized(points.len(), max_points)?;
     let mut stops = Vec::with_capacity(points.len());
+    let mut headings = Vec::with_capacity(points.len());
     let mut passes = Vec::new();
     for (i, (w, &p)) in waypoints.iter().zip(&points).enumerate() {
         let Waypoint::Object(o) = w else {
             stops.push(p);
+            headings.push(None);
             continue;
         };
         if o.place.is_some() && !o.pass {
@@ -184,8 +203,13 @@ pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<(Vec<[f6
                     "within, maxExtraDuration and id are for pass-by points: send them with pass: true.",
                 ));
             }
+            let heading = crate::snap::parse_heading(o.heading, o.heading_tolerance)?;
             stops.push(p);
+            headings.push(heading);
             continue;
+        }
+        if o.heading.is_some() || o.heading_tolerance.is_some() {
+            return Err(Problem::bad("heading and headingTolerance are for stops, not pass-by points."));
         }
         if i == 0 || i + 1 == waypoints.len() {
             return Err(Problem::bad(
@@ -216,7 +240,7 @@ pub(crate) fn read(waypoints: &[Waypoint], max_points: usize) -> Result<(Vec<[f6
     if passes.len() > MAX_PASSES {
         return Err(Problem::bad(format!("A route can pass up to {MAX_PASSES} points.")));
     }
-    Ok((stops, passes))
+    Ok(ReadWaypoints { stops, headings, passes })
 }
 
 /// What became of a pass-by point on its leg.

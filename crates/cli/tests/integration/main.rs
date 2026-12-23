@@ -4,6 +4,7 @@ mod car_line_match;
 mod clients;
 mod crossings;
 mod explore_turns;
+mod gpx;
 #[cfg(feature = "tools")]
 mod lanes;
 mod pin_warm;

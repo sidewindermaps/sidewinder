@@ -113,28 +113,14 @@ impl App {
                 })
                 .collect();
             let (shaped, kept) = shape_legs_kept(&p, &legs, body.ramp_crossings);
-            let joined = Joined::new(group);
-            let index = onto_input(group, &joined, &shaped, &kept, &points);
-            for item in shaped["infra"].as_array().into_iter().flatten() {
-                let (a, b) = (item[0].as_u64().unwrap_or(0) as usize, item[1].as_u64().unwrap_or(0) as usize);
-                infra.push(json!([index[a], index[b], item[2], item[3]]));
-            }
-            let coords = shaped["geometry"]["coordinates"].as_array().map(Vec::as_slice).unwrap_or_default();
-            for c in shaped["crossings"].as_array().into_iter().flatten() {
-                let mut c = c.clone();
-                let k = c["index"].as_u64().unwrap_or(0) as usize;
-                let at = match (c["kind"].as_str(), c["coord"][0].as_f64(), c["coord"][1].as_f64()) {
-                    (Some("cross"), Some(x), Some(y)) => crossed_at(&joined, coords, &kept, &index, k, [x, y]),
-                    _ => None,
-                };
-                c["index"] = json!(at.unwrap_or(index[k]));
-                crossings.push(c);
-            }
+            let (group_infra, group_crossings) = remap_group(group, &shaped, &kept, &points);
+            infra.extend(group_infra);
+            crossings.extend(group_crossings);
         }
         // A crossing told by the point nearest it can move past a turn's.
         crossings.sort_by_key(|c| c["index"].as_u64());
         let matched_m: f64 = matched.runs.iter().map(|r| r.to_m - r.from_m).sum();
-        let unmatched = unmatched(&matched.runs.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(), points.len());
+        let unmatched = unmatched_spans(&matched.runs.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(), points.len());
         let share = if unmatched.is_empty() {
             1.0
         } else {
@@ -261,11 +247,35 @@ fn position(table: &[(f64, f64)], d: f64) -> f64 {
     a.1 + (b.1 - a.1) * (d - a.0) / (b.0 - a.0)
 }
 
+/// Remaps a shaped group's `infra` and `crossings` indices onto `points`.
+pub fn remap_group(group: &[Run], shaped: &Value, kept: &[usize], points: &[[f64; 2]]) -> (Vec<Value>, Vec<Value>) {
+    let joined = Joined::new(group);
+    let index = onto_input(group, &joined, shaped, kept, points);
+    let mut infra = Vec::new();
+    for item in shaped["infra"].as_array().into_iter().flatten() {
+        let (a, b) = (item[0].as_u64().unwrap_or(0) as usize, item[1].as_u64().unwrap_or(0) as usize);
+        infra.push(json!([index[a], index[b], item[2], item[3]]));
+    }
+    let coords = shaped["geometry"]["coordinates"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut crossings = Vec::new();
+    for c in shaped["crossings"].as_array().into_iter().flatten() {
+        let mut c = c.clone();
+        let k = c["index"].as_u64().unwrap_or(0) as usize;
+        let at = match (c["kind"].as_str(), c["coord"][0].as_f64(), c["coord"][1].as_f64()) {
+            (Some("cross"), Some(x), Some(y)) => crossed_at(&joined, coords, kept, &index, k, [x, y]),
+            _ => None,
+        };
+        c["index"] = json!(at.unwrap_or(index[k]));
+        crossings.push(c);
+    }
+    (infra, crossings)
+}
+
 /// The spans of input points between and around the runs (each run's
 /// positions on the line, from and to, in order): [from, to] each, in order,
 /// never overlapping. Short runs between two far-apart points would each
 /// give the same span: one is enough. Two spans can share an end point.
-fn unmatched(runs: &[(f64, f64)], n: usize) -> Vec<[usize; 2]> {
+pub fn unmatched_spans(runs: &[(f64, f64)], n: usize) -> Vec<[usize; 2]> {
     let last = n - 1;
     let mut out: Vec<[usize; 2]> = Vec::new();
     let mut push = |a: usize, b: usize| match out.last_mut() {
@@ -464,13 +474,13 @@ mod tests {
     #[test]
     fn unmatched_spans_never_repeat_or_overlap() {
         // Short runs inside one segment of a sparse line give one span, not three.
-        assert_eq!(unmatched(&[(0.0, 5.0), (5.2, 5.4), (5.6, 5.8), (6.0, 9.0)], 10), [[5, 6]]);
+        assert_eq!(unmatched_spans(&[(0.0, 5.0), (5.2, 5.4), (5.6, 5.8), (6.0, 9.0)], 10), [[5, 6]]);
         // Overlapping spans merge; spans that only share a point don't.
-        assert_eq!(unmatched(&[(0.0, 3.5), (4.0, 4.6), (5.0, 9.0)], 10), [[3, 4], [4, 5]]);
-        assert_eq!(unmatched(&[(0.0, 3.5), (3.7, 3.9), (4.5, 9.0)], 10), [[3, 5]]);
-        assert_eq!(unmatched(&[(1.5, 3.0), (7.0, 8.5)], 10), [[0, 2], [3, 7], [8, 9]]);
-        assert_eq!(unmatched(&[(0.0, 9.0)], 10), Vec::<[usize; 2]>::new());
-        assert_eq!(unmatched(&[], 10), [[0, 9]]);
+        assert_eq!(unmatched_spans(&[(0.0, 3.5), (4.0, 4.6), (5.0, 9.0)], 10), [[3, 4], [4, 5]]);
+        assert_eq!(unmatched_spans(&[(0.0, 3.5), (3.7, 3.9), (4.5, 9.0)], 10), [[3, 5]]);
+        assert_eq!(unmatched_spans(&[(1.5, 3.0), (7.0, 8.5)], 10), [[0, 2], [3, 7], [8, 9]]);
+        assert_eq!(unmatched_spans(&[(0.0, 9.0)], 10), Vec::<[usize; 2]>::new());
+        assert_eq!(unmatched_spans(&[], 10), [[0, 9]]);
     }
 
     #[test]

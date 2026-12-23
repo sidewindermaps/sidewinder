@@ -74,6 +74,7 @@ fn endpoint(g: &Graph, id: i64) -> Snap {
         seg: if back { g.edge_points(edge as usize).len() as u32 - 2 } else { 0 },
         dist_m: 0.0,
         original: None,
+        dir: None,
     }
 }
 
