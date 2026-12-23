@@ -1308,7 +1308,15 @@ components:
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
           oneOf:
             - required: [from, to]
+              not:
+                anyOf:
+                  - required: [origins]
+                  - required: [destinations]
             - required: [origins, destinations]
+              not:
+                anyOf:
+                  - required: [from]
+                  - required: [to]
 
     IsochroneRequest:
       allOf:

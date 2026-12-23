@@ -1,11 +1,14 @@
 //! Rectangular `N × M` (including `N × 1` reverse) execution for `POST /v1/matrix`.
 //!
-//! Dispatches symmetrically along the smaller axis (`forward` when `N <= M`,
-//! `backward` when `N > M`) across Turn-Table RPHAST (`TurnTableTargetSelection`
-//! and `TurnTableRphastQuery`), Turn-Table shared climbs (`one_to_many` /
-//! `many_to_one`), CCH-guided A*, and forward/backward `Tree` reach searches.
+//! Groups origin-destination pairs by the loaded map covering both endpoints
+//! (preferring the origin's owner, and driving-capable maps for `mode: "car"`),
+//! then dispatches each map's sub-matrix symmetrically along the smaller axis
+//! (`forward` when `N <= M`, `backward` when `N > M`) across Turn-Table RPHAST,
+//! Turn-Table shared climbs (`one_to_many` / `many_to_one`), CCH-guided A*, and
+//! forward/backward `Tree` reach searches.
 
 use super::*;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// Maximum origins or destinations per rectangular `/v1/matrix` request.
@@ -19,6 +22,83 @@ pub(crate) const MAX_MATRIX_PAIRS: usize = 2_500;
 /// large batch can never trigger hundreds of extra capped searches.
 const RECT_CAP_CHECKS_MAX: usize = 64;
 
+#[derive(Clone, Copy)]
+struct RectAutoAsk<'a> {
+    n_nodes: usize,
+    p: &'a Params,
+    n_origs: usize,
+    n_dests: usize,
+    max_straight: f64,
+    max_time: f64,
+    has_tt: bool,
+    pot_ok: bool,
+    looseness: f32,
+    available_threads: usize,
+    control: &'a SearchControl,
+}
+
+fn choose_rect_auto_engine(ask: &RectAutoAsk<'_>) -> MatrixEngine {
+    let RectAutoAsk {
+        n_nodes,
+        p,
+        n_origs,
+        n_dests,
+        max_straight,
+        max_time,
+        has_tt,
+        pot_ok,
+        looseness,
+        available_threads,
+        control,
+    } = *ask;
+    let n_minor = n_origs.min(n_dests);
+    let n_major = n_origs.max(n_dests);
+    if n_minor == 1 {
+        let mut picked = choose_auto_engine(&AutoEngineAsk {
+            n_nodes,
+            p,
+            unique_targets: n_major,
+            max_straight,
+            max_time,
+            has_tt,
+            pot_ok,
+            looseness,
+            available_threads,
+            control,
+        });
+        // `N × 1` reverse uses `SharedForwardQuery::many_to_one` (1 shared backward climb).
+        if n_dests == 1 && picked == MatrixEngine::TurnTableRphast {
+            picked = MatrixEngine::TurnTableShared;
+        }
+        return picked;
+    }
+
+    let dense_local = (max_straight < 1_500.0 && n_major >= 8) || (n_nodes > 2_000_000 && max_straight < 2_500.0 && n_major >= 32);
+    if dense_local {
+        return MatrixEngine::Tree;
+    }
+    if has_tt {
+        // Gate Turn-Table RPHAST on `n_origs <= n_dests` (so `N >> M >= 2` like `200 × 2`
+        // uses `M` lazy `SharedForwardQuery::many_to_one` climbs instead of `N` full
+        // RPHAST sweeps) and `should_use_tt_rphast` (avoiding continental local roots).
+        if n_origs <= n_dests && should_use_tt_rphast(n_nodes, n_dests, max_straight, control) {
+            return MatrixEngine::TurnTableRphast;
+        }
+        return MatrixEngine::TurnTableShared;
+    }
+    if pot_ok {
+        // `rect_via_tree` also parallelizes across `n_minor` slices, so scale
+        // `PotentialAstar` by its relative thread advantage over `Tree`.
+        let threads = available_threads.max(1);
+        let tree_threads = n_minor.min(threads);
+        let rel_threads = (threads / tree_threads).max(1);
+        if should_use_potential_astar(p, n_major, max_straight, max_time, rel_threads, looseness) {
+            return MatrixEngine::PotentialAstar;
+        }
+    }
+    MatrixEngine::Tree
+}
+
 struct RectGrid<'a> {
     map: &'a Map,
     m: Arc<Metric<'static>>,
@@ -26,6 +106,7 @@ struct RectGrid<'a> {
     unique_origs: Vec<Snap>,
     unique_dests: Vec<Snap>,
     straights: Vec<f64>,
+    /// `true` when the pair is either unassigned to this map or beyond straight-line reach.
     far: Vec<bool>,
     active_origs: Vec<usize>,
     active_dests: Vec<usize>,
@@ -67,20 +148,33 @@ impl RectGrid<'_> {
             self.dest_rider[ud].is_some()
         }
     }
+
+    fn has_public_pair(&self) -> bool {
+        for &uo in &self.active_origs {
+            if self.is_private_orig(uo) {
+                continue;
+            }
+            for &ud in &self.active_dests {
+                if !self.is_private_dest(ud) && !self.far[self.idx(uo, ud)] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
-fn snap_and_dedup(map: &Map, opened: &Metric<'static>, pts: &[[f64; 2]], sided: bool) -> (Vec<Snap>, Vec<Option<usize>>) {
+fn snap_subset_and_dedup(map: &Map, opened: &Metric<'static>, pts: &[[f64; 2]], indices: &[usize], sided: bool) -> (Vec<Snap>, HashMap<usize, usize>) {
     let g = map.g;
     let mut unique: Vec<Snap> = Vec::new();
-    let mut to_unique: Vec<Option<usize>> = Vec::with_capacity(pts.len());
+    let mut to_unique: HashMap<usize, usize> = HashMap::with_capacity(indices.len());
     let mut dedup: HashMap<(u32, u64, Option<[u64; 2]>), usize> = HashMap::new();
-    for &pt in pts {
+    for &orig_i in indices {
+        let pt = pts[orig_i];
         if !map.holds(pt) {
-            to_unique.push(None);
             continue;
         }
         let Some(s) = map.snapper.snap(g, opened, pt, STOP_SNAP_M) else {
-            to_unique.push(None);
             continue;
         };
         let key = snap_key(&s, sided);
@@ -93,21 +187,83 @@ fn snap_and_dedup(map: &Map, opened: &Metric<'static>, pts: &[[f64; 2]], sided: 
                 u
             }
         };
-        to_unique.push(Some(uid));
+        to_unique.insert(orig_i, uid);
     }
     (unique, to_unique)
 }
 
-fn empty_rect_response(app: &App, body: &MatrixBody, resolved: &crate::avoid::Resolved, map: &Map, started: Instant, n_rows: usize, n_cols: usize) -> Value {
-    let nulls = vec![vec![Value::Null; n_cols]; n_rows];
-    let mut out = json!({
-        "attribution": *sidewinder_core::credit::MAP,
-        "durations": nulls.clone(),
-        "distances": nulls,
-        "meta": app.meta(started, Some(0), &[map]),
-    });
-    body.avoid.respond(&mut out, &[(resolved, None)], false);
-    out
+/// Picks the eligible loaded map covering both `orig` and `dest`, preferring
+/// the map that owns `orig`, then the map that owns `dest`, then any map holding both.
+fn pick_pair_map(maps: &[Map], eligible: &[usize], orig: [f64; 2], dest: [f64; 2]) -> Option<usize> {
+    eligible
+        .iter()
+        .copied()
+        .find(|&mi| {
+            let m = &maps[mi];
+            m.owns(orig) && m.holds(orig) && m.holds(dest)
+        })
+        .or_else(|| {
+            eligible.iter().copied().find(|&mi| {
+                let m = &maps[mi];
+                m.owns(dest) && m.holds(orig) && m.holds(dest)
+            })
+        })
+        .or_else(|| {
+            eligible.iter().copied().find(|&mi| {
+                let m = &maps[mi];
+                m.holds(orig) && m.holds(dest)
+            })
+        })
+}
+
+/// Whether any active pair in a non-Tree batch sits on the floating-point
+/// boundary of `max_time_tree` or `detour_limit` where `Tree` (`f32`) and
+/// `measure` (`f64`) could disagree on `reach_needs_capped_search`.
+fn rect_needs_tree_tiebreak(grid: &RectGrid<'_>, cells: &[MatrixRow], max_time_tree: f64) -> bool {
+    if grid.p.detour_cap <= 0.0 {
+        return false;
+    }
+    let row_wise = grid.active_origs.len() <= grid.active_dests.len();
+    let check_slice = |pairs: &[(usize, usize)]| -> bool {
+        let mut definite = 0usize;
+        let mut borderline = 0usize;
+        for &(uo, ud) in pairs {
+            let idx = grid.idx(uo, ud);
+            if grid.far[idx] {
+                continue;
+            }
+            let Some((_, d, t)) = cells[idx] else {
+                if reach_needs_capped_search(&grid.p, None, grid.straights[idx], grid.max_time) {
+                    definite += 1;
+                }
+                continue;
+            };
+            let near_time = (t - max_time_tree).abs() <= 1e-2;
+            let lim = sidewinder_core::plan::detour_limit(&grid.p, grid.straights[idx]);
+            let near_detour = (d - lim).abs() <= lim * 1e-3 + 1.0;
+            let dist_arg = (t <= max_time_tree).then_some(d);
+            if reach_needs_capped_search(&grid.p, dist_arg, grid.straights[idx], grid.max_time) {
+                definite += 1;
+                if near_time || near_detour {
+                    borderline += 1;
+                }
+            } else if near_time || near_detour {
+                borderline += 1;
+            }
+        }
+        borderline > 0 && definite.saturating_sub(borderline) <= REACH_CAP_CHECKS && definite + borderline >= REACH_CAP_CHECKS
+    };
+    if row_wise {
+        grid.active_origs.iter().any(|&uo| {
+            let pairs: Vec<_> = grid.active_dests.iter().map(|&ud| (uo, ud)).collect();
+            check_slice(&pairs)
+        })
+    } else {
+        grid.active_dests.iter().any(|&ud| {
+            let pairs: Vec<_> = grid.active_origs.iter().map(|&uo| (uo, ud)).collect();
+            check_slice(&pairs)
+        })
+    }
 }
 
 impl App {
@@ -144,119 +300,239 @@ impl App {
         if let Some(sides) = body.sides {
             p.sides = sides;
         }
-        let map = orig_pts
+
+        // Check coverage across all loaded maps, filtering to driving-capable maps for car mode.
+        let any_map_holds = orig_pts.iter().chain(&dest_pts).any(|&pt| self.maps.iter().any(|m| m.holds(pt)));
+        if !any_map_holds {
+            return Err(off_map());
+        }
+        let eligible_maps: Vec<usize> = self
+            .maps
             .iter()
-            .find_map(|&pt| self.maps.iter().find(|m| m.owns(pt) && m.holds(pt)))
-            .or_else(|| orig_pts.iter().find_map(|&pt| self.maps.iter().find(|m| m.holds(pt))))
-            .or_else(|| dest_pts.iter().find_map(|&pt| self.maps.iter().find(|m| m.owns(pt) && m.holds(pt))))
-            .or_else(|| dest_pts.iter().find_map(|&pt| self.maps.iter().find(|m| m.holds(pt))))
-            .ok_or_else(off_map)?;
-        if p.is_car() && map.g.car_ways.is_empty() {
+            .enumerate()
+            .filter(|(_, m)| !p.is_car() || !m.g.car_ways.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let any_eligible_holds = orig_pts
+            .iter()
+            .chain(&dest_pts)
+            .any(|&pt| eligible_maps.iter().any(|&mi| self.maps[mi].holds(pt)));
+        if !any_eligible_holds {
             return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
         }
-        match body.customize_tt {
-            crate::customizer::CustomizeAccess::Off => {}
-            crate::customizer::CustomizeAccess::Internal => {
-                map.record_tt_auto_hit(&p, crate::customizer::Origin::Internal);
-            }
-            crate::customizer::CustomizeAccess::Public => {
-                map.record_tt_auto_hit(&p, crate::customizer::Origin::Public);
-            }
-        }
+
         let drive = p
             .is_car()
             .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
         let control = drive.as_ref().unwrap_or(control);
-        let resolved = body.avoid.resolve_for_route(map, &p);
-        let m = resolved.metric.clone();
-        let opened = map.opened(&m);
-        let snap_m = opened.as_ref().unwrap_or(&m);
-        let sided = m.sided();
-        let (unique_origs, orig_to_u) = snap_and_dedup(map, snap_m, &orig_pts, sided);
-        let (unique_dests, dest_to_u) = snap_and_dedup(map, snap_m, &dest_pts, sided);
-        if unique_origs.is_empty() || unique_dests.is_empty() {
-            if let Some(reason) = control.stop(0) {
-                return Err(stopped(reason));
-            }
-            return Ok(empty_rect_response(self, body, &resolved, map, started, origins.len(), destinations.len()));
-        }
 
-        let n_o = unique_origs.len();
-        let n_d = unique_dests.len();
-        let mut straights = vec![0.0f64; n_o * n_d];
-        let mut far = vec![false; n_o * n_d];
-        let mut orig_active = vec![false; n_o];
-        let mut dest_active = vec![false; n_d];
-        let mut active_pairs = 0usize;
-        let mut max_straight = 0.0f64;
-        for (uo, os) in unique_origs.iter().enumerate() {
-            for (ud, ds) in unique_dests.iter().enumerate() {
-                let d = graph::haversine(os.point, ds.point);
-                let idx = uo * n_d + ud;
-                straights[idx] = d;
-                if out_of_reach(&p, d, max_time) {
-                    far[idx] = true;
-                } else {
-                    orig_active[uo] = true;
-                    dest_active[ud] = true;
-                    active_pairs += 1;
-                    max_straight = max_straight.max(d);
+        // Assign each `(i, j)` pair to the eligible map covering both endpoints.
+        let mut by_map: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for (i, &op) in orig_pts.iter().enumerate() {
+            for (j, &dp) in dest_pts.iter().enumerate() {
+                if let Some(mi) = pick_pair_map(&self.maps, &eligible_maps, op, dp) {
+                    by_map.entry(mi).or_default().push((i, j));
                 }
             }
         }
-        if active_pairs == 0 {
+
+        let mut durations = vec![vec![Value::Null; destinations.len()]; origins.len()];
+        let mut distances = vec![vec![Value::Null; destinations.len()]; origins.len()];
+        let mut used_maps: Vec<&Map> = Vec::new();
+        let mut resolved_avoids: Vec<crate::avoid::Resolved> = Vec::new();
+        let mut total_settled = 0usize;
+        let mut total_capped = 0usize;
+
+        if by_map.is_empty() {
+            // Points live on disjoint regions: no cross-region pair exists, return all-null.
             if let Some(reason) = control.stop(0) {
                 return Err(stopped(reason));
             }
-            return Ok(empty_rect_response(self, body, &resolved, map, started, origins.len(), destinations.len()));
+            for &pt in orig_pts.iter().chain(&dest_pts) {
+                if let Some(&mi) = eligible_maps
+                    .iter()
+                    .find(|&&mi| self.maps[mi].owns(pt) && self.maps[mi].holds(pt))
+                    .or_else(|| eligible_maps.iter().find(|&&mi| self.maps[mi].holds(pt)))
+                {
+                    let map = &self.maps[mi];
+                    if !used_maps.iter().any(|m| std::ptr::eq(*m, map)) {
+                        used_maps.push(map);
+                        resolved_avoids.push(body.avoid.resolve_for_route(map, &p));
+                    }
+                }
+            }
+            let avoid_refs: Vec<_> = resolved_avoids.iter().map(|r| (r, None)).collect();
+            let mut out = json!({
+                "attribution": *sidewinder_core::credit::MAP,
+                "durations": durations,
+                "distances": distances,
+                "meta": self.meta(started, Some(0), &used_maps),
+            });
+            body.avoid.respond(&mut out, &avoid_refs, false);
+            return Ok(out);
         }
 
-        let active_origs: Vec<usize> = (0..n_o).filter(|&i| orig_active[i]).collect();
-        let active_dests: Vec<usize> = (0..n_d).filter(|&j| dest_active[j]).collect();
-        let orig_car_ends = p
-            .is_car()
-            .then(|| unique_origs.iter().map(|s| sidewinder_core::car::Ends::from(&m, s.edge)).collect());
-        let dest_car_ends = p
-            .is_car()
-            .then(|| unique_dests.iter().map(|s| sidewinder_core::car::Ends::to(&m, s.edge)).collect());
-        let orig_rider: Vec<_> = unique_origs
-            .iter()
-            .map(|s| map.rider_ends.then(|| sidewinder_core::rider_ends::View::for_leg(&m, s.edge, s.edge)).flatten())
-            .collect();
-        let dest_rider: Vec<_> = unique_dests
-            .iter()
-            .map(|s| map.rider_ends.then(|| sidewinder_core::rider_ends::View::for_leg(&m, s.edge, s.edge)).flatten())
-            .collect();
-        let per_pair_turns = p.is_car() && p.car_turn_per_km > 0.0;
-        let leg_cap = astar_matrix_leg_cap(max_time);
+        for (mi, pairs) in by_map {
+            let map = &self.maps[mi];
+            used_maps.push(map);
+            match body.customize_tt {
+                crate::customizer::CustomizeAccess::Off => {}
+                crate::customizer::CustomizeAccess::Internal => {
+                    map.record_tt_auto_hit(&p, crate::customizer::Origin::Internal);
+                }
+                crate::customizer::CustomizeAccess::Public => {
+                    map.record_tt_auto_hit(&p, crate::customizer::Origin::Public);
+                }
+            }
+            let resolved = body.avoid.resolve_for_route(map, &p);
+            let m = resolved.metric.clone();
+            resolved_avoids.push(resolved);
 
-        let grid = RectGrid {
-            map,
-            m,
-            p,
-            unique_origs,
-            unique_dests,
-            straights,
-            far,
-            active_origs,
-            active_dests,
-            max_straight,
-            orig_car_ends,
-            dest_car_ends,
-            orig_rider,
-            dest_rider,
-            max_time,
-            leg_cap,
-            per_pair_turns,
-        };
+            let mut map_orig_idx: Vec<usize> = pairs.iter().map(|&(i, _)| i).collect();
+            map_orig_idx.sort_unstable();
+            map_orig_idx.dedup();
+            let mut map_dest_idx: Vec<usize> = pairs.iter().map(|&(_, j)| j).collect();
+            map_dest_idx.sort_unstable();
+            map_dest_idx.dedup();
 
+            let opened = map.opened(&m);
+            let snap_m = opened.as_ref().unwrap_or(&m);
+            let sided = m.sided();
+            let (unique_origs, orig_to_u) = snap_subset_and_dedup(map, snap_m, &orig_pts, &map_orig_idx, sided);
+            let (unique_dests, dest_to_u) = snap_subset_and_dedup(map, snap_m, &dest_pts, &map_dest_idx, sided);
+            if unique_origs.is_empty() || unique_dests.is_empty() {
+                if let Some(reason) = control.stop(0) {
+                    return Err(stopped(reason));
+                }
+                continue;
+            }
+
+            let n_o = unique_origs.len();
+            let n_d = unique_dests.len();
+            let mut assigned = vec![false; n_o * n_d];
+            for &(i, j) in &pairs {
+                if let (Some(&uo), Some(&ud)) = (orig_to_u.get(&i), dest_to_u.get(&j)) {
+                    assigned[uo * n_d + ud] = true;
+                }
+            }
+
+            let mut straights = vec![0.0f64; n_o * n_d];
+            let mut far = vec![true; n_o * n_d];
+            let mut orig_active = vec![false; n_o];
+            let mut dest_active = vec![false; n_d];
+            let mut active_pairs = 0usize;
+            let mut max_straight = 0.0f64;
+            for (uo, os) in unique_origs.iter().enumerate() {
+                for (ud, ds) in unique_dests.iter().enumerate() {
+                    let idx = uo * n_d + ud;
+                    if !assigned[idx] {
+                        continue;
+                    }
+                    let d = graph::haversine(os.point, ds.point);
+                    straights[idx] = d;
+                    if !out_of_reach(&p, d, max_time) {
+                        far[idx] = false;
+                        orig_active[uo] = true;
+                        dest_active[ud] = true;
+                        active_pairs += 1;
+                        max_straight = max_straight.max(d);
+                    }
+                }
+            }
+            if active_pairs == 0 {
+                if let Some(reason) = control.stop(0) {
+                    return Err(stopped(reason));
+                }
+                continue;
+            }
+
+            let active_origs: Vec<usize> = (0..n_o).filter(|&i| orig_active[i]).collect();
+            let active_dests: Vec<usize> = (0..n_d).filter(|&j| dest_active[j]).collect();
+            let orig_car_ends = p
+                .is_car()
+                .then(|| unique_origs.iter().map(|s| sidewinder_core::car::Ends::from(&m, s.edge)).collect());
+            let dest_car_ends = p
+                .is_car()
+                .then(|| unique_dests.iter().map(|s| sidewinder_core::car::Ends::to(&m, s.edge)).collect());
+            let orig_rider: Vec<_> = unique_origs
+                .iter()
+                .map(|s| map.rider_ends.then(|| sidewinder_core::rider_ends::View::for_leg(&m, s.edge, s.edge)).flatten())
+                .collect();
+            let dest_rider: Vec<_> = unique_dests
+                .iter()
+                .map(|s| map.rider_ends.then(|| sidewinder_core::rider_ends::View::for_leg(&m, s.edge, s.edge)).flatten())
+                .collect();
+            let per_pair_turns = p.is_car() && p.car_turn_per_km > 0.0;
+            let leg_cap = astar_matrix_leg_cap(max_time);
+
+            let grid = RectGrid {
+                map,
+                m,
+                p: p.clone(),
+                unique_origs,
+                unique_dests,
+                straights,
+                far,
+                active_origs,
+                active_dests,
+                max_straight,
+                orig_car_ends,
+                dest_car_ends,
+                orig_rider,
+                dest_rider,
+                max_time,
+                leg_cap,
+                per_pair_turns,
+            };
+
+            let mut map_control = control.clone();
+            if map_control.max_settled < MAX_SETTLED {
+                map_control.max_settled = map_control.max_settled.saturating_sub(total_settled);
+            }
+            let (cells, map_settled) = self.solve_rect_map(&grid, active_pairs, &map_control, engine, &mut total_capped)?;
+            total_settled += map_settled;
+
+            for &(i, j) in &pairs {
+                if let (Some(&uo), Some(&ud)) = (orig_to_u.get(&i), dest_to_u.get(&j)) {
+                    let idx = grid.idx(uo, ud);
+                    if !grid.far[idx]
+                        && let Some((_, d, t)) = cells[idx].filter(|&(_, _, t)| t <= max_time)
+                    {
+                        durations[i][j] = json!(t.round());
+                        distances[i][j] = json!(d.round());
+                    }
+                }
+            }
+        }
+
+        control.request_result().map_err(stopped)?;
+
+        let avoid_refs: Vec<_> = resolved_avoids.iter().map(|r| (r, None)).collect();
+        let mut out = json!({
+            "attribution": *sidewinder_core::credit::MAP,
+            "durations": durations,
+            "distances": distances,
+            "meta": self.meta(started, Some(total_settled), &used_maps),
+        });
+        body.avoid.respond(&mut out, &avoid_refs, false);
+        Ok(out)
+    }
+
+    fn solve_rect_map(
+        &self,
+        grid: &RectGrid<'_>,
+        active_pairs: usize,
+        control: &SearchControl,
+        engine: MatrixEngine,
+        total_capped: &mut usize,
+    ) -> Result<(Vec<MatrixRow>, usize), Problem> {
+        let map = grid.map;
+        let max_time = grid.max_time;
         let tt_opt = turn_table::metric_eligible(&grid.m);
         let looseness = grid.m.potential.as_ref().map_or(f32::INFINITY, |e| e.looseness());
         let pot_ok = !grid.m.has_overlay() && grid.m.bounded_by_potential() && looseness <= POTENTIAL_LOOSENESS_MAX;
-        let n_minor = grid.active_origs.len().min(grid.active_dests.len());
-        let n_major = grid.active_origs.len().max(grid.active_dests.len());
         let max_pair_helpers = if active_pairs >= 2 {
-            let min_parallel_budget = active_pairs.min(4).saturating_mul(leg_cap).max(4 * WORK_CHUNK * 4);
+            let min_parallel_budget = active_pairs.min(4).saturating_mul(grid.leg_cap).max(4 * WORK_CHUNK * 4);
             if control.max_settled >= MAX_SETTLED && control.work.remaining() >= min_parallel_budget {
                 (active_pairs - 1).min(MAX_MATRIX_HELPERS).min(self.admission.workers().saturating_sub(1))
             } else {
@@ -305,126 +581,103 @@ impl App {
                     }
                 }
                 MatrixEngine::Auto => {
-                    let has_public_pair =
-                        grid.active_origs.iter().any(|&uo| !grid.is_private_orig(uo)) && grid.active_dests.iter().any(|&ud| !grid.is_private_dest(ud));
-                    let tt_auto = tt_opt.is_some() && has_public_pair;
-                    if n_minor == 1 {
-                        let mut ask = AutoEngineAsk {
-                            n_nodes: map.g.n_nodes(),
-                            p: &grid.p,
-                            unique_targets: n_major,
-                            max_straight: grid.max_straight,
-                            max_time,
-                            has_tt: tt_auto,
-                            pot_ok,
-                            looseness,
-                            available_threads: 1 + max_pair_helpers,
-                            control,
-                        };
-                        let optimistic = choose_auto_engine(&ask);
-                        let (mut picked, h) = if optimistic == MatrixEngine::PotentialAstar && max_pair_helpers > 0 {
-                            let h = self.admission.try_helpers(max_pair_helpers);
-                            ask.available_threads = 1 + h.len();
-                            let c = choose_auto_engine(&ask);
-                            if c == MatrixEngine::PotentialAstar {
-                                (c, h)
-                            } else {
-                                drop(h);
-                                (c, Vec::new())
-                            }
+                    let tt_auto = tt_opt.is_some() && grid.has_public_pair();
+                    let mut ask = RectAutoAsk {
+                        n_nodes: map.g.n_nodes(),
+                        p: &grid.p,
+                        n_origs: grid.active_origs.len(),
+                        n_dests: grid.active_dests.len(),
+                        max_straight: grid.max_straight,
+                        max_time,
+                        has_tt: tt_auto,
+                        pot_ok,
+                        looseness,
+                        available_threads: 1 + max_pair_helpers,
+                        control,
+                    };
+                    let optimistic = choose_rect_auto_engine(&ask);
+                    if optimistic == MatrixEngine::PotentialAstar && max_pair_helpers > 0 {
+                        let h = self.admission.try_helpers(max_pair_helpers);
+                        ask.available_threads = 1 + h.len();
+                        let picked = choose_rect_auto_engine(&ask);
+                        if picked == MatrixEngine::PotentialAstar {
+                            (picked, h)
                         } else {
-                            (optimistic, Vec::new())
-                        };
-                        // `N × 1` reverse uses `SharedForwardQuery::many_to_one` (1 shared backward climb).
-                        if grid.active_dests.len() == 1 && picked == MatrixEngine::TurnTableRphast {
-                            picked = MatrixEngine::TurnTableShared;
+                            drop(h);
+                            (picked, Vec::new())
                         }
-                        (picked, h)
                     } else {
-                        let dense_local =
-                            (grid.max_straight < 1_500.0 && n_major >= 8) || (map.g.n_nodes() > 2_000_000 && grid.max_straight < 2_500.0 && n_major >= 32);
-                        if dense_local {
-                            (MatrixEngine::Tree, Vec::new())
-                        } else if tt_auto {
-                            let use_rphast = control.max_settled >= MAX_SETTLED
-                                && (grid.active_dests.len() >= 4 || (grid.active_origs.len() >= 4 && grid.active_dests.len() >= 2));
-                            (
-                                if use_rphast {
-                                    MatrixEngine::TurnTableRphast
-                                } else {
-                                    MatrixEngine::TurnTableShared
-                                },
-                                Vec::new(),
-                            )
-                        } else if pot_ok && should_use_potential_astar(&grid.p, n_major, grid.max_straight, max_time, 1 + max_pair_helpers, looseness) {
-                            let h = if max_pair_helpers > 0 {
-                                self.admission.try_helpers(max_pair_helpers)
-                            } else {
-                                Vec::new()
-                            };
-                            if should_use_potential_astar(&grid.p, n_major, grid.max_straight, max_time, 1 + h.len(), looseness) {
-                                (MatrixEngine::PotentialAstar, h)
-                            } else {
-                                drop(h);
-                                (MatrixEngine::Tree, Vec::new())
-                            }
-                        } else {
-                            (MatrixEngine::Tree, Vec::new())
-                        }
+                        (optimistic, Vec::new())
                     }
                 }
             }
         };
 
         let mut settled = 0usize;
+        let mut used_tree = chosen == MatrixEngine::Tree;
         let mut cells = match chosen {
             MatrixEngine::Tree => {
                 drop(helpers);
-                self.rect_via_tree(&grid, control, &mut settled)?
+                self.rect_via_tree(grid, control, &mut settled)?
             }
             MatrixEngine::TurnTableShared => {
                 drop(helpers);
-                match self.rect_via_turn_table(&grid, tt_opt.unwrap(), false, control, &mut settled)? {
+                match self.rect_via_turn_table(grid, tt_opt.unwrap(), false, control, &mut settled)? {
                     Some(c) => c,
-                    None => self.rect_via_tree(&grid, control, &mut settled)?,
+                    None => {
+                        used_tree = true;
+                        self.rect_via_tree(grid, control, &mut settled)?
+                    }
                 }
             }
             MatrixEngine::TurnTableRphast => {
                 drop(helpers);
-                match self.rect_via_turn_table(&grid, tt_opt.unwrap(), true, control, &mut settled)? {
+                match self.rect_via_turn_table(grid, tt_opt.unwrap(), true, control, &mut settled)? {
                     Some(c) => c,
-                    None => self.rect_via_tree(&grid, control, &mut settled)?,
+                    None => {
+                        used_tree = true;
+                        self.rect_via_tree(grid, control, &mut settled)?
+                    }
                 }
             }
-            MatrixEngine::PotentialAstar => match self.rect_via_potential_astar(&grid, true, helpers, control, &mut settled)? {
+            MatrixEngine::PotentialAstar => match self.rect_via_potential_astar(grid, true, helpers, control, &mut settled)? {
                 Some(c) => c,
-                None => self.rect_via_tree(&grid, control, &mut settled)?,
+                None => {
+                    used_tree = true;
+                    self.rect_via_tree(grid, control, &mut settled)?
+                }
             },
             MatrixEngine::Auto => unreachable!(),
         };
 
         control.request_result().map_err(stopped)?;
 
-        // Safer's distance-cap reconciliation, bounded per slice and overall.
+        let max_time_tree = f64::from(max_time as f32).min(max_time);
+        if !used_tree && rect_needs_tree_tiebreak(grid, &cells, max_time_tree) {
+            cells = self.rect_via_tree(grid, control, &mut settled)?;
+            control.request_result().map_err(stopped)?;
+        }
+
+        // Safer's distance-cap reconciliation: normalize slow routes (`t > max_time_tree`)
+        // to `None` before `reach_needs_capped_search` so all backends see identical
+        // `slice_need` sets, and evaluate each slice atomically against `RECT_CAP_CHECKS_MAX`
+        // so no slice is ever half-capped.
         if grid.p.detour_cap > 0.0 {
-            let mut total_capped = 0usize;
             let row_wise = grid.active_origs.len() <= grid.active_dests.len();
             if row_wise {
-                'outer_row: for &uo in &grid.active_origs {
+                for &uo in &grid.active_origs {
                     let mut slice_need: Vec<usize> = Vec::new();
                     for &ud in &grid.active_dests {
                         let idx = grid.idx(uo, ud);
-                        if !grid.far[idx] && reach_needs_capped_search(&grid.p, cells[idx].map(|(_, d, _)| d), grid.straights[idx], max_time) {
+                        let in_time_dist = cells[idx].filter(|&(_, _, t)| t <= max_time_tree).map(|(_, d, _)| d);
+                        if !grid.far[idx] && reach_needs_capped_search(&grid.p, in_time_dist, grid.straights[idx], max_time) {
                             slice_need.push(ud);
                         }
                     }
-                    if slice_need.is_empty() || slice_need.len() > REACH_CAP_CHECKS {
+                    if slice_need.is_empty() || slice_need.len() > REACH_CAP_CHECKS || *total_capped + slice_need.len() > RECT_CAP_CHECKS_MAX {
                         continue;
                     }
                     for ud in slice_need {
-                        if total_capped >= RECT_CAP_CHECKS_MAX {
-                            break 'outer_row;
-                        }
                         let idx = grid.idx(uo, ud);
                         let leg_m = map.leg_metric(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud]);
                         match map.search_capped_controlled(&leg_m, &grid.unique_origs[uo], &grid.unique_dests[ud], control) {
@@ -439,25 +692,23 @@ impl App {
                             Err(e) if e.code == "search_exhausted" => {}
                             Err(e) => return Err(e),
                         }
-                        total_capped += 1;
+                        *total_capped += 1;
                     }
                 }
             } else {
-                'outer_col: for &ud in &grid.active_dests {
+                for &ud in &grid.active_dests {
                     let mut slice_need: Vec<usize> = Vec::new();
                     for &uo in &grid.active_origs {
                         let idx = grid.idx(uo, ud);
-                        if !grid.far[idx] && reach_needs_capped_search(&grid.p, cells[idx].map(|(_, d, _)| d), grid.straights[idx], max_time) {
+                        let in_time_dist = cells[idx].filter(|&(_, _, t)| t <= max_time_tree).map(|(_, d, _)| d);
+                        if !grid.far[idx] && reach_needs_capped_search(&grid.p, in_time_dist, grid.straights[idx], max_time) {
                             slice_need.push(uo);
                         }
                     }
-                    if slice_need.is_empty() || slice_need.len() > REACH_CAP_CHECKS {
+                    if slice_need.is_empty() || slice_need.len() > REACH_CAP_CHECKS || *total_capped + slice_need.len() > RECT_CAP_CHECKS_MAX {
                         continue;
                     }
                     for uo in slice_need {
-                        if total_capped >= RECT_CAP_CHECKS_MAX {
-                            break 'outer_col;
-                        }
                         let idx = grid.idx(uo, ud);
                         let leg_m = map.leg_metric(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud]);
                         match map.search_capped_controlled(&leg_m, &grid.unique_origs[uo], &grid.unique_dests[ud], control) {
@@ -472,50 +723,13 @@ impl App {
                             Err(e) if e.code == "search_exhausted" => {}
                             Err(e) => return Err(e),
                         }
-                        total_capped += 1;
+                        *total_capped += 1;
                     }
                 }
             }
         }
 
-        control.request_result().map_err(stopped)?;
-
-        let mut durations = Vec::with_capacity(origins.len());
-        let mut distances = Vec::with_capacity(origins.len());
-        for &ou in &orig_to_u {
-            let mut dur_row = Vec::with_capacity(destinations.len());
-            let mut dist_row = Vec::with_capacity(destinations.len());
-            for &du in &dest_to_u {
-                let row = match (ou, du) {
-                    (Some(uo), Some(ud)) => {
-                        let idx = grid.idx(uo, ud);
-                        if grid.far[idx] { None } else { cells[idx].filter(|&(_, _, t)| t <= max_time) }
-                    }
-                    _ => None,
-                };
-                match row {
-                    Some((_, d, t)) => {
-                        dur_row.push(json!(t.round()));
-                        dist_row.push(json!(d.round()));
-                    }
-                    None => {
-                        dur_row.push(Value::Null);
-                        dist_row.push(Value::Null);
-                    }
-                }
-            }
-            durations.push(dur_row);
-            distances.push(dist_row);
-        }
-
-        let mut out = json!({
-            "attribution": *sidewinder_core::credit::MAP,
-            "durations": durations,
-            "distances": distances,
-            "meta": self.meta(started, Some(settled), &[map]),
-        });
-        body.avoid.respond(&mut out, &[(&resolved, None)], false);
-        Ok(out)
+        Ok((cells, settled))
     }
 
     fn resolve_single_pair(&self, grid: &RectGrid<'_>, uo: usize, ud: usize, control: &SearchControl, settled: &mut usize) -> Result<MatrixRow, Problem> {
@@ -528,9 +742,7 @@ impl App {
                     *settled += s_work;
                     Ok(found)
                 }
-                Err(SearchStopped::Cancelled) => Err(stopped(SearchStopped::Cancelled)),
-                Err(SearchStopped::Exhausted) if control.work.exhausted() => Err(stopped(SearchStopped::Exhausted)),
-                Err(SearchStopped::Exhausted) => Ok(None),
+                Err(reason) => Err(stopped(reason)),
             }
         } else {
             let leg_m = map.leg_metric(&grid.m, orig, dest);
@@ -540,7 +752,7 @@ impl App {
                     Ok(Some((r.weight, r.distance, r.time)))
                 }
                 Err(_) if control.work.exhausted() => Err(stopped(SearchStopped::Exhausted)),
-                Err(e) if e.code == "no_route" || e.code == "search_exhausted" => Ok(None),
+                Err(e) if e.code == "no_route" => Ok(None),
                 Err(e) => Err(e),
             }
         }
@@ -621,9 +833,7 @@ impl App {
                                     local_settled += s_work;
                                     cell = found;
                                 }
-                                Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
-                                Err(SearchStopped::Exhausted) if slice_control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
-                                Err(SearchStopped::Exhausted) => {}
+                                Err(reason) => return Err(stopped(reason)),
                             }
                         }
                         out_cells.push((grid.idx(uo, ud), cell));
@@ -682,9 +892,7 @@ impl App {
                                     local_settled += s_work;
                                     cell = found;
                                 }
-                                Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
-                                Err(SearchStopped::Exhausted) if slice_control.work.exhausted() => return Err(stopped(SearchStopped::Exhausted)),
-                                Err(SearchStopped::Exhausted) => {}
+                                Err(reason) => return Err(stopped(reason)),
                             }
                         }
                         out_cells.push((grid.idx(uo, ud), cell));
@@ -813,9 +1021,9 @@ impl App {
     }
 
     /// Runs Turn-Table CCH (`TurnTableRphastQuery` or `SharedForwardQuery` in
-    /// `one_to_many` / `many_to_one` direction) on all public pairs, and
-    /// resolves private-end pairs per pair. Returns `Ok(None)` if a leg hits
-    /// its conservative settle cap so the caller can cleanly fall back to `Tree`.
+    /// `one_to_many` / `many_to_one` direction) on all public pairs first, then
+    /// resolves private-end pairs only after the public phase succeeds (avoiding
+    /// wasted/double-charged private searches if TT falls back to `Tree`).
     fn rect_via_turn_table(
         &self,
         grid: &RectGrid<'_>,
@@ -834,44 +1042,29 @@ impl App {
         let pub_origs: Vec<usize> = grid.active_origs.iter().copied().filter(|&uo| !grid.is_private_orig(uo)).collect();
         let pub_dests: Vec<usize> = grid.active_dests.iter().copied().filter(|&ud| !grid.is_private_dest(ud)).collect();
 
-        // Resolve any private-end pairs first via exact per-pair searches.
-        for &uo in &grid.active_origs {
-            for &ud in &grid.active_dests {
-                let idx = grid.idx(uo, ud);
-                if grid.far[idx] {
-                    continue;
-                }
-                if grid.is_private_orig(uo) || grid.is_private_dest(ud) {
-                    let row = self.resolve_single_pair(grid, uo, ud, control, settled)?;
-                    cells[idx] = row;
-                }
-            }
-        }
-
-        if pub_origs.is_empty() || pub_dests.is_empty() {
-            return Ok(Some(cells));
-        }
-
         let mut fallbacks: Vec<(usize, usize)> = Vec::new();
         let mut tt_settled = 0usize;
 
-        if use_rphast && pub_dests.len() >= 2 {
-            let pub_dest_snaps: Vec<Snap> = pub_dests.iter().map(|&ud| grid.unique_dests[ud]).collect();
-            let sel = match TurnTableTargetSelection::new(tt, g, &grid.m, &pub_dest_snaps, control) {
-                Ok(sel) => sel,
-                Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
-                Err(SearchStopped::Exhausted) => {
-                    if control.work.exhausted() {
-                        return Err(stopped(SearchStopped::Exhausted));
+        if !pub_origs.is_empty() && !pub_dests.is_empty() {
+            if use_rphast && pub_dests.len() >= 2 {
+                let pub_dest_snaps: Vec<Snap> = pub_dests.iter().map(|&ud| grid.unique_dests[ud]).collect();
+                let sel = match TurnTableTargetSelection::new(tt, g, &grid.m, &pub_dest_snaps, control) {
+                    Ok(sel) => sel,
+                    Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
+                    Err(SearchStopped::Exhausted) => {
+                        if control.work.exhausted() {
+                            return Err(stopped(SearchStopped::Exhausted));
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
-            };
-            let sel_work = sel.setup_work();
-            tt_settled += sel_work;
+                };
+                let sel_work = sel.setup_work();
+                tt_settled += sel_work;
 
-            let helpers =
-                if pub_origs.len() >= 4 && control.max_settled >= MAX_SETTLED && control.work.remaining() >= 4 * WORK_CHUNK * 4 && self.admission.workers() > 1
+                let helpers = if pub_origs.len() >= 4
+                    && control.max_settled >= MAX_SETTLED
+                    && control.work.remaining() >= 4 * WORK_CHUNK * 4
+                    && self.admission.workers() > 1
                 {
                     let want = (pub_origs.len() - 1).min(MAX_MATRIX_HELPERS).min(self.admission.workers().saturating_sub(1));
                     self.admission.try_helpers(want)
@@ -879,73 +1072,7 @@ impl App {
                     Vec::new()
                 };
 
-            if helpers.is_empty() {
-                let (shared, mut rphast) = map
-                    .tt_matrices
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .pop()
-                    .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
-                let mut row_cells = vec![MatrixCell::Unreachable; pub_dests.len()];
-                let mut hit_exhaust = false;
-                let res: Result<(), SearchStopped> = (|| {
-                    for &uo in &pub_origs {
-                        let mut q_control = control.clone();
-                        if q_control.max_settled < MAX_SETTLED {
-                            q_control.max_settled = q_control.max_settled.saturating_sub(tt_settled);
-                        }
-                        match rphast.one_to_many(tt, g, &grid.m, &sel, &grid.unique_origs[uo], &q_control, &mut row_cells) {
-                            Ok(s) => {
-                                tt_settled += s;
-                                for (&ud, &cell) in pub_dests.iter().zip(&row_cells) {
-                                    let idx = grid.idx(uo, ud);
-                                    if grid.far[idx] {
-                                        continue;
-                                    }
-                                    match cell {
-                                        MatrixCell::Reached { cost, distance, duration } => {
-                                            map.telemetry
-                                                .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                                            cells[idx] = Some((cost, distance, duration));
-                                        }
-                                        MatrixCell::Unreachable => {
-                                            map.telemetry
-                                                .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                                        }
-                                        MatrixCell::Fallback(reason) => {
-                                            map.telemetry.record_matrix_turn_table(mode, reason);
-                                            fallbacks.push((uo, ud));
-                                        }
-                                    }
-                                }
-                            }
-                            Err(SearchStopped::Cancelled) => return Err(SearchStopped::Cancelled),
-                            Err(SearchStopped::Exhausted) => {
-                                if control.work.exhausted() {
-                                    return Err(SearchStopped::Exhausted);
-                                }
-                                hit_exhaust = true;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                map.return_tt_matrix(shared, rphast);
-                res.map_err(stopped)?;
-                *settled += tt_settled;
-                if hit_exhaust {
-                    return Ok(None);
-                }
-            } else {
-                let next = AtomicUsize::new(0);
-                let batch_cancel = Arc::new(AtomicBool::new(false));
-                let need_tree = AtomicBool::new(false);
-                let worker_control = control.with_abort(batch_cancel.clone());
-                let out_cells_mu: Mutex<Vec<(usize, MatrixRow)>> = Mutex::new(Vec::new());
-                let out_fb_mu: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-                let run_worker = || -> Result<usize, SearchStopped> {
+                if helpers.is_empty() {
                     let (shared, mut rphast) = map
                         .tt_matrices
                         .lock()
@@ -953,22 +1080,16 @@ impl App {
                         .pop()
                         .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
                     let mut row_cells = vec![MatrixCell::Unreachable; pub_dests.len()];
-                    let mut local_settled = 0usize;
-                    let mut local_cells = Vec::new();
-                    let mut local_fb = Vec::new();
+                    let mut hit_exhaust = false;
                     let res: Result<(), SearchStopped> = (|| {
-                        loop {
-                            if batch_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
-                                return Ok(());
+                        for &uo in &pub_origs {
+                            let mut q_control = control.clone();
+                            if q_control.max_settled < MAX_SETTLED {
+                                q_control.max_settled = q_control.max_settled.saturating_sub(tt_settled);
                             }
-                            let k = next.fetch_add(1, Ordering::Relaxed);
-                            if k >= pub_origs.len() {
-                                return Ok(());
-                            }
-                            let uo = pub_origs[k];
-                            match rphast.one_to_many(tt, g, &grid.m, &sel, &grid.unique_origs[uo], &worker_control, &mut row_cells) {
+                            match rphast.one_to_many(tt, g, &grid.m, &sel, &grid.unique_origs[uo], &q_control, &mut row_cells) {
                                 Ok(s) => {
-                                    local_settled += s;
+                                    tt_settled += s;
                                     for (&ud, &cell) in pub_dests.iter().zip(&row_cells) {
                                         let idx = grid.idx(uo, ud);
                                         if grid.far[idx] {
@@ -978,7 +1099,7 @@ impl App {
                                             MatrixCell::Reached { cost, distance, duration } => {
                                                 map.telemetry
                                                     .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                                                local_cells.push((idx, Some((cost, distance, duration))));
+                                                cells[idx] = Some((cost, distance, duration));
                                             }
                                             MatrixCell::Unreachable => {
                                                 map.telemetry
@@ -986,334 +1107,429 @@ impl App {
                                             }
                                             MatrixCell::Fallback(reason) => {
                                                 map.telemetry.record_matrix_turn_table(mode, reason);
-                                                local_fb.push((uo, ud));
+                                                fallbacks.push((uo, ud));
                                             }
                                         }
                                     }
                                 }
-                                Err(SearchStopped::Cancelled) if !control.is_cancelled() => return Ok(()),
-                                Err(SearchStopped::Cancelled) => {
-                                    batch_cancel.store(true, Ordering::Relaxed);
-                                    return Err(SearchStopped::Cancelled);
-                                }
+                                Err(SearchStopped::Cancelled) => return Err(SearchStopped::Cancelled),
                                 Err(SearchStopped::Exhausted) => {
-                                    batch_cancel.store(true, Ordering::Relaxed);
                                     if control.work.exhausted() {
                                         return Err(SearchStopped::Exhausted);
                                     }
-                                    need_tree.store(true, Ordering::Relaxed);
+                                    hit_exhaust = true;
                                     return Ok(());
                                 }
                             }
                         }
+                        Ok(())
                     })();
                     map.return_tt_matrix(shared, rphast);
-                    if res.is_ok() {
-                        if !local_cells.is_empty() {
-                            out_cells_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_cells);
-                        }
-                        if !local_fb.is_empty() {
-                            out_fb_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_fb);
-                        }
+                    res.map_err(stopped)?;
+                    *settled += tt_settled;
+                    if hit_exhaust {
+                        return Ok(None);
                     }
-                    res.map(|()| local_settled)
-                };
+                } else {
+                    let next = AtomicUsize::new(0);
+                    let batch_cancel = Arc::new(AtomicBool::new(false));
+                    let need_tree = AtomicBool::new(false);
+                    let worker_control = control.with_abort(batch_cancel.clone());
+                    let out_cells_mu: Mutex<Vec<(usize, MatrixRow)>> = Mutex::new(Vec::new());
+                    let out_fb_mu: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-                let mut worker_results = Vec::with_capacity(1 + helpers.len());
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(helpers.len());
-                    for permit in helpers {
-                        handles.push(s.spawn(|| {
-                            let _permit = permit;
-                            run_worker()
-                        }));
-                    }
-                    worker_results.push(run_worker());
-                    for h in handles {
-                        match h.join() {
-                            Ok(r) => worker_results.push(r),
-                            Err(panic) => std::panic::resume_unwind(panic),
+                    let run_worker = || -> Result<usize, SearchStopped> {
+                        let (shared, mut rphast) = map
+                            .tt_matrices
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .pop()
+                            .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
+                        let mut row_cells = vec![MatrixCell::Unreachable; pub_dests.len()];
+                        let mut local_settled = 0usize;
+                        let mut local_cells = Vec::new();
+                        let mut local_fb = Vec::new();
+                        let res: Result<(), SearchStopped> = (|| {
+                            loop {
+                                if batch_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
+                                    return Ok(());
+                                }
+                                let k = next.fetch_add(1, Ordering::Relaxed);
+                                if k >= pub_origs.len() {
+                                    return Ok(());
+                                }
+                                let uo = pub_origs[k];
+                                match rphast.one_to_many(tt, g, &grid.m, &sel, &grid.unique_origs[uo], &worker_control, &mut row_cells) {
+                                    Ok(s) => {
+                                        local_settled += s;
+                                        for (&ud, &cell) in pub_dests.iter().zip(&row_cells) {
+                                            let idx = grid.idx(uo, ud);
+                                            if grid.far[idx] {
+                                                continue;
+                                            }
+                                            match cell {
+                                                MatrixCell::Reached { cost, distance, duration } => {
+                                                    map.telemetry
+                                                        .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                                                    local_cells.push((idx, Some((cost, distance, duration))));
+                                                }
+                                                MatrixCell::Unreachable => {
+                                                    map.telemetry
+                                                        .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                                                }
+                                                MatrixCell::Fallback(reason) => {
+                                                    map.telemetry.record_matrix_turn_table(mode, reason);
+                                                    local_fb.push((uo, ud));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(SearchStopped::Cancelled) if !control.is_cancelled() => return Ok(()),
+                                    Err(SearchStopped::Cancelled) => {
+                                        batch_cancel.store(true, Ordering::Relaxed);
+                                        return Err(SearchStopped::Cancelled);
+                                    }
+                                    Err(SearchStopped::Exhausted) => {
+                                        batch_cancel.store(true, Ordering::Relaxed);
+                                        if control.work.exhausted() {
+                                            return Err(SearchStopped::Exhausted);
+                                        }
+                                        need_tree.store(true, Ordering::Relaxed);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        })();
+                        map.return_tt_matrix(shared, rphast);
+                        if res.is_ok() {
+                            if !local_cells.is_empty() {
+                                out_cells_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_cells);
+                            }
+                            if !local_fb.is_empty() {
+                                out_fb_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_fb);
+                            }
                         }
-                    }
-                });
+                        res.map(|()| local_settled)
+                    };
 
-                let mut first_err: Option<SearchStopped> = None;
-                for r in worker_results {
-                    match r {
-                        Ok(s) => tt_settled += s,
-                        Err(e) => {
-                            if first_err.is_none() || e == SearchStopped::Cancelled {
-                                first_err = Some(e);
+                    let mut worker_results = Vec::with_capacity(1 + helpers.len());
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(helpers.len());
+                        for permit in helpers {
+                            handles.push(s.spawn(|| {
+                                let _permit = permit;
+                                run_worker()
+                            }));
+                        }
+                        worker_results.push(run_worker());
+                        for h in handles {
+                            match h.join() {
+                                Ok(r) => worker_results.push(r),
+                                Err(panic) => std::panic::resume_unwind(panic),
+                            }
+                        }
+                    });
+
+                    let mut first_err: Option<SearchStopped> = None;
+                    for r in worker_results {
+                        match r {
+                            Ok(s) => tt_settled += s,
+                            Err(e) => {
+                                if first_err.is_none() || e == SearchStopped::Cancelled {
+                                    first_err = Some(e);
+                                }
                             }
                         }
                     }
+                    if control.is_cancelled() {
+                        return Err(stopped(SearchStopped::Cancelled));
+                    }
+                    if let Some(err) = first_err {
+                        return Err(stopped(err));
+                    }
+                    *settled += tt_settled;
+                    if need_tree.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    for (idx, val) in out_cells_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        cells[idx] = val;
+                    }
+                    fallbacks = out_fb_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                if control.is_cancelled() {
-                    return Err(stopped(SearchStopped::Cancelled));
-                }
-                if let Some(err) = first_err {
-                    return Err(stopped(err));
-                }
-                *settled += tt_settled;
-                if need_tree.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                for (idx, val) in out_cells_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                    cells[idx] = val;
-                }
-                fallbacks = out_fb_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        } else {
-            // Shared climb along the smaller axis: `one_to_many` when `P_o <= P_d`,
-            // `many_to_one` when `P_o > P_d` (including `N × 1` reverse matrices!).
-            let forward = pub_origs.len() <= pub_dests.len();
-            let slices: &[usize] = if forward { &pub_origs } else { &pub_dests };
-            let helpers =
-                if slices.len() >= 4 && control.max_settled >= MAX_SETTLED && control.work.remaining() >= 4 * WORK_CHUNK * 4 && self.admission.workers() > 1 {
+            } else {
+                // Shared climb along the smaller axis: `one_to_many` when `P_o <= P_d`,
+                // `many_to_one` when `P_o > P_d` (including `N × 1` and `200 × 2` reverse matrices).
+                let forward = pub_origs.len() <= pub_dests.len();
+                let slices: &[usize] = if forward { &pub_origs } else { &pub_dests };
+                let helpers = if slices.len() >= 4
+                    && control.max_settled >= MAX_SETTLED
+                    && control.work.remaining() >= 4 * WORK_CHUNK * 4
+                    && self.admission.workers() > 1
+                {
                     let want = (slices.len() - 1).min(MAX_MATRIX_HELPERS).min(self.admission.workers().saturating_sub(1));
                     self.admission.try_helpers(want)
                 } else {
                     Vec::new()
                 };
 
-            let run_shared_slice = |slice_id: usize,
-                                    shared: &mut SharedForwardQuery,
-                                    slice_control: &SearchControl,
-                                    local_cells: &mut Vec<(usize, MatrixRow)>,
-                                    local_fb: &mut Vec<(usize, usize)>|
-             -> Result<usize, SearchStopped> {
-                if forward {
-                    let uo = slice_id;
-                    let mut target_uds = Vec::new();
-                    let mut target_snaps = Vec::new();
-                    for &ud in &pub_dests {
-                        if !grid.far[grid.idx(uo, ud)] {
-                            target_uds.push(ud);
-                            target_snaps.push(grid.unique_dests[ud]);
-                        }
-                    }
-                    if target_snaps.is_empty() {
-                        return Ok(0);
-                    }
-                    let mut slice_out = vec![MatrixCell::Unreachable; target_snaps.len()];
-                    let s = shared.one_to_many(tt, g, &grid.m, &grid.unique_origs[uo], &target_snaps, slice_control, &mut slice_out)?;
-                    for (&ud, &cell) in target_uds.iter().zip(&slice_out) {
-                        let idx = grid.idx(uo, ud);
-                        match cell {
-                            MatrixCell::Reached { cost, distance, duration } => {
-                                map.telemetry
-                                    .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                                local_cells.push((idx, Some((cost, distance, duration))));
-                            }
-                            MatrixCell::Unreachable => {
-                                map.telemetry
-                                    .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                            }
-                            MatrixCell::Fallback(reason) => {
-                                map.telemetry.record_matrix_turn_table(mode, reason);
-                                local_fb.push((uo, ud));
+                let run_shared_slice = |slice_id: usize,
+                                        shared: &mut SharedForwardQuery,
+                                        slice_control: &SearchControl,
+                                        local_cells: &mut Vec<(usize, MatrixRow)>,
+                                        local_fb: &mut Vec<(usize, usize)>|
+                 -> Result<usize, SearchStopped> {
+                    if forward {
+                        let uo = slice_id;
+                        let mut target_uds = Vec::new();
+                        let mut target_snaps = Vec::new();
+                        for &ud in &pub_dests {
+                            if !grid.far[grid.idx(uo, ud)] {
+                                target_uds.push(ud);
+                                target_snaps.push(grid.unique_dests[ud]);
                             }
                         }
-                    }
-                    Ok(s)
-                } else {
-                    let ud = slice_id;
-                    let mut src_uos = Vec::new();
-                    let mut src_snaps = Vec::new();
-                    for &uo in &pub_origs {
-                        if !grid.far[grid.idx(uo, ud)] {
-                            src_uos.push(uo);
-                            src_snaps.push(grid.unique_origs[uo]);
+                        if target_snaps.is_empty() {
+                            return Ok(0);
                         }
-                    }
-                    if src_snaps.is_empty() {
-                        return Ok(0);
-                    }
-                    let mut slice_out = vec![MatrixCell::Unreachable; src_snaps.len()];
-                    let s = shared.many_to_one(tt, g, &grid.m, &src_snaps, &grid.unique_dests[ud], slice_control, &mut slice_out)?;
-                    for (&uo, &cell) in src_uos.iter().zip(&slice_out) {
-                        let idx = grid.idx(uo, ud);
-                        match cell {
-                            MatrixCell::Reached { cost, distance, duration } => {
-                                map.telemetry
-                                    .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                                local_cells.push((idx, Some((cost, distance, duration))));
-                            }
-                            MatrixCell::Unreachable => {
-                                map.telemetry
-                                    .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
-                            }
-                            MatrixCell::Fallback(reason) => {
-                                map.telemetry.record_matrix_turn_table(mode, reason);
-                                local_fb.push((uo, ud));
-                            }
-                        }
-                    }
-                    Ok(s)
-                }
-            };
-
-            if helpers.is_empty() {
-                let (mut shared, rphast) = map
-                    .tt_matrices
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .pop()
-                    .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
-                let mut local_cells = Vec::new();
-                let mut hit_exhaust = false;
-                let res: Result<(), SearchStopped> = (|| {
-                    for &slice_id in slices {
-                        let mut q_control = control.clone();
-                        if q_control.max_settled < MAX_SETTLED {
-                            q_control.max_settled = q_control.max_settled.saturating_sub(tt_settled);
-                        }
-                        match run_shared_slice(slice_id, &mut shared, &q_control, &mut local_cells, &mut fallbacks) {
-                            Ok(s) => tt_settled += s,
-                            Err(SearchStopped::Cancelled) => return Err(SearchStopped::Cancelled),
-                            Err(SearchStopped::Exhausted) => {
-                                if control.work.exhausted() {
-                                    return Err(SearchStopped::Exhausted);
+                        let mut slice_out = vec![MatrixCell::Unreachable; target_snaps.len()];
+                        let s = shared.one_to_many(tt, g, &grid.m, &grid.unique_origs[uo], &target_snaps, slice_control, &mut slice_out)?;
+                        for (&ud, &cell) in target_uds.iter().zip(&slice_out) {
+                            let idx = grid.idx(uo, ud);
+                            match cell {
+                                MatrixCell::Reached { cost, distance, duration } => {
+                                    map.telemetry
+                                        .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                                    local_cells.push((idx, Some((cost, distance, duration))));
                                 }
-                                hit_exhaust = true;
-                                return Ok(());
+                                MatrixCell::Unreachable => {
+                                    map.telemetry
+                                        .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                                }
+                                MatrixCell::Fallback(reason) => {
+                                    map.telemetry.record_matrix_turn_table(mode, reason);
+                                    local_fb.push((uo, ud));
+                                }
                             }
                         }
+                        Ok(s)
+                    } else {
+                        let ud = slice_id;
+                        let mut src_uos = Vec::new();
+                        let mut src_snaps = Vec::new();
+                        for &uo in &pub_origs {
+                            if !grid.far[grid.idx(uo, ud)] {
+                                src_uos.push(uo);
+                                src_snaps.push(grid.unique_origs[uo]);
+                            }
+                        }
+                        if src_snaps.is_empty() {
+                            return Ok(0);
+                        }
+                        let mut slice_out = vec![MatrixCell::Unreachable; src_snaps.len()];
+                        let s = shared.many_to_one(tt, g, &grid.m, &src_snaps, &grid.unique_dests[ud], slice_control, &mut slice_out)?;
+                        for (&uo, &cell) in src_uos.iter().zip(&slice_out) {
+                            let idx = grid.idx(uo, ud);
+                            match cell {
+                                MatrixCell::Reached { cost, distance, duration } => {
+                                    map.telemetry
+                                        .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                                    local_cells.push((idx, Some((cost, distance, duration))));
+                                }
+                                MatrixCell::Unreachable => {
+                                    map.telemetry
+                                        .record_matrix_turn_table(mode, sidewinder_core::hierarchy::turn_table::Outcome::Used);
+                                }
+                                MatrixCell::Fallback(reason) => {
+                                    map.telemetry.record_matrix_turn_table(mode, reason);
+                                    local_fb.push((uo, ud));
+                                }
+                            }
+                        }
+                        Ok(s)
                     }
-                    Ok(())
-                })();
-                map.return_tt_matrix(shared, rphast);
-                res.map_err(stopped)?;
-                *settled += tt_settled;
-                if hit_exhaust {
-                    return Ok(None);
-                }
-                for (idx, val) in local_cells {
-                    cells[idx] = val;
-                }
-            } else {
-                let next = AtomicUsize::new(0);
-                let batch_cancel = Arc::new(AtomicBool::new(false));
-                let need_tree = AtomicBool::new(false);
-                let worker_control = control.with_abort(batch_cancel.clone());
-                let out_cells_mu: Mutex<Vec<(usize, MatrixRow)>> = Mutex::new(Vec::new());
-                let out_fb_mu: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+                };
 
-                let run_worker = || -> Result<usize, SearchStopped> {
+                if helpers.is_empty() {
                     let (mut shared, rphast) = map
                         .tt_matrices
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .pop()
                         .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
-                    let mut local_settled = 0usize;
                     let mut local_cells = Vec::new();
-                    let mut local_fb = Vec::new();
+                    let mut hit_exhaust = false;
                     let res: Result<(), SearchStopped> = (|| {
-                        loop {
-                            if batch_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
-                                return Ok(());
+                        for &slice_id in slices {
+                            let mut q_control = control.clone();
+                            if q_control.max_settled < MAX_SETTLED {
+                                q_control.max_settled = q_control.max_settled.saturating_sub(tt_settled);
                             }
-                            let k = next.fetch_add(1, Ordering::Relaxed);
-                            if k >= slices.len() {
-                                return Ok(());
-                            }
-                            match run_shared_slice(slices[k], &mut shared, &worker_control, &mut local_cells, &mut local_fb) {
-                                Ok(s) => local_settled += s,
-                                Err(SearchStopped::Cancelled) if !control.is_cancelled() => return Ok(()),
-                                Err(SearchStopped::Cancelled) => {
-                                    batch_cancel.store(true, Ordering::Relaxed);
-                                    return Err(SearchStopped::Cancelled);
-                                }
+                            match run_shared_slice(slice_id, &mut shared, &q_control, &mut local_cells, &mut fallbacks) {
+                                Ok(s) => tt_settled += s,
+                                Err(SearchStopped::Cancelled) => return Err(SearchStopped::Cancelled),
                                 Err(SearchStopped::Exhausted) => {
-                                    batch_cancel.store(true, Ordering::Relaxed);
                                     if control.work.exhausted() {
                                         return Err(SearchStopped::Exhausted);
                                     }
-                                    need_tree.store(true, Ordering::Relaxed);
+                                    hit_exhaust = true;
                                     return Ok(());
                                 }
                             }
                         }
+                        Ok(())
                     })();
                     map.return_tt_matrix(shared, rphast);
-                    if res.is_ok() {
-                        if !local_cells.is_empty() {
-                            out_cells_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_cells);
-                        }
-                        if !local_fb.is_empty() {
-                            out_fb_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_fb);
-                        }
+                    res.map_err(stopped)?;
+                    *settled += tt_settled;
+                    if hit_exhaust {
+                        return Ok(None);
                     }
-                    res.map(|()| local_settled)
-                };
+                    for (idx, val) in local_cells {
+                        cells[idx] = val;
+                    }
+                } else {
+                    let next = AtomicUsize::new(0);
+                    let batch_cancel = Arc::new(AtomicBool::new(false));
+                    let need_tree = AtomicBool::new(false);
+                    let worker_control = control.with_abort(batch_cancel.clone());
+                    let out_cells_mu: Mutex<Vec<(usize, MatrixRow)>> = Mutex::new(Vec::new());
+                    let out_fb_mu: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-                let mut worker_results = Vec::with_capacity(1 + helpers.len());
-                std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(helpers.len());
-                    for permit in helpers {
-                        handles.push(s.spawn(|| {
-                            let _permit = permit;
-                            run_worker()
-                        }));
-                    }
-                    worker_results.push(run_worker());
-                    for h in handles {
-                        match h.join() {
-                            Ok(r) => worker_results.push(r),
-                            Err(panic) => std::panic::resume_unwind(panic),
+                    let run_worker = || -> Result<usize, SearchStopped> {
+                        let (mut shared, rphast) = map
+                            .tt_matrices
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .pop()
+                            .unwrap_or_else(|| (SharedForwardQuery::default(), TurnTableRphastQuery::default()));
+                        let mut local_settled = 0usize;
+                        let mut local_cells = Vec::new();
+                        let mut local_fb = Vec::new();
+                        let res: Result<(), SearchStopped> = (|| {
+                            loop {
+                                if batch_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
+                                    return Ok(());
+                                }
+                                let k = next.fetch_add(1, Ordering::Relaxed);
+                                if k >= slices.len() {
+                                    return Ok(());
+                                }
+                                match run_shared_slice(slices[k], &mut shared, &worker_control, &mut local_cells, &mut local_fb) {
+                                    Ok(s) => local_settled += s,
+                                    Err(SearchStopped::Cancelled) if !control.is_cancelled() => return Ok(()),
+                                    Err(SearchStopped::Cancelled) => {
+                                        batch_cancel.store(true, Ordering::Relaxed);
+                                        return Err(SearchStopped::Cancelled);
+                                    }
+                                    Err(SearchStopped::Exhausted) => {
+                                        batch_cancel.store(true, Ordering::Relaxed);
+                                        if control.work.exhausted() {
+                                            return Err(SearchStopped::Exhausted);
+                                        }
+                                        need_tree.store(true, Ordering::Relaxed);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        })();
+                        map.return_tt_matrix(shared, rphast);
+                        if res.is_ok() {
+                            if !local_cells.is_empty() {
+                                out_cells_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_cells);
+                            }
+                            if !local_fb.is_empty() {
+                                out_fb_mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(local_fb);
+                            }
                         }
-                    }
-                });
+                        res.map(|()| local_settled)
+                    };
 
-                let mut first_err: Option<SearchStopped> = None;
-                for r in worker_results {
-                    match r {
-                        Ok(s) => tt_settled += s,
-                        Err(e) => {
-                            if first_err.is_none() || e == SearchStopped::Cancelled {
-                                first_err = Some(e);
+                    let mut worker_results = Vec::with_capacity(1 + helpers.len());
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(helpers.len());
+                        for permit in helpers {
+                            handles.push(s.spawn(|| {
+                                let _permit = permit;
+                                run_worker()
+                            }));
+                        }
+                        worker_results.push(run_worker());
+                        for h in handles {
+                            match h.join() {
+                                Ok(r) => worker_results.push(r),
+                                Err(panic) => std::panic::resume_unwind(panic),
+                            }
+                        }
+                    });
+
+                    let mut first_err: Option<SearchStopped> = None;
+                    for r in worker_results {
+                        match r {
+                            Ok(s) => tt_settled += s,
+                            Err(e) => {
+                                if first_err.is_none() || e == SearchStopped::Cancelled {
+                                    first_err = Some(e);
+                                }
                             }
                         }
                     }
+                    if control.is_cancelled() {
+                        return Err(stopped(SearchStopped::Cancelled));
+                    }
+                    if let Some(err) = first_err {
+                        return Err(stopped(err));
+                    }
+                    *settled += tt_settled;
+                    if need_tree.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    for (idx, val) in out_cells_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                        cells[idx] = val;
+                    }
+                    fallbacks = out_fb_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                if control.is_cancelled() {
-                    return Err(stopped(SearchStopped::Cancelled));
+            }
+
+            // Resolve any `MatrixCell::Fallback` pairs (e.g. via-bans or defensive unpack checks).
+            let mut fb_settled = tt_settled;
+            for (uo, ud) in fallbacks {
+                let mut leg_control = control.clone();
+                if leg_control.max_settled < MAX_SETTLED {
+                    leg_control.max_settled = leg_control.max_settled.saturating_sub(fb_settled);
                 }
-                if let Some(err) = first_err {
-                    return Err(stopped(err));
+                leg_control.max_settled = leg_control.max_settled.min(grid.leg_cap);
+                match map.search_measured(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud], &leg_control, true) {
+                    Ok((found, s)) => {
+                        fb_settled += s;
+                        *settled += s;
+                        cells[grid.idx(uo, ud)] = found;
+                    }
+                    Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
+                    Err(SearchStopped::Exhausted) => {
+                        if control.work.exhausted() {
+                            return Err(stopped(SearchStopped::Exhausted));
+                        }
+                        return Ok(None);
+                    }
                 }
-                *settled += tt_settled;
-                if need_tree.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                for (idx, val) in out_cells_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                    cells[idx] = val;
-                }
-                fallbacks = out_fb_mu.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
 
-        // Resolve any `MatrixCell::Fallback` pairs (e.g. via-bans or defensive unpack checks).
-        let mut fb_settled = tt_settled;
-        for (uo, ud) in fallbacks {
-            let mut leg_control = control.clone();
-            if leg_control.max_settled < MAX_SETTLED {
-                leg_control.max_settled = leg_control.max_settled.saturating_sub(fb_settled);
-            }
-            leg_control.max_settled = leg_control.max_settled.min(grid.leg_cap);
-            match map.search_measured(&grid.m, &grid.unique_origs[uo], &grid.unique_dests[ud], &leg_control, true) {
-                Ok((found, s)) => {
-                    fb_settled += s;
-                    *settled += s;
-                    cells[grid.idx(uo, ud)] = found;
+        // Public phase succeeded: now resolve any private-end pairs cleanly without
+        // double-charging them if the public phase had fallen back to `rect_via_tree`.
+        for &uo in &grid.active_origs {
+            for &ud in &grid.active_dests {
+                let idx = grid.idx(uo, ud);
+                if grid.far[idx] {
+                    continue;
                 }
-                Err(SearchStopped::Cancelled) => return Err(stopped(SearchStopped::Cancelled)),
-                Err(SearchStopped::Exhausted) => {
-                    if control.work.exhausted() {
-                        return Err(stopped(SearchStopped::Exhausted));
+                if grid.is_private_orig(uo) || grid.is_private_dest(ud) {
+                    let mut pair_control = control.clone();
+                    if pair_control.max_settled < MAX_SETTLED {
+                        pair_control.max_settled = pair_control.max_settled.saturating_sub(*settled);
                     }
-                    return Ok(None);
+                    let row = self.resolve_single_pair(grid, uo, ud, &pair_control, settled)?;
+                    cells[idx] = row;
                 }
             }
         }
@@ -1559,5 +1775,128 @@ impl App {
             cells[grid.idx(uo, ud)] = slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or(None);
         }
         Ok(Some(cells))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_auto_dispatch_guards_asymmetric_continental_and_thread_scaling() {
+        let direct = Params::builtin("direct", None).unwrap();
+        let safer = Params::builtin("safer", None).unwrap();
+        let req = SearchControl::request();
+
+        // Asymmetric `200 × 2` (`N >> M >= 2`) must use `TurnTableShared` (`many_to_one` × 2),
+        // NOT `TurnTableRphast` (which would run 200 forward climbs + sweeps).
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 500_000,
+                p: &direct,
+                n_origs: 200,
+                n_dests: 2,
+                max_straight: 8_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableShared
+        );
+
+        // `2 × 200` (`N <= M` with large `M`) uses `TurnTableRphast`.
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 500_000,
+                p: &direct,
+                n_origs: 2,
+                n_dests: 200,
+                max_straight: 8_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableRphast
+        );
+
+        // `200 × 1` reverse uses `TurnTableShared` (`many_to_one`).
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 500_000,
+                p: &direct,
+                n_origs: 200,
+                n_dests: 1,
+                max_straight: 8_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableShared
+        );
+
+        // Continental (`> 2M` nodes) local `4 × 10` (3 km) avoids RPHAST's top separator clique.
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 50_000_000,
+                p: &safer,
+                n_origs: 4,
+                n_dests: 10,
+                max_straight: 3_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableShared
+        );
+
+        // Continental regional `50 × 50` (15 km) uses `TurnTableRphast`.
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 50_000_000,
+                p: &safer,
+                n_origs: 50,
+                n_dests: 50,
+                max_straight: 15_000.0,
+                max_time: 1800.0,
+                has_tt: true,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::TurnTableRphast
+        );
+
+        // Without TT-CCH, `n_minor >= available_threads` gives `PotentialAstar` relative
+        // thread scaling of `1` (since `Tree` parallelizes across slices too), so a 4 × 60
+        // `safer` matrix picks `Tree` instead of 240 A* searches.
+        assert_eq!(
+            choose_rect_auto_engine(&RectAutoAsk {
+                n_nodes: 500_000,
+                p: &safer,
+                n_origs: 4,
+                n_dests: 60,
+                max_straight: 5_000.0,
+                max_time: 1800.0,
+                has_tt: false,
+                pot_ok: true,
+                looseness: 1.0,
+                available_threads: 4,
+                control: &req,
+            }),
+            MatrixEngine::Tree
+        );
     }
 }

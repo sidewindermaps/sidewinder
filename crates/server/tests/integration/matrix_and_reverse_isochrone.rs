@@ -9,11 +9,17 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use sidewinder_core::car::{CAR_ENDS_ONLY, CarWay};
 use sidewinder_core::cost::Params;
+use sidewinder_core::coverage::Coverage;
 use sidewinder_core::geo::interpolate;
-use sidewinder_core::graph::{FOOT_BWD, FOOT_FWD, Graph, W_BIKE_BWD, W_BIKE_FWD};
+use sidewinder_core::graph::{FOOT_BWD, FOOT_FWD, Graph, W_BIKE, W_BIKE_BWD, W_BIKE_FWD};
 use sidewinder_core::hierarchy::{Junctions, OrderParams, Pool, junction_hierarchy, junction_order, turn_table, weights};
+use sidewinder_core::kinds::{N_CAR_BAN, N_PRIVATE_BIKE, N_VIA_BAN};
+use sidewinder_core::rider_ends::{RIDER_BIKE, RiderWay};
 use sidewinder_core::search::SearchControl;
 use sidewinder_core::test_support::{Network, at};
+use sidewinder_core::via_bans;
+use sidewinder_server::admission::{Keys, Presented, Refusal, Who};
+use sidewinder_server::gates::Capability;
 use sidewinder_server::{App, IsochroneBody, Map, MatrixBody, MatrixEngine, clients, router, street};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -781,4 +787,783 @@ async fn reverse_isochrone_live_fixture_modes_symmetry_and_validation() {
         assert_eq!(app.admission().search.available_permits(), 3);
         assert_eq!(par, seq, "direction:\"to\" parallel output diverged from single-worker output");
     }
+}
+
+/// Multi-region, border overlap-seam, and mixed car/non-car rectangular `/v1/matrix`.
+#[tokio::test]
+async fn rectangular_matrix_multi_region_overlap_seam_and_mixed_car_maps() {
+    // Build two small grids: Region A around (-80.0, 38.6) WITHOUT car ways,
+    // and Region B around (-90.2, 38.6) WITH car ways.
+    let build_grid = |base_lon: i32, with_car: bool| -> &'static Graph {
+        let mut nodes = Vec::new();
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                nodes.push([base_lon + x * 4_000, 386_000_000 + y * 4_000]);
+            }
+        }
+        let mut net = Network::new(&nodes);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let u = y * 4 + x;
+                if x + 1 < 4 {
+                    net.edge(u, u + 1);
+                }
+                if y + 1 < 4 {
+                    net.edge(u, u + 4);
+                }
+            }
+        }
+        attach_network_tail(&mut net, 0);
+        let mut g = net.build();
+        if with_car {
+            g.car_ways = vec![
+                CarWay {
+                    fwd: 40,
+                    bwd: 40,
+                    flags: 0,
+                    _pad: 0,
+                };
+                g.n_ways()
+            ]
+            .leak();
+        }
+        Box::leak(Box::new(g))
+    };
+
+    let g_a = build_grid(-800_000_000, false);
+    let g_b = build_grid(-902_000_000, true);
+    let a1 = at(g_a, 0, 0.5).point;
+    let a2 = at(g_a, 5, 0.5).point;
+    let b1 = at(g_b, 0, 0.5).point;
+    let b2 = at(g_b, 5, 0.5).point;
+
+    let app = Arc::new(
+        App::of(Map::new(g_a).with_region("region-a"))
+            .with_map(Map::new(g_b).with_region("region-b"))
+            .with_workers(2),
+    );
+
+    // `origins[0]` is in Region A while `(origins[1], destinations[0])` is in Region B:
+    // Region B pair must succeed, cross-region pair `[0][0]` must be null.
+    let (status, out) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({"origins": [a1, b1], "destinations": [b2], "profile": "direct"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(out["durations"][0][0].is_null(), "{out}");
+    assert!(out["durations"][1][0].is_number(), "{out}");
+    let r_b = app.route(&street::read(json!({"waypoints": [b1, b2], "profile": "direct"})).unwrap()).unwrap();
+    assert_eq!(out["durations"][1][0].as_f64(), r_b["duration"].as_f64());
+    assert_eq!(out["distances"][1][0].as_f64(), r_b["distance"].as_f64());
+    assert_eq!(out["meta"]["maps"].as_array().unwrap().len(), 1);
+    assert_eq!(out["meta"]["maps"][0]["region"], "region-b");
+
+    // Both regions active in one matrix: merges cells, meta.maps, and avoid.matched.
+    let (status, both) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({
+            "origins": [a1, b1],
+            "destinations": [a2, b2],
+            "profile": "direct",
+            "avoid": [
+                {"id": "hz-a", "point": a1, "radius": 30, "penalty": 60},
+                {"id": "hz-b", "point": b1, "radius": 30, "penalty": 60}
+            ]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{both}");
+    assert!(both["durations"][0][0].is_number(), "{both}");
+    assert!(both["durations"][0][1].is_null(), "{both}");
+    assert!(both["durations"][1][0].is_null(), "{both}");
+    assert!(both["durations"][1][1].is_number(), "{both}");
+    assert_eq!(both["meta"]["maps"].as_array().unwrap().len(), 2);
+    let matched: Vec<_> = both["avoid"]["matched"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(matched.contains(&"hz-a") && matched.contains(&"hz-b"), "{both}");
+
+    // Disjoint regions only (no pair shares a map) -> 200 all-null.
+    let (status, disjoint) = post_json(&app, "/v1/matrix", json!({"origins": [a1], "destinations": [b2], "profile": "direct"}), None).await;
+    assert_eq!(status, StatusCode::OK, "{disjoint}");
+    assert_eq!(disjoint["durations"], json!([[null]]));
+    assert_eq!(disjoint["distances"], json!([[null]]));
+
+    // Mixed car / non-car maps: `origins[0]` on non-car Region A + valid car pair on Region B succeeds!
+    let (status, car_mixed) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({"origins": [a1, b1], "destinations": [b2], "mode": "car", "profile": "fastest"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{car_mixed}");
+    assert!(car_mixed["durations"][0][0].is_null(), "{car_mixed}");
+    assert!(car_mixed["durations"][1][0].is_number(), "{car_mixed}");
+
+    // Points ONLY on non-car Region A with `mode: "car"` -> 422 off_map (`NO_DRIVING`).
+    let (status, no_car) = post_json(&app, "/v1/matrix", json!({"origins": [a1], "destinations": [a2], "mode": "car"}), None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{no_car}");
+    assert_eq!(no_car["code"], "off_map");
+
+    // Border overlap seam: West owns `overlap` but only covers `[west, overlap]`;
+    // East owns `east` and covers `[overlap, east]`.
+    let g_seam = build_grid(-902_000_000, false);
+    let p_west = at(g_seam, 0, 0.2).point; // x ~ -90.1999
+    let p_overlap = at(g_seam, 2, 0.5).point; // x ~ -90.1994
+    let p_east = at(g_seam, 4, 0.8).point; // x ~ -90.1989
+    let cell = 0.0002;
+    let box_cov = |lo_x: f64, hi_x: f64, lo_y: f64, hi_y: f64| {
+        let c0 = (lo_x / cell).floor() as i32;
+        let c1 = (hi_x / cell).floor() as i32;
+        let r0 = (lo_y / cell).floor() as i32;
+        let r1 = (hi_y / cell).floor() as i32;
+        let rows: Vec<[i32; 3]> = (r0..=r1).map(|r| [r, c0, c1]).collect();
+        Coverage::from_rows(cell, &rows)
+    };
+    let cov_west = box_cov(-90.2010, -90.1993, 38.5990, 38.6020);
+    let area_west = box_cov(-90.2010, -90.1993, 38.5990, 38.6020);
+    let cov_east = box_cov(-90.1995, -90.1980, 38.5990, 38.6020);
+    let area_east = box_cov(-90.1992, -90.1980, 38.5990, 38.6020);
+    assert!(cov_west.contains(p_overlap) && area_west.contains(p_overlap) && !cov_west.contains(p_east));
+    assert!(cov_east.contains(p_overlap) && !area_east.contains(p_overlap) && cov_east.contains(p_east));
+
+    let seam_app = Arc::new(
+        App::of(Map::new(g_seam).with_region("west").with_coverage(cov_west).with_area(area_west))
+            .with_map(Map::new(g_seam).with_region("east").with_coverage(cov_east).with_area(area_east)),
+    );
+    // Origin owned by West, destinations in West and East -> `[0][0]` routes on West, `[0][1]` routes on East!
+    let (status, seam) = post_json(
+        &seam_app,
+        "/v1/matrix",
+        json!({"origins": [p_overlap], "destinations": [p_west, p_east], "profile": "direct"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{seam}");
+    assert!(seam["durations"][0][0].is_number(), "{seam}");
+    assert!(seam["durations"][0][1].is_number(), "{seam}");
+    assert_eq!(seam["meta"]["maps"].as_array().unwrap().len(), 2, "{seam}");
+}
+
+/// Explicit JSON `null` for `from`/`to`/`origins`/`destinations` on `/v1/matrix`
+/// and `direction: null` on `/v1/isochrone` must be strictly rejected with `400 bad_request`.
+#[tokio::test]
+async fn explicit_null_rejected_on_matrix_and_isochrone() {
+    let app = Arc::new(App::new(tower_grove()));
+    let a = [-90.2595, 38.6076];
+    let b = [-90.2470, 38.6052];
+
+    for body in [
+        json!({"from": null, "origins": [a], "destinations": [b]}),
+        json!({"to": null, "origins": [a], "destinations": [b]}),
+        json!({"from": a, "to": [b], "origins": null}),
+        json!({"from": a, "to": [b], "destinations": null}),
+        json!({"origins": null, "destinations": [b]}),
+        json!({"origins": [a], "destinations": null}),
+        json!({"from": null, "to": [b]}),
+        json!({"from": a, "to": null}),
+    ] {
+        let (status, err) = post_json(&app, "/v1/matrix", body.clone(), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {body}, got {status}: {err}");
+        assert_eq!(err["code"], "bad_request", "{err}");
+    }
+
+    let (status, err) = post_json(&app, "/v1/isochrone", json!({"from": a, "direction": null, "bands": [300]}), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for direction:null: {err}");
+    assert_eq!(err["code"], "bad_request");
+}
+
+/// Safer `detour_cap` parity across all backends when slow routes exceed
+/// `maxDuration`, plus atomic per-slice capping under `RECT_CAP_CHECKS_MAX` (64).
+#[test]
+fn safer_detour_cap_backend_parity_and_atomic_slice_capping() {
+    // 1. Slow-route parity: on Tower Grove with `.hier` + `.weights` + `.tt`,
+    // pick a short `maxDuration` where several safer routes take `> maxDuration`
+    // while `straight <= top_speed * maxDuration`. Every backend must agree bit-for-bit.
+    let g = tower_grove();
+    let dir = scratch_dir("safer-cap-parity");
+    let pool = build_pool(g, &dir, &["safer", "direct"], &["safer", "direct"]);
+    let app = App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(4);
+
+    let pts = [
+        [-90.2595, 38.6076],
+        [-90.2470, 38.6052],
+        [-90.2530, 38.6020],
+        [-90.2620, 38.6040],
+        [-90.2495, 38.6090],
+        [-90.2560, 38.6060],
+    ];
+    for max_dur in [60.0, 120.0, 180.0, 300.0] {
+        let body: MatrixBody = street::read(json!({
+            "origins": &pts[0..3],
+            "destinations": &pts[0..6],
+            "mode": "bike",
+            "profile": "safer",
+            "maxDuration": max_dur
+        }))
+        .unwrap();
+        let baseline = app.matrix_with_engine(&body, MatrixEngine::Tree).unwrap();
+        for eng in [
+            MatrixEngine::Auto,
+            MatrixEngine::PotentialAstar,
+            MatrixEngine::TurnTableShared,
+            MatrixEngine::TurnTableRphast,
+        ] {
+            let got = app.matrix_with_engine(&body, eng).unwrap();
+            assert_eq!(got["durations"], baseline["durations"], "safer maxDuration={max_dur} {eng:?} durations");
+            assert_eq!(got["distances"], baseline["distances"], "safer maxDuration={max_dur} {eng:?} distances");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Atomic per-slice cap check: 9 distinct origin slices × 9 distinct destinations
+    // (8 far destinations triggering `detour_cap` + 1 nearby destination right next to
+    // the origins that does NOT trigger `detour_cap`), so `n_origs == 9 <= n_dests == 9`
+    // runs row-wise with 9 rows × 8 capped checks = 72 > RECT_CAP_CHECKS_MAX (64).
+    // Rows 0..8 (64 total) must be 100% capped; row 8 must be 100% uncapped (never half-capped).
+    let mut net = sidewinder_core::test_support::shortcut_network(2000.0);
+    let p_start_base = net.nodes[0];
+    let p_end_base = net.nodes[3];
+    let mut orig_edges = Vec::new();
+    for k in 0..9i32 {
+        let nid = net.nodes.len() as u32;
+        net.nodes.push([p_start_base[0] - (k + 1) * 500, p_start_base[1] + k * 200]);
+        net.flags.push(0);
+        orig_edges.push(net.streets.len() as u32);
+        net.edge(0, nid);
+    }
+    let mut dest_edges = Vec::new();
+    for k in 0..8i32 {
+        let nid = net.nodes.len() as u32;
+        net.nodes.push([p_end_base[0] + (k + 1) * 500, p_end_base[1] + k * 200]);
+        net.flags.push(0);
+        dest_edges.push(net.streets.len() as u32);
+        net.edge(3, nid);
+    }
+    // 9th destination is 300 m south of the origin hub (straight ≈ route, so no detour cap needed).
+    let near_dest_edge = net.streets.len() as u32;
+    let near_nid = net.nodes.len() as u32;
+    net.nodes.push([p_start_base[0], p_start_base[1] - 30_000]);
+    net.flags.push(0);
+    net.edge(0, near_nid);
+    dest_edges.push(near_dest_edge);
+    attach_network_tail(&mut net, 0);
+    let g_cap: &'static Graph = Box::leak(Box::new(net.build()));
+    let app_cap = App::new(g_cap).with_workers(1);
+
+    let origs: Vec<[f64; 2]> = orig_edges.iter().map(|&e| at(g_cap, e, 0.5).point).collect();
+    let dests: Vec<[f64; 2]> = dest_edges.iter().map(|&e| at(g_cap, e, 0.5).point).collect();
+    let r_capped = app_cap
+        .route(&street::read(json!({"waypoints": [origs[0], dests[0]], "profile": "safer"})).unwrap())
+        .unwrap();
+    let capped_dist = r_capped["distance"].as_f64().unwrap();
+    assert!(capped_dist < 1500.0, "expected capped direct route < 1500m, got {capped_dist}");
+
+    let body: MatrixBody = street::read(json!({
+        "origins": origs,
+        "destinations": dests,
+        "profile": "safer",
+        "maxDuration": 3600
+    }))
+    .unwrap();
+    let out = app_cap.matrix(&body).unwrap();
+    // Rows 0..8 (64 capped checks) take the capped direct arterial (< 1500m).
+    for i in 0..8 {
+        for j in 0..8 {
+            let d = out["distances"][i][j].as_f64().unwrap();
+            assert!(d < 1500.0, "row {i} col {j} should be capped (<1500m), got {d}");
+        }
+    }
+    // Row 8 would push total_capped to 72 > 64, so ALL 8 far cells in row 8 stay uncapped (> 4000m).
+    for j in 0..8 {
+        let d = out["distances"][8][j].as_f64().unwrap();
+        assert!(d > 4000.0, "row 8 col {j} must stay atomically uncapped (>4000m), got {d}");
+    }
+}
+
+/// Asymmetric `N > M` (`many_to_one` and `backward_time_reach`) with car via-way bans,
+/// car shut-in enclaves, `rider_ends` private streets, and strict `max_settled` exhaustion.
+#[test]
+fn asymmetric_n_gt_m_with_via_bans_car_shutin_and_rider_ends() {
+    // 1. Car via-way ban + shut-in private enclave on a 4 × 2 (`N > M`) matrix.
+    // Graph: 0 -> 1 -> 2 -> 3 (with car via-ban on [0->1, 1->2, 2->3]), bypass 1 -> 4 -> 2,
+    // plus private CAR_ENDS_ONLY driveway 3 <-> 5 (area 1) and extra origin stubs at 0.
+    let mut net = Network::new(&[
+        [-902_000_000, 386_000_000], // 0
+        [-901_990_000, 386_000_000], // 1
+        [-901_980_000, 386_000_000], // 2
+        [-901_970_000, 386_000_000], // 3
+        [-901_985_000, 386_008_000], // 4 (detour around via-ban)
+        [-901_960_000, 386_000_000], // 5 (private enclave end)
+        [-902_010_000, 386_004_000], // 6 (extra origin)
+        [-902_010_000, 385_996_000], // 7 (extra origin)
+    ]);
+    net.edge(0, 1); // e0
+    net.edge(1, 2); // e1
+    net.edge(2, 3); // e2
+    net.edge(1, 4); // e3
+    net.edge(4, 2); // e4
+    net.edge(3, 5); // e5 (private CAR_ENDS_ONLY)
+    net.edge(6, 0); // e6
+    net.edge(7, 0); // e7
+    attach_network_tail(&mut net, 0);
+    let mut g = net.build();
+    let mut car_ways = vec![
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: 0,
+            _pad: 0,
+        };
+        g.n_ways()
+    ];
+    car_ways[5].flags = CAR_ENDS_ONLY;
+    g.car_ways = car_ways.leak();
+    g.car_ends = vec![[5, 1]].leak();
+    // Multi-edge car via-ban: [e0_fwd(0), e1_fwd(2), e2_fwd(4)].
+    let car_ex = via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut flags = g.node_flags.to_vec();
+    for v in car_ex.junctions {
+        flags[v as usize] |= u32::from(N_CAR_BAN);
+    }
+    g.node_flags = flags.leak();
+    g.car_via_states = car_ex.states.leak();
+    g.car_via_turns = car_ex.turns.leak();
+    g.car_via_back = car_ex.back.leak();
+    g.car_via_clones = car_ex.clones.leak();
+    g.graph_id = sidewinder_core::graph::compute_graph_id(&g);
+    let g: &'static Graph = Box::leak(Box::new(g));
+
+    let dir = scratch_dir("asym-car-viaban");
+    let pool = build_pool(g, &dir, &["car"], &["car"]);
+    let app = App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(2);
+
+    let origs = [at(g, 0, 0.2).point, at(g, 6, 0.5).point, at(g, 7, 0.5).point, at(g, 3, 0.5).point];
+    let dests_1 = [at(g, 2, 0.8).point];
+    let dests_2 = [at(g, 2, 0.8).point, at(g, 5, 0.5).point];
+
+    for dests in [&dests_1[..], &dests_2[..]] {
+        let body: MatrixBody = street::read(json!({
+            "origins": origs,
+            "destinations": dests,
+            "mode": "car",
+            "profile": "fastest",
+            "maxDuration": 3600
+        }))
+        .unwrap();
+        let baseline = app.matrix_with_engine(&body, MatrixEngine::Tree).unwrap();
+        for eng in [
+            MatrixEngine::Auto,
+            MatrixEngine::TurnTableShared,
+            MatrixEngine::TurnTableRphast,
+            MatrixEngine::PotentialAstar,
+        ] {
+            let got = app.matrix_with_engine(&body, eng).unwrap();
+            assert_eq!(got["durations"], baseline["durations"], "car N>M {eng:?} durations");
+            assert_eq!(got["distances"], baseline["distances"], "car N>M {eng:?} distances");
+        }
+        // Every cell (including via-ban detour and private car enclave `e5`) matches `/v1/route`!
+        for (i, &o) in origs.iter().enumerate() {
+            for (j, &d) in dests.iter().enumerate() {
+                let r = app
+                    .route(&street::read(json!({"waypoints": [o, d], "mode": "car", "profile": "fastest"})).unwrap())
+                    .unwrap();
+                assert_eq!(baseline["durations"][i][j].as_f64(), r["duration"].as_f64(), "car [{i}][{j}] duration");
+                assert_eq!(baseline["distances"][i][j].as_f64(), r["distance"].as_f64(), "car [{i}][{j}] distance");
+            }
+        }
+    }
+
+    // Tight `max_settled` on a private-enclave pair must fail with `422 search_exhausted`, NEVER silent `null`!
+    let priv_body: MatrixBody = street::read(json!({
+        "origins": [at(g, 6, 0.5).point],
+        "destinations": [at(g, 5, 0.5).point],
+        "mode": "car",
+        "profile": "fastest"
+    }))
+    .unwrap();
+    let tight = SearchControl {
+        max_settled: 2,
+        ..SearchControl::default()
+    };
+    for eng in [MatrixEngine::Tree, MatrixEngine::TurnTableShared, MatrixEngine::Auto] {
+        let err = app.matrix_with_engine_controlled(&priv_body, &tight, eng).unwrap_err();
+        assert_eq!(err.code, "search_exhausted", "private car pair must return search_exhausted on {eng:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Bike `rider_ends` private street on `4 × 1` and `4 × 2` (`N > M`).
+    let mut g_r = town().clone();
+    let priv_e = 50u32;
+    let mut r_flags = g_r.node_flags.to_vec();
+    r_flags[g_r.edge_from(priv_e as usize) as usize] |= u32::from(N_PRIVATE_BIKE);
+    g_r.node_flags = Box::leak(r_flags.into_boxed_slice());
+    let mut ways = g_r.v4_ways().unwrap().to_vec();
+    let priv_way = g_r.edge_way(priv_e as usize);
+    ways[priv_way as usize].flags = 0;
+    ways[priv_way as usize].foot = 0;
+    g_r.set_v4_ways(Box::leak(ways.into_boxed_slice()));
+    g_r.rider_ways = Box::leak(
+        vec![RiderWay {
+            way: priv_way,
+            bike_priority: 1.0,
+            modes: RIDER_BIKE,
+            flags: W_BIKE | W_BIKE_FWD | W_BIKE_BWD,
+            foot: 0,
+            foot_priority: 0,
+            flags3: 0,
+            _pad: [0; 3],
+        }]
+        .into_boxed_slice(),
+    );
+    g_r.bike_ends = Box::leak(vec![[priv_e, 1]].into_boxed_slice());
+    let mut bits = vec![0u32; g_r.n_edges().div_ceil(32)];
+    bits[priv_e as usize / 32] |= 1 << (priv_e as usize % 32);
+    g_r.rider_end_bits = Box::leak(bits.into_boxed_slice());
+    g_r.graph_id = sidewinder_core::graph::compute_graph_id(&g_r);
+    let g_r: &'static Graph = Box::leak(Box::new(g_r));
+    let dir_r = scratch_dir("asym-rider-ends");
+    let pool_r = build_pool(g_r, &dir_r, &["direct"], &["direct"]);
+    let app_r = App::of(Map::new(g_r).with_rider_ends(true).with_hierarchy(Some(pool_r))).with_workers(2);
+
+    let r_origs = [
+        at(g_r, 5, 0.4).point,
+        at(g_r, 20, 0.5).point,
+        at(g_r, 80, 0.5).point,
+        at(g_r, priv_e, 0.5).point,
+    ];
+    let r_dests = [at(g_r, 120, 0.5).point, at(g_r, priv_e, 0.5).point];
+    let r_body: MatrixBody = street::read(json!({
+        "origins": r_origs,
+        "destinations": r_dests,
+        "profile": "direct",
+        "maxDuration": 3600
+    }))
+    .unwrap();
+    let r_base = app_r.matrix_with_engine(&r_body, MatrixEngine::Tree).unwrap();
+    for eng in [
+        MatrixEngine::Auto,
+        MatrixEngine::TurnTableShared,
+        MatrixEngine::TurnTableRphast,
+        MatrixEngine::PotentialAstar,
+    ] {
+        let got = app_r.matrix_with_engine(&r_body, eng).unwrap();
+        assert_eq!(got["durations"], r_base["durations"], "rider_ends N>M {eng:?}");
+        assert_eq!(got["distances"], r_base["distances"], "rider_ends N>M {eng:?}");
+    }
+    for (i, &o) in r_origs.iter().enumerate() {
+        for (j, &d) in r_dests.iter().enumerate() {
+            if o == d {
+                assert_eq!(r_base["durations"][i][j], json!(0.0));
+                continue;
+            }
+            let r = app_r.route(&street::read(json!({"waypoints": [o, d], "profile": "direct"})).unwrap()).unwrap();
+            assert_eq!(r_base["durations"][i][j].as_f64(), r["duration"].as_f64());
+            assert_eq!(r_base["distances"][i][j].as_f64(), r["distance"].as_f64());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir_r);
+}
+
+/// Reverse isochrone (`direction: "to"`) edge cases: destination inside `CAR_ENDS_ONLY`
+/// enclave, car & bike via-way bans, Safer `detour_cap` (`EdgeDirect::new_backward`),
+/// midblock walking `sides: true`, and `complete: false` under unsettled cap.
+#[test]
+fn reverse_isochrone_car_enclaves_via_bans_detour_cap_and_incomplete() {
+    // 1. Destination inside `CAR_ENDS_ONLY` private enclave + car via-way ban.
+    // 0 -> 1 (~1.1 km so `p_orig` is well outside node 1's 300 m car buffer) -> 2 -> 3
+    // (via-ban [0->1, 1->2, 2->3]), long detour 1 -> 4 -> 2 (~3.3 km),
+    // and private enclave 3 <-> 5 (`CAR_ENDS_ONLY`, area 1).
+    let mut net = Network::new(&[
+        [-902_100_000, 386_000_000], // 0
+        [-901_970_000, 386_000_000], // 1
+        [-901_940_000, 386_000_000], // 2
+        [-901_910_000, 386_000_000], // 3
+        [-901_955_000, 386_150_000], // 4 (long detour ~3.3 km)
+        [-901_880_000, 386_000_000], // 5 (private enclave destination)
+    ]);
+    net.edge(0, 1); // e0
+    net.edge(1, 2); // e1
+    net.edge(2, 3); // e2
+    net.edge(1, 4); // e3
+    net.edge(4, 2); // e4
+    net.edge(3, 5); // e5 (private)
+    attach_network_tail(&mut net, 0);
+    let mut g = net.build();
+    let mut car_ways = vec![
+        CarWay {
+            fwd: 40,
+            bwd: 40,
+            flags: 0,
+            _pad: 0,
+        };
+        g.n_ways()
+    ];
+    car_ways[5].flags = CAR_ENDS_ONLY;
+    g.car_ways = car_ways.leak();
+    g.car_ends = vec![[5, 1]].leak();
+    // Apply BOTH car and bike via-ban on [0, 2, 4].
+    let ex = via_bans::expand(&[vec![0, 2, 4]], g.n_edges() * 2, |de| g.head(de), |de| g.out_arcs(g.head(de)).to_vec());
+    let mut flags = g.node_flags.to_vec();
+    for &v in &ex.junctions {
+        flags[v as usize] |= u32::from(N_CAR_BAN) | u32::from(N_VIA_BAN);
+    }
+    g.node_flags = flags.leak();
+    g.car_via_states = Box::leak(ex.states.clone().into_boxed_slice());
+    g.car_via_turns = Box::leak(ex.turns.clone().into_boxed_slice());
+    g.car_via_back = Box::leak(ex.back.clone().into_boxed_slice());
+    g.car_via_clones = Box::leak(ex.clones.clone().into_boxed_slice());
+    g.via_states = Box::leak(ex.states.into_boxed_slice());
+    g.via_turns = Box::leak(ex.turns.into_boxed_slice());
+    g.via_back = Box::leak(ex.back.into_boxed_slice());
+    g.via_clones = Box::leak(ex.clones.into_boxed_slice());
+    let g: &'static Graph = Box::leak(Box::new(g));
+    let app = App::new(g);
+
+    let p_orig = at(g, 0, 0.2).point;
+    let p_priv_dst = at(g, 5, 0.5).point;
+
+    // Car reverse isochrone into `CAR_ENDS_ONLY` destination admits the enclave (`car::Ends::to`),
+    // respects the car via-ban (so `p_orig` requires the long detour, NOT the banned straight line!).
+    let r_car = app
+        .route(&street::read(json!({"waypoints": [p_orig, p_priv_dst], "mode": "car", "profile": "fastest"})).unwrap())
+        .unwrap();
+    let t_car = r_car["duration"].as_f64().unwrap();
+    // A straight-line shortcut through the banned via-way would take ~150 s; detour takes > 220 s.
+    assert!(t_car > 220.0, "expected via-ban detour > 220s, got {t_car}");
+    let iso_car = app
+        .isochrone(
+            &street::read(json!({
+                "from": p_priv_dst,
+                "direction": "to",
+                "mode": "car",
+                "profile": "fastest",
+                "bands": [180.0, t_car + 30.0]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        !in_area(&iso_car["bands"][0]["area"]["coordinates"], p_orig),
+        "car via-ban must exclude p_orig at 180s (route takes {t_car}s)"
+    );
+    assert!(
+        in_area(&iso_car["bands"][1]["area"]["coordinates"], p_orig),
+        "car reverse isochrone into private enclave must include p_orig at {}s",
+        t_car + 30.0
+    );
+
+    // Bike via-ban check on `direction: "to"` as well.
+    let p_bike_dst = at(g, 2, 0.8).point;
+    let r_bike = app
+        .route(&street::read(json!({"waypoints": [p_orig, p_bike_dst], "mode": "bike", "profile": "direct"})).unwrap())
+        .unwrap();
+    let t_bike = r_bike["duration"].as_f64().unwrap();
+    let iso_bike = app
+        .isochrone(
+            &street::read(json!({
+                "from": p_bike_dst,
+                "direction": "to",
+                "mode": "bike",
+                "profile": "direct",
+                "bands": [t_bike * 0.5, t_bike + 30.0]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(!in_area(&iso_bike["bands"][0]["area"]["coordinates"], p_orig));
+    assert!(in_area(&iso_bike["bands"][1]["area"]["coordinates"], p_orig));
+
+    // 2. Safer `detour_cap` (`EdgeDirect::new_backward`) on reverse isochrone:
+    // `shortcut_network(2000.0)` has a 1 km busy arterial vs a 5 km quiet detour.
+    // At a band between the capped arterial time (~250 s) and the uncapped detour time (~1000 s),
+    // `direction: "to"` must include the origin because Safer's detour cap caps `/v1/route`!
+    let mut net_cap = sidewinder_core::test_support::shortcut_network(2000.0);
+    attach_network_tail(&mut net_cap, 0);
+    let g_cap: &'static Graph = Box::leak(Box::new(net_cap.build()));
+    let app_cap = App::new(g_cap);
+    let o_cap = at(g_cap, 0, 0.5).point;
+    let d_cap = at(g_cap, 2, 0.5).point;
+    let r_safer = app_cap
+        .route(&street::read(json!({"waypoints": [o_cap, d_cap], "mode": "bike", "profile": "safer"})).unwrap())
+        .unwrap();
+    let t_safer = r_safer["duration"].as_f64().unwrap();
+    assert!(t_safer < 400.0, "expected capped safer route < 400s, got {t_safer}");
+    let iso_safer = app_cap
+        .isochrone(&street::read(json!({"from": d_cap, "direction": "to", "mode": "bike", "profile": "safer", "bands": [t_safer + 20.0]})).unwrap())
+        .unwrap();
+    assert!(
+        in_area(&iso_safer["bands"][0]["area"]["coordinates"], o_cap),
+        "reverse safer isochrone must include origin via EdgeDirect::new_backward detour cap"
+    );
+
+    // 2b. Midblock busy-street walking `sides: true` on `direction: "to"`:
+    // destination snapped slightly off-center on a busy arterial; origins on the
+    // near side and across the street must both be handled cleanly and agree with `/v1/route`.
+    let tg_app = App::new(tower_grove());
+    // Grand Blvd (busy arterial in Tower Grove): midblock point slightly east/west of centerline.
+    let grand_east = [-90.2431, 38.6030];
+    let grand_west = [-90.2434, 38.6030];
+    let grand_north = [-90.2431, 38.6050];
+    let iso_walk_sided = tg_app
+        .isochrone(
+            &street::read(json!({
+                "from": grand_east,
+                "direction": "to",
+                "mode": "walk",
+                "profile": "chill",
+                "sides": true,
+                "bands": [180, 360]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    for probe in [grand_west, grand_north] {
+        let r = tg_app
+            .route(&street::read(json!({"waypoints": [probe, grand_east], "mode": "walk", "profile": "chill", "sides": true})).unwrap())
+            .unwrap();
+        let dur = r["duration"].as_f64().unwrap();
+        let start = [
+            r["geometry"]["coordinates"][0][0].as_f64().unwrap(),
+            r["geometry"]["coordinates"][0][1].as_f64().unwrap(),
+        ];
+        if dur <= 359.0 {
+            assert!(
+                in_area(&iso_walk_sided["bands"][1]["area"]["coordinates"], start),
+                "midblock sided walk probe ({dur}s <= 360s) must lie inside direction:\"to\" band"
+            );
+        }
+    }
+
+    // 3. `complete: false` verification on `timed_backward` when a capped search leaves
+    // unsettled directions in time (tested directly on `town()` with tiny budget).
+    let g_t = town();
+    let m_safer = sidewinder_core::cost::Metric::lazy(g_t, Params::builtin("safer", None).unwrap());
+    let dst_t = at(g_t, 50, 0.5);
+    let mut bwd_t = sidewinder_core::search::Tree::new(g_t);
+    bwd_t.backward_time_capped(g_t, &m_safer, &dst_t, 1200.0, 1.0, 5);
+    assert!(!bwd_t.finished());
+    let (share, earliest) = bwd_t.unsettled_bound(g_t, &m_safer, &dst_t, 1200.0, None).unwrap();
+    assert!(share > sidewinder_server::isochrone::UNSETTLED, "expected high unsettled share, got {share}");
+    let mut pts_out = vec![(dst_t.point, 0.0)];
+    let mut runs_out = Vec::new();
+    runs_out.push(0..1);
+    let mut beside_out = Vec::new();
+    let sampled = bwd_t
+        .timed_streets_into_parallel(
+            g_t,
+            &m_safer,
+            &dst_t,
+            sidewinder_core::search::Sampling {
+                seconds: 1200.0,
+                step: 12.5,
+                top_speed: 30.0 / 3.6,
+                margin: 100.0,
+            },
+            None,
+            sidewinder_core::search::TimedHints {
+                earliest: Some(earliest),
+                ..Default::default()
+            },
+            1,
+            &mut pts_out,
+            &mut runs_out,
+            &mut beside_out,
+        )
+        .unwrap();
+    let timing = sidewinder_server::isochrone::Timing {
+        points: pts_out,
+        runs: runs_out,
+        beside: beside_out,
+        settled: bwd_t.settled + sampled.settled,
+        stages: vec![(bwd_t.settled, share)],
+        sampled,
+    };
+    assert!(!timing.complete(), "incomplete reverse isochrone must report complete: false");
+}
+
+/// Custom `Keys` offering `Capability::DRIVING` and refusing it for non-internal
+/// plans must return `403 not_in_plan` (`feature: "driving"`) on BOTH rectangular
+/// `/v1/matrix` and reverse `/v1/isochrone` (`direction: "to"`).
+#[tokio::test]
+async fn driving_not_in_plan_gate_on_rect_matrix_and_reverse_isochrone() {
+    struct DrivingGated(Arc<clients::ClientKeys>);
+    impl Keys for DrivingGated {
+        fn identify(&self, key: &Presented) -> Who {
+            self.0.identify(key)
+        }
+        fn open(&self) -> bool {
+            self.0.open()
+        }
+        fn offers(&self, cap: Capability) -> bool {
+            cap == Capability::DRIVING
+        }
+        fn refuse(&self, who: &clients::Identity, uses: &[Capability]) -> Option<Refusal> {
+            if !who.drives && uses.contains(&Capability::DRIVING) {
+                return Some(Refusal {
+                    capability: Capability::DRIVING,
+                    name: "driving".to_string(),
+                });
+            }
+            None
+        }
+    }
+
+    let temp = Temp::new("driving-gate-316");
+    let mut store = clients::Store::defaults();
+    store.add("pub".into(), "Public".into(), "standard".into()).unwrap();
+    store.add_hash("pub", clients::hash("pub-key")).unwrap();
+    store.add("int".into(), "Internal".into(), "internal".into()).unwrap();
+    store.add_hash("int", clients::hash("int-key")).unwrap();
+    store.write(&temp.store()).unwrap();
+    let base = App::new(tower_grove()).with_clients(temp.store()).unwrap();
+    let gated = Arc::new(DrivingGated(base.client_keys().clone()));
+    let app = Arc::new(base.with_key_source(gated));
+
+    let a = [-90.2595, 38.6076];
+    let b = [-90.2470, 38.6052];
+
+    let (status, err) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({"origins": [a, b], "destinations": [b], "mode": "car"}),
+        Some("pub-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["code"], "not_in_plan");
+    assert_eq!(err["feature"], "driving");
+
+    let (status, err) = post_json(
+        &app,
+        "/v1/isochrone",
+        json!({"from": a, "direction": "to", "mode": "car", "bands": [180]}),
+        Some("pub-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["code"], "not_in_plan");
+    assert_eq!(err["feature"], "driving");
+
+    // Internal key with driving passes both.
+    let (status, ok_m) = post_json(
+        &app,
+        "/v1/matrix",
+        json!({"origins": [a, b], "destinations": [b], "mode": "car"}),
+        Some("int-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok_m}");
+    let (status, ok_i) = post_json(
+        &app,
+        "/v1/isochrone",
+        json!({"from": a, "direction": "to", "mode": "car", "bands": [180]}),
+        Some("int-key"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ok_i}");
 }

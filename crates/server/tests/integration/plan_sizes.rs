@@ -135,7 +135,7 @@ async fn rectangular_matrix_enforces_matrix_points_plan_limit() {
         (status, ans),
         (
             403,
-            json!({"code": "plan_limit", "message": "Your plan's matrix takes up to 2 points at a time.",
+            json!({"code": "plan_limit", "message": "Your plan's matrix takes up to 2 origins or destinations at a time.",
                    "limit": "matrix_points", "max": 2})
         )
     );

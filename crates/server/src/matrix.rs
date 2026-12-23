@@ -57,18 +57,27 @@ pub enum MatrixEngine {
     TurnTableRphast,
 }
 
+/// Deserializes an optional field that must NOT be explicit JSON `null` when present.
+fn deserialize_some<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 /// Travel times from one point to many (`from`/`to`), or a rectangular matrix
 /// (`origins`/`destinations`), on `POST /v1/matrix`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MatrixBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub from: Option<Vec<f64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub to: Option<Vec<Vec<f64>>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub origins: Option<Vec<Vec<f64>>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_some")]
     pub destinations: Option<Vec<Vec<f64>>>,
     #[serde(default)]
     /// Walking sides: absent keeps the model's default (on for walks).
@@ -1384,9 +1393,9 @@ pub(crate) async fn matrix_handler(
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let (plan_points, log_items) = match body.shape() {
-        Ok(MatrixShape::Single { to, .. }) => (to.len(), to.len()),
-        Ok(MatrixShape::Rect { origins, destinations }) => (origins.len().max(destinations.len()), origins.len().saturating_mul(destinations.len())),
+    let (plan_points, log_items, is_rect) = match body.shape() {
+        Ok(MatrixShape::Single { to, .. }) => (to.len(), to.len(), false),
+        Ok(MatrixShape::Rect { origins, destinations }) => (origins.len().max(destinations.len()), origins.len().saturating_mul(destinations.len()), true),
         Err(p) => return crate::answer(Err(p)),
     };
     let street = body.street().clone();
@@ -1403,7 +1412,11 @@ pub(crate) async fn matrix_handler(
     // A plan's own most points, before any search; the engine's own limits
     // (`MAX_STOPS` per axis, `MAX_MATRIX_PAIRS` pairs) are checked with the rest of the request.
     if let Err(r) = crate::gates::size(&app, &grant, crate::gates::Size::MATRIX_POINTS, plan_points, |most| {
-        format!("Your plan's matrix takes up to {most} points at a time.")
+        if is_rect {
+            format!("Your plan's matrix takes up to {most} origins or destinations at a time.")
+        } else {
+            format!("Your plan's matrix takes up to {most} points at a time.")
+        }
     }) {
         return *r;
     }

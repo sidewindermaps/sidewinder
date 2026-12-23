@@ -77,14 +77,30 @@ pub const CAR: Shape = Shape {
     min_hole: 50_000.0,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IsochroneDirection {
+    #[default]
+    From,
+    To,
+}
+
+fn deserialize_direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IsochroneDirection, D::Error> {
+    let s = String::deserialize(d)?;
+    match s.as_str() {
+        "from" => Ok(IsochroneDirection::From),
+        "to" => Ok(IsochroneDirection::To),
+        _ => Err(serde::de::Error::custom("direction is \"from\" or \"to\".")),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
 pub struct IsochroneBody {
     pub from: Vec<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_direction")]
     /// Travel direction: `"from"` (default, outward from `from`) or `"to"` (inward toward `from`).
-    pub direction: Option<String>,
+    pub direction: IsochroneDirection,
     #[serde(default)]
     /// Walking sides: absent keeps the model's default (on for walks).
     pub sides: Option<bool>,
@@ -347,11 +363,7 @@ impl App {
     pub(super) fn isochrone_controlled(&self, body: &IsochroneBody, control: &SearchControl) -> Result<Value, Problem> {
         let started = Instant::now();
         let from = point(&body.from)?;
-        let backward = match body.direction.as_deref() {
-            None | Some("from") => false,
-            Some("to") => true,
-            Some(_) => return Err(Problem::bad("direction is \"from\" or \"to\".")),
-        };
+        let backward = body.direction == IsochroneDirection::To;
         if !(1..=MAX_BANDS).contains(&body.bands.len()) || !body.bands.iter().all(|&b| b.is_finite() && b > 0.0 && b <= MAX_BAND_S) {
             return Err(Problem::bad("Bands are 1 to 3 times in seconds, each more than 0 and at most 3600."));
         }

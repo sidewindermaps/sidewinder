@@ -232,6 +232,7 @@ async fn openapi_matches_live_snap_matrix_isochrone_and_health_contracts() {
     let matrix_req = schema_block(&yaml, "MatrixRequest");
     assert!(matrix_req.contains("origins:"), "{matrix_req}");
     assert!(matrix_req.contains("destinations:"), "{matrix_req}");
+    assert!(matrix_req.contains("not:"), "MatrixRequest.oneOf must disallow mixing branches:\n{matrix_req}");
 
     // Live rectangular `/v1/matrix` response matches OpenAPI (`durations`, `distances`, `avoid`).
     let (status, rect_matrix) = post_json(
@@ -245,6 +246,15 @@ async fn openapi_matches_live_snap_matrix_isochrone_and_health_contracts() {
     assert_eq!(rect_matrix["distances"].as_array().unwrap().len(), 2);
     assert!(rect_matrix.get("results").is_none(), "{rect_matrix}");
     assert!(rect_matrix["avoid"]["matched"].is_array(), "{rect_matrix}");
+
+    // Explicit `null` for `from`/`to`/`origins`/`destinations` or `direction` is rejected with 400.
+    for bad in [
+        json!({"from": null, "origins": [A], "destinations": [B]}),
+        json!({"from": A, "to": [B], "origins": null}),
+    ] {
+        let (status, err) = post_json(&app, "/v1/matrix", bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    }
 
     let (status, iso) = post_json(
         &app,

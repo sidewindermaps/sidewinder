@@ -2851,7 +2851,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 for de in [t.edge * 2, t.edge * 2 + 1] {
                     if m.usable(de) && (!car || car_ends.admits(g, de)) {
                         for &out in g.out_arcs(g.head(de)) {
-                            if m.usable(out) && (!car || car_ends.admits(g, out)) {
+                            if m.usable(out) && (!car || car_ends.admits(g, out)) && (m.sided() || m.turn(de, out).is_finite()) {
                                 if m.sided() {
                                     pending.extend(states(out));
                                 } else if m.has_via_bans() {
