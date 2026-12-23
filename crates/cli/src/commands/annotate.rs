@@ -1,9 +1,12 @@
 //! `sidewinder annotate`: match a GPX track onto a graph and report distance,
-//! duration, busyness, bike infrastructure, and crossings.
+//! duration, busyness, bike infrastructure, crossings, and opt-in hazard audit
+//! and local bypass repair.
 
-use crate::gpx;
+use crate::gpx::{self, GpxPoint, GpxWaypoint};
+use crate::{PartGuard, unique_part_path};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use sidewinder_core::audit::{self, AuditOptions, RepairOptions};
 use sidewinder_core::cost;
 use sidewinder_core::crossings::Index as CrossingIndex;
 use sidewinder_core::geo::haversine;
@@ -30,6 +33,24 @@ pub struct Args {
     /// Built-in profile for the mode (defaults to safer for bike, chill for walk; blank supported).
     #[arg(long)]
     profile: Option<String>,
+    /// Audit matched runs for ranked hazard and stress hotspots.
+    #[arg(long)]
+    audit: bool,
+    /// Maximum number of hotspots to emit when auditing (1 to 20).
+    #[arg(long, default_value_t = audit::DEFAULT_MAX_HOTSPOTS)]
+    max_hotspots: usize,
+    /// Suggest calm local bypasses for top repairable hotspots.
+    #[arg(long)]
+    repair: bool,
+    /// Maximum number of repair bypasses to accept (1 to 5).
+    #[arg(long, default_value_t = audit::DEFAULT_MAX_FIXES)]
+    max_fixes: usize,
+    /// Maximum cumulative extra duration in seconds across accepted repairs (0 to 1800).
+    #[arg(long, default_value_t = audit::DEFAULT_MAX_EXTRA_DURATION_S)]
+    max_extra_duration: f64,
+    /// Optional path to write the matched (or repaired, with `--repair`) track as GPX 1.1.
+    #[arg(long)]
+    gpx_out: Option<PathBuf>,
     /// Emit machine-readable JSON instead of the text summary.
     #[arg(long)]
     json: bool,
@@ -59,6 +80,15 @@ pub fn run(args: Args) -> Result<()> {
         },
         other => bail!("annotate supports mode bike or walk, not {other}."),
     };
+    if !(1..=audit::MAX_HOTSPOTS_CAP).contains(&args.max_hotspots) {
+        bail!("--max-hotspots must be between 1 and {}.", audit::MAX_HOTSPOTS_CAP);
+    }
+    if !(1..=audit::MAX_FIXES_CAP).contains(&args.max_fixes) {
+        bail!("--max-fixes must be between 1 and {}.", audit::MAX_FIXES_CAP);
+    }
+    if !args.max_extra_duration.is_finite() || !(0.0..=audit::MAX_EXTRA_DURATION_CAP_S).contains(&args.max_extra_duration) {
+        bail!("--max-extra-duration must be between 0 and {}.", audit::MAX_EXTRA_DURATION_CAP_S);
+    }
 
     let xml = std::fs::read_to_string(&args.gpx).with_context(|| format!("read GPX {}", args.gpx.display()))?;
     let segments = gpx::parse_gpx_segments(&xml).with_context(|| format!("parse GPX {}", args.gpx.display()))?;
@@ -114,7 +144,9 @@ pub fn run(args: Args) -> Result<()> {
     let mut first = 0;
     for i in 1..=all_runs.len() {
         if i == all_runs.len() || !all_runs[i].joined {
-            groups.push(&all_runs[first..i]);
+            if !all_runs[first..i].is_empty() {
+                groups.push(&all_runs[first..i]);
+            }
             first = i;
         }
     }
@@ -128,8 +160,8 @@ pub fn run(args: Args) -> Result<()> {
     let mut all_infra = Vec::new();
     let mut all_crossings = Vec::new();
 
-    for group in groups.into_iter().filter(|gr| !gr.is_empty()) {
-        for run in group {
+    for group in &groups {
+        for run in *group {
             total_dist += run.route.distance;
             total_time += run.route.time;
             total_ascent += run.route.ascent;
@@ -159,6 +191,111 @@ pub fn run(args: Args) -> Result<()> {
     }
     all_crossings.sort_by_key(|c| c["index"].as_u64());
 
+    let repair_result = if args.repair {
+        let repair_model = if mode == "walk" { "walk-chill" } else { "safer" };
+        let repair_m = if model_name == repair_model {
+            m.clone()
+        } else {
+            cost::Metric::new(&g, cost::Params::builtin(repair_model, None)?)
+        };
+        Some(
+            audit::audit_and_repair_groups(
+                &g,
+                &m,
+                &repair_m,
+                &crossings_idx,
+                &groups,
+                &all_points,
+                None,
+                AuditOptions {
+                    max_hotspots: args.max_hotspots,
+                },
+                RepairOptions {
+                    max_fixes: args.max_fixes,
+                    max_extra_duration: args.max_extra_duration,
+                    max_fix_extra_duration: audit::DEFAULT_MAX_FIX_EXTRA_DURATION_S,
+                },
+                &mut search,
+                &SearchControl::request(),
+            )
+            .map_err(|_| anyhow::anyhow!("repair search stopped before finishing"))?,
+        )
+    } else {
+        None
+    };
+
+    let audit_hotspots = if args.audit {
+        if let Some(ref res) = repair_result {
+            Some(res.hotspots.clone())
+        } else {
+            Some(audit::audit_groups(
+                &g,
+                &m,
+                &crossings_idx,
+                &groups,
+                all_points.len(),
+                None,
+                AuditOptions {
+                    max_hotspots: args.max_hotspots,
+                },
+            ))
+        }
+    } else {
+        None
+    };
+
+    if let Some(out_path) = args.gpx_out {
+        let (coords, ele): (Vec<[f64; 2]>, Vec<f32>) = if let Some(ref res) = repair_result {
+            (res.repaired_coords.clone(), res.repaired_ele.clone())
+        } else {
+            let mut coords = Vec::new();
+            let mut ele = Vec::new();
+            for run in &all_runs {
+                let skip = usize::from(coords.last().zip(run.route.coords.first()).is_some_and(|(a, b)| a == b));
+                coords.extend_from_slice(&run.route.coords[skip.min(run.route.coords.len())..]);
+                ele.extend_from_slice(&run.route.ele[skip.min(run.route.ele.len())..]);
+            }
+            (coords, ele)
+        };
+        let pts: Vec<GpxPoint> = coords
+            .iter()
+            .enumerate()
+            .map(|(i, &[lon, lat])| GpxPoint {
+                lon,
+                lat,
+                ele: ele.get(i).copied(),
+            })
+            .collect();
+        let mut waypoints = Vec::new();
+        if let Some(&[lon, lat]) = coords.first() {
+            waypoints.push(GpxWaypoint {
+                lon,
+                lat,
+                name: Some("Start".into()),
+            });
+        }
+        if let Some(&[lon, lat]) = coords.last() {
+            waypoints.push(GpxWaypoint {
+                lon,
+                lat,
+                name: Some("Finish".into()),
+            });
+        }
+        let title = if repair_result.as_ref().is_some_and(|r| !r.repairs.is_empty()) {
+            "Sidewinder repaired track"
+        } else {
+            "Sidewinder matched track"
+        };
+        let xml = gpx::format_gpx(title, &pts, &waypoints, &[]);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut part = PartGuard::new(unique_part_path(&out_path, "annotate.gpx"));
+        std::fs::write(part.path(), xml)?;
+        std::fs::rename(part.path(), &out_path)?;
+        part.disarm();
+    }
+
     let matched_m: f64 = all_runs.iter().map(|r| r.to_m - r.from_m).sum();
     let share = if unmatched.is_empty() {
         1.0
@@ -169,25 +306,45 @@ pub fn run(args: Args) -> Result<()> {
     if args.json {
         let busyness_json: serde_json::Map<String, serde_json::Value> = busyness_m.into_iter().map(|(k, v)| (k, json!((v * 10.0).round() / 10.0))).collect();
         let infra_summary: serde_json::Map<String, serde_json::Value> = infra_m.into_iter().map(|(k, v)| (k, json!((v * 10.0).round() / 10.0))).collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "mode": mode,
-                "profile": model_name,
-                "points": all_points.len(),
-                "segments": segments.len(),
-                "matched": share,
-                "distance": total_dist.round(),
-                "duration": total_time.round(),
-                "ascent": total_ascent.round(),
-                "descent": total_descent.round(),
-                "busyness": busyness_json,
-                "infraMeters": infra_summary,
-                "infra": all_infra,
-                "crossings": all_crossings,
-                "unmatched": unmatched,
-            }))?
-        );
+        let mut out = json!({
+            "mode": mode,
+            "profile": model_name,
+            "points": all_points.len(),
+            "segments": segments.len(),
+            "matched": share,
+            "distance": total_dist.round(),
+            "duration": total_time.round(),
+            "ascent": total_ascent.round(),
+            "descent": total_descent.round(),
+            "busyness": busyness_json,
+            "infraMeters": infra_summary,
+            "infra": all_infra,
+            "crossings": all_crossings,
+            "unmatched": unmatched,
+        });
+        if let Some(hotspots) = audit_hotspots {
+            out["hotspots"] = serde_json::to_value(&hotspots)?;
+        }
+        if let Some(res) = repair_result {
+            let repairs_json: Vec<serde_json::Value> = res
+                .repairs
+                .iter()
+                .map(|r| {
+                    json!({
+                        "hotspotId": r.hotspot_id,
+                        "hotspotKind": r.hotspot_kind,
+                        "street": r.street,
+                        "replaceSpan": r.replace_span,
+                        "originalSummary": r.original_summary,
+                        "bypassSummary": r.bypass_summary,
+                        "delta": r.delta,
+                    })
+                })
+                .collect();
+            out["repairs"] = serde_json::Value::Array(repairs_json);
+            out["repairSummary"] = serde_json::to_value(&res.repair_summary)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
@@ -211,6 +368,26 @@ pub fn run(args: Args) -> Result<()> {
     if !infra_m.is_empty() {
         let parts: Vec<String> = infra_m.iter().map(|(k, v)| format!("{k} {v:.0} m")).collect();
         println!("infra: {}", parts.join(", "));
+    }
+    if let Some(hotspots) = audit_hotspots {
+        println!("hotspots: {}", hotspots.len());
+        for h in &hotspots {
+            let street = if h.street.is_empty() { "(unnamed)" } else { h.street.as_str() };
+            println!(
+                "  #{} [{:?}] {:?} {} ({:.0} m, span {}-{}, score {:.1})",
+                h.rank, h.severity, h.kind, street, h.distance, h.input_span[0], h.input_span[1], h.score
+            );
+        }
+    }
+    if let Some(res) = repair_result {
+        println!(
+            "repairs: {} fix(es), {:+.0} s, {:+.0} m, {:.0} m busy avoided, {} unsignalized crossings avoided",
+            res.repair_summary.fix_count,
+            res.repair_summary.total_extra_duration,
+            res.repair_summary.total_extra_distance,
+            res.repair_summary.busy_meters_avoided,
+            res.repair_summary.unsignalized_crossings_avoided
+        );
     }
     Ok(())
 }
