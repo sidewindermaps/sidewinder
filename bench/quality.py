@@ -2,37 +2,61 @@
 """Clean-room route quality scorer for a running Sidewinder server.
 
 Standard library only. Sends every trip in `trips.json` to `POST /v1/route`
-and summarizes distance-weighted busy-street share, bike infrastructure share
-(path/protected/paint), signaled vs. unsignaled busy crossings, and turns/km.
+over persistent HTTP/1.1 keep-alive and summarizes distance-weighted busy-street
+share, bike infrastructure share (path/protected/paint), signaled vs. unsignaled
+busy crossings, and turns/km. Uses 3.4.0's standardized `summary` field when
+present and falls back cleanly to span scanning on older servers.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
+from typing import Any
+
+from _common import (
+    HttpError,
+    KeepAliveClient,
+    collect_machine_metadata,
+    haversine_m,
+    span_distance_m,
+    utc_now_iso,
+)
+
+# Backwards-compatible exports for callers importing from `quality`.
+haversine = haversine_m
+span_distance = span_distance_m
 
 
-def haversine(a: list[float], b: list[float]) -> float:
-    r = 6_371_000.0
-    p1, p2 = math.radians(a[1]), math.radians(b[1])
-    dp = p2 - p1
-    dl = math.radians(b[0] - a[0])
-    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(min(1.0, math.sqrt(h)))
+def _meters(val: Any) -> float:
+    if isinstance(val, dict):
+        return float(val.get("meters", 0.0))
+    if isinstance(val, (int, float)):
+        return float(val)
+    return 0.0
 
 
-def span_distance(coords: list[list[float]], start: int, end: int) -> float:
-    hi = min(end, len(coords) - 1)
-    lo = max(0, start)
-    return sum(haversine(coords[i], coords[i + 1]) for i in range(lo, hi))
+def summarize_route(route: dict[str, Any]) -> dict[str, Any]:
+    summary = route.get("summary")
+    if isinstance(summary, dict) and "traffic" in summary and "infra" in summary and "crossings" in summary:
+        traffic = summary["traffic"]
+        infra = summary["infra"]
+        crossings = summary["crossings"]
+        return {
+            "distance_m": float(summary.get("distance", route.get("distance", 0.0))),
+            "duration_s": float(summary.get("duration", route.get("duration", 0.0))),
+            "ascent_m": float(summary.get("ascent", route.get("ascent", 0.0))),
+            "busy_m": _meters(traffic.get("busy")),
+            "moderate_m": _meters(traffic.get("moderate")),
+            "protected_or_path_m": _meters(infra.get("path")) + _meters(infra.get("protected")),
+            "paint_m": _meters(infra.get("painted", infra.get("paint"))),
+            "lit_crossings": int(crossings.get("signalized", 0)),
+            "unlit_crossings": int(crossings.get("unsignalized", 0)),
+            "turns": int(summary.get("turns", 0)),
+        }
 
-
-def summarize_route(route: dict) -> dict:
     coords = route.get("geometry", {}).get("coordinates", [])
     total = float(route.get("distance", 0.0))
     traffic = {"busy": 0.0, "moderate": 0.0, "quiet": 0.0}
@@ -40,18 +64,18 @@ def summarize_route(route: dict) -> dict:
         if isinstance(span, list) and len(span) >= 4:
             level = span[3]
             if level in traffic:
-                traffic[level] += span_distance(coords, int(span[0]), int(span[1]))
+                traffic[level] += span_distance_m(coords, int(span[0]), int(span[1]))
 
     infra = {"path": 0.0, "protected": 0.0, "paint": 0.0, "sharrow": 0.0}
     for span in route.get("infra", []):
         if isinstance(span, list) and len(span) >= 3:
             kind = span[2]
             if kind in infra:
-                infra[kind] += span_distance(coords, int(span[0]), int(span[1]))
+                infra[kind] += span_distance_m(coords, int(span[0]), int(span[1]))
         elif isinstance(span, dict):
             kind = span.get("kind")
             if kind in infra:
-                infra[kind] += span_distance(coords, int(span["from"]), int(span["to"]))
+                infra[kind] += span_distance_m(coords, int(span["from"]), int(span["to"]))
 
     crossings = route.get("crossings", [])
     lit = sum(1 for c in crossings if c.get("light") or c.get("signal"))
@@ -76,7 +100,7 @@ def summarize_route(route: dict) -> dict:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--url", default="http://127.0.0.1:8780", help="Sidewinder server base URL")
     ap.add_argument("--key", help="Optional Bearer API key")
@@ -84,16 +108,11 @@ def main() -> int:
     ap.add_argument("--mode", default="bike", choices=["bike", "walk", "car"])
     ap.add_argument("--profile", default="safer")
     ap.add_argument("--out", help="Optional JSON output path")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     trips: dict[str, list[list[float]]] = json.loads(Path(args.trips).read_text())
-    base = args.url.rstrip("/")
-    headers = {"Content-Type": "application/json"}
-    if args.key:
-        headers["Authorization"] = f"Bearer {args.key}"
-
-    rows = {}
-    totals = {
+    rows: dict[str, Any] = {}
+    totals: dict[str, float] = {
         "distance_m": 0.0,
         "duration_s": 0.0,
         "busy_m": 0.0,
@@ -105,22 +124,23 @@ def main() -> int:
         "turns": 0,
     }
 
-    for name, pts in trips.items():
-        req = urllib.request.Request(
-            f"{base}/v1/route",
-            data=json.dumps({"waypoints": pts, "mode": args.mode, "profile": args.profile}).encode(),
-            headers=headers,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                route = json.loads(resp.read().decode())
-        except urllib.error.HTTPError as e:
-            sys.stderr.write(f"{name}: HTTP {e.code} {e.read().decode()}\n")
-            continue
-        m = summarize_route(route)
-        rows[name] = m
-        for k in totals:
-            totals[k] += m[k]
+    engine_version: str | None = None
+    with KeepAliveClient(args.url, key=args.key, timeout=60.0) as client:
+        for name, pts in trips.items():
+            try:
+                route, _ = client.post_json(
+                    "/v1/route",
+                    {"waypoints": pts, "mode": args.mode, "profile": args.profile},
+                )
+            except HttpError as e:
+                sys.stderr.write(f"{name}: {e}\n")
+                continue
+            if engine_version is None:
+                engine_version = route.get("meta", {}).get("version")
+            m = summarize_route(route)
+            rows[name] = m
+            for k in totals:
+                totals[k] += m[k]
 
     dist = max(1.0, totals["distance_m"])
     km = dist / 1000.0
@@ -128,11 +148,20 @@ def main() -> int:
     print(f"  Total distance:       {km:.2f} km ({totals['duration_s'] / 60.0:.1f} min)")
     print(f"  Busy streets:         {totals['busy_m'] / dist * 100:.1f}%  (moderate: {totals['moderate_m'] / dist * 100:.1f}%)")
     print(f"  Protected / paths:    {totals['protected_or_path_m'] / dist * 100:.1f}%  (paint: {totals['paint_m'] / dist * 100:.1f}%)")
-    print(f"  Busy crossings:       {totals['lit_crossings']} signaled, {totals['unlit_crossings']} unsignaled")
+    print(f"  Busy crossings:       {int(totals['lit_crossings'])} signaled, {int(totals['unlit_crossings'])} unsignaled")
     print(f"  Turns per km:         {totals['turns'] / km:.2f}")
 
     if args.out:
-        Path(args.out).write_text(json.dumps({"mode": args.mode, "profile": args.profile, "totals": totals, "trips": rows}, indent=2) + "\n")
+        payload = {
+            "timestamp_utc": utc_now_iso(),
+            "engine_version": engine_version,
+            "machine": collect_machine_metadata(),
+            "mode": args.mode,
+            "profile": args.profile,
+            "totals": totals,
+            "trips": rows,
+        }
+        Path(args.out).write_text(json.dumps(payload, indent=2) + "\n")
     return 0
 
 
