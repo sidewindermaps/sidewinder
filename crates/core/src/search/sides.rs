@@ -234,7 +234,7 @@ pub(super) fn id(g: &Graph, de: u32, side: u8) -> u32 {
     de + if side == RIGHT { offset(g) } else { 0 }
 }
 #[inline]
-pub(super) fn decode(g: &Graph, state: u32) -> (u32, u8) {
+pub(crate) fn decode(g: &Graph, state: u32) -> (u32, u8) {
     let offset = offset(g);
     let de = if state >= offset { state - offset } else { state };
     (de, if !sided(g, de) { UNSIDED } else { u8::from(state >= offset) })

@@ -212,8 +212,8 @@ impl Overlay {
         let mut combined = std::collections::HashMap::with_capacity(penalties.len() + blocked.len());
         for (e, p) in penalties.into_iter().filter(|&(_, p)| p > 0.0) {
             let cost = combined.entry(e).or_insert(0.0f32);
-            *cost += p;
-            assert!(cost.is_finite());
+            let sum = *cost + p;
+            *cost = if sum.is_finite() { sum } else { f32::MAX };
         }
         for e in blocked {
             combined.insert(e, INF);
@@ -222,7 +222,7 @@ impl Overlay {
     }
 
     /// Combines two overlays, keeping any `INF` hard block and summing finite penalties.
-    pub fn merged_with(&self, other: &Overlay) -> Self {
+    pub fn merged_overlay(&self, other: &Overlay) -> Self {
         let mut combined = self.penalties.clone();
         for (&e, &p) in &other.penalties {
             match combined.get_mut(&e) {
@@ -247,6 +247,27 @@ impl Overlay {
     #[inline]
     pub(super) fn penalty(&self, edge: u32) -> f32 {
         self.penalties.get(&edge).copied().unwrap_or(0.0)
+    }
+
+    /// Creates a new overlay combining all penalties and hard `INF` blocks from
+    /// `self` with additional finite nonnegative edge penalties.
+    pub fn merged_with(&self, extra_penalties: impl IntoIterator<Item = (u32, f32)>) -> Self {
+        let iter = extra_penalties.into_iter();
+        let (lo, _) = iter.size_hint();
+        let mut combined = self.penalties.clone();
+        combined.reserve(lo);
+        for (e, p) in iter {
+            assert!(p.is_finite() && p >= 0.0);
+            if p == 0.0 {
+                continue;
+            }
+            let entry = combined.entry(e).or_insert(0.0f32);
+            if *entry != INF {
+                let sum = *entry + p;
+                *entry = if sum.is_finite() { sum } else { f32::MAX };
+            }
+        }
+        Self { penalties: combined }
     }
 }
 
@@ -827,15 +848,26 @@ impl<'g> Metric<'g> {
 
     /// A request view that merges `extra` onto any existing overlay, preserving
     /// hard `INF` exclusions and summing finite penalties.
-    pub fn with_extra_overlay(&self, extra: &Overlay) -> Self {
+    pub fn with_merged_overlay(&self, extra: &Overlay) -> Self {
         let merged = match &self.overlay {
-            Some(existing) => existing.merged_with(extra),
+            Some(existing) => existing.merged_overlay(extra),
             None => extra.clone(),
         };
         Self {
             overlay: Some(Arc::new(merged)),
             ..self.clone()
         }
+    }
+
+    /// Returns a view with additional finite nonnegative per-edge penalties
+    /// composed on top of any existing request overlay (preserving all soft
+    /// avoid penalties and hard `INF` exclusions).
+    pub fn with_extra_overlay(&self, extra_penalties: impl IntoIterator<Item = (u32, f32)>) -> Self {
+        let overlay = match &self.overlay {
+            Some(existing) => existing.merged_with(extra_penalties),
+            None => Overlay::with_blocked(Vec::new(), Vec::new()).merged_with(extra_penalties),
+        };
+        self.with_overlay(Arc::new(overlay))
     }
 
     /// A different base model used by the same request (Calm's cap retries).

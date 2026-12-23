@@ -87,7 +87,7 @@ pub use loops::LoopBody;
 #[doc(hidden)]
 pub use matrix::MatrixEngine;
 pub use matrix::{MatrixBody, top_speed};
-pub use route::RouteBody;
+pub use route::{Alternatives, RouteBody};
 pub use sketch::SketchBody;
 pub use snap::SnapBody;
 pub use tradeoffs::{BudgetRequest, TradeoffsBody};

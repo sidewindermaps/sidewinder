@@ -1566,7 +1566,7 @@ fn try_repair_candidate(
         let src = view.start_snap(a_idx, g);
         let dst = view.end_snap(b_idx, g);
         let overlay = overlay_for_candidate(view, cand, a_idx, b_idx);
-        let repair_overlay_m = repair_m.with_extra_overlay(&overlay);
+        let repair_overlay_m = repair_m.with_merged_overlay(&overlay);
 
         let remaining_global = control.work.remaining();
         let remaining_cap = control.max_settled.saturating_sub(ctx.base_settled + state.settled);

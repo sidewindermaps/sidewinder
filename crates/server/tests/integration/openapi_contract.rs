@@ -518,6 +518,112 @@ async fn openapi_matches_live_car_endpoints_modifiers_preferences_and_coverage_c
     assert_eq!(int_pt["routing"]["profiles"], json!(["bike", "foot", "car"]));
 }
 
+#[tokio::test]
+async fn openapi_matches_live_alternatives_contract() {
+    let yaml = openapi();
+    let app = Arc::new(App::new(graph()));
+
+    // Schema assertions for RouteRequest.alternatives, AlternativesOptions,
+    // RouteResponse.alternatives, and AlternativeRouteResponse.
+    let route_req = schema_block(&yaml, "RouteRequest");
+    assert!(route_req.contains("alternatives:"), "RouteRequest missing alternatives:\n{route_req}");
+    assert!(
+        route_req.contains(r##"$ref: "#/components/schemas/AlternativesOptions""##),
+        "RouteRequest.alternatives missing AlternativesOptions ref:\n{route_req}"
+    );
+
+    let alt_opts = schema_block(&yaml, "AlternativesOptions");
+    for needle in [
+        "additionalProperties: false",
+        "count:",
+        "minimum: 1",
+        "maximum: 3",
+        "maxExtraDuration:",
+        "maxStretch:",
+        "maxOverlap:",
+    ] {
+        assert!(alt_opts.contains(needle), "AlternativesOptions missing `{needle}`:\n{alt_opts}");
+    }
+
+    let route_res = schema_block(&yaml, "RouteResponse");
+    assert!(
+        route_res.contains(r##"items: { $ref: "#/components/schemas/AlternativeRouteResponse" }"##),
+        "RouteResponse.alternatives missing AlternativeRouteResponse items ref:\n{route_res}"
+    );
+
+    let alt_res = schema_block(&yaml, "AlternativeRouteResponse");
+    for needle in [
+        "distance:",
+        "duration:",
+        "ascent:",
+        "descent:",
+        "geometry:",
+        "steps:",
+        "classes:",
+        "infra:",
+        "crossings:",
+        "summary:",
+        "explanation:",
+        "avoid:",
+        r##"comparison: { $ref: "#/components/schemas/RouteComparison" }"##,
+    ] {
+        assert!(alt_res.contains(needle), "AlternativeRouteResponse missing `{needle}`:\n{alt_res}");
+    }
+    for hoisted in ["attribution:", "meta:", "profile:", "refs:", "alternatives:"] {
+        assert!(
+            !alt_res.contains(hoisted),
+            "AlternativeRouteResponse must not declare hoisted `{hoisted}`:\n{alt_res}"
+        );
+    }
+
+    // Live POST /v1/route with alternatives + explain + avoid matches OpenAPI schemas.
+    let (status, ans) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, B],
+            "explain": true,
+            "avoid": [{"id": "h1", "point": [-90.253, 38.606]}],
+            "alternatives": {"count": 2, "maxExtraDuration": 300, "maxStretch": 1.35, "maxOverlap": 0.75}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    let alts = ans["alternatives"].as_array().expect("alternatives array");
+    assert!(!alts.is_empty() && alts.len() <= 2, "{ans}");
+    for alt in alts {
+        for required in [
+            "distance",
+            "duration",
+            "ascent",
+            "descent",
+            "geometry",
+            "summary",
+            "explanation",
+            "avoid",
+            "comparison",
+        ] {
+            assert!(alt.get(required).is_some(), "live alternative missing `{required}`: {alt}");
+        }
+        assert!(alt["comparison"]["sharedDistance"].is_number());
+        assert!(alt["comparison"]["sharedShare"].is_number());
+        assert!(alt["comparison"]["delta"].is_object());
+        assert!(alt["comparison"]["divergences"].is_array());
+        assert!(alt["avoid"]["matched"].is_array());
+        assert!(alt["avoid"]["used"].is_array());
+        for hoisted in ["attribution", "meta", "profile", "refs", "alternatives"] {
+            assert!(alt.get(hoisted).is_none(), "live alternative emitted hoisted `{hoisted}`");
+        }
+    }
+
+    // Explicit `null` and unknown keys in `alternatives` are rejected with 400.
+    for bad in [Value::Null, json!({"unknownField": true}), json!({"count": 0})] {
+        let (status, err) = post_json(&app, "/v1/route", json!({"waypoints": [A, B], "alternatives": bad})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {bad}: {err}");
+        assert_eq!(err["code"], "bad_request");
+    }
+}
+
 #[test]
 fn openapi_info_version_matches_crate_version() {
     let yaml = openapi();

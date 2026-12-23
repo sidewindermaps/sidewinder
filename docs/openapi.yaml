@@ -1264,6 +1264,11 @@ components:
               $ref: "#/components/schemas/TradeoffObjective"
             budget:
               $ref: "#/components/schemas/BudgetRequest"
+            alternatives:
+              oneOf:
+                - type: boolean
+                - $ref: "#/components/schemas/AlternativesOptions"
+              description: "Request up to 3 genuinely distinct alternative routes (2-stop routes only; `false` or omitted returns no alternatives, `true` uses default options)."
 
     TradeoffObjective:
       type: string
@@ -1402,6 +1407,33 @@ components:
         cues:
           type: array
           items: { type: string, enum: [ordinal, landmark] }
+
+    AlternativesOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        count:
+          type: integer
+          minimum: 1
+          maximum: 3
+          default: 2
+          description: "Maximum number of alternative routes returned in `alternatives[]` in addition to the primary route."
+        maxExtraDuration:
+          type: number
+          minimum: 0
+          description: "Optional maximum extra duration in seconds above the primary route's duration."
+        maxStretch:
+          type: number
+          minimum: 1.0
+          maximum: 2.0
+          default: 1.35
+          description: "Maximum ratio of alternative generalized cost and duration relative to the primary route."
+        maxOverlap:
+          type: number
+          minimum: 0.05
+          maximum: 0.95
+          default: 0.75
+          description: "Maximum shared-distance fraction against the primary route and every earlier accepted alternative."
 
     CompareSpec:
       allOf:
@@ -2102,6 +2134,46 @@ components:
         attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
         meta: { $ref: "#/components/schemas/Meta" }
 
+    AlternativeRouteResponse:
+      type: object
+      description: One alternative route embedded in `RouteResponse.alternatives[]`, paired with a structured `comparison` against the primary route (top-level `attribution`, `meta`, `profile`, and `refs` are hoisted onto `RouteResponse`).
+      required: [distance, duration, ascent, descent, geometry, comparison]
+      properties:
+        distance: { type: number }
+        duration: { type: number }
+        ascent: { type: number }
+        descent: { type: number }
+        geometry:
+          oneOf:
+            - $ref: "#/components/schemas/GeoJsonLineString"
+            - type: string
+              description: "Google Encoded Polyline string when `geometry` is `polyline` (1e5) or `polyline6` (1e6)."
+        comparison: { $ref: "#/components/schemas/RouteComparison" }
+        steps:
+          type: array
+          description: "Present by default; omitted when `steps: false`."
+          items: { $ref: "#/components/schemas/Step" }
+        summary:
+          $ref: "#/components/schemas/RouteSummary"
+        explanation:
+          $ref: "#/components/schemas/RouteExplanation"
+        classes:
+          type: array
+          description: "Present by default; omitted when `classes: false`."
+          items: { type: array }
+        infra:
+          type: array
+          description: "Present by default; omitted when `infra: false`."
+          items: { type: array }
+        crossings:
+          type: array
+          description: "Present by default; omitted when `crossings: false`."
+          items: { $ref: "#/components/schemas/Crossing" }
+        areas: { type: object }
+        parks: { type: array, items: { type: array } }
+        liberties: { type: array, items: { type: object } }
+        avoid: { $ref: "#/components/schemas/AvoidResponse" }
+
     RouteResponse:
       allOf:
         - $ref: "#/components/schemas/ComparedRouteResponse"
@@ -2110,6 +2182,11 @@ components:
           properties:
             budget: { $ref: "#/components/schemas/BudgetMeta" }
             baselineComparison: { $ref: "#/components/schemas/RouteComparison" }
+            alternatives:
+              type: array
+              maxItems: 3
+              description: "Present only when `alternatives` was requested (`true` or an options object). Contains 0 to `count` distinct alternative routes ordered by generalized cost."
+              items: { $ref: "#/components/schemas/AlternativeRouteResponse" }
             attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
             meta: { $ref: "#/components/schemas/Meta" }
 
