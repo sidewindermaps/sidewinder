@@ -71,18 +71,59 @@ impl CostFactors {
             + self.turns
     }
 
-    fn rounded(&self) -> Self {
+    fn rounded_to_target(&self, target_dm: i64) -> Self {
+        let raw = [
+            self.avoid,
+            self.busyness,
+            self.crossings,
+            self.detour,
+            self.hills,
+            self.infra,
+            self.modifiers,
+            self.parks_and_vibrant,
+            self.road_class,
+            self.turns,
+        ];
+        let mut dm = [0i64; 10];
+        let mut err = [0.0f64; 10];
+        let mut sum_dm = 0i64;
+        for i in 0..10 {
+            let scaled = raw[i] * 10.0;
+            let rounded = scaled.round() as i64;
+            dm[i] = rounded;
+            err[i] = scaled - rounded as f64;
+            sum_dm += rounded;
+        }
+        let diff = target_dm - sum_dm;
+        if diff != 0 {
+            let mut order: Vec<usize> = (0..10).filter(|&i| raw[i] != 0.0).collect();
+            if order.is_empty() {
+                order.push(8); // road_class fallback if all raw factors are zero
+            }
+            if diff > 0 {
+                order.sort_by(|&a, &b| err[b].total_cmp(&err[a]).then(raw[b].abs().total_cmp(&raw[a].abs())).then(a.cmp(&b)));
+                for k in 0..diff as usize {
+                    dm[order[k % order.len()]] += 1;
+                }
+            } else {
+                order.sort_by(|&a, &b| err[a].total_cmp(&err[b]).then(raw[b].abs().total_cmp(&raw[a].abs())).then(a.cmp(&b)));
+                for k in 0..(-diff) as usize {
+                    dm[order[k % order.len()]] -= 1;
+                }
+            }
+        }
+        let f = |i: usize| dm[i] as f64 / 10.0 + 0.0;
         Self {
-            avoid: tenth(self.avoid),
-            busyness: tenth(self.busyness),
-            crossings: tenth(self.crossings),
-            detour: tenth(self.detour),
-            hills: tenth(self.hills),
-            infra: tenth(self.infra),
-            modifiers: tenth(self.modifiers),
-            parks_and_vibrant: tenth(self.parks_and_vibrant),
-            road_class: tenth(self.road_class),
-            turns: tenth(self.turns),
+            avoid: f(0),
+            busyness: f(1),
+            crossings: f(2),
+            detour: f(3),
+            hills: f(4),
+            infra: f(5),
+            modifiers: f(6),
+            parks_and_vibrant: f(7),
+            road_class: f(8),
+            turns: f(9),
         }
     }
 
@@ -99,7 +140,16 @@ impl CostFactors {
             ("infra", self.infra),
             ("parksAndVibrant", self.parks_and_vibrant),
         ];
-        entries.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or("roadClass", |(k, _)| k)
+        // Earlier entries win ties deterministically.
+        let mut best_name = entries[0].0;
+        let mut best_val = entries[0].1;
+        for (name, val) in entries.into_iter().skip(1) {
+            if val > best_val {
+                best_val = val;
+                best_name = name;
+            }
+        }
+        best_name
     }
 }
 
@@ -315,10 +365,14 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         return (gen_cost, out);
     }
 
-    // Rider (bike or walk): resolve effective way view (including opened private streets).
+    // Rider (bike or walk): resolve effective way view matching `Metric::weight`
+    // (only open private ways when base weight is INF; only apply behind-gates
+    // liberty when base weight is finite).
     let own = g.way_hot(way);
-    let mut wi = m.opened_way(de).unwrap_or(own);
-    if m.is_alleycat_view()
+    let base_unusable = !m.compute(de).0.is_finite();
+    let mut wi = if base_unusable { m.opened_way(de).unwrap_or(own) } else { own };
+    if !base_unusable
+        && m.is_alleycat_view()
         && let Some(view) = m.rider_view()
         && crate::rider_ends::in_bike_area(g, de >> 1)
         && crate::rider_ends::area_of(g, de >> 1, false).is_some_and(|a| !view.admits(a))
@@ -444,15 +498,15 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
     out.modifiers = c_mod;
     out.parks_and_vibrant = c_area;
 
-    let base_w = phys_secs + out.sum();
+    let avoid_cost = f64::from(m.overlay_penalty(de >> 1)) * frac;
+    out.avoid = avoid_cost;
+    let pre_side_w = phys_secs + out.sum();
     if let Some(s) = side {
         let sf = f64::from(sides::factor(m, de, s));
         if sf != 1.0 {
-            out.modifiers += base_w * (sf - 1.0);
+            out.modifiers += pre_side_w * (sf - 1.0);
         }
     }
-    let avoid_cost = f64::from(m.overlay_penalty(de >> 1)) * frac;
-    out.avoid = avoid_cost;
 
     let gen_cost = phys_secs + out.sum();
     (gen_cost, out)
@@ -485,14 +539,31 @@ pub fn explain_legs(legs: &[(&Graph, &Metric<'_>, &Route)]) -> RouteExplanation 
     let mut coord_count = 0usize;
     let mut last_coord: Option<[f64; 2]> = None;
 
-    for &(g, m, r) in legs {
+    for &(g, base_m, r) in legs {
         let same_point = last_coord.zip(r.coords.first()).is_some_and(|(a, &b)| a == b);
+        if let (Some(prev), Some(&start)) = (last_coord, r.coords.first())
+            && !same_point
+        {
+            // Cross-map snap gap (walking connector <= 50 m), matching `shape.rs`.
+            let gap_s = graph::haversine(prev, start) / 1.4;
+            total_phys += gap_s;
+            total_gen += gap_s;
+        }
         let skip = usize::from(same_point);
         let offset = coord_count.saturating_sub(skip);
         coord_count += r.coords.len().saturating_sub(skip);
         if let Some(&c) = r.coords.last() {
             last_coord = Some(c);
         }
+
+        // Materialize leg-local `car-fewer-turns` turn pricing matching `Search::drive`.
+        let drive_leg;
+        let m = if base_m.is_car() && base_m.p.car_turn_per_km > 0.0 && r.coords.len() >= 2 {
+            drive_leg = base_m.for_drive_leg(graph::haversine(r.coords[0], *r.coords.last().unwrap()));
+            &drive_leg
+        } else {
+            base_m
+        };
 
         let n = r.pieces.len();
         let sided = m.sided() && r.sides.len() == n;
@@ -618,10 +689,13 @@ pub fn explain_legs(legs: &[(&Graph, &Metric<'_>, &Route)]) -> RouteExplanation 
     top.sort_by(|a, b| b.penalty_seconds.total_cmp(&a.penalty_seconds).then(a.from.cmp(&b.from)));
     top.truncate(MAX_TOP_STRETCHES);
 
-    let physical_duration = tenth(total_phys);
-    let generalized_cost = tenth(total_gen);
-    let total_penalty = tenth(total_gen - total_phys);
-    let factors = total_factors.rounded();
+    let phys_dm = (total_phys * 10.0).round() as i64;
+    let gen_dm = (total_gen * 10.0).round() as i64;
+    let pen_dm = gen_dm - phys_dm;
+    let physical_duration = phys_dm as f64 / 10.0 + 0.0;
+    let generalized_cost = gen_dm as f64 / 10.0 + 0.0;
+    let total_penalty = pen_dm as f64 / 10.0 + 0.0;
+    let factors = total_factors.rounded_to_target(pen_dm);
 
     RouteExplanation {
         factors,
@@ -700,12 +774,16 @@ mod tests {
         );
         // Physical duration matches route.time.
         assert!((exp.physical_duration - r.time).abs() <= 0.2);
-        // Factor sum reconciles with totalPenalty (rounding tolerance across 10 rounded terms <= 0.5s).
+        // Exact tenth reconciliation: physicalDuration + sum(factors) == generalizedCost.
         assert!(
-            (exp.factors.sum() - exp.total_penalty).abs() <= 0.6,
-            "factors sum {} vs total_penalty {}",
+            (exp.factors.sum() - exp.total_penalty).abs() < 1e-9,
+            "exact tenth reconciliation failed: factors sum {} vs total_penalty {}",
             exp.factors.sum(),
             exp.total_penalty
+        );
+        assert!(
+            ((exp.physical_duration + exp.factors.sum()) - exp.generalized_cost).abs() < 1e-9,
+            "physical + factors != generalizedCost"
         );
         // Busy street, avoid penalty, detour, and turn are all reflected.
         assert!(exp.factors.busyness > 0.0, "busyness: {:?}", exp.factors);
@@ -714,5 +792,137 @@ mod tests {
         assert!(exp.factors.turns > 0.0, "turns: {:?}", exp.factors);
         assert!(!exp.top_stretches.is_empty());
         assert_eq!(exp.top_stretches[0].street, "Grand Blvd");
+    }
+
+    #[test]
+    fn primary_penalty_factor_breaks_ties_in_priority_order() {
+        let f = CostFactors {
+            busyness: 10.0,
+            turns: 10.0,
+            detour: 10.0,
+            ..CostFactors::default()
+        };
+        assert_eq!(f.primary_penalty_factor(), "busyness");
+        let f2 = CostFactors {
+            crossings: 5.0,
+            road_class: 5.0,
+            ..CostFactors::default()
+        };
+        assert_eq!(f2.primary_penalty_factor(), "crossings");
+    }
+
+    #[test]
+    fn explain_reconciles_car_fewer_turns_sided_walk_avoid_and_scofflaw_rider_ends() {
+        // 1. car/fewer-turns with a 3-way 90-degree junction: must report positive `factors.turns`
+        //    and match `route.weight` using leg-local `for_drive_leg`.
+        {
+            let nodes = [[0, 0], [100_000, 0], [100_000, 100_000], [200_000, 0]];
+            let mut net = Network::new(&nodes);
+            net.edge(0, 1).way.road_class = RoadClass::Secondary as u8;
+            net.edge(1, 2).way.road_class = RoadClass::Secondary as u8;
+            net.edge(1, 3).way.road_class = RoadClass::Secondary as u8;
+            let mut g = net.build();
+            g.car_ways = Box::leak(
+                vec![
+                    crate::car::CarWay {
+                        fwd: 50,
+                        bwd: 50,
+                        flags: 0,
+                        _pad: 0,
+                    };
+                    3
+                ]
+                .into_boxed_slice(),
+            );
+            let m = Metric::new(&g, Params::builtin("car-fewer-turns", None).unwrap());
+            let src = at(&g, 0, 0.0);
+            let dst = at(&g, 1, 1.0);
+            let found = Search::new(&g).route(&g, &m, &src, &dst).unwrap();
+            let r = route::assemble(&g, &m, &found, &src, &dst);
+            let exp = explain_route(&g, &m, &r);
+            assert!(exp.factors.turns > 0.0, "car/fewer-turns must report turn penalty: {exp:?}");
+            assert!(
+                (exp.generalized_cost - f64::from(r.weight)).abs() <= 0.3,
+                "car/fewer-turns generalizedCost {} != route.weight {}",
+                exp.generalized_cost,
+                r.weight
+            );
+            assert!((exp.factors.sum() - exp.total_penalty).abs() < 1e-9);
+        }
+
+        // 2. walk/chill with sides=true, absent sidewalk, and avoid overlay:
+        //    absent_side_factor scales (base + avoid), matching `route.weight`.
+        {
+            let nodes = [[0, 0], [50_000, 0]];
+            let mut net = Network::new(&nodes);
+            {
+                let e = net.edge(0, 1);
+                e.way.road_class = RoadClass::Secondary as u8;
+                e.way.level = kinds::BUSY;
+            }
+            let mut g = net.build();
+            // Both sides explicitly absent: bits 0..2 = 2 (left absent), bits 2..4 = 2 (right absent) => 0b1010 = 10.
+            g.way_sides = Box::leak(vec![0b0000_1010u8].into_boxed_slice());
+            let base_m = Metric::new(&g, Params::builtin("walk-chill", None).unwrap());
+            let m = base_m.with_overlay(Arc::new(Overlay::new(vec![(0, 100.0)])));
+            let src = at(&g, 0, 0.0);
+            let dst = at(&g, 0, 1.0);
+            let found = Search::new(&g).route(&g, &m, &src, &dst).unwrap();
+            let r = route::assemble(&g, &m, &found, &src, &dst);
+            assert!(!r.sides.is_empty());
+            let exp = explain_route(&g, &m, &r);
+            assert!(
+                (exp.generalized_cost - f64::from(r.weight)).abs() <= 0.3,
+                "sided walk+avoid generalizedCost {} != route.weight {}",
+                exp.generalized_cost,
+                r.weight
+            );
+            assert!((exp.factors.avoid - 100.0).abs() <= 0.2);
+            assert!(exp.factors.modifiers > 40.0, "absent sidewalk scales base+avoid: {exp:?}");
+            assert!((exp.factors.sum() - exp.total_penalty).abs() < 1e-9);
+        }
+
+        // 3. bike/scofflaw with a rider_ends view on a private street in its own area
+        //    vs another area (verifying base_unusable gating matches Metric::weight).
+        {
+            let nodes = [[0, 0], [50_000, 0]];
+            let mut net = Network::new(&nodes);
+            {
+                let e = net.edge(0, 1);
+                e.way.flags = 0; // closed publicly
+                e.way.flags3 = graph::W3_PRIVATE;
+            }
+            let mut g = net.build();
+            g.rider_ways = Box::leak(
+                vec![crate::rider_ends::RiderWay {
+                    way: 0,
+                    bike_priority: 1.0,
+                    modes: crate::rider_ends::RIDER_BIKE,
+                    flags: graph::W_BIKE | graph::W_BIKE_FWD | graph::W_BIKE_BWD,
+                    foot: graph::FOOT_FWD | graph::FOOT_BWD,
+                    foot_priority: 10,
+                    flags3: graph::W3_PRIVATE,
+                    _pad: [0; 3],
+                }]
+                .into_boxed_slice(),
+            );
+            g.bike_ends = Box::leak(vec![[0u32, 1u32]].into_boxed_slice());
+            g.rider_end_bits = Box::leak(vec![1u32, 0u32].into_boxed_slice());
+            let base_m = Metric::new(&g, Params::builtin("scofflaw", None).unwrap());
+            let view = crate::rider_ends::View::leg(&base_m, 0, 0);
+            let m = base_m.with_rider_view(view);
+            let src = at(&g, 0, 0.0);
+            let dst = at(&g, 0, 1.0);
+            let found = Search::new(&g).route(&g, &m, &src, &dst).unwrap();
+            let r = route::assemble(&g, &m, &found, &src, &dst);
+            let exp = explain_route(&g, &m, &r);
+            assert!(
+                (exp.generalized_cost - f64::from(r.weight)).abs() <= 0.3,
+                "scofflaw rider_ends generalizedCost {} != route.weight {}",
+                exp.generalized_cost,
+                r.weight
+            );
+            assert!((exp.factors.sum() - exp.total_penalty).abs() < 1e-9);
+        }
     }
 }

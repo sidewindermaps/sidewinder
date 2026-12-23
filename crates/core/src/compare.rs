@@ -154,6 +154,33 @@ pub fn compare_legs(baseline: &[SummaryLeg<'_>], candidate: &[SummaryLeg<'_>]) -
     compare_legs_with_summaries(baseline, &base_summary, Some(&base_c), candidate, &cand_summary, Some(&cand_c))
 }
 
+/// Computes raw joined coordinate indices where `baseline` and `candidate`
+/// diverge or rejoin, so a shaper can pin those vertices prior to RDP
+/// simplification and prevent straight-line spans from collapsing.
+pub fn divergence_pin_indices(baseline: &[SummaryLeg<'_>], candidate: &[SummaryLeg<'_>]) -> (Vec<usize>, Vec<usize>) {
+    let flat_a = FlatRoute::from_legs(baseline);
+    let flat_b = FlatRoute::from_legs(candidate);
+    let same_graph = baseline.iter().any(|a| candidate.iter().any(|b| std::ptr::eq(a.g, b.g)));
+    let matches = align_pieces(&flat_a.pieces, &flat_b.pieces, same_graph);
+    let gaps = build_gaps(&matches, flat_a.pieces.len(), flat_b.pieces.len());
+    let mut pins_a = Vec::new();
+    let mut pins_b = Vec::new();
+    for (a_range, b_range) in gaps {
+        let a_len: f64 = flat_a.pieces[a_range.clone()].iter().map(|p| p.len).sum();
+        let b_len: f64 = flat_b.pieces[b_range.clone()].iter().map(|p| p.len).sum();
+        if a_len < MIN_DIVERGENCE_M && b_len < MIN_DIVERGENCE_M {
+            continue;
+        }
+        let a_span = flat_a.span_for(&a_range);
+        let b_span = flat_b.span_for(&b_range);
+        pins_a.push(a_span[0]);
+        pins_a.push(a_span[1]);
+        pins_b.push(b_span[0]);
+        pins_b.push(b_span[1]);
+    }
+    (pins_a, pins_b)
+}
+
 /// Compare two multi-leg routes using already-computed summaries and optional
 /// raw-coordinate crossing lists `(raw_coord_index, light, level)`.
 pub fn compare_legs_with_summaries(
@@ -192,15 +219,25 @@ pub fn compare_legs_with_summaries(
         }
     };
 
-    let mut matches = match_edges_lcs(&flat_a.pieces, &flat_b.pieces);
-    if matches.is_empty() && !flat_a.pieces.is_empty() && !flat_b.pieces.is_empty() {
-        let same_graph = flat_a.pieces.iter().any(|a| flat_b.pieces.iter().any(|b| a.graph_ptr == b.graph_ptr));
-        if !same_graph {
-            matches = match_geometry_fallback(&flat_a.pieces, &flat_b.pieces);
+    let same_graph = baseline.iter().any(|a| candidate.iter().any(|b| std::ptr::eq(a.g, b.g)));
+    let matches = align_pieces(&flat_a.pieces, &flat_b.pieces, same_graph);
+
+    let mut raw_shared: f64 = matches.iter().map(|&(ia, ib)| piece_overlap_m(&flat_a.pieces[ia], &flat_b.pieces[ib])).sum();
+    // Include shared cross-map snap gaps when both routes cross the same regional seam.
+    if !flat_a.gaps.is_empty() && !flat_b.gaps.is_empty() {
+        let mut used_b = vec![false; flat_b.gaps.len()];
+        for &(pa0, pa1, len_a) in &flat_a.gaps {
+            if let Some((j, &(_, _, len_b))) = flat_b
+                .gaps
+                .iter()
+                .enumerate()
+                .find(|&(j, &(pb0, pb1, _))| !used_b[j] && graph::haversine(pa0, pb0) < 1.0 && graph::haversine(pa1, pb1) < 1.0)
+            {
+                used_b[j] = true;
+                raw_shared += len_a.min(len_b);
+            }
         }
     }
-
-    let raw_shared: f64 = matches.iter().map(|&(ia, ib)| flat_a.pieces[ia].len.min(flat_b.pieces[ib].len)).sum();
     let max_dist = baseline_summary.distance.max(candidate_summary.distance);
     let min_dist = baseline_summary.distance.min(candidate_summary.distance);
     let shared_distance = tenth(raw_shared).min(min_dist);
@@ -210,20 +247,7 @@ pub fn compare_legs_with_summaries(
         1.0
     };
 
-    // Build divergent corridors from gaps between consecutive matched pieces.
-    let mut gaps: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
-    let (mut prev_a, mut prev_b) = (0usize, 0usize);
-    for &(ma, mb) in &matches {
-        if ma > prev_a || mb > prev_b {
-            gaps.push((prev_a..ma, prev_b..mb));
-        }
-        prev_a = ma + 1;
-        prev_b = mb + 1;
-    }
-    if prev_a < flat_a.pieces.len() || prev_b < flat_b.pieces.len() {
-        gaps.push((prev_a..flat_a.pieces.len(), prev_b..flat_b.pieces.len()));
-    }
-
+    let gaps = build_gaps(&matches, flat_a.pieces.len(), flat_b.pieces.len());
     let mut divergences = Vec::new();
     for (a_range, b_range) in gaps {
         let a_len: f64 = flat_a.pieces[a_range.clone()].iter().map(|p| p.len).sum();
@@ -245,8 +269,8 @@ pub fn compare_legs_with_summaries(
             flat_b.coord_at(b_span[1])
         };
 
-        let m_a = CorridorMetrics::measure(&flat_a, &a_range, a_span, cross_a);
-        let m_b = CorridorMetrics::measure(&flat_b, &b_range, b_span, cross_b);
+        let m_a = CorridorMetrics::measure(&flat_a, &a_range, a_span, cross_a, b_range.is_empty().then_some((b_span[0], cross_b)));
+        let m_b = CorridorMetrics::measure(&flat_b, &b_range, b_span, cross_b, a_range.is_empty().then_some((a_span[0], cross_a)));
 
         divergences.push(Divergence {
             ascent_delta: tenth(m_b.ascent - m_a.ascent),
@@ -274,6 +298,30 @@ pub fn compare_legs_with_summaries(
     }
 }
 
+fn align_pieces(a: &[FlatPiece], b: &[FlatPiece], same_graph: bool) -> Vec<(usize, usize)> {
+    let mut matches = match_edges_lcs(a, b);
+    if matches.is_empty() && !a.is_empty() && !b.is_empty() && !same_graph {
+        matches = match_geometry_fallback(a, b);
+    }
+    matches
+}
+
+fn build_gaps(matches: &[(usize, usize)], na: usize, nb: usize) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut gaps = Vec::new();
+    let (mut prev_a, mut prev_b) = (0usize, 0usize);
+    for &(ma, mb) in matches {
+        if ma > prev_a || mb > prev_b {
+            gaps.push((prev_a..ma, prev_b..mb));
+        }
+        prev_a = ma + 1;
+        prev_b = mb + 1;
+    }
+    if prev_a < na || prev_b < nb {
+        gaps.push((prev_a..na, prev_b..nb));
+    }
+    gaps
+}
+
 struct FlatPiece {
     graph_ptr: usize,
     de: u32,
@@ -281,6 +329,10 @@ struct FlatPiece {
     coord_to: usize,
     len: f64,
     secs: f64,
+    /// Along-edge interval `[start_m, end_m]` in metres from the direction's tail junction.
+    along_start_m: f64,
+    along_end_m: f64,
+    partial: bool,
     level: u8,
     unprotected_busy: bool,
     park_meters: f64,
@@ -289,10 +341,23 @@ struct FlatPiece {
     bearing: f64,
 }
 
+/// Exact overlapping length in metres between two matched pieces.
+/// For identical directed edges with partial endpoints, checks interval overlap
+/// so disjoint halves of the same street never match.
+fn piece_overlap_m(a: &FlatPiece, b: &FlatPiece) -> f64 {
+    if a.graph_ptr == b.graph_ptr && a.de == b.de && (a.partial || b.partial) {
+        (a.along_end_m.min(b.along_end_m) - a.along_start_m.max(b.along_start_m)).max(0.0)
+    } else {
+        a.len.min(b.len)
+    }
+}
+
 struct FlatRoute {
     pieces: Vec<FlatPiece>,
     coords: Vec<[f64; 2]>,
     ele: Vec<f32>,
+    /// Cross-map snap gaps: `(prev_coord, next_coord, metres)`.
+    gaps: Vec<([f64; 2], [f64; 2], f64)>,
 }
 
 impl FlatRoute {
@@ -300,9 +365,18 @@ impl FlatRoute {
         let mut coords: Vec<[f64; 2]> = Vec::new();
         let mut ele: Vec<f32> = Vec::new();
         let mut pieces: Vec<FlatPiece> = Vec::new();
+        let mut gaps: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
         for leg in legs {
             let (g, m, r) = (leg.g, leg.m, leg.route);
             let same_point = coords.last().zip(r.coords.first()).is_some_and(|(a, b)| a == b);
+            if let (Some(&prev), Some(&start)) = (coords.last(), r.coords.first())
+                && !same_point
+            {
+                let gap_m = graph::haversine(prev, start);
+                if gap_m > 0.0 {
+                    gaps.push((prev, start, gap_m));
+                }
+            }
             let skip = usize::from(same_point);
             let offset = coords.len().saturating_sub(skip);
             coords.extend_from_slice(&r.coords[skip.min(r.coords.len())..]);
@@ -329,6 +403,18 @@ impl FlatRoute {
                 let last = p.pts.last().copied().unwrap_or(first);
                 let midpoint = [(first[0] + last[0]) * 0.5, (first[1] + last[1]) * 0.5];
                 let bearing = graph::bearing(first, last);
+                let full_len = f64::from(g.edge_len((p.de >> 1) as usize)).max(p.len);
+                let partial = !p.tail_real || !p.head_real;
+                let (along_start_m, along_end_m) = match (p.tail_real, p.head_real) {
+                    (true, true) => (0.0, full_len),
+                    (true, false) => (0.0, p.len.min(full_len)),
+                    (false, true) => ((full_len - p.len).max(0.0), full_len),
+                    (false, false) => {
+                        let tail_pt = g.coord(g.tail(p.de));
+                        let s = graph::haversine(tail_pt, first).min((full_len - p.len).max(0.0));
+                        (s, (s + p.len).min(full_len))
+                    }
+                };
                 pieces.push(FlatPiece {
                     graph_ptr,
                     de: p.de,
@@ -336,6 +422,9 @@ impl FlatRoute {
                     coord_to: b,
                     len: p.len,
                     secs: p.secs,
+                    along_start_m,
+                    along_end_m,
+                    partial,
                     level,
                     unprotected_busy,
                     park_meters,
@@ -345,7 +434,7 @@ impl FlatRoute {
                 });
             }
         }
-        Self { pieces, coords, ele }
+        Self { pieces, coords, ele, gaps }
     }
 
     fn span_for(&self, range: &std::ops::Range<usize>) -> [usize; 2] {
@@ -383,8 +472,21 @@ struct CorridorMetrics {
     unsignalized_crossings: i32,
 }
 
+/// Raw crossing event tuple `(raw_coord_index, light, traffic_level)`.
+type RawCrossing = (usize, bool, u8);
+
 impl CorridorMetrics {
-    fn measure(flat: &FlatRoute, range: &std::ops::Range<usize>, span: [usize; 2], crossings: &[(usize, bool, u8)]) -> Self {
+    /// Measure one side of a divergence. When the opposite side's piece range
+    /// is empty, `empty_other_anchor` carries `(other_anchor_idx, other_crossings)`
+    /// so shared boundary crossings already present at that anchor are not
+    /// misattributed to the non-empty side.
+    fn measure(
+        flat: &FlatRoute,
+        range: &std::ops::Range<usize>,
+        span: [usize; 2],
+        crossings: &[RawCrossing],
+        empty_other_anchor: Option<(usize, &[RawCrossing])>,
+    ) -> Self {
         let mut out = Self::default();
         if range.is_empty() {
             return out;
@@ -403,13 +505,20 @@ impl CorridorMetrics {
         if !flat.ele.is_empty() && span[0] <= span[1] && span[1] < flat.ele.len() {
             out.ascent = route::climbing(&flat.ele[span[0]..=span[1]]).0;
         }
-        for &(idx, light, _) in crossings {
-            if idx >= span[0] && idx <= span[1] {
-                if light {
-                    out.signalized_crossings += 1;
-                } else {
-                    out.unsignalized_crossings += 1;
-                }
+        for &(idx, light, level) in crossings {
+            if idx < span[0] || idx > span[1] {
+                continue;
+            }
+            if let Some((anchor, other_crossings)) = empty_other_anchor
+                && (idx == span[0] || idx == span[1])
+                && other_crossings.iter().any(|&(oi, ol, olv)| oi == anchor && ol == light && olv == level)
+            {
+                continue;
+            }
+            if light {
+                out.signalized_crossings += 1;
+            } else {
+                out.unsignalized_crossings += 1;
             }
         }
         out
@@ -438,8 +547,9 @@ fn primary_streets(pieces: &[FlatPiece]) -> Vec<String> {
     totals.into_iter().take(MAX_CORRIDOR_STREETS).map(|(s, _, _)| s.to_string()).collect()
 }
 
-/// Hunt-Szymanski sparse LCS over `(graph_ptr, de)`, returning strictly
-/// increasing matched `(a_index, b_index)` pairs in O((N + M) log N) time.
+/// Hunt-Szymanski sparse LCS over `(graph_ptr, de)`, verifying geometric/interval
+/// overlap for partial start/end pieces, returning strictly increasing matched
+/// `(a_index, b_index)` pairs in O((N + M) log N) time.
 fn match_edges_lcs(a: &[FlatPiece], b: &[FlatPiece]) -> Vec<(usize, usize)> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
@@ -451,8 +561,6 @@ fn match_edges_lcs(a: &[FlatPiece], b: &[FlatPiece]) -> Vec<(usize, usize)> {
             list.push(j);
         }
     }
-    // Patience / Hunt-Szymanski LIS over candidate pairs `(i, j)`.
-    // For each `i`, iterate `j` in descending order so each `a[i]` can match at most once.
     let mut tails_b: Vec<usize> = Vec::new();
     let mut tails_node: Vec<usize> = Vec::new();
     let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::new();
@@ -462,6 +570,9 @@ fn match_edges_lcs(a: &[FlatPiece], b: &[FlatPiece]) -> Vec<(usize, usize)> {
             continue;
         };
         for &j in js.iter().rev() {
+            if (pa.partial || b[j].partial) && piece_overlap_m(pa, &b[j]) < 1e-3 {
+                continue;
+            }
             let pos = tails_b.partition_point(|&x| x < j);
             let prev = pos.checked_sub(1).map(|p| tails_node[p]);
             let node_id = nodes.len();
@@ -487,36 +598,77 @@ fn match_edges_lcs(a: &[FlatPiece], b: &[FlatPiece]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Geometry fallback alignment when routes come from distinct `Graph` instances
-/// (e.g. comparing routes built on different graph snapshots).
+/// Spatial-grid Hunt-Szymanski geometry fallback alignment when routes come
+/// from distinct `Graph` instances (e.g. comparing routes built on different
+/// graph snapshots). Runs in O((N + M) log M) time with ~11 m grid cells.
 fn match_geometry_fallback(a: &[FlatPiece], b: &[FlatPiece]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut b_cursor = 0usize;
+    const CELL_DEG: f64 = 0.0001; // ~11 m latitude
+    let cell = |p: [f64; 2]| ((p[0] / CELL_DEG).floor() as i64, (p[1] / CELL_DEG).floor() as i64);
+
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(b.len());
+    for (j, pb) in b.iter().enumerate() {
+        let list = grid.entry(cell(pb.midpoint)).or_default();
+        if list.len() < MAX_LCS_OCCURRENCES * 2 {
+            list.push(j);
+        }
+    }
+
+    let mut tails_b: Vec<usize> = Vec::new();
+    let mut tails_node: Vec<usize> = Vec::new();
+    let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut candidates: Vec<usize> = Vec::new();
+
     for (i, pa) in a.iter().enumerate() {
-        let mut best: Option<(usize, f64)> = None;
-        for (j, pb) in b.iter().enumerate().skip(b_cursor) {
-            let d = graph::haversine(pa.midpoint, pb.midpoint);
-            if d > 5.0 {
-                continue;
-            }
-            if cost::angle_delta(pa.bearing, pb.bearing).abs() > 35.0 {
-                continue;
-            }
-            if !pa.street.is_empty() && !pb.street.is_empty() && pa.street != pb.street {
-                continue;
-            }
-            if best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((j, d));
-                if d < 0.5 {
-                    break;
+        candidates.clear();
+        let (cx, cy) = cell(pa.midpoint);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(js) = grid.get(&(cx + dx, cy + dy)) {
+                    for &j in js {
+                        let pb = &b[j];
+                        if graph::haversine(pa.midpoint, pb.midpoint) > 5.0 {
+                            continue;
+                        }
+                        if cost::angle_delta(pa.bearing, pb.bearing).abs() > 35.0 {
+                            continue;
+                        }
+                        if !pa.street.is_empty() && !pb.street.is_empty() && pa.street != pb.street {
+                            continue;
+                        }
+                        candidates.push(j);
+                    }
                 }
             }
         }
-        if let Some((j, _)) = best {
-            out.push((i, j));
-            b_cursor = j + 1;
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates.truncate(MAX_LCS_OCCURRENCES);
+        for &j in candidates.iter().rev() {
+            let pos = tails_b.partition_point(|&x| x < j);
+            let prev = pos.checked_sub(1).map(|p| tails_node[p]);
+            let node_id = nodes.len();
+            nodes.push((i, j, prev));
+            if pos == tails_b.len() {
+                tails_b.push(j);
+                tails_node.push(node_id);
+            } else {
+                tails_b[pos] = j;
+                tails_node[pos] = node_id;
+            }
         }
     }
+
+    let mut out = Vec::with_capacity(tails_node.len());
+    let mut cur = tails_node.last().copied();
+    while let Some(id) = cur {
+        let (i, j, prev) = nodes[id];
+        out.push((i, j));
+        cur = prev;
+    }
+    out.reverse();
     out
 }
 
@@ -688,5 +840,58 @@ mod tests {
             cmp.delta.unprotected_busy_meters,
             tenth(sum_b.infra.unprotected_busy.meters - sum_a.infra.unprotected_busy.meters)
         );
+    }
+
+    #[test]
+    fn disjoint_partial_pieces_on_same_edge_do_not_falsely_match() {
+        let nodes = [[0, 0], [100_000, 0]];
+        let mut net = Network::new(&nodes);
+        net.edge(0, 1).way.name = 1;
+        let mut g = net.build();
+        attach_strings(&mut g, &["", "Long St"]);
+        let idx = CrossingIndex::new(&g);
+        let m = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        let (a0, a1) = (at(&g, 0, 0.0), at(&g, 0, 0.3));
+        let (b0, b1) = (at(&g, 0, 0.7), at(&g, 0, 1.0));
+        let fa = Search::new(&g).route(&g, &m, &a0, &a1).unwrap();
+        let fb = Search::new(&g).route(&g, &m, &b0, &b1).unwrap();
+        let ra = route::assemble(&g, &m, &fa, &a0, &a1);
+        let rb = route::assemble(&g, &m, &fb, &b0, &b1);
+        let cmp = compare_routes_same_metric(&g, &m, &ra, &rb, &idx);
+        assert_eq!(cmp.shared_distance, 0.0, "disjoint halves of same edge must not share distance: {cmp:?}");
+        assert_eq!(cmp.shared_share, 0.0);
+        assert_eq!(cmp.divergences.len(), 1);
+    }
+
+    #[test]
+    fn geometry_fallback_matches_across_distinct_graph_instances() {
+        let g1 = diamond_graph();
+        let g2 = diamond_graph();
+        let idx1 = CrossingIndex::new(&g1);
+        let idx2 = CrossingIndex::new(&g2);
+        let m1 = Metric::new(&g1, Params::builtin("direct", None).unwrap());
+        let m2 = Metric::new(&g2, Params::builtin("direct", None).unwrap());
+        let f1 = Search::new(&g1).route(&g1, &m1, &at(&g1, 0, 0.0), &at(&g1, 2, 1.0)).unwrap();
+        let f2 = Search::new(&g2).route(&g2, &m2, &at(&g2, 0, 0.0), &at(&g2, 2, 1.0)).unwrap();
+        let r1 = route::assemble(&g1, &m1, &f1, &at(&g1, 0, 0.0), &at(&g1, 2, 1.0));
+        let r2 = route::assemble(&g2, &m2, &f2, &at(&g2, 0, 0.0), &at(&g2, 2, 1.0));
+        let leg1 = SummaryLeg {
+            g: &g1,
+            m: &m1,
+            crossings: &idx1,
+            route: &r1,
+        };
+        let leg2 = SummaryLeg {
+            g: &g2,
+            m: &m2,
+            crossings: &idx2,
+            route: &r2,
+        };
+        let cmp = compare_legs(std::slice::from_ref(&leg1), std::slice::from_ref(&leg2));
+        assert_eq!(
+            cmp.shared_share, 1.0,
+            "distinct graph copies should match via spatial-grid geometry fallback: {cmp:?}"
+        );
+        assert!(cmp.divergences.is_empty());
     }
 }

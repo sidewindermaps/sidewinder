@@ -597,6 +597,7 @@ mod tests {
         let (a, b) = ([-90.259, 38.6076], [-90.25, 38.6076]);
         for (endpoint, body) in [
             ("route", json!({"waypoints":[a,b]})),
+            ("compare", json!({"waypoints":[a,b],"baseline":{},"candidate":{"profile":"direct"}})),
             ("loop", json!({"from":a,"distance":2000})),
             ("sketch", json!({"line":[a,b]})),
             ("annotate", json!({"line":[a,b]})),
@@ -610,6 +611,7 @@ mod tests {
             };
             let result = match endpoint {
                 "route" => app.route_controlled(&crate::street::read(body).unwrap(), &control),
+                "compare" => app.compare_controlled(&crate::compare::read(body).unwrap(), &control),
                 "matrix" => app.matrix_controlled(&crate::street::read(body).unwrap(), &control),
                 "detours" => app.detours_controlled(&crate::street::read(body).unwrap(), &control),
                 "isochrone" => app.isochrone_controlled(&crate::street::read(body).unwrap(), &control),

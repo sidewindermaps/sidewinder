@@ -795,6 +795,7 @@ pub(crate) struct ShapedFull<'a> {
     pub line: Vec<[f64; 2]>,
     pub summary: Option<RouteSummary>,
     pub raw_crossings: Option<Vec<(usize, bool, u8)>>,
+    pub turn_count: Option<u32>,
 }
 
 /// Core typed route shaper used by `/v1/route` (direct JSON serialization) and
@@ -811,7 +812,7 @@ pub(crate) fn shape_legs_typed<'a>(
     need_line_for_add: bool,
     add: impl FnOnce(&mut RouteAnswer<'a>, &[usize], &[[f64; 2]]),
 ) -> (RouteAnswer<'a>, Vec<usize>, Vec<Corner>, Vec<[f64; 2]>) {
-    let full = shape_legs_full(p, legs, opts, false, need_line_for_add, add);
+    let full = shape_legs_full(p, legs, opts, false, &[], need_line_for_add, add);
     (full.answer, full.kept, full.corners, full.line)
 }
 
@@ -820,6 +821,7 @@ pub(crate) fn shape_legs_full<'a>(
     legs: &[Leg<'a>],
     opts: ShapeOptions,
     always_compute_summary: bool,
+    extra_pins: &[usize],
     need_line_for_add: bool,
     add: impl FnOnce(&mut RouteAnswer<'a>, &[usize], &[[f64; 2]]),
 ) -> ShapedFull<'a> {
@@ -839,7 +841,7 @@ pub(crate) fn shape_legs_full<'a>(
     // Where each leg starts and ends on the line.
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(legs.len());
 
-    let need_signals = !p.is_car() && opts.crossings;
+    let need_signals = !p.is_car() && (opts.crossings || opts.summary || always_compute_summary);
     let need_infra = !p.is_car() && opts.infra;
     let need_piece_scan = need_signals || opts.steps || opts.classes || need_infra;
 
@@ -1136,6 +1138,14 @@ pub(crate) fn shape_legs_full<'a>(
         }
     }
 
+    // Compute optional cost-model explanation BEFORE simplification so every
+    // `topStretches[].from/to` anchor is pinned in `keep` and never collapses on
+    // straight collinear streets.
+    let mut explanation = opts.explain.then(|| {
+        let exp_legs: Vec<_> = legs.iter().map(|l| (l.g, l.m, l.route)).collect();
+        cost::explain_legs(&exp_legs)
+    });
+
     // Every point an index refers to stays; the rest are simplified away.
     let mut keep = vec![false; pts.len()];
     if let Some(last) = pts.len().checked_sub(1) {
@@ -1166,13 +1176,30 @@ pub(crate) fn shape_legs_full<'a>(
     for inf in &infra {
         (keep[inf.from], keep[inf.to]) = (true, true);
     }
-    for c in &cross {
-        if c.ramp.is_none() {
-            keep[c.index] = true;
+    if opts.crossings {
+        for c in &cross {
+            if c.ramp.is_none() {
+                keep[c.index] = true;
+            }
         }
     }
     for (_, from, to, _, _) in &liberties {
         (keep[*from], keep[*to]) = (true, true);
+    }
+    if let Some(exp) = &explanation {
+        for s in &exp.top_stretches {
+            if s.from < keep.len() {
+                keep[s.from] = true;
+            }
+            if s.to < keep.len() {
+                keep[s.to] = true;
+            }
+        }
+    }
+    for &pin in extra_pins {
+        if pin < keep.len() {
+            keep[pin] = true;
+        }
     }
     if opts.geometry == GeometryFormat::Geojson {
         fill_elevation_holes(&mut pts);
@@ -1336,12 +1363,9 @@ pub(crate) fn shape_legs_full<'a>(
         summary::summarize_legs_with_overrides(&sum_legs, total_gap_m, total_gap_s, step_turn_count, crossings_override)
     });
 
-    let explanation = opts.explain.then(|| {
-        let exp_legs: Vec<_> = legs.iter().map(|l| (l.g, l.m, l.route)).collect();
-        let mut exp = cost::explain_legs(&exp_legs);
+    if let Some(exp) = &mut explanation {
         exp.remap_spans(&at);
-        exp
-    });
+    }
 
     let shaped_steps = opts.steps.then(|| {
         steps
@@ -1552,6 +1576,7 @@ pub(crate) fn shape_legs_full<'a>(
         line,
         summary: computed_summary,
         raw_crossings,
+        turn_count: step_turn_count,
     }
 }
 

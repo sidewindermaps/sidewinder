@@ -1737,19 +1737,10 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Divergence" }
 
-    CompareResponse:
+    ComparedRouteResponse:
       type: object
-      required: [baseline, candidate, comparison, attribution, meta]
-      properties:
-        baseline: { $ref: "#/components/schemas/RouteResponse" }
-        candidate: { $ref: "#/components/schemas/RouteResponse" }
-        comparison: { $ref: "#/components/schemas/RouteComparison" }
-        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
-        meta: { $ref: "#/components/schemas/Meta" }
-
-    RouteResponse:
-      type: object
-      required: [distance, duration, ascent, descent, geometry, profile, attribution, meta]
+      description: Route payload embedded in `CompareResponse.baseline` and `CompareResponse.candidate` (top-level `attribution` and `meta` are hoisted onto `CompareResponse`).
+      required: [distance, duration, ascent, descent, geometry, profile]
       properties:
         distance: { type: number }
         duration: { type: number }
@@ -1788,8 +1779,29 @@ components:
         refs: { type: array, items: { type: object } }
         avoid: { $ref: "#/components/schemas/AvoidResponse" }
         profile: { $ref: "#/components/schemas/ProfileEcho" }
+
+    CompareResponse:
+      type: object
+      required: [baseline, candidate, comparison, attribution, meta]
+      properties:
+        baseline: { $ref: "#/components/schemas/ComparedRouteResponse" }
+        candidate: { $ref: "#/components/schemas/ComparedRouteResponse" }
+        comparison: { $ref: "#/components/schemas/RouteComparison" }
+        refs:
+          type: array
+          description: "Present at top level when `waypoints` includes `ref` stops and both specs share one resolution; each route also carries its own resolved `refs`."
+          items: { type: object }
         attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
         meta: { $ref: "#/components/schemas/Meta" }
+
+    RouteResponse:
+      allOf:
+        - $ref: "#/components/schemas/ComparedRouteResponse"
+        - type: object
+          required: [attribution, meta]
+          properties:
+            attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+            meta: { $ref: "#/components/schemas/Meta" }
 
     TransitOption:
       type: object

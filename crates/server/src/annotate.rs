@@ -125,16 +125,17 @@ impl App {
                 .collect();
             let opts = ShapeOptions {
                 ramp_crossings: body.ramp_crossings,
-                summary: body.summary,
+                // Avoid building a throwaway RouteSummary per group; aggregate once below.
+                summary: false,
                 ..ShapeOptions::default()
             };
-            let full = shape_legs_full(&p, &legs, opts, false, false, |_, _, _| {});
+            let full = shape_legs_full(&p, &legs, opts, false, &[], false, |_, _, _| {});
             if body.summary {
                 if let Some(raw_c) = &full.raw_crossings {
                     crossing_items.extend(raw_c.iter().map(|&(_, light, level)| (light, level)));
                 }
-                if let Some(s) = &full.summary {
-                    total_turns += s.turns;
+                if let Some(turns) = full.turn_count {
+                    total_turns += turns;
                 }
                 for run in group {
                     summary_legs.push(SummaryLeg {

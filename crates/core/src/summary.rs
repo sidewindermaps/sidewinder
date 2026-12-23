@@ -186,17 +186,34 @@ pub fn traffic_level_of(g: &Graph, m: &Metric, w: &graph::WayInfo, de: u32) -> u
 
 /// Classify a piece's infrastructure category:
 /// 0 = protected, 1 = path, 2 = painted, 3 = unprotected_busy, 4 = other.
+///
+/// - On `car` routes, bike infrastructure does not apply and highways are not
+///   unprotected bike exposure: every stretch reports under `other` (`4`).
+/// - On `walk` routes, pedestrians are not credited with bike-only lanes
+///   (`protected`/`painted`), and dedicated sidewalks or off-street paths are
+///   never classified as `unprotectedBusy`.
 #[inline]
 pub(crate) fn infra_bucket(m: &Metric, w: &graph::WayInfo, de: u32, level: u8) -> usize {
-    if !m.is_car() {
-        match w.infra_for(de & 1 == 1) {
-            kinds::INFRA_PROTECTED => return 0,
-            kinds::INFRA_PATH => return 1,
-            kinds::INFRA_PAINT => return 2,
-            _ => {}
-        }
+    if m.is_car() {
+        return 4;
     }
-    if level == kinds::BUSY { 3 } else { 4 }
+    let inf = w.infra_for(de & 1 == 1);
+    if m.p.foot {
+        if w.rc().is_path() || inf == kinds::INFRA_PATH {
+            return 1;
+        }
+        if w.has2(graph::W2_SIDEWALK) {
+            return 4;
+        }
+        return if level == kinds::BUSY { 3 } else { 4 };
+    }
+    match inf {
+        kinds::INFRA_PROTECTED => 0,
+        kinds::INFRA_PATH => 1,
+        kinds::INFRA_PAINT => 2,
+        _ if level == kinds::BUSY => 3,
+        _ => 4,
+    }
 }
 
 /// Classify a piece's surface into `Paved`, `Unpaved`, or `Unmapped`.
@@ -267,16 +284,20 @@ pub fn route_crossings_legs(legs: &[SummaryLeg<'_>]) -> Vec<RouteCrossing> {
         return Vec::new();
     }
     let mut line: Vec<[f64; 2]> = Vec::new();
+    let mut last_raw: Option<[f64; 2]> = None;
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(legs.len());
     let mut signal_spans: Vec<Vec<(f64, f64)>> = Vec::with_capacity(legs.len());
     let mut out = Vec::new();
 
     for leg in legs {
         let (g, r) = (leg.g, leg.route);
-        let same_point = line.last().zip(r.coords.first()).is_some_and(|(a, b)| a == b);
+        let same_point = last_raw.zip(r.coords.first()).is_some_and(|(a, &b)| a == b);
         let skip = usize::from(same_point);
         let offset = line.len().saturating_sub(skip);
         line.extend(r.coords.iter().skip(skip).map(|c| [(c[0] * 1e5).round() / 1e5, (c[1] * 1e5).round() / 1e5]));
+        if let Some(&last) = r.coords.last() {
+            last_raw = Some(last);
+        }
 
         let mut leg_sigs = Vec::new();
         let mut cur: Option<(usize, usize)> = None;
@@ -517,12 +538,61 @@ mod tests {
         assert_eq!(kinds::classify_surface("unknown"), SurfaceKind::Unmapped);
         assert_eq!(kinds::classify_surface("yes"), SurfaceKind::Unmapped);
 
-        for s in ["paved", "asphalt", "concrete", "chipseal", "paving_stones", "cobblestone", "wood"] {
+        for s in [
+            "paved",
+            "asphalt",
+            "Asphalt",
+            "ASPHALT",
+            "concrete",
+            "Concrete:Plates",
+            "chipseal",
+            "paving_stones",
+            "cobblestone",
+            "wood",
+        ] {
             assert_eq!(kinds::classify_surface(s), SurfaceKind::Paved, "{s}");
         }
-        for s in ["unpaved", "gravel", "fine_gravel", "compacted", "dirt", "ground", "sand", "grass"] {
+        for s in [
+            "unpaved",
+            "UNPAVED",
+            "gravel",
+            "Gravel",
+            "Fine_Gravel",
+            "compacted",
+            "dirt",
+            "ground",
+            "sand",
+            "grass",
+        ] {
             assert_eq!(kinds::classify_surface(s), SurfaceKind::Unpaved, "{s}");
         }
+    }
+
+    #[test]
+    fn car_and_walk_sidewalk_infra_classification_never_misreports_unprotected_busy() {
+        // Walk along a dedicated sidewalk beside a busy road (`AREA_BUSY` + `W2_SIDEWALK`):
+        // traffic reports `busy` (beside busy street), but infra does NOT report `unprotectedBusy`.
+        let nodes = [[0, 0], [50_000, 0]];
+        let mut net = Network::new(&nodes);
+        {
+            let e = net.edge(0, 1);
+            e.way.road_class = kinds::RoadClass::Footway as u8;
+            e.way.flags = graph::W_FOOT;
+            e.way.flags2 = graph::W2_SIDEWALK;
+            e.way.level = kinds::QUIET;
+            e.area = graph::AREA_BUSY;
+        }
+        let g = net.build();
+        let idx = CrossingIndex::new(&g);
+        let m_walk = Metric::new(&g, Params::builtin("walk-chill", None).unwrap());
+        let src = at(&g, 0, 0.0);
+        let dst = at(&g, 0, 1.0);
+        let found = Search::new(&g).route(&g, &m_walk, &src, &dst).unwrap();
+        let r = route::assemble(&g, &m_walk, &found, &src, &dst);
+        let s = summarize_route(&g, &m_walk, &r, &idx);
+        assert!(s.traffic.busy.meters > 400.0, "sidewalk beside busy street reports busy traffic: {s:?}");
+        assert_eq!(s.infra.unprotected_busy.meters, 0.0, "dedicated sidewalk must not be unprotectedBusy: {s:?}");
+        assert!(s.infra.path.meters > 400.0, "footway sidewalk reports under path: {s:?}");
     }
 
     fn attach_strings(g: &mut Graph, strings: &[&str]) {

@@ -87,6 +87,9 @@ pub struct CompareBody {
     pub baseline: Option<CompareSpec>,
     #[serde(skip)]
     pub candidate: Option<CompareSpec>,
+    /// Populated only when cross-mode `ref` stops resolve differently for `candidate`.
+    #[serde(skip)]
+    pub candidate_waypoints: Option<Vec<Waypoint>>,
     #[serde(skip)]
     pub customize: CustomizeAccess,
     #[serde(skip)]
@@ -132,6 +135,11 @@ pub(crate) fn read_tuned(body: Value, walk: Option<&HashMap<String, Params>>) ->
     Ok(parsed)
 }
 
+pub(crate) struct CompareRefs {
+    pub baseline: refs::Refs,
+    pub candidate: Option<refs::Refs>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CompareAnswer<'a> {
@@ -140,6 +148,8 @@ struct CompareAnswer<'a> {
     candidate: RouteAnswer<'a>,
     comparison: RouteComparison,
     meta: ShapedMeta<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refs: Option<&'a [Value]>,
 }
 
 struct RoutedSpec {
@@ -147,7 +157,9 @@ struct RoutedSpec {
     routes: Vec<Route>,
     metrics: Vec<Arc<Metric<'static>>>,
     outcomes: Vec<Vec<pass_by::Outcome>>,
-    ends: Vec<(Snap, Snap)>,
+    /// Snaps before any `off_islands` relocation, safe to share across compatible specs.
+    initial_ends: Vec<(Snap, Snap)>,
+    relocated_island: bool,
     resolved_avoid: HashMap<usize, crate::avoid::Resolved>,
     settled: usize,
     cap_skipped: bool,
@@ -191,6 +203,10 @@ fn can_reuse_snaps(reuse: &SnapReuse<'_>, cand_p: &Params, cand_avoid: &Avoid, m
         .all(|(m, (a, b))| (m.usable(a.edge * 2) || m.usable(a.edge * 2 + 1)) && (m.usable(b.edge * 2) || m.usable(b.edge * 2 + 1)))
 }
 
+fn same_ref_access(a: &Params, b: &Params) -> bool {
+    a.is_car() == b.is_car() && a.foot == b.foot && a.alleycat == b.alleycat && a.sides == b.sides && a.step_free == b.step_free && a.cargo == b.cargo
+}
+
 impl App {
     /// POST /v1/compare.
     pub fn compare(&self, body: &CompareBody) -> Result<Value, Problem> {
@@ -201,7 +217,7 @@ impl App {
         self.compare_run(body, control, None, false, |answer| Ok(serde_json::to_value(answer).expect("compare answer")))
     }
 
-    pub(crate) fn compare_bytes(&self, body: &CompareBody, control: &SearchControl, refs: Option<&refs::Refs>) -> Result<JsonBytes, Problem> {
+    pub(crate) fn compare_bytes(&self, body: &CompareBody, control: &SearchControl, refs: Option<&CompareRefs>) -> Result<JsonBytes, Problem> {
         self.compare_run(body, control, refs, true, |answer| {
             let mut buf = Vec::with_capacity(answer.baseline.estimated_json_bytes() + answer.candidate.estimated_json_bytes() + 2048);
             serde_json::to_writer(&mut buf, answer).map_err(|_| Problem::new(500, "internal", "Couldn't compare those routes. Try again in a moment."))?;
@@ -221,8 +237,11 @@ impl App {
         pass_bys: &[pass_by::PassBy],
         plan: &[&'a Map],
         control: &SearchControl,
+        drive_budget: Option<&SearchControl>,
         customize: CustomizeAccess,
         customize_tt: CustomizeAccess,
+        public_hit_recorded: &mut Vec<*const Map>,
+        tt_hit_recorded: &mut Vec<*const Map>,
         reuse_from: Option<&SnapReuse<'_>>,
     ) -> Result<RoutedSpec, Problem> {
         let mut p = spec.street().params.clone();
@@ -234,7 +253,6 @@ impl App {
         }
         pass_by::refuse_drive(pass_bys, p.is_car())?;
 
-        let drive = p.is_car().then(|| control.shared(sidewinder_core::car::REQUEST_WORK));
         let mut resolved_avoid = HashMap::new();
         for &map in plan {
             resolved_avoid
@@ -264,15 +282,15 @@ impl App {
                 ends
             }
         };
+        let initial_ends = ends.clone();
+        let mut relocated_island = false;
 
-        let mut public_hit_recorded: Vec<*const Map> = Vec::new();
         if customize_tt != CustomizeAccess::Off {
             let origin = match customize_tt {
                 CustomizeAccess::Internal => crate::customizer::Origin::Internal,
                 CustomizeAccess::Public => crate::customizer::Origin::Public,
                 CustomizeAccess::Off => unreachable!(),
             };
-            let mut tt_hit_recorded: Vec<*const Map> = Vec::new();
             for &map in plan {
                 let ptr = map as *const Map;
                 if !tt_hit_recorded.contains(&ptr) {
@@ -288,11 +306,11 @@ impl App {
 
         for i in 0..plan.len() {
             let (map, m) = (plan[i], &metrics[i]);
-            let mut leg = control.leg_of(drive.as_ref());
+            let mut leg = control.leg_of(if p.is_car() { drive_budget } else { None });
             let (a, b) = ends[i];
             if profiles::preparing_leg(map, &m.p, a.point, b.point) {
                 leg.max_settled = leg.max_settled.max(profiles::PREPARING_SETTLED);
-                notify_customizer(customize, map, &m.p, &mut public_hit_recorded);
+                notify_customizer(customize, map, &m.p, public_hit_recorded);
             }
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
             let search = |a: &Snap, b: &Snap| {
@@ -315,13 +333,14 @@ impl App {
                     (found, _leg_metric) = (again, again_metric);
                     first = first.max(again_first);
                     ends[i] = (na, nb);
+                    relocated_island = true;
                     if i + 1 < plan.len() && std::ptr::eq(plan[i + 1], map) {
                         ends[i + 1].0 = nb;
                     }
                 }
             }
             if customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
-                notify_customizer(customize, map, &m.p, &mut public_hit_recorded);
+                notify_customizer(customize, map, &m.p, public_hit_recorded);
             }
             profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
             let (r, m_out, o) = found?;
@@ -337,23 +356,50 @@ impl App {
             routes,
             metrics: final_metrics,
             outcomes,
-            ends,
+            initial_ends,
+            relocated_island,
             resolved_avoid,
             settled,
             cap_skipped,
         })
     }
 
+    fn plan_for_spec<'a>(&'a self, points: &[[f64; 2]], p: &Params) -> Result<Vec<&'a Map>, Problem> {
+        let far = |i: usize| p.is_car() && plan::car_leg_too_far(points[i], points[i + 1]);
+        let plan = match self.plan(points) {
+            Err(_) if (0..points.len() - 1).any(far) => {
+                return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
+            }
+            plan => plan?,
+        };
+        if p.is_car() {
+            if (0..points.len() - 1).any(|i| plan::car_leg_too_far(points[i], points[i + 1]) && !plan[i].drives_far(p)) {
+                return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
+            }
+            if plan.iter().any(|map| map.g.car_ways.is_empty()) {
+                return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
+            }
+        }
+        Ok(plan)
+    }
+
     fn compare_run<T>(
         &self,
         body: &CompareBody,
         control: &SearchControl,
-        refs: Option<&refs::Refs>,
+        compare_refs: Option<&CompareRefs>,
         with_profiles: bool,
         finish: impl FnOnce(&CompareAnswer<'_>) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
         let started = Instant::now();
-        let (points, mut pass_bys) = pass_by::read(&body.waypoints, crate::route::MAX_POINTS)?;
+        let (points_a, mut pass_bys_a) = pass_by::read(&body.waypoints, crate::route::MAX_POINTS)?;
+        let (points_b, mut pass_bys_b, distinct_waypoints) = match &body.candidate_waypoints {
+            Some(wps) => {
+                let (pts, pbs) = pass_by::read(wps, crate::route::MAX_POINTS)?;
+                (pts, pbs, true)
+            }
+            None => (points_a.clone(), pass_bys_a.clone(), false),
+        };
         let baseline_spec = body.baseline();
         let candidate_spec = body.candidate();
         let base_p = &baseline_spec.street().params;
@@ -373,10 +419,11 @@ impl App {
         if candidate_spec.sides == Some(true) && !cand_p.foot {
             return Err(Problem::bad("Sides is a walking setting."));
         }
-        pass_by::refuse_drive(&pass_bys, base_p.is_car() || cand_p.is_car())?;
+        pass_by::refuse_drive(&pass_bys_a, base_p.is_car())?;
+        pass_by::refuse_drive(&pass_bys_b, cand_p.is_car())?;
 
         if let Some(source) = &self.place_source {
-            for pb in pass_bys.iter_mut() {
+            for pb in pass_bys_a.iter_mut().chain(pass_bys_b.iter_mut()) {
                 if let Some(asked) = &pb.place
                     && let Some((point, polygons)) = source.outline(pb.point, asked)
                 {
@@ -385,41 +432,58 @@ impl App {
             }
         }
 
-        // Plan regional maps once for the shared waypoints, checking car limits for either spec.
-        let any_car = base_p.is_car() || cand_p.is_car();
-        let far = |i: usize| any_car && plan::car_leg_too_far(points[i], points[i + 1]);
-        let plan = match self.plan(&points) {
-            Err(_) if (0..points.len() - 1).any(far) => {
-                return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
-            }
-            plan => plan?,
-        };
-        for p in [base_p, cand_p] {
-            if p.is_car() {
-                if (0..points.len() - 1).any(|i| plan::car_leg_too_far(points[i], points[i + 1]) && !plan[i].drives_far(p)) {
+        let plan_a = self.plan_for_spec(&points_a, base_p)?;
+        let plan_b = if distinct_waypoints {
+            self.plan_for_spec(&points_b, cand_p)?
+        } else {
+            if cand_p.is_car() {
+                if (0..points_a.len() - 1).any(|i| plan::car_leg_too_far(points_a[i], points_a[i + 1]) && !plan_a[i].drives_far(cand_p)) {
                     return Err(Problem::new(400, "too_far", sidewinder_core::car::TOO_FAR));
                 }
-                if plan.iter().any(|map| map.g.car_ways.is_empty()) {
+                if plan_a.iter().any(|map| map.g.car_ways.is_empty()) {
                     return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
                 }
             }
-        }
-
-        let routed_a = self.route_spec(baseline_spec, &points, &pass_bys, &plan, control, body.customize, body.customize_tt, None)?;
-        let reuse = SnapReuse {
-            params: &routed_a.params,
-            avoid: &baseline_spec.avoid,
-            ends: &routed_a.ends,
+            plan_a.clone()
         };
-        let routed_b = self.route_spec(
-            candidate_spec,
-            &points,
-            &pass_bys,
-            &plan,
+
+        // Both specs share one car work allowance (capped at car::REQUEST_WORK
+        // and any tighter caller budget) and shared customizer hit tracking.
+        let any_car = base_p.is_car() || cand_p.is_car();
+        let drive = any_car.then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
+        let mut public_hit_recorded: Vec<*const Map> = Vec::new();
+        let mut tt_hit_recorded: Vec<*const Map> = Vec::new();
+
+        let routed_a = self.route_spec(
+            baseline_spec,
+            &points_a,
+            &pass_bys_a,
+            &plan_a,
             control,
+            drive.as_ref(),
             body.customize,
             body.customize_tt,
-            Some(&reuse),
+            &mut public_hit_recorded,
+            &mut tt_hit_recorded,
+            None,
+        )?;
+        let reuse = (!distinct_waypoints && !routed_a.relocated_island).then(|| SnapReuse {
+            params: &routed_a.params,
+            avoid: &baseline_spec.avoid,
+            ends: &routed_a.initial_ends,
+        });
+        let routed_b = self.route_spec(
+            candidate_spec,
+            &points_b,
+            &pass_bys_b,
+            &plan_b,
+            control,
+            drive.as_ref(),
+            body.customize,
+            body.customize_tt,
+            &mut public_hit_recorded,
+            &mut tt_hit_recorded,
+            reuse.as_ref(),
         )?;
 
         let opts = ShapeOptions {
@@ -435,7 +499,7 @@ impl App {
             cues,
         };
 
-        let legs_a: Vec<Leg> = plan
+        let legs_a: Vec<Leg> = plan_a
             .iter()
             .zip(&routed_a.metrics)
             .zip(&routed_a.routes)
@@ -446,7 +510,7 @@ impl App {
                 route,
             })
             .collect();
-        let legs_b: Vec<Leg> = plan
+        let legs_b: Vec<Leg> = plan_b
             .iter()
             .zip(&routed_b.metrics)
             .zip(&routed_b.routes)
@@ -457,17 +521,6 @@ impl App {
                 route,
             })
             .collect();
-
-        let mut full_a = shape_legs_full(&routed_a.params, &legs_a, opts, true, false, |answer, kept, _| {
-            if !pass_bys.is_empty() {
-                answer.passes = Some(pass_by::answer(&pass_bys, &routed_a.outcomes, &routed_a.routes, kept));
-            }
-        });
-        let mut full_b = shape_legs_full(&routed_b.params, &legs_b, opts, true, false, |answer, kept, _| {
-            if !pass_bys.is_empty() {
-                answer.passes = Some(pass_by::answer(&pass_bys, &routed_b.outcomes, &routed_b.routes, kept));
-            }
-        });
 
         let summary_legs_a: Vec<SummaryLeg<'_>> = legs_a
             .iter()
@@ -488,6 +541,21 @@ impl App {
             })
             .collect();
 
+        // Pin divergence split/rejoin vertices prior to RDP simplification so
+        // straight-line corridor spans never collapse even on slim responses.
+        let (pins_a, pins_b) = compare::divergence_pin_indices(&summary_legs_a, &summary_legs_b);
+
+        let mut full_a = shape_legs_full(&routed_a.params, &legs_a, opts, true, &pins_a, false, |answer, kept, _| {
+            if !pass_bys_a.is_empty() {
+                answer.passes = Some(pass_by::answer(&pass_bys_a, &routed_a.outcomes, &routed_a.routes, kept));
+            }
+        });
+        let mut full_b = shape_legs_full(&routed_b.params, &legs_b, opts, true, &pins_b, false, |answer, kept, _| {
+            if !pass_bys_b.is_empty() {
+                answer.passes = Some(pass_by::answer(&pass_bys_b, &routed_b.outcomes, &routed_b.routes, kept));
+            }
+        });
+
         let sum_a = full_a.summary.as_ref().expect("always_compute_summary is true");
         let sum_b = full_b.summary.as_ref().expect("always_compute_summary is true");
         let mut comparison = compare::compare_legs_with_summaries(
@@ -500,8 +568,12 @@ impl App {
         );
         comparison.remap_spans(&full_a.at, &full_b.at);
 
-        let mut attribution = Attribution::Static(crate::elevation_attribution_ref(&plan));
-        let mut meta = self.meta_typed(started, Some(routed_a.settled + routed_b.settled), &plan);
+        let mut all_maps = plan_a.clone();
+        if distinct_waypoints {
+            all_maps.extend(plan_b.iter().copied());
+        }
+        let mut attribution = Attribution::Static(crate::elevation_attribution_ref(&all_maps));
+        let mut meta = self.meta_typed(started, Some(routed_a.settled + routed_b.settled), &all_maps);
         if routed_a.cap_skipped || routed_b.cap_skipped {
             meta.detour_cap_skipped = Some(true);
         }
@@ -513,12 +585,12 @@ impl App {
             lm_b.apply(&mut meta, &mut attribution);
         }
 
-        let resolved_a_refs: Vec<_> = plan
+        let resolved_a_refs: Vec<_> = plan_a
             .iter()
             .zip(&routed_a.routes)
             .map(|(&map, r)| (&routed_a.resolved_avoid[&(map as *const Map as usize)], Some(r)))
             .collect();
-        let resolved_b_refs: Vec<_> = plan
+        let resolved_b_refs: Vec<_> = plan_b
             .iter()
             .zip(&routed_b.routes)
             .map(|(&map, r)| (&routed_b.resolved_avoid[&(map as *const Map as usize)], Some(r)))
@@ -526,12 +598,25 @@ impl App {
         full_a.answer.avoid = baseline_spec.avoid.response(&resolved_a_refs, true);
         full_b.answer.avoid = candidate_spec.avoid.response(&resolved_b_refs, true);
 
-        if let Some(refs) = refs {
-            refs.apply(&mut full_a.answer);
-            if let Some(m) = full_a.answer.meta.take() {
-                meta.extra.extend(m.extra);
+        // Merge ref lookup metadata, timing, and credits into top-level meta & attribution.
+        // Emit per-route `refs` on both routes, plus top-level `refs` when both share one resolution.
+        let top_refs = if let Some(cr) = compare_refs {
+            cr.baseline.apply_top(&mut meta, &mut attribution);
+            full_a.answer.refs = Some(cr.baseline.entries());
+            match &cr.candidate {
+                Some(cand) => {
+                    cand.apply_top(&mut meta, &mut attribution);
+                    full_b.answer.refs = Some(cand.entries());
+                    None
+                }
+                None => {
+                    full_b.answer.refs = Some(cr.baseline.entries());
+                    Some(cr.baseline.entries())
+                }
             }
-        }
+        } else {
+            None
+        };
 
         if with_profiles {
             let regions: Vec<String> = meta.maps.as_ref().into_iter().flatten().map(|m| m.region.to_string()).collect();
@@ -545,6 +630,7 @@ impl App {
             candidate: full_b.answer,
             comparison,
             meta,
+            refs: top_refs,
         };
         finish(&answer)
     }
@@ -584,7 +670,7 @@ pub(crate) async fn handler(
         cand_street.start,
         body.waypoints.len()
     );
-    let refs = if refs::asked(&body.waypoints).next().is_some() {
+    let compare_refs = if refs::asked(&body.waypoints).next().is_some() {
         let more = match app.ref_uses(&body.waypoints) {
             Ok(more) => more,
             Err(p) => return refs::refused(&what, p),
@@ -597,20 +683,53 @@ pub(crate) async fn handler(
         if let Err(r) = gates::check(&app, &grant, &uses) {
             return *r;
         }
-        let mut p = base_street.params.clone();
+        let mut base_p = base_street.params.clone();
         if let Some(sides) = body.baseline().sides {
-            p.sides = sides;
+            base_p.sides = sides;
         }
+        let mut cand_p = cand_street.params.clone();
+        if let Some(sides) = body.candidate().sides {
+            cand_p.sides = sides;
+        }
+        let separate_cand = !same_ref_access(&base_p, &cand_p);
         let looking = app.clone();
         let resolved = before_search(move || {
-            let refs = looking.resolve_refs(&mut body.waypoints, &p);
-            (body, refs)
+            let mut cand_wps = separate_cand.then(|| body.waypoints.clone());
+            let base_res = looking.resolve_refs(&mut body.waypoints, &base_p);
+            match base_res {
+                Err(p) => (body, Err(p)),
+                Ok(base_r) => {
+                    if let Some(mut cw) = cand_wps.take() {
+                        match looking.resolve_refs(&mut cw, &cand_p) {
+                            Ok(cand_r) => {
+                                body.candidate_waypoints = Some(cw);
+                                (
+                                    body,
+                                    Ok(CompareRefs {
+                                        baseline: base_r,
+                                        candidate: Some(cand_r),
+                                    }),
+                                )
+                            }
+                            Err(p) => (body, Err(p)),
+                        }
+                    } else {
+                        (
+                            body,
+                            Ok(CompareRefs {
+                                baseline: base_r,
+                                candidate: None,
+                            }),
+                        )
+                    }
+                }
+            }
         })
         .await;
         match resolved {
-            Some((read, Ok(refs))) => {
+            Some((read, Ok(cr))) => {
                 body = read;
-                Some(refs)
+                Some(cr)
             }
             Some((_, Err(p))) => return refs::refused(&what, p),
             None => return refs::refused(&what, refs::fault()),
@@ -618,13 +737,15 @@ pub(crate) async fn handler(
     } else {
         None
     };
-    let stops: Vec<[f64; 2]> = body
-        .waypoints
-        .iter()
-        .filter(|w| !matches!(w, Waypoint::Object(o) if o.pass))
-        .filter_map(|w| crate::point(w.coords()).ok())
-        .collect();
-    if gates::long_leg(&stops, &base_street.params) || gates::long_leg(&stops, &cand_street.params) {
+    let collect_stops = |wps: &[Waypoint]| -> Vec<[f64; 2]> {
+        wps.iter()
+            .filter(|w| !matches!(w, Waypoint::Object(o) if o.pass))
+            .filter_map(|w| crate::point(w.coords()).ok())
+            .collect()
+    };
+    let base_stops = collect_stops(&body.waypoints);
+    let cand_stops = body.candidate_waypoints.as_deref().map_or_else(|| base_stops.clone(), collect_stops);
+    if gates::long_leg(&base_stops, &base_street.params) || gates::long_leg(&cand_stops, &cand_street.params) {
         uses.push(Capability::LONG_TRIPS);
     }
     if let Err(r) = gates::check(&app, &grant, &uses) {
@@ -633,7 +754,43 @@ pub(crate) async fn handler(
     body.customize = crate::profiles::customize_access(&app, &grant);
     body.customize_tt = crate::profiles::customize_tt_auto_access(&app, &grant);
     run_within_limits_bytes(app, what, queue_started(), QUEUE_WAIT, car, move |app, control| {
-        app.compare_bytes(&body, control, refs.as_ref())
+        app.compare_bytes(&body, control, compare_refs.as_ref())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::fixture_graph;
+    use serde_json::json;
+    use sidewinder_core::search::WorkBudget;
+
+    #[test]
+    fn compare_car_vs_car_honors_single_shared_work_budget() {
+        let app = App::new(fixture_graph());
+        let body = read(json!({
+            "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+            "baseline": {"mode": "car", "profile": "fastest"},
+            "candidate": {"mode": "car", "profile": "fewer-turns"}
+        }))
+        .unwrap();
+        let full = app.compare(&body).unwrap();
+        let total_work = full["meta"]["work"].as_u64().unwrap() as usize;
+        assert!(total_work >= 20, "expected meaningful car search work: {total_work}");
+
+        let limit = total_work / 2;
+        let control = SearchControl {
+            work: Arc::new(WorkBudget::new(limit)),
+            ..SearchControl::default()
+        };
+        let err = app.compare_controlled(&body, &control).unwrap_err();
+        assert_eq!(err.code, "search_exhausted");
+        assert!(
+            control.work.used() <= limit,
+            "shared car budget exceeded: used {} > limit {}",
+            control.work.used(),
+            limit
+        );
+    }
 }

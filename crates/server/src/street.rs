@@ -99,7 +99,7 @@ pub(crate) fn fields<B: DeserializeOwned>(v: Value, request: &str) -> Result<B, 
     let mut top = Vec::new();
     if let Value::Object(o) = &v {
         top = o.keys().cloned().collect();
-        if request == "route" {
+        if matches!(request, "route" | "compare") {
             for key in ["steps", "crossings"] {
                 if o.get(key).is_some_and(Value::is_number) {
                     return Err(Problem::bad(format!(

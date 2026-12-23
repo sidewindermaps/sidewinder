@@ -215,12 +215,20 @@ pub enum SurfaceKind {
 }
 
 /// Classify an OSM `surface=*` tag value into `Paved`, `Unpaved`, or `Unmapped`.
-/// Empty strings and unrecognized tags return `SurfaceKind::Unmapped`.
+/// Matching is ASCII case-insensitive. Empty strings and unrecognized tags
+/// return `SurfaceKind::Unmapped`.
 pub fn classify_surface(surface: &str) -> SurfaceKind {
-    let s = surface.trim();
-    if s.is_empty() {
+    let trimmed = surface.trim();
+    if trimmed.is_empty() {
         return SurfaceKind::Unmapped;
     }
+    let lowered;
+    let s = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = trimmed.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        trimmed
+    };
     match s {
         "paved"
         | "asphalt"

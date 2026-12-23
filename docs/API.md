@@ -437,7 +437,7 @@ as any field it doesn't take.
 | `classes` | Optional boolean, default `true`. `false` skips building `classes`, stops pinning class-change anchors in simplification, and omits `classes` from the answer. When `steps` is `true`, each step's `roadClass` and `traffic` are still populated. |
 | `infra` | Optional boolean, default `true`. `false` skips bike infrastructure extraction, stops pinning infrastructure anchors, and omits `infra` from the answer. |
 | `crossings` | Optional boolean, default `true`. `false` skips all crossing detection, stops pinning crossing anchors, and omits `crossings` from the answer. Refused (`400 bad_request`, `"rampCrossings requires crossings: true."`) when `rampCrossings` is `true`. |
-| `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, and parks). Send `summary: false` to omit it on slim responses. |
+| `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, and parks). Send `summary: false` to omit it. Slim callers wanting to skip turn-instruction and crossing scans completely should send `steps: false, classes: false, infra: false, crossings: false, summary: false`. |
 | `explain` | Optional boolean, default `false`. When `true`, includes an `explanation` object breaking down how the active cost model priced the route's stretches and turns. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
 | `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. Requires `steps: true`. |
@@ -973,14 +973,14 @@ If either spec uses `mode: "car"`, the request enforces the driving gate and
 uses the driving concurrency pool. Feature gates (`preferences`, `modifiers`,
 `pass_by`, `long_trips`, `driving`) are checked across both specs.
 
-**The answer** returns `{baseline, candidate, comparison, attribution, meta}`:
+**The answer** returns `{baseline, candidate, comparison, attribution, meta}` (plus top-level `refs` when `waypoints` includes `{"ref": id}` stops and both specs resolve them identically):
 
-- `baseline` and `candidate`: each shaped like a `/v1/route` response (with its own `profile`, `summary` unless `summary: false`, and `explanation` when `explain: true`).
+- `baseline` and `candidate`: each shaped like a `/v1/route` response (with its own `profile`, `summary` unless `summary: false`, `explanation` when `explain: true`, and `refs` when `ref` stops were sent), except `attribution` and `meta` are hoisted to the top level rather than repeated on each route. When `baseline` and `candidate` use different modes or access profiles, `{"ref": id}` stops are resolved independently per spec so each route receives its own mode's access snap (and top-level `refs` is omitted because the two routes carry distinct access entries).
 - `comparison`:
   - `sharedDistance` (m) and `sharedShare` (`0..=1`): length and share of stretches travelled in common.
-  - `delta`: measured `candidate - baseline` totals reconciling directly against `candidate.summary - baseline.summary`: `distance`, `duration`, `ascent`, `descent`, `turns`, `busyMeters`, `protectedMeters`, `pathMeters`, `unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `unsignalizedCrossings`, `signalizedCrossings`, `parkMeters`.
+  - `delta`: measured `candidate - baseline` totals reconciling directly against `candidate.summary - baseline.summary`: `distance`, `duration`, `ascent`, `descent`, `turns`, `busyMeters`, `protectedMeters`, `pathMeters`, `unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `unsignalizedCrossings`, `signalizedCrossings`, `parkMeters`. Note that `divergences[]` isolates corridor differences where the two routes depart and rejoin, while top-level `delta` also captures mode, speed, or classification differences along shared stretches (e.g. bike vs. walk on the same street).
   - `divergences[]`: each corridor where `candidate` departs from `baseline` and rejoins, reporting `startCoord`, `endCoord`, `baselineSpan` (`[from, to]` on `baseline`'s geometry), `candidateSpan` (`[from, to]` on `candidate`'s geometry), `baselineStreets`, `candidateStreets`, and exact measured deltas (`durationDelta`, `distanceDelta`, `busyMetersDelta`, `unprotectedBusyDelta`, `unsignalizedCrossingsDelta`, `signalizedCrossingsDelta`, `parkMetersDelta`, `ascentDelta`).
-- `attribution` and `meta`: combined credits, maps, and total `work` across both routes.
+- `attribution` and `meta`: combined credits (including any `ref` or landmark source credits), maps, lookup/routing timing (`meta.ms`), and total `work` across both routes.
 
 
 ## POST /v1/sketch
