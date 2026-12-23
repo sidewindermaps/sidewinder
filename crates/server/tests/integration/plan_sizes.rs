@@ -97,3 +97,57 @@ async fn a_matrix_past_its_plans_points_is_refused_before_any_search_and_not_spe
     assert_eq!(usage::month_totals(&dir, &usage::today()).unwrap()["trial"], 1);
     assert!(day.summary().lines().next().unwrap().ends_with("\tNOT_IN_PLAN\tPLAN_LIMIT"));
 }
+
+#[tokio::test]
+async fn rectangular_matrix_enforces_matrix_points_plan_limit() {
+    let temp = Temp::new("plan-sizes-rect");
+    let app = app(&temp);
+    let post = |key: &str, body: Value| {
+        let app = app.clone();
+        let key = key.to_string();
+        async move {
+            let response = router(app)
+                .oneshot(
+                    Request::post("/v1/matrix")
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {key}"))
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 16 << 20).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+
+    // `max(origins.len(), destinations.len()) <= 2` is allowed on `trial`.
+    let (status, ans) = post("trial", json!({"origins": [A, B], "destinations": [B]})).await;
+    assert_eq!(status, 200, "{ans}");
+    assert_eq!(ans["durations"].as_array().unwrap().len(), 2);
+    let (status, ans) = post("trial", json!({"origins": [A, B], "destinations": [A, B]})).await;
+    assert_eq!(status, 200, "{ans}");
+
+    // 3 origins × 1 destination exceeds `matrix_points = 2` -> 403 `plan_limit`.
+    let (status, ans) = post("trial", json!({"origins": [A, B, A], "destinations": [B]})).await;
+    assert_eq!(
+        (status, ans),
+        (
+            403,
+            json!({"code": "plan_limit", "message": "Your plan's matrix takes up to 2 points at a time.",
+                   "limit": "matrix_points", "max": 2})
+        )
+    );
+    // 1 origin × 3 destinations also exceeds `matrix_points = 2` -> 403 `plan_limit`.
+    let (status, ans) = post("trial", json!({"origins": [A], "destinations": [A, B, A]})).await;
+    assert_eq!((status, &ans["code"]), (403, &json!("plan_limit")));
+    // Past engine hard cap (201) on `trial`: plan limit answers first (403).
+    let (status, ans) = post("trial", json!({"origins": vec![A; 201], "destinations": [B]})).await;
+    assert_eq!((status, &ans["code"]), (403, &json!("plan_limit")));
+    // Internal plan has no cap on `matrix_points`, so 3×1 succeeds and 201×1 hits engine 400.
+    let (status, ans) = post("internal", json!({"origins": [A, B, A], "destinations": [B]})).await;
+    assert_eq!(status, 200, "{ans}");
+    let (status, ans) = post("internal", json!({"origins": vec![A; 201], "destinations": [B]})).await;
+    assert_eq!((status, &ans["code"]), (400, &json!("bad_request")));
+}
