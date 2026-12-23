@@ -121,48 +121,60 @@ def benchmark_route_workload(
     warm_works: list[int] = []
     warm_by_bucket: dict[str, list[float]] = {b: [] for b in BUCKET_ORDER}
     warm_works_by_bucket: dict[str, list[int]] = {b: [] for b in BUCKET_ORDER}
+    first_pass_failed = 0
     failed = 0
+    failed_by_bucket: dict[str, int] = {b: 0 for b in BUCKET_ORDER}
 
-    # Pass 0: first pass on this workload (acts as warmup pass 1)
-    for _name, pts, dist_m in trips:
-        payload = {"waypoints": pts, **base_payload}
-        try:
-            body, ms = client.post_json("/v1/route", payload)
-            cold_all.append(ms)
-            cold_works.append(int(body.get("meta", {}).get("work", 0)))
-            cold_by_bucket[distance_bucket(dist_m)].append(ms)
-        except HttpError:
-            failed += 1
-
-    # Additional warmup passes if requested (>1)
-    for _ in range(max(0, warmup - 1)):
-        for _name, pts, _dist_m in trips:
-            try:
-                client.post_json("/v1/route", {"waypoints": pts, **base_payload})
-            except HttpError:
-                pass
-
-    # Timed warm passes
-    ok = 0
-    for _ in range(max(1, repeat)):
-        for _name, pts, dist_m in trips:
+    if warmup > 0:
+        # Warmup pass 0 serves as the first-pass measurement.
+        for name, pts, dist_m in trips:
             try:
                 body, ms = client.post_json("/v1/route", {"waypoints": pts, **base_payload})
-                warm_all.append(ms)
+                cold_all.append(ms)
+                cold_works.append(int(body.get("meta", {}).get("work", 0)))
+                cold_by_bucket[distance_bucket(dist_m)].append(ms)
+            except HttpError as exc:
+                first_pass_failed += 1
+                sys.stderr.write(f"warn: /v1/route (warmup) {name}: {exc}\n")
+
+        for _ in range(warmup - 1):
+            for name, pts, _dist_m in trips:
+                try:
+                    client.post_json("/v1/route", {"waypoints": pts, **base_payload})
+                except HttpError as exc:
+                    sys.stderr.write(f"warn: /v1/route (warmup) {name}: {exc}\n")
+
+    ok = 0
+    for pass_idx in range(max(1, repeat)):
+        for name, pts, dist_m in trips:
+            b = distance_bucket(dist_m)
+            try:
+                body, ms = client.post_json("/v1/route", {"waypoints": pts, **base_payload})
                 w = int(body.get("meta", {}).get("work", 0))
+                if warmup == 0 and pass_idx == 0:
+                    cold_all.append(ms)
+                    cold_works.append(w)
+                    cold_by_bucket[b].append(ms)
+                warm_all.append(ms)
                 warm_works.append(w)
-                b = distance_bucket(dist_m)
                 warm_by_bucket[b].append(ms)
                 warm_works_by_bucket[b].append(w)
                 ok += 1
-            except HttpError:
+            except HttpError as exc:
+                if warmup == 0 and pass_idx == 0:
+                    first_pass_failed += 1
                 failed += 1
+                failed_by_bucket[b] += 1
+                sys.stderr.write(f"warn: /v1/route {name}: {exc}\n")
 
     buckets_out: dict[str, Any] = {}
     for b in BUCKET_ORDER:
-        if warm_by_bucket[b]:
+        n_trips = sum(1 for _, _, d in trips if distance_bucket(d) == b)
+        if n_trips > 0 and (warm_by_bucket[b] or failed_by_bucket[b] > 0):
             buckets_out[b] = {
-                "trips": sum(1 for _, _, d in trips if distance_bucket(d) == b),
+                "trips": n_trips,
+                "ok": len(warm_by_bucket[b]),
+                "failed": failed_by_bucket[b],
                 "first_pass": summarize_latencies(cold_by_bucket[b]),
                 "warm": summarize_latencies(warm_by_bucket[b], warm_works_by_bucket[b]),
             }
@@ -171,6 +183,7 @@ def benchmark_route_workload(
         "trips": len(trips),
         "ok": ok,
         "failed": failed,
+        "first_pass_failed": first_pass_failed,
         "first_pass": summarize_latencies(cold_all, cold_works),
         "warm": summarize_latencies(warm_all, warm_works),
         "buckets": buckets_out,
@@ -186,7 +199,14 @@ def benchmark_endpoint_batch(
     repeat: int,
 ) -> dict[str, Any]:
     if not payloads:
-        return {"cases": 0, "ok": 0, "failed": 0, "first_pass": summarize_latencies([]), "warm": summarize_latencies([])}
+        return {
+            "cases": 0,
+            "ok": 0,
+            "failed": 0,
+            "first_pass_failed": 0,
+            "first_pass": summarize_latencies([]),
+            "warm": summarize_latencies([]),
+        }
 
     cold_ms: list[float] = []
     cold_w: list[int] = []
@@ -194,36 +214,47 @@ def benchmark_endpoint_batch(
     warm_w: list[int] = []
     ok = 0
     failed = 0
+    first_pass_failed = 0
 
-    for p in payloads:
-        try:
-            body, ms = client.post_json(endpoint, p)
-            cold_ms.append(ms)
-            cold_w.append(int(body.get("meta", {}).get("work", 0)))
-        except HttpError:
-            failed += 1
-
-    for _ in range(max(0, warmup - 1)):
-        for p in payloads:
-            try:
-                client.post_json(endpoint, p)
-            except HttpError:
-                pass
-
-    for _ in range(max(1, repeat)):
-        for p in payloads:
+    if warmup > 0:
+        for idx, p in enumerate(payloads):
             try:
                 body, ms = client.post_json(endpoint, p)
+                cold_ms.append(ms)
+                cold_w.append(int(body.get("meta", {}).get("work", 0)))
+            except HttpError as exc:
+                first_pass_failed += 1
+                sys.stderr.write(f"warn: {endpoint} (warmup) case {idx}: {exc}\n")
+
+        for _ in range(warmup - 1):
+            for idx, p in enumerate(payloads):
+                try:
+                    client.post_json(endpoint, p)
+                except HttpError as exc:
+                    sys.stderr.write(f"warn: {endpoint} (warmup) case {idx}: {exc}\n")
+
+    for pass_idx in range(max(1, repeat)):
+        for idx, p in enumerate(payloads):
+            try:
+                body, ms = client.post_json(endpoint, p)
+                w = int(body.get("meta", {}).get("work", 0))
+                if warmup == 0 and pass_idx == 0:
+                    cold_ms.append(ms)
+                    cold_w.append(w)
                 warm_ms.append(ms)
-                warm_w.append(int(body.get("meta", {}).get("work", 0)))
+                warm_w.append(w)
                 ok += 1
-            except HttpError:
+            except HttpError as exc:
+                if warmup == 0 and pass_idx == 0:
+                    first_pass_failed += 1
                 failed += 1
+                sys.stderr.write(f"warn: {endpoint} case {idx}: {exc}\n")
 
     return {
         "cases": len(payloads),
         "ok": ok,
         "failed": failed,
+        "first_pass_failed": first_pass_failed,
         "first_pass": summarize_latencies(cold_ms, cold_w),
         "warm": summarize_latencies(warm_ms, warm_w),
     }
@@ -303,6 +334,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ("Distance sidecar (`.hier.dist`)", "distance"),
             ("Scalar weights (`.hier.<hash>`)", "weights"),
             ("Turn-Table CCH (`.tt`)", "turn_tables"),
+            ("Other sidecars", "other"),
         ):
             if comps.get(key, 0.0) > 0:
                 lines.append(f"| {label} | {comps[key]:.2f} MB |")
@@ -313,6 +345,25 @@ def render_markdown(report: dict[str, Any]) -> str:
         if srv.get("warm_rss_mb") is not None:
             lines.append(f"| Warm serving RSS | {srv['warm_rss_mb']:.1f} MiB |")
         lines.append("")
+
+    def _fmt_ms(stats: dict[str, Any], key: str, bold: bool = False) -> str:
+        if stats.get("count", 1) == 0:
+            return "—"
+        val = f"{stats[key]:.2f} ms"
+        return f"**{val}**" if bold else val
+
+    def _fmt_work(stats: dict[str, Any]) -> str:
+        if stats.get("count", 1) == 0:
+            return "—"
+        return f"{stats['p50_work']:,}"
+
+    def _fail_note(failed_n: int, fp_failed_n: int = 0) -> str:
+        parts: list[str] = []
+        if failed_n > 0:
+            parts.append(f"{failed_n} failed")
+        if fp_failed_n > 0:
+            parts.append(f"{fp_failed_n} first-pass failed")
+        return f" *(⚠ {', '.join(parts)})*" if parts else ""
 
     # Routing latency table
     routes = report.get("routes", {})
@@ -329,21 +380,25 @@ def render_markdown(report: dict[str, Any]) -> str:
             if len(active_buckets) > 1:
                 for b in active_buckets:
                     bd = buckets[b]
-                    fp = bd["first_pass"]["p50_ms"]
+                    fp = bd["first_pass"]
                     w = bd["warm"]
+                    note = _fail_note(bd.get("failed", 0))
                     lines.append(
-                        f"| `{name}` | {BUCKET_LABELS[b]} | {bd['trips']} | "
-                        f"{fp:.2f} ms | **{w['p50_ms']:.2f} ms** | {w['p95_ms']:.2f} ms | "
-                        f"{w['p99_ms']:.2f} ms | {w['p50_work']:,} |"
+                        f"| `{name}`{note} | {BUCKET_LABELS[b]} | {bd['trips']} | "
+                        f"{_fmt_ms(fp, 'p50_ms')} | {_fmt_ms(w, 'p50_ms', bold=True)} | "
+                        f"{_fmt_ms(w, 'p95_ms')} | {_fmt_ms(w, 'p99_ms')} | {_fmt_work(w)} |"
                     )
             else:
                 b_label = BUCKET_LABELS[active_buckets[0]] if active_buckets else "All"
-                fp = data["first_pass"]["p50_ms"]
+                fp = data["first_pass"]
                 w = data["warm"]
+                note = _fail_note(data.get("failed", 0), data.get("first_pass_failed", 0))
+                if data.get("ok", 0) == 0 and data.get("failed", 0) == 0:
+                    continue
                 lines.append(
-                    f"| `{name}` | {b_label} | {data['trips']} | "
-                    f"{fp:.2f} ms | **{w['p50_ms']:.2f} ms** | {w['p95_ms']:.2f} ms | "
-                    f"{w['p99_ms']:.2f} ms | {w['p50_work']:,} |"
+                    f"| `{name}`{note} | {b_label} | {data['trips']} | "
+                    f"{_fmt_ms(fp, 'p50_ms')} | {_fmt_ms(w, 'p50_ms', bold=True)} | "
+                    f"{_fmt_ms(w, 'p95_ms')} | {_fmt_ms(w, 'p99_ms')} | {_fmt_work(w)} |"
                 )
         lines.append("")
 
@@ -355,14 +410,21 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("| Workload | Cases | First-Pass p50 | Warm p50 | Warm p95 | Warm p99 | Median Work |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|")
         for name, data in ext.items():
-            if not data or data.get("ok", 0) == 0:
+            if not data:
                 continue
-            fp = data["first_pass"]["p50_ms"]
+            ok_n = data.get("ok", 0)
+            fail_n = data.get("failed", 0)
+            fp_fail_n = data.get("first_pass_failed", 0)
+            if ok_n == 0 and fail_n == 0 and fp_fail_n == 0:
+                continue
+            fp = data["first_pass"]
             w = data["warm"]
             cases = data.get("cases", data.get("trips", 0))
+            note = _fail_note(fail_n, fp_fail_n)
             lines.append(
-                f"| `{name}` | {cases} | {fp:.2f} ms | **{w['p50_ms']:.2f} ms** | "
-                f"{w['p95_ms']:.2f} ms | {w['p99_ms']:.2f} ms | {w['p50_work']:,} |"
+                f"| `{name}`{note} | {cases} | {_fmt_ms(fp, 'p50_ms')} | "
+                f"{_fmt_ms(w, 'p50_ms', bold=True)} | {_fmt_ms(w, 'p95_ms')} | "
+                f"{_fmt_ms(w, 'p99_ms')} | {_fmt_work(w)} |"
             )
         lines.append("")
 

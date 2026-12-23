@@ -300,9 +300,11 @@ def classify_disk_footprint(graph_path: Path) -> dict[str, Any]:
     for p in sorted(parent.glob(f"{prefix}*")):
         if not p.is_file():
             continue
+        suffix = p.name[len(prefix):]
+        if suffix != "" and not suffix.startswith("."):
+            continue
         sz = p.stat().st_size
         files[p.name] = sz
-        suffix = p.name[len(prefix):]
         if suffix == "":
             categories["graph_swmap"] += sz
         elif suffix == ".areas":
@@ -397,6 +399,11 @@ class KeepAliveClient:
                 self.close()
                 if attempt == 1:
                     raise
+            except HttpError:
+                raise
+            except Exception:
+                self.close()
+                raise
         raise RuntimeError("unreachable")
 
     def get_json(self, path: str) -> tuple[dict[str, Any], float]:

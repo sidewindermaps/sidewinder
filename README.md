@@ -54,7 +54,7 @@ Measured with `python3 bench/perf.py` on `3.4.0` (`32cf12c`, Apple M5 10-core, 2
 - **Full stack build:** **`16.9 s`** total (`build` `2.54 s` / `439 MiB`, `areas` `2.99 s` / `659 MiB`, `hierarchy` + 5 scalar CCH + `SWDIST01` + 3 `SWTTCH02` `.tt` in `11.36 s` / **`911 MiB`** peak RSS).
 - **Footprint & serving:** `1,002 MB` total on disk (`425 MB` `.swmap`, `13 MB` `.areas`, `53 MB` `--no-down` `.hier`, `14 MB` `.hier.dist`, `139 MB` 5 scalar weights, `359 MB` 3 `SWTTCH02` `.tt`); server ready in **`0.11 s`**, warm serving RSS **`547 MiB`**.
 
-| Workload | Short (`<15 km`) | Medium (`15–150 km`) | Long (`185–510 km`) |
+| Workload | Short (`<15 km`) | Medium (`15–150 km`) | Long (`>=150 km`) |
 |---|---:|---:|---:|
 | Car `fastest` (`SWTTCH02`, slim / default) | **0.36** / 0.39 ms | **0.56** / 0.62 ms | **0.95** / 1.07 ms |
 | Bike `direct` (`SWTTCH02`, slim / default) | **0.50** / 0.51 ms | **1.00** / 1.17 ms | **2.47** / 4.10 ms |
@@ -88,7 +88,7 @@ Measured in native `linux/arm64` containers over persistent loopback HTTP/1.1 on
 | Walk, 2.5 km | **0.39 ms** | — | 1.78 ms (LM) | 3.83 ms |
 | Bike matrix, 1×20 | **2.36–2.71 ms** | 3.36 ms | — | 27.6 ms |
 | 20-min bike isochrone (3 bands) | 48–54 ms | — | 232 ms (LM) | **21.7 ms** |
-| Build time / warm RSS (6 CPUs) | **21.7–37.9 s** / **721–905 MiB** | 283–381 s / 1.0–1.2 GiB | 97–338 s / 2.7–3.0 GiB | 61.5 s / 4.66 GiB |
+| Build time / warm RSS (6 CPUs) | **21.7–37.9 s** / **721–905 MiB** | 283–381 s / 1.0–1.2 GiB | 97–338 s / 2.6–3.0 GiB | 61.5 s / 4.55 GiB |
 
 ### Cold-disk `SWTTCH02` and continental scale
 

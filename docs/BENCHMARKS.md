@@ -11,7 +11,7 @@ Measured on `2026-12-23` using `python3 bench/perf.py` with Sidewinder `3.4.0` (
 - **Machine:** Apple M5 (10 physical / 10 logical cores, 24.0 GiB RAM), macOS 27.2.1 (`arm64`)
 - **Dataset:** Geofabrik `missouri-latest.osm.pbf` (`198.78 MB`, SHA-256 `d72e00feed2fa35546c94a509c2449bc406f0185a74f2cb1136989867b8fc7a9`, OSM `2026-10-12T20:21:35Z`, `2,066,438` junctions, `2,653,650` stretches, no DEM)
 - **Stack:** `SWMAP005` (`--format 5`) + `.areas` + `--no-down` `.hier` + `SWDIST01` (`--distance`) + 5 scalar CCH weights (`safer,direct,explore,walk-direct,car`) + 3 `SWTTCH02` Turn-Table CCH sidecars (`--tt-format 2 --tt-hot-min 512`: `safer,direct,car`)
-- **Methodology:** Persistent HTTP/1.1 keep-alive loopback (`127.0.0.1`), `bench/trips-missouri.json` (12 urban `<15 km`, 8 regional `15–150 km`, 6 cross-state `185–510 km`; 10 short trips `<=6 km` for walking), 1 warmup pass followed by 5 timed passes. Because `perf.py --pbf` starts `sidewinder serve` right after building, OS page caches are warm; see [Section 3](#3-cold-disk-vs-warm-turn-table-cch-swttch02) for true cold-disk page-fault measurements.
+- **Methodology:** Persistent HTTP/1.1 keep-alive loopback (`127.0.0.1`), `bench/trips-missouri.json` (12 urban `<15 km`, 8 regional `15–150 km`, 6 cross-state `>=150 km`; 10 short trips `<=6 km` for walking), 1 warmup pass followed by 5 timed passes. Because `perf.py --pbf` starts `sidewinder serve` right after building, OS page caches are warm; see [Section 3](#3-cold-disk-vs-warm-turn-table-cch-swttch02) for true cold-disk page-fault measurements.
 
 ### Build Time, Peak RSS, and Disk Footprint
 
@@ -32,20 +32,20 @@ Slim mode sets `geometry: "polyline", classes: false, infra: false, crossings: f
 |---|---|---:|---:|---:|---:|---:|
 | `car/fastest` *(slim / default)* | Short (`<15 km`) | 12 | **`0.36`** / `0.39 ms` | `0.44` / `0.48 ms` | `0.45` / `0.51 ms` | `243` |
 | `car/fastest` *(slim / default)* | Medium (`15–150 km`) | 8 | **`0.56`** / `0.62 ms` | `0.78` / `0.88 ms` | `0.79` / `0.91 ms` | `433` |
-| `car/fastest` *(slim / default)* | Long (`185–510 km`) | 6 | **`0.95`** / `1.07 ms` | `1.28` / `1.43 ms` | `1.36` / `1.43 ms` | `584` |
+| `car/fastest` *(slim / default)* | Long (`>=150 km`) | 6 | **`0.95`** / `1.07 ms` | `1.28` / `1.43 ms` | `1.36` / `1.43 ms` | `584` |
 | `bike/direct` *(slim / default)* | Short (`<15 km`) | 12 | **`0.50`** / `0.51 ms` | `0.72` / `0.73 ms` | `0.74` / `0.75 ms` | `353` |
 | `bike/direct` *(slim / default)* | Medium (`15–150 km`) | 8 | **`1.00`** / `1.17 ms` | `1.39` / `1.66 ms` | `1.51` / `1.66 ms` | `528` |
-| `bike/direct` *(slim / default)* | Long (`185–510 km`) | 6 | **`2.47`** / `4.10 ms` | `3.33` / `4.88 ms` | `3.47` / `5.22 ms` | `766` |
+| `bike/direct` *(slim / default)* | Long (`>=150 km`) | 6 | **`2.47`** / `4.10 ms` | `3.33` / `4.88 ms` | `3.47` / `5.22 ms` | `766` |
 | `bike/safer` *(slim / default)* | Short (`<15 km`) | 12 | **`0.48`** / `0.51 ms` | `0.68` / `0.75 ms` | `0.71` / `0.76 ms` | `351` |
 | `bike/safer` *(slim / default)* | Medium (`15–150 km`) | 8 | **`0.99`** / `1.21 ms` | `79.1` / `78.7 ms` | `80.9` / `88.9 ms` | `578` |
-| `bike/safer` *(default)* | Long (`185–510 km`) | 6 | `487.4 ms` | `820.8 ms` | `827.3 ms` | `2,734,930` |
+| `bike/safer` *(default)* | Long (`>=150 km`) | 6 | `487.4 ms` | `820.8 ms` | `827.3 ms` | `2,734,930` |
 | `walk/chill` (`sides: true`) | Short (`<=6 km`) | 10 | **`5.27 ms`** | `15.68 ms` | `16.03 ms` | `29,574` |
 | `bike/custom` (`parks=1.8, busy=0.3, hills=0.45, newRider`) | Short (`<15 km`) | 12 | **`3.50 ms`** | `11.29 ms` | `11.44 ms` | `17,280` |
 | `bike/custom` (`parks=1.8, busy=0.3, hills=0.45, newRider`) | Medium (`15–150 km`) | 8 | `116.1 ms` | `869.7 ms` | `915.4 ms` | `620,014` |
-| `bike/custom` (`parks=1.8, busy=0.3, hills=0.45, newRider`) | Long (`185–510 km`) | 6 | `924.5 ms` | `2,302 ms` | `2,399 ms` | `5,456,662` |
+| `bike/custom` (`parks=1.8, busy=0.3, hills=0.45, newRider`) | Long (`>=150 km`) | 6 | `924.5 ms` | `2,302 ms` | `2,399 ms` | `5,456,662` |
 | `car/custom` (`motorways=0.25, avoidTolls`) | Short (`<15 km`) | 12 | **`1.29 ms`** | `5.07 ms` | `5.35 ms` | `3,363` |
 | `car/custom` (`motorways=0.25, avoidTolls`) | Medium (`15–150 km`) | 8 | `32.4 ms` | `83.9 ms` | `130.9 ms` | `193,559` |
-| `car/custom` (`motorways=0.25, avoidTolls`) | Long (`185–510 km`) | 6 | `173.9 ms` | `276.4 ms` | `279.3 ms` | `1,320,793` |
+| `car/custom` (`motorways=0.25, avoidTolls`) | Long (`>=150 km`) | 6 | `173.9 ms` | `276.4 ms` | `279.3 ms` | `1,320,793` |
 
 *Note on long `bike/safer` latency:* Cross-state `bike/safer` trips frequently exceed twice `direct`'s distance and therefore trigger Safer's detour-cap retry ladder (`safer-at-*` rungs). Adding `safer-at-1600,safer-at-6400` to `--customize` accelerates those retry searches on regional and continental deployments.
 
@@ -153,8 +153,8 @@ Measured on `2026-12-23` (`3.3.0`, identical graph/hierarchy/TT formats in `3.4.
 Every routing engine optimizes for a different point in the build-time / memory / flexibility / query-speed triangle:
 
 - **OSRM CH:** Faster on static short-distance queries (`~0.1–0.2 ms` engine / `0.62 ms` HTTP on 8 km bike `direct` vs. `0.71 ms` in the `2026-12-14` container run) and very large square (`N×N`) many-to-many PHAST tables. Trade-off: single profile per build, much slower preprocessing (`283–381 s` on Missouri), and no per-request custom profiles.
-- **Valhalla:** Smaller disk footprint (`502 MB` vs. `1,002 MB` with 3 `.tt` sidecars on Missouri), faster coarse-grid isochrones (`21.7 ms` vs. `48–72 ms` for Sidewinder's barrier-aware contour grid), and built-in live traffic ingestion, commercial truck costing, and large time-distance matrices. Trade-off: slower single-pair route latency on long distances (`17–424 ms`) and higher warm serving RSS (`4.66 GiB` on Missouri).
-- **GraphHopper:** Mature JVM ecosystem, expressive custom-model rules, and commercial vehicle routing / fleet optimization (VRP/jsprit) tooling. Trade-off: longer CH build times (`97–338 s` on Missouri) and higher JVM serving RSS (`2.7–3.0 GiB`).
+- **Valhalla:** Smaller disk footprint (`502 MB` vs. `1,002 MB` with 3 `.tt` sidecars on Missouri), faster coarse-grid isochrones (`21.7 ms` vs. `48–72 ms` for Sidewinder's barrier-aware contour grid), and built-in live traffic ingestion, commercial truck costing, and large time-distance matrices. Trade-off: slower single-pair route latency on long distances (`17–424 ms`) and higher warm serving RSS (`4.55 GiB` on Missouri).
+- **GraphHopper:** Mature JVM ecosystem, expressive custom-model rules, and commercial vehicle routing / fleet optimization (VRP/jsprit) tooling. Trade-off: longer CH build times (`97–338 s` on Missouri) and higher JVM serving RSS (`2.6–3.0 GiB`).
 - **Sidewinder's deliberate non-goals and trade-offs:**
   - **No live traffic, no truck routing, no fleet VRP:** Driving models posted open-road speeds, turn delays, and private-enclave access rather than real-time traffic feeds, axle/hazmat restrictions, or multi-vehicle dispatch.
   - **Per-profile `.tt` disk footprint:** Opting into Turn-Table CCH (`--turn-tables`) adds `~90–152 MB`/profile on Missouri and `~4.7–13.4 GB`/profile on continental extracts. Profiles without a `.tt` sidecar route on scalar CCH potentials (`1–22 ms` on Missouri `direct`/`car`), and custom per-request profiles run exact CCH-guided A\* (or can be promoted to cached `.w`/`.tt` sidecars via `POST /v1/profiles/prepare`).

@@ -160,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", default="bike", choices=["bike", "walk", "car"])
     ap.add_argument("--profile", default="safer", help="Sidewinder profile")
     ap.add_argument("--slim", action="store_true", help="Request slim polyline+steps responses from Sidewinder")
+    ap.add_argument("--no-annotate", action="store_true", help="Skip /v1/annotate quality scoring and report routing timings only")
     ap.add_argument("--warmup", type=int, default=1, help="Warmup passes per engine before timing")
     ap.add_argument("--repeat", type=int, default=5, help="Timed passes per trip per engine")
     ap.add_argument("--out", help="Optional JSON report path")
@@ -204,8 +205,9 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         pass
 
-            dist_m = line_m_total = matched_m = prot_m = 0.0
-            unlit = ok = 0
+            dist_m = 0.0
+            annotated_dist_m = annotated_line_m = matched_m = prot_m = 0.0
+            unlit = ok = annotated_ok = 0
             trip_medians: list[float] = []
             per_trip: dict[str, Any] = {}
 
@@ -223,48 +225,58 @@ def main(argv: list[str] | None = None) -> int:
                         break
                 if not samples:
                     continue
-                try:
-                    scored = score_line_via_annotate(sw_client, coords, args.mode) if args.mode != "car" else {
-                        "line_m": d,
-                        "protected_m": 0.0,
-                        "crossings": 0,
-                        "unlit_crossings": 0,
-                        "matched": 1.0,
-                    }
-                except Exception as exc:
-                    sys.stderr.write(f"{label} {name} annotate: {exc}\n")
-                    continue
 
                 ok += 1
                 dist_m += d
-                line_m_total += scored["line_m"]
-                matched_m += scored["matched"] * scored["line_m"]
-                prot_m += scored["protected_m"]
-                unlit += scored["unlit_crossings"]
                 med_ms = percentile(samples, 0.50)
                 trip_medians.append(med_ms)
-                per_trip[name] = {
+                trip_entry: dict[str, Any] = {
                     "distance_m": round(d, 1),
                     "p50_ms": round(med_ms, 3),
                     "samples_ms": [round(s, 3) for s in samples],
-                    **scored,
                 }
 
-            denom = max(1.0, dist_m)
-            matched_pct = matched_m / max(1.0, line_m_total) * 100.0 if line_m_total > 0.0 else 0.0
+                can_annotate = (
+                    not args.no_annotate
+                    and args.mode != "car"
+                    and d <= 300_000.0
+                    and 2 <= len(coords) <= 10_000
+                )
+                if can_annotate:
+                    try:
+                        scored = score_line_via_annotate(sw_client, coords, args.mode)
+                        annotated_ok += 1
+                        annotated_dist_m += d
+                        annotated_line_m += scored["line_m"]
+                        matched_m += scored["matched"] * scored["line_m"]
+                        prot_m += scored["protected_m"]
+                        unlit += scored["unlit_crossings"]
+                        trip_entry.update(scored)
+                    except Exception as exc:
+                        sys.stderr.write(f"{label} {name} annotate: {exc}\n")
+                        trip_entry["annotate_error"] = str(exc)
+
+                per_trip[name] = trip_entry
+
+            matched_pct = (matched_m / annotated_line_m * 100.0) if annotated_line_m > 0.0 else None
+            prot_pct = (prot_m / annotated_dist_m * 100.0) if annotated_dist_m > 0.0 else None
             p50 = percentile(trip_medians, 0.50)
             p95 = percentile(trip_medians, 0.95)
+            matched_str = f"{matched_pct:>7.1f}%" if matched_pct is not None else f"{'n/a':>8}"
+            prot_str = f"{prot_pct:>7.1f}%" if prot_pct is not None else f"{'n/a':>8}"
+            unlit_str = f"{unlit:>8}" if annotated_ok > 0 else f"{'n/a':>8}"
             print(
                 f"{label:<28} {ok:>4} {dist_m / 1000.0:>9.2f} "
-                f"{matched_pct:>7.1f}% {prot_m / denom * 100.0:>7.1f}% "
-                f"{unlit:>8} {p50:>8.2f} {p95:>8.2f}"
+                f"{matched_str} {prot_str} "
+                f"{unlit_str} {p50:>8.2f} {p95:>8.2f}"
             )
             engines_out[label] = {
                 "ok": ok,
+                "annotated_ok": annotated_ok,
                 "total_km": round(dist_m / 1000.0, 3),
-                "matched_pct": round(matched_pct, 2),
-                "protected_pct": round(prot_m / denom * 100.0, 2),
-                "unlit_crossings": unlit,
+                "matched_pct": round(matched_pct, 2) if matched_pct is not None else None,
+                "protected_pct": round(prot_pct, 2) if prot_pct is not None else None,
+                "unlit_crossings": unlit if annotated_ok > 0 else None,
                 "p50_ms": round(p50, 3),
                 "p95_ms": round(p95, 3),
                 "trips": per_trip,
