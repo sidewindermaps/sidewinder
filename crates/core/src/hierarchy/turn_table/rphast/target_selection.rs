@@ -1148,13 +1148,13 @@ impl TurnTableRphastQuery {
                     break;
                 };
                 advance_pair_pos1(&mut chains1, x1, rec.parent_pos);
-                if rec.tot_up == 0 {
-                    continue;
-                }
                 let d = rec.deg;
                 if d != f_deg {
                     ok = false;
                     break;
+                }
+                if rec.tot_up == 0 {
+                    continue;
                 }
                 let t_star = rec.t_star;
                 self.out_f_tmp.clear();
@@ -1237,9 +1237,6 @@ impl TurnTableRphastQuery {
                     break;
                 };
                 advance_pair_pos1(&mut chains1, x1, cold_rec.parent_pos);
-                if cold_rec.tot_up == 0 {
-                    continue;
-                }
                 if (cold_rec.node_id as usize) >= g.n_nodes() {
                     ok = false;
                     break;
@@ -1249,6 +1246,9 @@ impl TurnTableRphastQuery {
                 if d != cold_rec.deg || d != f_deg {
                     ok = false;
                     break;
+                }
+                if cold_rec.tot_up == 0 {
+                    continue;
                 }
                 self.out_f_tmp.clear();
                 self.out_f_tmp.resize(d, INF);
@@ -1361,12 +1361,13 @@ impl TurnTableRphastQuery {
 
     /// Runs the descending-rank linear downward sweep over `sel` using the
     /// forward climb results in `self.nodes_f` / `self.dist_f`.
+    /// Returns `Ok(false)` if any forward slot's degree disagrees with `sel`.
     fn sweep_down<const TRACK_PARENTS: bool>(
         &mut self,
         sel: &TurnTableTargetSelection,
         work: &mut WorkBatch<'_>,
         settled: &mut usize,
-    ) -> Result<(), SearchStopped> {
+    ) -> Result<bool, SearchStopped> {
         let k = sel.ranks.len();
         let total_ports = *sel.port_off.last().unwrap_or(&0) as usize;
         self.dist_in.clear();
@@ -1392,8 +1393,12 @@ impl TurnTableRphastQuery {
             let p_lo = sel.port_off[idx] as usize;
             let p_hi = sel.port_off[idx + 1] as usize;
             let f_lo = slot.dist_off as usize;
+            let n_ports = p_hi - p_lo;
+            if n_ports != slot.deg as usize || f_lo + n_ports > self.dist_f.len() {
+                return Ok(false);
+            }
             let mut any = false;
-            for p in 0..(p_hi - p_lo) {
+            for p in 0..n_ports {
                 let df = self.dist_f[f_lo + p];
                 if df.is_finite() {
                     self.dist_in[p_lo + p] = df;
@@ -1409,7 +1414,7 @@ impl TurnTableRphastQuery {
         }
 
         if min_active >= k {
-            return Ok(());
+            return Ok(true);
         }
 
         let first_edge = &sel.first_edge;
@@ -1465,7 +1470,7 @@ impl TurnTableRphastQuery {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Computes exact public-network 1-junction-turn shortest-path costs from
@@ -1513,7 +1518,11 @@ impl TurnTableRphastQuery {
                 pair
             }
         };
-        self.sweep_down::<false>(sel, &mut work, &mut settled).expect("uncontrolled query never stops");
+        if !self.sweep_down::<false>(sel, &mut work, &mut settled).expect("uncontrolled query never stops") {
+            drop(work);
+            out.fill(INF);
+            return;
+        }
         drop(work);
 
         for (spec, cell) in sel.targets.iter().zip(out.iter_mut()) {
@@ -1623,7 +1632,11 @@ impl TurnTableRphastQuery {
         let mut settled = 0usize;
         let mut work = control.batch();
         let (w_sf, w_sb) = self.climb_forward::<true>(ctx, src, &mut work, &mut settled)?;
-        self.sweep_down::<true>(sel, &mut work, &mut settled)?;
+        if !self.sweep_down::<true>(sel, &mut work, &mut settled)? {
+            drop(work);
+            out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
+            return Ok(settled);
+        }
         drop(work);
 
         for (spec, cell) in sel.targets.iter().zip(out.iter_mut()) {
@@ -1751,7 +1764,11 @@ impl TurnTableRphastQuery {
             out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
             return Ok(settled);
         };
-        self.sweep_down::<true>(sel, &mut work, &mut settled)?;
+        if !self.sweep_down::<true>(sel, &mut work, &mut settled)? {
+            drop(work);
+            out.fill(MatrixCell::Fallback(Outcome::UnpackFallback));
+            return Ok(settled);
+        }
         drop(work);
 
         for (spec, cell) in sel.targets.iter().zip(out.iter_mut()) {

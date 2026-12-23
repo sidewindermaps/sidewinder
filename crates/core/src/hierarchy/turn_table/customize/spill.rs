@@ -2235,4 +2235,34 @@ mod v2_bucket_tests {
             assert!(sum <= 1_500_000, "hot bucket {b} weight {sum} exceeded 1.5x target");
         }
     }
+
+    #[test]
+    fn compute_v2_bucket_bounds_edge_cases() {
+        // n == 0, hot_count == 0
+        assert_eq!(compute_v2_bucket_bounds(&[], 0, 32, 96, 1_000_000), vec![0]);
+
+        // hot_count == 0 (all cold, single bucket and multi-bucket)
+        let cold_small = vec![100u32; 5];
+        assert_eq!(compute_v2_bucket_bounds(&cold_small, 0, 32, 96, 1_000_000), vec![0, 5]);
+        let cold_multi = vec![400_000u32; 10];
+        let b_cold = compute_v2_bucket_bounds(&cold_multi, 0, 32, 96, 1_000_000);
+        assert_eq!(b_cold.first().copied(), Some(0));
+        assert_eq!(b_cold.last().copied(), Some(10));
+        assert!(b_cold.len() >= 4, "expected multiple cold buckets: {b_cold:?}");
+        for w in b_cold.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+
+        // hot_count == n (all hot, single bucket and multi-bucket)
+        let hot_small = vec![100u32; 5];
+        assert_eq!(compute_v2_bucket_bounds(&hot_small, 5, 32, 96, 1_000_000), vec![0, 5]);
+        let hot_multi = vec![400_000u32; 10];
+        let b_hot = compute_v2_bucket_bounds(&hot_multi, 10, 32, 96, 1_000_000);
+        assert_eq!(b_hot.first().copied(), Some(0));
+        assert_eq!(b_hot.last().copied(), Some(10));
+        assert!(b_hot.len() >= 4, "expected multiple hot buckets: {b_hot:?}");
+        for w in b_hot.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+    }
 }

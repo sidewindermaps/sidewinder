@@ -1698,12 +1698,12 @@ impl SharedForwardQuery {
                 return Ok(false);
             };
             Self::advance_pair_pos1(&mut self.chains_b, x1, rec.parent_pos);
-            if rec.tot_dn == 0 {
-                return Ok(true);
-            }
             let d = rec.deg;
             if d != b_deg {
                 return Ok(false);
+            }
+            if rec.tot_dn == 0 {
+                return Ok(true);
             }
             let t_star = rec.t_star;
             self.in_b.clear();
@@ -1781,9 +1781,6 @@ impl SharedForwardQuery {
                 return Ok(false);
             };
             Self::advance_pair_pos1(&mut self.chains_b, x1, cold_rec.parent_pos);
-            if cold_rec.tot_dn == 0 {
-                return Ok(true);
-            }
             if (cold_rec.node_id as usize) >= g.n_nodes() {
                 return Ok(false);
             }
@@ -1791,6 +1788,9 @@ impl SharedForwardQuery {
             let d = arcs.len();
             if d != cold_rec.deg || d != b_deg {
                 return Ok(false);
+            }
+            if cold_rec.tot_dn == 0 {
+                return Ok(true);
             }
             self.in_b.clear();
             self.in_b.resize(d, INF);

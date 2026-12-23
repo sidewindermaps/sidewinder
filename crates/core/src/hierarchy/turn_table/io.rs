@@ -1078,7 +1078,7 @@ mod tests {
         let n = base_v2.n;
         assert!(hot_count >= 2 && hot_count < n, "need both hot and cold records");
 
-        let write_mutated_with_index = |tag: &str, block_off: &[u64], rec_rel: &[u32], recs: &[u8]| {
+        let write_mutated_full = |tag: &str, meta_bytes: &[u8], block_off: &[u64], rec_rel: &[u32], recs: &[u8]| {
             let p = dir.join(format!("{tag}.tt"));
             let mut w = crate::sections::Writer::staged(&p, MAGIC_V2, 7).unwrap();
             w.write("graph_id", &g.graph_id).unwrap();
@@ -1096,10 +1096,12 @@ mod tests {
                 f.seek(SeekFrom::Start(rec_off)).unwrap();
                 f.write_all(recs).unwrap();
             }
-            w.write("meta", &base_meta).unwrap();
+            w.write("meta", meta_bytes).unwrap();
             w.commit().unwrap();
             p
         };
+        let write_mutated_with_index =
+            |tag: &str, block_off: &[u64], rec_rel: &[u32], recs: &[u8]| write_mutated_full(tag, &base_meta, block_off, rec_rel, recs);
         let write_mutated = |tag: &str, recs: &[u8]| write_mutated_with_index(tag, &base_block_off, &base_rec_rel, recs);
 
         let snap_for_pos = |pos: u32| -> crate::search::Snap {
@@ -1319,6 +1321,115 @@ mod tests {
             recs[s + 4] = (recs[s + 4] & !0x07) | bad_deg;
             let p = write_mutated("bad-header-deg", &recs);
             exercise_lazy("bad-header-deg", &p, Some(pos));
+        }
+
+        // Case 8a: Hot `tot_up == 0` record (`pos == 0`) with valid framing & inflated `deg`,
+        // verifying `TurnTableRphastQuery` rejects `d != f_deg` before skipping `tot_up == 0`
+        // rather than panicking in `sweep_down`.
+        {
+            let pos = 0u32;
+            let (s, e) = base_v2.record_range(pos);
+            assert_eq!(s, 0);
+            let hv = base_v2.hot_climb(pos).unwrap();
+            assert_eq!(hv.tot_up, 0, "root pos 0 must have tot_up == 0");
+            let inflated_deg = hv.deg + 1;
+            let fake_t_star = vec![0.0f32; inflated_deg * inflated_deg];
+            let mut new_rec = Vec::new();
+            v2::encode_hot_record(pos, hv.node_id, inflated_deg, NONE, &fake_t_star, &[], &[], &[], &[], &[], &mut new_rec).unwrap();
+            let delta = new_rec.len() as isize - (e - s) as isize;
+            let new_hot_raw = (base_v2.hot_raw_bytes as isize + delta) as usize;
+            assert!(new_hot_raw <= base_v2.hot_bytes, "inflated root fits in hot page padding");
+            let mut recs = base_records.clone();
+            // Splice `new_rec` into the hot prefix and preserve `hot_bytes` / cold offsets.
+            let mut hot_prefix = Vec::with_capacity(base_v2.hot_bytes);
+            hot_prefix.extend_from_slice(&new_rec);
+            hot_prefix.extend_from_slice(&base_records[e..base_v2.hot_raw_bytes]);
+            hot_prefix.resize(base_v2.hot_bytes, 0);
+            recs[..base_v2.hot_bytes].copy_from_slice(&hot_prefix);
+            let mut rec_rel = base_rec_rel.clone();
+            for rel in &mut rec_rel[1..hot_count] {
+                *rel = (*rel as isize + delta) as u32;
+            }
+            let mut meta_val: Value = serde_json::from_slice(&base_meta).unwrap();
+            meta_val["hot_raw_bytes"] = serde_json::json!(new_hot_raw);
+            let meta_bytes = serde_json::to_vec(&meta_val).unwrap();
+            let p = write_mutated_full("hot-tot-up-zero-inflated-deg", &meta_bytes, &base_block_off, &rec_rel, &recs);
+            exercise_lazy("hot-tot-up-zero-inflated-deg", &p, Some(pos));
+
+            // Specifically assert `TurnTableRphastQuery` returns clean fallback / INF when seeded at pos 0.
+            let ctx = LoadContext {
+                g: &g,
+                hierarchy_id: &id,
+                topology: Arc::clone(&h),
+                down: None,
+                order: Arc::new(OnceLock::new()),
+            };
+            let tt = load_inner(&p, ctx, 0, false).unwrap().table;
+            let m = Metric::lazy(&g, params.clone()).with_turn_table(Some(Arc::clone(&tt)));
+            let ctrl = SearchControl::unlimited();
+            let src = snap_for_pos(pos);
+            let dsts: Vec<_> = (0..g.n_edges() as u32).step_by(4).map(|ed| at(&g, ed, 0.5)).collect();
+            let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts, &ctrl).unwrap();
+            let mut rp = TurnTableRphastQuery::default();
+            let mut cells = vec![MatrixCell::Unreachable; dsts.len()];
+            rp.one_to_many(&tt, &g, &m, &sel, &src, &ctrl, &mut cells).unwrap();
+            assert!(
+                cells.iter().all(|c| matches!(c, MatrixCell::Fallback(_))),
+                "hot tot_up==0 inflated deg must produce clean RPHAST fallback: {cells:?}"
+            );
+            let mut costs = vec![0.0f32; dsts.len()];
+            rp.one_to_many_costs(&tt, &g, &m, &sel, &src, &mut costs);
+            assert!(costs.iter().all(|c| !c.is_finite()), "hot tot_up==0 inflated deg must produce INF costs");
+        }
+
+        // Case 8b: Cold `tot_up == 0` record with valid framing & inflated `deg`,
+        // verifying `TurnTableRphastQuery` rejects `d != cold_rec.deg || d != f_deg`
+        // before skipping `tot_up == 0`.
+        {
+            let pos = hot_count as u32;
+            let (s, e) = base_v2.record_range(pos);
+            let mut dec = v2::ColdRecordDecoded::default();
+            v2::decode_cold_record(pos, &base_records[s..e], &mut dec).unwrap();
+            let inflated_deg = dec.deg + 1;
+            let mut new_rec = Vec::new();
+            v2::encode_cold_record(pos, dec.node_id, inflated_deg, NONE, &[], &[], &[], &[], &[], &mut new_rec).unwrap();
+            let mut recs = Vec::with_capacity(base_records.len() + new_rec.len());
+            recs.extend_from_slice(&base_records[..s]);
+            recs.extend_from_slice(&new_rec);
+            recs.extend_from_slice(&base_records[e..]);
+            let delta = new_rec.len() as isize - (e - s) as isize;
+            let mut rec_rel = base_rec_rel.clone();
+            for rel in &mut rec_rel[(pos as usize + 1)..] {
+                *rel = (*rel as isize + delta) as u32;
+            }
+            let mut block_off = base_block_off.clone();
+            block_off[1] = (block_off[1] as isize + delta) as u64;
+            let p = write_mutated_with_index("cold-tot-up-zero-inflated-deg", &block_off, &rec_rel, &recs);
+            exercise_lazy("cold-tot-up-zero-inflated-deg", &p, Some(pos));
+
+            let ctx = LoadContext {
+                g: &g,
+                hierarchy_id: &id,
+                topology: Arc::clone(&h),
+                down: None,
+                order: Arc::new(OnceLock::new()),
+            };
+            let tt = load_inner(&p, ctx, 0, false).unwrap().table;
+            let m = Metric::lazy(&g, params.clone()).with_turn_table(Some(Arc::clone(&tt)));
+            let ctrl = SearchControl::unlimited();
+            let src = snap_for_pos(pos);
+            let dsts: Vec<_> = (0..g.n_edges() as u32).step_by(4).map(|ed| at(&g, ed, 0.5)).collect();
+            let sel = TurnTableTargetSelection::new(&tt, &g, &m, &dsts, &ctrl).unwrap();
+            let mut rp = TurnTableRphastQuery::default();
+            let mut cells = vec![MatrixCell::Unreachable; dsts.len()];
+            rp.one_to_many(&tt, &g, &m, &sel, &src, &ctrl, &mut cells).unwrap();
+            assert!(
+                cells.iter().all(|c| matches!(c, MatrixCell::Fallback(_))),
+                "cold tot_up==0 inflated deg must produce clean RPHAST fallback: {cells:?}"
+            );
+            let mut costs = vec![0.0f32; dsts.len()];
+            rp.one_to_many_costs(&tt, &g, &m, &sel, &src, &mut costs);
+            assert!(costs.iter().all(|c| !c.is_finite()), "cold tot_up==0 inflated deg must produce INF costs");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
