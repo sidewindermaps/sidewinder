@@ -810,6 +810,22 @@ pub(crate) struct ShapedFull<'a> {
     pub turn_count: Option<u32>,
 }
 
+/// Computes a candidate's `RouteSummary` using the exact same simplified-line
+/// crossing detection (including `rampCrossings` and ramp grouping) and turn
+/// counts as `shape_legs_full`, without computing `explain`, `cues`, or
+/// `park_names`.
+pub(crate) fn summary_for_tradeoff(p: &Params, legs: &[Leg<'_>], opts: ShapeOptions) -> RouteSummary {
+    let lean = ShapeOptions {
+        explain: false,
+        park_names: false,
+        cues: Cues::NONE,
+        ..opts
+    };
+    shape_legs_full(p, legs, lean, true, &[], false, |_, _, _| {})
+        .summary
+        .expect("always_compute_summary is true")
+}
+
 /// Core typed route shaper used by `/v1/route` (direct JSON serialization) and
 /// all `Value`-returning helpers.
 ///

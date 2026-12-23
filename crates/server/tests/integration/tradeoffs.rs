@@ -713,11 +713,28 @@ async fn strict_validation_rejects_invalid_modes_unknown_fields_and_explicit_nul
         assert_eq!(err["code"], "bad_request");
     }
 
+    // Check non-misleading error hints on /v1/tradeoffs (must not suggest `preferences`).
+    let (status, num_steps) = post_json(&app, "/v1/tradeoffs", json!({"waypoints": [A, B], "optimize": "comfort", "steps": 2}), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{num_steps}");
+    assert!(
+        !num_steps["message"].as_str().unwrap().contains("preferences"),
+        "tradeoffs must not suggest preferences: {num_steps}"
+    );
+    let (status, bare_pref) = post_json(&app, "/v1/tradeoffs", json!({"waypoints": [A, B], "optimize": "comfort", "parks": 2}), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bare_pref}");
+    assert!(
+        !bare_pref["message"].as_str().unwrap().contains("preferences"),
+        "tradeoffs must not suggest preferences: {bare_pref}"
+    );
+
     let bad_route_budget = [
         // optimize without budget
         json!({"waypoints": [A, B], "optimize": "comfort"}),
         // empty budget
         json!({"waypoints": [A, B], "budget": {}}),
+        // explicit profile alongside budget
+        json!({"waypoints": [A, B], "profile": "direct", "optimize": "comfort", "budget": {"extraDuration": 300}}),
+        json!({"waypoints": [A, B], "profile": "safer", "budget": {"extraDuration": 300}}),
         // cross-mode optimize
         json!({"waypoints": [A, B], "mode": "bike", "optimize": "no-highways", "budget": {"extraDuration": 300}}),
         json!({"waypoints": [A, B], "mode": "car", "optimize": "comfort", "budget": {"extraDuration": 300}}),
@@ -762,5 +779,527 @@ fn openapi_declares_tradeoffs_and_route_budget_schemas() {
         "baselineComparison:",
     ] {
         assert!(yaml.contains(needle), "docs/openapi.yaml missing `{needle}`");
+    }
+}
+
+#[tokio::test]
+async fn tradeoffs_and_budget_support_refs_hoisting_meta_ms_and_credits() {
+    use sidewinder_server::family::{Capability, LookedUp, Lookup, Named, Problem, RefSource};
+
+    struct TestRefSource;
+    impl RefSource for TestRefSource {
+        fn uses(&self, _id: &str) -> Option<Capability> {
+            None
+        }
+        fn look_up(&self, ids: &[&str]) -> Result<LookedUp, Problem> {
+            let mut meta = serde_json::Map::new();
+            meta.insert("refSourceMeta".into(), json!([{"builtAt": "2026-12-01T00:00:00Z"}]));
+            Ok(LookedUp {
+                found: ids
+                    .iter()
+                    .map(|&id| match id {
+                        "park-stop" => Lookup::Found(Named {
+                            kind: "place".into(),
+                            name: "Park Pavilion".into(),
+                            label: "Park Pavilion, St. Louis".into(),
+                            point: [-90.25291, 38.60585],
+                            street: None,
+                        }),
+                        _ => Lookup::Unknown,
+                    })
+                    .collect(),
+                meta,
+                credits: vec![json!({"source": "test-geocoder", "credit": "Test Geocoder", "licence": "CC0-1.0"})],
+            })
+        }
+    }
+
+    let app = Arc::new(App::new(graph()).with_ref_source(Arc::new(TestRefSource)));
+
+    // 1. /v1/tradeoffs with ref stop: hoisted refs, meta, meta.ms, and attribution credits.
+    let (status, ans) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, {"ref": "park-stop"}],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 600
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ans}");
+    assert!(ans["baseline"].get("meta").is_none());
+    assert!(ans["baseline"].get("attribution").is_none());
+    assert!(ans["meta"]["refSourceMeta"].is_array(), "missing ref meta: {}", ans["meta"]);
+    assert!(ans["meta"]["ms"].as_f64().unwrap() >= 0.0);
+    assert!(
+        ans["attribution"].as_array().unwrap().iter().any(|c| c["source"] == "test-geocoder"),
+        "missing ref credit: {}",
+        ans["attribution"]
+    );
+    assert_eq!(ans["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(ans["refs"], ans["baseline"]["refs"]);
+    for opt in ans["options"].as_array().unwrap() {
+        assert!(opt.get("meta").is_none());
+        assert!(opt.get("attribution").is_none());
+        assert_eq!(opt["refs"], ans["refs"]);
+    }
+
+    // 2. Budgeted /v1/route with ref stop.
+    let (status, br) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, {"ref": "park-stop"}],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"extraDuration": 300}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{br}");
+    assert_eq!(br["refs"].as_array().unwrap().len(), 1);
+    assert!(br["meta"]["refSourceMeta"].is_array());
+    assert!(br["meta"]["ms"].as_f64().unwrap() >= 0.0);
+    assert!(br["attribution"].as_array().unwrap().iter().any(|c| c["source"] == "test-geocoder"));
+}
+
+#[tokio::test]
+async fn tradeoffs_and_budget_support_polyline_park_names_ramp_crossings_explain_and_cues() {
+    let app = Arc::new(App::new(graph()));
+
+    // Polyline & polyline6 geometry formats.
+    for geom in ["polyline", "polyline6"] {
+        let (status, ans) = post_json(
+            &app,
+            "/v1/tradeoffs",
+            json!({
+                "waypoints": [A, B],
+                "mode": "bike",
+                "optimize": "comfort",
+                "geometry": geom,
+                "maxExtraDuration": 600
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{geom}: {ans}");
+        assert!(ans["baseline"]["geometry"].is_string(), "{geom} baseline geometry must be string");
+        for opt in ans["options"].as_array().unwrap() {
+            assert!(opt["geometry"].is_string(), "{geom} option geometry must be string");
+        }
+    }
+
+    // parkNames: true, rampCrossings: true, explain: true, cues: ["ordinal", "landmark"].
+    let (status, rich) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "parkNames": true,
+            "rampCrossings": true,
+            "explain": true,
+            "cues": ["ordinal", "landmark"],
+            "maxExtraDuration": 600
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rich}");
+    assert_pareto_invariants(&rich, 5, Some(600.0), None);
+    assert!(rich["baseline"]["explanation"].is_object());
+    assert!(rich["baseline"]["parks"].is_array());
+    for (i, opt) in rich["options"].as_array().unwrap().iter().enumerate() {
+        assert!(opt["explanation"].is_object(), "opt {i} missing explanation");
+        assert!(opt["parks"].is_array(), "opt {i} missing parks");
+        // Crossings in `metrics` MUST reconcile exactly with `summary.crossings` even with `rampCrossings: true`.
+        let sc = &opt["summary"]["crossings"];
+        let om = &opt["metrics"];
+        assert_eq!(om["unsignalizedBusyCrossings"], sc["busyUnsignalized"], "opt {i} busyUnsignalized mismatch");
+        assert_eq!(
+            om["unsignalizedModerateCrossings"], sc["moderateUnsignalized"],
+            "opt {i} moderateUnsignalized mismatch"
+        );
+        assert_eq!(om["signalizedBusyCrossings"], sc["busySignalized"], "opt {i} busySignalized mismatch");
+    }
+
+    // Same rich flags on budgeted /v1/route.
+    let (status, rich_route) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"extraDuration": 300},
+            "parkNames": true,
+            "rampCrossings": true,
+            "explain": true,
+            "cues": ["ordinal", "landmark"]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rich_route}");
+    assert!(rich_route["explanation"].is_object());
+    assert!(rich_route["parks"].is_array());
+    assert_eq!(
+        rich_route["budget"]["metrics"]["unsignalizedBusyCrossings"],
+        rich_route["summary"]["crossings"]["busyUnsignalized"]
+    );
+    assert_eq!(
+        rich_route["budget"]["metrics"]["signalizedBusyCrossings"],
+        rich_route["summary"]["crossings"]["busySignalized"]
+    );
+}
+
+#[tokio::test]
+async fn tradeoffs_and_budget_support_multileg_pass_by_and_zero_distance_trips() {
+    let app = Arc::new(App::new(graph()));
+    let mid = [-90.2535, 38.6062];
+
+    // 1. Multi-leg (3 stops).
+    let (status, multi) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, mid, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 600
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{multi}");
+    assert_pareto_invariants(&multi, 5, Some(600.0), None);
+
+    // 2. Pass-by waypoint (`pass: true`).
+    let (status, passed) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, {"point": mid, "pass": true, "id": "via-mid"}, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 600
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{passed}");
+    assert_pareto_invariants(&passed, 5, Some(600.0), None);
+    assert!(passed["baseline"]["passes"].is_array());
+    for opt in passed["options"].as_array().unwrap() {
+        assert!(opt["passes"].is_array());
+    }
+
+    // 3. Zero-distance trip (`[A, A]`) on both /v1/tradeoffs and budgeted /v1/route.
+    let (status, zero_t) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, A],
+            "mode": "bike",
+            "optimize": "comfort"
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{zero_t}");
+    assert_eq!(zero_t["options"].as_array().unwrap().len(), 1);
+    assert_eq!(zero_t["options"][0]["distance"].as_i64().unwrap(), 0);
+    assert_eq!(zero_t["options"][0]["extraDuration"].as_f64().unwrap(), 0.0);
+
+    let (status, zero_r) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, A],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"extraDuration": 60}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{zero_r}");
+    assert_eq!(zero_r["distance"].as_i64().unwrap(), 0);
+    assert_eq!(zero_r["budget"]["extraDuration"].as_f64().unwrap(), 0.0);
+}
+
+#[tokio::test]
+async fn non_default_relative_to_and_max_duration_tighter_than_baseline_fallback() {
+    let app = Arc::new(App::new(graph()));
+
+    for (mode, relative_to, optimize) in [
+        ("bike", "safer", "comfort"),
+        ("bike", "explore", "scenic"),
+        ("bike", "scofflaw", "comfort"),
+        ("walk", "chill", "comfort"),
+        ("walk", "explore", "scenic"),
+        ("car", "no-highways", "no-highways"),
+        ("car", "fewer-turns", "fewer-turns"),
+    ] {
+        let (status, ans) = post_json(
+            &app,
+            "/v1/tradeoffs",
+            json!({
+                "waypoints": [A, B],
+                "mode": mode,
+                "relativeTo": relative_to,
+                "optimize": optimize,
+                "maxExtraDuration": 600
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{mode}/{relative_to}/{optimize}: {ans}");
+        assert_eq!(ans["relativeTo"], relative_to);
+        assert_eq!(ans["baseline"]["profile"]["start"], relative_to);
+        assert_pareto_invariants(&ans, 5, Some(600.0), None);
+        // No returned option may have a strictly worse objective score than baseline when baseline fits.
+        let base_dur = ans["baseline"]["summary"]["duration"].as_f64().unwrap();
+        let opts = ans["options"].as_array().unwrap();
+        for opt in opts {
+            if opt["summary"]["duration"].as_f64().unwrap() < base_dur {
+                // Only allowed if it dominates baseline (better/equal objective in less time).
+                assert!(opt["extraDuration"].as_f64().unwrap() < 0.0);
+            }
+        }
+    }
+
+    // Construct a synthetic bike graph where `safer` (~1.7x quiet bypass, within safer's
+    // 2.0x detour_cap) exceeds `maxDuration`, while `direct` (short busy street) fits inside
+    // `maxDuration`: fallback MUST succeed!
+    let nodes = [[0, 0], [50_000, 0], [50_000, 70_000], [100_000, 0]];
+    let mut net = Network::new(&nodes);
+    for &(a, b) in &[(0, 1), (1, 3)] {
+        let e = net.edge(a, b);
+        e.way.road_class = RoadClass::Secondary as u8;
+        e.way.level = kinds::BUSY;
+        e.way.infra = kinds::INFRA_NONE;
+        e.way.maxspeed_fwd = 70.0;
+        e.way.maxspeed_bwd = 70.0;
+    }
+    for &(a, b) in &[(0, 2), (2, 3)] {
+        let e = net.edge(a, b);
+        e.way.road_class = RoadClass::Cycleway as u8;
+        e.way.level = kinds::QUIET;
+        e.way.infra = kinds::INFRA_PATH;
+    }
+    attach_network_tail(&mut net, 0);
+    let synth = Arc::new(App::new(Box::leak(Box::new(net.build()))));
+
+    let (_, direct_r) = post_json(
+        &synth,
+        "/v1/route",
+        json!({"waypoints": [[0.0, 0.0], [0.01, 0.0]], "mode": "bike", "profile": "direct"}),
+        None,
+    )
+    .await;
+    let (_, safer_r) = post_json(
+        &synth,
+        "/v1/route",
+        json!({"waypoints": [[0.0, 0.0], [0.01, 0.0]], "mode": "bike", "profile": "safer"}),
+        None,
+    )
+    .await;
+    let direct_dur = direct_r["summary"]["duration"].as_f64().unwrap();
+    let safer_dur = safer_r["summary"]["duration"].as_f64().unwrap();
+    assert!(safer_dur > direct_dur + 50.0, "expected safer ({safer_dur}) >> direct ({direct_dur})");
+
+    let mid_cap = ((direct_dur + safer_dur) * 0.5).floor();
+    let (status, fallback) = post_json(
+        &synth,
+        "/v1/route",
+        json!({
+            "waypoints": [[0.0, 0.0], [0.01, 0.0]],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"relativeTo": "safer", "maxDuration": mid_cap}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "expected fastest fallback within maxDuration={mid_cap}: {fallback}");
+    assert!(
+        fallback["summary"]["duration"].as_f64().unwrap() <= mid_cap + 1e-9,
+        "fallback exceeded maxDuration={mid_cap}: {}",
+        fallback["summary"]["duration"]
+    );
+    assert!(
+        fallback["budget"]["budgetDuration"].as_f64().unwrap() <= mid_cap + 1e-9,
+        "budgetDuration exceeded maxDuration={mid_cap}: {}",
+        fallback["budget"]
+    );
+}
+
+#[tokio::test]
+async fn fractional_non_tenth_budgets_are_never_exceeded_by_rounding() {
+    let app = Arc::new(App::new(graph()));
+    let (_, base) = post_json(&app, "/v1/route", json!({"waypoints": [A, B], "mode": "bike", "profile": "direct"}), None).await;
+    let base_dur = base["summary"]["duration"].as_f64().unwrap();
+
+    // Fractional extraDuration = 30.06 on /v1/route and /v1/tradeoffs.
+    let (status, r_extra) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"extraDuration": 30.06}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r_extra}");
+    assert!(
+        r_extra["budget"]["extraDuration"].as_f64().unwrap() <= 30.06 + 1e-9,
+        "extraDuration exceeded 30.06: {}",
+        r_extra["budget"]
+    );
+    assert!(
+        r_extra["budget"]["budgetDuration"].as_f64().unwrap() <= base_dur + 30.06 + 1e-9,
+        "budgetDuration exceeded base + 30.06: {}",
+        r_extra["budget"]
+    );
+
+    let (status, t_extra) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 30.06
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t_extra}");
+    assert_pareto_invariants(&t_extra, 5, Some(30.06), None);
+
+    // Fractional maxDuration = base_dur + 10.06 (or >= 130.06).
+    let frac_max = (base_dur + 10.06).max(130.06);
+    let (status, r_max) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"maxDuration": frac_max}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r_max}");
+    assert!(r_max["summary"]["duration"].as_f64().unwrap() <= frac_max + 1e-9);
+    assert!(r_max["budget"]["budgetDuration"].as_f64().unwrap() <= frac_max + 1e-9);
+}
+
+#[tokio::test]
+async fn tradeoffs_and_route_budget_enforce_modifiers_pass_by_and_long_trips_gates() {
+    struct FeatureGate {
+        inner: Arc<clients::ClientKeys>,
+        denied: Capability,
+    }
+    impl Keys for FeatureGate {
+        fn open(&self) -> bool {
+            self.inner.open()
+        }
+        fn identify(&self, presented: &admission::Presented<'_>) -> admission::Who {
+            self.inner.identify(presented)
+        }
+        fn reload(&self, usage: &sidewinder_server::usage::Meter) {
+            self.inner.reload(usage);
+        }
+        fn offers(&self, capability: Capability) -> bool {
+            capability == self.denied
+        }
+        fn refuse(&self, _who: &Identity, uses: &[Capability]) -> Option<Refusal> {
+            uses.contains(&self.denied).then(|| Refusal {
+                capability: self.denied,
+                name: self.denied.0.into(),
+            })
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("sidewinder-tradeoffs-caps-{}.json", std::process::id()));
+    let mut store = clients::Store::defaults();
+    store.add("pub".into(), "Public".into(), "standard".into()).unwrap();
+    store.add_hash("pub", clients::hash("pub-key")).unwrap();
+    store.write(&tmp).unwrap();
+    let base_app = App::new(graph()).with_clients(tmp.clone()).unwrap();
+    let keys = base_app.client_keys().clone();
+    let _ = std::fs::remove_file(&tmp);
+
+    // 1. MODIFIERS gate
+    let mod_app = Arc::new(App::new(graph()).with_key_source(Arc::new(FeatureGate {
+        inner: keys.clone(),
+        denied: Capability::MODIFIERS,
+    })));
+    for (path, req) in [
+        (
+            "/v1/tradeoffs",
+            json!({"waypoints": [A, B], "mode": "bike", "optimize": "comfort", "modifiers": {"cargo": true}}),
+        ),
+        (
+            "/v1/route",
+            json!({"waypoints": [A, B], "mode": "bike", "optimize": "comfort", "modifiers": {"cargo": true}, "budget": {"extraDuration": 300}}),
+        ),
+    ] {
+        let (status, err) = post_json(&mod_app, path, req, Some("pub-key")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(err["code"], "not_in_plan");
+        assert_eq!(err["feature"], "modifiers");
+    }
+
+    // 2. PASS_BY gate
+    let pass_app = Arc::new(App::new(graph()).with_key_source(Arc::new(FeatureGate {
+        inner: keys.clone(),
+        denied: Capability::PASS_BY,
+    })));
+    let mid = [-90.2535, 38.6062];
+    for (path, req) in [
+        (
+            "/v1/tradeoffs",
+            json!({"waypoints": [A, {"point": mid, "pass": true}, B], "mode": "bike", "optimize": "comfort"}),
+        ),
+        (
+            "/v1/route",
+            json!({"waypoints": [A, {"point": mid, "pass": true}, B], "mode": "bike", "optimize": "comfort", "budget": {"extraDuration": 300}}),
+        ),
+    ] {
+        let (status, err) = post_json(&pass_app, path, req, Some("pub-key")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(err["code"], "not_in_plan");
+        assert_eq!(err["feature"], "pass_by");
+    }
+
+    // 3. LONG_TRIPS gate (straight-line leg >= 25 km)
+    let long_app = Arc::new(App::new(graph()).with_key_source(Arc::new(FeatureGate {
+        inner: keys,
+        denied: Capability::LONG_TRIPS,
+    })));
+    let far = [-90.60, 38.60];
+    for (path, req) in [
+        ("/v1/tradeoffs", json!({"waypoints": [A, far], "mode": "bike", "optimize": "comfort"})),
+        (
+            "/v1/route",
+            json!({"waypoints": [A, far], "mode": "bike", "optimize": "comfort", "budget": {"extraDuration": 300}}),
+        ),
+    ] {
+        let (status, err) = post_json(&long_app, path, req, Some("pub-key")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(err["code"], "not_in_plan");
+        assert_eq!(err["feature"], "long_trips");
     }
 }

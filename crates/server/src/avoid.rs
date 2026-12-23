@@ -102,6 +102,24 @@ pub(super) struct Resolved {
     pub metric: Arc<Metric<'static>>,
     // Entry order is request order, including ignored and zero-cost entries.
     edges: Vec<Vec<u32>>,
+    overlay: Option<Arc<Overlay>>,
+}
+
+impl Resolved {
+    /// Reuses already-matched edges and their `Arc<Overlay>` on another compatible
+    /// parameter set without re-running point/polygon spatial queries.
+    pub(super) fn reapply(&self, map: &Map, p: &Params) -> Resolved {
+        let base = map.metric(p);
+        let metric = match &self.overlay {
+            Some(ov) => Arc::new(base.with_overlay(ov.clone())),
+            None => base,
+        };
+        Resolved {
+            metric,
+            edges: self.edges.clone(),
+            overlay: self.overlay.clone(),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -145,6 +163,7 @@ impl Avoid {
             return Ok(Resolved {
                 metric: base,
                 edges: Vec::new(),
+                overlay: None,
             });
         };
         let opened = private_streets.then(|| map.opened(&base)).flatten();
@@ -196,12 +215,13 @@ impl Avoid {
             .filter(|(e, _)| e.hard)
             .flat_map(|(_, edges)| edges.iter().copied())
             .collect();
-        let metric = if penalties.is_empty() && blocked.is_empty() {
-            base
+        let (metric, overlay) = if penalties.is_empty() && blocked.is_empty() {
+            (base, None)
         } else {
-            Arc::new(base.with_overlay(Arc::new(Overlay::with_blocked(penalties, blocked))))
+            let ov = Arc::new(Overlay::with_blocked(penalties, blocked));
+            (Arc::new(base.with_overlay(ov.clone())), Some(ov))
         };
-        Ok(Resolved { metric, edges })
+        Ok(Resolved { metric, edges, overlay })
     }
 
     pub(crate) fn response<'a>(&'a self, maps: &[(&Resolved, Option<&Route>)], include_used: bool) -> Option<AvoidAnswer<'a>> {

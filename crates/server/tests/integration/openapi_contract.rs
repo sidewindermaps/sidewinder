@@ -527,3 +527,94 @@ fn openapi_info_version_matches_crate_version() {
         "docs/openapi.yaml info.version drifted from Cargo.toml",
     );
 }
+
+#[tokio::test]
+async fn openapi_matches_live_tradeoffs_and_route_budget_contracts() {
+    let yaml = openapi();
+    let app = Arc::new(App::new(graph()));
+
+    // Verify OpenAPI path and schemas for `/v1/tradeoffs` and budgeted `/v1/route`.
+    let tradeoffs_path = path_block(&yaml, "/v1/tradeoffs");
+    assert!(
+        tradeoffs_path.contains(r##"$ref: "#/components/schemas/TradeoffsRequest""##),
+        "{tradeoffs_path}"
+    );
+    assert!(
+        tradeoffs_path.contains(r##"$ref: "#/components/schemas/TradeoffsResponse""##),
+        "{tradeoffs_path}"
+    );
+    let tradeoffs_resp = schema_block(&yaml, "TradeoffsResponse");
+    assert!(tradeoffs_resp.contains("minItems: 1"), "{tradeoffs_resp}");
+    let route_req = schema_block(&yaml, "RouteRequest");
+    assert!(route_req.contains("optimize:"), "{route_req}");
+    assert!(route_req.contains("budget:"), "{route_req}");
+    let route_resp = schema_block(&yaml, "RouteResponse");
+    assert!(route_resp.contains("budget:"), "{route_resp}");
+    assert!(route_resp.contains("baselineComparison:"), "{route_resp}");
+
+    // Live `/v1/tradeoffs` response matches `TradeoffsResponse` required fields.
+    let (status, t_resp) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 600,
+            "maxOptions": 5
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t_resp}");
+    for key in ["baseline", "options", "optimize", "relativeTo", "attribution", "meta"] {
+        assert!(t_resp.get(key).is_some(), "TradeoffsResponse missing `{key}`: {t_resp}");
+    }
+    let options = t_resp["options"].as_array().expect("options array");
+    assert!(!options.is_empty());
+    for opt in options {
+        for key in [
+            "distance",
+            "duration",
+            "ascent",
+            "descent",
+            "geometry",
+            "profile",
+            "extraDuration",
+            "objectiveScore",
+            "metrics",
+            "comparison",
+        ] {
+            assert!(opt.get(key).is_some(), "TradeoffOption missing `{key}`: {opt}");
+        }
+    }
+
+    // Live budgeted `/v1/route` response matches `RouteResponse` + `BudgetMeta` + `RouteComparison`.
+    let (status, b_resp) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [A, B],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"relativeTo": "direct", "extraDuration": 300}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{b_resp}");
+    assert!(b_resp["baselineComparison"].is_object());
+    let bm = &b_resp["budget"];
+    for key in [
+        "optimize",
+        "relativeTo",
+        "baselineDuration",
+        "budgetDuration",
+        "extraDuration",
+        "objectiveScore",
+        "baselineObjectiveScore",
+        "metrics",
+        "evaluated",
+        "frontierSize",
+    ] {
+        assert!(bm.get(key).is_some(), "BudgetMeta missing `{key}`: {bm}");
+    }
+}

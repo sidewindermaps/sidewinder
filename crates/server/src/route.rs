@@ -82,6 +82,9 @@ pub struct RouteBody {
     /// The street choice, resolved (`street::read`).
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
+    /// True when the caller explicitly supplied `profile` in the request JSON.
+    #[serde(skip)]
+    pub explicit_profile: bool,
     /// Whether a long leg may ask the region's customizer for its profile's
     /// own weights, and under which isolation class; never
     /// read from a request's JSON.
@@ -93,7 +96,22 @@ pub struct RouteBody {
     pub customize_tt: CustomizeAccess,
 }
 
-crate::street_request! { RouteBody => Route }
+impl crate::street::Request for RouteBody {
+    const ENDPOINT: crate::street::Endpoint = crate::street::Endpoint::Route;
+    fn resolved(&mut self, street: sidewinder_core::preferences::Resolved) {
+        self.street = Some(street);
+    }
+    fn set_explicit_profile(&mut self, explicit: bool) {
+        self.explicit_profile = explicit;
+    }
+}
+
+impl RouteBody {
+    /// The street choice, resolved.
+    pub fn street(&self) -> &sidewinder_core::preferences::Resolved {
+        crate::street::of(&self.street)
+    }
+}
 
 fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &sidewinder_core::cost::Params, public_hit_recorded: &mut Vec<*const Map>) {
     match customize {

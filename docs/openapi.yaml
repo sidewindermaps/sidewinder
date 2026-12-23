@@ -1261,7 +1261,7 @@ components:
     BudgetRequest:
       type: object
       additionalProperties: false
-      description: "Duration-budget constraint returning the single highest-objective non-dominated route within budget. Requires `extraDuration`, `maxDuration`, or both."
+      description: "Duration-budget constraint returning the single highest-objective non-dominated route within budget. Requires `extraDuration`, `maxDuration`, or both. Cannot be combined with `profile` (use `budget.relativeTo`), `passPlaces`, or custom `preferences`; the response's `profile` echoes `relativeTo`."
       properties:
         relativeTo:
           type: string
@@ -1983,7 +1983,7 @@ components:
 
     ComparedRouteResponse:
       type: object
-      description: Route payload embedded in `CompareResponse.baseline` and `CompareResponse.candidate` (top-level `attribution` and `meta` are hoisted onto `CompareResponse`).
+      description: Route payload shared by `CompareResponse` (`baseline`, `candidate`), `TradeoffsResponse` (`baseline`, `options[]`), and `RouteResponse` (top-level `attribution` and `meta` are hoisted onto `CompareResponse` and `TradeoffsResponse`).
       required: [distance, duration, ascent, descent, geometry, profile]
       properties:
         distance: { type: number }
@@ -2056,6 +2056,7 @@ components:
         baseline: { $ref: "#/components/schemas/ComparedRouteResponse" }
         options:
           type: array
+          minItems: 1
           items: { $ref: "#/components/schemas/TradeoffOption" }
         optimize: { $ref: "#/components/schemas/TradeoffObjective" }
         relativeTo: { type: string }
