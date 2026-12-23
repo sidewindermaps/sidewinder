@@ -83,6 +83,10 @@ pub(crate) struct AvoidAnswer<'a> {
 }
 
 impl Avoid {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(Vec::is_empty)
+    }
+
     pub(super) fn resolve(&self, map: &Map, p: &Params) -> Resolved {
         self.resolve_with(map, p, false)
     }

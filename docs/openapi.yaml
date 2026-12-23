@@ -158,11 +158,47 @@ paths:
               $ref: "#/components/schemas/RouteRequest"
       responses:
         "200":
-          description: Computed route with geometry, steps, infra, and crossings
+          description: Computed route with geometry, steps, infra, crossings, and summary
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RouteResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /v1/compare:
+    post:
+      tags: [Routing]
+      summary: Plan and compare two route specs over shared waypoints
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompareRequest"
+      responses:
+        "200":
+          description: Both shaped routes alongside their structured comparison
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompareResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -329,6 +365,8 @@ paths:
                       minItems: 2
                       maxItems: 2
                       items: { type: integer }
+                  summary:
+                    $ref: "#/components/schemas/RouteSummary"
                   profile: { $ref: "#/components/schemas/ProfileEcho" }
                   attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
                   meta: { $ref: "#/components/schemas/Meta" }
@@ -998,7 +1036,7 @@ components:
         mode:
           type: string
           enum: [bike, walk, car]
-          description: Travel mode. Defaults to `walk` on `/v1/transit` and `bike` on all other street endpoints; `car` is accepted on `/v1/route`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`.
+          description: Travel mode. Defaults to `walk` on `/v1/transit` and `bike` on all other street endpoints; `car` is accepted on `/v1/route`, `/v1/compare`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`.
         profile:
           type: string
           description: Built-in profile for the mode (e.g. `safer`, `direct`, `explore`, `scofflaw`, `chill`, `fastest`, `no-highways`, `fewer-turns`, or `blank`).
@@ -1129,6 +1167,50 @@ components:
               type: boolean
               default: true
               description: "Include busy `crossings`. Must be `true` when `rampCrossings` is `true`."
+            summary:
+              type: boolean
+              default: true
+              description: "Include standardized measured `summary`."
+            explain:
+              type: boolean
+              default: false
+              description: "Include opt-in cost-model breakdown `explanation`."
+
+    CompareSpec:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          properties:
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    CompareRequest:
+      type: object
+      required: [waypoints, baseline, candidate]
+      additionalProperties: false
+      properties:
+        waypoints:
+          type: array
+          minItems: 2
+          maxItems: 30
+          items: { $ref: "#/components/schemas/Waypoint" }
+        baseline: { $ref: "#/components/schemas/CompareSpec" }
+        candidate: { $ref: "#/components/schemas/CompareSpec" }
+        geometry:
+          type: string
+          enum: [geojson, polyline, polyline6]
+          default: geojson
+        steps: { type: boolean, default: true }
+        classes: { type: boolean, default: true }
+        infra: { type: boolean, default: true }
+        crossings: { type: boolean, default: true }
+        summary: { type: boolean, default: true }
+        explain: { type: boolean, default: false }
+        parkNames: { type: boolean, default: false }
+        rampCrossings: { type: boolean, default: false }
+        cues:
+          type: array
+          items: { type: string, enum: [ordinal, landmark] }
 
     SnapRequest:
       allOf:
@@ -1176,6 +1258,7 @@ components:
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
             passPlaces: { $ref: "#/components/schemas/PassPlaces" }
             cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
+            summary: { type: boolean, default: true }
 
     LoopResponse:
       allOf:
@@ -1217,6 +1300,7 @@ components:
             sides: { type: boolean }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
             cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
+            summary: { type: boolean, default: true }
 
     AnnotateRequest:
       allOf:
@@ -1234,6 +1318,7 @@ components:
               maxItems: 10000
               items: { $ref: "#/components/schemas/LngLat" }
             rampCrossings: { type: boolean, default: false }
+            summary: { type: boolean, default: true }
 
     DetoursRequest:
       allOf:
@@ -1467,6 +1552,201 @@ components:
         transit: { type: object }
         share: { type: object }
 
+    ShareMetric:
+      type: object
+      required: [meters, share]
+      properties:
+        meters: { type: number }
+        share: { type: number, minimum: 0, maximum: 1 }
+
+    TrafficSummary:
+      type: object
+      required: [quiet, moderate, busy]
+      properties:
+        quiet: { $ref: "#/components/schemas/ShareMetric" }
+        moderate: { $ref: "#/components/schemas/ShareMetric" }
+        busy: { $ref: "#/components/schemas/ShareMetric" }
+
+    InfraSummary:
+      type: object
+      required: [protected, path, painted, unprotectedBusy, other]
+      properties:
+        protected: { $ref: "#/components/schemas/ShareMetric" }
+        path: { $ref: "#/components/schemas/ShareMetric" }
+        painted: { $ref: "#/components/schemas/ShareMetric" }
+        unprotectedBusy: { $ref: "#/components/schemas/ShareMetric" }
+        other: { $ref: "#/components/schemas/ShareMetric" }
+
+    CrossingSummary:
+      type: object
+      required:
+        - total
+        - signalized
+        - unsignalized
+        - busySignalized
+        - busyUnsignalized
+        - moderateSignalized
+        - moderateUnsignalized
+      properties:
+        total: { type: integer, minimum: 0 }
+        signalized: { type: integer, minimum: 0 }
+        unsignalized: { type: integer, minimum: 0 }
+        busySignalized: { type: integer, minimum: 0 }
+        busyUnsignalized: { type: integer, minimum: 0 }
+        moderateSignalized: { type: integer, minimum: 0 }
+        moderateUnsignalized: { type: integer, minimum: 0 }
+
+    SurfaceSummary:
+      type: object
+      required: [paved, unpaved, unmapped]
+      properties:
+        paved: { $ref: "#/components/schemas/ShareMetric" }
+        unpaved: { $ref: "#/components/schemas/ShareMetric" }
+        unmapped: { $ref: "#/components/schemas/ShareMetric" }
+
+    RouteSummary:
+      type: object
+      required: [distance, duration, ascent, descent, turns, traffic, infra, crossings, surfaces, parks]
+      properties:
+        distance: { type: number }
+        duration: { type: number }
+        ascent: { type: number }
+        descent: { type: number }
+        turns: { type: integer, minimum: 0 }
+        traffic: { $ref: "#/components/schemas/TrafficSummary" }
+        infra: { $ref: "#/components/schemas/InfraSummary" }
+        crossings: { $ref: "#/components/schemas/CrossingSummary" }
+        surfaces: { $ref: "#/components/schemas/SurfaceSummary" }
+        parks: { $ref: "#/components/schemas/ShareMetric" }
+
+    CostFactors:
+      type: object
+      required: [roadClass, busyness, infra, crossings, turns, hills, parksAndVibrant, detour, modifiers, avoid]
+      properties:
+        roadClass: { type: number }
+        busyness: { type: number }
+        infra: { type: number }
+        crossings: { type: number }
+        turns: { type: number }
+        hills: { type: number }
+        parksAndVibrant: { type: number }
+        detour: { type: number }
+        modifiers: { type: number }
+        avoid: { type: number }
+
+    ExplainedStretch:
+      type: object
+      required: [street, roadClass, traffic, infra, from, to, distance, duration, generalizedCost, penaltySeconds, primaryFactor]
+      properties:
+        street: { type: string }
+        roadClass: { type: string }
+        traffic: { type: string }
+        infra: { type: string }
+        from: { type: integer }
+        to: { type: integer }
+        distance: { type: number }
+        duration: { type: number }
+        generalizedCost: { type: number }
+        penaltySeconds: { type: number }
+        primaryFactor: { type: string }
+
+    RouteExplanation:
+      type: object
+      required: [physicalDuration, generalizedCost, totalPenalty, factors, topStretches]
+      properties:
+        physicalDuration: { type: number }
+        generalizedCost: { type: number }
+        totalPenalty: { type: number }
+        factors: { $ref: "#/components/schemas/CostFactors" }
+        topStretches:
+          type: array
+          items: { $ref: "#/components/schemas/ExplainedStretch" }
+
+    ComparisonDelta:
+      type: object
+      required:
+        - duration
+        - distance
+        - ascent
+        - descent
+        - turns
+        - busyMeters
+        - protectedMeters
+        - pathMeters
+        - unprotectedBusyMeters
+        - unsignalizedBusyCrossings
+        - unsignalizedCrossings
+        - signalizedCrossings
+        - parkMeters
+      properties:
+        duration: { type: number }
+        distance: { type: number }
+        ascent: { type: number }
+        descent: { type: number }
+        turns: { type: integer }
+        busyMeters: { type: number }
+        protectedMeters: { type: number }
+        pathMeters: { type: number }
+        unprotectedBusyMeters: { type: number }
+        unsignalizedBusyCrossings: { type: integer }
+        unsignalizedCrossings: { type: integer }
+        signalizedCrossings: { type: integer }
+        parkMeters: { type: number }
+
+    Divergence:
+      type: object
+      required:
+        - startCoord
+        - endCoord
+        - baselineSpan
+        - candidateSpan
+        - baselineStreets
+        - candidateStreets
+        - durationDelta
+        - distanceDelta
+        - busyMetersDelta
+        - unprotectedBusyDelta
+        - unsignalizedCrossingsDelta
+        - signalizedCrossingsDelta
+        - parkMetersDelta
+        - ascentDelta
+      properties:
+        startCoord: { $ref: "#/components/schemas/LngLat2" }
+        endCoord: { $ref: "#/components/schemas/LngLat2" }
+        baselineSpan: { type: array, minItems: 2, maxItems: 2, items: { type: integer } }
+        candidateSpan: { type: array, minItems: 2, maxItems: 2, items: { type: integer } }
+        baselineStreets: { type: array, items: { type: string } }
+        candidateStreets: { type: array, items: { type: string } }
+        durationDelta: { type: number }
+        distanceDelta: { type: number }
+        busyMetersDelta: { type: number }
+        unprotectedBusyDelta: { type: number }
+        unsignalizedCrossingsDelta: { type: integer }
+        signalizedCrossingsDelta: { type: integer }
+        parkMetersDelta: { type: number }
+        ascentDelta: { type: number }
+
+    RouteComparison:
+      type: object
+      required: [sharedDistance, sharedShare, delta, divergences]
+      properties:
+        sharedDistance: { type: number }
+        sharedShare: { type: number, minimum: 0, maximum: 1 }
+        delta: { $ref: "#/components/schemas/ComparisonDelta" }
+        divergences:
+          type: array
+          items: { $ref: "#/components/schemas/Divergence" }
+
+    CompareResponse:
+      type: object
+      required: [baseline, candidate, comparison, attribution, meta]
+      properties:
+        baseline: { $ref: "#/components/schemas/RouteResponse" }
+        candidate: { $ref: "#/components/schemas/RouteResponse" }
+        comparison: { $ref: "#/components/schemas/RouteComparison" }
+        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        meta: { $ref: "#/components/schemas/Meta" }
+
     RouteResponse:
       type: object
       required: [distance, duration, ascent, descent, geometry, profile, attribution, meta]
@@ -1484,6 +1764,10 @@ components:
           type: array
           description: "Present by default; omitted when `steps: false`."
           items: { $ref: "#/components/schemas/Step" }
+        summary:
+          $ref: "#/components/schemas/RouteSummary"
+        explanation:
+          $ref: "#/components/schemas/RouteExplanation"
         classes:
           type: array
           description: "Present by default; omitted when `classes: false`."

@@ -53,6 +53,12 @@ pub struct RouteBody {
     /// Include busy crossings and turns across busy traffic (default `true`).
     #[serde(default = "default_true")]
     pub crossings: bool,
+    /// Include standardized measured route summary (default `true`).
+    #[serde(default = "default_true")]
+    pub summary: bool,
+    /// Include opt-in cost-model breakdown `explanation` (default `false`).
+    #[serde(default)]
+    pub explain: bool,
     /// [lng, lat] each, a stop (anything after the first two numbers is
     /// ignored); or an object, a stop or a pass-by point (`pass_by`).
     pub waypoints: Vec<Waypoint>,
@@ -356,6 +362,8 @@ impl App {
             classes: body.classes,
             infra: body.infra,
             crossings: body.crossings,
+            summary: body.summary,
+            explain: body.explain,
             ramp_crossings: body.ramp_crossings,
             park_names: body.park_names,
             cues,

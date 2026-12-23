@@ -4,6 +4,7 @@
 //! a `Metric`, which can be computed lazily (`Metric::lazy`) or cached across
 //! all directions up front (`Metric::cached`).
 
+mod explain;
 mod lowering;
 mod metric;
 mod nearby;
@@ -13,6 +14,8 @@ mod profile;
 mod rules;
 #[cfg(test)]
 mod tests;
+
+pub use explain::{CostFactors, ExplainedStretch, RouteExplanation, explain_legs, explain_route};
 
 pub use lowering::{bound, lowering, modifier_factor_max, profile_lowering};
 pub(crate) use metric::MetricReader;

@@ -12,6 +12,8 @@ pub(super) struct AnnotateTarget<'a, 'b> {
     pub classes: Option<&'b mut [ShapedClass<'a>]>,
     pub infra: Option<&'b mut [ShapedInfra<'a>]>,
     pub crossings: Option<&'b mut [ShapedCrossing]>,
+    pub explanation_stretches: Option<&'b mut [sidewinder_core::cost::ExplainedStretch]>,
+    pub raw_at: Option<&'b mut [usize]>,
     pub passes: Option<&'b mut Value>,
     pub pass_places: Option<&'b mut Value>,
 }
@@ -106,6 +108,17 @@ pub(super) fn annotate_typed(target: &mut AnnotateTarget<'_, '_>, maps: &[(&Park
     if let Some(crossings) = target.crossings.as_deref_mut() {
         for c in crossings {
             c.index = at(c.index as f64);
+        }
+    }
+    if let Some(stretches) = target.explanation_stretches.as_deref_mut() {
+        for s in stretches {
+            s.from = at(s.from as f64);
+            s.to = at(s.to as f64);
+        }
+    }
+    if let Some(raw_at) = target.raw_at.as_deref_mut() {
+        for idx in raw_at {
+            *idx = at(*idx as f64);
         }
     }
     // A pass-by point's, where it was passed.
@@ -305,6 +318,8 @@ mod tests {
             classes: Some(&mut classes),
             infra: Some(&mut infra),
             crossings: Some(&mut crossings),
+            explanation_stretches: None,
+            raw_at: None,
             passes: Some(&mut passes),
             pass_places: Some(&mut pass_places),
         };

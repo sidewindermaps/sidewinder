@@ -8,13 +8,13 @@ use crate::cues::{Corner, Cues, ShapedLandmark};
 use crate::{CrossingIndex, parks, polyline, ramps};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sidewinder_core::cost::{Metric, Params};
+use sidewinder_core::cost::{self, Metric, Params, RouteExplanation};
 use sidewinder_core::cues as turn_cues;
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::instructions::{self, CONTINUE_ON_STREET, FINISH, U_TURN_UNKNOWN};
 use sidewinder_core::kinds;
 use sidewinder_core::route::{self, Route};
-use std::sync::Arc;
+use sidewinder_core::summary::{self, CrossingSummary, RouteSummary, SummaryLeg};
 
 /// Scofflaw's liberties shorter than this aren't listed (a client's route facts skip them too).
 const LIBERTY_MIN_M: f64 = 25.0;
@@ -40,6 +40,8 @@ pub(crate) struct ShapeOptions {
     pub classes: bool,
     pub infra: bool,
     pub crossings: bool,
+    pub summary: bool,
+    pub explain: bool,
     pub ramp_crossings: bool,
     pub park_names: bool,
     pub cues: Cues,
@@ -53,6 +55,8 @@ impl Default for ShapeOptions {
             classes: true,
             infra: true,
             crossings: true,
+            summary: true,
+            explain: false,
             ramp_crossings: false,
             park_names: false,
             cues: Cues::NONE,
@@ -121,6 +125,8 @@ pub(crate) struct Crossing {
     /// "cross": a geometric crossing; "left": a left turn onto or off a busy
     /// street, across its traffic; "right": the same where traffic drives on the left.
     pub(crate) kind: &'static str,
+    /// Traffic level of the crossed street (`kinds::BUSY` or `kinds::MODERATE`).
+    pub(crate) level: u8,
     /// The crossed street's class, lanes and speed.
     pub(crate) facts: sidewinder_core::crossings::Facts,
     pub(crate) ramp: Option<sidewinder_core::crossings::Ramp>,
@@ -130,7 +136,8 @@ pub(crate) struct Crossing {
 /// A turn across busy traffic is lit when a signal is within this many metres
 /// of its junction: what Safer prices as lit (its `crossing_signal_radius`), so
 /// a rider is told what the route was chosen for.
-const TURN_SIGNAL_RADIUS_M: f32 = 25.0;
+#[cfg(test)]
+const TURN_SIGNAL_RADIUS_M: f32 = summary::TURN_SIGNAL_RADIUS_M;
 
 /// Metres along a line at each of its points.
 pub(crate) fn cumulative_distances(line: &[[f64; 2]]) -> Vec<f64> {
@@ -162,41 +169,21 @@ pub(crate) fn join_coords<'a>(legs: impl IntoIterator<Item = &'a [[f64; 2]]>) ->
 
 /// Turns across busy traffic keep the routing junction rules.
 fn left_crossings(g: &Graph, r: &Route, index: &CrossingIndex) -> Vec<Crossing> {
-    let mut out = Vec::new();
-    let mut near: Option<Arc<Vec<u32>>> = None;
-    for k in 1..r.pieces.len() {
-        let (a, b) = (r.pieces[k - 1].de, r.pieces[k].de);
-        let v = g.head(a);
-        let lv_in = g.way_of(a).level;
-        let lv_out = g.way_of(b).level;
-        let delta = sidewinder_core::cost::angle_delta(g.bearing_in(a), g.bearing_out(b));
-        let left_hand = g.way_of(a).has3(graph::W3_LEFT_HAND);
-        let mut crossed: Option<(&str, &'static str, u32)> = None;
-        if delta.abs() > 30.0 && sidewinder_core::cost::across_traffic(delta, left_hand) && (lv_in == kinds::BUSY || lv_out == kinds::BUSY) {
-            // A turn onto or off a busy street across its traffic.
-            let busy = if lv_out == kinds::BUSY { b } else { a };
-            crossed = Some((g.name(g.way_of(busy).name), if left_hand { "right" } else { "left" }, busy));
-        }
-        if let Some((street, kind, busy)) = crossed {
-            let near = near.get_or_insert_with(|| sidewinder_core::cost::nearby_signals(g, TURN_SIGNAL_RADIUS_M));
-            let lit = g.node_flags[v as usize] & u32::from(kinds::N_SIGNALS) != 0
-                || near.get(v as usize / 32).is_some_and(|bits| bits & (1 << (v % 32)) != 0)
-                || (r.pieces[k - 1].len > 0.0 && g.way_of(a).has2(graph::W2_CROSSING_SIGNALS))
-                || (r.pieces[k].len > 0.0 && g.way_of(b).has2(graph::W2_CROSSING_SIGNALS));
-            out.push(Crossing {
-                index: r.piece_first[k],
-                coord: g.coord(v),
-                street: street.to_string(),
-                light: lit,
-                stop: if lit { None } else { index.stop_at(g, v) },
-                kind,
-                facts: sidewinder_core::crossings::way_facts(g, busy),
-                ramp: None,
-                ramp_junction: false,
-            });
-        }
-    }
-    out
+    summary::left_crossings(g, r, index)
+        .into_iter()
+        .map(|c| Crossing {
+            index: c.index,
+            coord: c.coord,
+            street: c.street,
+            light: c.light,
+            stop: c.stop,
+            kind: c.kind,
+            level: c.level,
+            facts: c.facts,
+            ramp: None,
+            ramp_junction: false,
+        })
+        .collect()
 }
 
 pub(crate) fn round5(x: f64) -> f64 {
@@ -383,15 +370,12 @@ fn path_street(g: &Graph, r: &Route, from: usize, to: usize, length: f64) -> (u3
 /// as crossings are said separately. A bike on a sidepath really is off the
 /// road, so bikes read the way's own level.
 pub(crate) fn traffic_level(g: &Graph, m: &Metric, de: u32) -> u8 {
-    let w = g.way_of(de);
-    traffic_level_of(g, m, &w, de)
+    summary::traffic_level(g, m, de)
 }
 
 #[inline]
 fn traffic_level_of(g: &Graph, m: &Metric, w: &graph::WayInfo, de: u32) -> u8 {
-    let beside =
-        m.p.foot && (w.rc().is_path() || w.has2(graph::W2_SIDEWALK)) && !w.has2(graph::W2_CROSSING) && g.area((de >> 1) as usize) & graph::AREA_BUSY != 0;
-    if beside { kinds::BUSY.max(w.level) } else { w.level }
+    summary::traffic_level_of(g, m, w, de)
 }
 
 /// A stretch's road class in the answer; a ferry says so (it has no highway tag).
@@ -689,6 +673,8 @@ pub(crate) struct RouteAnswer<'a> {
     pub descent: i64,
     pub distance: i64,
     pub duration: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<RouteExplanation>,
     pub geometry: RouteGeometry,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub infra: Option<Vec<ShapedInfra<'a>>>,
@@ -708,6 +694,8 @@ pub(crate) struct RouteAnswer<'a> {
     pub refs: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<ShapedStep>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<RouteSummary>,
 }
 
 impl RouteAnswer<'_> {
@@ -722,7 +710,9 @@ impl RouteAnswer<'_> {
         let classes = self.classes.as_ref().map_or(0, |v| v.len() * 36);
         let infra = self.infra.as_ref().map_or(0, |v| v.len() * 44);
         let crossings = self.crossings.as_ref().map_or(0, |v| v.len() * 170);
-        geom + steps + classes + infra + crossings + 2048
+        let summary = if self.summary.is_some() { 512 } else { 0 };
+        let explanation = if self.explanation.is_some() { 1024 } else { 0 };
+        geom + steps + classes + infra + crossings + summary + explanation + 2048
     }
 
     pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
@@ -762,9 +752,15 @@ pub fn shape_with_cues(
 /// As `shape`, with the turn steps' `cues`, and the corners a landmark can
 /// be picked for (`App::landmarks`).
 pub(crate) fn shape_cued(g: &Graph, m: &Metric, legs: &[Route], crossings: &CrossingIndex, cues: Cues) -> (Value, Vec<Corner>) {
+    shape_cued_with_summary(g, m, legs, crossings, cues, true)
+}
+
+/// As `shape_cued`, allowing callers (`/v1/loop`, `/v1/sketch`) to opt out of `summary`.
+pub(crate) fn shape_cued_with_summary(g: &Graph, m: &Metric, legs: &[Route], crossings: &CrossingIndex, cues: Cues, summary: bool) -> (Value, Vec<Corner>) {
     let legs: Vec<Leg> = legs.iter().map(|route| Leg { g, m, crossings, route }).collect();
     let opts = ShapeOptions {
         cues,
+        summary,
         ..ShapeOptions::default()
     };
     let (answer, _, corners, _) = shape_legs_typed(&m.p, &legs, opts, false, |_, _, _| {});
@@ -788,6 +784,19 @@ pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool) ->
     (serde_json::to_value(&answer).expect("shaped route"), kept)
 }
 
+/// Full output from `shape_legs_full` for callers (like `/v1/compare`) that need
+/// both the shaped `RouteAnswer` and the raw-to-simplified coordinate index map,
+/// summary, and raw-coordinate crossings.
+pub(crate) struct ShapedFull<'a> {
+    pub answer: RouteAnswer<'a>,
+    pub kept: Vec<usize>,
+    pub at: Vec<usize>,
+    pub corners: Vec<Corner>,
+    pub line: Vec<[f64; 2]>,
+    pub summary: Option<RouteSummary>,
+    pub raw_crossings: Option<Vec<(usize, bool, u8)>>,
+}
+
 /// Core typed route shaper used by `/v1/route` (direct JSON serialization) and
 /// all `Value`-returning helpers.
 ///
@@ -802,6 +811,18 @@ pub(crate) fn shape_legs_typed<'a>(
     need_line_for_add: bool,
     add: impl FnOnce(&mut RouteAnswer<'a>, &[usize], &[[f64; 2]]),
 ) -> (RouteAnswer<'a>, Vec<usize>, Vec<Corner>, Vec<[f64; 2]>) {
+    let full = shape_legs_full(p, legs, opts, false, need_line_for_add, add);
+    (full.answer, full.kept, full.corners, full.line)
+}
+
+pub(crate) fn shape_legs_full<'a>(
+    p: &Params,
+    legs: &[Leg<'a>],
+    opts: ShapeOptions,
+    always_compute_summary: bool,
+    need_line_for_add: bool,
+    add: impl FnOnce(&mut RouteAnswer<'a>, &[usize], &[[f64; 2]]),
+) -> ShapedFull<'a> {
     let total_pts: usize = legs.iter().map(|l| l.route.coords.len()).sum();
     let mut corners: Vec<Corner> = Vec::new();
     let mut pts: Vec<[f64; 3]> = Vec::with_capacity(total_pts);
@@ -814,6 +835,7 @@ pub(crate) fn shape_legs_typed<'a>(
     let mut signal_spans: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut liberties: Vec<(sidewinder_core::cost::Liberty, usize, usize, f64, String)> = Vec::new();
     let (mut distance, mut time, mut ascent, mut descent) = (0.0, 0.0, 0.0, 0.0);
+    let (mut total_gap_m, mut total_gap_s) = (0.0, 0.0);
     // Where each leg starts and ends on the line.
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(legs.len());
 
@@ -838,6 +860,8 @@ pub(crate) fn shape_legs_typed<'a>(
             let seconds = metres / 1.4;
             distance += metres;
             time += seconds;
+            total_gap_m += metres;
+            total_gap_s += seconds;
             gap = Some((metres, seconds));
         }
         let classes_before = classes.len();
@@ -1254,6 +1278,7 @@ pub(crate) fn shape_legs_typed<'a>(
                                 light: c.light,
                                 stop: c.stop,
                                 kind: "cross",
+                                level: c.level,
                                 facts: c.facts,
                                 ramp: c.ramp,
                                 ramp_junction: false,
@@ -1267,6 +1292,7 @@ pub(crate) fn shape_legs_typed<'a>(
                     light: c.light,
                     stop: c.stop,
                     kind: "cross",
+                    level: c.level,
                     facts: c.facts,
                     ramp: c.ramp,
                     ramp_junction: false,
@@ -1279,6 +1305,43 @@ pub(crate) fn shape_legs_typed<'a>(
             cross = ramps::group(cross, &line);
         }
     }
+
+    let step_turn_count = opts.steps.then(|| steps.iter().filter(|s| instructions::is_turn(s.sign)).count() as u32);
+    let raw_crossings = need_signals.then(|| {
+        cross
+            .iter()
+            .map(|c| {
+                let raw_idx = kept.get(c.index).copied().unwrap_or(0);
+                (raw_idx, c.light, c.level)
+            })
+            .collect::<Vec<_>>()
+    });
+    let computed_summary = (opts.summary || always_compute_summary).then(|| {
+        let sum_legs: Vec<SummaryLeg<'_>> = legs
+            .iter()
+            .map(|l| SummaryLeg {
+                g: l.g,
+                m: l.m,
+                crossings: l.crossings,
+                route: l.route,
+            })
+            .collect();
+        let crossings_override = if p.is_car() {
+            Some(CrossingSummary::default())
+        } else if need_signals {
+            Some(summary::crossing_summary_from(cross.iter().map(|c| (c.light, c.level))))
+        } else {
+            None
+        };
+        summary::summarize_legs_with_overrides(&sum_legs, total_gap_m, total_gap_s, step_turn_count, crossings_override)
+    });
+
+    let explanation = opts.explain.then(|| {
+        let exp_legs: Vec<_> = legs.iter().map(|l| (l.g, l.m, l.route)).collect();
+        let mut exp = cost::explain_legs(&exp_legs);
+        exp.remap_spans(&at);
+        exp
+    });
 
     let shaped_steps = opts.steps.then(|| {
         steps
@@ -1415,8 +1478,10 @@ pub(crate) fn shape_legs_typed<'a>(
         duration: time.round() as i64,
         ascent: ascent.round() as i64,
         descent: descent.round() as i64,
+        explanation,
         geometry: RouteGeometry::Polyline(String::new()),
         steps: shaped_steps,
+        summary: if opts.summary { computed_summary.clone() } else { None },
         classes: shaped_classes,
         infra: shaped_infra,
         crossings: shaped_crossings,
@@ -1449,6 +1514,8 @@ pub(crate) fn shape_legs_typed<'a>(
             classes: answer.classes.as_deref_mut(),
             infra: answer.infra.as_deref_mut(),
             crossings: answer.crossings.as_deref_mut(),
+            explanation_stretches: answer.explanation.as_mut().map(|e| e.top_stretches.as_mut_slice()),
+            raw_at: Some(&mut at),
             passes: answer.passes.as_mut(),
             pass_places: answer.pass_places.as_mut(),
         };
@@ -1477,12 +1544,21 @@ pub(crate) fn shape_legs_typed<'a>(
         }
     };
 
-    (answer, kept, corners, line)
+    ShapedFull {
+        answer,
+        kept,
+        at,
+        corners,
+        line,
+        summary: computed_summary,
+        raw_crossings,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn simplifies_within_one_metre_tolerance() {

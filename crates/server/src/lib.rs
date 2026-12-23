@@ -63,6 +63,7 @@ pub use shape::{GeometryFormat, Leg, shape, shape_legs, shape_with_cues};
 
 // The endpoints, a family a module: each its request, checks, handler and answer.
 mod annotate;
+pub mod compare;
 pub mod coverage;
 mod detours;
 pub mod health;
@@ -78,6 +79,7 @@ mod snap;
 pub mod transit;
 pub mod trip_end;
 pub use annotate::AnnotateBody;
+pub use compare::{CompareBody, CompareSpec};
 pub use detours::DetoursBody;
 pub use isochrone::IsochroneBody;
 pub use loops::LoopBody;
@@ -731,6 +733,7 @@ fn keyed_routes(app: &App) -> Routes {
     let keyed = Routes::new()
         .route(endpoint(paths::COVERAGE).get().optional_key(), get(coverage::coverage_handler))
         .route(endpoint(paths::ROUTE), post(route::route_handler))
+        .route(endpoint(paths::COMPARE), post(compare::handler))
         .route(endpoint(paths::JOURNEY), post(journey::handler))
         .route(endpoint(paths::SNAP), post(snap::snap_handler))
         .route(endpoint(paths::LOOP).gated(Capability::LOOP), post(loops::handler))

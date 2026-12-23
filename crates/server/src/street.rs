@@ -10,6 +10,7 @@ use sidewinder_core::preferences::{self, Preferences, Resolved};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Endpoint {
     Route,
+    Compare,
     Snap,
     Loop,
     Sketch,
@@ -26,6 +27,7 @@ impl Endpoint {
     pub fn name(self) -> &'static str {
         match self {
             Endpoint::Route => "route",
+            Endpoint::Compare => "compare",
             Endpoint::Snap => "snap",
             Endpoint::Loop => "loop",
             Endpoint::Sketch => "sketch",
@@ -57,7 +59,7 @@ impl Endpoint {
     fn drives(self) -> bool {
         matches!(
             self,
-            Endpoint::Route | Endpoint::Snap | Endpoint::Matrix | Endpoint::Isochrone | Endpoint::Detours | Endpoint::Prepare
+            Endpoint::Route | Endpoint::Compare | Endpoint::Snap | Endpoint::Matrix | Endpoint::Isochrone | Endpoint::Detours | Endpoint::Prepare
         )
     }
 }

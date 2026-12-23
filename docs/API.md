@@ -58,7 +58,7 @@ Every endpoint that plans on streets (route, snap, loop, sketch, detours, matrix
 
 | Field | Means |
 |---|---|
-| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on `/v1/route`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`. |
+| `mode` | How you travel: `bike` (the default; `walk` for transit), `walk` or `car`. Drives are for keys whose plan drives, on `/v1/route`, `/v1/compare`, `/v1/snap`, `/v1/matrix`, `/v1/isochrone`, `/v1/detours`, and `/v1/profiles/prepare`. |
 | `profile` | A built-in's id or `blank`, by mode (below). Absent: `safer` by bike, `chill` on foot, `fastest` by car, `explore` for a loop. |
 | `preferences` | Optional. An object of numbers, each from 0.2 to 5 (below). Absent, `null` or `{}`: the profile exactly. |
 | `modifiers` | Optional. `newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`, each `true` or `false` (below). |
@@ -212,7 +212,7 @@ Every successful answer has, beside its own fields:
 
   | Answers | `attribution` |
   |---|---|
-  | `route`, `loop`, `sketch` | OSM, Copernicus DEM (when the map has elevation); a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
+  | `route`, `compare`, `loop`, `sketch` | OSM, Copernicus DEM (when the map has elevation); a route or loop with `passPlaces`, or a landmark (`cues`), adds the credits of the places it names |
   | `snap`, `annotate`, `detours`, `matrix`, `isochrone` | OSM |
   | `POST /v1/transit` | OSM, Copernicus DEM (when the map has elevation), and the feeds of the options returned |
   | `POST /v1/journey` | OSM, Copernicus DEM (when the map has elevation), the feeds of any transit rides, and the share systems of the returned options |
@@ -437,6 +437,8 @@ as any field it doesn't take.
 | `classes` | Optional boolean, default `true`. `false` skips building `classes`, stops pinning class-change anchors in simplification, and omits `classes` from the answer. When `steps` is `true`, each step's `roadClass` and `traffic` are still populated. |
 | `infra` | Optional boolean, default `true`. `false` skips bike infrastructure extraction, stops pinning infrastructure anchors, and omits `infra` from the answer. |
 | `crossings` | Optional boolean, default `true`. `false` skips all crossing detection, stops pinning crossing anchors, and omits `crossings` from the answer. Refused (`400 bad_request`, `"rampCrossings requires crossings: true."`) when `rampCrossings` is `true`. |
+| `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, and parks). Send `summary: false` to omit it on slim responses. |
+| `explain` | Optional boolean, default `false`. When `true`, includes an `explanation` object breaking down how the active cost model priced the route's stretches and turns. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
 | `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. Requires `steps: true`. |
 
@@ -545,6 +547,8 @@ route in place, without proving that it meets the detour cap.
 | `passes` | Only when the request has a pass-by point: what became of each ([Pass-by points](#pass-by-points)). |
 | `passPlaces` | Only when the request has `passPlaces`: the places the route passes, and what it cost ([Passing places worth seeing](#passing-places-worth-seeing)). |
 | `liberties` | Scofflaw only: `{kind, from, to, distance, street}` for each stretch the route takes that a normal bike route wouldn't. `kind` is `wrong_way`, `footway`, `alley`, `private`, `pedestrian` or `stairs`; `from` and `to` are indexes into the returned line (`geometry.coordinates` or the decoded polyline); `distance` is metres; `street` is the way's name, or the street an unnamed sidewalk runs beside, or `""`. Next stretches of the same kind and street are one entry. An empty list when there are none. |
+| `summary` | Omitted when `summary: false`. Standardized measured route facts computed as a pure post-pass: `distance` (m), `duration` (s), `ascent` (m), `descent` (m), `turns` (significant turn count matching `steps`), `traffic` (`quiet`, `moderate`, `busy`, each `{meters, share}` summing to `distance`), `infra` (`protected`, `path`, `painted`, `unprotectedBusy`, `other`, each `{meters, share}` summing to `distance`), `crossings` (`{total, signalized, unsignalized, busySignalized, busyUnsignalized, moderateSignalized, moderateUnsignalized}`), `surfaces` (`paved`, `unpaved`, `unmapped`, each `{meters, share}` summing to `distance`; unmapped OSM surface tags stay under `unmapped` and are never lumped into `unpaved`), and `parks` (`{meters, share}`). |
+| `explanation` | Only when `explain: true`. Cost-model evaluation of the returned route derived directly from the active profile's metric: `physicalDuration` (s), `generalizedCost` (modeled cost seconds), `totalPenalty` (`generalizedCost - physicalDuration`), `factors` (`roadClass`, `busyness`, `infra`, `crossings`, `turns`, `hills`, `parksAndVibrant`, `detour`, `modifiers`, `avoid` — positive for penalties, negative for bonuses), and `topStretches[]` (up to five highest-penalty stretches with `street`, `roadClass`, `traffic`, `infra`, `from`, `to`, `distance`, `duration`, `generalizedCost`, `penaltySeconds`, `primaryFactor`). |
 
 With `cues`, a turn step can carry `ordinal` and `landmark`, and its `text` says them where its way has no name ([Cues](#cues-which-opening-and-whats-at-the-corner)).
 
@@ -944,6 +948,41 @@ rebuild. `highway=construction` and `highway=proposed` stay out; a separate
 Still refused: wrong-way on moderate or busy streets, motorways, `access=no` (other than on service roads), driveways, and anything closed to everyone. Turn restrictions are kept. The answer is a normal route plus `liberties`. The `hills` and `alleys` preferences apply (`alleys` scales its alley price); the `newRider` and `cargo` modifiers don't. Detours, matrix, isochrone and annotate take Scofflaw too; loops and sketches don't.
 
 
+## POST /v1/compare
+
+Plans two route specs (`baseline` and `candidate`) over shared `waypoints`,
+reusing map selection and snaps when compatible, and returns both routes
+beside a structured `comparison` of their measured differences and divergent
+corridors.
+
+```json
+{
+  "waypoints": [[-90.2595, 38.6076], [-90.2470, 38.6052]],
+  "baseline": {"mode": "bike", "profile": "direct"},
+  "candidate": {"mode": "bike", "profile": "safer"}
+}
+```
+
+| Field | Means |
+|---|---|
+| `waypoints` | Required. 2 to 30 waypoints (coordinates, pass-by objects, or `ref` stops), shared by both specs. |
+| `baseline`, `candidate` | Required objects. Each takes the street choice (`mode`, `profile`, `preferences`, `modifiers`) plus optional `sides` and `avoid`. Unknown fields at the top level or inside either spec answer `400 bad_request`. |
+| `geometry`, `steps`, `classes`, `infra`, `crossings`, `summary`, `explain`, `rampCrossings`, `parkNames`, `cues` | Optional formatting toggles applied to both returned routes, with the same defaults and validation as `/v1/route`. |
+
+If either spec uses `mode: "car"`, the request enforces the driving gate and
+uses the driving concurrency pool. Feature gates (`preferences`, `modifiers`,
+`pass_by`, `long_trips`, `driving`) are checked across both specs.
+
+**The answer** returns `{baseline, candidate, comparison, attribution, meta}`:
+
+- `baseline` and `candidate`: each shaped like a `/v1/route` response (with its own `profile`, `summary` unless `summary: false`, and `explanation` when `explain: true`).
+- `comparison`:
+  - `sharedDistance` (m) and `sharedShare` (`0..=1`): length and share of stretches travelled in common.
+  - `delta`: measured `candidate - baseline` totals reconciling directly against `candidate.summary - baseline.summary`: `distance`, `duration`, `ascent`, `descent`, `turns`, `busyMeters`, `protectedMeters`, `pathMeters`, `unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `unsignalizedCrossings`, `signalizedCrossings`, `parkMeters`.
+  - `divergences[]`: each corridor where `candidate` departs from `baseline` and rejoins, reporting `startCoord`, `endCoord`, `baselineSpan` (`[from, to]` on `baseline`'s geometry), `candidateSpan` (`[from, to]` on `candidate`'s geometry), `baselineStreets`, `candidateStreets`, and exact measured deltas (`durationDelta`, `distanceDelta`, `busyMetersDelta`, `unprotectedBusyDelta`, `unsignalizedCrossingsDelta`, `signalizedCrossingsDelta`, `parkMetersDelta`, `ascentDelta`).
+- `attribution` and `meta`: combined credits, maps, and total `work` across both routes.
+
+
 ## POST /v1/sketch
 
 Fits a hand-drawn line to streets and paths, from near its start to near its
@@ -965,6 +1004,7 @@ street, turn and crossing preferences choose among nearby options.
 | `mode`, `profile`, `preferences`, `modifiers` | The street choice, by bike or on foot; Scofflaw isn't offered. A soft preference within the drawing's corridor: Safer favours quiet streets, Direct shorter connections. Access, one-way, barrier and turn restrictions still apply. |
 | `sides`, `avoid` | As for `/v1/route`. |
 | `cues` | Optional, as for `/v1/route` (1.6.0; [Cues](#cues-which-opening-and-whats-at-the-corner)). |
+| `summary` | Optional boolean, default `true`. Includes standardized `summary` as on `/v1/route`; send `false` to omit it. |
 
 The answer is **one `/v1/route` path**, with the same geometry, instructions,
 classes, infrastructure, crossings, walking areas when loaded, and `meta`.
@@ -1051,6 +1091,7 @@ that answer's `infra` and `crossings` on the same map.
 |---|---|
 | `line` | 2 to 10,000 points, `[lng, lat]`, in order. Anything after the first two numbers is ignored, so a route answer's `geometry.coordinates` (with elevation) can be sent unchanged. Repeated points are fine. The sum of the straight distances between consecutive points must be at least 1 m and at most **300 km**. |
 | `rampCrossings` | As for `/v1/route`: optional, default `false`. The same additional fields and crossing sources, with indices on the input line. |
+| `summary` | Optional boolean, default `true`. Includes a standardized `summary` over the matched runs; send `false` to omit it. |
 | `mode`, `profile`, `preferences`, `modifiers` | As for `/v1/route`. They say which ways the line can be on (a bike line isn't matched onto a motorway, nor a step-free walk onto steps) and which of two ways side by side the model would take where the line can't tell. Send the route's own mode and profile; for a GPX track, its mode and the default profile. |
 
 ```json
@@ -1069,6 +1110,7 @@ that answer's `infra` and `crossings` on the same map.
 | `infra` | `[from, to, kind, name]` where the matched line is on bike infrastructure, as in `/v1/route`. `from` and `to` count the points sent. Where the line has few points, a short span can start and end at the same one. |
 | `crossings` | `{index, coord, street, light, kind, stop, class, lanes, maxspeed}` as in `/v1/route`: busy streets crossed (`cross`), turns across busy traffic (`left`, or `right` where traffic drives on the left), lights and stops by the same rules. `coord` is where the matched streets cross, which can be a few metres from the points sent. `index` counts the points sent. For a turn (`left`, `right`) it's the point at the junction. For a `cross`, route answers give the nearer end of the segment of their simplified line the crossing is on; annotate gives the same where no point was sent between that segment's two ends (so a route's own line gets the route's index), and otherwise the point sent nearest the crossing along the line, so a dense GPS track's index is beside it. |
 | `unmatched` | `[from, to]` spans of the points sent with no confident match: stretches more than 25 m from any street or path the profile can use, or whose nearby streets don't join up along the line. A span runs from the matched point before it to the matched point after it. Spans come in order and never overlap; two can share an end point, where a matched stretch lies between two points sent. Nothing is told about the unmatched stretches. On a sparse line, though, a short matched stretch between two far-apart points can give `infra` or a crossing at a span's end point. Empty when the whole line matched. |
+| `summary` | Omitted when `summary: false`. Standardized measured `summary` over all matched runs, matching `crossings` counts. |
 | `meta` | As every answer's: the one map used, and `work`, the matcher's. |
 
 **How a line is matched.** Each point, and every 10 m between points, is
@@ -1172,6 +1214,7 @@ another”. Explore (`explore`) is the default.
 | `sides`, `avoid` | As for `/v1/route`. |
 | `passPlaces` | Optional: pass a few places worth seeing, inside the loop's length (since 1.3.0; [Places on a loop](#places-on-a-loop), below). |
 | `cues` | Optional, as for `/v1/route` (1.6.0; [Cues](#cues-which-opening-and-whats-at-the-corner)). |
+| `summary` | Optional boolean, default `true`. Includes standardized `summary` as on `/v1/route`; send `false` to omit it. |
 
 The answer is exactly one `/v1/route` path, with `geometry.coordinates` starting and ending
 at the same snapped point, ordinary instructions, and one extra field:
