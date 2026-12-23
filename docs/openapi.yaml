@@ -1680,7 +1680,7 @@ components:
               type: string
               enum: [from, to]
               default: from
-              description: Travel direction — `"from"` (outward from `from`, default) or `"to"` (reverse isochrone: places that can reach `from` within each band).
+              description: 'Travel direction — `"from"` (outward from `from`, default) or `"to"` (reverse isochrone: places that can reach `from` within each band).'
             bands:
               type: array
               minItems: 1
