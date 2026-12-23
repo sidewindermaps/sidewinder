@@ -328,10 +328,18 @@ impl State {
     /// One admitted request more or less on `day`: a closed day of the month
     /// (a request begun before midnight, refunded after) moves its total too.
     fn admitted_changed(&mut self, day: &str, client: &str, more: bool) {
+        self.admitted_changed_by(day, client, 1, more);
+    }
+    /// `delta` admitted requests more or less on `day`: a closed day of the
+    /// month moves its total by `delta` too.
+    fn admitted_changed_by(&mut self, day: &str, client: &str, delta: u64, more: bool) {
+        if delta == 0 {
+            return;
+        }
         let m = &mut self.month;
         if day < m.current.as_str() && same_month(day, &m.current) {
             let n = m.closed.entry(client.into()).or_default();
-            *n = if more { n.saturating_add(1) } else { n.saturating_sub(1) };
+            *n = if more { n.saturating_add(delta) } else { n.saturating_sub(delta) };
             m.dirty = true;
         }
     }
@@ -378,10 +386,67 @@ pub struct Ticket {
     shared: Arc<Mutex<TicketState>>,
     admitted: bool,
     rate_charge: Option<(u32, u32)>,
+    daily_requests: Option<u64>,
+    monthly_refuse_cap: Option<u64>,
+    unix: u64,
     tracked: bool,
     managed: bool,
     /// A search endpoint's: its bucket is the key's search bucket.
     search: bool,
+}
+struct ExtraQuotaReservation {
+    meter: Arc<Meter>,
+    day: String,
+    client: String,
+    endpoint: String,
+    managed: bool,
+    extra: u64,
+}
+/// Guard holding extra daily/monthly quota units reserved for a multi-item
+/// request. Call [`Self::commit`] once the work succeeds; dropping the guard
+/// without committing refunds the reserved `admitted` and `requests` counts.
+#[must_use = "dropping ExtraQuotaGuard without commit() immediately refunds the reserved quota"]
+pub struct ExtraQuotaGuard {
+    reservation: Option<ExtraQuotaReservation>,
+}
+impl ExtraQuotaGuard {
+    /// A no-op guard holding zero reserved extra quota.
+    pub fn noop() -> Self {
+        Self { reservation: None }
+    }
+    /// Commits the reserved extra quota so dropping this guard will not refund it.
+    pub fn commit(mut self) {
+        self.reservation = None;
+    }
+}
+impl std::fmt::Debug for ExtraQuotaGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtraQuotaGuard")
+            .field("extra", &self.reservation.as_ref().map_or(0, |r| r.extra))
+            .finish()
+    }
+}
+impl Drop for ExtraQuotaGuard {
+    fn drop(&mut self) {
+        let Some(res) = self.reservation.take() else {
+            return;
+        };
+        if res.extra == 0 {
+            return;
+        }
+        let mut state = res.meter.lock_with_day(res.managed, &res.day);
+        state.dirty.insert(res.day.clone());
+        if let Some(c) = state
+            .days
+            .get_mut(&res.day)
+            .and_then(|d| d.clients.get_mut(&res.client))
+            .and_then(|eps| eps.get_mut(&res.endpoint))
+        {
+            c.admitted = c.admitted.saturating_sub(res.extra);
+            c.requests = c.requests.saturating_sub(res.extra);
+        }
+        state.admitted_changed_by(&res.day, &res.client, res.extra, false);
+    }
 }
 pub struct Lease {
     active: Arc<AtomicU32>,
@@ -777,6 +842,9 @@ impl Meter {
                     shared: TicketState::new(endpoint),
                     admitted: false,
                     rate_charge: None,
+                    daily_requests: None,
+                    monthly_refuse_cap: None,
+                    unix,
                     tracked: false,
                     managed: identity.managed,
                     search: kind == QueueKind::Search,
@@ -898,6 +966,9 @@ impl Meter {
             shared: TicketState::new(endpoint),
             admitted: permit.is_ok(),
             rate_charge: p.requests_per_second.zip(p.burst),
+            daily_requests: p.daily_requests,
+            monthly_refuse_cap: matches!(p.over_monthly, Some(OverMonthly::Refuse)).then_some(p.monthly_requests).flatten(),
+            unix,
             tracked: true,
             managed: identity.managed,
             search,
@@ -945,6 +1016,9 @@ impl Meter {
             shared: TicketState::new(endpoint),
             admitted: false,
             rate_charge: None,
+            daily_requests: None,
+            monthly_refuse_cap: None,
+            unix,
             tracked: true,
             managed: identity.managed,
             search: kind == QueueKind::Search,
@@ -966,6 +1040,9 @@ impl Meter {
             shared: TicketState::new("all"),
             admitted: false,
             rate_charge: None,
+            daily_requests: None,
+            monthly_refuse_cap: None,
+            unix,
             tracked: true,
             managed: false,
             search: false,
@@ -1227,6 +1304,65 @@ impl Ticket {
         c.legs = c.legs.saturating_add(legs);
         c.settled = c.settled.saturating_add(settled);
         c.engine_ms = c.engine_ms.saturating_add(engine_ms);
+    }
+    /// Reserves `extra` additional daily/monthly quota units atomically against
+    /// this ticket's client and arrival day without consuming extra rate/burst
+    /// tokens or concurrency slots.
+    ///
+    /// Returns a no-op guard when `extra == 0` or the ticket is untracked or
+    /// was not admitted. Refusals leave all counters untouched.
+    pub fn charge_extra_quota(&self, extra: u64) -> Result<ExtraQuotaGuard, Limited> {
+        if extra == 0 || !self.tracked || !self.admitted {
+            return Ok(ExtraQuotaGuard::noop());
+        }
+        let mut state = self.meter.lock_with_day(self.managed, &self.day);
+        let daily_requests = state.days[&self.day].clients.get(&self.client).map_or(0, admitted);
+        let monthly = self.monthly_refuse_cap.map(|cap| {
+            #[cfg(test)]
+            self.meter.month_lookups.fetch_add(1, Ordering::Relaxed);
+            let current = if self.day == state.month.current {
+                daily_requests
+            } else {
+                state
+                    .days
+                    .get(&state.month.current)
+                    .and_then(|d| d.clients.get(&self.client))
+                    .map_or(0, admitted)
+            };
+            (state.month.closed.get(&self.client).copied().unwrap_or(0).saturating_add(current), cap)
+        });
+        // The month before the day: its reset is the later one.
+        if monthly.is_some_and(|(used, cap)| extra > cap.saturating_sub(used)) {
+            return Err(Limited {
+                pool_busy: false,
+                seconds: to_next_month(self.unix),
+                code: "monthly_limit",
+                message: "You've reached this month's request limit. It resets on the 1st at 00:00 UTC.",
+            });
+        }
+        if self.daily_requests.is_some_and(|cap| extra > cap.saturating_sub(daily_requests)) {
+            return Err(Limited {
+                pool_busy: false,
+                seconds: 86400 - self.unix % 86400,
+                code: "rate_limited",
+                message: "You've reached today's request limit. Try again after midnight UTC.",
+            });
+        }
+        let endpoint = self.shared.lock().unwrap_or_else(PoisonError::into_inner).endpoint.clone();
+        let count = self.counts_for(&mut state, &endpoint);
+        count.requests = count.requests.saturating_add(extra);
+        count.admitted = count.admitted.saturating_add(extra);
+        state.admitted_changed_by(&self.day, &self.client, extra, true);
+        Ok(ExtraQuotaGuard {
+            reservation: Some(ExtraQuotaReservation {
+                meter: self.meter.clone(),
+                day: self.day.clone(),
+                client: self.client.clone(),
+                endpoint,
+                managed: self.managed,
+                extra,
+            }),
+        })
     }
     pub fn work(&self, legs: u64, settled: u64, ms: u64) {
         if !self.tracked {
@@ -1943,6 +2079,251 @@ mod tests {
         assert_eq!((kept.requests, kept.admitted, kept.legs, kept.settled, kept.engine_ms), (1, 1, 1, 75, 4));
         let car = &daily.clients["test"]["/v1/route:car"];
         assert_eq!((car.requests, car.admitted, car.legs, car.settled, car.engine_ms), (1, 1, 3, 300, 12));
+    }
+
+    #[test]
+    fn charge_extra_quota_reserves_commits_and_spends_one_burst_token() {
+        let t = Temp::new();
+        let unix = 1_794_787_200; // 2026-11-16 00:00:00 UTC
+        let at = Instant::now();
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+        let who = Identity::new(
+            "batch_ok",
+            Plan {
+                requests_per_second: Some(10),
+                burst: Some(10),
+                daily_requests: Some(100),
+                monthly_requests: Some(1000),
+                over_monthly: Some(OverMonthly::Refuse),
+                concurrent: Some(4),
+                internal: false,
+                driving: false,
+            },
+        );
+
+        // Batch of 50 (1 from begin + 49 extra) succeeds despite burst = 10.
+        let (ticket, lease) = meter.begin(&who, "/v1/batch", QueueKind::Search, unix, at);
+        let lease = lease.ok().expect("initial admission");
+        let guard = ticket.charge_extra_quota(49).ok().expect("extra quota reserved");
+        guard.commit();
+        drop(lease);
+        ticket.answer(200, None);
+
+        meter.flush_at(unix).unwrap();
+        let daily = Daily::read(&t.0, &day(unix)).unwrap();
+        let c = &daily.clients["batch_ok"]["/v1/batch"];
+        assert_eq!(c.admitted, 50);
+        assert_eq!(c.requests, 50);
+        assert_eq!(c.answers.get("200"), Some(&1));
+        assert!(c.rejections.is_empty());
+
+        // Only 1 burst token was spent (9 remain at the same instant).
+        let (ticket2, lease2) = meter.begin(&who, "/v1/batch", QueueKind::Search, unix, at);
+        let lease2 = lease2.ok().expect("second batch fits burst");
+        let guard2 = ticket2.charge_extra_quota(49).ok().expect("exact daily cap of 100 succeeds");
+        guard2.commit();
+        drop(lease2);
+        ticket2.answer(200, None);
+
+        // Next request is now rejected by daily cap (100/100 used).
+        let (_, over) = meter.begin(&who, "/v1/batch", QueueKind::Search, unix, at);
+        assert_eq!(over.err().map(|l| l.code), Some("rate_limited"));
+
+        meter.flush_at(unix).unwrap();
+        let daily = Daily::read(&t.0, &day(unix)).unwrap();
+        let c = &daily.clients["batch_ok"]["/v1/batch"];
+        assert_eq!(c.admitted, 100);
+        assert_eq!(c.requests, 101);
+        assert_eq!(c.answers.get("200"), Some(&2));
+    }
+
+    #[test]
+    fn charge_extra_quota_refuses_atomically_on_daily_and_monthly_caps() {
+        let t = Temp::new();
+        let unix = 1_794_787_200 + 3600; // 2026-11-16 01:00:00 UTC
+        let at = Instant::now();
+        let meter = Meter::open_at(Some(t.0.clone()), unix).unwrap();
+
+        // Daily cap refusal: 20 used out of 60, batch of 50 (1 + 49) must refuse atomically.
+        let daily_client = Identity::new(
+            "daily_cap",
+            Plan {
+                requests_per_second: Some(10),
+                burst: Some(10),
+                daily_requests: Some(60),
+                monthly_requests: Some(1000),
+                over_monthly: Some(OverMonthly::Refuse),
+                concurrent: Some(4),
+                internal: false,
+                driving: false,
+            },
+        );
+        let (t1, l1) = meter.begin(&daily_client, "/v1/batch", QueueKind::Search, unix, at);
+        let l1 = l1.ok().unwrap();
+        t1.charge_extra_quota(19).ok().unwrap().commit();
+        drop(l1);
+        t1.answer(200, None);
+
+        let (t2, l2) = meter.begin(&daily_client, "/v1/batch", QueueKind::Search, unix, at);
+        let l2 = l2.ok().unwrap();
+        let err = t2.charge_extra_quota(49).expect_err("20 + 50 > 60 must refuse");
+        assert!(!err.pool_busy);
+        assert_eq!(err.code, "rate_limited");
+        assert_eq!(err.seconds, 86400 - unix % 86400);
+        drop(l2);
+        t2.answer(429, Some(err.code));
+
+        meter.flush_at(unix).unwrap();
+        let daily = Daily::read(&t.0, &day(unix)).unwrap();
+        let c = &daily.clients["daily_cap"]["/v1/batch"];
+        assert_eq!(c.admitted, 20);
+        assert_eq!(c.requests, 21);
+        assert_eq!(c.answers.get("200"), Some(&1));
+        assert_eq!(c.answers.get("4xx:rate_limited"), Some(&1));
+        assert_eq!(c.rejections.get("rate_limited"), Some(&1));
+        assert!(!c.rejections.contains_key("pool_busy"));
+
+        // Monthly cap refusal: 15 closed yesterday + 5 today = 20 used out of 60,
+        // batch of 50 (1 + 49) refuses with monthly_limit and leaves counters intact.
+        let prev_day = unix - 86400;
+        let t_m = Temp::new();
+        let meter_m = Meter::open_at(Some(t_m.0.clone()), prev_day).unwrap();
+        let monthly_client = Identity::new(
+            "monthly_cap",
+            Plan {
+                requests_per_second: Some(10),
+                burst: Some(10),
+                daily_requests: Some(100),
+                monthly_requests: Some(60),
+                over_monthly: Some(OverMonthly::Refuse),
+                concurrent: Some(4),
+                internal: false,
+                driving: false,
+            },
+        );
+        let (tp, lp) = meter_m.begin(&monthly_client, "/v1/batch", QueueKind::Search, prev_day, at);
+        let lp = lp.ok().unwrap();
+        tp.charge_extra_quota(14).ok().unwrap().commit();
+        drop(lp);
+        tp.answer(200, None);
+
+        let (tc, lc) = meter_m.begin(&monthly_client, "/v1/batch", QueueKind::Search, unix, at);
+        let lc = lc.ok().unwrap();
+        tc.charge_extra_quota(4).ok().unwrap().commit();
+        drop(lc);
+        tc.answer(200, None);
+
+        let (tr, lr) = meter_m.begin(&monthly_client, "/v1/batch", QueueKind::Search, unix, at);
+        let lr = lr.ok().unwrap();
+        let err = tr.charge_extra_quota(49).expect_err("20 + 50 > 60 must refuse monthly");
+        assert!(!err.pool_busy);
+        assert_eq!(err.code, "monthly_limit");
+        assert_eq!(err.seconds, to_next_month(unix));
+        drop(lr);
+        tr.answer(429, Some(err.code));
+
+        let state = meter_m.state.lock().unwrap();
+        let c = &state.days[&day(unix)].clients["monthly_cap"]["/v1/batch"];
+        assert_eq!(c.admitted, 5);
+        assert_eq!(c.requests, 6);
+        assert_eq!(c.answers.get("4xx:monthly_limit"), Some(&1));
+        assert_eq!(c.rejections.get("monthly_limit"), Some(&1));
+        assert!(!c.rejections.contains_key("pool_busy"));
+        assert_eq!(state.month.closed.get("monthly_cap"), Some(&15));
+
+        // Overflow safety: extra = u64::MAX must still refuse when cap = u64::MAX and used >= 1.
+        let huge = Identity::new(
+            "huge_cap",
+            Plan {
+                daily_requests: Some(u64::MAX),
+                ..Plan::internal()
+            },
+        );
+        let meter_h = Meter::open_at(None, unix).unwrap();
+        let (th, lh) = meter_h.begin(&huge, "/v1/batch", QueueKind::Search, unix, at);
+        let _lh = lh.ok().unwrap();
+        assert_eq!(th.charge_extra_quota(u64::MAX).err().map(|l| l.code), Some("rate_limited"));
+    }
+
+    #[test]
+    fn charge_extra_quota_drop_refunds_including_after_midnight_rollover() {
+        let unix = 1_794_787_200 - 10; // 2026-11-15 23:59:50 UTC
+        let next_day = 1_794_787_200 + 10; // 2026-11-16 00:00:10 UTC
+        let at = Instant::now();
+        let meter = Meter::open_at(None, unix).unwrap();
+        let who = Identity::new(
+            "midnight_batch",
+            Plan {
+                daily_requests: Some(100),
+                monthly_requests: Some(100),
+                over_monthly: Some(OverMonthly::Refuse),
+                ..Plan::internal()
+            },
+        );
+
+        // Request starts before midnight.
+        let (ticket, lease) = meter.begin(&who, "/v1/batch", QueueKind::Search, unix, at);
+        let _lease = lease.ok().unwrap();
+
+        // Midnight rolls 2026-11-15 into month.closed (with Ticket 0's 1 admitted).
+        meter.flush_at(next_day).unwrap();
+        assert_eq!(meter.state.lock().unwrap().month.closed.get("midnight_batch"), Some(&1));
+
+        // Reserve 49 extra on the closed day: both day file and month.closed advance by 49.
+        let guard = ticket.charge_extra_quota(49).ok().expect("fits cap");
+        {
+            let state = meter.state.lock().unwrap();
+            let c = &state.days[&day(unix)].clients["midnight_batch"]["/v1/batch"];
+            assert_eq!((c.admitted, c.requests), (50, 50));
+            assert_eq!(state.month.closed.get("midnight_batch"), Some(&50));
+        }
+
+        // Drop without commit: both day file and month.closed refund exact 49.
+        drop(guard);
+        {
+            let state = meter.state.lock().unwrap();
+            let c = &state.days[&day(unix)].clients["midnight_batch"]["/v1/batch"];
+            assert_eq!((c.admitted, c.requests), (1, 1));
+            assert_eq!(state.month.closed.get("midnight_batch"), Some(&1));
+        }
+
+        // Reserve again and commit: stays at 50 in both day and closed month.
+        let guard = ticket.charge_extra_quota(49).ok().expect("fits cap after refund");
+        guard.commit();
+        let state = meter.state.lock().unwrap();
+        let c = &state.days[&day(unix)].clients["midnight_batch"]["/v1/batch"];
+        assert_eq!((c.admitted, c.requests), (50, 50));
+        assert_eq!(state.month.closed.get("midnight_batch"), Some(&50));
+    }
+
+    #[test]
+    fn charge_extra_quota_noop_for_zero_or_unadmitted_ticket() {
+        let unix = 1_794_787_200;
+        let at = Instant::now();
+        let meter = Meter::open_at(None, unix).unwrap();
+        let capped = Identity::new(
+            "one_only",
+            Plan {
+                daily_requests: Some(1),
+                ..Plan::internal()
+            },
+        );
+
+        let (t1, l1) = meter.begin(&capped, "/v1/batch", QueueKind::Search, unix, at);
+        let _l1 = l1.ok().unwrap();
+        // extra == 0 is always a no-op even when at daily cap.
+        let g = t1.charge_extra_quota(0).ok().expect("zero extra is no-op");
+        drop(g);
+
+        // Refused ticket (admitted = false) is also a no-op.
+        let (t2, l2) = meter.begin(&capped, "/v1/batch", QueueKind::Search, unix, at);
+        assert!(l2.is_err());
+        let g2 = t2.charge_extra_quota(49).ok().expect("unadmitted ticket is no-op");
+        drop(g2);
+
+        let state = meter.state.lock().unwrap();
+        let c = &state.days[&day(unix)].clients["one_only"]["/v1/batch"];
+        assert_eq!((c.admitted, c.requests), (1, 2));
     }
 }
 

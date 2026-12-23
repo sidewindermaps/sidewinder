@@ -41,7 +41,7 @@ pub fn unreadable(e: JsonRejection) -> Response {
 }
 
 // Admission: what a request's key may use, and the queues.
-pub use crate::admission::{AllowedMethod, Endpoint, QueueKind, take_admitted};
+pub use crate::admission::{AllowedMethod, Endpoint, QueueKind, charge_extra_quota, take_admitted};
 pub use crate::gates::{Capability, Grant, Size, street_uses, street_uses_in};
 
 /// Whether `grant` may use `uses`: the first closed one's 403.
@@ -88,14 +88,19 @@ pub fn meta(app: &App, started: Instant, work: Option<usize>, maps: &[&Map]) -> 
 }
 pub use sidewinder_core::credit;
 
-// For along's detours.
-pub use crate::DetoursBody;
+// For along's detours and mounted families running routes.
 pub use crate::detours::DEFAULT_MAX_EXTRA_S;
 pub use crate::street::{Endpoint as StreetEndpoint, choice};
+pub use crate::{DetoursBody, RouteBody};
 
 /// What a detours search answers.
 pub fn detours(app: &App, body: &DetoursBody, control: &SearchControl) -> Result<Value, Problem> {
     app.detours_controlled(body, control)
+}
+
+/// What a route search answers.
+pub fn route(app: &App, body: &RouteBody, control: &SearchControl) -> Result<Value, Problem> {
+    app.route_controlled(body, control)
 }
 
 /// A street search's log line: the endpoint, the choice, how many points.
@@ -107,7 +112,7 @@ pub fn log_line(endpoint: &str, street: &sidewinder_core::preferences::Resolved,
 pub use crate::clients::Access;
 pub use crate::coverage::{CoveragePoint, CoverageRegions};
 pub use crate::health::{Blocks, Place};
-pub use crate::usage::Label;
+pub use crate::usage::{ExtraQuotaGuard, Label};
 
 // Where a trip ends: a mode's snap with a street preferred.
 pub use crate::trip_end::{PREFERRED_STREET_M, Prefer, TripEnd};

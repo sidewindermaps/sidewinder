@@ -712,6 +712,29 @@ pub struct Metered {
 }
 tokio::task_local! { #[doc(hidden)] pub static METERED: Metered; }
 
+pub(crate) fn limit_response(limit: usage::Limited) -> Response {
+    let mut response = answer(Err(Problem::new(429, limit.code, limit.message)));
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(limit.seconds));
+    response
+}
+
+/// Reserves `extra` additional daily/monthly quota units for the current
+/// metered request without consuming extra rate/burst tokens or concurrency
+/// slots.
+///
+/// Returns a no-op guard when `extra == 0` or outside a metered request.
+/// Drop the returned guard without calling [`usage::ExtraQuotaGuard::commit`]
+/// to refund the reservation automatically.
+pub fn charge_extra_quota(extra: u64) -> Result<usage::ExtraQuotaGuard, Box<Response>> {
+    if extra == 0 {
+        return Ok(usage::ExtraQuotaGuard::noop());
+    }
+    METERED
+        .try_with(|m| m.ticket.charge_extra_quota(extra))
+        .unwrap_or_else(|_| Ok(usage::ExtraQuotaGuard::noop()))
+        .map_err(|limit| Box::new(limit_response(limit)))
+}
+
 pub(crate) async fn ensure_usage_day(usage: &Arc<usage::Meter>, managed: bool, day: &str) {
     if !usage.has_day(managed, day) {
         let meter = usage.clone();
@@ -862,9 +885,7 @@ async fn run_keyed(
     let response = match admitted {
         Err(limit) => {
             pool_busy = limit.pool_busy;
-            let mut response = answer(Err(Problem::new(429, limit.code, limit.message)));
-            response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(limit.seconds));
-            response
+            limit_response(limit)
         }
         Ok((lease, hold)) => {
             METERED
@@ -1014,5 +1035,354 @@ mod cors_tests {
         let res = r.oneshot(server_key).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+}
+
+#[cfg(test)]
+mod batch_quota_tests {
+    use crate::admission::{Endpoint, Keys, Presented, QueueKind, Who};
+    use crate::clients::{Identity, OverMonthly, Plan};
+    use crate::family::{self, Family, Mount};
+    use crate::{App, Map, Problem, router, support, usage};
+    use axum::Json;
+    use axum::body::{Body, to_bytes};
+    use axum::extract::Request;
+    use axum::http::{StatusCode, header};
+    use axum::response::Response;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+    use sidewinder_core::search::SearchControl;
+    use std::sync::Arc;
+    use tokio::sync::{Notify, oneshot};
+    use tower::ServiceExt;
+
+    struct ClockGuard;
+    impl ClockGuard {
+        fn set(unix: u64) -> Self {
+            usage::CLOCK.with(|c| c.set(Some(unix)));
+            Self
+        }
+    }
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            usage::CLOCK.with(|c| c.set(None));
+        }
+    }
+
+    struct SingleKey {
+        bearer: String,
+        identity: Identity,
+    }
+    impl Keys for SingleKey {
+        fn identify(&self, key: &Presented) -> Who {
+            if key.key == self.bearer {
+                Who::Key(self.identity.clone())
+            } else {
+                Who::Unknown
+            }
+        }
+        fn open(&self) -> bool {
+            false
+        }
+    }
+
+    struct Pause {
+        entered: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+        release: Notify,
+    }
+
+    struct BatchFamily {
+        paused: Option<Arc<Pause>>,
+    }
+    impl BatchFamily {
+        fn simple() -> Arc<Self> {
+            Arc::new(Self { paused: None })
+        }
+        fn with_pause() -> (Arc<Self>, oneshot::Receiver<()>) {
+            let (tx, rx) = oneshot::channel();
+            (
+                Arc::new(Self {
+                    paused: Some(Arc::new(Pause {
+                        entered: std::sync::Mutex::new(Some(tx)),
+                        release: Notify::new(),
+                    })),
+                }),
+                rx,
+            )
+        }
+    }
+    impl Family for BatchFamily {
+        fn mount(self: Arc<Self>, m: &mut Mount) {
+            m.queue("batch", 8, QueueKind::Search, || Problem::new(503, "busy", "Batch queue is busy right now."));
+            let paused = self.paused.clone();
+            m.route(
+                Endpoint::new("/v1/test/batch", "batch"),
+                post(move |body: Result<Json<Value>, _>| {
+                    let paused = paused.clone();
+                    async move { batch_handler(body, paused).await }
+                }),
+            );
+        }
+    }
+
+    async fn batch_handler(body: Result<Json<Value>, axum::extract::rejection::JsonRejection>, paused: Option<Arc<Pause>>) -> Response {
+        let body = match family::json_body(body) {
+            Ok(v) => v,
+            Err(resp) => return *resp,
+        };
+        let count = body["count"].as_u64().unwrap_or(1);
+        let extra = count.saturating_sub(1);
+        let quota = match family::charge_extra_quota(extra) {
+            Ok(guard) => guard,
+            Err(resp) => return *resp,
+        };
+        if body["busy"].as_bool() == Some(true) {
+            return family::answer(Err(Problem::new(503, "busy", "Batch backend busy.")));
+        }
+        if body["pause"].as_bool() == Some(true)
+            && let Some(p) = paused
+        {
+            if let Some(tx) = p.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            p.release.notified().await;
+        }
+        quota.commit();
+        family::answer(Ok(json!({ "count": count })))
+    }
+
+    fn test_app(dir: &crate::test_util::Temp, plan: Plan, family: Arc<BatchFamily>) -> Arc<App> {
+        let n = support::Network::new(&[[0, 0], [1000, 0]]);
+        let keys = Arc::new(SingleKey {
+            bearer: "batch-test-key".into(),
+            identity: Identity::new("batch_client", plan),
+        });
+        Arc::new(
+            App::of(Map::new(Box::leak(Box::new(n.build()))))
+                .with_workers(1)
+                .with_usage_dir(Some(dir.0.clone()))
+                .unwrap()
+                .with_key_source(keys)
+                .mount(family),
+        )
+    }
+
+    async fn post_batch(r: &axum::Router, bearer: Option<&str>, body: Value) -> (StatusCode, header::HeaderMap, Value) {
+        let mut req = Request::post("/v1/test/batch").header(header::CONTENT_TYPE, "application/json");
+        if let Some(key) = bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let res = r.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap();
+        (status, headers, json)
+    }
+
+    #[tokio::test]
+    async fn batch_family_endpoint_charges_50_units_on_burst_10_plan() {
+        let unix = 1_794_787_200 + 600; // 2026-11-16 00:10:00 UTC
+        let _clock = ClockGuard::set(unix);
+        let dir = crate::test_util::Temp::new();
+        let plan = Plan {
+            requests_per_second: Some(10),
+            burst: Some(10),
+            daily_requests: Some(100),
+            monthly_requests: Some(1000),
+            over_monthly: Some(OverMonthly::Refuse),
+            concurrent: Some(4),
+            internal: false,
+            driving: false,
+        };
+        let app = test_app(&dir, plan, BatchFamily::simple());
+        let r = router(app.clone());
+
+        let (status, _, body) = post_batch(&r, Some("batch-test-key"), json!({"count": 50})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 50);
+
+        app.usage.flush().unwrap();
+        let daily = usage::Daily::read(&dir.0, &usage::day(unix)).unwrap();
+        let c = &daily.clients["batch_client"]["/v1/test/batch"];
+        assert_eq!(c.admitted, 50);
+        assert_eq!(c.requests, 50);
+        assert_eq!(c.answers.get("200"), Some(&1));
+        assert!(c.rejections.is_empty());
+
+        // 9 more single requests immediately succeed, proving only 1 burst token was spent.
+        for _ in 0..9 {
+            let (status, _, _) = post_batch(&r, Some("batch-test-key"), json!({"count": 1})).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        app.usage.flush().unwrap();
+        let daily = usage::Daily::read(&dir.0, &usage::day(unix)).unwrap();
+        let c = &daily.clients["batch_client"]["/v1/test/batch"];
+        assert_eq!(c.admitted, 59);
+        assert_eq!(c.requests, 59);
+        assert_eq!(c.answers.get("200"), Some(&10));
+    }
+
+    #[tokio::test]
+    async fn batch_family_endpoint_refuses_atomically_on_daily_and_monthly_caps() {
+        let unix = 1_794_787_200 + 3600; // 2026-11-16 01:00:00 UTC
+        let _clock = ClockGuard::set(unix);
+
+        // Daily cap refusal
+        {
+            let dir = crate::test_util::Temp::new();
+            let plan = Plan {
+                requests_per_second: Some(10),
+                burst: Some(10),
+                daily_requests: Some(60),
+                monthly_requests: Some(1000),
+                over_monthly: Some(OverMonthly::Refuse),
+                concurrent: Some(4),
+                internal: false,
+                driving: false,
+            };
+            let app = test_app(&dir, plan, BatchFamily::simple());
+            let r = router(app.clone());
+
+            let (status, _, _) = post_batch(&r, Some("batch-test-key"), json!({"count": 20})).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, headers, body) = post_batch(&r, Some("batch-test-key"), json!({"count": 50})).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["code"], "rate_limited");
+            assert_eq!(
+                headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+                Some((86400 - unix % 86400).to_string().as_str())
+            );
+
+            app.usage.flush().unwrap();
+            let daily = usage::Daily::read(&dir.0, &usage::day(unix)).unwrap();
+            let c = &daily.clients["batch_client"]["/v1/test/batch"];
+            assert_eq!(c.admitted, 20);
+            assert_eq!(c.requests, 21);
+            assert_eq!(c.answers.get("200"), Some(&1));
+            assert_eq!(c.answers.get("4xx:rate_limited"), Some(&1));
+            assert_eq!(c.rejections.get("rate_limited"), Some(&1));
+            assert!(!c.rejections.contains_key("pool_busy"));
+        }
+
+        // Monthly cap refusal
+        {
+            let dir = crate::test_util::Temp::new();
+            let plan = Plan {
+                requests_per_second: Some(10),
+                burst: Some(10),
+                daily_requests: Some(100),
+                monthly_requests: Some(60),
+                over_monthly: Some(OverMonthly::Refuse),
+                concurrent: Some(4),
+                internal: false,
+                driving: false,
+            };
+            let app = test_app(&dir, plan, BatchFamily::simple());
+            let r = router(app.clone());
+
+            let (status, _, _) = post_batch(&r, Some("batch-test-key"), json!({"count": 20})).await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, headers, body) = post_batch(&r, Some("batch-test-key"), json!({"count": 50})).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(body["code"], "monthly_limit");
+            assert_eq!(
+                headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+                Some(usage::to_next_month(unix).to_string().as_str())
+            );
+
+            app.usage.flush().unwrap();
+            let daily = usage::Daily::read(&dir.0, &usage::day(unix)).unwrap();
+            let c = &daily.clients["batch_client"]["/v1/test/batch"];
+            assert_eq!(c.admitted, 20);
+            assert_eq!(c.requests, 21);
+            assert_eq!(c.answers.get("200"), Some(&1));
+            assert_eq!(c.answers.get("4xx:monthly_limit"), Some(&1));
+            assert_eq!(c.rejections.get("monthly_limit"), Some(&1));
+            assert!(!c.rejections.contains_key("pool_busy"));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_family_endpoint_refunds_extra_on_busy_and_disconnect() {
+        let unix = 1_794_787_200 + 7200;
+        let _clock = ClockGuard::set(unix);
+        let dir = crate::test_util::Temp::new();
+        let plan = Plan {
+            requests_per_second: Some(10),
+            burst: Some(10),
+            daily_requests: Some(100),
+            monthly_requests: Some(1000),
+            over_monthly: Some(OverMonthly::Refuse),
+            concurrent: Some(4),
+            internal: false,
+            driving: false,
+        };
+        let (family, paused_rx) = BatchFamily::with_pause();
+        let app = test_app(&dir, plan, family);
+        let r = router(app.clone());
+
+        // 503 busy without commit refunds both the 49 extra and Ticket 0's 1 admitted.
+        let (status, _, body) = post_batch(&r, Some("batch-test-key"), json!({"count": 50, "busy": true})).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "busy");
+        app.usage.flush().unwrap();
+        let daily = usage::Daily::read(&dir.0, &usage::day(unix)).unwrap();
+        let c = &daily.clients["batch_client"]["/v1/test/batch"];
+        assert_eq!(c.admitted, 0);
+        assert_eq!(c.requests, 1);
+        assert_eq!(c.answers.get("5xx"), Some(&1));
+        assert_eq!(c.rejections.get("busy"), Some(&1));
+
+        // Client disconnect (dropped future) refunds the 49 extra via Drop.
+        let r_clone = r.clone();
+        let task = tokio::spawn(async move {
+            let _ = post_batch(&r_clone, Some("batch-test-key"), json!({"count": 50, "pause": true})).await;
+        });
+        paused_rx.await.unwrap();
+        task.abort();
+        let _ = task.await;
+
+        app.usage.flush().unwrap();
+        let daily = usage::Daily::read(&dir.0, &usage::day(unix)).unwrap();
+        let c = &daily.clients["batch_client"]["/v1/test/batch"];
+        assert_eq!(c.admitted, 1, "only Ticket 0's initial admission remains; 49 extra refunded");
+        assert_eq!(c.requests, 2, "1 prior busy request + 1 disconnected HTTP request; 49 extra refunded");
+    }
+
+    #[tokio::test]
+    async fn charge_extra_quota_is_noop_outside_metered_and_on_open_server() {
+        let guard = family::charge_extra_quota(49).expect("outside METERED returns no-op");
+        guard.commit();
+        let guard2 = family::charge_extra_quota(49).expect("outside METERED drop is no-op");
+        drop(guard2);
+
+        let n = support::Network::new(&[[0, 0], [1000, 0]]);
+        let open_app = Arc::new(App::of(Map::new(Box::leak(Box::new(n.build())))).with_workers(1).mount(BatchFamily::simple()));
+        let r = router(open_app);
+        let (status, _, body) = post_batch(&r, None, json!({"count": 50})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 50);
+    }
+
+    #[test]
+    fn family_route_respects_precancelled_search_control() {
+        let app = crate::test_util::fixture_app();
+        let body: family::RouteBody = crate::street::read(json!({
+            "waypoints": [[-90.259, 38.6076], [-90.254, 38.6076]],
+            "mode": "bike"
+        }))
+        .unwrap();
+
+        let ok = family::route(&app, &body, &SearchControl::request()).expect("uncancelled route succeeds");
+        assert!(ok["distance"].as_u64().unwrap() > 0);
+
+        let cancelled = SearchControl::request();
+        cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = family::route(&app, &body, &cancelled).expect_err("pre-cancelled control must cancel");
+        assert_eq!(err.status, 408);
+        assert_eq!(err.code, "cancelled");
     }
 }
