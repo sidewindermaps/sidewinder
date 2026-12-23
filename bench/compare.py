@@ -2,26 +2,29 @@
 """Clean-room multi-engine routing comparator.
 
 Queries a local Sidewinder server alongside optional local OSS GraphHopper 11.1,
-Valhalla, and/or OSRM servers on identical trip pairs, then evaluates every
-engine's returned polyline through Sidewinder's `POST /v1/annotate` endpoint so
-all engines are measured by the exact same network-match, bike-infra, and
-unsignaled-crossing ruler. Standard library only.
+Valhalla, and/or OSRM servers on identical trip pairs over persistent HTTP/1.1
+keep-alive connections, then evaluates every engine's returned polyline through
+Sidewinder's `POST /v1/annotate` endpoint so all engines are measured by the
+exact same street, bike-infra, and unsignaled-crossing ruler. Standard library only.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
-import statistics
 import sys
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
+from typing import Any, Callable
 
-from quality import haversine, span_distance
+from _common import (
+    KeepAliveClient,
+    collect_machine_metadata,
+    haversine_m,
+    percentile,
+    span_distance_m,
+    utc_now_iso,
+)
 
 
 def decode_polyline(encoded: str, precision: int = 6) -> list[list[float]]:
@@ -47,48 +50,61 @@ def decode_polyline(encoded: str, precision: int = 6) -> list[list[float]]:
     return coords
 
 
-def post_json(url: str, payload: dict, key: str | None = None) -> tuple[dict, float]:
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
-    t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode()), (time.perf_counter() - t0) * 1000.0
-
-
-def get_json(url: str) -> tuple[dict, float]:
-    t0 = time.perf_counter()
-    with urllib.request.urlopen(url, timeout=30) as resp:
-        return json.loads(resp.read().decode()), (time.perf_counter() - t0) * 1000.0
-
-
-def query_sidewinder(base: str, pts: list[list[float]], mode: str, profile: str, key: str | None) -> tuple[list[list[float]], float, float]:
-    body, ms = post_json(f"{base}/v1/route", {"waypoints": pts, "mode": mode, "profile": profile}, key=key)
-    coords = [[c[0], c[1]] for c in body["geometry"]["coordinates"]]
+def query_sidewinder(
+    client: KeepAliveClient,
+    pts: list[list[float]],
+    mode: str,
+    profile: str,
+    slim: bool,
+) -> tuple[list[list[float]], float, float]:
+    payload: dict[str, Any] = {"waypoints": pts, "mode": mode, "profile": profile}
+    if slim:
+        payload.update(
+            {
+                "geometry": "polyline",
+                "classes": False,
+                "infra": False,
+                "crossings": False,
+                "summary": False,
+            }
+        )
+    body, ms = client.post_json("/v1/route", payload)
+    geom = body["geometry"]
+    if isinstance(geom, str):
+        coords = decode_polyline(geom, precision=5)
+    else:
+        coords = [[c[0], c[1]] for c in geom["coordinates"]]
     return coords, float(body["distance"]), ms
 
 
-def query_graphhopper(base: str, pts: list[list[float]], mode: str, gh_profile: str | None) -> tuple[list[list[float]], float, float]:
+def query_graphhopper(
+    client: KeepAliveClient,
+    pts: list[list[float]],
+    mode: str,
+    gh_profile: str | None,
+) -> tuple[list[list[float]], float, float]:
     profile = gh_profile or ("bike" if mode == "bike" else "foot" if mode == "walk" else "car")
-    params = [("profile", profile), ("points_encoded", "false")]
+    params = [("profile", profile), ("points_encoded", "true"), ("instructions", "true")]
     for lon, lat in pts:
         params.append(("point", f"{lat},{lon}"))
-    url = f"{base}/route?{urllib.parse.urlencode(params)}"
-    body, ms = get_json(url)
+    body, ms = client.get_json(f"/route?{urllib.parse.urlencode(params)}")
     path = body["paths"][0]
-    coords = [[c[0], c[1]] for c in path["points"]["coordinates"]]
+    coords = decode_polyline(path["points"], precision=5)
     return coords, float(path["distance"]), ms
 
 
-def query_valhalla(base: str, pts: list[list[float]], mode: str) -> tuple[list[list[float]], float, float]:
+def query_valhalla(
+    client: KeepAliveClient,
+    pts: list[list[float]],
+    mode: str,
+) -> tuple[list[list[float]], float, float]:
     costing = "bicycle" if mode == "bike" else "pedestrian" if mode == "walk" else "auto"
     payload = {
         "locations": [{"lon": lon, "lat": lat} for lon, lat in pts],
         "costing": costing,
         "units": "kilometers",
     }
-    body, ms = post_json(f"{base}/route", payload)
+    body, ms = client.post_json("/route", payload)
     coords: list[list[float]] = []
     for leg in body["trip"]["legs"]:
         pts_leg = decode_polyline(leg["shape"], precision=6)
@@ -97,23 +113,30 @@ def query_valhalla(base: str, pts: list[list[float]], mode: str) -> tuple[list[l
     return coords, dist_m, ms
 
 
-def query_osrm(base: str, pts: list[list[float]], mode: str) -> tuple[list[list[float]], float, float]:
+def query_osrm(
+    client: KeepAliveClient,
+    pts: list[list[float]],
+    mode: str,
+) -> tuple[list[list[float]], float, float]:
     profile = "bike" if mode == "bike" else "foot" if mode == "walk" else "driving"
     coord_str = ";".join(f"{lon},{lat}" for lon, lat in pts)
-    url = f"{base}/route/v1/{profile}/{coord_str}?overview=full&geometries=geojson"
-    body, ms = get_json(url)
+    body, ms = client.get_json(f"/route/v1/{profile}/{coord_str}?overview=full&steps=true")
     route = body["routes"][0]
-    coords = [[c[0], c[1]] for c in route["geometry"]["coordinates"]]
+    coords = decode_polyline(route["geometry"], precision=5)
     return coords, float(route["distance"]), ms
 
 
-def score_line_via_annotate(sw_base: str, coords: list[list[float]], mode: str, key: str | None) -> dict:
-    ann, _ = post_json(f"{sw_base}/v1/annotate", {"line": coords, "mode": mode}, key=key)
-    total = sum(haversine(coords[i], coords[i + 1]) for i in range(len(coords) - 1))
+def score_line_via_annotate(
+    sw_client: KeepAliveClient,
+    coords: list[list[float]],
+    mode: str,
+) -> dict[str, Any]:
+    ann, _ = sw_client.post_json("/v1/annotate", {"line": coords, "mode": mode})
+    total = sum(haversine_m(coords[i], coords[i + 1]) for i in range(len(coords) - 1))
     prot = 0.0
     for span in ann.get("infra", []):
         if isinstance(span, list) and len(span) >= 3 and span[2] in ("path", "protected"):
-            prot += span_distance(coords, int(span[0]), int(span[1]))
+            prot += span_distance_m(coords, int(span[0]), int(span[1]))
     crossings = ann.get("crossings", [])
     unlit = sum(1 for c in crossings if not c.get("light"))
     return {
@@ -125,7 +148,7 @@ def score_line_via_annotate(sw_base: str, coords: list[list[float]], mode: str, 
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sidewinder", required=True, help="Sidewinder server URL (also used for /v1/annotate ruler)")
     ap.add_argument("--key", help="Optional Sidewinder Bearer API key")
@@ -136,70 +159,134 @@ def main() -> int:
     ap.add_argument("--trips", default="bench/trips.json", help="Trips JSON file")
     ap.add_argument("--mode", default="bike", choices=["bike", "walk", "car"])
     ap.add_argument("--profile", default="safer", help="Sidewinder profile")
+    ap.add_argument("--slim", action="store_true", help="Request slim polyline+steps responses from Sidewinder")
+    ap.add_argument("--warmup", type=int, default=1, help="Warmup passes per engine before timing")
+    ap.add_argument("--repeat", type=int, default=5, help="Timed passes per trip per engine")
     ap.add_argument("--out", help="Optional JSON report path")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    sw = args.sidewinder.rstrip("/")
     trips: dict[str, list[list[float]]] = json.loads(Path(args.trips).read_text())
 
-    engines: list[tuple[str, object]] = [
-        (f"sidewinder/{args.profile}", lambda pts: query_sidewinder(sw, pts, args.mode, args.profile, args.key)),
+    sw_client = KeepAliveClient(args.sidewinder, key=args.key, timeout=60.0)
+    clients: list[KeepAliveClient] = [sw_client]
+    engines: list[tuple[str, Callable[[list[list[float]]], tuple[list[list[float]], float, float]]]] = [
+        (
+            f"sidewinder/{args.profile}" + (" (slim)" if args.slim else ""),
+            lambda pts: query_sidewinder(sw_client, pts, args.mode, args.profile, args.slim),
+        ),
     ]
     if args.graphhopper:
-        gh = args.graphhopper.rstrip("/")
-        engines.append(("graphhopper", lambda pts, u=gh: query_graphhopper(u, pts, args.mode, args.gh_profile)))
+        gh_client = KeepAliveClient(args.graphhopper, timeout=60.0)
+        clients.append(gh_client)
+        engines.append(("graphhopper", lambda pts, c=gh_client: query_graphhopper(c, pts, args.mode, args.gh_profile)))
     if args.valhalla:
-        vh = args.valhalla.rstrip("/")
-        engines.append(("valhalla", lambda pts, u=vh: query_valhalla(u, pts, args.mode)))
+        vh_client = KeepAliveClient(args.valhalla, timeout=60.0)
+        clients.append(vh_client)
+        engines.append(("valhalla", lambda pts, c=vh_client: query_valhalla(c, pts, args.mode)))
     if args.osrm:
-        osrm = args.osrm.rstrip("/")
-        engines.append(("osrm", lambda pts, u=osrm: query_osrm(u, pts, args.mode)))
+        osrm_client = KeepAliveClient(args.osrm, timeout=60.0)
+        clients.append(osrm_client)
+        engines.append(("osrm", lambda pts, c=osrm_client: query_osrm(c, pts, args.mode)))
 
-    summary = {}
-    print(f"{'Engine':<22} {'OK':>4} {'Dist km':>9} {'Match %':>8} {'Prot %':>8} {'Unlit X':>8} {'p50 ms':>8}")
-    print("-" * 74)
-    for label, fn in engines:
-        dist_m = line_m_total = matched_m = prot_m = 0.0
-        unlit = ok = 0
-        latencies: list[float] = []
-        per_trip = {}
-        for name, pts in trips.items():
-            try:
-                coords, d, ms = fn(pts)
-                scored = score_line_via_annotate(sw, coords, args.mode, args.key)
-            except Exception as exc:
-                sys.stderr.write(f"{label} {name}: {exc}\n")
-                continue
-            ok += 1
-            dist_m += d
-            line_m_total += scored["line_m"]
-            matched_m += scored["matched"] * scored["line_m"]
-            prot_m += scored["protected_m"]
-            unlit += scored["unlit_crossings"]
-            latencies.append(ms)
-            per_trip[name] = {"distance_m": round(d, 1), "ms": round(ms, 2), **scored}
-
-        denom = max(1.0, dist_m)
-        matched_pct = matched_m / max(1.0, line_m_total) * 100.0 if line_m_total > 0.0 else 0.0
-        p50 = statistics.median(latencies) if latencies else 0.0
+    try:
+        engines_out: dict[str, Any] = {}
         print(
-            f"{label:<22} {ok:>4} {dist_m / 1000.0:>9.2f} "
-            f"{matched_pct:>7.1f}% {prot_m / denom * 100.0:>7.1f}% "
-            f"{unlit:>8} {p50:>8.1f}"
+            f"{'Engine':<28} {'OK':>4} {'Dist km':>9} {'Match %':>8} "
+            f"{'Prot %':>8} {'Unlit X':>8} {'p50 ms':>8} {'p95 ms':>8}"
         )
-        summary[label] = {
-            "ok": ok,
-            "total_km": round(dist_m / 1000.0, 3),
-            "matched_pct": round(matched_pct, 2),
-            "protected_pct": round(prot_m / denom * 100.0, 2),
-            "unlit_crossings": unlit,
-            "p50_ms": round(p50, 2),
-            "trips": per_trip,
-        }
+        print("-" * 89)
+        for label, fn in engines:
+            # Warmup passes
+            for _ in range(max(0, args.warmup)):
+                for pts in trips.values():
+                    try:
+                        fn(pts)
+                    except Exception:
+                        pass
 
-    if args.out:
-        Path(args.out).write_text(json.dumps(summary, indent=2) + "\n")
-    return 0
+            dist_m = line_m_total = matched_m = prot_m = 0.0
+            unlit = ok = 0
+            trip_medians: list[float] = []
+            per_trip: dict[str, Any] = {}
+
+            for name, pts in trips.items():
+                samples: list[float] = []
+                coords: list[list[float]] = []
+                d = 0.0
+                for _ in range(max(1, args.repeat)):
+                    try:
+                        coords, d, ms = fn(pts)
+                        samples.append(ms)
+                    except Exception as exc:
+                        sys.stderr.write(f"{label} {name}: {exc}\n")
+                        samples = []
+                        break
+                if not samples:
+                    continue
+                try:
+                    scored = score_line_via_annotate(sw_client, coords, args.mode) if args.mode != "car" else {
+                        "line_m": d,
+                        "protected_m": 0.0,
+                        "crossings": 0,
+                        "unlit_crossings": 0,
+                        "matched": 1.0,
+                    }
+                except Exception as exc:
+                    sys.stderr.write(f"{label} {name} annotate: {exc}\n")
+                    continue
+
+                ok += 1
+                dist_m += d
+                line_m_total += scored["line_m"]
+                matched_m += scored["matched"] * scored["line_m"]
+                prot_m += scored["protected_m"]
+                unlit += scored["unlit_crossings"]
+                med_ms = percentile(samples, 0.50)
+                trip_medians.append(med_ms)
+                per_trip[name] = {
+                    "distance_m": round(d, 1),
+                    "p50_ms": round(med_ms, 3),
+                    "samples_ms": [round(s, 3) for s in samples],
+                    **scored,
+                }
+
+            denom = max(1.0, dist_m)
+            matched_pct = matched_m / max(1.0, line_m_total) * 100.0 if line_m_total > 0.0 else 0.0
+            p50 = percentile(trip_medians, 0.50)
+            p95 = percentile(trip_medians, 0.95)
+            print(
+                f"{label:<28} {ok:>4} {dist_m / 1000.0:>9.2f} "
+                f"{matched_pct:>7.1f}% {prot_m / denom * 100.0:>7.1f}% "
+                f"{unlit:>8} {p50:>8.2f} {p95:>8.2f}"
+            )
+            engines_out[label] = {
+                "ok": ok,
+                "total_km": round(dist_m / 1000.0, 3),
+                "matched_pct": round(matched_pct, 2),
+                "protected_pct": round(prot_m / denom * 100.0, 2),
+                "unlit_crossings": unlit,
+                "p50_ms": round(p50, 3),
+                "p95_ms": round(p95, 3),
+                "trips": per_trip,
+            }
+
+        if args.out:
+            report = {
+                "timestamp_utc": utc_now_iso(),
+                "machine": collect_machine_metadata(),
+                "trips_file": str(args.trips),
+                "mode": args.mode,
+                "profile": args.profile,
+                "slim": args.slim,
+                "warmup": args.warmup,
+                "repeat": args.repeat,
+                "engines": engines_out,
+            }
+            Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+        return 0
+    finally:
+        for c in clients:
+            c.close()
 
 
 if __name__ == "__main__":
