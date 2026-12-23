@@ -6,7 +6,7 @@ use crate::gpx::{self, GpxPoint, GpxWaypoint};
 use crate::{PartGuard, unique_part_path};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use sidewinder_core::audit::{self, AuditOptions, RepairOptions};
+use sidewinder_core::audit::{self, AuditCrossing, AuditOptions, RepairOptions};
 use sidewinder_core::cost;
 use sidewinder_core::crossings::Index as CrossingIndex;
 use sidewinder_core::geo::haversine;
@@ -15,7 +15,7 @@ use sidewinder_core::kinds;
 use sidewinder_core::matching;
 use sidewinder_core::search::{Search, SearchControl};
 use sidewinder_core::snap;
-use sidewinder_server::{Leg, piece_traffic_label, remap_group, shape_legs_kept, unmatched_spans};
+use sidewinder_server::{Leg, audit_crossings_for_group, piece_traffic_label, remap_group, shape_legs_kept_with_levels, unmatched_spans};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -159,6 +159,8 @@ pub fn run(args: Args) -> Result<()> {
     let mut infra_m: BTreeMap<String, f64> = BTreeMap::new();
     let mut all_infra = Vec::new();
     let mut all_crossings = Vec::new();
+    let need_audit_crossings = args.audit || args.repair;
+    let mut audit_crossings: Vec<Vec<AuditCrossing>> = if need_audit_crossings { Vec::with_capacity(groups.len()) } else { Vec::new() };
 
     for group in &groups {
         for run in *group {
@@ -184,8 +186,11 @@ pub fn run(args: Args) -> Result<()> {
                 route: &run.route,
             })
             .collect();
-        let (shaped, kept) = shape_legs_kept(&m.p, &legs, false);
+        let (shaped, kept, raw_c) = shape_legs_kept_with_levels(&m.p, &legs, false);
         let (group_infra, group_crossings) = remap_group(group, &shaped, &kept, &all_points);
+        if need_audit_crossings {
+            audit_crossings.push(audit_crossings_for_group(&group_crossings, &raw_c));
+        }
         all_infra.extend(group_infra);
         all_crossings.extend(group_crossings);
     }
@@ -198,6 +203,7 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             cost::Metric::new(&g, cost::Params::builtin(repair_model, None)?)
         };
+        let max_hotspots = if args.audit { args.max_hotspots } else { audit::MAX_REPAIR_CANDIDATES };
         Some(
             audit::audit_and_repair_groups(
                 &g,
@@ -206,10 +212,8 @@ pub fn run(args: Args) -> Result<()> {
                 &crossings_idx,
                 &groups,
                 &all_points,
-                None,
-                AuditOptions {
-                    max_hotspots: args.max_hotspots,
-                },
+                Some(&audit_crossings),
+                AuditOptions { max_hotspots },
                 RepairOptions {
                     max_fixes: args.max_fixes,
                     max_extra_duration: args.max_extra_duration,
@@ -234,7 +238,7 @@ pub fn run(args: Args) -> Result<()> {
                 &crossings_idx,
                 &groups,
                 all_points.len(),
-                None,
+                Some(&audit_crossings),
                 AuditOptions {
                     max_hotspots: args.max_hotspots,
                 },
@@ -245,39 +249,61 @@ pub fn run(args: Args) -> Result<()> {
     };
 
     if let Some(out_path) = args.gpx_out {
-        let (coords, ele): (Vec<[f64; 2]>, Vec<f32>) = if let Some(ref res) = repair_result {
-            (res.repaired_coords.clone(), res.repaired_ele.clone())
+        // Preserve separate `<trkseg>` blocks across GPX segments and unmatched gaps.
+        let trk_segs: Vec<Vec<GpxPoint>> = if let Some(ref res) = repair_result {
+            res.repaired_groups
+                .iter()
+                .map(|route| {
+                    route
+                        .coords
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &[lon, lat])| GpxPoint {
+                            lon,
+                            lat,
+                            ele: route.ele.get(i).copied(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|seg| !seg.is_empty())
+                .collect()
         } else {
-            let mut coords = Vec::new();
-            let mut ele = Vec::new();
-            for run in &all_runs {
-                let skip = usize::from(coords.last().zip(run.route.coords.first()).is_some_and(|(a, b)| a == b));
-                coords.extend_from_slice(&run.route.coords[skip.min(run.route.coords.len())..]);
-                ele.extend_from_slice(&run.route.ele[skip.min(run.route.ele.len())..]);
-            }
-            (coords, ele)
+            groups
+                .iter()
+                .map(|group| {
+                    let mut seg = Vec::new();
+                    let mut last_pt: Option<[f64; 2]> = None;
+                    for run in *group {
+                        let skip = usize::from(last_pt.zip(run.route.coords.first()).is_some_and(|(a, &b)| a == b));
+                        for (i, &[lon, lat]) in run.route.coords.iter().enumerate().skip(skip) {
+                            seg.push(GpxPoint {
+                                lon,
+                                lat,
+                                ele: run.route.ele.get(i).copied(),
+                            });
+                        }
+                        if let Some(&last) = run.route.coords.last() {
+                            last_pt = Some(last);
+                        }
+                    }
+                    seg
+                })
+                .filter(|seg| !seg.is_empty())
+                .collect()
         };
-        let pts: Vec<GpxPoint> = coords
-            .iter()
-            .enumerate()
-            .map(|(i, &[lon, lat])| GpxPoint {
-                lon,
-                lat,
-                ele: ele.get(i).copied(),
-            })
-            .collect();
+        let seg_slices: Vec<&[GpxPoint]> = trk_segs.iter().map(Vec::as_slice).collect();
         let mut waypoints = Vec::new();
-        if let Some(&[lon, lat]) = coords.first() {
+        if let Some(first) = trk_segs.first().and_then(|s| s.first()) {
             waypoints.push(GpxWaypoint {
-                lon,
-                lat,
+                lon: first.lon,
+                lat: first.lat,
                 name: Some("Start".into()),
             });
         }
-        if let Some(&[lon, lat]) = coords.last() {
+        if let Some(last) = trk_segs.last().and_then(|s| s.last()) {
             waypoints.push(GpxWaypoint {
-                lon,
-                lat,
+                lon: last.lon,
+                lat: last.lat,
                 name: Some("Finish".into()),
             });
         }
@@ -286,7 +312,7 @@ pub fn run(args: Args) -> Result<()> {
         } else {
             "Sidewinder matched track"
         };
-        let xml = gpx::format_gpx(title, &pts, &waypoints, &[]);
+        let xml = gpx::format_gpx_segments(title, &seg_slices, &waypoints, &[]);
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }

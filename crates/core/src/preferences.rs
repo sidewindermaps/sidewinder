@@ -573,6 +573,7 @@ pub struct Resolved {
     /// The start: a built-in's v2 id, or blank.
     pub start: &'static str,
     pub preferences: Preferences,
+    pub modifiers: Modifiers,
     pub params: Params,
 }
 
@@ -632,6 +633,7 @@ pub fn finish(mode: &'static str, start: &'static str, base: &Params, preference
             mode,
             start,
             preferences,
+            modifiers,
             params: p,
         });
     }
@@ -659,6 +661,7 @@ pub fn finish(mode: &'static str, start: &'static str, base: &Params, preference
         mode,
         start,
         preferences,
+        modifiers,
         params: p,
     })
 }

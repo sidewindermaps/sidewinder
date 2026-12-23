@@ -1351,23 +1351,28 @@ components:
               items: { $ref: "#/components/schemas/LngLat" }
             rampCrossings: { type: boolean, default: false }
             summary: { type: boolean, default: true }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
             audit:
+              description: Opt-in route hazard auditing (defaults to `false`).
               oneOf:
-                - { type: boolean }
+                - { type: boolean, default: false }
                 - type: object
                   additionalProperties: false
                   properties:
                     maxHotspots: { type: integer, minimum: 1, maximum: 20, default: 10 }
             repair:
+              description: Opt-in local bypass repair (defaults to `false`).
               oneOf:
-                - { type: boolean }
+                - { type: boolean, default: false }
                 - type: object
                   additionalProperties: false
                   properties:
                     maxFixes: { type: integer, minimum: 1, maximum: 5, default: 3 }
                     maxExtraDuration: { type: number, minimum: 0, maximum: 1800, default: 420 }
                     maxFixExtraDuration: { type: number, minimum: 0, maximum: 600, default: 180 }
-                    profile: { type: string }
+                    profile:
+                      type: string
+                      enum: [safer, direct, explore, chill, blank]
                     geometry: { type: string, enum: [geojson, polyline, polyline6], default: geojson }
                     steps: { type: boolean, default: false }
 

@@ -211,7 +211,39 @@ pub(crate) fn resolve(
 ) -> Result<Resolved, Problem> {
     // A modifier for another mode would do nothing: refuse it.
     modifiers.validate(mode).map_err(Problem::bad)?;
-    let (mode, start, mut base) = preferences::start(mode, Some(profile)).map_err(Problem::bad)?;
+    let (mode, start, base) = preferences::start(mode, Some(profile)).map_err(Problem::bad)?;
+    let pref_mode = preferences::Mode::from_name(mode).expect("start returns a known mode");
+    let prefs = match &raw_preferences {
+        None | Some(Value::Null) => Preferences::none(pref_mode),
+        Some(p) => Preferences::from_value(pref_mode, p).map_err(Problem::bad)?,
+    };
+    resolve_parsed(mode, start, base, prefs, modifiers, endpoint, walk)
+}
+
+/// Resolves an already-parsed `Preferences` + `Modifiers` against a profile
+/// template, applying `walk_tuning` when configured.
+pub(crate) fn resolve_with_preferences(
+    mode: &str,
+    profile: &str,
+    prefs: Preferences,
+    modifiers: preferences::Modifiers,
+    endpoint: Endpoint,
+    walk: Option<&HashMap<String, Params>>,
+) -> Result<Resolved, Problem> {
+    modifiers.validate(mode).map_err(Problem::bad)?;
+    let (mode, start, base) = preferences::start(mode, Some(profile)).map_err(Problem::bad)?;
+    resolve_parsed(mode, start, base, prefs, modifiers, endpoint, walk)
+}
+
+fn resolve_parsed(
+    mode: &'static str,
+    start: &'static str,
+    mut base: Params,
+    prefs: Preferences,
+    modifiers: preferences::Modifiers,
+    endpoint: Endpoint,
+    walk: Option<&HashMap<String, Params>>,
+) -> Result<Resolved, Problem> {
     if start == "scofflaw" && matches!(endpoint, Endpoint::Loop | Endpoint::Sketch) {
         return Err(Problem::bad(format!(
             "{} can be safer, direct, explore or blank.",
@@ -224,11 +256,6 @@ pub(crate) fn resolve(
     {
         walk_tuning::apply(&mut base, start, changes);
     }
-    let pref_mode = preferences::Mode::from_name(mode).expect("start returns a known mode");
-    let prefs = match &raw_preferences {
-        None | Some(Value::Null) => Preferences::none(pref_mode),
-        Some(p) => Preferences::from_value(pref_mode, p).map_err(Problem::bad)?,
-    };
     preferences::finish(mode, start, &base, prefs, modifiers).map_err(Problem::bad)
 }
 

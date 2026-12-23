@@ -17,9 +17,7 @@ use crate::search::{Search, SearchControl, SearchStopped, Snap};
 use crate::snap;
 use crate::summary::{self, RouteSummary, SummaryLeg, infra_bucket, tenth, traffic_level_of};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::collections::{HashMap, HashSet};
 
 /// Default and maximum hotspot count emitted by route auditing.
 pub const DEFAULT_MAX_HOTSPOTS: usize = 10;
@@ -37,9 +35,21 @@ pub const MAX_EXTRA_DURATION_CAP_S: f64 = 1800.0;
 pub const DEFAULT_MAX_FIX_EXTRA_DURATION_S: f64 = 180.0;
 pub const MAX_FIX_EXTRA_DURATION_CAP_S: f64 = 600.0;
 
+/// Maximum repair candidate pool considered when `audit` is disabled.
+pub const MAX_REPAIR_CANDIDATES: usize = 20;
+
+/// Maximum repair candidate search attempts per request.
+pub const MAX_REPAIR_ATTEMPTS: usize = 12;
+
 /// Per-fix local search cap (settled directions) so a pathological candidate
 /// bypass never stalls an annotate request.
 pub const REPAIR_PER_FIX_SETTLED: usize = 250_000;
+
+/// Total repair sub-budget (settled directions) across all fixes in one request.
+pub const REPAIR_TOTAL_SETTLED: usize = 1_000_000;
+
+/// Maximum geometric distance (metres) when matching a crossing coord to pieces.
+const CROSSING_MATCH_M: f64 = 25.0;
 
 /// Hotspot detection thresholds.
 const UNPROTECTED_BUSY_MERGE_GAP_M: f64 = 25.0;
@@ -713,12 +723,12 @@ fn detect_rough_surfaces(g: &Graph, m: &Metric, group_idx: usize, view: &GroupVi
             continue;
         }
         let duration: f64 = matched.iter().map(|&i| view.pieces[i].secs).sum();
-        let mut surf_totals: Vec<(&str, f64)> = Vec::new();
+        let mut surf_totals: Vec<(String, f64)> = Vec::new();
         let mut flagged_edges = Vec::new();
         for &i in &matched {
             let gp = &view.pieces[i];
             let w = g.way_of(gp.de);
-            let s = surface_name_of(g, m, &w, gp.de);
+            let s = surface_name_of(g, m, &w, gp.de).to_ascii_lowercase();
             if let Some(entry) = surf_totals.iter_mut().find(|e| e.0 == s) {
                 entry.1 += gp.len;
             } else {
@@ -729,7 +739,7 @@ fn detect_rough_surfaces(g: &Graph, m: &Metric, group_idx: usize, view: &GroupVi
             }
         }
         surf_totals.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let surface = surf_totals.first().map(|(s, _)| (*s).to_ascii_lowercase());
+        let surface = surf_totals.into_iter().next().map(|(s, _)| s);
         let severity = if distance >= 250.0 { HotspotSeverity::High } else { HotspotSeverity::Medium };
         let score = tenth(distance * 0.5);
         let cf = view.pieces[start_piece].coord_from;
@@ -768,16 +778,16 @@ fn detect_rough_surfaces(g: &Graph, m: &Metric, group_idx: usize, view: &GroupVi
     }
 }
 
-fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut Vec<Candidate>) {
-    let n = view.coords.len();
-    if n < 2 || view.ele.len() != n {
-        return;
+fn find_steep_climbs(cum: &[f64], ele: &[f32]) -> Vec<(usize, usize)> {
+    let n = cum.len();
+    if n < 2 || ele.len() != n {
+        return Vec::new();
     }
     let mut raw_climbs: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i + 1 < n {
-        let (z0, z1) = (view.ele[i], view.ele[i + 1]);
-        let d = view.cum[i + 1] - view.cum[i];
+        let (z0, z1) = (ele[i], ele[i + 1]);
+        let d = cum[i + 1] - cum[i];
         if !z0.is_finite() || !z1.is_finite() || d <= 0.0 {
             i += 1;
             continue;
@@ -792,8 +802,8 @@ fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut 
         let mut gap = 0.0;
         let mut j = i + 1;
         while j + 1 < n {
-            let (za, zb) = (view.ele[j], view.ele[j + 1]);
-            let seg_d = view.cum[j + 1] - view.cum[j];
+            let (za, zb) = (ele[j], ele[j + 1]);
+            let seg_d = cum[j + 1] - cum[j];
             if !za.is_finite() || !zb.is_finite() {
                 break;
             }
@@ -802,26 +812,25 @@ fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut 
                 continue;
             }
             let seg_grade = 100.0 * f64::from(zb - za) / seg_d;
-            let total_d = view.cum[j + 1] - view.cum[start];
-            let total_gain = f64::from(zb - view.ele[start]);
+            let total_d = cum[j + 1] - cum[start];
+            let total_gain = f64::from(zb - ele[start]);
             let total_grade = if total_d > 0.0 { 100.0 * total_gain / total_d } else { 0.0 };
-            if seg_grade >= STEEP_CONTINUE_PCT || (total_grade >= STEEP_GRADE_PCT && gap + seg_d <= STEEP_GAP_M) {
-                if seg_grade >= STEEP_CONTINUE_PCT {
-                    best_end = j + 1;
-                    gap = 0.0;
-                } else {
-                    gap += seg_d;
-                }
+            if seg_grade >= STEEP_CONTINUE_PCT && total_grade >= STEEP_GRADE_PCT {
+                best_end = j + 1;
+                gap = 0.0;
+                j += 1;
+            } else if total_grade >= STEEP_GRADE_PCT && gap + seg_d <= STEEP_GAP_M {
+                gap += seg_d;
                 j += 1;
             } else {
                 break;
             }
         }
         if let Some(prev) = raw_climbs.last_mut()
-            && view.cum[start] - view.cum[prev.1] <= STEEP_GAP_M
+            && cum[start] - cum[prev.1] <= STEEP_GAP_M
         {
-            let merged_d = view.cum[best_end] - view.cum[prev.0];
-            let merged_gain = f64::from(view.ele[best_end] - view.ele[prev.0]);
+            let merged_d = cum[best_end] - cum[prev.0];
+            let merged_gain = f64::from(ele[best_end] - ele[prev.0]);
             if merged_d > 0.0 && 100.0 * merged_gain / merged_d >= STEEP_GRADE_PCT {
                 prev.1 = best_end;
                 i = best_end;
@@ -831,6 +840,45 @@ fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut 
         raw_climbs.push((start, best_end));
         i = best_end;
     }
+    raw_climbs
+}
+
+fn is_high_severity_climb(grade_pct: f64, distance: f64) -> bool {
+    grade_pct >= 10.0 || (grade_pct >= 8.0 && distance >= 100.0)
+}
+
+fn steep_climb_stats(coords: &[[f64; 2]], ele: &[f32]) -> (f64, f64, bool) {
+    if coords.len() < 2 || ele.len() != coords.len() {
+        return (0.0, 0.0, false);
+    }
+    let mut cum = Vec::with_capacity(coords.len());
+    cum.push(0.0);
+    for w in coords.windows(2) {
+        cum.push(*cum.last().unwrap() + haversine(w[0], w[1]));
+    }
+    let mut steep_m = 0.0;
+    let mut max_grade = 0.0f64;
+    let mut has_high = false;
+    for (cf, ct) in find_steep_climbs(&cum, ele) {
+        let distance = cum[ct] - cum[cf];
+        let ascent = f64::from(ele[ct] - ele[cf]);
+        if distance < STEEP_MIN_M || ascent <= 0.0 {
+            continue;
+        }
+        let grade = 100.0 * ascent / distance;
+        if grade >= STEEP_GRADE_PCT {
+            steep_m += distance;
+            max_grade = max_grade.max(grade);
+            if is_high_severity_climb(grade, distance) {
+                has_high = true;
+            }
+        }
+    }
+    (steep_m, max_grade, has_high)
+}
+
+fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut Vec<Candidate>) {
+    let raw_climbs = find_steep_climbs(&view.cum, &view.ele);
 
     for (cf, ct) in raw_climbs {
         let distance = view.cum[ct] - view.cum[cf];
@@ -874,7 +922,7 @@ fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut 
                 flagged_edges.push(e);
             }
         }
-        let severity = if grade_pct >= 10.0 || (grade_pct >= 8.0 && distance >= 100.0) {
+        let severity = if is_high_severity_climb(grade_pct, distance) {
             HotspotSeverity::High
         } else {
             HotspotSeverity::Medium
@@ -914,6 +962,83 @@ fn detect_steep_climbs(g: &Graph, group_idx: usize, view: &GroupView, out: &mut 
     }
 }
 
+fn dist_to_segment_m(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    let kx = a[1].to_radians().cos() * 111_320.0;
+    let (bx, by) = (crate::geo::longitude_delta(a[0], b[0]) * kx, (b[1] - a[1]) * 110_540.0);
+    let (px, py) = (crate::geo::longitude_delta(a[0], p[0]) * kx, (p[1] - a[1]) * 110_540.0);
+    let l2 = bx * bx + by * by;
+    let f = if l2 > 0.0 { ((px * bx + py * by) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (px - f * bx).hypot(py - f * by)
+}
+
+fn dist_to_piece_m(coords: &[[f64; 2]], gp: &GroupPiece, p: [f64; 2]) -> f64 {
+    let slice = &coords[gp.coord_from..=gp.coord_to];
+    if slice.len() == 1 {
+        return haversine(slice[0], p);
+    }
+    slice.windows(2).map(|w| dist_to_segment_m(w[0], w[1], p)).fold(f64::INFINITY, f64::min)
+}
+
+fn touching_pieces_for_crossing(view: &GroupView, c: &AuditCrossing) -> Vec<usize> {
+    if c.kind == "cross" {
+        // Locate geometric crossings by exact distance to unsimplified piece
+        // polylines rather than RDP-simplified `kept[index]`, which can jump
+        // hundreds of metres on straight streets.
+        let mut best_d = f64::INFINITY;
+        let mut dists: Vec<(usize, f64, usize)> = Vec::new();
+        for (idx, gp) in view.pieces.iter().enumerate() {
+            if gp.len < 0.01 {
+                continue;
+            }
+            let d = dist_to_piece_m(&view.coords, gp, c.coord);
+            let span_dist = gp.coord_from.abs_diff(c.raw_index).min(gp.coord_to.abs_diff(c.raw_index));
+            best_d = best_d.min(d);
+            dists.push((idx, d, span_dist));
+        }
+        if !dists.is_empty() {
+            let tol = if best_d <= CROSSING_MATCH_M { best_d + 2.0 } else { best_d + 0.5 };
+            let mut near: Vec<(usize, f64, usize)> = dists.into_iter().filter(|&(_, d, _)| d <= tol).collect();
+            // For self-intersecting loops where two visits share the same coord,
+            // pick the contiguous run of pieces closest to `c.raw_index`.
+            near.sort_by_key(|&(idx, _, _)| idx);
+            let mut groups: Vec<Vec<(usize, f64, usize)>> = Vec::new();
+            for item in near {
+                if let Some(last) = groups.last_mut()
+                    && item.0 <= last.last().unwrap().0 + 1
+                {
+                    last.push(item);
+                } else {
+                    groups.push(vec![item]);
+                }
+            }
+            if let Some(best_group) = groups
+                .into_iter()
+                .min_by_key(|grp| grp.iter().map(|&(_, _, sd)| sd).min().unwrap_or(usize::MAX))
+            {
+                return best_group.into_iter().map(|(idx, _, _)| idx).collect();
+            }
+        }
+    }
+    let mut touching: Vec<usize> = view
+        .pieces
+        .iter()
+        .enumerate()
+        .filter(|(_, gp)| gp.len >= 0.01 && gp.coord_from <= c.raw_index && c.raw_index <= gp.coord_to)
+        .map(|(idx, _)| idx)
+        .collect();
+    if touching.is_empty()
+        && !view.pieces.is_empty()
+        && let Some((idx, _)) = view
+            .pieces
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, gp)| gp.coord_from.abs_diff(c.raw_index).min(gp.coord_to.abs_diff(c.raw_index)))
+    {
+        touching.push(idx);
+    }
+    touching
+}
+
 fn detect_unsignalized_crossings(group_idx: usize, view: &GroupView, crossings: &[AuditCrossing], out: &mut Vec<Candidate>) {
     for c in crossings {
         if c.light || c.level != kinds::BUSY || c.stop.as_deref() == Some("all") {
@@ -931,24 +1056,7 @@ fn detect_unsignalized_crossings(group_idx: usize, view: &GroupView, crossings: 
         let score = tenth((if high { 180.0 + danger * 40.0 } else { 100.0 + danger * 25.0 }) * stop_discount);
         let severity = if high { HotspotSeverity::High } else { HotspotSeverity::Medium };
 
-        // Map the crossing's raw coordinate index onto the piece(s) containing it.
-        let mut touching: Vec<usize> = view
-            .pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, gp)| gp.len >= 0.01 && gp.coord_from <= c.raw_index && c.raw_index <= gp.coord_to)
-            .map(|(idx, _)| idx)
-            .collect();
-        if touching.is_empty()
-            && !view.pieces.is_empty()
-            && let Some((idx, _)) = view
-                .pieces
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, gp)| gp.coord_from.abs_diff(c.raw_index).min(gp.coord_to.abs_diff(c.raw_index)))
-        {
-            touching.push(idx);
-        }
+        let touching = touching_pieces_for_crossing(view, c);
         let Some(&start_piece) = touching.first() else {
             continue;
         };
@@ -1096,22 +1204,43 @@ fn ranges_overlap(a: [usize; 2], b: [usize; 2]) -> bool {
     a[0] <= b[1] && b[0] <= a[1]
 }
 
-fn select_anchors(
-    repair_m: &Metric,
-    view: &GroupView,
+struct AnchorReq {
     start_piece: usize,
     end_piece: usize,
     min_piece: usize,
     max_piece: usize,
     pad_m: f64,
-) -> Option<(usize, usize)> {
-    // Walk upstream from start_piece by up to pad_m (at least 1 piece outside
-    // the hotspot when available), ensuring anchor edge is usable under repair_m.
+}
+
+fn select_anchors(g: &Graph, repair_m: &Metric, view: &GroupView, req: AnchorReq) -> Option<(usize, usize)> {
+    let AnchorReq {
+        start_piece,
+        end_piece,
+        min_piece,
+        max_piece,
+        pad_m,
+    } = req;
+    let is_other_unprot_busy = |idx: usize| -> bool {
+        let gp = &view.pieces[idx];
+        let w = g.way_of(gp.de);
+        let lv = traffic_level_of(g, repair_m, &w, gp.de);
+        infra_bucket(repair_m, &w, gp.de, lv) == 3
+    };
+    let run_lo = view.pieces[start_piece].run_idx;
+    let run_hi = view.pieces[end_piece].run_idx;
+    // Never cross a mid-street reversal (`run_idx` boundary), an immediate U-turn,
+    // or a separate unprotected busy stretch once an anchor piece has been stepped onto.
     let mut a = start_piece;
     let mut back = 0.0;
     let mut stepped_a = false;
     while a > min_piece && (!stepped_a || back < pad_m) {
         let prev = a - 1;
+        if view.pieces[prev].run_idx != run_lo || view.pieces[prev].de == (view.pieces[a].de ^ 1) {
+            break;
+        }
+        if stepped_a && is_other_unprot_busy(prev) {
+            break;
+        }
         if view.pieces[prev].len >= 0.01 {
             back += view.pieces[prev].len;
             stepped_a = true;
@@ -1119,11 +1248,14 @@ fn select_anchors(
         a = prev;
     }
     while a > min_piece && !repair_m.usable(view.pieces[a].de) {
-        a -= 1;
+        let prev = a - 1;
+        if view.pieces[prev].run_idx != run_lo || view.pieces[prev].de == (view.pieces[a].de ^ 1) {
+            break;
+        }
+        a = prev;
     }
     if !repair_m.usable(view.pieces[a].de) {
-        // Fallback: try first usable piece forward within the window.
-        let found = (a..=max_piece).find(|&i| repair_m.usable(view.pieces[i].de))?;
+        let found = (a..=end_piece).find(|&i| view.pieces[i].run_idx == run_lo && repair_m.usable(view.pieces[i].de))?;
         a = found;
     }
 
@@ -1132,6 +1264,12 @@ fn select_anchors(
     let mut stepped_b = false;
     while b < max_piece && (!stepped_b || fwd < pad_m) {
         let next = b + 1;
+        if view.pieces[next].run_idx != run_hi || view.pieces[next].de == (view.pieces[b].de ^ 1) {
+            break;
+        }
+        if stepped_b && is_other_unprot_busy(next) {
+            break;
+        }
         if view.pieces[next].len >= 0.01 {
             fwd += view.pieces[next].len;
             stepped_b = true;
@@ -1139,13 +1277,20 @@ fn select_anchors(
         b = next;
     }
     while b < max_piece && !repair_m.usable(view.pieces[b].de) {
-        b += 1;
+        let next = b + 1;
+        if view.pieces[next].run_idx != run_hi || view.pieces[next].de == (view.pieces[b].de ^ 1) {
+            break;
+        }
+        b = next;
     }
     if !repair_m.usable(view.pieces[b].de) {
-        let found = (a..=max_piece).rev().find(|&i| repair_m.usable(view.pieces[i].de))?;
+        let found = (start_piece..=b)
+            .rev()
+            .find(|&i| view.pieces[i].run_idx == run_hi && repair_m.usable(view.pieces[i].de))?;
         b = found;
     }
-    (a <= b).then_some((a, b))
+    // Guarantee the anchored window still spans the targeted hotspot.
+    (a <= end_piece && b >= start_piece && a <= b).then_some((a, b))
 }
 
 fn overlay_for_candidate(view: &GroupView, cand: &Candidate, a_idx: usize, b_idx: usize) -> Overlay {
@@ -1196,17 +1341,49 @@ struct GateInput<'a> {
     bypass_anchored: &'a RouteSummary,
     orig_steps_m: f64,
     bypass_steps_m: f64,
+    orig_steep: (f64, f64, bool),
+    bypass_steep: (f64, f64, bool),
     extra_duration: f64,
     total_extra_so_far: f64,
     opts: RepairOptions,
 }
 
 fn passes_quality_gate(input: &GateInput<'_>) -> bool {
-    if input.extra_duration > input.opts.max_fix_extra_duration {
+    if input
+        .extra_duration
+        .partial_cmp(&input.opts.max_fix_extra_duration)
+        .is_none_or(std::cmp::Ordering::is_gt)
+    {
         return false;
     }
-    if input.total_extra_so_far + input.extra_duration > input.opts.max_extra_duration {
+    if (input.total_extra_so_far + input.extra_duration)
+        .partial_cmp(&input.opts.max_extra_duration)
+        .is_none_or(std::cmp::Ordering::is_gt)
+    {
         return false;
+    }
+    // Guard against turnaround amputation and extreme relative detour ratios.
+    let orig_d = input.orig_summary.distance;
+    let bypass_d = input.bypass_summary.distance;
+    if orig_d > 0.0 && bypass_d < 0.5 * orig_d {
+        return false;
+    }
+    let extra_d = bypass_d - orig_d;
+    match input.kind {
+        HotspotKind::UnsignalizedCrossing | HotspotKind::Steps => {
+            if extra_d > (orig_d * 2.0).max(300.0) {
+                return false;
+            }
+        }
+        HotspotKind::UnprotectedBusy | HotspotKind::SteepClimb => {
+            if extra_d > (orig_d * 2.0).max(150.0) {
+                return false;
+            }
+            if input.extra_duration > (input.orig_summary.duration * 2.0).max(60.0) {
+                return false;
+            }
+        }
+        HotspotKind::RoughSurface => return false,
     }
     // Reject introducing new stairs anywhere.
     if input.bypass_steps_m > input.orig_steps_m + 0.1 {
@@ -1216,6 +1393,8 @@ fn passes_quality_gate(input: &GateInput<'_>) -> bool {
     let d_unprot = input.bypass_summary.infra.unprotected_busy.meters - input.orig_summary.infra.unprotected_busy.meters;
     let d_busy_x_anchored = input.bypass_anchored.crossings.busy_unsignalized as i32 - input.orig_anchored.crossings.busy_unsignalized as i32;
     let d_ascent = input.bypass_summary.ascent - input.orig_summary.ascent;
+    let (orig_steep_m, orig_max_grade, orig_high_steep) = input.orig_steep;
+    let (bypass_steep_m, bypass_max_grade, bypass_high_steep) = input.bypass_steep;
 
     let improved = match input.kind {
         HotspotKind::UnprotectedBusy => {
@@ -1229,7 +1408,11 @@ fn passes_quality_gate(input: &GateInput<'_>) -> bool {
                 && input.bypass_steps_m < input.orig_steps_m
                 && (input.orig_steps_m - input.bypass_steps_m >= 0.5 * input.orig_steps_m || input.bypass_steps_m < 1.0)
         }
-        HotspotKind::SteepClimb => d_ascent <= -5.0,
+        HotspotKind::SteepClimb => {
+            d_ascent <= -5.0
+                || (orig_steep_m >= STEEP_MIN_M && bypass_steep_m <= 0.5 * orig_steep_m)
+                || (orig_max_grade >= STEEP_GRADE_PCT && bypass_max_grade + 1.5 <= orig_max_grade)
+        }
         HotspotKind::RoughSurface => false,
     };
     if !improved {
@@ -1252,10 +1435,38 @@ fn passes_quality_gate(input: &GateInput<'_>) -> bool {
     if input.kind != HotspotKind::UnsignalizedCrossing && d_busy_x_anchored > max_new_busy_x {
         return false;
     }
-    if input.kind != HotspotKind::SteepClimb && d_ascent > 30.0 && input.bypass_summary.ascent > input.orig_summary.ascent + 20.0 {
+    if input.kind != HotspotKind::SteepClimb && (d_ascent > 30.0 || (bypass_high_steep && !orig_high_steep)) {
         return false;
     }
     true
+}
+
+fn has_hairpin(pieces: &[Piece]) -> bool {
+    let mut prev_de: Option<u32> = None;
+    for p in pieces {
+        if p.len < 0.01 {
+            continue;
+        }
+        if prev_de.is_some_and(|prev| p.de == (prev ^ 1)) {
+            return true;
+        }
+        prev_de = Some(p.de);
+    }
+    false
+}
+
+fn backtracks_onto_untouched(view: &GroupView, run_idx: usize, op_start: usize, op_end: usize, bypass: &[Piece]) -> bool {
+    let untouched: HashSet<u32> = view
+        .pieces
+        .iter()
+        .enumerate()
+        .filter(|&(i, gp)| gp.len >= 0.01 && gp.run_idx == run_idx && (i < op_start || i >= op_end))
+        .map(|(_, gp)| gp.edge)
+        .collect();
+    if untouched.is_empty() {
+        return false;
+    }
+    bypass.iter().any(|p| p.len >= 0.01 && untouched.contains(&(p.de >> 1)))
 }
 
 struct RepairCtx<'a> {
@@ -1265,6 +1476,12 @@ struct RepairCtx<'a> {
     crossing_idx: &'a CrossingIndex,
     opts: RepairOptions,
     control: &'a SearchControl,
+    base_settled: usize,
+}
+
+struct RepairState {
+    settled: usize,
+    attempts_used: usize,
 }
 
 fn try_repair_candidate(
@@ -1274,10 +1491,15 @@ fn try_repair_candidate(
     accepted_ranges: &[[usize; 2]],
     total_extra_so_far: f64,
     search: &mut Search,
-    settled_total: &mut usize,
+    state: &mut RepairState,
 ) -> Result<Option<PlannedRepair>, SearchStopped> {
     let (g, match_m, repair_m, crossing_idx, opts, control) = (ctx.g, ctx.match_m, ctx.repair_m, ctx.crossing_idx, ctx.opts, ctx.control);
     if cand.repair_tier >= 3 {
+        return Ok(None);
+    }
+    // Never attempt to bridge a mid-street reversal boundary.
+    let target_run = view.pieces[cand.start_piece].run_idx;
+    if view.pieces[cand.end_piece].run_idx != target_run {
         return Ok(None);
     }
     let hp_range = [cand.start_piece, cand.end_piece];
@@ -1303,15 +1525,40 @@ fn try_repair_candidate(
     };
 
     for (attempt, &pad_m) in pads.iter().enumerate() {
+        if state.attempts_used >= MAX_REPAIR_ATTEMPTS {
+            break;
+        }
         if control.is_cancelled() {
             return Err(SearchStopped::Cancelled);
         }
-        let Some((a_idx, b_idx)) = select_anchors(repair_m, view, cand.start_piece, cand.end_piece, min_piece, max_piece, pad_m) else {
+        let Some((a_idx, b_idx)) = select_anchors(
+            g,
+            repair_m,
+            view,
+            AnchorReq {
+                start_piece: cand.start_piece,
+                end_piece: cand.end_piece,
+                min_piece,
+                max_piece,
+                pad_m,
+            },
+        ) else {
             return Ok(None);
         };
         if attempt > 0 && a_idx == min_piece && b_idx == max_piece && pad_m > ANCHOR_PAD_M {
             // Avoid redundant second search when first attempt already reached the group bounds.
-            let prev = select_anchors(repair_m, view, cand.start_piece, cand.end_piece, min_piece, max_piece, ANCHOR_PAD_M);
+            let prev = select_anchors(
+                g,
+                repair_m,
+                view,
+                AnchorReq {
+                    start_piece: cand.start_piece,
+                    end_piece: cand.end_piece,
+                    min_piece,
+                    max_piece,
+                    pad_m: ANCHOR_PAD_M,
+                },
+            );
             if prev == Some((a_idx, b_idx)) {
                 break;
             }
@@ -1319,36 +1566,37 @@ fn try_repair_candidate(
         let src = view.start_snap(a_idx, g);
         let dst = view.end_snap(b_idx, g);
         let overlay = overlay_for_candidate(view, cand, a_idx, b_idx);
-        let repair_overlay_m = repair_m.with_overlay(Arc::new(overlay));
+        let repair_overlay_m = repair_m.with_extra_overlay(&overlay);
 
         let remaining_global = control.work.remaining();
-        let remaining_cap = control.max_settled.saturating_sub(*settled_total);
-        let per_fix_limit = REPAIR_PER_FIX_SETTLED.min(remaining_global).min(remaining_cap);
+        let remaining_cap = control.max_settled.saturating_sub(ctx.base_settled + state.settled);
+        let remaining_repair = REPAIR_TOTAL_SETTLED.saturating_sub(state.settled);
+        let per_fix_limit = REPAIR_PER_FIX_SETTLED.min(remaining_global).min(remaining_cap).min(remaining_repair);
         if per_fix_limit == 0 {
-            return Err(SearchStopped::Exhausted);
+            if control.work.exhausted() || ctx.base_settled + state.settled >= control.max_settled {
+                return Err(SearchStopped::Exhausted);
+            }
+            return Ok(None);
         }
+        state.attempts_used += 1;
         let prev_ctrl = search.control.clone();
-        search.control = SearchControl {
-            max_settled: per_fix_limit,
-            cancelled: control.cancelled.clone(),
-            abort: control.abort.clone(),
-            work: Arc::new(crate::search::WorkBudget::new(per_fix_limit)),
-        };
+        // Share the parent WorkBudget live so settles charge directly without double-counting.
+        let mut fix_ctrl = control.shared(per_fix_limit);
+        fix_ctrl.max_settled = per_fix_limit;
+        search.control = fix_ctrl;
         let found = search.route(g, &repair_overlay_m, &src, &dst);
         let ran = search.settled;
         let stop_reason = search.stopped;
         search.control = prev_ctrl;
 
-        *settled_total += ran;
-        let charge_res = control.work.charge(ran);
+        state.settled += ran;
         if stop_reason == Some(SearchStopped::Cancelled) || control.is_cancelled() {
             return Err(SearchStopped::Cancelled);
         }
-        charge_res?;
+        if stop_reason == Some(SearchStopped::Exhausted) && (control.work.exhausted() || ctx.base_settled + state.settled >= control.max_settled) {
+            return Err(SearchStopped::Exhausted);
+        }
         let Some(found) = found else {
-            if stop_reason == Some(SearchStopped::Exhausted) && control.work.exhausted() {
-                return Err(SearchStopped::Exhausted);
-            }
             continue;
         };
 
@@ -1361,7 +1609,7 @@ fn try_repair_candidate(
             continue;
         }
 
-        // Strip zero-length junction stub pieces from bypass before trimming shared ends.
+        // Strip zero-length junction stub pieces from both bypass and original before trimming shared ends.
         let mut bp_start = 0usize;
         let mut bp_end = anchored_bypass.pieces.len();
         while bp_start < bp_end && anchored_bypass.pieces[bp_start].len < 0.01 {
@@ -1370,12 +1618,18 @@ fn try_repair_candidate(
         while bp_end > bp_start && anchored_bypass.pieces[bp_end - 1].len < 0.01 {
             bp_end -= 1;
         }
-        if bp_start >= bp_end {
+        let mut op_start = a_idx;
+        let mut op_end = b_idx + 1; // exclusive
+        while op_start < op_end && view.pieces[op_start].len < 0.01 {
+            op_start += 1;
+        }
+        while op_end > op_start && view.pieces[op_end - 1].len < 0.01 {
+            op_end -= 1;
+        }
+        if bp_start >= bp_end || op_start >= op_end {
             continue;
         }
 
-        let mut op_start = a_idx;
-        let mut op_end = b_idx + 1; // exclusive
         // For turn crossings, avoid trimming across the crossing vertex so the
         // trimmed slice itself includes both sides of the avoided turn.
         let keep_turn_lo = cand.crossing_is_turn.then_some(cand.start_piece);
@@ -1412,6 +1666,9 @@ fn try_repair_candidate(
         if orig_trimmed.pieces.iter().map(|p| p.de).eq(bypass_trimmed.pieces.iter().map(|p| p.de)) {
             continue;
         }
+        if has_hairpin(&bypass_trimmed.pieces) || backtracks_onto_untouched(view, target_run, op_start, op_end, &bypass_trimmed.pieces) {
+            continue;
+        }
 
         let orig_summary = summary::summarize_route(g, match_m, &orig_trimmed, crossing_idx);
         let bypass_summary = summary::summarize_route(g, repair_m, &bypass_trimmed, crossing_idx);
@@ -1419,7 +1676,13 @@ fn try_repair_candidate(
         let bypass_anchored_summary = summary::summarize_route(g, repair_m, &anchored_bypass, crossing_idx);
         let orig_steps = steps_meters(g, &orig_trimmed.pieces);
         let bypass_steps = steps_meters(g, &bypass_trimmed.pieces);
-        let delta = RepairDelta::between(&orig_summary, &bypass_summary);
+        let orig_steep = steep_climb_stats(&orig_trimmed.coords, &orig_trimmed.ele);
+        let bypass_steep = steep_climb_stats(&bypass_trimmed.coords, &bypass_trimmed.ele);
+        let mut delta = RepairDelta::between(&orig_summary, &bypass_summary);
+        // Report unsignalized busy crossings from the anchored window so delta
+        // agrees with the quality gate and captures boundary corner crossings.
+        delta.unsignalized_busy_crossings =
+            bypass_anchored_summary.crossings.busy_unsignalized as i32 - orig_anchored_summary.crossings.busy_unsignalized as i32;
 
         if !passes_quality_gate(&GateInput {
             kind: cand.hotspot.kind,
@@ -1429,6 +1692,8 @@ fn try_repair_candidate(
             bypass_anchored: &bypass_anchored_summary,
             orig_steps_m: orig_steps,
             bypass_steps_m: bypass_steps,
+            orig_steep,
+            bypass_steep,
             extra_duration: delta.duration,
             total_extra_so_far,
             opts,
@@ -1506,28 +1771,22 @@ fn stitch_full_track(points: &[[f64; 2]], views: &[GroupView<'_>], repaired_grou
     }
 
     let mut cursor = 0usize;
-    let last = points.len().saturating_sub(1);
     for (view, route) in views.iter().zip(repaired_groups) {
         let g_from = view.runs.first().map_or(0.0, |r| r.from);
-        let g_to = view.runs.last().map_or(last as f64, |r| r.to);
-        let start_idx = (g_from.floor() as usize).min(last);
-        if g_from > cursor as f64 + 1e-6 {
-            for &p in &points[cursor..=start_idx] {
-                push_pt(&mut coords, &mut ele, p, f32::NAN);
-            }
+        let g_to = view.runs.last().map_or(points.len().saturating_sub(1) as f64, |r| r.to);
+        // Emit only strictly unmatched input vertices before this group so matched
+        // boundary points never inject off-street GPS spikes.
+        while cursor < points.len() && (cursor as f64) < g_from - 1e-6 {
+            push_pt(&mut coords, &mut ele, points[cursor], f32::NAN);
+            cursor += 1;
         }
         for (&p, &z) in route.coords.iter().zip(&route.ele) {
             push_pt(&mut coords, &mut ele, p, z);
         }
-        cursor = (g_to.ceil() as usize).min(points.len());
+        cursor = ((g_to + 1e-6).floor() as usize + 1).min(points.len());
     }
-    if cursor < points.len() {
-        let last_to = views.last().and_then(|v| v.runs.last()).map_or(0.0, |r| r.to);
-        if (last as f64) > last_to + 1e-6 {
-            for &p in &points[cursor..] {
-                push_pt(&mut coords, &mut ele, p, f32::NAN);
-            }
-        }
+    for &p in &points[cursor..] {
+        push_pt(&mut coords, &mut ele, p, f32::NAN);
     }
     (coords, ele)
 }
@@ -1547,8 +1806,50 @@ pub fn audit_and_repair_groups(
     search: &mut Search,
     control: &SearchControl,
 ) -> Result<AuditAndRepair, SearchStopped> {
+    audit_and_repair_groups_with_budget(
+        g,
+        match_m,
+        repair_m,
+        crossing_idx,
+        groups,
+        points,
+        precomputed_crossings,
+        audit_opts,
+        repair_opts,
+        search,
+        control,
+        0,
+        None,
+    )
+}
+
+/// Same as [`audit_and_repair_groups`], accounting for `base_settled` work
+/// already spent on matching and optionally reusing `orig_summary_override`
+/// so `repairSummary.summary` matches the caller's top-level `summary` when no
+/// repairs are accepted.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_and_repair_groups_with_budget(
+    g: &Graph,
+    match_m: &Metric,
+    repair_m: &Metric,
+    crossing_idx: &CrossingIndex,
+    groups: &[&[Run]],
+    points: &[[f64; 2]],
+    precomputed_crossings: Option<&[Vec<AuditCrossing>]>,
+    audit_opts: AuditOptions,
+    repair_opts: RepairOptions,
+    search: &mut Search,
+    control: &SearchControl,
+    base_settled: usize,
+    orig_summary_override: Option<&RouteSummary>,
+) -> Result<AuditAndRepair, SearchStopped> {
     let views: Vec<GroupView<'_>> = groups.iter().map(|runs| GroupView::new(runs, points.len())).collect();
-    let all_candidates = collect_candidates(g, match_m, crossing_idx, &views, precomputed_crossings);
+    let mut all_candidates = collect_candidates(g, match_m, crossing_idx, &views, precomputed_crossings);
+    let max_h = audit_opts.max_hotspots.clamp(1, MAX_HOTSPOTS_CAP);
+    // Truncate before building `repair_order` so every accepted repair's
+    // `hotspotId` is guaranteed to exist in the emitted `hotspots[]` list and
+    // the repair pool stays strictly bounded on long tracks.
+    all_candidates.truncate(max_h);
 
     // Build repair ordering: prioritize high-severity unprotected busy / unsignalized crossing / steps.
     let mut repair_order: Vec<usize> = (0..all_candidates.len()).filter(|&i| all_candidates[i].repair_tier < 3).collect();
@@ -1564,7 +1865,7 @@ pub fn audit_and_repair_groups(
     let mut accepted_by_group: Vec<Vec<[usize; 2]>> = vec![Vec::new(); views.len()];
     let mut repairs: Vec<PlannedRepair> = Vec::new();
     let mut total_extra_duration = 0.0f64;
-    let mut settled = 0usize;
+    let mut state = RepairState { settled: 0, attempts_used: 0 };
 
     let ctx = RepairCtx {
         g,
@@ -1573,19 +1874,27 @@ pub fn audit_and_repair_groups(
         crossing_idx,
         opts: repair_opts,
         control,
+        base_settled,
     };
     for idx in repair_order {
-        if repairs.len() >= max_fixes {
+        if repairs.len() >= max_fixes || state.attempts_used >= MAX_REPAIR_ATTEMPTS || state.settled >= REPAIR_TOTAL_SETTLED {
             break;
+        }
+        if control.is_cancelled() {
+            return Err(SearchStopped::Cancelled);
+        }
+        if control.work.exhausted() || base_settled + state.settled >= control.max_settled {
+            return Err(SearchStopped::Exhausted);
         }
         let cand = &all_candidates[idx];
         let view = &views[cand.group_idx];
-        if let Some(fix) = try_repair_candidate(&ctx, view, cand, &accepted_by_group[cand.group_idx], total_extra_duration, search, &mut settled)? {
+        if let Some(fix) = try_repair_candidate(&ctx, view, cand, &accepted_by_group[cand.group_idx], total_extra_duration, search, &mut state)? {
             total_extra_duration += fix.delta.duration;
             accepted_by_group[cand.group_idx].push(fix.replace_piece_range);
             repairs.push(fix);
         }
     }
+    let settled = state.settled;
 
     // Order emitted repairs by position along the input line.
     repairs.sort_by_key(|r| (r.group_idx, r.replace_piece_range[0]));
@@ -1608,24 +1917,25 @@ pub fn audit_and_repair_groups(
         repaired_groups.push(stitched);
     }
 
-    let orig_legs: Vec<SummaryLeg<'_>> = orig_legs_routes
-        .iter()
-        .map(|route| SummaryLeg {
-            g,
-            m: match_m,
-            crossings: crossing_idx,
-            route,
-        })
-        .collect();
-    let orig_total = summary::summarize_legs(&orig_legs);
+    let orig_total = match orig_summary_override {
+        Some(s) => s.clone(),
+        None => {
+            let orig_legs: Vec<SummaryLeg<'_>> = orig_legs_routes
+                .iter()
+                .map(|route| SummaryLeg {
+                    g,
+                    m: match_m,
+                    crossings: crossing_idx,
+                    route,
+                })
+                .collect();
+            summary::summarize_legs(&orig_legs)
+        }
+    };
 
     let repaired_summary = if repairs.is_empty() {
         orig_total.clone()
     } else {
-        // Compute repaired summary using repair_m on bypass segments and match_m on untouched
-        // segments via summing per-segment summary? Wait: summarize_legs needs one metric per leg;
-        // using match_m on the stitched route keeps untouched speed/mode identical and reports
-        // consistent measured facts (traffic, infra, crossings, surface, ascent, distance).
         let rep_legs: Vec<SummaryLeg<'_>> = repaired_groups
             .iter()
             .map(|route| SummaryLeg {
@@ -1650,8 +1960,7 @@ pub fn audit_and_repair_groups(
         summary: repaired_summary,
     };
 
-    let max_h = audit_opts.max_hotspots.clamp(1, MAX_HOTSPOTS_CAP);
-    let hotspots = all_candidates.into_iter().take(max_h).map(|c| c.hotspot).collect();
+    let hotspots = all_candidates.into_iter().map(|c| c.hotspot).collect();
 
     Ok(AuditAndRepair {
         hotspots,
@@ -1670,18 +1979,13 @@ pub fn audit_run(g: &Graph, match_m: &Metric, crossing_idx: &CrossingIndex, run:
     audit_groups(g, match_m, crossing_idx, std::slice::from_ref(&group), n_points, None, opts)
 }
 
-/// Keep unused import clean when atomic ordering is only referenced via SearchControl.
-#[allow(dead_code)]
-fn _check_cancelled(control: &SearchControl) -> bool {
-    control.cancelled.load(AtomicOrdering::Relaxed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cost::Params;
     use crate::matching;
     use crate::test_support::{Network, at};
+    use std::sync::Arc;
 
     fn attach_strings(g: &mut Graph, strings: &[&str]) {
         let mut offsets = Vec::with_capacity(strings.len() + 1);
@@ -2061,5 +2365,383 @@ mod tests {
         )
         .unwrap();
         assert!(res.repairs.is_empty(), "tight duration budget must reject detour");
+    }
+
+    #[test]
+    fn repair_honors_preexisting_hard_overlay_on_repair_metric() {
+        let g = busy_parallel_graph();
+        let idx = CrossingIndex::new(&g);
+        let m_direct = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        // Hard-block edge 4 (Park Path) on repair_m; repair must NOT wipe this overlay.
+        let m_safer_blocked = Metric::new(&g, Params::builtin("safer", None).unwrap()).with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![4])));
+        let line: Vec<[f64; 2]> = vec![g.coord(0), g.coord(1), g.coord(2), g.coord(3)];
+        let snapper = snap::Snapper::new(&g);
+        let matched = matching::match_line(&g, &m_direct, &snapper, &line, &SearchControl::default(), None).unwrap();
+        let group: &[Run] = &matched.runs;
+
+        let mut search = Search::new(&g);
+        let res = audit_and_repair_groups(
+            &g,
+            &m_direct,
+            &m_safer_blocked,
+            &idx,
+            &[group],
+            &line,
+            None,
+            AuditOptions::default(),
+            RepairOptions::default(),
+            &mut search,
+            &SearchControl::request(),
+        )
+        .unwrap();
+        assert!(res.repairs.is_empty(), "repair must honor hard-blocked bypass edge");
+    }
+
+    #[test]
+    fn reverse_order_multi_repairs_sort_forward_and_reconcile_summary() {
+        // Two busy stretches along an east-west corridor:
+        // - Stretch A (earlier, ~230 m busy): nodes 1 -> 2, north quiet bypass via 6 -> 7
+        // - Stretch B (later, ~460 m busy, higher score -> processed FIRST): nodes 3 -> 4, north bypass via 8 -> 9
+        let nodes = [
+            [0, 0],          // 0
+            [15_000, 0],     // 1
+            [35_000, 0],     // 2 (20k = ~223 m busy)
+            [50_000, 0],     // 3
+            [90_000, 0],     // 4 (40k = ~446 m busy)
+            [105_000, 0],    // 5
+            [15_000, 4_500], // 6
+            [35_000, 4_500], // 7
+            [50_000, 4_500], // 8
+            [90_000, 4_500], // 9
+        ];
+        let mut net = Network::new(&nodes);
+        for (a, b) in [(0, 1), (2, 3), (4, 5)] {
+            let e = net.edge(a, b);
+            e.way.name = 1;
+            e.way.level = kinds::QUIET;
+            e.way.surface = 4;
+        }
+        for (a, b) in [(1, 2), (3, 4)] {
+            let e = net.edge(a, b);
+            e.way.name = 2;
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = kinds::BUSY;
+            e.way.lanes = 4;
+            e.way.maxspeed_fwd = 65.0;
+            e.way.maxspeed_bwd = 65.0;
+            e.way.surface = 4;
+        }
+        for (a, b) in [(1, 6), (6, 7), (7, 2), (3, 8), (8, 9), (9, 4)] {
+            let e = net.edge(a, b);
+            e.way.name = 3;
+            e.way.road_class = RoadClass::Cycleway as u8;
+            e.way.level = kinds::QUIET;
+            e.way.infra = kinds::INFRA_PATH;
+            e.way.surface = 4;
+        }
+        let mut g = net.build();
+        attach_strings(&mut g, &["", "Oak St", "Busy Blvd", "Park Path", "asphalt"]);
+        let idx = CrossingIndex::new(&g);
+        let m_direct = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        let m_safer = Metric::new(&g, Params::builtin("safer", None).unwrap());
+        let line: Vec<[f64; 2]> = (0..=5).map(|i| g.coord(i)).collect();
+        let snapper = snap::Snapper::new(&g);
+        let matched = matching::match_line(&g, &m_direct, &snapper, &line, &SearchControl::default(), None).unwrap();
+        let group: &[Run] = &matched.runs;
+
+        let mut search = Search::new(&g);
+        let res = audit_and_repair_groups(
+            &g,
+            &m_direct,
+            &m_safer,
+            &idx,
+            &[group],
+            &line,
+            None,
+            AuditOptions { max_hotspots: 10 },
+            RepairOptions::default(),
+            &mut search,
+            &SearchControl::request(),
+        )
+        .unwrap();
+
+        assert_eq!(res.repairs.len(), 2, "expected 2 repairs: {}", res.repairs.len());
+        // Repairs sorted strictly forward along input track even though Stretch B ranked higher.
+        assert!(res.repairs[0].replace_span[1] <= res.repairs[1].replace_span[0]);
+        assert!(res.repairs[0].replace_piece_range[1] < res.repairs[1].replace_piece_range[0]);
+        let hotspot_ids: HashSet<&str> = res.hotspots.iter().map(|h| h.id.as_str()).collect();
+        for r in &res.repairs {
+            assert!(hotspot_ids.contains(r.hotspot_id.as_str()), "dangling hotspotId {}", r.hotspot_id);
+        }
+        assert_eq!(res.repair_summary.fix_count, 2);
+        assert_eq!(res.repair_summary.summary.infra.unprotected_busy.meters, 0.0);
+        // Contiguous repaired geometry starts at node 0 and ends at node 5.
+        assert!(haversine(*res.repaired_coords.first().unwrap(), g.coord(0)) < 1.0);
+        assert!(haversine(*res.repaired_coords.last().unwrap(), g.coord(5)) < 1.0);
+        // Every consecutive pair in repaired_coords is adjacent (no teleportation jump > 500 m).
+        for w in res.repaired_coords.windows(2) {
+            assert!(haversine(w[0], w[1]) < 500.0, "discontinuous jump in repaired_coords");
+        }
+    }
+
+    #[test]
+    fn turnaround_spur_on_busy_street_is_never_amputated() {
+        // Out-and-back spur on a busy road: 0 -> 1 -> 2 -> 1 -> 0 (mid-street turnaround at 2).
+        let nodes = [[0, 0], [20_000, 0], [45_000, 0]];
+        let mut net = Network::new(&nodes);
+        {
+            let e = net.edge(0, 1);
+            e.way.name = 1;
+            e.way.level = kinds::QUIET;
+            e.way.surface = 3;
+        }
+        {
+            let e = net.edge(1, 2);
+            e.way.name = 2;
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = kinds::BUSY;
+            e.way.lanes = 4;
+            e.way.surface = 3;
+        }
+        let mut g = net.build();
+        attach_strings(&mut g, &["", "Oak St", "Busy Dead End", "asphalt"]);
+        let idx = CrossingIndex::new(&g);
+        let m_safer = Metric::new(&g, Params::builtin("safer", None).unwrap());
+        let line: Vec<[f64; 2]> = vec![g.coord(0), g.coord(1), g.coord(2), g.coord(1), g.coord(0)];
+        let snapper = snap::Snapper::new(&g);
+        let matched = matching::match_line(&g, &m_safer, &snapper, &line, &SearchControl::default(), None).unwrap();
+        let group: &[Run] = &matched.runs;
+
+        let mut search = Search::new(&g);
+        let res = audit_and_repair_groups(
+            &g,
+            &m_safer,
+            &m_safer,
+            &idx,
+            &[group],
+            &line,
+            None,
+            AuditOptions::default(),
+            RepairOptions::default(),
+            &mut search,
+            &SearchControl::request(),
+        )
+        .unwrap();
+        assert!(res.repairs.is_empty(), "out-and-back spur must not be amputated");
+    }
+
+    #[test]
+    fn walk_sidewalk_not_unprotected_busy_and_climb_edge_cases() {
+        // Walk along dedicated sidewalk beside busy street: zero unprotected_busy hotspots.
+        let nodes = [[0, 0], [30_000, 0]];
+        let mut net = Network::new(&nodes);
+        {
+            let e = net.edge(0, 1);
+            e.way.road_class = RoadClass::Footway as u8;
+            e.way.flags = graph::W_FOOT;
+            e.way.flags2 = graph::W2_SIDEWALK;
+            e.way.level = kinds::QUIET;
+            e.area = graph::AREA_BUSY;
+        }
+        let g = net.build();
+        let idx = CrossingIndex::new(&g);
+        let m_walk = Metric::new(&g, Params::builtin("walk-chill", None).unwrap());
+        let line = vec![g.coord(0), g.coord(1)];
+        let snapper = snap::Snapper::new(&g);
+        let matched = matching::match_line(&g, &m_walk, &snapper, &line, &SearchControl::default(), None).unwrap();
+        let hotspots = audit_run(&g, &m_walk, &idx, &matched.runs[0], line.len(), AuditOptions::default());
+        assert!(
+            hotspots.iter().all(|h| h.kind != HotspotKind::UnprotectedBusy),
+            "sidewalk must not trigger unprotected_busy: {hotspots:?}"
+        );
+
+        // Steep climb edge cases:
+        // 1) 9% climb for 60 m followed by 5.2% tail for 100 m must still emit the 9% climb.
+        let nodes2 = [[0, 0], [6_000, 0], [16_000, 0]];
+        let make_g2 = || {
+            let mut net2 = Network::new(&nodes2);
+            net2.edge(0, 1).way.level = kinds::QUIET;
+            net2.edge(1, 2).way.level = kinds::QUIET;
+            net2.build()
+        };
+        let mut g2 = make_g2();
+        let d01 = haversine(g2.coord(0), g2.coord(1));
+        let d12 = haversine(g2.coord(1), g2.coord(2));
+        let z0 = 1000i16;
+        let z1 = z0 + (d01 * 0.09 * 10.0).round() as i16;
+        let z2 = z1 + (d12 * 0.052 * 10.0).round() as i16;
+        set_ele(&mut g2, &[z0, z1, z2]);
+        let idx2 = CrossingIndex::new(&g2);
+        let m_bike = Metric::new(&g2, Params::builtin("safer", None).unwrap());
+        let snapper2 = snap::Snapper::new(&g2);
+        // Forward (0 -> 2): 9% climb preserved without 5.2% tail dragging average under 7%.
+        let fwd_line = vec![g2.coord(0), g2.coord(1), g2.coord(2)];
+        let matched_fwd = matching::match_line(&g2, &m_bike, &snapper2, &fwd_line, &SearchControl::default(), None).unwrap();
+        let h_fwd = audit_run(&g2, &m_bike, &idx2, &matched_fwd.runs[0], fwd_line.len(), AuditOptions::default());
+        assert!(
+            h_fwd.iter().any(|h| h.kind == HotspotKind::SteepClimb && h.grade_pct.unwrap() >= 8.5),
+            "{h_fwd:?}"
+        );
+        // Backward (2 -> 0): purely downhill -> zero steep_climb hotspots.
+        let bwd_line = vec![g2.coord(2), g2.coord(1), g2.coord(0)];
+        let matched_bwd = matching::match_line(&g2, &m_bike, &snapper2, &bwd_line, &SearchControl::default(), None).unwrap();
+        let h_bwd = audit_run(&g2, &m_bike, &idx2, &matched_bwd.runs[0], bwd_line.len(), AuditOptions::default());
+        assert!(
+            h_bwd.iter().all(|h| h.kind != HotspotKind::SteepClimb),
+            "downhill must not flag climb: {h_bwd:?}"
+        );
+        // Backward uphill (reverse edge elevations so de & 1 == 1 climbs uphill).
+        let mut g2_rev = make_g2();
+        set_ele(&mut g2_rev, &[z2, z1, z0]);
+        let idx2_rev = CrossingIndex::new(&g2_rev);
+        let m_bike_rev = Metric::new(&g2_rev, Params::builtin("safer", None).unwrap());
+        let snapper2_rev = snap::Snapper::new(&g2_rev);
+        let matched_rev = matching::match_line(&g2_rev, &m_bike_rev, &snapper2_rev, &bwd_line, &SearchControl::default(), None).unwrap();
+        assert_eq!(matched_rev.runs[0].route.pieces[0].de & 1, 1);
+        let h_rev = audit_run(&g2_rev, &m_bike_rev, &idx2_rev, &matched_rev.runs[0], bwd_line.len(), AuditOptions::default());
+        assert!(
+            h_rev.iter().any(|h| h.kind == HotspotKind::SteepClimb),
+            "backward uphill must flag climb: {h_rev:?}"
+        );
+        // No-DEM (all NaN) and flat: zero steep_climb hotspots.
+        let mut g2_nan = make_g2();
+        set_ele(&mut g2_nan, &[i16::MIN, i16::MIN, i16::MIN]);
+        let m_nan = Metric::new(&g2_nan, Params::builtin("safer", None).unwrap());
+        let sn_nan = snap::Snapper::new(&g2_nan);
+        let matched_nan = matching::match_line(&g2_nan, &m_nan, &sn_nan, &fwd_line, &SearchControl::default(), None).unwrap();
+        let h_nan = audit_run(
+            &g2_nan,
+            &m_nan,
+            &CrossingIndex::new(&g2_nan),
+            &matched_nan.runs[0],
+            fwd_line.len(),
+            AuditOptions::default(),
+        );
+        assert!(h_nan.iter().all(|h| h.kind != HotspotKind::SteepClimb));
+    }
+
+    #[test]
+    fn multi_group_unmatched_gap_preserves_spans_without_boundary_spikes() {
+        let g = busy_parallel_graph();
+        let idx = CrossingIndex::new(&g);
+        let m_direct = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        let m_safer = Metric::new(&g, Params::builtin("safer", None).unwrap());
+        // Insert an off-street gap (500 m south) between node 2 and a separate second matched segment.
+        let gap_a = [g.coord(2)[0], g.coord(2)[1] - 0.005];
+        let gap_b = [g.coord(3)[0], g.coord(3)[1] - 0.005];
+        let line = vec![g.coord(0), g.coord(1), g.coord(2), gap_a, gap_b, g.coord(2), g.coord(3)];
+        let snapper = snap::Snapper::new(&g);
+        let matched = matching::match_line(&g, &m_direct, &snapper, &line, &SearchControl::default(), None).unwrap();
+        assert_eq!(matched.runs.len(), 2, "expected 2 separated runs");
+        let g0: &[Run] = &matched.runs[0..1];
+        let g1: &[Run] = &matched.runs[1..2];
+
+        let mut search = Search::new(&g);
+        let res = audit_and_repair_groups(
+            &g,
+            &m_direct,
+            &m_safer,
+            &idx,
+            &[g0, g1],
+            &line,
+            None,
+            AuditOptions::default(),
+            RepairOptions::default(),
+            &mut search,
+            &SearchControl::request(),
+        )
+        .unwrap();
+        // Unmatched gap points must appear exactly once, never duplicated by matched boundaries.
+        let gap_count = res
+            .repaired_coords
+            .iter()
+            .filter(|&&p| haversine(p, gap_a) < 1.0 || haversine(p, gap_b) < 1.0)
+            .count();
+        assert_eq!(gap_count, 2, "expected exact 2 unmatched gap points: {:?}", res.repaired_coords);
+        for h in &res.hotspots {
+            assert!(h.input_span[0] <= h.input_span[1] && h.input_span[1] < line.len());
+        }
+        // Matched boundary point `g.coord(2)` should not be injected inside the gap sequence.
+        let idx_a = res.repaired_coords.iter().position(|&p| haversine(p, gap_a) < 1.0).unwrap();
+        let idx_b = res.repaired_coords.iter().position(|&p| haversine(p, gap_b) < 1.0).unwrap();
+        assert_eq!(idx_b, idx_a + 1, "gap points must remain adjacent without spikes");
+    }
+
+    #[test]
+    fn repair_caps_hotspot_ids_and_propagates_exhaustion_and_cancellation() {
+        let g = busy_parallel_graph();
+        let idx = CrossingIndex::new(&g);
+        let m_direct = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        let m_safer = Metric::new(&g, Params::builtin("safer", None).unwrap());
+        let line: Vec<[f64; 2]> = vec![g.coord(0), g.coord(1), g.coord(2), g.coord(3)];
+        let snapper = snap::Snapper::new(&g);
+        let matched = matching::match_line(&g, &m_direct, &snapper, &line, &SearchControl::default(), None).unwrap();
+        let group: &[Run] = &matched.runs;
+
+        // With max_hotspots = 1, every repair's hotspotId must be in hotspots[].
+        let mut search = Search::new(&g);
+        let res = audit_and_repair_groups(
+            &g,
+            &m_direct,
+            &m_safer,
+            &idx,
+            &[group],
+            &line,
+            None,
+            AuditOptions { max_hotspots: 1 },
+            RepairOptions::default(),
+            &mut search,
+            &SearchControl::request(),
+        )
+        .unwrap();
+        assert_eq!(res.hotspots.len(), 1);
+        for r in &res.repairs {
+            assert!(res.hotspots.iter().any(|h| h.id == r.hotspot_id));
+        }
+
+        // Exhausted request budget during repair propagates SearchStopped::Exhausted.
+        let exhausted = SearchControl {
+            work: Arc::new(crate::search::WorkBudget::new(1)),
+            ..SearchControl::default()
+        };
+        let err = audit_and_repair_groups_with_budget(
+            &g,
+            &m_direct,
+            &m_safer,
+            &idx,
+            &[group],
+            &line,
+            None,
+            AuditOptions::default(),
+            RepairOptions::default(),
+            &mut search,
+            &exhausted,
+            matched.settled,
+            None,
+        )
+        .err()
+        .expect("expected exhaustion");
+        assert_eq!(err, SearchStopped::Exhausted);
+        assert_eq!(exhausted.work.used(), 1);
+
+        // Cancelled flag propagates SearchStopped::Cancelled.
+        let cancelled = SearchControl::request();
+        cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = audit_and_repair_groups(
+            &g,
+            &m_direct,
+            &m_safer,
+            &idx,
+            &[group],
+            &line,
+            None,
+            AuditOptions::default(),
+            RepairOptions::default(),
+            &mut search,
+            &cancelled,
+        )
+        .err()
+        .expect("expected cancellation");
+        assert_eq!(err, SearchStopped::Cancelled);
     }
 }

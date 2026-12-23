@@ -26,7 +26,22 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
     (&["busy-streets"], &["--graph", "--bbox", "--out"]),
     (&["crossing-data"], &["--graph", "--bbox", "--out"]),
     (&["route"], &["--graph", "--model", "--from", "--to", "--gpx"]),
-    (&["annotate"], &["--graph", "--gpx", "--mode", "--profile", "--json"]),
+    (
+        &["annotate"],
+        &[
+            "--graph",
+            "--gpx",
+            "--mode",
+            "--profile",
+            "--audit",
+            "--max-hotspots",
+            "--repair",
+            "--max-fixes",
+            "--max-extra-duration",
+            "--gpx-out",
+            "--json",
+        ],
+    ),
     (
         &["serve"],
         &[

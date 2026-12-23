@@ -183,6 +183,9 @@ pub struct AnnotateBody {
     /// Opt-in local bypass repair (`repairs[]`, `repairSummary`, `repairedGeometry`).
     #[serde(default)]
     pub repair: RepairOption,
+    /// Optional avoid points/polygons applied when searching for repair bypasses.
+    #[serde(default)]
+    pub avoid: Avoid,
     /// [lng, lat] each; anything after the first two numbers is ignored.
     pub line: Vec<Vec<f64>>,
     #[serde(skip)]
@@ -190,6 +193,30 @@ pub struct AnnotateBody {
 }
 
 street_request! { AnnotateBody => Annotate }
+
+/// Builds `AuditCrossing` entries aligned with `remap_group`'s crossings and
+/// `shape_legs_full` / `shape_legs_kept_with_levels`'s `(raw_idx, light, level)` tuples.
+pub fn audit_crossings_for_group(group_crossings: &[Value], raw_crossings: &[(usize, bool, u8)]) -> Vec<AuditCrossing> {
+    group_crossings
+        .iter()
+        .zip(raw_crossings.iter())
+        .map(|(c, &(raw_idx, light, level))| AuditCrossing {
+            input_index: c["index"].as_u64().unwrap_or(0) as usize,
+            raw_index: raw_idx,
+            coord: [c["coord"][0].as_f64().unwrap_or(0.0), c["coord"][1].as_f64().unwrap_or(0.0)],
+            street: c["street"].as_str().unwrap_or_default().to_string(),
+            light,
+            stop: c["stop"].as_str().map(String::from),
+            kind: c["kind"].as_str().unwrap_or("cross").to_string(),
+            level,
+            facts: sidewinder_core::crossings::Facts {
+                class: static_road_class(c["class"].as_str().unwrap_or_default()),
+                lanes: c["lanes"].as_u64().map(|v| v as u16),
+                maxspeed: c["maxspeed"].as_f64(),
+            },
+        })
+        .collect()
+}
 
 fn static_road_class(s: &str) -> &'static str {
     match s {
@@ -237,12 +264,22 @@ fn format_geometry(coords: &[[f64; 2]], ele: &[f32], fmt: GeometryFormat) -> Val
                     for slot in &mut filled[last + 1..] {
                         *slot = last_ele;
                     }
+                    let mut cum = Vec::with_capacity(coords.len());
+                    cum.push(0.0f64);
+                    for w in coords.windows(2) {
+                        cum.push(*cum.last().unwrap() + graph::haversine(w[0], w[1]));
+                    }
                     for w in known.windows(2) {
                         let (a, b) = (w[0], w[1]);
                         if b > a + 1 {
                             let (za, zb) = (filled[a], filled[b]);
+                            let span_m = cum[b] - cum[a];
                             for (k, slot) in filled.iter_mut().enumerate().take(b).skip(a + 1) {
-                                let t = (k - a) as f32 / (b - a) as f32;
+                                let t = if span_m > 0.0 {
+                                    ((cum[k] - cum[a]) / span_m) as f32
+                                } else {
+                                    (k - a) as f32 / (b - a) as f32
+                                };
                                 *slot = za + (zb - za) * t;
                             }
                         }
@@ -269,24 +306,26 @@ fn format_geometry(coords: &[[f64; 2]], ele: &[f32], fmt: GeometryFormat) -> Val
     }
 }
 
-fn resolve_repair_params(body: &AnnotateBody) -> Result<Option<Params>, Problem> {
+fn resolve_repair_params(body: &AnnotateBody, walk: Option<&HashMap<String, Params>>) -> Result<Option<Params>, Problem> {
     if !body.repair.enabled {
         return Ok(None);
     }
     let street = body.street();
-    let p = &street.params;
-    let default_profile = if p.foot { "chill" } else { "safer" };
+    let default_profile = if street.params.foot { "chill" } else { "safer" };
     let repair_profile = body.repair.profile.as_deref().unwrap_or(default_profile);
-    let (mode_s, start_s, base) = sidewinder_core::preferences::start(street.mode, Some(repair_profile)).map_err(Problem::bad)?;
-    let modifiers = sidewinder_core::preferences::Modifiers {
-        new_rider: p.new_rider,
-        cargo: p.cargo,
-        step_free: p.step_free,
-        avoid_tolls: false,
-        avoid_ferries: false,
-    };
-    modifiers.validate(mode_s).map_err(Problem::bad)?;
-    let resolved = sidewinder_core::preferences::finish(mode_s, start_s, &base, street.preferences.clone(), modifiers).map_err(Problem::bad)?;
+    if matches!(repair_profile, "scofflaw" | "alleycat") {
+        return Err(Problem::bad(
+            "Repairs can use safer, direct, explore or blank for bikes, or chill, direct, explore or blank for walks.",
+        ));
+    }
+    let resolved = street::resolve_with_preferences(
+        street.mode,
+        repair_profile,
+        street.preferences.clone(),
+        street.modifiers,
+        street::Endpoint::Annotate,
+        walk,
+    )?;
     Ok(Some(resolved.params))
 }
 
@@ -305,7 +344,7 @@ impl App {
         }
         let points = body.line.iter().map(|p| point(p)).collect::<Result<Vec<_>, _>>()?;
         let p = body.street().params.clone();
-        let repair_params = resolve_repair_params(body)?;
+        let repair_params = resolve_repair_params(body, self.walk_params.as_ref())?;
         let length: f64 = points.windows(2).map(|w| graph::haversine(w[0], w[1])).sum();
         if length > MAX_LINE_M {
             return Err(Problem::new(400, "too_far", "A line can be up to 300 km long."));
@@ -404,7 +443,7 @@ impl App {
                 ..ShapeOptions::default()
             };
             let full = shape_legs_full(&p, &legs, opts, false, &[], false, |_, _, _| {});
-            if body.summary {
+            if body.summary || body.repair.enabled {
                 if let Some(raw_c) = &full.raw_crossings {
                     crossing_items.extend(raw_c.iter().map(|&(_, light, level)| (light, level)));
                 }
@@ -424,26 +463,7 @@ impl App {
             let (group_infra, group_crossings) = remap_group(group, &shaped, &full.kept, &points);
             if need_audit_crossings {
                 let raw_c = full.raw_crossings.as_deref().unwrap_or(&[]);
-                let ac: Vec<AuditCrossing> = group_crossings
-                    .iter()
-                    .zip(raw_c.iter())
-                    .map(|(c, &(raw_idx, light, level))| AuditCrossing {
-                        input_index: c["index"].as_u64().unwrap_or(0) as usize,
-                        raw_index: raw_idx,
-                        coord: [c["coord"][0].as_f64().unwrap_or(0.0), c["coord"][1].as_f64().unwrap_or(0.0)],
-                        street: c["street"].as_str().unwrap_or_default().to_string(),
-                        light,
-                        stop: c["stop"].as_str().map(String::from),
-                        kind: c["kind"].as_str().unwrap_or("cross").to_string(),
-                        level,
-                        facts: sidewinder_core::crossings::Facts {
-                            class: static_road_class(c["class"].as_str().unwrap_or_default()),
-                            lanes: c["lanes"].as_u64().map(|v| v as u16),
-                            maxspeed: c["maxspeed"].as_f64(),
-                        },
-                    })
-                    .collect();
-                audit_crossings.push(ac);
+                audit_crossings.push(audit_crossings_for_group(&group_crossings, raw_c));
             }
             infra.extend(group_infra);
             crossings.extend(group_crossings);
@@ -459,21 +479,47 @@ impl App {
             ((matched_m / length).clamp(0.0, 1.0) * 1000.0).floor().min(999.0) / 1000.0
         };
 
+        let orig_route_summary = if body.summary || body.repair.enabled {
+            let crossing_summary = summary::crossing_summary_from(crossing_items);
+            Some(summary::summarize_legs_with_overrides(
+                &summary_legs,
+                0.0,
+                0.0,
+                Some(total_turns),
+                Some(crossing_summary),
+            ))
+        } else {
+            None
+        };
+
         let mut total_settled = matched.settled;
         let mut hotspots_out: Option<Value> = None;
         let mut repair_fields: Option<(Value, Value, Value)> = None;
 
         if let Some(rep_p) = &repair_params {
-            let repair_m = map.metric(rep_p);
+            let resolved_avoid = match body.avoid.resolve_for_route_controlled(map, rep_p, control) {
+                Ok(a) => a,
+                Err(err) => {
+                    if let Some(s) = search.take() {
+                        map.return_search(s);
+                    }
+                    return Err(err);
+                }
+            };
+            let repair_m = resolved_avoid.metric;
             let audit_opts = AuditOptions {
-                max_hotspots: body.audit.max_hotspots,
+                max_hotspots: if body.audit.enabled {
+                    body.audit.max_hotspots
+                } else {
+                    audit::MAX_REPAIR_CANDIDATES
+                },
             };
             let repair_opts = RepairOptions {
                 max_fixes: body.repair.max_fixes,
                 max_extra_duration: body.repair.max_extra_duration,
                 max_fix_extra_duration: body.repair.max_fix_extra_duration,
             };
-            let res = audit::audit_and_repair_groups(
+            let res = audit::audit_and_repair_groups_with_budget(
                 map.g,
                 m.as_ref(),
                 repair_m.as_ref(),
@@ -485,6 +531,8 @@ impl App {
                 repair_opts,
                 search.as_mut().expect("search kept for repair"),
                 control,
+                matched.settled,
+                orig_route_summary.as_ref(),
             );
             if let Some(s) = search.take() {
                 map.return_search(s);
@@ -499,17 +547,7 @@ impl App {
                 .repairs
                 .iter()
                 .map(|r| {
-                    let mut entry = json!({
-                        "hotspotId": r.hotspot_id,
-                        "hotspotKind": r.hotspot_kind,
-                        "street": r.street,
-                        "replaceSpan": r.replace_span,
-                        "originalSummary": r.original_summary,
-                        "bypassSummary": r.bypass_summary,
-                        "delta": r.delta,
-                        "geometry": format_geometry(&r.bypass_route.coords, &r.bypass_route.ele, fmt),
-                    });
-                    if body.repair.steps {
+                    let (geometry, steps) = if body.repair.steps {
                         let leg = Leg {
                             g: map.g,
                             m: repair_m.as_ref(),
@@ -527,7 +565,24 @@ impl App {
                         };
                         let full = shape_legs_full(rep_p, std::slice::from_ref(&leg), opts, false, &[], false, |_, _, _| {});
                         let shaped = serde_json::to_value(&full.answer).expect("repair steps");
-                        entry["steps"] = shaped["steps"].clone();
+                        // Source both geometry and steps from the same shaped output so
+                        // `steps[].from..=to` always indexes `geometry` identically.
+                        (shaped["geometry"].clone(), Some(shaped["steps"].clone()))
+                    } else {
+                        (format_geometry(&r.bypass_route.coords, &r.bypass_route.ele, fmt), None)
+                    };
+                    let mut entry = json!({
+                        "hotspotId": r.hotspot_id,
+                        "hotspotKind": r.hotspot_kind,
+                        "street": r.street,
+                        "replaceSpan": r.replace_span,
+                        "originalSummary": r.original_summary,
+                        "bypassSummary": r.bypass_summary,
+                        "delta": r.delta,
+                        "geometry": geometry,
+                    });
+                    if let Some(steps) = steps {
+                        entry["steps"] = steps;
                     }
                     entry
                 })
@@ -551,9 +606,9 @@ impl App {
             "unmatched": unmatched,
             "meta": self.meta(started, Some(total_settled), &[map]),
         });
-        if body.summary {
-            let crossing_summary = summary::crossing_summary_from(crossing_items);
-            let route_summary = summary::summarize_legs_with_overrides(&summary_legs, 0.0, 0.0, Some(total_turns), Some(crossing_summary));
+        if body.summary
+            && let Some(route_summary) = orig_route_summary
+        {
             out["summary"] = serde_json::to_value(&route_summary).expect("annotate summary");
         }
         if let Some(h) = hotspots_out {
@@ -1156,5 +1211,181 @@ mod tests {
         assert_eq!(app.annotate_controlled(&line, &control).unwrap_err().code, "search_exhausted");
         control.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(app.annotate_controlled(&line, &control).unwrap_err().code, "cancelled");
+    }
+
+    #[test]
+    fn straight_street_unsignalized_crossing_repairs_via_http_and_aligns_steps() {
+        // Long collinear east-west quiet street (6 segments of ~150 m each = ~900 m) crossed
+        // at its midpoint (node 3) by a 4-lane busy arterial (unlit at node 3, signalized 60 m north).
+        use sidewinder_core::kinds;
+        use sidewinder_core::test_support::Network;
+        let nodes = [
+            [0, 0],           // 0
+            [15_000, 0],      // 1
+            [30_000, 0],      // 2
+            [45_000, 0],      // 3 (unlit crossing of Grand Ave!)
+            [60_000, 0],      // 4
+            [75_000, 0],      // 5
+            [90_000, 0],      // 6
+            [30_000, 6_000],  // 7 (~66 m north)
+            [45_000, 6_000],  // 8 (signalized crossing!)
+            [60_000, 6_000],  // 9
+            [45_000, -5_000], // 10
+            [45_000, 11_000], // 11
+        ];
+        let mut net = Network::new(&nodes);
+        for (a, b, name) in [
+            (0, 1, 1),
+            (1, 2, 1),
+            (2, 3, 1),
+            (3, 4, 1),
+            (4, 5, 1),
+            (5, 6, 1),
+            (2, 7, 3),
+            (7, 8, 4),
+            (8, 9, 4),
+            (9, 4, 3),
+        ] {
+            let e = net.edge(a, b);
+            e.way.name = name;
+            e.way.level = kinds::QUIET;
+            e.way.surface = 5;
+        }
+        for (a, b) in [(10, 3), (3, 8), (8, 11)] {
+            let e = net.edge(a, b);
+            e.way.name = 2;
+            e.way.road_class = kinds::RoadClass::Primary as u8;
+            e.way.level = kinds::BUSY;
+            e.way.lanes = 4;
+            e.way.maxspeed_fwd = 60.0;
+            e.way.maxspeed_bwd = 60.0;
+            e.way.surface = 5;
+        }
+        net.flags[8] = kinds::N_SIGNALS;
+        let mut g = net.build();
+        let strings = ["", "Maple St", "Grand Ave", "Side St", "Oak St", "asphalt"];
+        let mut offsets = vec![0u32];
+        let mut bytes = Vec::new();
+        for s in strings {
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        g.str_offsets = Box::leak(offsets.into_boxed_slice());
+        g.str_bytes = Box::leak(bytes.into_boxed_slice());
+        let syn_app = Arc::new(App::new(Box::leak(Box::new(g))));
+        let sg = syn_app.maps[0].g;
+        let line: Vec<[f64; 2]> = (0..=6).map(|i| sg.coord(i)).collect();
+
+        // GeoJSON + steps alignment.
+        let out = syn_app
+            .annotate(&body(json!({
+                "line": line,
+                "mode": "bike",
+                "profile": "direct",
+                "audit": true,
+                "repair": {"steps": true, "geometry": "geojson"}
+            })))
+            .unwrap();
+        let repairs = out["repairs"].as_array().unwrap();
+        assert_eq!(repairs.len(), 1, "straight-street crossing must repair: {out}");
+        let r0 = &repairs[0];
+        let coords = r0["geometry"]["coordinates"].as_array().unwrap();
+        for step in r0["steps"].as_array().unwrap() {
+            let from = step["from"].as_u64().unwrap() as usize;
+            let to = step["to"].as_u64().unwrap() as usize;
+            assert!(
+                from <= to && to < coords.len(),
+                "step indices out of range for geojson: {step} vs {}",
+                coords.len()
+            );
+        }
+        assert!(r0["delta"]["unsignalizedBusyCrossings"].as_i64().unwrap() <= -1);
+
+        // Polyline6 + steps alignment.
+        let poly_out = syn_app
+            .annotate(&body(json!({
+                "line": line,
+                "mode": "bike",
+                "profile": "direct",
+                "repair": {"steps": true, "geometry": "polyline6"}
+            })))
+            .unwrap();
+        let p0 = &poly_out["repairs"][0];
+        let decoded = crate::polyline::decode(p0["geometry"].as_str().unwrap(), 6);
+        for step in p0["steps"].as_array().unwrap() {
+            let from = step["from"].as_u64().unwrap() as usize;
+            let to = step["to"].as_u64().unwrap() as usize;
+            assert!(
+                from <= to && to < decoded.len(),
+                "step indices out of range for polyline6: {step} vs {}",
+                decoded.len()
+            );
+        }
+
+        // Hard avoid polygon covering Oak St bypass blocks the repair cleanly.
+        let oak_box = [
+            [sg.coord(8)[0] - 0.0005, sg.coord(8)[1] - 0.0005],
+            [sg.coord(8)[0] + 0.0005, sg.coord(8)[1] - 0.0005],
+            [sg.coord(8)[0] + 0.0005, sg.coord(8)[1] + 0.0005],
+            [sg.coord(8)[0] - 0.0005, sg.coord(8)[1] + 0.0005],
+            [sg.coord(8)[0] - 0.0005, sg.coord(8)[1] - 0.0005],
+        ];
+        let avoid_out = syn_app
+            .annotate(&body(json!({
+                "line": line,
+                "mode": "bike",
+                "profile": "direct",
+                "avoid": [{"id": "oak-closed", "polygon": oak_box, "hard": true}],
+                "repair": true
+            })))
+            .unwrap();
+        assert!(
+            avoid_out["repairs"].as_array().unwrap().is_empty(),
+            "hard avoid polygon must block bypass: {avoid_out}"
+        );
+    }
+
+    #[test]
+    fn repair_profile_refuses_scofflaw_and_inherits_modifiers_and_walk_tuning() {
+        let line = json!([[-90.259, 38.6076], [-90.25, 38.6076]]);
+        let bad = body(json!({"line": line, "mode": "bike", "repair": {"profile": "scofflaw"}}));
+        assert_eq!(app().annotate(&bad).unwrap_err().code, "bad_request");
+
+        // direct + newRider: true preserves newRider into repair_params.
+        let nr = body(json!({
+            "line": line,
+            "mode": "bike",
+            "profile": "direct",
+            "modifiers": {"newRider": true},
+            "repair": true
+        }));
+        assert!(nr.street().modifiers.new_rider);
+        let rep_p = resolve_repair_params(&nr, None).unwrap().unwrap();
+        assert!(rep_p.new_rider, "newRider modifier must survive direct -> safer repair resolution");
+
+        // walk_params tuning applies to walk repair profile resolution.
+        let walk_tuned = App::new(app().maps[0].g)
+            .with_walk_params(&json!({"walk-local": {"cross_busy": 77.0}}))
+            .unwrap();
+        let wb = body(json!({"line": line, "mode": "walk", "profile": "direct", "repair": true}));
+        let walk_rep = resolve_repair_params(&wb, walk_tuned.walk_params()).unwrap().unwrap();
+        assert_eq!(walk_rep.cross_busy, 77.0);
+    }
+
+    #[test]
+    fn repair_summary_matches_top_level_summary_when_no_fixes() {
+        let app = app();
+        let (_, r) = routes(&app).into_iter().find(|(m, _)| *m == "bike").unwrap();
+        let coords = &r["geometry"]["coordinates"];
+        let out = app
+            .annotate(&body(json!({
+                "line": coords,
+                "mode": "bike",
+                "profile": "safer",
+                "repair": {"maxExtraDuration": 0}
+            })))
+            .unwrap();
+        assert_eq!(out["repairSummary"]["fixCount"], 0);
+        assert_eq!(out["repairSummary"]["summary"], out["summary"]);
     }
 }
