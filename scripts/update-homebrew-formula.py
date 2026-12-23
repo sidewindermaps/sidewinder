@@ -49,7 +49,7 @@ def parse_checksums(path: Path, version: str) -> dict[str, str]:
 def render_formula(version: str, checksums: dict[str, str], repo: str) -> str:
     base = f"https://github.com/{repo}/releases/download/v{version}"
     return f'''class Sidewinder < Formula
-  desc "Single-binary routing engine for biking, walking, transit, and driving on OpenStreetMap"
+  desc "Single-binary routing engine for biking, walking, transit, and driving on OSM"
   homepage "https://sidewinder.city"
   version "{version}"
   license "AGPL-3.0-only"
@@ -101,7 +101,7 @@ def main(argv=None) -> int:
     parser.add_argument("--repo", default="sidewindermaps/sidewinder", help="GitHub owner/repo hosting release archives")
     args = parser.parse_args(argv)
 
-    version = args.version.lstrip("v")
+    version = args.version.removeprefix("v")
     if not VERSION_RE.match(version):
         print(f"error: invalid version {args.version!r}", file=sys.stderr)
         return 2

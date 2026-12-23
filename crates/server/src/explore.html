@@ -930,7 +930,6 @@
         const entry = { img: null, state: "loading" };
         tileCache.set(key, entry);
         const img = new Image();
-        img.crossOrigin = "anonymous";
         img.onload = () => {
           entry.img = img;
           entry.state = "ready";
@@ -1285,6 +1284,12 @@
         }
       });
 
+      canvas.addEventListener("pointercancel", () => {
+        dragMode = null;
+        dragMoved = false;
+        canvas.style.cursor = "crosshair";
+      });
+
       canvas.addEventListener("wheel", (e) => {
         e.preventDefault();
         const rect = canvas.getBoundingClientRect();
@@ -1344,6 +1349,20 @@
         const m = Math.floor(abs / 60);
         const rem = abs % 60;
         return rem ? `${sign}${m}m ${rem}s` : `${sign}${m}m`;
+      }
+      function fmtSignedDur(s) {
+        if (typeof s !== "number" || !Number.isFinite(s)) return "-";
+        const rounded = Math.round(s);
+        if (rounded === 0) return "0 s";
+        const abs = Math.abs(rounded);
+        const sign = rounded > 0 ? "+" : "-";
+        if (abs < 60) return `${sign}${abs} s`;
+        const m = Math.floor(abs / 60);
+        const rem = abs % 60;
+        return rem ? `${sign}${m}m ${rem}s` : `${sign}${m}m`;
+      }
+      function shellQuoteSingle(s) {
+        return "'" + String(s).replace(/'/g, "'\\''") + "'";
       }
       function fmtSigned(n, unit = "") {
         if (typeof n !== "number" || !Number.isFinite(n)) return "-";
@@ -1411,12 +1430,12 @@
         const item = state.lastApi;
         if (!item) return;
         const url = `${window.location.origin}${item.path}`;
-        const parts = [`curl -s -X ${item.method} '${url}'`];
+        const parts = [`curl -s -X ${item.method} ${shellQuoteSingle(url)}`];
         const key = document.getElementById("api-key").value.trim();
-        if (key) parts.push(`-H 'Authorization: Bearer ${key}'`);
+        if (key) parts.push(`-H ${shellQuoteSingle(`Authorization: Bearer ${key}`)}`);
         if (item.body) {
           parts.push(`-H 'Content-Type: application/json'`);
-          parts.push(`-d '${JSON.stringify(item.body)}'`);
+          parts.push(`-d ${shellQuoteSingle(JSON.stringify(item.body))}`);
         }
         navigator.clipboard?.writeText(parts.join(" \\\n  ")).catch(() => {});
       });
@@ -1696,7 +1715,7 @@
           </div>
           <div class="delta-grid">
             <div class="delta-item">
-              <div class="val ${deltaClass(d.duration || 0, true)}">${fmtDur(d.duration || 0)}</div>
+              <div class="val ${deltaClass(d.duration || 0, true)}">${fmtSignedDur(d.duration || 0)}</div>
               <div class="lbl">Duration delta</div>
             </div>
             <div class="delta-item">
@@ -1835,29 +1854,59 @@
       }
 
       // --- Audit & Repair (GPX) ---
+      const AUDIT_PROFILES = {
+        bike: ["safer", "direct", "explore"],
+        walk: ["chill", "direct", "explore"],
+      };
       const audModeEl = document.getElementById("aud-mode");
       const audProfileEl = document.getElementById("aud-profile");
+      const audAuditEl = document.getElementById("aud-audit");
+      const audRepairEl = document.getElementById("aud-repair");
+
+      function rerunAuditIfLoaded() {
+        if (state.auditLine && state.auditLine.length >= 2) {
+          runAudit(state.auditLine);
+        }
+      }
+
       audModeEl.addEventListener("change", () => {
-        const list = PROFILES[audModeEl.value] || ["safer"];
+        const list = AUDIT_PROFILES[audModeEl.value] || ["safer"];
         populateSelect(audProfileEl, list, list[0]);
+        rerunAuditIfLoaded();
       });
+      audProfileEl.addEventListener("change", rerunAuditIfLoaded);
+      audAuditEl.addEventListener("change", rerunAuditIfLoaded);
+      audRepairEl.addEventListener("change", rerunAuditIfLoaded);
+
+      function extractGpxPoints(nodes) {
+        const coords = [];
+        for (const n of nodes) {
+          const rawLat = n.getAttribute("lat");
+          const rawLon = n.getAttribute("lon");
+          if (rawLat == null || rawLon == null) continue;
+          const trimLat = rawLat.trim();
+          const trimLon = rawLon.trim();
+          if (!trimLat || !trimLon) continue;
+          const lat = Number(trimLat);
+          const lon = Number(trimLon);
+          if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+            coords.push([lon, lat]);
+          }
+        }
+        return coords;
+      }
 
       function parseGpxText(xmlText) {
         const doc = new DOMParser().parseFromString(xmlText, "application/xml");
         if (doc.querySelector("parsererror")) {
           throw new Error("Could not parse GPX XML file.");
         }
-        const nodes = [...doc.querySelectorAll("trkpt, rtept")];
-        const coords = [];
-        for (const n of nodes) {
-          const lat = Number(n.getAttribute("lat"));
-          const lon = Number(n.getAttribute("lon"));
-          if (Number.isFinite(lat) && Number.isFinite(lon)) {
-            coords.push([lon, lat]);
-          }
+        let coords = extractGpxPoints(doc.getElementsByTagNameNS("*", "trkpt"));
+        if (coords.length < 2) {
+          coords = extractGpxPoints(doc.getElementsByTagNameNS("*", "rtept"));
         }
         if (coords.length < 2) {
-          throw new Error("GPX file needs at least two track or route points.");
+          throw new Error("GPX file needs at least two valid track or route points.");
         }
         return coords;
       }
@@ -1937,11 +1986,13 @@
           </div>
         `;
         if (rs) {
+          const fixCount = Number(rs.fixCount ?? repairs.length);
+          const unlitAvoided = Number(rs.unsignalizedCrossingsAvoided ?? 0);
           summaryHtml += `
             <div class="card">
               <div style="font-size:12px;font-weight:600">Repair summary</div>
               <div class="muted" style="font-size:11px;margin-top:3px">
-                Fixes applied: ${rs.fixCount ?? repairs.length} / Extra time: ${fmtDur(rs.totalExtraDuration ?? 0)} / Busy avoided: ${fmtDist(rs.busyMetersAvoided ?? 0)} / Unlit crossings avoided: ${rs.unsignalizedCrossingsAvoided ?? 0}
+                Fixes applied: ${esc(Number.isFinite(fixCount) ? fixCount : repairs.length)} / Extra time: ${fmtDur(rs.totalExtraDuration ?? 0)} / Busy avoided: ${fmtDist(rs.busyMetersAvoided ?? 0)} / Unlit crossings avoided: ${esc(Number.isFinite(unlitAvoided) ? unlitAvoided : 0)}
               </div>
             </div>
           `;
@@ -1953,7 +2004,7 @@
             hotspots.map((h, i) => `
               <div class="card card-click" data-hotspot-idx="${i}">
                 <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:500">
-                  <span>#${h.rank} ${esc(String(h.kind || "").replace(/_/g, " "))}</span>
+                  <span>#${esc(h.rank)} ${esc(String(h.kind || "").replace(/_/g, " "))}</span>
                   <span class="chip ${h.severity === "high" ? "bad" : "warn"}">${esc(h.severity)}</span>
                 </div>
                 <div class="muted" style="font-size:11px;margin-top:3px">

@@ -127,7 +127,7 @@ jobs:
   update-homebrew:
     name: Update Homebrew Tap
     needs: publish-release
-    if: startsWith(github.ref, 'refs/tags/v') && vars.HOMEBREW_TAP_REPO != ''
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.HOMEBREW_TAP_REPO != ''
     permissions:
       contents: read
     runs-on: ubuntu-latest

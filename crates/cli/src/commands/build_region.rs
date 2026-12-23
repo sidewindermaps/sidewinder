@@ -5,16 +5,17 @@
 
 use super::{areas, build, extract_places, fetch_dem, hierarchy};
 use anyhow::{Context, Result, bail, ensure};
-use sidewinder_core::graph;
+use sidewinder_core::{cost, graph};
 use sidewinder_osm::pbf::Pbf;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const GEOFABRIK_BASE: &str = "https://download.geofabrik.de";
 const MAX_REDIRECTS: usize = 5;
+const MAX_REGION_NAME_LEN: usize = 80;
 const DEFAULT_PROFILES: &[&str] = &["safer", "direct", "explore", "walk-direct", "car"];
 
 #[derive(clap::Args)]
@@ -36,7 +37,6 @@ pub struct Args {
     #[arg(
         long,
         value_delimiter = ',',
-        num_args = 1..,
         default_values_t = DEFAULT_PROFILES.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
     )]
     pub profiles: Vec<String>,
@@ -175,41 +175,110 @@ const GEOFABRIK_SLUGS: &[(&str, &str)] = &[
 
 fn is_valid_slug_segment(seg: &str) -> bool {
     !seg.is_empty()
-        && seg.len() <= 80
+        && seg.len() <= MAX_REGION_NAME_LEN
         && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
         && !seg.starts_with('-')
         && !seg.ends_with('-')
 }
 
-fn is_disallowed_ip(ip: IpAddr) -> bool {
+/// Validates every requested `--profiles` entry up front against the engine's
+/// built-in profile definitions before any download begins.
+pub(crate) fn validate_profiles(profiles: &[String]) -> Result<()> {
+    ensure!(!profiles.is_empty(), "--profiles requires at least one profile name");
+    for name in profiles {
+        if let Some((base, influence)) = name.split_once("-at-") {
+            let v: f32 = influence
+                .parse()
+                .with_context(|| format!("invalid profile {name:?}: expected a positive number after -at-"))?;
+            ensure!(v.is_finite() && v > 0.0, "invalid profile {name:?}: influence must be > 0");
+            cost::Params::builtin(base, None).with_context(|| format!("unknown profile {name:?}"))?;
+        } else {
+            cost::Params::builtin(name, None).with_context(|| format!("unknown profile {name:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_disallowed_ipv4(v4),
         IpAddr::V6(v6) => is_disallowed_ipv6(v6),
     }
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+pub(crate) fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
-        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-        || a == 0
+        || ip.is_documentation()
+        || a == 0 // 0.0.0.0/8 "this network"
+        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 CGNAT
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || a >= 240 // 240.0.0.0/4 reserved
 }
 
-fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+pub(crate) fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    // IPv4-compatible IPv6 (deprecated `::a.b.c.d`): check embedded IPv4 too.
+    if segs[0..6] == [0; 6] {
+        let embedded = Ipv4Addr::new((segs[6] >> 8) as u8, (segs[6] & 0xff) as u8, (segs[7] >> 8) as u8, (segs[7] & 0xff) as u8);
+        if is_disallowed_ipv4(embedded) {
+            return true;
+        }
+    }
+    // NAT64 well-known prefix `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2..6] == [0; 4] || segs[2] == 0x0001) {
+        return true;
+    }
+    let seg0 = segs[0];
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
-        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link local
+        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 documentation
+}
+
+/// DNS resolver wrapper that rejects any resolved private, loopback, or
+/// reserved IP address to prevent SSRF via hostnames, short/octal/hex IPv4
+/// forms, redirect chains, and DNS rebinding.
+#[derive(Debug, Default)]
+struct SafeResolver(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for SafeResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        for addr in &addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing resolved disallowed IP address {}", addr.ip()),
+                )));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn is_numeric_or_hex_label(label: &str) -> bool {
+    label.bytes().all(|b| b.is_ascii_digit())
+        || label
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn parse_https_url_host_and_path(url: &str) -> Result<(&str, &str)> {
@@ -259,15 +328,23 @@ fn parse_https_url_host_and_path(url: &str) -> Result<(&str, &str)> {
         "refusing local host in URL: {url}"
     );
     if let Ok(ip) = lower_host.parse::<IpAddr>() {
-        ensure!(!is_disallowed_ip(ip), "refusing private or loopback IP in URL: {url}");
+        ensure!(!is_disallowed_ip(ip), "refusing private or reserved IP in URL: {url}");
     } else {
+        let labels: Vec<&str> = lower_host.split('.').collect();
+        let valid_labels = labels.len() >= 2
+            && lower_host.len() <= 253
+            && labels.iter().all(|lbl| {
+                !lbl.is_empty()
+                    && lbl.len() <= 63
+                    && !lbl.starts_with('-')
+                    && !lbl.ends_with('-')
+                    && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        ensure!(valid_labels, "invalid hostname in URL: {url}");
+        let tld = labels.last().copied().unwrap_or("");
         ensure!(
-            lower_host.contains('.')
-                && lower_host.len() <= 253
-                && lower_host
-                    .split('.')
-                    .all(|lbl| !lbl.is_empty() && lbl.len() <= 63 && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
-            "invalid hostname in URL: {url}"
+            !is_numeric_or_hex_label(tld) && tld.bytes().any(|b| b.is_ascii_alphabetic()),
+            "refusing numeric or hex TLD host in URL: {url}"
         );
     }
 
@@ -299,7 +376,13 @@ pub(crate) fn validate_https_pbf_url(url: &str) -> Result<String> {
             }
         })
         .collect();
-    let clean = clean.trim_matches('-').to_string();
+    let clean = clean
+        .trim_matches('-')
+        .chars()
+        .take(MAX_REGION_NAME_LEN)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string();
     ensure!(!clean.is_empty(), "could not derive region name from URL: {url}");
     Ok(clean)
 }
@@ -354,11 +437,16 @@ pub(crate) fn resolve_region_source(input: &str) -> Result<RegionSource> {
     );
 }
 
-fn resolve_redirect_url(current: &str, location: &str) -> Result<String> {
+pub(crate) fn resolve_redirect_url(current: &str, location: &str) -> Result<String> {
     let location = location.trim();
     if location.starts_with("https://") {
         parse_https_url_host_and_path(location)?;
         return Ok(location.to_string());
+    }
+    if location.starts_with("//") {
+        let candidate = format!("https:{location}");
+        parse_https_url_host_and_path(&candidate)?;
+        return Ok(candidate);
     }
     if location.starts_with('/') {
         let rest = current.strip_prefix("https://").context("non-HTTPS current URL")?;
@@ -370,10 +458,75 @@ fn resolve_redirect_url(current: &str, location: &str) -> Result<String> {
     bail!("refusing unsafe redirect location: {location}")
 }
 
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
+pub(crate) fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = raw.trim();
+    let (unit, rest) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part == "*" {
+        None
+    } else {
+        let total: u64 = total_part.parse().ok()?;
+        if end >= total {
+            return None;
+        }
+        Some(total)
+    };
+    Some((start, end, total))
+}
+
+fn read_part_validator(meta_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(meta_path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_control())).then(|| trimmed.to_string())
+}
+
+fn write_part_validator(meta_path: &Path, response: &ureq::http::Response<ureq::Body>) {
+    let validator = response
+        .headers()
+        .get("etag")
+        .or_else(|| response.headers().get("last-modified"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control()));
+    match validator {
+        Some(val) => {
+            let _ = fs::write(meta_path, format!("{val}\n"));
+        }
+        None => {
+            let _ = fs::remove_file(meta_path);
+        }
+    }
+}
+
 fn validate_pbf_file(path: &Path) -> Result<()> {
     let pbf = Pbf::open(path).with_context(|| format!("validating downloaded PBF {}", path.display()))?;
     ensure!(!pbf.is_empty(), "downloaded PBF {} is empty", path.display());
     Ok(())
+}
+
+fn build_download_agent(enforce_safe_resolver: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .build();
+    if enforce_safe_resolver {
+        ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), SafeResolver::default())
+    } else {
+        config.new_agent()
+    }
 }
 
 fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result<()> {
@@ -381,23 +534,20 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let file_name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("extract.osm.pbf");
     let part_path = parent.join(format!(".{file_name}.part"));
+    let meta_path = parent.join(format!(".{file_name}.part.meta"));
 
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
-        .build()
-        .new_agent();
+    let agent = build_download_agent(enforce_https_redirects);
 
     let mut attempt_fresh = false;
     loop {
         let existing_len = if attempt_fresh {
             let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&meta_path);
             0
         } else {
             fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
         };
+        let validator = if existing_len > 0 { read_part_validator(&meta_path) } else { None };
 
         let mut current_url = url.to_string();
         let mut response = None;
@@ -405,6 +555,9 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
             let mut req = agent.get(&current_url).header("User-Agent", concat!("sidewinder/", env!("CARGO_PKG_VERSION")));
             if existing_len > 0 {
                 req = req.header("Range", &format!("bytes={existing_len}-"));
+                if let Some(val) = &validator {
+                    req = req.header("If-Range", val);
+                }
             }
             let res = req.call().with_context(|| format!("requesting {current_url}"))?;
             let status = res.status().as_u16();
@@ -433,13 +586,41 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
         }
         ensure!(status == 200 || status == 206, "download failed with HTTP {status} for {current_url}");
 
-        let resuming = status == 206 && existing_len > 0;
         let content_len = response
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let expected_total = content_len.map(|n| if resuming { existing_len + n } else { n });
+
+        let (resuming, expected_total) = if status == 206 {
+            let valid_range = if existing_len > 0 {
+                response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                    .filter(|&(start, end, total)| {
+                        let range_len = end - start + 1;
+                        let cl_ok = content_len.is_none_or(|cl| cl == range_len);
+                        let total_ok = total.is_none_or(|t| end + 1 == t);
+                        start == existing_len && cl_ok && total_ok
+                    })
+            } else {
+                None
+            };
+            let Some((start, end, total)) = valid_range else {
+                if !attempt_fresh {
+                    eprintln!("warning: inconsistent 206 Content-Range response; restarting download from scratch");
+                    attempt_fresh = true;
+                    continue;
+                }
+                bail!("unexpected or invalid HTTP 206 Content-Range response from {current_url}");
+            };
+            (true, total.or(Some(end + 1)).or_else(|| content_len.map(|n| start + n)))
+        } else {
+            write_part_validator(&meta_path, &response);
+            (false, content_len)
+        };
 
         let mut file = if resuming {
             eprintln!("resuming download at {:.1} MB: {}", existing_len as f64 / 1e6, current_url);
@@ -486,8 +667,18 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
                 "truncated download: expected {total} bytes, got {written} bytes (re-run to resume)"
             );
         }
-        validate_pbf_file(&part_path)?;
+        if let Err(err) = validate_pbf_file(&part_path) {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&meta_path);
+            if resuming && !attempt_fresh {
+                eprintln!("warning: resumed extract failed validation ({err:#}); restarting download from scratch");
+                attempt_fresh = true;
+                continue;
+            }
+            return Err(err);
+        }
         fs::rename(&part_path, dest).with_context(|| format!("renaming {} to {}", part_path.display(), dest.display()))?;
+        let _ = fs::remove_file(&meta_path);
         eprintln!(
             "downloaded {:.1} MB in {:.1}s -> {}",
             written as f64 / 1e6,
@@ -500,6 +691,7 @@ fn download_pbf(url: &str, dest: &Path, enforce_https_redirects: bool) -> Result
 
 pub fn run(args: Args) -> Result<()> {
     let source = resolve_region_source(&args.region)?;
+    validate_profiles(&args.profiles)?;
     let use_dem = args.dem || args.dem_dir.is_some();
     let out_dir = args.out;
     fs::create_dir_all(&out_dir).with_context(|| format!("creating output directory {}", out_dir.display()))?;
@@ -615,9 +807,43 @@ pub fn run(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+    use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sidewinder-build-region-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_http_headers(reader: &mut BufReader<std::net::TcpStream>) -> HashMap<String, String> {
+        let mut headers = HashMap::new();
+        let mut first = true;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if first {
+                first = false;
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        headers
+    }
 
     #[test]
     fn resolves_short_slugs_paths_and_https_urls() {
@@ -647,17 +873,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsafe_urls_and_invalid_slugs() {
+    fn rejects_unsafe_urls_expanded_ip_ranges_and_numeric_tlds() {
         for bad in [
             "http://download.geofabrik.de/europe/monaco-latest.osm.pbf",
             "file:///etc/passwd.osm.pbf",
             "ftp://download.geofabrik.de/europe/monaco-latest.osm.pbf",
             "https://localhost/monaco-latest.osm.pbf",
             "https://127.0.0.1/monaco-latest.osm.pbf",
+            "https://127.1/monaco-latest.osm.pbf",
+            "https://0177.0.0.1/monaco-latest.osm.pbf",
+            "https://0x7f.0.0.1/monaco-latest.osm.pbf",
+            "https://example.0x1/monaco-latest.osm.pbf",
             "https://10.0.0.1/monaco-latest.osm.pbf",
             "https://192.168.1.10/monaco-latest.osm.pbf",
             "https://169.254.169.254/latest.osm.pbf",
+            "https://192.0.0.1/monaco-latest.osm.pbf",
+            "https://192.0.2.1/monaco-latest.osm.pbf",
+            "https://198.18.0.1/monaco-latest.osm.pbf",
+            "https://240.0.0.1/monaco-latest.osm.pbf",
             "https://[::1]/monaco-latest.osm.pbf",
+            "https://[::127.0.0.1]/monaco-latest.osm.pbf",
+            "https://[64:ff9b::127.0.0.1]/monaco-latest.osm.pbf",
+            "https://[fec0::1]/monaco-latest.osm.pbf",
+            "https://[2001:db8::1]/monaco-latest.osm.pbf",
             "https://user:pass@download.geofabrik.de/europe/monaco-latest.osm.pbf",
             "https://download.geofabrik.de/europe/../../etc/passwd.osm.pbf",
             "https://download.geofabrik.de/europe/monaco.zip",
@@ -667,25 +905,92 @@ mod tests {
         ] {
             assert!(resolve_region_source(bad).is_err(), "should reject {bad}");
         }
+
+        // Direct IP range unit assertions
+        for ip in [
+            "192.0.0.1",
+            "192.0.2.55",
+            "198.51.100.1",
+            "203.0.113.9",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::1.2.3.4",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "2001:db8::1",
+        ] {
+            assert!(is_disallowed_ip(ip.parse().unwrap()), "should disallow {ip}");
+        }
+        assert!(!is_disallowed_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_disallowed_ip("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()));
     }
 
     #[test]
-    fn resumable_download_recovers_partial_file_and_validates_pbf() {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sidewinder-build-region-dl-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+    fn safe_resolver_blocks_loopback_and_localhost_resolutions() {
+        use ureq::unversioned::resolver::Resolver;
+        let resolver = SafeResolver::default();
+        let cfg = ureq::config::Config::default();
+        let timeout = ureq::unversioned::transport::NextTimeout::default();
+        for uri_str in ["https://127.0.0.1:443/a.osm.pbf", "https://localhost:443/a.osm.pbf"] {
+            let uri: ureq::http::Uri = uri_str.parse().unwrap();
+            let err = resolver.resolve(&uri, &cfg, timeout).unwrap_err();
+            assert!(
+                err.to_string().contains("disallowed IP"),
+                "expected SafeResolver refusal for {uri_str}, got: {err}"
+            );
+        }
+    }
 
+    #[test]
+    fn redirect_url_handles_protocol_relative_and_caps_region_filename_length() {
+        assert_eq!(
+            resolve_redirect_url(
+                "https://download.geofabrik.de/europe/monaco-latest.osm.pbf",
+                "//cdn.example.com/osm/monaco-latest.osm.pbf"
+            )
+            .unwrap(),
+            "https://cdn.example.com/osm/monaco-latest.osm.pbf"
+        );
+        assert!(resolve_redirect_url("https://download.geofabrik.de/a.osm.pbf", "//127.0.0.1/evil.osm.pbf").is_err());
+        assert!(resolve_redirect_url("https://download.geofabrik.de/a.osm.pbf", "//localhost/evil.osm.pbf").is_err());
+
+        let long_stem = "a".repeat(140);
+        let url = format!("https://download.geofabrik.de/europe/{long_stem}-latest.osm.pbf");
+        let derived = validate_https_pbf_url(&url).unwrap();
+        assert_eq!(derived.len(), MAX_REGION_NAME_LEN);
+    }
+
+    #[test]
+    fn cli_profiles_flag_is_not_greedy_and_validates_upfront() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: super::Args,
+        }
+        let parsed = Wrapper::try_parse_from(["build-region", "--profiles", "safer,direct", "missouri"])
+            .expect("--profiles must not swallow positional REGION")
+            .args;
+        assert_eq!(parsed.region, "missouri");
+        assert_eq!(parsed.profiles, vec!["safer", "direct"]);
+        validate_profiles(&parsed.profiles).unwrap();
+        validate_profiles(&["safer-at-1600".to_string()]).unwrap();
+        assert!(validate_profiles(&["not-a-real-profile".to_string()]).is_err());
+    }
+
+    #[test]
+    fn resumable_download_verifies_content_range_and_sends_if_range() {
+        let dir = unique_tmp_dir("resume");
         let pbf_bytes = include_bytes!("../../../../tests/fixtures/lanes.osm.pbf").to_vec();
         let split = pbf_bytes.len() / 2;
 
-        // Pre-seed half of the file in the `.part` path to verify HTTP Range resume.
         let dest = dir.join("lanes-latest.osm.pbf");
         let part = dir.join(".lanes-latest.osm.pbf.part");
+        let meta = dir.join(".lanes-latest.osm.pbf.part.meta");
         fs::write(&part, &pbf_bytes[..split]).unwrap();
+        fs::write(&meta, "\"v1-etag\"\n").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -693,20 +998,15 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut range_start: usize = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some(rest) = trimmed.strip_prefix("Range: bytes=").or_else(|| trimmed.strip_prefix("range: bytes="))
-                    && let Some((start_str, _)) = rest.split_once('-')
-                {
-                    range_start = start_str.parse().unwrap_or(0);
-                }
-            }
+            let headers = read_http_headers(&mut reader);
+            assert_eq!(headers.get("if-range").map(String::as_str), Some("\"v1-etag\""));
+            let range_start: usize = headers["range"]
+                .strip_prefix("bytes=")
+                .and_then(|r| r.split_once('-'))
+                .unwrap()
+                .0
+                .parse()
+                .unwrap();
             let slice = &payload[range_start..];
             let header = format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
@@ -726,7 +1026,97 @@ mod tests {
 
         assert!(dest.exists());
         assert!(!part.exists());
+        assert!(!meta.exists());
         assert_eq!(fs::read(&dest).unwrap(), pbf_bytes);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_content_range_and_corrupt_resume_restart_fresh_and_clean_up() {
+        // Case 1: Bad Content-Range triggers fresh retry
+        let dir = unique_tmp_dir("bad-range");
+        let pbf_bytes = include_bytes!("../../../../tests/fixtures/lanes.osm.pbf").to_vec();
+        let split = pbf_bytes.len() / 2;
+        let dest = dir.join("lanes-latest.osm.pbf");
+        let part = dir.join(".lanes-latest.osm.pbf.part");
+        fs::write(&part, &pbf_bytes[..split]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = pbf_bytes.clone();
+        let server = std::thread::spawn(move || {
+            // Request 1: return 206 with mismatched start offset
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            let _ = read_http_headers(&mut r1);
+            let bad = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+                payload.len(),
+                payload.len() - 1,
+                payload.len()
+            );
+            s1.write_all(bad.as_bytes()).unwrap();
+            s1.write_all(&payload).unwrap();
+            drop(s1);
+
+            // Request 2: fresh request without Range header -> 200 OK
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            let h2 = read_http_headers(&mut r2);
+            assert!(!h2.contains_key("range"), "fresh retry should omit Range");
+            let ok = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            s2.write_all(ok.as_bytes()).unwrap();
+            s2.write_all(&payload).unwrap();
+        });
+
+        download_pbf(&format!("http://{addr}/lanes-latest.osm.pbf"), &dest, false).expect("recovered fresh");
+        server.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), pbf_bytes);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Case 2: Corrupt partial file fails PBF validation, gets removed, and succeeds on fresh retry
+        let dir2 = unique_tmp_dir("corrupt-resume");
+        let dest2 = dir2.join("lanes-latest.osm.pbf");
+        let part2 = dir2.join(".lanes-latest.osm.pbf.part");
+        fs::write(&part2, vec![0xde; split]).unwrap();
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let payload2 = pbf_bytes.clone();
+        let server2 = std::thread::spawn(move || {
+            // Request 1: resume appends valid tail to corrupt head -> fails PBF validation
+            let (mut s1, _) = listener2.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            let _ = read_http_headers(&mut r1);
+            let tail = &payload2[split..];
+            let res1 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                tail.len(),
+                split,
+                payload2.len() - 1,
+                payload2.len()
+            );
+            s1.write_all(res1.as_bytes()).unwrap();
+            s1.write_all(tail).unwrap();
+            drop(s1);
+
+            // Request 2: fresh retry returns full valid PBF
+            let (mut s2, _) = listener2.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            let h2 = read_http_headers(&mut r2);
+            assert!(!h2.contains_key("range"));
+            let res2 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload2.len());
+            s2.write_all(res2.as_bytes()).unwrap();
+            s2.write_all(&payload2).unwrap();
+        });
+
+        download_pbf(&format!("http://{addr2}/lanes-latest.osm.pbf"), &dest2, false).expect("recovered from corrupt part");
+        server2.join().unwrap();
+        assert_eq!(fs::read(&dest2).unwrap(), pbf_bytes);
+        assert!(!part2.exists());
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

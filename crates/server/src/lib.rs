@@ -841,11 +841,12 @@ pub async fn serve(app: App, host: &str, port: u16) -> Result<()> {
     let addr = tcp.local_addr()?;
     eprintln!("Sidewinder listening on {host}:{}", addr.port());
     if app.explore {
-        let display_host = match host {
-            "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
-            other => other,
+        let url = match host {
+            "0.0.0.0" | "::" | "[::]" => format!("http://127.0.0.1:{}/", addr.port()),
+            h if h.contains(':') && !h.starts_with('[') => format!("http://[{h}]:{}/", addr.port()),
+            other => format!("http://{other}:{}/", addr.port()),
         };
-        eprintln!("Explore UI: http://{display_host}:{}/", addr.port());
+        eprintln!("Explore UI: {url}");
     }
     serve_listener(app, tcp).await
 }
