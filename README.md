@@ -47,20 +47,35 @@ Full request and response schemas are in [`docs/API.md`](docs/API.md) and [`docs
 
 ## Benchmarks
 
-### Multi-engine comparison (Missouri, 6-CPU Linux `arm64`, warm HTTP p50)
+### Query latency (Missouri, 6-CPU Linux `arm64`, warm HTTP p50)
 
-Measured in native `linux/arm64` containers over persistent loopback HTTP/1.1 on the same Geofabrik `missouri-latest.osm.pbf` (190 MB, 2.07M junctions, no elevation, median of 5 timed passes after warmup; Sidewinder `3.1.2`, current release `3.3.0`). Sidewinder **slim** returns `geometry: "polyline"` with full turn-by-turn `steps` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); **default** returns GeoJSON plus street busyness classes, bike infrastructure, and named crossings.
+Measured in native `linux/arm64` containers over persistent loopback HTTP/1.1 on the same Geofabrik `missouri-latest.osm.pbf` (190 MB, 2.07M junctions, no elevation, median of 5 timed passes after warmup), comparing Sidewinder 3.1.2 (current release 3.3.0), OSRM v26.11 CH, GraphHopper 11.1 (CH for fixed profiles, LM for flexible), and Valhalla 3.9.1. Sidewinder numbers are slim responses (`polyline` + turn `steps`, matching OSRM and GraphHopper).
 
-| Workload | Sidewinder (slim / default) | OSRM `v26.11` CH | OSRM `v26.11` MLD | GraphHopper `11.1` CH | GraphHopper `11.1` LM | Valhalla `3.9.1` |
-|---|---:|---:|---:|---:|---:|---:|
-| Car, `5` / `60` / `467 km` (`car.tt`) | **0.39 / 0.65 / 1.55 ms** (0.40 / 0.72 / 1.75) | 0.44 / 1.01 / 2.24 ms | 0.40 / 1.04 / 2.85 ms | 1.19 / 2.23 / 3.39 ms | 1.97 / 23.4 / 24.5 ms | 5.88 / 10.4 / 17.1 ms |
-| Bike `direct`, `8` / `124` / `508 km` (`direct.tt`) | 0.71 / **1.46** / **3.29 ms** (0.76 / 2.00 / 5.63) | **0.62** / 2.29 / 5.75 ms | 1.35 / 3.60 / 7.85 ms | 1.43 / 2.88 / 6.19 ms | 4.72 / 6.22 / 53.6 ms | 10.8 / 113 / 424 ms |
-| Bike `safer`, `8.5 km` (`safer.tt`) | **0.72 ms** | — | — | — | — | 10.4 ms |
-| Bike custom per-request, `8` / `124` / `508 km` | **1.84 / 66.0 / 146 ms** | — | — | — | 7.86 / 96.8 / 403 ms | 11.0 / 103 ms / — |
-| Walk, `2.5 km` | **0.39 / 0.41 ms** | — | — | — | 1.78 ms | 3.83 ms |
-| Bike matrix `1×8` / `1×20` (`direct`, no `.tt`) | **1.16–1.34 / 2.36–2.71 ms** | 1.43 / 3.36 ms | 3.65 / 6.34 ms | — | — | 21.3 / 27.6 ms |
-| 20-min bike isochrone (3 bands) | 48–54 ms (barrier-aware) | — | — | — | 232 ms | **21.7 ms** (coarse grid) |
-| Build time (6 CPUs) & warm RSS | **21.7 s, 721 MiB** (37.9 s, 905 MiB + 2 `.tt`) | 283 s, 1.20 GiB (1 prof) | 93.7 s, 1.24 GiB (1 prof) | 97–338 s, 2.7–3.0 GiB | (same) | 61.5 s, 4.66 GiB |
+| Workload | Sidewinder | OSRM CH | GraphHopper | Valhalla |
+|---|---:|---:|---:|---:|
+| Car, 5 km | **0.39 ms** | 0.44 ms | 1.19 ms (CH) | 5.88 ms |
+| Car, 467 km | **1.55 ms** | 2.24 ms | 3.39 ms (CH) | 17.1 ms |
+| Bike direct, 8 km | 0.71 ms | **0.62 ms** | 1.43 ms (CH) | 10.8 ms |
+| Bike direct, 508 km | **3.29 ms** | 5.75 ms | 6.19 ms (CH) | 424 ms |
+| Bike safer, 8.5 km | **0.72 ms** | — | — | 10.4 ms |
+| Custom bike, 8 km | **1.84 ms** | — | 7.86 ms (LM) | 11.0 ms |
+| Custom bike, 508 km | **146 ms** | — | 403 ms (LM) | — |
+| Walk, 2.5 km | **0.39 ms** | — | 1.78 ms (LM) | 3.83 ms |
+| Bike matrix, 1×20 | **2.36–2.71 ms** | 3.36 ms | — | 27.6 ms |
+| 20-min bike isochrone | 48–54 ms | — | 232 ms (LM) | **21.7 ms** |
+
+Default Sidewinder responses (GeoJSON, street busyness classes, bike infrastructure, and named crossings) add 0.01–2.3 ms (for example, 1.75 ms on 467 km car and 5.63 ms on 508 km bike direct). Full intermediate distances and OSRM MLD numbers are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+### Build time and memory (Missouri, 6 CPUs)
+
+| Engine | Profiles | Build time | Warm RSS |
+|---|---|---:|---:|
+| Sidewinder (standard) | All modes + 8 CCH | **21.7 s** | **721 MiB** |
+| Sidewinder (+ 2 bike `.tt`) | All modes + 8 CCH + 2 `.tt` | 37.9 s | 905 MiB |
+| Valhalla | All modes (dynamic) | 61.5 s | 4,661 MiB |
+| OSRM MLD | 1 profile (bike / car) | 93.7 / 130 s | 1,244 / 1,251 MiB |
+| OSRM CH | 1 profile (bike / car) | 283 / 381 s | 1,202 / 1,018 MiB |
+| GraphHopper | Bike+foot / car (CH+LM) | 97.4 / 338 s | 3,032 / 2,661 MiB |
 
 ### Format 2 turn tables and streaming builds (`3.3.0`)
 
