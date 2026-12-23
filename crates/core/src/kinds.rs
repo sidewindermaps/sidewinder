@@ -204,6 +204,67 @@ pub fn is_rough(surface: &str) -> bool {
     )
 }
 
+/// High-level surface classification for route summaries.
+/// Unmapped or unrecognized OSM `surface=*` tags are reported as `Unmapped`,
+/// never lumped into `Unpaved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceKind {
+    Paved,
+    Unpaved,
+    Unmapped,
+}
+
+/// Classify an OSM `surface=*` tag value into `Paved`, `Unpaved`, or `Unmapped`.
+/// Matching is ASCII case-insensitive. Empty strings and unrecognized tags
+/// return `SurfaceKind::Unmapped`.
+pub fn classify_surface(surface: &str) -> SurfaceKind {
+    let trimmed = surface.trim();
+    if trimmed.is_empty() {
+        return SurfaceKind::Unmapped;
+    }
+    let lowered;
+    let s = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = trimmed.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        trimmed
+    };
+    match s {
+        "paved"
+        | "asphalt"
+        | "chipseal"
+        | "concrete"
+        | "concrete:lanes"
+        | "concrete:plates"
+        | "paving_stones"
+        | "paving_stones:30"
+        | "paving_stones:20"
+        | "paving_stones:50"
+        | "sett"
+        | "unhewn_cobblestone"
+        | "cobblestone"
+        | "cobblestone:flattened"
+        | "metal"
+        | "metal_grid"
+        | "wood"
+        | "bricks"
+        | "brick"
+        | "tarmac"
+        | "cement"
+        | "bitumen"
+        | "acrylic"
+        | "rubber"
+        | "tartan" => SurfaceKind::Paved,
+        "unpaved" | "compacted" | "fine_gravel" | "gravel" | "shells" | "rock" | "pebblestone" | "ground" | "dirt" | "earth" | "grass" | "grass_paver"
+        | "mud" | "sand" | "woodchips" | "snow" | "ice" | "salt" | "clay" | "laterite" | "stone" | "soil" | "loam" | "mulch" | "bark" | "gravel_turf" => {
+            SurfaceKind::Unpaved
+        }
+        _ if s.starts_with("paved:") || s.starts_with("asphalt:") || s.starts_with("concrete:") || s.starts_with("paving_stones:") => SurfaceKind::Paved,
+        _ if s.starts_with("unpaved:") || s.starts_with("gravel:") => SurfaceKind::Unpaved,
+        _ => SurfaceKind::Unmapped,
+    }
+}
+
 // Node flags.
 pub const N_SIGNALS: u16 = 1;
 pub const N_CROSSING: u16 = 2;

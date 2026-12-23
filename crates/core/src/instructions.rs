@@ -57,6 +57,26 @@ pub fn maneuver(sign: i32) -> &'static str {
     }
 }
 
+/// Whether an instruction sign represents a significant turn decision
+/// (excludes initial/straight `continue`, `arrive`, `waypoint`, and `ferry`).
+pub fn is_turn(sign: i32) -> bool {
+    matches!(
+        sign,
+        TURN_SLIGHT_LEFT
+            | TURN_LEFT
+            | TURN_SHARP_LEFT
+            | TURN_SLIGHT_RIGHT
+            | TURN_RIGHT
+            | TURN_SHARP_RIGHT
+            | KEEP_LEFT
+            | KEEP_RIGHT
+            | USE_ROUNDABOUT
+            | U_TURN_UNKNOWN
+            | U_TURN_LEFT
+            | U_TURN_RIGHT
+    )
+}
+
 const IGNORE: i32 = i32::MIN;
 const MAX_U_TURN_DISTANCE: f64 = 35.0;
 

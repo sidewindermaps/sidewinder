@@ -53,6 +53,12 @@ pub struct RouteBody {
     /// Include busy crossings and turns across busy traffic (default `true`).
     #[serde(default = "default_true")]
     pub crossings: bool,
+    /// Include standardized measured route summary (default `true`).
+    #[serde(default = "default_true")]
+    pub summary: bool,
+    /// Include opt-in cost-model breakdown `explanation` (default `false`).
+    #[serde(default)]
+    pub explain: bool,
     /// [lng, lat] each, a stop (anything after the first two numbers is
     /// ignored); or an object, a stop or a pass-by point (`pass_by`).
     pub waypoints: Vec<Waypoint>,
@@ -363,6 +369,8 @@ impl App {
             classes: body.classes,
             infra: body.infra,
             crossings: body.crossings,
+            summary: body.summary,
+            explain: body.explain,
             ramp_crossings: body.ramp_crossings,
             park_names: body.park_names,
             cues,
@@ -596,6 +604,7 @@ mod tests {
         let (a, b) = ([-90.259, 38.6076], [-90.25, 38.6076]);
         for (endpoint, body) in [
             ("route", json!({"waypoints":[a,b]})),
+            ("compare", json!({"waypoints":[a,b],"baseline":{},"candidate":{"profile":"direct"}})),
             ("loop", json!({"from":a,"distance":2000})),
             ("sketch", json!({"line":[a,b]})),
             ("annotate", json!({"line":[a,b]})),
@@ -609,6 +618,7 @@ mod tests {
             };
             let result = match endpoint {
                 "route" => app.route_controlled(&crate::street::read(body).unwrap(), &control),
+                "compare" => app.compare_controlled(&crate::compare::read(body).unwrap(), &control),
                 "matrix" => app.matrix_controlled(&crate::street::read(body).unwrap(), &control),
                 "detours" => app.detours_controlled(&crate::street::read(body).unwrap(), &control),
                 "isochrone" => app.isochrone_controlled(&crate::street::read(body).unwrap(), &control),

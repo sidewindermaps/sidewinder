@@ -240,7 +240,7 @@ pub(super) fn decode(g: &Graph, state: u32) -> (u32, u8) {
     (de, if !sided(g, de) { UNSIDED } else { u8::from(state >= offset) })
 }
 #[inline]
-pub(super) fn factor(m: &Metric, de: u32, side: u8) -> f32 {
+pub(crate) fn factor(m: &Metric, de: u32, side: u8) -> f32 {
     // An attached source (a sidecar) wins; otherwise the map's own section.
     let facts = |de, side| match &m.side_source {
         Some(f) => f.side(m.g, de, side),
@@ -251,6 +251,36 @@ pub(super) fn factor(m: &Metric, de: u32, side: u8) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Evaluates the side-aware turn/crossing cost between two consecutive pieces
+/// on a sided walk route (`!route.sides.is_empty()`).
+pub(crate) fn turn_cost(g: &Graph, m: &Metric, incoming: u32, from_side: u8, outgoing: u32, to_side: u8) -> f32 {
+    if from_side == UNSIDED && to_side == UNSIDED {
+        return m.turn(incoming, outgoing);
+    }
+    let v = g.head(incoming);
+    let arcs = g.out_arcs(v);
+    let Some(i) = arcs.iter().position(|&a| a == incoming ^ 1) else {
+        return 0.0;
+    };
+    let Some(j) = arcs.iter().position(|&a| a == outgoing) else {
+        return 0.0;
+    };
+    let ring = Ring::new(g, m, v);
+    let cost = ring.turn(
+        g,
+        m,
+        ArmMove {
+            incoming,
+            from_side,
+            outgoing,
+            to_side,
+        },
+        i,
+        j,
+    );
+    if cost.is_finite() { cost } else { 0.0 }
 }
 
 /// Sorted once per visited junction, with prefix prices for both movement

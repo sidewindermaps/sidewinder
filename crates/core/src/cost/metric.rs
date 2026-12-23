@@ -63,14 +63,14 @@ pub struct Metric<'g> {
     /// What `p` decides for every stretch and turn, worked out once. Code
     /// that changes `p` afterwards changes only fields these don't read
     /// (sides, a sided walk's absent-side factor, a drive's turn prices).
-    decided: Decided,
+    pub(super) decided: Decided,
     /// Whether any busy or crossing price can be charged (`busy_turns`).
     busy_turns: bool,
 }
 
 /// A model's street rules (`Params::rules`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Rules {
+pub(super) enum Rules {
     ReferenceCalm,
     Safer,
     Direct,
@@ -83,7 +83,7 @@ enum Rules {
 
 /// A model's hill setting (`Params::hills`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Hills {
+pub(super) enum Hills {
     Any,
     Avoid,
     Seek,
@@ -95,21 +95,21 @@ enum Hills {
 /// for the metric rather than once a stretch.
 #[derive(Clone)]
 pub(super) struct Decided {
-    rules: Rules,
-    hills: Hills,
+    pub(super) rules: Rules,
+    pub(super) hills: Hills,
     /// A rider's setting or the hills' applies (`modifier_factors`).
     pub(super) modifiers: bool,
     /// Some road type's dial isn't 1 (multiplying by 1 changes nothing).
-    class_dials: bool,
+    pub(super) class_dials: bool,
     /// A park, vibrant block or sight changes a ride's priority.
-    areas: bool,
+    pub(super) areas: bool,
     /// The hill rules' factors to the `hills_strength`, in the order
     /// `modifier_factors` applies them.
     pub(super) hill: [f32; 8],
     /// `busy_grade` (clamped) to each half-point severity, 0 to 8.
     busy_grade: [f32; 17],
     /// Rough surface names, learnt as stretches ask.
-    rough: Arc<RoughNames>,
+    pub(super) rough: Arc<RoughNames>,
 }
 
 impl Decided {
@@ -226,7 +226,7 @@ impl Overlay {
     }
 
     #[inline]
-    fn penalty(&self, edge: u32) -> f32 {
+    pub(super) fn penalty(&self, edge: u32) -> f32 {
         self.penalties.get(&edge).copied().unwrap_or(0.0)
     }
 }
@@ -437,6 +437,60 @@ impl<'g> Metric<'g> {
         self
     }
 
+    #[inline]
+    pub(super) fn overlay_penalty(&self, edge: u32) -> f32 {
+        self.overlay.as_ref().map_or(0.0, |o| o.penalty(edge))
+    }
+
+    #[inline]
+    pub(super) fn is_alleycat_view(&self) -> bool {
+        self.alleycat_view
+    }
+
+    /// Splits a bike/walk junction turn cost (`Metric::turn`) into exact
+    /// `(turn_angle_cost, crossing_cost)` seconds such that their sum equals `turn()`.
+    pub(super) fn explain_turn_split(&self, de_in: u32, de_out: u32) -> (f64, f64) {
+        if self.car {
+            let total = self.car_turn(de_in, de_out);
+            let phys = self.car_turn_seconds(de_in, de_out);
+            if total.is_finite() && phys.is_finite() {
+                return (f64::from((total - phys).max(0.0)), 0.0);
+            }
+            return (0.0, 0.0);
+        }
+        let total = self.turn(de_in, de_out);
+        if !total.is_finite() || total == 0.0 {
+            return (0.0, 0.0);
+        }
+        let t = &self.p;
+        if de_out == de_in ^ 1 {
+            return (f64::from(total), 0.0);
+        }
+        if !t.turns {
+            return (0.0, 0.0);
+        }
+        if !t.alleycat && self.g.same_street_context(de_in, de_out) {
+            return (0.0, f64::from(total));
+        }
+        let v = self.g.head(de_in);
+        if self.walk_crossing(v, de_in, de_out) > 0.0 {
+            return (0.0, f64::from(total));
+        }
+        let delta = angle_delta(self.g.bearing_in(de_in), self.g.bearing_out(de_out));
+        let a = delta.abs();
+        let angle_cost = if a >= 30.0 {
+            let mut c = if delta > 0.0 { t.right } else { t.left };
+            if a >= 120.0 {
+                c += t.sharp_extra;
+            }
+            f64::from(c)
+        } else {
+            0.0
+        };
+        let crossing_cost = f64::from(total) - angle_cost;
+        (angle_cost, crossing_cost)
+    }
+
     /// Whether this metric carries an overlay (avoid areas, penalties).
     #[inline]
     pub fn has_overlay(&self) -> bool {
@@ -644,7 +698,7 @@ impl<'g> Metric<'g> {
     /// An ends-only direction's way as this view opens it, if it does. In
     /// its leg's own areas scofflaw rides it as any route there may, without
     /// the `Private` liberty; elsewhere it takes that liberty.
-    fn opened_way(&self, de: u32) -> Option<graph::HotWay> {
+    pub(super) fn opened_way(&self, de: u32) -> Option<graph::HotWay> {
         let (g, foot) = (self.g, self.p.foot);
         let e = de >> 1;
         let view = self.ends.as_ref()?;

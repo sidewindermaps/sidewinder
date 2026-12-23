@@ -29,6 +29,7 @@ pub(super) fn junctions(g: &Graph, m: &Metric, r: &Route, index: &CrossingIndex)
                 light,
                 stop: if light { None } else { index.stop_at(g, v) },
                 kind: "cross",
+                level: tags::BUSY,
                 facts: sidewinder_core::crossings::way_facts(g, arm),
                 ramp: Some(sidewinder_core::crossings::ramp_details(g, arm & !1)),
                 ramp_junction: true,

@@ -67,6 +67,7 @@ pub(crate) const TOO_COSTLY: &str = "too_costly";
 
 /// A waypoint as sent: `[lng, lat]`, or an object: a stop or a pass-by
 /// point at a point, or a stop given by its `ref` (`crate::refs`).
+#[derive(Clone)]
 pub enum Waypoint {
     Point(Vec<f64>),
     Object(WaypointObject),
@@ -76,7 +77,7 @@ pub enum Waypoint {
 }
 
 /// A waypoint object: a stop (`pass` false or missing) or a pass-by point.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WaypointObject {
     pub point: Vec<f64>,
@@ -139,6 +140,7 @@ impl<'de> Deserialize<'de> for Waypoint {
 }
 
 /// A pass-by point, checked.
+#[derive(Clone)]
 pub(crate) struct PassBy {
     /// Its index in the request's `waypoints`.
     pub waypoint: usize,

@@ -5,6 +5,10 @@ use serde::Deserialize;
 use sidewinder_core::loops::{self, Target};
 use sidewinder_core::search::{Search, SearchControl};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoopBody {
@@ -25,6 +29,9 @@ pub struct LoopBody {
     /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<crate::Cue>,
+    /// Include standardized measured route summary (default `true`).
+    #[serde(default = "default_true")]
+    pub summary: bool,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -125,7 +132,7 @@ impl App {
                 Some((ask, found.outcome))
             }
         };
-        let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&route), &map.crossings, cues);
+        let (mut out, corners) = crate::shape::shape_cued_with_summary(map.g, &m, std::slice::from_ref(&route), &map.crossings, cues, body.summary);
         // Landmarks at the turns' corners: one read of the places along the loop.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = crate::elevation_attribution(&maps);

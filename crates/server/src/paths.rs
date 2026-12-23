@@ -13,6 +13,7 @@ public_paths! {
     COVERAGE = "/v1/coverage",
     JOURNEY = "/v1/journey",
     ROUTE = "/v1/route",
+    COMPARE = "/v1/compare",
     SNAP = "/v1/snap",
     LOOP = "/v1/loop",
     SKETCH = "/v1/sketch",

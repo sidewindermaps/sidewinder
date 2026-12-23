@@ -6,6 +6,10 @@ use sidewinder_core::graph;
 use sidewinder_core::search::{Search, SearchControl};
 use sidewinder_core::sketch;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SketchBody {
@@ -19,6 +23,9 @@ pub struct SketchBody {
     /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<crate::Cue>,
+    /// Include standardized measured route summary (default `true`).
+    #[serde(default = "default_true")]
+    pub summary: bool,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -83,7 +90,7 @@ impl App {
         let fit = result
             .map_err(stopped)?
             .ok_or_else(|| Problem::new(422, "no_route", "Couldn't fit that drawing to streets. Try drawing closer to a street or path."))?;
-        let (mut out, corners) = crate::shape::shape_cued(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings, cues);
+        let (mut out, corners) = crate::shape::shape_cued_with_summary(map.g, &m, std::slice::from_ref(&fit.route), &map.crossings, cues, body.summary);
         // Landmarks at the turns' corners: one read of the places along the line.
         let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
         out["attribution"] = crate::elevation_attribution(&[map]);

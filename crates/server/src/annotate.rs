@@ -7,22 +7,30 @@
 
 use super::*;
 use crate::admission::run;
-use crate::shape::{round5, shape_legs_kept};
+use crate::shape::{ShapeOptions, round5, shape_legs_full};
 use axum::extract::State;
 use serde::Deserialize;
 use sidewinder_core::graph;
 use sidewinder_core::matching::{self, Run};
 use sidewinder_core::search::{Search, SearchControl};
+use sidewinder_core::summary::{self, SummaryLeg};
 
 /// The most points a line may have, and the longest it may be.
 pub const MAX_LINE_POINTS: usize = 10_000;
 pub const MAX_LINE_M: f64 = 300_000.0;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnnotateBody {
     #[serde(default, rename = "rampCrossings")]
     pub ramp_crossings: bool,
+    /// Include standardized measured summary over the matched route runs (default `true`).
+    #[serde(default = "default_true")]
+    pub summary: bool,
     /// [lng, lat] each; anything after the first two numbers is ignored.
     pub line: Vec<Vec<f64>>,
     #[serde(skip)]
@@ -102,6 +110,9 @@ impl App {
                 first = i;
             }
         }
+        let mut summary_legs: Vec<SummaryLeg<'_>> = Vec::new();
+        let mut crossing_items: Vec<(bool, u8)> = Vec::new();
+        let mut total_turns: u32 = 0;
         for group in groups.into_iter().filter(|g| !g.is_empty()) {
             let legs: Vec<Leg> = group
                 .iter()
@@ -112,8 +123,31 @@ impl App {
                     route: &run.route,
                 })
                 .collect();
-            let (shaped, kept) = shape_legs_kept(&p, &legs, body.ramp_crossings);
-            let (group_infra, group_crossings) = remap_group(group, &shaped, &kept, &points);
+            let opts = ShapeOptions {
+                ramp_crossings: body.ramp_crossings,
+                // Avoid building a throwaway RouteSummary per group; aggregate once below.
+                summary: false,
+                ..ShapeOptions::default()
+            };
+            let full = shape_legs_full(&p, &legs, opts, false, &[], false, |_, _, _| {});
+            if body.summary {
+                if let Some(raw_c) = &full.raw_crossings {
+                    crossing_items.extend(raw_c.iter().map(|&(_, light, level)| (light, level)));
+                }
+                if let Some(turns) = full.turn_count {
+                    total_turns += turns;
+                }
+                for run in group {
+                    summary_legs.push(SummaryLeg {
+                        g: map.g,
+                        m: m.as_ref(),
+                        crossings: &map.crossings,
+                        route: &run.route,
+                    });
+                }
+            }
+            let shaped = serde_json::to_value(&full.answer).expect("shaped annotate group");
+            let (group_infra, group_crossings) = remap_group(group, &shaped, &full.kept, &points);
             infra.extend(group_infra);
             crossings.extend(group_crossings);
         }
@@ -127,14 +161,20 @@ impl App {
             // Never rounded up to a whole match.
             ((matched_m / length).clamp(0.0, 1.0) * 1000.0).floor().min(999.0) / 1000.0
         };
-        Ok(json!({
+        let mut out = json!({
             "attribution": *sidewinder_core::credit::MAP,
             "matched": share,
             "infra": infra,
             "crossings": crossings,
             "unmatched": unmatched,
             "meta": self.meta(started, Some(matched.settled), &[map]),
-        }))
+        });
+        if body.summary {
+            let crossing_summary = summary::crossing_summary_from(crossing_items);
+            let route_summary = summary::summarize_legs_with_overrides(&summary_legs, 0.0, 0.0, Some(total_turns), Some(crossing_summary));
+            out["summary"] = serde_json::to_value(&route_summary).expect("annotate summary");
+        }
+        Ok(out)
     }
 }
 

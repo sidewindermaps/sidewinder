@@ -279,34 +279,53 @@ impl App {
 }
 
 impl Refs {
+    /// The resolved `refs` entries in waypoint order.
+    pub(crate) fn entries(&self) -> &[Value] {
+        &self.entries
+    }
+
+    /// Merge `refs` metadata, lookup duration (`ms`), and credits directly into
+    /// top-level `meta` and `attribution` (used by `/v1/compare`, where `meta`
+    /// and `attribution` are hoisted above `baseline` and `candidate`).
+    pub(crate) fn apply_top(&self, meta: &mut crate::shape::ShapedMeta<'_>, attribution: &mut crate::shape::Attribution) {
+        for (k, v) in &self.meta {
+            if k == "places"
+                && let (Some(have), Value::Array(more)) = (&mut meta.places, v)
+            {
+                sidewinder_core::credit::merge(have, more);
+            } else if k == "places"
+                && let Value::Array(more) = v
+                && meta.places.is_none()
+                && !meta.extra.contains_key("places")
+            {
+                meta.places = Some(more.clone());
+            } else {
+                match (meta.extra.get_mut(k), v) {
+                    (Some(Value::Array(have)), Value::Array(more)) => sidewinder_core::credit::merge(have, more),
+                    _ => {
+                        meta.extra.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        meta.ms = tenth(meta.ms + self.ms);
+        if !self.credits.is_empty() {
+            attribution.merge(&self.credits);
+        }
+    }
+
     /// `refs`, in waypoint order; what was read, in `meta`; the credits;
     /// and the time taken, in `meta.ms`.
     pub(crate) fn apply<'a>(&'a self, answer: &mut crate::shape::RouteAnswer<'a>) {
         answer.refs = Some(&self.entries);
         if let Some(meta) = &mut answer.meta {
-            for (k, v) in &self.meta {
-                if k == "places"
-                    && let (Some(have), Value::Array(more)) = (&mut meta.places, v)
-                {
-                    sidewinder_core::credit::merge(have, more);
-                } else if k == "places"
-                    && let Value::Array(more) = v
-                    && meta.places.is_none()
-                    && !meta.extra.contains_key("places")
-                {
-                    meta.places = Some(more.clone());
-                } else {
-                    match (meta.extra.get_mut(k), v) {
-                        (Some(Value::Array(have)), Value::Array(more)) => sidewinder_core::credit::merge(have, more),
-                        _ => {
-                            meta.extra.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
+            let mut dummy = crate::shape::Attribution::Owned(Vec::new());
+            let attribution = answer.attribution.as_mut().unwrap_or(&mut dummy);
+            self.apply_top(meta, attribution);
+            if answer.attribution.is_none() && !self.credits.is_empty() {
+                answer.attribution = Some(crate::shape::Attribution::Owned(self.credits.clone()));
             }
-            meta.ms = tenth(meta.ms + self.ms);
-        }
-        if !self.credits.is_empty() {
+        } else if !self.credits.is_empty() {
             match &mut answer.attribution {
                 Some(attribution) => attribution.merge(&self.credits),
                 None => answer.attribution = Some(crate::shape::Attribution::Owned(self.credits.clone())),

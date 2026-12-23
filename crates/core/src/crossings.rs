@@ -76,6 +76,10 @@ pub struct Crossing {
     /// carries it.
     #[serde(skip)]
     pub facts: Facts,
+    /// Traffic level of the crossed street (`kinds::BUSY` or `kinds::MODERATE`),
+    /// derived from the crossed graph ways.
+    #[serde(skip)]
+    pub level: u8,
     #[serde(flatten)]
     pub ramp: Option<Ramp>,
 }
@@ -1365,6 +1369,11 @@ impl Index {
             let light = group.iter().any(|h| {
                 signals.iter().any(|&(a, b)| a < b && h.position >= a - 1e-9 && h.position <= b + 1e-9) || self.light_near(g, plane, h.p, &mut light_cursor)
             });
+            let level = if ramps {
+                BUSY
+            } else {
+                group.iter().map(|h| g.way_hot_of(h.seg.owner * 2).level()).max().unwrap_or(BUSY)
+            };
             out.push(Crossing {
                 index: first.index,
                 coord: plane.back(first.p),
@@ -1380,6 +1389,7 @@ impl Index {
                     self.stop_near(g, plane, group.iter().map(|h| h.p), &mut stop_cursor)
                 },
                 facts: group_facts(g, group.iter().map(|h| h.seg.owner)),
+                level,
                 ramp: if ramps { Some(ramp_details(g, first.seg.owner * 2)) } else { None },
             });
         }

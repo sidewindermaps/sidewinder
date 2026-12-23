@@ -3,6 +3,7 @@
 //! Everything a server needs; building graphs is `sidewinder-build`'s.
 
 pub mod car;
+pub mod compare;
 pub mod cost;
 pub mod coverage;
 pub mod credit;
@@ -33,6 +34,7 @@ pub mod sections;
 pub mod sha256;
 pub mod sketch;
 pub mod snap;
+pub mod summary;
 pub mod via_bans;
 pub mod weight_cache;
 
