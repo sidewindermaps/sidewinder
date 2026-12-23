@@ -8,6 +8,10 @@ We started Sidewinder for [Streeter](https://streeter.city), our city cycling an
 
 Platform and toolchain: Linux and macOS (uses Unix `pread` and `mmap`), Rust 1.88+ (2024 edition). Windows is not currently supported.
 
+## Hosted API
+
+Running Sidewinder at continental scale means managing regional OSM builds, Copernicus elevation tiles, Turn-Table CCH sidecars, and daily GTFS refreshes across servers. If you'd rather not stand up and maintain that pipeline, we host the same engine worldwide at [sidewinder.city](https://sidewinder.city) in Virginia and France with geo-routing and automatic failover, alongside hosted place search, geocoding, and vector tiles. You can try the router live at [sidewinder.city/explore](https://sidewinder.city/explore) without an account, and there's a free tier for noncommercial projects and evaluation.
+
 ## Capabilities
 
 ### Street-level routing
@@ -234,8 +238,6 @@ Without key flags, the server accepts unauthenticated requests and logs a startu
 ### Docker and systemd
 
 `docker compose up --build` builds the bundled fixture and publishes port `8780`. See [`Dockerfile`](Dockerfile), [`docker-compose.yml`](docker-compose.yml), and [`contrib/sidewinder.service`](contrib/sidewinder.service) for container and systemd setups.
-
-We also run this engine worldwide at [sidewinder.city](https://sidewinder.city), alongside separate hosted services for place search, geocoding, and vector tiles.
 
 ## Development
 
