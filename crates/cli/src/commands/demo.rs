@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const EMBEDDED_PBF: &[u8] = include_bytes!("../../../../tests/fixtures/tower-grove.osm.pbf");
+const EMBEDDED_PBF: &[u8] = include_bytes!("../../assets/tower-grove.osm.pbf");
 const DEMO_REGION: &str = "tower-grove";
 const DEMO_PROFILES: &[&str] = &["safer", "direct", "explore", "walk-direct", "car"];
 
