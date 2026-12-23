@@ -62,7 +62,7 @@ impl App {
             .find(|m| m.owns(points[0]))
             .or_else(|| self.maps.iter().find(holds))
             .ok_or_else(off_map)?;
-        let resolved = body.avoid.resolve(map, &p);
+        let resolved = body.avoid.resolve_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let start = map.snap(&m, points[0])?;
         let end = if sketch::is_closed(&points) {

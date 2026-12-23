@@ -70,6 +70,12 @@ pub struct Leg<'a> {
 
 const LEVELS: [&str; 3] = ["quiet", "moderate", "busy"];
 
+/// Traffic level label (`"quiet"`, `"moderate"`, `"busy"`) for directed edge `de`.
+pub fn piece_traffic_label(g: &Graph, m: &Metric, de: u32) -> &'static str {
+    let w = g.way_of(de);
+    LEVELS[traffic_level_of(g, m, &w, de) as usize]
+}
+
 /// The value covering most of the distance between coordinate indices `a` and `b`.
 /// `spans` is sorted and contiguous by `(s, e)`.
 fn dominant<T: PartialEq + Copy>(spans: &[(usize, usize, T)], cum: &[f64], a: usize, b: usize) -> Option<T> {
@@ -779,7 +785,7 @@ pub fn shape_legs(p: &Params, legs: &[Leg]) -> Value {
 
 /// As `shape_legs`, with the index into the legs' joined line of each kept
 /// answer coordinate (the legs' points in order, a shared stop once).
-pub(crate) fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool) -> (Value, Vec<usize>) {
+pub fn shape_legs_kept(p: &Params, legs: &[Leg], ramp_crossings: bool) -> (Value, Vec<usize>) {
     let opts = ShapeOptions {
         ramp_crossings,
         ..ShapeOptions::default()

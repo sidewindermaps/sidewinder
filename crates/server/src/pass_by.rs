@@ -90,9 +90,15 @@ pub struct WaypointObject {
     /// index has one, else at `point`; echoed in its `passes` entry.
     pub place: Option<String>,
     /// Stop-only compass heading in degrees `[0, 360)`, clockwise from true north.
+    #[serde(default, deserialize_with = "optional_f64")]
     pub heading: Option<f64>,
     /// Stop-only heading tolerance in degrees `(0, 180]`, default `45`.
+    #[serde(default, deserialize_with = "optional_f64")]
     pub heading_tolerance: Option<f64>,
+}
+
+fn optional_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
 }
 
 impl Waypoint {

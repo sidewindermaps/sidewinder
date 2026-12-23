@@ -212,6 +212,8 @@ fn shut_in(m: &Metric, e: u32, other: u32, forward: bool) -> Vec<u32> {
 }
 
 fn shut_in_capped(m: &Metric, e: u32, other: u32, forward: bool, cap: usize) -> Vec<u32> {
+    let base = m.without_overlay();
+    let m = &base;
     let g = m.g;
     if e == other {
         return Vec::new();

@@ -1027,7 +1027,10 @@ components:
         - required: [point]
           not: { required: [polygon] }
         - required: [polygon]
-          not: { required: [point, radius] }
+          not:
+            anyOf:
+              - required: [point]
+              - required: [radius]
       properties:
         id: { type: string, minLength: 1, maxLength: 64 }
         point: { $ref: "#/components/schemas/LngLat2" }

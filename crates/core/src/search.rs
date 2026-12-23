@@ -1371,6 +1371,8 @@ impl Search {
             let (lo, hi) = if de == sf { (src.frac, dst.frac) } else { (dst.frac, src.frac) };
             machine.done(machine.after(start, de, lo, hi))
         };
+        let zero_src = |de: u32| src.dir.is_some() && ((de == sf && src.frac >= 1.0 - 1e-9) || (de == sb && src.frac <= 1e-9));
+        let zero_dst = |arc: u32| dst.dir.is_some() && ((arc == tf && dst.frac <= 1e-9) || (arc == tb && dst.frac >= 1.0 - 1e-9));
         // Past pass-by points, a route never turns back onto the
         // stretch it came along, nor rides a direction they ban.
         let barred = |from: u32, arc: u32| M::STAGED && (arc == from ^ 1 || !machine.allows(arc));
@@ -1499,6 +1501,11 @@ impl Search {
             if M::STAGED {
                 self.stages_reached = self.stages_reached.max(stage.index());
             }
+            // Forbid immediate phantom U-turns out of a zero-length heading-constrained seed
+            // (or into a zero-length heading-constrained finish) at an exact junction.
+            let at_zero_src = zero_src(physical) && labels.parent(de, stage).0 == NONE;
+            let phantom_uturn = |arc: u32| at_zero_src && arc == physical ^ 1;
+            let bad_dst_uturn = |arc: u32| zero_dst(arc) && arc == physical ^ 1;
             if SIDES {
                 let arcs = g.out_arcs(v);
                 let ring = if arcs.iter().any(|&a| sides::sided(g, a)) {
@@ -1511,7 +1518,7 @@ impl Search {
                 }
                 let i = arcs.iter().position(|&a| a == physical ^ 1).unwrap();
                 for (j, &arc) in arcs.iter().enumerate() {
-                    if barred(physical, arc) {
+                    if barred(physical, arc) || phantom_uturn(arc) {
                         continue;
                     }
                     let w = weight(arc);
@@ -1526,7 +1533,7 @@ impl Search {
                         }
                         let w = w * sides::factor(m, arc, os);
                         let next = sides::id(g, arc, os);
-                        if arc >> 1 == et && dst.allows(arc) && target_sides[(arc & 1) as usize].contains(&os) && {
+                        if arc >> 1 == et && dst.allows(arc) && !bad_dst_uturn(arc) && target_sides[(arc & 1) as usize].contains(&os) && {
                             let (lo, hi) = finishing(arc);
                             machine.done(machine.after(stage, arc, lo, hi))
                         } {
@@ -1548,7 +1555,7 @@ impl Search {
                 // pass-by point.
                 let finishes = |arc: u32| {
                     let (lo, hi) = finishing(arc);
-                    !barred(physical, arc) && machine.done(machine.after(stage, arc, lo, hi))
+                    !barred(physical, arc) && !phantom_uturn(arc) && !bad_dst_uturn(arc) && machine.done(machine.after(stage, arc, lo, hi))
                 };
                 if v == enter_f && wf.is_finite() && dst.allows(tf) && via.next_state::<VIA>(de, tf) != NONE && finishes(tf) {
                     let c = d + m.turn(physical, tf) + portion(wf, dst.frac);
@@ -1576,7 +1583,7 @@ impl Search {
                 let mut seen = [(0.0f32, f32::NAN); 16];
                 m.turns_from_allowed(physical, &mut turns, |i, arc| {
                     let w = weight(arc);
-                    let ok = w.is_finite() && !barred(physical, arc) && {
+                    let ok = w.is_finite() && !barred(physical, arc) && !phantom_uturn(arc) && {
                         if !nonnegative_turns || !via_turns.is_empty() {
                             true
                         } else {

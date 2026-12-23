@@ -208,7 +208,7 @@ impl App {
         if !(0..(sidewinder_transit::tt::DAYS as i64 - 1) * 86_400).contains(&t) {
             return Err(no_transit());
         }
-        let resolved = avoid.resolve(map, &p);
+        let resolved = avoid.resolve_for_route_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let share_started = Instant::now();
         let shared = share.map(|s| self.transit_share_ends::<PUBLIC>(map, tr, s, control)).transpose()?;

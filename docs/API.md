@@ -245,7 +245,7 @@ Every successful answer has, beside its own fields:
 
 A journey's is **`profiles`**: `{"walk": {...}, "bike": {...}}`.
 
-**Caching.** Key an answer by the request (every field, `avoid`'s entries included), `meta.version` (or health's `version`), the `builtAt` of every region whose coverage holds any of the trip's points (health's `maps[].builtAt`), and for a custom profile its `profile.id`. The answer is the same for the same request on the same builds.
+**Caching.** Key an answer by the request (every field, `avoid`'s entries including `polygon` and `hard`, and any waypoint `heading` and `headingTolerance` included), `meta.version` (or health's `version`), the `builtAt` of every region whose coverage holds any of the trip's points (health's `maps[].builtAt`), and for a custom profile its `profile.id`. The answer is the same for the same request on the same builds.
 
 ### Driving
 
@@ -331,7 +331,7 @@ Each entry has only these fields:
 | `id` | Required string, 1–64 characters. Returned unchanged. |
 | `point` | Point entry: pair `[lng, lat]`, on Earth. Exactly two finite numbers. Supply either `point` or `polygon`, not both. |
 | `radius` | Point entries only. Finite metres, 1–50 inclusive; default 15. |
-| `polygon` | Polygon entry: 3 to 64 finite `[lng, lat]` vertices (open or GeoJSON closed ring). Bounding box width and height must each be at most 25 km, and area must be between 1 m² and 100 km². Supply either `point` or `polygon`, not both. |
+| `polygon` | Polygon entry: 3 to 64 finite `[lng, lat]` vertices (open or GeoJSON closed ring, non-self-intersecting, no consecutive duplicates). Bounding box width and height must each be at most 25 km, area must be between 1 m² and 100 km², aggregate polygon area across a request is at most 100 km², and total matched avoid edges are at most 50,000. Supply either `point` or `polygon`, not both. |
 | `penalty` | Finite cost, 0–3600 inclusive; default 120. Seconds on an ideal street, like turn costs. Ignored when `hard: true`. |
 | `hard` | Optional boolean, default `false`. When `true`, matched stretches are strictly excluded instead of penalized (usable on both points and polygons, across bike, walk, and car). |
 | `mode` | Optional `bike`, `walk` or `car`; omitted applies to all modes. Other-mode entries are ignored. |
@@ -376,8 +376,8 @@ means the base trip without stops, not hypothetical trips through stops.
 returned route to call `used`. Without `avoid`, the response has no `avoid` object.
 
 **Clients caching routes must include `avoid` in the cache key**, including
-its entries, mode, radius and penalty (or their equivalent defaults), as
-well as the existing model, version and map builds. This addition needs no
+its entries, mode, radius, polygon, hard flag and penalty (or their equivalent defaults),
+plus any waypoint `heading` and `headingTolerance`, as well as the existing model, version and map builds. This addition needs no
 version bump or map rebuild; requests without `avoid` keep their answers.
 
 

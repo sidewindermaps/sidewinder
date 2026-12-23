@@ -35,6 +35,10 @@ pub const MAX_AVOID_POLYGON_SPAN_M: f64 = 25_000.0;
 pub const MIN_AVOID_POLYGON_AREA_M2: f64 = 1.0;
 /// Maximum planar area of an avoid polygon, square metres (100 km^2).
 pub const MAX_AVOID_POLYGON_AREA_M2: f64 = 100_000_000.0;
+/// Maximum aggregate area across all avoid polygons in a single request (100 km^2).
+pub const MAX_AVOID_TOTAL_AREA_M2: f64 = 100_000_000.0;
+/// Maximum total matched edges across avoid entries in a single request.
+pub const MAX_AVOID_MATCHED_EDGES: usize = 50_000;
 const MAGIC: u32 = 0x32504e53; // "SNP2"
 
 /// Optional compass heading constraint for endpoint snapping.
@@ -89,6 +93,9 @@ pub fn segment_bearing(g: &Graph, de: u32, seg: u32) -> Option<f64> {
 /// Honors `snap.dir` when restricted; otherwise prefers the usable direction closest
 /// to `heading` (if supplied) or the first usable direction.
 pub fn matched_bearing(g: &Graph, m: &Metric, snap: &Snap, heading: Option<HeadingFilter>) -> Option<f64> {
+    if m.is_blocked(snap.edge) {
+        return None;
+    }
     if let Some(d) = snap.dir {
         return segment_bearing(g, snap.edge * 2 + u32::from(d), snap.seg);
     }
@@ -171,10 +178,28 @@ impl LocalPolygon {
         if max_x - min_x > MAX_AVOID_POLYGON_SPAN_M || max_y - min_y > MAX_AVOID_POLYGON_SPAN_M {
             return Err("an avoid polygon bounding box must be at most 25 km across.");
         }
-        let mut area2 = 0.0;
-        for i in 0..verts.len() {
+        let n = verts.len();
+        for i in 0..n {
+            if verts[i] == verts[(i + 1) % n] {
+                return Err("an avoid polygon cannot contain consecutive duplicate vertices.");
+            }
+        }
+        for i in 0..n {
             let a = verts[i];
-            let b = verts[(i + 1) % verts.len()];
+            let b = verts[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                if segments_intersect(a, b, verts[j], verts[(j + 1) % n]) {
+                    return Err("an avoid polygon cannot intersect itself.");
+                }
+            }
+        }
+        let mut area2 = 0.0;
+        for i in 0..n {
+            let a = verts[i];
+            let b = verts[(i + 1) % n];
             area2 += a[0] * b[1] - b[0] * a[1];
         }
         let area = area2.abs() * 0.5;
@@ -193,6 +218,17 @@ impl LocalPolygon {
             max_x,
             max_y,
         })
+    }
+
+    fn area_m2(&self) -> f64 {
+        let mut area2 = 0.0;
+        let n = self.verts.len();
+        for i in 0..n {
+            let a = self.verts[i];
+            let b = self.verts[(i + 1) % n];
+            area2 += a[0] * b[1] - b[0] * a[1];
+        }
+        area2.abs() * 0.5
     }
 
     fn intersects_edge(&self, g: &Graph, e: u32) -> bool {
@@ -234,9 +270,10 @@ impl LocalPolygon {
     }
 }
 
-/// Validates an avoid polygon ring against vertex, span, and area limits.
-pub fn validate_polygon(ring: &[[f64; 2]]) -> std::result::Result<(), &'static str> {
-    LocalPolygon::new(ring).map(|_| ())
+/// Validates an avoid polygon ring against vertex, simplicity, span, and area limits,
+/// returning its local planar area in square metres.
+pub fn validate_polygon(ring: &[[f64; 2]]) -> std::result::Result<f64, &'static str> {
+    LocalPolygon::new(ring).map(|p| p.area_m2())
 }
 
 #[inline]
@@ -712,11 +749,26 @@ impl Snapper {
     /// direction), sorted. Keeps tunnels, ferries, small islands and Alleycat-only
     /// ways, matching `within_radius`. Returns an empty list for invalid polygons.
     pub fn within_polygon(&self, g: &Graph, m: &Metric, ring: &[[f64; 2]]) -> Vec<u32> {
+        self.within_polygon_controlled(g, m, ring, None, usize::MAX).unwrap_or_default()
+    }
+
+    /// Like `within_polygon`, testing geometry intersection before querying lazy
+    /// edge weights (preventing `WeightPool` pollution outside the polygon),
+    /// polling `control` for cancellation, and failing with `Err(None)` if more
+    /// than `max_edges` stretches match.
+    pub fn within_polygon_controlled(
+        &self,
+        g: &Graph,
+        m: &Metric,
+        ring: &[[f64; 2]],
+        control: Option<&crate::search::SearchControl>,
+        max_edges: usize,
+    ) -> std::result::Result<Vec<u32>, Option<crate::search::SearchStopped>> {
         let Ok(poly) = LocalPolygon::new(ring) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if self.levels.is_empty() || self.n_edges == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let ox = poly.origin[0] * 1e7;
         let oy = poly.origin[1] * 1e7;
@@ -725,7 +777,7 @@ impl Snapper {
         let box_overlaps = |b: &BoxI| {
             let by0 = (b[1] as f64 - oy) * ky;
             let by1 = (b[3] as f64 - oy) * ky;
-            if by1 < poly.min_y || by0 > poly.max_y {
+            if by1 < poly.min_y - 1e-9 || by0 > poly.max_y + 1e-9 {
                 return false;
             }
             if i64::from(b[2]) - i64::from(b[0]) > 1_800_000_000 {
@@ -734,21 +786,39 @@ impl Snapper {
             [-3.6e9, 0.0, 3.6e9].into_iter().any(|shift| {
                 let bx0 = (b[0] as f64 + shift - ox) * kx;
                 let bx1 = (b[2] as f64 + shift - ox) * kx;
-                bx1 >= poly.min_x && bx0 <= poly.max_x
+                bx1 >= poly.min_x - 1e-9 && bx0 <= poly.max_x + 1e-9
             })
         };
+        if let Some(c) = control
+            && c.is_cancelled()
+        {
+            return Err(Some(crate::search::SearchStopped::Cancelled));
+        }
         let mut found = Vec::new();
+        let mut steps = 0usize;
         let top = self.levels.len() - 1;
         let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
         while let Some((level, idx)) = pending.pop() {
+            steps = steps.wrapping_add(1);
+            if steps & 0xff == 0
+                && let Some(c) = control
+                && c.is_cancelled()
+            {
+                return Err(Some(crate::search::SearchStopped::Cancelled));
+            }
             if !box_overlaps(&self.levels[level][idx]) {
                 continue;
             }
             if level == 0 {
                 for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
                     let e = e as u32;
-                    if (m.usable(e * 2) || m.usable(e * 2 + 1)) && poly.intersects_edge(g, e) {
+                    // Test geometry before querying lazy edge weights so edges outside
+                    // the polygon never touch or evict WeightPool entries.
+                    if poly.intersects_edge(g, e) && (m.usable(e * 2) || m.usable(e * 2 + 1)) {
                         found.push(e);
+                        if found.len() > max_edges {
+                            return Err(None);
+                        }
                     }
                 }
             } else {
@@ -756,7 +826,7 @@ impl Snapper {
             }
         }
         found.sort_unstable();
-        found
+        Ok(found)
     }
 
     /// The nearest usable stretch within `max_m` metres.
@@ -837,8 +907,11 @@ impl Snapper {
         heading_a: Option<HeadingFilter>,
         heading_b: Option<HeadingFilter>,
     ) -> Option<(Snap, Snap)> {
-        let shut_in = |s: &Snap, other: &Snap| island_of(g, search, s.edge).filter(|piece| !piece.contains(&other.edge));
-        let moved = |s: &Snap, other: &Snap, piece, h| self.off_island(g, snap, search, s.original.unwrap_or(s.point), other.edge, piece, h);
+        // Check genuine graph connectivity without request overlays so hard avoid
+        // barriers never masquerade as disconnected islands and teleport endpoints.
+        let base_search = search.without_overlay();
+        let shut_in = |s: &Snap, other: &Snap| island_of(g, &base_search, s.edge).filter(|piece| !piece.contains(&other.edge));
+        let moved = |s: &Snap, other: &Snap, piece, h| self.off_island(g, snap, &base_search, s.original.unwrap_or(s.point), other.edge, piece, h);
         let na = if move_a {
             shut_in(a, b).and_then(|piece| moved(a, b, piece, heading_a))
         } else {
@@ -910,20 +983,21 @@ impl Snapper {
             if level == 0 {
                 let first = idx as usize * LEAF;
                 for e in first..(first + LEAF).min(self.n_edges) {
-                    let Some((dist, seg, t)) = nearest_segment(g, e as u32, proj.qx, proj.qy, proj.kx, proj.ky) else {
+                    let e = e as u32;
+                    let Some((raw_dist, raw_seg, raw_t)) = nearest_segment(g, e, proj.qx, proj.qy, proj.kx, proj.ky) else {
                         continue;
                     };
-                    if dist > max_m || dist > nearest(&found) + SHUT_IN_ALT_M || !self.snappable(g, m, e as u32) || !keep(e as u32) {
+                    if raw_dist > max_m || raw_dist > nearest(&found) + SHUT_IN_ALT_M || !self.snappable(g, m, e) || !keep(e) {
                         continue;
                     }
-                    let dir = match heading {
-                        Some(h) => match self.matching_dir(g, m, e as u32, seg, h) {
-                            Some(d) => d,
-                            None => continue,
+                    let (dist, seg, t, dir) = match heading {
+                        Some(h) => match nearest_matching_segment(g, e, proj.qx, proj.qy, proj.kx, proj.ky, |seg| self.matching_dir(g, m, e, seg, h)) {
+                            Some(hit) if hit.0 <= max_m && hit.0 <= nearest(&found) + SHUT_IN_ALT_M => hit,
+                            _ => continue,
                         },
-                        None => None,
+                        None => (raw_dist, raw_seg, raw_t, None),
                     };
-                    found.push((dist, (e as u32, seg, t), dir));
+                    found.push((dist, (e, seg, t), dir));
                 }
             } else {
                 let below = &self.levels[level as usize - 1];
@@ -1122,6 +1196,40 @@ fn unwrap_segment(w: &[[i32; 2]], qx: f64, qy: f64, kx: f64, ky: f64) -> ([f64; 
         px = ax + crate::geo::longitude_delta(to_deg(w[0][0]), qx * 1e-7) * 1e7 * kx;
     }
     ([ax, ay], [bx, by], [px, py])
+}
+
+/// The nearest segment of an edge whose bearing satisfies `match_dir`.
+/// Checks every segment so curved or hairpin edges and exact bend vertices
+/// match the segment aligned with the requested heading.
+fn nearest_matching_segment(
+    g: &Graph,
+    e: u32,
+    qx: f64,
+    qy: f64,
+    kx: f64,
+    ky: f64,
+    match_dir: impl Fn(u32) -> Option<Option<u8>>,
+) -> Option<(f64, u32, f64, Option<u8>)> {
+    let pts = g.edge_points(e as usize);
+    let mut best: Option<(f64, u32, f64, Option<u8>)> = None;
+    for (i, w) in pts.windows(2).enumerate() {
+        let Some(dir) = match_dir(i as u32) else {
+            continue;
+        };
+        let ([ax, ay], [bx, by], [px, py]) = unwrap_segment(w, qx, qy, kx, ky);
+        let (vx, vy) = (bx - ax, by - ay);
+        let l2 = vx * vx + vy * vy;
+        let t = if l2 > 0.0 {
+            (((px - ax) * vx + (py - ay) * vy) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d2 = (px - ax - t * vx).powi(2) + (py - ay - t * vy).powi(2);
+        if best.is_none_or(|b| d2 < b.0) {
+            best = Some((d2, i as u32, t, dir));
+        }
+    }
+    best.map(|(d2, i, t, dir)| (d2.sqrt(), i, t, dir))
 }
 
 /// The nearest segment of an edge to a point, all in OSM units scaled by

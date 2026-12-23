@@ -78,5 +78,69 @@ fn route_gpx_export_round_trips_through_annotate_and_rejects_bad_gpx() {
         .unwrap();
     assert!(!bad_out.status.success());
 
+    // Non-UTF-8 file fails cleanly.
+    let bin_path = dir.join("non_utf8.gpx");
+    std::fs::write(&bin_path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+    let bin_out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["annotate", "--graph"])
+        .arg(&graph_path)
+        .arg("--gpx")
+        .arg(&bin_path)
+        .output()
+        .unwrap();
+    assert!(!bin_out.status.success());
+
+    // Blank profile works on CLI annotate.
+    let blank_out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["annotate", "--graph"])
+        .arg(&graph_path)
+        .args(["--mode", "bike", "--profile", "blank", "--json", "--gpx"])
+        .arg(&gpx_path)
+        .output()
+        .unwrap();
+    assert!(blank_out.status.success(), "{}", String::from_utf8_lossy(&blank_out.stderr));
+    let blank_v: Value = serde_json::from_slice(&blank_out.stdout).unwrap();
+    assert_eq!(blank_v["profile"], "bike-blank");
+
+    // Multi-segment gapped GPX track: remapped `infra` / `crossings` indices stay inside
+    // `0..points`, never overlap backwards, and report the gap in `unmatched`.
+    let pts = sidewinder_cli::gpx::parse_gpx(&xml).unwrap();
+    assert!(pts.len() >= 6, "need at least 6 points to split with gap: {}", pts.len());
+    let mid = pts.len() / 2;
+    let mut gapped = String::from(r#"<?xml version="1.0"?><gpx version="1.1"><trk><trkseg>"#);
+    for &[lon, lat] in &pts[..mid] {
+        gapped.push_str(&format!(r#"<trkpt lat="{lat:.7}" lon="{lon:.7}"/>"#));
+    }
+    gapped.push_str("</trkseg><trkseg>");
+    for &[lon, lat] in &pts[mid..] {
+        gapped.push_str(&format!(r#"<trkpt lat="{lat:.7}" lon="{lon:.7}"/>"#));
+    }
+    gapped.push_str("</trkseg></trk></gpx>");
+    let gap_path = dir.join("gapped.gpx");
+    std::fs::write(&gap_path, gapped).unwrap();
+    let gap_out = Command::new(env!("CARGO_BIN_EXE_sidewinder"))
+        .args(["annotate", "--graph"])
+        .arg(&graph_path)
+        .args(["--mode", "bike", "--profile", "safer", "--json", "--gpx"])
+        .arg(&gap_path)
+        .output()
+        .unwrap();
+    assert!(gap_out.status.success(), "{}", String::from_utf8_lossy(&gap_out.stderr));
+    let gv: Value = serde_json::from_slice(&gap_out.stdout).unwrap();
+    let n_pts = gv["points"].as_u64().unwrap();
+    assert_eq!(gv["segments"], 2, "{gv}");
+    assert!(!gv["unmatched"].as_array().unwrap().is_empty(), "{gv}");
+    for span in gv["infra"].as_array().unwrap() {
+        let a = span[0].as_u64().unwrap();
+        let b = span[1].as_u64().unwrap();
+        assert!(a <= b && b < n_pts, "infra span out of range: {span} / {n_pts}");
+    }
+    let mut prev_c = 0u64;
+    for c in gv["crossings"].as_array().unwrap() {
+        let idx = c["index"].as_u64().unwrap();
+        assert!(idx < n_pts && idx >= prev_c, "crossing index out of order/range: {c} / {n_pts}");
+        prev_c = idx;
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

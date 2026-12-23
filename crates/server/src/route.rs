@@ -209,9 +209,10 @@ impl App {
         // Resolve once on each searched map, even when several legs use it.
         let mut resolved = HashMap::new();
         for &map in &plan {
-            resolved
-                .entry(map as *const Map as usize)
-                .or_insert_with(|| body.avoid.resolve_for_route(map, &p));
+            let key = map as *const Map as usize;
+            if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(key) {
+                slot.insert(body.avoid.resolve_for_route_controlled(map, &p, control)?);
+            }
         }
         let resolved: Vec<_> = plan.iter().map(|&map| &resolved[&(map as *const Map as usize)]).collect();
         let metrics: Vec<_> = resolved.iter().map(|r| r.metric.clone()).collect();

@@ -20,7 +20,7 @@ pub struct GpxWaypoint {
     pub name: Option<String>,
 }
 
-/// Escapes text for XML 1.0 element content and strips disallowed control characters.
+/// Escapes text for XML 1.0 element content and strips disallowed characters.
 pub fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -31,7 +31,7 @@ pub fn escape_xml(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             '\t' | '\n' | '\r' => out.push(ch),
-            c if (c as u32) < 0x20 => {}
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => out.push(c),
         }
     }
@@ -50,12 +50,25 @@ fn unescape_xml(s: &str) -> Result<String> {
         let Some(semi) = rest.find(';') else {
             bail!("unterminated XML entity in GPX attribute");
         };
-        match &rest[..semi] {
+        let entity = &rest[..semi];
+        match entity {
             "amp" => out.push('&'),
             "lt" => out.push('<'),
             "gt" => out.push('>'),
             "quot" => out.push('"'),
             "apos" => out.push('\''),
+            e if e.starts_with("#x") || e.starts_with("#X") => {
+                let code = u32::from_str_radix(&e[2..], 16).map_err(|_| anyhow::anyhow!("invalid hex char reference &{e}; in GPX attribute"))?;
+                let ch = char::from_u32(code).ok_or_else(|| anyhow::anyhow!("invalid Unicode scalar &{e}; in GPX attribute"))?;
+                out.push(ch);
+            }
+            e if e.starts_with('#') => {
+                let code: u32 = e[1..]
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid numeric char reference &{e}; in GPX attribute"))?;
+                let ch = char::from_u32(code).ok_or_else(|| anyhow::anyhow!("invalid Unicode scalar &{e}; in GPX attribute"))?;
+                out.push(ch);
+            }
             other => bail!("unsupported XML entity &{other}; in GPX attribute"),
         }
         rest = &rest[semi + 1..];
@@ -122,12 +135,27 @@ pub fn format_gpx(name: &str, points: &[GpxPoint], waypoints: &[GpxWaypoint], ro
     xml
 }
 
-/// Parses `<trkpt>` (preferred when present) or `<rtept>` coordinates from a GPX file,
-/// returning `[lon, lat]` pairs in Sidewinder order. Rejects malformed XML tags/attributes
-/// and non-finite or out-of-range coordinates.
-pub fn parse_gpx(xml: &str) -> Result<Vec<[f64; 2]>> {
-    let mut trkpts = Vec::new();
-    let mut rtepts = Vec::new();
+/// Parses `<trkseg>` (preferred when total `<trkpt>` count >= 2) or `<rte>` segments
+/// from a GPX file, returning `[lon, lat]` coordinates in Sidewinder order without
+/// flattening across segment boundaries. Supports optional XML namespace prefixes,
+/// UTF-8 BOM, `<!DOCTYPE ... [...]>` declarations, and numeric character references.
+pub fn parse_gpx_segments(xml: &str) -> Result<Vec<Vec<[f64; 2]>>> {
+    let xml = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
+    let mut trk_segs: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur_trk_seg: Option<Vec<[f64; 2]>> = None;
+    let mut loose_trk: Vec<[f64; 2]> = Vec::new();
+    let mut rte_segs: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur_rte: Option<Vec<[f64; 2]>> = None;
+    let mut loose_rte: Vec<[f64; 2]> = Vec::new();
+
+    let flush = |cur: &mut Option<Vec<[f64; 2]>>, out: &mut Vec<Vec<[f64; 2]>>| {
+        if let Some(seg) = cur.take()
+            && !seg.is_empty()
+        {
+            out.push(seg);
+        }
+    };
+
     let bytes = xml.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -157,22 +185,113 @@ pub fn parse_gpx(xml: &str) -> Result<Vec<[f64; 2]>> {
             i = lt + end + 2;
             continue;
         }
+        if rest.starts_with("<!DOCTYPE") || rest.starts_with("<!doctype") {
+            let end = skip_doctype(rest)?;
+            i = lt + end;
+            continue;
+        }
         let Some(end) = find_tag_end(rest)? else {
             bail!("unterminated XML tag in GPX");
         };
         let tag = &rest[1..end];
-        if let Some(attrs) = strip_tag_name(tag, "trkpt") {
-            trkpts.push(parse_lat_lon(attrs, "trkpt")?);
-        } else if let Some(attrs) = strip_tag_name(tag, "rtept") {
-            rtepts.push(parse_lat_lon(attrs, "rtept")?);
+        let trimmed = tag.trim();
+        if let Some(close) = trimmed.strip_prefix('/') {
+            let local = local_tag_name(close);
+            if local == "trkseg" {
+                flush(&mut cur_trk_seg, &mut trk_segs);
+            } else if local == "rte" {
+                flush(&mut cur_rte, &mut rte_segs);
+            }
+        } else {
+            let self_closing = trimmed.ends_with('/');
+            let body = if self_closing { trimmed[..trimmed.len() - 1].trim_end() } else { trimmed };
+            let (name, attrs) = split_tag_name_attrs(body);
+            let local = local_tag_name(name);
+            match local {
+                "trkseg" => {
+                    if !self_closing {
+                        flush(&mut cur_trk_seg, &mut trk_segs);
+                        cur_trk_seg = Some(Vec::new());
+                    }
+                }
+                "rte" => {
+                    if !self_closing {
+                        flush(&mut cur_rte, &mut rte_segs);
+                        cur_rte = Some(Vec::new());
+                    }
+                }
+                "trkpt" => {
+                    let pt = parse_lat_lon(attrs, "trkpt")?;
+                    match &mut cur_trk_seg {
+                        Some(seg) => seg.push(pt),
+                        None => loose_trk.push(pt),
+                    }
+                }
+                "rtept" => {
+                    let pt = parse_lat_lon(attrs, "rtept")?;
+                    match &mut cur_rte {
+                        Some(seg) => seg.push(pt),
+                        None => loose_rte.push(pt),
+                    }
+                }
+                _ => {}
+            }
         }
         i = lt + end + 1;
     }
-    let pts = if !trkpts.is_empty() { trkpts } else { rtepts };
-    if pts.len() < 2 {
+    flush(&mut cur_trk_seg, &mut trk_segs);
+    if !loose_trk.is_empty() {
+        trk_segs.push(loose_trk);
+    }
+    flush(&mut cur_rte, &mut rte_segs);
+    if !loose_rte.is_empty() {
+        rte_segs.push(loose_rte);
+    }
+
+    let trk_count: usize = trk_segs.iter().map(Vec::len).sum();
+    let chosen = if trk_count >= 2 { trk_segs } else { rte_segs };
+    let chosen: Vec<Vec<[f64; 2]>> = chosen.into_iter().filter(|s| s.len() >= 2).collect();
+    if chosen.is_empty() {
         bail!("GPX file needs at least 2 <trkpt> or <rtept> coordinates");
     }
-    Ok(pts)
+    Ok(chosen)
+}
+
+/// Parses `<trkpt>` (preferred when >= 2 points) or `<rtept>` coordinates flattened into one list.
+pub fn parse_gpx(xml: &str) -> Result<Vec<[f64; 2]>> {
+    Ok(parse_gpx_segments(xml)?.into_iter().flatten().collect())
+}
+
+/// Skips a `<!DOCTYPE ...>` declaration including an optional `[...]` internal subset.
+fn skip_doctype(s: &str) -> Result<usize> {
+    let mut quote: Option<u8> = None;
+    let mut in_subset = false;
+    for (idx, &b) in s.as_bytes().iter().enumerate().skip(2) {
+        match (quote, b) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(b),
+            (None, b'[') => in_subset = true,
+            (None, b']') => in_subset = false,
+            (None, b'>') if !in_subset => return Ok(idx + 1),
+            _ => {}
+        }
+    }
+    bail!("unterminated DOCTYPE declaration in GPX")
+}
+
+/// Splits an opening tag body (without `<`, `>`, or trailing `/`) into `(name, attrs)`.
+fn split_tag_name_attrs(body: &str) -> (&str, &str) {
+    match body.find(|c: char| c.is_ascii_whitespace()) {
+        Some(pos) => (&body[..pos], &body[pos..]),
+        None => (body, ""),
+    }
+}
+
+/// Strips any XML namespace prefix (`gpx:trkpt` -> `trkpt`).
+fn local_tag_name(name: &str) -> &str {
+    let name = name.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or(name);
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
 }
 
 /// Finds the closing `>` of an XML tag starting at `s[0] == '<'`, respecting quoted attributes.
@@ -192,17 +311,6 @@ fn find_tag_end(s: &str) -> Result<Option<usize>> {
         bail!("unterminated quoted attribute in GPX");
     }
     Ok(None)
-}
-
-/// Matches opening/self-closing tag `name` with a strict word boundary and returns its attributes.
-fn strip_tag_name<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let rest = tag.strip_prefix(name)?;
-    let first = rest.as_bytes().first().copied();
-    if matches!(first, None | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')) {
-        Some(rest.strip_suffix('/').unwrap_or(rest))
-    } else {
-        None
-    }
 }
 
 fn parse_lat_lon(attrs: &str, tag: &str) -> Result<[f64; 2]> {
@@ -323,6 +431,32 @@ mod tests {
         let rte_only = r#"<gpx><rte><rtept lat="38.6" lon="-90.25"/><rtept lat="38.61" lon="-90.24"/></rte></gpx>"#;
         assert_eq!(parse_gpx(rte_only).unwrap(), vec![[-90.25, 38.6], [-90.24, 38.61]]);
 
+        // Namespace-prefixed tags, UTF-8 BOM, DOCTYPE internal subset, multiline tags,
+        // numeric char refs, and singleton <trkpt> falling back to <rte>.
+        let complex = "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <!DOCTYPE gpx [ <!ELEMENT gpx ANY> <!ENTITY note \"ok\"> ]>\n\
+            <gpx:gpx xmlns:gpx=\"http://www.topografix.com/GPX/1/1\">\n\
+              <gpx:trk><gpx:trkseg><gpx:trkpt lat=\"0\" lon=\"0\"/></gpx:trkseg></gpx:trk>\n\
+              <gpx:rte>\n\
+                <gpx:rtept\n  lat=\"&#51;8.60\"\n  lon=\"&#x2d;90.25\"/>\n\
+                <gpx:rtept lat=\"38.61\" lon=\"-90.24\"/>\n\
+              </gpx:rte>\n\
+            </gpx:gpx>";
+        assert_eq!(parse_gpx(complex).unwrap(), vec![[-90.25, 38.6], [-90.24, 38.61]]);
+
+        // Multi-segment track preserves separate <trkseg> blocks without flattening.
+        let multi = r#"<gpx><trk>
+            <trkseg><trkpt lat="38.60" lon="-90.25"/><trkpt lat="38.601" lon="-90.251"/></trkseg>
+            <trkseg><trkpt lat="38.61" lon="-90.26"/><trkpt lat="38.611" lon="-90.261"/></trkseg>
+        </trk></gpx>"#;
+        assert_eq!(
+            parse_gpx_segments(multi).unwrap(),
+            vec![vec![[-90.25, 38.6], [-90.251, 38.601]], vec![[-90.26, 38.61], [-90.261, 38.611]],]
+        );
+
+        // Non-characters U+FFFE and U+FFFF are stripped from escaped XML.
+        assert!(!escape_xml("ok\u{FFFE}\u{FFFF}!").contains(['\u{FFFE}', '\u{FFFF}']));
+
         for bad in [
             r#"<gpx><trk><trkseg><trkpt lat="38.6" lon="-90.25"/></trkseg></trk></gpx>"#,
             r#"<gpx><trkpt lat="NaN" lon="0"/><trkpt lat="1" lon="0"/></gpx>"#,
@@ -333,6 +467,8 @@ mod tests {
             r#"<gpx><trkpt lat="0" lat="0" lon="0"/><trkpt lat="1" lon="0"/></gpx>"#,
             r#"<gpx><trkpt lat="0" lon="0</gpx>"#,
             r#"<gpx><!-- unclosed"#,
+            r#"<!DOCTYPE gpx [ unclosed"#,
+            r#"<gpx><trkpt lat="&#xD800;" lon="0"/><trkpt lat="1" lon="0"/></gpx>"#,
         ] {
             assert!(parse_gpx(bad).is_err(), "expected error for: {bad}");
         }

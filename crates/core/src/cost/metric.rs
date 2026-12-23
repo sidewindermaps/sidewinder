@@ -738,6 +738,12 @@ impl<'g> Metric<'g> {
         }
     }
 
+    /// A cheap view of this metric without any request overlay (for checking
+    /// base graph connectivity, islands, and car public-road reachability).
+    pub fn without_overlay(&self) -> Self {
+        Self { overlay: None, ..self.clone() }
+    }
+
     /// A cheap request view: cached weights, indexes and bounds stay shared.
     pub fn with_overlay(&self, overlay: Arc<Overlay>) -> Self {
         Self {

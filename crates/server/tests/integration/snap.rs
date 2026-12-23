@@ -284,6 +284,8 @@ async fn validates_heading_and_heading_tolerance_on_snap_and_route() {
     for bad in [
         json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": -0.1}),
         json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 360.0}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": null}),
+        json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 0.0, "headingTolerance": null}),
         json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 0.0, "headingTolerance": 0.0}),
         json!({"point": [0.0, 0.0005], "maxDistance": 25, "heading": 0.0, "headingTolerance": 180.1}),
         json!({"point": [0.0, 0.0005], "maxDistance": 25, "headingTolerance": 45.0}),
@@ -294,6 +296,8 @@ async fn validates_heading_and_heading_tolerance_on_snap_and_route() {
     }
     for bad_wp in [
         json!([{"point": [0.0, 0.0005], "heading": 360.0}, [0.0005, 0.0]]),
+        json!([{"point": [0.0, 0.0005], "heading": null}, [0.0005, 0.0]]),
+        json!([{"point": [0.0, 0.0005], "heading": 0.0, "headingTolerance": null}, [0.0005, 0.0]]),
         json!([{"point": [0.0, 0.0005], "headingTolerance": 30.0}, [0.0005, 0.0]]),
         json!([[0.0, 0.0005], {"point": [0.0005, 0.0], "pass": true, "heading": 90.0}, [0.001, 0.0]]),
         json!([{"point": [0.0, 0.0005], "unknownField": 1}, [0.0005, 0.0]]),
@@ -301,6 +305,11 @@ async fn validates_heading_and_heading_tolerance_on_snap_and_route() {
         let (status, err) = call(app.clone(), "route", json!({"waypoints": bad_wp}), None).await;
         assert_eq!((status, err["code"].as_str()), (400, Some("bad_request")), "{bad_wp}: {err}");
     }
+    // Negative zero (`-0.0`) normalizes within `[0, 360)` and succeeds cleanly.
+    let mut neg_zero = sidewinder_server::street::read::<SnapBody>(json!({"point": [0.0, 0.0005], "maxDistance": 25})).unwrap();
+    neg_zero.heading = Some(-0.0);
+    assert!(app.snap(&neg_zero).is_ok());
+
     let mut direct = sidewinder_server::street::read::<SnapBody>(json!({"point": [0.0, 0.0005], "maxDistance": 25})).unwrap();
     for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         direct.heading = Some(v);
@@ -310,4 +319,106 @@ async fn validates_heading_and_heading_tolerance_on_snap_and_route() {
         direct.heading_tolerance = Some(v);
         assert_eq!(app.snap(&direct).unwrap_err().status, 400);
     }
+}
+
+#[tokio::test]
+async fn heading_works_with_walk_sides_car_profiles_and_multi_leg_stops() {
+    use sidewinder_core::car::CarWay;
+    // Build a walkable+drivable version of divided_graph so walk (sides: true) can circulate too.
+    let mut nodes = vec![
+        [1000, 0],
+        [1000, 20000],
+        [-1000, 20000],
+        [-1000, 0],
+        [1000, 10000],
+        [20000, 10000],
+        [20000, 20000],
+        [20000, 0],
+    ];
+    for k in 0..210 {
+        nodes.push([20000 + (k + 1) * 500, 0]);
+    }
+    let mut n = support::Network::new(&nodes);
+    n.edge(0, 4);
+    n.edge(4, 1);
+    n.edge(2, 3);
+    n.edge(1, 2);
+    n.edge(3, 0);
+    n.edge(4, 5);
+    n.edge(5, 6);
+    n.edge(6, 1);
+    n.edge(5, 7);
+    n.edge(7, 0);
+    for k in 0..209 {
+        n.edge(8 + k, 9 + k);
+    }
+    n.edge(7, 8);
+    let mut g = n.build();
+    let car_ways: Vec<CarWay> = (0..g.n_ways())
+        .map(|_| CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        })
+        .collect();
+    g.car_ways = Box::leak(car_ways.into_boxed_slice());
+    let app = Arc::new(App::new(Box::leak(Box::new(g))));
+
+    // Walk with sides: true + heading on two-way street (7 <-> 0).
+    let (st, walk) = call(
+        app.clone(),
+        "route",
+        json!({
+            "mode": "walk",
+            "sides": true,
+            "waypoints": [
+                {"point": [0.0010, 0.0], "heading": 90, "headingTolerance": 30},
+                [0.0005, 0.0]
+            ]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{walk}");
+    let coords = walk["geometry"]["coordinates"].as_array().unwrap();
+    assert!(coords[1][0].as_f64().unwrap() > coords[0][0].as_f64().unwrap(), "{coords:?}");
+
+    // Car fastest & fewer-turns with heading.
+    for profile in ["fastest", "fewer-turns"] {
+        let (st, car) = call(
+            app.clone(),
+            "route",
+            json!({
+                "mode": "car",
+                "profile": profile,
+                "waypoints": [
+                    {"point": [0.0010, 0.0], "heading": 90, "headingTolerance": 30},
+                    [0.0005, 0.0]
+                ]
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{profile}: {car}");
+        let coords = car["geometry"]["coordinates"].as_array().unwrap();
+        assert!(coords[1][0].as_f64().unwrap() > coords[0][0].as_f64().unwrap(), "{profile}: {coords:?}");
+    }
+
+    // Multi-leg route [A, B_with_heading, C].
+    let (st, multi) = call(
+        app,
+        "route",
+        json!({
+            "waypoints": [
+                [0.0005, 0.0],
+                {"point": [0.0010, 0.0], "heading": 90, "headingTolerance": 30},
+                [0.0015, 0.0]
+            ]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{multi}");
+    assert!(multi["distance"].as_f64().unwrap() > 100.0, "{multi}");
 }

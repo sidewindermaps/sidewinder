@@ -344,7 +344,7 @@ impl App {
             .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
         let control = drive.as_ref().unwrap_or(control);
         let g = map.g;
-        let resolved = body.avoid.resolve(map, &p);
+        let resolved = body.avoid.resolve_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let src = map.snap(&m, from)?;
         let longest = body.bands.iter().cloned().fold(0.0, f64::max) as f32;

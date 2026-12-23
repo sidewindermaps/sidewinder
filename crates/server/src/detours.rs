@@ -476,7 +476,7 @@ impl App {
             .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
         let control = drive.as_ref().unwrap_or(control);
         let g = map.g;
-        let resolved = body.avoid.resolve(map, &p);
+        let resolved = body.avoid.resolve_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let (sa, sb) = (map.snap(&m, a)?, map.snap(&m, b)?);
         let m = if m.p.car_turn_per_km > 0.0 {

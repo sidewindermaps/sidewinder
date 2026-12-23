@@ -21,12 +21,16 @@ pub struct SnapBody {
     pub max_distance: f64,
     #[serde(default)]
     pub kind: Option<SnapKind>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_f64")]
     pub heading: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_f64")]
     pub heading_tolerance: Option<f64>,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
+}
+
+fn optional_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
 }
 
 crate::street_request! { SnapBody => Snap }
