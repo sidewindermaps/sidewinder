@@ -11,30 +11,30 @@ use std::time::Instant;
 pub struct Args {
     /// Input OpenStreetMap `.osm.pbf` extract.
     #[arg(long)]
-    pbf: PathBuf,
+    pub pbf: PathBuf,
     /// Directory of Copernicus DEM `.tif` elevation tiles (optional).
     #[arg(long)]
-    dem: Option<PathBuf>,
+    pub dem: Option<PathBuf>,
     /// Region ID recorded in graph metadata.
     #[arg(long)]
-    region: Option<String>,
+    pub region: Option<String>,
     /// GeoJSON Polygon or MultiPolygon for the region's own area.
     #[arg(long)]
-    area: Option<PathBuf>,
+    pub area: Option<PathBuf>,
     /// GeoJSON polygons the graph's coverage is kept to (repeat it: a
     /// region's own area and each of its bands). Without it, every cell
     /// with a junction counts.
     #[arg(long)]
-    within: Vec<PathBuf>,
+    pub within: Vec<PathBuf>,
     /// Optional TSV file (CODE\tKIND\tSPEED) overriding built-in statutory national default speeds.
     #[arg(long)]
-    default_speeds: Option<PathBuf>,
+    pub default_speeds: Option<PathBuf>,
     /// Binary graph format version (`4` = SWMAP004 default, `5` = SWMAP005 hot/cold layout).
     #[arg(long, default_value_t = sidewinder_core::graph::FORMAT, value_parser = clap::value_parser!(u32).range(4..=5))]
-    format: u32,
+    pub format: u32,
     /// Output graph file path.
     #[arg(long)]
-    out: PathBuf,
+    pub out: PathBuf,
 }
 
 pub fn run(args: Args) -> Result<()> {

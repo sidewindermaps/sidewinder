@@ -66,6 +66,7 @@ mod annotate;
 pub mod compare;
 pub mod coverage;
 mod detours;
+mod explore;
 pub mod health;
 pub mod isochrone;
 mod journey;
@@ -267,6 +268,8 @@ pub struct App {
     coverage: OnceLock<Arc<coverage::CoverageCache>>,
     /// Transit's endpoints (`--transit`): off unless asked for.
     transit: bool,
+    /// Embedded interactive local viewer (`/`, `/explore`, `/demo`): off unless asked for.
+    explore: bool,
     /// Mounted endpoint families, in mount order, with their routes.
     families: Vec<family::Mounted>,
     /// Where a route's places come from (`passPlaces`, a pass-by point's
@@ -310,6 +313,7 @@ impl App {
             health: OnceLock::new(),
             coverage: OnceLock::new(),
             transit: false,
+            explore: false,
             families: Vec::new(),
             place_source: None,
             ref_source: None,
@@ -372,6 +376,17 @@ impl App {
         self.health.take();
         self.coverage.take();
         self
+    }
+
+    /// Mount the embedded interactive local viewer at `/`, `/explore`, and `/demo`.
+    pub fn with_explore(mut self) -> App {
+        self.explore = true;
+        self
+    }
+
+    /// Whether the embedded interactive local viewer is enabled.
+    pub fn explore_enabled(&self) -> bool {
+        self.explore
     }
 
     /// The maps, in order.
@@ -803,9 +818,16 @@ pub fn router(app: Arc<App>) -> Router {
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::from_fn_with_state(keyed_state, admission::require_key));
-    Router::new()
+    let mut app_router = Router::new()
         .merge(keyed)
-        .route(paths::HEALTH, get(health::health_handler).options(origins::health_preflight))
+        .route(paths::HEALTH, get(health::health_handler).options(origins::health_preflight));
+    if app.explore {
+        app_router = app_router
+            .route("/", get(explore::handler))
+            .route("/explore", get(explore::handler))
+            .route("/demo", get(explore::handler));
+    }
+    app_router
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(|| async { answer(Err(Problem::new(404, "not_found", "There's no such endpoint."))) })
         .with_state(app)
@@ -815,10 +837,25 @@ pub async fn serve(app: App, host: &str, port: u16) -> Result<()> {
     if app.walk_params.is_some() {
         walk_tuning::check_host(host)?;
     }
+    let tcp = tokio::net::TcpListener::bind((host, port)).await?;
+    let addr = tcp.local_addr()?;
+    eprintln!("Sidewinder listening on {host}:{}", addr.port());
+    if app.explore {
+        let url = match host {
+            "0.0.0.0" | "::" | "[::]" => format!("http://127.0.0.1:{}/", addr.port()),
+            h if h.contains(':') && !h.starts_with('[') => format!("http://[{h}]:{}/", addr.port()),
+            other => format!("http://{other}:{}/", addr.port()),
+        };
+        eprintln!("Explore UI: {url}");
+    }
+    serve_listener(app, tcp).await
+}
+
+/// Serve `app` on an already-bound TCP listener until asked to stop.
+pub async fn serve_listener(app: App, tcp: tokio::net::TcpListener) -> Result<()> {
     let health = app.health_cache().clone();
-    let listener = http_timeout::TimedListener::new(tokio::net::TcpListener::bind((host, port)).await?);
+    let listener = http_timeout::TimedListener::new(tcp);
     let _resident_refresh = health::Refresher::start(health)?;
-    eprintln!("Sidewinder listening on {host}:{port}");
     // On graceful shutdown, drain in-flight requests cleanly before exiting.
     let app = Arc::new(app);
     if !app.usage.persistent() {

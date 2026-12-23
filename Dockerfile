@@ -8,6 +8,7 @@ COPY Cargo.toml Cargo.lock LICENSE LICENSE-COMMERCIAL.md NOTICE ./
 COPY LICENSES ./LICENSES
 COPY scripts/package-licenses.py ./scripts/
 COPY crates ./crates
+COPY tests/fixtures/tower-grove.osm.pbf ./tests/fixtures/tower-grove.osm.pbf
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

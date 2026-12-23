@@ -1,10 +1,10 @@
-# Build and publish prebuilt Linux/macOS release tarballs + multi-arch GHCR Docker
-# image on version tags (`v*`, e.g. `v3.3.0`).
+# Build and publish prebuilt Linux/macOS release tarballs, multi-arch GHCR
+# Docker image, and Homebrew formula updates on version tags (`v*.*.*`).
 name: release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
   workflow_dispatch:
 
 permissions: {}
@@ -29,6 +29,9 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             cross: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cross: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Verify tag matches Cargo.toml
@@ -57,6 +60,16 @@ jobs:
         run: |
           cargo build --release --locked --target ${{ matrix.target }} -p sidewinder --bin sidewinder
           strip target/${{ matrix.target }}/release/sidewinder || true
+      - name: Verify release binary
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/sidewinder"
+          file "${BIN}"
+          if [ "${{ matrix.cross }}" = "false" ]; then
+            "${BIN}" --version
+            "${BIN}" demo --help >/dev/null
+            "${BIN}" build-region --help >/dev/null
+          fi
       - name: Package tarball
         shell: bash
         run: |
@@ -80,6 +93,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -89,6 +103,19 @@ jobs:
           cd dist
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Render Homebrew formula
+        run: |
+          python3 scripts/update-homebrew-formula.py \
+            --version "${GITHUB_REF_NAME}" \
+            --checksums dist/SHA256SUMS.txt \
+            --formula dist/sidewinder.rb \
+            --repo "${GITHUB_REPOSITORY}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: homebrew-formula
+          path: |
+            dist/SHA256SUMS.txt
+            dist/sidewinder.rb
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,6 +123,39 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt \
             --title "Sidewinder ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  update-homebrew:
+    name: Update Homebrew Tap
+    needs: publish-release
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.HOMEBREW_TAP_REPO != ''
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: homebrew-formula
+          path: dist
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit and push formula update
+        working-directory: tap
+        run: |
+          mkdir -p Formula
+          cp ../dist/sidewinder.rb Formula/sidewinder.rb
+          ruby -c Formula/sidewinder.rb
+          git config user.name "Sidewinder Maps"
+          git config user.email "355212598+sidewindercode@users.noreply.github.com"
+          if git diff --quiet Formula/sidewinder.rb; then
+            echo "Formula already up to date"
+            exit 0
+          fi
+          git add Formula/sidewinder.rb
+          git commit -m "sidewinder ${GITHUB_REF_NAME#v}"
+          git push origin HEAD
 
   docker:
     name: Publish GHCR Docker Image

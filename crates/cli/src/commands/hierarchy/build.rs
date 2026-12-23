@@ -92,6 +92,12 @@ pub fn run(a: Args) -> Result<()> {
     Ok(())
 }
 
+/// Build the junction hierarchy and customized profile sidecars without printing
+/// the JSON summary to stdout (used by `demo` and `build-region`).
+pub(crate) fn run_quiet(a: Args) -> Result<serde_json::Value> {
+    run_junction(a)
+}
+
 fn run_junction(a: Args) -> Result<serde_json::Value> {
     anyhow::ensure!(
         a.within.is_none() && !a.collapse,
