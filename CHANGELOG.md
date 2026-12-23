@@ -4,6 +4,15 @@ Notable changes to the Sidewinder routing engine and `/v1` HTTP API.
 
 The engine `version` in `Cargo.toml`, `GET /v1/health`, and every response's `meta.version` bumps whenever a change alters route answers on the same graph, so clients caching by `(version, maps[].builtAt)` never serve stale routes.
 
+## [3.3.0]
+
+**Opt-in `SWTTCH02` hybrid hot/cold junction-grouped Turn-Table CCH format, zero-downtime dual-format serving, and `--no-down` compatibility.**
+
+- **Opt-in `SWTTCH02` hybrid hot/cold junction-grouped Turn-Table CCH format (`--tt-format 2`, `--tt-hot-min 512`, default remains `1`):** Orders the hot top-separator prefix (`sub_size >= hot_min`) contiguously on a 4 KiB page boundary with embedded zero-copy `T^*_v` turn matrices and packs the cold tail in descending rank order with LEB128 gaps, bit-7 `is_shortcut` flags (zero witness bytes for `WIT_DIRECT`), LEB128 shortcut `mid_pos` witnesses, embedded `node_id`, and `LoopExcursionWit` `w_pos`.
+- **Zero-downtime dual-format serving & `--no-down` compatibility (`sidewinder-core`, `sidewinder-server`):** Auto-detects `SWTTCH01` and `SWTTCH02` side by side (`TurnTableRepr::V1 | V2`), eliminates `.hier` `down_*` and `Pool::order` requirements on V2 sidecars, implements `route_v2`, `O(1)` `mid_pos` shortcut + loop unpacking, V2 car private-end enclaves, V2 RPHAST (`SharedForwardQuery`, `TurnTableTargetSelection::new_v2`, `TurnTableRphastQuery`), V2 batched `MADV_WILLNEED` prefetching, lazy-load corrupt-record guards, and V2 customizer reload.
+- **Streaming V2 builder & `sidewinder pin` hot-prefix warming (`sidewinder-core`, `sidewinder`):** Emits V2 records directly in Stage (b)'s streaming pipeline with byte-balanced `OutputBucketsV2` and 4 KiB-aligned `StagedWriter::reserve_aligned`; updates `sidewinder pin --warm` to warm `SWTTCH02` `hot_pin_ranges()` alongside `.hier`/`.w` fallback sections when present.
+- Existing `SWMAP004`/`SWMAP005`, `SWWGHT04`, `SWTTCH01`, `SWDIST01`, and `SWTRNS04` files remain 100% compatible; no rebuild required.
+
 ## [3.2.2]
 
 **Batched `MADV_WILLNEED` cold-trip prefetching for Turn-Table CCH queries and resumable street access trees across transit widening limits.**

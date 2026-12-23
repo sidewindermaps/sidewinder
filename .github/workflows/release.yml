@@ -1,5 +1,5 @@
 # Build and publish prebuilt Linux/macOS release tarballs + multi-arch GHCR Docker
-# image on version tags (`v*`, e.g. `v3.2.2`).
+# image on version tags (`v*`, e.g. `v3.3.0`).
 name: release
 on:
   push:

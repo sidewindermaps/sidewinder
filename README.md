@@ -30,7 +30,7 @@ Graphs are laid out along a Hilbert curve in a memory-mapped format (`SWMAP004` 
 
 ### Clean-room competitor comparison (Missouri, 6-CPU Linux `arm64`, warm HTTP p50)
 
-All engines built from the same Geofabrik `missouri-latest.osm.pbf` (`190 MB`, `2.07 M` junctions, no DEM) and benchmarked over persistent loopback HTTP/1.1 (`127.0.0.1`; measured on Sidewinder `3.1.2`, current release `3.2.2`). Sidewinder slim requests use `geometry: "polyline"` with `steps: true` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); default responses also include GeoJSON, street busyness classes, bike infrastructure, and named crossings.
+All engines built from the same Geofabrik `missouri-latest.osm.pbf` (`190 MB`, `2.07 M` junctions, no DEM) and benchmarked over persistent loopback HTTP/1.1 (`127.0.0.1`; measured on Sidewinder `3.1.2`, current release `3.3.0`). Sidewinder slim requests use `geometry: "polyline"` with `steps: true` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); default responses also include GeoJSON, street busyness classes, bike infrastructure, and named crossings.
 
 | Workload | Sidewinder `3.1.2` *(slim / default)* | OSRM `v26.11` CH | OSRM `v26.11` MLD | GraphHopper `11.1` CH | GraphHopper `11.1` LM | Valhalla `3.9.1` |
 |---|---:|---:|---:|---:|---:|---:|
