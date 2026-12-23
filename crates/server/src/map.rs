@@ -513,6 +513,36 @@ impl Map {
             .push((shared, rphast));
     }
 
+    /// Generates up to `config.count` distinct alternative routes from `a` to `b`
+    /// under `m`, reusing pooled `Search` and `(Tree, Tree)` workspaces and
+    /// sharing `control`'s work budget.
+    pub(crate) fn find_alternatives(
+        &self,
+        m: &Metric,
+        a: &Snap,
+        b: &Snap,
+        primary: &Route,
+        config: sidewinder_core::alternatives::Config,
+        control: &SearchControl,
+    ) -> Result<sidewinder_core::alternatives::AlternativesResult, Problem> {
+        let mut search = self
+            .searches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Search::new(self.g));
+        let (mut fwd, mut bwd) = self
+            .trees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| (Tree::new(self.g), Tree::new(self.g)));
+        let res = sidewinder_core::alternatives::find_alternatives(self.g, m, a, b, primary, config, control, &mut search, &mut fwd, &mut bwd);
+        self.return_search(search);
+        self.return_trees(fwd, bwd);
+        res.map_err(stopped)
+    }
+
     /// Runs a single-leg search and returns `(Option<(cost, distance_m, duration_s)>, settled)`
     /// without assembling polyline geometry (`route::measure`). When
     /// `bypass_turn_tables` is true, goes directly to A* (used after a

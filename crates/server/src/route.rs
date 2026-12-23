@@ -5,7 +5,7 @@ use crate::admission::{JsonBytes, before_search, queue_started, run_within_limit
 use crate::cues::{Cue, Cues};
 use crate::customizer::CustomizeAccess;
 use crate::gates::Capability;
-use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, shape_legs_typed};
+use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, shape_legs_full, shape_legs_typed};
 use crate::{
     App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, cues, gates, pass_by, pass_places, profiles, read_body, refs, street,
 };
@@ -14,12 +14,17 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::Response;
 use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::Value;
+use sidewinder_core::alternatives::Config as AlternativesConfig;
+use sidewinder_core::compare;
 use sidewinder_core::cost::Metric;
 use sidewinder_core::graph;
 use sidewinder_core::plan;
 use sidewinder_core::route::Route;
 use sidewinder_core::search::{SearchControl, Snap};
+use sidewinder_core::summary::SummaryLeg;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,10 +35,75 @@ fn default_true() -> bool {
     true
 }
 
+/// Optional `alternatives` request setting on `POST /v1/route`.
+/// Omitted or `false` disables alternatives; `true` or an options object
+/// enables them. Explicit `null`, wrong types, unknown fields, and out-of-range
+/// values are rejected with `400 bad_request`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Alternatives(Option<AlternativesConfig>);
+
+impl Alternatives {
+    pub fn config(&self) -> Option<AlternativesConfig> {
+        self.0
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AlternativesObject {
+    #[serde(default, deserialize_with = "optional_usize")]
+    count: Option<usize>,
+    #[serde(default, deserialize_with = "optional_f64")]
+    max_extra_duration: Option<f64>,
+    #[serde(default, deserialize_with = "optional_f64")]
+    max_stretch: Option<f64>,
+    #[serde(default, deserialize_with = "optional_f64")]
+    max_overlap: Option<f64>,
+}
+
+fn optional_usize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
+}
+
+fn optional_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
+}
+
+impl<'de> Deserialize<'de> for Alternatives {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct AltVisitor;
+        impl<'de> Visitor<'de> for AltVisitor {
+            type Value = Alternatives;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or an alternatives options object")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Alternatives, E> {
+                Ok(Alternatives(v.then(AlternativesConfig::default)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Alternatives, A::Error> {
+                let obj = AlternativesObject::deserialize(MapAccessDeserializer::new(map))?;
+                let defaults = AlternativesConfig::default();
+                let cfg = AlternativesConfig {
+                    count: obj.count.unwrap_or(defaults.count),
+                    max_extra_duration: obj.max_extra_duration,
+                    max_stretch: obj.max_stretch.unwrap_or(defaults.max_stretch),
+                    max_overlap: obj.max_overlap.unwrap_or(defaults.max_overlap),
+                };
+                cfg.validate().map_err(A::Error::custom)?;
+                Ok(Alternatives(Some(cfg)))
+            }
+        }
+        d.deserialize_any(AltVisitor)
+    }
+}
+
 /// A route (`POST /v1/route`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteBody {
+    /// Request up to 3 distinct alternative routes (`false` or omitted for none).
+    #[serde(default)]
+    pub alternatives: Alternatives,
     #[serde(default)]
     pub park_names: bool,
     #[serde(default)]
@@ -181,6 +251,17 @@ impl App {
         if !body.crossings && body.ramp_crossings {
             return Err(Problem::bad("rampCrossings requires crossings: true."));
         }
+        if body.alternatives.config().is_some() {
+            if body.pass_places.is_some() {
+                return Err(Problem::bad("alternatives cannot be combined with passPlaces."));
+            }
+            if !pass_bys.is_empty() {
+                return Err(Problem::bad("alternatives cannot be combined with pass-by waypoints."));
+            }
+            if points.len() != 2 {
+                return Err(Problem::bad("alternatives requires exactly 2 waypoints (origin and destination)."));
+            }
+        }
         // A pass-by point sent with a place is passed at its outline's
         // edge, where the places index has one.
         if let Some(source) = &self.place_source {
@@ -209,9 +290,11 @@ impl App {
         if p.is_car() && plan.iter().any(|map| map.g.car_ways.is_empty()) {
             return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
         }
-        // A drive's legs share one allowance (`car::REQUEST_WORK`); other
-        // trips give each leg its own.
-        let drive = p.is_car().then(|| control.shared(sidewinder_core::car::REQUEST_WORK));
+        // A drive's legs share one allowance (`car::REQUEST_WORK`, capped by
+        // any tighter caller budget); other trips give each leg its own.
+        let drive = p
+            .is_car()
+            .then(|| control.shared(sidewinder_core::car::REQUEST_WORK.min(control.work.remaining())));
         // Resolve once on each searched map, even when several legs use it.
         let mut resolved = HashMap::new();
         for &map in &plan {
@@ -375,37 +458,128 @@ impl App {
             park_names: body.park_names,
             cues,
         };
-        let (mut answer, _, corners, line) = shape_legs_typed(&p, &legs, opts, passed_places.is_some(), |answer, kept, line| {
-            if !pass_bys.is_empty() {
-                answer.passes = Some(pass_by::answer(&pass_bys, &outcomes, &routes, kept));
-            }
-            if let Some((ask, outcome)) = &passed_places {
-                answer.pass_places = Some(outcome.answer_on(line, ask.within()));
-            }
-        });
-        // Landmarks at the turns' corners: one read of the places along the line.
-        let landmarks = cues.landmark.then(|| {
-            let steps = answer.steps.as_deref_mut().unwrap_or(&mut []);
-            self.landmarks_typed(&line, steps, &corners)
-        });
         let mut attribution = Attribution::Static(crate::elevation_attribution_ref(&plan));
-        let mut meta = self.meta_typed(started, Some(settled), &plan);
-        if routes.iter().any(|r| r.cap_skipped) {
-            // A leg's detour cap went unchecked or unmet for want of work.
-            meta.detour_cap_skipped = Some(true);
-        }
-        if let Some((_, outcome)) = &passed_places {
-            // The places index consulted, as places answers say it, and the
-            // credits of the places named, each credit once (OpenStreetMap's,
-            // in the one shape, is the map's already).
-            meta.places = Some(outcome.snapshot.iter().cloned().collect());
-            attribution.merge(&outcome.credits);
-        }
-        if let Some(landmarks) = landmarks {
-            landmarks.apply(&mut meta, &mut attribution);
-        }
-        answer.attribution = Some(attribution);
-        answer.meta = Some(meta);
+        let alt_routes: Vec<Route>;
+        let mut answer = if let Some(alt_cfg) = body.alternatives.config() {
+            let map = plan[0];
+            let m = &metrics[0];
+            let (a, b) = ends[0];
+            let alt_res = map.find_alternatives(m, &a, &b, &routes[0], alt_cfg, &leg_controls[0])?;
+            settled += alt_res.settled;
+            alt_routes = alt_res.routes;
+
+            let primary_sum_leg = [SummaryLeg {
+                g: map.g,
+                m: m.as_ref(),
+                crossings: &map.crossings,
+                route: &routes[0],
+            }];
+            let mut primary_pins: Vec<usize> = Vec::new();
+            let mut alt_pins: Vec<Vec<usize>> = Vec::with_capacity(alt_routes.len());
+            for alt in &alt_routes {
+                let alt_sum_leg = [SummaryLeg {
+                    g: map.g,
+                    m: m.as_ref(),
+                    crossings: &map.crossings,
+                    route: alt,
+                }];
+                let (pp, ap) = compare::divergence_pin_indices(&primary_sum_leg, &alt_sum_leg);
+                primary_pins.extend(pp);
+                alt_pins.push(ap);
+            }
+            primary_pins.sort_unstable();
+            primary_pins.dedup();
+            for pins in &mut alt_pins {
+                pins.sort_unstable();
+                pins.dedup();
+            }
+
+            let mut primary_full = shape_legs_full(&p, &legs, opts, true, &primary_pins, false, |_, _, _| {});
+            let primary_summary = primary_full.summary.as_ref().expect("always_compute_summary is true");
+
+            let mut meta = self.meta_typed(started, Some(settled), &plan);
+            if routes.iter().any(|r| r.cap_skipped) {
+                meta.detour_cap_skipped = Some(true);
+            }
+            if cues.landmark {
+                let lm = self.landmarks_typed(
+                    &primary_full.line,
+                    primary_full.answer.steps.as_deref_mut().unwrap_or(&mut []),
+                    &primary_full.corners,
+                );
+                lm.apply(&mut meta, &mut attribution);
+            }
+
+            let mut shaped_alts = Vec::with_capacity(alt_routes.len());
+            for (alt, pins) in alt_routes.iter().zip(&alt_pins) {
+                let alt_leg = [Leg {
+                    g: map.g,
+                    m: m.as_ref(),
+                    crossings: &map.crossings,
+                    route: alt,
+                }];
+                let alt_sum_leg = [SummaryLeg {
+                    g: map.g,
+                    m: m.as_ref(),
+                    crossings: &map.crossings,
+                    route: alt,
+                }];
+                let mut alt_full = shape_legs_full(&p, &alt_leg, opts, true, pins, false, |_, _, _| {});
+                if cues.landmark {
+                    let lm = self.landmarks_typed(&alt_full.line, alt_full.answer.steps.as_deref_mut().unwrap_or(&mut []), &alt_full.corners);
+                    lm.apply(&mut meta, &mut attribution);
+                }
+                let alt_summary = alt_full.summary.as_ref().expect("always_compute_summary is true");
+                let mut comparison = compare::compare_legs_with_summaries(
+                    &primary_sum_leg,
+                    primary_summary,
+                    primary_full.raw_crossings.as_deref(),
+                    &alt_sum_leg,
+                    alt_summary,
+                    alt_full.raw_crossings.as_deref(),
+                );
+                comparison.remap_spans(&primary_full.at, &alt_full.at);
+                alt_full.answer.avoid = body.avoid.response(&[(resolved[0], Some(alt))], true);
+                shaped_alts.push(alt_full.answer.into_alternative(comparison));
+            }
+
+            primary_full.answer.alternatives = Some(shaped_alts);
+            primary_full.answer.attribution = Some(attribution);
+            primary_full.answer.meta = Some(meta);
+            primary_full.answer
+        } else {
+            let (mut answer, _, corners, line) = shape_legs_typed(&p, &legs, opts, passed_places.is_some(), |answer, kept, line| {
+                if !pass_bys.is_empty() {
+                    answer.passes = Some(pass_by::answer(&pass_bys, &outcomes, &routes, kept));
+                }
+                if let Some((ask, outcome)) = &passed_places {
+                    answer.pass_places = Some(outcome.answer_on(line, ask.within()));
+                }
+            });
+            // Landmarks at the turns' corners: one read of the places along the line.
+            let landmarks = cues.landmark.then(|| {
+                let steps = answer.steps.as_deref_mut().unwrap_or(&mut []);
+                self.landmarks_typed(&line, steps, &corners)
+            });
+            let mut meta = self.meta_typed(started, Some(settled), &plan);
+            if routes.iter().any(|r| r.cap_skipped) {
+                // A leg's detour cap went unchecked or unmet for want of work.
+                meta.detour_cap_skipped = Some(true);
+            }
+            if let Some((_, outcome)) = &passed_places {
+                // The places index consulted, as places answers say it, and the
+                // credits of the places named, each credit once (OpenStreetMap's,
+                // in the one shape, is the map's already).
+                meta.places = Some(outcome.snapshot.iter().cloned().collect());
+                attribution.merge(&outcome.credits);
+            }
+            if let Some(landmarks) = landmarks {
+                landmarks.apply(&mut meta, &mut attribution);
+            }
+            answer.attribution = Some(attribution);
+            answer.meta = Some(meta);
+            answer
+        };
         answer.avoid = body
             .avoid
             .response(&resolved.iter().zip(&routes).map(|(r, route)| (*r, Some(route))).collect::<Vec<_>>(), true);
@@ -546,6 +720,65 @@ mod tests {
     fn cap_ends(app: &App) -> ([f64; 2], [f64; 2]) {
         let g = app.maps[0].g;
         (crate::support::at(g, 0, 0.5).point, crate::support::at(g, 2, 0.5).point)
+    }
+
+    #[test]
+    fn alternatives_car_honors_single_shared_work_budget_and_cancellation() {
+        let app = fixture_app();
+        let (a, b) = ([-90.2640, 38.6095], [-90.2425, 38.6032]);
+        let plain_body = crate::street::read(json!({
+            "waypoints": [a, b],
+            "mode": "car",
+            "profile": "fastest"
+        }))
+        .unwrap();
+        let plain = app.route(&plain_body).unwrap();
+        let primary_work = plain["meta"]["work"].as_u64().unwrap() as usize;
+
+        let alt_body = crate::street::read(json!({
+            "waypoints": [a, b],
+            "mode": "car",
+            "profile": "fastest",
+            "alternatives": {"count": 3, "maxStretch": 1.35, "maxOverlap": 0.75}
+        }))
+        .unwrap();
+        let full = app.route(&alt_body).unwrap();
+        let full_work = full["meta"]["work"].as_u64().unwrap() as usize;
+        assert!(
+            full_work > primary_work,
+            "expected alternatives to spend work beyond primary: {full_work} vs {primary_work}"
+        );
+
+        // Budget tighter than primary fails cleanly with 422 search_exhausted and respects limit.
+        let sub_primary = (primary_work / 2).max(1);
+        let control_low = SearchControl {
+            work: Arc::new(WorkBudget::new(sub_primary)),
+            ..SearchControl::default()
+        };
+        let err = app.route_controlled(&alt_body, &control_low).unwrap_err();
+        assert_eq!(err.code, "search_exhausted");
+        assert!(control_low.work.used() <= sub_primary);
+
+        // Budget allowing primary + part of alternatives succeeds cleanly without exceeding limit.
+        let mid_limit = primary_work + ((full_work - primary_work) / 3).max(1);
+        let control_mid = SearchControl {
+            work: Arc::new(WorkBudget::new(mid_limit)),
+            ..SearchControl::default()
+        };
+        let partial = app.route_controlled(&alt_body, &control_mid).unwrap();
+        assert!(partial["alternatives"].is_array());
+        assert!(
+            control_mid.work.used() <= mid_limit,
+            "shared car budget exceeded: used {} > limit {}",
+            control_mid.work.used(),
+            mid_limit
+        );
+
+        // Cancelled control returns 408 cancelled.
+        let cancelled = SearchControl::default();
+        cancelled.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = app.route_controlled(&alt_body, &cancelled).unwrap_err();
+        assert_eq!(err.code, "cancelled");
     }
 
     #[test]

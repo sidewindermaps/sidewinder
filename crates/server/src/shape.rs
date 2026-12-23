@@ -8,6 +8,7 @@ use crate::cues::{Corner, Cues, ShapedLandmark};
 use crate::{CrossingIndex, parks, polyline, ramps};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sidewinder_core::compare::RouteComparison;
 use sidewinder_core::cost::{self, Metric, Params, RouteExplanation};
 use sidewinder_core::cues as turn_cues;
 use sidewinder_core::graph::{self, Graph};
@@ -662,9 +663,61 @@ impl Serialize for Attribution {
     }
 }
 
+/// One alternative route embedded in `RouteAnswer.alternatives[]`: carries the
+/// shaped route fields plus its structured `comparison` against the primary
+/// route, omitting hoisted top-level `attribution`, `meta`, `profile`, and `refs`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AlternativeAnswer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub areas: Option<ShapedAreas>,
+    pub ascent: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avoid: Option<AvoidAnswer<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classes: Option<Vec<ShapedClass<'a>>>,
+    pub comparison: RouteComparison,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossings: Option<Vec<ShapedCrossing>>,
+    pub descent: i64,
+    pub distance: i64,
+    pub duration: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<RouteExplanation>,
+    pub geometry: RouteGeometry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub infra: Option<Vec<ShapedInfra<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liberties: Option<Vec<ShapedLiberty>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parks: Option<Vec<(usize, usize, String)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<ShapedStep>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<RouteSummary>,
+}
+
+impl AlternativeAnswer<'_> {
+    pub(crate) fn estimated_json_bytes(&self) -> usize {
+        let geom = match &self.geometry {
+            RouteGeometry::GeoJson { coordinates, .. } => coordinates.len() * 32 + 64,
+            RouteGeometry::Polyline(s) => s.len() + 32,
+        };
+        let steps = self.steps.as_ref().map_or(0, |v| v.len() * 180);
+        let classes = self.classes.as_ref().map_or(0, |v| v.len() * 36);
+        let infra = self.infra.as_ref().map_or(0, |v| v.len() * 44);
+        let crossings = self.crossings.as_ref().map_or(0, |v| v.len() * 170);
+        let summary = if self.summary.is_some() { 512 } else { 0 };
+        let explanation = if self.explanation.is_some() { 1024 } else { 0 };
+        geom + steps + classes + infra + crossings + summary + explanation + 1024
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RouteAnswer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alternatives: Option<Vec<AlternativeAnswer<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub areas: Option<ShapedAreas>,
     pub ascent: i64,
@@ -704,7 +757,30 @@ pub(crate) struct RouteAnswer<'a> {
     pub summary: Option<RouteSummary>,
 }
 
-impl RouteAnswer<'_> {
+impl<'a> RouteAnswer<'a> {
+    /// Converts a shaped route into an embedded `AlternativeAnswer` paired with
+    /// its comparison against the primary route.
+    pub(crate) fn into_alternative(self, comparison: RouteComparison) -> AlternativeAnswer<'a> {
+        AlternativeAnswer {
+            areas: self.areas,
+            ascent: self.ascent,
+            avoid: self.avoid,
+            classes: self.classes,
+            comparison,
+            crossings: self.crossings,
+            descent: self.descent,
+            distance: self.distance,
+            duration: self.duration,
+            explanation: self.explanation,
+            geometry: self.geometry,
+            infra: self.infra,
+            liberties: self.liberties,
+            parks: self.parks,
+            steps: self.steps,
+            summary: self.summary,
+        }
+    }
+
     /// Conservative pre-size estimate for direct JSON byte serialization so
     /// `serde_json::to_writer` avoids repeated buffer reallocations.
     pub(crate) fn estimated_json_bytes(&self) -> usize {
@@ -718,7 +794,11 @@ impl RouteAnswer<'_> {
         let crossings = self.crossings.as_ref().map_or(0, |v| v.len() * 170);
         let summary = if self.summary.is_some() { 512 } else { 0 };
         let explanation = if self.explanation.is_some() { 1024 } else { 0 };
-        geom + steps + classes + infra + crossings + summary + explanation + 2048
+        let alts = self
+            .alternatives
+            .as_ref()
+            .map_or(0, |v| v.iter().map(AlternativeAnswer::estimated_json_bytes).sum::<usize>() + 32);
+        geom + steps + classes + infra + crossings + summary + explanation + alts + 2048
     }
 
     pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
@@ -1504,6 +1584,7 @@ pub(crate) fn shape_legs_full<'a>(
 
     // Placeholder geometry; finalized after `add` and optional `park_names` boundary insertion.
     let mut answer = RouteAnswer {
+        alternatives: None,
         distance: distance.round() as i64,
         duration: time.round() as i64,
         ascent: ascent.round() as i64,

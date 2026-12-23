@@ -229,6 +229,27 @@ impl Overlay {
     pub(super) fn penalty(&self, edge: u32) -> f32 {
         self.penalties.get(&edge).copied().unwrap_or(0.0)
     }
+
+    /// Creates a new overlay combining all penalties and hard `INF` blocks from
+    /// `self` with additional finite nonnegative edge penalties.
+    pub fn merged_with(&self, extra_penalties: impl IntoIterator<Item = (u32, f32)>) -> Self {
+        let iter = extra_penalties.into_iter();
+        let (lo, _) = iter.size_hint();
+        let mut combined = self.penalties.clone();
+        combined.reserve(lo);
+        for (e, p) in iter {
+            assert!(p.is_finite() && p >= 0.0);
+            if p == 0.0 {
+                continue;
+            }
+            let entry = combined.entry(e).or_insert(0.0f32);
+            if *entry != INF {
+                let sum = *entry + p;
+                *entry = if sum.is_finite() { sum } else { f32::MAX };
+            }
+        }
+        Self { penalties: combined }
+    }
 }
 
 /// A junction as a ride arriving by `de_in` meets it, read once for every
@@ -804,6 +825,17 @@ impl<'g> Metric<'g> {
             overlay: Some(overlay),
             ..self.clone()
         }
+    }
+
+    /// Returns a view with additional finite nonnegative per-edge penalties
+    /// composed on top of any existing request overlay (preserving all soft
+    /// avoid penalties and hard `INF` exclusions).
+    pub fn with_extra_overlay(&self, extra_penalties: impl IntoIterator<Item = (u32, f32)>) -> Self {
+        let overlay = match &self.overlay {
+            Some(existing) => existing.merged_with(extra_penalties),
+            None => Overlay::new(extra_penalties.into_iter().collect()),
+        };
+        self.with_overlay(Arc::new(overlay))
     }
 
     /// A different base model used by the same request (Calm's cap retries).

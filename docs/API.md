@@ -455,6 +455,7 @@ as any field it doesn't take.
 | `crossings` | Optional boolean, default `true`. `false` skips all crossing detection, stops pinning crossing anchors, and omits `crossings` from the answer. Refused (`400 bad_request`, `"rampCrossings requires crossings: true."`) when `rampCrossings` is `true`. |
 | `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, and parks). Send `summary: false` to omit it. Slim callers wanting to skip turn-instruction and crossing scans completely should send `steps: false, classes: false, infra: false, crossings: false, summary: false`. |
 | `explain` | Optional boolean, default `false`. When `true`, includes an `explanation` object breaking down how the active cost model priced the route's stretches and turns. |
+| `alternatives` | Optional boolean or object ([Alternative routes](#alternative-routes)). Omitted or `false` returns no alternatives and leaves the answer unchanged. `true` or an object (`{count, maxExtraDuration, maxStretch, maxOverlap}`) asks for up to 3 genuinely distinct alternative routes across bike, walk, and car (2-stop routes only; cannot be combined with `passPlaces` or pass-by waypoints). Explicit `null` or unknown keys answer 400 `bad_request`. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
 | `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. Requires `steps: true`. |
 
@@ -567,6 +568,38 @@ route in place, without proving that it meets the detour cap.
 | `liberties` | Scofflaw only: `{kind, from, to, distance, street}` for each stretch the route takes that a normal bike route wouldn't. `kind` is `wrong_way`, `footway`, `alley`, `private`, `pedestrian` or `stairs`; `from` and `to` are indexes into the returned line (`geometry.coordinates` or the decoded polyline); `distance` is metres; `street` is the way's name, or the street an unnamed sidewalk runs beside, or `""`. Next stretches of the same kind and street are one entry. An empty list when there are none. |
 | `summary` | Omitted when `summary: false`. Standardized measured route facts computed as a pure post-pass: `distance` (m), `duration` (s), `ascent` (m), `descent` (m), `turns` (significant turn count matching `steps`), `traffic` (`quiet`, `moderate`, `busy`, each `{meters, share}` summing to `distance`), `infra` (`protected`, `path`, `painted`, `unprotectedBusy`, `other`, each `{meters, share}` summing to `distance`), `crossings` (`{total, signalized, unsignalized, busySignalized, busyUnsignalized, moderateSignalized, moderateUnsignalized}`), `surfaces` (`paved`, `unpaved`, `unmapped`, each `{meters, share}` summing to `distance`; unmapped OSM surface tags stay under `unmapped` and are never lumped into `unpaved`), and `parks` (`{meters, share}`). |
 | `explanation` | Only when `explain: true`. Cost-model evaluation of the returned route derived directly from the active profile's metric: `physicalDuration` (s), `generalizedCost` (modeled cost seconds), `totalPenalty` (`generalizedCost - physicalDuration`), `factors` (`roadClass`, `busyness`, `infra`, `crossings`, `turns`, `hills`, `parksAndVibrant`, `detour`, `modifiers`, `avoid` — positive for penalties, negative for bonuses), and `topStretches[]` (up to five highest-penalty stretches with `street`, `roadClass`, `traffic`, `infra`, `from`, `to`, `distance`, `duration`, `generalizedCost`, `penaltySeconds`, `primaryFactor`). |
+| `alternatives` | Only when `alternatives` was requested (`true` or an object). Array of 0 to `count` distinct alternative routes ordered by generalized cost ([Alternative routes](#alternative-routes)). Each entry has the route payload (`distance`, `duration`, `ascent`, `descent`, `geometry`, and the requested `steps`, `classes`, `infra`, `crossings`, `summary`, `explanation`, `areas`, `parks`, `liberties`, `avoid`, omitting top-level `attribution`, `meta`, `profile`, `refs`) plus `comparison` comparing the primary route (`baseline`) against that alternative (`candidate`). |
+
+### Alternative routes
+
+Pass `alternatives: true` (defaults) or an options object on a 2-stop `POST /v1/route` request across `bike`, `walk` (with `sides: true` or `false`), and `car` (`fastest`, `no-highways`, `fewer-turns`, `blank`, or custom preferences):
+
+```json
+{
+  "waypoints": [[-90.2640, 38.6095], [-90.2425, 38.6032]],
+  "mode": "bike",
+  "profile": "safer",
+  "alternatives": {
+    "count": 3,
+    "maxExtraDuration": 300,
+    "maxStretch": 1.35,
+    "maxOverlap": 0.75
+  }
+}
+```
+
+| Field | Means | Default | Limits |
+|---|---|---|---|
+| `count` | Maximum number of alternative routes returned in `alternatives[]` in addition to the primary route (up to 4 routes total). | `2` | integer `1` to `3` |
+| `maxExtraDuration` | Optional maximum extra duration in seconds above the primary route's duration. When omitted, duration is bounded by `maxStretch`. | none | finite `>= 0` |
+| `maxStretch` | Maximum ratio of an alternative's true generalized cost and true duration relative to the primary route. | `1.35` | `1.0` to `2.0` |
+| `maxOverlap` | Maximum shared-distance fraction against the primary route AND against every earlier accepted alternative. | `0.75` | `0.05` to `0.95` |
+
+- **Honest cardinality:** the engine returns fewer than `count` alternatives — or `[]` — whenever no genuinely distinct, loop-free corridor fits within `maxStretch`, `maxExtraDuration`, and `maxOverlap` (such as a single bridge crossing).
+- **True unpenalized metrics:** every alternative's `duration`, `distance`, `ascent`, `descent`, `steps`, `crossings`, `summary`, and `explanation` (when `explain: true`) are computed strictly under the active unpenalized profile, honoring `hard: true` avoid exclusions, soft avoid penalties, waypoint `heading`, and the request's shared work budget (`car::REQUEST_WORK` on drives).
+- **Paired comparisons:** each alternative carries a `comparison` (`RouteComparison`, the same schema as `POST /v1/compare`) comparing `baseline = primary` against `candidate = alternative`, with `delta` reconciled directly against `alternative.summary - primary.summary` and every divergence's `baselineSpan` and `candidateSpan` pinned before geometry simplification.
+- **Refusals (`400 bad_request`):** explicit `alternatives: null` or `null` inside any field, unknown keys, out-of-range values, combining `alternatives` with `passPlaces`, combining `alternatives` with `pass: true` pass-by waypoints, or requesting `alternatives` with more than 2 waypoints. Sending `alternatives: false` or omitting it leaves the response unchanged (no `alternatives` key).
+- **Caching:** include `alternatives` in cache keys whenever set.
 
 With `cues`, a turn step can carry `ordinal` and `landmark`, and its `text` says them where its way has no name ([Cues](#cues-which-opening-and-whats-at-the-corner)).
 

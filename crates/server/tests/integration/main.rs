@@ -2,6 +2,7 @@ mod support;
 #[path = "../support/town.rs"]
 mod town;
 
+mod alternatives;
 mod api;
 mod car;
 mod car_endpoints;

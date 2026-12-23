@@ -706,6 +706,107 @@ pub fn compare_with_summaries(
     (base_summary, cand_summary, cmp)
 }
 
+/// Computes `(directed_shared_share, undirected_shared_share)` between two
+/// single-leg routes on the same graph.
+///
+/// `directed_shared_share` uses the exact same Hunt-Szymanski piece alignment,
+/// partial-endpoint interval overlap, and `tenth` / `round4` rounding as
+/// `RouteComparison.shared_share`, guaranteeing strict consistency between
+/// `maxOverlap` filtering and emitted comparisons. `undirected_shared_share`
+/// also counts shared physical streets traversed in opposite directions.
+pub(crate) fn route_overlap(g: &Graph, a: &Route, b: &Route) -> (f64, f64) {
+    let flat_pieces = |r: &Route| -> Vec<FlatPiece> {
+        let graph_ptr = g as *const Graph as usize;
+        let mut out = Vec::with_capacity(r.pieces.len());
+        for p in &r.pieces {
+            if p.len < 0.01 {
+                continue;
+            }
+            let first = p.pts.first().copied().unwrap_or([0.0, 0.0]);
+            let last = p.pts.last().copied().unwrap_or(first);
+            let full_len = f64::from(g.edge_len((p.de >> 1) as usize)).max(p.len);
+            let partial = !p.tail_real || !p.head_real;
+            let (along_start_m, along_end_m) = match (p.tail_real, p.head_real) {
+                (true, true) => (0.0, full_len),
+                (true, false) => (0.0, p.len.min(full_len)),
+                (false, true) => ((full_len - p.len).max(0.0), full_len),
+                (false, false) => {
+                    let tail_pt = g.coord(g.tail(p.de));
+                    let s = graph::haversine(tail_pt, first).min((full_len - p.len).max(0.0));
+                    (s, (s + p.len).min(full_len))
+                }
+            };
+            out.push(FlatPiece {
+                graph_ptr,
+                de: p.de,
+                coord_from: 0,
+                coord_to: 0,
+                len: p.len,
+                secs: p.secs,
+                along_start_m,
+                along_end_m,
+                partial,
+                level: 0,
+                unprotected_busy: false,
+                park_meters: 0.0,
+                street: String::new(),
+                midpoint: [(first[0] + last[0]) * 0.5, (first[1] + last[1]) * 0.5],
+                bearing: 0.0,
+            });
+        }
+        out
+    };
+    let pa = flat_pieces(a);
+    let pb = flat_pieces(b);
+    let dist_a = tenth(a.distance.max(0.0));
+    let dist_b = tenth(b.distance.max(0.0));
+    let max_dist = dist_a.max(dist_b);
+    let min_dist = dist_a.min(dist_b);
+    if max_dist <= 0.0 {
+        return (1.0, 1.0);
+    }
+
+    let matches = match_edges_lcs(&pa, &pb);
+    let raw_dir: f64 = matches.iter().map(|&(ia, ib)| piece_overlap_m(&pa[ia], &pb[ib])).sum();
+    let dir_shared = tenth(raw_dir).min(min_dist);
+    let dir_share = round4((dir_shared / max_dist).clamp(0.0, 1.0));
+
+    // Undirected overlap: accumulate physical edge length in `a` and cap with `b`,
+    // accounting for partial-endpoint intervals in canonical (forward) edge coordinates.
+    let mut intervals_a: HashMap<u32, Vec<(f64, f64)>> = HashMap::with_capacity(pa.len());
+    for p in &pa {
+        let e = p.de >> 1;
+        let full = f64::from(g.edge_len(e as usize)).max(p.len);
+        let (lo, hi) = if p.de & 1 == 0 {
+            (p.along_start_m, p.along_end_m)
+        } else {
+            ((full - p.along_end_m).max(0.0), (full - p.along_start_m).max(0.0))
+        };
+        intervals_a.entry(e).or_default().push((lo, hi));
+    }
+    let mut raw_undir = 0.0f64;
+    for p in &pb {
+        let e = p.de >> 1;
+        let Some(spans) = intervals_a.get(&e) else {
+            continue;
+        };
+        let full = f64::from(g.edge_len(e as usize)).max(p.len);
+        let (lo, hi) = if p.de & 1 == 0 {
+            (p.along_start_m, p.along_end_m)
+        } else {
+            ((full - p.along_end_m).max(0.0), (full - p.along_start_m).max(0.0))
+        };
+        let mut best = 0.0f64;
+        for &(alo, ahi) in spans {
+            best = best.max((ahi.min(hi) - alo.max(lo)).max(0.0));
+        }
+        raw_undir += best;
+    }
+    let undir_shared = tenth(raw_undir).min(min_dist);
+    let undir_share = round4((undir_shared / max_dist).clamp(0.0, 1.0));
+    (dir_share, undir_share.max(dir_share))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@
 //! points to the network, and turning a route into steps a rider can follow.
 //! Everything a server needs; building graphs is `sidewinder-build`'s.
 
+pub mod alternatives;
 pub mod car;
 pub mod compare;
 pub mod cost;
