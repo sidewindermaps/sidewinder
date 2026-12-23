@@ -1,70 +1,36 @@
 # Sidewinder
 
-**A single-binary Rust routing engine for bikes, walks, public transit, and cars on OpenStreetMap.**
+Sidewinder is a Rust routing engine for cycling, walking, public transit and
+driving. One binary builds a memory-mapped graph from OpenStreetMap, plans
+routes on the command line and serves an [HTTP API](docs/API.md).
 
-Sidewinder compiles any OpenStreetMap `.osm.pbf` extract (plus optional Copernicus DEM elevation tiles and GTFS transit feeds) into a memory-mapped `.swmap` file and serves an HTTP `/v1` API with turn-by-turn directions, per-stretch bike infrastructure, signaled vs. unsignaled busy crossings, walking-side modeling, live custom-profile customization, round trips, isochrones, map-matching, matrices, and RAPTOR transit journeys.
+Two bike routes through a neighborhood might differ only in where they
+cross a four-lane road. We wanted the router to account for that choice.
+Sidewinder's `safer` profile may take a rider an extra block to cross at a
+light. The API reports each busy crossing along the route, including
+whether a signal is mapped and, where available, the lane count and speed
+limit.
 
-> **Platform & toolchain:** Linux and macOS (Unix `pread`/`mmap`), Rust **1.88+** (2024 edition). Windows is not currently supported.
+[Quick start](#quick-start) · [Routing](#routing) · [Performance](#performance) · [Self-hosting](#self-hosting) · [API reference](docs/API.md) · [Changelog](CHANGELOG.md)
 
----
+## Quick start
 
-## Why another routing engine?
+The [quick start script](examples/quickstart.sh) plans a bike ride through
+Tower Grove Park in St. Louis using the included OpenStreetMap extract.
+Run it from the repository root on Linux or macOS with Rust 1.88 or later.
 
-Most OSM routers force a trade-off: either fast fixed-profile contraction hierarchies with basic road costs, or slower dynamic search when you want rich street comfort, custom profiles, or turn-aware routing. Sidewinder was built from the ground up for getting around cities without a car — and engineered in Rust so rich street-level routing, per-request custom profiles, and driving all run at contraction-hierarchy speed:
+```sh
+./examples/quickstart.sh
+```
 
-| Capability | Sidewinder | OSRM | Valhalla | GraphHopper | BRouter |
-|---|---|---|---|---|---|
-| **Direction-aware bike infrastructure** (contraflow, one-side tracks, buffers, separation) | Native (6-rule OSM parser) | Basic tags | Moderate | Moderate | Profile scripts |
-| **Busy crossings & traffic lights** (priced in search + returned with street lanes/speed) | Native + returned in API | Turn penalties | Crossing penalties | Turn/node costs | Node costs |
-| **Walking-side modeling** (stays on one side of busy roads; pays to cross without a light) | Native state-expanded | No | No | No | No |
-| **Exact turn-aware CH & live custom profiles** | Turn-Table CCH (`.tt`) + CCH potentials + `.hier.dist` + on-demand customizer | Fixed CH / MLD | Dynamic costing (slower long legs) | Fixed CH or slower LM custom models | Dynamic A* (slow long legs) |
-| **Turn cues** ("Take the 2nd left", "Turn left at Coffee Shop") | Native ordinal + `--place-list` landmark cues | No | No | No | No |
-| **GTFS transit + bike/walk access** | Built-in RAPTOR on rider's exact street profile | External | Separate transit tiles | External / PT module | No |
-| **Deployment footprint** | 1 static Rust binary + hot/cold mmap `.swmap` | C++ toolchain + RAM | C++ tiles + toolchain | JVM + heap | JVM |
+The script builds the graph, requests the same ride on the command line
+and over HTTP, then stops the server. It uses port 8780 by default.
+The engine relies on Unix `pread` and `mmap`. Windows is currently unsupported.
 
----
+<details>
+<summary>Build the graph step by step, add elevation and leave the server running</summary>
 
-## Scale & Benchmarks
-
-Graphs are laid out along a Hilbert curve in a memory-mapped format (`SWMAP004` by default, or `SWMAP005` hot/cold layout via `build --format 5` / `sidewinder upgrade`). Loading is instantaneous, and the server pages in only the regions touched by active requests.
-
-### Clean-room competitor comparison (Missouri, 6-CPU Linux `arm64`, warm HTTP p50)
-
-All engines built from the same Geofabrik `missouri-latest.osm.pbf` (`190 MB`, `2.07 M` junctions, no DEM) and benchmarked over persistent loopback HTTP/1.1 (`127.0.0.1`; measured on Sidewinder `3.1.2`, current release `3.3.0`). Sidewinder slim requests use `geometry: "polyline"` with `steps: true` (matching OSRM `steps=true` and GraphHopper `points_encoded=true`); default responses also include GeoJSON, street busyness classes, bike infrastructure, and named crossings.
-
-| Workload | Sidewinder `3.1.2` *(slim / default)* | OSRM `v26.11` CH | OSRM `v26.11` MLD | GraphHopper `11.1` CH | GraphHopper `11.1` LM | Valhalla `3.9.1` |
-|---|---:|---:|---:|---:|---:|---:|
-| **Car, 5 km / 60 km / 467 km** (`car.tt`) | **`0.39` / `0.65` / `1.55 ms`** *(`0.40` / `0.72` / `1.75`)* | `0.44` / `1.01` / `2.24 ms` | `0.40` / `1.04` / `2.85 ms` | `1.19` / `2.23` / `3.39 ms` | `1.97` / `23.4` / `24.5 ms` | `5.88` / `10.4` / `17.1 ms` |
-| **Bike direct, 8 km / 124 km / 508 km** (`direct.tt`) | **`0.71` / `1.46` / `3.29 ms`** *(`0.76` / `2.00` / `5.63`)* | `0.62` / `2.29` / `5.75 ms` | `1.35` / `3.60` / `7.85 ms` | `1.43` / `2.88` / `6.19 ms` | `4.72` / `6.22` / `53.6 ms` | `10.8` / `113` / `424 ms` |
-| **Bike safety, 8.5 km** (`safer.tt`) | **`0.72 ms`** *(full comfort + crossings)* | — | — | — | — | `10.4 ms` |
-| **Bike custom per-request, 8 / 124 / 508 km** | **`1.84` / `66.0` / `146 ms`** | — | — | — | `7.86` / `96.8` / `403 ms` | `11.0` / `103 ms` / — |
-| **City walk, 2.5 km** | **`0.39` / `0.41 ms`** | — | — | — | `1.78 ms` | `3.83 ms` |
-| **Bike matrix `1×8` / `1×20`** (`direct`, no `.tt`) | **`1.16–1.34` / `2.36–2.71 ms`** | `1.43` / `3.36 ms` | `3.65` / `6.34 ms` | — | — | `21.3` / `27.6 ms` |
-| **20-min bike isochrone (3 bands)** | `48–54 ms` *(barrier-aware)* | — | — | — | `232 ms` | **`21.7 ms`** *(coarse grid)* |
-| **Build time (6 CPUs) & warm RSS** | **`21.7 s` (`721 MiB`)** *(`37.9 s`, `905 MiB` + 2 `.tt`)* | `283 s` (`1.20 GiB`, 1 prof) | `93.7 s` (`1.24 GiB`, 1 prof) | `97–338 s` (`2.7–3.0 GiB`) | *(same)* | `61.5 s` (`4.66 GiB`) |
-
-*Trade-offs and caveats:* Turn-Table CCH (`.tt`) accelerates configured built-in profiles and requires additional disk space (`~76–129 MB` per profile on Missouri, `~4.0–7.2 GB` on North America); profiles without `.tt` use CCH potentials (`2–23 ms` on Missouri). OSRM CH remains faster for very large `N×N` many-to-many matrices, Valhalla's coarser contour grid is faster for isochrones, and Sidewinder does not model live traffic feeds or commercial truck/VRP fleet dispatch.
-
-### Regional & continental footprint
-
-| Region (Geofabrik `.osm.pbf`) | Junctions | Build / Order | Customize 1 profile | Graph Footprint | Typical Query Latency |
-|---|---:|---:|---:|---:|---:|
-| **Tower Grove fixture** (bundled) | ~6.8 k | <0.2 s | <0.01 s | <1 MB | <1 ms |
-| **Missouri** (US state, 6 CPUs) | 2.07 M | 21.7 s (full build + 8 CCH) | ~0.7 s | 735 MB (all modes + 8 CCH) | 0.4–3.3 ms (with `.tt`) |
-| **California** (large state, 10 CPUs) | 6.52 M | 43 s (order + contract) | ~3.7 s | 191 MB `.hier` + ~112 MB/prof | <450 ms exact (330–560 km) |
-| **North America** (20.5 GB PBF, 12 threads) | ~105 M | ~43 min build (32 GB peak RSS) | ~22 s (weights) / ~4–7 min (`.tt`) | ~20.1 GiB `.swmap` (`SWMAP005`) | ~13–16 ms p50 (30 US metros, before `.tt`) |
-
-*Transit (RAPTOR):* full-country Netherlands GTFS (744 k trips, 75 k stops) compiles into a 35.7 MB timetable in ~7 s; end-to-end transit queries with street access/egress run in ~110 ms median on foot.
-
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [`bench/`](bench/README.md) to run reproducible latency, memory, and route-quality benchmarks on your own hardware and compare against local Dockerized GraphHopper, Valhalla, or OSRM.
-
----
-
-## Quickstart: extract to routed API in 2 minutes
-
-The commands below use the bundled St. Louis Tower Grove Park extract (`tests/fixtures/tower-grove.osm.pbf`). Swap in any city, state, or country `.osm.pbf` from [Geofabrik](https://download.geofabrik.de/).
-
-### 1. Build `sidewinder`
+### Build the engine
 
 ```sh
 cargo build --release
@@ -72,17 +38,24 @@ export PATH="$PWD/target/release:$PATH"
 sidewinder --version
 ```
 
-### 2. Fetch elevation (optional, recommended for biking)
+### Add elevation (optional)
 
-`sidewinder fetch-dem` downloads missing 1° [Copernicus DEM](https://registry.opendata.aws/copernicus-dem/) GeoTIFFs directly from the public AWS buckets in pure Rust (HTTPS, SHA-256 verified, skips existing tiles):
+`fetch-dem` downloads the [Copernicus DEM](https://registry.opendata.aws/copernicus-dem/)
+tiles that cover the extract. It skips tiles you already have. For a flat
+graph, skip this step and omit `--dem data/dem` from the next command.
 
 ```sh
 sidewinder fetch-dem --pbf tests/fixtures/tower-grove.osm.pbf --out data/dem
 ```
 
-*(You can also pass `--bbox -90.35,38.55,-90.15,38.72` or `--graph maps/region.swmap`.)*
+You can also select tiles with `--bbox -90.35,38.55,-90.15,38.72` or
+`--graph maps/region.swmap`.
 
-### 3. Build the graph, areas, hierarchy, and OSM places
+### Build the graph
+
+The `.swmap` file contains the street graph. The other commands add area
+data for walking and cycling, build indexes for long trips and extract
+landmarks for turn instructions.
 
 ```sh
 mkdir -p maps
@@ -92,14 +65,16 @@ sidewinder hierarchy --graph maps/region.swmap --customize safer,direct,explore,
 sidewinder extract-places --pbf tests/fixtures/tower-grove.osm.pbf --region demo --out maps/places.geojson
 ```
 
-*(By default `build` writes `SWMAP004`; pass `--format 5` or run `sidewinder upgrade` for the `SWMAP005` hot/cold layout. Skip `--dem data/dem` for a flat graph with zero network downloads. `scripts/build-region.sh` automates the full pipeline for any region.)*
+### Plan a bike ride
 
-### 4. Route on the command line
+Coordinates are in longitude, latitude order.
 
 ```sh
 sidewinder route --graph maps/region.swmap --mode bike --profile safer \
   --from -90.2432,38.6036 --to -90.2600,38.6080
 ```
+
+With elevation, the first few lines of output look like this.
 
 ```text
 1.88 km, 7 min, up 14 m, down 15 m; 668 directions settled in 1.2ms ...
@@ -108,13 +83,14 @@ sidewinder route --graph maps/region.swmap --mode bike --profile safer \
       96 m  [  2] Turn right onto South East Drive
 ```
 
-### 5. Serve the HTTP API
+### Serve the graph
 
 ```sh
 sidewinder serve --graph maps/region.swmap --place-list maps/places.geojson --port 8780
 ```
 
-Query a Safer bike route with ordinal + landmark cues:
+In another terminal, request the same route with turn numbers and landmarks
+enabled. This example uses `jq` to select a few fields.
 
 ```sh
 curl -s http://127.0.0.1:8780/v1/route \
@@ -126,6 +102,13 @@ curl -s http://127.0.0.1:8780/v1/route \
     "cues": ["ordinal", "landmark"]
   }' | jq '{distance, duration, ascent, infra, crossings: .crossings[:1], steps: .steps[:2]}'
 ```
+
+The indexes in `steps`, `infra` and `crossings` refer to points on the same
+route geometry. For example, `[6, 28, "path", "Tower Grove Park Path"]`
+in `infra` tells a client which part of the line to draw as a bike path.
+
+<details>
+<summary>Example response fields</summary>
 
 ```json
 {
@@ -175,60 +158,208 @@ curl -s http://127.0.0.1:8780/v1/route \
 }
 ```
 
-Serve the repo root over loopback HTTP (`python3 -m http.server 8080`) and open `http://127.0.0.1:8080/examples/maplibre.html` in a browser (browsers block `file://` `Origin: null` under local CORS) to click points and visualize routes, bike infrastructure, and signaled/unsignaled crossings against your local server, or run `./examples/quickstart.sh` to exercise the whole flow in one command.
+</details>
 
-### 6. Add public transit (optional)
+To view routes and crossings in the [MapLibre example](examples/maplibre.html),
+run `python3 -m http.server 8080 --bind 127.0.0.1` from the repository root
+and open [the local viewer](http://127.0.0.1:8080/examples/maplibre.html).
+The browser needs an HTTP origin for requests to the routing server.
 
-Build a timetable from a local GTFS archive (or a multi-feed ledger, see [`tests/fixtures/transit/feeds.json`](tests/fixtures/transit/feeds.json)) and start the server with `--transit`:
+</details>
+
+For Rust applications, [`basic_route.rs`](crates/core/examples/basic_route.rs)
+shows how to load the graph and call the planner directly.
+
+## Routing
+
+### Streets and crossings
+
+Sidewinder reads bike lanes and tracks separately for each direction of
+travel. A protected track on one side of a street may serve one direction
+or both. The [OpenStreetMap tag reference](docs/TAGS.md) covers contraflow
+lanes, physical separation, surface quality and the defaults for missing tags.
+
+OpenStreetMap often represents a road and both sidewalks with a single
+line. On busier streets the [walking search](crates/core/src/search/sides.rs)
+keeps two possible arrivals at a corner, one on each side. The shorter
+approach may leave a pedestrian across the road from the next turn.
+Between junctions, the search can change sides only at a mapped crossing.
+The geometry returned to the client still follows the road centerline.
+
+### Public transit
+
+The street router finds the stops a passenger can reach using their walking
+or cycling profile. [RAPTOR](crates/transit/) searches the GTFS timetable,
+and the street router handles the trip from the last stop to the destination.
+
+If the planner needs to search farther for a connection, it resumes the
+street search. In 3.2.2 we measured how much work this saved on the park
+extract. Widening the search from 5 to 20 minutes in three stages settled
+18–23% fewer states across four walking configurations than restarting at
+each stage. The routes were identical.
+
+### Custom profiles and turn costs
+
+A rider can change the cost of hills or busy crossings on each request.
+The street graph stays the same. Sidewinder uses a customizable contraction
+hierarchy (CCH) to estimate the remaining cost for A\*. If a preference
+makes some streets cheaper, the engine [adjusts the lower bound](crates/core/src/cost/lowering.rs)
+so the search can still use the index.
+
+For frequently used profiles, adding `--turn-tables safer,direct` to
+`sidewinder hierarchy` builds a [turn table](crates/core/src/hierarchy/turn_table/)
+for each profile in a separate `.tt` file. Each shortcut records how a path
+leaves the first junction and enters the last. The engine can then compute
+turn costs where shortcuts meet and search the junction hierarchy directly.
+If a turn restriction spanning several streets rules out the result, the
+engine falls back to A\*.
+
+Since 3.2.1 the server can build turn tables for eligible custom profiles
+in the background. With `--customize-tt REGION=N`, the server caches up to
+`N` tables for that region. Authorized clients can request one with
+`"turnTable": true` on [`POST /v1/profiles/prepare`](docs/API.md#post-v1profilesprepare).
+Walking profiles that track sidewalk sides still use the street search.
+
+### Detours and travel times
+
+[`/v1/detours`](docs/API.md#post-v1detours) estimates the extra time and
+distance for each of up to 200 possible stops. The stops share a forward
+search from the origin and a backward search from the destination. In
+3.2.1 we added turn tables to both searches. On a 25 km Missouri bike
+route using `safer` with a 15-minute detour limit, the request went from
+220 ms to 8.7 ms. Results matched across all 640 stop evaluations in the
+test suite.
+
+The [API](docs/API.md) also supports travel time matrices, isochrones,
+round trips and map matching.
+
+## Performance
+
+### Turn tables in 3.3.0
+
+Long routes tend to visit the same junctions near the top of the hierarchy.
+The [format 2 layout](crates/core/src/hierarchy/turn_table/v2.rs) groups
+those junctions at the start of the file and stores each junction's turn
+costs alongside it. This reduces the number of pages the router has to
+read when the graph is cold.
+
+We compared both formats on the same Missouri graph (`SWMAP005`), with
+15 trips per profile in the 200 km distance group. These are engine query
+times, including unpacking the route. The cold runs had no pages pinned.
+
+| Profile | Cold, format 1 | Cold, format 2 | Warm, format 1 | Warm, format 2 |
+|---|---:|---:|---:|---:|
+| Bike, `direct` | 65.04 ms | 19.77 ms | 0.75 ms | 0.52 ms |
+| Car | 67.68 ms | 18.51 ms | 0.42 ms | 0.30 ms |
+
+Format 1 remains the default. To use format 2, add `--tt-format 2` to
+the hierarchy build. The Missouri turn tables for `direct`, `safer` and
+`car` grew from 308 MB to 367 MB in total. Format 2 also works with
+`--no-down`, which saved 66 MB in the shared hierarchy on this graph.
+Both formats agreed with A\* on 1,500 routes and another 100 drives
+with an endpoint on a private road.
+
+### Building a profile
+
+The [streaming multifrontal builder](crates/core/src/hierarchy/turn_table/customize/)
+introduced in 3.2.1 writes intermediate results to temporary files to
+limit peak memory use. On Missouri with 10 threads, building the `direct`
+turn table in format 1 went from 6.51 s to 1.72 s. Peak resident memory
+fell from 1,274 MB to 526 MB.
+
+On an existing European hierarchy with 166.8 million junctions, a 3.3.0
+dry run for the same profile in format 2 took 4 min 11 s on eight threads.
+It used 22.7 GiB of peak resident memory and 36.5 GB of temporary disk space.
+That timing excludes building the graph and writing the final file.
+
+### HTTP benchmarks
+
+Our [comparison with OSRM, GraphHopper and Valhalla](docs/BENCHMARKS.md)
+used Sidewinder 3.1.2. Each engine used the same Missouri extract without
+elevation on a six-CPU Linux arm64 host. We ran one engine at a time over
+a persistent loopback connection and took the median of each trip's five
+timed requests after warmup.
+
+| Route | Distance | Median HTTP time |
+|---|---:|---:|
+| Walk | 2.5 km | 0.41 ms |
+| Bike, `safer` | 8.5 km | 0.72 ms |
+| Bike, custom preferences | 8 km | 1.84 ms |
+| Bike, `direct` | 124 km | 2.00 ms |
+| Car | 467 km | 1.75 ms |
+
+The built-in bike and car profiles used turn tables. For the 124 km bike
+routes, returning an encoded polyline and directions without street classes,
+bike infrastructure or crossings reduced the median from 2.00 ms to 1.46 ms.
+
+The [benchmark scripts](bench/README.md) also measure build time, memory
+use and route quality on your own extracts.
+
+## Self-hosting
+
+For a regional build, download an `.osm.pbf` extract from
+[Geofabrik](https://download.geofabrik.de/) and run
+[`scripts/build-region.sh`](scripts/build-region.sh). It automates the
+steps above. Use `--no-dem` to skip elevation or `--gtfs feed.zip` to
+include transit.
+
+By default, `build` writes `SWMAP004`. Use `build --format 5` or
+`sidewinder upgrade` for `SWMAP005`, which stores frequently accessed
+routing data separately from names and other metadata. Keep the
+[companion files](docs/FILES.md) beside each `.swmap`. To serve several
+regions in one process, repeat `--graph` and assign each region its
+boundary at build time with `--region <name> --area <poly.geojson>`.
+
+### Adding transit to an existing graph
+
+Stop the demo server before reusing port 8780. The timetable builder takes
+a local GTFS archive or a [list of feeds](tests/fixtures/transit/feeds.json).
 
 ```sh
 sidewinder transit build --gtfs feed.zip --graph maps/region.swmap
 sidewinder serve --graph maps/region.swmap --transit --port 8780
 ```
 
-### 7. Run with Docker
+### Authentication
+
+By default, the server accepts requests without a key and logs a warning.
+For a fixed set of keys, set `SIDEWINDER_API_KEYS="key1,key2"`. Clients
+send `Authorization: Bearer <key>`.
+
+For per-client rate limits and browser keys, use `sidewinder clients` to
+manage a hashed key store. Start the server with `--clients clients.json`.
+It reloads the file every five seconds. See the [API reference](docs/API.md)
+for client plans and allowed origins.
+
+### Docker and systemd
+
+The [Compose example](docker-compose.yml) builds the park graph and
+publishes port 8780 on all interfaces by default.
 
 ```sh
 docker compose up --build
 ```
 
-See [Dockerfile](Dockerfile), [docker-compose.yml](docker-compose.yml), and [contrib/sidewinder.service](contrib/sidewinder.service) for production container and systemd deployments.
+See the [Dockerfile](Dockerfile) and [systemd unit](contrib/sidewinder.service)
+for deployment examples.
 
----
+We run the engine worldwide at [sidewinder.city](https://sidewinder.city).
+Place search, geocoding and vector tiles are separate hosted services.
 
-## Authentication & Multi-Region Serving
+## Development
 
-- **Local development:** without `SIDEWINDER_API_KEYS` or `--clients`, the server answers every request and logs a startup warning.
-- **Static API keys:** set `SIDEWINDER_API_KEYS="key1,key2"` and pass `Authorization: Bearer <key>`.
-- **Per-client plans, rate limits, & browser CORS keys:** manage a hashed `clients.json` store with `sidewinder clients` (`init`, `add`, `add-key --origin https://app.example.com`, `set-plan`, `revoke`) and pass `serve --clients clients.json` (hot-reloaded every 5 s).
-- **Multiple regions:** repeat `--graph` on `sidewinder serve`, one `.swmap` per region (`build --region <name> --area <poly.geojson>` assigns ownership).
+The [architecture overview](docs/ARCHITECTURE.md) covers the build pipeline
+and search algorithms. The [API reference](docs/API.md) and
+[OpenAPI schema](docs/openapi.yaml) describe the HTTP interface.
 
----
-
-## Workspace Layout
-
-| Path | Description |
+| Crate | Responsibility |
 |---|---|
-| `crates/osm` (`sidewinder-osm`) | Parallel PBF reader (`pread` + `zlib-rs`), node location index, exact `i128` multipolygon assembler |
-| `crates/core` (`sidewinder-core`) | `.swmap` format, profiles & cost models, A*, CCH potentials, snapping, crossings, turn instructions & cues |
-| `crates/build` (`sidewinder-build`) | OSM tag classifier, country rules, Copernicus DEM reader/filter, walk & Explore map areas |
-| `crates/transit` (`sidewinder-transit`) | GTFS reader, `.swmap.transit` timetable format, street-to-stop linker, RAPTOR search |
-| `crates/server` (`sidewinder-server`) | Axum HTTP `/v1` API, admission/rate limits, `PlaceList` GeoJSON source, on-demand profile customizer |
-| `crates/cli` (`sidewinder`) | CLI binary (`build`, `fetch-dem`, `extract-places`, `areas`, `hierarchy`, `route`, `serve`, `transit`, `info`, ...) + optional `sidewinder-tools` (`--features tools`) |
-| `examples/` | Interactive [MapLibre viewer](examples/maplibre.html) and [quickstart.sh](examples/quickstart.sh) (Rust library examples live in `crates/core/examples/` and `crates/osm/examples/`) |
-| `bench/` | Clean-room latency, memory, and multi-engine comparison harness ([bench/README.md](bench/README.md)) |
-| `docs/` | [API.md](docs/API.md), [openapi.yaml](docs/openapi.yaml), [ARCHITECTURE.md](docs/ARCHITECTURE.md), [FILES.md](docs/FILES.md), [TAGS.md](docs/TAGS.md), [BENCHMARKS.md](docs/BENCHMARKS.md) |
-| `guard/` & `tests/fixtures/` | Routing regression guard baseline and test OSM/GTFS fixtures |
-
----
-
-## Hosted API (`sidewinder.city`)
-
-If you'd rather not build and update planet-scale OSM, elevation, and GTFS pipelines yourself, [**sidewinder.city**](https://sidewinder.city) runs this open-source engine worldwide alongside hosted multi-source place search, geocoding, and cycling/walking vector map tiles.
-
----
-
-## Development & Checks
+| [`sidewinder-osm`](crates/osm/) | Parallel PBF reader, node index and multipolygon assembly |
+| [`sidewinder-build`](crates/build/) | OSM tags, country rules, elevation and graph construction |
+| [`sidewinder-core`](crates/core/) | Graph format, profiles, search, hierarchies and turn instructions |
+| [`sidewinder-transit`](crates/transit/) | GTFS import, stop connections and RAPTOR |
+| [`sidewinder-server`](crates/server/) | HTTP handlers, request limits and profile preparation |
+| [`sidewinder`](crates/cli/) | Command-line tools and optional `sidewinder-tools` diagnostics |
 
 ```sh
 cargo fmt --all --check
@@ -238,9 +369,14 @@ cargo test --locked --release
 cargo test --locked --release -p sidewinder --features tools
 ```
 
-The test suite includes the routing guard (`crates/cli/tests/guard.rs`), which checks fixed trips across the built-in bike and walk profiles (plus six custom profiles) against `guard/baseline.json`. Deliberate routing changes update the baseline with `SIDEWINDER_GUARD_UPDATE=1 cargo test --release -p sidewinder --test guard` and bump `version` in `Cargo.toml` so downstream caches invalidate cleanly.
+The [routing guard](crates/cli/tests/guard.rs) compares fixed trips across
+built-in bike and walk profiles and six custom profiles against
+[`guard/baseline.json`](guard/baseline.json). For an intentional change
+to route results, update the baseline with
+`SIDEWINDER_GUARD_UPDATE=1 cargo test --release -p sidewinder --test guard`
+and bump `version` in `Cargo.toml` so clients invalidate cached routes.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md).
+See [Contributing](CONTRIBUTING.md) and the [security policy](SECURITY.md).
 
 ## License
 
