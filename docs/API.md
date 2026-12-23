@@ -1890,6 +1890,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 ```json
 {
   "ok": true, "engine": "sidewinder", "version": "3.3.0",
+  "source": "https://github.com/sidewindermaps/sidewinder",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
@@ -1922,6 +1923,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 }
 ```
 
+- `source`: top-level URL of the engine's source repository (`"https://github.com/sidewindermaps/sidewinder"`), present in both public and internal health responses.
 - `modes`: each mode's profiles, preferences, and which preferences each profile accepts (`takes`). `modes.car` appears whenever driving is available (always on keyless local servers, for internal keys, and whenever a plan enables driving).
 - `maps`: one entry per loaded regional map, with `region`, `builtAt`, `osmAsOf`, `coverage`, and `transit` where a timetable is loaded. Maps built with car roads add `carRoads: true` (indicating `rampCrossings` is populated).
 

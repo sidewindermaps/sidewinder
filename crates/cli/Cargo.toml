@@ -42,6 +42,7 @@ tokio.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+sidewinder-core = { workspace = true, features = ["test-support"] }
 sidewinder-osm = { workspace = true, features = ["test-support"] }
 
 [features]

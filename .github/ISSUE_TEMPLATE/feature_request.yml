@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please open an issue to align on scope and design before opening a large feature PR (see `CONTRIBUTING.md`).
+        Describe the problem and use case you want Sidewinder to support (see `CONTRIBUTING.md`).
   - type: textarea
     id: problem
     attributes:

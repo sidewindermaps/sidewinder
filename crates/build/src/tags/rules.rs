@@ -1,3 +1,9 @@
+// Bike and foot access, priority, and width/duration parsing:
+// Ported from GraphHopper 11.1 (https://github.com/graphhopper/graphhopper/tree/11.1),
+// Copyright 2012 - 2024 GraphHopper GmbH, under the Apache License, Version 2.0.
+// Modified for Sidewinder: Rust graph/types, local models and subsequent fixes.
+// See NOTICE and LICENSES/Apache-2.0.txt; this is not an unchanged upstream file.
+
 //! Access rules, priorities, width/duration parsing, country defaults, and `way_info` construction.
 
 use super::infra::{Side, Sidewalk, WithoutTracks, side_infra, side_oneway, side_value, sidewalks, track_held};

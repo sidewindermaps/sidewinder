@@ -2215,11 +2215,12 @@ components:
 
     HealthResponse:
       type: object
-      required: [ok, engine, version, modes, maps]
+      required: [ok, engine, version, source, modes, maps]
       properties:
         ok: { type: boolean }
         engine: { type: string, const: sidewinder }
         version: { type: string, example: "3.3.0" }
+        source: { type: string, format: uri, example: "https://github.com/sidewindermaps/sidewinder" }
         modes: { type: object }
         maps:
           type: array

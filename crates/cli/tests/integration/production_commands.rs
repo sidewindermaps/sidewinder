@@ -158,7 +158,21 @@ fn cli_version_and_missing_dem_fail_cleanly() {
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success(), "--version failed: {}", String::from_utf8_lossy(&ver.stderr));
     let stdout = String::from_utf8_lossy(&ver.stdout);
-    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "unexpected --version output: {stdout}");
+    assert_eq!(
+        stdout.trim(),
+        format!("sidewinder {}", env!("CARGO_PKG_VERSION")),
+        "unexpected --version output: {stdout}"
+    );
+
+    let root_help = help(bin, &[]);
+    assert!(
+        root_help.contains("Source: https://github.com/sidewindermaps/sidewinder"),
+        "root --help missing source URL:\n{root_help}"
+    );
+    assert!(
+        root_help.contains("License: AGPL-3.0-only — Copyright (c) 2026 Sidewinder Maps LLC"),
+        "root --help missing license line:\n{root_help}"
+    );
 
     let missing_dem = Command::new(bin)
         .args([

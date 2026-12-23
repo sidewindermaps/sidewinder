@@ -466,10 +466,20 @@ async fn openapi_matches_live_car_endpoints_modifiers_preferences_and_coverage_c
         assert_eq!(err["code"], "bad_request", "{path}: {err}");
     }
 
-    // Live `/v1/health` advertises `version` and `modes.car` (`profiles`, `preferences`, `takes`, `renamed`).
+    // Live `/v1/health` advertises `version`, `source`, and `modes.car` (`profiles`, `preferences`, `takes`, `renamed`).
     let (status, health) = get_json(&app, "/v1/health", None).await;
     assert_eq!(status, StatusCode::OK, "{health}");
     assert_eq!(health["version"], version);
+    assert_eq!(health["source"], "https://github.com/sidewindermaps/sidewinder");
+    let health_schema = schema_block(&yaml, "HealthResponse");
+    assert!(
+        health_schema.contains("required: [ok, engine, version, source, modes, maps]"),
+        "HealthResponse missing required `source`:\n{health_schema}"
+    );
+    assert!(
+        health_schema.contains("source: { type: string, format: uri"),
+        "HealthResponse missing `source` property:\n{health_schema}"
+    );
     let car_mode = &health["modes"]["car"];
     assert_eq!(car_mode["profiles"], json!(["fastest", "no-highways", "fewer-turns", "blank"]));
     assert_eq!(car_mode["preferences"], json!(car_prefs));

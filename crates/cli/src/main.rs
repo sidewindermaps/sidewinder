@@ -9,7 +9,12 @@ use clap::Parser;
 use sidewinder_cli::commands::{self, Command, serve};
 
 #[derive(Parser)]
-#[command(name = "sidewinder", version, about = "Bike, walk, transit, and car routing on OpenStreetMap")]
+#[command(
+    name = "sidewinder",
+    version,
+    about = "Bike, walk, transit, and car routing on OpenStreetMap",
+    after_help = "Source: https://github.com/sidewindermaps/sidewinder\nLicense: AGPL-3.0-only — Copyright (c) 2026 Sidewinder Maps LLC"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

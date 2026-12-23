@@ -608,6 +608,7 @@ async fn health_says_what_map_it_has() {
     let (status, h) = call(Request::get("/v1/health").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(h["ok"], true);
+    assert_eq!(h["source"], "https://github.com/sidewindermaps/sidewinder");
     assert!(!h.to_string().contains("car_roads"), "build capability stays internal");
     assert_eq!(
         h["modes"]["bike"]["profiles"].as_array().unwrap()[..4],
@@ -1503,6 +1504,7 @@ fn legacy_health(maps: &[LegacyHealthMap]) -> Value {
         "ok": true,
         "engine": "sidewinder",
         "version": env!("CARGO_PKG_VERSION"),
+        "source": "https://github.com/sidewindermaps/sidewinder",
         "modes": sidewinder_server::profiles::modes(false),
         "hierarchy": maps.iter().map(|m| (m.region.clone(), json!("none"))).collect::<serde_json::Map<_, _>>(),
         "telemetry": {

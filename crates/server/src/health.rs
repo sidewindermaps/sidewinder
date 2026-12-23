@@ -87,6 +87,7 @@ impl Health {
             "ok": true,
             "engine": "sidewinder",
             "version": env!("CARGO_PKG_VERSION"),
+            "source": "https://github.com/sidewindermaps/sidewinder",
             "modes": super::profiles::modes(driving),
         });
         let entries = maps

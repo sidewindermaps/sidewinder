@@ -322,8 +322,10 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
 
 ## License
 
+Copyright (c) 2026 Sidewinder Maps LLC.
+
 Businesses can self-host Sidewinder under [AGPL-3.0-only](LICENSE), including for paid services. If you modify the engine and serve it over a network, offer its corresponding source to everyone interacting with it remotely. See [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) for proprietary embedding or private hosted modifications.
 
-We commit to keeping the complete routing and transit engine under AGPL-3.0-only and developing it here in public, including performance work, with routing changes documented in [`CHANGELOG.md`](CHANGELOG.md). Hosted subscriptions and commercial licenses fund that work; the hosted Places index, geocoder, and vector tiles are separate products.
+We commit to keeping the complete routing and transit engine available under an OSI-approved open source license and developing it here in public, including performance work, with routing changes documented in [`CHANGELOG.md`](CHANGELOG.md). Hosted subscriptions and commercial licenses fund that work; the hosted Places index, geocoder, and vector tiles are separate products.
 
-The standalone viewer and quickstart scripts in [`examples/`](examples/) are licensed under [MIT](examples/LICENSE). Engine crates and their Rust examples remain under AGPL-3.0-only; third-party code and data keep their [own terms](NOTICE).
+The standalone viewer and quickstart scripts in [`examples/`](examples/) are licensed under [MIT](examples/LICENSE). Engine crates and their Rust examples remain under AGPL-3.0-only. Initial OSM bike/foot tag rules and turn-instruction conventions were adapted from GraphHopper (Apache-2.0) and car access/turn-penalty rules from OSRM (BSD-2-Clause); third-party code and data keep their [own terms](NOTICE). The Sidewinder name and logo are trademarks of Sidewinder Maps LLC; the open-source license covers the code, not the brand.

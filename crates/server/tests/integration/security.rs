@@ -253,6 +253,7 @@ async fn health_statistics_require_a_valid_key_even_on_a_keyless_server() {
                 let has_rows = if private { internal_rows } else { public_rows };
                 assert_eq!(value["maps"][0]["coverage"].get("rows").is_some(), has_rows);
                 assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+                assert_eq!(value["source"], "https://github.com/sidewindermaps/sidewinder");
                 assert!(value["modes"].is_object());
             }
         }

@@ -1,3 +1,9 @@
+// Bike and foot profile priority, speed, elevation, and ferry rules:
+// Ported from GraphHopper 11.1 (https://github.com/graphhopper/graphhopper/tree/11.1),
+// Copyright 2012 - 2024 GraphHopper GmbH, under the Apache License, Version 2.0.
+// Modified for Sidewinder: Rust graph/types, local models and subsequent fixes.
+// See NOTICE and LICENSES/Apache-2.0.txt; this is not an unchanged upstream file.
+
 //! Bike, scofflaw, and foot priority/speed rules, way views, and turn-angle helpers.
 
 use super::params::{ALLEY, Params};

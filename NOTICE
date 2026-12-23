@@ -1,11 +1,13 @@
-Sidewinder: third-party notices
+Sidewinder: copyright and third-party notices
 
-Sidewinder is dual-licensed under the GNU Affero General Public License v3.0
-(LICENSE) and commercial licenses from Sidewinder Maps LLC
-(LICENSE-COMMERCIAL.md). The standalone examples/ scripts and HTML
-are available under MIT (examples/LICENSE). The third-party code and data
-below keep their own terms; this file lists them and does not replace their terms or grant rights
-beyond them.
+Copyright (c) 2026 Sidewinder Maps LLC
+
+Sidewinder is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0-only, see LICENSE), with alternative commercial licenses available
+from Sidewinder Maps LLC (see LICENSE-COMMERCIAL.md). The standalone examples/
+scripts and HTML are available under MIT (examples/LICENSE). The third-party
+code and data below keep their own terms; this file lists them and does not
+replace their terms or grant rights beyond them.
 
 
 GraphHopper 11.1
@@ -19,10 +21,11 @@ Apache License, Version 2.0: LICENSES/Apache-2.0.txt.
 GraphHopper's bike and foot access, speed and priority rules, its profile,
 elevation and ferry rules, and its turn-instruction rules and sign constants
 were ported to Rust, and then changed, in:
-  crates/build/src/tags/          (BikeCommonAccessParser, BikeCommonPriorityParser,
-                                   BikeCommonAverageSpeedParser, BikePriorityParser,
-                                   FootAccessParser, FootPriorityParser)
-  crates/core/src/cost/           (the profiles' weighting, elevation, FerrySpeedCalculator)
+  crates/build/src/tags/mod.rs    (shared restricted/intended value lists, `first_value`)
+  crates/build/src/tags/rules.rs  (BikeCommonAccessParser, BikeCommonPriorityParser,
+                                   BikePriorityParser, FootAccessParser, FootPriorityParser)
+  crates/build/src/tags/speeds.rs (BikeCommonAverageSpeedParser, speed tag parsing)
+  crates/core/src/cost/rules.rs   (the profiles' weighting, elevation, FerrySpeedCalculator)
   crates/core/src/instructions.rs (InstructionsFromEdges and the instruction signs)
 Each file says so at its top. They are modified ports, not upstream files:
 Sidewinder changed the graph they work on, the models, access and crossing
