@@ -980,3 +980,28 @@ fn car_lowering_parts_and_priority_max_edge_cases() {
     let zero_toll = Params { car_toll_priority: 0.0, ..car };
     assert_eq!(lowering(&zero_toll, &low_di, false), None);
 }
+
+#[test]
+fn with_extra_overlay_saturates_overflowing_finite_sums_consistently() {
+    let mut net = crate::test_support::Network::new(&[[0, 0], [10_000, 0]]);
+    net.edge(0, 1);
+    let g = net.build();
+    let base = Metric::new(&g, Params::builtin("direct", None).unwrap());
+    // When base has no overlay, duplicate overflowing finite extras must saturate to f32::MAX (not INF).
+    let no_existing = base.with_extra_overlay([(0u32, f32::MAX * 0.75), (0u32, f32::MAX * 0.75)]);
+    assert_eq!(no_existing.overlay.as_ref().unwrap().penalty(0), f32::MAX);
+    assert!(no_existing.overlay.as_ref().unwrap().penalty(0).is_finite());
+
+    // When base already has a finite overlay, adding an overflowing finite extra saturates identically.
+    let with_existing = base
+        .with_overlay(Arc::new(Overlay::with_blocked(vec![(0u32, f32::MAX * 0.75)], Vec::new())))
+        .with_extra_overlay([(0u32, f32::MAX * 0.75)]);
+    assert_eq!(with_existing.overlay.as_ref().unwrap().penalty(0), f32::MAX);
+    assert!(with_existing.overlay.as_ref().unwrap().penalty(0).is_finite());
+
+    // Hard blocked edges remain INF (never downgraded to f32::MAX).
+    let with_hard = base
+        .with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![0u32])))
+        .with_extra_overlay([(0u32, 100.0)]);
+    assert_eq!(with_hard.overlay.as_ref().unwrap().penalty(0), INF);
+}

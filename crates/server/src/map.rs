@@ -514,11 +514,15 @@ impl Map {
     }
 
     /// Generates up to `config.count` distinct alternative routes from `a` to `b`
-    /// under `m`, reusing pooled `Search` and `(Tree, Tree)` workspaces and
-    /// sharing `control`'s work budget.
+    /// under `m`, reusing pooled `Search` and `(Tree, Tree)` workspaces,
+    /// enforcing `orig_p`'s detour cap (`detour_limit_m` if Direct already ran),
+    /// and sharing `control`'s work budget.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_alternatives(
         &self,
-        m: &Metric,
+        m: &Metric<'static>,
+        orig_p: &Params,
+        detour_limit_m: Option<f64>,
         a: &Snap,
         b: &Snap,
         primary: &Route,
@@ -537,7 +541,27 @@ impl Map {
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| (Tree::new(self.g), Tree::new(self.g)));
-        let res = sidewinder_core::alternatives::find_alternatives(self.g, m, a, b, primary, config, control, &mut search, &mut fwd, &mut bwd);
+        let detour = sidewinder_core::alternatives::DetourPolicy {
+            detour_cap: orig_p.detour_cap,
+            detour_extra_m: orig_p.detour_extra_m,
+            limit_m: detour_limit_m,
+            direct_metric: (orig_p.detour_cap > 0.0 && detour_limit_m.is_none()).then(|| {
+                Box::new(|p: Params| {
+                    if self.lazy_weights && !p.custom {
+                        return Metric::clone(&self.metric(&p)).with_overlay_from(m);
+                    }
+                    let potentials = self.potentials_for(&p);
+                    let turn_table = self.turn_table_for(&p);
+                    let dist_potential = self.dist_potential_for(&p);
+                    Metric::lazy(self.g, p)
+                        .with_potentials(potentials)
+                        .with_turn_table(turn_table)
+                        .with_dist_potential(dist_potential)
+                        .with_overlay_from(m)
+                }) as Box<dyn Fn(Params) -> Metric<'static> + '_>
+            }),
+        };
+        let res = sidewinder_core::alternatives::find_alternatives(self.g, m, a, b, primary, config, detour, control, &mut search, &mut fwd, &mut bwd);
         self.return_search(search);
         self.return_trees(fwd, bwd);
         res.map_err(stopped)
@@ -687,8 +711,8 @@ impl Map {
         // The model's own first search's work, whether it found a way, ran
         // out or was cancelled (`Ladder::first`).
         let first = std::cell::Cell::new(None);
-        let found = if passes.is_none() {
-            plan::capped_single_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
+        let (found, detour_limit_m) = if passes.is_none() {
+            match plan::capped_single_with_limit(&mut search, self.g, m, a, b, metric_for, |s, m| {
                 let found = s.route(self.g, m, a, b);
                 self.telemetry.record_turn_table(mode_of(&m.p), s.last_turn_table);
                 biggest.set(biggest.get().max(s.settled));
@@ -696,22 +720,29 @@ impl Map {
                     first.set(Some(s.settled));
                 }
                 found
-            })
+            }) {
+                Some((r, rm, lim)) => (Some((r, rm)), lim),
+                None => (None, None),
+            }
         } else {
-            plan::capped_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
-                let found = s.route_passing(self.g, m, a, b, passes.unwrap());
-                biggest.set(biggest.get().max(s.settled));
-                if first.get().is_none() {
-                    first.set(Some(s.settled));
-                }
-                found
-            })
+            (
+                plan::capped_with(&mut search, self.g, m, a, b, metric_for, |s, m| {
+                    let found = s.route_passing(self.g, m, a, b, passes.unwrap());
+                    biggest.set(biggest.get().max(s.settled));
+                    if first.get().is_none() {
+                        first.set(Some(s.settled));
+                    }
+                    found
+                }),
+                None,
+            )
         };
         let gave_up = search.gave_up;
         let ladder = Ladder {
             reached: search.stages_reached,
             biggest: biggest.get(),
             first: first.get().unwrap_or(0),
+            detour_limit_m,
         };
         self.return_search(search);
         let result = (|| {
@@ -743,4 +774,7 @@ pub(crate) struct Ladder {
     /// reference and any retry, as far as it got (it may have run out or
     /// been cancelled): the work its own long-trip weights would spare.
     pub(crate) first: usize,
+    /// `plan::detour_limit(orig_p, direct_distance)` when Direct's reference
+    /// route was evaluated during a single-leg capped search.
+    pub(crate) detour_limit_m: Option<f64>,
 }

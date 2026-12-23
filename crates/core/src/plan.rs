@@ -96,6 +96,7 @@ pub fn capped<'g, R: Deref<Target = Metric<'g>>>(
     capped_inner(search, g, m, CappedLeg { a, b, single_leg: true }, metric_for, |search, m| {
         search.route(g, m, a, b)
     })
+    .map(|(r, rm, _)| (r, rm))
 }
 
 /// `capped`, with each search (the model's, Direct's reference and every
@@ -112,7 +113,7 @@ pub fn capped_with<'g, R: Deref<Target = Metric<'g>>>(
     metric_for: impl FnMut(Params) -> R,
     find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
 ) -> Option<(Route, Option<R>)> {
-    capped_inner(search, g, m, CappedLeg { a, b, single_leg: false }, metric_for, find)
+    capped_inner(search, g, m, CappedLeg { a, b, single_leg: false }, metric_for, find).map(|(r, rm, _)| (r, rm))
 }
 
 /// Like `capped_with`, when `find` calls `Search::route` directly (no pass-by
@@ -127,6 +128,21 @@ pub fn capped_single_with<'g, R: Deref<Target = Metric<'g>>>(
     metric_for: impl FnMut(Params) -> R,
     find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
 ) -> Option<(Route, Option<R>)> {
+    capped_inner(search, g, m, CappedLeg { a, b, single_leg: true }, metric_for, find).map(|(r, rm, _)| (r, rm))
+}
+
+/// Like `capped_single_with`, also returning `Some(detour_limit_m)` whenever
+/// Direct's reference route was evaluated so callers (such as alternative-route
+/// generation) can reuse the exact detour cap without re-running Direct.
+pub fn capped_single_with_limit<'g, R: Deref<Target = Metric<'g>>>(
+    search: &mut Search,
+    g: &'g Graph,
+    m: &Metric<'g>,
+    a: &Snap,
+    b: &Snap,
+    metric_for: impl FnMut(Params) -> R,
+    find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
+) -> Option<(Route, Option<R>, Option<f64>)> {
     capped_inner(search, g, m, CappedLeg { a, b, single_leg: true }, metric_for, find)
 }
 
@@ -143,15 +159,15 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     leg: CappedLeg<'_>,
     mut metric_for: impl FnMut(Params) -> R,
     mut find: impl FnMut(&mut Search, &Metric<'g>) -> Option<Found>,
-) -> Option<(Route, Option<R>)> {
+) -> Option<(Route, Option<R>, Option<f64>)> {
     let CappedLeg { a, b, single_leg } = leg;
     let found = find(search, m)?;
     let mut route = route::assemble(g, m, &found, a, b);
     if m.p.detour_cap <= 0.0 || route.distance <= detour_limit(&m.p, haversine(a.point, b.point)) {
-        return Some((route, None));
+        return Some((route, None, None));
     }
     let Some(direct) = direct_params(m) else {
-        return Some((route, None));
+        return Some((route, None, None));
     };
     let ratio_threshold = route.distance / f64::from(m.p.detour_cap);
     let threshold = if m.p.detour_extra_m > 0.0 {
@@ -164,7 +180,7 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
         let (fits, settled) = distance::longer_than(g, Some(dist), a, b, threshold, &search.control);
         route.settled += settled;
         if fits {
-            return Some((route, None));
+            return Some((route, None, None));
         }
     }
     // When both `m` and Direct can be answered directly by Turn-Table CCH
@@ -188,18 +204,18 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
         let (fits, settled) = distance::longer_than(g, None, a, b, threshold, &search.control);
         route.settled += settled;
         if fits {
-            return Some((route, None));
+            return Some((route, None, None));
         }
     }
     let dm = dm.take().unwrap_or_else(|| metric_for(direct));
     let Some(df) = find(search, &dm) else {
         route.cap_skipped = search.gave_up;
-        return Some((route, None));
+        return Some((route, None, None));
     };
     let mut settled = route.settled + df.settled;
     let limit = detour_limit(&m.p, route::assemble(g, &dm, &df, a, b).distance);
     if route.distance <= limit {
-        return Some((Route { settled, ..route }, None));
+        return Some((Route { settled, ..route }, None, Some(limit)));
     }
     let steps = detour_steps(&m.p, route.distance, limit);
     let mut retry = |influence| {
@@ -256,7 +272,7 @@ fn capped_inner<'g, R: Deref<Target = Metric<'g>>>(
     // The lowest rung that fits, else the highest tried.
     let mut best = fit.unwrap_or(over);
     best.0.settled = settled;
-    Some(best)
+    Some((best.0, best.1, Some(limit)))
 }
 
 /// Whether every search from `a` to `b` under `p`'s rules is exact

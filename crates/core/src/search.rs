@@ -1807,6 +1807,30 @@ impl TreeState {
     }
 }
 
+/// Fast non-cryptographic hasher for bounded `u32 -> u32` tree parent tables
+/// (avoids allocating a full graph-sized `Pages<u32>` directory per request).
+#[derive(Default, Clone, Copy)]
+struct ParentHasher(u64);
+
+impl std::hash::Hasher for ParentHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type ParentMap = std::collections::HashMap<u32, u32, std::hash::BuildHasherDefault<ParentHasher>>;
+
 /// Shared implementation; LABELS removes label work from ordinary trees.
 pub struct TreeSearch<const LABELS: bool> {
     seeds: Option<Box<SeedData>>,
@@ -1837,12 +1861,13 @@ pub struct TreeSearch<const LABELS: bool> {
     /// Optional lazily allocated potential scratch for `forward_to` / `backward_from`.
     tree_pot: Option<Box<TreePotentials>>,
     /// Optional parent state per settled search state (allocated only for
-    /// `forward_to_parents` / `backward_from_parents`, released on `trim()`).
-    parents: Option<Pages<u32>>,
+    /// `forward_to_parents` / `backward_from_parents` as a sparse hash map so
+    /// continental graphs incur zero graph-sized directory churn; released on `trim()`).
+    parents: Option<ParentMap>,
     /// Requests parent recording on the next `forward_with` / `backward_with` call.
     want_parents: bool,
-    /// Zero-length heading-constrained seed direction whose immediate U-turn is forbidden.
-    zero_seed_de: Option<u32>,
+    /// Zero-length heading-constrained seed `(de, seeded_len_m)` whose immediate U-turn is forbidden.
+    zero_seed: Option<(u32, f32)>,
 }
 
 /// Admissible hierarchy-potential lower bound for `TreeSearch::forward_to` /
@@ -2308,7 +2333,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             tree_pot: None,
             parents: None,
             want_parents: false,
-            zero_seed_de: None,
+            zero_seed: None,
         }
     }
 
@@ -2392,7 +2417,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
             + self.turns.capacity() * std::mem::size_of::<f32>()
             + self.tree_pot.as_ref().map_or(0, |p| p.bytes())
             + self.within_resume.as_ref().map_or(0, |r| r.bytes())
-            + self.parents.as_ref().map_or(0, Pages::bytes)
+            + self.parents.as_ref().map_or(0, |p| p.capacity() * std::mem::size_of::<(u32, u32)>())
     }
 
     /// Discard oversized state after consuming the tree, before pooling it.
@@ -2402,7 +2427,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         self.active_car_ends = crate::car::Ends::empty();
         self.parents = None;
         self.want_parents = false;
-        self.zero_seed_de = None;
+        self.zero_seed = None;
         if let Some(paused) = self.paused.take() {
             self.heap = paused.heap;
             self.heap.clear();
@@ -2455,7 +2480,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
     /// (`NONE` for seeds, unreached states, or when parents were not recorded).
     #[inline]
     pub fn parent(&self, state: u32) -> u32 {
-        self.parents.as_ref().map_or(NONE, |p| p.get(state))
+        self.parents.as_ref().and_then(|p| p.get(&state).copied()).unwrap_or(NONE)
     }
 
     /// `forward_to`, recording each settled state's parent for path reconstruction
@@ -3053,15 +3078,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         self.trim();
         self.backward = false;
         self.active_car_ends = car_ends;
-        let state_len = if SIDES {
-            sides::offset(g) as usize + g.n_edges() * 2
-        } else if VIA {
-            via.len()
-        } else {
-            g.n_edges() * 2
-        };
         if SIDES {
-            self.state.ensure(state_len);
+            self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
         }
         if VIA {
@@ -3069,17 +3087,16 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         }
         self.state.reset();
         if want_parents {
-            let p = self.parents.get_or_insert_with(|| Pages::new(state_len, NONE));
-            p.ensure(state_len);
-            p.reset();
+            self.parents = Some(ParentMap::with_capacity_and_hasher(1024, Default::default()));
         }
         if seeds.len() == 1
             && let Some(dir) = seeds[0].snap.dir
         {
             let s = &seeds[0].snap;
-            let zero = (dir == 0 && s.frac >= 1.0 - 1e-9) || (dir == 1 && s.frac <= 1e-9);
-            if zero {
-                self.zero_seed_de = Some(s.edge * 2 + u32::from(dir));
+            let share = if dir == 0 { 1.0 - s.frac } else { s.frac };
+            if share <= 1e-9 {
+                let el = g.edge_len(s.edge as usize);
+                self.zero_seed = Some((s.edge * 2 + u32::from(dir), portion(el, share)));
             }
         }
         self.prepare_seeds(g, seeds);
@@ -3149,7 +3166,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                         self.set_seed(id, seed_index);
                         self.state.set(id, (d, portion(el, share), t));
                         if let Some(parents) = &mut self.parents {
-                            parents.set(id, NONE);
+                            parents.insert(id, NONE);
                         }
                         let within = match bound {
                             ForwardBound::Trip { goal, cost } => trip_within(g, m, &mut tree_pot.as_deref_mut(), g.head(de), goal, d, cost),
@@ -3389,8 +3406,15 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 if ring.is_none() {
                     m.turns_from(physical, &mut self.turns);
                 }
+                let zero_seed_uturn = self.zero_seed.is_some_and(|(zde, zl)| {
+                    physical == zde
+                        && match &self.parents {
+                            Some(p) => p.get(&de).copied().unwrap_or(NONE) == NONE,
+                            None => l == zl,
+                        }
+                });
                 for (j, &arc) in arcs.iter().enumerate() {
-                    if self.zero_seed_de == Some(physical) && d == 0.0 && l == 0.0 && arc == physical ^ 1 {
+                    if zero_seed_uturn && arc == physical ^ 1 {
                         continue;
                     }
                     let (base_w, secs) = if paged { reader.weight_and_seconds(arc) } else { self.pairs.get(m, arc) };
@@ -3432,7 +3456,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                                 Self::copy_label(&mut self.seeds, de, next);
                                 set_tree_state::<RESUMABLE>(&mut self.state, in_phase2, &mut phase2_undo, next, (nd, l + el, t + secs));
                                 if let Some(parents) = &mut self.parents {
-                                    parents.set(next, de);
+                                    parents.insert(next, de);
                                 }
                                 heap.push(nd, next);
                             }
@@ -3450,7 +3474,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                     _ => None,
                 };
                 let car_ends = &self.active_car_ends;
-                let zero_seed_uturn = self.zero_seed_de == Some(physical) && d == 0.0 && l == 0.0;
+                let zero_seed_uturn = self.zero_seed.is_some_and(|(zde, zl)| {
+                    physical == zde
+                        && match &self.parents {
+                            Some(p) => p.get(&de).copied().unwrap_or(NONE) == NONE,
+                            None => l == zl,
+                        }
+                });
                 let mut seen = [(0.0f32, 0.0f32, f32::NAN); 16];
                 m.turns_from_allowed(physical, &mut self.turns, |i, arc| {
                     if (no_u_turn || zero_seed_uturn) && arc == physical ^ 1 {
@@ -3554,7 +3584,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                                 };
                                 set_tree_state::<RESUMABLE>(&mut self.state, in_phase2, &mut phase2_undo, arc, (nd, l + g.edge_len((arc >> 1) as usize), nt));
                                 if let Some(parents) = &mut self.parents {
-                                    parents.set(arc, de);
+                                    parents.insert(arc, de);
                                 }
                                 heap.push(nd, arc);
                             }
@@ -3641,7 +3671,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                                     (nd, l + g.edge_len((arc >> 1) as usize), nt),
                                 );
                                 if let Some(parents) = &mut self.parents {
-                                    parents.set(next, de);
+                                    parents.insert(next, de);
                                 }
                                 heap.push(nd, next);
                             }
@@ -3891,15 +3921,8 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         self.trim();
         self.backward = true;
         self.active_car_ends = car_ends;
-        let state_len = if SIDES {
-            sides::offset(g) as usize + g.n_edges() * 2
-        } else if VIA {
-            via.len()
-        } else {
-            g.n_edges() * 2
-        };
         if SIDES {
-            self.state.ensure(state_len);
+            self.state.ensure(sides::offset(g) as usize + g.n_edges() * 2);
             self.rings.reset();
         }
         if VIA {
@@ -3907,17 +3930,16 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
         }
         self.state.reset();
         if want_parents {
-            let p = self.parents.get_or_insert_with(|| Pages::new(state_len, NONE));
-            p.ensure(state_len);
-            p.reset();
+            self.parents = Some(ParentMap::with_capacity_and_hasher(1024, Default::default()));
         }
         if seeds.len() == 1
             && let Some(dir) = seeds[0].snap.dir
         {
             let s = &seeds[0].snap;
-            let zero = (dir == 0 && s.frac <= 1e-9) || (dir == 1 && s.frac >= 1.0 - 1e-9);
-            if zero {
-                self.zero_seed_de = Some(s.edge * 2 + u32::from(dir));
+            let share = if dir == 0 { s.frac } else { 1.0 - s.frac };
+            if share <= 1e-9 {
+                let el = g.edge_len(s.edge as usize);
+                self.zero_seed = Some((s.edge * 2 + u32::from(dir), portion(el, share)));
             }
         }
         self.prepare_seeds(g, seeds);
@@ -3987,7 +4009,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             self.set_seed(state, seed_index);
                             self.state.set(state, (d, portion(el, share), t));
                             if let Some(parents) = &mut self.parents {
-                                parents.set(state, NONE);
+                                parents.insert(state, NONE);
                             }
                             let within = match bound {
                                 ForwardBound::Trip { goal, cost } => trip_within(g, m, &mut tree_pot.as_deref_mut(), g.tail(de), goal, d, cost),
@@ -4221,7 +4243,13 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                 0
             };
             // Every direction that arrives where this one starts.
-            let zero_seed_uturn = self.zero_seed_de == Some(physical) && d == 0.0 && l == 0.0;
+            let zero_seed_uturn = self.zero_seed.is_some_and(|(zde, zl)| {
+                physical == zde
+                    && match &self.parents {
+                        Some(p) => p.get(&de).copied().unwrap_or(NONE) == NONE,
+                        None => l == zl,
+                    }
+            });
             for state in via.predecessors::<VIA>(if SIDES { physical } else { de }) {
                 let arc = via.physical::<VIA>(state);
                 if zero_seed_uturn && arc == physical ^ 1 {
@@ -4321,7 +4349,7 @@ impl<const LABELS: bool> TreeSearch<LABELS> {
                             (nd, l + g.edge_len((arc >> 1) as usize), nt),
                         );
                         if let Some(parents) = &mut self.parents {
-                            parents.set(state, de);
+                            parents.insert(state, de);
                         }
                         heap.push(nd, state);
                     }

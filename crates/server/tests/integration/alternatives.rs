@@ -4,15 +4,19 @@ use crate::support::tower_grove as graph;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
-use sidewinder_core::car::CarWay;
+use sidewinder_core::car::{CAR_ENDS_ONLY, CarWay};
 use sidewinder_core::cost::Params;
 use sidewinder_core::graph::Graph;
 use sidewinder_core::hierarchy::{Junctions, OrderParams, Pool, junction_hierarchy, junction_order, turn_table};
+use sidewinder_core::kinds::RoadClass;
 use sidewinder_core::parks::{Park, Parks};
 use sidewinder_core::test_support::Network;
+use sidewinder_server::family::{Capability, LookedUp, Lookup, Named, Problem, RefSource};
+use sidewinder_server::place_list::PlaceList;
 use sidewinder_server::{App, Map, router};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
 
 const A: [f64; 2] = [-90.2640, 38.6095];
@@ -200,15 +204,15 @@ async fn alternatives_return_distinct_corridors_across_bike_walk_and_car_on_towe
             assert!(!seen_geoms.contains(alt_coords), "{label}[{i}] duplicated another route geometry");
             seen_geoms.push(alt_coords.clone());
 
-            // Strict stretch & overlap invariants.
+            // Strict stretch & overlap invariants (including post-rounding duration guard).
             let alt_dur = alt["summary"]["duration"].as_f64().unwrap();
             let alt_cost = alt["explanation"]["generalizedCost"].as_f64().unwrap();
             assert!(
-                alt_dur <= primary_dur * 1.35 + 0.2,
+                alt_dur <= primary_dur * 1.35 + 1e-6,
                 "{label}[{i}] duration {alt_dur} exceeds 1.35 * {primary_dur}"
             );
             assert!(
-                alt_cost <= primary_cost * 1.35 + 0.5,
+                alt_cost <= primary_cost * 1.35 + 0.2,
                 "{label}[{i}] cost {alt_cost} exceeds 1.35 * {primary_cost}"
             );
             let shared_share = alt["comparison"]["sharedShare"].as_f64().unwrap();
@@ -771,5 +775,590 @@ async fn alternatives_validation_false_incompatibilities_and_openapi_contract() 
         "$ref: \"#/components/schemas/AlternativesOptions\"",
     ] {
         assert!(yaml.contains(needle), "docs/openapi.yaml missing `{needle}`");
+    }
+}
+
+#[tokio::test]
+async fn alternatives_soft_avoid_explain_has_distinct_used_and_zero_phase2_penalty_leakage() {
+    // 20 km three-corridor graph (> PLATEAU_MAX_STRAIGHT_M = 15 km), forcing
+    // Phase 2 corridor-penalty passes to discover both alternatives.
+    // Soft avoids sit on the middle and north corridors; south has no avoid.
+    let mut nodes = vec![
+        [0, 0],                // 0: start
+        [200_000, 0],          // 1: split
+        [1_800_000, 0],        // 2: rejoin (1600k E7 = ~17.8 km)
+        [2_000_000, 0],        // 3: end (~22.2 km total)
+        [1_000_000, 260_000],  // 4: north corridor apex
+        [1_000_000, -340_000], // 5: south corridor apex
+    ];
+    let tail_start = nodes.len() as u32;
+    for k in 1..=210i32 {
+        nodes.push([-k * 500, 0]);
+    }
+    let mut net = Network::new(&nodes);
+    net.edge(0, 1); // 0
+    net.edge(1, 2); // 1: middle (primary)
+    net.edge(2, 3); // 2
+    net.edge(1, 4); // 3: north a
+    net.edge(4, 2); // 4: north b
+    net.edge(1, 5); // 5: south a
+    net.edge(5, 2); // 6: south b
+    net.edge(0, tail_start);
+    for k in 0..209u32 {
+        net.edge(tail_start + k, tail_start + k + 1);
+    }
+    let app = Arc::new(App::new(Box::leak(Box::new(net.build()))));
+
+    let (st, ans) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [[0.005, 0.0], [0.195, 0.0]],
+            "mode": "bike",
+            "profile": "direct",
+            "explain": true,
+            "avoid": [
+                {"id": "mid-soft", "point": [0.10, 0.0], "radius": 50, "penalty": 15},
+                {"id": "north-soft", "point": [0.10, 0.026], "radius": 50, "penalty": 25}
+            ],
+            "alternatives": {"count": 2, "maxStretch": 1.35, "maxOverlap": 0.75}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans}");
+
+    // Primary uses only mid-soft; explanation.factors.avoid reflects exactly mid-soft.
+    assert_eq!(ans["avoid"]["used"], json!(["mid-soft"]), "{ans}");
+    let p_avoid = ans["explanation"]["factors"]["avoid"].as_f64().unwrap();
+    assert!((p_avoid - 15.0).abs() < 0.2, "primary avoid factor: {p_avoid}");
+
+    let alts = ans["alternatives"].as_array().unwrap();
+    assert_eq!(alts.len(), 2, "expected north and south Phase-2 alternatives: {ans}");
+
+    let mut saw_north_used = false;
+    let mut saw_south_clean = false;
+    for alt in alts {
+        let used = alt["avoid"]["used"].as_array().unwrap();
+        let avoid_factor = alt["explanation"]["factors"]["avoid"].as_f64().unwrap();
+        let exp = &alt["explanation"];
+        let phys = exp["physicalDuration"].as_f64().unwrap();
+        let gen_cost = exp["generalizedCost"].as_f64().unwrap();
+        let pen = exp["totalPenalty"].as_f64().unwrap();
+        assert!(((gen_cost - phys) - pen).abs() < 0.2, "explanation mismatch: {exp}");
+
+        if used == &vec![json!("north-soft")] {
+            saw_north_used = true;
+            // North has two edges touching node 4 (north-soft point) -> 2 * 25 = 50,
+            // with ZERO Phase-2 corridor penalty leakage.
+            assert!(
+                (avoid_factor - 50.0).abs() < 0.2,
+                "north alt explanation.factors.avoid should reflect only true soft avoid (50s), got {avoid_factor}: {exp}"
+            );
+        } else if used.is_empty() {
+            saw_south_clean = true;
+            assert!(
+                avoid_factor.abs() < 1e-6,
+                "clean south alt must have 0.0 avoid penalty (no Phase-2 leakage), got {avoid_factor}: {exp}"
+            );
+        } else {
+            panic!("unexpected alternative avoid.used: {used:?}");
+        }
+    }
+    assert!(
+        saw_north_used && saw_south_clean,
+        "expected distinct north-soft and clean south alternatives: {alts:?}"
+    );
+}
+
+#[tokio::test]
+async fn alternatives_enforce_safer_detour_cap_on_uncapped_and_capped_retry_legs() {
+    // Direct busy corridor = ~1113 m (primary arterial).
+    // Four parallel residential/secondary corridors between the same endpoints:
+    // - quiet_short (~1430 m, Secondary: less attractive than Residential so uncapped Safer skips it,
+    //   but fits under tightened 1.5x detour cap ~1670 m)
+    // - calm_a (~1800 m, Residential: uncapped Safer primary, fits 2.0x cap ~2226 m)
+    // - calm_b (~1950 m, Residential: fits 2.0x cap, rejected under 1.5x cap)
+    // - calm_c (~2450 m, Residential: within 1.4x stretch of calm_a yet violates 2.0x cap!)
+    let mut nodes = vec![
+        [0, 0],            // 0: start
+        [100_000, 0],      // 1: end (~1113 m)
+        [50_000, 40_000],  // 2: quiet_short apex (~1428 m)
+        [50_000, 62_000],  // 3: calm_a apex (~1776 m)
+        [50_000, -72_000], // 4: calm_b apex (~1954 m)
+        [50_000, 99_000],  // 5: calm_c apex (~2465 m)
+    ];
+    let tail_start = nodes.len() as u32;
+    for k in 1..=210i32 {
+        nodes.push([-k * 500, 0]);
+    }
+    let mut net = Network::new(&nodes);
+    {
+        let e = net.edge(0, 1);
+        e.way.road_class = RoadClass::Primary as u8;
+        e.way.level = sidewinder_core::kinds::BUSY;
+        e.way.maxspeed_fwd = 60.0;
+        e.way.maxspeed_bwd = 60.0;
+    }
+    for (a, b, rc, lv, ms) in [
+        (0, 2, RoadClass::Secondary, sidewinder_core::kinds::MODERATE, 50.0),
+        (2, 1, RoadClass::Secondary, sidewinder_core::kinds::MODERATE, 50.0),
+        (0, 3, RoadClass::Cycleway, sidewinder_core::kinds::QUIET, 25.0),
+        (3, 1, RoadClass::Cycleway, sidewinder_core::kinds::QUIET, 25.0),
+        (0, 4, RoadClass::Cycleway, sidewinder_core::kinds::QUIET, 25.0),
+        (4, 1, RoadClass::Cycleway, sidewinder_core::kinds::QUIET, 25.0),
+        (0, 5, RoadClass::Cycleway, sidewinder_core::kinds::QUIET, 25.0),
+        (5, 1, RoadClass::Cycleway, sidewinder_core::kinds::QUIET, 25.0),
+    ] {
+        let e = net.edge(a, b);
+        e.way.road_class = rc as u8;
+        e.way.level = lv;
+        e.way.maxspeed_fwd = ms;
+        e.way.maxspeed_bwd = ms;
+    }
+    net.edge(0, tail_start);
+    for k in 0..209u32 {
+        net.edge(tail_start + k, tail_start + k + 1);
+    }
+    let app = Arc::new(App::new(Box::leak(Box::new(net.build()))));
+    let (src, dst) = ([0.0001, 0.0], [0.0099, 0.0]);
+
+    // Reference Direct distance for exact limit assertions.
+    let (st, dir_ans) = post_json(&app, "/v1/route", json!({"waypoints": [src, dst], "mode": "bike", "profile": "direct"})).await;
+    assert_eq!(st, StatusCode::OK, "{dir_ans}");
+    let direct_dist = dir_ans["distance"].as_f64().unwrap();
+
+    // Case 1: Uncapped Safer primary (~1776 m <= 2.0 * direct_dist); calm_c (~2465 m)
+    // fits within maxStretch 1.5 of calm_a but exceeds Safer's 2.0x detour_cap and MUST be rejected.
+    let (st, uncapped) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [src, dst],
+            "mode": "bike",
+            "profile": "safer",
+            "alternatives": {"count": 3, "maxStretch": 1.5, "maxOverlap": 0.75}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{uncapped}");
+    assert!(uncapped["distance"].as_f64().unwrap() > 1600.0 && uncapped["distance"].as_f64().unwrap() < 2.0 * direct_dist);
+    let alts1 = uncapped["alternatives"].as_array().unwrap();
+    assert!(!alts1.is_empty(), "expected calm_b within Safer cap: {uncapped}");
+    for alt in alts1 {
+        let d = alt["distance"].as_f64().unwrap();
+        assert!(
+            d <= 2.0 * direct_dist + 1.0,
+            "uncapped-primary alternative distance {d} exceeded Safer 2.0x detour_cap ({})",
+            2.0 * direct_dist
+        );
+    }
+
+    // Case 2: Tightened detour preference (`detour: 0.5` -> `detour_cap = 1.5`) forces
+    // a capped-primary retry rung onto quiet_short / Direct (<= 1.5 * direct_dist).
+    // Even though the retry rung clears its own `detour_cap`, alternatives MUST still
+    // obey the original 1.5x cap (rejecting calm_a/calm_b/calm_c).
+    let (st, capped) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [src, dst],
+            "mode": "bike",
+            "profile": "safer",
+            "preferences": {"detour": 0.5},
+            "alternatives": {"count": 3, "maxStretch": 1.8, "maxOverlap": 0.75}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{capped}");
+    let cap_limit = 1.5 * direct_dist;
+    assert!(
+        capped["distance"].as_f64().unwrap() <= cap_limit + 1.0,
+        "capped primary must obey 1.5x cap ({cap_limit}): {capped}"
+    );
+    for alt in capped["alternatives"].as_array().unwrap() {
+        let d = alt["distance"].as_f64().unwrap();
+        assert!(
+            d <= cap_limit + 1.0,
+            "capped-retry alternative distance {d} violated original 1.5x detour_cap ({cap_limit})"
+        );
+    }
+}
+
+/// Generates synthetic corner shops 9 m before turn junctions of `route_val`.
+fn corner_shops(route_val: &Value, prefix: &str, start_idx: usize) -> Vec<Value> {
+    let line: Vec<[f64; 2]> = route_val["geometry"]["coordinates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| [c[0].as_f64().unwrap(), c[1].as_f64().unwrap()])
+        .collect();
+    let names = ["Alder", "Birch", "Cedar", "Damson", "Elder", "Fir", "Ginkgo", "Hazel", "Iroko", "Juniper"];
+    let mut out = Vec::new();
+    for s in route_val["steps"].as_array().unwrap() {
+        let m = s["maneuver"].as_str().unwrap();
+        let left = matches!(m, "slightLeft" | "left" | "sharpLeft");
+        if !left && !matches!(m, "slightRight" | "right" | "sharpRight") || out.len() == names.len() {
+            continue;
+        }
+        let i = s["from"].as_u64().unwrap() as usize;
+        let (at, before) = (line[i], line[i.saturating_sub(1)]);
+        let k = at[1].to_radians().cos();
+        let (dx, dy) = ((at[0] - before[0]) * k, at[1] - before[1]);
+        let len = dx.hypot(dy).max(1e-12);
+        let (ux, uy) = (dx / len, dy / len);
+        let side = if left { 1.0 } else { -1.0 };
+        let m_deg = 1.0 / 111_320.0;
+        let (ox, oy) = ((-6.0 * ux - side * 6.0 * uy) * m_deg, (-6.0 * uy + side * 6.0 * ux) * m_deg);
+        let idx = start_idx + out.len();
+        out.push(json!({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [at[0] + ox / k, at[1] + oy]},
+            "properties": {
+                "id": format!("{prefix}-{idx}"),
+                "name": format!("{prefix} {} Mart", names[out.len()]),
+                "category": "convenience",
+                "tags": ["chain"],
+                "quality": 2
+            }
+        }));
+    }
+    out
+}
+
+#[tokio::test]
+async fn alternatives_with_ordinal_and_landmark_cues_populate_steps_and_dedup_meta() {
+    let bare = Arc::new(App::new(graph()));
+    let base_req = json!({
+        "waypoints": [A, B],
+        "mode": "bike",
+        "profile": "safer",
+        "cues": ["ordinal", "landmark"],
+        "alternatives": {"count": 2, "maxStretch": 1.35, "maxOverlap": 0.75}
+    });
+    let (st, plain) = post_json(&bare, "/v1/route", base_req.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{plain}");
+    let plain_alts = plain["alternatives"].as_array().unwrap();
+    assert!(!plain_alts.is_empty());
+
+    let mut features = corner_shops(&plain, "Primary", 0);
+    features.extend(corner_shops(&plain_alts[0], "Alt", features.len()));
+    assert!(features.len() >= 4);
+
+    let dir = std::env::temp_dir().join(format!("sw-alts-cues-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shops.geojson");
+    let fc = json!({
+        "type": "FeatureCollection",
+        "region": "fixture",
+        "builtAt": "2026-12-01T00:00:00Z",
+        "attribution": [{"source": "shops", "credit": "Fixture Shops", "licence": "CC0-1.0"}],
+        "features": features
+    });
+    std::fs::write(&path, fc.to_string()).unwrap();
+    let places = Arc::new(PlaceList::load(&path).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let app = Arc::new(App::new(graph()).with_place_source(places));
+    let (st, cued) = post_json(&app, "/v1/route", base_req).await;
+    assert_eq!(st, StatusCode::OK, "{cued}");
+
+    // Top-level meta.places and attribution include the places snapshot/credit exactly once.
+    assert_eq!(cued["meta"]["places"], json!([{"region": "fixture", "builtAt": "2026-12-01T00:00:00Z"}]));
+    let shop_credits = cued["attribution"].as_array().unwrap().iter().filter(|c| c["source"] == "shops").count();
+    assert_eq!(shop_credits, 1, "places attribution must be deduplicated across primary + alternatives");
+
+    let primary_landmarks = cued["steps"].as_array().unwrap().iter().filter(|s| s.get("landmark").is_some()).count();
+    assert!(primary_landmarks > 0, "expected landmark cues on primary steps");
+
+    let alts = cued["alternatives"].as_array().unwrap();
+    assert!(!alts.is_empty());
+    let alt0_landmarks = alts[0]["steps"].as_array().unwrap().iter().filter(|s| s.get("landmark").is_some()).count();
+    assert!(alt0_landmarks > 0, "expected landmark cues on alternative[0] steps");
+    for alt in alts {
+        assert!(alt.get("meta").is_none());
+        assert!(alt.get("attribution").is_none());
+    }
+}
+
+struct CountingRefSource {
+    calls: AtomicUsize,
+}
+
+impl RefSource for CountingRefSource {
+    fn uses(&self, _id: &str) -> Option<Capability> {
+        None
+    }
+
+    fn look_up(&self, ids: &[&str]) -> Result<LookedUp, Problem> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let found = ids
+            .iter()
+            .map(|id| match *id {
+                "ref-a" => Lookup::Found(Named {
+                    kind: "place".into(),
+                    name: "Start Stop".into(),
+                    label: "Start Stop, St. Louis".into(),
+                    point: A,
+                    street: None,
+                }),
+                "ref-b" => Lookup::Found(Named {
+                    kind: "place".into(),
+                    name: "End Stop".into(),
+                    label: "End Stop, St. Louis".into(),
+                    point: B,
+                    street: None,
+                }),
+                "ref-mid" => Lookup::Found(Named {
+                    kind: "place".into(),
+                    name: "Mid Stop".into(),
+                    label: "Mid Stop, St. Louis".into(),
+                    point: [-90.2530, 38.6060],
+                    street: None,
+                }),
+                _ => Lookup::Unknown,
+            })
+            .collect();
+        let mut meta = serde_json::Map::new();
+        meta.insert("refsSource".into(), json!("counting"));
+        Ok(LookedUp {
+            found,
+            meta,
+            credits: vec![json!({"source": "counting", "credit": "Counting Refs", "licence": "CC0-1.0"})],
+        })
+    }
+}
+
+#[tokio::test]
+async fn alternatives_with_refs_succeed_for_two_stops_and_fail_fast_before_lookup_on_invalid_combos() {
+    let source = Arc::new(CountingRefSource { calls: AtomicUsize::new(0) });
+    let app = Arc::new(App::new(graph()).with_ref_source(source.clone()));
+
+    // Invalid combinations with `alternatives` MUST fail fast with 400 BEFORE `RefSource::look_up`.
+    for (desc, body) in [
+        (
+            "3 refs + alternatives",
+            json!({"waypoints": [{"ref": "ref-a"}, {"ref": "ref-mid"}, {"ref": "ref-b"}], "alternatives": true}),
+        ),
+        ("1 ref + alternatives", json!({"waypoints": [{"ref": "ref-a"}], "alternatives": true})),
+        (
+            "2 refs + passPlaces + alternatives",
+            json!({"waypoints": [{"ref": "ref-a"}, {"ref": "ref-b"}], "passPlaces": {}, "alternatives": {"count": 2}}),
+        ),
+        (
+            "2 refs + pass:true + alternatives",
+            json!({"waypoints": [{"ref": "ref-a"}, {"point": [-90.253, 38.606], "pass": true}, {"ref": "ref-b"}], "alternatives": true}),
+        ),
+    ] {
+        let (st, err) = post_json(&app, "/v1/route", body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{desc}: {err}");
+        assert_eq!(err["code"], "bad_request", "{desc}: {err}");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0, "{desc}: RefSource::look_up must not be called");
+    }
+
+    // Valid 2-ref route with alternatives succeeds, attaches top-level `refs`, and omits `refs` on alternatives.
+    let (st, ans) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [{"ref": "ref-a"}, {"ref": "ref-b"}],
+            "mode": "bike",
+            "profile": "safer",
+            "alternatives": {"count": 2, "maxStretch": 1.35, "maxOverlap": 0.75}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans}");
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ans["refs"].as_array().unwrap().len(), 2);
+    let alts = ans["alternatives"].as_array().unwrap();
+    assert!(!alts.is_empty());
+    for alt in alts {
+        assert!(alt.get("refs").is_none());
+        assert!(alt.get("meta").is_none());
+        assert!(alt.get("attribution").is_none());
+    }
+}
+
+#[tokio::test]
+async fn alternatives_share_relocated_snaps_after_off_islands_recovery() {
+    // Main connected component (> 200 edges) with 3 corridors along y = 0.
+    // Separate disconnected island of 205 edges (snappable >= 200, yet < 5000 so
+    // `off_islands_with_heading` relocates a start point there onto the main component).
+    let mut nodes = vec![
+        [0, 0],            // 0: main start
+        [20_000, 0],       // 1: split
+        [120_000, 0],      // 2: rejoin
+        [140_000, 0],      // 3: main end
+        [70_000, 20_000],  // 4: north apex
+        [70_000, -25_000], // 5: south apex
+    ];
+    let main_tail = nodes.len() as u32;
+    for k in 1..=210i32 {
+        nodes.push([-k * 500, 0]);
+    }
+    // Disconnected 205-edge island positioned ~110 m north of main start (within SNAP_M = 500 m).
+    let island_start = nodes.len() as u32;
+    for k in 0..=205i32 {
+        nodes.push([5_000 - k * 500, 10_000]);
+    }
+
+    let mut net = Network::new(&nodes);
+    net.edge(0, 1);
+    net.edge(1, 2);
+    net.edge(2, 3);
+    net.edge(1, 4);
+    net.edge(4, 2);
+    net.edge(1, 5);
+    net.edge(5, 2);
+    net.edge(0, main_tail);
+    for k in 0..209u32 {
+        net.edge(main_tail + k, main_tail + k + 1);
+    }
+    for k in 0..205u32 {
+        net.edge(island_start + k, island_start + k + 1);
+    }
+    let app = Arc::new(App::new(Box::leak(Box::new(net.build()))));
+
+    // Query starts right on the disconnected island ([0.0005, 0.0010]) and ends on main ([0.0135, 0.0]).
+    let (st, ans) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [[0.0005, 0.0010], [0.0135, 0.0]],
+            "mode": "bike",
+            "profile": "direct",
+            "alternatives": {"count": 2, "maxStretch": 1.5, "maxOverlap": 0.75}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans}");
+    let p_coords = ans["geometry"]["coordinates"].as_array().unwrap();
+    let p_start = [p_coords[0][0].as_f64().unwrap(), p_coords[0][1].as_f64().unwrap()];
+    let p_end = [p_coords.last().unwrap()[0].as_f64().unwrap(), p_coords.last().unwrap()[1].as_f64().unwrap()];
+    assert!(p_start[1].abs() < 1e-4, "primary must relocate off island onto y=0 main road: {p_start:?}");
+
+    let alts = ans["alternatives"].as_array().unwrap();
+    assert_eq!(alts.len(), 2, "expected both parallel corridors after off-islands relocation: {ans}");
+    for alt in alts {
+        let a_coords = alt["geometry"]["coordinates"].as_array().unwrap();
+        let a_start = [a_coords[0][0].as_f64().unwrap(), a_coords[0][1].as_f64().unwrap()];
+        let a_end = [a_coords.last().unwrap()[0].as_f64().unwrap(), a_coords.last().unwrap()[1].as_f64().unwrap()];
+        assert!(
+            sidewinder_core::graph::haversine(p_start, a_start) < 1.0,
+            "alternative must start at relocated off-island snap: {p_start:?} vs {a_start:?}"
+        );
+        assert!(
+            sidewinder_core::graph::haversine(p_end, a_end) < 1.0,
+            "alternative must end at same snap: {p_end:?} vs {a_end:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn alternatives_car_ends_admit_origin_and_dest_private_enclaves_and_isolate_third_enclave() {
+    // Public network (50 km/h) with 3 parallel corridors between n1 and n2:
+    //   middle (y=0), north (y=+0.0022), south (y=-0.0026)
+    // Plus:
+    //   - Private origin enclave (area 2): n_orig_priv -> n0
+    //   - Private destination enclave (area 3): n3 -> n_dst_priv
+    //   - Unrelated private enclave shortcut (area 1, tempting 100 km/h at y=+0.0008):
+    //     n1 -> n_priv_mid -> n2. Neither primary nor any alternative may enter area 1!
+    let mut nodes = vec![
+        [0, 0],             // 0: n0
+        [20_000, 0],        // 1: n1 (split)
+        [120_000, 0],       // 2: n2 (rejoin)
+        [140_000, 0],       // 3: n3
+        [70_000, 22_000],   // 4: public north apex
+        [70_000, -26_000],  // 5: public south apex
+        [0, -10_000],       // 6: n_orig_priv (area 2)
+        [140_000, -10_000], // 7: n_dst_priv (area 3)
+        [70_000, 8_000],    // 8: n_priv_mid (area 1, unrelated private enclave!)
+    ];
+    let tail_start = nodes.len() as u32;
+    for k in 1..=210i32 {
+        nodes.push([-k * 500, 0]);
+    }
+    let mut net = Network::new(&nodes);
+    net.edge(0, 1); // 0: pub stem a
+    net.edge(1, 2); // 1: pub middle
+    net.edge(2, 3); // 2: pub stem b
+    net.edge(1, 4); // 3: pub north a
+    net.edge(4, 2); // 4: pub north b
+    net.edge(1, 5); // 5: pub south a
+    net.edge(5, 2); // 6: pub south b
+    let e_orig_priv = net.streets.len() as u32;
+    net.edge(6, 0); // 7: private origin (area 2)
+    let e_dst_priv = net.streets.len() as u32;
+    net.edge(3, 7); // 8: private dest (area 3)
+    let e_priv_a = net.streets.len() as u32;
+    net.edge(1, 8); // 9: unrelated private enclave a (area 1)
+    let e_priv_b = net.streets.len() as u32;
+    net.edge(8, 2); // 10: unrelated private enclave b (area 1)
+    net.edge(0, tail_start);
+    for k in 0..209u32 {
+        net.edge(tail_start + k, tail_start + k + 1);
+    }
+
+    let mut g = net.build();
+    let mut car_ways = vec![
+        CarWay {
+            fwd: 50,
+            bwd: 50,
+            flags: 0,
+            _pad: 0,
+        };
+        g.n_ways()
+    ];
+    car_ways[g.edge_way(e_orig_priv as usize) as usize].flags = CAR_ENDS_ONLY;
+    car_ways[g.edge_way(e_dst_priv as usize) as usize].flags = CAR_ENDS_ONLY;
+    for e in [e_priv_a, e_priv_b] {
+        car_ways[g.edge_way(e as usize) as usize] = CarWay {
+            fwd: 100,
+            bwd: 100,
+            flags: CAR_ENDS_ONLY,
+            _pad: 0,
+        };
+    }
+    g.car_ways = Box::leak(car_ways.into_boxed_slice());
+    let mut car_ends = vec![[e_priv_a, 1], [e_priv_b, 1], [e_orig_priv, 2], [e_dst_priv, 3]];
+    car_ends.sort_unstable_by_key(|x| x[0]);
+    g.car_ends = Box::leak(car_ends.into_boxed_slice());
+
+    let app = Arc::new(App::new(Box::leak(Box::new(g))));
+    let (st, ans) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [[0.0, -0.0008], [0.014, -0.0008]],
+            "mode": "car",
+            "profile": "fastest",
+            "alternatives": {"count": 3, "maxStretch": 1.6, "maxOverlap": 0.85}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ans}");
+
+    let priv_mid = [0.007, 0.0008];
+    let check_route = |label: &str, route_val: &Value| {
+        let coords = route_val["geometry"]["coordinates"].as_array().unwrap();
+        let first = [coords[0][0].as_f64().unwrap(), coords[0][1].as_f64().unwrap()];
+        let last = [coords.last().unwrap()[0].as_f64().unwrap(), coords.last().unwrap()[1].as_f64().unwrap()];
+        assert!(first[1] < -0.0004, "{label}: must exit private origin enclave: {first:?}");
+        assert!(last[1] < -0.0004, "{label}: must enter private dest enclave: {last:?}");
+        for pt in coords {
+            let p = [pt[0].as_f64().unwrap(), pt[1].as_f64().unwrap()];
+            assert!(
+                sidewinder_core::graph::haversine(p, priv_mid) > 30.0,
+                "{label}: entered unrelated private enclave area 1 at {p:?}"
+            );
+        }
+    };
+
+    check_route("primary", &ans);
+    let alts = ans["alternatives"].as_array().unwrap();
+    assert_eq!(alts.len(), 2, "expected exactly 2 public alternatives (north & south), excluding area 1: {ans}");
+    for (i, alt) in alts.iter().enumerate() {
+        check_route(&format!("alt[{i}]"), alt);
     }
 }

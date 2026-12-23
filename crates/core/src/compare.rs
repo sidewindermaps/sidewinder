@@ -771,36 +771,58 @@ pub(crate) fn route_overlap(g: &Graph, a: &Route, b: &Route) -> (f64, f64) {
     let dir_shared = tenth(raw_dir).min(min_dist);
     let dir_share = round4((dir_shared / max_dist).clamp(0.0, 1.0));
 
-    // Undirected overlap: accumulate physical edge length in `a` and cap with `b`,
-    // accounting for partial-endpoint intervals in canonical (forward) edge coordinates.
-    let mut intervals_a: HashMap<u32, Vec<(f64, f64)>> = HashMap::with_capacity(pa.len());
-    for p in &pa {
-        let e = p.de >> 1;
-        let full = f64::from(g.edge_len(e as usize)).max(p.len);
-        let (lo, hi) = if p.de & 1 == 0 {
-            (p.along_start_m, p.along_end_m)
-        } else {
-            ((full - p.along_end_m).max(0.0), (full - p.along_start_m).max(0.0))
-        };
-        intervals_a.entry(e).or_default().push((lo, hi));
-    }
+    // Undirected overlap: merge canonical [lo, hi] intervals per physical edge on
+    // each route so repeated traversals never double-count beyond the physical
+    // length covered by either route, then sum interval intersections.
+    let canonical_spans = |pieces: &[FlatPiece]| -> HashMap<u32, Vec<(f64, f64)>> {
+        let mut by_edge: HashMap<u32, Vec<(f64, f64)>> = HashMap::with_capacity(pieces.len());
+        for p in pieces {
+            let e = p.de >> 1;
+            let full = f64::from(g.edge_len(e as usize)).max(p.len);
+            let (lo, hi) = if p.de & 1 == 0 {
+                (p.along_start_m, p.along_end_m)
+            } else {
+                ((full - p.along_end_m).max(0.0), (full - p.along_start_m).max(0.0))
+            };
+            if hi > lo {
+                by_edge.entry(e).or_default().push((lo, hi));
+            }
+        }
+        for spans in by_edge.values_mut() {
+            if spans.len() > 1 {
+                spans.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+                let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+                for (lo, hi) in spans.drain(..) {
+                    if let Some(last) = merged.last_mut()
+                        && lo <= last.1
+                    {
+                        last.1 = last.1.max(hi);
+                    } else {
+                        merged.push((lo, hi));
+                    }
+                }
+                *spans = merged;
+            }
+        }
+        by_edge
+    };
+    let spans_a = canonical_spans(&pa);
+    let spans_b = canonical_spans(&pb);
     let mut raw_undir = 0.0f64;
-    for p in &pb {
-        let e = p.de >> 1;
-        let Some(spans) = intervals_a.get(&e) else {
+    for (e, sb) in &spans_b {
+        let Some(sa) = spans_a.get(e) else {
             continue;
         };
-        let full = f64::from(g.edge_len(e as usize)).max(p.len);
-        let (lo, hi) = if p.de & 1 == 0 {
-            (p.along_start_m, p.along_end_m)
-        } else {
-            ((full - p.along_end_m).max(0.0), (full - p.along_start_m).max(0.0))
-        };
-        let mut best = 0.0f64;
-        for &(alo, ahi) in spans {
-            best = best.max((ahi.min(hi) - alo.max(lo)).max(0.0));
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < sa.len() && ib < sb.len() {
+            let ov = (sa[ia].1.min(sb[ib].1) - sa[ia].0.max(sb[ib].0)).max(0.0);
+            raw_undir += ov;
+            if sa[ia].1 < sb[ib].1 {
+                ia += 1;
+            } else {
+                ib += 1;
+            }
         }
-        raw_undir += best;
     }
     let undir_shared = tenth(raw_undir).min(min_dist);
     let undir_share = round4((undir_shared / max_dist).clamp(0.0, 1.0));
@@ -994,5 +1016,50 @@ mod tests {
             "distinct graph copies should match via spatial-grid geometry fallback: {cmp:?}"
         );
         assert!(cmp.divergences.is_empty());
+    }
+
+    #[test]
+    fn route_overlap_caps_repeated_edge_undirected_contribution() {
+        // Synthetic route `a` traverses edge 0 twice (forward + reverse out-and-back, 2x edge length);
+        // route `b` traverses edge 0 once forward plus edge 1. Undirected overlap on edge 0 must be
+        // capped at edge 0's physical length, never double-counted.
+        let nodes = [[0, 0], [50_000, 0], [100_000, 0]];
+        let mut net = Network::new(&nodes);
+        net.edge(0, 1);
+        net.edge(1, 2);
+        let g = net.build();
+        let m = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        let len0 = f64::from(g.edge_len(0));
+        let len1 = f64::from(g.edge_len(1));
+        let ra = route::assemble(
+            &g,
+            &m,
+            &crate::search::Found {
+                weight: 100.0,
+                des: vec![0, 1],
+                sides: Vec::new(),
+                same_edge: false,
+                settled: 0,
+            },
+            &at(&g, 0, 0.0),
+            &at(&g, 0, 0.0),
+        );
+        let rb = route::assemble(
+            &g,
+            &m,
+            &crate::search::Found {
+                weight: 100.0,
+                des: vec![0, 2],
+                sides: Vec::new(),
+                same_edge: false,
+                settled: 0,
+            },
+            &at(&g, 0, 0.0),
+            &at(&g, 1, 1.0),
+        );
+        let (dir_ov, undir_ov) = route_overlap(&g, &ra, &rb);
+        let expected = round4(tenth(len0) / (2.0 * len0).max(len0 + len1));
+        assert!((undir_ov - expected).abs() < 1e-3, "undir_ov={undir_ov} expected≈{expected} (dir={dir_ov})");
+        assert!(undir_ov < 0.6, "repeated edge must not inflate undirected overlap toward 1.0: {undir_ov}");
     }
 }

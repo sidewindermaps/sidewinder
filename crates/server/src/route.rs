@@ -159,6 +159,22 @@ pub struct RouteBody {
 
 crate::street_request! { RouteBody => Route }
 
+fn validate_alternatives_request(body: &RouteBody) -> Result<(), Problem> {
+    if body.alternatives.config().is_none() {
+        return Ok(());
+    }
+    if body.pass_places.is_some() {
+        return Err(Problem::bad("alternatives cannot be combined with passPlaces."));
+    }
+    if body.waypoints.iter().any(|w| matches!(w, Waypoint::Object(o) if o.pass)) {
+        return Err(Problem::bad("alternatives cannot be combined with pass-by waypoints."));
+    }
+    if body.waypoints.len() != 2 {
+        return Err(Problem::bad("alternatives requires exactly 2 waypoints (origin and destination)."));
+    }
+    Ok(())
+}
+
 fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &sidewinder_core::cost::Params, public_hit_recorded: &mut Vec<*const Map>) {
     match customize {
         CustomizeAccess::Off => {}
@@ -251,17 +267,7 @@ impl App {
         if !body.crossings && body.ramp_crossings {
             return Err(Problem::bad("rampCrossings requires crossings: true."));
         }
-        if body.alternatives.config().is_some() {
-            if body.pass_places.is_some() {
-                return Err(Problem::bad("alternatives cannot be combined with passPlaces."));
-            }
-            if !pass_bys.is_empty() {
-                return Err(Problem::bad("alternatives cannot be combined with pass-by waypoints."));
-            }
-            if points.len() != 2 {
-                return Err(Problem::bad("alternatives requires exactly 2 waypoints (origin and destination)."));
-            }
-        }
+        validate_alternatives_request(body)?;
         // A pass-by point sent with a place is passed at its outline's
         // edge, where the places index has one.
         if let Some(source) = &self.place_source {
@@ -324,6 +330,7 @@ impl App {
         }
         let mut leg_controls = Vec::with_capacity(plan.len());
         let mut leg_metrics = Vec::with_capacity(plan.len());
+        let mut detour_limits: Vec<Option<f64>> = Vec::with_capacity(plan.len());
         let mut searched = Vec::with_capacity(plan.len());
         // At most one public hit per request per map, so multi-leg routes or
         // legs that are both wide and costly cannot amplify hit counts.
@@ -357,15 +364,16 @@ impl App {
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
             let search = |a: &Snap, b: &Snap| {
                 let leg_metric = map.leg_metric(m, a, b);
-                let (found, first) = if passing.is_empty() {
+                let (found, first, detour_limit_m) = if passing.is_empty() {
                     let (found, ladder) = map.search_capped_with(&leg_metric, a, b, &leg, None, usize::MAX);
-                    (found.map(|(r, m)| (r, m, Vec::new())), ladder.first)
+                    (found.map(|(r, m)| (r, m, Vec::new())), ladder.first, ladder.detour_limit_m)
                 } else {
-                    map.search_passing_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK)
+                    let (found, first) = map.search_passing_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK);
+                    (found, first, None)
                 };
-                (found, leg_metric, first)
+                (found, leg_metric, first, detour_limit_m)
             };
-            let (mut found, mut leg_metric, mut first) = search(&a, &b);
+            let (mut found, mut leg_metric, mut first, mut detour_limit_m) = search(&a, &b);
             // An end shut in a small piece of the map: moved to the
             // nearest street off it, within 500 m, and searched again. A
             // stop the leg before ended at stays where it ended.
@@ -375,9 +383,9 @@ impl App {
                 if let Some((na, nb)) =
                     map.snapper
                         .off_islands_with_heading(map.g, opened.as_ref().unwrap_or(m), &leg_metric, &a, &b, move_a, headings[i], headings[i + 1])
-                    && let (again @ Ok(_), again_metric, again_first) = search(&na, &nb)
+                    && let (again @ Ok(_), again_metric, again_first, again_limit) = search(&na, &nb)
                 {
-                    (found, leg_metric) = (again, again_metric);
+                    (found, leg_metric, detour_limit_m) = (again, again_metric, again_limit);
                     first = first.max(again_first);
                     ends[i] = (na, nb);
                     if i + 1 < plan.len() && std::ptr::eq(plan[i + 1], map) {
@@ -396,6 +404,7 @@ impl App {
             searched.push(found?);
             leg_controls.push(leg);
             leg_metrics.push(leg_metric);
+            detour_limits.push(detour_limit_m);
         }
         let mut routes = Vec::with_capacity(searched.len());
         let mut metrics: Vec<Arc<Metric<'static>>> = Vec::with_capacity(searched.len());
@@ -464,7 +473,7 @@ impl App {
             let map = plan[0];
             let m = &metrics[0];
             let (a, b) = ends[0];
-            let alt_res = map.find_alternatives(m, &a, &b, &routes[0], alt_cfg, &leg_controls[0])?;
+            let alt_res = map.find_alternatives(m, &leg_metrics[0].p, detour_limits[0], &a, &b, &routes[0], alt_cfg, &leg_controls[0])?;
             settled += alt_res.settled;
             alt_routes = alt_res.routes;
 
@@ -627,6 +636,9 @@ pub(crate) async fn route_handler(
     }
     if body.pass_places.is_some() {
         uses.push(Capability::PASS_PLACES);
+    }
+    if let Err(p) = validate_alternatives_request(&body) {
+        return crate::answer(Err(p));
     }
     // Stops given by ref (`refs`): what the ids need of the plan checked
     // first, so a key that can't look them up never does; then each made
@@ -837,6 +849,7 @@ mod tests {
         let (a, b) = ([-90.259, 38.6076], [-90.25, 38.6076]);
         for (endpoint, body) in [
             ("route", json!({"waypoints":[a,b]})),
+            ("route_alternatives", json!({"waypoints":[a,b],"alternatives":true})),
             ("compare", json!({"waypoints":[a,b],"baseline":{},"candidate":{"profile":"direct"}})),
             ("loop", json!({"from":a,"distance":2000})),
             ("sketch", json!({"line":[a,b]})),
@@ -850,7 +863,7 @@ mod tests {
                 ..SearchControl::default()
             };
             let result = match endpoint {
-                "route" => app.route_controlled(&crate::street::read(body).unwrap(), &control),
+                "route" | "route_alternatives" => app.route_controlled(&crate::street::read(body).unwrap(), &control),
                 "compare" => app.compare_controlled(&crate::compare::read(body).unwrap(), &control),
                 "matrix" => app.matrix_controlled(&crate::street::read(body).unwrap(), &control),
                 "detours" => app.detours_controlled(&crate::street::read(body).unwrap(), &control),

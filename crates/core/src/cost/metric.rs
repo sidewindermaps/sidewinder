@@ -211,8 +211,8 @@ impl Overlay {
         let mut combined = std::collections::HashMap::with_capacity(penalties.len() + blocked.len());
         for (e, p) in penalties.into_iter().filter(|&(_, p)| p > 0.0) {
             let cost = combined.entry(e).or_insert(0.0f32);
-            *cost += p;
-            assert!(cost.is_finite());
+            let sum = *cost + p;
+            *cost = if sum.is_finite() { sum } else { f32::MAX };
         }
         for e in blocked {
             combined.insert(e, INF);
@@ -833,7 +833,7 @@ impl<'g> Metric<'g> {
     pub fn with_extra_overlay(&self, extra_penalties: impl IntoIterator<Item = (u32, f32)>) -> Self {
         let overlay = match &self.overlay {
             Some(existing) => existing.merged_with(extra_penalties),
-            None => Overlay::new(extra_penalties.into_iter().collect()),
+            None => Overlay::with_blocked(Vec::new(), Vec::new()).merged_with(extra_penalties),
         };
         self.with_overlay(Arc::new(overlay))
     }
