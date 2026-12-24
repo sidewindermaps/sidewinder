@@ -48,16 +48,17 @@ const DEFAULT_FRONTIER_MIN_EXTRA_S: f64 = 60.0;
 const DEFAULT_FRONTIER_MAX_EXTRA_S: f64 = 600.0;
 
 /// Maximum helper workers borrowed per ladder wave on budget-constrained
-/// `/v1/route` (`budget`), tight `/v1/tradeoffs` budgets, and car sweeps:
-/// 2 helpers (3 threads total) split `LADDER_ALPHAS` into two balanced waves
-/// of 3 (`[0.15, 0.30, 0.50]`, then `[0.70, 0.85, 1.00]`), capping speculative
+/// `/v1/route` (`budget`) and tight `/v1/tradeoffs` budgets: 2 helpers
+/// (3 threads total) split `LADDER_ALPHAS` into two balanced waves of 3
+/// (`[0.15, 0.30, 0.50]`, then `[0.70, 0.85, 1.00]`), capping speculative
 /// work to at most 2 rungs when an early rung exceeds the duration ceiling.
 const MAX_BUDGET_LADDER_HELPERS: usize = 2;
 
 /// Maximum helper workers borrowed on wide-budget bike/walk `/v1/tradeoffs`
-/// frontier sweeps where all 6 `LADDER_ALPHAS` rungs typically fit within the
-/// budget (subject to `Admission::helper_reserve`).
-const MAX_FRONTIER_LADDER_HELPERS: usize = LADDER_ALPHAS.len() - 1;
+/// frontier sweeps (4 threads total including the request's own worker,
+/// matching `/v1/route`, `/v1/matrix`, and `/v1/isochrone` to bound concurrent
+/// `Search` workspace retention and keep helper bursts fair under load).
+const MAX_FRONTIER_LADDER_HELPERS: usize = 3;
 
 /// Minimum duration headroom (seconds) above the current feasible duration for
 /// `/v1/tradeoffs` to launch all 6 ladder rungs in a single parallel pass
@@ -68,6 +69,51 @@ const WIDE_FRONTIER_HEADROOM_S: f64 = 90.0;
 /// parallel; tighter budgets fall back to sequential execution so speculative
 /// work can never race or skew tight-budget exhaustion behavior.
 const MIN_PARALLEL_SWEEP_BUDGET: usize = 2_000_000;
+
+#[cfg(not(test))]
+#[inline]
+fn min_parallel_sweep_budget() -> usize {
+    MIN_PARALLEL_SWEEP_BUDGET
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MIN_PARALLEL_SWEEP_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MIN_PARALLEL_SWEEP_BUDGET) };
+}
+
+#[cfg(test)]
+#[inline]
+fn min_parallel_sweep_budget() -> usize {
+    TEST_MIN_PARALLEL_SWEEP_BUDGET.with(std::cell::Cell::get)
+}
+
+/// Sets every per-slot abort flag on unwind (panic) so `std::thread::scope`
+/// does not stall waiting for sibling workers to finish.
+struct AbortAllOnDrop<'a> {
+    aborts: &'a [Arc<AtomicBool>],
+    armed: bool,
+}
+
+impl Drop for AbortAllOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for abort in self.aborts {
+                abort.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Deferred `profiles::log_long_leg` entry captured during speculative parallel
+/// ladder execution and replayed only when the rung is accepted in ascending
+/// alpha order.
+struct DeferredLongLeg<'a> {
+    map: &'a Map,
+    p: Params,
+    a: [f64; 2],
+    b: [f64; 2],
+    first: usize,
+}
 
 #[inline]
 fn tenth(x: f64) -> f64 {
@@ -585,6 +631,7 @@ impl App {
         public_hit_recorded: &mut Vec<*const Map>,
         tt_hit_recorded: &mut Vec<*const Map>,
         reuse_from: Option<ReuseContext<'_>>,
+        mut defer_long_legs: Option<&mut Vec<DeferredLongLeg<'a>>>,
     ) -> Result<CandidateRun, Problem> {
         let mut resolved_avoid = HashMap::new();
         for &map in plan {
@@ -668,12 +715,13 @@ impl App {
                 (found, leg_metric, first)
             };
             let (mut found, mut _leg_metric, mut first) = search(&a, &b);
-            if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() {
+            if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() && !leg.is_cancelled() {
                 let move_a = i == 0 || !std::ptr::eq(plan[i - 1], map);
                 let opened = map.opened(m);
                 if let Some((na, nb)) =
                     map.snapper
                         .off_islands_with_heading(map.g, opened.as_ref().unwrap_or(m), &_leg_metric, &a, &b, move_a, headings[i], headings[i + 1])
+                    && !leg.is_cancelled()
                     && let (again @ Ok(_), again_metric, again_first) = search(&na, &nb)
                 {
                     (found, _leg_metric) = (again, again_metric);
@@ -688,7 +736,20 @@ impl App {
             if customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
                 notify_customizer(customize, map, &m.p, internal_hit_recorded, public_hit_recorded);
             }
-            profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
+            match &mut defer_long_legs {
+                Some(logs) => {
+                    if map.cache.is_some() && m.p.custom && graph::haversine(ends[i].0.point, ends[i].1.point) >= f64::from(m.p.long_leg_m) {
+                        logs.push(DeferredLongLeg {
+                            map,
+                            p: m.p.clone(),
+                            a: ends[i].0.point,
+                            b: ends[i].1.point,
+                            first,
+                        });
+                    }
+                }
+                None => profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first),
+            }
             let (r, m_out, o) = found?;
             routes.push(r);
             final_metrics.push(m_out);
@@ -794,6 +855,7 @@ impl App {
             &mut internal_hit_recorded,
             &mut public_hit_recorded,
             &mut tt_hit_recorded,
+            None,
             None,
         )?;
 
@@ -902,6 +964,7 @@ impl App {
                 &mut public_hit_recorded,
                 &mut tt_hit_recorded,
                 reuse_snap_and_avoid,
+                None,
             );
             let cand = match res {
                 Ok(run) => run.candidate,
@@ -1016,13 +1079,16 @@ impl App {
             // Choose wave size to balance wall-clock latency against speculative waste:
             // - Wide-budget bike/walk `/v1/tradeoffs` (`target_options.is_some()` with
             //   >= 90 s headroom): run all 6 rungs in one dynamic work-stealing pass
-            //   (borrowing up to 5 helpers, so an idle 8+ worker server finishes the
-            //   entire ladder in 1 wave).
-            // - Budget-constrained `/v1/route` (`budget`), tight `/v1/tradeoffs`
-            //   budgets, or car sweeps (16M work cap): split into two waves of 3
+            //   (borrowing up to 3 helpers = 4 threads total, matching `/v1/route`,
+            //   `/v1/matrix`, and `/v1/isochrone`).
+            // - Budget-constrained `/v1/route` (`budget`) or tight `/v1/tradeoffs`
+            //   budgets (< 90 s headroom): split into two waves of 3
             //   (`[0.15, 0.30, 0.50]`, then `[0.70, 0.85, 1.00]`) with at most 2
             //   helpers, bounding speculative work when an early rung breaks budget
             //   and re-checking remaining sweep budget between waves.
+            // - Car sweeps stay strictly sequential (`!base_params.is_car()`),
+            //   preserving `car::REQUEST_WORK` (16M) determinism and `admission.car`
+            //   permit isolation.
             let wide_frontier = req.target_options.is_some() && !base_params.is_car() && (emitted_ceiling - last_feasible_dur) >= WIDE_FRONTIER_HEADROOM_S;
             let wave_size = if wide_frontier { LADDER_ALPHAS.len() } else { MAX_BUDGET_LADDER_HELPERS + 1 };
             let max_wave_helpers = if wide_frontier {
@@ -1031,7 +1097,7 @@ impl App {
                 MAX_BUDGET_LADDER_HELPERS
             };
 
-            struct LadderCandidate {
+            struct LadderCandidate<'a> {
                 cand: RoutedCandidate,
                 ev: ObjectiveEval,
                 sig: Vec<u32>,
@@ -1039,25 +1105,47 @@ impl App {
                 opt: bool,
                 slot_used: usize,
                 slot_legs: usize,
+                long_legs: Vec<DeferredLongLeg<'a>>,
             }
 
-            enum LadderSlot {
-                Candidate(Box<LadderCandidate>),
-                NoRoute { slot_used: usize, slot_legs: usize },
-                Error { err: Problem, slot_used: usize, slot_legs: usize },
+            enum LadderSlot<'a> {
+                Candidate(Box<LadderCandidate<'a>>),
+                NoRoute {
+                    slot_used: usize,
+                    slot_legs: usize,
+                    long_legs: Vec<DeferredLongLeg<'a>>,
+                },
+                Error {
+                    err: Problem,
+                    slot_used: usize,
+                    slot_legs: usize,
+                    long_legs: Vec<DeferredLongLeg<'a>>,
+                },
+                /// Speculative slot (`j > 0`) hit its bounded per-slot share of
+                /// `wave_remaining`; re-run sequentially on the real `sweep_budget`
+                /// if ascending reduction reaches it.
+                SpecCapHit,
             }
+
+            let replay_long_legs = |logs: Vec<DeferredLongLeg<'_>>| {
+                for log in logs {
+                    profiles::log_long_leg(log.map, &log.p, log.a, log.b, log.first);
+                }
+            };
 
             'ladder: for wave in LADDER_ALPHAS.chunks(wave_size) {
                 let wave_remaining = sweep_budget.work.remaining();
-                // Keep pass-by sweeps sequential because `pass_by::passing_after`
-                // reads accumulated `leg.work.used()` for both pass allowance and
-                // `route.settled`; keep tight caller budgets sequential for exact
-                // exhaustion parity.
+                // Keep car sweeps sequential (preserving `car::REQUEST_WORK` and
+                // `admission.car` isolation), keep pass-by sweeps sequential because
+                // `pass_by::passing_after` reads accumulated `leg.work.used()`, and
+                // keep tight caller budgets sequential for exact exhaustion parity.
                 let helpers = if wave.len() >= 2
+                    && !base_params.is_car()
                     && req.pass_bys.is_empty()
                     && !control.is_cancelled()
+                    && control.abort.is_none()
                     && control.max_settled >= MAX_SETTLED
-                    && wave_remaining >= MIN_PARALLEL_SWEEP_BUDGET
+                    && wave_remaining >= min_parallel_sweep_budget()
                     && self.admission.workers() > 1
                 {
                     let want = (wave.len() - 1).min(max_wave_helpers).min(self.admission.workers().saturating_sub(1));
@@ -1094,21 +1182,25 @@ impl App {
                         }
                     }
                 } else {
-                    // Each wave slot runs on an isolated `WorkBudget` sharing
-                    // cancellation plus a per-slot abort flag. When slot `j`
-                    // triggers `!ok`, `ok && opt`, or a non-`no_route` error,
-                    // it immediately aborts all higher-alpha slots `m > j`
-                    // without disturbing earlier slots `m < j`. Post-join
-                    // reduction processes slots in strict ascending alpha order
-                    // and charges `sweep_budget` only for accepted rungs,
-                    // discarding higher-alpha speculative slots completely.
+                    // Slot `0` runs with full `wave_remaining` (never starved);
+                    // speculative slots `j > 0` each receive `wave_remaining / (n - 1)`,
+                    // bounding total speculative live CPU work across all `j > 0` to
+                    // at most `1 * wave_remaining` (and total wave CPU to <= 2x).
+                    // Any speculative slot that exhausts its share reports `SpecCapHit`
+                    // and falls back to sequential `run_alpha` if reached; any slot
+                    // whose settled count exceeds remaining `sweep_budget` (or hits the
+                    // exact `NoRoute` exhaustion boundary) also falls back to sequential
+                    // `run_alpha` so error messages (`too_far`), `cap_skipped`, and
+                    // multi-leg `control.work.legs()` stay 100% identical to sequential.
                     let n = wave.len();
+                    let spec_slot_limit = (wave_remaining / (n - 1)).max(1);
                     let aborts: Vec<Arc<AtomicBool>> = (0..n).map(|_| Arc::new(AtomicBool::new(false))).collect();
                     let earliest_stop = AtomicUsize::new(usize::MAX);
                     let next = AtomicUsize::new(0);
-                    let slots: Vec<Mutex<Option<LadderSlot>>> = (0..n).map(|_| Mutex::new(None)).collect();
+                    let slots: Vec<Mutex<Option<LadderSlot<'_>>>> = (0..n).map(|_| Mutex::new(None)).collect();
 
                     let run_worker = || {
+                        let mut panic_guard = AbortAllOnDrop { aborts: &aborts, armed: true };
                         loop {
                             if control.is_cancelled() {
                                 break;
@@ -1119,17 +1211,19 @@ impl App {
                             }
                             let alpha = wave[j];
                             let p = build_alpha_params(&sweep_base, alpha);
+                            let slot_limit = if j == 0 { wave_remaining } else { spec_slot_limit };
                             let slot_budget = SearchControl {
-                                work: Arc::new(WorkBudget::new(wave_remaining)),
+                                work: Arc::new(WorkBudget::new(slot_limit)),
                                 ..sweep_budget.with_abort(aborts[j].clone())
                             };
                             let slot_control = SearchControl {
-                                work: Arc::new(WorkBudget::new(wave_remaining)),
+                                work: Arc::new(WorkBudget::new(slot_limit)),
                                 ..control.with_abort(aborts[j].clone())
                             };
                             let mut local_internal = Vec::new();
                             let mut local_public = Vec::new();
                             let mut local_tt = Vec::new();
+                            let mut long_legs = Vec::new();
                             let res = self.route_candidate(
                                 p,
                                 req.avoid,
@@ -1146,45 +1240,62 @@ impl App {
                                 &mut local_public,
                                 &mut local_tt,
                                 reuse_snap_and_avoid,
+                                Some(&mut long_legs),
                             );
                             let slot_used = slot_budget.work.used();
                             let slot_legs = slot_control.work.legs();
-                            let outcome = match res {
-                                Ok(run) => {
-                                    let cand = run.candidate;
-                                    let ev = eval_candidate(&cand);
-                                    let sig = route_edge_signature(&cand.routes);
-                                    let ok = fits(&cand);
-                                    let opt = ev.optimal;
-                                    if (!ok || opt) && !control.is_cancelled() && !aborts[j].load(Ordering::Acquire) {
-                                        earliest_stop.fetch_min(j, Ordering::AcqRel);
-                                        for abort in &aborts[j + 1..] {
-                                            abort.store(true, Ordering::Release);
+                            let hit_spec_cap = j > 0 && slot_limit < wave_remaining && slot_budget.work.exhausted();
+                            let outcome = if hit_spec_cap {
+                                LadderSlot::SpecCapHit
+                            } else {
+                                match res {
+                                    Ok(run) => {
+                                        let cand = run.candidate;
+                                        let ev = eval_candidate(&cand);
+                                        let sig = route_edge_signature(&cand.routes);
+                                        let ok = fits(&cand);
+                                        let opt = ev.optimal;
+                                        if (!ok || opt) && !control.is_cancelled() && !aborts[j].load(Ordering::Acquire) {
+                                            earliest_stop.fetch_min(j, Ordering::AcqRel);
+                                            for abort in &aborts[j + 1..] {
+                                                abort.store(true, Ordering::Release);
+                                            }
                                         }
+                                        LadderSlot::Candidate(Box::new(LadderCandidate {
+                                            cand,
+                                            ev,
+                                            sig,
+                                            ok,
+                                            opt,
+                                            slot_used,
+                                            slot_legs,
+                                            long_legs,
+                                        }))
                                     }
-                                    LadderSlot::Candidate(Box::new(LadderCandidate {
-                                        cand,
-                                        ev,
-                                        sig,
-                                        ok,
-                                        opt,
+                                    Err(e) if e.code == "no_route" => LadderSlot::NoRoute {
                                         slot_used,
                                         slot_legs,
-                                    }))
-                                }
-                                Err(e) if e.code == "no_route" => LadderSlot::NoRoute { slot_used, slot_legs },
-                                Err(e) => {
-                                    if !control.is_cancelled() && !aborts[j].load(Ordering::Acquire) {
-                                        earliest_stop.fetch_min(j, Ordering::AcqRel);
-                                        for abort in &aborts[j + 1..] {
-                                            abort.store(true, Ordering::Release);
+                                        long_legs,
+                                    },
+                                    Err(e) => {
+                                        if !control.is_cancelled() && !aborts[j].load(Ordering::Acquire) {
+                                            earliest_stop.fetch_min(j, Ordering::AcqRel);
+                                            for abort in &aborts[j + 1..] {
+                                                abort.store(true, Ordering::Release);
+                                            }
+                                        }
+                                        LadderSlot::Error {
+                                            err: e,
+                                            slot_used,
+                                            slot_legs,
+                                            long_legs,
                                         }
                                     }
-                                    LadderSlot::Error { err: e, slot_used, slot_legs }
                                 }
                             };
                             *slots[j].lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
                         }
+                        panic_guard.armed = false;
                     };
 
                     std::thread::scope(|s| {
@@ -1208,11 +1319,43 @@ impl App {
                             return Err(stopped(SearchStopped::Cancelled));
                         }
                         let alpha = wave[j];
-                        let Some(outcome) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) else {
-                            break 'ladder;
+                        let rem = sweep_budget.work.remaining();
+                        let parallel = (!aborts[j].load(Ordering::Acquire))
+                            .then(|| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+                            .flatten();
+
+                        let mut run_seq_fallback = || -> Result<bool, Problem> {
+                            let p = build_alpha_params(&sweep_base, alpha);
+                            let Some((dur, ok, opt)) = run_alpha(
+                                alpha,
+                                p,
+                                &mut sweep_entries,
+                                &mut evaluated,
+                                &mut total_settled,
+                                &mut any_cap_skipped,
+                                &mut evaluated_alphas,
+                            )?
+                            else {
+                                return Ok(false);
+                            };
+                            if ok {
+                                has_feasible = true;
+                                last_feasible_alpha = alpha;
+                                last_feasible_dur = dur;
+                                Ok(opt)
+                            } else {
+                                first_over = Some(alpha);
+                                Ok(true)
+                            }
                         };
-                        match outcome {
-                            LadderSlot::Candidate(boxed) => {
+
+                        match parallel {
+                            None | Some(LadderSlot::SpecCapHit) => {
+                                if run_seq_fallback()? {
+                                    break 'ladder;
+                                }
+                            }
+                            Some(LadderSlot::Candidate(boxed)) => {
                                 let LadderCandidate {
                                     cand,
                                     ev,
@@ -1221,9 +1364,17 @@ impl App {
                                     opt,
                                     slot_used,
                                     slot_legs,
+                                    long_legs,
                                 } = *boxed;
+                                if slot_used > rem {
+                                    if run_seq_fallback()? {
+                                        break 'ladder;
+                                    }
+                                    continue;
+                                }
                                 control.work.add_legs(slot_legs);
-                                sweep_budget.work.charge(slot_used).map_err(stopped)?;
+                                let _ = sweep_budget.work.charge(slot_used);
+                                replay_long_legs(long_legs);
                                 evaluated += 1;
                                 total_settled += cand.settled;
                                 any_cap_skipped |= cand.cap_skipped;
@@ -1249,13 +1400,36 @@ impl App {
                                     break 'ladder;
                                 }
                             }
-                            LadderSlot::NoRoute { slot_used, slot_legs } => {
+                            Some(LadderSlot::NoRoute {
+                                slot_used,
+                                slot_legs,
+                                long_legs,
+                            }) => {
+                                if slot_used >= rem {
+                                    if run_seq_fallback()? {
+                                        break 'ladder;
+                                    }
+                                    continue;
+                                }
                                 control.work.add_legs(slot_legs);
-                                sweep_budget.work.charge(slot_used).map_err(stopped)?;
+                                let _ = sweep_budget.work.charge(slot_used);
+                                replay_long_legs(long_legs);
                             }
-                            LadderSlot::Error { err, slot_used, slot_legs } => {
+                            Some(LadderSlot::Error {
+                                err,
+                                slot_used,
+                                slot_legs,
+                                long_legs,
+                            }) => {
+                                if slot_used > rem {
+                                    if run_seq_fallback()? {
+                                        break 'ladder;
+                                    }
+                                    continue;
+                                }
                                 control.work.add_legs(slot_legs);
-                                sweep_budget.work.charge(slot_used).map_err(stopped)?;
+                                let _ = sweep_budget.work.charge(slot_used);
+                                replay_long_legs(long_legs);
                                 return Err(err);
                             }
                         }
@@ -2423,6 +2597,225 @@ mod tests {
                 h.join().unwrap();
             }
         });
+        assert_eq!(par_app.admission.search.available_permits(), 8);
+    }
+
+    struct MinParallelSweepBudgetGuard(usize);
+
+    impl MinParallelSweepBudgetGuard {
+        fn set(limit: usize) -> Self {
+            let prev = TEST_MIN_PARALLEL_SWEEP_BUDGET.with(|c| c.replace(limit));
+            Self(prev)
+        }
+    }
+
+    impl Drop for MinParallelSweepBudgetGuard {
+        fn drop(&mut self) {
+            TEST_MIN_PARALLEL_SWEEP_BUDGET.with(|c| c.set(self.0));
+        }
+    }
+
+    #[test]
+    fn parallel_tradeoffs_mid_wave_exhaustion_matches_sequential_exact_error_and_legs() {
+        let _guard = MinParallelSweepBudgetGuard::set(1);
+        let g = fixture_graph();
+        let seq_app = App::new(g).with_workers(1);
+        let par_app = App::new(g).with_workers(8);
+
+        let a = [-90.2640, 38.6095];
+        let b1 = [-90.2585, 38.6076];
+        let b2 = [-90.2510, 38.6055];
+        let c = [-90.2425, 38.6032];
+
+        // 1. Wide-frontier `/v1/tradeoffs` (bike 1-leg, walk 1-leg, bike 3-leg):
+        // verify active parallel waves produce identical `(status, code, message)`,
+        // `work.used()`, and `work.legs()` at every exhaustion cut-point.
+        let tf_cases: &[(&str, Value, &str)] = &[
+            (
+                "bike_1leg_wide",
+                json!({"waypoints": [a, c], "mode": "bike", "optimize": "comfort", "maxExtraDuration": 600}),
+                "That's too far to plan by bike.",
+            ),
+            (
+                "walk_1leg_wide",
+                json!({"waypoints": [a, c], "mode": "walk", "sides": true, "optimize": "scenic", "maxExtraDuration": 600}),
+                "That's too far to plan on foot.",
+            ),
+            (
+                "bike_3leg_wide",
+                json!({"waypoints": [a, b1, b2, c], "mode": "bike", "optimize": "comfort", "maxExtraDuration": 600}),
+                "That's too far to plan by bike.",
+            ),
+        ];
+
+        for &(label, ref raw, expected_msg) in tf_cases {
+            let body = read(raw.clone()).unwrap();
+            let full_ctrl = SearchControl::request();
+            let full_seq = strip_tradeoffs_ms(seq_app.tradeoffs_controlled(&body, &full_ctrl).unwrap());
+            let total_work = full_ctrl.work.used();
+            let base_only_body: RouteBody = crate::street::read(json!({
+                "waypoints": raw["waypoints"],
+                "mode": raw["mode"],
+                "profile": "direct",
+                "sides": raw.get("sides").cloned().unwrap_or(Value::Null)
+            }))
+            .unwrap();
+            let base_ctrl = SearchControl::request();
+            let _ = seq_app.route_controlled(&base_only_body, &base_ctrl).unwrap();
+            let base_work = base_ctrl.work.used();
+            assert!(total_work > base_work + 20, "{label}: total={total_work}, base={base_work}");
+
+            // Exact total_work succeeds identically inside an active parallel wave.
+            let ok_ctrl = SearchControl {
+                work: Arc::new(WorkBudget::new(total_work)),
+                ..SearchControl::default()
+            };
+            let got = strip_tradeoffs_ms(par_app.tradeoffs_controlled(&body, &ok_ctrl).unwrap());
+            assert_eq!(got, full_seq, "{label}: exact budget parallel diverged");
+            assert_eq!(ok_ctrl.work.used(), total_work, "{label}: exact work.used");
+            assert_eq!(ok_ctrl.work.legs(), full_ctrl.work.legs(), "{label}: exact work.legs");
+            assert_eq!(par_app.admission.search.available_permits(), 8);
+
+            // Probe multiple mid-wave exhaustion points (rung 0, early rung, mid-rung, final rung).
+            let span = total_work - base_work;
+            for frac in [1usize, span / 5, span / 2, (4 * span) / 5, span - 1] {
+                let limit = base_work + frac.max(1).min(span - 1);
+                let seq_ctrl = SearchControl {
+                    work: Arc::new(WorkBudget::new(limit)),
+                    ..SearchControl::default()
+                };
+                let par_ctrl = SearchControl {
+                    work: Arc::new(WorkBudget::new(limit)),
+                    ..SearchControl::default()
+                };
+                let seq_res = seq_app.tradeoffs_controlled(&body, &seq_ctrl);
+                let par_res = par_app.tradeoffs_controlled(&body, &par_ctrl);
+                match (seq_res, par_res) {
+                    (Err(seq_err), Err(par_err)) => {
+                        assert_eq!(par_err.status, seq_err.status, "{label} limit={limit}: status mismatch");
+                        assert_eq!(par_err.code, "search_exhausted", "{label} limit={limit}: code mismatch");
+                        assert_eq!(par_err.code, seq_err.code, "{label} limit={limit}: code mismatch");
+                        assert_eq!(par_err.message, expected_msg, "{label} limit={limit}: wrong too_far message");
+                        assert_eq!(par_err.message, seq_err.message, "{label} limit={limit}: message mismatch");
+                    }
+                    (Ok(seq_ok), Ok(par_ok)) => {
+                        assert_eq!(strip_tradeoffs_ms(par_ok), strip_tradeoffs_ms(seq_ok), "{label} limit={limit}");
+                    }
+                    (s, p) => panic!("{label} limit={limit}: seq={s:?} vs par={p:?}"),
+                }
+                assert_eq!(par_ctrl.work.used(), seq_ctrl.work.used(), "{label} limit={limit}: work.used");
+                assert_eq!(par_ctrl.work.legs(), seq_ctrl.work.legs(), "{label} limit={limit}: work.legs");
+                assert!(!par_ctrl.cancelled.load(Ordering::Relaxed), "{label} limit={limit}: mutated cancelled");
+                assert_eq!(par_app.admission.search.available_permits(), 8, "{label} limit={limit}: leaked permit");
+            }
+        }
+
+        // 2. Budget-constrained `/v1/route` (3-rung bounded waves, 3-leg trip):
+        // exhaustion mid-wave matches exact `(status, code, message)`, `work.used()`, and `work.legs()`.
+        let budget_body: RouteBody = crate::street::read(json!({
+            "waypoints": [a, b1, b2, c],
+            "mode": "bike",
+            "optimize": "comfort",
+            "budget": {"extraDuration": 300}
+        }))
+        .unwrap();
+        let full_ctrl = SearchControl::request();
+        let _ = seq_app.route_controlled(&budget_body, &full_ctrl).unwrap();
+        let total_work = full_ctrl.work.used();
+        for limit in [total_work / 2, (3 * total_work) / 4, total_work - 1] {
+            let seq_ctrl = SearchControl {
+                work: Arc::new(WorkBudget::new(limit)),
+                ..SearchControl::default()
+            };
+            let par_ctrl = SearchControl {
+                work: Arc::new(WorkBudget::new(limit)),
+                ..SearchControl::default()
+            };
+            let seq_err = seq_app.route_controlled(&budget_body, &seq_ctrl).unwrap_err();
+            let par_err = par_app.route_controlled(&budget_body, &par_ctrl).unwrap_err();
+            assert_eq!(
+                (par_err.status, par_err.code, par_err.message.as_str()),
+                (seq_err.status, seq_err.code, seq_err.message.as_str()),
+                "budget limit={limit}"
+            );
+            assert_eq!(par_err.message, "That's too far to plan by bike.");
+            assert_eq!(par_ctrl.work.used(), seq_ctrl.work.used(), "budget limit={limit}: work.used");
+            assert_eq!(par_ctrl.work.legs(), seq_ctrl.work.legs(), "budget limit={limit}: work.legs");
+            assert_eq!(par_app.admission.search.available_permits(), 8);
+        }
+
+        // 3. Prove that an active parallel wave genuinely borrows helpers (bounded to <= MAX_FRONTIER_LADDER_HELPERS = 3).
+        let body = read(json!({
+            "waypoints": [a, b1, b2, c],
+            "mode": "bike",
+            "optimize": "comfort",
+            "maxExtraDuration": 600
+        }))
+        .unwrap();
+        let done = AtomicBool::new(false);
+        let min_permits = AtomicUsize::new(8);
+        std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    min_permits.fetch_min(par_app.admission.search.available_permits(), Ordering::Relaxed);
+                    std::thread::yield_now();
+                }
+            });
+            for _ in 0..5 {
+                let _ = par_app.tradeoffs(&body).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            watcher.join().unwrap();
+        });
+        let seen_min = min_permits.load(Ordering::Relaxed);
+        assert!(seen_min < 8, "expected active parallel wave to borrow helpers, min_permits={seen_min}");
+        // `Admission::try_helpers(want)` atomically acquires `want + reserve` before
+        // immediately splitting off `want` and returning `reserve`.
+        let min_expected = 8 - MAX_FRONTIER_LADDER_HELPERS - par_app.admission.helper_reserve();
+        assert!(
+            seen_min >= min_expected,
+            "borrowed more than MAX_FRONTIER_LADDER_HELPERS: min_permits={seen_min}, min_expected={min_expected}"
+        );
+        assert_eq!(par_app.admission.search.available_permits(), 8);
+    }
+
+    #[test]
+    fn parallel_tradeoffs_car_stays_sequential_and_never_borrows_helpers() {
+        let g = fixture_graph();
+        let seq_app = App::new(g).with_workers(1);
+        let par_app = App::new(g).with_workers(8);
+
+        let a = [-90.2640, 38.6095];
+        let b = [-90.2425, 38.6032];
+        let car_tf = read(json!({
+            "waypoints": [a, b],
+            "mode": "car",
+            "optimize": "fewer-turns",
+            "maxExtraDuration": 600
+        }))
+        .unwrap();
+        let expected = strip_tradeoffs_ms(seq_app.tradeoffs(&car_tf).unwrap());
+
+        let done = AtomicBool::new(false);
+        let min_permits = AtomicUsize::new(8);
+        let got = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    min_permits.fetch_min(par_app.admission.search.available_permits(), Ordering::Relaxed);
+                    std::thread::yield_now();
+                }
+            });
+            let out = strip_tradeoffs_ms(par_app.tradeoffs(&car_tf).unwrap());
+            done.store(true, Ordering::Relaxed);
+            watcher.join().unwrap();
+            out
+        });
+        assert_eq!(got, expected);
+        assert_eq!(
+            min_permits.load(Ordering::Relaxed),
+            8,
+            "car tradeoffs must stay sequential and borrow 0 helpers"
+        );
         assert_eq!(par_app.admission.search.available_permits(), 8);
     }
 }

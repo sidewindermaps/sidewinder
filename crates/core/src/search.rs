@@ -263,6 +263,7 @@ impl SearchControl {
     /// A copy of this control that also stops when `abort` becomes `true`,
     /// leaving the caller's `cancelled` untouched.
     pub fn with_abort(&self, abort: Arc<AtomicBool>) -> Self {
+        debug_assert!(self.abort.is_none(), "with_abort overwrites an existing abort signal");
         Self {
             abort: Some(abort),
             ..self.clone()

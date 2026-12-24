@@ -278,6 +278,23 @@ fn snap_same(a: &Snap, b: &Snap) -> bool {
         && a.original.map(|p| [p[0].to_bits(), p[1].to_bits()]) == b.original.map(|p| [p[0].to_bits(), p[1].to_bits()])
 }
 
+/// Sets every per-slot abort flag on unwind (panic) so `std::thread::scope`
+/// does not stall waiting for sibling workers to finish.
+struct AbortAllOnDrop<'a> {
+    aborts: &'a [Arc<AtomicBool>],
+    armed: bool,
+}
+
+impl Drop for AbortAllOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for abort in self.aborts {
+                abort.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 struct LegOutcome {
     found: Result<(Route, Arc<Metric<'static>>, Vec<pass_by::Outcome>), Problem>,
     leg_control: SearchControl,
@@ -636,6 +653,7 @@ impl App {
             && drive.is_none()
             && !all_fast_tt
             && !control.is_cancelled()
+            && control.abort.is_none()
             && control.work.remaining() >= PARALLEL_MIN_LEG_BUDGET
             && self.admission.workers() > 1
         {
@@ -683,6 +701,7 @@ impl App {
             let slots: Vec<Mutex<Option<LegOutcome>>> = (0..n_legs).map(|_| Mutex::new(None)).collect();
 
             let run_worker = || {
+                let mut panic_guard = AbortAllOnDrop { aborts: &aborts, armed: true };
                 loop {
                     if control.is_cancelled() {
                         break;
@@ -700,6 +719,7 @@ impl App {
                     }
                     *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
                 }
+                panic_guard.armed = false;
             };
 
             std::thread::scope(|s| {
@@ -1760,6 +1780,26 @@ mod tests {
             }
         });
         assert_eq!(par_app.admission.search.available_permits(), 8);
+    }
+
+    #[test]
+    fn abort_all_on_drop_trips_all_flags_only_when_armed() {
+        let aborts: Vec<Arc<AtomicBool>> = (0..4).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        {
+            let mut guard = AbortAllOnDrop { aborts: &aborts, armed: true };
+            guard.armed = false;
+        }
+        assert!(aborts.iter().all(|a| !a.load(Ordering::Relaxed)), "disarmed guard must not abort");
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = AbortAllOnDrop { aborts: &aborts, armed: true };
+            panic!("simulated worker panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            aborts.iter().all(|a| a.load(Ordering::Relaxed)),
+            "armed guard must trip every sibling abort flag on unwind"
+        );
     }
 
     #[test]
