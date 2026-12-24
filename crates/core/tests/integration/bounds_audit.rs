@@ -662,5 +662,102 @@ fn char_hash_conditional_stamping_invalidates_only_character_profiles() {
             assert!(res.is_ok(), "v2 tt {label} must STILL load after .char refresh: {:?}", res.err());
         }
     }
+
+    // Removing `.char` also invalidates `.char`-built character files while keeping non-character valid.
+    g.character = None;
+    let pool_no_char = Pool::load(&hier, &g).unwrap();
+    let no_char_names: Vec<&str> = pool_no_char.profiles.iter().map(|p| p.name.as_str()).collect();
+    for (label, _) in &non_char_profiles {
+        assert!(no_char_names.contains(label), "non-character {label} must load without .char");
+    }
+    for (label, _) in &char_profiles {
+        assert!(!no_char_names.contains(label), ".char-built {label} must be refused once .char is removed");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Pre-3.5.0 v11 `.w` files built without a `.char` sidecar (no `"char_hash"`
+/// key in `meta.stamp`) must continue loading on graphs without `.char` —
+/// including `walk-chill` (`own`) and legacy `3.4.0` `explore`/`walk-explore`
+/// (serving 3.5.0 `explore`/`walk-explore` via certified lowering rather than
+/// falling back to straight-line A*) — and must be refused as soon as a `.char`
+/// sidecar is attached.
+#[test]
+fn pre_350_weights_without_char_load_until_char_attached() {
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut net = Network::new(&[[0, 0], [10_000, 0], [20_000, 0], [10_000, 10_000]]);
+    for &(a, b) in &[(0, 1), (1, 2), (0, 3), (3, 2)] {
+        let e = net.edge(a, b);
+        e.way.road_class = sidewinder_core::kinds::RoadClass::Residential as u8;
+    }
+    let mut g = net.build();
+    assert!(g.character.is_none());
+
+    let dir = std::env::temp_dir().join(format!("sidewinder-pre350-stamp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hier = dir.join("g.swmap.hier");
+    let j = Junctions::of(&g);
+    let order = hierarchy::junction_order(&j, &OrderParams::default());
+    let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+    h.write(&hier, &json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
+    let loaded = hierarchy::load(&hier, &g).unwrap();
+    let loaded_id = loaded.id().to_string();
+    let hier_arc = Arc::new(loaded.hierarchy);
+    let down = loaded.down.as_ref().unwrap();
+
+    // Without `.char`, `stamp_for_profile` must equal `stamp_of` (no `char_hash` key).
+    assert_eq!(weights::stamp_for_profile(&g, &loaded_id, true), weights::stamp_of(&g, &loaded_id));
+    assert!(weights::stamp_for_profile(&g, &loaded_id, true).get("char_hash").is_none());
+
+    // Build pre-3.5.0-shape `walk-chill`, `explore` (3.4.0 vibrant=1.4), and `walk-explore` (3.4.0 vibrant=1.4).
+    let legacy_explore = Params {
+        vibrant_factor: 1.4,
+        char_factors: [1.0; sidewinder_core::graph::CHAR_CHANNELS],
+        ..Params::builtin("explore", None).unwrap()
+    };
+    let legacy_walk_explore = Params {
+        vibrant_factor: 1.4,
+        char_factors: [1.0; sidewinder_core::graph::CHAR_CHANNELS],
+        ..Params::builtin("walk-explore", None).unwrap()
+    };
+    let profiles = [
+        ("safer", Params::builtin("safer", None).unwrap()),
+        ("walk-chill", Params::builtin("walk-chill", None).unwrap()),
+        ("explore", legacy_explore),
+        ("walk-explore", legacy_walk_explore),
+    ];
+    for (label, p) in &profiles {
+        let wp = weights::Profile::of(&g, label, p);
+        let wc = weights::customize(&g, &hier_arc, down, &wp);
+        weights::write(&weights::path_for(&hier, &wp), &g, &loaded_id, &wp, &wc, &json!({})).unwrap();
+    }
+
+    // All 4 load cleanly with 0 refused on a graph without `.char`, and 3.5.0
+    // `explore` / `walk-explore` receive a certified hierarchy estimate (not straight-line).
+    let pool = Pool::load(&hier, &g).unwrap();
+    assert_eq!(pool.profiles.len(), 4);
+    assert!(pool.refused.is_empty(), "{:?}", pool.refused);
+    for name in ["walk-chill", "explore", "walk-explore"] {
+        let p = Params::builtin(name, None).unwrap();
+        let picked = pool.which(&g, &p);
+        assert!(picked.is_some(), "3.5.0 {name} must pick a hierarchy estimate from pre-3.5.0 pool");
+        if name == "walk-chill" {
+            let (which_name, lambda, extra) = picked.unwrap();
+            assert_eq!(which_name, "walk-chill");
+            assert_eq!(lambda, 1.0);
+            assert_eq!(extra, 0.0);
+        }
+    }
+
+    // The moment a `.char` sidecar is attached, all 3 character-dependent pre-3.5.0
+    // files are refused while `safer` still loads.
+    support::attach_character(&mut g, &["vibrant"], &[(0, &[12])]);
+    let pool_with_char = Pool::load(&hier, &g).unwrap();
+    let names: Vec<&str> = pool_with_char.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["safer"]);
+    assert_eq!(pool_with_char.refused.len(), 3);
     std::fs::remove_dir_all(dir).unwrap();
 }

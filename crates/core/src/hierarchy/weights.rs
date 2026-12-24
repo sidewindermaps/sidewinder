@@ -247,13 +247,17 @@ pub fn stamp_of(g: &Graph, hierarchy_id: &str) -> Value {
 }
 
 /// Profile-aware weights/turn-table stamp: identical to [`stamp_of`] when
-/// `uses_character` is false, and includes `"char_hash"` (the graph's 32-char
-/// hex `char_id`, or `""` when no `.char` sidecar is loaded) when
-/// `uses_character` is true.
+/// `uses_character` is false or when no `.char` sidecar is loaded on `g`, and
+/// includes `"char_hash"` (the graph's 32-char hex `char_id`) whenever
+/// `uses_character` is true and a `.char` sidecar is loaded.
+///
+/// Omitting `"char_hash"` when no `.char` sidecar is loaded preserves
+/// compatibility with pre-3.5.0 v11 `.w`/`.tt` files on graphs without `.char`
+/// while still invalidating them the moment a `.char` sidecar is added or
+/// refreshed (and invalidating `.char`-built files if `.char` is removed).
 pub fn stamp_for_profile(g: &Graph, hierarchy_id: &str, uses_character: bool) -> Value {
     let area_hash = g.edge_area_hash();
-    if uses_character {
-        let char_hash = g.char_id_hex().unwrap_or_default();
+    if uses_character && let Some(char_hash) = g.char_id_hex() {
         json!({
             "graph_id": g.graph_id_hex(),
             "weights_version": crate::cost::WEIGHTS_VERSION,
