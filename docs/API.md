@@ -1630,7 +1630,7 @@ Discovers and ranks reachable street-character corridors within a travel-time bu
   ],
   "from": [-90.2555, 38.6075],
   "maxDuration": 1200,
-  "meta": {"engine": "sidewinder", "version": "3.5.0", "ms": 28.4, "work": 14200, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]},
+  "meta": {"engine": "sidewinder", "version": "3.5.1", "ms": 28.4, "work": 14200, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]},
   "mode": "bike",
   "profile": {"start": "direct", "id": "...", "preferences": {}, "modifiers": {}, "estimate": "own"},
   "themes": ["food", "indie"]
@@ -1972,7 +1972,7 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.5.0",
+  "ok": true, "engine": "sidewinder", "version": "3.5.1",
   "source": "https://github.com/sidewindermaps/sidewinder",
   "modes": {
     "bike": {
