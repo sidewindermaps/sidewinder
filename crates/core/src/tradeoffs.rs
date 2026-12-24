@@ -10,13 +10,13 @@
 //! so the returned frontier is strictly monotone in both duration and measured
 //! objective.
 
-use crate::cost::Params;
-use crate::graph;
+use crate::cost::{ALLEY, CLASS_DIALS, Params, class_dial_index};
+use crate::graph::{self, CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT, CH_WATERFRONT, CHAR_CHANNELS};
 use crate::kinds::{self, RoadClass};
 use crate::preferences::{Mode, Modifiers};
 use crate::route::Route;
 use crate::search::sides::{ABSENT, ATTACHED, LEFT, MapFacts, RIGHT, Source, UNSIDED};
-use crate::summary::{RouteSummary, SummaryLeg, round4, tenth, traffic_level_of};
+use crate::summary::{RouteSummary, SummaryLeg, edge_char_builtin_active, edge_char_builtin_score, round4, tenth, traffic_level_of};
 use serde::{Deserialize, Serialize};
 
 /// Curated default interpolation ladder (`alpha in (0, 1]`) swept after the
@@ -34,17 +34,59 @@ pub enum Objective {
     Comfort,
     Scenic,
     Flat,
+    Vibrant,
+    Indie,
+    Nightlife,
+    Food,
+    Culture,
+    Green,
+    Waterfront,
+    Quiet,
     NoHighways,
     FewerTurns,
 }
 
+/// Wire objective reported on `BudgetMeta` and `TradeoffsResponse`: either a
+/// named [`Objective`] (`"comfort"`, `"vibrant"`, ...) or `"custom"` when
+/// optimizing caller-supplied `preferences` and/or `character` channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BudgetObjective {
+    Named(Objective),
+    Custom,
+}
+
+impl BudgetObjective {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BudgetObjective::Named(o) => o.as_str(),
+            BudgetObjective::Custom => "custom",
+        }
+    }
+}
+
+impl Serialize for BudgetObjective {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 impl Objective {
-    /// Wire name (`"comfort"`, `"scenic"`, `"flat"`, `"no-highways"`, `"fewer-turns"`).
+    /// Wire name (`"comfort"`, `"scenic"`, `"flat"`, `"vibrant"`, `"indie"`,
+    /// `"nightlife"`, `"food"`, `"culture"`, `"green"`, `"waterfront"`,
+    /// `"quiet"`, `"no-highways"`, `"fewer-turns"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Objective::Comfort => "comfort",
             Objective::Scenic => "scenic",
             Objective::Flat => "flat",
+            Objective::Vibrant => "vibrant",
+            Objective::Indie => "indie",
+            Objective::Nightlife => "nightlife",
+            Objective::Food => "food",
+            Objective::Culture => "culture",
+            Objective::Green => "green",
+            Objective::Waterfront => "waterfront",
+            Objective::Quiet => "quiet",
             Objective::NoHighways => "no-highways",
             Objective::FewerTurns => "fewer-turns",
         }
@@ -69,7 +111,19 @@ impl Objective {
     /// Supported objectives for `mode`.
     pub fn allowed_for_mode(mode: Mode) -> &'static [Objective] {
         match mode {
-            Mode::Bike | Mode::Walk => &[Objective::Comfort, Objective::Scenic, Objective::Flat],
+            Mode::Bike | Mode::Walk => &[
+                Objective::Comfort,
+                Objective::Scenic,
+                Objective::Flat,
+                Objective::Vibrant,
+                Objective::Indie,
+                Objective::Nightlife,
+                Objective::Food,
+                Objective::Culture,
+                Objective::Green,
+                Objective::Waterfront,
+                Objective::Quiet,
+            ],
             Mode::Car => &[Objective::NoHighways, Objective::FewerTurns, Objective::Flat],
         }
     }
@@ -89,9 +143,12 @@ impl Objective {
     }
 
     /// Whether this objective minimizes a non-negative physical penalty (true)
-    /// rather than maximizing a bounded share (false, e.g. `Scenic`).
+    /// rather than maximizing a bounded share (false).
     pub fn is_penalty(self) -> bool {
-        !matches!(self, Objective::Scenic)
+        matches!(
+            self,
+            Objective::Comfort | Objective::Flat | Objective::Quiet | Objective::NoHighways | Objective::FewerTurns
+        )
     }
 }
 
@@ -125,15 +182,33 @@ pub struct ObjectiveMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busy_meters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub culture_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub culture_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_road_meters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub food_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub food_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub green_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub highway_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indie_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indie_share: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_sidewalk_meters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moderate_meters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motorway_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nightlife_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nightlife_share: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub painted_busy_meters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,7 +218,11 @@ pub struct ObjectiveMetrics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preference_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scenic_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sight_meters: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signalized_busy_crossings: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,6 +239,12 @@ pub struct ObjectiveMetrics {
     pub unsignalized_moderate_crossings: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vibrant_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibrant_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waterfront_meters: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waterfront_share: Option<f64>,
 }
 
 /// Exact objective evaluation of a route candidate.
@@ -197,6 +282,42 @@ fn lerp(a: f64, b: f64, t: f64) -> f32 {
 #[inline]
 fn log_lerp(a: f64, b: f64, t: f64) -> f32 {
     (a * (b / a).powf(t)) as f32
+}
+
+/// Whether walking piece `piece_idx` lacks a sidewalk under `leg`'s side-source
+/// and chosen side facts (shared by `Objective::Comfort` and `evaluate_custom_preferences`).
+fn piece_missing_sidewalk(leg: &SummaryLeg<'_>, piece_idx: usize, piece: &crate::route::Piece) -> bool {
+    let g = leg.g;
+    let w = g.way_of(piece.de);
+    let inf = w.infra_for(piece.de & 1 == 1);
+    if w.rc().is_path() || inf == kinds::INFRA_PATH || w.has2(graph::W2_SIDEWALK) {
+        return false;
+    }
+    let side_fact = |de: u32, side: u8| -> u8 {
+        match &leg.m.side_source {
+            Some(src) => src.side(g, de, side),
+            None => MapFacts.side(g, de, side),
+        }
+    };
+    let lv = traffic_level_of(g, leg.m, &w, piece.de);
+    let chosen_side = leg.route.sides.get(piece_idx).copied().unwrap_or(UNSIDED);
+    if chosen_side != UNSIDED {
+        match side_fact(piece.de, chosen_side) {
+            ATTACHED => false,
+            ABSENT => true,
+            _ => lv >= kinds::MODERATE,
+        }
+    } else {
+        let fl = side_fact(piece.de, LEFT);
+        let fr = side_fact(piece.de, RIGHT);
+        if fl == ATTACHED || fr == ATTACHED {
+            false
+        } else if fl == ABSENT && fr == ABSENT {
+            true
+        } else {
+            lv >= kinds::MODERATE
+        }
+    }
 }
 
 /// Evaluates the exact physical objective of an unpacked multi-leg route
@@ -260,44 +381,9 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
         (Mode::Walk, Objective::Comfort) => {
             let mut missing_sidewalk_m = 0.0f64;
             for leg in legs {
-                let g = leg.g;
-                let side_fact = |de: u32, side: u8| -> u8 {
-                    match &leg.m.side_source {
-                        Some(src) => src.side(g, de, side),
-                        None => MapFacts.side(g, de, side),
-                    }
-                };
                 for (piece_idx, piece) in leg.route.pieces.iter().enumerate() {
                     let len = piece.len.max(0.0);
-                    if len == 0.0 {
-                        continue;
-                    }
-                    let w = g.way_of(piece.de);
-                    let inf = w.infra_for(piece.de & 1 == 1);
-                    let is_path_or_sidewalk = w.rc().is_path() || inf == kinds::INFRA_PATH || w.has2(graph::W2_SIDEWALK);
-                    if is_path_or_sidewalk {
-                        continue;
-                    }
-                    let lv = traffic_level_of(g, leg.m, &w, piece.de);
-                    let chosen_side = leg.route.sides.get(piece_idx).copied().unwrap_or(UNSIDED);
-                    let missing = if chosen_side != UNSIDED {
-                        match side_fact(piece.de, chosen_side) {
-                            ATTACHED => false,
-                            ABSENT => true,
-                            _ => lv >= kinds::MODERATE,
-                        }
-                    } else {
-                        let fl = side_fact(piece.de, LEFT);
-                        let fr = side_fact(piece.de, RIGHT);
-                        if fl == ATTACHED || fr == ATTACHED {
-                            false
-                        } else if fl == ABSENT && fr == ABSENT {
-                            true
-                        } else {
-                            lv >= kinds::MODERATE
-                        }
-                    };
-                    if missing {
+                    if len > 0.0 && piece_missing_sidewalk(leg, piece_idx, piece) {
                         missing_sidewalk_m += len;
                     }
                 }
@@ -334,6 +420,8 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
             let mut total_m = 0.0f64;
             let mut weighted_scenic = 0.0f64;
             let mut vibrant_m = 0.0f64;
+            let mut waterfront_m = 0.0f64;
+            let mut sight_m = 0.0f64;
             for leg in legs {
                 let g = leg.g;
                 for piece in &leg.route.pieces {
@@ -342,14 +430,27 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                         continue;
                     }
                     total_m += len;
-                    let area = g.area((piece.de >> 1) as usize);
+                    let e = (piece.de >> 1) as usize;
+                    let area = g.area(e);
                     let w = g.way_of(piece.de);
                     let inf = w.infra_for(piece.de & 1 == 1);
                     let is_park = area & graph::AREA_PARK != 0;
-                    let is_vibrant = area & (graph::AREA_VIBRANT | graph::AREA_VIBRANT_EXPLORE) != 0;
-                    if is_vibrant {
+                    let wf = edge_char_builtin_score(g, e, CH_WATERFRONT);
+                    let vib = edge_char_builtin_score(g, e, CH_VIBRANT);
+                    let cul = edge_char_builtin_score(g, e, CH_CULTURE);
+                    let grade = graph::sight_grade(area);
+                    if edge_char_builtin_active(g, e, CH_VIBRANT) {
                         vibrant_m += len;
                     }
+                    if edge_char_builtin_active(g, e, CH_WATERFRONT) {
+                        waterfront_m += len;
+                    }
+                    let sight_q = if grade > 0 {
+                        sight_m += len;
+                        0.50 + 0.50 * f64::from(grade - 1) / 6.0
+                    } else {
+                        0.0
+                    };
                     let is_path = if mode == Mode::Walk {
                         w.rc().is_path() || inf == kinds::INFRA_PATH
                     } else {
@@ -361,12 +462,13 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                     } else {
                         !matches!(inf, kinds::INFRA_PROTECTED | kinds::INFRA_PATH | kinds::INFRA_PAINT) && lv == kinds::BUSY
                     };
-                    let q = if is_park {
-                        1.0
-                    } else if is_vibrant {
-                        0.75
-                    } else if is_path {
-                        0.65
+                    let pos = (if is_park { 1.0f64 } else { 0.0 })
+                        .max(0.95 * wf)
+                        .max(sight_q)
+                        .max(0.75 * vib.max(cul))
+                        .max(if is_path { 0.65 } else { 0.0 });
+                    let q = if pos > 0.0 {
+                        pos
                     } else if is_unprotected_busy {
                         -0.30
                     } else {
@@ -384,9 +486,212 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                 metrics: ObjectiveMetrics {
                     scenic_share: Some(round4(scenic_share)),
                     park_meters: Some(summary.parks.meters),
+                    waterfront_meters: Some(tenth(waterfront_m)),
+                    sight_meters: Some(tenth(sight_m)),
                     vibrant_meters: Some(tenth(vibrant_m)),
                     path_meters: Some(summary.infra.path.meters),
                     unprotected_busy_meters: Some(summary.infra.unprotected_busy.meters),
+                    ..ObjectiveMetrics::default()
+                },
+            }
+        }
+        (Mode::Bike | Mode::Walk, Objective::Vibrant | Objective::Indie | Objective::Nightlife | Objective::Food | Objective::Waterfront) => {
+            let ch = match objective {
+                Objective::Vibrant => CH_VIBRANT,
+                Objective::Indie => CH_INDIE,
+                Objective::Nightlife => CH_NIGHTLIFE,
+                Objective::Food => CH_FOOD,
+                Objective::Waterfront => CH_WATERFRONT,
+                _ => unreachable!(),
+            };
+            let mut total_m = 0.0f64;
+            let mut weighted = 0.0f64;
+            let mut active_m = 0.0f64;
+            for leg in legs {
+                let g = leg.g;
+                for piece in &leg.route.pieces {
+                    let len = piece.len.max(0.0);
+                    if len == 0.0 {
+                        continue;
+                    }
+                    total_m += len;
+                    let e = (piece.de >> 1) as usize;
+                    weighted += len * edge_char_builtin_score(g, e, ch);
+                    if edge_char_builtin_active(g, e, ch) {
+                        active_m += len;
+                    }
+                }
+            }
+            let mean = if total_m > 0.0 { (weighted / total_m).clamp(0.0, 1.0) } else { 0.0 };
+            let score = round2(mean * 100.0);
+            let mut metrics = ObjectiveMetrics::default();
+            match objective {
+                Objective::Vibrant => {
+                    metrics.vibrant_meters = Some(tenth(active_m));
+                    metrics.vibrant_share = Some(round4(mean));
+                }
+                Objective::Indie => {
+                    metrics.indie_meters = Some(tenth(active_m));
+                    metrics.indie_share = Some(round4(mean));
+                }
+                Objective::Nightlife => {
+                    metrics.nightlife_meters = Some(tenth(active_m));
+                    metrics.nightlife_share = Some(round4(mean));
+                }
+                Objective::Food => {
+                    metrics.food_meters = Some(tenth(active_m));
+                    metrics.food_share = Some(round4(mean));
+                }
+                Objective::Waterfront => {
+                    metrics.waterfront_meters = Some(tenth(active_m));
+                    metrics.waterfront_share = Some(round4(mean));
+                }
+                _ => unreachable!(),
+            }
+            ObjectiveEval {
+                raw_value: mean,
+                score,
+                optimal: mean >= 1.0 - 1e-4,
+                metrics,
+            }
+        }
+        (Mode::Bike | Mode::Walk, Objective::Culture) => {
+            let mut total_m = 0.0f64;
+            let mut weighted = 0.0f64;
+            let mut culture_m = 0.0f64;
+            let mut sight_m = 0.0f64;
+            for leg in legs {
+                let g = leg.g;
+                for piece in &leg.route.pieces {
+                    let len = piece.len.max(0.0);
+                    if len == 0.0 {
+                        continue;
+                    }
+                    total_m += len;
+                    let e = (piece.de >> 1) as usize;
+                    let cul = edge_char_builtin_score(g, e, CH_CULTURE);
+                    if edge_char_builtin_active(g, e, CH_CULTURE) {
+                        culture_m += len;
+                    }
+                    let grade = graph::sight_grade(g.area(e));
+                    let sight_norm = if grade > 0 {
+                        sight_m += len;
+                        0.50 + 0.50 * f64::from(grade - 1) / 6.0
+                    } else {
+                        0.0
+                    };
+                    weighted += len * cul.max(sight_norm);
+                }
+            }
+            let mean = if total_m > 0.0 { (weighted / total_m).clamp(0.0, 1.0) } else { 0.0 };
+            ObjectiveEval {
+                raw_value: mean,
+                score: round2(mean * 100.0),
+                optimal: mean >= 1.0 - 1e-4,
+                metrics: ObjectiveMetrics {
+                    culture_meters: Some(tenth(culture_m)),
+                    culture_share: Some(round4(mean)),
+                    sight_meters: Some(tenth(sight_m)),
+                    ..ObjectiveMetrics::default()
+                },
+            }
+        }
+        (Mode::Bike | Mode::Walk, Objective::Green) => {
+            let mut total_m = 0.0f64;
+            let mut weighted = 0.0f64;
+            for leg in legs {
+                let g = leg.g;
+                for piece in &leg.route.pieces {
+                    let len = piece.len.max(0.0);
+                    if len == 0.0 {
+                        continue;
+                    }
+                    total_m += len;
+                    let e = (piece.de >> 1) as usize;
+                    let area = g.area(e);
+                    let w = g.way_of(piece.de);
+                    let inf = w.infra_for(piece.de & 1 == 1);
+                    let is_park = area & graph::AREA_PARK != 0;
+                    let is_path = if mode == Mode::Walk {
+                        w.rc().is_path() || inf == kinds::INFRA_PATH
+                    } else {
+                        inf == kinds::INFRA_PATH || inf == kinds::INFRA_PROTECTED || w.rc().is_path()
+                    };
+                    let lv = traffic_level_of(g, leg.m, &w, piece.de);
+                    let q = if is_park {
+                        1.0
+                    } else if is_path {
+                        0.65
+                    } else if lv == kinds::BUSY {
+                        -0.35
+                    } else {
+                        0.0
+                    };
+                    weighted += len * q;
+                }
+            }
+            let green_share = if total_m > 0.0 { (weighted / total_m).clamp(0.0, 1.0) } else { 0.0 };
+            ObjectiveEval {
+                raw_value: green_share,
+                score: round2(green_share * 100.0),
+                optimal: green_share >= 1.0 - 1e-4,
+                metrics: ObjectiveMetrics {
+                    green_share: Some(round4(green_share)),
+                    park_meters: Some(summary.parks.meters),
+                    path_meters: Some(summary.infra.path.meters),
+                    busy_meters: Some(summary.traffic.busy.meters),
+                    ..ObjectiveMetrics::default()
+                },
+            }
+        }
+        (Mode::Bike | Mode::Walk, Objective::Quiet) => {
+            let mut commercial_m = 0.0f64;
+            let mut vibrant_m = 0.0f64;
+            let mut nightlife_m = 0.0f64;
+            for leg in legs {
+                let g = leg.g;
+                for piece in &leg.route.pieces {
+                    let len = piece.len.max(0.0);
+                    if len == 0.0 {
+                        continue;
+                    }
+                    let e = (piece.de >> 1) as usize;
+                    let vib = edge_char_builtin_score(g, e, CH_VIBRANT);
+                    let night = edge_char_builtin_score(g, e, CH_NIGHTLIFE);
+                    commercial_m += len * vib.max(night);
+                    if edge_char_builtin_active(g, e, CH_VIBRANT) {
+                        vibrant_m += len;
+                    }
+                    if edge_char_builtin_active(g, e, CH_NIGHTLIFE) {
+                        nightlife_m += len;
+                    }
+                }
+            }
+            let busy_m = summary.traffic.busy.meters;
+            let unprotected_busy_m = summary.infra.unprotected_busy.meters;
+            let moderate_m = summary.traffic.moderate.meters;
+            let unsig_busy = summary.crossings.busy_unsignalized;
+            let unsig_mod = summary.crossings.moderate_unsignalized;
+            let penalty = 0.90 * busy_m
+                + 0.60 * unprotected_busy_m
+                + 0.30 * moderate_m
+                + 0.70 * commercial_m
+                + 100.0 * f64::from(unsig_busy)
+                + 25.0 * f64::from(unsig_mod);
+            let ref_scale = scale.base_distance_m.max(if mode == Mode::Walk { 250.0 } else { 500.0 });
+            ObjectiveEval {
+                raw_value: -penalty,
+                score: score_from_penalty(penalty, ref_scale),
+                optimal: penalty <= OBJECTIVE_EPS,
+                metrics: ObjectiveMetrics {
+                    busy_meters: Some(tenth(busy_m)),
+                    unprotected_busy_meters: Some(tenth(unprotected_busy_m)),
+                    moderate_meters: Some(tenth(moderate_m)),
+                    vibrant_meters: Some(tenth(vibrant_m)),
+                    nightlife_meters: Some(tenth(nightlife_m)),
+                    unsignalized_busy_crossings: Some(unsig_busy),
+                    unsignalized_moderate_crossings: Some(unsig_mod),
+                    penalty: Some(tenth(penalty)),
                     ..ObjectiveMetrics::default()
                 },
             }
@@ -562,8 +867,13 @@ pub fn params_for_alpha(base: &Params, mode: Mode, modifiers: Modifiers, objecti
             let di_start = f64::from(base.distance_influence).clamp(25.0, 300.0);
             p.distance_influence = log_lerp(di_start, 5.0, t);
             p.park_factor = log_lerp(1.15, 5.0, t).max(base.park_factor);
-            p.vibrant_factor = log_lerp(1.10, 3.0, t).max(base.vibrant_factor);
-            p.sight_factor = log_lerp(1.15, 4.0, t).max(base.sight_factor);
+            p.vibrant_factor = 1.0;
+            p.char_factors[CH_VIBRANT] = log_lerp(1.15, 2.5, t).max(base.effective_vibrant_factor());
+            p.char_factors[CH_CULTURE] = log_lerp(1.10, 2.5, t).max(base.char_factors[CH_CULTURE]);
+            p.char_factors[CH_WATERFRONT] = log_lerp(1.20, 4.0, t).max(base.char_factors[CH_WATERFRONT]);
+            p.char_max_boost = 4.0f32.max(base.char_max_boost);
+            p.custom_char = base.custom_char.clone();
+            p.sight_factor = log_lerp(1.20, 4.5, t).max(base.sight_factor);
             p.class_dials[RoadClass::Cycleway as usize] = log_lerp(1.05, 2.5, t).max(base.class_dials[RoadClass::Cycleway as usize]);
             p.class_dials[RoadClass::Path as usize] = log_lerp(1.0, 1.8, t).max(base.class_dials[RoadClass::Path as usize]);
             p.busy_factor = log_lerp(0.95, 0.35, t).min(base.busy_factor);
@@ -572,6 +882,124 @@ pub fn params_for_alpha(base: &Params, mode: Mode, modifiers: Modifiers, objecti
             p.protected_as_cycleway = true;
             p.detour_cap = 0.0;
             p.detour_extra_m = 0.0;
+            p.hills = base.hills.clone();
+            p.hills_strength = base.hills_strength;
+            p.custom = true;
+            apply_modifiers(&mut p, mode, modifiers, true);
+            p
+        }
+        (Mode::Bike | Mode::Walk, Objective::Vibrant | Objective::Indie | Objective::Nightlife | Objective::Food | Objective::Waterfront) => {
+            let ch = match objective {
+                Objective::Vibrant => CH_VIBRANT,
+                Objective::Indie => CH_INDIE,
+                Objective::Nightlife => CH_NIGHTLIFE,
+                Objective::Food => CH_FOOD,
+                Objective::Waterfront => CH_WATERFRONT,
+                _ => unreachable!(),
+            };
+            let mut p = base.clone();
+            let di_start = f64::from(base.distance_influence).clamp(25.0, 300.0);
+            p.distance_influence = log_lerp(di_start, 8.0, t);
+            if ch == CH_VIBRANT {
+                let cur = base.effective_vibrant_factor();
+                p.vibrant_factor = 1.0;
+                p.char_factors[CH_VIBRANT] = log_lerp(1.20, 5.0, t).max(cur);
+            } else {
+                p.char_factors[ch] = log_lerp(1.20, 5.0, t).max(base.char_factors[ch]);
+            }
+            p.char_max_boost = 5.0;
+            if mode == Mode::Walk && matches!(objective, Objective::Vibrant | Objective::Indie | Objective::Nightlife | Objective::Food) {
+                p.vibrant_busy_factor = p.vibrant_busy_factor.max(0.85);
+            }
+            p.detour_cap = 0.0;
+            p.detour_extra_m = 0.0;
+            p.custom = true;
+            apply_modifiers(&mut p, mode, modifiers, true);
+            p
+        }
+        (Mode::Bike | Mode::Walk, Objective::Culture) => {
+            let mut p = base.clone();
+            let di_start = f64::from(base.distance_influence).clamp(25.0, 300.0);
+            p.distance_influence = log_lerp(di_start, 8.0, t);
+            p.char_factors[CH_CULTURE] = log_lerp(1.20, 5.0, t).max(base.char_factors[CH_CULTURE]);
+            p.sight_factor = log_lerp(1.20, 4.5, t).max(base.sight_factor);
+            p.char_max_boost = 5.0;
+            p.detour_cap = 0.0;
+            p.detour_extra_m = 0.0;
+            p.custom = true;
+            apply_modifiers(&mut p, mode, modifiers, true);
+            p
+        }
+        (Mode::Bike, Objective::Green) => {
+            let mut p = Params::builtin("safer", None).expect("builtin safer");
+            let di_start = f64::from(base.distance_influence).clamp(25.0, 300.0);
+            p.distance_influence = log_lerp(di_start, 8.0, t);
+            p.park_factor = log_lerp(1.30, 5.0, t).max(base.park_factor);
+            p.vibrant_factor = 1.0;
+            p.class_dials[RoadClass::Cycleway as usize] = log_lerp(1.10, 2.2, t).max(base.class_dials[RoadClass::Cycleway as usize]);
+            p.class_dials[RoadClass::Path as usize] = log_lerp(1.10, 2.0, t).max(base.class_dials[RoadClass::Path as usize]);
+            p.busy_factor = log_lerp(0.85, 0.20, t).min(base.busy_factor);
+            p.moderate_factor = log_lerp(0.95, 0.55, t).min(base.moderate_factor);
+            p.protected_as_cycleway = true;
+            p.detour_cap = 0.0;
+            p.detour_extra_m = 0.0;
+            p.hills = base.hills.clone();
+            p.hills_strength = base.hills_strength;
+            p.custom = true;
+            apply_modifiers(&mut p, mode, modifiers, true);
+            p
+        }
+        (Mode::Walk, Objective::Green) => {
+            let mut p = Params::builtin("walk-chill", None).expect("builtin walk-chill");
+            p.sides = base.sides;
+            let di_start = f64::from(base.distance_influence).clamp(25.0, 300.0);
+            p.distance_influence = log_lerp(di_start, 8.0, t);
+            p.park_factor = log_lerp(1.30, 5.0, t).max(base.park_factor);
+            p.vibrant_factor = 1.0;
+            p.beside_busy_factor = log_lerp(0.70, 0.10, t).min(base.beside_busy_factor);
+            p.vibrant_busy_factor = log_lerp(0.85, 0.35, t).min(base.vibrant_busy_factor);
+            p.class_dials[RoadClass::Path as usize] = log_lerp(1.10, 2.0, t).max(base.class_dials[RoadClass::Path as usize]);
+            p.class_dials[RoadClass::Footway as usize] = log_lerp(1.05, 1.6, t).max(base.class_dials[RoadClass::Footway as usize]);
+            p.hills = base.hills.clone();
+            p.hills_strength = base.hills_strength;
+            p.custom = true;
+            apply_modifiers(&mut p, mode, modifiers, true);
+            p
+        }
+        (Mode::Bike, Objective::Quiet) => {
+            let mut p = Params::builtin("safer", None).expect("builtin safer");
+            let di_start = f64::from(base.distance_influence).clamp(60.0, 400.0);
+            p.distance_influence = log_lerp(di_start, 15.0, t);
+            p.busy_factor = log_lerp(0.70, 0.06, t).min(base.busy_factor);
+            p.busy_grade = lerp(0.95, 0.80, t).min(base.busy_grade);
+            p.moderate_factor = log_lerp(0.90, 0.40, t).min(base.moderate_factor);
+            p.fast_road_factor = log_lerp(0.90, 0.20, t).min(base.fast_road_factor);
+            p.cross_busy = lerp(20.0, 200.0, t15).max(base.cross_busy);
+            p.cross_moderate = lerp(5.0, 25.0, t15).max(base.cross_moderate);
+            p.vibrant_factor = 1.0;
+            p.char_factors[CH_VIBRANT] = log_lerp(0.85, 0.25, t).min(base.effective_vibrant_factor());
+            p.char_factors[CH_NIGHTLIFE] = log_lerp(0.85, 0.20, t).min(base.char_factors[CH_NIGHTLIFE]);
+            p.protected_as_cycleway = true;
+            p.detour_cap = 0.0;
+            p.detour_extra_m = 0.0;
+            p.hills = base.hills.clone();
+            p.hills_strength = base.hills_strength;
+            p.custom = true;
+            apply_modifiers(&mut p, mode, modifiers, true);
+            p
+        }
+        (Mode::Walk, Objective::Quiet) => {
+            let mut p = Params::builtin("walk-chill", None).expect("builtin walk-chill");
+            p.sides = base.sides;
+            let di_start = f64::from(base.distance_influence).clamp(60.0, 400.0);
+            p.distance_influence = log_lerp(di_start, 15.0, t);
+            p.beside_busy_factor = log_lerp(0.60, 0.05, t).min(base.beside_busy_factor);
+            p.vibrant_busy_factor = log_lerp(0.75, 0.20, t).min(base.vibrant_busy_factor);
+            p.cross_busy = lerp(60.0, 260.0, t15).max(base.cross_busy.max(60.0));
+            p.cross_moderate = lerp(20.0, 80.0, t15).max(base.cross_moderate.max(20.0));
+            p.vibrant_factor = 1.0;
+            p.char_factors[CH_VIBRANT] = log_lerp(0.85, 0.25, t).min(base.effective_vibrant_factor());
+            p.char_factors[CH_NIGHTLIFE] = log_lerp(0.85, 0.20, t).min(base.char_factors[CH_NIGHTLIFE]);
             p.hills = base.hills.clone();
             p.hills_strength = base.hills_strength;
             p.custom = true;
@@ -614,8 +1042,13 @@ pub fn params_for_alpha(base: &Params, mode: Mode, modifiers: Modifiers, objecti
             let di_start = f64::from(base.distance_influence).clamp(25.0, 300.0);
             p.distance_influence = log_lerp(di_start, 5.0, t);
             p.park_factor = log_lerp(1.2, 5.0, t).max(base.park_factor);
-            p.vibrant_factor = log_lerp(1.1, 3.0, t).max(base.vibrant_factor);
-            p.sight_factor = log_lerp(1.15, 4.0, t).max(base.sight_factor);
+            p.vibrant_factor = 1.0;
+            p.char_factors[CH_VIBRANT] = log_lerp(1.15, 2.5, t).max(base.effective_vibrant_factor());
+            p.char_factors[CH_CULTURE] = log_lerp(1.10, 2.5, t).max(base.char_factors[CH_CULTURE]);
+            p.char_factors[CH_WATERFRONT] = log_lerp(1.20, 4.0, t).max(base.char_factors[CH_WATERFRONT]);
+            p.char_max_boost = 4.0f32.max(base.char_max_boost);
+            p.custom_char = base.custom_char.clone();
+            p.sight_factor = log_lerp(1.20, 4.5, t).max(base.sight_factor);
             p.beside_busy_factor = log_lerp(0.9, 0.3, t).min(base.beside_busy_factor);
             p.cross_busy = p.cross_busy.max(base.cross_busy);
             p.cross_moderate = p.cross_moderate.max(base.cross_moderate);
@@ -663,6 +1096,459 @@ pub fn params_for_alpha(base: &Params, mode: Mode, modifiers: Modifiers, objecti
             p
         }
         _ => base.clone(),
+    }
+}
+
+#[inline]
+fn interp_pos_factor(a: f32, b: f32, t: f64) -> f32 {
+    if a > 0.0 && b > 0.0 {
+        log_lerp(f64::from(a), f64::from(b), t)
+    } else {
+        lerp(f64::from(a), f64::from(b), t)
+    }
+}
+
+/// Log-space interpolation between `base` (`alpha = 0.0`) and a custom
+/// preference / character `target` (`alpha = 1.0`), ramping `distance_influence`
+/// down so the sweep explores detours within the caller's duration budget.
+pub fn params_for_custom_alpha(base: &Params, target: &Params, mode: Mode, modifiers: Modifiers, alpha: f64) -> Params {
+    let t = alpha.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return base.clone();
+    }
+    let mut p = base.clone();
+    p.custom = true;
+    p.detour_cap = 0.0;
+    p.detour_extra_m = 0.0;
+    // When sweeping from a fastest-profile fallback toward a structurally richer
+    // target (e.g. `direct` -> `safer` with `crossings`), carry the target's
+    // structural routing flags so interpolated crossing/busy weights actually apply.
+    if base.rules != target.rules {
+        p.rules = target.rules.clone();
+        p.protected_as_cycleway = target.protected_as_cycleway;
+        p.bike_crossings = target.bike_crossings;
+        p.crossing_signal_radius = target.crossing_signal_radius;
+        p.cross_stop_all_factor = target.cross_stop_all_factor;
+        p.cross_stop_approach_factor = target.cross_stop_approach_factor;
+        p.quiet_unmarked_crossings = target.quiet_unmarked_crossings;
+        p.places_vibrant = target.places_vibrant;
+        p.busy_grade = lerp(f64::from(base.busy_grade), f64::from(target.busy_grade), t);
+    }
+    p.sidewalk_factor = interp_pos_factor(base.sidewalk_factor, target.sidewalk_factor, t);
+
+    // Ramp distance_influence down so detours toward custom preferences are explored,
+    // unless the caller explicitly tightened `detour` (`target.distance_influence > base.distance_influence`).
+    if mode == Mode::Car {
+        p.distance_influence = if base.distance_influence > 0.0 && target.distance_influence > 0.0 {
+            log_lerp(f64::from(base.distance_influence), f64::from(target.distance_influence), t)
+        } else {
+            lerp(f64::from(base.distance_influence), f64::from(target.distance_influence), t)
+        };
+    } else {
+        let di_start = f64::from(base.distance_influence).max(10.0);
+        let di_end = if target.distance_influence > base.distance_influence {
+            f64::from(target.distance_influence)
+        } else {
+            f64::from(target.distance_influence).clamp(5.0, 12.0)
+        };
+        p.distance_influence = log_lerp(di_start, di_end, t);
+    }
+
+    for i in 0..CLASS_DIALS {
+        if base.class_dials[i] != target.class_dials[i] {
+            p.class_dials[i] = interp_pos_factor(base.class_dials[i], target.class_dials[i], t);
+        }
+    }
+    p.fast_road_factor = interp_pos_factor(base.fast_road_factor, target.fast_road_factor, t);
+    p.park_factor = interp_pos_factor(base.park_factor, target.park_factor, t);
+    p.sight_factor = interp_pos_factor(base.sight_factor, target.sight_factor, t);
+    p.busy_factor = interp_pos_factor(base.busy_factor, target.busy_factor, t);
+    p.moderate_factor = interp_pos_factor(base.moderate_factor, target.moderate_factor, t);
+    p.beside_busy_factor = interp_pos_factor(base.beside_busy_factor, target.beside_busy_factor, t);
+    p.vibrant_busy_factor = interp_pos_factor(base.vibrant_busy_factor, target.vibrant_busy_factor, t);
+    p.footway_factor = interp_pos_factor(base.footway_factor, target.footway_factor, t);
+    p.sidewalk_factor = interp_pos_factor(base.sidewalk_factor, target.sidewalk_factor, t);
+    p.car_toll_priority = interp_pos_factor(base.car_toll_priority, target.car_toll_priority, t);
+    p.car_ferry_priority = interp_pos_factor(base.car_ferry_priority, target.car_ferry_priority, t);
+    p.alleycat_alley = interp_pos_factor(base.alleycat_alley, target.alleycat_alley, t);
+
+    let base_vib = base.effective_vibrant_factor();
+    let target_vib = target.effective_vibrant_factor();
+    if base_vib != target_vib {
+        p.vibrant_factor = 1.0;
+        p.char_factors[CH_VIBRANT] = interp_pos_factor(base_vib, target_vib, t);
+    }
+    for i in 1..CHAR_CHANNELS {
+        if base.char_factors[i] != target.char_factors[i] {
+            p.char_factors[i] = interp_pos_factor(base.char_factors[i], target.char_factors[i], t);
+        }
+    }
+    p.char_max_boost = lerp(f64::from(base.char_max_boost), f64::from(target.char_max_boost), t);
+
+    if !base.custom_char.is_empty() || !target.custom_char.is_empty() {
+        let mut names: Vec<&str> = base.custom_char.iter().chain(target.custom_char.iter()).map(|(k, _)| k.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let lookup = |list: &[(String, f32)], name: &str| list.iter().find(|(k, _)| k == name).map_or(1.0, |(_, f)| *f);
+        p.custom_char = names
+            .into_iter()
+            .filter_map(|name| {
+                let v = interp_pos_factor(lookup(&base.custom_char, name), lookup(&target.custom_char, name), t);
+                (v != 1.0).then(|| (name.to_string(), v))
+            })
+            .collect();
+    }
+
+    p.right = interp_pos_factor(base.right, target.right, t);
+    p.left = interp_pos_factor(base.left, target.left, t);
+    p.sharp_extra = interp_pos_factor(base.sharp_extra, target.sharp_extra, t);
+    p.left_across_busy = interp_pos_factor(base.left_across_busy, target.left_across_busy, t);
+    p.left_across_busy_light = interp_pos_factor(base.left_across_busy_light, target.left_across_busy_light, t);
+    p.enter_busy = interp_pos_factor(base.enter_busy, target.enter_busy, t);
+    p.cross_busy = interp_pos_factor(base.cross_busy, target.cross_busy, t);
+    p.cross_busy_light = interp_pos_factor(base.cross_busy_light, target.cross_busy_light, t);
+    p.cross_moderate = interp_pos_factor(base.cross_moderate, target.cross_moderate, t);
+    p.through_busy = interp_pos_factor(base.through_busy, target.through_busy, t);
+    p.through_busy_light = interp_pos_factor(base.through_busy_light, target.through_busy_light, t);
+    p.car_motorway_extra = lerp(f64::from(base.car_motorway_extra), f64::from(target.car_motorway_extra), t);
+    p.car_trunk_extra = lerp(f64::from(base.car_trunk_extra), f64::from(target.car_trunk_extra), t);
+    p.car_turn_extra = interp_pos_factor(base.car_turn_extra, target.car_turn_extra, t);
+    p.car_turn_per_km = interp_pos_factor(base.car_turn_per_km, target.car_turn_per_km, t);
+    p.car_turn_max = interp_pos_factor(base.car_turn_max, target.car_turn_max, t);
+    p.car_bend_extra = interp_pos_factor(base.car_bend_extra, target.car_bend_extra, t);
+    p.absent_side_factor = lerp(f64::from(base.absent_side_factor), f64::from(target.absent_side_factor), t);
+
+    if target.hills != base.hills || target.hills_strength != base.hills_strength {
+        if target.hills != "any" {
+            let start_h = if base.hills == target.hills { f64::from(base.hills_strength) } else { 0.0 };
+            p.hills = target.hills.clone();
+            p.hills_strength = lerp(start_h, f64::from(target.hills_strength), t);
+        } else {
+            p.hills = base.hills.clone();
+            p.hills_strength = lerp(f64::from(base.hills_strength), 0.0, t);
+        }
+    }
+
+    apply_modifiers(&mut p, mode, modifiers, true);
+    p
+}
+
+/// Deterministic preference utility in `[0, 1]` for a route candidate under
+/// caller-supplied `preferences` and/or `character` channels (`target` relative
+/// to `base`). Evaluated identically across all sweep candidates so Pareto
+/// pruning guarantees strict monotonicity in `(duration, preferenceScore)`.
+pub fn evaluate_custom_preferences(
+    mode: Mode,
+    base: &Params,
+    target: &Params,
+    legs: &[SummaryLeg<'_>],
+    summary: &RouteSummary,
+    scale: ObjectiveScale,
+) -> ObjectiveEval {
+    let mut total_m = 0.0f64;
+    let mut char_weighted = [0.0f64; CHAR_CHANNELS];
+    let mut char_active_m = [0.0f64; CHAR_CHANNELS];
+    let mut park_m = 0.0f64;
+    let mut sight_weighted = 0.0f64;
+    let mut class_m = [0.0f64; CLASS_DIALS];
+    let mut fast_m = 0.0f64;
+    let mut busy_weighted = 0.0f64;
+    let mut missing_sidewalk_m = 0.0f64;
+    let mut toll_m = 0.0f64;
+    let mut ferry_m = 0.0f64;
+
+    // Collect union of custom character channel names that differ between base and target.
+    let mut custom_dials: Vec<(&str, f64, f64)> = Vec::new(); // (name, log_weight, weighted_len)
+    {
+        let mut names: Vec<&str> = base.custom_char.iter().chain(target.custom_char.iter()).map(|(k, _)| k.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        let lookup = |list: &[(String, f32)], name: &str| list.iter().find(|(k, _)| k == name).map_or(1.0, |(_, f)| *f);
+        for name in names {
+            let bf = f64::from(lookup(&base.custom_char, name));
+            let tf = f64::from(lookup(&target.custom_char, name));
+            if bf > 0.0 && tf > 0.0 && (tf / bf - 1.0).abs() > 1e-4 {
+                custom_dials.push((name, (tf / bf).ln(), 0.0));
+            }
+        }
+    }
+
+    for leg in legs {
+        let g = leg.g;
+        for (piece_idx, piece) in leg.route.pieces.iter().enumerate() {
+            let len = piece.len.max(0.0);
+            if len == 0.0 {
+                continue;
+            }
+            total_m += len;
+            let e = (piece.de >> 1) as usize;
+            let area = g.area(e);
+            let w = g.way_of(piece.de);
+            let inf = w.infra_for(piece.de & 1 == 1);
+
+            if mode != Mode::Car {
+                for b in 0..CHAR_CHANNELS {
+                    char_weighted[b] += len * edge_char_builtin_score(g, e, b);
+                    if edge_char_builtin_active(g, e, b) {
+                        char_active_m[b] += len;
+                    }
+                }
+                for (name, _, acc) in &mut custom_dials {
+                    if let Some(slot) = g.char_channel_slot(name) {
+                        *acc += len * f64::from(g.char_score(e, slot));
+                    }
+                }
+                if area & graph::AREA_PARK != 0 {
+                    park_m += len;
+                }
+                let grade = graph::sight_grade(area);
+                if grade > 0 {
+                    sight_weighted += len * (f64::from(grade) / f64::from(graph::SIGHT_GRADES));
+                }
+            }
+
+            let protected = mode == Mode::Bike && target.protected_as_cycleway && inf == kinds::INFRA_PROTECTED;
+            let dial_idx = class_dial_index(&w, protected);
+            class_m[dial_idx] += len;
+
+            if mode == Mode::Bike && !protected && w.rc() != RoadClass::Cycleway {
+                let fast_speed = w.maxspeed(piece.de & 1 == 1).is_some_and(|s| s >= 64.0);
+                if fast_speed || w.lanes >= 4 {
+                    fast_m += len;
+                }
+            }
+            if mode == Mode::Walk && piece_missing_sidewalk(leg, piece_idx, piece) {
+                missing_sidewalk_m += len;
+            }
+            if mode != Mode::Car {
+                let lv = traffic_level_of(g, leg.m, &w, piece.de);
+                if lv == kinds::BUSY {
+                    busy_weighted += len;
+                } else if lv == kinds::MODERATE {
+                    busy_weighted += 0.5 * len;
+                }
+            } else if let Some(cw) = g.car_ways.get(g.edge_way(e) as usize) {
+                if cw.flags & crate::car::CAR_TOLL != 0 {
+                    toll_m += len;
+                }
+                if cw.flags & crate::car::CAR_FERRY != 0 {
+                    ferry_m += len;
+                }
+            }
+        }
+    }
+
+    struct DialAcc {
+        total_w: f64,
+        score_acc: f64,
+        total_m: f64,
+        ref_dist: f64,
+    }
+    impl DialAcc {
+        #[inline]
+        fn avoid_rational(x: f64, ref_s: f64) -> f64 {
+            1.0 / (1.0 + x.max(0.0) / ref_s.max(1e-6))
+        }
+        #[inline]
+        fn seek_rational(x: f64, ref_s: f64) -> f64 {
+            let x = x.max(0.0);
+            x / (x + ref_s.max(1e-6))
+        }
+        #[inline]
+        fn add_score(&mut self, weight_mag: f64, dial_score: f64) {
+            if !weight_mag.is_finite() || weight_mag <= 1e-4 {
+                return;
+            }
+            self.total_w += weight_mag;
+            self.score_acc += weight_mag * dial_score.clamp(0.0, 1.0);
+        }
+        // Seeking (`weight > 0`) maximizes length share in `[0, 1]`; avoiding
+        // (`weight < 0`) penalizes absolute exposed meters against fixed baseline
+        // `ref_dist` so extra quiet detour distance can never dilute avoidance.
+        #[inline]
+        fn add_meters(&mut self, weight: f64, exposed_m: f64) {
+            if !weight.is_finite() || weight.abs() <= 1e-4 {
+                return;
+            }
+            let s = if weight > 0.0 {
+                if self.total_m > 0.0 {
+                    (exposed_m / self.total_m).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            } else {
+                Self::avoid_rational(exposed_m, self.ref_dist)
+            };
+            self.add_score(weight.abs(), s);
+        }
+        // Smooth non-saturating rational scoring for unbounded counts/ascent/sidewalk meters:
+        // baseline sits near 0.5 (never prematurely optimal on seek dials), and every
+        // reduction or increase registers smoothly at any magnitude.
+        #[inline]
+        fn add_rational(&mut self, weight: f64, val: f64, ref_s: f64) {
+            if !weight.is_finite() || weight.abs() <= 1e-4 {
+                return;
+            }
+            let s = if weight > 0.0 {
+                Self::seek_rational(val, ref_s)
+            } else {
+                Self::avoid_rational(val, ref_s)
+            };
+            self.add_score(weight.abs(), s);
+        }
+    }
+
+    let ref_dist = scale.base_distance_m.max(250.0);
+    let mut acc = DialAcc {
+        total_w: 0.0,
+        score_acc: 0.0,
+        total_m,
+        ref_dist,
+    };
+
+    let mut metrics = ObjectiveMetrics::default();
+
+    // Built-in character channels.
+    if mode != Mode::Car {
+        let ratios = [
+            f64::from(target.effective_vibrant_factor()) / f64::from(base.effective_vibrant_factor()).max(1e-6),
+            f64::from(target.char_factors[CH_INDIE]) / f64::from(base.char_factors[CH_INDIE]).max(1e-6),
+            f64::from(target.char_factors[CH_NIGHTLIFE]) / f64::from(base.char_factors[CH_NIGHTLIFE]).max(1e-6),
+            f64::from(target.char_factors[CH_FOOD]) / f64::from(base.char_factors[CH_FOOD]).max(1e-6),
+            f64::from(target.char_factors[CH_CULTURE]) / f64::from(base.char_factors[CH_CULTURE]).max(1e-6),
+            f64::from(target.char_factors[CH_WATERFRONT]) / f64::from(base.char_factors[CH_WATERFRONT]).max(1e-6),
+        ];
+        for (b, r) in ratios.into_iter().enumerate() {
+            if r > 0.0 && (r - 1.0).abs() > 1e-4 {
+                acc.add_meters(r.ln(), char_weighted[b]);
+                match b {
+                    CH_VIBRANT => metrics.vibrant_meters = Some(tenth(char_active_m[b])),
+                    CH_INDIE => metrics.indie_meters = Some(tenth(char_active_m[b])),
+                    CH_NIGHTLIFE => metrics.nightlife_meters = Some(tenth(char_active_m[b])),
+                    CH_FOOD => metrics.food_meters = Some(tenth(char_active_m[b])),
+                    CH_CULTURE => metrics.culture_meters = Some(tenth(char_active_m[b])),
+                    CH_WATERFRONT => metrics.waterfront_meters = Some(tenth(char_active_m[b])),
+                    _ => {}
+                }
+            }
+        }
+        for &(_, w, weighted) in &custom_dials {
+            acc.add_meters(w, weighted);
+        }
+        let park_r = f64::from(target.park_factor) / f64::from(base.park_factor).max(1e-6);
+        if park_r > 0.0 && (park_r - 1.0).abs() > 1e-4 {
+            acc.add_meters(park_r.ln(), park_m);
+            metrics.park_meters = Some(summary.parks.meters);
+        }
+        let sight_r = f64::from(target.sight_factor) / f64::from(base.sight_factor).max(1e-6);
+        if sight_r > 0.0 && (sight_r - 1.0).abs() > 1e-4 {
+            acc.add_meters(sight_r.ln(), sight_weighted);
+        }
+        let busy_r = if mode == Mode::Walk {
+            f64::from(target.beside_busy_factor) / f64::from(base.beside_busy_factor).max(1e-6)
+        } else {
+            f64::from(target.busy_factor) / f64::from(base.busy_factor).max(1e-6)
+        };
+        if busy_r > 0.0 && (busy_r - 1.0).abs() > 1e-4 {
+            acc.add_meters(busy_r.ln(), busy_weighted);
+            metrics.busy_meters = Some(summary.traffic.busy.meters);
+        }
+        if mode == Mode::Bike {
+            let fast_r = f64::from(target.fast_road_factor) / f64::from(base.fast_road_factor).max(1e-6);
+            if fast_r > 0.0 && (fast_r - 1.0).abs() > 1e-4 {
+                acc.add_meters(fast_r.ln(), fast_m);
+                metrics.fast_road_meters = Some(tenth(fast_m));
+            }
+            // Scofflaw `alleys` preference scales `alleycat_alley` instead of `class_dials[ALLEY]`.
+            if target.alleycat && base.alleycat && base.alleycat_alley > 0.0 && target.alleycat_alley > 0.0 {
+                let alley_r = f64::from(target.alleycat_alley) / f64::from(base.alleycat_alley);
+                if (alley_r - 1.0).abs() > 1e-4 {
+                    acc.add_meters(alley_r.ln(), class_m[ALLEY]);
+                }
+            }
+        }
+        // Walk `sidewalks` preference scales `absent_side_factor = 1 + (base - 1) * pref`.
+        if mode == Mode::Walk && base.absent_side_factor > 1.0 && target.absent_side_factor > 1.0 {
+            let sw_r = f64::from(target.absent_side_factor - 1.0) / f64::from(base.absent_side_factor - 1.0);
+            if sw_r > 0.0 && (sw_r - 1.0).abs() > 1e-4 {
+                // Higher `sidewalks` preference (`sw_r > 1`) avoids missing-sidewalk meters (`weight < 0`).
+                acc.add_rational(-sw_r.ln(), missing_sidewalk_m, ref_dist);
+                metrics.missing_sidewalk_meters = Some(tenth(missing_sidewalk_m));
+            }
+        }
+    } else {
+        let toll_r = f64::from(target.car_toll_priority) / f64::from(base.car_toll_priority).max(1e-6);
+        if toll_r > 0.0 && (toll_r - 1.0).abs() > 1e-4 {
+            acc.add_meters(toll_r.ln(), toll_m);
+        }
+        let ferry_r = f64::from(target.car_ferry_priority) / f64::from(base.car_ferry_priority).max(1e-6);
+        if ferry_r > 0.0 && (ferry_r - 1.0).abs() > 1e-4 {
+            acc.add_meters(ferry_r.ln(), ferry_m);
+        }
+    }
+
+    // Road-class dials.
+    for (i, &cm) in class_m.iter().enumerate() {
+        let r = f64::from(target.class_dials[i]) / f64::from(base.class_dials[i]).max(1e-6);
+        if r > 0.0 && (r - 1.0).abs() > 1e-4 {
+            acc.add_meters(r.ln(), cm);
+        }
+    }
+
+    // Crossings dial (higher `crossings` pref -> lower `cross_busy` price).
+    if mode != Mode::Car && base.cross_busy > 0.0 && target.cross_busy > 0.0 && (base.cross_busy / target.cross_busy - 1.0).abs() > 1e-4 {
+        let r = f64::from(base.cross_busy) / f64::from(target.cross_busy);
+        let x = f64::from(summary.crossings.busy_unsignalized) + 0.3 * f64::from(summary.crossings.moderate_unsignalized);
+        let ref_c = (scale.base_distance_m / 500.0).max(2.0);
+        acc.add_rational(r.ln(), x, ref_c);
+        metrics.unsignalized_busy_crossings = Some(summary.crossings.busy_unsignalized);
+    }
+
+    // Turns dial (higher `turns` pref -> lower turn price).
+    let turn_ratio = if mode == Mode::Car {
+        if base.car_turn_extra > 0.0 && target.car_turn_extra > 0.0 {
+            f64::from(base.car_turn_extra) / f64::from(target.car_turn_extra)
+        } else if base.car_turn_per_km > 0.0 && target.car_turn_per_km > 0.0 {
+            f64::from(base.car_turn_per_km) / f64::from(target.car_turn_per_km)
+        } else {
+            1.0
+        }
+    } else if mode == Mode::Bike && base.right > 0.0 && target.right > 0.0 {
+        f64::from(base.right) / f64::from(target.right)
+    } else {
+        1.0
+    };
+    if turn_ratio > 0.0 && (turn_ratio - 1.0).abs() > 1e-4 {
+        let ref_t = f64::from(scale.base_turns.max(4));
+        acc.add_rational(turn_ratio.ln(), f64::from(summary.turns), ref_t);
+        metrics.turns = Some(summary.turns);
+    }
+
+    // Hills dial.
+    if target.hills != base.hills || (target.hills_strength - base.hills_strength).abs() > 1e-4 {
+        let hill_w = match target.hills.as_str() {
+            "avoid" => -f64::from(target.hills_strength).max(0.5),
+            "seek" => f64::from(target.hills_strength).max(0.5),
+            _ => 0.0,
+        };
+        if hill_w != 0.0 {
+            let ref_a = scale.base_ascent_m.max(25.0);
+            acc.add_rational(hill_w, summary.ascent, ref_a);
+            metrics.ascent_meters = Some(summary.ascent);
+        }
+    }
+
+    let u = if acc.total_w > 0.0 {
+        (acc.score_acc / acc.total_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    metrics.preference_score = Some(round4(u));
+    ObjectiveEval {
+        raw_value: u,
+        score: round2(u * 100.0),
+        optimal: acc.total_w == 0.0 || u >= 1.0 - 1e-4,
+        metrics,
     }
 }
 
@@ -1284,5 +2170,412 @@ mod tests {
             assert!(frontier[0].duration < frontier[1].duration);
             assert!(frontier[0].eval.score < frontier[1].eval.score);
         }
+    }
+
+    #[test]
+    fn new_character_objectives_scenic_sights_and_custom_preferences() {
+        use crate::test_support::attach_character;
+
+        // Wire names and mode validation for all 8 new objectives + BudgetObjective::Custom.
+        for (obj, name, is_pen) in [
+            (Objective::Vibrant, "vibrant", false),
+            (Objective::Indie, "indie", false),
+            (Objective::Nightlife, "nightlife", false),
+            (Objective::Food, "food", false),
+            (Objective::Culture, "culture", false),
+            (Objective::Green, "green", false),
+            (Objective::Waterfront, "waterfront", false),
+            (Objective::Quiet, "quiet", true),
+        ] {
+            assert_eq!(obj.as_str(), name);
+            assert_eq!(obj.is_penalty(), is_pen, "{name}");
+            assert!(obj.validate_for_mode(Mode::Bike).is_ok());
+            assert!(obj.validate_for_mode(Mode::Walk).is_ok());
+            assert!(obj.validate_for_mode(Mode::Car).is_err());
+            assert_eq!(serde_json::to_string(&BudgetObjective::Named(obj)).unwrap(), format!("\"{name}\""));
+        }
+        assert_eq!(serde_json::to_string(&BudgetObjective::Custom).unwrap(), "\"custom\"");
+
+        // Diamond graph: direct edge 0 (~1.1 km), scenic/character detour edges 1+2 (~1.7 km)
+        // carrying parks, sights, all 6 character channels, and custom channel `street_art`.
+        let nodes = [[0, 0], [100_000, 0], [50_000, 60_000]];
+        let mut net = Network::new(&nodes);
+        {
+            let e = net.edge(0, 1);
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = kinds::BUSY;
+        }
+        for &(a, b) in &[(0, 2), (2, 1)] {
+            let e = net.edge(a, b);
+            e.way.road_class = RoadClass::Cycleway as u8;
+            e.way.level = kinds::QUIET;
+            e.way.infra = kinds::INFRA_PATH;
+            e.area = graph::AREA_PARK | (graph::SIGHT_GRADES << graph::AREA_SIGHT_SHIFT);
+        }
+        let mut g = net.build();
+        attach_character(
+            &mut g,
+            &["vibrant", "indie", "nightlife", "food", "culture", "waterfront", "street_art"],
+            &[
+                (0, &[15, 0, 15, 0, 0, 0, 0]), // direct arm is busy + commercial/nightlife
+                (1, &[12, 14, 15, 13, 15, 15, 15]),
+                (2, &[12, 14, 15, 13, 15, 15, 15]),
+            ],
+        );
+        let idx = CrossingIndex::new(&g);
+        let src = at(&g, 0, 0.0);
+        let dst = at(&g, 0, 1.0);
+        let base_p = Params::builtin("direct", None).unwrap();
+        let m_base = Metric::new(&g, base_p.clone());
+        let r_direct = route::assemble(&g, &m_base, &Search::new(&g).route(&g, &m_base, &src, &dst).unwrap(), &src, &dst);
+        let s_direct = summarize_route(&g, &m_base, &r_direct, &idx);
+        let scale = ObjectiveScale::from_summary(&s_direct);
+
+        // Route over the upper detour arm using a strongly scenic/green metric.
+        let p_detour = params_for_alpha(&base_p, Mode::Bike, Modifiers::default(), Objective::Scenic, 1.0);
+        let m_detour = Metric::new(&g, p_detour);
+        let r_detour = route::assemble(&g, &m_detour, &Search::new(&g).route(&g, &m_detour, &src, &dst).unwrap(), &src, &dst);
+        let s_detour = summarize_route(&g, &m_detour, &r_detour, &idx);
+        assert!(r_detour.distance > r_direct.distance);
+
+        let eval_pair = |obj: Objective| {
+            let e0 = evaluate_objective(
+                Mode::Bike,
+                obj,
+                &[SummaryLeg {
+                    g: &g,
+                    m: &m_base,
+                    crossings: &idx,
+                    route: &r_direct,
+                }],
+                &s_direct,
+                scale,
+            );
+            let e1 = evaluate_objective(
+                Mode::Bike,
+                obj,
+                &[SummaryLeg {
+                    g: &g,
+                    m: &m_detour,
+                    crossings: &idx,
+                    route: &r_detour,
+                }],
+                &s_detour,
+                scale,
+            );
+            (e0, e1)
+        };
+
+        // Scenic must include sight_meters and waterfront_meters, and beat direct arm.
+        let (sc0, sc1) = eval_pair(Objective::Scenic);
+        assert!(sc1.score > sc0.score, "scenic: {sc0:?} vs {sc1:?}");
+        assert!(sc1.metrics.sight_meters.unwrap_or(0.0) > 1000.0);
+        assert!(sc1.metrics.waterfront_meters.unwrap_or(0.0) > 1000.0);
+
+        for obj in [
+            Objective::Indie,
+            Objective::Food,
+            Objective::Culture,
+            Objective::Green,
+            Objective::Waterfront,
+            Objective::Quiet,
+        ] {
+            let (e0, e1) = eval_pair(obj);
+            assert!(e1.score > e0.score, "{obj:?}: detour {e1:?} should beat busy direct {e0:?}");
+        }
+
+        // Custom preferences + custom `.char` interpolation & evaluation (`street_art: 4.0`).
+        let mut target_p = base_p.clone();
+        target_p.custom_char = vec![("street_art".into(), 4.0)];
+        target_p.custom = true;
+        let mid_p = params_for_custom_alpha(&base_p, &target_p, Mode::Bike, Modifiers::default(), 0.5);
+        assert_eq!(mid_p.custom_char.len(), 1);
+        assert!(
+            (mid_p.custom_char[0].1 - 2.0).abs() < 1e-4,
+            "log midpoint of 1..4 is 2: {:?}",
+            mid_p.custom_char
+        );
+        let ce0 = evaluate_custom_preferences(
+            Mode::Bike,
+            &base_p,
+            &target_p,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_base,
+                crossings: &idx,
+                route: &r_direct,
+            }],
+            &s_direct,
+            scale,
+        );
+        let ce1 = evaluate_custom_preferences(
+            Mode::Bike,
+            &base_p,
+            &target_p,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_detour,
+                crossings: &idx,
+                route: &r_detour,
+            }],
+            &s_detour,
+            scale,
+        );
+        assert!(ce1.score > ce0.score, "custom street_art detour should outscore direct: {ce0:?} vs {ce1:?}");
+        assert!(ce1.metrics.preference_score.unwrap() > ce0.metrics.preference_score.unwrap());
+    }
+
+    #[test]
+    fn custom_preferences_scoring_avoids_detour_dilution_saturation_and_measures_sidewalks_and_alleys() {
+        use crate::preferences::{Preferences, resolve};
+        use crate::test_support::attach_character;
+
+        // Build a graph with:
+        // - edge 0: 500 m busy primary + maxed nightlife + missing sidewalks (no sidewalk flag)
+        // - edge 1: 1000 m quiet residential (extra detour leg)
+        // - edge 2: 200 m busy primary + maxed nightlife
+        // - edge 3: 500 m service alley (`W3_ALLEY`)
+        // - edge 4: 500 m footway/sidewalk (`W2_SIDEWALK`)
+        let nodes = [[0, 0], [45_000, 0], [135_000, 0], [153_000, 0], [198_000, 0], [243_000, 0]];
+        let mut net = Network::new(&nodes);
+        {
+            let e = net.edge(0, 1);
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = kinds::BUSY;
+            e.way.maxspeed_fwd = 60.0;
+            e.way.maxspeed_bwd = 60.0;
+        }
+        {
+            let e = net.edge(1, 2);
+            e.way.road_class = RoadClass::Residential as u8;
+            e.way.level = kinds::QUIET;
+            e.way.flags2 |= graph::W2_SIDEWALK;
+        }
+        {
+            let e = net.edge(2, 3);
+            e.way.road_class = RoadClass::Primary as u8;
+            e.way.level = kinds::BUSY;
+        }
+        {
+            let e = net.edge(3, 4);
+            e.way.road_class = RoadClass::Service as u8;
+            e.way.level = kinds::QUIET;
+            e.way.flags3 |= graph::W3_ALLEY;
+        }
+        {
+            let e = net.edge(4, 5);
+            e.way.road_class = RoadClass::Footway as u8;
+            e.way.level = kinds::QUIET;
+            e.way.flags2 |= graph::W2_SIDEWALK;
+        }
+        let mut g = net.build();
+        attach_character(&mut g, &["vibrant", "nightlife"], &[(0, &[15, 15]), (2, &[15, 15])]);
+        let idx = CrossingIndex::new(&g);
+
+        let route_over = |m: &Metric<'_>, edges: &[u32]| -> (Route, RouteSummary) {
+            let des: Vec<u32> = edges.iter().map(|&e| e * 2).collect();
+            let src = at(&g, edges[0], 0.0);
+            let dst = at(&g, *edges.last().unwrap(), 1.0);
+            let r = route::assemble(
+                &g,
+                m,
+                &crate::search::Found {
+                    weight: 100.0,
+                    des,
+                    sides: Vec::new(),
+                    same_edge: edges.len() == 1,
+                    settled: 0,
+                },
+                &src,
+                &dst,
+            );
+            let s = summarize_route(&g, m, &r, &idx);
+            (r, s)
+        };
+
+        // (a) No detour dilution on avoidance dials (`busy: 0.2`, `nightlife: 0.2`):
+        // Adding 1000 m of quiet street (edges [0, 1]) on top of edge 0 must NOT beat edge [0]!
+        let base_bike = Params::builtin("direct", None).unwrap();
+        let avoid_bike = Preferences::from_value(Mode::Bike, &serde_json::json!({"busy": 0.2, "nightlife": 0.2}))
+            .unwrap()
+            .apply(&base_bike, "direct")
+            .unwrap();
+        let m_bike = Metric::new(&g, base_bike.clone());
+        let (r_busy, s_busy) = route_over(&m_bike, &[0]);
+        let (r_diluted, s_diluted) = route_over(&m_bike, &[0, 1]);
+        let (r_less_busy, s_less_busy) = route_over(&m_bike, &[2]);
+        let scale = ObjectiveScale::from_summary(&s_busy);
+
+        let eval_bike = |target: &Params, r: &Route, s: &RouteSummary| {
+            evaluate_custom_preferences(
+                Mode::Bike,
+                &base_bike,
+                target,
+                &[SummaryLeg {
+                    g: &g,
+                    m: &m_bike,
+                    crossings: &idx,
+                    route: r,
+                }],
+                s,
+                scale,
+            )
+        };
+        let e_busy = eval_bike(&avoid_bike, &r_busy, &s_busy);
+        let e_diluted = eval_bike(&avoid_bike, &r_diluted, &s_diluted);
+        let e_less = eval_bike(&avoid_bike, &r_less_busy, &s_less_busy);
+        assert!(
+            (e_diluted.raw_value - e_busy.raw_value).abs() < 1e-9,
+            "extra quiet detour must not dilute avoidance score: {} vs {}",
+            e_diluted.raw_value,
+            e_busy.raw_value
+        );
+        assert!(e_less.score > e_busy.score, "fewer busy/nightlife meters must strictly improve score");
+
+        // (b) No premature `optimal = true` on `hills: 5` or `turns: 5`:
+        let seek_hills = Preferences::from_value(Mode::Bike, &serde_json::json!({"hills": 5.0}))
+            .unwrap()
+            .apply(&base_bike, "direct")
+            .unwrap();
+        let seek_turns = Preferences::from_value(Mode::Bike, &serde_json::json!({"turns": 5.0}))
+            .unwrap()
+            .apply(&base_bike, "direct")
+            .unwrap();
+        let mut s_base_ht = s_busy.clone();
+        s_base_ht.ascent = 80.0;
+        s_base_ht.turns = 8;
+        let ht_scale = ObjectiveScale::from_summary(&s_base_ht);
+        let mut s_more_ht = s_base_ht.clone();
+        s_more_ht.ascent = 200.0;
+        s_more_ht.turns = 16;
+
+        let leg = [SummaryLeg {
+            g: &g,
+            m: &m_bike,
+            crossings: &idx,
+            route: &r_busy,
+        }];
+        let eh_base = evaluate_custom_preferences(Mode::Bike, &base_bike, &seek_hills, &leg, &s_base_ht, ht_scale);
+        let eh_more = evaluate_custom_preferences(Mode::Bike, &base_bike, &seek_hills, &leg, &s_more_ht, ht_scale);
+        assert!(
+            !eh_base.optimal && eh_base.score < 60.0,
+            "hills:5 baseline must not short-circuit optimal: {eh_base:?}"
+        );
+        assert!(
+            eh_more.score > eh_base.score,
+            "more ascent must strictly outscore baseline: {eh_more:?} vs {eh_base:?}"
+        );
+
+        let et_base = evaluate_custom_preferences(Mode::Bike, &base_bike, &seek_turns, &leg, &s_base_ht, ht_scale);
+        let et_more = evaluate_custom_preferences(Mode::Bike, &base_bike, &seek_turns, &leg, &s_more_ht, ht_scale);
+        assert!(
+            !et_base.optimal && et_base.score < 60.0,
+            "turns:5 baseline must not short-circuit optimal: {et_base:?}"
+        );
+        assert!(
+            et_more.score > et_base.score,
+            "more turns must strictly outscore baseline: {et_more:?} vs {et_base:?}"
+        );
+
+        // (c) `crossings: 0.2` distinguishes 8 vs 3 unsignalized busy crossings without saturating:
+        let base_safer = Params::builtin("safer", None).unwrap();
+        let avoid_cross = Preferences::from_value(Mode::Bike, &serde_json::json!({"crossings": 0.2}))
+            .unwrap()
+            .apply(&base_safer, "safer")
+            .unwrap();
+        let mut s_8x = s_busy.clone();
+        s_8x.crossings.busy_unsignalized = 8;
+        let mut s_3x = s_busy.clone();
+        s_3x.crossings.busy_unsignalized = 3;
+        let ec_8 = evaluate_custom_preferences(Mode::Bike, &base_safer, &avoid_cross, &leg, &s_8x, scale);
+        let ec_3 = evaluate_custom_preferences(Mode::Bike, &base_safer, &avoid_cross, &leg, &s_3x, scale);
+        assert!(ec_3.score > ec_8.score + 5.0, "3 crossings must clearly beat 8 crossings: {ec_3:?} vs {ec_8:?}");
+
+        // (d) Walk `sidewalks: 5` rewards dropping missing-sidewalk meters, and Scofflaw `alleys: 4` rewards alleys:
+        let base_walk = Params::builtin("walk-direct", None).unwrap();
+        let pref_sw = resolve("walk", Some("direct"), Some(&serde_json::json!({"sidewalks": 5.0})), Modifiers::default())
+            .unwrap()
+            .params;
+        let m_walk = Metric::new(&g, base_walk.clone());
+        let (rw_nosw, sw_nosw) = route_over(&m_walk, &[0]); // busy road with no sidewalk -> missing_sidewalk_m > 400
+        let (rw_sw, sw_sw) = route_over(&m_walk, &[4]); // footway with sidewalk -> missing_sidewalk_m == 0
+        let w_scale = ObjectiveScale::from_summary(&sw_nosw);
+        let ew_nosw = evaluate_custom_preferences(
+            Mode::Walk,
+            &base_walk,
+            &pref_sw,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_walk,
+                crossings: &idx,
+                route: &rw_nosw,
+            }],
+            &sw_nosw,
+            w_scale,
+        );
+        let ew_sw = evaluate_custom_preferences(
+            Mode::Walk,
+            &base_walk,
+            &pref_sw,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_walk,
+                crossings: &idx,
+                route: &rw_sw,
+            }],
+            &sw_sw,
+            w_scale,
+        );
+        assert!(ew_nosw.metrics.missing_sidewalk_meters.unwrap() > 400.0);
+        assert_eq!(ew_sw.metrics.missing_sidewalk_meters.unwrap(), 0.0);
+        assert!(
+            ew_sw.score > ew_nosw.score + 20.0,
+            "sidewalks:5 must reward sidewalk route: {ew_sw:?} vs {ew_nosw:?}"
+        );
+
+        let base_scoff = Params::builtin("scofflaw", None).unwrap();
+        let pref_alley = resolve("bike", Some("scofflaw"), Some(&serde_json::json!({"alleys": 4.0})), Modifiers::default())
+            .unwrap()
+            .params;
+        let m_scoff = Metric::new(&g, base_scoff.clone());
+        let (rs_road, ss_road) = route_over(&m_scoff, &[1]);
+        let (rs_alley, ss_alley) = route_over(&m_scoff, &[3]);
+        let es_road = evaluate_custom_preferences(
+            Mode::Bike,
+            &base_scoff,
+            &pref_alley,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_scoff,
+                crossings: &idx,
+                route: &rs_road,
+            }],
+            &ss_road,
+            scale,
+        );
+        let es_alley = evaluate_custom_preferences(
+            Mode::Bike,
+            &base_scoff,
+            &pref_alley,
+            &[SummaryLeg {
+                g: &g,
+                m: &m_scoff,
+                crossings: &idx,
+                route: &rs_alley,
+            }],
+            &ss_alley,
+            scale,
+        );
+        assert!(
+            es_alley.score > es_road.score + 50.0,
+            "scofflaw alleys:4 must reward alley route: {es_alley:?} vs {es_road:?}"
+        );
+
+        // (e) Structural flag preservation when sweeping from `direct` fallback toward `safer` target:
+        let mid = params_for_custom_alpha(&base_bike, &avoid_cross, Mode::Bike, Modifiers::default(), 0.5);
+        assert_eq!(mid.rules, "safer");
+        assert!(mid.bike_crossings);
+        assert!(mid.protected_as_cycleway);
+        assert_eq!(mid.crossing_signal_radius, base_safer.crossing_signal_radius);
     }
 }

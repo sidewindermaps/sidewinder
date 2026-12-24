@@ -208,3 +208,363 @@ fn raised_distance_influence_keeps_hierarchy_weights_valid() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Exhaustive edge-by-edge admissibility matrix across BOTH `.char`-loaded graphs
+/// and `.areas`-only fallback graphs for all built-ins, multi-channel combos,
+/// pure avoidance (`quiet`), and custom `.char` channels.
+#[test]
+fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
+    use serde_json::json;
+    use sidewinder_core::kinds::{Climb, RoadClass};
+    use sidewinder_core::preferences::{Modifiers, resolve};
+
+    // Build a diverse graph mixing road classes, busy/moderate/quiet, parks,
+    // sights, vibrant areas, slopes, and varied `.char` intensities (including
+    // sparse inactive edges, partial nibbles, maxed multi-channel edges, and custom channels).
+    let mut net = Network::new(&[
+        [0, 0],
+        [5000, 0],
+        [10_000, 0],
+        [15_000, 0],
+        [20_000, 0],
+        [25_000, 0],
+        [30_000, 0],
+        [35_000, 0],
+        [40_000, 0],
+    ]);
+    let configs: [(RoadClass, u8, u8, f32); 8] = [
+        (RoadClass::Residential, sidewinder_core::kinds::QUIET, 0, 0.0),
+        (
+            RoadClass::Residential,
+            sidewinder_core::kinds::QUIET,
+            graph::AREA_VIBRANT | graph::AREA_VIBRANT_EXPLORE,
+            2.0,
+        ),
+        (RoadClass::Primary, sidewinder_core::kinds::BUSY, graph::AREA_BUSY | graph::AREA_VIBRANT, -3.0),
+        (RoadClass::Primary, sidewinder_core::kinds::BUSY, graph::AREA_BUSY, 5.0),
+        (
+            RoadClass::Cycleway,
+            sidewinder_core::kinds::QUIET,
+            graph::AREA_PARK | (graph::SIGHT_GRADES << graph::AREA_SIGHT_SHIFT),
+            0.0,
+        ),
+        (RoadClass::Footway, sidewinder_core::kinds::QUIET, graph::AREA_BUSY | graph::AREA_PARK, 0.0),
+        (
+            RoadClass::Secondary,
+            sidewinder_core::kinds::MODERATE,
+            graph::AREA_VIBRANT_EXPLORE | (4 << graph::AREA_SIGHT_SHIFT),
+            4.0,
+        ),
+        (RoadClass::Pedestrian, sidewinder_core::kinds::QUIET, graph::AREA_VIBRANT, 0.0),
+    ];
+    for (i, &(rc, lv, area, slope)) in configs.iter().enumerate() {
+        let e = net.edge(i as u32, (i + 1) as u32);
+        e.way.road_class = rc as u8;
+        e.way.level = lv;
+        e.area = area;
+        e.climb = Climb {
+            avg_slope: slope,
+            max_up_fwd: slope.max(0.0),
+            max_up_bwd: (-slope).max(0.0),
+            ..Climb::default()
+        };
+    }
+    let g_fallback = net.build();
+    let mut g_char = g_fallback.clone();
+    // Channels: [vibrant, indie, nightlife, food, culture, waterfront, street_art, bike_bus]
+    // Edge 0 and 3 remain inactive (testing 1-bit fast exit); edges 1,2,4,5,6,7 span single,
+    // partial, threshold, and saturated multi-channel combinations.
+    support::attach_character(
+        &mut g_char,
+        &["vibrant", "indie", "nightlife", "food", "culture", "waterfront", "street_art", "bike_bus"],
+        &[
+            (1, &[15, 15, 15, 15, 15, 15, 15, 15]),
+            (2, &[6, 0, 12, 8, 0, 0, 10, 0]),
+            (4, &[0, 0, 0, 0, 15, 15, 0, 12]),
+            (5, &[5, 7, 7, 7, 0, 0, 0, 0]), // below walk AREA_BUSY vibrant threshold
+            (6, &[10, 12, 0, 14, 9, 4, 15, 6]),
+            (7, &[0, 0, 15, 0, 0, 15, 8, 15]),
+        ],
+    );
+
+    let custom_char = |mut p: Params, entries: &[(&str, f32)]| -> Params {
+        p.custom_char = entries.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+        p.custom = true;
+        p
+    };
+
+    let bike_models: Vec<(&str, Params)> = vec![
+        ("safer", Params::builtin("safer", None).unwrap()),
+        ("direct", Params::builtin("direct", None).unwrap()),
+        ("explore", Params::builtin("explore", None).unwrap()),
+        ("scofflaw", Params::builtin("scofflaw", None).unwrap()),
+        ("bike-blank", Params::builtin("bike-blank", None).unwrap()),
+        (
+            "direct+nightlife=2",
+            resolve("bike", Some("direct"), Some(&json!({"nightlife": 2})), Modifiers::default())
+                .unwrap()
+                .params,
+        ),
+        (
+            "direct+multi(4,2,2)",
+            resolve(
+                "bike",
+                Some("direct"),
+                Some(&json!({"nightlife": 4, "food": 2, "indie": 2})),
+                Modifiers::default(),
+            )
+            .unwrap()
+            .params,
+        ),
+        (
+            "explore+all5",
+            resolve(
+                "bike",
+                Some("explore"),
+                Some(&json!({"vibrant": 5, "culture": 5, "waterfront": 5, "nightlife": 5})),
+                Modifiers::default(),
+            )
+            .unwrap()
+            .params,
+        ),
+        (
+            "direct+quiet_avoid",
+            resolve(
+                "bike",
+                Some("direct"),
+                Some(&json!({"vibrant": 0.2, "nightlife": 0.2, "food": 0.5})),
+                Modifiers::default(),
+            )
+            .unwrap()
+            .params,
+        ),
+        (
+            "direct+custom_boost",
+            custom_char(Params::builtin("direct", None).unwrap(), &[("street_art", 3.5), ("bike_bus", 2.0)]),
+        ),
+        (
+            "direct+custom_avoid",
+            custom_char(Params::builtin("direct", None).unwrap(), &[("street_art", 0.25)]),
+        ),
+        (
+            "explore+mixed_custom",
+            custom_char(
+                resolve("bike", Some("explore"), Some(&json!({"nightlife": 0.25})), Modifiers::default())
+                    .unwrap()
+                    .params,
+                &[("street_art", 4.0)],
+            ),
+        ),
+    ];
+
+    let walk_models: Vec<(&str, Params)> = vec![
+        ("walk-chill", Params::builtin("walk-chill", None).unwrap()),
+        ("walk-direct", Params::builtin("walk-direct", None).unwrap()),
+        ("walk-explore", Params::builtin("walk-explore", None).unwrap()),
+        ("walk-blank", Params::builtin("walk-blank", None).unwrap()),
+        (
+            "walk-direct+nightlife=2",
+            resolve("walk", Some("direct"), Some(&json!({"nightlife": 2})), Modifiers::default())
+                .unwrap()
+                .params,
+        ),
+        (
+            "walk-direct+multi(4,2,2)",
+            resolve(
+                "walk",
+                Some("direct"),
+                Some(&json!({"nightlife": 4, "food": 2, "indie": 2})),
+                Modifiers::default(),
+            )
+            .unwrap()
+            .params,
+        ),
+        (
+            "walk-explore+all5",
+            resolve(
+                "walk",
+                Some("explore"),
+                Some(&json!({"vibrant": 5, "culture": 5, "waterfront": 5})),
+                Modifiers::default(),
+            )
+            .unwrap()
+            .params,
+        ),
+        (
+            "walk-chill+quiet_avoid",
+            resolve("walk", Some("chill"), Some(&json!({"vibrant": 0.2, "nightlife": 0.2})), Modifiers::default())
+                .unwrap()
+                .params,
+        ),
+        (
+            "walk-direct+custom",
+            custom_char(Params::builtin("walk-direct", None).unwrap(), &[("street_art", 4.5), ("bike_bus", 0.3)]),
+        ),
+    ];
+
+    // Check tight certified bounds for key pairs.
+    let direct_bike = &bike_models[1].1;
+    let direct_night2 = &bike_models[5].1;
+    let direct_multi = &bike_models[6].1;
+    let direct_quiet = &bike_models[8].1;
+    let l_night2 = cost::lowering(direct_bike, direct_night2, false).expect("direct -> nightlife=2");
+    assert!((l_night2 - 2.0).abs() < 0.05, "expected tight lambda ~2.0 (<= 3.0 shared), got {l_night2}");
+    let l_multi = cost::lowering(direct_bike, direct_multi, false).expect("direct -> multi(4,2,2)");
+    assert!(
+        (l_multi - direct_multi.char_max()).abs() < 1e-4 && l_multi <= 5.0,
+        "capped convex multi-channel must equal char_max() <= 5.0, got {l_multi} vs {}",
+        direct_multi.char_max()
+    );
+    let l_quiet = cost::lowering(direct_bike, direct_quiet, false).expect("direct -> quiet avoid");
+    assert_eq!(l_quiet, 1.0, "pure character avoidance must keep lambda == 1.0");
+
+    for (g_label, g) in [("with_char", &g_char), ("areas_fallback", &g_fallback)] {
+        for family in [&bike_models, &walk_models] {
+            let metrics: Vec<Metric<'_>> = family.iter().map(|(_, p)| Metric::lazy(g, p.clone())).collect();
+            for ((name, _), m) in family.iter().zip(&metrics) {
+                for de in 0..(g.n_edges() as u32 * 2) {
+                    let actual = m.weight(de);
+                    if actual.is_finite() {
+                        let e = (de >> 1) as usize;
+                        assert!(
+                            m.min_per_m * g.edge_len(e) <= actual + actual * 1e-5,
+                            "{g_label} {name} de={de}: min_per_m*len={} > actual={actual}",
+                            m.min_per_m * g.edge_len(e)
+                        );
+                    }
+                }
+            }
+            for ((s_name, sp), ms) in family.iter().zip(&metrics) {
+                for ((t_name, tp), mt) in family.iter().zip(&metrics) {
+                    for opened in [false, true] {
+                        let Some(lambda) = cost::lowering(sp, tp, opened) else {
+                            continue;
+                        };
+                        assert!(lambda.is_finite() && lambda >= 1.0, "{s_name} -> {t_name}: invalid {lambda}");
+                        for de in 0..(g.n_edges() as u32 * 2) {
+                            let ws = ms.weight(de);
+                            let wt = mt.weight(de);
+                            if wt.is_finite() {
+                                assert!(
+                                    wt * lambda >= ws * (1.0 - 1e-5),
+                                    "{g_label} {s_name} -> {t_name} (opened={opened}) de={de}: wt*λ={} < ws={ws} (wt={wt}, λ={lambda})",
+                                    wt * lambda
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Conditional `char_hash` stamping: mutating `.char` invalidates `.w` and `.tt`
+/// sidecars ONLY for profiles that depend on street character (`explore`,
+/// `walk-explore`, `walk-chill`, custom character profiles) while non-character
+/// profiles (`safer`, `direct`, `walk-direct`, `car`) continue loading cleanly.
+#[test]
+fn char_hash_conditional_stamping_invalidates_only_character_profiles() {
+    use serde_json::json;
+    use sidewinder_core::hierarchy::turn_table;
+    use sidewinder_core::preferences::{Modifiers, resolve};
+    use std::sync::{Arc, OnceLock};
+
+    let mut net = Network::new(&[[0, 0], [10_000, 0], [20_000, 0], [10_000, 10_000]]);
+    for &(a, b) in &[(0, 1), (1, 2), (0, 3), (3, 2)] {
+        let e = net.edge(a, b);
+        e.way.road_class = sidewinder_core::kinds::RoadClass::Residential as u8;
+    }
+    let mut g = net.build();
+    support::attach_character(&mut g, &["vibrant", "nightlife"], &[(0, &[12, 8])]);
+
+    let dir = std::env::temp_dir().join(format!("sidewinder-char-stamp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hier = dir.join("g.swmap.hier");
+    let j = Junctions::of(&g);
+    let order = hierarchy::junction_order(&j, &OrderParams::default());
+    let h = hierarchy::junction_hierarchy(&j, &order).unwrap();
+    h.write(&hier, &json!({"graph": hierarchy::stamp_of(&g)})).unwrap();
+    let loaded = hierarchy::load(&hier, &g).unwrap();
+    let loaded_id = loaded.id().to_string();
+    let hier_arc = Arc::new(loaded.hierarchy);
+    let down_arc = loaded.down.map(Arc::new);
+    let down = down_arc.as_deref().unwrap();
+    let order_lock = Arc::new(OnceLock::new());
+
+    let non_char_profiles: Vec<(&str, Params)> = vec![
+        ("safer", Params::builtin("safer", None).unwrap()),
+        ("direct", Params::builtin("direct", None).unwrap()),
+        ("walk-direct", Params::builtin("walk-direct", None).unwrap()),
+    ];
+    let char_profiles: Vec<(&str, Params)> = vec![
+        ("explore", Params::builtin("explore", None).unwrap()),
+        ("walk-explore", Params::builtin("walk-explore", None).unwrap()),
+        ("walk-chill", Params::builtin("walk-chill", None).unwrap()),
+        (
+            "custom-nightlife",
+            resolve("bike", Some("direct"), Some(&json!({"nightlife": 3})), Modifiers::default())
+                .unwrap()
+                .params,
+        ),
+    ];
+
+    let mut tt_paths: Vec<(&str, bool, std::path::PathBuf)> = Vec::new();
+    for (expects_invalidation, list) in [(false, &non_char_profiles), (true, &char_profiles)] {
+        for (label, p) in list {
+            assert_eq!(p.depends_on_character(), expects_invalidation, "{label}");
+            let wp = weights::Profile::of(&g, label, p);
+            let wc = weights::customize(&g, &hier_arc, down, &wp);
+            weights::write(&weights::path_for(&hier, &wp), &g, &loaded_id, &wp, &wc, &json!({})).unwrap();
+            if let Some(tp) = turn_table::Profile::of(&g, label, p) {
+                let tt_path = turn_table::path_for(&hier, &tp);
+                let tc = turn_table::customize(&g, &hier_arc, down, &tp);
+                turn_table::write(&tt_path, &g, &loaded_id, &tp, &tc, &json!({})).unwrap();
+                tt_paths.push((label, expects_invalidation, tt_path));
+            }
+        }
+    }
+
+    // Before `.char` refresh: every profile's `.w` and `.tt` loads cleanly.
+    let pool_v1 = Pool::load(&hier, &g).unwrap();
+    assert_eq!(pool_v1.profiles.len(), non_char_profiles.len() + char_profiles.len());
+    assert!(pool_v1.refused.is_empty(), "{:?}", pool_v1.refused);
+    for (label, _, tt_path) in &tt_paths {
+        assert!(
+            turn_table::load(tt_path, &g, &loaded_id, hier_arc.clone(), down_arc.clone(), order_lock.clone()).is_ok(),
+            "v1 tt {label} must load"
+        );
+    }
+
+    // Mutate `.char` sidecar to v2 (different `char_id`).
+    support::attach_character(&mut g, &["vibrant", "nightlife"], &[(0, &[15, 14]), (1, &[9, 0])]);
+
+    // After `.char` refresh: ONLY character-dependent profiles are refused!
+    let pool_v2 = Pool::load(&hier, &g).unwrap();
+    let loaded_names: Vec<&str> = pool_v2.profiles.iter().map(|p| p.name.as_str()).collect();
+    for (label, _) in &non_char_profiles {
+        assert!(
+            loaded_names.contains(label),
+            "non-character profile {label} must STILL load after .char refresh; loaded={loaded_names:?}"
+        );
+    }
+    for (label, _) in &char_profiles {
+        assert!(
+            !loaded_names.contains(label),
+            "character profile {label} must be refused after .char refresh; loaded={loaded_names:?}"
+        );
+    }
+    let char_tt_count = tt_paths.iter().filter(|(_, invalid, _)| *invalid).count();
+    assert_eq!(pool_v2.refused.len(), char_profiles.len() + char_tt_count);
+
+    for (label, expects_invalidation, tt_path) in &tt_paths {
+        let res = turn_table::load(tt_path, &g, &loaded_id, hier_arc.clone(), down_arc.clone(), order_lock.clone());
+        if *expects_invalidation {
+            assert!(res.is_err(), "v2 tt {label} must be refused after .char refresh");
+        } else {
+            assert!(res.is_ok(), "v2 tt {label} must STILL load after .char refresh: {:?}", res.err());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

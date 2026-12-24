@@ -90,6 +90,7 @@ impl App {
         let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
         let maps = self.plan(&[from, from])?;
         let map = maps[0];
+        street::validate_character_on_maps(&body.street().custom_char, &[map])?;
         let resolved = body.avoid.resolve_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let start = map.snap(&m, from)?;

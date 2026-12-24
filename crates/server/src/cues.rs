@@ -481,6 +481,8 @@ fn pick_landmarks(
         filter: &every,
         exclude: &[],
         only: None,
+        open_at: None,
+        open_filter: None,
     };
     let along = match source.along(line, &ask) {
         Ok(Some(a)) => a,
@@ -645,6 +647,8 @@ mod tests {
             filter: &PlaceFilter::default(),
             exclude: &[],
             only: None,
+            open_at: None,
+            open_filter: None,
         };
         let found = list.along(&line, &ask).unwrap().unwrap().found.ok().unwrap();
         (found.places, line)

@@ -1,8 +1,15 @@
 //! Cost model parameters, built-in profiles, parameter validation, and bounds.
 
 use super::lowering::{car_priority_max, modifier_factor_max};
+use crate::graph::{CH_VIBRANT, CHAR_CHANNELS, validate_channel_name};
 
 pub const INF: f32 = f32::INFINITY;
+
+/// Default ceiling on combined positive street-character boost.
+pub const DEFAULT_CHAR_MAX_BOOST: f32 = 3.5;
+
+/// Hard upper bound on effective positive street-character boost.
+pub const MAX_CHAR_BOOST: f32 = 5.0;
 
 /// Bump whenever a change alters any model's stretch weights or turn and
 /// crossing costs. Hierarchy weight files depend on these and are stamped
@@ -37,9 +44,16 @@ pub const INF: f32 = f32::INFINITY;
 /// behind new fields (`sidewalk_factor`, `quiet_unmarked_crossings`) left out
 /// of every other model's JSON, so no stored set, tile or weights file is
 /// read as theirs, and every other model's keys stay as they were.
+/// Not bumped for 3.5.0's street-character routing (`SWCHAR01`): `explore`
+/// and `walk-explore` move their own profile key hashes (`char_factors`), and
+/// every character-dependent profile (`depends_on_character()`) stamps
+/// `char_hash` into its `.w`/`.tt` metadata, so existing v11 sidecars for
+/// non-character profiles (`safer`, `direct`, `car`, `walk-direct`, `scofflaw`)
+/// remain valid and load without rebuild.
 pub const WEIGHTS_VERSION: u32 = 11;
 
-/// Legacy parameter aliases accepted by `--params`: `(legacy, canonical)`.
+/// Deprecated legacy parameter aliases accepted by `--params`: `(legacy, canonical)`.
+/// Deprecated in 3.5.0; slated for removal in 4.0.0.
 pub const PARAM_ALIASES: [(&str, &str); 3] = [
     ("lively_factor", "vibrant_factor"),
     ("lively_busy_factor", "vibrant_busy_factor"),
@@ -234,6 +248,20 @@ pub struct Params {
     /// crosswalk tagged unmarked over a quiet street keeps its priority, as an
     /// unmarked crossing node there already does, rather than the rules' 0.4.
     pub quiet_unmarked_crossings: bool,
+    /// Priority multipliers for the 6 built-in street-character channels
+    /// (`[vibrant, indie, nightlife, food, culture, waterfront]`). Omitted from
+    /// serialized JSON when all entries are `1.0` so non-character profile
+    /// hashes remain unchanged.
+    #[serde(default = "default_char_factors", skip_serializing_if = "is_all_one_char")]
+    pub char_factors: [f32; CHAR_CHANNELS],
+    /// Ceiling on combined positive street-character boost (default `3.5`).
+    /// Omitted from serialized JSON when equal to `DEFAULT_CHAR_MAX_BOOST`.
+    #[serde(default = "default_char_max_boost", skip_serializing_if = "is_default_char_max_boost")]
+    pub char_max_boost: f32,
+    /// Custom `.char` channel priority multipliers, sorted by channel name.
+    /// Omitted from serialized JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_char: Vec<(String, f32)>,
     /// A custom profile (v2's preferences, or blank), not a built-in: the
     /// server keeps its metric in a bounded cache rather than for good.
     /// Never in the model's JSON, so never in a key.
@@ -247,6 +275,22 @@ fn default_one() -> f32 {
 
 fn is_one(v: &f32) -> bool {
     *v == 1.0
+}
+
+fn default_char_factors() -> [f32; CHAR_CHANNELS] {
+    [1.0; CHAR_CHANNELS]
+}
+
+fn is_all_one_char(v: &[f32; CHAR_CHANNELS]) -> bool {
+    v.iter().all(|&x| x == 1.0)
+}
+
+fn default_char_max_boost() -> f32 {
+    DEFAULT_CHAR_MAX_BOOST
+}
+
+fn is_default_char_max_boost(v: &f32) -> bool {
+    *v == DEFAULT_CHAR_MAX_BOOST
 }
 
 /// An f32, or `null` for infinity: JSON has no infinity, and serde_json
@@ -324,6 +368,9 @@ impl Default for Params {
             fast_road_factor: 1.0,
             sidewalk_factor: 1.0,
             quiet_unmarked_crossings: false,
+            char_factors: [1.0; CHAR_CHANNELS],
+            char_max_boost: DEFAULT_CHAR_MAX_BOOST,
+            custom_char: Vec::new(),
             custom: false,
         }
     }
@@ -394,6 +441,111 @@ impl Params {
     #[inline]
     pub fn is_car(&self) -> bool {
         self.rules == "car"
+    }
+
+    /// Whether any street-character channel multiplier (built-in or custom) is non-neutral.
+    #[inline]
+    pub fn uses_character(&self) -> bool {
+        self.char_factors.iter().any(|&f| f != 1.0) || !self.custom_char.is_empty()
+    }
+
+    /// Whether this model's weights depend on a graph's `.char` sidecar
+    /// (for conditional hierarchy/turn-table `char_hash` stamping).
+    /// Non-character profiles (`safer`, `direct`, `car`, `walk-direct`,
+    /// `scofflaw`, `bike-blank`, `walk-blank`) return `false`.
+    #[inline]
+    pub fn depends_on_character(&self) -> bool {
+        !self.is_car() && (self.uses_character() || self.vibrant_factor != 1.0 || (self.foot && self.beside_busy_factor != self.vibrant_busy_factor))
+    }
+
+    /// Combined multiplier for the `vibrant` channel (`vibrant_factor * char_factors[CH_VIBRANT]`)
+    /// so `vibrant_factor` and `char_factors[CH_VIBRANT]` never double-count.
+    #[inline]
+    pub fn effective_vibrant_factor(&self) -> f32 {
+        self.vibrant_factor * self.char_factors[CH_VIBRANT]
+    }
+
+    /// Iterates over all effective character multipliers: `[effective_vibrant, indie,
+    /// nightlife, food, culture, waterfront, custom...]`.
+    #[inline]
+    pub(crate) fn all_char_factors(&self) -> impl Iterator<Item = f32> + '_ {
+        std::iter::once(self.effective_vibrant_factor())
+            .chain(self.char_factors[1..].iter().copied())
+            .chain(self.custom_char.iter().map(|(_, f)| *f))
+    }
+
+    /// Effective ceiling on combined positive character boost: `1.0` when no
+    /// channel factor exceeds `1.0`, otherwise
+    /// `char_max_boost.max(max_single_positive_factor).min(5.0)`.
+    #[inline]
+    pub fn char_effective_cap(&self) -> f32 {
+        let max_pos = self.all_char_factors().filter(|&f| f.is_finite() && f > 1.0).fold(1.0f32, f32::max);
+        if max_pos <= 1.0 {
+            return 1.0;
+        }
+        let base_cap = if self.char_max_boost.is_finite() {
+            self.char_max_boost.max(1.0)
+        } else {
+            DEFAULT_CHAR_MAX_BOOST
+        };
+        base_cap.max(max_pos).min(MAX_CHAR_BOOST)
+    }
+
+    /// Tight certified upper bound on `char_priority(e)` over any edge `e`
+    /// (both with `.char` loaded and on `.areas`-only fallback): `1.0` when no
+    /// positive factor exceeds `1.0`, otherwise `exp(B_max).min(char_effective_cap()) <= 5.0`.
+    pub fn char_max(&self) -> f32 {
+        let mut pos_count = 0usize;
+        let mut max_pos = 1.0f32;
+        let mut max_ln = 0.0f64;
+        let mut sum_ln = 0.0f64;
+        for f in self.all_char_factors() {
+            if f.is_finite() && f > 1.0 {
+                pos_count += 1;
+                if f > max_pos {
+                    max_pos = f;
+                }
+                let l = f64::from(f).ln();
+                if l > max_ln {
+                    max_ln = l;
+                }
+                sum_ln += l;
+            }
+        }
+        if pos_count == 0 {
+            return 1.0;
+        }
+        let cap = self.char_effective_cap();
+        if pos_count == 1 {
+            return max_pos.min(cap);
+        }
+        let b_max = max_ln + 0.35 * (sum_ln - max_ln);
+        let cap64 = f64::from(cap);
+        let raw = b_max.exp();
+        if raw >= cap64 { cap } else { (raw * (1.0 + 1e-6)).min(cap64) as f32 }
+    }
+
+    /// Tight certified lower bound on `char_priority(e)` over any edge `e`:
+    /// product of all active character factors `< 1.0` (`1.0` when none).
+    pub fn char_min(&self) -> f32 {
+        let mut neg_count = 0usize;
+        let mut single = 1.0f32;
+        let mut prod = 1.0f64;
+        for f in self.all_char_factors() {
+            if f.is_finite() && f < 1.0 {
+                if f <= 0.0 {
+                    return 0.0;
+                }
+                neg_count += 1;
+                single = f;
+                prod *= f64::from(f);
+            }
+        }
+        match neg_count {
+            0 => 1.0,
+            1 => single,
+            _ => (prod * (1.0 - 1e-6)) as f32,
+        }
     }
 
     /// Whether every turn and crossing price is at least nothing, so that
@@ -534,8 +686,9 @@ impl Params {
                 long_leg_weight: 1.0,
                 ..Params::builtin("direct", None)?
             },
-            // Explore: drawn to parks (x2), vibrant blocks (x1.4), and sights,
-            // while pricing turns and unlit crossings of busy traffic.
+            // Explore: drawn to parks (x2), sights (x3), and graded street character
+            // (vibrant x1.5, culture x1.25, waterfront x1.6), while pricing turns and
+            // unlit crossings of busy traffic.
             "explore" => Params {
                 rules: "gh-fun".into(),
                 distance_influence: 25.0,
@@ -550,7 +703,9 @@ impl Params {
                 bike_crossings: true,
                 crossing_signal_radius: 25.0,
                 park_factor: 2.0,
-                vibrant_factor: 1.4,
+                vibrant_factor: 1.0,
+                char_factors: [1.5, 1.0, 1.0, 1.0, 1.25, 1.6],
+                char_max_boost: DEFAULT_CHAR_MAX_BOOST,
                 // Past sights worth a detour: x3 for a detourScore of 10, x1.3 for a 4.
                 sight_factor: 3.0,
                 places_vibrant: true,
@@ -599,8 +754,10 @@ impl Params {
             "walk-explore" => Params {
                 beside_busy_factor: 0.5,
                 vibrant_busy_factor: 0.8,
-                park_factor: 2.5,
-                vibrant_factor: 1.4,
+                park_factor: 2.0,
+                vibrant_factor: 1.0,
+                char_factors: [1.6, 1.0, 1.0, 1.0, 1.35, 1.7],
+                char_max_boost: DEFAULT_CHAR_MAX_BOOST,
                 // Past sights: x4 for a detourScore of 10, x1.4 for a 4.
                 sight_factor: 4.0,
                 places_vibrant: true,
@@ -695,7 +852,12 @@ impl Params {
         let o: serde_json::Value = serde_json::from_str(o)?;
         for (k, x) in o.as_object().ok_or_else(|| anyhow::anyhow!("--params must be a JSON object"))? {
             let k = PARAM_ALIASES.iter().find(|(old, _)| old == k).map_or(k.as_str(), |(_, canon)| canon);
-            if v.get(k).is_none() && !matches!(k, "car_toll_priority" | "car_ferry_priority") {
+            if v.get(k).is_none()
+                && !matches!(
+                    k,
+                    "car_toll_priority" | "car_ferry_priority" | "char_factors" | "char_max_boost" | "custom_char"
+                )
+            {
                 anyhow::bail!("no parameter called {k}");
             }
             v[k] = x.clone();
@@ -830,6 +992,26 @@ impl Params {
         for (i, d) in self.class_dials.iter().enumerate() {
             anyhow::ensure!(*d >= 0.0, "class_dials[{i}] must be finite and nonnegative");
         }
+        anyhow::ensure!(
+            self.char_max_boost.is_finite() && (1.0..=MAX_CHAR_BOOST).contains(&self.char_max_boost),
+            "char_max_boost must be finite and in 1..={MAX_CHAR_BOOST}"
+        );
+        for (i, f) in self.char_factors.iter().enumerate() {
+            anyhow::ensure!(f.is_finite() && *f > 0.0, "char_factors[{i}] must be finite and more than 0");
+        }
+        anyhow::ensure!(self.effective_vibrant_factor().is_finite(), "vibrant_factor * char_factors[0] must be finite");
+        self.custom_char.sort_by(|a, b| a.0.cmp(&b.0));
+        for w in self.custom_char.windows(2) {
+            anyhow::ensure!(w[0].0 != w[1].0, "duplicate custom_char channel {:?}", w[0].0);
+        }
+        for (name, val) in &self.custom_char {
+            anyhow::ensure!(
+                crate::graph::builtin_channel_index(name).is_none(),
+                "custom_char cannot contain built-in channel {name:?}; use char_factors instead"
+            );
+            validate_channel_name(name)?;
+            anyhow::ensure!(val.is_finite() && *val > 0.0, "custom_char[{name:?}] must be finite and more than 0");
+        }
         Ok(())
     }
 
@@ -918,6 +1100,9 @@ impl Params {
             fast_road_factor,
             sidewalk_factor,
             quiet_unmarked_crossings,
+            char_factors,
+            char_max_boost,
+            custom_char,
             custom: _,
         } = self;
         let Params {
@@ -986,6 +1171,9 @@ impl Params {
             fast_road_factor: o_fast_road_factor,
             sidewalk_factor: o_sidewalk_factor,
             quiet_unmarked_crossings: o_quiet_unmarked_crossings,
+            char_factors: o_char_factors,
+            char_max_boost: o_char_max_boost,
+            custom_char: o_custom_char,
             custom: _,
         } = other;
 
@@ -1054,6 +1242,13 @@ impl Params {
             && finite_f32_eq(*fast_road_factor, *o_fast_road_factor)
             && finite_f32_eq(*sidewalk_factor, *o_sidewalk_factor)
             && quiet_unmarked_crossings == o_quiet_unmarked_crossings
+            && char_factors.iter().zip(o_char_factors).all(|(&a, &b)| finite_f32_eq(a, b))
+            && finite_f32_eq(*char_max_boost, *o_char_max_boost)
+            && custom_char.len() == o_custom_char.len()
+            && custom_char
+                .iter()
+                .zip(o_custom_char)
+                .all(|((ka, va), (kb, vb))| ka == kb && finite_f32_eq(*va, *vb))
     }
 }
 
@@ -1103,7 +1298,7 @@ pub(super) fn min_weight_per_m(p: &Params) -> f32 {
         };
         let fastest = (5.0_f32 * 1.05 / 3.6 * 1.2 * rules_max).max(15.0 / 3.6 * ferry_bonus);
         let areas = p.park_factor.max(1.0)
-            * p.vibrant_factor.max(1.0)
+            * p.char_max()
             * p.beside_busy_factor.max(1.0)
             * p.vibrant_busy_factor.max(1.0)
             * p.sight_factor.max(1.0)
@@ -1121,7 +1316,7 @@ pub(super) fn min_weight_per_m(p: &Params) -> f32 {
         * p.moderate_factor.max(1.0)
         * p.footway_factor.max(1.0)
         * p.park_factor.max(1.0)
-        * p.vibrant_factor.max(1.0)
+        * p.char_max()
         * p.sight_factor.max(1.0)
         * class_dial_max(p)
         * p.fast_road_factor.max(1.0)

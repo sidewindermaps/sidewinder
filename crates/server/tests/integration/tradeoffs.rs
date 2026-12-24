@@ -753,7 +753,8 @@ async fn strict_validation_rejects_invalid_modes_unknown_fields_and_explicit_nul
         json!({"waypoints": [A, B], "budget": {"extraDuration": -1}}),
         json!({"waypoints": [A, B], "budget": {"maxDuration": 0}}),
         // incompatible combinations
-        json!({"waypoints": [A, B], "preferences": {"parks": 2}, "budget": {"extraDuration": 300}}),
+        json!({"waypoints": [A, B], "preferences": {"parks": 2}, "optimize": "comfort", "budget": {"extraDuration": 300}}),
+        json!({"waypoints": [A, B], "character": {"street_art": 2}, "optimize": "comfort", "budget": {"extraDuration": 300}}),
         json!({"waypoints": [A, B], "passPlaces": {}, "budget": {"extraDuration": 300}}),
     ];
     for body in bad_route_budget {

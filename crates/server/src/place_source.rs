@@ -115,6 +115,53 @@ impl Scores {
     }
 }
 
+/// How a place source handles opening-hours matching when `openAt` is set.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenFilter {
+    /// Require the place to have known opening hours and be open at `openAt`.
+    Open,
+    /// Include places known to be open or whose opening hours are unknown (default).
+    #[default]
+    OpenOrUnknown,
+}
+
+/// Validates an `openAt` local wall-clock timestamp: strictly `YYYY-MM-DDTHH:MM`
+/// or `YYYY-MM-DDTHH:MM:SS` with no UTC offset (`Z`, `+HH:MM`, `-HH:MM`),
+/// fractional seconds, or whitespace.
+pub fn validate_open_at(raw: &str) -> Result<(), String> {
+    const MSG: &str = "openAt must be a local wall-clock timestamp YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS without a timezone offset or Z.";
+    let bytes = raw.as_bytes();
+    if bytes.len() != 16 && bytes.len() != 19 {
+        return Err(MSG.to_string());
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' || bytes[13] != b':' || (bytes.len() == 19 && bytes[16] != b':') {
+        return Err(MSG.to_string());
+    }
+    let digit_positions: &[usize] = if bytes.len() == 16 {
+        &[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+    } else {
+        &[0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+    };
+    if !digit_positions.iter().all(|&i| bytes[i].is_ascii_digit()) {
+        return Err(MSG.to_string());
+    }
+    let y: i32 = raw[0..4].parse().map_err(|_| MSG.to_string())?;
+    let m: u32 = raw[5..7].parse().map_err(|_| MSG.to_string())?;
+    let d: u32 = raw[8..10].parse().map_err(|_| MSG.to_string())?;
+    let h: u32 = raw[11..13].parse().map_err(|_| MSG.to_string())?;
+    let min: u32 = raw[14..16].parse().map_err(|_| MSG.to_string())?;
+    let sec: u32 = if bytes.len() == 19 {
+        raw[17..19].parse().map_err(|_| MSG.to_string())?
+    } else {
+        0
+    };
+    if chrono::NaiveDate::from_ymd_opt(y, m, d).is_none() || chrono::NaiveTime::from_hms_opt(h, min, sec).is_none() {
+        return Err(MSG.to_string());
+    }
+    Ok(())
+}
+
 /// What a route asks of the places along its line.
 #[derive(Clone, Copy)]
 pub struct AlongAsk<'a> {
@@ -131,6 +178,11 @@ pub struct AlongAsk<'a> {
     /// to the corridor, the filter and exclude). A source should return
     /// every matching id in the corridor whatever its usual cap (`limit`).
     pub only: Option<&'a [String]>,
+    /// Optional local wall-clock timestamp (`YYYY-MM-DDTHH:MM` or
+    /// `YYYY-MM-DDTHH:MM:SS`) for filtering places by opening hours.
+    pub open_at: Option<&'a str>,
+    /// Opening-hours filter mode when `open_at` is set (`Open` or `OpenOrUnknown`).
+    pub open_filter: Option<OpenFilter>,
 }
 
 /// The places along a line, from one snapshot.
@@ -211,5 +263,34 @@ mod tests {
         };
         assert_eq!(s.worth(), Some(8.0), "prominence isn't on the same scale");
         assert_eq!(Scores::default().worth(), None);
+    }
+
+    #[test]
+    fn validate_open_at_accepts_local_wall_clock_and_rejects_offsets_and_invalid_dates() {
+        assert!(validate_open_at("2026-06-15T19:30").is_ok());
+        assert!(validate_open_at("2026-06-15T19:30:45").is_ok());
+        assert!(validate_open_at("2024-02-29T00:00:00").is_ok());
+        assert!(validate_open_at("2026-12-31T23:59:59").is_ok());
+
+        for bad in [
+            "2026-06-15T19:30Z",
+            "2026-06-15T19:30:00Z",
+            "2026-06-15T19:30:00+00:00",
+            "2026-06-15T19:30:00-05:00",
+            "2026-06-15t19:30",
+            "2026-06-15 19:30",
+            "2026-06-15",
+            "2026-02-29T12:00",
+            "2026-02-30T12:00",
+            "2026-13-01T12:00",
+            "2026-06-15T24:00",
+            "2026-06-15T19:60",
+            "2026-06-15T19:30:60",
+            "2026-06-15T19:30.000",
+            " 2026-06-15T19:30",
+            "",
+        ] {
+            assert!(validate_open_at(bad).is_err(), "should reject {bad:?}");
+        }
     }
 }

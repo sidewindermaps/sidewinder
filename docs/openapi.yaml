@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sidewinder Routing & Transit API
-  version: 3.4.0
+  version: 3.5.0
   description: |
     HTTP API (`/v1`) served by `sidewinder serve` for bike, walk, public transit,
     bike-share, and car routing on OpenStreetMap.
@@ -633,6 +633,8 @@ paths:
                     region:
                       type: string
                       description: Optional target region id to prepare on; when omitted, prepares across every eligible region with customization enabled.
+                    character:
+                      $ref: "#/components/schemas/CharacterWeights"
       responses:
         "202":
           description: Profile identifier, current estimate readiness, and optional turn-table readiness
@@ -1110,7 +1112,7 @@ components:
           description: Built-in profile for the mode (e.g. `safer`, `direct`, `explore`, `scofflaw`, `chill`, `fastest`, `no-highways`, `fewer-turns`, or `blank`).
         preferences:
           type: ["object", "null"]
-          description: "Per-mode routing preference multipliers in `0.2..=5.0` (18 for `bike`, 16 for `walk`, 11 for `car`: `motorways`, `trunks`, `primary`, `secondary`, `tertiary`, `residential`, `service`, `tolls`, `ferries`, `turns`, `detour`)."
+          description: "Per-mode routing preference multipliers in `0.2..=5.0` (23 for `bike`, 21 for `walk` including street-character channels `vibrant`, `indie`, `nightlife`, `food`, `culture`, `waterfront`, and 11 for `car`: `motorways`, `trunks`, `primary`, `secondary`, `tertiary`, `residential`, `service`, `tolls`, `ferries`, `turns`, `detour`)."
           additionalProperties:
             type: number
             minimum: 0.2
@@ -1124,6 +1126,14 @@ components:
             stepFree: { type: boolean, description: Walk-only modifier }
             avoidTolls: { type: boolean, description: Car-only modifier applying a strong soft penalty to OSM toll ways }
             avoidFerries: { type: boolean, description: Car-only modifier applying a strong soft penalty to car ferries }
+
+    CharacterWeights:
+      type: object
+      description: "Optional custom `.char` sidecar channel multipliers in `0.2..=5.0` (bike and walk only; rejected on `car` and `scofflaw`). Built-in channel names (`vibrant`, `indie`, `nightlife`, `food`, `culture`, `waterfront`) must be sent in `preferences`."
+      additionalProperties:
+        type: number
+        minimum: 0.2
+        maximum: 5.0
 
     AvoidEntry:
       type: object
@@ -1189,6 +1199,15 @@ components:
         maxExtraDuration: { type: number, minimum: 0, maximum: 1800, default: 300, description: "Maximum extra seconds (routes only)" }
         maxExtraShare: { type: number, minimum: 0, maximum: 1, default: 0.15, description: "Maximum extra time as a fraction of the base route (routes only)" }
         busyGuard: { type: boolean, description: "Defaults to `true` on bike and `false` on foot" }
+        openAt:
+          type: string
+          pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2})?$"
+          description: "Optional local wall-clock timestamp (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC offset or `Z`) for opening-hours filtering"
+        openFilter:
+          type: string
+          enum: [open, openOrUnknown]
+          default: openOrUnknown
+          description: "Opening-hours matching policy when `openAt` is set (requires `openAt`)"
 
     Waypoint:
       oneOf:
@@ -1260,6 +1279,12 @@ components:
               type: boolean
               default: false
               description: "Include opt-in cost-model breakdown `explanation`."
+            character:
+              $ref: "#/components/schemas/CharacterWeights"
+            characterPlaces:
+              type: boolean
+              default: false
+              description: "Populate `summary.character.highlights[].places` from the mounted place source (bike and walk only; requires `summary: true`)."
             optimize:
               $ref: "#/components/schemas/TradeoffObjective"
             budget:
@@ -1272,13 +1297,18 @@ components:
 
     TradeoffObjective:
       type: string
-      enum: [comfort, scenic, flat, no-highways, fewer-turns]
-      description: "Optimization objective (`comfort`, `scenic`, `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, `flat` for `car`)."
+      enum: [comfort, scenic, vibrant, indie, nightlife, food, culture, green, waterfront, quiet, flat, no-highways, fewer-turns]
+      description: "Optimization objective (`comfort`, `scenic`, `vibrant`, `indie`, `nightlife`, `food`, `culture`, `green`, `waterfront`, `quiet`, `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, `flat` for `car`)."
+
+    BudgetObjective:
+      type: string
+      enum: [comfort, scenic, vibrant, indie, nightlife, food, culture, green, waterfront, quiet, flat, no-highways, fewer-turns, custom]
+      description: "Named optimization objective, or `custom` when sweeping caller-supplied `preferences` and/or `character` weights."
 
     BudgetRequest:
       type: object
       additionalProperties: false
-      description: "Duration-budget constraint returning the single highest-objective non-dominated route within budget. Requires `extraDuration`, `maxDuration`, or both. Cannot be combined with `profile` (use `budget.relativeTo`), `passPlaces`, or custom `preferences`; the response's `profile` echoes `relativeTo`."
+      description: "Duration-budget constraint returning the single highest-objective non-dominated route within budget. Requires `extraDuration`, `maxDuration`, or both. May be combined with `preferences` and/or `character` when `optimize` is omitted (`budget.optimize` reports `custom`). Cannot be combined with `profile` (use `budget.relativeTo`), `passPlaces`, or both `optimize` and custom `preferences`/`character`."
       properties:
         relativeTo:
           type: string
@@ -1304,16 +1334,27 @@ components:
       properties:
         ascentMeters: { type: number }
         busyMeters: { type: number }
+        cultureMeters: { type: number }
+        cultureShare: { type: number, minimum: 0, maximum: 1 }
         fastRoadMeters: { type: number }
+        foodMeters: { type: number }
+        foodShare: { type: number, minimum: 0, maximum: 1 }
+        greenShare: { type: number, minimum: 0, maximum: 1 }
         highwayShare: { type: number, minimum: 0, maximum: 1 }
+        indieMeters: { type: number }
+        indieShare: { type: number, minimum: 0, maximum: 1 }
         missingSidewalkMeters: { type: number }
         moderateMeters: { type: number }
         motorwayMeters: { type: number }
+        nightlifeMeters: { type: number }
+        nightlifeShare: { type: number, minimum: 0, maximum: 1 }
         paintedBusyMeters: { type: number }
         parkMeters: { type: number }
         pathMeters: { type: number }
         penalty: { type: number }
+        preferenceScore: { type: number, minimum: 0, maximum: 1 }
         scenicShare: { type: number, minimum: 0, maximum: 1 }
+        sightMeters: { type: number }
         signalizedBusyCrossings: { type: integer, minimum: 0 }
         steepClimbMeters: { type: number }
         trunkMeters: { type: number }
@@ -1322,6 +1363,9 @@ components:
         unsignalizedBusyCrossings: { type: integer, minimum: 0 }
         unsignalizedModerateCrossings: { type: integer, minimum: 0 }
         vibrantMeters: { type: number }
+        vibrantShare: { type: number, minimum: 0, maximum: 1 }
+        waterfrontMeters: { type: number }
+        waterfrontShare: { type: number, minimum: 0, maximum: 1 }
 
     BudgetMeta:
       type: object
@@ -1337,7 +1381,7 @@ components:
         - evaluated
         - frontierSize
       properties:
-        optimize: { $ref: "#/components/schemas/TradeoffObjective" }
+        optimize: { $ref: "#/components/schemas/BudgetObjective" }
         relativeTo: { type: string }
         baselineDuration: { type: number }
         budgetDuration: { type: number }
@@ -1350,8 +1394,9 @@ components:
 
     TradeoffsRequest:
       type: object
-      required: [waypoints, optimize]
+      required: [waypoints]
       additionalProperties: false
+      description: "Pareto trade-off frontier sweep. Supply either `optimize` or custom `character` channel weights (mutually exclusive)."
       properties:
         waypoints:
           type: array
@@ -1363,6 +1408,7 @@ components:
           enum: [bike, walk, car]
           default: bike
         optimize: { $ref: "#/components/schemas/TradeoffObjective" }
+        character: { $ref: "#/components/schemas/CharacterWeights" }
         relativeTo:
           type: string
           description: "Baseline profile id (defaults to `direct` for bike/walk, `fastest` for car)."
@@ -1440,6 +1486,7 @@ components:
         - $ref: "#/components/schemas/StreetChoice"
         - type: object
           properties:
+            character: { $ref: "#/components/schemas/CharacterWeights" }
             sides: { type: boolean }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
 
@@ -1517,6 +1564,7 @@ components:
               description: Target loop duration in seconds (mutually exclusive with `distance`; bike `300..=21600`, walk `360..=21600`)
             seed: { type: integer, default: 0 }
             sides: { type: boolean }
+            character: { $ref: "#/components/schemas/CharacterWeights" }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
             passPlaces: { $ref: "#/components/schemas/PassPlaces" }
             cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
@@ -1827,6 +1875,7 @@ components:
         id: { type: string }
         estimate: { type: string, enum: [own, shared, preparing, none] }
         preferences: { type: object, additionalProperties: { type: number } }
+        character: { type: object, additionalProperties: { type: number } }
 
     Attribution:
       type: object
@@ -1846,7 +1895,7 @@ components:
       required: [engine, version]
       properties:
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.3.0" }
+        version: { type: string, example: "3.5.0" }
         ms: { type: number }
         work: { type: integer }
         detourCapSkipped: { type: boolean }
@@ -1916,35 +1965,88 @@ components:
         unpaved: { $ref: "#/components/schemas/ShareMetric" }
         unmapped: { $ref: "#/components/schemas/ShareMetric" }
 
+    CharacterChannelSummary:
+      type: object
+      required: [intensity, meters, share]
+      properties:
+        intensity: { type: number, minimum: 0, maximum: 1 }
+        meters: { type: number, minimum: 0 }
+        share: { type: number, minimum: 0, maximum: 1 }
+
+    CharacterHighlight:
+      type: object
+      required: [from, length, street, themes, to]
+      properties:
+        from: { type: integer, minimum: 0 }
+        length: { type: number, minimum: 0 }
+        places:
+          type: array
+          items: { type: object }
+          description: "Populated when `characterPlaces: true` and a place source covers the highlight."
+        street: { type: string }
+        themes: { type: array, items: { type: string } }
+        to: { type: integer, minimum: 0 }
+
+    CharacterSummary:
+      type: object
+      required: [culture, food, highlights, indie, nightlife, vibrant, waterfront]
+      properties:
+        culture: { $ref: "#/components/schemas/CharacterChannelSummary" }
+        custom:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/CharacterChannelSummary" }
+        food: { $ref: "#/components/schemas/CharacterChannelSummary" }
+        highlights:
+          type: array
+          maxItems: 5
+          items: { $ref: "#/components/schemas/CharacterHighlight" }
+        indie: { $ref: "#/components/schemas/CharacterChannelSummary" }
+        nightlife: { $ref: "#/components/schemas/CharacterChannelSummary" }
+        vibrant: { $ref: "#/components/schemas/CharacterChannelSummary" }
+        waterfront: { $ref: "#/components/schemas/CharacterChannelSummary" }
+
+    CharacterDelta:
+      type: object
+      required: [cultureMeters, foodMeters, indieMeters, nightlifeMeters, vibrantMeters, waterfrontMeters]
+      properties:
+        cultureMeters: { type: number }
+        foodMeters: { type: number }
+        indieMeters: { type: number }
+        nightlifeMeters: { type: number }
+        vibrantMeters: { type: number }
+        waterfrontMeters: { type: number }
+
     RouteSummary:
       type: object
       required: [distance, duration, ascent, descent, turns, traffic, infra, crossings, surfaces, parks]
       properties:
+        ascent: { type: number }
+        character: { $ref: "#/components/schemas/CharacterSummary" }
+        crossings: { $ref: "#/components/schemas/CrossingSummary" }
+        descent: { type: number }
         distance: { type: number }
         duration: { type: number }
-        ascent: { type: number }
-        descent: { type: number }
-        turns: { type: integer, minimum: 0 }
-        traffic: { $ref: "#/components/schemas/TrafficSummary" }
         infra: { $ref: "#/components/schemas/InfraSummary" }
-        crossings: { $ref: "#/components/schemas/CrossingSummary" }
-        surfaces: { $ref: "#/components/schemas/SurfaceSummary" }
         parks: { $ref: "#/components/schemas/ShareMetric" }
+        surfaces: { $ref: "#/components/schemas/SurfaceSummary" }
+        traffic: { $ref: "#/components/schemas/TrafficSummary" }
+        turns: { type: integer, minimum: 0 }
 
     CostFactors:
       type: object
-      required: [roadClass, busyness, infra, crossings, turns, hills, parksAndVibrant, detour, modifiers, avoid]
+      required: [avoid, busyness, character, crossings, detour, hills, infra, modifiers, parksAndVibrant, roadClass, turns]
       properties:
-        roadClass: { type: number }
-        busyness: { type: number }
-        infra: { type: number }
-        crossings: { type: number }
-        turns: { type: number }
-        hills: { type: number }
-        parksAndVibrant: { type: number }
-        detour: { type: number }
-        modifiers: { type: number }
         avoid: { type: number }
+        busyness: { type: number }
+        character: { type: number }
+        crossings: { type: number }
+        detour: { type: number }
+        hills: { type: number }
+        infra: { type: number }
+        modifiers: { type: number }
+        parksAndVibrant: { type: number }
+        roadClass: { type: number }
+        turns: { type: number }
 
     ExplainedStretch:
       type: object
@@ -1997,6 +2099,7 @@ components:
         descent: { type: number }
         turns: { type: integer }
         busyMeters: { type: number }
+        character: { $ref: "#/components/schemas/CharacterDelta" }
         protectedMeters: { type: number }
         pathMeters: { type: number }
         unprotectedBusyMeters: { type: number }
@@ -2029,6 +2132,7 @@ components:
         candidateSpan: { type: array, minItems: 2, maxItems: 2, items: { type: integer } }
         baselineStreets: { type: array, items: { type: string } }
         candidateStreets: { type: array, items: { type: string } }
+        character: { $ref: "#/components/schemas/CharacterDelta" }
         durationDelta: { type: number }
         distanceDelta: { type: number }
         busyMetersDelta: { type: number }
@@ -2126,7 +2230,7 @@ components:
           type: array
           minItems: 1
           items: { $ref: "#/components/schemas/TradeoffOption" }
-        optimize: { $ref: "#/components/schemas/TradeoffObjective" }
+        optimize: { $ref: "#/components/schemas/BudgetObjective" }
         relativeTo: { type: string }
         refs:
           type: array
@@ -2219,7 +2323,7 @@ components:
       properties:
         ok: { type: boolean }
         engine: { type: string, const: sidewinder }
-        version: { type: string, example: "3.3.0" }
+        version: { type: string, example: "3.5.0" }
         source: { type: string, format: uri, example: "https://github.com/sidewindermaps/sidewinder" }
         modes: { type: object }
         maps:
@@ -2247,7 +2351,7 @@ components:
       required: [name, version]
       properties:
         name: { type: string, const: sidewinder }
-        version: { type: string, example: "3.3.0" }
+        version: { type: string, example: "3.5.0" }
 
     CoverageUnavailable:
       type: object

@@ -6,11 +6,12 @@
 
 use crate::cost::{self, Metric};
 use crate::crossings::Index as CrossingIndex;
-use crate::graph::{self, Graph};
+use crate::graph::{self, CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT, CH_WATERFRONT, CHAR_CHANNELS, Graph};
 use crate::kinds;
 use crate::route::{self, Route};
 use crate::summary::{
-    self, RouteSummary, SummaryLeg, infra_bucket, park_meters_of_piece, round4, route_crossings_legs, summarize_legs, tenth, traffic_level_of,
+    self, RouteSummary, SummaryLeg, edge_char_builtin_active, infra_bucket, park_meters_of_piece, round4, route_crossings_legs, summarize_legs, tenth,
+    traffic_level_of,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,6 +26,18 @@ const MIN_DIVERGENCE_M: f64 = 1.0;
 /// Maximum primary street names reported per side of a divergent corridor.
 const MAX_CORRIDOR_STREETS: usize = 5;
 
+/// Street-character exposure deltas (`candidate - baseline`) in metres.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterDelta {
+    pub culture_meters: f64,
+    pub food_meters: f64,
+    pub indie_meters: f64,
+    pub nightlife_meters: f64,
+    pub vibrant_meters: f64,
+    pub waterfront_meters: f64,
+}
+
 /// Measured top-level metric deltas (`candidate - baseline`).
 /// Every field reconciles directly against `candidate.summary - baseline.summary`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -32,6 +45,8 @@ const MAX_CORRIDOR_STREETS: usize = 5;
 pub struct ComparisonDelta {
     pub ascent: f64,
     pub busy_meters: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<CharacterDelta>,
     pub descent: f64,
     pub distance: f64,
     pub duration: f64,
@@ -48,9 +63,25 @@ pub struct ComparisonDelta {
 impl ComparisonDelta {
     /// Exact delta `candidate - baseline` derived from two standardized summaries.
     pub fn between(baseline: &RouteSummary, candidate: &RouteSummary) -> Self {
+        let character = if baseline.character.is_some() || candidate.character.is_some() {
+            let zero = summary::CharacterSummary::default();
+            let bc = baseline.character.as_ref().unwrap_or(&zero);
+            let cc = candidate.character.as_ref().unwrap_or(&zero);
+            Some(CharacterDelta {
+                culture_meters: tenth(cc.culture.meters - bc.culture.meters),
+                food_meters: tenth(cc.food.meters - bc.food.meters),
+                indie_meters: tenth(cc.indie.meters - bc.indie.meters),
+                nightlife_meters: tenth(cc.nightlife.meters - bc.nightlife.meters),
+                vibrant_meters: tenth(cc.vibrant.meters - bc.vibrant.meters),
+                waterfront_meters: tenth(cc.waterfront.meters - bc.waterfront.meters),
+            })
+        } else {
+            None
+        };
         Self {
             ascent: tenth(candidate.ascent - baseline.ascent),
             busy_meters: tenth(candidate.traffic.busy.meters - baseline.traffic.busy.meters),
+            character,
             descent: tenth(candidate.descent - baseline.descent),
             distance: tenth(candidate.distance - baseline.distance),
             duration: tenth(candidate.duration - baseline.duration),
@@ -77,6 +108,8 @@ pub struct Divergence {
     pub busy_meters_delta: f64,
     pub candidate_span: [usize; 2],
     pub candidate_streets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<CharacterDelta>,
     pub distance_delta: f64,
     pub duration_delta: f64,
     pub end_coord: [f64; 2],
@@ -272,6 +305,15 @@ pub fn compare_legs_with_summaries(
         let m_a = CorridorMetrics::measure(&flat_a, &a_range, a_span, cross_a, b_range.is_empty().then_some((b_span[0], cross_b)));
         let m_b = CorridorMetrics::measure(&flat_b, &b_range, b_span, cross_b, a_range.is_empty().then_some((a_span[0], cross_a)));
 
+        let div_character = delta.character.is_some().then(|| CharacterDelta {
+            culture_meters: tenth(m_b.char_meters[CH_CULTURE] - m_a.char_meters[CH_CULTURE]),
+            food_meters: tenth(m_b.char_meters[CH_FOOD] - m_a.char_meters[CH_FOOD]),
+            indie_meters: tenth(m_b.char_meters[CH_INDIE] - m_a.char_meters[CH_INDIE]),
+            nightlife_meters: tenth(m_b.char_meters[CH_NIGHTLIFE] - m_a.char_meters[CH_NIGHTLIFE]),
+            vibrant_meters: tenth(m_b.char_meters[CH_VIBRANT] - m_a.char_meters[CH_VIBRANT]),
+            waterfront_meters: tenth(m_b.char_meters[CH_WATERFRONT] - m_a.char_meters[CH_WATERFRONT]),
+        });
+
         divergences.push(Divergence {
             ascent_delta: tenth(m_b.ascent - m_a.ascent),
             baseline_span: a_span,
@@ -279,6 +321,7 @@ pub fn compare_legs_with_summaries(
             busy_meters_delta: tenth(m_b.busy_meters - m_a.busy_meters),
             candidate_span: b_span,
             candidate_streets: primary_streets(&flat_b.pieces[b_range.clone()]),
+            character: div_character,
             distance_delta: tenth(m_b.distance - m_a.distance),
             duration_delta: tenth(m_b.duration - m_a.duration),
             end_coord: round5_coord(end_coord),
@@ -336,6 +379,7 @@ struct FlatPiece {
     level: u8,
     unprotected_busy: bool,
     park_meters: f64,
+    char_meters: [f64; CHAR_CHANNELS],
     street: String,
     midpoint: [f64; 2],
     bearing: f64,
@@ -393,6 +437,12 @@ impl FlatRoute {
                 let level = traffic_level_of(g, m, &w, p.de);
                 let unprotected_busy = infra_bucket(m, &w, p.de, level) == 3;
                 let park_meters = park_meters_of_piece(g, p);
+                let e_idx = (p.de >> 1) as usize;
+                let char_meters = if m.is_car() {
+                    [0.0; CHAR_CHANNELS]
+                } else {
+                    std::array::from_fn(|c| if edge_char_builtin_active(g, e_idx, c) { p.len } else { 0.0 })
+                };
                 let name_id = if w.name != 0 {
                     w.name
                 } else {
@@ -428,6 +478,7 @@ impl FlatRoute {
                     level,
                     unprotected_busy,
                     park_meters,
+                    char_meters,
                     street,
                     midpoint,
                     bearing,
@@ -468,6 +519,7 @@ struct CorridorMetrics {
     busy_meters: f64,
     unprotected_busy_meters: f64,
     park_meters: f64,
+    char_meters: [f64; CHAR_CHANNELS],
     signalized_crossings: i32,
     unsignalized_crossings: i32,
 }
@@ -501,6 +553,9 @@ impl CorridorMetrics {
                 out.unprotected_busy_meters += p.len;
             }
             out.park_meters += p.park_meters;
+            for c in 0..CHAR_CHANNELS {
+                out.char_meters[c] += p.char_meters[c];
+            }
         }
         if !flat.ele.is_empty() && span[0] <= span[1] && span[1] < flat.ele.len() {
             out.ascent = route::climbing(&flat.ele[span[0]..=span[1]]).0;
@@ -749,6 +804,7 @@ pub(crate) fn route_overlap(g: &Graph, a: &Route, b: &Route) -> (f64, f64) {
                 level: 0,
                 unprotected_busy: false,
                 park_meters: 0.0,
+                char_meters: [0.0; CHAR_CHANNELS],
                 street: String::new(),
                 midpoint: [(first[0] + last[0]) * 0.5, (first[1] + last[1]) * 0.5],
                 bearing: 0.0,
@@ -922,7 +978,13 @@ mod tests {
         let cmp = compare_routes_same_metric(&g, &m, &r, &r, &idx);
         assert!(cmp.divergences.is_empty(), "expected no divergences: {cmp:?}");
         assert_eq!(cmp.shared_share, 1.0);
-        assert_eq!(cmp.delta, ComparisonDelta::default());
+        assert_eq!(
+            cmp.delta,
+            ComparisonDelta {
+                character: Some(CharacterDelta::default()),
+                ..ComparisonDelta::default()
+            }
+        );
     }
 
     #[test]
@@ -1061,5 +1123,45 @@ mod tests {
         let expected = round4(tenth(len0) / (2.0 * len0).max(len0 + len1));
         assert!((undir_ov - expected).abs() < 1e-3, "undir_ov={undir_ov} expected≈{expected} (dir={dir_ov})");
         assert!(undir_ov < 0.6, "repeated edge must not inflate undirected overlap toward 1.0: {undir_ov}");
+    }
+
+    #[test]
+    fn compare_reconciles_character_delta_and_divergences() {
+        use crate::test_support::attach_character;
+
+        let mut g = diamond_graph();
+        // Edge 1 is the direct busy arm; edges 3 and 4 are the upper detour arm.
+        // Give upper detour arm strong nightlife + food + waterfront scores.
+        attach_character(
+            &mut g,
+            &["vibrant", "indie", "nightlife", "food", "culture", "waterfront"],
+            &[(1, &[4, 0, 0, 0, 0, 0]), (3, &[12, 10, 15, 12, 8, 14]), (4, &[12, 10, 15, 12, 8, 14])],
+        );
+        let idx = CrossingIndex::new(&g);
+        let m_direct = Metric::new(&g, Params::builtin("direct", None).unwrap());
+        let m_safer = Metric::new(&g, Params::builtin("safer", None).unwrap());
+        let src = at(&g, 0, 0.0);
+        let dst = at(&g, 2, 1.0);
+        let r_a = route::assemble(&g, &m_direct, &Search::new(&g).route(&g, &m_direct, &src, &dst).unwrap(), &src, &dst);
+        let r_b = route::assemble(&g, &m_safer, &Search::new(&g).route(&g, &m_safer, &src, &dst).unwrap(), &src, &dst);
+
+        let (sum_a, sum_b, cmp) = compare_with_summaries(&g, &m_direct, &r_a, &m_safer, &r_b, &idx);
+        let ca = sum_a.character.as_ref().expect("baseline character");
+        let cb = sum_b.character.as_ref().expect("candidate character");
+        let cd = cmp.delta.character.as_ref().expect("delta character");
+
+        assert!((cd.vibrant_meters - (cb.vibrant.meters - ca.vibrant.meters)).abs() <= 0.11);
+        assert!((cd.indie_meters - (cb.indie.meters - ca.indie.meters)).abs() <= 0.11);
+        assert!((cd.nightlife_meters - (cb.nightlife.meters - ca.nightlife.meters)).abs() <= 0.11);
+        assert!((cd.food_meters - (cb.food.meters - ca.food.meters)).abs() <= 0.11);
+        assert!((cd.culture_meters - (cb.culture.meters - ca.culture.meters)).abs() <= 0.11);
+        assert!((cd.waterfront_meters - (cb.waterfront.meters - ca.waterfront.meters)).abs() <= 0.11);
+        assert!(cd.nightlife_meters > 2000.0 && cd.waterfront_meters > 2000.0);
+
+        assert_eq!(cmp.divergences.len(), 1);
+        let div_cd = cmp.divergences[0].character.as_ref().expect("divergence character");
+        assert!((div_cd.nightlife_meters - cd.nightlife_meters).abs() <= 0.2);
+        assert!((div_cd.food_meters - cd.food_meters).abs() <= 0.2);
+        assert!((div_cd.waterfront_meters - cd.waterfront_meters).abs() <= 0.2);
     }
 }

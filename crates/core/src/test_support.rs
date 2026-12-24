@@ -338,3 +338,34 @@ pub fn shortcut_network(round: f64) -> Network {
     }
     n
 }
+
+/// Builds and attaches a validated in-memory `SWCHAR01` street-character sidecar
+/// to `g` for unit and integration tests.
+pub fn attach_character(g: &mut Graph, channel_names: &[&str], entries: &[(u32, &[u8])]) {
+    let channels: Vec<graph::ChannelMeta> = channel_names.iter().map(|&id| graph::ChannelMeta::named(id)).collect();
+    let builtin_slots = graph::validate_channels(&channels).expect("valid test channels");
+    let (active_bits, rank_dir, values) = graph::pack_sparse_nibbles(g.n_edges(), channels.len(), entries).expect("pack sparse nibbles");
+    let channels_json = serde_json::to_vec(&channels).expect("channels json");
+    let char_id = graph::compute_char_id(&channels_json, &active_bits, &values);
+    let n_active = *rank_dir.last().unwrap_or(&0) as usize;
+    let stride = channels.len().div_ceil(2);
+    let meta = serde_json::to_vec(&serde_json::json!({
+        "format": graph::CHAR_FORMAT,
+        "char_id": sidewinder_core::sha256::hex(&char_id),
+        "n_edges": g.n_edges(),
+        "n_active": n_active,
+        "n_channels": channels.len(),
+    }))
+    .expect("meta json");
+    g.character = Some(graph::CharacterData {
+        char_id,
+        channels: channels.into(),
+        builtin_slots,
+        stride,
+        n_active,
+        active_bits: keep(active_bits),
+        rank_dir: keep(rank_dir),
+        values: keep(values),
+        meta: keep(meta),
+    });
+}

@@ -103,7 +103,7 @@ Each preference is a multiplier on what the profile's start already charges for 
 
 Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 10.6% a step), so a slider end to end asks for 33 values. Rounding isn't an error; the answer echoes the value used, and sending the echo back is the same profile.
 
-**By bike, 18:**
+**By bike, 23:**
 
 | Preference | What it scales |
 |---|---|
@@ -118,7 +118,12 @@ Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 
 | `steps` | steps |
 | `fastRoads` | any road posted at 64 km/h (40 mph) or more, or with four lanes or more |
 | `parks` | stretches in a park |
-| `vibrant` | vibrant blocks: streets with places worth a look (`lively` until 1.2.0, below) |
+| `vibrant` | vibrant blocks: active commercial streets (`lively` until 1.2.0, deprecated below) |
+| `indie` | independent creative, local-shop, and DIY corridors (`.char` sidecar) |
+| `nightlife` | bars, breweries, music venues, and late-night corridors (`.char` sidecar) |
+| `food` | restaurant rows, cafes, bakeries, and food markets (`.char` sidecar) |
+| `culture` | museums, galleries, theatres, libraries, and heritage streets (`.char` sidecar) |
+| `waterfront` | promenades and streets facing water (`.char` sidecar) |
 | `sights` | passing a sight worth a detour |
 | `busy` | riding along a busy street (a moderate one at half strength) |
 | `crossings` | crossing a busy street, turning across or joining its traffic, through a busy junction, crossing a moderate one |
@@ -126,7 +131,11 @@ Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 
 | `detour` | how far out of the way (and the detour cap's allowance) |
 | `hills` | climbs: below 1 keeps off them, above 1 seeks them |
 
-**On foot, 16:** `primary`, `secondary`, `tertiary`, `residential`, `service`, `alleys`, `paths` (cycleways included: a cycleway is a path to a walker), `steps`, `parks`, `vibrant`, `sights`, `busy` (walking beside a busy street; one on a vibrant block at half strength), `crossings` (unlit busy and moderate crossings), `detour`, `sidewalks` (up keeps off a side of the street mapped without one: 0.2 nearly ignores it, 5 makes it cost 3.5 times), `hills`. No `turns`, `fastRoads` or `cycleways`.
+**On foot, 21:** `primary`, `secondary`, `tertiary`, `residential`, `service`, `alleys`, `paths` (cycleways included: a cycleway is a path to a walker), `steps`, `parks`, `vibrant`, `indie`, `nightlife`, `food`, `culture`, `waterfront`, `sights`, `busy` (walking beside a busy street; one on a vibrant block at half strength), `crossings` (unlit busy and moderate crossings), `detour`, `sidewalks` (up keeps off a side of the street mapped without one: 0.2 nearly ignores it, 5 makes it cost 3.5 times), `hills`. No `turns`, `fastRoads` or `cycleways`.
+
+Multiple positive street-character channels combine with a capped convex boost (`exp(max_b + 0.35 * (sum_b - max_b))`, capped at `max(3.5, max_single_factor)` and at most `5.0`) so stacking several themes never causes runaway detours, while values below `1.0` apply multiplicative avoidance (`factor^score`). Graphs without a `.char` sidecar fall back cleanly on `vibrant` using `.areas` vibrant flags without double-counting.
+
+**Custom `.char` channels (`character`):** self-hosters building custom channels into a `.char` sidecar (`SWCHAR01`) can weight them via the optional `character` object (`{"channel_name": 0.2..=5.0}`, snapped to the same 32 logarithmic steps) on `POST /v1/route`, `POST /v1/loop`, `POST /v1/tradeoffs`, `POST /v1/compare`, and `POST /v1/profiles/prepare`. Built-in channel names (`vibrant`, `indie`, `nightlife`, `food`, `culture`, `waterfront`) must be sent in `preferences`; sending them in `character` answers `400 bad_request`. `character` is refused on `car` and `scofflaw`, and unknown channel names or graphs without a `.char` sidecar answer `400 bad_request`.
 
 **By car, 11:**
 
@@ -144,7 +153,7 @@ Values are rounded to 32 logarithmic steps (5^(k/16), k from −16 to 16: about 
 | `turns` | junction turn and bend penalties (on `fewer-turns` and `blank`) |
 | `detour` | distance influence (on `blank`) |
 
-**`lively` (deprecated):** `vibrant`'s name until 1.2.0. A request may still send `lively`: it sets `vibrant`. Sending both is fine when they round to the same step; when they don't, the answer is a 400 that says so. Answers carry `lively` beside `vibrant`, with the same value, wherever they carry the name: the profile's `preferences` echo, health's `preferences` and `takes` lists (right after `vibrant`; health's `modes.<mode>.renamed` maps `{"lively": "vibrant"}` so an editor can skip it) and a walk's `areas`. A profile's `id` is the same under either name. `lively` goes once the clients that send it have moved to `vibrant`; that will be announced first.
+**`lively` (deprecated):** `vibrant`'s name until 1.2.0. Starting in 3.5.0, `GET /v1/health` no longer advertises `lively` in `modes.<mode>.preferences`, `takes`, or `renamed` (`renamed` is `{}`), and `profile.preferences` echoes only `vibrant`. Requests may still quietly send `lively` during 3.5.x (it maps to `vibrant`; sending both with differing values answers 400), and walk `areas` still carries `lively` beside `vibrant` for backwards compatibility. A profile's `id` is unchanged under either name. `lively` input parsing and CLI `lively_*` aliases are slated for removal in 4.0.0.
 
 **`hills`:** 0.2 keeps off climbs at the bike's full strength (strength 2), 0.45 is the gentler setting walks use (strength 1), 5 seeks them, 1 is neither. **A built-in with only `hills` set stays a built-in**: it's searched exactly as the built-in with a hill setting, with the built-in's estimates and work limits; any other preference makes a custom profile. A rider-level "avoid hills" setting is the client's to send as a default `hills` with every profile that doesn't set one.
 
@@ -230,7 +239,8 @@ Every successful answer has, beside its own fields:
   "preferences": {
     "primary": 0.2, "secondary": 1.0, "tertiary": 1.0, "residential": 2.022,
     "service": 1.0, "alleys": 1.0, "cycleways": 1.0, "paths": 1.0, "steps": 1.0,
-    "fastRoads": 1.0, "parks": 1.495, "vibrant": 1.0, "lively": 1.0, "sights": 1.0, "busy": 0.299,
+    "fastRoads": 1.0, "parks": 1.495, "vibrant": 1.0, "indie": 1.0, "nightlife": 1.0,
+    "food": 1.0, "culture": 1.0, "waterfront": 1.0, "sights": 1.0, "busy": 0.299,
     "crossings": 1.0, "turns": 1.0, "detour": 1.0, "hills": 1.0
   }
 }
@@ -239,7 +249,8 @@ Every successful answer has, beside its own fields:
 | Field | Means |
 |---|---|
 | `start` | The profile asked for: a built-in's id or `blank`. |
-| `preferences` | Every preference of the mode, as used, rounded to three decimals (an object, in no set order), with the deprecated `lively` beside `vibrant` for bikes and walks. |
+| `preferences` | Every canonical preference of the mode, as used, rounded to three decimals (an object, in no set order). |
+| `character` | Optional. Present when custom `.char` channels were sent in `character`, echoing each channel's stepped multiplier rounded to three decimals. |
 | `id` | `p2-` and 16 hex digits: FNV-1a over the mode (`bike`, `walk`, or `car`), the start and each preference's step. The same profile always has the same id; a built-in with none has one too. |
 | `estimate` | How a long leg (25 km or more) was bounded on the answer's maps, the worst of them: `own`, `shared`, `preparing` or `none` ("Long trips and `estimate`", below). It never changes the route, only how fast a long one is found. |
 
@@ -453,13 +464,15 @@ as any field it doesn't take.
 | `classes` | Optional boolean, default `true`. `false` skips building `classes`, stops pinning class-change anchors in simplification, and omits `classes` from the answer. When `steps` is `true`, each step's `roadClass` and `traffic` are still populated. |
 | `infra` | Optional boolean, default `true`. `false` skips bike infrastructure extraction, stops pinning infrastructure anchors, and omits `infra` from the answer. |
 | `crossings` | Optional boolean, default `true`. `false` skips all crossing detection, stops pinning crossing anchors, and omits `crossings` from the answer. Refused (`400 bad_request`, `"rampCrossings requires crossings: true."`) when `rampCrossings` is `true`. |
-| `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, and parks). Send `summary: false` to omit it. Slim callers wanting to skip turn-instruction and crossing scans completely should send `steps: false, classes: false, infra: false, crossings: false, summary: false`. |
+| `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, parks, and street `character` with up to 5 named highlights when `.char` or `.areas` is loaded). Send `summary: false` to omit it. Slim callers wanting to skip turn-instruction and crossing scans completely should send `steps: false, classes: false, infra: false, crossings: false, summary: false`. |
 | `explain` | Optional boolean, default `false`. When `true`, includes an `explanation` object breaking down how the active cost model priced the route's stretches and turns. |
+| `character` | Optional object mapping custom `.char` channel names to multipliers in `0.2..=5.0` (bike and walk only; refused on `car`, `scofflaw`, built-in channel names, unknown custom channels, or graphs without `.char`). |
+| `characterPlaces` | Optional boolean, default `false`. When `true` on bike/walk routes with `summary: true`, queries the mounted `PlaceSource` along each `summary.character.highlights[]` span (`corridor: 35 m`, `limit: 3`, theme-filtered and excluding `"chain"` unless only `"vibrant"`, honoring `passPlaces.openAt`/`openFilter` when sent) and populates `highlights[].places` (omitted gracefully when no place source is mounted or when busy). |
 | `alternatives` | Optional boolean or object ([Alternative routes](#alternative-routes)). Omitted or `false` returns no alternatives and leaves the answer unchanged. `true` or an object (`{count, maxExtraDuration, maxStretch, maxOverlap}`) asks for up to 3 genuinely distinct alternative routes across bike, walk, and car (2-stop routes only; cannot be combined with `passPlaces` or pass-by waypoints). Explicit `null` or unknown keys answer 400 `bad_request`. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
 | `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. Requires `steps: true`. |
-| `optimize` | Optional objective when paired with `budget`: `comfort`, `scenic`, or `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, or `flat` for `car`. Refused (`400 bad_request`) without `budget` or for another mode. Defaults to `comfort` (bike/walk) or `no-highways` (car) when `budget` is sent alone. |
-| `budget` | Optional duration-budget object `{relativeTo, extraDuration, maxDuration, compareBaseline}`: sweeps an approximate Pareto ladder for `optimize` and returns the single highest-objective non-dominated route whose measured duration stays within budget (at least one of `extraDuration` in `0..=7200` s or `maxDuration` in `1..=86400` s is required; `relativeTo` defaults to `direct` for bike/walk and `fastest` for car; `compareBaseline` defaults to `true`). Cannot be combined with `profile` (send `budget.relativeTo` instead), `passPlaces`, or custom `preferences`; the answer's `profile` echoes `budget.relativeTo`. Returns `422 no_route` if no route fits within an absolute `maxDuration`. |
+| `optimize` | Optional objective when paired with `budget`: `comfort`, `scenic`, `vibrant`, `indie`, `nightlife`, `food`, `culture`, `green`, `waterfront`, `quiet`, or `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, or `flat` for `car`. Refused (`400 bad_request`) without `budget`, for another mode, or when combined with custom `preferences`/`character`. Defaults to `comfort` (bike/walk) or `no-highways` (car) when `budget` is sent without `optimize` or custom `preferences`/`character`. |
+| `budget` | Optional duration-budget object `{relativeTo, extraDuration, maxDuration, compareBaseline}`: sweeps an approximate Pareto ladder for `optimize`—or for caller-supplied `preferences` and/or `character` when `optimize` is omitted (`budget.optimize` reports `"custom"`)—and returns the single highest-objective non-dominated route whose measured duration stays within budget (at least one of `extraDuration` in `0..=7200` s or `maxDuration` in `1..=86400` s is required; `relativeTo` defaults to `direct` for bike/walk and `fastest` for car; `compareBaseline` defaults to `true`). Cannot be combined with `profile` (send `budget.relativeTo` instead), `passPlaces`, or both `optimize` and custom `preferences`/`character`. Returns `422 no_route` if no route fits within an absolute `maxDuration`. |
 
 **Islands of the map.** Some pieces of the map join nothing else in OpenStreetMap's data: an airport terminal's walkways, a quarry's or a campus's roads behind a gap in the mapping. A point there snaps to the piece, as any point snaps to its nearest street, and a trip within the piece is planned within it. When a leg can't be joined and one of its ends is on such a piece (under 5,000 stretches, without the leg's other end), that end is moved to the nearest street off it within 500 m of the point asked for, and the leg is searched again. The route's line then starts (or ends) at the moved point, so a client can show the gap between the point asked for and the line's first (or last) coordinate. A stop the leg before already ended at isn't moved; nor is an end with no other street within 500 m, which answers `no_route` as before. Drives are unchanged. `/v1/snap` doesn't move points: it has no other end to judge by. `/v1/matrix`, `/v1/detours`, loops and isochrones don't either.
 
@@ -568,8 +581,8 @@ route in place, without proving that it meets the detour cap.
 | `passes` | Only when the request has a pass-by point: what became of each ([Pass-by points](#pass-by-points)). |
 | `passPlaces` | Only when the request has `passPlaces`: the places the route passes, and what it cost ([Passing places worth seeing](#passing-places-worth-seeing)). |
 | `liberties` | Scofflaw only: `{kind, from, to, distance, street}` for each stretch the route takes that a normal bike route wouldn't. `kind` is `wrong_way`, `footway`, `alley`, `private`, `pedestrian` or `stairs`; `from` and `to` are indexes into the returned line (`geometry.coordinates` or the decoded polyline); `distance` is metres; `street` is the way's name, or the street an unnamed sidewalk runs beside, or `""`. Next stretches of the same kind and street are one entry. An empty list when there are none. |
-| `summary` | Omitted when `summary: false`. Standardized measured route facts computed as a pure post-pass: `distance` (m), `duration` (s), `ascent` (m), `descent` (m), `turns` (significant turn count matching `steps`), `traffic` (`quiet`, `moderate`, `busy`, each `{meters, share}` summing to `distance`), `infra` (`protected`, `path`, `painted`, `unprotectedBusy`, `other`, each `{meters, share}` summing to `distance`), `crossings` (`{total, signalized, unsignalized, busySignalized, busyUnsignalized, moderateSignalized, moderateUnsignalized}`), `surfaces` (`paved`, `unpaved`, `unmapped`, each `{meters, share}` summing to `distance`; unmapped OSM surface tags stay under `unmapped` and are never lumped into `unpaved`), and `parks` (`{meters, share}`). |
-| `explanation` | Only when `explain: true`. Cost-model evaluation of the returned route derived directly from the active profile's metric: `physicalDuration` (s), `generalizedCost` (modeled cost seconds), `totalPenalty` (`generalizedCost - physicalDuration`), `factors` (`roadClass`, `busyness`, `infra`, `crossings`, `turns`, `hills`, `parksAndVibrant`, `detour`, `modifiers`, `avoid` — positive for penalties, negative for bonuses), and `topStretches[]` (up to five highest-penalty stretches with `street`, `roadClass`, `traffic`, `infra`, `from`, `to`, `distance`, `duration`, `generalizedCost`, `penaltySeconds`, `primaryFactor`). |
+| `summary` | Omitted when `summary: false`. Standardized measured route facts computed as a pure post-pass: `distance` (m), `duration` (s), `ascent` (m), `descent` (m), `turns` (significant turn count matching `steps`), `traffic` (`quiet`, `moderate`, `busy`, each `{meters, share}` summing to `distance`), `infra` (`protected`, `path`, `painted`, `unprotectedBusy`, `other`, each `{meters, share}` summing to `distance`), `crossings` (`{total, signalized, unsignalized, busySignalized, busyUnsignalized, moderateSignalized, moderateUnsignalized}`), `surfaces` (`paved`, `unpaved`, `unmapped`, each `{meters, share}` summing to `distance`; unmapped OSM surface tags stay under `unmapped` and are never lumped into `unpaved`), `parks` (`{meters, share}`), and optional `character` (non-car routes when `.char` or `.areas` is loaded: `{vibrant, indie, nightlife, food, culture, waterfront}` each `{meters, share, intensity}`, optional `custom` map, and up to 5 named `highlights[]` `{street, from, to, length, themes, places?}` remapped across simplification and `parkNames`). |
+| `explanation` | Only when `explain: true`. Cost-model evaluation of the returned route derived directly from the active profile's metric: `physicalDuration` (s), `generalizedCost` (modeled cost seconds), `totalPenalty` (`generalizedCost - physicalDuration`), `factors` (`roadClass`, `busyness`, `character`, `infra`, `crossings`, `turns`, `hills`, `parksAndVibrant`, `detour`, `modifiers`, `avoid` — positive for penalties, negative for bonuses, summing to `totalPenalty` to within `0.1 s`), and `topStretches[]` (up to five highest-penalty stretches with `street`, `roadClass`, `traffic`, `infra`, `from`, `to`, `distance`, `duration`, `generalizedCost`, `penaltySeconds`, `primaryFactor`). |
 | `budget` | Only when `budget` was requested: `{optimize, relativeTo, baselineDuration, budgetDuration, extraDuration, objectiveScore, baselineObjectiveScore, metrics, evaluated, frontierSize}` reporting the baseline duration, time spent within budget, normalized `0..=100` objective score (higher is better), and measured objective-specific `metrics`. |
 | `baselineComparison` | Only when `budget` was requested with `compareBaseline: true` (default): structured `RouteComparison` (same shape as `/v1/compare`'s `comparison`) measuring how the chosen budgeted route differs from the `relativeTo` baseline, with divergence corridor spans pinned before geometry simplification. |
 | `alternatives` | Only when `alternatives` was requested (`true` or an object). Array of 0 to `count` distinct alternative routes ordered by generalized cost ([Alternative routes](#alternative-routes)). Each entry has the route payload (`distance`, `duration`, `ascent`, `descent`, `geometry`, and the requested `steps`, `classes`, `infra`, `crossings`, `summary`, `explanation`, `areas`, `parks`, `liberties`, `avoid`, omitting top-level `attribution`, `meta`, `profile`, `refs`) plus `comparison` comparing the primary route (`baseline`) against that alternative (`candidate`). |
@@ -720,6 +733,8 @@ When no place qualifies, none fits the budget, every one fails a check, or no pl
 | `within` | How near the route's line must come to a place, metres, as a pass-by point's `within`. A place with an outline in the place source (a park, a campus) is measured to its edge, and riding through it counts. | 40 | 10 to 200 |
 | `corridor` | How far from the plain route's line a place can be to be considered, metres. | 400 by bike, 200 on foot | 50 to 1,000 |
 | `busyGuard` | Keep a place only if passing it adds no riding on busy streets (25 m at most) and no unlit busy crossing. | `true` by bike, `false` on foot | |
+| `openAt` | Optional local wall-clock timestamp (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC offset or `Z`) forwarded to the place source for opening-hours filtering. | absent | valid local calendar date and time |
+| `openFilter` | Opening-hours matching policy when `openAt` is set: `"open"` (known open only) or `"openOrUnknown"` (known open or unknown hours). Refused (`400`) without `openAt`. | `"openOrUnknown"` | `"open"` or `"openOrUnknown"` |
 
 - `passPlaces` doesn't mix with pass-by waypoints: the engine picks the pass-by points itself. Stops do: a trip with several stops gets one budget and one `max` for the whole trip, each place passed on the leg it's nearest.
 - Not for drives.
@@ -1021,7 +1036,7 @@ corridors.
 | Field | Means |
 |---|---|
 | `waypoints` | Required. 2 to 30 waypoints (coordinates, pass-by objects, or `ref` stops), shared by both specs. |
-| `baseline`, `candidate` | Required objects. Each takes the street choice (`mode`, `profile`, `preferences`, `modifiers`) plus optional `sides` and `avoid`. Unknown fields at the top level or inside either spec answer `400 bad_request`. |
+| `baseline`, `candidate` | Required objects. Each takes the street choice (`mode`, `profile`, `preferences`, `modifiers`) plus optional `character`, `sides`, and `avoid`. Unknown fields at the top level or inside either spec answer `400 bad_request`. |
 | `geometry`, `steps`, `classes`, `infra`, `crossings`, `summary`, `explain`, `rampCrossings`, `parkNames`, `cues` | Optional formatting toggles applied to both returned routes, with the same defaults and validation as `/v1/route`. |
 
 If either spec uses `mode: "car"`, the request enforces the driving gate and
@@ -1033,17 +1048,18 @@ uses the driving concurrency pool. Feature gates (`preferences`, `modifiers`,
 - `baseline` and `candidate`: each shaped like a `/v1/route` response (with its own `profile`, `summary` unless `summary: false`, `explanation` when `explain: true`, and `refs` when `ref` stops were sent), except `attribution` and `meta` are hoisted to the top level rather than repeated on each route. When `baseline` and `candidate` use different modes or access profiles, `{"ref": id}` stops are resolved independently per spec so each route receives its own mode's access snap (and top-level `refs` is omitted because the two routes carry distinct access entries).
 - `comparison`:
   - `sharedDistance` (m) and `sharedShare` (`0..=1`): length and share of stretches travelled in common.
-  - `delta`: measured `candidate - baseline` totals reconciling directly against `candidate.summary - baseline.summary`: `distance`, `duration`, `ascent`, `descent`, `turns`, `busyMeters`, `protectedMeters`, `pathMeters`, `unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `unsignalizedCrossings`, `signalizedCrossings`, `parkMeters`. Note that `divergences[]` isolates corridor differences where the two routes depart and rejoin, while top-level `delta` also captures mode, speed, or classification differences along shared stretches (e.g. bike vs. walk on the same street).
-  - `divergences[]`: each corridor where `candidate` departs from `baseline` and rejoins, reporting `startCoord`, `endCoord`, `baselineSpan` (`[from, to]` on `baseline`'s geometry), `candidateSpan` (`[from, to]` on `candidate`'s geometry), `baselineStreets`, `candidateStreets`, and exact measured deltas (`durationDelta`, `distanceDelta`, `busyMetersDelta`, `unprotectedBusyDelta`, `unsignalizedCrossingsDelta`, `signalizedCrossingsDelta`, `parkMetersDelta`, `ascentDelta`).
+  - `delta`: measured `candidate - baseline` totals reconciling directly against `candidate.summary - baseline.summary`: `distance`, `duration`, `ascent`, `descent`, `turns`, `busyMeters`, `protectedMeters`, `pathMeters`, `unprotectedBusyMeters`, `unsignalizedBusyCrossings`, `unsignalizedCrossings`, `signalizedCrossings`, `parkMeters`, and optional `character` (`{cultureMeters, foodMeters, indieMeters, nightlifeMeters, vibrantMeters, waterfrontMeters}`). Note that `divergences[]` isolates corridor differences where the two routes depart and rejoin, while top-level `delta` also captures mode, speed, or classification differences along shared stretches (e.g. bike vs. walk on the same street).
+  - `divergences[]`: each corridor where `candidate` departs from `baseline` and rejoins, reporting `startCoord`, `endCoord`, `baselineSpan` (`[from, to]` on `baseline`'s geometry), `candidateSpan` (`[from, to]` on `candidate`'s geometry), `baselineStreets`, `candidateStreets`, optional `character` (`CharacterDelta`), and exact measured deltas (`durationDelta`, `distanceDelta`, `busyMetersDelta`, `unprotectedBusyDelta`, `unsignalizedCrossingsDelta`, `signalizedCrossingsDelta`, `parkMetersDelta`, `ascentDelta`).
 - `attribution` and `meta`: combined credits (including any `ref` or landmark source credits), maps, lookup/routing timing (`meta.ms`), and total `work` across both routes.
 
 
 ## POST /v1/tradeoffs
 
 Sweeps an **approximate Pareto frontier** trading travel time against a chosen
-objective (`comfort`, `scenic`, `flat`, `no-highways`, or `fewer-turns`),
-powering interactive "Comfort vs. Time" sliders without exact NP-hard RCSP
-overhead.
+objective (`comfort`, `scenic`, `vibrant`, `indie`, `nightlife`, `food`,
+`culture`, `green`, `waterfront`, `quiet`, `flat`, `no-highways`, or
+`fewer-turns`)—or custom `.char` `character` channel weights—powering
+interactive "Theme vs. Time" sliders without exact NP-hard RCSP overhead.
 
 ```json
 {
@@ -1059,7 +1075,8 @@ overhead.
 |---|---|
 | `waypoints` | Required. 2 to 30 waypoints (coordinates, pass-by objects, stop headings, or `ref` stops). |
 | `mode` | Optional. `bike` (default), `walk`, or `car`. Car requests enforce the driving gate and shared car work budget (`car::REQUEST_WORK`). |
-| `optimize` | Required. Objective to optimize: `comfort`, `scenic`, or `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, or `flat` for `car`. Cross-mode combinations answer `400 bad_request`. |
+| `optimize` | Objective to optimize (required unless `character` is sent; mutually exclusive with `character`): `comfort`, `scenic`, `vibrant`, `indie`, `nightlife`, `food`, `culture`, `green`, `waterfront`, `quiet`, or `flat` for `bike` and `walk`; `no-highways`, `fewer-turns`, or `flat` for `car`. Cross-mode combinations answer `400 bad_request`. |
+| `character` | Optional custom `.char` channel weights (`0.2..=5.0`) for bike and walk when `optimize` is omitted (answer reports `optimize: "custom"`). Mutually exclusive with `optimize`; refused on `car`, `scofflaw`, built-in channel names, unknown channels, or graphs without `.char`. |
 | `relativeTo` | Optional baseline profile for the mode. Defaults to `direct` (`bike`, `walk`) or `fastest` (`car`). |
 | `maxExtraDuration` | Optional upper bound on extra seconds above the baseline route (`0..=7200`). When neither `maxExtraDuration` nor `maxDuration` is given, defaults to +50% of baseline duration clamped to `60..=600` s. |
 | `maxDuration` | Optional absolute duration ceiling in seconds (`1..=86400`), alone or alongside `maxExtraDuration`. Answers `422 no_route` if no route fits. |
@@ -1889,20 +1906,20 @@ Returns server liveness, engine version, available modes/profiles/preferences, a
 
 ```json
 {
-  "ok": true, "engine": "sidewinder", "version": "3.3.0",
+  "ok": true, "engine": "sidewinder", "version": "3.5.0",
   "source": "https://github.com/sidewindermaps/sidewinder",
   "modes": {
     "bike": {
       "profiles": ["safer", "direct", "explore", "scofflaw", "blank"],
-      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "cycleways", "paths", "steps", "fastRoads", "parks", "vibrant", "lively", "sights", "busy", "crossings", "turns", "detour", "hills"],
+      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "cycleways", "paths", "steps", "fastRoads", "parks", "vibrant", "indie", "nightlife", "food", "culture", "waterfront", "sights", "busy", "crossings", "turns", "detour", "hills"],
       "takes": {"safer": ["primary", "...", "hills"], "direct": ["...every one but crossings"], "explore": ["...every one"], "scofflaw": ["alleys", "hills"], "blank": ["...every one"]},
-      "renamed": {"lively": "vibrant"}
+      "renamed": {}
     },
     "walk": {
       "profiles": ["chill", "direct", "explore", "blank"],
-      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "paths", "steps", "parks", "vibrant", "lively", "sights", "busy", "crossings", "detour", "sidewalks", "hills"],
+      "preferences": ["primary", "secondary", "tertiary", "residential", "service", "alleys", "paths", "steps", "parks", "vibrant", "indie", "nightlife", "food", "culture", "waterfront", "sights", "busy", "crossings", "detour", "sidewalks", "hills"],
       "takes": {"chill": ["..."], "direct": ["..."], "explore": ["..."], "blank": ["..."]},
-      "renamed": {"lively": "vibrant"}
+      "renamed": {}
     },
     "car": {
       "profiles": ["fastest", "no-highways", "fewer-turns", "blank"],

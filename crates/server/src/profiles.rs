@@ -633,6 +633,12 @@ pub(super) async fn prepare_handler(
     {
         return answer(Err(Problem::bad(format!("There's no region called {}.", street::sanitize_field(r)))));
     }
+    if !resolved.custom_char.is_empty() {
+        let target_maps: Vec<&Map> = app.maps.iter().filter(|m| body.region.as_deref().is_none_or(|r| m.region == r)).collect();
+        if let Err(p) = street::validate_character_on_maps(&resolved.custom_char, &target_maps) {
+            return answer(Err(p));
+        }
+    }
     let access = customize_access(&app, &grant);
     let tt_access = customize_tt_access(&app, &grant);
     let turn_table = body.turn_table;
@@ -714,17 +720,6 @@ impl street::Request for Prepare {
     }
 }
 
-/// A list of preference names with each old name (deprecated) right after
-/// its new one: `vibrant`, then `lively`.
-fn with_old_names(names: &[&'static str]) -> Vec<&'static str> {
-    let mut out = Vec::with_capacity(names.len() + preferences::OLD_NAMES.len());
-    for &n in names {
-        out.push(n);
-        out.extend(preferences::OLD_NAMES.iter().filter(|(_, now)| *now == n).map(|(old, _)| *old));
-    }
-    out
-}
-
 /// `modes` for health: each mode's profiles, its preferences, and
 /// which preferences each profile takes (a template's that it prices);
 /// `renamed` maps each old name a request may still send to its new one.
@@ -746,14 +741,9 @@ pub fn modes(car: bool) -> Value {
                 .copied()
                 .filter(|n| Preferences::none(m).with_step(n, preferences::STEPS).apply(&base, label).is_ok())
                 .collect();
-            takes[id] = json!(with_old_names(&took));
+            takes[id] = json!(took);
         }
-        let renamed: serde_json::Map<String, Value> = preferences::OLD_NAMES
-            .iter()
-            .filter(|(_, now)| names.contains(now))
-            .map(|(old, now)| (old.to_string(), json!(now)))
-            .collect();
-        out[mode] = json!({"profiles": profiles, "preferences": with_old_names(names), "takes": takes, "renamed": renamed});
+        out[mode] = json!({"profiles": profiles, "preferences": names, "takes": takes, "renamed": {}});
     }
     out
 }

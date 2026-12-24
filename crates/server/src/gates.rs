@@ -168,7 +168,11 @@ pub fn street_uses_in(body: &Value, nested: &[&str]) -> Vec<Capability> {
     let sent = |o: &Value, key: &str| o.get(key).is_some_and(|v| !v.is_null());
     let mut uses = Vec::new();
     for o in std::iter::once(body).chain(nested.iter().filter_map(|k| body.get(*k))) {
-        for (key, capability) in [("preferences", Capability::PREFERENCES), ("modifiers", Capability::MODIFIERS)] {
+        for (key, capability) in [
+            ("preferences", Capability::PREFERENCES),
+            ("character", Capability::PREFERENCES),
+            ("modifiers", Capability::MODIFIERS),
+        ] {
             if sent(o, key) && !uses.contains(&capability) {
                 uses.push(capability);
             }
@@ -214,6 +218,8 @@ mod tests {
         assert_eq!(street_uses(&json!({"detours": {"modifiers": {}, "preferences": {}}})), []);
         assert_eq!(street_uses_in(&json!({"detours": {"modifiers": {}, "preferences": {}}}), &["detours"]), [p, m]);
         assert_eq!(street_uses(&json!({"preferences": {}, "walk": {"preferences": {}}})), [p]);
+        assert_eq!(street_uses(&json!({"character": {"street_art": 2}})), [p]);
+        assert_eq!(street_uses(&json!({"character": null})), []);
         assert_eq!(street_uses(&json!([1, 2])), []);
     }
 

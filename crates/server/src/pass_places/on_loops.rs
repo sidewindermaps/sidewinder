@@ -628,6 +628,8 @@ impl App {
             filter: &ask.filter,
             exclude: &ask.exclude,
             only: ask.only.as_deref(),
+            open_at: ask.open_at.as_deref(),
+            open_filter: ask.open_filter,
         };
         let along = match source.along(&line, &along) {
             Ok(Some(a)) => a,

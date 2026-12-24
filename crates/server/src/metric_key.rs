@@ -6,17 +6,47 @@
 //! too; `custom` is never in the model's JSON, so never in a key.
 
 use sidewinder_core::cost::{CLASS_DIALS, Params};
+use sidewinder_core::graph::CHAR_CHANNELS;
 use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 
 /// The scalar parameters, in `Params`' order.
-const SCALARS: usize = 62;
+const SCALARS: usize = 63;
+
+/// Borrowed view of `Params::custom_char` compared by exact f32 bit patterns,
+/// keeping cache lookups zero-allocation.
+struct CustomChar<'a>(&'a [(String, f32)]);
+
+impl PartialEq for CustomChar<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0.iter())
+                .all(|((na, va), (nb, vb))| na == nb && va.to_bits() == vb.to_bits())
+    }
+}
+
+impl Eq for CustomChar<'_> {}
+
+impl Hash for CustomChar<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for (name, val) in self.0 {
+            name.hash(state);
+            val.to_bits().hash(state);
+        }
+    }
+}
 
 /// A model's parameters as compared: borrowed, so a lookup copies nothing.
 #[derive(Hash, PartialEq, Eq)]
 pub(crate) struct View<'a> {
     scalars: [u32; SCALARS],
     class_dials: [u32; CLASS_DIALS],
+    char_factors: [u32; CHAR_CHANNELS],
+    custom_char: CustomChar<'a>,
     rules: &'a str,
     hills: &'a str,
 }
@@ -90,6 +120,9 @@ impl View<'_> {
             fast_road_factor,
             sidewalk_factor,
             quiet_unmarked_crossings,
+            char_factors,
+            char_max_boost,
+            custom_char,
             custom: _,
         } = p;
         let (f, b) = (|x: &f32| x.to_bits(), |x: &bool| u32::from(*x));
@@ -157,8 +190,11 @@ impl View<'_> {
                 f(fast_road_factor),
                 f(sidewalk_factor),
                 b(quiet_unmarked_crossings),
+                f(char_max_boost),
             ],
             class_dials: class_dials.map(|x| x.to_bits()),
+            char_factors: char_factors.map(|x| x.to_bits()),
+            custom_char: CustomChar(custom_char.as_slice()),
             rules,
             hills,
         }
@@ -272,6 +308,18 @@ mod tests {
         assert_ne!(json(&base), json(&changed));
         let mut changed = base.clone();
         changed.car_ferry_priority = 0.05;
+        assert!(View::of(&base) != View::of(&changed));
+        assert_ne!(json(&base), json(&changed));
+        let mut changed = base.clone();
+        changed.char_factors[2] = 2.0;
+        assert!(View::of(&base) != View::of(&changed));
+        assert_ne!(json(&base), json(&changed));
+        let mut changed = base.clone();
+        changed.char_max_boost = 4.0;
+        assert!(View::of(&base) != View::of(&changed));
+        assert_ne!(json(&base), json(&changed));
+        let mut changed = base.clone();
+        changed.custom_char = vec![("street_art".into(), 2.0)];
         assert!(View::of(&base) != View::of(&changed));
         assert_ne!(json(&base), json(&changed));
         // `custom` isn't in the JSON, so it isn't in the key.

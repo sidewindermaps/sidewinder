@@ -71,6 +71,14 @@ impl Endpoint {
                 | Endpoint::Prepare
         )
     }
+
+    /// Whether custom `.char` channel weights (`character`) are accepted here.
+    fn takes_character(self) -> bool {
+        matches!(
+            self,
+            Endpoint::Route | Endpoint::Loop | Endpoint::Tradeoffs | Endpoint::Compare | Endpoint::Prepare
+        )
+    }
 }
 
 /// A request with a street choice: its own fields, read by serde (strictly:
@@ -210,8 +218,93 @@ pub fn choice(v: &mut serde_json::Map<String, Value>, endpoint: Endpoint, walk: 
         return Err(Problem::bad("A transit trip's mode is walk or bike."));
     }
     let modifiers = modifiers(v.remove("modifiers"))?;
-    let profile = profile.unwrap_or_else(|| endpoint.default_profile(&mode).to_string());
-    resolve(&mode, &profile, v.remove("preferences"), modifiers, endpoint, walk)
+    let raw_character = if endpoint.takes_character() { v.remove("character") } else { None };
+    let budget_profile = if endpoint == Endpoint::Route && profile.is_none() && v.get("budget").is_some_and(Value::is_object) {
+        Some(
+            v.get("budget")
+                .and_then(|b| b.get("relativeTo"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    preferences::Mode::from_name(&mode)
+                        .map(sidewinder_core::tradeoffs::Objective::default_baseline_profile)
+                        .unwrap_or_else(|| endpoint.default_profile(&mode))
+                        .to_string()
+                }),
+        )
+    } else {
+        None
+    };
+    let profile = profile.or(budget_profile).unwrap_or_else(|| endpoint.default_profile(&mode).to_string());
+    let mut resolved = resolve(&mode, &profile, v.remove("preferences"), modifiers, endpoint, walk)?;
+    if let Some(raw_char) = raw_character
+        && !raw_char.is_null()
+    {
+        let entries = parse_character(Some(raw_char), false)?;
+        resolved.apply_custom_character(entries).map_err(Problem::bad)?;
+    }
+    Ok(resolved)
+}
+
+/// Parses and validates an optional `character` object mapping custom `.char`
+/// channel names to multipliers in `0.2..=5.0` (snapped to the 32 preference
+/// log steps). Rejects built-in channel names (directing callers to
+/// `preferences`), invalid channel names, and out-of-range values.
+pub(crate) fn parse_character(raw: Option<Value>, reject_null: bool) -> Result<Vec<(String, i32)>, Problem> {
+    let object = match raw {
+        None => return Ok(Vec::new()),
+        Some(Value::Null) if !reject_null => return Ok(Vec::new()),
+        Some(Value::Object(o)) => o,
+        Some(_) => {
+            return Err(Problem::bad("character is an object mapping custom channel names to numbers from 0.2 to 5."));
+        }
+    };
+    let mut entries: Vec<(String, i32)> = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        let canonical = preferences::current_name(&key);
+        if sidewinder_core::graph::builtin_channel_index(canonical).is_some() {
+            return Err(Problem::bad(format!(
+                "{} is a built-in preference: send it in preferences, like {{\"preferences\": {{\"{canonical}\": 2}}}}.",
+                sanitize_field(&key)
+            )));
+        }
+        if let Err(msg) = sidewinder_core::graph::validate_channel_name(&key) {
+            return Err(Problem::bad(format!("Invalid character channel {}: {msg}.", sanitize_field(&key))));
+        }
+        let step = value
+            .as_f64()
+            .and_then(preferences::step_of)
+            .ok_or_else(|| Problem::bad(format!("character.{} must be a number from 0.2 to 5.", sanitize_field(&key))))?;
+        entries.push((key, step));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
+/// Verifies that every requested custom `.char` channel exists in the loaded
+/// `.char` sidecar of every map in `maps`.
+pub(crate) fn validate_character_on_maps(custom_char: &[(String, i32)], maps: &[&Map]) -> Result<(), Problem> {
+    if custom_char.is_empty() {
+        return Ok(());
+    }
+    for &map in maps {
+        if !map.g.has_character() {
+            return Err(Problem::bad(format!(
+                "Custom character channels require a street-character sidecar (.char), which isn't loaded for region {}.",
+                map.region
+            )));
+        }
+        for (name, _) in custom_char {
+            if map.g.char_channel_slot(name).is_none() {
+                return Err(Problem::bad(format!(
+                    "Unknown custom character channel {} for region {}.",
+                    sanitize_field(name),
+                    map.region
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One mode's profile and preferences, with the request's modifiers (a

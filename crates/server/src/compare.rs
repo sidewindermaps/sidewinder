@@ -451,6 +451,8 @@ impl App {
             }
             plan_a.clone()
         };
+        street::validate_character_on_maps(&baseline_spec.street().custom_char, &plan_a)?;
+        street::validate_character_on_maps(&candidate_spec.street().custom_char, &plan_b)?;
 
         // Both specs share one car work allowance (capped at car::REQUEST_WORK
         // and any tighter caller budget) and shared customizer hit tracking.
@@ -501,6 +503,7 @@ impl App {
             crossings: body.crossings,
             summary: body.summary,
             explain: body.explain,
+            character_places: false,
             ramp_crossings: body.ramp_crossings,
             park_names: body.park_names,
             cues,

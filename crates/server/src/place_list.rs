@@ -620,6 +620,8 @@ mod tests {
             filter,
             exclude,
             only: None,
+            open_at: None,
+            open_filter: None,
         }
     }
 
@@ -653,6 +655,8 @@ mod tests {
             filter: &floor,
             exclude: &excluded,
             only: Some(&wanted),
+            open_at: None,
+            open_filter: None,
         };
         let found = list.along(&line, &ask).unwrap().unwrap().found.unwrap();
         let mut got: Vec<String> = found.places.into_iter().map(|p| p.id).collect();

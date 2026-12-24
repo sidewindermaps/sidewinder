@@ -23,7 +23,7 @@
 //! edge (`outline_pass`); the same serves a pass-by waypoint's `place`.
 
 use crate::pass_by;
-use crate::place_source::{AlongAsk, PlaceFilter, Scores};
+use crate::place_source::{AlongAsk, OpenFilter, PlaceFilter, Scores, validate_open_at};
 use crate::shape::{cumulative_distances, join_coords, shape_legs_kept};
 use crate::{App, Leg, Map, Problem};
 use serde::Deserialize;
@@ -82,6 +82,8 @@ pub struct PassPlaces {
     pub within: Option<f64>,
     pub corridor: Option<f64>,
     pub busy_guard: Option<bool>,
+    pub open_at: Option<String>,
+    pub open_filter: Option<OpenFilter>,
 }
 
 /// `passPlaces`, checked, with its defaults.
@@ -96,6 +98,8 @@ pub(crate) struct Ask {
     within: f64,
     corridor: f64,
     guard: bool,
+    open_at: Option<String>,
+    open_filter: Option<OpenFilter>,
 }
 
 fn ranged(v: Option<f64>, default: f64, range: std::ops::RangeInclusive<f64>, message: &str) -> Result<f64, Problem> {
@@ -158,6 +162,13 @@ impl PassPlaces {
             Some(x) if x.fract() == 0.0 && (1.0..=5.0).contains(&x) => x as usize,
             Some(_) => return Err(Problem::bad("passPlaces.max is a whole number from 1 to 5.")),
         };
+        if self.open_at.is_none() && self.open_filter.is_some() {
+            return Err(Problem::bad("passPlaces.openFilter requires passPlaces.openAt."));
+        }
+        if let Some(raw) = &self.open_at {
+            validate_open_at(raw).map_err(|msg| Problem::bad(format!("passPlaces.{msg}")))?;
+        }
+        let open_filter = self.open_at.as_ref().map(|_| self.open_filter.unwrap_or_default());
         Ok(Ask {
             filter,
             exclude: self.exclude.clone(),
@@ -183,6 +194,8 @@ impl PassPlaces {
                 "corridor is a number of metres from 50 to 1000.",
             )?,
             guard: self.busy_guard.unwrap_or(!foot),
+            open_at: self.open_at.clone(),
+            open_filter,
         })
     }
 }
@@ -201,6 +214,14 @@ pub(crate) fn refuse(car: bool, pass_bys: &[pass_by::PassBy]) -> Result<(), Prob
 impl Ask {
     pub(crate) fn within(&self) -> f64 {
         self.within
+    }
+
+    pub(crate) fn open_at(&self) -> Option<&str> {
+        self.open_at.as_deref()
+    }
+
+    pub(crate) fn open_filter(&self) -> Option<OpenFilter> {
+        self.open_filter
     }
 
     /// Worth of a place: the highest of its sightseeing, offbeat and
@@ -782,6 +803,8 @@ impl App {
             filter: &ask.filter,
             exclude: &ask.exclude,
             only: ask.only.as_deref(),
+            open_at: ask.open_at.as_deref(),
+            open_filter: ask.open_filter,
         };
         let along = match source.along(&line, &along) {
             Ok(Some(a)) => a,

@@ -240,14 +240,35 @@ pub fn path_for(hierarchy: &Path, profile: &Profile) -> PathBuf {
 
 /// What a weights file is checked against when it's read: the map's
 /// canonical `graph_id`, weights version, areas digest, and the hierarchy id.
+/// Non-character profiles keep this exact stamp so `.char` refreshes never
+/// invalidate `safer`/`direct`/`car`/`walk-direct` sidecars.
 pub fn stamp_of(g: &Graph, hierarchy_id: &str) -> Value {
+    stamp_for_profile(g, hierarchy_id, false)
+}
+
+/// Profile-aware weights/turn-table stamp: identical to [`stamp_of`] when
+/// `uses_character` is false, and includes `"char_hash"` (the graph's 32-char
+/// hex `char_id`, or `""` when no `.char` sidecar is loaded) when
+/// `uses_character` is true.
+pub fn stamp_for_profile(g: &Graph, hierarchy_id: &str, uses_character: bool) -> Value {
     let area_hash = g.edge_area_hash();
-    json!({
-        "graph_id": g.graph_id_hex(),
-        "weights_version": crate::cost::WEIGHTS_VERSION,
-        "areas_hash": area_hash,
-        "hierarchy": hierarchy_id,
-    })
+    if uses_character {
+        let char_hash = g.char_id_hex().unwrap_or_default();
+        json!({
+            "graph_id": g.graph_id_hex(),
+            "weights_version": crate::cost::WEIGHTS_VERSION,
+            "areas_hash": area_hash,
+            "hierarchy": hierarchy_id,
+            "char_hash": char_hash,
+        })
+    } else {
+        json!({
+            "graph_id": g.graph_id_hex(),
+            "weights_version": crate::cost::WEIGHTS_VERSION,
+            "areas_hash": area_hash,
+            "hierarchy": hierarchy_id,
+        })
+    }
 }
 
 /// A profile customized: its weights as stored, and what it took.
@@ -352,7 +373,7 @@ pub fn write(path: &Path, g: &Graph, hierarchy_id: &str, profile: &Profile, c: &
     meta["profile"] = profile.name.clone().into();
     meta["key"] = profile.key();
     meta["key_hash"] = profile.key_hash().into();
-    meta["stamp"] = stamp_of(g, hierarchy_id);
+    meta["stamp"] = stamp_for_profile(g, hierarchy_id, profile.params.depends_on_character());
     // The private-street rule customized under, for `rider_ends::rule`.
     meta["rider_ends"] = if profile.opened {
         json!({"rules": crate::rider_ends::RULES})
@@ -398,9 +419,10 @@ pub fn load(path: &Path, g: &Graph, hierarchy_id: &str, arcs: usize) -> Result<L
     if meta["format"] != FORMAT {
         bail!("{} is weights format {}, not {FORMAT}", path.display(), meta["format"]);
     }
-    if meta["stamp"] != stamp_of(g, hierarchy_id) {
+    let params: Params = serde_json::from_value(meta["key"]["params"].clone()).context("weights meta key has no parameters")?;
+    if meta["stamp"] != stamp_for_profile(g, hierarchy_id, params.depends_on_character()) {
         bail!(
-            "{} was customized for another map or hierarchy; run `sidewinder hierarchy --customize` again",
+            "{} was customized for another map or hierarchy (or weights version, areas, or character sidecar changed); run `sidewinder hierarchy --customize` again",
             path.display()
         );
     }

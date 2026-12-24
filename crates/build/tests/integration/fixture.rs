@@ -97,6 +97,9 @@ fn weight_fingerprint(g: &sidewinder_core::graph::Graph) -> u64 {
 /// nothing, and its busy riding counts 0.8 (it was 0x5113_e070_86c8_11b5).
 /// Re-recorded after dropping the gh-* built-in models from `BUILTINS`
 /// (it was 0xb2f8_34e0_492b_4ec3).
+/// WEIGHTS_VERSION stays at 11 for 3.5.0 street-character routing (`SWCHAR01`):
+/// `explore`/`walk-explore` move their own key hashes and character-dependent
+/// profiles stamp `char_hash`, keeping existing v11 non-character sidecars valid.
 #[test]
 fn weights_match_the_recorded_version() {
     use sidewinder_core::cost::WEIGHTS_VERSION;
@@ -613,10 +616,11 @@ fn key_hash_of(g: &sidewinder_core::graph::Graph, name: &str) -> String {
 /// its files by these hashes, so a rename of a model or of a `Params` field
 /// that moved one would leave every file unfound until a rebuild.
 /// A built-in's new price moves its key on purpose: Explore's was
-/// d9854e483b883208 before 1.0.1, and 40d51848f3e19549 before its
-/// turns cost 6 s and its busy riding 0.8 (1.5.0). Until a map's
-/// weights are made again, its server bounds Explore with the old file (never dearer, so
-/// λ is 1) and says `estimate: shared`.
+/// d9854e483b883208 before 1.0.1, 40d51848f3e19549 before its turns cost 6 s
+/// and its busy riding 0.8 (1.5.0), and dc04117d28049c44 before 3.5.0 upgraded
+/// Explore to graded street character (`vibrant`, `culture`, `waterfront`).
+/// Non-character models (`safer`, `direct`, `walk-direct`, `car`) keep identical
+/// hashes across 3.5.0.
 #[test]
 fn the_pool_keys_are_the_recorded_ones() {
     let g = fixture();
@@ -626,7 +630,7 @@ fn the_pool_keys_are_the_recorded_ones() {
         [
             "52555668fec1f44a",
             "570b0c85b14af7e1",
-            "dc04117d28049c44",
+            "e79079bd74e5c379",
             "cb778f087f9122aa",
             "1edf33e6ca2b9308"
         ],

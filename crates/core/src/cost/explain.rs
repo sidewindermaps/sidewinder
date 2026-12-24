@@ -12,7 +12,7 @@
 use super::metric::{Hills, Metric, Rules};
 use super::rules::{
     WayView, bike_priority_of, calm_streets, class_dial_index_view, courier_priority_of, direct_streets, explore_streets, fast_road, foot_priority_of,
-    reference_calm_streets, sight_priority, step_free_priority, vibrant_flag, walk_calm_streets, walk_direct_streets, walk_explore_streets,
+    reference_calm_streets, sight_priority, step_free_priority, walk_calm_streets, walk_direct_streets, walk_explore_streets, walk_is_vibrant_busy,
 };
 use crate::graph::{self, Graph};
 use crate::kinds::{self, RoadClass};
@@ -34,6 +34,7 @@ const LEVELS: [&str; 3] = ["quiet", "moderate", "busy"];
 pub struct CostFactors {
     pub avoid: f64,
     pub busyness: f64,
+    pub character: f64,
     pub crossings: f64,
     pub detour: f64,
     pub hills: f64,
@@ -48,6 +49,7 @@ impl CostFactors {
     fn add(&mut self, other: &Self) {
         self.avoid += other.avoid;
         self.busyness += other.busyness;
+        self.character += other.character;
         self.crossings += other.crossings;
         self.detour += other.detour;
         self.hills += other.hills;
@@ -61,6 +63,7 @@ impl CostFactors {
     pub fn sum(&self) -> f64 {
         self.avoid
             + self.busyness
+            + self.character
             + self.crossings
             + self.detour
             + self.hills
@@ -75,6 +78,7 @@ impl CostFactors {
         let raw = [
             self.avoid,
             self.busyness,
+            self.character,
             self.crossings,
             self.detour,
             self.hills,
@@ -84,10 +88,10 @@ impl CostFactors {
             self.road_class,
             self.turns,
         ];
-        let mut dm = [0i64; 10];
-        let mut err = [0.0f64; 10];
+        let mut dm = [0i64; 11];
+        let mut err = [0.0f64; 11];
         let mut sum_dm = 0i64;
-        for i in 0..10 {
+        for i in 0..11 {
             let scaled = raw[i] * 10.0;
             let rounded = scaled.round() as i64;
             dm[i] = rounded;
@@ -96,9 +100,9 @@ impl CostFactors {
         }
         let diff = target_dm - sum_dm;
         if diff != 0 {
-            let mut order: Vec<usize> = (0..10).filter(|&i| raw[i] != 0.0).collect();
+            let mut order: Vec<usize> = (0..11).filter(|&i| raw[i] != 0.0).collect();
             if order.is_empty() {
-                order.push(8); // road_class fallback if all raw factors are zero
+                order.push(9); // road_class fallback if all raw factors are zero
             }
             if diff > 0 {
                 order.sort_by(|&a, &b| err[b].total_cmp(&err[a]).then(raw[b].abs().total_cmp(&raw[a].abs())).then(a.cmp(&b)));
@@ -116,19 +120,20 @@ impl CostFactors {
         Self {
             avoid: f(0),
             busyness: f(1),
-            crossings: f(2),
-            detour: f(3),
-            hills: f(4),
-            infra: f(5),
-            modifiers: f(6),
-            parks_and_vibrant: f(7),
-            road_class: f(8),
-            turns: f(9),
+            character: f(2),
+            crossings: f(3),
+            detour: f(4),
+            hills: f(5),
+            infra: f(6),
+            modifiers: f(7),
+            parks_and_vibrant: f(8),
+            road_class: f(9),
+            turns: f(10),
         }
     }
 
     fn primary_penalty_factor(&self) -> &'static str {
-        let entries: [(&'static str, f64); 10] = [
+        let entries: [(&'static str, f64); 11] = [
             ("busyness", self.busyness),
             ("crossings", self.crossings),
             ("roadClass", self.road_class),
@@ -136,6 +141,7 @@ impl CostFactors {
             ("hills", self.hills),
             ("avoid", self.avoid),
             ("modifiers", self.modifiers),
+            ("character", self.character),
             ("detour", self.detour),
             ("infra", self.infra),
             ("parksAndVibrant", self.parks_and_vibrant),
@@ -198,13 +204,13 @@ impl RouteExplanation {
 
 /// Exact logarithmic-mean (LMDI) decomposition of `priority_delta = secs / pr - secs`
 /// across multiplicative factors `f_i` whose product equals `pr`.
-fn decompose_priority(secs: f64, f: [f64; 6]) -> [f64; 6] {
+fn decompose_priority(secs: f64, f: [f64; 7]) -> [f64; 7] {
     if secs <= 0.0 {
-        return [0.0; 6];
+        return [0.0; 7];
     }
     let mut pr = 1.0f64;
-    let mut logs = [0.0f64; 6];
-    for i in 0..6 {
+    let mut logs = [0.0f64; 7];
+    for i in 0..7 {
         let fi = if f[i].is_finite() && f[i] > 0.0 { f[i] } else { 1.0 };
         pr *= fi;
         logs[i] = -fi.ln();
@@ -356,7 +362,7 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
             f_mod *= f64::from(p.car_ferry_priority);
         }
         // Decompose priority on `base_with_extra`, plus `phys_secs * extra` into `road_class`.
-        let [c_rc, _, _, _, c_mod, _] = decompose_priority(base_with_extra, [f_rc, 1.0, 1.0, 1.0, f_mod, 1.0]);
+        let [c_rc, _, _, _, c_mod, _, _] = decompose_priority(base_with_extra, [f_rc, 1.0, 1.0, 1.0, f_mod, 1.0, 1.0]);
         out.road_class = phys_secs * extra + c_rc;
         out.modifiers = c_mod;
         if d.hills == Hills::Avoid && p.hills_strength > 0.0 {
@@ -383,7 +389,7 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         wi.flags3 |= graph::W3_PRIVATE;
     }
 
-    let (f_rc, f_infra, f_busy, f_hills, f_mod, f_area) = if p.foot {
+    let (f_rc, f_infra, f_busy, f_hills, f_mod, f_area, f_char) = if p.foot {
         let gp = f64::from(foot_priority_of(&wi, de));
         let rules_f = f64::from(match d.rules {
             Rules::DirectWalk => walk_direct_streets(&own),
@@ -398,9 +404,14 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
             1.0
         };
         let area = g.area(e);
-        let vib = area & vibrant_flag(g, p) != 0;
         let f_busy = if area & graph::AREA_BUSY != 0 {
-            f64::from(if vib { p.vibrant_busy_factor } else { p.beside_busy_factor })
+            if p.beside_busy_factor == p.vibrant_busy_factor {
+                f64::from(p.beside_busy_factor)
+            } else if walk_is_vibrant_busy(g, e, p) {
+                f64::from(p.vibrant_busy_factor)
+            } else {
+                f64::from(p.beside_busy_factor)
+            }
         } else {
             1.0
         };
@@ -408,9 +419,7 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         if area & graph::AREA_PARK != 0 {
             f_area *= f64::from(p.park_factor);
         }
-        if vib {
-            f_area *= f64::from(p.vibrant_factor);
-        }
+        let f_char = f64::from(m.char_priority(e));
         let mut f_mod = 1.0f64;
         if p.step_free {
             let rough = g.way_is_rough_baked(way).unwrap_or_else(|| d.rough.get(g, g.way_surface(way)));
@@ -418,7 +427,7 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
         }
         let (mod_f, hill_f) = split_modifier_and_hill_factors(m, de, way, &own, false, None);
         f_mod *= mod_f;
-        (gp * rules_f * sidewalk_f * dial_f, 1.0, f_busy, hill_f, f_mod, f_area)
+        (gp * rules_f * sidewalk_f * dial_f, 1.0, f_busy, hill_f, f_mod, f_area, f_char)
     } else {
         let protected = m.protected_on(&own, de);
         let (gp, pushing) = if p.alleycat {
@@ -484,22 +493,21 @@ fn piece_edge_factors(m: &Metric, de: u32, len: f64, phys_secs: f64, frac: f64, 
             if area & graph::AREA_PARK != 0 {
                 f_area *= f64::from(p.park_factor);
             }
-            if area & vibrant_flag(g, p) != 0 {
-                f_area *= f64::from(p.vibrant_factor);
-            }
             f_area *= f64::from(sight_priority(area, p.sight_factor));
         }
+        let f_char = f64::from(m.char_priority(e));
 
-        (f_rc, f_infra, f_busy, f_hills, f_mod, f_area)
+        (f_rc, f_infra, f_busy, f_hills, f_mod, f_area, f_char)
     };
 
-    let [c_rc, c_infra, c_busy, c_hills, c_mod, c_area] = decompose_priority(phys_secs, [f_rc, f_infra, f_busy, f_hills, f_mod, f_area]);
+    let [c_rc, c_infra, c_busy, c_hills, c_mod, c_area, c_char] = decompose_priority(phys_secs, [f_rc, f_infra, f_busy, f_hills, f_mod, f_area, f_char]);
     out.road_class = c_rc;
     out.infra = c_infra;
     out.busyness = c_busy;
     out.hills = c_hills;
     out.modifiers = c_mod;
     out.parks_and_vibrant = c_area;
+    out.character = c_char;
 
     let avoid_cost = f64::from(m.overlay_penalty(de >> 1)) * frac;
     out.avoid = avoid_cost;
@@ -927,5 +935,57 @@ mod tests {
             );
             assert!((exp.factors.sum() - exp.total_penalty).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn explain_reconciles_character_factor_with_lmdi() {
+        use crate::graph::{AREA_PARK, CH_NIGHTLIFE, CH_VIBRANT};
+        use crate::test_support::attach_character;
+
+        let nodes = [[0, 0], [10_000, 0], [20_000, 0]];
+        let mut net = Network::new(&nodes);
+        {
+            let e = net.edge(0, 1);
+            e.way.name = 1;
+            e.way.road_class = RoadClass::Residential as u8;
+            e.area = AREA_PARK;
+        }
+        {
+            let e = net.edge(1, 2);
+            e.way.name = 2;
+            e.way.road_class = RoadClass::Residential as u8;
+        }
+        let mut g = net.build();
+        attach_strings(&mut g, &["", "Vibrant Row", "Quiet Way"]);
+        attach_character(&mut g, &["vibrant", "nightlife"], &[(0, &[15, 12]), (1, &[0, 15])]);
+
+        // Positive boost on vibrant, negative avoidance on nightlife.
+        let mut p = Params::builtin("explore", None).unwrap();
+        p.char_factors[CH_VIBRANT] = 2.5;
+        p.char_factors[CH_NIGHTLIFE] = 0.25;
+        let m = Metric::new(&g, p);
+        let src = at(&g, 0, 0.0);
+        let dst = at(&g, 1, 1.0);
+        let found = Search::new(&g).route(&g, &m, &src, &dst).unwrap();
+        let r = route::assemble(&g, &m, &found, &src, &dst);
+        let exp = explain_route(&g, &m, &r);
+
+        assert!(
+            (exp.generalized_cost - f64::from(r.weight)).abs() <= 0.2,
+            "generalizedCost {} != route.weight {}",
+            exp.generalized_cost,
+            r.weight
+        );
+        assert!(
+            (exp.physical_duration + exp.factors.sum() - exp.generalized_cost).abs() <= 0.1,
+            "LMDI reconciliation failed: dur={} + sum={} != cost={} (factors={:?})",
+            exp.physical_duration,
+            exp.factors.sum(),
+            exp.generalized_cost,
+            exp.factors
+        );
+        // Edge 1 has strong nightlife avoidance (`0.25`), so overall character factor is non-zero.
+        assert!(exp.factors.character.abs() > 1.0, "expected non-zero character LMDI factor: {:?}", exp.factors);
+        assert!(exp.factors.parks_and_vibrant < 0.0, "park bonus should stay negative: {:?}", exp.factors);
     }
 }

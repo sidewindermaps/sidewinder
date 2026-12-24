@@ -6,6 +6,7 @@ mod alternatives;
 mod api;
 mod car;
 mod car_endpoints;
+mod character;
 mod clients;
 mod coverage;
 mod crossings_bench;

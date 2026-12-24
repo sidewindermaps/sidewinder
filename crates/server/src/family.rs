@@ -134,7 +134,7 @@ pub fn driving(app: &App, grant: &Grant) -> Result<Option<Capability>, Box<Respo
 }
 
 // What a route reads of places.
-pub use crate::place_source::{Along, AlongAsk, Found, Passable, PlaceSource};
+pub use crate::place_source::{Along, AlongAsk, Found, OpenFilter, Passable, PlaceSource, validate_open_at};
 
 // Where a stop given by `ref` is looked up.
 pub use crate::refs::{LookedUp, Lookup, MAX_REF_CHARS, Named, RefSource, StreetTest};

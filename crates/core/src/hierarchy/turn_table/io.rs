@@ -1,7 +1,7 @@
 //! Disk serialization and auto-detecting memory-mapped loading for `SWTTCH01`
 //! and `SWTTCH02` turn-table CCH sidecars.
 
-use super::super::weights::stamp_of;
+use super::super::weights::stamp_for_profile;
 use super::super::{Down, Hierarchy};
 use super::v2::{self, V2_BLOCK_SHIFT, V2_BLOCK_SIZE, V2_PAGE_ALIGN, V2Data};
 use super::{Counts, Customized, FORMAT, FORMAT_V2, LONG_ARC, LoopEntry, MAGIC, MAGIC_V2, Profile, TurnTable, TurnTableRepr, V1Data, WIDE_PORT};
@@ -28,7 +28,7 @@ pub(crate) fn build_meta_bytes(
     meta["profile"] = profile.name.clone().into();
     meta["key"] = profile.key();
     meta["key_hash"] = profile.key_hash().into();
-    meta["stamp"] = stamp_of(g, hierarchy_id);
+    meta["stamp"] = stamp_for_profile(g, hierarchy_id, profile.params.depends_on_character());
     meta["junctions"] = junctions.into();
     meta["arcs"] = arcs.into();
     meta["counts"] = serde_json::to_value(counts)?;
@@ -55,7 +55,7 @@ pub(crate) fn build_meta_bytes_v2(
     meta["profile"] = profile.name.clone().into();
     meta["key"] = profile.key();
     meta["key_hash"] = profile.key_hash().into();
-    meta["stamp"] = stamp_of(g, hierarchy_id);
+    meta["stamp"] = stamp_for_profile(g, hierarchy_id, profile.params.depends_on_character());
     meta["junctions"] = junctions.into();
     meta["arcs"] = arcs.into();
     meta["counts"] = serde_json::to_value(counts)?;
@@ -167,9 +167,10 @@ fn load_inner(path: &Path, ctx: LoadContext<'_>, deep_limit: usize, force_deep: 
         path.display()
     );
     let meta: Value = serde_json::from_slice(secs.get("meta").context("no meta")?)?;
-    if meta["stamp"] != stamp_of(ctx.g, ctx.hierarchy_id) {
+    let params: crate::cost::Params = serde_json::from_value(meta["key"]["params"].clone()).context("turn-table meta key has no parameters")?;
+    if meta["stamp"] != stamp_for_profile(ctx.g, ctx.hierarchy_id, params.depends_on_character()) {
         bail!(
-            "{} was customized for another map, weights version, areas, or hierarchy; rebuild turn tables",
+            "{} was customized for another map, weights version, areas, character sidecar, or hierarchy; rebuild turn tables",
             path.display()
         );
     }

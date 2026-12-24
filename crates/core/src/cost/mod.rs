@@ -21,7 +21,10 @@ pub use lowering::{bound, lowering, modifier_factor_max, profile_lowering};
 pub(crate) use metric::MetricReader;
 pub use metric::{CACHE_MAX_EDGES, Metric, Overlay};
 pub use nearby::{SIGNAL_RADIUS_M, SIGNAL_RULES, nearby_signals, signals_within};
-pub use params::{ALLEY, CLASS_DIALS, INF, PARAM_ALIASES, Params, SIDEWALK_FACTOR, WEIGHTS_VERSION, canonical_model, min_secs_per_m, profile_only};
+pub use params::{
+    ALLEY, CLASS_DIALS, DEFAULT_CHAR_MAX_BOOST, INF, MAX_CHAR_BOOST, PARAM_ALIASES, Params, SIDEWALK_FACTOR, WEIGHTS_VERSION, canonical_model, min_secs_per_m,
+    profile_only,
+};
 pub use rules::{
     Liberty, across_traffic, alleycat_opens_way, angle_delta, bearing_delta, bike_usable, class_dial_index, foot_usable, liberties, liberties_of,
     opened_bike_usable, opened_foot_usable, rider_stretch_possible, sight_priority, vibrant_flag,

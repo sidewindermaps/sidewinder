@@ -50,6 +50,8 @@ pub fn explain_route(g: &graph::Graph, m: &cost::Metric, r: &route::Route) -> Va
     let mut p = m.p.clone();
     p.park_factor = 1.0;
     p.vibrant_factor = 1.0;
+    p.char_factors = [1.0; graph::CHAR_CHANNELS];
+    p.custom_char.clear();
     p.beside_busy_factor = 1.0;
     p.vibrant_busy_factor = 1.0;
     let no_areas = cost::Metric::lazy(g, p);

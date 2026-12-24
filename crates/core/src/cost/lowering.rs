@@ -214,6 +214,9 @@ fn same_comparable(s: &Params, t: &Params, mask: CompareMask) -> bool {
         fast_road_factor: _,
         sidewalk_factor: _,
         quiet_unmarked_crossings: _,
+        char_factors: _,
+        char_max_boost: _,
+        custom_char: _,
         custom: _,
     } = s;
     let Params {
@@ -282,6 +285,9 @@ fn same_comparable(s: &Params, t: &Params, mask: CompareMask) -> bool {
         fast_road_factor: _,
         sidewalk_factor: _,
         quiet_unmarked_crossings: _,
+        char_factors: _,
+        char_max_boost: _,
+        custom_char: _,
         custom: _,
     } = t;
 
@@ -524,16 +530,8 @@ fn profile_lowering_parts_with(
     // The factors a stretch's priority can take together. On foot a busy
     // street's factor is one of two: beside a vibrant block or not.
     let rise = |a: f32, b: f32| (a.is_finite() && b.is_finite() && a > 0.0 && b >= 0.0).then(|| (b / a).max(1.0));
-    let vibrant = if s.places_vibrant == t.places_vibrant {
-        rise(s.vibrant_factor, t.vibrant_factor)?
-    } else if s.foot {
-        // On foot a vibrant block also changes which busy factor applies.
-        return None;
-    } else {
-        // Two counts of vibrant blocks: a stretch may be vibrant under either alone.
-        rise(1.0, t.vibrant_factor)? * rise(s.vibrant_factor, 1.0)?
-    };
-    let mut lp = rise(s.park_factor, t.park_factor)? * vibrant * rise(s.sight_factor, t.sight_factor)?;
+    let char_r = char_rise(s, t)?;
+    let mut lp = rise(s.park_factor, t.park_factor)? * char_r * rise(s.sight_factor, t.sight_factor)?;
     lp *= street_rise(s, t)? * rise(s.fast_road_factor, t.fast_road_factor)?;
     if s.foot {
         lp *= rise(s.beside_busy_factor, t.beside_busy_factor)?.max(rise(s.vibrant_busy_factor, t.vibrant_busy_factor)?);
@@ -580,6 +578,96 @@ fn profile_lowering_parts_with(
         }
     }
     Some((lp, stretch, turn))
+}
+
+/// Certified worst-case ratio `t.char_priority(e) / s.char_priority(e)` across
+/// all edges on both `.char`-loaded graphs and `.areas`-only fallback graphs.
+fn char_rise(s: &Params, t: &Params) -> Option<f32> {
+    if s.foot && s.places_vibrant != t.places_vibrant {
+        // On foot without `.char`, `places_vibrant` also changes which busy factor applies.
+        return None;
+    }
+    if !(s.char_max_boost.is_finite() && s.char_max_boost >= 1.0 && t.char_max_boost.is_finite() && t.char_max_boost >= 1.0) {
+        return None;
+    }
+    if !(s.vibrant_factor.is_finite() && s.vibrant_factor > 0.0 && t.vibrant_factor.is_finite() && t.vibrant_factor >= 0.0) {
+        return None;
+    }
+    if !s.all_char_factors().all(|f| f.is_finite() && f > 0.0) || !t.all_char_factors().all(|f| f.is_finite() && f >= 0.0) {
+        return None;
+    }
+
+    let s_vib = s.effective_vibrant_factor();
+    let t_vib = t.effective_vibrant_factor();
+
+    fn non_neutral_custom(cc: &[(String, f32)]) -> Vec<(&str, f32)> {
+        let mut out: Vec<(&str, f32)> = cc.iter().filter(|(_, f)| *f != 1.0).map(|(k, f)| (k.as_str(), *f)).collect();
+        out.sort_by(|a, b| a.0.cmp(b.0));
+        out
+    }
+    let s_cc = non_neutral_custom(&s.custom_char);
+    let t_cc = non_neutral_custom(&t.custom_char);
+    let same_custom = s_cc.len() == t_cc.len() && s_cc.iter().zip(&t_cc).all(|((ka, va), (kb, vb))| ka == kb && finite_f32_eq(*va, *vb));
+    let same_rest = s.char_factors[1..].iter().zip(&t.char_factors[1..]).all(|(&a, &b)| finite_f32_eq(a, b)) && same_custom;
+    let same_vib = finite_f32_eq(s_vib, t_vib);
+    let same_cap = finite_f32_eq(s.char_effective_cap(), t.char_effective_cap());
+
+    if same_vib && same_rest && same_cap && (s.places_vibrant == t.places_vibrant || s_vib == 1.0) {
+        return Some(1.0);
+    }
+
+    // Tight single-channel bound when at most one built-in channel is non-neutral
+    // across `s` and `t` and custom_char is empty on both.
+    if s_cc.is_empty() && t_cc.is_empty() {
+        let mut active_slot: Option<usize> = None;
+        let mut multi = false;
+        let mut note = |idx: usize, sf: f32, tf: f32| {
+            if sf != 1.0 || tf != 1.0 {
+                if active_slot.is_some() {
+                    multi = true;
+                } else {
+                    active_slot = Some(idx);
+                }
+            }
+        };
+        note(0, s_vib, t_vib);
+        for i in 1..crate::graph::CHAR_CHANNELS {
+            note(i, s.char_factors[i], t.char_factors[i]);
+        }
+        if !multi
+            && let Some(idx) = active_slot
+            && (idx != 0 || s.places_vibrant == t.places_vibrant)
+        {
+            let (sf, tf) = if idx == 0 {
+                (s_vib, t_vib)
+            } else {
+                (s.char_factors[idx], t.char_factors[idx])
+            };
+            let sc = s.char_effective_cap();
+            let tc = t.char_effective_cap();
+            let bound = if sf <= 1.0 && tf <= 1.0 {
+                (tf / sf).max(1.0)
+            } else if sf > 1.0 && tf <= 1.0 {
+                1.0
+            } else if sf <= 1.0 && tf > 1.0 {
+                (tf.min(tc) / sf).max(1.0)
+            } else if sf <= sc && tf <= tc {
+                (tf / sf).max(1.0)
+            } else {
+                let general = (t.char_max() / s.char_min()).max(1.0);
+                (tf / sf).max(tc / sc).max(1.0).min(general)
+            };
+            return bound.is_finite().then_some(bound);
+        }
+    }
+
+    let s_min = s.char_min();
+    let t_max = t.char_max();
+    if !(s_min.is_finite() && s_min > 0.0 && t_max.is_finite() && t_max >= 0.0) {
+        return None;
+    }
+    let ratio = (t_max / s_min).max(1.0);
+    ratio.is_finite().then_some(ratio)
 }
 
 /// The eight crossing prices (the rest of `prices` are the turns').

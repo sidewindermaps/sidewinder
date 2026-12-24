@@ -30,8 +30,8 @@ use sidewinder_core::route::Route;
 use sidewinder_core::search::{SearchControl, Snap};
 use sidewinder_core::summary::{RouteSummary, SummaryLeg};
 use sidewinder_core::tradeoffs::{
-    LADDER_ALPHAS, Objective, ObjectiveEval, ObjectiveMetrics, ObjectiveScale, ParetoEntry, downsample_frontier, evaluate_objective, params_for_alpha,
-    prune_pareto, route_edge_signature,
+    BudgetObjective, LADDER_ALPHAS, Objective, ObjectiveEval, ObjectiveMetrics, ObjectiveScale, ParetoEntry, downsample_frontier, evaluate_custom_preferences,
+    evaluate_objective, params_for_alpha, params_for_custom_alpha, prune_pareto, route_edge_signature,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,8 +120,45 @@ pub struct BudgetMeta {
     pub frontier_size: usize,
     pub metrics: ObjectiveMetrics,
     pub objective_score: f64,
-    pub optimize: Objective,
+    pub optimize: BudgetObjective,
     pub relative_to: String,
+}
+
+/// Target swept by `sweep_pareto`: either a named `Objective` or a caller's
+/// custom `preferences` / `character` profile interpolated from the baseline.
+#[derive(Clone, Debug)]
+pub(crate) enum SweepGoal {
+    Named(Objective),
+    Custom { target: Box<Resolved> },
+}
+
+impl SweepGoal {
+    pub(crate) fn budget_objective(&self) -> BudgetObjective {
+        match self {
+            Self::Named(obj) => BudgetObjective::Named(*obj),
+            Self::Custom { .. } => BudgetObjective::Custom,
+        }
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        self.budget_objective().as_str()
+    }
+}
+
+/// Validated budget specification for `POST /v1/route` with `budget`.
+pub(crate) struct RouteBudgetSpec {
+    pub(crate) goal: SweepGoal,
+    pub(crate) base_resolved: Resolved,
+    pub(crate) custom_char: Vec<(String, i32)>,
+}
+
+impl RouteBudgetSpec {
+    pub(crate) fn echo_resolved(&self) -> &Resolved {
+        match &self.goal {
+            SweepGoal::Named(_) => &self.base_resolved,
+            SweepGoal::Custom { target } => target,
+        }
+    }
 }
 
 /// Request body for `POST /v1/tradeoffs`.
@@ -129,7 +166,8 @@ pub struct BudgetMeta {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TradeoffsBody {
     pub waypoints: Vec<Waypoint>,
-    pub optimize: Objective,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub optimize: Option<Objective>,
     #[serde(default, deserialize_with = "optional_some")]
     pub relative_to: Option<String>,
     #[serde(default, deserialize_with = "optional_some")]
@@ -165,6 +203,12 @@ pub struct TradeoffsBody {
     /// Resolved baseline street choice (set by `tradeoffs::read`).
     #[serde(skip)]
     pub street: Option<Resolved>,
+    /// Resolved sweep goal (`Named` or custom `character`, set by `tradeoffs::read`).
+    #[serde(skip)]
+    pub(crate) goal: Option<SweepGoal>,
+    /// Validated custom `.char` channels requested on `/v1/tradeoffs`.
+    #[serde(skip)]
+    pub(crate) custom_char: Vec<(String, i32)>,
     #[serde(skip)]
     pub customize: CustomizeAccess,
     #[serde(skip)]
@@ -174,6 +218,10 @@ pub struct TradeoffsBody {
 impl TradeoffsBody {
     pub fn street(&self) -> &Resolved {
         street::of(&self.street)
+    }
+
+    pub(crate) fn goal(&self) -> &SweepGoal {
+        self.goal.as_ref().expect("tradeoffs body read via tradeoffs::read")
     }
 }
 
@@ -200,9 +248,28 @@ pub(crate) fn read_tuned(body: Value, walk: Option<&HashMap<String, Params>>) ->
         Some(raw) => street::modifiers(Some(raw))?,
     };
     modifiers.validate(&mode).map_err(Problem::bad)?;
+    let raw_character = v.remove("character");
+    let character_sent = raw_character.is_some();
+    let custom_char = match raw_character {
+        None => Vec::new(),
+        Some(raw) => street::parse_character(Some(raw), true)?,
+    };
+    if character_sent && pref_mode == Mode::Car {
+        return Err(Problem::bad("character is for trips by bike and on foot."));
+    }
 
     let mut parsed: TradeoffsBody = street::fields(Value::Object(v), "tradeoffs")?;
-    parsed.optimize.validate_for_mode(pref_mode).map_err(Problem::bad)?;
+    if parsed.optimize.is_some() && character_sent {
+        return Err(Problem::bad("tradeoffs with custom character cannot be combined with optimize."));
+    }
+    if parsed.optimize.is_none() && !custom_char.iter().any(|(_, k)| *k != 0) {
+        return Err(Problem::bad(
+            "A tradeoffs request requires optimize or at least one non-neutral character channel (not 1.0).",
+        ));
+    }
+    if let Some(opt) = parsed.optimize {
+        opt.validate_for_mode(pref_mode).map_err(Problem::bad)?;
+    }
     if let Some(extra) = parsed.max_extra_duration
         && (!extra.is_finite() || !(0.0..=MAX_EXTRA_DURATION_S).contains(&extra))
     {
@@ -228,12 +295,22 @@ pub(crate) fn read_tuned(body: Value, walk: Option<&HashMap<String, Params>>) ->
     if parsed.sides == Some(true) && !resolved.params.foot {
         return Err(Problem::bad("Sides is a walking setting."));
     }
+    let goal = match parsed.optimize {
+        Some(opt) => SweepGoal::Named(opt),
+        None => {
+            let mut target = resolved.clone();
+            target.apply_custom_character(custom_char.clone()).map_err(Problem::bad)?;
+            SweepGoal::Custom { target: Box::new(target) }
+        }
+    };
     parsed.street = Some(resolved);
+    parsed.goal = Some(goal);
+    parsed.custom_char = custom_char;
     Ok(parsed)
 }
 
 /// Validates `optimize` / `budget` on `POST /v1/route` and resolves the baseline spec.
-pub(crate) fn validate_route_budget(body: &RouteBody, walk: Option<&HashMap<String, Params>>) -> Result<Option<(Objective, Resolved)>, Problem> {
+pub(crate) fn validate_route_budget(body: &RouteBody, walk: Option<&HashMap<String, Params>>) -> Result<Option<RouteBudgetSpec>, Problem> {
     match (&body.optimize, &body.budget) {
         (None, None) => Ok(None),
         (Some(_), None) => Err(Problem::bad("optimize on /v1/route requires budget (or use POST /v1/tradeoffs).")),
@@ -246,15 +323,36 @@ pub(crate) fn validate_route_budget(body: &RouteBody, walk: Option<&HashMap<Stri
                 return Err(Problem::bad("budget cannot be combined with passPlaces."));
             }
             let st = body.street();
-            if !st.preferences.is_empty() {
-                return Err(Problem::bad("budget cannot be combined with custom preferences."));
+            let has_custom_input = !st.preferences.is_empty() || st.has_non_neutral_character();
+            if opt.is_some() && has_custom_input {
+                return Err(Problem::bad("budget with custom preferences/character cannot be combined with optimize."));
             }
             let mode = Mode::of(&st.params);
-            let objective = opt.unwrap_or_else(|| Objective::default_for_mode(mode));
-            objective.validate_for_mode(mode).map_err(Problem::bad)?;
             let baseline_profile = budget.relative_to.as_deref().unwrap_or_else(|| Objective::default_baseline_profile(mode));
-            let resolved = street::resolve(mode.as_str(), baseline_profile, None, st.modifiers, street::Endpoint::Route, walk)?;
-            Ok(Some((objective, resolved)))
+            let base_resolved = street::resolve(mode.as_str(), baseline_profile, None, st.modifiers, street::Endpoint::Route, walk)?;
+            let goal = if opt.is_none() && has_custom_input {
+                let mut target = street::resolve_with_preferences(
+                    mode.as_str(),
+                    baseline_profile,
+                    st.preferences.clone(),
+                    st.modifiers,
+                    street::Endpoint::Route,
+                    walk,
+                )?;
+                if !st.custom_char.is_empty() {
+                    target.apply_custom_character(st.custom_char.clone()).map_err(Problem::bad)?;
+                }
+                SweepGoal::Custom { target: Box::new(target) }
+            } else {
+                let objective = opt.unwrap_or_else(|| Objective::default_for_mode(mode));
+                objective.validate_for_mode(mode).map_err(Problem::bad)?;
+                SweepGoal::Named(objective)
+            };
+            Ok(Some(RouteBudgetSpec {
+                goal,
+                base_resolved,
+                custom_char: st.custom_char.clone(),
+            }))
         }
     }
 }
@@ -276,7 +374,7 @@ struct TradeoffsAnswer<'a> {
     attribution: Attribution,
     baseline: RouteAnswer<'a>,
     meta: ShapedMeta<'a>,
-    optimize: Objective,
+    optimize: BudgetObjective,
     options: Vec<TradeoffOption<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refs: Option<&'a [Value]>,
@@ -398,7 +496,7 @@ fn can_reuse_ends(base_p: &Params, cand_p: &Params, ends: &[(Snap, Snap)], metri
 
 struct SweepRequest<'a> {
     mode: Mode,
-    objective: Objective,
+    goal: &'a SweepGoal,
     base_resolved: &'a Resolved,
     sides: Option<bool>,
     points: &'a [[f64; 2]],
@@ -612,6 +710,16 @@ impl App {
         if let Some(sides) = req.sides {
             base_params.sides = sides;
         }
+        let target_params = match req.goal {
+            SweepGoal::Named(_) => None,
+            SweepGoal::Custom { target } => {
+                let mut tp = target.params.clone();
+                if let Some(sides) = req.sides {
+                    tp.sides = sides;
+                }
+                Some(tp)
+            }
+        };
         let modifiers = req.base_resolved.modifiers;
 
         // One shared work budget across baseline + all sweep + refinement searches for ALL modes.
@@ -663,7 +771,17 @@ impl App {
                     route,
                 })
                 .collect();
-            evaluate_objective(req.mode, req.objective, &slegs, &cand.summary, scale)
+            match req.goal {
+                SweepGoal::Named(obj) => evaluate_objective(req.mode, *obj, &slegs, &cand.summary, scale),
+                SweepGoal::Custom { .. } => evaluate_custom_preferences(
+                    req.mode,
+                    &base_params,
+                    target_params.as_ref().expect("target_params present for Custom goal"),
+                    &slegs,
+                    &cand.summary,
+                    scale,
+                ),
+            }
         };
         let baseline_eval = eval_candidate(&baseline);
         let base_sig = route_edge_signature(&baseline.routes);
@@ -775,6 +893,7 @@ impl App {
         // `maxDuration` is tighter than a non-fastest `relativeTo` baseline, fall back
         // to the mode's fastest profile (`direct`/`fastest`) and sweep upward from it.
         let mut sweep_base = base_params.clone();
+        let mut sweep_target = target_params.clone();
         let mut has_feasible = baseline_fits;
         let mut last_feasible_alpha = 0.0f64;
         let mut last_feasible_dur = baseline.summary.duration;
@@ -804,6 +923,22 @@ impl App {
                 &mut evaluated_alphas,
             )? {
                 sweep_base = fp;
+                if let SweepGoal::Custom { target } = req.goal
+                    && let Ok(mut re_target) = street::resolve_with_preferences(
+                        req.mode.as_str(),
+                        fastest_id,
+                        target.preferences.clone(),
+                        modifiers,
+                        street::Endpoint::Route,
+                        self.walk_params.as_ref(),
+                    )
+                    && (target.custom_char.is_empty() || re_target.apply_custom_character(target.custom_char.clone()).is_ok())
+                {
+                    if let Some(sides) = req.sides {
+                        re_target.params.sides = sides;
+                    }
+                    sweep_target = Some(re_target.params);
+                }
                 if fok {
                     has_feasible = true;
                     last_feasible_alpha = 0.0;
@@ -813,6 +948,19 @@ impl App {
             }
         }
 
+        let build_alpha_params = |sweep_base: &Params, alpha: f64| -> Params {
+            match req.goal {
+                SweepGoal::Named(obj) => params_for_alpha(sweep_base, req.mode, modifiers, *obj, alpha),
+                SweepGoal::Custom { .. } => params_for_custom_alpha(
+                    sweep_base,
+                    sweep_target.as_ref().expect("sweep_target present for Custom goal"),
+                    req.mode,
+                    modifiers,
+                    alpha,
+                ),
+            }
+        };
+
         // 2. Curated ladder sweep (skip if baseline is already optimal & within budget,
         // if zero extra duration was allowed and baseline already fits, or if the
         // fastest fallback is already feasible and optimal).
@@ -821,7 +969,7 @@ impl App {
             let mut first_over: Option<f64> = None;
 
             for &alpha in &LADDER_ALPHAS {
-                let p = params_for_alpha(&sweep_base, req.mode, modifiers, req.objective, alpha);
+                let p = build_alpha_params(&sweep_base, alpha);
                 let Some((dur, ok, opt)) = run_alpha(
                     alpha,
                     p,
@@ -866,7 +1014,7 @@ impl App {
                     if evaluated_alphas.iter().any(|&(a, _)| (a - mid).abs() <= 1e-4) {
                         break;
                     }
-                    let p = params_for_alpha(&sweep_base, req.mode, modifiers, req.objective, mid);
+                    let p = build_alpha_params(&sweep_base, mid);
                     let Some((dur, ok, opt)) = run_alpha(
                         mid,
                         p,
@@ -934,7 +1082,7 @@ impl App {
                             .fold(a1, f64::min);
                         let mid = 0.5 * (bracket_lo + bracket_hi);
                         if bracket_hi - bracket_lo > 0.02 && !evaluated_alphas.iter().any(|&(a, _)| (a - mid).abs() <= 1e-4) {
-                            let p = params_for_alpha(&sweep_base, req.mode, modifiers, req.objective, mid);
+                            let p = build_alpha_params(&sweep_base, mid);
                             let _ = run_alpha(
                                 mid,
                                 p,
@@ -1052,9 +1200,10 @@ impl App {
         finish: impl FnOnce(&RouteAnswer<'_>, f64) -> Result<T, Problem>,
     ) -> Result<T, Problem> {
         let started = Instant::now();
-        let Some((objective, base_resolved)) = validate_route_budget(body, self.walk_params.as_ref())? else {
+        let Some(spec) = validate_route_budget(body, self.walk_params.as_ref())? else {
             unreachable!("route_budget_run called without budget or optimize");
         };
+        let base_resolved = &spec.base_resolved;
         let budget = body.budget.as_ref().expect("validated budget");
 
         let pass_by::ReadWaypoints {
@@ -1075,6 +1224,14 @@ impl App {
         if !body.crossings && body.ramp_crossings {
             return Err(Problem::bad("rampCrossings requires crossings: true."));
         }
+        if body.character_places {
+            if base_resolved.params.is_car() {
+                return Err(Problem::bad("characterPlaces is for trips by bike and on foot."));
+            }
+            if !body.summary {
+                return Err(Problem::bad("characterPlaces requires summary: true."));
+            }
+        }
 
         if let Some(source) = &self.place_source {
             for pb in pass_bys.iter_mut() {
@@ -1087,6 +1244,7 @@ impl App {
         }
 
         let plan = self.plan_for_tradeoffs(&points, &base_resolved.params)?;
+        street::validate_character_on_maps(&spec.custom_char, &plan)?;
         let mode = Mode::of(&base_resolved.params);
 
         let opts = ShapeOptions {
@@ -1097,6 +1255,7 @@ impl App {
             crossings: body.crossings,
             summary: body.summary,
             explain: body.explain,
+            character_places: body.character_places,
             ramp_crossings: body.ramp_crossings,
             park_names: body.park_names,
             cues,
@@ -1105,8 +1264,8 @@ impl App {
         let sweep = self.sweep_pareto(
             &SweepRequest {
                 mode,
-                objective,
-                base_resolved: &base_resolved,
+                goal: &spec.goal,
+                base_resolved,
                 sides: body.sides,
                 points: &points,
                 headings: &headings,
@@ -1139,6 +1298,7 @@ impl App {
             // Disable explain, cues, and park_names on discarded baseline shaping.
             let base_opts = ShapeOptions {
                 explain: false,
+                character_places: false,
                 cues: Cues::NONE,
                 park_names: false,
                 ..opts
@@ -1183,6 +1343,17 @@ impl App {
         if let Some(landmarks) = landmarks {
             landmarks.apply(&mut meta, &mut attribution);
         }
+        if body.character_places {
+            self.attach_character_places(
+                &mut full_best.answer,
+                &full_best.character_highlight_lines,
+                &mut meta,
+                &mut attribution,
+                None,
+                None,
+                control,
+            );
+        }
 
         let resolved_refs_vec: Vec<_> = plan
             .iter()
@@ -1202,7 +1373,7 @@ impl App {
             frontier_size,
             metrics: best_entry.eval.metrics.clone(),
             objective_score: best_entry.eval.score,
-            optimize: objective,
+            optimize: spec.goal.budget_objective(),
             relative_to: base_resolved.start.to_string(),
         });
 
@@ -1219,7 +1390,7 @@ impl App {
                 .flatten()
                 .map(|m| m.region.to_string())
                 .collect();
-            full_best.answer.profile = Some(street::echo(self, &base_resolved, &regions));
+            full_best.answer.profile = Some(street::echo(self, spec.echo_resolved(), &regions));
         }
 
         let cost = best.routes.iter().map(|r| f64::from(r.weight)).sum();
@@ -1267,6 +1438,7 @@ impl App {
         }
 
         let plan = self.plan_for_tradeoffs(&points, base_p)?;
+        street::validate_character_on_maps(&body.custom_char, &plan)?;
         let mode = Mode::of(base_p);
         let max_options = body.max_options.unwrap_or(DEFAULT_MAX_OPTIONS);
 
@@ -1278,6 +1450,7 @@ impl App {
             crossings: body.crossings,
             summary: body.summary,
             explain: body.explain,
+            character_places: false,
             ramp_crossings: body.ramp_crossings,
             park_names: body.park_names,
             cues,
@@ -1286,7 +1459,7 @@ impl App {
         let sweep = self.sweep_pareto(
             &SweepRequest {
                 mode,
-                objective: body.optimize,
+                goal: body.goal(),
                 base_resolved,
                 sides: body.sides,
                 points: &points,
@@ -1424,7 +1597,7 @@ impl App {
             attribution,
             baseline: full_base.answer,
             meta,
-            optimize: body.optimize,
+            optimize: body.goal().budget_objective(),
             options,
             refs: top_refs,
             relative_to: base_resolved.start,
@@ -1462,7 +1635,7 @@ pub(crate) async fn handler(
         "tradeoffs {}/{} {} {} items",
         street.mode,
         street.start,
-        body.optimize.as_str(),
+        body.goal().label(),
         body.waypoints.len()
     );
     let resolved_refs = if refs::asked(&body.waypoints).next().is_some() {

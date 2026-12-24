@@ -14,6 +14,7 @@
 //! start's estimate at full strength.
 
 use crate::cost::{ALLEY, CLASS_DIALS, Params};
+use crate::graph;
 use crate::kinds::RoadClass;
 use serde_json::{Map, Value, json};
 
@@ -23,10 +24,9 @@ pub const HIGH: f64 = 5.0;
 /// Steps either side of 1: 0.2 to 5 is 32 steps of 5^(1/16), about 1.106.
 pub const STEPS: i32 = 16;
 
-/// Old names a request may still use, each with its preference's name now:
-/// `lively` was `vibrant` until 1.2.0. A request may send either, or
-/// both with the same value; answers carry the old name beside the new
-/// (`echo`, health's lists) until clients have switched.
+/// Deprecated legacy preference aliases still accepted silently on input during
+/// 3.5.x (removed from `/v1/health` `modes.*.renamed` in 3.5.0; slated for
+/// removal in 4.0.0).
 pub const OLD_NAMES: [(&str, &str); 1] = [("lively", "vibrant")];
 
 /// A preference's name now, for its name or an old one.
@@ -81,7 +81,7 @@ pub fn is_name(name: &str) -> bool {
 }
 
 /// By bike, in the order health and the echo give them.
-pub const BIKE: [&str; 18] = [
+pub const BIKE: [&str; 23] = [
     "primary",
     "secondary",
     "tertiary",
@@ -94,6 +94,11 @@ pub const BIKE: [&str; 18] = [
     "fastRoads",
     "parks",
     "vibrant",
+    "indie",
+    "nightlife",
+    "food",
+    "culture",
+    "waterfront",
     "sights",
     "busy",
     "crossings",
@@ -103,7 +108,7 @@ pub const BIKE: [&str; 18] = [
 ];
 
 /// On foot.
-pub const WALK: [&str; 16] = [
+pub const WALK: [&str; 21] = [
     "primary",
     "secondary",
     "tertiary",
@@ -114,6 +119,11 @@ pub const WALK: [&str; 16] = [
     "steps",
     "parks",
     "vibrant",
+    "indie",
+    "nightlife",
+    "food",
+    "culture",
+    "waterfront",
     "sights",
     "busy",
     "crossings",
@@ -295,11 +305,26 @@ impl Preferences {
     /// map's builtAt: `p2-` and FNV-1a over the mode, the start and every
     /// preference's step. A built-in with none has one too.
     pub fn id(&self, start: &str) -> String {
+        self.id_with_character(start, &[])
+    }
+
+    /// Profile id incorporating optional custom `.char` channel steps (sorted by name).
+    pub fn id_with_character(&self, start: &str, custom_char: &[(String, i32)]) -> String {
         let mut text = format!("p2|{}|{start}", self.mode.as_str());
         for (name, k) in self.names().iter().zip(&self.steps) {
+            // New 3.5.0 character dials are omitted when neutral (0) so existing
+            // profile ids remain stable.
+            if *k == 0 && matches!(*name, "indie" | "nightlife" | "food" | "culture" | "waterfront") {
+                continue;
+            }
             // Hashed under its legacy name so a profile keeps its id.
             let name = if *name == "vibrant" { "lively" } else { name };
             text.push_str(&format!("|{name}={k}"));
+        }
+        for (name, k) in custom_char {
+            if *k != 0 {
+                text.push_str(&format!("|char:{name}={k}"));
+            }
         }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in text.bytes() {
@@ -382,7 +407,12 @@ impl Preferences {
             p.fast_road_factor *= f("fastRoads");
         }
         p.park_factor *= f("parks");
-        p.vibrant_factor *= f("vibrant");
+        p.char_factors[graph::CH_VIBRANT] *= f("vibrant");
+        p.char_factors[graph::CH_INDIE] *= f("indie");
+        p.char_factors[graph::CH_NIGHTLIFE] *= f("nightlife");
+        p.char_factors[graph::CH_FOOD] *= f("food");
+        p.char_factors[graph::CH_CULTURE] *= f("culture");
+        p.char_factors[graph::CH_WATERFRONT] *= f("waterfront");
         p.sight_factor *= f("sights");
         // More busy riding (or walking beside busy streets): their factor up;
         // a moderate street, or a busy one on a vibrant block, at half strength.
@@ -565,7 +595,7 @@ impl Modifiers {
     }
 }
 
-/// A request's mode, profile, preferences and modifiers, resolved.
+/// A request's mode, profile, preferences, custom character channels, and modifiers, resolved.
 #[derive(Clone, Debug)]
 pub struct Resolved {
     /// bike, walk or car.
@@ -573,18 +603,59 @@ pub struct Resolved {
     /// The start: a built-in's v2 id, or blank.
     pub start: &'static str,
     pub preferences: Preferences,
+    /// Validated custom `.char` channels requested by the caller: sorted `(name, step)`.
+    pub custom_char: Vec<(String, i32)>,
     pub modifiers: Modifiers,
     pub params: Params,
 }
 
 impl Resolved {
+    /// Applies validated custom `.char` channel steps (`(name, step)` sorted by
+    /// name) onto this resolved choice. Rejects `car` and `scofflaw`.
+    pub fn apply_custom_character(&mut self, mut entries: Vec<(String, i32)>) -> Result<(), String> {
+        if self.mode == "car" {
+            return Err("character is for trips by bike and on foot.".into());
+        }
+        if self.params.alleycat {
+            return Err("Scofflaw doesn't take custom character channels.".into());
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        self.custom_char = entries;
+        self.params.custom_char = self
+            .custom_char
+            .iter()
+            .filter(|(_, k)| *k != 0)
+            .map(|(name, k)| (name.clone(), step_value(*k) as f32))
+            .collect();
+        if !self.params.custom_char.is_empty() {
+            self.params.custom = true;
+            if self.mode == "bike" && self.modifiers.new_rider && !self.params.alleycat {
+                self.params.new_rider = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any custom `.char` channel has a non-neutral multiplier (`step != 0`).
+    pub fn has_non_neutral_character(&self) -> bool {
+        self.custom_char.iter().any(|(_, k)| *k != 0)
+    }
+
     /// What the answer echoes, without its estimate.
     pub fn echo(&self) -> Value {
-        json!({
+        let mut out = json!({
             "start": self.start,
-            "id": self.preferences.id(self.start),
+            "id": self.preferences.id_with_character(self.start, &self.custom_char),
             "preferences": self.preferences.echo(),
-        })
+        });
+        if !self.custom_char.is_empty() {
+            let mut m = Map::new();
+            for (name, k) in &self.custom_char {
+                m.insert(name.clone(), json!((step_value(*k) * 1000.0).round() / 1000.0));
+            }
+            out["character"] = Value::Object(m);
+        }
+        out
     }
 }
 
@@ -633,6 +704,7 @@ pub fn finish(mode: &'static str, start: &'static str, base: &Params, preference
             mode,
             start,
             preferences,
+            custom_char: Vec::new(),
             modifiers,
             params: p,
         });
@@ -661,6 +733,7 @@ pub fn finish(mode: &'static str, start: &'static str, base: &Params, preference
         mode,
         start,
         preferences,
+        custom_char: Vec::new(),
         modifiers,
         params: p,
     })

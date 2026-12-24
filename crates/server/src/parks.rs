@@ -13,6 +13,7 @@ pub(super) struct AnnotateTarget<'a, 'b> {
     pub infra: Option<&'b mut [ShapedInfra<'a>]>,
     pub crossings: Option<&'b mut [ShapedCrossing]>,
     pub explanation_stretches: Option<&'b mut [sidewinder_core::cost::ExplainedStretch]>,
+    pub character_highlights: Option<&'b mut [sidewinder_core::summary::CharacterHighlight]>,
     pub raw_at: Option<&'b mut [usize]>,
     pub passes: Option<&'b mut Value>,
     pub pass_places: Option<&'b mut Value>,
@@ -114,6 +115,12 @@ pub(super) fn annotate_typed(target: &mut AnnotateTarget<'_, '_>, maps: &[(&Park
         for s in stretches {
             s.from = at(s.from as f64);
             s.to = at(s.to as f64);
+        }
+    }
+    if let Some(highlights) = target.character_highlights.as_deref_mut() {
+        for h in highlights {
+            h.from = at(h.from as f64);
+            h.to = at(h.to as f64);
         }
     }
     if let Some(raw_at) = target.raw_at.as_deref_mut() {
@@ -309,6 +316,14 @@ mod tests {
         }];
         let mut passes = json!([{"index": 1}, {"passed": false}]);
         let mut pass_places = json!({"places": [{"index": 1}]});
+        let mut highlights = vec![sidewinder_core::summary::CharacterHighlight {
+            from: 0,
+            length: 200.0,
+            places: None,
+            street: "Main".into(),
+            themes: vec!["vibrant".into()],
+            to: 1,
+        }];
         let mut target = AnnotateTarget {
             line: &mut line,
             raw_pts: Some(&mut raw_pts),
@@ -319,6 +334,7 @@ mod tests {
             infra: Some(&mut infra),
             crossings: Some(&mut crossings),
             explanation_stretches: None,
+            character_highlights: Some(&mut highlights),
             raw_at: None,
             passes: Some(&mut passes),
             pass_places: Some(&mut pass_places),
@@ -333,6 +349,7 @@ mod tests {
         assert_eq!((classes[0].from, classes[0].to), (0, 3));
         assert_eq!((infra[0].from, infra[0].to), (0, 3));
         assert_eq!(crossings[0].index, 3);
+        assert_eq!((highlights[0].from, highlights[0].to), (0, 3));
         assert_eq!(passes[0]["index"], 3);
         assert!(passes[1].get("index").is_none());
         assert_eq!(pass_places["places"][0]["index"], 3);

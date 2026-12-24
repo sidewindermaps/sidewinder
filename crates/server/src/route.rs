@@ -5,7 +5,8 @@ use crate::admission::{JsonBytes, before_search, queue_started, run_within_limit
 use crate::cues::{Cue, Cues};
 use crate::customizer::CustomizeAccess;
 use crate::gates::Capability;
-use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, shape_legs_full, shape_legs_typed};
+use crate::place_source::{AlongAsk, OpenFilter, PlaceFilter};
+use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, ShapedMeta, shape_legs_full};
 use crate::{
     App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, cues, gates, pass_by, pass_places, profiles, read_body, refs, street,
 };
@@ -129,6 +130,9 @@ pub struct RouteBody {
     /// Include opt-in cost-model breakdown `explanation` (default `false`).
     #[serde(default)]
     pub explain: bool,
+    /// Populate `summary.character.highlights[].places` from the mounted place source (default `false`).
+    #[serde(default)]
+    pub character_places: bool,
     /// [lng, lat] each, a stop (anything after the first two numbers is
     /// ignored); or an object, a stop or a pass-by point (`pass_by`).
     pub waypoints: Vec<Waypoint>,
@@ -143,7 +147,9 @@ pub struct RouteBody {
     /// What the turn steps say beside a direction (`cues`).
     #[serde(default)]
     pub cues: Vec<Cue>,
-    /// Trade-off objective when paired with `budget` (`comfort`, `scenic`, `flat`, `no-highways`, `fewer-turns`).
+    /// Trade-off objective when paired with `budget` (`comfort`, `scenic`, `vibrant`, `indie`,
+    /// `nightlife`, `food`, `culture`, `green`, `waterfront`, `quiet`, `flat` for bike/walk;
+    /// `no-highways`, `fewer-turns`, `flat` for car).
     #[serde(default, deserialize_with = "crate::tradeoffs::optional_some")]
     pub optimize: Option<sidewinder_core::tradeoffs::Objective>,
     /// Optional duration-budget constraint returning the highest-objective non-dominated route within budget.
@@ -183,6 +189,49 @@ impl RouteBody {
     }
 }
 
+fn character_highlight_filter(themes: &[String]) -> PlaceFilter {
+    let only_vibrant = themes.len() == 1 && themes[0] == "vibrant";
+    let mut tags: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        if !tags.iter().any(|existing| existing == t) {
+            tags.push(t.to_string());
+        }
+    };
+    let mut has_custom = false;
+    for theme in themes {
+        match theme.as_str() {
+            "food" => push("food_and_drink"),
+            "nightlife" => push("nightlife"),
+            "culture" => {
+                push("arts_and_culture");
+                push("sight");
+            }
+            "indie" => {
+                push("shopping");
+                push("food_and_drink");
+                push("arts_and_culture");
+            }
+            "waterfront" => {
+                push("sight");
+                push("food_and_drink");
+                push("arts_and_culture");
+            }
+            "vibrant" => {}
+            _ => {
+                has_custom = true;
+            }
+        }
+    }
+    if has_custom {
+        tags.clear();
+    }
+    PlaceFilter {
+        tags,
+        exclude_tags: if only_vibrant { Vec::new() } else { vec!["chain".into()] },
+        ..PlaceFilter::default()
+    }
+}
+
 fn validate_alternatives_request(body: &RouteBody) -> Result<(), Problem> {
     if body.alternatives.config().is_none() {
         return Ok(());
@@ -219,6 +268,81 @@ fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &sidewinder_core:
 }
 
 impl App {
+    /// Populates `summary.character.highlights[].places` from the mounted
+    /// `PlaceSource`, querying raw unsimplified highlight polylines, respecting
+    /// `control` cancellation/deadlines, and deduplicating places across highlights.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_character_places(
+        &self,
+        answer: &mut RouteAnswer<'_>,
+        highlight_lines: &[Vec<[f64; 2]>],
+        meta: &mut ShapedMeta<'_>,
+        attribution: &mut Attribution,
+        open_at: Option<&str>,
+        open_filter: Option<OpenFilter>,
+        control: &SearchControl,
+    ) {
+        let Some(source) = &self.place_source else { return };
+        let Some(highlights) = answer.summary.as_mut().and_then(|s| s.character.as_mut()).map(|c| c.highlights.as_mut_slice()) else {
+            return;
+        };
+        if highlights.is_empty() || highlight_lines.is_empty() {
+            return;
+        }
+        let mut seen_ids: Vec<String> = Vec::new();
+        for (h, sub) in highlights.iter_mut().zip(highlight_lines) {
+            if control.stop(0).is_some() {
+                break;
+            }
+            if sub.is_empty() {
+                continue;
+            }
+            let filter = character_highlight_filter(&h.themes);
+            let ask = AlongAsk {
+                corridor: 35.0,
+                limit: 3,
+                filter: &filter,
+                exclude: &seen_ids,
+                only: None,
+                open_at,
+                open_filter,
+            };
+            let along = match source.along(sub, &ask) {
+                Ok(Some(a)) => a,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let stamps = meta.places.get_or_insert_with(Vec::new);
+            if !stamps.contains(&along.stamp) {
+                stamps.push(along.stamp);
+            }
+            let found = match along.found {
+                Ok(f) => f,
+                Err(_) => break,
+            };
+            let mut sources = 0u64;
+            let mut rows = Vec::with_capacity(3);
+            for place in found.places {
+                if seen_ids.iter().any(|id| id == &place.id) {
+                    continue;
+                }
+                seen_ids.push(place.id);
+                sources |= place.sources;
+                rows.push(place.row);
+                if rows.len() == 3 {
+                    break;
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            if sources != 0 {
+                attribution.merge(&(found.credits)(sources));
+            }
+            h.places = Some(rows);
+        }
+    }
+
     /// POST /v1/route.
     pub fn route(&self, body: &RouteBody) -> Result<Value, Problem> {
         self.route_controlled(body, &SearchControl::request())
@@ -297,6 +421,14 @@ impl App {
         if !body.crossings && body.ramp_crossings {
             return Err(Problem::bad("rampCrossings requires crossings: true."));
         }
+        if body.character_places {
+            if p.is_car() {
+                return Err(Problem::bad("characterPlaces is for trips by bike and on foot."));
+            }
+            if !body.summary {
+                return Err(Problem::bad("characterPlaces requires summary: true."));
+            }
+        }
         validate_alternatives_request(body)?;
         // A pass-by point sent with a place is passed at its outline's
         // edge, where the places index has one.
@@ -326,6 +458,7 @@ impl App {
         if p.is_car() && plan.iter().any(|map| map.g.car_ways.is_empty()) {
             return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
         }
+        street::validate_character_on_maps(&body.street().custom_char, &plan)?;
         // A drive's legs share one allowance (`car::REQUEST_WORK`, capped by
         // any tighter caller budget); other trips give each leg its own.
         let drive = p
@@ -493,6 +626,7 @@ impl App {
             crossings: body.crossings,
             summary: body.summary,
             explain: body.explain,
+            character_places: body.character_places,
             ramp_crossings: body.ramp_crossings,
             park_names: body.park_names,
             cues,
@@ -548,6 +682,17 @@ impl App {
                 );
                 lm.apply(&mut meta, &mut attribution);
             }
+            if body.character_places {
+                self.attach_character_places(
+                    &mut primary_full.answer,
+                    &primary_full.character_highlight_lines,
+                    &mut meta,
+                    &mut attribution,
+                    None,
+                    None,
+                    control,
+                );
+            }
 
             let mut shaped_alts = Vec::with_capacity(alt_routes.len());
             for (alt, pins) in alt_routes.iter().zip(&alt_pins) {
@@ -568,6 +713,17 @@ impl App {
                     let lm = self.landmarks_typed(&alt_full.line, alt_full.answer.steps.as_deref_mut().unwrap_or(&mut []), &alt_full.corners);
                     lm.apply(&mut meta, &mut attribution);
                 }
+                if body.character_places {
+                    self.attach_character_places(
+                        &mut alt_full.answer,
+                        &alt_full.character_highlight_lines,
+                        &mut meta,
+                        &mut attribution,
+                        None,
+                        None,
+                        control,
+                    );
+                }
                 let alt_summary = alt_full.summary.as_ref().expect("always_compute_summary is true");
                 let mut comparison = compare::compare_legs_with_summaries(
                     &primary_sum_leg,
@@ -587,7 +743,7 @@ impl App {
             primary_full.answer.meta = Some(meta);
             primary_full.answer
         } else {
-            let (mut answer, _, corners, line) = shape_legs_typed(&p, &legs, opts, passed_places.is_some(), |answer, kept, line| {
+            let mut full = shape_legs_full(&p, &legs, opts, false, &[], passed_places.is_some(), |answer, kept, line| {
                 if !pass_bys.is_empty() {
                     answer.passes = Some(pass_by::answer(&pass_bys, &outcomes, &routes, kept));
                 }
@@ -597,8 +753,8 @@ impl App {
             });
             // Landmarks at the turns' corners: one read of the places along the line.
             let landmarks = cues.landmark.then(|| {
-                let steps = answer.steps.as_deref_mut().unwrap_or(&mut []);
-                self.landmarks_typed(&line, steps, &corners)
+                let steps = full.answer.steps.as_deref_mut().unwrap_or(&mut []);
+                self.landmarks_typed(&full.line, steps, &full.corners)
             });
             let mut meta = self.meta_typed(started, Some(settled), &plan);
             if routes.iter().any(|r| r.cap_skipped) {
@@ -615,9 +771,21 @@ impl App {
             if let Some(landmarks) = landmarks {
                 landmarks.apply(&mut meta, &mut attribution);
             }
-            answer.attribution = Some(attribution);
-            answer.meta = Some(meta);
-            answer
+            if body.character_places {
+                let (open_at, open_filter) = passed_places.as_ref().map_or((None, None), |(ask, _)| (ask.open_at(), ask.open_filter()));
+                self.attach_character_places(
+                    &mut full.answer,
+                    &full.character_highlight_lines,
+                    &mut meta,
+                    &mut attribution,
+                    open_at,
+                    open_filter,
+                    control,
+                );
+            }
+            full.answer.attribution = Some(attribution);
+            full.answer.meta = Some(meta);
+            full.answer
         };
         answer.avoid = body
             .avoid
@@ -650,11 +818,11 @@ pub(crate) async fn route_handler(
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let budget_baseline = match crate::tradeoffs::validate_route_budget(&body, app.walk_params.as_ref()) {
-        Ok(b) => b.map(|(_, r)| r),
+    let budget_spec = match crate::tradeoffs::validate_route_budget(&body, app.walk_params.as_ref()) {
+        Ok(b) => b,
         Err(p) => return crate::answer(Err(p)),
     };
-    let street = budget_baseline.unwrap_or_else(|| body.street().clone());
+    let street = budget_spec.as_ref().map(|s| s.echo_resolved().clone()).unwrap_or_else(|| body.street().clone());
     let car = street.mode == "car";
     if car {
         match gates::driving(&app, &grant) {

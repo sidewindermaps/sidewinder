@@ -859,22 +859,49 @@ fn walk_route_and_crossing_priority<W: WayView>(g: &Graph, de: u32, wi: W, route
     p
 }
 
-/// Graph-area rules for walking: in a park, on a vibrant block, and beside a busy
-/// street, which counts for less on a vibrant block.
+/// Whether stretch `e` qualifies for `vibrant_busy_factor` (instead of the
+/// harsher arterial `beside_busy_factor`) when walking beside a busy street.
+/// Uses graded `.char` scores when loaded (`vibrant >= 0.40 || max(indie,
+/// nightlife, food) >= 0.50`), falling back to `AREA_VIBRANT*` when `.char` is absent.
+#[inline]
+pub(super) fn walk_is_vibrant_busy(g: &Graph, e: usize, p: &Params) -> bool {
+    if let Some(ch) = g.character.as_ref() {
+        let Some(packed) = g.char_scores_packed(e) else {
+            return false;
+        };
+        let score = |builtin: usize| -> f32 {
+            let Some(slot) = ch.builtin_slots[builtin] else {
+                return 0.0;
+            };
+            let s = usize::from(slot);
+            let byte = packed[s >> 1];
+            let nib = if s & 1 == 0 { byte & 0x0f } else { byte >> 4 };
+            f32::from(nib) / 15.0
+        };
+        score(graph::CH_VIBRANT) >= 0.40 || score(graph::CH_INDIE) >= 0.50 || score(graph::CH_NIGHTLIFE) >= 0.50 || score(graph::CH_FOOD) >= 0.50
+    } else {
+        g.area(e) & vibrant_flag(g, p) != 0
+    }
+}
+
+/// Graph-area rules for walking: in a park, beside a busy street (softer when
+/// the street is vibrant), and passing sights. Street-character channels
+/// (including `vibrant`) are evaluated separately by `Metric::char_priority`.
 pub(super) fn walk_area_priority(g: &Graph, de: u32, p: &Params) -> f32 {
-    let (park, vibrant, busy) = (p.park_factor, p.vibrant_factor, p.beside_busy_factor);
-    let a = g.area((de >> 1) as usize);
+    let e = (de >> 1) as usize;
+    let a = g.area(e);
     let mut f = 1.0;
     if a & graph::AREA_PARK != 0 {
-        f *= park;
+        f *= p.park_factor;
     }
-    if a & vibrant_flag(g, p) != 0 {
-        f *= vibrant;
-        if a & graph::AREA_BUSY != 0 {
+    if a & graph::AREA_BUSY != 0 {
+        if p.beside_busy_factor == p.vibrant_busy_factor {
+            f *= p.beside_busy_factor;
+        } else if walk_is_vibrant_busy(g, e, p) {
             f *= p.vibrant_busy_factor;
+        } else {
+            f *= p.beside_busy_factor;
         }
-    } else if a & graph::AREA_BUSY != 0 {
-        f *= busy;
     }
     f * sight_priority(a, p.sight_factor)
 }

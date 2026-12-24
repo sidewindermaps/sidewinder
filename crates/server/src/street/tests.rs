@@ -295,14 +295,23 @@ async fn health_lists_the_modes() {
     assert!(h.get("profiles").is_none() && h.get("map").is_none() && h.get("hierarchy").is_none());
     assert_eq!(h["modes"]["bike"]["profiles"], json!(["safer", "direct", "explore", "scofflaw", "blank"]));
     assert_eq!(h["modes"]["walk"]["profiles"], json!(["chill", "direct", "explore", "blank"]));
-    // Each with `lively`, vibrant's old name, right after `vibrant`.
-    assert_eq!(h["modes"]["bike"]["preferences"].as_array().unwrap().len(), 19);
-    assert_eq!(h["modes"]["walk"]["preferences"].as_array().unwrap().len(), 17);
+    // Canonical preferences only (no deprecated `lively` advertised in 3.5.0).
+    assert_eq!(h["modes"]["bike"]["preferences"].as_array().unwrap().len(), 23);
+    assert_eq!(h["modes"]["walk"]["preferences"].as_array().unwrap().len(), 21);
     assert_eq!(
-        h["modes"]["walk"]["preferences"].as_array().unwrap()[8..11],
-        [json!("parks"), json!("vibrant"), json!("lively")]
+        h["modes"]["walk"]["preferences"].as_array().unwrap()[8..15],
+        [
+            json!("parks"),
+            json!("vibrant"),
+            json!("indie"),
+            json!("nightlife"),
+            json!("food"),
+            json!("culture"),
+            json!("waterfront")
+        ]
     );
-    assert_eq!(h["modes"]["bike"]["renamed"], json!({"lively": "vibrant"}));
+    assert_eq!(h["modes"]["bike"]["renamed"], json!({}));
+    assert_eq!(h["modes"]["walk"]["renamed"], json!({}));
     assert!(h["modes"].get("car").is_some(), "keyless local server drives on a map with car ways");
     assert_eq!(h["modes"]["car"]["profiles"], json!(["fastest", "no-highways", "fewer-turns", "blank"]));
     assert_eq!(h["modes"]["car"]["preferences"].as_array().unwrap().len(), 11);
@@ -317,10 +326,10 @@ async fn health_lists_the_modes() {
         "keyed server without a driving plan omits car from public health"
     );
     let takes = &h["modes"]["bike"]["takes"];
-    assert_eq!(takes["blank"].as_array().unwrap().len(), 19);
-    assert_eq!(takes["safer"].as_array().unwrap().len(), 19);
+    assert_eq!(takes["blank"].as_array().unwrap().len(), 23);
+    assert_eq!(takes["safer"].as_array().unwrap().len(), 23);
     assert!(!takes["direct"].as_array().unwrap().contains(&json!("crossings")));
-    assert_eq!(takes["explore"].as_array().unwrap().len(), 19, "Explore takes turns since 1.5.0");
+    assert_eq!(takes["explore"].as_array().unwrap().len(), 23, "Explore takes turns since 1.5.0");
     assert_eq!(takes["scofflaw"], json!(["alleys", "hills"]));
     let internal: Value = serde_json::from_slice(&app.internal_health(false)).unwrap();
     assert_eq!(internal["hierarchy"], json!({app.maps[0].region(): "none"}));

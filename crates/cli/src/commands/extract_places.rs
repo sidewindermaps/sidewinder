@@ -1551,6 +1551,8 @@ mod tests {
             filter: &filter,
             exclude: &[],
             only: None,
+            open_at: None,
+            open_filter: None,
         };
         let found = list.along(&line, &ask).unwrap().unwrap().found.unwrap();
         assert!(!found.places.is_empty(), "expected worth-seeing places along Tower Grove Park");

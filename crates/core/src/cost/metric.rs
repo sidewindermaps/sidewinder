@@ -101,8 +101,18 @@ pub(super) struct Decided {
     pub(super) modifiers: bool,
     /// Some road type's dial isn't 1 (multiplying by 1 changes nothing).
     pub(super) class_dials: bool,
-    /// A park, vibrant block or sight changes a ride's priority.
+    /// A park or sight changes a ride's priority.
     pub(super) areas: bool,
+    /// Any street-character channel (including `vibrant_factor`) is non-neutral.
+    pub(super) character: bool,
+    /// Resolved `(slot, ln(factor))` for positive character channels (`factor > 1.0`).
+    char_pos: Vec<(u8, f64)>,
+    /// Resolved `(slot, factor)` for avoidance character channels (`factor < 1.0`).
+    char_neg: Vec<(u8, f64)>,
+    /// Effective positive character boost ceiling (`<= 5.0`).
+    char_cap: f64,
+    /// Fallback multiplier for `AREA_VIBRANT*` when the graph has no `.char`.
+    vibrant_fallback: f32,
     /// The hill rules' factors to the `hills_strength`, in the order
     /// `modifier_factors` applies them.
     pub(super) hill: [f32; 8],
@@ -113,7 +123,7 @@ pub(super) struct Decided {
 }
 
 impl Decided {
-    pub(super) fn new(p: &Params) -> Self {
+    pub(super) fn new(g: &Graph, p: &Params) -> Self {
         let rules = match p.rules.as_str() {
             "gh-calm" => Rules::ReferenceCalm,
             "safer" => Rules::Safer,
@@ -138,12 +148,46 @@ impl Decided {
             _ => [1.0; 8],
         };
         let grade = p.busy_grade.clamp(0.0, 1.0);
+        let character = !p.is_car() && (p.uses_character() || p.vibrant_factor != 1.0);
+        let char_cap = f64::from(p.char_effective_cap());
+        let eff_vib = p.effective_vibrant_factor();
+        let vibrant_fallback = if eff_vib > 1.0 { eff_vib.min(p.char_effective_cap()) } else { eff_vib };
+        let mut char_pos = Vec::new();
+        let mut char_neg = Vec::new();
+        if character && g.has_character() {
+            let mut push_factor = |slot: Option<usize>, factor: f32| {
+                let Some(slot) = slot else {
+                    return;
+                };
+                if !factor.is_finite() || factor == 1.0 {
+                    return;
+                }
+                if factor > 1.0 {
+                    char_pos.push((slot as u8, f64::from(factor).ln()));
+                } else {
+                    char_neg.push((slot as u8, f64::from(factor.max(0.0))));
+                }
+            };
+            push_factor(g.char_builtin_slot(graph::CH_VIBRANT), eff_vib);
+            for (b, &factor) in p.char_factors.iter().enumerate().skip(1) {
+                push_factor(g.char_builtin_slot(b), factor);
+            }
+            for (name, factor) in &p.custom_char {
+                let factor = *factor;
+                push_factor(g.char_channel_slot(name), factor);
+            }
+        }
         Decided {
             rules,
             hills,
             modifiers: p.new_rider || p.cargo || p.prefer_alleys || hills != Hills::Any,
             class_dials: p.class_dials.iter().any(|&d| d != 1.0),
-            areas: p.park_factor != 1.0 || p.vibrant_factor != 1.0 || p.sight_factor != 1.0,
+            areas: p.park_factor != 1.0 || p.sight_factor != 1.0,
+            character,
+            char_pos,
+            char_neg,
+            char_cap,
+            vibrant_fallback,
             hill,
             busy_grade: std::array::from_fn(|i| grade.powf(i as f32 * 0.5)),
             rough: Arc::default(),
@@ -411,7 +455,7 @@ impl<'g> Metric<'g> {
             Arc::new((Vec::new(), Vec::new()))
         };
         let car = p.is_car();
-        let decided = Decided::new(&p);
+        let decided = Decided::new(g, &p);
         let busy_turns = busy_turns(&p);
         Metric {
             decided,
@@ -1059,6 +1103,68 @@ impl<'g> Metric<'g> {
         }
     }
 
+    /// Capped/convex street-character priority multiplier for stretch `e`.
+    ///
+    /// Fast path: exits immediately with `1.0` when `!decided.character` (zero
+    /// `.char` memory access for non-character profiles), and exits in 1 occupancy
+    /// bit load when `e` has no active character score. Falls back to
+    /// `AREA_VIBRANT*` when the graph has no `.char` sidecar without double-counting.
+    #[inline]
+    pub(super) fn char_priority(&self, e: usize) -> f32 {
+        let d = &self.decided;
+        if !d.character {
+            return 1.0;
+        }
+        let g = self.g;
+        if g.has_character() {
+            if d.char_pos.is_empty() && d.char_neg.is_empty() {
+                return 1.0;
+            }
+            let Some(packed) = g.char_scores_packed(e) else {
+                return 1.0;
+            };
+            let nib = |slot: u8| -> u8 {
+                let s = usize::from(slot);
+                let b = packed[s >> 1];
+                if s & 1 == 0 { b & 0x0f } else { b >> 4 }
+            };
+            let boost = if d.char_pos.is_empty() {
+                1.0f64
+            } else {
+                let mut max_b = 0.0f64;
+                let mut sum_b = 0.0f64;
+                for &(slot, ln_f) in &d.char_pos {
+                    let n = nib(slot);
+                    if n != 0 {
+                        let b = (f64::from(n) / 15.0) * ln_f;
+                        if b > max_b {
+                            max_b = b;
+                        }
+                        sum_b += b;
+                    }
+                }
+                if sum_b > 0.0 {
+                    (max_b + 0.35 * (sum_b - max_b)).exp().min(d.char_cap)
+                } else {
+                    1.0
+                }
+            };
+            let mut avoid = 1.0f64;
+            for &(slot, f) in &d.char_neg {
+                let n = nib(slot);
+                if n != 0 {
+                    let s = f64::from(n) / 15.0;
+                    avoid *= f.powf(s);
+                }
+            }
+            (boost * avoid) as f32
+        } else if d.vibrant_fallback != 1.0 && g.area(e) & vibrant_flag(g, &self.p) != 0 {
+            d.vibrant_fallback
+        } else {
+            1.0
+        }
+    }
+
     #[inline(never)]
     fn compute_bike<W: WayView>(&self, de: u32, way: u32, len: f32, own: W, wi: W, opened: bool) -> (f32, f32) {
         let (g, p, d) = (self.g, &self.p, &self.decided);
@@ -1118,10 +1224,10 @@ impl<'g> Metric<'g> {
             if area & graph::AREA_PARK != 0 {
                 pr *= p.park_factor;
             }
-            if area & vibrant_flag(g, p) != 0 {
-                pr *= p.vibrant_factor;
-            }
             pr *= sight_priority(area, p.sight_factor);
+        }
+        if d.character {
+            pr *= self.char_priority((de >> 1) as usize);
         }
         if pr <= 0.0 {
             return (INF, INF);
@@ -1425,6 +1531,9 @@ impl<'g> Metric<'g> {
             pr *= p.class_dials[class_dial_index_view(wi, false)];
         }
         pr *= walk_area_priority(g, de, p);
+        if d.character {
+            pr *= self.char_priority((de >> 1) as usize);
+        }
         if p.step_free {
             let rough = g.way_is_rough_baked(way).unwrap_or_else(|| d.rough.get(g, g.way_surface(way)));
             pr *= step_free_priority(g, de, own, rough);

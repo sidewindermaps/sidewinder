@@ -43,6 +43,7 @@ pub(crate) struct ShapeOptions {
     pub crossings: bool,
     pub summary: bool,
     pub explain: bool,
+    pub character_places: bool,
     pub ramp_crossings: bool,
     pub park_names: bool,
     pub cues: Cues,
@@ -58,6 +59,7 @@ impl Default for ShapeOptions {
             crossings: true,
             summary: true,
             explain: false,
+            character_places: false,
             ramp_crossings: false,
             park_names: false,
             cues: Cues::NONE,
@@ -896,6 +898,10 @@ pub(crate) struct ShapedFull<'a> {
     pub summary: Option<RouteSummary>,
     pub raw_crossings: Option<Vec<(usize, bool, u8)>>,
     pub turn_count: Option<u32>,
+    /// Raw unsimplified `[lng, lat]` polylines aligned 1:1 with
+    /// `answer.summary.character.highlights` (populated only when
+    /// `opts.character_places && opts.summary`).
+    pub character_highlight_lines: Vec<Vec<[f64; 2]>>,
 }
 
 /// Computes a candidate's `RouteSummary` using the exact same simplified-line
@@ -905,6 +911,7 @@ pub(crate) struct ShapedFull<'a> {
 pub(crate) fn summary_for_tradeoff(p: &Params, legs: &[Leg<'_>], opts: ShapeOptions) -> RouteSummary {
     let lean = ShapeOptions {
         explain: false,
+        character_places: false,
         park_names: false,
         cues: Cues::NONE,
         ..opts
@@ -1459,7 +1466,7 @@ pub(crate) fn shape_legs_full<'a>(
             })
             .collect::<Vec<_>>()
     });
-    let computed_summary = (opts.summary || always_compute_summary).then(|| {
+    let mut computed_summary = (opts.summary || always_compute_summary).then(|| {
         let sum_legs: Vec<SummaryLeg<'_>> = legs
             .iter()
             .map(|l| SummaryLeg {
@@ -1478,6 +1485,33 @@ pub(crate) fn shape_legs_full<'a>(
         };
         summary::summarize_legs_with_overrides(&sum_legs, total_gap_m, total_gap_s, step_turn_count, crossings_override)
     });
+
+    // Capture raw unsimplified highlight polylines BEFORE remapping spans through RDP
+    // so `characterPlaces` always queries the full corridor without perturbing plain RDP geometry.
+    let character_highlight_lines: Vec<Vec<[f64; 2]>> = if opts.character_places && opts.summary {
+        computed_summary
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .map(|c| {
+                c.highlights
+                    .iter()
+                    .map(|h| {
+                        if h.from <= h.to && h.to < pts.len() {
+                            pts[h.from..=h.to].iter().map(|p| [p[0], p[1]]).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(sum) = &mut computed_summary {
+        sum.remap_spans(&at);
+    }
 
     if let Some(exp) = &mut explanation {
         exp.remap_spans(&at);
@@ -1658,6 +1692,7 @@ pub(crate) fn shape_legs_full<'a>(
             infra: answer.infra.as_deref_mut(),
             crossings: answer.crossings.as_deref_mut(),
             explanation_stretches: answer.explanation.as_mut().map(|e| e.top_stretches.as_mut_slice()),
+            character_highlights: answer.summary.as_mut().and_then(|s| s.character.as_mut()).map(|c| c.highlights.as_mut_slice()),
             raw_at: Some(&mut at),
             passes: answer.passes.as_mut(),
             pass_places: answer.pass_places.as_mut(),
@@ -1696,6 +1731,7 @@ pub(crate) fn shape_legs_full<'a>(
         summary: computed_summary,
         raw_crossings,
         turn_count: step_turn_count,
+        character_highlight_lines,
     }
 }
 

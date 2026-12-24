@@ -120,8 +120,8 @@ fn preferences_are_checked_in_a_riders_words() {
     assert_eq!(p.echo()["busy"], json!(5.0));
     // Only canonical preference names are echoed (no deprecated `lively` duplicate).
     assert!(p.echo().get("lively").is_none());
-    assert_eq!(p.echo().as_object().unwrap().len(), 18);
-    assert_eq!(Preferences::none(Mode::Walk).echo().as_object().unwrap().len(), 16);
+    assert_eq!(p.echo().as_object().unwrap().len(), 23);
+    assert_eq!(Preferences::none(Mode::Walk).echo().as_object().unwrap().len(), 21);
     assert_eq!(Preferences::none(Mode::Car).echo().as_object().unwrap().len(), 11);
     // The echo, sent back, is the same profile.
     assert_eq!(Preferences::from_value(Mode::Bike, &p.echo()).unwrap(), p);
@@ -826,11 +826,11 @@ fn builtin_profile_hashes_and_turn_table_keys_are_unchanged() {
         ("car-fewer-turns", "09588eeb21b936ef"),
         ("safer", "52555668fec1f44a"),
         ("direct", "570b0c85b14af7e1"),
-        ("explore", "dc04117d28049c44"),
+        ("explore", "e79079bd74e5c379"),
         ("scofflaw", "86468ff63c819b39"),
         ("walk-chill", "3e7fa765b8a7436b"),
         ("walk-direct", "cb778f087f9122aa"),
-        ("walk-explore", "c0576e4f7616877e"),
+        ("walk-explore", "c3bc0ba93c62f950"),
     ] {
         let p = builtin(name);
         let serialized = serde_json::to_value(&p).unwrap();
@@ -1134,4 +1134,46 @@ fn car_preferences_and_modifiers_match_dijkstra_under_car_hierarchy() {
             );
         }
     }
+}
+
+#[test]
+fn character_preferences_and_custom_character_ids() {
+    use crate::graph::{CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT, CH_WATERFRONT};
+
+    // All 5 new character dials apply onto `char_factors[1..6]`, and `vibrant` multiplies `char_factors[0]`.
+    let r = resolve(
+        "bike",
+        Some("explore"),
+        Some(&json!({
+            "vibrant": 2.0,
+            "indie": 3.0,
+            "nightlife": 4.0,
+            "food": 0.5,
+            "culture": 2.0,
+            "waterfront": 0.25
+        })),
+        Modifiers::default(),
+    )
+    .unwrap();
+    assert!((r.params.char_factors[CH_VIBRANT] - 1.5 * 2.0).abs() < 0.15);
+    assert!((r.params.char_factors[CH_INDIE] - 3.0).abs() < 0.2);
+    assert!((r.params.char_factors[CH_NIGHTLIFE] - 4.0).abs() < 0.25);
+    assert!((r.params.char_factors[CH_FOOD] - 0.5).abs() < 0.05);
+    assert!((r.params.char_factors[CH_CULTURE] - 1.25 * 2.0).abs() < 0.15);
+    assert!((r.params.char_factors[CH_WATERFRONT] - 1.6 * 0.25).abs() < 0.05);
+
+    // Non-neutral custom `.char` channels update `id_with_character`, echo in `character`, and reject car/scofflaw.
+    let mut base = resolve("bike", Some("direct"), None, Modifiers::default()).unwrap();
+    let id_before = base.echo()["id"].as_str().unwrap().to_string();
+    base.apply_custom_character(vec![("street_art".into(), step_of(3.0).unwrap())]).unwrap();
+    assert!(base.params.custom);
+    assert!(base.has_non_neutral_character());
+    let echo = base.echo();
+    assert_ne!(echo["id"].as_str().unwrap(), id_before);
+    assert!(echo["character"]["street_art"].as_f64().unwrap() > 2.8);
+
+    let mut car = resolve("car", Some("fastest"), None, Modifiers::default()).unwrap();
+    assert!(car.apply_custom_character(vec![("street_art".into(), 4)]).is_err());
+    let mut scofflaw = resolve("bike", Some("scofflaw"), None, Modifiers::default()).unwrap();
+    assert!(scofflaw.apply_custom_character(vec![("street_art".into(), 4)]).is_err());
 }

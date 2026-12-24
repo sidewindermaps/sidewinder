@@ -456,6 +456,8 @@ fn a_list_with_no_builtat_is_stamped_with_the_files_time() {
         filter: &sidewinder_server::place_source::PlaceFilter::default(),
         exclude: &[],
         only: None,
+        open_at: None,
+        open_filter: None,
     };
     use sidewinder_server::place_source::PlaceSource;
     let along = list.along(&line, &ask).unwrap().unwrap();

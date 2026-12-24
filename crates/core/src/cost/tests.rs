@@ -160,12 +160,14 @@ fn junction_turns_match_each_turn_to_the_bit() {
 
 #[test]
 fn decided_tables_match_their_formulas_to_the_bit() {
+    let n = crate::test_support::Network::new(&[[0, 0], [1000, 0]]);
+    let g = n.build();
     for grade in [0.9f32, 0.5, 0.0, 1.0, 1.5, -0.25, f32::NAN] {
         let p = Params {
             busy_grade: grade,
             ..Params::default()
         };
-        let d = Decided::new(&p);
+        let d = Decided::new(&g, &p);
         for severity in (0..=20).map(|i| i as f32 * 0.25).chain([-0.0, 0.1, 100.0, f32::NAN]) {
             assert_eq!(
                 d.busy_grade(&p, severity).to_bits(),
@@ -180,7 +182,7 @@ fn decided_tables_match_their_formulas_to_the_bit() {
             hills_strength: k,
             ..Params::default()
         };
-        let d = Decided::new(&p);
+        let d = Decided::new(&g, &p);
         let bases: &[f32] = if hills == "avoid" {
             &[0.4, 0.7, 1.3, 1.2]
         } else {
@@ -194,7 +196,7 @@ fn decided_tables_match_their_formulas_to_the_bit() {
         hills: "flat".into(),
         ..Params::default()
     };
-    assert!(Decided::new(&p).modifiers && !Decided::new(&Params::default()).modifiers);
+    assert!(Decided::new(&g, &p).modifiers && !Decided::new(&g, &Params::default()).modifiers);
 }
 
 #[test]
@@ -1004,4 +1006,101 @@ fn with_extra_overlay_saturates_overflowing_finite_sums_consistently() {
         .with_overlay(Arc::new(Overlay::with_blocked(Vec::new(), vec![0u32])))
         .with_extra_overlay([(0u32, 100.0)]);
     assert_eq!(with_hard.overlay.as_ref().unwrap().penalty(0), INF);
+}
+
+#[test]
+fn char_priority_capped_convex_zero_double_count_and_walk_busy_threshold() {
+    use crate::graph::{AREA_BUSY, AREA_VIBRANT, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT};
+    use crate::test_support::{Network, attach_character};
+
+    let mut net = Network::new(&[[0, 0], [5000, 0], [10_000, 0], [15_000, 0], [20_000, 0]]);
+    // Edge 0: inactive in `.char`, but has AREA_VIBRANT bit (must NOT double-count when `.char` is loaded).
+    net.edge(0, 1).area = AREA_VIBRANT;
+    // Edge 1: maxed multi-channel in `.char` + AREA_VIBRANT.
+    net.edge(1, 2).area = AREA_VIBRANT;
+    // Edge 2: AREA_BUSY + AREA_VIBRANT, with `.char` vibrant=6/15 (0.40 -> qualifies as vibrant busy!).
+    net.edge(2, 3).area = AREA_BUSY | AREA_VIBRANT;
+    // Edge 3: AREA_BUSY + AREA_VIBRANT, with `.char` vibrant=5/15 (0.333) and food=7/15 (0.467) -> below threshold!
+    net.edge(3, 4).area = AREA_BUSY | AREA_VIBRANT;
+    let g_fallback = net.build();
+    let mut g_char = g_fallback.clone();
+    attach_character(
+        &mut g_char,
+        &["vibrant", "indie", "nightlife", "food", "culture", "waterfront"],
+        &[(1, &[15, 15, 15, 15, 0, 0]), (2, &[6, 0, 0, 0, 0, 0]), (3, &[5, 7, 7, 7, 0, 0])],
+    );
+
+    // 1. Zero double-count: vibrant_factor=1.5 vs char_factors[0]=1.5 produce identical weights on both graphs.
+    let mut p_legacy = Params::builtin("direct", None).unwrap();
+    p_legacy.vibrant_factor = 1.5;
+    let mut p_char = Params::builtin("direct", None).unwrap();
+    p_char.char_factors[CH_VIBRANT] = 1.5;
+    for g in [&g_char, &g_fallback] {
+        let m1 = Metric::new(g, p_legacy.clone());
+        let m2 = Metric::new(g, p_char.clone());
+        for e in 0..4 {
+            assert_eq!(m1.weight(e * 2).to_bits(), m2.weight(e * 2).to_bits());
+        }
+    }
+    // On `.char`-loaded graph, edge 0 is inactive in `.char`, so AREA_VIBRANT is NOT applied on top!
+    let m_base = Metric::new(&g_char, Params::builtin("direct", None).unwrap());
+    let m_vib = Metric::new(&g_char, p_char.clone());
+    assert_eq!(m_vib.weight(0).to_bits(), m_base.weight(0).to_bits(), "1-bit fast exit ignores AREA_VIBRANT");
+    // On `.areas`-only fallback, edge 0 DOES get vibrant fallback 1.5x.
+    let m_fb_base = Metric::new(&g_fallback, Params::builtin("direct", None).unwrap());
+    let m_fb_vib = Metric::new(&g_fallback, p_char);
+    assert!(m_fb_vib.weight(0) < m_fb_base.weight(0));
+
+    // 2. Convex boost formula & cap on edge 1 (s = 1.0 on nightlife=4, food=2, indie=2):
+    // max_b = ln(4), sum_b = ln(4) + ln(2) + ln(2) => B = ln(4) + 0.35 * (2*ln(2)) = 2.7*ln(2) => exp(B) = 2^2.7 ≈ 6.498, capped at max(3.5, 4.0) = 4.0!
+    let mut p_multi = Params::builtin("direct", None).unwrap();
+    p_multi.char_factors[CH_NIGHTLIFE] = 4.0;
+    p_multi.char_factors[CH_FOOD] = 2.0;
+    p_multi.char_factors[CH_INDIE] = 2.0;
+    let m_multi = Metric::new(&g_char, p_multi);
+    assert!((m_multi.char_priority(1) - 4.0).abs() < 1e-5, "got {}", m_multi.char_priority(1));
+
+    // Uncapped convex check with milder multipliers (nightlife=2.0, food=2.0 -> exp(ln(2) * 1.35) = 2^1.35 ≈ 2.5491 < 3.5).
+    let mut p_mild = Params::builtin("direct", None).unwrap();
+    p_mild.char_factors[CH_NIGHTLIFE] = 2.0;
+    p_mild.char_factors[CH_FOOD] = 2.0;
+    let m_mild = Metric::new(&g_char, p_mild);
+    let expected_mild = 2.0f64.powf(1.35) as f32;
+    assert!((m_mild.char_priority(1) - expected_mild).abs() < 1e-5, "got {}", m_mild.char_priority(1));
+
+    // Negative avoidance: nightlife=0.25 at s=1.0 -> 0.25; at edge 2 (vibrant=6/15=0.4) with vibrant=0.25 -> 0.25^0.4.
+    let mut p_avoid = Params::builtin("direct", None).unwrap();
+    p_avoid.char_factors[CH_VIBRANT] = 0.25;
+    let m_avoid = Metric::new(&g_char, p_avoid);
+    let expected_avoid = 0.25f64.powf(6.0 / 15.0) as f32;
+    assert!((m_avoid.char_priority(2) - expected_avoid).abs() < 1e-5);
+
+    // 3. Walking AREA_BUSY threshold uses `.char` when present:
+    // Edge 2 has vibrant=6/15 (0.40 >= 0.40) -> vibrant_busy_factor (0.8).
+    // Edge 3 has vibrant=5/15 (0.333) & indie/nightlife/food=7/15 (0.467 < 0.50) -> beside_busy_factor (0.2).
+    let mut p_walk = Params::builtin("walk-chill", None).unwrap();
+    p_walk.vibrant_factor = 1.0; // isolate AREA_BUSY interaction
+    let m_walk = Metric::new(&g_char, p_walk);
+    assert!(
+        m_walk.weight(4) < m_walk.weight(6) * 0.5,
+        "edge 2 (vibrant=0.40) should pay vibrant_busy_factor (0.8) while edge 3 (below threshold) pays beside_busy_factor (0.2): {} vs {}",
+        m_walk.weight(4),
+        m_walk.weight(6)
+    );
+}
+
+#[test]
+fn params_normalize_and_validate_rejects_bad_character_configs() {
+    // Reject built-in channel names inside `custom_char`.
+    assert!(Params::builtin("direct", Some(r#"{"custom_char": [["vibrant", 2.0]]}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"custom_char": [["nightlife", 2.0]]}"#)).is_err());
+    // Reject `char_max_boost` outside `1..=5`.
+    assert!(Params::builtin("direct", Some(r#"{"char_max_boost": 5.5}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"char_max_boost": 0.8}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"char_max_boost": 5.0}"#)).is_ok());
+    // Reject `vibrant_factor * char_factors[0]` overflow to infinity.
+    assert!(Params::builtin("direct", Some(r#"{"vibrant_factor": 1e38, "char_factors": [1e38, 1, 1, 1, 1, 1]}"#)).is_err());
+    // Reject duplicate custom_char entries and non-positive factors.
+    assert!(Params::builtin("direct", Some(r#"{"custom_char": [["street_art", 2.0], ["street_art", 3.0]]}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"custom_char": [["street_art", 0.0]]}"#)).is_err());
 }
