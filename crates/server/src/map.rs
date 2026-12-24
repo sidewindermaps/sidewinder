@@ -640,7 +640,7 @@ impl Map {
         self.telemetry.record_turn_table(mode_of(&m.p), search.last_turn_table);
         let gave_up = search.gave_up;
         self.return_search(search);
-        if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        if control.is_cancelled() {
             return Err(stopped(SearchStopped::Cancelled));
         }
         if found.is_none() && control.work.exhausted() {
@@ -746,7 +746,7 @@ impl Map {
         };
         self.return_search(search);
         let result = (|| {
-            if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            if control.is_cancelled() {
                 return Err(stopped(SearchStopped::Cancelled));
             }
             if found.is_none() && control.work.exhausted() {

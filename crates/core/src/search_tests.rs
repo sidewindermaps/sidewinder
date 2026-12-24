@@ -1142,3 +1142,12 @@ fn within_resume_respects_budget_exhaustion_and_cancellation() {
         assert_eq!(tight.work.used(), s1_work + 1);
     }
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "with_abort overwrites an existing abort signal")]
+fn with_abort_rejects_nesting_in_debug() {
+    let base = SearchControl::request();
+    let first = base.with_abort(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let _nested = first.with_abort(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+}

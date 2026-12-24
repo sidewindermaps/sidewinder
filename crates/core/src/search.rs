@@ -117,6 +117,12 @@ impl WorkBudget {
     pub fn legs(&self) -> usize {
         self.legs.load(AtomicOrdering::Relaxed)
     }
+    /// Record `n` leg searches from an isolated child budget after join.
+    pub fn add_legs(&self, n: usize) {
+        if n > 0 {
+            self.legs.fetch_add(n, AtomicOrdering::Relaxed);
+        }
+    }
     pub fn used(&self) -> usize {
         self.used.load(AtomicOrdering::Relaxed)
     }
@@ -257,6 +263,7 @@ impl SearchControl {
     /// A copy of this control that also stops when `abort` becomes `true`,
     /// leaving the caller's `cancelled` untouched.
     pub fn with_abort(&self, abort: Arc<AtomicBool>) -> Self {
+        debug_assert!(self.abort.is_none(), "with_abort overwrites an existing abort signal");
         Self {
             abort: Some(abort),
             ..self.clone()
