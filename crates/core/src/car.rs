@@ -256,7 +256,7 @@ fn shut_in_capped(m: &Metric, e: u32, other: u32, forward: bool, cap: usize) -> 
 /// (car.lua); a light's wait is ours (OSRM's is 2 s).
 /// For sensitivity runs, `SIDEWINDER_CAR_KNOBS` takes a JSON object of them;
 /// the server never sets it.
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Knobs {
     pub signal: f32,
@@ -276,6 +276,20 @@ impl Knobs {
         [self.signal, self.signal_cluster_m, self.stop, self.give_way, self.turn, self.oncoming]
             .into_iter()
             .all(|v| v.is_finite() && v >= 0.0)
+    }
+
+    /// Parses a `Knobs` JSON object strictly, rejecting missing or unknown fields
+    /// even though `Knobs` uses `#[serde(default)]` for environment overrides.
+    pub fn from_strict_json(v: &serde_json::Value) -> anyhow::Result<Self> {
+        let raw = v.as_object().ok_or_else(|| anyhow::anyhow!("car_knobs must be a JSON object"))?;
+        let parsed: Self = serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("invalid car_knobs: {e}"))?;
+        let expected = serde_json::to_value(parsed)?;
+        let expected_obj = expected.as_object().expect("Knobs serializes as object");
+        anyhow::ensure!(
+            raw.len() == expected_obj.len() && expected_obj.keys().all(|field| raw.contains_key(field)),
+            "car_knobs has missing or unknown fields"
+        );
+        Ok(parsed)
     }
 }
 

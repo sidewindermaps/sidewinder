@@ -157,6 +157,46 @@ fn seeds(g: &Graph, m: &Metric, dst: &Snap) -> [(u32, f32); 2] {
     ]
 }
 
+/// Exact minimum remaining cost to `dst` after arriving at `head(de)` along
+/// each directed edge `de` (turns included), via Bellman-Ford on the reversed
+/// turn-expanded graph.
+fn remaining_from_each_dir(g: &Graph, m: &Metric, dst: &Snap) -> Vec<f64> {
+    let n = g.n_edges() * 2;
+    let mut rem = vec![f64::INFINITY; n];
+    let mut arcs = Vec::new();
+    for de in 0..n as u32 {
+        if !m.usable(de) {
+            continue;
+        }
+        for &next in g.out_arcs(g.head(de)) {
+            let turn = f64::from(m.turn(de, next));
+            let cost = f64::from(m.weight(next));
+            if !turn.is_finite() || !cost.is_finite() {
+                continue;
+            }
+            if next / 2 == dst.edge {
+                let share = if next % 2 == 0 { dst.frac } else { 1.0 - dst.frac };
+                rem[de as usize] = rem[de as usize].min(turn + cost * share);
+            }
+            arcs.push((de as usize, next as usize, turn + cost));
+        }
+    }
+    for _ in 0..n {
+        let mut changed = false;
+        for &(a, b, w) in &arcs {
+            let cand = w + rem[b];
+            if cand < rem[a] {
+                rem[a] = cand;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    rem
+}
+
 /// Tests 2 and 3 of section 6: for every request the pool bounds, the
 /// estimate never overestimates the way on from any junction (2), and the
 /// search with it finds the oracle's best for every pair (3), on today's
@@ -267,8 +307,11 @@ fn the_pools_estimate_keeps_the_best_route_for_every_request() {
                             close(f64::from(found.weight), expected, &context);
                             validate(g, &m, src, dst, &found);
                         }
-                        // Test 2: from every junction, the estimate is no more
-                        // than the best way on from there (a few finishes a request).
+                        // Test 2: after arriving at any junction along any usable
+                        // direction `de`, the estimate at `head(de)` never
+                        // exceeds the exact remaining cost from `de` to `dst`
+                        // (including split-turn `a + b` residuals, where `a(de)`
+                        // and `b(target)` are dropped).
                         if let Some(est) = &m.potential
                             && !overlaid
                             && k < 4
@@ -279,19 +322,21 @@ fn the_pools_estimate_keeps_the_best_route_for_every_request() {
                                 blend.prepare(b, &seeds);
                             }
                             let last = f64::from(g.edge_len(dst.edge as usize));
-                            for e in 0..g.n_edges() as u32 {
-                                let v = g.edge_from(e as usize);
+                            let rem = remaining_from_each_dir(g, &plain, dst);
+                            for (de, &best) in rem.iter().enumerate() {
+                                if !best.is_finite() {
+                                    continue;
+                                }
+                                let v = g.head(de as u32);
                                 let metres = (sidewinder_core::graph::haversine(g.coord(v), dst.point) - last).max(0.0);
                                 let mut estimate = f64::from(query.get(&est.potentials, v) / est.divide) + f64::from(est.per_m) * metres;
                                 if let Some((b, share)) = &est.blend {
                                     estimate += f64::from(share * blend.get(b, v));
                                 }
-                                if let Some(best) = reference(g, &plain, &at(g, e, 0.0), dst) {
-                                    assert!(
-                                        estimate <= best * (1.0 + 1e-5) + 1e-3,
-                                        "{context}: junction {v} estimated {estimate}, best {best}"
-                                    );
-                                }
+                                assert!(
+                                    estimate <= best * (1.0 + 1e-5) + 1e-3,
+                                    "{context}: dir {de} -> junction {v} estimated {estimate}, best remaining {best}"
+                                );
                             }
                         }
                     }
@@ -398,8 +443,9 @@ fn lambda_bounds_every_weight_and_turn_of_every_request() {
         }
         for name in POOL {
             let s = weights::Profile::of(&g, name, &Params::builtin(name, None).unwrap());
-            let ws = customize::direction_weights(&s.metric(&g), s.least_turn);
             let ms = s.metric(&g);
+            let ws_base = customize::direction_weights(&ms, false);
+            let ws = customize::direction_weights(&ms, s.least_turn);
             for (label, t, _) in requests() {
                 let Some(lambda) = cost::lowering(&s.params, &t, s.least_turn) else {
                     continue;
@@ -410,34 +456,54 @@ fn lambda_bounds_every_weight_and_turn_of_every_request() {
                 assert!(divide <= lambda && per_m >= 0.0 && (per_m > 0.0 || divide == lambda), "{name} for {label}");
                 bounded_more += usize::from(per_m > 0.0);
                 let mt = Metric::lazy(&g, unsided(t.clone())).with_rider_view(View::everywhere());
-                let wt = customize::direction_weights(&mt, s.least_turn);
+                let wt_base = customize::direction_weights(&mt, false);
                 for de in 0..g.n_edges() * 2 {
+                    // Soundness invariant for split-turn `a + b` filtering:
+                    // `w_s[de] == INF => w_t[de] == INF`.
+                    if !ws_base[de].is_finite() {
+                        assert!(
+                            !wt_base[de].is_finite(),
+                            "seed {seed}, {name} for {label}: direction {de} finite in target ({}) but INF in source",
+                            wt_base[de]
+                        );
+                        continue;
+                    }
+                    assert!(
+                        wt_base[de] * lambda >= ws_base[de] * (1.0 - 1e-5),
+                        "seed {seed}, {name} for {label}: direction {de} {} under λ {lambda} against {}",
+                        wt_base[de],
+                        ws_base[de]
+                    );
+                    let len = g.edge_len(de / 2);
+                    assert!(
+                        wt_base[de] >= (ws_base[de] / divide + per_m * len) * (1.0 - 1e-5),
+                        "seed {seed}, {name} for {label}: direction {de} {} under {} / {divide} + {per_m} x {len}",
+                        wt_base[de],
+                        ws_base[de]
+                    );
                     if ws[de].is_finite() {
-                        assert!(
-                            wt[de] * lambda >= ws[de] * (1.0 - 1e-5),
-                            "seed {seed}, {name} for {label}: direction {de} {} under λ {lambda} against {}",
-                            wt[de],
-                            ws[de]
-                        );
-                        let len = g.edge_len(de / 2);
-                        assert!(
-                            wt[de] >= (ws[de] / divide + per_m * len) * (1.0 - 1e-5),
-                            "seed {seed}, {name} for {label}: direction {de} {} under {} / {divide} + {per_m} x {len}",
-                            wt[de],
-                            ws[de]
-                        );
+                        assert!(ws[de] >= ws_base[de] * (1.0 - 1e-6), "seed {seed}, {name}: folded weight fell below base");
                     }
                 }
                 if s.least_turn {
                     for de in 0..g.n_edges() as u32 * 2 {
                         for &next in g.out_arcs(g.head(de)) {
                             let (a, b) = (ms.turn(de, next), mt.turn(de, next));
-                            if a.is_finite() {
+                            if !a.is_finite() {
                                 assert!(
-                                    b * lambda >= a * (1.0 - 1e-5),
-                                    "seed {seed}, {name} for {label}: turn {de}->{next} {b} under λ {lambda} against {a}"
+                                    !b.is_finite(),
+                                    "seed {seed}, {name} for {label}: turn {de}->{next} finite in target ({b}) but INF in source"
                                 );
+                                continue;
                             }
+                            assert!(
+                                b * lambda >= a * (1.0 - 1e-5),
+                                "seed {seed}, {name} for {label}: turn {de}->{next} {b} under λ {lambda} against {a}"
+                            );
+                            assert!(
+                                b * divide >= a * (1.0 - 1e-5),
+                                "seed {seed}, {name} for {label}: turn {de}->{next} {b} under divide {divide} against {a}"
+                            );
                         }
                     }
                 }
@@ -456,13 +522,19 @@ fn lambda_bounds_every_weight_and_turn_of_every_request() {
     assert_eq!(cost::lowering(&calm, &seek, true), Some(cost::modifier_factor_max(&seek)));
     // A setting the profile has and the request doesn't: no λ from it.
     assert_eq!(cost::lowering(&seek, &calm, true), None);
-    // The car's styles only raise its weights; their turn preferences are
-    // left out with its turns.
+    // The car's styles only raise its weights and turn preferences.
     let car = Params::builtin("car", None).unwrap();
     for style in ["car-no-highways", "car-fewer-turns"] {
-        assert_eq!(cost::lowering(&car, &Params::builtin(style, None).unwrap(), false), Some(1.0), "{style}");
+        for with_turns in [false, true] {
+            assert_eq!(
+                cost::lowering(&car, &Params::builtin(style, None).unwrap(), with_turns),
+                Some(1.0),
+                "{style} with_turns={with_turns}"
+            );
+        }
     }
     assert_eq!(cost::lowering(&Params::builtin("car-no-highways", None).unwrap(), &car, false), None);
+    assert_eq!(cost::lowering(&Params::builtin("car-no-highways", None).unwrap(), &car, true), None);
     // Another mode or rules: none.
     assert_eq!(cost::lowering(&calm, &Params::builtin("direct", None).unwrap(), true), None);
     assert_eq!(cost::lowering(&calm, &Params::builtin("scofflaw", None).unwrap(), true), None);
@@ -605,19 +677,21 @@ fn every_rung_and_setting_keeps_the_best_route() {
                         blend.prepare(b, &seeds);
                     }
                     let last = f64::from(g.edge_len(dst.edge as usize));
-                    for edge in 0..g.n_edges() as u32 {
-                        let v = g.edge_from(edge as usize);
+                    let rem = remaining_from_each_dir(&g, &plain, &dst);
+                    for (de, &best) in rem.iter().enumerate() {
+                        if !best.is_finite() {
+                            continue;
+                        }
+                        let v = g.head(de as u32);
                         let metres = (sidewinder_core::graph::haversine(g.coord(v), dst.point) - last).max(0.0);
                         let mut estimate = f64::from(query.get(&e.potentials, v) / e.divide) + f64::from(e.per_m) * metres;
                         if let Some((b, share)) = &e.blend {
                             estimate += f64::from(share * blend.get(b, v));
                         }
-                        if let Some(best) = reference(&g, &plain, &at(&g, edge, 0.0), &dst) {
-                            assert!(
-                                estimate <= best * (1.0 + 1e-5) + 1e-3,
-                                "{context}: junction {v} estimated {estimate}, best {best}"
-                            );
-                        }
+                        assert!(
+                            estimate <= best * (1.0 + 1e-5) + 1e-3,
+                            "{context}: dir {de} -> junction {v} estimated {estimate}, best remaining {best}"
+                        );
                     }
                 }
             }

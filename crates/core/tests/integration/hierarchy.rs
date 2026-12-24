@@ -640,7 +640,9 @@ fn customization_is_the_cheapest_way_through_lower_junctions() {
         }
         for model in ["safer", "direct", "explore", "walk-direct", "car"] {
             let profile = weights::Profile::of(&g, model, &Params::builtin(model, None).unwrap());
-            assert_eq!(profile.least_turn, !model.starts_with("walk") && model != "car", "{model}");
+            assert_eq!(profile.least_turn, !model.starts_with("walk"), "{model}");
+            assert_eq!(profile.turn_split, profile.least_turn, "{model}");
+            assert_eq!(profile.car_knobs.is_some(), model == "car", "{model}");
             let w = customize::direction_weights(&profile.metric(&g), profile.least_turn);
             let exact = customize::exact(&h, &down, &j, &w);
             let (up16, down16, counts) = weights::encode_all(&exact);
