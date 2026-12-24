@@ -342,11 +342,23 @@ pub fn shortcut_network(round: f64) -> Network {
 /// Builds and attaches a validated in-memory `SWCHAR01` street-character sidecar
 /// to `g` for unit and integration tests.
 pub fn attach_character(g: &mut Graph, channel_names: &[&str], entries: &[(u32, &[u8])]) {
+    attach_character_with_tod(g, channel_names, entries, &[]);
+}
+
+/// Builds and attaches a validated in-memory `SWCHAR01` street-character sidecar
+/// with optional per-edge `tod_periods` (`[morning, day, evening, late]` nibbles)
+/// to `g` for unit and integration tests.
+pub fn attach_character_with_tod(g: &mut Graph, channel_names: &[&str], entries: &[(u32, &[u8])], tod_entries: &[(u32, [u8; 4])]) {
     let channels: Vec<graph::ChannelMeta> = channel_names.iter().map(|&id| graph::ChannelMeta::named(id)).collect();
     let builtin_slots = graph::validate_channels(&channels).expect("valid test channels");
     let (active_bits, rank_dir, values) = graph::pack_sparse_nibbles(g.n_edges(), channels.len(), entries).expect("pack sparse nibbles");
+    let tod_periods = if tod_entries.is_empty() {
+        Vec::new()
+    } else {
+        graph::pack_tod_periods(g.n_edges(), &active_bits, tod_entries).expect("pack tod periods")
+    };
     let channels_json = serde_json::to_vec(&channels).expect("channels json");
-    let char_id = graph::compute_char_id(&channels_json, &active_bits, &values);
+    let char_id = graph::compute_char_id_with_tod(&channels_json, &active_bits, &values, &tod_periods);
     let n_active = *rank_dir.last().unwrap_or(&0) as usize;
     let stride = channels.len().div_ceil(2);
     let meta = serde_json::to_vec(&serde_json::json!({
@@ -366,6 +378,7 @@ pub fn attach_character(g: &mut Graph, channel_names: &[&str], entries: &[(u32, 
         active_bits: keep(active_bits),
         rank_dir: keep(rank_dir),
         values: keep(values),
+        tod_periods: if tod_periods.is_empty() { &[] } else { keep(tod_periods) },
         meta: keep(meta),
     });
 }

@@ -30,8 +30,8 @@ use sidewinder_core::route::Route;
 use sidewinder_core::search::{SearchControl, Snap};
 use sidewinder_core::summary::{RouteSummary, SummaryLeg};
 use sidewinder_core::tradeoffs::{
-    BudgetObjective, LADDER_ALPHAS, Objective, ObjectiveEval, ObjectiveMetrics, ObjectiveScale, ParetoEntry, downsample_frontier, evaluate_custom_preferences,
-    evaluate_objective, params_for_alpha, params_for_custom_alpha, prune_pareto, route_edge_signature,
+    BudgetObjective, LADDER_ALPHAS, Objective, ObjectiveEval, ObjectiveMetrics, ObjectiveScale, ParetoEntry, downsample_frontier,
+    evaluate_custom_preferences_at, evaluate_objective_at, params_for_alpha, params_for_custom_alpha, prune_pareto, route_edge_signature,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -178,6 +178,8 @@ pub struct TradeoffsBody {
     pub max_options: Option<usize>,
     #[serde(default, deserialize_with = "optional_some")]
     pub sides: Option<bool>,
+    #[serde(default, deserialize_with = "optional_some")]
+    pub at: Option<String>,
     #[serde(default)]
     pub avoid: Avoid,
     #[serde(default)]
@@ -295,6 +297,7 @@ pub(crate) fn read_tuned(body: Value, walk: Option<&HashMap<String, Params>>) ->
     if parsed.sides == Some(true) && !resolved.params.foot {
         return Err(Problem::bad("Sides is a walking setting."));
     }
+    street::parse_at_param(parsed.at.as_deref(), pref_mode == Mode::Car)?;
     let goal = match parsed.optimize {
         Some(opt) => SweepGoal::Named(opt),
         None => {
@@ -499,6 +502,7 @@ struct SweepRequest<'a> {
     goal: &'a SweepGoal,
     base_resolved: &'a Resolved,
     sides: Option<bool>,
+    tod_weights: Option<[f32; 4]>,
     points: &'a [[f64; 2]],
     headings: &'a [Option<sidewinder_core::snap::HeadingFilter>],
     pass_bys: &'a [pass_by::PassBy],
@@ -710,6 +714,7 @@ impl App {
         if let Some(sides) = req.sides {
             base_params.sides = sides;
         }
+        street::apply_tod_weights_for_maps(&mut base_params, req.tod_weights, req.plan);
         let target_params = match req.goal {
             SweepGoal::Named(_) => None,
             SweepGoal::Custom { target } => {
@@ -717,6 +722,7 @@ impl App {
                 if let Some(sides) = req.sides {
                     tp.sides = sides;
                 }
+                street::apply_tod_weights_for_maps(&mut tp, req.tod_weights, req.plan);
                 Some(tp)
             }
         };
@@ -734,7 +740,18 @@ impl App {
         let mut tt_hit_recorded: Vec<*const Map> = Vec::new();
 
         // 1. Baseline search (alpha = 0.0; uses fast prebuilt `.tt` when loaded and
-        // is the only profile allowed to notify the background customizer).
+        // is the only profile allowed to notify the background customizer; never
+        // enqueues background builds for ephemeral `at` time-of-day buckets).
+        let base_customize = if base_params.char_tod_weights.is_some() {
+            CustomizeAccess::Off
+        } else {
+            req.customize
+        };
+        let base_customize_tt = if base_params.char_tod_weights.is_some() {
+            CustomizeAccess::Off
+        } else {
+            req.customize_tt
+        };
         let CandidateRun {
             candidate: baseline,
             initial_ends: base_ends,
@@ -749,8 +766,8 @@ impl App {
             req.shape_opts,
             control,
             &sweep_budget,
-            req.customize,
-            req.customize_tt,
+            base_customize,
+            base_customize_tt,
             &mut internal_hit_recorded,
             &mut public_hit_recorded,
             &mut tt_hit_recorded,
@@ -772,14 +789,15 @@ impl App {
                 })
                 .collect();
             match req.goal {
-                SweepGoal::Named(obj) => evaluate_objective(req.mode, *obj, &slegs, &cand.summary, scale),
-                SweepGoal::Custom { .. } => evaluate_custom_preferences(
+                SweepGoal::Named(obj) => evaluate_objective_at(req.mode, *obj, &slegs, &cand.summary, scale, req.tod_weights),
+                SweepGoal::Custom { .. } => evaluate_custom_preferences_at(
                     req.mode,
                     &base_params,
                     target_params.as_ref().expect("target_params present for Custom goal"),
                     &slegs,
                     &cand.summary,
                     scale,
+                    req.tod_weights,
                 ),
             }
         };
@@ -913,6 +931,7 @@ impl App {
             if let Some(sides) = req.sides {
                 fp.sides = sides;
             }
+            street::apply_tod_weights_for_maps(&mut fp, req.tod_weights, req.plan);
             if let Some((fdur, fok, fopt)) = run_alpha(
                 0.0,
                 fp.clone(),
@@ -937,6 +956,7 @@ impl App {
                     if let Some(sides) = req.sides {
                         re_target.params.sides = sides;
                     }
+                    street::apply_tod_weights_for_maps(&mut re_target.params, req.tod_weights, req.plan);
                     sweep_target = Some(re_target.params);
                 }
                 if fok {
@@ -949,7 +969,7 @@ impl App {
         }
 
         let build_alpha_params = |sweep_base: &Params, alpha: f64| -> Params {
-            match req.goal {
+            let mut p = match req.goal {
                 SweepGoal::Named(obj) => params_for_alpha(sweep_base, req.mode, modifiers, *obj, alpha),
                 SweepGoal::Custom { .. } => params_for_custom_alpha(
                     sweep_base,
@@ -958,7 +978,9 @@ impl App {
                     modifiers,
                     alpha,
                 ),
-            }
+            };
+            street::apply_tod_weights_for_maps(&mut p, req.tod_weights, req.plan);
+            p
         };
 
         // 2. Curated ladder sweep (skip if baseline is already optimal & within budget,
@@ -1215,6 +1237,7 @@ impl App {
         if body.sides == Some(true) && !base_resolved.params.foot {
             return Err(Problem::bad("Sides is a walking setting."));
         }
+        let tod_weights = street::parse_at_param(body.at.as_deref(), base_resolved.params.is_car())?;
         pass_by::refuse_drive(&pass_bys, base_resolved.params.is_car())?;
         let cues = Cues::of(&body.cues);
         cues::refuse(base_resolved.params.is_car(), cues)?;
@@ -1267,6 +1290,7 @@ impl App {
                 goal: &spec.goal,
                 base_resolved,
                 sides: body.sides,
+                tod_weights,
                 points: &points,
                 headings: &headings,
                 pass_bys: &pass_bys,
@@ -1344,13 +1368,14 @@ impl App {
             landmarks.apply(&mut meta, &mut attribution);
         }
         if body.character_places {
+            let at_open_filter = body.at.as_ref().map(|_| crate::place_source::OpenFilter::OpenOrUnknown);
             self.attach_character_places(
                 &mut full_best.answer,
                 &full_best.character_highlight_lines,
                 &mut meta,
                 &mut attribution,
-                None,
-                None,
+                body.at.as_deref(),
+                at_open_filter,
                 control,
             );
         }
@@ -1390,7 +1415,7 @@ impl App {
                 .flatten()
                 .map(|m| m.region.to_string())
                 .collect();
-            full_best.answer.profile = Some(street::echo(self, spec.echo_resolved(), &regions));
+            full_best.answer.profile = Some(street::echo_for_params(self, spec.echo_resolved(), &best.params, &regions));
         }
 
         let cost = best.routes.iter().map(|r| f64::from(r.weight)).sum();
@@ -1417,6 +1442,7 @@ impl App {
         if body.sides == Some(true) && !base_p.foot {
             return Err(Problem::bad("Sides is a walking setting."));
         }
+        let tod_weights = street::parse_at_param(body.at.as_deref(), base_p.is_car())?;
         pass_by::refuse_drive(&pass_bys, base_p.is_car())?;
         let cues = Cues::of(&body.cues);
         cues::refuse(base_p.is_car(), cues)?;
@@ -1462,6 +1488,7 @@ impl App {
                 goal: body.goal(),
                 base_resolved,
                 sides: body.sides,
+                tod_weights,
                 points: &points,
                 headings: &headings,
                 pass_bys: &pass_bys,
@@ -1523,13 +1550,11 @@ impl App {
                 regions.push(map.region.clone());
             }
         }
-        let echoed_profile = with_profiles.then(|| street::echo(self, base_resolved, &regions));
-
         if let Some(r) = resolved_refs {
             full_base.answer.refs = Some(r.entries());
         }
-        if let Some(prof) = &echoed_profile {
-            full_base.answer.profile = Some(prof.clone());
+        if with_profiles {
+            full_base.answer.profile = Some(street::echo_for_params(self, base_resolved, &sweep.baseline.params, &regions));
         }
 
         let mut options = Vec::with_capacity(selected.len());
@@ -1564,8 +1589,8 @@ impl App {
             if let Some(r) = resolved_refs {
                 full_opt.answer.refs = Some(r.entries());
             }
-            if let Some(prof) = &echoed_profile {
-                full_opt.answer.profile = Some(prof.clone());
+            if with_profiles {
+                full_opt.answer.profile = Some(street::echo_for_params(self, base_resolved, &cand.params, &regions));
             }
 
             options.push(TradeoffOption {

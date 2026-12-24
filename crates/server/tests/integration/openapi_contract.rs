@@ -801,3 +801,91 @@ async fn openapi_matches_live_tradeoffs_and_route_budget_contracts() {
         assert!(bm.get(key).is_some(), "BudgetMeta missing `{key}`: {bm}");
     }
 }
+
+#[tokio::test]
+async fn openapi_matches_live_corridors_and_phase3_at_and_loop_character_places_contracts() {
+    let yaml = openapi();
+
+    // 1. `/v1/corridors` path and schemas exist in OpenAPI.
+    let corr_path = path_block(&yaml, "/v1/corridors");
+    assert!(
+        corr_path.contains(r##"$ref: "#/components/schemas/CorridorsRequest""##),
+        "missing CorridorsRequest ref:\n{corr_path}"
+    );
+    assert!(
+        corr_path.contains(r##"$ref: "#/components/schemas/CorridorsResponse""##),
+        "missing CorridorsResponse ref:\n{corr_path}"
+    );
+
+    let corr_req = schema_block(&yaml, "CorridorsRequest");
+    for field in ["from:", "maxDuration:", "themes:", "at:", "limit:", "includePlaces:", "character:"] {
+        assert!(corr_req.contains(field), "CorridorsRequest missing `{field}`:\n{corr_req}");
+    }
+    let corr_resp = schema_block(&yaml, "CorridorsResponse");
+    for field in [
+        "activityNote:",
+        "at:",
+        "attribution:",
+        "corridors:",
+        "from:",
+        "maxDuration:",
+        "meta:",
+        "mode:",
+        "profile:",
+        "themes:",
+    ] {
+        assert!(corr_resp.contains(field), "CorridorsResponse missing `{field}`:\n{corr_resp}");
+    }
+    let disc = schema_block(&yaml, "DiscoveredCorridor");
+    for field in [
+        "activity:",
+        "center:",
+        "entry:",
+        "geometry:",
+        "intensity:",
+        "length:",
+        "minDistance:",
+        "minDuration:",
+        "places:",
+        "scores:",
+        "street:",
+        "themes:",
+    ] {
+        assert!(disc.contains(field), "DiscoveredCorridor missing `{field}`:\n{disc}");
+    }
+
+    // 2. `at` is declared on RouteRequest, TradeoffsRequest, LoopRequest; `characterPlaces` on LoopRequest.
+    for schema in ["RouteRequest", "TradeoffsRequest", "LoopRequest"] {
+        let block = schema_block(&yaml, schema);
+        assert!(block.contains("at:"), "{schema} missing `at:`:\n{block}");
+    }
+    let loop_req = schema_block(&yaml, "LoopRequest");
+    assert!(loop_req.contains("characterPlaces:"), "LoopRequest missing `characterPlaces:`:\n{loop_req}");
+    let meta_schema = schema_block(&yaml, "Meta");
+    assert!(meta_schema.contains("truncated:"), "Meta missing `truncated:`:\n{meta_schema}");
+
+    // 3. Live `POST /v1/corridors` on Tower Grove fixture returns every required CorridorsResponse key.
+    let app = Arc::new(App::new(graph()));
+    let (status, resp) = post_json(
+        &app,
+        "/v1/corridors",
+        json!({"from": A, "mode": "bike", "maxDuration": 600, "at": "2026-06-15T19:30"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    for key in [
+        "activityNote",
+        "at",
+        "attribution",
+        "corridors",
+        "from",
+        "maxDuration",
+        "meta",
+        "mode",
+        "profile",
+        "themes",
+    ] {
+        assert!(resp.get(key).is_some(), "live /v1/corridors missing `{key}`: {resp}");
+    }
+    assert_eq!(resp["corridors"], json!([]));
+}

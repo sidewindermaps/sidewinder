@@ -22,6 +22,7 @@ public_paths! {
     MATRIX = "/v1/matrix",
     ANNOTATE = "/v1/annotate",
     ISOCHRONE = "/v1/isochrone",
+    CORRIDORS = "/v1/corridors",
     TRANSIT = "/v1/transit",
     TRANSIT_BOARD = "/v1/transit/board",
     TRANSIT_LAST_DEPARTURE = "/v1/transit/last-departure",

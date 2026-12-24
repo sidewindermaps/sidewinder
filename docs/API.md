@@ -467,7 +467,8 @@ as any field it doesn't take.
 | `summary` | Optional boolean, default `true`. Includes a standardized `summary` of measured route facts (distance, duration, climbing, turns, traffic stress, bike infrastructure, crossings, surfaces, parks, and street `character` with up to 5 named highlights when `.char` or `.areas` is loaded). Send `summary: false` to omit it. Slim callers wanting to skip turn-instruction and crossing scans completely should send `steps: false, classes: false, infra: false, crossings: false, summary: false`. |
 | `explain` | Optional boolean, default `false`. When `true`, includes an `explanation` object breaking down how the active cost model priced the route's stretches and turns. |
 | `character` | Optional object mapping custom `.char` channel names to multipliers in `0.2..=5.0` (bike and walk only; refused on `car`, `scofflaw`, built-in channel names, unknown custom channels, or graphs without `.char`). |
-| `characterPlaces` | Optional boolean, default `false`. When `true` on bike/walk routes with `summary: true`, queries the mounted `PlaceSource` along each `summary.character.highlights[]` span (`corridor: 35 m`, `limit: 3`, theme-filtered and excluding `"chain"` unless only `"vibrant"`, honoring `passPlaces.openAt`/`openFilter` when sent) and populates `highlights[].places` (omitted gracefully when no place source is mounted or when busy). |
+| `characterPlaces` | Optional boolean, default `false`. When `true` on bike/walk routes with `summary: true`, queries the mounted `PlaceSource` along each `summary.character.highlights[]` span (`corridor: 35 m`, `limit: 3`, theme-filtered and excluding `"chain"` unless only `"vibrant"`, honoring `passPlaces.openAt`/`openFilter` when sent, otherwise `at`) and populates `highlights[].places` (omitted gracefully when no place source is mounted or when busy). |
+| `at` | Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset; bike and walk only). When the loaded `.char` sidecar carries `tod_periods`, modulates urban street-character channels (`vibrant`, `indie`, `nightlife`, `food`, `culture`, and custom channels) by `0.35 + 0.65 * activity` interpolated cyclically across local morning/day/evening/late periods (quantized to 15-minute buckets; `waterfront` is never attenuated). Also used for `characterPlaces` opening-hours filtering when `passPlaces.openAt` is absent. |
 | `alternatives` | Optional boolean or object ([Alternative routes](#alternative-routes)). Omitted or `false` returns no alternatives and leaves the answer unchanged. `true` or an object (`{count, maxExtraDuration, maxStretch, maxOverlap}`) asks for up to 3 genuinely distinct alternative routes across bike, walk, and car (2-stop routes only; cannot be combined with `passPlaces` or pass-by waypoints). Explicit `null` or unknown keys answer 400 `bad_request`. |
 | `passPlaces` | Optional object (1.1.0): go a little out of the way to pass places worth seeing ([below](#passing-places-worth-seeing)). |
 | `cues` | Optional list (1.6.0): what a turn step says beside its direction, `"ordinal"` ("the 2nd left") and `"landmark"` ("at the FamilyMart"), where the engine is sure ([Cues](#cues-which-opening-and-whats-at-the-corner)). Absent or empty leaves the answer unchanged. Requires `steps: true`. |
@@ -1082,6 +1083,7 @@ interactive "Theme vs. Time" sliders without exact NP-hard RCSP overhead.
 | `maxDuration` | Optional absolute duration ceiling in seconds (`1..=86400`), alone or alongside `maxExtraDuration`. Answers `422 no_route` if no route fits. |
 | `maxOptions` | Optional integer in `2..=6` (default `5`): maximum number of non-dominated options returned. |
 | `modifiers`, `sides`, `avoid` | Optional mode modifiers, walking sides, and avoid heads-ups (point, polygon, and `hard: true` exclusions), applied consistently across baseline and every sweep rung. |
+| `at` | Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset; bike and walk only). Modulates urban `.char` channels via `tod_periods` across baseline, sweep rungs, and Pareto objective evaluation (leaving `waterfront` unattenuated). |
 | `geometry`, `steps`, `classes`, `infra`, `crossings`, `summary`, `explain`, `rampCrossings`, `parkNames`, `cues` | Optional formatting toggles applied to `baseline` and every entry in `options`, with the same defaults and validation as `/v1/route`. |
 
 Unknown fields and explicit `null` values on typed fields answer `400 bad_request`.
@@ -1344,9 +1346,14 @@ another”. Explore (`explore`) is the default.
 | `duration` | Target seconds at the route's own speeds, excluding stops: 300–21,600 by bike, 360–21,600 on foot. |
 | `seed` | Signed 64-bit integer, default 0. The same request and map give the same route; increment for another choice. A constrained street network may give similar choices. |
 | `sides`, `avoid` | As for `/v1/route`. |
+| `character` | Optional custom `.char` channel multipliers (`0.2..=5.0`), as for `/v1/route`. |
+| `at` | Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset). Modulates urban `.char` channels via `tod_periods`, shifts corridor-anchored loop ranking toward corridors active at that hour, and filters `characterPlaces` when `passPlaces.openAt` is absent. |
+| `characterPlaces` | Optional boolean, default `false`. When `true` with `summary: true`, populates `summary.character.highlights[].places` from the mounted place source (honoring `passPlaces.openAt` or `at`). |
 | `passPlaces` | Optional: pass a few places worth seeing, inside the loop's length (since 1.3.0; [Places on a loop](#places-on-a-loop), below). |
 | `cues` | Optional, as for `/v1/route` (1.6.0; [Cues](#cues-which-opening-and-whats-at-the-corner)). |
 | `summary` | Optional boolean, default `true`. Includes standardized `summary` as on `/v1/route`; send `false` to omit it. |
+
+**Corridor-anchored loops:** when `passPlaces` is omitted, a `.char` sidecar is loaded, and the requested profile boosts at least one street-character channel (`explore` by default, or any built-in/custom character multiplier `> 1.0`), Sidewinder discovers distinct reachable high-character corridors within `12%–45%` of the loop's target distance, ranks them by intensity, length, optional `at` activity, and distance fit, and anchors the far leg of the loop onto the `(seed mod k)`-th distinct corridor. Incrementing `seed` cycles through distinct corridors before falling back to swayed variations and standard geometric headings. Every corridor-anchored loop enforces the same `<= 15%` target tolerance, `<= 15%` reuse limit, spur removal, and turn legality, falling back cleanly to a plain geometric loop whenever no corridor fits.
 
 The answer is exactly one `/v1/route` path, with `geometry.coordinates` starting and ending
 at the same snapped point, ordinary instructions, and one extra field:
@@ -1583,6 +1590,65 @@ Where a traveller can get from a point — or where they can reach that point fr
 - **Size:** outlines are simplified to within 20 m by bike (10 m on foot, 60 m by car), on a 25 m grid (10 m on foot, 120 m by car). A band of more than 2,000 points is drawn again on bigger cells, so a band is at most about 2,000 points (roughly 45 KB). Three bands of 30 minutes by bike come to 28-57 KB in dense cities, on foot 19-28 KB.
 - **Cost:** the search settles at most 1 million directions, and Safer by bike up to about a million more for its cap (the fastest times and Direct's routes). Three bands of 30 minutes by bike typically take 0.3–0.8 s locally, on foot 0.05–0.3 s. At most a third of the server's search workers run isochrones concurrently; more wait, then answer 503 `busy` (5 s after upload, parsing, slot and search together). Dropping the request cancels the search and polygon extraction.
 - **Calling and caching:** ask when the overlay is turned on, and again when the rider has moved well away from the last answer's point (a few hundred metres). Round `from` to about 100 m first (three decimals of latitude, and of longitude at mid-latitudes), and key the cache on the rounded point, `direction`, `mode`, `profile`, `preferences`, `modifiers`, `sides`, `avoid`, `bands`, the answer's `meta.version` and the region's `builtAt` (the answer's `meta.maps[].builtAt`, or `/v1/health`). The answer is the same for the same request on the same build. Draw the longest band first and the shortest on top.
+
+
+## POST /v1/corridors
+
+Discovers and ranks reachable street-character corridors within a travel-time budget from a starting point ("what lively food, indie, nightlife, culture, or waterfront streets can I reach within 20 minutes by bike or on foot?").
+
+```json
+{
+  "from": [-90.2555, 38.6075],
+  "mode": "bike",
+  "maxDuration": 1200,
+  "themes": ["food", "indie"],
+  "at": "2026-06-15T19:30",
+  "limit": 8,
+  "includePlaces": false
+}
+```
+
+```json
+{
+  "activityNote": "Corridor activity reflects local time-of-day periods.",
+  "at": "2026-06-15T19:30",
+  "attribution": [{"source": "osm", "text": "© OpenStreetMap contributors"}],
+  "corridors": [
+    {
+      "activity": 0.87,
+      "center": [-90.24312, 38.60751],
+      "entry": [-90.24602, 38.60751],
+      "geometry": [[[-90.24602, 38.60751], [-90.24022, 38.60751]]],
+      "intensity": 0.82,
+      "length": 540.0,
+      "minDistance": 820.0,
+      "minDuration": 185.4,
+      "scores": {"food": 0.87, "indie": 0.77},
+      "street": "South Grand Blvd",
+      "themes": ["food", "indie"]
+    }
+  ],
+  "from": [-90.2555, 38.6075],
+  "maxDuration": 1200,
+  "meta": {"engine": "sidewinder", "version": "3.5.0", "ms": 28.4, "work": 14200, "maps": [{"region": "north-america", "builtAt": "...", "osmAsOf": "..."}]},
+  "mode": "bike",
+  "profile": {"start": "direct", "id": "...", "preferences": {}, "modifiers": {}, "estimate": "own"},
+  "themes": ["food", "indie"]
+}
+```
+
+| Field | Means |
+|---|---|
+| `from` | `[lng, lat]`, snapped to the nearest usable street or path within 500 m. |
+| `mode`, `profile`, `preferences`, `modifiers`, `character` | Street choice for the reach tree (`bike` default, or `walk`; `car` answers `400 bad_request`). Defaults to `direct` for both bike and walk so commercial boulevards aren't shadowed behind low-cost quiet detours (send `profile: "safer"`, `"chill"`, or `"explore"` to use another profile explicitly). |
+| `sides`, `avoid` | Walking sides and avoid heads-ups, as for `/v1/isochrone`. |
+| `maxDuration` | Maximum physical travel time from `from`, in seconds (`60..=3600`, default `1200`). |
+| `themes` | Optional list of up to 32 street-character channels to discover (the 6 built-in channels plus any custom channels present in the region's `.char` sidecar). Omitted or empty queries all channels loaded in `.char`. Unknown custom channel names answer `400 bad_request`. |
+| `at` | Optional local wall-clock time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset). Evaluates per-corridor `activity` from `tod_periods`, weights corridor ranking by activity, echoes `at` and `activityNote`, and filters `includePlaces` opening hours. |
+| `limit` | Optional integer in `1..=20` (default `8`): maximum number of corridors returned. |
+| `includePlaces` | Optional boolean, default `false`. When `true` and a place source is mounted, attaches up to 3 deduplicated representative venues per corridor (`corridor: 35 m`, theme-filtered, honoring `at`, bounded by per-corridor polyline, total query, and wall-clock caps) in `corridors[].places`, merging venue credits into `attribution` and place snapshots into `meta.places`. |
+
+**How it works:** runs a single bounded forward street tree (`maxDuration` physical travel time, capped at 1 million settled directions and sharing the isochrone concurrency pool), collects reached active `.char` stretches with score `>= 4/15` on at least one requested theme, groups contiguous stretches by normalized street name (bridging unnamed intersection edges `<= 40 m`) or unnamed waterfront promenades, requires at least `120 m` of contiguous length (or `80 m` for plazas/squares with `intensity >= 0.6`), computes earliest `minDuration <= maxDuration`, caps corridor geometry to at most 12 polylines and 400 vertices per corridor, deduplicates overlapping same-name fragments within `150 m`, and ranks by intensity, length, optional time-of-day activity, and travel time. When the forward tree reaches its 1-million-state limit before exhausting `maxDuration`, `meta.truncated` is set to `true` (omitted when complete). When a region carries no `.char` sidecar, `POST /v1/corridors` returns `200 OK` with `corridors: []`.
 
 
 ## Long trips and `estimate`

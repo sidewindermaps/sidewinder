@@ -286,9 +286,35 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
             (7, &[0, 0, 15, 0, 0, 15, 8, 15]),
         ],
     );
+    let mut g_char_tod = g_fallback.clone();
+    support::attach_character_with_tod(
+        &mut g_char_tod,
+        &["vibrant", "indie", "nightlife", "food", "culture", "waterfront", "street_art", "bike_bus"],
+        &[
+            (1, &[15, 15, 15, 15, 15, 15, 15, 15]),
+            (2, &[6, 0, 12, 8, 0, 0, 10, 0]),
+            (4, &[0, 0, 0, 0, 15, 15, 0, 12]),
+            (5, &[5, 7, 7, 7, 0, 0, 0, 0]),
+            (6, &[10, 12, 0, 14, 9, 4, 15, 6]),
+            (7, &[0, 0, 15, 0, 0, 15, 8, 15]),
+        ],
+        &[
+            (1, [15, 15, 15, 15]),
+            (2, [0, 3, 13, 15]),
+            (4, [15, 12, 2, 0]),
+            (5, [8, 8, 8, 8]),
+            (6, [14, 13, 4, 1]),
+            (7, [0, 0, 10, 15]),
+        ],
+    );
 
     let custom_char = |mut p: Params, entries: &[(&str, f32)]| -> Params {
         p.custom_char = entries.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+        p.custom = true;
+        p
+    };
+    let with_tod = |mut p: Params, h: u8, m: u8| -> Params {
+        p.char_tod_weights = Some(cost::tod_weights_for_local_time_quantized(h, m));
         p.custom = true;
         p
     };
@@ -306,6 +332,26 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
                 .params,
         ),
         (
+            "direct+nightlife=2@09:00",
+            with_tod(
+                resolve("bike", Some("direct"), Some(&json!({"nightlife": 2})), Modifiers::default())
+                    .unwrap()
+                    .params,
+                9,
+                0,
+            ),
+        ),
+        (
+            "direct+nightlife=2@23:30",
+            with_tod(
+                resolve("bike", Some("direct"), Some(&json!({"nightlife": 2})), Modifiers::default())
+                    .unwrap()
+                    .params,
+                23,
+                30,
+            ),
+        ),
+        (
             "direct+multi(4,2,2)",
             resolve(
                 "bike",
@@ -315,6 +361,21 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
             )
             .unwrap()
             .params,
+        ),
+        (
+            "direct+multi(4,2,2)@00:15",
+            with_tod(
+                resolve(
+                    "bike",
+                    Some("direct"),
+                    Some(&json!({"nightlife": 4, "food": 2, "indie": 2})),
+                    Modifiers::default(),
+                )
+                .unwrap()
+                .params,
+                0,
+                15,
+            ),
         ),
         (
             "explore+all5",
@@ -327,6 +388,7 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
             .unwrap()
             .params,
         ),
+        ("explore@19:30", with_tod(Params::builtin("explore", None).unwrap(), 19, 30)),
         (
             "direct+quiet_avoid",
             resolve(
@@ -337,6 +399,21 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
             )
             .unwrap()
             .params,
+        ),
+        (
+            "direct+quiet_avoid@23:00",
+            with_tod(
+                resolve(
+                    "bike",
+                    Some("direct"),
+                    Some(&json!({"vibrant": 0.2, "nightlife": 0.2, "food": 0.5})),
+                    Modifiers::default(),
+                )
+                .unwrap()
+                .params,
+                23,
+                0,
+            ),
         ),
         (
             "direct+custom_boost",
@@ -369,6 +446,16 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
                 .params,
         ),
         (
+            "walk-direct+nightlife=2@08:30",
+            with_tod(
+                resolve("walk", Some("direct"), Some(&json!({"nightlife": 2})), Modifiers::default())
+                    .unwrap()
+                    .params,
+                8,
+                30,
+            ),
+        ),
+        (
             "walk-direct+multi(4,2,2)",
             resolve(
                 "walk",
@@ -390,6 +477,7 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
             .unwrap()
             .params,
         ),
+        ("walk-explore@23:45", with_tod(Params::builtin("walk-explore", None).unwrap(), 23, 45)),
         (
             "walk-chill+quiet_avoid",
             resolve("walk", Some("chill"), Some(&json!({"vibrant": 0.2, "nightlife": 0.2})), Modifiers::default())
@@ -405,10 +493,18 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
     // Check tight certified bounds for key pairs.
     let direct_bike = &bike_models[1].1;
     let direct_night2 = &bike_models[5].1;
-    let direct_multi = &bike_models[6].1;
-    let direct_quiet = &bike_models[8].1;
+    let direct_night2_morn = &bike_models[6].1;
+    let direct_night2_late = &bike_models[7].1;
+    let direct_multi = &bike_models[8].1;
+    let direct_quiet = &bike_models[12].1;
     let l_night2 = cost::lowering(direct_bike, direct_night2, false).expect("direct -> nightlife=2");
     assert!((l_night2 - 2.0).abs() < 0.05, "expected tight lambda ~2.0 (<= 3.0 shared), got {l_night2}");
+    // Differing tod_weights MUST NOT take the 1.0 identical shortcut!
+    let l_morn_to_late = cost::lowering(direct_night2_morn, direct_night2_late, false).expect("morning -> late");
+    assert!(
+        l_morn_to_late >= 1.99,
+        "differing char_tod_weights must use general char_max/char_min bound (~2.0), got {l_morn_to_late}"
+    );
     let l_multi = cost::lowering(direct_bike, direct_multi, false).expect("direct -> multi(4,2,2)");
     assert!(
         (l_multi - direct_multi.char_max()).abs() < 1e-4 && l_multi <= 5.0,
@@ -418,7 +514,7 @@ fn street_character_lowering_and_min_per_m_admissible_with_and_without_char() {
     let l_quiet = cost::lowering(direct_bike, direct_quiet, false).expect("direct -> quiet avoid");
     assert_eq!(l_quiet, 1.0, "pure character avoidance must keep lambda == 1.0");
 
-    for (g_label, g) in [("with_char", &g_char), ("areas_fallback", &g_fallback)] {
+    for (g_label, g) in [("with_char", &g_char), ("with_char_tod", &g_char_tod), ("areas_fallback", &g_fallback)] {
         for family in [&bike_models, &walk_models] {
             let metrics: Vec<Metric<'_>> = family.iter().map(|(_, p)| Metric::lazy(g, p.clone())).collect();
             for ((name, _), m) in family.iter().zip(&metrics) {

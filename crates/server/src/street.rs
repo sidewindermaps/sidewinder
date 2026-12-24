@@ -19,6 +19,7 @@ pub enum Endpoint {
     Matrix,
     Annotate,
     Isochrone,
+    Corridors,
     Prepare,
     Transit,
 }
@@ -37,6 +38,7 @@ impl Endpoint {
             Endpoint::Matrix => "matrix",
             Endpoint::Annotate => "annotate",
             Endpoint::Isochrone => "isochrone",
+            Endpoint::Corridors => "corridors",
             Endpoint::Prepare => "prepare",
             Endpoint::Transit => "transit",
         }
@@ -47,11 +49,13 @@ impl Endpoint {
         if self == Endpoint::Transit { "walk" } else { "bike" }
     }
 
-    /// The profile when a request names none (a loop explores).
+    /// The profile when a request names none (a loop explores; corridors use direct so
+    /// commercial boulevards aren't shadowed behind low-cost quiet detours).
     fn default_profile(self, mode: &str) -> &'static str {
         match (self, mode) {
             (_, "car") => "fastest",
             (Endpoint::Loop, _) => "explore",
+            (Endpoint::Corridors, _) => "direct",
             (_, "walk") => "chill",
             _ => "safer",
         }
@@ -76,7 +80,7 @@ impl Endpoint {
     fn takes_character(self) -> bool {
         matches!(
             self,
-            Endpoint::Route | Endpoint::Loop | Endpoint::Tradeoffs | Endpoint::Compare | Endpoint::Prepare
+            Endpoint::Route | Endpoint::Loop | Endpoint::Tradeoffs | Endpoint::Compare | Endpoint::Corridors | Endpoint::Prepare
         )
     }
 }
@@ -281,6 +285,38 @@ pub(crate) fn parse_character(raw: Option<Value>, reject_null: bool) -> Result<V
     Ok(entries)
 }
 
+/// Validates an optional `at` local wall-clock timestamp (`YYYY-MM-DDTHH:MM[:SS]`
+/// without UTC `Z` or timezone offset), refusing car mode, and returns quantized
+/// 15-minute time-of-day weights `[morning, day, evening, late]` for `.char`
+/// `tod_periods` modulation.
+pub(crate) fn parse_at_param(at: Option<&str>, is_car: bool) -> Result<Option<[f32; 4]>, Problem> {
+    let Some(raw) = at else {
+        return Ok(None);
+    };
+    if is_car {
+        return Err(Problem::bad("at is for trips by bike and on foot."));
+    }
+    crate::place_source::validate_open_at(raw).map_err(|msg| Problem::bad(msg.replacen("openAt", "at", 1)))?;
+    let hour: u8 = raw[11..13].parse().expect("validated hour");
+    let minute: u8 = raw[14..16].parse().expect("validated minute");
+    Ok(Some(sidewinder_core::cost::tod_weights_for_local_time_quantized(hour, minute)))
+}
+
+/// Applies optional quantized time-of-day weights onto `p` ONLY when `p` uses
+/// an urban (non-waterfront) street-character channel and at least one
+/// consulted map carries `.char` `tod_periods`. Non-character profiles, pure
+/// `waterfront` profiles, and maps without `tod_periods` stay untouched so
+/// prebuilt `.tt` turn tables and permanent metric caches stay hot.
+pub(crate) fn apply_tod_weights_for_maps(p: &mut Params, tw: Option<[f32; 4]>, maps: &[&Map]) {
+    if let Some(w) = tw
+        && p.uses_urban_character()
+        && maps.iter().any(|m| m.g.has_tod())
+    {
+        p.char_tod_weights = Some(w);
+        p.custom = true;
+    }
+}
+
 /// Verifies that every requested custom `.char` channel exists in the loaded
 /// `.char` sidecar of every map in `maps`.
 pub(crate) fn validate_character_on_maps(custom_char: &[(String, i32)], maps: &[&Map]) -> Result<(), Problem> {
@@ -416,11 +452,17 @@ pub(crate) fn estimate_rank(e: &str) -> usize {
 /// The echo of a street choice: its start, the preferences as used, the id,
 /// and how long legs were bounded on `regions`' maps (the worst of them).
 pub(crate) fn echo(app: &App, street: &Resolved, regions: &[String]) -> Value {
+    echo_for_params(app, street, &street.params, regions)
+}
+
+/// As [`echo`], evaluating `profile.estimate` against the effective `Params`
+/// actually searched (including request-scoped `sides` or `char_tod_weights`).
+pub(crate) fn echo_for_params(app: &App, street: &Resolved, effective: &Params, regions: &[String]) -> Value {
     let estimate = app
         .maps
         .iter()
         .filter(|m| regions.iter().any(|r| r == &m.region))
-        .map(|m| m.estimate_of(&street.params))
+        .map(|m| m.estimate_of(effective))
         .max_by_key(|e| estimate_rank(e))
         .unwrap_or("none");
     let mut profile = street.echo();

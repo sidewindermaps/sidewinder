@@ -1103,4 +1103,124 @@ fn params_normalize_and_validate_rejects_bad_character_configs() {
     // Reject duplicate custom_char entries and non-positive factors.
     assert!(Params::builtin("direct", Some(r#"{"custom_char": [["street_art", 2.0], ["street_art", 3.0]]}"#)).is_err());
     assert!(Params::builtin("direct", Some(r#"{"custom_char": [["street_art", 0.0]]}"#)).is_err());
+    // Reject invalid char_tod_weights (wrong sum, negative, > 1.0).
+    assert!(Params::builtin("direct", Some(r#"{"char_tod_weights": [0.5, 0.0, 0.0, 0.0]}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"char_tod_weights": [-0.1, 1.1, 0.0, 0.0]}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"char_tod_weights": [1.5, 0.0, 0.0, 0.0]}"#)).is_err());
+    assert!(Params::builtin("direct", Some(r#"{"char_tod_weights": [0.25, 0.25, 0.25, 0.25]}"#)).is_ok());
+}
+
+#[test]
+fn tod_clock_interpolation_is_continuous_across_midnight_and_sums_to_one() {
+    // Exact centers.
+    assert_eq!(tod_weights_for_local_time(8, 30), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(tod_weights_for_local_time(14, 0), [0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(tod_weights_for_local_time(19, 30), [0.0, 0.0, 1.0, 0.0]);
+    assert_eq!(tod_weights_for_local_time(0, 30), [0.0, 0.0, 0.0, 1.0]);
+
+    // Smooth midnight transition: 23:45 -> 00:00 -> 00:15 -> 00:30.
+    let w_2345 = tod_weights_for_local_time(23, 45);
+    let w_0000 = tod_weights_for_local_time(0, 0);
+    let w_0015 = tod_weights_for_local_time(0, 15);
+    let w_0030 = tod_weights_for_local_time(0, 30);
+    assert!((w_2345[2] - 0.15).abs() < 1e-6 && (w_2345[3] - 0.85).abs() < 1e-6);
+    assert!((w_0000[2] - 0.10).abs() < 1e-6 && (w_0000[3] - 0.90).abs() < 1e-6);
+    assert!((w_0015[2] - 0.05).abs() < 1e-6 && (w_0015[3] - 0.95).abs() < 1e-6);
+    assert_eq!(w_0030, [0.0, 0.0, 0.0, 1.0]);
+
+    // Every minute of the 24-hour clock sums to 1.0, is nonnegative, has no -0.0,
+    // and changes continuously minute-by-minute (including 23:59 -> 00:00).
+    let mut prev = tod_weights_for_local_time(23, 59);
+    for h in 0..24u8 {
+        for m in 0..60u8 {
+            let cur = tod_weights_for_local_time(h, m);
+            let sum: f32 = cur.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "{h:02}:{m:02} sum={sum}");
+            for &x in &cur {
+                assert!((0.0..=1.0).contains(&x) && x.to_bits() != (-0.0f32).to_bits());
+            }
+            let max_step = cur.iter().zip(&prev).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_step < 0.01, "discontinuity at {h:02}:{m:02}: {prev:?} -> {cur:?}");
+            prev = cur;
+
+            // Quantized 15-minute buckets also sum to 1.00 and collapse nearby minutes.
+            let q = tod_weights_for_local_time_quantized(h, m);
+            let qsum: f32 = q.iter().sum();
+            assert!((qsum - 1.0).abs() < 1e-5, "quantized {h:02}:{m:02} sum={qsum}");
+        }
+    }
+    assert_eq!(tod_weights_for_local_time_quantized(19, 28), tod_weights_for_local_time_quantized(19, 32));
+}
+
+#[test]
+fn tod_weights_switch_between_morning_cafe_and_late_nightlife_leaving_waterfront_unaffected() {
+    use crate::graph::{CH_VIBRANT, CH_WATERFRONT};
+    use crate::search::Search;
+    use crate::test_support::{Network, at, attach_character_with_tod};
+
+    // Symmetric diamond with shared entry stem (0 -> 1):
+    // North arm (1 -> 2 -> 3 -> 4): Cafe Row (vibrant=15, tod=[15, 13, 3, 0])
+    // South arm (1 -> 5 -> 6 -> 4): Bar Row  (vibrant=15, tod=[0, 3, 13, 15])
+    // Waterfront edge (4 -> 7): Waterfront (waterfront=15, tod=[0, 0, 0, 0])
+    let nodes = [
+        [-2000, 0],    // 0: start
+        [0, 0],        // 1: split
+        [2000, 3000],  // 2
+        [8000, 3000],  // 3
+        [10_000, 0],   // 4: rejoin
+        [2000, -3000], // 5
+        [8000, -3000], // 6
+        [15_000, 0],   // 7: end
+    ];
+    let mut net = Network::new(&nodes);
+    net.edge(0, 1); // 0: shared entry stem
+    net.edge(1, 2); // 1: north approach
+    net.edge(2, 3); // 2: Cafe Row
+    net.edge(3, 4); // 3: north return
+    net.edge(1, 5); // 4: south approach
+    net.edge(5, 6); // 5: Bar Row
+    net.edge(6, 4); // 6: south return
+    net.edge(4, 7); // 7: Waterfront Promenade
+    let mut g = net.build();
+    attach_character_with_tod(
+        &mut g,
+        &["vibrant", "indie", "nightlife", "food", "culture", "waterfront"],
+        &[(2, &[15, 0, 0, 15, 0, 0]), (5, &[15, 0, 15, 0, 0, 0]), (7, &[0, 0, 0, 0, 0, 15])],
+        &[(2, [15, 13, 3, 0]), (5, [0, 3, 13, 15]), (7, [0, 0, 0, 0])],
+    );
+
+    let mut base = Params::builtin("direct", None).unwrap();
+    base.distance_influence = 20.0;
+    base.char_factors[CH_VIBRANT] = 3.0;
+    base.char_factors[CH_WATERFRONT] = 3.0;
+
+    let mut p_morning = base.clone();
+    p_morning.char_tod_weights = Some(tod_weights_for_local_time_quantized(9, 0));
+    let mut p_late = base.clone();
+    p_late.char_tod_weights = Some(tod_weights_for_local_time_quantized(23, 0));
+
+    let m_base = Metric::new(&g, base);
+    let m_morning = Metric::new(&g, p_morning);
+    let m_late = Metric::new(&g, p_late);
+
+    let (src, dst) = (at(&g, 0, 0.5), at(&g, 7, 0.5));
+    let r_morning = Search::new(&g).route(&g, &m_morning, &src, &dst).unwrap();
+    let r_late = Search::new(&g).route(&g, &m_late, &src, &dst).unwrap();
+
+    // At 09:00, route takes Cafe Row (edge 2), NOT Bar Row (edge 5).
+    assert!(
+        r_morning.des.iter().any(|&de| (de >> 1) == 2),
+        "expected Cafe Row at 09:00: {:?}",
+        r_morning.des
+    );
+    assert!(!r_morning.des.iter().any(|&de| (de >> 1) == 5));
+
+    // At 23:00 on the exact same graph, route switches to Bar Row (edge 5), NOT Cafe Row (edge 2).
+    assert!(r_late.des.iter().any(|&de| (de >> 1) == 5), "expected Bar Row at 23:00: {:?}", r_late.des);
+    assert!(!r_late.des.iter().any(|&de| (de >> 1) == 2));
+
+    // Waterfront edge (edge 7) stays 100% unattenuated regardless of time of day!
+    assert_eq!(m_morning.char_priority(7).to_bits(), m_base.char_priority(7).to_bits());
+    assert_eq!(m_late.char_priority(7).to_bits(), m_base.char_priority(7).to_bits());
+    assert!((m_late.char_priority(7) - 3.0).abs() < 1e-5);
 }

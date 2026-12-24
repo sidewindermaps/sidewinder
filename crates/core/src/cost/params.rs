@@ -11,6 +11,82 @@ pub const DEFAULT_CHAR_MAX_BOOST: f32 = 3.5;
 /// Hard upper bound on effective positive street-character boost.
 pub const MAX_CHAR_BOOST: f32 = 5.0;
 
+/// Cyclic linear interpolation of local wall-clock time `(hour, minute)` across
+/// the 4 activity period centers:
+/// - `0`: morning (`08:30` = 510 min)
+/// - `1`: day (`14:00` = 840 min)
+/// - `2`: evening (`19:30` = 1170 min)
+/// - `3`: late (`00:30` = 30 min / 1470 min)
+///
+/// Continuous across midnight; weights are nonnegative and sum to `1.0`.
+pub fn tod_weights_for_local_time(hour: u8, minute: u8) -> [f32; 4] {
+    let m = (u32::from(hour) % 24) * 60 + u32::from(minute.min(59));
+    let mut w = [0.0f32; 4];
+    if m < 30 {
+        let t = (m + 1440 - 1170) as f32 / 300.0;
+        w[2] = (1.0 - t).max(0.0);
+        w[3] = t;
+    } else if m < 510 {
+        let t = (m - 30) as f32 / 480.0;
+        w[3] = (1.0 - t).max(0.0);
+        w[0] = t;
+    } else if m < 840 {
+        let t = (m - 510) as f32 / 330.0;
+        w[0] = (1.0 - t).max(0.0);
+        w[1] = t;
+    } else if m < 1170 {
+        let t = (m - 840) as f32 / 330.0;
+        w[1] = (1.0 - t).max(0.0);
+        w[2] = t;
+    } else {
+        let t = (m - 1170) as f32 / 300.0;
+        w[2] = (1.0 - t).max(0.0);
+        w[3] = t;
+    }
+    // Avoid -0.0 so bit-exact cache keys match JSON serialization.
+    for v in &mut w {
+        if *v == 0.0 {
+            *v = 0.0;
+        }
+    }
+    w
+}
+
+/// Quantizes local wall-clock `(hour, minute)` to the nearest 15-minute slot
+/// and snaps period weights to exact `0.01` steps summing to `1.00`, keeping
+/// custom metric cache keys compact (at most 96 buckets per day).
+pub fn tod_weights_for_local_time_quantized(hour: u8, minute: u8) -> [f32; 4] {
+    let total = (u32::from(hour) % 24) * 60 + u32::from(minute.min(59));
+    let q = ((total + 7) / 15 * 15) % 1440;
+    let raw = tod_weights_for_local_time((q / 60) as u8, (q % 60) as u8);
+    // At most 2 adjacent entries are non-zero; round the larger first and assign remainder
+    // to the other so the quantized weights sum to 1.00 cleanly.
+    let mut non_zero = [None; 2];
+    let mut count = 0usize;
+    for (i, &v) in raw.iter().enumerate() {
+        if v > 0.0 && count < 2 {
+            non_zero[count] = Some(i);
+            count += 1;
+        }
+    }
+    let mut out = [0.0f32; 4];
+    match count {
+        1 => {
+            out[non_zero[0].unwrap()] = 1.0;
+        }
+        2 => {
+            let i0 = non_zero[0].unwrap();
+            let i1 = non_zero[1].unwrap();
+            let p0 = (raw[i0] * 100.0).round().clamp(0.0, 100.0);
+            let p1 = (100.0 - p0).max(0.0);
+            out[i0] = p0 / 100.0;
+            out[i1] = p1 / 100.0;
+        }
+        _ => out[0] = 1.0,
+    }
+    out
+}
+
 /// Bump whenever a change alters any model's stretch weights or turn and
 /// crossing costs. Hierarchy weight files depend on these and are stamped
 /// with this version. Keep the fixture's fingerprint in sync.
@@ -262,6 +338,11 @@ pub struct Params {
     /// Omitted from serialized JSON when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_char: Vec<(String, f32)>,
+    /// Optional time-of-day activity period weights `[morning, day, evening, late]`
+    /// summing to `~1.0` for modulating urban street-character channels when the
+    /// graph carries `tod_periods`. Omitted from serialized JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_tod_weights: Option<[f32; 4]>,
     /// A custom profile (v2's preferences, or blank), not a built-in: the
     /// server keeps its metric in a bounded cache rather than for good.
     /// Never in the model's JSON, so never in a key.
@@ -371,6 +452,7 @@ impl Default for Params {
             char_factors: [1.0; CHAR_CHANNELS],
             char_max_boost: DEFAULT_CHAR_MAX_BOOST,
             custom_char: Vec::new(),
+            char_tod_weights: None,
             custom: false,
         }
     }
@@ -449,13 +531,34 @@ impl Params {
         self.char_factors.iter().any(|&f| f != 1.0) || !self.custom_char.is_empty()
     }
 
+    /// Whether any urban (non-waterfront) street-character channel multiplier is
+    /// non-neutral, so `char_tod_weights` would actually alter edge weights.
+    /// Non-character profiles (`safer`, `direct`, `car`, `walk-direct`,
+    /// `scofflaw`) and pure `waterfront` profiles return `false`.
+    #[inline]
+    pub fn uses_urban_character(&self) -> bool {
+        !self.is_car()
+            && ((self.effective_vibrant_factor() - 1.0).abs() > 1e-6
+                || self
+                    .char_factors
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .any(|(b, &f)| b != crate::graph::CH_WATERFRONT && (f - 1.0).abs() > 1e-6)
+                || self.custom_char.iter().any(|(_, f)| (*f - 1.0).abs() > 1e-6))
+    }
+
     /// Whether this model's weights depend on a graph's `.char` sidecar
     /// (for conditional hierarchy/turn-table `char_hash` stamping).
     /// Non-character profiles (`safer`, `direct`, `car`, `walk-direct`,
     /// `scofflaw`, `bike-blank`, `walk-blank`) return `false`.
     #[inline]
     pub fn depends_on_character(&self) -> bool {
-        !self.is_car() && (self.uses_character() || self.vibrant_factor != 1.0 || (self.foot && self.beside_busy_factor != self.vibrant_busy_factor))
+        !self.is_car()
+            && (self.uses_character()
+                || self.vibrant_factor != 1.0
+                || (self.foot && self.beside_busy_factor != self.vibrant_busy_factor)
+                || self.char_tod_weights.is_some())
     }
 
     /// Combined multiplier for the `vibrant` channel (`vibrant_factor * char_factors[CH_VIBRANT]`)
@@ -855,7 +958,7 @@ impl Params {
             if v.get(k).is_none()
                 && !matches!(
                     k,
-                    "car_toll_priority" | "car_ferry_priority" | "char_factors" | "char_max_boost" | "custom_char"
+                    "car_toll_priority" | "car_ferry_priority" | "char_factors" | "char_max_boost" | "custom_char" | "char_tod_weights"
                 )
             {
                 anyhow::bail!("no parameter called {k}");
@@ -1012,6 +1115,17 @@ impl Params {
             validate_channel_name(name)?;
             anyhow::ensure!(val.is_finite() && *val > 0.0, "custom_char[{name:?}] must be finite and more than 0");
         }
+        if let Some(tw) = self.char_tod_weights.as_mut() {
+            let mut sum = 0.0f64;
+            for (i, w) in tw.iter_mut().enumerate() {
+                if *w == 0.0 {
+                    *w = 0.0;
+                }
+                anyhow::ensure!(w.is_finite() && (0.0..=1.0).contains(w), "char_tod_weights[{i}] must be finite and in [0, 1]");
+                sum += f64::from(*w);
+            }
+            anyhow::ensure!((sum - 1.0).abs() <= 0.02, "char_tod_weights must sum to ~1.0 (got {sum})");
+        }
         Ok(())
     }
 
@@ -1103,6 +1217,7 @@ impl Params {
             char_factors,
             char_max_boost,
             custom_char,
+            char_tod_weights,
             custom: _,
         } = self;
         let Params {
@@ -1174,6 +1289,7 @@ impl Params {
             char_factors: o_char_factors,
             char_max_boost: o_char_max_boost,
             custom_char: o_custom_char,
+            char_tod_weights: o_char_tod_weights,
             custom: _,
         } = other;
 
@@ -1249,6 +1365,11 @@ impl Params {
                 .iter()
                 .zip(o_custom_char)
                 .all(|((ka, va), (kb, vb))| ka == kb && finite_f32_eq(*va, *vb))
+            && match (char_tod_weights, o_char_tod_weights) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.iter().zip(b).all(|(&x, &y)| finite_f32_eq(x, y)),
+                _ => false,
+            }
     }
 }
 

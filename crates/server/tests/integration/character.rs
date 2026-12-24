@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::kinds::{self, RoadClass};
 use sidewinder_core::parks::{Park, Parks};
-use sidewinder_core::test_support::{Network, attach_character};
+use sidewinder_core::test_support::{Network, attach_character, attach_character_with_tod};
 use sidewinder_server::place_list::PlaceList;
 use sidewinder_server::place_source::{Along, AlongAsk, OpenFilter, PlaceSource};
 use sidewinder_server::{App, Map, router};
@@ -766,4 +766,753 @@ async fn review_regressions_rdp_invariance_dedup_cancellation_budget_defaults_an
     let hl_c = out["summary"]["character"]["highlights"].as_array().unwrap();
     assert!(hl_c[0].get("places").is_some());
     assert!(hl_c[1].get("places").is_none());
+}
+
+/// Symmetric three-arm graph with `tod_periods` for testing `at` across
+/// `/v1/route` and `/v1/tradeoffs`:
+/// - Shared stem `0 -> 1` (entry) and `4 -> 5` (exit)
+/// - North arm `1 -> 2 -> 4`: `"Cafe Row"` (`vibrant=14, food=14`, morning active `[15, 12, 2, 0]`)
+/// - South arm `1 -> 3 -> 4`: `"Nightlife Blvd"` (`vibrant=14, nightlife=14`, late active `[0, 2, 14, 15]`)
+/// - Far-north arm `1 -> 6 -> 4`: `"River Trail"` (`waterfront=15`, zero urban TOD `[0, 0, 0, 0]`)
+fn tod_switch_graph() -> &'static Graph {
+    let nodes = [
+        [0, 0],            // 0: origin
+        [10_000, 0],       // 1: split
+        [50_000, 25_000],  // 2: Cafe Row mid
+        [50_000, -25_000], // 3: Nightlife Blvd mid
+        [90_000, 0],       // 4: rejoin
+        [100_000, 0],      // 5: dest
+        [50_000, 32_000],  // 6: River Trail mid (slightly longer)
+    ];
+    let mut net = Network::new(&nodes);
+    net.edge(0, 1).way.name = 1; // 0: stem
+    net.edge(1, 2).way.name = 2; // 1: Cafe Row a
+    net.edge(2, 4).way.name = 2; // 2: Cafe Row b
+    net.edge(1, 3).way.name = 3; // 3: Nightlife Blvd a
+    net.edge(3, 4).way.name = 3; // 4: Nightlife Blvd b
+    net.edge(4, 5).way.name = 1; // 5: exit
+    net.edge(1, 6).way.name = 4; // 6: River Trail a
+    net.edge(6, 4).way.name = 4; // 7: River Trail b
+    let mut prev = 0u32;
+    for k in 0..sidewinder_core::snap::MIN_NETWORK_EDGES {
+        let next = net.nodes.len() as u32;
+        net.nodes.push([-((k as i32) + 1) * 100, -60_000]);
+        net.flags.push(0);
+        net.edge(prev, next);
+        prev = next;
+    }
+    let mut g = net.build();
+    attach_strings(&mut g, &["", "Entry St", "Cafe Row", "Nightlife Blvd", "River Trail"]);
+    attach_character_with_tod(
+        &mut g,
+        &["vibrant", "indie", "nightlife", "food", "culture", "waterfront"],
+        &[
+            (1, &[14, 10, 2, 14, 6, 0]),
+            (2, &[14, 10, 2, 14, 6, 0]),
+            (3, &[14, 10, 14, 6, 6, 0]),
+            (4, &[14, 10, 14, 6, 6, 0]),
+            (6, &[0, 0, 0, 0, 0, 15]),
+            (7, &[0, 0, 0, 0, 0, 15]),
+        ],
+        &[
+            (1, [15, 12, 2, 0]),
+            (2, [15, 12, 2, 0]),
+            (3, [0, 2, 14, 15]),
+            (4, [0, 2, 14, 15]),
+            (6, [0, 0, 0, 0]),
+            (7, [0, 0, 0, 0]),
+        ],
+    );
+    Box::leak(Box::new(g))
+}
+
+#[tokio::test]
+async fn at_parameter_switches_morning_cafe_vs_late_nightlife_leaves_waterfront_unattenuated_and_validates() {
+    let g = tod_switch_graph();
+    let app = Arc::new(App::of(Map::new(g)));
+    let a = [0.0, 0.0];
+    let b = [0.010, 0.0];
+
+    // 1. `/v1/route` with `vibrant: 3.0` switches between Cafe Row (09:00) and Nightlife Blvd (23:00)!
+    let (st_m, r_m) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [a, b],
+            "mode": "bike",
+            "profile": "direct",
+            "preferences": {"vibrant": 3.0, "detour": 3.0},
+            "at": "2026-06-15T09:00",
+            "explain": true
+        }),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK, "{r_m}");
+    let hl_m = r_m["summary"]["character"]["highlights"].as_array().unwrap();
+    assert!(
+        hl_m.iter().any(|h| h["street"] == "Cafe Row"),
+        "09:00 vibrant route should pick Cafe Row: {hl_m:?}"
+    );
+    // LMDI explanation with `at` reconciles within 0.2 s!
+    let exp = &r_m["explanation"];
+    let sum: f64 = exp["factors"].as_object().unwrap().values().map(|v| v.as_f64().unwrap()).sum();
+    let phys = exp["physicalDuration"].as_f64().unwrap();
+    let gen_cost = exp["generalizedCost"].as_f64().unwrap();
+    assert!((phys + sum - gen_cost).abs() <= 0.2, "LMDI with at mismatch: {exp}");
+
+    let (st_l, r_l) = post_json(
+        &app,
+        "/v1/route",
+        json!({
+            "waypoints": [a, b],
+            "mode": "bike",
+            "profile": "direct",
+            "preferences": {"vibrant": 3.0, "detour": 3.0},
+            "at": "2026-06-15T23:00"
+        }),
+    )
+    .await;
+    assert_eq!(st_l, StatusCode::OK, "{r_l}");
+    let hl_l = r_l["summary"]["character"]["highlights"].as_array().unwrap();
+    assert!(
+        hl_l.iter().any(|h| h["street"] == "Nightlife Blvd"),
+        "23:00 vibrant route should switch to Nightlife Blvd: {hl_l:?}"
+    );
+
+    // 2. Waterfront is NEVER attenuated by `at` (even with zero urban TOD nibbles at 23:00!).
+    for at in ["2026-06-15T09:00", "2026-06-15T23:00"] {
+        let (st_w, r_w) = post_json(
+            &app,
+            "/v1/route",
+            json!({
+                "waypoints": [a, b],
+                "mode": "bike",
+                "profile": "direct",
+                "preferences": {"waterfront": 4.0, "detour": 3.0},
+                "at": at
+            }),
+        )
+        .await;
+        assert_eq!(st_w, StatusCode::OK, "{at}: {r_w}");
+        let hl_w = r_w["summary"]["character"]["highlights"].as_array().unwrap();
+        assert!(
+            hl_w.iter().any(|h| h["street"] == "River Trail"),
+            "waterfront at {at} should stay unattenuated and pick River Trail: {hl_w:?}"
+        );
+    }
+
+    // 3. `/v1/tradeoffs` honors `at` when sweeping `optimize: "vibrant"`.
+    let (st_tm, tf_m) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({"waypoints": [a, b], "mode": "bike", "optimize": "vibrant", "at": "2026-06-15T09:00"}),
+    )
+    .await;
+    assert_eq!(st_tm, StatusCode::OK, "{tf_m}");
+    let best_m = tf_m["options"].as_array().unwrap().last().unwrap();
+    assert!(
+        best_m["summary"]["character"]["highlights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["street"] == "Cafe Row"),
+        "09:00 tradeoffs vibrant best option should pick Cafe Row: {best_m}"
+    );
+
+    let (st_tl, tf_l) = post_json(
+        &app,
+        "/v1/tradeoffs",
+        json!({"waypoints": [a, b], "mode": "bike", "optimize": "vibrant", "at": "2026-06-15T23:00"}),
+    )
+    .await;
+    assert_eq!(st_tl, StatusCode::OK, "{tf_l}");
+    let best_l = tf_l["options"].as_array().unwrap().last().unwrap();
+    assert!(
+        best_l["summary"]["character"]["highlights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["street"] == "Nightlife Blvd"),
+        "23:00 tradeoffs vibrant best option should pick Nightlife Blvd: {best_l}"
+    );
+
+    // 4. Reject UTC `Z`, offsets, invalid calendar dates, explicit `null`, and `car` + `at` with 400!
+    for (path, body) in [
+        ("/v1/route", json!({"waypoints": [a, b], "at": "2026-06-15T09:00Z"})),
+        ("/v1/route", json!({"waypoints": [a, b], "at": "2026-06-15T09:00:00+02:00"})),
+        ("/v1/route", json!({"waypoints": [a, b], "at": "2026-02-30T09:00"})),
+        ("/v1/route", json!({"waypoints": [a, b], "at": null})),
+        ("/v1/route", json!({"waypoints": [a, b], "mode": "car", "at": "2026-06-15T09:00"})),
+        ("/v1/tradeoffs", json!({"waypoints": [a, b], "optimize": "vibrant", "at": "2026-06-15T09:00Z"})),
+        (
+            "/v1/tradeoffs",
+            json!({"waypoints": [a, b], "mode": "car", "optimize": "flat", "at": "2026-06-15T09:00"}),
+        ),
+        ("/v1/loop", json!({"from": a, "distance": 2000, "at": "2026-06-15T09:00-05:00"})),
+        ("/v1/corridors", json!({"from": a, "at": "2026-06-15T09:00Z"})),
+        ("/v1/corridors", json!({"from": a, "at": null})),
+    ] {
+        let (st, err) = post_json(&app, path, body.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path} {body}: {err}");
+    }
+}
+
+/// Builds a 7×7 200 m residential grid around `(0, 0)` with two distinct corridors
+/// (`East Arts Ave` at x=+400 m, `West Market St` at x=-400 m) and one far northern
+/// corridor (`Far Promenade` at y=+1400 m) for HTTP `/v1/loop` and `/v1/corridors` tests.
+fn corridors_grid_graph(with_char: bool) -> &'static Graph {
+    let pt = |ix: i32, iy: i32| -> [i32; 2] {
+        let x_m = f64::from(ix - 3) * 200.0;
+        let y_m = f64::from(iy - 3) * 200.0;
+        [(x_m / 111_320.0 * 1e7).round() as i32, (y_m / 110_540.0 * 1e7).round() as i32]
+    };
+    let mut nodes = Vec::new();
+    for iy in 0..7 {
+        for ix in 0..7 {
+            nodes.push(pt(ix, iy));
+        }
+    }
+    // Far northern extension from (ix=3, iy=6) -> y=+1400 m -> Far Promenade east (+400 m)
+    let far_approach = nodes.len() as u32;
+    nodes.push([0, (1400.0_f64 / 110_540.0 * 1e7).round() as i32]);
+    let far_mid = nodes.len() as u32;
+    nodes.push([(200.0_f64 / 111_320.0 * 1e7).round() as i32, (1400.0_f64 / 110_540.0 * 1e7).round() as i32]);
+    let far_end = nodes.len() as u32;
+    nodes.push([(400.0_f64 / 111_320.0 * 1e7).round() as i32, (1400.0_f64 / 110_540.0 * 1e7).round() as i32]);
+
+    let id = |ix: i32, iy: i32| (iy * 7 + ix) as u32;
+    let mut net = Network::new(&nodes);
+    let mut east_edges = Vec::new();
+    let mut west_edges = Vec::new();
+    for iy in 0..7 {
+        for ix in 0..7 {
+            if ix + 1 < 7 {
+                net.edge(id(ix, iy), id(ix + 1, iy)).way.name = (iy + 1) as u32;
+            }
+            if iy + 1 < 7 {
+                let idx = net.streets.len() as u32;
+                net.edge(id(ix, iy), id(ix, iy + 1)).way.name = (10 + ix) as u32;
+                if ix == 5 && (2..=3).contains(&iy) {
+                    east_edges.push(idx);
+                }
+                if ix == 1 && (2..=3).contains(&iy) {
+                    west_edges.push(idx);
+                }
+            }
+        }
+    }
+    // Far corridor approach (800 m north from y=+600 to y=+1400) + Far Promenade (400 m)
+    net.edge(id(3, 6), far_approach).way.name = 13;
+    let far_e1 = net.streets.len() as u32;
+    net.edge(far_approach, far_mid).way.name = 17;
+    let far_e2 = net.streets.len() as u32;
+    net.edge(far_mid, far_end).way.name = 17;
+
+    let mut prev = 0u32;
+    for k in 0..sidewinder_core::snap::MIN_NETWORK_EDGES {
+        let next = net.nodes.len() as u32;
+        net.nodes.push([(-700 - (k as i32) * 5) * 100, -700_000]);
+        net.flags.push(0);
+        net.edge(prev, next);
+        prev = next;
+    }
+    let mut g = net.build();
+    attach_strings(
+        &mut g,
+        &[
+            "",
+            "Row 0",
+            "Row 1",
+            "Row 2",
+            "Center Ave",
+            "Row 4",
+            "Row 5",
+            "Row 6",
+            "Unused8",
+            "Unused9",
+            "Col 0",
+            "West Market St",
+            "Col 2",
+            "Col 3",
+            "Col 4",
+            "East Arts Ave",
+            "Col 6",
+            "Far Promenade",
+        ],
+    );
+    if with_char {
+        let mut scores: Vec<(u32, &[u8])> = Vec::new();
+        let mut tods: Vec<(u32, [u8; 4])> = Vec::new();
+        for &e in &east_edges {
+            // Morning cafe/food corridor
+            scores.push((e, &[14, 12, 2, 15, 10, 0, 0]));
+            tods.push((e, [15, 13, 2, 0]));
+        }
+        for &e in &west_edges {
+            // Late-night nightlife + custom street_art corridor
+            scores.push((e, &[14, 12, 15, 6, 8, 0, 15]));
+            tods.push((e, [0, 2, 14, 15]));
+        }
+        for e in [far_e1, far_e2] {
+            scores.push((e, &[15, 15, 12, 15, 14, 14, 10]));
+            tods.push((e, [12, 14, 12, 8]));
+        }
+        scores.sort_by_key(|&(e, _)| e);
+        tods.sort_by_key(|&(e, _)| e);
+        attach_character_with_tod(
+            &mut g,
+            &["vibrant", "indie", "nightlife", "food", "culture", "waterfront", "street_art"],
+            &scores,
+            &tods,
+        );
+    }
+    Box::leak(Box::new(g))
+}
+
+#[tokio::test]
+async fn corridor_anchored_loop_and_character_places_over_http() {
+    let g = corridors_grid_graph(true);
+    let east_x = 400.0 / 111_320.0;
+    let west_x = -400.0 / 111_320.0;
+    let places = PlaceList::parse(
+        &json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"id": "east-cafe", "name": "Sunrise Roasters", "category": "cafe", "tags": ["food_and_drink"], "quality": 9.0},
+                    "geometry": {"type": "Point", "coordinates": [east_x, 0.0]}
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"id": "west-bar", "name": "Moonlight Tap", "category": "bar", "tags": ["nightlife"], "quality": 9.2},
+                    "geometry": {"type": "Point", "coordinates": [west_x, 0.0]}
+                }
+            ]
+        })
+        .to_string(),
+        "loop-places",
+    )
+    .unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let spy = Arc::new(SpyPlaceSource {
+        inner: places,
+        recorded: recorded.clone(),
+        busy: false,
+    });
+    let app = Arc::new(App::of(Map::new(g)).with_place_source(spy));
+
+    // 1. Morning `seed=0` anchors onto East Arts Ave and attaches `characterPlaces` honoring `at`!
+    let (st0, lp0) = post_json(
+        &app,
+        "/v1/loop",
+        json!({
+            "from": [0.0, 0.0],
+            "mode": "bike",
+            "profile": "explore",
+            "distance": 2000,
+            "seed": 0,
+            "at": "2026-06-15T09:00",
+            "characterPlaces": true
+        }),
+    )
+    .await;
+    assert_eq!(st0, StatusCode::OK, "{lp0}");
+    let hl0 = lp0["summary"]["character"]["highlights"].as_array().unwrap();
+    let east_h = hl0.iter().find(|h| h["street"] == "East Arts Ave").expect("seed 0 should visit East Arts Ave");
+    let east_places = east_h["places"].as_array().expect("characterPlaces on /v1/loop");
+    assert!(east_places.iter().any(|p| p["id"] == "east-cafe"), "{east_places:?}");
+    assert!(
+        recorded.lock().unwrap().iter().any(|a| a.open_at.as_deref() == Some("2026-06-15T09:00")),
+        "loop characterPlaces should forward `at` as openAt"
+    );
+
+    // 2. `seed=1` at the same time switches to the second distinct corridor (West Market St)!
+    let (st1, lp1) = post_json(
+        &app,
+        "/v1/loop",
+        json!({
+            "from": [0.0, 0.0],
+            "mode": "bike",
+            "profile": "explore",
+            "distance": 2000,
+            "seed": 1,
+            "at": "2026-06-15T09:00"
+        }),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{lp1}");
+    let hl1 = lp1["summary"]["character"]["highlights"].as_array().unwrap();
+    assert!(
+        hl1.iter().any(|h| h["street"] == "West Market St"),
+        "seed 1 should switch to West Market St: {hl1:?}"
+    );
+
+    // 3. `characterPlaces: true` with `summary: false` -> 400 bad_request.
+    let (st_bad, _) = post_json(
+        &app,
+        "/v1/loop",
+        json!({"from": [0.0, 0.0], "distance": 2000, "summary": false, "characterPlaces": true}),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+    // 4. Without `.char`, `/v1/loop` falls back cleanly to plain geometric loop.
+    let app_plain = Arc::new(App::of(Map::new(corridors_grid_graph(false))));
+    let (st_plain, lp_plain) = post_json(
+        &app_plain,
+        "/v1/loop",
+        json!({"from": [0.0, 0.0], "mode": "bike", "profile": "explore", "distance": 2000, "seed": 0}),
+    )
+    .await;
+    assert_eq!(st_plain, StatusCode::OK, "{lp_plain}");
+}
+
+#[tokio::test]
+async fn corridors_endpoint_discovers_ranks_filters_reflects_tod_enriches_places_and_validates() {
+    use sidewinder_core::search::{SearchControl, WorkBudget};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let g = corridors_grid_graph(true);
+    let east_x = 400.0 / 111_320.0;
+    let west_x = -400.0 / 111_320.0;
+    let place_list = PlaceList::parse(
+        &json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"id": "east-1", "name": "Morning Bakery", "category": "cafe", "tags": ["food_and_drink"], "quality": 9.0},
+                    "geometry": {"type": "Point", "coordinates": [east_x, 0.0]}
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"id": "west-1", "name": "Velvet Bar", "category": "bar", "tags": ["nightlife"], "quality": 9.1},
+                    "geometry": {"type": "Point", "coordinates": [west_x, 0.0]}
+                }
+            ]
+        })
+        .to_string(),
+        "corridor-places",
+    )
+    .unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let spy = Arc::new(SpyPlaceSource {
+        inner: place_list,
+        recorded: recorded.clone(),
+        busy: false,
+    });
+    let app = Arc::new(App::of(Map::new(g)).with_place_source(spy));
+
+    // 1. Tight `maxDuration: 180` s (bike ~900 m): reaches East & West (~400 m), excludes Far Promenade (~1400 m)!
+    let (st, resp) = post_json(
+        &app,
+        "/v1/corridors",
+        json!({
+            "from": [0.0, 0.0],
+            "mode": "bike",
+            "maxDuration": 180,
+            "at": "2026-06-15T09:00",
+            "includePlaces": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["mode"], "bike");
+    assert_eq!(resp["profile"]["start"], "direct", "corridors default profile must be direct");
+    assert_eq!(resp["maxDuration"], 180);
+    assert_eq!(resp["at"], "2026-06-15T09:00");
+    assert!(resp["activityNote"].as_str().unwrap().contains("time-of-day"));
+    assert!(resp["meta"]["places"].is_array(), "includePlaces should record meta.places: {resp}");
+    let corrs = resp["corridors"].as_array().unwrap();
+    assert_eq!(corrs.len(), 2, "only near East & West should fit in 180 s: {corrs:?}");
+    assert!(corrs.iter().all(|c| c["street"] != "Far Promenade"));
+    // At 09:00, morning-active East Arts Ave ranks #1 ahead of late-active West Market St!
+    assert_eq!(corrs[0]["street"], "East Arts Ave", "{corrs:?}");
+    assert!(corrs[0]["activity"].as_f64().unwrap() > corrs[1]["activity"].as_f64().unwrap());
+    assert!(corrs[0]["places"].as_array().unwrap().iter().any(|p| p["id"] == "east-1"));
+    assert!(corrs[1]["places"].as_array().unwrap().iter().any(|p| p["id"] == "west-1"));
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.open_at.as_deref() == Some("2026-06-15T09:00") && (a.corridor - 35.0).abs() < 1e-6),
+        "includePlaces must forward `at` as openAt with corridor=35"
+    );
+
+    // 2. At 23:00, ranking flips so late-night West Market St beats morning East Arts Ave!
+    let (st_late, resp_late) = post_json(
+        &app,
+        "/v1/corridors",
+        json!({
+            "from": [0.0, 0.0],
+            "mode": "bike",
+            "maxDuration": 180,
+            "at": "2026-06-15T23:00"
+        }),
+    )
+    .await;
+    assert_eq!(st_late, StatusCode::OK, "{resp_late}");
+    let corrs_late = resp_late["corridors"].as_array().unwrap();
+    assert_eq!(corrs_late[0]["street"], "West Market St", "23:00 should rank West Market St #1: {corrs_late:?}");
+    assert!(corrs_late[0]["activity"].as_f64().unwrap() > corrs_late[1]["activity"].as_f64().unwrap());
+
+    // 3. Expanding `maxDuration: 900` reaches Far Promenade as well; `limit: 2` caps output cleanly.
+    let (st_wide, resp_wide) = post_json(&app, "/v1/corridors", json!({"from": [0.0, 0.0], "mode": "bike", "maxDuration": 900})).await;
+    assert_eq!(st_wide, StatusCode::OK, "{resp_wide}");
+    let wide_names: Vec<&str> = resp_wide["corridors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["street"].as_str().unwrap())
+        .collect();
+    assert!(wide_names.contains(&"Far Promenade"), "900 s should reach Far Promenade: {wide_names:?}");
+
+    let (st_lim, resp_lim) = post_json(
+        &app,
+        "/v1/corridors",
+        json!({"from": [0.0, 0.0], "mode": "bike", "maxDuration": 900, "limit": 2}),
+    )
+    .await;
+    assert_eq!(st_lim, StatusCode::OK, "{resp_lim}");
+    assert_eq!(resp_lim["corridors"].as_array().unwrap().len(), 2);
+
+    // 4. Theme filtering: built-in `"food"` returns East Arts Ave (not West), custom `"street_art"` returns West Market St!
+    let (st_food, resp_food) = post_json(
+        &app,
+        "/v1/corridors",
+        json!({"from": [0.0, 0.0], "mode": "bike", "maxDuration": 180, "themes": ["food"]}),
+    )
+    .await;
+    assert_eq!(st_food, StatusCode::OK, "{resp_food}");
+    assert_eq!(resp_food["themes"], json!(["food"]));
+    let food_names: Vec<&str> = resp_food["corridors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["street"].as_str().unwrap())
+        .collect();
+    assert!(food_names.contains(&"East Arts Ave"), "{food_names:?}");
+
+    let (st_custom, resp_custom) = post_json(
+        &app,
+        "/v1/corridors",
+        json!({"from": [0.0, 0.0], "mode": "bike", "maxDuration": 180, "themes": ["street_art"]}),
+    )
+    .await;
+    assert_eq!(st_custom, StatusCode::OK, "{resp_custom}");
+    let custom_names: Vec<&str> = resp_custom["corridors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["street"].as_str().unwrap())
+        .collect();
+    assert_eq!(custom_names, vec!["West Market St"]);
+
+    // 5. Validation errors -> 400 bad_request.
+    for bad in [
+        json!({"from": [0.0, 0.0], "mode": "car"}),
+        json!({"from": [0.0, 0.0], "maxDuration": 59}),
+        json!({"from": [0.0, 0.0], "maxDuration": 3601}),
+        json!({"from": [0.0, 0.0], "limit": 0}),
+        json!({"from": [0.0, 0.0], "limit": 21}),
+        json!({"from": [0.0, 0.0], "themes": ["bogus_theme"]}),
+        json!({"from": [0.0, 0.0], "themes": [""]}),
+        json!({"from": [0.0, 0.0], "themes": vec!["food"; 33]}),
+        json!({"from": [0.0, 0.0], "at": "2026-06-15T19:00Z"}),
+        json!({"from": [0.0, 0.0], "unknownField": true}),
+    ] {
+        let (st_b, err) = post_json(&app, "/v1/corridors", bad.clone()).await;
+        assert_eq!(st_b, StatusCode::BAD_REQUEST, "{bad}: {err}");
+    }
+
+    // 6. Without `.char`, returns `200 OK` with `corridors: []` cleanly (and rejects unknown custom theme).
+    let app_no_char = Arc::new(App::of(Map::new(corridors_grid_graph(false))));
+    let (st_nc, resp_nc) = post_json(
+        &app_no_char,
+        "/v1/corridors",
+        json!({"from": [0.0, 0.0], "mode": "walk", "themes": ["food"], "at": "2026-06-15T12:00"}),
+    )
+    .await;
+    assert_eq!(st_nc, StatusCode::OK, "{resp_nc}");
+    assert_eq!(resp_nc["profile"]["start"], "direct", "walk corridors default profile must be direct");
+    assert_eq!(resp_nc["corridors"], json!([]));
+    assert!(resp_nc["activityNote"].as_str().unwrap().contains("unattenuated"));
+    let (st_nc_bad, _) = post_json(&app_no_char, "/v1/corridors", json!({"from": [0.0, 0.0], "themes": ["street_art"]})).await;
+    assert_eq!(st_nc_bad, StatusCode::BAD_REQUEST);
+
+    // 7. Work-budget exhaustion and mid-`includePlaces` cancellation are honored strictly!
+    let body: sidewinder_server::CorridorsBody =
+        sidewinder_server::street::read(json!({"from": [0.0, 0.0], "mode": "bike", "maxDuration": 180, "includePlaces": true})).unwrap();
+    let tight = SearchControl {
+        work: Arc::new(WorkBudget::new(1)),
+        ..SearchControl::default()
+    };
+    assert_eq!(app.corridors_controlled(&body, &tight).unwrap_err().code, "search_exhausted");
+    let zero_settled = SearchControl {
+        max_settled: 0,
+        ..SearchControl::default()
+    };
+    assert_eq!(app.corridors_controlled(&body, &zero_settled).unwrap_err().code, "search_exhausted");
+    let tight_settled = SearchControl {
+        max_settled: 5,
+        ..SearchControl::default()
+    };
+    assert_eq!(app.corridors_controlled(&body, &tight_settled).unwrap_err().code, "search_exhausted");
+
+    struct CancelOnFirstCorridor {
+        inner: PlaceList,
+        cancelled: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl PlaceSource for CancelOnFirstCorridor {
+        fn along(&self, line: &[[f64; 2]], ask: &AlongAsk) -> Result<Option<Along>, &'static str> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.cancelled.store(true, Ordering::SeqCst);
+            self.inner.along(line, ask)
+        }
+        fn outline(&self, near: [f64; 2], id: &str) -> Option<([f64; 2], sidewinder_core::outline::Polygons)> {
+            self.inner.outline(near, id)
+        }
+    }
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cancel_places = PlaceList::parse(
+        &json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"id": "east-1", "name": "Morning Bakery", "category": "cafe", "tags": ["food_and_drink"], "quality": 9.0},
+                    "geometry": {"type": "Point", "coordinates": [east_x, 0.0]}
+                }
+            ]
+        })
+        .to_string(),
+        "cancel-test",
+    )
+    .unwrap();
+    let app_cancel = App::of(Map::new(g)).with_place_source(Arc::new(CancelOnFirstCorridor {
+        inner: cancel_places,
+        cancelled: cancel_flag.clone(),
+        calls: calls.clone(),
+    }));
+    let cancel_ctrl = SearchControl {
+        cancelled: cancel_flag,
+        ..SearchControl::default()
+    };
+    assert_eq!(app_cancel.corridors_controlled(&body, &cancel_ctrl).unwrap_err().code, "cancelled");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "cancelled control must stop querying subsequent corridors");
+
+    // 8. Cross-corridor place deduplication & attribution credit merging on `/v1/corridors`.
+    let adj_nodes = [[0, 0], [30_000, 0], [60_000, 0]];
+    let mut adj_net = Network::new(&adj_nodes);
+    adj_net.edge(0, 1).way.name = 1;
+    adj_net.edge(1, 2).way.name = 2;
+    let mut prev = 0u32;
+    for k in 0..sidewinder_core::snap::MIN_NETWORK_EDGES {
+        let next = adj_net.nodes.len() as u32;
+        adj_net.nodes.push([-((k as i32) + 1) * 100, -50_000]);
+        adj_net.flags.push(0);
+        adj_net.edge(prev, next);
+        prev = next;
+    }
+    let mut g_adj = adj_net.build();
+    attach_strings(&mut g_adj, &["", "First Ave", "Second Ave"]);
+    attach_character(&mut g_adj, &["vibrant", "nightlife"], &[(0, &[15, 15]), (1, &[14, 14])]);
+    let g_adj: &'static Graph = Box::leak(Box::new(g_adj));
+
+    let shared_places = PlaceList::parse(
+        &json!({
+            "type": "FeatureCollection",
+            "attribution": [
+                {"source": "custom-places", "credit": "Test Venues", "licence": "CC-BY-4.0"}
+            ],
+            "features": [
+                {
+                    "type": "Feature",
+                    "properties": {"id": "shared-corner", "name": "Corner Club", "category": "bar", "tags": ["nightlife"], "quality": 9.5},
+                    "geometry": {"type": "Point", "coordinates": [0.0030, 0.0]}
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"id": "second-only", "name": "Second Lounge", "category": "bar", "tags": ["nightlife"], "quality": 8.0},
+                    "geometry": {"type": "Point", "coordinates": [0.0045, 0.0]}
+                }
+            ]
+        })
+        .to_string(),
+        "shared-corridor-places",
+    )
+    .unwrap();
+    let app_adj = Arc::new(App::of(Map::new(g_adj)).with_place_source(Arc::new(shared_places)));
+    let (st_adj, resp_adj) = post_json(
+        &app_adj,
+        "/v1/corridors",
+        json!({"from": [0.0, 0.0], "mode": "bike", "maxDuration": 600, "includePlaces": true}),
+    )
+    .await;
+    assert_eq!(st_adj, StatusCode::OK, "{resp_adj}");
+    let adj_corrs = resp_adj["corridors"].as_array().unwrap();
+    assert_eq!(adj_corrs.len(), 2, "expected 2 adjacent corridors: {adj_corrs:?}");
+    let p0: Vec<&str> = adj_corrs[0]["places"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    let p1: Vec<&str> = adj_corrs[1]["places"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert!(p0.contains(&"shared-corner"), "first corridor should pick shared-corner: {p0:?}");
+    assert!(!p1.contains(&"shared-corner"), "second corridor must deduplicate shared-corner: {p1:?}");
+    assert!(p1.contains(&"second-only"), "second corridor should pick second-only: {p1:?}");
+    assert!(
+        resp_adj["attribution"].as_array().unwrap().iter().any(|c| c["source"] == "custom-places"),
+        "includePlaces must merge venue credits into attribution: {}",
+        resp_adj["attribution"]
+    );
+
+    // 9. HIGH-3 & MEDIUM-3: `uses_urban_character()` keeps non-character & pure-waterfront
+    //    profiles off custom LRU even with `at`, while timed urban profiles report accurate
+    //    `profile.estimate` (never falsely `"own"`).
+    let direct_p = sidewinder_core::cost::Params::builtin("direct", None).unwrap();
+    let safer_p = sidewinder_core::cost::Params::builtin("safer", None).unwrap();
+    let explore_p = sidewinder_core::cost::Params::builtin("explore", None).unwrap();
+    let mut wf_only = direct_p.clone();
+    wf_only.char_factors[graph::CH_WATERFRONT] = 3.0;
+    assert!(!direct_p.uses_urban_character());
+    assert!(!safer_p.uses_urban_character());
+    assert!(!wf_only.uses_urban_character());
+    assert!(explore_p.uses_urban_character());
+
+    // Build a tiny hierarchy pool for `direct` + `explore` on `tod_switch_graph()` to prove
+    // `direct + at` retains `estimate == "own"` (100% `.tt`/`.w` hit!) while `explore + at`
+    // switches to `estimate == "shared"` because `char_tod_weights` is active!
+    let g_tod = tod_switch_graph();
+    let dir_h = std::env::temp_dir().join(format!("sw-tod-est-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_h);
+    let pool = crate::town::write_pool(g_tod, &dir_h, &["direct", "explore"]);
+    let map_h = Map::new(g_tod).with_hierarchy(Some(pool));
+    let app_h = Arc::new(App::of(map_h));
+
+    let (st_da, r_da) = post_json(
+        &app_h,
+        "/v1/route",
+        json!({"waypoints": [[0.0, 0.0], [0.010, 0.0]], "mode": "bike", "profile": "direct", "at": "2026-06-15T23:00"}),
+    )
+    .await;
+    assert_eq!(st_da, StatusCode::OK, "{r_da}");
+    assert_eq!(
+        r_da["profile"]["estimate"], "own",
+        "non-character `direct` with `at` must preserve its own hierarchy/TT hit: {r_da}"
+    );
+
+    let (st_ea, r_ea) = post_json(
+        &app_h,
+        "/v1/route",
+        json!({"waypoints": [[0.0, 0.0], [0.010, 0.0]], "mode": "bike", "profile": "explore", "at": "2026-06-15T23:00"}),
+    )
+    .await;
+    assert_eq!(st_ea, StatusCode::OK, "{r_ea}");
+    assert_ne!(
+        r_ea["profile"]["estimate"], "own",
+        "timed urban `explore` with `at` must NOT falsely claim `estimate: own`: {r_ea}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_h);
 }

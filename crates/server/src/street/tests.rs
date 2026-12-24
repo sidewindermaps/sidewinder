@@ -49,6 +49,7 @@ fn endpoints() -> Vec<(&'static str, Value)> {
         ("matrix", json!({"from": A, "to": [B]})),
         ("annotate", json!({"line": [A, B]})),
         ("isochrone", json!({"from": A, "bands": [300]})),
+        ("corridors", json!({"from": A, "maxDuration": 300})),
         ("profiles/prepare", json!({})),
     ]
 }

@@ -205,6 +205,7 @@ fn every_endpoint_declares_its_queue_gate_label_and_counting() {
         post(paths::MATRIX, Some(C::MATRIX)),
         post(paths::ANNOTATE, Some(C::ANNOTATE)),
         post(paths::ISOCHRONE, Some(C::ISOCHRONE)),
+        post(paths::CORRIDORS, None),
         post(paths::PREPARE, None),
         post(paths::TRANSIT, Some(C::TRANSIT)),
         get_counted(paths::TRANSIT_BOARD, Some(C::TRANSIT)),
@@ -256,6 +257,7 @@ async fn auth_and_unknown_paths_do_not_read_bodies_or_wait_for_workers() {
         "matrix",
         "detours",
         "isochrone",
+        "corridors",
     ] {
         for auth in [None, Some(""), Some("Bearer "), Some("Bearer wrong"), Some("Basic fixture-secret")] {
             let mut request = Request::post(format!("/v1/{endpoint}"));

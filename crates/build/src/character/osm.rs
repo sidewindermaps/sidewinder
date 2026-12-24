@@ -265,6 +265,249 @@ pub fn is_late_night_hours(raw: &str) -> bool {
     false
 }
 
+/// Probe minutes since midnight:
+/// - `0`: morning (`08:30`)
+/// - `1`: day (`14:00`)
+/// - `2`: evening (`19:30`)
+/// - `3`: late pre-midnight (`23:30`)
+/// - `4`: late post-midnight (`00:30`, paired with previous night's `23:30`)
+const TOD_PROBES_MIN: [u16; 5] = [8 * 60 + 30, 14 * 60, 19 * 60 + 30, 23 * 60 + 30, 30];
+
+/// Strips double-quoted OSM comments (e.g. `"closed on snow days"`) so comment
+/// text never confuses closing-rule detection or range parsing.
+fn strip_quoted_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_quotes = false;
+    for ch in s.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(' ');
+        } else if !in_quotes {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_weekday_code(tok: &str) -> Option<usize> {
+    let b = tok.as_bytes();
+    if b.len() != 2 {
+        return None;
+    }
+    match [b[0].to_ascii_lowercase(), b[1].to_ascii_lowercase()] {
+        [b'm', b'o'] => Some(0),
+        [b't', b'u'] => Some(1),
+        [b'w', b'e'] => Some(2),
+        [b't', b'h'] => Some(3),
+        [b'f', b'r'] => Some(4),
+        [b's', b'a'] => Some(5),
+        [b's', b'u'] => Some(6),
+        _ => None,
+    }
+}
+
+/// Parses a weekday selector prefix like `"Mo-Fr"`, `"Mo,We,Fr"`, `"Fr-Su"` into a 7-bit mask.
+fn parse_weekday_selector(tok: &str) -> Option<u8> {
+    let mut mask = 0u8;
+    for part in tok.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let s = parse_weekday_code(a.trim())?;
+            let e = parse_weekday_code(b.trim())?;
+            let mut d = s;
+            loop {
+                mask |= 1u8 << d;
+                if d == e {
+                    break;
+                }
+                d = (d + 1) % 7;
+            }
+        } else {
+            let d = parse_weekday_code(part)?;
+            mask |= 1u8 << d;
+        }
+    }
+    (mask != 0).then_some(mask)
+}
+
+/// Parses `HH:MM` (allowing extended OSM hours `00:00..=28:59`) into minutes since midnight.
+fn parse_hhmm_min(s: &str) -> Option<u16> {
+    let b = s.trim().as_bytes();
+    let (h, m) = if b.len() == 5 && b[2] == b':' && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[3].is_ascii_digit() && b[4].is_ascii_digit() {
+        (
+            (b[0] - b'0') as u16 * 10 + (b[1] - b'0') as u16,
+            (b[3] - b'0') as u16 * 10 + (b[4] - b'0') as u16,
+        )
+    } else if b.len() == 4 && b[1] == b':' && b[0].is_ascii_digit() && b[2].is_ascii_digit() && b[3].is_ascii_digit() {
+        ((b[0] - b'0') as u16, (b[2] - b'0') as u16 * 10 + (b[3] - b'0') as u16)
+    } else {
+        return None;
+    };
+    if h <= 28 && m <= 59 && !(h == 28 && m > 0) { Some(h * 60 + m) } else { None }
+}
+
+/// Parses comma-separated time intervals like `"07:00-15:00"`, `"11:00-14:30, 17:30-22:00"`,
+/// `"18:00-02:00"`, or `"17:00+"` into `(start_min, end_min)` pairs.
+fn parse_time_ranges(rest: &str) -> Option<Vec<(u16, u16)>> {
+    let mut ranges = Vec::new();
+    for raw_part in rest.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(open_end) = part.strip_suffix('+') {
+            let s = parse_hhmm_min(open_end)?;
+            ranges.push((s, 24 * 60));
+            continue;
+        }
+        let (a, b) = part.split_once('-')?;
+        let s = parse_hhmm_min(a)?;
+        // Strip optional `+` suffix on closing time (e.g. `17:00-23:00+`).
+        let b_clean = b.trim().trim_end_matches('+');
+        let e = parse_hhmm_min(b_clean)?;
+        ranges.push((s, e));
+    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
+/// Derives normalized time-of-day activity weights `[morning, day, evening, late]`
+/// in `[0.0, 1.0]` from an OSM `opening_hours` tag by probing `08:30`, `14:00`,
+/// `19:30`, and late night (`23:30` or next-day `00:30`) across all 7 days.
+///
+/// Returns `None` when the tag cannot be parsed into explicit hours so callers
+/// fall back cleanly to conservative category priors.
+pub fn parse_opening_hours_tod(raw: &str) -> Option<[f32; 4]> {
+    let normalized = raw.trim().replace(['\u{2013}', '\u{2014}'], "-");
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.eq_ignore_ascii_case("24/7") {
+        return Some([1.0, 1.0, 1.0, 1.0]);
+    }
+
+    let mut open = [[false; 5]; 7];
+    let mut any_hours = false;
+
+    for raw_rule in normalized.split(';') {
+        let cleaned = strip_quoted_comments(raw_rule);
+        let rule = cleaned.trim();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule.eq_ignore_ascii_case("24/7") {
+            open = [[true; 5]; 7];
+            any_hours = true;
+            continue;
+        }
+        // Ignore standalone public/school holiday rules (e.g. `PH off`, `SH closed`).
+        let first_tok = rule.split_whitespace().next().unwrap_or("");
+        if first_tok.eq_ignore_ascii_case("ph") || first_tok.eq_ignore_ascii_case("sh") {
+            continue;
+        }
+
+        // Check whether rule starts with a weekday selector before whitespace,
+        // e.g. `Mo-Fr 08:00-17:00`, `Sa, Su off`, or `Mo, We 09:00-18:00`.
+        let (day_mask, rest) = if let Some(idx) = rule.find(|c: char| c.is_ascii_digit()) {
+            let prefix = rule[..idx].trim();
+            if prefix.is_empty() {
+                (0b111_1111u8, rule)
+            } else if let Some(mask) = parse_weekday_selector(prefix) {
+                (mask, rule[idx..].trim())
+            } else {
+                // Unknown selector (e.g. month/date/holiday prefix): skip rule.
+                continue;
+            }
+        } else {
+            // No digits: may be a weekday closing rule like `Su off` or `Sa, Su closed`.
+            // Strip trailing `off` / `closed` from the right so multi-token weekday lists
+            // like `"Sa, Su off"` pass the entire selector `"Sa, Su"` to `parse_weekday_selector`.
+            if let Some((prefix, last_tok)) = rule.rsplit_once(char::is_whitespace)
+                && rule_is_closed(last_tok.trim())
+                && let Some(mask) = parse_weekday_selector(prefix.trim())
+            {
+                for (d, row) in open.iter_mut().enumerate() {
+                    if mask & (1u8 << d) != 0 {
+                        *row = [false; 5];
+                    }
+                }
+            }
+            continue;
+        };
+
+        if rule_is_closed(rest) {
+            for (d, row) in open.iter_mut().enumerate() {
+                if day_mask & (1u8 << d) != 0 {
+                    *row = [false; 5];
+                }
+            }
+            continue;
+        }
+
+        let Some(ranges) = parse_time_ranges(rest) else {
+            continue;
+        };
+        any_hours = true;
+
+        // Standard OSM override: clear existing state on matched days, then set from ranges.
+        for (d, row) in open.iter_mut().enumerate() {
+            if day_mask & (1u8 << d) != 0 {
+                *row = [false; 5];
+            }
+        }
+        for d in 0..7usize {
+            if day_mask & (1u8 << d) == 0 {
+                continue;
+            }
+            for &(s, e) in &ranges {
+                if s == 0 && e == 1440 {
+                    open[d] = [true; 5];
+                } else if e > 1440 {
+                    for (p, &probe) in TOD_PROBES_MIN.iter().enumerate() {
+                        if probe >= s {
+                            open[d][p] = true;
+                        }
+                        if probe < e - 1440 {
+                            open[(d + 1) % 7][p] = true;
+                        }
+                    }
+                } else if e < s {
+                    // Overnight span wrapping past midnight (e.g. 18:00-02:00, 23:45-04:00).
+                    for (p, &probe) in TOD_PROBES_MIN.iter().enumerate() {
+                        if probe >= s {
+                            open[d][p] = true;
+                        }
+                        if probe < e {
+                            open[(d + 1) % 7][p] = true;
+                        }
+                    }
+                } else if s < e {
+                    for (p, &probe) in TOD_PROBES_MIN.iter().enumerate() {
+                        if probe >= s && probe < e {
+                            open[d][p] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_hours {
+        return None;
+    }
+
+    let mut out = [0.0f32; 4];
+    for (p, slot) in out.iter_mut().enumerate().take(3) {
+        let days_open = open.iter().filter(|row| row[p]).count();
+        *slot = days_open as f32 / 7.0;
+    }
+    let late_nights = (0..7).filter(|&d| open[d][3] || open[(d + 1) % 7][4]).count();
+    out[3] = late_nights as f32 / 7.0;
+    Some(out)
+}
+
 /// Classifies one OSM POI from borrowed tag slices into `CharacterPoint`
 /// contributions across built-in urban channels `0..5`
 /// (`vibrant`, `indie`, `nightlife`, `food`, `culture`).
@@ -282,6 +525,7 @@ fn classify_borrowed_poi(lng: f64, lat: f64, outline: Option<Vec<Vec<[f64; 2]>>>
     let live_music = is_yes(tags.live_music);
     let chain = tags.brand.is_some_and(|b| !b.trim().is_empty()) || tags.brand_wikidata.is_some_and(|b| !b.trim().is_empty());
     let street_raw = tags.addr_street.map(str::trim).filter(|s| !s.is_empty());
+    let parsed_tod = tags.opening_hours.and_then(parse_opening_hours_tod);
 
     let mut emit = |channel: usize, archetype: u8, weight: f32, cap: f32, tier: Tier| {
         if weight > 0.0 {
@@ -296,6 +540,7 @@ fn classify_borrowed_poi(lng: f64, lat: f64, outline: Option<Vec<Vec<[f64; 2]>>>
                 cap,
                 tier,
                 chain,
+                tod_weights: parsed_tod,
             });
         }
     };

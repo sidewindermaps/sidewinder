@@ -47,6 +47,7 @@ pub(crate) struct View<'a> {
     class_dials: [u32; CLASS_DIALS],
     char_factors: [u32; CHAR_CHANNELS],
     custom_char: CustomChar<'a>,
+    char_tod_weights: Option<[u32; 4]>,
     rules: &'a str,
     hills: &'a str,
 }
@@ -123,6 +124,7 @@ impl View<'_> {
             char_factors,
             char_max_boost,
             custom_char,
+            char_tod_weights,
             custom: _,
         } = p;
         let (f, b) = (|x: &f32| x.to_bits(), |x: &bool| u32::from(*x));
@@ -195,6 +197,7 @@ impl View<'_> {
             class_dials: class_dials.map(|x| x.to_bits()),
             char_factors: char_factors.map(|x| x.to_bits()),
             custom_char: CustomChar(custom_char.as_slice()),
+            char_tod_weights: char_tod_weights.map(|tw| tw.map(f32::to_bits)),
             rules,
             hills,
         }
@@ -320,6 +323,10 @@ mod tests {
         assert_ne!(json(&base), json(&changed));
         let mut changed = base.clone();
         changed.custom_char = vec![("street_art".into(), 2.0)];
+        assert!(View::of(&base) != View::of(&changed));
+        assert_ne!(json(&base), json(&changed));
+        let mut changed = base.clone();
+        changed.char_tod_weights = Some([0.0, 0.0, 0.15, 0.85]);
         assert!(View::of(&base) != View::of(&changed));
         assert_ne!(json(&base), json(&changed));
         // `custom` isn't in the JSON, so it isn't in the key.

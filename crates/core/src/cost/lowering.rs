@@ -217,6 +217,7 @@ fn same_comparable(s: &Params, t: &Params, mask: CompareMask) -> bool {
         char_factors: _,
         char_max_boost: _,
         custom_char: _,
+        char_tod_weights: _,
         custom: _,
     } = s;
     let Params {
@@ -288,6 +289,7 @@ fn same_comparable(s: &Params, t: &Params, mask: CompareMask) -> bool {
         char_factors: _,
         char_max_boost: _,
         custom_char: _,
+        char_tod_weights: _,
         custom: _,
     } = t;
 
@@ -596,6 +598,15 @@ fn char_rise(s: &Params, t: &Params) -> Option<f32> {
     if !s.all_char_factors().all(|f| f.is_finite() && f > 0.0) || !t.all_char_factors().all(|f| f.is_finite() && f >= 0.0) {
         return None;
     }
+    let valid_tod = |tw: Option<[f32; 4]>| tw.is_none_or(|w| w.iter().all(|&x| x.is_finite() && x >= 0.0));
+    if !valid_tod(s.char_tod_weights) || !valid_tod(t.char_tod_weights) {
+        return None;
+    }
+    let same_tod = match (s.char_tod_weights, t.char_tod_weights) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.iter().zip(b).all(|(&x, y)| finite_f32_eq(x, y)),
+        _ => false,
+    };
 
     let s_vib = s.effective_vibrant_factor();
     let t_vib = t.effective_vibrant_factor();
@@ -612,12 +623,13 @@ fn char_rise(s: &Params, t: &Params) -> Option<f32> {
     let same_vib = finite_f32_eq(s_vib, t_vib);
     let same_cap = finite_f32_eq(s.char_effective_cap(), t.char_effective_cap());
 
-    if same_vib && same_rest && same_cap && (s.places_vibrant == t.places_vibrant || s_vib == 1.0) {
+    if same_tod && same_vib && same_rest && same_cap && (s.places_vibrant == t.places_vibrant || s_vib == 1.0) {
         return Some(1.0);
     }
 
     // Tight single-channel bound when at most one built-in channel is non-neutral
-    // across `s` and `t` and custom_char is empty on both.
+    // across `s` and `t`, custom_char is empty on both, and time-of-day weights match
+    // (or the sole active channel is waterfront, which is unaffected by time-of-day).
     if s_cc.is_empty() && t_cc.is_empty() {
         let mut active_slot: Option<usize> = None;
         let mut multi = false;
@@ -636,6 +648,7 @@ fn char_rise(s: &Params, t: &Params) -> Option<f32> {
         }
         if !multi
             && let Some(idx) = active_slot
+            && (same_tod || idx == crate::graph::CH_WATERFRONT)
             && (idx != 0 || s.places_vibrant == t.places_vibrant)
         {
             let (sf, tf) = if idx == 0 {

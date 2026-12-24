@@ -49,6 +49,7 @@ fn make_point(x_m: f64, y_m: f64, street: Option<&str>, channel: usize, archetyp
         cap,
         tier,
         chain,
+        tod_weights: None,
     }
 }
 
@@ -805,6 +806,7 @@ fn outline_polygon_snaps_large_building_whose_centroid_exceeds_point_radius() {
             cap: 3.0,
             tier: Tier::Hallmark,
             chain: false,
+            tod_weights: None,
         });
     }
     let specs = default_builtin_specs();
@@ -1065,4 +1067,160 @@ fn custom_geojson_edge_cases_and_late_night_hours() {
     assert!(!is_late_night_hours("Mo-Fr 11:00-21:00; Sa-Su off"));
     assert!(!is_late_night_hours("23:00-02:00 closed"));
     assert!(!is_late_night_hours("Mo-Su 09:00-22:00"));
+}
+
+#[test]
+fn parse_opening_hours_tod_handles_overnight_split_weekday_and_fallback() {
+    assert_eq!(parse_opening_hours_tod("24/7"), Some([1.0, 1.0, 1.0, 1.0]));
+    // Cafe open 07:00-15:00 daily: active at 08:30 & 14:00, closed at 19:30 & 23:30.
+    assert_eq!(parse_opening_hours_tod("07:00-15:00"), Some([1.0, 1.0, 0.0, 0.0]));
+    // Late bar open 18:00-02:00 daily: closed at 08:30 & 14:00, open at 19:30 & 23:30.
+    assert_eq!(parse_opening_hours_tod("18:00-02:00"), Some([0.0, 0.0, 1.0, 1.0]));
+    // Extended OSM hours `17:00-26:00` equivalent to `17:00-02:00`.
+    assert_eq!(parse_opening_hours_tod("17:00-26:00"), Some([0.0, 0.0, 1.0, 1.0]));
+    // Weekday-only lunch/dinner split + Sunday closed.
+    let split = parse_opening_hours_tod("Mo-Sa 11:00-14:30, 17:30-22:00; Su off").unwrap();
+    assert_eq!(split[0], 0.0);
+    assert!((split[1] - 6.0 / 7.0).abs() < 1e-6);
+    assert!((split[2] - 6.0 / 7.0).abs() < 1e-6);
+    assert_eq!(split[3], 0.0);
+    // Weekend late bar only.
+    let wknd = parse_opening_hours_tod("Fr-Sa 20:00-03:00").unwrap();
+    assert_eq!(wknd[0], 0.0);
+    assert_eq!(wknd[1], 0.0);
+    assert_eq!(wknd[2], 0.0);
+    assert!((wknd[3] - 2.0 / 7.0).abs() < 1e-6);
+    // Unparseable returns None so callers use category fallback.
+    assert_eq!(parse_opening_hours_tod("by appointment"), None);
+    assert_eq!(parse_opening_hours_tod("sunrise-sunset"), None);
+    assert_eq!(parse_opening_hours_tod(""), None);
+
+    // Late-night probes cover BOTH 23:30 and 00:30 without double counting.
+    assert_eq!(parse_opening_hours_tod("22:00-02:00"), Some([0.0, 0.0, 0.0, 1.0]));
+    assert_eq!(parse_opening_hours_tod("23:45-04:00"), Some([0.0, 0.0, 0.0, 1.0]));
+    assert_eq!(parse_opening_hours_tod("00:00-06:00"), Some([0.0, 0.0, 0.0, 1.0]));
+    let fri_late = parse_opening_hours_tod("Fr 23:45-04:00").unwrap();
+    assert!((fri_late[3] - 1.0 / 7.0).abs() < 1e-6, "fri_late={fri_late:?}");
+
+    // Multi-token comma-separated weekday closing rule (`Sa, Su off`).
+    let wkdays = parse_opening_hours_tod("Mo-Su 08:00-22:00; Sa, Su off").unwrap();
+    assert!((wkdays[0] - 5.0 / 7.0).abs() < 1e-6, "wkdays={wkdays:?}");
+    assert!((wkdays[1] - 5.0 / 7.0).abs() < 1e-6);
+    assert!((wkdays[2] - 5.0 / 7.0).abs() < 1e-6);
+    assert_eq!(wkdays[3], 0.0);
+
+    // Quoted comments containing `"closed"`/`"off"` do not cancel open hours, and Unicode dashes normalize.
+    assert_eq!(
+        parse_opening_hours_tod("Mo\u{2013}Su 08:00\u{2014}22:00 \"closed on snow days\""),
+        Some([1.0, 1.0, 1.0, 0.0])
+    );
+
+    // Custom GeoJSON `todWeights` validation (MEDIUM-1): reject malformed values, fall back only on absent/null.
+    let make_fc = |props: serde_json::Value| -> String {
+        serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [-90.25, 38.61]},
+                "properties": props
+            }]
+        })
+        .to_string()
+    };
+    let mut shared = HashMap::new();
+    let ok_w = read_custom_geojson_str_with_archetypes(&make_fc(serde_json::json!({"todWeights": [0.1, 0.5, 0.9, 1.0]})), 0, &mut shared).unwrap();
+    assert_eq!(ok_w[0].tod_weights, Some([0.1, 0.5, 0.9, 1.0]));
+    let null_fallback = read_custom_geojson_str_with_archetypes(
+        &make_fc(serde_json::json!({"todWeights": null, "opening_hours": "07:00-15:00"})),
+        0,
+        &mut shared,
+    )
+    .unwrap();
+    assert_eq!(null_fallback[0].tod_weights, Some([1.0, 1.0, 0.0, 0.0]));
+    for bad_props in [
+        serde_json::json!({"todWeights": "morning"}),
+        serde_json::json!({"todWeights": [0.5, 0.5, 0.5]}),
+        serde_json::json!({"todWeights": [0.5, 0.5, 0.5, 1.5]}),
+        serde_json::json!({"todWeights": [-0.1, 0.5, 0.5, 0.5]}),
+        serde_json::json!({"todWeights": [0.5, "bad", 0.5, 0.5]}),
+    ] {
+        assert!(
+            read_custom_geojson_str_with_archetypes(&make_fc(bad_props.clone()), 0, &mut shared).is_err(),
+            "invalid todWeights must error: {bad_props}"
+        );
+    }
+}
+
+#[test]
+fn builder_smooths_tod_periods_propagates_to_sidewalks_and_excludes_waterfront() {
+    // Edge 0: Morning Cafe St (0..100m, y=0)
+    // Edge 1: Parallel sidewalk beside Morning Cafe St (0..100m, y=8m)
+    // Edge 2: Late Bar St (0..100m, y=300m, isolated from Cafe St)
+    // Edge 3: Waterfront promenade (0..100m, y=600m, water shoreline at y=608m)
+    let mut net = Network::new(&[
+        pt_i32(0.0, 0.0),
+        pt_i32(100.0, 0.0),
+        pt_i32(0.0, 8.0),
+        pt_i32(100.0, 8.0),
+        pt_i32(0.0, 300.0),
+        pt_i32(100.0, 300.0),
+        pt_i32(0.0, 600.0),
+        pt_i32(100.0, 600.0),
+    ]);
+    net.edge(0, 1).way.name = 1;
+    {
+        let sw = net.edge(2, 3);
+        sw.way.road_class = RoadClass::Footway as u8;
+        sw.way.flags2 |= W2_SIDEWALK;
+    }
+    net.edge(4, 5).way.name = 2;
+    {
+        let wf = net.edge(6, 7);
+        wf.way.road_class = RoadClass::Path as u8;
+        wf.way.name = 3;
+    }
+    let mut g = net.build();
+    g.graph_id = [0xAB; 16];
+    set_strings(&mut g, &["", "Cafe Street", "Bar Street", "River Walk"]);
+
+    let mut pts = Vec::new();
+    // Morning cafes on Cafe Street (archetype 1 + bakery archetype 2 so food diversity passes)
+    for i in 0..8 {
+        let x = 10.0 + i as f64 * 10.0;
+        let mut p = make_point(x, 2.0, Some("Cafe Street"), CH_FOOD, if i % 2 == 0 { 1 } else { 2 }, 1.5, Tier::Hallmark, false);
+        p.tod_weights = parse_opening_hours_tod("07:00-15:00");
+        pts.push(p);
+    }
+    // Nightlife bars on Bar Street (default category prior for CH_NIGHTLIFE: [0.05, 0.25, 0.85, 1.0])
+    for i in 0..8 {
+        let x = 10.0 + i as f64 * 10.0;
+        pts.push(make_point(x, 302.0, Some("Bar Street"), CH_NIGHTLIFE, 0, 2.0, Tier::Hallmark, false));
+    }
+
+    let mut water = WaterFeatures::default();
+    water.add_linear(&[pt_deg(0.0, 608.0), pt_deg(100.0, 608.0)], 1.0, false);
+
+    let specs = default_builtin_specs();
+    let built = build_character(&g, &specs, &pts, Some(&water)).unwrap();
+    assert!(!built.tod_periods.is_empty());
+    assert_eq!(built.tod_periods.len(), built.stats.active_edges * 2);
+
+    // Save & reload SWCHAR01 and inspect per-edge tod nibbles!
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let out = std::env::temp_dir().join(format!("sw-build-tod-{}-{}.char", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    save_character_for(&out, g.graph_id, built.payload(&serde_json::json!({"source": "test"}))).unwrap();
+    let mut g_loaded = g.clone();
+    g_loaded.try_load_character(&out).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    assert!(g_loaded.has_tod());
+    let cafe_nibs = g_loaded.char_tod_nibbles(0).expect("Cafe Street TOD");
+    let sw_nibs = g_loaded.char_tod_nibbles(1).expect("Cafe Street sidewalk TOD");
+    let bar_nibs = g_loaded.char_tod_nibbles(2).expect("Bar Street TOD");
+    let wf_nibs = g_loaded.char_tod_nibbles(3).expect("Waterfront active edge");
+
+    assert_eq!(cafe_nibs, [15, 15, 0, 0], "exact 07:00-15:00 cafe hours");
+    assert_eq!(sw_nibs, [15, 15, 0, 0], "sidewalk inherits Cafe Street TOD");
+    assert!(bar_nibs[3] >= 14 && bar_nibs[2] >= 12 && bar_nibs[0] <= 2, "bar prior: {bar_nibs:?}");
+    assert_eq!(wf_nibs, [0, 0, 0, 0], "waterfront does not accumulate urban TOD");
 }

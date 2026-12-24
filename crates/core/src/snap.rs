@@ -587,7 +587,7 @@ impl Snapper {
     /// model. A stretch outside every area keeps today's island; one in an
     /// area, under a view that opens private streets, takes the opened
     /// network's.
-    fn islanded(&self, g: &Graph, m: &Metric, e: u32) -> bool {
+    pub(crate) fn islanded(&self, g: &Graph, m: &Metric, e: u32) -> bool {
         if m.rider_view().is_some() && crate::rider_ends::area_of(g, e, m.p.foot).is_some() {
             crate::rider_ends::islanded(g, e, m.p.foot)
         } else {
@@ -681,6 +681,30 @@ impl Snapper {
     /// metres of `p`, unfiltered by access rules.
     pub fn visit_edges_near(&self, p: [f64; 2], radius: f64, mut visit: impl FnMut(u32)) {
         self.visit_within(p, radius, |e, _, _, _, _| visit(e));
+    }
+
+    /// Calls `visit(edge)` for stretches whose leaf boxes lie within `radius`
+    /// metres of `p`, stopping immediately when `visit` returns `false`.
+    pub(crate) fn visit_edges_near_until(&self, p: [f64; 2], radius: f64, mut visit: impl FnMut(u32) -> bool) {
+        let Some(proj) = LocalProjection::new(self, p, radius) else {
+            return;
+        };
+        let top = self.levels.len() - 1;
+        let mut pending: Vec<_> = (0..self.levels[top].len()).map(|i| (top, i)).collect();
+        while let Some((level, idx)) = pending.pop() {
+            if proj.box_distance(&self.levels[level][idx]) > radius {
+                continue;
+            }
+            if level == 0 {
+                for e in idx * LEAF..((idx + 1) * LEAF).min(self.n_edges) {
+                    if !visit(e as u32) {
+                        return;
+                    }
+                }
+            } else {
+                pending.extend((idx * FANOUT..((idx + 1) * FANOUT).min(self.levels[level - 1].len())).map(|i| (level - 1, i)));
+            }
+        }
     }
 
     /// Every stretch whose geometry passes within `radius` metres of `p`,

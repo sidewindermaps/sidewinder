@@ -28,8 +28,8 @@ pub use areas::{
 pub use character::{
     CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT, CH_WATERFRONT, CHAR_CHANNEL_NAMES, CHAR_CHANNELS, CHAR_FORMAT, CHAR_MAGIC, ChannelMeta,
     CharacterData, CharacterPayload, MAX_CHAR_CHANNELS, RESERVED_CHANNEL_NAMES, ValidatedCharacter, build_rank_dir, builtin_channel_index, char_path,
-    compute_char_id, is_valid_channel_name, pack_sparse_nibbles, restamp_character, save_character, save_character_for, validate_channel_name,
-    validate_channels, validate_character_sections,
+    compute_char_id, compute_char_id_with_tod, is_valid_channel_name, pack_sparse_nibbles, pack_tod_periods, restamp_character, save_character,
+    save_character_for, validate_channel_name, validate_channels, validate_character_sections,
 };
 pub use load::{from_bytes, from_bytes_partial, load, load_verified};
 pub use sections::{

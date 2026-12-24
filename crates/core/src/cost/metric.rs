@@ -111,6 +111,10 @@ pub(super) struct Decided {
     char_neg: Vec<(u8, f64)>,
     /// Effective positive character boost ceiling (`<= 5.0`).
     char_cap: f64,
+    /// Slot index of `CH_WATERFRONT` in `.char` (exempt from time-of-day attenuation).
+    waterfront_slot: Option<u8>,
+    /// Active time-of-day period weights when both `p.char_tod_weights` and `g.has_tod()` are present.
+    char_tod_weights: Option<[f32; 4]>,
     /// Fallback multiplier for `AREA_VIBRANT*` when the graph has no `.char`.
     vibrant_fallback: f32,
     /// The hill rules' factors to the `hills_strength`, in the order
@@ -154,6 +158,8 @@ impl Decided {
         let vibrant_fallback = if eff_vib > 1.0 { eff_vib.min(p.char_effective_cap()) } else { eff_vib };
         let mut char_pos = Vec::new();
         let mut char_neg = Vec::new();
+        let waterfront_slot = g.char_builtin_slot(graph::CH_WATERFRONT).map(|s| s as u8);
+        let char_tod_weights = if g.has_tod() { p.char_tod_weights } else { None };
         if character && g.has_character() {
             let mut push_factor = |slot: Option<usize>, factor: f32| {
                 let Some(slot) = slot else {
@@ -187,6 +193,8 @@ impl Decided {
             char_pos,
             char_neg,
             char_cap,
+            waterfront_slot,
+            char_tod_weights,
             vibrant_fallback,
             hill,
             busy_grade: std::array::from_fn(|i| grade.powf(i as f32 * 0.5)),
@@ -1120,8 +1128,15 @@ impl<'g> Metric<'g> {
             if d.char_pos.is_empty() && d.char_neg.is_empty() {
                 return 1.0;
             }
-            let Some(packed) = g.char_scores_packed(e) else {
+            let Some(idx) = g.char_active_index(e) else {
                 return 1.0;
+            };
+            let Some(packed) = g.char_scores_packed_at(idx) else {
+                return 1.0;
+            };
+            let urban_mod = match d.char_tod_weights {
+                Some(tw) => 0.35 + 0.65 * f64::from(g.char_tod_activity_at(idx, tw)),
+                None => 1.0,
             };
             let nib = |slot: u8| -> u8 {
                 let s = usize::from(slot);
@@ -1136,7 +1151,11 @@ impl<'g> Metric<'g> {
                 for &(slot, ln_f) in &d.char_pos {
                     let n = nib(slot);
                     if n != 0 {
-                        let b = (f64::from(n) / 15.0) * ln_f;
+                        let mut s = f64::from(n) / 15.0;
+                        if d.waterfront_slot != Some(slot) {
+                            s *= urban_mod;
+                        }
+                        let b = s * ln_f;
                         if b > max_b {
                             max_b = b;
                         }
@@ -1153,7 +1172,10 @@ impl<'g> Metric<'g> {
             for &(slot, f) in &d.char_neg {
                 let n = nib(slot);
                 if n != 0 {
-                    let s = f64::from(n) / 15.0;
+                    let mut s = f64::from(n) / 15.0;
+                    if d.waterfront_slot != Some(slot) {
+                        s *= urban_mod;
+                    }
                     avoid *= f.powf(s);
                 }
             }

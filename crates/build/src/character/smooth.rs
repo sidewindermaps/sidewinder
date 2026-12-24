@@ -121,6 +121,8 @@ pub(crate) struct SnappedContrib {
     pub chain: bool,
     pub weight: f32,
     pub cap: f32,
+    pub tod_weights: [f32; 4],
+    pub urban_tod: bool,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -130,6 +132,8 @@ struct SubSeed {
     hallmark: f32,
     strong_plus: f32,
     archetype_mask: u64,
+    tod_sum: [f32; 4],
+    tod_w: f32,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -139,6 +143,8 @@ struct SmoothAcc {
     hallmark: f64,
     strong_plus: f64,
     archetype_mask: u64,
+    tod_sum: [f64; 4],
+    tod_w: f64,
 }
 
 impl SmoothAcc {
@@ -151,6 +157,12 @@ impl SmoothAcc {
         if k >= ARCHETYPE_MIN_KERNEL {
             self.archetype_mask |= seed.archetype_mask;
         }
+        if seed.tod_w > 0.0 {
+            for p in 0..4 {
+                self.tod_sum[p] += k * f64::from(seed.tod_sum[p]);
+            }
+            self.tod_w += k * f64::from(seed.tod_w);
+        }
     }
 
     #[inline]
@@ -160,6 +172,10 @@ impl SmoothAcc {
         self.hallmark += other.hallmark;
         self.strong_plus += other.strong_plus;
         self.archetype_mask |= other.archetype_mask;
+        for p in 0..4 {
+            self.tod_sum[p] += other.tod_sum[p];
+        }
+        self.tod_w += other.tod_w;
     }
 }
 
@@ -290,6 +306,12 @@ fn build_sub_seeds(g: &Graph, specs: &[ChannelSpec], contribs: Vec<SnappedContri
                     }
                     Tier::Supporting => {}
                 }
+                if c.urban_tod {
+                    for p in 0..4 {
+                        seed.tod_sum[p] += add * c.tod_weights[p];
+                    }
+                    seed.tod_w += add;
+                }
             }
             if seed.non_chain + seed.chain > 0.0 {
                 sub_channels.push((ch, seed));
@@ -337,14 +359,16 @@ struct DijkstraScratch {
     sub_dist: HashMap<SubKey, f64>,
 }
 
+type EdgeTodAcc = HashMap<u32, ([f64; 4], f64)>;
+
 /// Runs bounded `SMOOTH_RADIUS_M` 1D network Dijkstra across virtual ~50 m
 /// sub-segments, applies triangular kernel `k(d) = 1 - d / D`, enforces
 /// per-channel hallmark/diversity/chain gates per sub-segment, and aggregates
-/// back to parent edges by length-weighted mean.
-fn smooth_network(g: &Graph, names: &StreetNameTable, specs: &[ChannelSpec], seeds: &[SubSeedEntry]) -> Vec<HashMap<u32, f64>> {
+/// back to parent edges by length-weighted mean (plus urban time-of-day activity).
+fn smooth_network(g: &Graph, names: &StreetNameTable, specs: &[ChannelSpec], seeds: &[SubSeedEntry]) -> (Vec<HashMap<u32, f64>>, EdgeTodAcc) {
     let n_ch = specs.len();
     if seeds.is_empty() || n_ch == 0 {
-        return vec![HashMap::new(); n_ch];
+        return (vec![HashMap::new(); n_ch], HashMap::new());
     }
 
     // Wave-based fixed-size parallel chunks merged sequentially in deterministic order.
@@ -480,10 +504,13 @@ fn smooth_network(g: &Graph, names: &StreetNameTable, specs: &[ChannelSpec], see
 
     // Apply per-channel gates per virtual sub-segment, then aggregate to parent edge
     // by length-weighted mean (every sub-segment of an edge has equal length).
-    merged
+    // Simultaneously accumulate urban time-of-day activity across gated urban channels.
+    let mut edge_tod: HashMap<u32, ([f64; 4], f64)> = HashMap::new();
+    let per_channel_raw: Vec<HashMap<u32, f64>> = merged
         .into_iter()
         .enumerate()
         .map(|(ch, map)| {
+            let is_waterfront = specs[ch].builtin == Some(graph::CH_WATERFRONT as u8);
             let gate = specs[ch].gate;
             let max_nb_chain = if gate.max_chain_per_segment.is_finite() {
                 f64::from(gate.max_chain_per_segment.max(0.0)) * NEIGHBORHOOD_CHAIN_SEGS
@@ -504,6 +531,14 @@ fn smooth_network(g: &Graph, names: &StreetNameTable, specs: &[ChannelSpec], see
                     && acc.non_chain >= gate.min_non_chain
                 {
                     *edge_sums.entry(edge).or_default() += total;
+                    if !is_waterfront && acc.tod_w > 0.0 {
+                        let scale = total / acc.tod_w;
+                        let entry = edge_tod.entry(edge).or_insert(([0.0; 4], 0.0));
+                        for p in 0..4 {
+                            entry.0[p] += acc.tod_sum[p] * scale;
+                        }
+                        entry.1 += total;
+                    }
                 }
             }
             for (&edge, sum) in &mut edge_sums {
@@ -512,7 +547,8 @@ fn smooth_network(g: &Graph, names: &StreetNameTable, specs: &[ChannelSpec], see
             }
             edge_sums
         })
-        .collect()
+        .collect();
+    (per_channel_raw, edge_tod)
 }
 
 /// Computes the midpoint (`[lng, lat]` degrees) and unit local tangent vector
@@ -611,9 +647,16 @@ fn for_each_spaced_point(pts: &[[i32; 2]], step_m: f64, mut visit: impl FnMut([f
     }
 }
 
-/// Propagates scored street values onto adjacent parallel `W2_SIDEWALK` or
-/// `PathName::beside` stretches running alongside the scored street.
-fn propagate_to_sidewalks(g: &Graph, snapper: &Snapper, names: &StreetNameTable, barriers: &BarrierIndex, per_channel_raw: &mut [HashMap<u32, f64>]) {
+/// Propagates scored street values (and urban time-of-day activity) onto adjacent
+/// parallel `W2_SIDEWALK` or `PathName::beside` stretches running alongside the scored street.
+fn propagate_to_sidewalks(
+    g: &Graph,
+    snapper: &Snapper,
+    names: &StreetNameTable,
+    barriers: &BarrierIndex,
+    per_channel_raw: &mut [HashMap<u32, f64>],
+    edge_tod: &mut HashMap<u32, ([f64; 4], f64)>,
+) {
     let mut scored_edges: Vec<u32> = per_channel_raw.iter().flat_map(|m| m.keys().copied()).collect();
     if scored_edges.is_empty() {
         return;
@@ -701,6 +744,33 @@ fn propagate_to_sidewalks(g: &Graph, snapper: &Snapper, names: &StreetNameTable,
             })
             .or_insert(val);
     }
+
+    // Propagate urban time-of-day activity from scored streets to their parallel sidewalks.
+    if !edge_tod.is_empty() {
+        let mut sw_tod_updates: HashMap<u32, ([f64; 4], f64)> = HashMap::new();
+        for &(sw, src) in &pairs {
+            if let Some(&(sums, w)) = edge_tod.get(&src)
+                && w > 0.0
+            {
+                let entry = sw_tod_updates.entry(sw).or_insert(([0.0; 4], 0.0));
+                for p in 0..4 {
+                    entry.0[p] += sums[p];
+                }
+                entry.1 += w;
+            }
+        }
+        for (sw, (sums, w)) in sw_tod_updates {
+            edge_tod
+                .entry(sw)
+                .and_modify(|cur| {
+                    for p in 0..4 {
+                        cur.0[p] += sums[p];
+                    }
+                    cur.1 += w;
+                })
+                .or_insert((sums, w));
+        }
+    }
 }
 
 #[inline]
@@ -746,7 +816,9 @@ fn edge_usable_for_local_mean(g: &Graph, e: usize) -> bool {
 
 /// Runs the full urban smoothing pipeline: virtual ~50 m sub-segment capping ->
 /// 1D network smoothing -> channel gates -> edge mean aggregation -> sidewalk
-/// propagation -> global `intensity_step` + 3 km `local_step` + blended `routing_nibble`.
+/// propagation -> global `intensity_step` + 3 km `local_step` + blended `routing_nibble`,
+/// returning per-channel outputs alongside normalized 4-bit `[morning, day, evening, late]`
+/// time-of-day nibbles per urban edge.
 pub(crate) fn smooth_and_score_channels(
     g: &Graph,
     snapper: &Snapper,
@@ -754,16 +826,16 @@ pub(crate) fn smooth_and_score_channels(
     barriers: &BarrierIndex,
     specs: &[ChannelSpec],
     contribs: Vec<SnappedContrib>,
-) -> Vec<ScoredChannel> {
+) -> (Vec<ScoredChannel>, HashMap<u32, [u8; 4]>) {
     let n_ch = specs.len();
     let n_edges = g.n_edges();
     if n_ch == 0 || n_edges == 0 {
-        return vec![ScoredChannel::default(); n_ch];
+        return (vec![ScoredChannel::default(); n_ch], HashMap::new());
     }
 
     let seeds = build_sub_seeds(g, specs, contribs);
-    let mut per_channel_raw = smooth_network(g, names, specs, &seeds);
-    propagate_to_sidewalks(g, snapper, names, barriers, &mut per_channel_raw);
+    let (mut per_channel_raw, mut edge_tod) = smooth_network(g, names, specs, &seeds);
+    propagate_to_sidewalks(g, snapper, names, barriers, &mut per_channel_raw, &mut edge_tod);
 
     let any_local = specs.iter().enumerate().any(|(c, s)| s.use_local_blend && !per_channel_raw[c].is_empty());
 
@@ -935,5 +1007,16 @@ pub(crate) fn smooth_and_score_channels(
         out.push(ScoredChannel { pulse, routing });
     }
 
-    out
+    let mut tod_nibbles: HashMap<u32, [u8; 4]> = HashMap::with_capacity(edge_tod.len());
+    for (edge, (sums, w)) in edge_tod {
+        if w > 0.0 {
+            let mut nibs = [0u8; 4];
+            for p in 0..4 {
+                nibs[p] = ((sums[p] / w).clamp(0.0, 1.0) * 15.0).round().clamp(0.0, 15.0) as u8;
+            }
+            tod_nibbles.insert(edge, nibs);
+        }
+    }
+
+    (out, tod_nibbles)
 }

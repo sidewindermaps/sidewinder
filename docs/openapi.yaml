@@ -610,6 +610,42 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /v1/corridors:
+    post:
+      tags: [Routing]
+      summary: Discover reachable street-character corridors within a travel-time budget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CorridorsRequest"
+      responses:
+        "200":
+          description: Ranked reachable street-character corridors (empty list when the region carries no `.char` sidecar)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CorridorsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "408":
+          $ref: "#/components/responses/RequestTimeout"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /v1/profiles/prepare:
     post:
       tags: [System]
@@ -1285,6 +1321,10 @@ components:
               type: boolean
               default: false
               description: "Populate `summary.character.highlights[].places` from the mounted place source (bike and walk only; requires `summary: true`)."
+            at:
+              type: string
+              pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$'
+              description: "Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset; bike and walk only) modulating urban `.char` channels via `tod_periods` (leaving `waterfront` unattenuated) and filtering `characterPlaces` when `passPlaces.openAt` is absent."
             optimize:
               $ref: "#/components/schemas/TradeoffObjective"
             budget:
@@ -1437,6 +1477,10 @@ components:
             avoidTolls: { type: boolean }
             avoidFerries: { type: boolean }
         sides: { type: boolean }
+        at:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$'
+          description: "Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset; bike and walk only) for `.char` time-of-day activity modulation."
         avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
         parkNames: { type: boolean, default: false }
         rampCrossings: { type: boolean, default: false }
@@ -1564,7 +1608,15 @@ components:
               description: Target loop duration in seconds (mutually exclusive with `distance`; bike `300..=21600`, walk `360..=21600`)
             seed: { type: integer, default: 0 }
             sides: { type: boolean }
+            at:
+              type: string
+              pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$'
+              description: "Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset) for `.char` time-of-day activity modulation, corridor ranking, and `characterPlaces` filtering."
             character: { $ref: "#/components/schemas/CharacterWeights" }
+            characterPlaces:
+              type: boolean
+              default: false
+              description: "Populate `summary.character.highlights[].places` from the mounted place source (requires `summary: true`)."
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
             passPlaces: { $ref: "#/components/schemas/PassPlaces" }
             cues: { type: array, items: { type: string, enum: [ordinal, landmark] } }
@@ -1738,6 +1790,99 @@ components:
             sides: { type: boolean }
             avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
 
+    CorridorsRequest:
+      allOf:
+        - $ref: "#/components/schemas/StreetChoice"
+        - type: object
+          required: [from]
+          properties:
+            mode:
+              type: string
+              enum: [bike, walk]
+              default: bike
+            from: { $ref: "#/components/schemas/LngLat" }
+            maxDuration:
+              type: number
+              minimum: 60
+              maximum: 3600
+              default: 1200
+              description: "Maximum physical travel time from `from` in seconds."
+            themes:
+              type: array
+              maxItems: 32
+              items: { type: string }
+              description: "Street-character channel names to discover (up to 32 entries; built-in 6 channels plus any loaded `.char` custom channels; omitted or empty queries all channels in `.char`)."
+            at:
+              type: string
+              pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$'
+              description: "Optional local wall-clock time (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`, no UTC `Z` or timezone offset) for `.char` time-of-day activity scoring and `includePlaces` opening-hours filtering."
+            limit:
+              type: integer
+              minimum: 1
+              maximum: 20
+              default: 8
+              description: "Maximum number of corridors returned."
+            includePlaces:
+              type: boolean
+              default: false
+              description: "Attach up to 3 deduplicated representative venues per corridor from the mounted place source."
+            character: { $ref: "#/components/schemas/CharacterWeights" }
+            sides: { type: boolean }
+            avoid: { type: array, maxItems: 64, items: { $ref: "#/components/schemas/AvoidEntry" } }
+
+    DiscoveredCorridor:
+      type: object
+      required: [street, themes, scores, intensity, length, minDuration, minDistance, center, entry, geometry]
+      properties:
+        activity:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: "Length-weighted local time-of-day activity in `[0, 1]`, present when `at` is supplied and the region's `.char` sidecar includes `tod_periods`."
+        center: { $ref: "#/components/schemas/LngLat2" }
+        entry: { $ref: "#/components/schemas/LngLat2" }
+        geometry:
+          type: array
+          items:
+            type: array
+            items: { $ref: "#/components/schemas/LngLat2" }
+          description: "Connected simplified `[lng, lat]` polyline runs forming the corridor."
+        intensity: { type: number, minimum: 0, maximum: 1 }
+        length: { type: number, minimum: 0 }
+        minDistance: { type: number, minimum: 0 }
+        minDuration: { type: number, minimum: 0 }
+        places:
+          type: array
+          items: { type: object }
+          description: "Representative venues along the corridor when `includePlaces: true` and a place source is mounted."
+        scores:
+          type: object
+          additionalProperties: { type: number, minimum: 0, maximum: 1 }
+        street: { type: string }
+        themes:
+          type: array
+          items: { type: string }
+
+    CorridorsResponse:
+      type: object
+      required: [attribution, corridors, from, maxDuration, meta, mode, profile, themes]
+      properties:
+        activityNote: { type: string }
+        at: { type: string }
+        attribution: { type: array, items: { $ref: "#/components/schemas/Attribution" } }
+        avoid: { $ref: "#/components/schemas/AvoidResponse" }
+        corridors:
+          type: array
+          items: { $ref: "#/components/schemas/DiscoveredCorridor" }
+        from: { $ref: "#/components/schemas/LngLat2" }
+        maxDuration: { type: number }
+        meta: { $ref: "#/components/schemas/Meta" }
+        mode: { type: string, enum: [bike, walk] }
+        profile: { $ref: "#/components/schemas/ProfileEcho" }
+        themes:
+          type: array
+          items: { type: string }
+
     TransitRequest:
       allOf:
         - $ref: "#/components/schemas/StreetChoice"
@@ -1910,6 +2055,9 @@ components:
               osmAsOf: { type: ["string", "null"], format: date-time }
         places: { type: array, items: { type: object } }
         placesError: { type: string, enum: [busy, unavailable] }
+        truncated:
+          type: boolean
+          description: "Present and `true` on `/v1/corridors` when the forward street tree hit its 1,000,000-state cap before exhausting all streets within `maxDuration`."
         transit: { type: object }
         share: { type: object }
 

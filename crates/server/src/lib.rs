@@ -64,6 +64,7 @@ pub use shape::{GeometryFormat, Leg, piece_traffic_label, shape, shape_legs, sha
 // The endpoints, a family a module: each its request, checks, handler and answer.
 mod annotate;
 pub mod compare;
+mod corridors;
 pub mod coverage;
 mod detours;
 mod explore;
@@ -82,6 +83,7 @@ pub mod transit;
 pub mod trip_end;
 pub use annotate::{AnnotateBody, audit_crossings_for_group, remap_group, unmatched_spans};
 pub use compare::{CompareBody, CompareSpec};
+pub use corridors::CorridorsBody;
 pub use detours::DetoursBody;
 pub use isochrone::IsochroneBody;
 pub use loops::LoopBody;
@@ -760,6 +762,7 @@ fn keyed_routes(app: &App) -> Routes {
         .route(endpoint(paths::MATRIX).gated(Capability::MATRIX), post(matrix::matrix_handler))
         .route(endpoint(paths::ANNOTATE).gated(Capability::ANNOTATE), post(annotate::handler))
         .route(endpoint(paths::ISOCHRONE).gated(Capability::ISOCHRONE), post(isochrone::handler))
+        .route(endpoint(paths::CORRIDORS), post(corridors::handler))
         .route(endpoint(paths::PREPARE), post(profiles::prepare_handler));
     // Transit: with --transit, which loads the maps' timetables.
     let keyed = if app.transit { transit::routes(keyed) } else { keyed };

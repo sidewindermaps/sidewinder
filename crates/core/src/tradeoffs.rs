@@ -320,9 +320,36 @@ fn piece_missing_sidewalk(leg: &SummaryLeg<'_>, piece_idx: usize, piece: &crate:
     }
 }
 
+#[inline]
+fn tod_urban_mod(g: &graph::Graph, e: usize, tw: Option<[f32; 4]>, is_waterfront: bool) -> f64 {
+    if !is_waterfront
+        && let Some(w) = tw
+        && g.has_tod()
+    {
+        0.35 + 0.65 * f64::from(g.char_tod_activity(e, w))
+    } else {
+        1.0
+    }
+}
+
 /// Evaluates the exact physical objective of an unpacked multi-leg route
 /// against its `RouteSummary` and fixed trip `ObjectiveScale`.
 pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'_>], summary: &RouteSummary, scale: ObjectiveScale) -> ObjectiveEval {
+    let tod_weights = legs.first().and_then(|l| l.m.p.char_tod_weights);
+    evaluate_objective_at(mode, objective, legs, summary, scale, tod_weights)
+}
+
+/// Evaluates the exact physical objective with an explicit optional time-of-day
+/// weight vector so a `.tt`-accelerated non-character baseline (`direct`) and
+/// time-modulated character ladder rungs share the exact same scoring scale.
+pub fn evaluate_objective_at(
+    mode: Mode,
+    objective: Objective,
+    legs: &[SummaryLeg<'_>],
+    summary: &RouteSummary,
+    scale: ObjectiveScale,
+    tod_weights: Option<[f32; 4]>,
+) -> ObjectiveEval {
     match (mode, objective) {
         (Mode::Bike, Objective::Comfort) => {
             let mut painted_busy_m = 0.0f64;
@@ -436,8 +463,9 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                     let inf = w.infra_for(piece.de & 1 == 1);
                     let is_park = area & graph::AREA_PARK != 0;
                     let wf = edge_char_builtin_score(g, e, CH_WATERFRONT);
-                    let vib = edge_char_builtin_score(g, e, CH_VIBRANT);
-                    let cul = edge_char_builtin_score(g, e, CH_CULTURE);
+                    let umod = tod_urban_mod(g, e, tod_weights.or(leg.m.p.char_tod_weights), false);
+                    let vib = edge_char_builtin_score(g, e, CH_VIBRANT) * umod;
+                    let cul = edge_char_builtin_score(g, e, CH_CULTURE) * umod;
                     let grade = graph::sight_grade(area);
                     if edge_char_builtin_active(g, e, CH_VIBRANT) {
                         vibrant_m += len;
@@ -516,7 +544,8 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                     }
                     total_m += len;
                     let e = (piece.de >> 1) as usize;
-                    weighted += len * edge_char_builtin_score(g, e, ch);
+                    let umod = tod_urban_mod(g, e, tod_weights.or(leg.m.p.char_tod_weights), ch == CH_WATERFRONT);
+                    weighted += len * edge_char_builtin_score(g, e, ch) * umod;
                     if edge_char_builtin_active(g, e, ch) {
                         active_m += len;
                     }
@@ -569,7 +598,7 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                     }
                     total_m += len;
                     let e = (piece.de >> 1) as usize;
-                    let cul = edge_char_builtin_score(g, e, CH_CULTURE);
+                    let cul = edge_char_builtin_score(g, e, CH_CULTURE) * tod_urban_mod(g, e, tod_weights.or(leg.m.p.char_tod_weights), false);
                     if edge_char_builtin_active(g, e, CH_CULTURE) {
                         culture_m += len;
                     }
@@ -656,8 +685,9 @@ pub fn evaluate_objective(mode: Mode, objective: Objective, legs: &[SummaryLeg<'
                         continue;
                     }
                     let e = (piece.de >> 1) as usize;
-                    let vib = edge_char_builtin_score(g, e, CH_VIBRANT);
-                    let night = edge_char_builtin_score(g, e, CH_NIGHTLIFE);
+                    let umod = tod_urban_mod(g, e, tod_weights.or(leg.m.p.char_tod_weights), false);
+                    let vib = edge_char_builtin_score(g, e, CH_VIBRANT) * umod;
+                    let night = edge_char_builtin_score(g, e, CH_NIGHTLIFE) * umod;
                     commercial_m += len * vib.max(night);
                     if edge_char_builtin_active(g, e, CH_VIBRANT) {
                         vibrant_m += len;
@@ -835,7 +865,7 @@ pub fn params_for_alpha(base: &Params, mode: Mode, modifiers: Modifiers, objecti
     }
     let t15 = t * t.sqrt();
     let t2 = t * t;
-    match (mode, objective) {
+    let mut out = match (mode, objective) {
         (Mode::Bike, Objective::Comfort) => {
             let mut p = Params::builtin("safer", None).expect("builtin safer");
             let di_start = f64::from(base.distance_influence).clamp(80.0, 450.0);
@@ -1096,7 +1126,11 @@ pub fn params_for_alpha(base: &Params, mode: Mode, modifiers: Modifiers, objecti
             p
         }
         _ => base.clone(),
+    };
+    if mode != Mode::Car {
+        out.char_tod_weights = base.char_tod_weights;
     }
+    out
 }
 
 #[inline]
@@ -1245,6 +1279,20 @@ pub fn evaluate_custom_preferences(
     summary: &RouteSummary,
     scale: ObjectiveScale,
 ) -> ObjectiveEval {
+    evaluate_custom_preferences_at(mode, base, target, legs, summary, scale, base.char_tod_weights.or(target.char_tod_weights))
+}
+
+/// Evaluates custom preference utility with an explicit optional time-of-day
+/// weight vector so `.tt`-accelerated baselines and timed rungs stay consistent.
+pub fn evaluate_custom_preferences_at(
+    mode: Mode,
+    base: &Params,
+    target: &Params,
+    legs: &[SummaryLeg<'_>],
+    summary: &RouteSummary,
+    scale: ObjectiveScale,
+    tod_weights: Option<[f32; 4]>,
+) -> ObjectiveEval {
     let mut total_m = 0.0f64;
     let mut char_weighted = [0.0f64; CHAR_CHANNELS];
     let mut char_active_m = [0.0f64; CHAR_CHANNELS];
@@ -1287,15 +1335,18 @@ pub fn evaluate_custom_preferences(
             let inf = w.infra_for(piece.de & 1 == 1);
 
             if mode != Mode::Car {
+                let tw = tod_weights.or(base.char_tod_weights).or(target.char_tod_weights);
+                let umod = tod_urban_mod(g, e, tw, false);
                 for b in 0..CHAR_CHANNELS {
-                    char_weighted[b] += len * edge_char_builtin_score(g, e, b);
+                    let mult = if b == CH_WATERFRONT { 1.0 } else { umod };
+                    char_weighted[b] += len * edge_char_builtin_score(g, e, b) * mult;
                     if edge_char_builtin_active(g, e, b) {
                         char_active_m[b] += len;
                     }
                 }
                 for (name, _, acc) in &mut custom_dials {
                     if let Some(slot) = g.char_channel_slot(name) {
-                        *acc += len * f64::from(g.char_score(e, slot));
+                        *acc += len * f64::from(g.char_score(e, slot)) * umod;
                     }
                 }
                 if area & graph::AREA_PARK != 0 {

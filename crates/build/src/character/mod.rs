@@ -13,7 +13,7 @@ mod tests;
 pub mod waterfront;
 
 pub use custom::{parse_from_arg, read_custom_geojson, read_custom_geojson_str, read_custom_geojson_str_with_archetypes, read_custom_geojson_with_archetypes};
-pub use osm::{OsmCharacterExtract, OsmPoiTags, classify_osm_poi, extract_from_pbf, is_late_night_hours};
+pub use osm::{OsmCharacterExtract, OsmPoiTags, classify_osm_poi, extract_from_pbf, is_late_night_hours, parse_opening_hours_tod};
 pub use smooth::{blend_routing_nibble, intensity_of_ratio, intensity_step, local_of, local_step};
 pub use snap::{BarrierIndex, StreetNameTable, is_character_edge, normalize_street_name};
 pub use waterfront::{WaterFeatures, WaterPolygon, WaterSegment, score_waterfront};
@@ -54,6 +54,41 @@ pub struct CharacterPoint {
     pub cap: f32,
     pub tier: Tier,
     pub chain: bool,
+    /// Optional per-period activity weights `[morning (06–11), day (11–17), evening (17–22), late (22–04)]`
+    /// in `[0.0, 1.0]`. When `None`, conservative category priors are applied by channel/archetype.
+    pub tod_weights: Option<[f32; 4]>,
+}
+
+/// Conservative time-of-day activity priors `[morning, day, evening, late]`
+/// in `[0.0, 1.0]` when a [`CharacterPoint`] has `tod_weights: None`.
+pub fn default_tod_weights(builtin: Option<u8>, archetype: u8) -> [f32; 4] {
+    match builtin.map(usize::from) {
+        Some(CH_NIGHTLIFE) => [0.05, 0.25, 0.85, 1.0],
+        Some(CH_FOOD) => match archetype {
+            // Cafe / roastery / coffee / tea / bakery / pastry / ice cream
+            1 | 2 => [0.95, 0.85, 0.25, 0.05],
+            // Pub / biergarten / brewery
+            4 => [0.10, 0.45, 0.95, 0.85],
+            // Dining / restaurants / markets / delis / fast food
+            _ => [0.20, 0.85, 0.95, 0.25],
+        },
+        Some(CH_INDIE) => match archetype {
+            // Music venue / live music / brewery
+            5 | 6 | 11 => [0.10, 0.35, 0.90, 0.95],
+            // Roastery / coffee
+            8 => [0.95, 0.85, 0.25, 0.05],
+            _ => [0.25, 0.95, 0.65, 0.15],
+        },
+        Some(CH_VIBRANT) => [0.25, 0.95, 0.65, 0.15],
+        Some(CH_CULTURE) => match archetype {
+            // Theatre / arts centre / concert hall
+            2 => [0.20, 0.70, 0.95, 0.25],
+            _ => [0.35, 0.95, 0.35, 0.05],
+        },
+        Some(CH_WATERFRONT) => [0.0, 0.0, 0.0, 0.0],
+        // Self-hoster custom channels default to neutral all-day activity unless explicit hours are given.
+        _ => [1.0, 1.0, 1.0, 1.0],
+    }
 }
 
 /// Calibration threshold and 1D neighborhood quality/diversity gate for one channel.
@@ -235,6 +270,9 @@ pub struct BuiltCharacter {
     pub active_bits: Vec<u64>,
     pub rank_dir: Vec<u32>,
     pub values: Vec<u8>,
+    /// Packed 4-bit time-of-day activity nibbles (`active_edges * 2` bytes when
+    /// urban TOD data was accumulated, empty otherwise).
+    pub tod_periods: Vec<u8>,
     pub per_channel_pulse: Vec<Vec<BuiltEdgePulse>>,
     pub stats: BuildStats,
 }
@@ -247,6 +285,7 @@ impl BuiltCharacter {
             active_bits: &self.active_bits,
             rank_dir: &self.rank_dir,
             values: &self.values,
+            tod_periods: &self.tod_periods,
             meta,
         }
     }
@@ -312,6 +351,14 @@ pub fn build_character_with_snapper(
                     if target.street_matched {
                         counts[ch][2] += 1;
                     }
+                    let urban_tod = specs[ch].builtin != Some(CH_WATERFRONT as u8);
+                    let tod_weights = if urban_tod {
+                        pt.tod_weights
+                            .map(|w| w.map(|x| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 }))
+                            .unwrap_or_else(|| default_tod_weights(specs[ch].builtin, pt.archetype))
+                    } else {
+                        [0.0; 4]
+                    };
                     for &(edge, share, frac) in target.slice() {
                         out.push(SnappedContrib {
                             edge,
@@ -322,6 +369,8 @@ pub fn build_character_with_snapper(
                             chain: pt.chain,
                             weight: pt.weight * share,
                             cap: pt.cap,
+                            tod_weights,
+                            urban_tod,
                         });
                     }
                 }
@@ -342,7 +391,7 @@ pub fn build_character_with_snapper(
     }
 
     // Smooth and score point-fed channels (`pulse` keeps intensity_step > 0; `routing` includes small-town rescues).
-    let scored_channels = smooth::smooth_and_score_channels(g, snapper, &names, &barriers, specs, contribs);
+    let (scored_channels, edge_tod_nibbles) = smooth::smooth_and_score_channels(g, snapper, &names, &barriers, specs, contribs);
     let mut per_channel_pulse: Vec<Vec<BuiltEdgePulse>> = Vec::with_capacity(n_ch);
     let mut per_channel_routing: Vec<Vec<(u32, u8)>> = Vec::with_capacity(n_ch);
     for sc in scored_channels {
@@ -404,10 +453,13 @@ pub fn build_character_with_snapper(
 
     triples.par_sort_unstable_by_key(|&(e, slot, _)| (e, slot));
 
-    // Pack sparse active edges into `active_bits`, `rank_dir`, and 4-bit `values`.
+    // Pack sparse active edges into `active_bits`, `rank_dir`, 4-bit `values`,
+    // and optional 2-byte `tod_periods` aligned 1:1 with active edges.
     let stride = n_ch.div_ceil(2);
     let mut active_bits = vec![0u64; n_edges.div_ceil(64)];
     let mut values = Vec::new();
+    let mut tod_periods_raw: Vec<u8> = Vec::new();
+    let mut any_tod = false;
     let mut active_edges = 0usize;
 
     let mut i = 0;
@@ -426,9 +478,18 @@ pub fn build_character_with_snapper(
             let hi = if b * 2 + 1 < n_ch { nibbles[b * 2 + 1] } else { 0 };
             values.push(lo | (hi << 4));
         }
+        if let Some(&t) = edge_tod_nibbles.get(&edge) {
+            tod_periods_raw.push(t[0] | (t[1] << 4));
+            tod_periods_raw.push(t[2] | (t[3] << 4));
+            any_tod = true;
+        } else {
+            tod_periods_raw.push(0);
+            tod_periods_raw.push(0);
+        }
         active_edges += 1;
     }
 
+    let tod_periods = if any_tod { tod_periods_raw } else { Vec::new() };
     let rank_dir = build_rank_dir(&active_bits, n_edges)?;
 
     Ok(BuiltCharacter {
@@ -436,6 +497,7 @@ pub fn build_character_with_snapper(
         active_bits,
         rank_dir,
         values,
+        tod_periods,
         per_channel_pulse,
         stats: BuildStats {
             n_edges,

@@ -52,6 +52,7 @@ pub fn explain_route(g: &graph::Graph, m: &cost::Metric, r: &route::Route) -> Va
     p.vibrant_factor = 1.0;
     p.char_factors = [1.0; graph::CHAR_CHANNELS];
     p.custom_char.clear();
+    p.char_tod_weights = None;
     p.beside_busy_factor = 1.0;
     p.vibrant_busy_factor = 1.0;
     let no_areas = cost::Metric::lazy(g, p);

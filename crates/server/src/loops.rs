@@ -32,6 +32,13 @@ pub struct LoopBody {
     /// Include standardized measured route summary (default `true`).
     #[serde(default = "default_true")]
     pub summary: bool,
+    /// Populate `summary.character.highlights[].places` from the mounted place source (default `false`).
+    #[serde(default, rename = "characterPlaces")]
+    pub character_places: bool,
+    /// Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM[:SS]`, no UTC `Z` or offset)
+    /// for `.char` time-of-day activity modulation and `characterPlaces` opening-hours filtering.
+    #[serde(default, deserialize_with = "crate::tradeoffs::optional_some")]
+    pub at: Option<String>,
     #[serde(skip)]
     pub street: Option<sidewinder_core::preferences::Resolved>,
 }
@@ -74,6 +81,10 @@ impl App {
     }
 
     pub(super) fn loop_controlled(&self, body: &LoopBody, control: &SearchControl) -> Result<Value, Problem> {
+        self.loop_controlled_inner(body, control, false)
+    }
+
+    fn loop_controlled_inner(&self, body: &LoopBody, control: &SearchControl, with_profile: bool) -> Result<Value, Problem> {
         let started = Instant::now();
         let from = point(&body.from)?;
         let mut p = body.street().params.clone();
@@ -83,14 +94,19 @@ impl App {
         if let Some(sides) = body.sides {
             p.sides = sides;
         }
+        let tod_weights = street::parse_at_param(body.at.as_deref(), p.is_car())?;
         let target = body.target()?;
         let cues = crate::Cues::of(&body.cues);
         crate::cues::refuse(p.is_car(), cues)?;
+        if body.character_places && !body.summary {
+            return Err(Problem::bad("characterPlaces requires summary: true."));
+        }
         // Places worth seeing: checked before anything is searched.
         let pass_places = body.pass_places.as_ref().map(|ask| ask.check_loop(p.foot)).transpose()?;
         let maps = self.plan(&[from, from])?;
         let map = maps[0];
         street::validate_character_on_maps(&body.street().custom_char, &[map])?;
+        street::apply_tod_weights_for_maps(&mut p, tod_weights, &[map]);
         let resolved = body.avoid.resolve_controlled(map, &p, control)?;
         let m = resolved.metric.clone();
         let start = map.snap(&m, from)?;
@@ -101,7 +117,11 @@ impl App {
             .pop()
             .unwrap_or_else(|| Search::new(map.g));
         search.control = control.clone();
-        let result = loops::plan(map.g, &m, &map.snapper, &mut search, &start, target, body.seed);
+        let result = if pass_places.is_some() {
+            loops::plan_geometric(map.g, &m, &map.snapper, &mut search, &start, target, body.seed)
+        } else {
+            loops::plan(map.g, &m, &map.snapper, &mut search, &start, target, body.seed)
+        };
         map.return_search(search);
         if control.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(stopped(SearchStopped::Cancelled));
@@ -133,21 +153,60 @@ impl App {
                 Some((ask, found.outcome))
             }
         };
-        let (mut out, corners) = crate::shape::shape_cued_with_summary(map.g, &m, std::slice::from_ref(&route), &map.crossings, cues, body.summary);
+        let leg = [crate::shape::Leg {
+            g: map.g,
+            m: &m,
+            crossings: &map.crossings,
+            route: &route,
+        }];
+        let opts = crate::shape::ShapeOptions {
+            cues,
+            summary: body.summary,
+            character_places: body.character_places,
+            ..crate::shape::ShapeOptions::default()
+        };
+        let mut full = crate::shape::shape_legs_full(&m.p, &leg, opts, false, &[], passed_places.is_some(), |answer, _, line| {
+            if let Some((ask, outcome)) = &passed_places {
+                answer.pass_places = Some(outcome.answer_on(line, ask.within()));
+            }
+        });
         // Landmarks at the turns' corners: one read of the places along the loop.
-        let landmarks = cues.landmark.then(|| self.landmarks(&mut out, &corners));
-        out["attribution"] = crate::elevation_attribution(&maps);
-        out["meta"] = self.meta(started, Some(settled), &maps);
-        if let Some((ask, outcome)) = &passed_places {
-            out["passPlaces"] = outcome.answer(&out, ask.within());
+        let landmarks = cues.landmark.then(|| {
+            let steps = full.answer.steps.as_deref_mut().unwrap_or(&mut []);
+            self.landmarks_typed(&full.line, steps, &full.corners)
+        });
+        let mut attribution = crate::shape::Attribution::Static(crate::elevation_attribution_ref(&maps));
+        let mut meta = self.meta_typed(started, Some(settled), &maps);
+        if let Some((_, outcome)) = &passed_places {
             // The places index consulted, and the credits of the places named.
-            out["meta"]["places"] = json!(outcome.snapshot.iter().collect::<Vec<_>>());
-            sidewinder_core::credit::merge(out["attribution"].as_array_mut().expect("credits"), &outcome.credits);
+            meta.places = Some(outcome.snapshot.iter().cloned().collect());
+            attribution.merge(&outcome.credits);
         }
         if let Some(landmarks) = landmarks {
-            landmarks.answer(&mut out);
+            landmarks.apply(&mut meta, &mut attribution);
         }
-        body.avoid.respond(&mut out, &[(&resolved, Some(&route))], true);
+        if body.character_places {
+            let (open_at, open_filter) = match &passed_places {
+                Some((ask, _)) if ask.open_at().is_some() => (ask.open_at(), ask.open_filter()),
+                _ => (body.at.as_deref(), body.at.as_ref().map(|_| crate::place_source::OpenFilter::OpenOrUnknown)),
+            };
+            self.attach_character_places(
+                &mut full.answer,
+                &full.character_highlight_lines,
+                &mut meta,
+                &mut attribution,
+                open_at,
+                open_filter,
+                control,
+            );
+        }
+        full.answer.attribution = Some(attribution);
+        full.answer.meta = Some(meta);
+        full.answer.avoid = body.avoid.response(&[(&resolved, Some(&route))], true);
+        if with_profile {
+            full.answer.profile = Some(street::echo_for_params(self, body.street(), &p, std::slice::from_ref(&map.region)));
+        }
+        let mut out = serde_json::to_value(&full.answer).expect("loop answer");
         out["loop"] =
             json!({"target": match target { Target::Distance(m) => json!({"distance": m}), Target::Time(s) => json!({"duration": s}) }, "seed": body.seed});
         Ok(out)
@@ -171,11 +230,11 @@ pub(super) async fn handler(
         return *r;
     }
     let street = body.street().clone();
+    if let Err(p) = street::parse_at_param(body.at.as_deref(), street.mode == "car") {
+        return answer(Err(p));
+    }
     let what = street::log_line("loop", &street, 1);
-    run(app, what, move |app, control| {
-        app.loop_controlled(&body, control).map(|out| street::with_profile(app, out, &street))
-    })
-    .await
+    run(app, what, move |app, control| app.loop_controlled_inner(&body, control, true)).await
 }
 
 #[cfg(test)]

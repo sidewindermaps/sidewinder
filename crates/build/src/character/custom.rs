@@ -215,6 +215,29 @@ pub fn read_custom_geojson_str_with_archetypes(raw: &str, channel_idx: u8, strin
             None | Some(Value::Null) => false,
             Some(v) => v.as_bool().with_context(|| format!("feature[{idx}] `chain` must be a boolean"))?,
         };
+        let tod_weights = match props.get("todWeights") {
+            None | Some(Value::Null) => props
+                .get("opening_hours")
+                .or_else(|| props.get("openingHours"))
+                .and_then(Value::as_str)
+                .and_then(super::osm::parse_opening_hours_tod),
+            Some(Value::Array(arr)) => {
+                ensure!(arr.len() == 4, "feature[{idx}] `todWeights` must be an array of 4 numbers in 0.0..=1.0");
+                let mut w = [0.0f32; 4];
+                for (i, item) in arr.iter().enumerate() {
+                    let x = item
+                        .as_f64()
+                        .with_context(|| format!("feature[{idx}] `todWeights[{i}]` must be a number in 0.0..=1.0"))?;
+                    ensure!(
+                        x.is_finite() && (0.0..=1.0).contains(&x),
+                        "feature[{idx}] `todWeights[{i}]` ({x}) must be finite and in 0.0..=1.0"
+                    );
+                    w[i] = x as f32;
+                }
+                Some(w)
+            }
+            Some(_) => bail!("feature[{idx}] `todWeights` must be an array of 4 numbers in 0.0..=1.0"),
+        };
 
         points.push(CharacterPoint {
             lng: center[0],
@@ -227,6 +250,7 @@ pub fn read_custom_geojson_str_with_archetypes(raw: &str, channel_idx: u8, strin
             cap,
             tier,
             chain,
+            tod_weights,
         });
     }
 

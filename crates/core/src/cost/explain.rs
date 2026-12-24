@@ -988,4 +988,61 @@ mod tests {
         assert!(exp.factors.character.abs() > 1.0, "expected non-zero character LMDI factor: {:?}", exp.factors);
         assert!(exp.factors.parks_and_vibrant < 0.0, "park bonus should stay negative: {:?}", exp.factors);
     }
+
+    #[test]
+    fn explain_reconciles_character_factor_with_tod_weights() {
+        use crate::cost::tod_weights_for_local_time_quantized;
+        use crate::graph::{CH_NIGHTLIFE, CH_VIBRANT, CH_WATERFRONT};
+        use crate::test_support::attach_character_with_tod;
+
+        let nodes = [[0, 0], [10_000, 0], [20_000, 0]];
+        let mut net = Network::new(&nodes);
+        net.edge(0, 1).way.name = 1;
+        net.edge(1, 2).way.name = 2;
+        let mut g = net.build();
+        attach_strings(&mut g, &["", "Late Row", "Riverfront"]);
+        attach_character_with_tod(
+            &mut g,
+            &["vibrant", "nightlife", "waterfront"],
+            &[(0, &[15, 15, 0]), (1, &[0, 0, 15])],
+            &[(0, [1, 3, 12, 15]), (1, [0, 0, 0, 0])],
+        );
+
+        let mut p_morning = Params::builtin("explore", None).unwrap();
+        p_morning.char_factors[CH_VIBRANT] = 2.0;
+        p_morning.char_factors[CH_NIGHTLIFE] = 3.0;
+        p_morning.char_factors[CH_WATERFRONT] = 2.5;
+        p_morning.char_tod_weights = Some(tod_weights_for_local_time_quantized(9, 0));
+
+        let mut p_late = p_morning.clone();
+        p_late.char_tod_weights = Some(tod_weights_for_local_time_quantized(23, 30));
+
+        let (src, dst) = (at(&g, 0, 0.0), at(&g, 1, 1.0));
+        let mut char_factors_seen = Vec::new();
+        for p in [p_morning, p_late] {
+            let m = Metric::new(&g, p);
+            let found = Search::new(&g).route(&g, &m, &src, &dst).unwrap();
+            let r = route::assemble(&g, &m, &found, &src, &dst);
+            let exp = explain_route(&g, &m, &r);
+            assert!(
+                (exp.generalized_cost - f64::from(r.weight)).abs() <= 0.2,
+                "generalizedCost {} != route.weight {}",
+                exp.generalized_cost,
+                r.weight
+            );
+            assert!(
+                (exp.physical_duration + exp.factors.sum() - exp.generalized_cost).abs() <= 0.1,
+                "LMDI reconciliation failed with tod_weights: dur={} + sum={} != cost={}",
+                exp.physical_duration,
+                exp.factors.sum(),
+                exp.generalized_cost
+            );
+            char_factors_seen.push(exp.factors.character);
+        }
+        // Late-night character bonus on Late Row is stronger (more negative) than at 09:00.
+        assert!(
+            char_factors_seen[1] < char_factors_seen[0] - 1.0,
+            "expected stronger late-night bonus than morning: {char_factors_seen:?}"
+        );
+    }
 }

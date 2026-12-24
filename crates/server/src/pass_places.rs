@@ -1151,18 +1151,6 @@ fn pass_for(map: &Map, m: &Arc<Metric<'static>>, outline: Option<&Outline>, poin
 }
 
 impl Outcome {
-    /// The answer's `passPlaces`, on its line as answered (`out`'s
-    /// `geometry`, before park names add points; they move `index` after).
-    pub(crate) fn answer(&self, out: &Value, within: f64) -> Value {
-        let line: Vec<[f64; 2]> = out["geometry"]["coordinates"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|c| [c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0)])
-            .collect();
-        self.answer_on(&line, within)
-    }
-
     /// The answer's `passPlaces` directly on the simplified `[lng, lat]` line
     /// (works regardless of output `geometry` encoding or omitted audit arrays).
     pub(crate) fn answer_on(&self, line: &[[f64; 2]], within: f64) -> Value {

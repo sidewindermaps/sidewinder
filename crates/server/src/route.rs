@@ -133,6 +133,10 @@ pub struct RouteBody {
     /// Populate `summary.character.highlights[].places` from the mounted place source (default `false`).
     #[serde(default)]
     pub character_places: bool,
+    /// Optional local wall-clock departure time (`YYYY-MM-DDTHH:MM[:SS]`, no UTC `Z` or offset)
+    /// for `.char` time-of-day activity modulation and `characterPlaces` opening-hours filtering.
+    #[serde(default, deserialize_with = "crate::tradeoffs::optional_some")]
+    pub at: Option<String>,
     /// [lng, lat] each, a stop (anything after the first two numbers is
     /// ignored); or an object, a stop or a pass-by point (`pass_by`).
     pub waypoints: Vec<Waypoint>,
@@ -189,7 +193,7 @@ impl RouteBody {
     }
 }
 
-fn character_highlight_filter(themes: &[String]) -> PlaceFilter {
+pub(crate) fn character_highlight_filter(themes: &[String]) -> PlaceFilter {
     let only_vibrant = themes.len() == 1 && themes[0] == "vibrant";
     let mut tags: Vec<String> = Vec::new();
     let mut push = |t: &str| {
@@ -404,6 +408,7 @@ impl App {
         if let Some(sides) = body.sides {
             p.sides = sides;
         }
+        let tod_weights = street::parse_at_param(body.at.as_deref(), p.is_car())?;
         // Places worth seeing: checked before anything is searched.
         let pass_places = match &body.pass_places {
             Some(ask) => {
@@ -459,6 +464,17 @@ impl App {
             return Err(Problem::new(422, "off_map", sidewinder_core::car::NO_DRIVING));
         }
         street::validate_character_on_maps(&body.street().custom_char, &plan)?;
+        // Apply `at` time-of-day weights ONLY when `p` uses urban character channels
+        // and at least one consulted map carries `.char` `tod_periods`, so non-character
+        // and pure-waterfront profiles keep `.tt` turn-table hits intact.
+        street::apply_tod_weights_for_maps(&mut p, tod_weights, &plan);
+        // Ephemeral 15-minute `at` buckets must never enqueue background `.w`/`.tt` customizer jobs.
+        let effective_customize = if p.char_tod_weights.is_some() { CustomizeAccess::Off } else { body.customize };
+        let effective_customize_tt = if p.char_tod_weights.is_some() {
+            CustomizeAccess::Off
+        } else {
+            body.customize_tt
+        };
         // A drive's legs share one allowance (`car::REQUEST_WORK`, capped by
         // any tighter caller budget); other trips give each leg its own.
         let drive = p
@@ -498,8 +514,8 @@ impl App {
         // At most one public hit per request per map, so multi-leg routes or
         // legs that are both wide and costly cannot amplify hit counts.
         let mut public_hit_recorded: Vec<*const Map> = Vec::new();
-        if body.customize_tt != CustomizeAccess::Off {
-            let origin = match body.customize_tt {
+        if effective_customize_tt != CustomizeAccess::Off {
+            let origin = match effective_customize_tt {
                 CustomizeAccess::Internal => crate::customizer::Origin::Internal,
                 CustomizeAccess::Public => crate::customizer::Origin::Public,
                 CustomizeAccess::Off => unreachable!(),
@@ -522,7 +538,7 @@ impl App {
                 // Its own weights, made in the background where the
                 // region's customizer is on and the key may ask; this
                 // leg goes on as it is.
-                notify_customizer(body.customize, map, &m.p, &mut public_hit_recorded);
+                notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
             }
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
             let search = |a: &Snap, b: &Snap| {
@@ -560,8 +576,8 @@ impl App {
             // so the next one like it is searched exactly; this one has its
             // answer already, or ran out, or its client went away. Costly by
             // its first search, the one its own weights speed up.
-            if body.customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
-                notify_customizer(body.customize, map, &m.p, &mut public_hit_recorded);
+            if effective_customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
+                notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
             }
             profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
             searched.push(found?);
@@ -683,13 +699,14 @@ impl App {
                 lm.apply(&mut meta, &mut attribution);
             }
             if body.character_places {
+                let at_open_filter = body.at.as_ref().map(|_| OpenFilter::OpenOrUnknown);
                 self.attach_character_places(
                     &mut primary_full.answer,
                     &primary_full.character_highlight_lines,
                     &mut meta,
                     &mut attribution,
-                    None,
-                    None,
+                    body.at.as_deref(),
+                    at_open_filter,
                     control,
                 );
             }
@@ -714,13 +731,14 @@ impl App {
                     lm.apply(&mut meta, &mut attribution);
                 }
                 if body.character_places {
+                    let at_open_filter = body.at.as_ref().map(|_| OpenFilter::OpenOrUnknown);
                     self.attach_character_places(
                         &mut alt_full.answer,
                         &alt_full.character_highlight_lines,
                         &mut meta,
                         &mut attribution,
-                        None,
-                        None,
+                        body.at.as_deref(),
+                        at_open_filter,
                         control,
                     );
                 }
@@ -772,7 +790,10 @@ impl App {
                 landmarks.apply(&mut meta, &mut attribution);
             }
             if body.character_places {
-                let (open_at, open_filter) = passed_places.as_ref().map_or((None, None), |(ask, _)| (ask.open_at(), ask.open_filter()));
+                let (open_at, open_filter) = match &passed_places {
+                    Some((ask, _)) if ask.open_at().is_some() => (ask.open_at(), ask.open_filter()),
+                    _ => (body.at.as_deref(), body.at.as_ref().map(|_| OpenFilter::OpenOrUnknown)),
+                };
                 self.attach_character_places(
                     &mut full.answer,
                     &full.character_highlight_lines,
@@ -802,7 +823,7 @@ impl App {
                 .flatten()
                 .map(|m| m.region.to_string())
                 .collect();
-            answer.profile = Some(street::echo(self, street, &regions));
+            answer.profile = Some(street::echo_for_params(self, street, &p, &regions));
         }
         let cost = routes.iter().map(|r| f64::from(r.weight)).sum();
         finish(&answer, cost)
@@ -840,6 +861,9 @@ pub(crate) async fn route_handler(
         uses.push(Capability::PASS_PLACES);
     }
     if let Err(p) = validate_alternatives_request(&body) {
+        return crate::answer(Err(p));
+    }
+    if let Err(p) = street::parse_at_param(body.at.as_deref(), car) {
         return crate::answer(Err(p));
     }
     // Stops given by ref (`refs`): what the ids need of the plan checked

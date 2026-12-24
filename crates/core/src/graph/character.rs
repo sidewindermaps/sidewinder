@@ -127,7 +127,7 @@ impl ChannelMeta {
 /// Loaded, validated `SWCHAR01` street-character sidecar attached to a [`Graph`].
 #[derive(Clone, Debug)]
 pub struct CharacterData {
-    /// 16-byte SHA-256 content digest over `(channels, active_bits, values)`.
+    /// 16-byte SHA-256 content digest over `(channels, active_bits, values[, tod_periods])`.
     pub char_id: [u8; 16],
     /// Ordered channel descriptors (`1..=MAX_CHAR_CHANNELS`).
     pub channels: Arc<[ChannelMeta]>,
@@ -143,6 +143,9 @@ pub struct CharacterData {
     pub rank_dir: &'static [u32],
     /// Packed 4-bit nibbles (`0..=15`) per active edge (`len == n_active * stride`).
     pub values: &'static [u8],
+    /// Optional packed 4-bit time-of-day period activity (`[morning, day, evening, late]`,
+    /// 2 bytes per active edge: `len == 0` when absent or `n_active * 2`).
+    pub tod_periods: &'static [u8],
     /// Raw JSON metadata bytes from the `meta` section.
     pub meta: &'static [u8],
 }
@@ -166,6 +169,8 @@ pub struct CharacterPayload<'a> {
     pub active_bits: &'a [u64],
     pub rank_dir: &'a [u32],
     pub values: &'a [u8],
+    /// Optional packed 4-bit time-of-day periods (`&[]` when omitted, else `n_active * 2` bytes).
+    pub tod_periods: &'a [u8],
     pub meta: &'a serde_json::Value,
 }
 
@@ -179,12 +184,30 @@ pub fn char_path(graph: &Path) -> PathBuf {
 /// Computes the canonical 16-byte SHA-256 prefix `char_id` over
 /// `(channels, active_bits, values)`.
 pub fn compute_char_id(channels_json: &[u8], active_bits: &[u64], values: &[u8]) -> [u8; 16] {
-    let parts: [(&str, &[u8]); 3] = [
-        ("channels", channels_json),
-        ("active_bits", bytemuck::cast_slice(active_bits)),
-        ("values", values),
-    ];
-    let full = sha256::chunked_digest(b"sidewinder:char_id:v1\0", &parts);
+    compute_char_id_with_tod(channels_json, active_bits, values, &[])
+}
+
+/// Computes the canonical 16-byte SHA-256 prefix `char_id` over
+/// `(channels, active_bits, values)` and, when non-empty, `tod_periods`.
+///
+/// Produces the exact same digest as [`compute_char_id`] when `tod_periods` is empty.
+pub fn compute_char_id_with_tod(channels_json: &[u8], active_bits: &[u64], values: &[u8], tod_periods: &[u8]) -> [u8; 16] {
+    let full = if tod_periods.is_empty() {
+        let parts: [(&str, &[u8]); 3] = [
+            ("channels", channels_json),
+            ("active_bits", bytemuck::cast_slice(active_bits)),
+            ("values", values),
+        ];
+        sha256::chunked_digest(b"sidewinder:char_id:v1\0", &parts)
+    } else {
+        let parts: [(&str, &[u8]); 4] = [
+            ("channels", channels_json),
+            ("active_bits", bytemuck::cast_slice(active_bits)),
+            ("values", values),
+            ("tod_periods", tod_periods),
+        ];
+        sha256::chunked_digest(b"sidewinder:char_id:v1\0", &parts)
+    };
     let mut out = [0u8; 16];
     out.copy_from_slice(&full[..16]);
     out
@@ -409,12 +432,21 @@ pub(super) fn validate_character_sections_inner(
     };
 
     let values = secs.get("values").with_context(|| format!("{} has no values", side.display()))?;
+    let tod_periods = secs.get("tod_periods").unwrap_or(&[]);
 
     let n_active =
         validate_bitmap_and_values(active_bits, rank_dir, values, channels.len(), Some(n_edges), deep).with_context(|| format!("{}", side.display()))?;
 
+    let expected_tod_len = n_active.checked_mul(2).context("tod_periods byte length overflows")?;
+    ensure!(
+        tod_periods.is_empty() || tod_periods.len() == expected_tod_len,
+        "{}: tod_periods length {} != 0 or {expected_tod_len} ({n_active} active edges * 2)",
+        side.display(),
+        tod_periods.len()
+    );
+
     if deep {
-        let computed_char_id = compute_char_id(channels_bytes, active_bits, values);
+        let computed_char_id = compute_char_id_with_tod(channels_bytes, active_bits, values, tod_periods);
         ensure!(
             computed_char_id == file_char_id,
             "{}: char_id ({}) does not match content digest ({})",
@@ -437,10 +469,16 @@ pub(super) fn validate_character_sections_inner(
 /// Writes an `SWCHAR01` sidecar at `out` stamped with an explicit `graph_id`.
 pub fn save_character_for(out: &Path, graph_id: [u8; 16], payload: CharacterPayload<'_>) -> Result<u64> {
     let _ = validate_channels(payload.channels)?;
-    let _ = validate_bitmap_and_values(payload.active_bits, payload.rank_dir, payload.values, payload.channels.len(), None, true)?;
+    let n_active = validate_bitmap_and_values(payload.active_bits, payload.rank_dir, payload.values, payload.channels.len(), None, true)?;
+    let expected_tod_len = n_active.checked_mul(2).context("tod_periods byte length overflows")?;
+    ensure!(
+        payload.tod_periods.is_empty() || payload.tod_periods.len() == expected_tod_len,
+        "tod_periods length {} != 0 or {expected_tod_len} ({n_active} active edges * 2)",
+        payload.tod_periods.len()
+    );
 
     let channels_bytes = serde_json::to_vec(payload.channels)?;
-    let char_id = compute_char_id(&channels_bytes, payload.active_bits, payload.values);
+    let char_id = compute_char_id_with_tod(&channels_bytes, payload.active_bits, payload.values, payload.tod_periods);
 
     let mut meta = payload.meta.clone();
     if !meta.is_object() {
@@ -453,7 +491,7 @@ pub fn save_character_for(out: &Path, graph_id: [u8; 16], payload: CharacterPayl
     }
     let meta_bytes = sha256::canonical_json_bytes(&meta);
 
-    let secs: [(&str, &[u8]); 7] = [
+    let mut secs: Vec<(&str, &[u8])> = vec![
         ("graph_id", &graph_id),
         ("char_id", &char_id),
         ("meta", &meta_bytes),
@@ -462,6 +500,9 @@ pub fn save_character_for(out: &Path, graph_id: [u8; 16], payload: CharacterPayl
         ("rank_dir", bytemuck::cast_slice(payload.rank_dir)),
         ("values", payload.values),
     ];
+    if !payload.tod_periods.is_empty() {
+        secs.push(("tod_periods", payload.tod_periods));
+    }
     sections::write_atomic(out, CHAR_MAGIC, &secs)
 }
 
@@ -490,7 +531,7 @@ pub fn restamp_character(src_char: &Path, src_graph_id: &[u8; 16], dst_char: &Pa
             m.insert("char_id".into(), sha256::hex(&validated.char_id).into());
         }
         let meta_bytes = sha256::canonical_json_bytes(&meta);
-        let out_secs: [(&str, &[u8]); 7] = [
+        let mut out_secs: Vec<(&str, &[u8])> = vec![
             ("graph_id", &dst_graph_id),
             ("char_id", &validated.char_id),
             ("meta", &meta_bytes),
@@ -499,6 +540,11 @@ pub fn restamp_character(src_char: &Path, src_graph_id: &[u8; 16], dst_char: &Pa
             ("rank_dir", secs.get("rank_dir").context("character has no rank_dir")?),
             ("values", secs.get("values").context("character has no values")?),
         ];
+        if let Some(tod) = secs.get("tod_periods")
+            && !tod.is_empty()
+        {
+            out_secs.push(("tod_periods", tod));
+        }
         sections::write_staged(dst_char, CHAR_MAGIC, &out_secs)?
     };
     drop(secs);
@@ -523,6 +569,7 @@ impl Graph {
         let leaked = secs.into_leaked();
         let active_bits = leaked["active_bits"];
         let rank_dir = leaked["rank_dir"];
+        let tod_periods = leaked.get("tod_periods").copied().unwrap_or(&[]);
         self.character = Some(CharacterData {
             char_id: v.char_id,
             channels: Arc::from(v.channels),
@@ -532,6 +579,7 @@ impl Graph {
             active_bits: if active_bits.is_empty() { &[] } else { bytemuck::cast_slice(active_bits) },
             rank_dir: if rank_dir.is_empty() { &[] } else { bytemuck::cast_slice(rank_dir) },
             values: leaked["values"],
+            tod_periods,
             meta: leaked["meta"],
         });
         Ok(())
@@ -557,6 +605,13 @@ impl Graph {
         self.character.is_some()
     }
 
+    /// Whether the attached `.char` sidecar includes per-edge time-of-day
+    /// activity periods (`tod_periods`).
+    #[inline]
+    pub fn has_tod(&self) -> bool {
+        self.character.as_ref().is_some_and(|ch| !ch.tod_periods.is_empty())
+    }
+
     /// Canonical 32-character lowercase hex `char_id`, when a `.char` sidecar is loaded.
     pub fn char_id_hex(&self) -> Option<String> {
         self.character.as_ref().map(CharacterData::char_id_hex)
@@ -576,13 +631,9 @@ impl Graph {
         ch.builtin_slots.get(builtin).and_then(|s| s.map(usize::from))
     }
 
-    /// Packed 4-bit channel nibbles for stretch `e` (`len == stride`), or `None`
-    /// if the graph has no `.char` sidecar or `e` has no active character score.
-    ///
-    /// Fast path: 1 occupancy bit check exits immediately for inactive edges;
-    /// active edges take 1 superblock lookup + at most 7 `popcnt` instructions.
+    /// Sparse active-edge index (`0..n_active`) for stretch `e` via rank/select.
     #[inline]
-    pub fn char_scores_packed(&self, e: usize) -> Option<&[u8]> {
+    pub(crate) fn char_active_index(&self, e: usize) -> Option<usize> {
         let ch = self.character.as_ref()?;
         let w = e >> 6;
         let word = *ch.active_bits.get(w)?;
@@ -597,9 +648,75 @@ impl Graph {
             idx += bits.count_ones() as usize;
         }
         idx += (word & (bit - 1)).count_ones() as usize;
+        Some(idx)
+    }
+
+    /// Packed 4-bit channel nibbles for an active-edge index returned by [`Self::char_active_index`].
+    #[inline]
+    pub(crate) fn char_scores_packed_at(&self, idx: usize) -> Option<&[u8]> {
+        let ch = self.character.as_ref()?;
         let off = idx.checked_mul(ch.stride)?;
         let end = off.checked_add(ch.stride)?;
         ch.values.get(off..end)
+    }
+
+    /// Packed 4-bit channel nibbles for stretch `e` (`len == stride`), or `None`
+    /// if the graph has no `.char` sidecar or `e` has no active character score.
+    ///
+    /// Fast path: 1 occupancy bit check exits immediately for inactive edges;
+    /// active edges take 1 superblock lookup + at most 7 `popcnt` instructions.
+    #[inline]
+    pub fn char_scores_packed(&self, e: usize) -> Option<&[u8]> {
+        let idx = self.char_active_index(e)?;
+        self.char_scores_packed_at(idx)
+    }
+
+    /// Raw 4-bit time-of-day activity nibbles `[morning, day, evening, late]` (`0..=15`)
+    /// for stretch `e`, or `None` when `tod_periods` is absent or `e` is inactive.
+    #[inline]
+    pub fn char_tod_nibbles(&self, e: usize) -> Option<[u8; 4]> {
+        let idx = self.char_active_index(e)?;
+        self.char_tod_nibbles_at(idx)
+    }
+
+    #[inline]
+    pub(crate) fn char_tod_nibbles_at(&self, idx: usize) -> Option<[u8; 4]> {
+        let ch = self.character.as_ref()?;
+        if ch.tod_periods.is_empty() {
+            return None;
+        }
+        let off = idx.checked_mul(2)?;
+        let b0 = *ch.tod_periods.get(off)?;
+        let b1 = *ch.tod_periods.get(off + 1)?;
+        Some([b0 & 0x0f, b0 >> 4, b1 & 0x0f, b1 >> 4])
+    }
+
+    /// O(1) interpolated time-of-day activity in `[0.0, 1.0]` for active-edge
+    /// index `idx` given period weights `[morning, day, evening, late]`.
+    #[inline]
+    pub(crate) fn char_tod_activity_at(&self, idx: usize, weights: [f32; 4]) -> f32 {
+        let Some(nibs) = self.char_tod_nibbles_at(idx) else {
+            return 1.0;
+        };
+        let sum = weights[0] * f32::from(nibs[0]) + weights[1] * f32::from(nibs[1]) + weights[2] * f32::from(nibs[2]) + weights[3] * f32::from(nibs[3]);
+        (sum / 15.0).clamp(0.0, 1.0)
+    }
+
+    /// O(1) time-of-day activity in `[0.0, 1.0]` for stretch `e` given period
+    /// weights `[morning, day, evening, late]`.
+    ///
+    /// Returns `1.0` when `!has_tod()`, `0.0` when `has_tod()` and `e` is
+    /// inactive, and `clamp(sum(weights[p] * nibble_p / 15.0), 0.0, 1.0)` for
+    /// active edges.
+    #[inline]
+    pub fn char_tod_activity(&self, e: usize, weights: [f32; 4]) -> f32 {
+        if !self.has_tod() {
+            return 1.0;
+        }
+        let Some(idx) = self.char_active_index(e) else {
+            return 0.0;
+        };
+        self.char_tod_activity_at(idx, weights)
     }
 
     /// Raw 4-bit score (`0..=15`) for stretch `e` and channel `slot`.
@@ -671,6 +788,39 @@ pub fn pack_sparse_nibbles(n_edges: usize, n_channels: usize, entries: &[(u32, &
     Ok((active_bits, rank_dir, values))
 }
 
+/// Packs 4-bit time-of-day activity nibbles `[morning, day, evening, late]`
+/// (`0..=15`) aligned 1:1 with the active edges marked in `active_bits`.
+///
+/// `entries` must contain unique active edge IDs `< n_edges` with nibbles in
+/// `0..=15`; any active edge absent from `entries` gets `[0, 0, 0, 0]`.
+pub fn pack_tod_periods(n_edges: usize, active_bits: &[u64], entries: &[(u32, [u8; 4])]) -> Result<Vec<u8>> {
+    let rank_dir = build_rank_dir(active_bits, n_edges)?;
+    let n_active = *rank_dir.last().unwrap_or(&0) as usize;
+    let mut out = vec![0u8; n_active.checked_mul(2).context("tod_periods length overflows")?];
+    let mut seen = vec![false; n_active];
+    for &(edge, nibs) in entries {
+        ensure!((edge as usize) < n_edges, "edge {edge} out of range ({n_edges})");
+        for &v in &nibs {
+            ensure!(v <= 15, "edge {edge} tod nibble {v} exceeds 4-bit range (0..=15)");
+        }
+        let e = edge as usize;
+        let w = e >> 6;
+        let bit = 1u64 << (e & 63);
+        ensure!(active_bits[w] & bit != 0, "tod_periods edge {edge} is not active in active_bits");
+        let block = e >> 9;
+        let mut idx = rank_dir[block] as usize;
+        for &bits in &active_bits[(block << 3)..w] {
+            idx += bits.count_ones() as usize;
+        }
+        idx += (active_bits[w] & (bit - 1)).count_ones() as usize;
+        ensure!(!seen[idx], "duplicate tod_periods edge {edge}");
+        seen[idx] = true;
+        out[idx * 2] = nibs[0] | (nibs[1] << 4);
+        out[idx * 2 + 1] = nibs[2] | (nibs[3] << 4);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,6 +887,7 @@ mod tests {
                     active_bits: &active_bits,
                     rank_dir: &rank_dir,
                     values: &values,
+                    tod_periods: &[],
                     meta: &meta,
                 },
             )
@@ -1008,6 +1159,7 @@ mod tests {
                 active_bits: &active_bits,
                 rank_dir: &rank_dir,
                 values: &values,
+                tod_periods: &[],
                 meta: &serde_json::json!({"source": "test"}),
             },
         )
@@ -1052,6 +1204,162 @@ mod tests {
         g_big.try_load_character_with_verify(&lazy_path, false).unwrap();
         assert_eq!(g_big.char_scores_packed(550), None);
         assert_eq!(g_big.char_raw_nibble(550, 0), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tod_periods_roundtrip_backwards_compat_validation_and_restamp() {
+        let dir = tmp_dir("tod");
+        let n_edges = 600usize;
+        let graph_id = [0x55; 16];
+        let channels = vec![ChannelMeta::builtin(CH_VIBRANT), ChannelMeta::builtin(CH_NIGHTLIFE)];
+        let entries: [(u32, &[u8]); 3] = [(1, &[12, 0]), (65, &[8, 15]), (520, &[10, 10])];
+        let (active_bits, rank_dir, values) = pack_sparse_nibbles(n_edges, 2, &entries).unwrap();
+        let ch_bytes = serde_json::to_vec(&channels).unwrap();
+
+        // 1. Backwards compatibility: without tod_periods, char_id equals Phase 1 compute_char_id,
+        // has_tod() is false, and char_tod_activity() returns 1.0 everywhere.
+        let p_no_tod = dir.join("no_tod.char");
+        save_character_for(
+            &p_no_tod,
+            graph_id,
+            CharacterPayload {
+                channels: &channels,
+                active_bits: &active_bits,
+                rank_dir: &rank_dir,
+                values: &values,
+                tod_periods: &[],
+                meta: &serde_json::json!({"source": "test"}),
+            },
+        )
+        .unwrap();
+        let mut g_no_tod = synth_graph(n_edges, graph_id);
+        g_no_tod.try_load_character(&p_no_tod).unwrap();
+        assert!(!g_no_tod.has_tod());
+        assert_eq!(g_no_tod.char_tod_nibbles(1), None);
+        assert_eq!(g_no_tod.char_tod_activity(1, [0.0, 0.0, 0.0, 1.0]), 1.0);
+        assert_eq!(g_no_tod.char_tod_activity(0, [1.0, 0.0, 0.0, 0.0]), 1.0);
+        let id_no_tod = compute_char_id(&ch_bytes, &active_bits, &values);
+        assert_eq!(g_no_tod.char_id_hex().unwrap(), sha256::hex(&id_no_tod));
+
+        // 2. With tod_periods: char_id changes, round-trips cleanly across superblocks,
+        // and char_tod_activity computes exact weighted dot product clamped to [0, 1].
+        let tod_periods = pack_tod_periods(n_edges, &active_bits, &[(1, [15, 12, 3, 0]), (65, [0, 3, 12, 15]), (520, [15, 15, 15, 15])]).unwrap();
+        assert_eq!(tod_periods.len(), 6);
+        let p_tod = dir.join("with_tod.char");
+        save_character_for(
+            &p_tod,
+            graph_id,
+            CharacterPayload {
+                channels: &channels,
+                active_bits: &active_bits,
+                rank_dir: &rank_dir,
+                values: &values,
+                tod_periods: &tod_periods,
+                meta: &serde_json::json!({"source": "test"}),
+            },
+        )
+        .unwrap();
+        let mut g_tod = synth_graph(n_edges, graph_id);
+        g_tod.try_load_character(&p_tod).unwrap();
+        assert!(g_tod.has_tod());
+        assert_ne!(g_tod.char_id_hex(), g_no_tod.char_id_hex());
+        assert_eq!(g_tod.char_tod_nibbles(1), Some([15, 12, 3, 0]));
+        assert_eq!(g_tod.char_tod_nibbles(65), Some([0, 3, 12, 15]));
+        assert_eq!(g_tod.char_tod_nibbles(520), Some([15, 15, 15, 15]));
+        assert_eq!(g_tod.char_tod_nibbles(0), None);
+        assert!((g_tod.char_tod_activity(1, [1.0, 0.0, 0.0, 0.0]) - 1.0).abs() < 1e-6);
+        assert!((g_tod.char_tod_activity(1, [0.0, 0.0, 0.0, 1.0]) - 0.0).abs() < 1e-6);
+        assert!((g_tod.char_tod_activity(65, [0.0, 0.0, 0.5, 0.5]) - (13.5 / 15.0)).abs() < 1e-6);
+        assert_eq!(g_tod.char_tod_activity(0, [1.0, 0.0, 0.0, 0.0]), 0.0);
+
+        // 3. Restamp carries tod_periods and preserves char_id.
+        let dst_gid = [0x88; 16];
+        let p_restamp = dir.join("restamped_tod.char");
+        restamp_character(&p_tod, &graph_id, &p_restamp, dst_gid, n_edges).unwrap();
+        let mut g_re = synth_graph(n_edges, dst_gid);
+        g_re.try_load_character(&p_restamp).unwrap();
+        assert!(g_re.has_tod());
+        assert_eq!(g_re.char_id_hex(), g_tod.char_id_hex());
+        assert_eq!(g_re.char_tod_nibbles(65), Some([0, 3, 12, 15]));
+
+        // 4. Reject mismatched tod_periods length (in save_character_for AND load).
+        assert!(
+            save_character_for(
+                &dir.join("bad_len.char"),
+                graph_id,
+                CharacterPayload {
+                    channels: &channels,
+                    active_bits: &active_bits,
+                    rank_dir: &rank_dir,
+                    values: &values,
+                    tod_periods: &[0x12, 0x34, 0x56],
+                    meta: &serde_json::json!({}),
+                },
+            )
+            .is_err()
+        );
+        let bad_tod = [0x12u8, 0x34, 0x56];
+        let bad_cid = compute_char_id_with_tod(&ch_bytes, &active_bits, &values, &bad_tod);
+        let bad_meta = serde_json::to_vec(&serde_json::json!({
+            "format": CHAR_FORMAT,
+            "graph_id": sha256::hex(&graph_id),
+            "char_id": sha256::hex(&bad_cid),
+        }))
+        .unwrap();
+        let bad_p = dir.join("bad_tod_raw.char");
+        sections::write_atomic(
+            &bad_p,
+            CHAR_MAGIC,
+            &[
+                ("graph_id", &graph_id),
+                ("char_id", &bad_cid),
+                ("meta", &bad_meta),
+                ("channels", &ch_bytes),
+                ("active_bits", bytemuck::cast_slice(&active_bits)),
+                ("rank_dir", bytemuck::cast_slice(&rank_dir)),
+                ("values", &values),
+                ("tod_periods", &bad_tod),
+            ],
+        )
+        .unwrap();
+        let mut g_bad = synth_graph(n_edges, graph_id);
+        assert!(g_bad.try_load_character(&bad_p).is_err());
+
+        // 5. Tampering tod_periods breaks char_id verification.
+        let mut tampered_tod = tod_periods.clone();
+        tampered_tod[0] ^= 0x0f;
+        let orig_cid = compute_char_id_with_tod(&ch_bytes, &active_bits, &values, &tod_periods);
+        let orig_meta = serde_json::to_vec(&serde_json::json!({
+            "format": CHAR_FORMAT,
+            "graph_id": sha256::hex(&graph_id),
+            "char_id": sha256::hex(&orig_cid),
+        }))
+        .unwrap();
+        let tamp_p = dir.join("tampered_tod.char");
+        sections::write_atomic(
+            &tamp_p,
+            CHAR_MAGIC,
+            &[
+                ("graph_id", &graph_id),
+                ("char_id", &orig_cid),
+                ("meta", &orig_meta),
+                ("channels", &ch_bytes),
+                ("active_bits", bytemuck::cast_slice(&active_bits)),
+                ("rank_dir", bytemuck::cast_slice(&rank_dir)),
+                ("values", &values),
+                ("tod_periods", &tampered_tod),
+            ],
+        )
+        .unwrap();
+        assert!(g_bad.try_load_character(&tamp_p).is_err());
+
+        // 6. Duplicate edge IDs are rejected by `pack_tod_periods`.
+        assert!(
+            pack_tod_periods(n_edges, &active_bits, &[(1, [15, 10, 2, 0]), (1, [1, 2, 3, 4])]).is_err(),
+            "duplicate edge ID in pack_tod_periods must be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
