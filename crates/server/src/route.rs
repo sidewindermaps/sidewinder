@@ -8,7 +8,8 @@ use crate::gates::Capability;
 use crate::place_source::{AlongAsk, OpenFilter, PlaceFilter};
 use crate::shape::{Attribution, GeometryFormat, Leg, RouteAnswer, ShapeOptions, ShapedMeta, shape_legs_full};
 use crate::{
-    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, cues, gates, pass_by, pass_places, profiles, read_body, refs, street,
+    App, Avoid, DISCONNECTED_MAPS, Map, PassPlaces, Problem, QUEUE_WAIT, Waypoint, cues, gates, pass_by, pass_places, profiles, read_body, refs, stopped,
+    street,
 };
 use axum::Json;
 use axum::extract::State;
@@ -24,13 +25,24 @@ use sidewinder_core::cost::Metric;
 use sidewinder_core::graph;
 use sidewinder_core::plan;
 use sidewinder_core::route::Route;
-use sidewinder_core::search::{SearchControl, Snap};
+use sidewinder_core::search::{SearchControl, SearchStopped, Snap};
 use sidewinder_core::summary::SummaryLeg;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 pub(crate) const MAX_POINTS: usize = 30;
+
+/// Maximum helper search workers borrowed for parallel multi-stop `/v1/route`
+/// legs (4 threads total including the request's own worker, matching
+/// `/v1/matrix` and `/v1/isochrone` to bound concurrent `Search` workspace
+/// retention and keep per-request helper bursts fair under concurrent load).
+const MAX_LEG_HELPERS: usize = 3;
+
+/// Minimum remaining request work budget before borrowing helper threads for
+/// parallel multi-stop legs, keeping tiny artificial test budgets sequential.
+const PARALLEL_MIN_LEG_BUDGET: usize = 4096;
 
 fn default_true() -> bool {
     true
@@ -253,6 +265,28 @@ fn validate_alternatives_request(body: &RouteBody) -> Result<(), Problem> {
         return Err(Problem::bad("alternatives requires exactly 2 waypoints (origin and destination)."));
     }
     Ok(())
+}
+
+fn snap_same(a: &Snap, b: &Snap) -> bool {
+    a.edge == b.edge
+        && a.frac.to_bits() == b.frac.to_bits()
+        && a.seg == b.seg
+        && a.dir == b.dir
+        && a.point[0].to_bits() == b.point[0].to_bits()
+        && a.point[1].to_bits() == b.point[1].to_bits()
+        && a.dist_m.to_bits() == b.dist_m.to_bits()
+        && a.original.map(|p| [p[0].to_bits(), p[1].to_bits()]) == b.original.map(|p| [p[0].to_bits(), p[1].to_bits()])
+}
+
+struct LegOutcome {
+    found: Result<(Route, Arc<Metric<'static>>, Vec<pass_by::Outcome>), Problem>,
+    leg_control: SearchControl,
+    leg_metric: Arc<Metric<'static>>,
+    first: usize,
+    detour_limit_m: Option<f64>,
+    ends: (Snap, Snap),
+    relocated_b: bool,
+    was_preparing: bool,
 }
 
 fn notify_customizer(customize: CustomizeAccess, map: &Map, p: &sidewinder_core::cost::Params, public_hit_recorded: &mut Vec<*const Map>) {
@@ -529,61 +563,201 @@ impl App {
                 }
             }
         }
-        for i in 0..plan.len() {
+        let run_single_leg = |i: usize, ends_i: (Snap, Snap), mut leg: SearchControl, abort: Option<Arc<AtomicBool>>| -> LegOutcome {
             let (map, m) = (plan[i], &metrics[i]);
-            let mut leg = control.leg_of(drive.as_ref());
-            let (a, b) = ends[i];
-            if profiles::preparing_leg(map, &m.p, a.point, b.point) {
+            let (a, b) = ends_i;
+            let was_preparing = profiles::preparing_leg(map, &m.p, a.point, b.point);
+            if was_preparing {
                 leg.max_settled = leg.max_settled.max(profiles::PREPARING_SETTLED);
-                // Its own weights, made in the background where the
-                // region's customizer is on and the key may ask; this
-                // leg goes on as it is.
-                notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
             }
+            let search_ctrl = match abort {
+                Some(flag) => leg.with_abort(flag),
+                None => leg.clone(),
+            };
             let passing: Vec<&pass_by::PassBy> = pass_bys.iter().filter(|x| x.leg == i).collect();
             let search = |a: &Snap, b: &Snap| {
                 let leg_metric = map.leg_metric(m, a, b);
                 let (found, first, detour_limit_m) = if passing.is_empty() {
-                    let (found, ladder) = map.search_capped_with(&leg_metric, a, b, &leg, None, usize::MAX);
+                    let (found, ladder) = map.search_capped_with(&leg_metric, a, b, &search_ctrl, None, usize::MAX);
                     (found.map(|(r, m)| (r, m, Vec::new())), ladder.first, ladder.detour_limit_m)
                 } else {
-                    let (found, first) = map.search_passing_counted(&leg_metric, a, b, &leg, &passing, pass_by::PASS_WORK);
+                    let (found, first) = map.search_passing_counted(&leg_metric, a, b, &search_ctrl, &passing, pass_by::PASS_WORK);
                     (found, first, None)
                 };
                 (found, leg_metric, first, detour_limit_m)
             };
             let (mut found, mut leg_metric, mut first, mut detour_limit_m) = search(&a, &b);
+            let mut final_ends = (a, b);
+            let mut relocated_b = false;
             // An end shut in a small piece of the map: moved to the
             // nearest street off it, within 500 m, and searched again. A
             // stop the leg before ended at stays where it ended.
-            if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() {
+            if matches!(&found, Err(e) if e.code == "no_route") && !m.is_car() && !search_ctrl.is_cancelled() {
                 let move_a = i == 0 || !std::ptr::eq(plan[i - 1], map);
                 let opened = map.opened(m);
                 if let Some((na, nb)) =
                     map.snapper
                         .off_islands_with_heading(map.g, opened.as_ref().unwrap_or(m), &leg_metric, &a, &b, move_a, headings[i], headings[i + 1])
+                    && !search_ctrl.is_cancelled()
                     && let (again @ Ok(_), again_metric, again_first, again_limit) = search(&na, &nb)
                 {
                     (found, leg_metric, detour_limit_m) = (again, again_metric, again_limit);
                     first = first.max(again_first);
-                    ends[i] = (na, nb);
-                    if i + 1 < plan.len() && std::ptr::eq(plan[i + 1], map) {
-                        ends[i + 1].0 = nb;
-                    }
+                    final_ends = (na, nb);
+                    relocated_b = !snap_same(&nb, &b);
                 }
             }
-            // A costly leg asks for its profile's own weights afterwards,
-            // so the next one like it is searched exactly; this one has its
-            // answer already, or ran out, or its client went away. Costly by
-            // its first search, the one its own weights speed up.
-            if effective_customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first) {
-                notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
+            LegOutcome {
+                found,
+                leg_control: leg,
+                leg_metric,
+                first,
+                detour_limit_m,
+                ends: final_ends,
+                relocated_b,
+                was_preparing,
             }
-            profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, first);
-            searched.push(found?);
-            leg_controls.push(leg);
-            leg_metrics.push(leg_metric);
-            detour_limits.push(detour_limit_m);
+        };
+
+        // Keep car trips (`drive.is_some()`) sequential because all car legs
+        // share one `car::REQUEST_WORK` allowance; running them concurrently
+        // could race non-deterministically near the 16M exhaustion cliff.
+        // For non-car trips, each leg has its own `for_leg()` budget; skip
+        // helper borrowing on short 2–3 leg routes where every leg is a direct
+        // Turn-Table CCH hit (~1–3 ms sequentially).
+        let all_fast_tt = plan.len() < 4
+            && pass_bys.is_empty()
+            && headings.iter().all(Option::is_none)
+            && (0..plan.len()).all(|i| {
+                sidewinder_core::hierarchy::turn_table::metric_eligible(&metrics[i]).is_some()
+                    && (!plan[i].rider_ends || sidewinder_core::rider_ends::View::for_leg(&metrics[i], ends[i].0.edge, ends[i].1.edge).is_none())
+            });
+        let helpers = if plan.len() >= 2
+            && drive.is_none()
+            && !all_fast_tt
+            && !control.is_cancelled()
+            && control.work.remaining() >= PARALLEL_MIN_LEG_BUDGET
+            && self.admission.workers() > 1
+        {
+            let want = (plan.len() - 1).min(MAX_LEG_HELPERS).min(self.admission.workers().saturating_sub(1));
+            self.admission.try_helpers(want)
+        } else {
+            Vec::new()
+        };
+
+        if helpers.is_empty() {
+            for i in 0..plan.len() {
+                let (map, m) = (plan[i], &metrics[i]);
+                let outcome = run_single_leg(i, ends[i], control.leg_of(drive.as_ref()), None);
+                if outcome.was_preparing {
+                    // Its own weights, made in the background where the
+                    // region's customizer is on and the key may ask; this
+                    // leg goes on as it is.
+                    notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
+                }
+                ends[i] = outcome.ends;
+                if outcome.relocated_b && i + 1 < plan.len() && std::ptr::eq(plan[i + 1], map) {
+                    ends[i + 1].0 = ends[i].1;
+                }
+                // A costly leg asks for its profile's own weights afterwards,
+                // so the next one like it is searched exactly; this one has its
+                // answer already, or ran out, or its client went away. Costly by
+                // its first search, the one its own weights speed up.
+                if effective_customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, outcome.first) {
+                    notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
+                }
+                profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, outcome.first);
+                searched.push(outcome.found?);
+                leg_controls.push(outcome.leg_control);
+                leg_metrics.push(outcome.leg_metric);
+                detour_limits.push(outcome.detour_limit_m);
+            }
+        } else {
+            // Per-leg abort flags + `earliest_fail` guarantee deterministic
+            // lowest-index error reporting: a failing leg `i` cancels all later
+            // legs `j > i` immediately without disturbing any earlier leg `k < i`.
+            let n_legs = plan.len();
+            let aborts: Vec<Arc<AtomicBool>> = (0..n_legs).map(|_| Arc::new(AtomicBool::new(false))).collect();
+            let earliest_fail = AtomicUsize::new(usize::MAX);
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<LegOutcome>>> = (0..n_legs).map(|_| Mutex::new(None)).collect();
+
+            let run_worker = || {
+                loop {
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n_legs || i >= earliest_fail.load(Ordering::Acquire) || aborts[i].load(Ordering::Acquire) {
+                        break;
+                    }
+                    let outcome = run_single_leg(i, ends[i], control.for_leg(), Some(aborts[i].clone()));
+                    if outcome.found.is_err() && !control.is_cancelled() && !aborts[i].load(Ordering::Acquire) {
+                        earliest_fail.fetch_min(i, Ordering::AcqRel);
+                        for abort in &aborts[i + 1..] {
+                            abort.store(true, Ordering::Release);
+                        }
+                    }
+                    *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+                }
+            };
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(helpers.len());
+                for permit in helpers {
+                    handles.push(s.spawn(move || {
+                        let _permit = permit;
+                        run_worker();
+                    }));
+                }
+                run_worker();
+                for h in handles {
+                    if let Err(panic) = h.join() {
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            });
+
+            // Reduce legs in strict ascending order `0..n_legs`:
+            // - Re-run leg `i` sequentially if leg `i - 1` relocated its
+            //   destination on the same map (cascading seamlessly), or if an
+            //   earlier leg's stale pre-relocation failure aborted/skipped `i`.
+            // - Run customizer notifications and long-leg logs in exact order
+            //   up to any lowest-index failing leg.
+            let mut need_rerun = false;
+            for (i, slot) in slots.into_iter().enumerate() {
+                let (map, m) = (plan[i], &metrics[i]);
+                let parallel = slot.into_inner().unwrap_or_else(PoisonError::into_inner);
+                let outcome = if !need_rerun
+                    && !aborts[i].load(Ordering::Acquire)
+                    && let Some(outcome) = parallel
+                {
+                    outcome
+                } else if control.is_cancelled() {
+                    return Err(stopped(SearchStopped::Cancelled));
+                } else {
+                    run_single_leg(i, ends[i], control.for_leg(), None)
+                };
+                if outcome.was_preparing {
+                    notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
+                }
+                ends[i] = outcome.ends;
+                if effective_customize != CustomizeAccess::Off && profiles::costly_leg(map, &m.p, ends[i].0.point, ends[i].1.point, outcome.first) {
+                    notify_customizer(effective_customize, map, &m.p, &mut public_hit_recorded);
+                }
+                profiles::log_long_leg(map, &m.p, ends[i].0.point, ends[i].1.point, outcome.first);
+                let found = outcome.found?;
+                if outcome.relocated_b && i + 1 < n_legs && std::ptr::eq(plan[i + 1], map) {
+                    ends[i + 1].0 = ends[i].1;
+                    need_rerun = true;
+                } else {
+                    need_rerun = false;
+                }
+                searched.push(found);
+                leg_controls.push(outcome.leg_control);
+                leg_metrics.push(outcome.leg_metric);
+                detour_limits.push(outcome.detour_limit_m);
+            }
         }
         let mut routes = Vec::with_capacity(searched.len());
         let mut metrics: Vec<Arc<Metric<'static>>> = Vec::with_capacity(searched.len());
@@ -1245,6 +1419,347 @@ mod tests {
             metrics.iter().all(|m| Arc::ptr_eq(m, &metrics[0])),
             "every caller receives the single initialized metric"
         );
+    }
+
+    fn strip_route_ms(mut v: Value) -> Value {
+        if let Some(meta) = v.get_mut("meta").and_then(Value::as_object_mut) {
+            meta.remove("ms");
+        }
+        v
+    }
+
+    #[test]
+    fn parallel_multi_stop_matches_sequential_byte_for_byte() {
+        let g = crate::test_util::fixture_graph();
+        let seq_app = App::new(g).with_workers(1);
+        let par_app = App::new(g).with_workers(8);
+
+        let p0 = [-90.2640, 38.6095];
+        let p1 = [-90.2585, 38.6076];
+        let p2 = [-90.2535, 38.6062];
+        let p3 = [-90.2485, 38.6050];
+        let p4 = [-90.2425, 38.6032];
+        let p5 = [-90.2500, 38.6090];
+        let p6 = [-90.2610, 38.6045];
+
+        let cases: Vec<(&str, Value)> = vec![
+            ("bike_2leg_safer", json!({"waypoints": [p0, p2, p4], "mode": "bike", "profile": "safer"})),
+            (
+                "bike_4leg_direct",
+                json!({"waypoints": [p0, p1, p2, p3, p4], "mode": "bike", "profile": "direct"}),
+            ),
+            (
+                "bike_6leg_explore",
+                json!({"waypoints": [p0, p1, p2, p3, p4, p5, p6], "mode": "bike", "profile": "explore"}),
+            ),
+            (
+                "bike_4leg_scofflaw",
+                json!({"waypoints": [p0, p2, p4, p5, p6], "mode": "bike", "profile": "scofflaw"}),
+            ),
+            (
+                "walk_4leg_sides_on",
+                json!({"waypoints": [p0, p1, p2, p3, p4], "mode": "walk", "profile": "chill", "sides": true}),
+            ),
+            (
+                "walk_4leg_sides_off",
+                json!({"waypoints": [p0, p1, p2, p3, p4], "mode": "walk", "profile": "direct", "sides": false}),
+            ),
+            (
+                "custom_prefs_4leg",
+                json!({
+                    "waypoints": [p0, p1, p2, p3, p4],
+                    "mode": "bike",
+                    "profile": "safer",
+                    "preferences": {"busy": 0.4, "parks": 1.8},
+                    "modifiers": {"cargo": true}
+                }),
+            ),
+            (
+                "pass_by_multi_leg",
+                json!({
+                    "waypoints": [
+                        p0,
+                        {"point": p1, "pass": true, "id": "pb1", "maxExtraDuration": 180},
+                        p2,
+                        {"point": p3, "pass": true, "id": "pb2", "within": 60},
+                        p4
+                    ],
+                    "mode": "bike",
+                    "profile": "safer"
+                }),
+            ),
+            (
+                "avoid_overlay_4leg",
+                json!({
+                    "waypoints": [p0, p1, p2, p3, p4],
+                    "mode": "bike",
+                    "profile": "safer",
+                    "avoid": [
+                        {"id": "soft", "point": p2, "radius": 40, "penalty": 180},
+                        {"id": "hard", "point": [-90.2560, 38.6070], "radius": 30, "hard": true}
+                    ]
+                }),
+            ),
+            (
+                "headings_4leg",
+                json!({
+                    "waypoints": [
+                        {"point": p0, "heading": 90, "headingTolerance": 60},
+                        p1,
+                        {"point": p2, "heading": 90, "headingTolerance": 60},
+                        p3,
+                        p4
+                    ],
+                    "mode": "bike",
+                    "profile": "direct"
+                }),
+            ),
+            (
+                "car_4leg_sequential",
+                json!({"waypoints": [p0, p1, p2, p3, p4], "mode": "car", "profile": "fastest"}),
+            ),
+        ];
+
+        for (label, raw) in cases {
+            let body: RouteBody = crate::street::read(raw).unwrap();
+            let seq_ctrl = SearchControl::request();
+            let par_ctrl = SearchControl::request();
+            let seq = strip_route_ms(seq_app.route_controlled(&body, &seq_ctrl).unwrap());
+            let par = strip_route_ms(par_app.route_controlled(&body, &par_ctrl).unwrap());
+            assert_eq!(par, seq, "{label}: parallel JSON diverged from sequential");
+            assert_eq!(
+                serde_json::to_vec(&par).unwrap(),
+                serde_json::to_vec(&seq).unwrap(),
+                "{label}: serialized JSON bytes diverged"
+            );
+            assert_eq!(par_ctrl.work.used(), seq_ctrl.work.used(), "{label}: work.used mismatch");
+            assert_eq!(par_ctrl.work.legs(), seq_ctrl.work.legs(), "{label}: work.legs mismatch");
+            assert_eq!(par_app.admission.search.available_permits(), 8, "{label}: leaked permit");
+        }
+    }
+
+    #[test]
+    fn parallel_multi_stop_tt_cch_skips_short_and_parallelizes_four_plus_legs() {
+        use sidewinder_core::hierarchy::{Junctions, OrderParams, junction_hierarchy, junction_order, turn_table, weights};
+        use sidewinder_core::test_support::{Network, at};
+
+        let side = 16usize;
+        let mut nodes = Vec::with_capacity(side * side);
+        for y in 0..side {
+            for x in 0..side {
+                nodes.push([-900_000_000 + x as i32 * 5000, 380_000_000 + y as i32 * 5000]);
+            }
+        }
+        let mut net = Network::new(&nodes);
+        for y in 0..side {
+            for x in 0..side {
+                let a = (y * side + x) as u32;
+                if x + 1 < side {
+                    net.edge(a, a + 1);
+                }
+                if y + 1 < side {
+                    net.edge(a, a + side as u32);
+                }
+            }
+        }
+        let g: &'static graph::Graph = Box::leak(Box::new(net.build()));
+        let dir = crate::test_util::Temp::new();
+        let j = Junctions::of(g);
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let h = junction_hierarchy(&j, &order).unwrap();
+        let down = h.down();
+        let id = h.id();
+        let hier_path = dir.0.join("grid.swmap.hier");
+        h.write(&hier_path, &json!({"graph": sidewinder_core::hierarchy::stamp_of(g)})).unwrap();
+        let p = Params::builtin("direct", None).unwrap();
+        let wp = weights::Profile::of(g, "direct", &p);
+        let wc = weights::customize(g, &h, &down, &wp);
+        weights::write(&weights::path_for(&hier_path, &wp), g, &id, &wp, &wc, &json!({})).unwrap();
+        let tp = turn_table::Profile::of(g, "direct", &p).unwrap();
+        let tc = turn_table::customize(g, &h, &down, &tp);
+        turn_table::write(&turn_table::path_for(&hier_path, &tp), g, &id, &tp, &tc, &json!({})).unwrap();
+        let pool = Arc::new(sidewinder_core::hierarchy::Pool::load(&hier_path, g).unwrap());
+
+        let seq_app = App::of(Map::new(g).with_hierarchy(Some(pool.clone()))).with_workers(1);
+        let par_app = App::of(Map::new(g).with_hierarchy(Some(pool))).with_workers(8);
+
+        let n_edges = g.n_edges();
+        let wps: Vec<[f64; 2]> = [0, n_edges / 5, (2 * n_edges) / 5, (3 * n_edges) / 5, (4 * n_edges) / 5, n_edges - 1]
+            .into_iter()
+            .map(|e| at(g, e as u32, 0.5).point)
+            .collect();
+
+        // 2-leg plain TT-CCH stays sequential (fast path never borrows helpers);
+        // 5-leg TT-CCH runs in parallel and matches sequential byte-for-byte.
+        let body_2: RouteBody = crate::street::read(json!({"waypoints": &wps[..3], "profile": "direct"})).unwrap();
+        let seq_2 = strip_route_ms(seq_app.route(&body_2).unwrap());
+        let done = AtomicBool::new(false);
+        let min_permits = AtomicUsize::new(8);
+        let par_2 = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    min_permits.fetch_min(par_app.admission.search.available_permits(), Ordering::Relaxed);
+                    std::thread::yield_now();
+                }
+            });
+            let out = strip_route_ms(par_app.route(&body_2).unwrap());
+            done.store(true, Ordering::Relaxed);
+            watcher.join().unwrap();
+            out
+        });
+        assert_eq!(par_2, seq_2, "tt_2leg: TT-CCH multi-stop diverged");
+        assert_eq!(min_permits.load(Ordering::Relaxed), 8, "tt_2leg: borrowed helpers on 2-leg static TT-CCH");
+
+        let body_5: RouteBody = crate::street::read(json!({"waypoints": &wps[..], "profile": "direct"})).unwrap();
+        let seq_5 = strip_route_ms(seq_app.route(&body_5).unwrap());
+        let par_5 = strip_route_ms(par_app.route(&body_5).unwrap());
+        assert_eq!(par_5, seq_5, "tt_5leg: TT-CCH multi-stop diverged");
+        assert_eq!(par_app.admission.search.available_permits(), 8);
+    }
+
+    #[test]
+    fn parallel_multi_stop_returns_lowest_index_leg_error_deterministically() {
+        // Grid A (30x30 = 1740 edges = 3480 directed edges) and disconnected Grid B
+        // (11x11 = 220 edges = 440 directed edges, >= MIN_NETWORK_EDGES = 200)
+        // separated by > 1 km so island relocation cannot bridge them.
+        // Under `max_settled = 500`:
+        // - A search starting on Grid B targeting Grid A exhausts all <=440 directed
+        //   edges and returns `no_route` (faster than 500 settles).
+        // - A corner-to-corner or cross-grid search starting on Grid A hits
+        //   `max_settled = 500` and returns `search_exhausted`.
+        let mut nodes = Vec::new();
+        for (side, x0) in [(30u32, 0i32), (11u32, 500_000i32)] {
+            for i in 0..side * side {
+                nodes.push([x0 + (i % side) as i32 * 10_000, (i / side) as i32 * 10_000]);
+            }
+        }
+        let mut n = crate::support::Network::new(&nodes);
+        for (side, first) in [(30u32, 0u32), (11u32, 900u32)] {
+            for i in 0..side * side {
+                let (x, y) = (i % side, i / side);
+                if x + 1 < side {
+                    n.edge(first + i, first + i + 1);
+                }
+                if y + 1 < side {
+                    n.edge(first + i, first + i + side);
+                }
+            }
+        }
+        let g: &'static graph::Graph = Box::leak(Box::new(n.build()));
+        let seq_app = App::of(Map::new(g)).with_workers(1);
+        let par_app = App::of(Map::new(g)).with_workers(8);
+
+        let a_sw = [0.0005, 0.0005];
+        let a_near = [0.0015, 0.0005];
+        let a_ne = [0.0285, 0.0285];
+        let b_sw = [0.0505, 0.0005];
+        let b_near = [0.0515, 0.0005];
+
+        let tight_ctrl = || SearchControl {
+            max_settled: 500,
+            ..SearchControl::request()
+        };
+        let cases: &[(&str, &[[f64; 2]], &str)] = &[
+            // Leg 0 (`a_sw -> a_ne`): `search_exhausted` (500 settles);
+            // Leg 2 (`b_sw -> a_sw`): `no_route` (<=440 settles, finishes faster on helper!).
+            ("leg0_exhausted_later_leg_no_route", &[a_sw, a_ne, b_sw, a_sw], "search_exhausted"),
+            // Leg 0 (`b_sw -> a_sw`): `no_route`; Leg 1 (`a_sw -> a_ne`): `search_exhausted`.
+            ("leg0_no_route_leg1_exhausted", &[b_sw, a_sw, a_ne], "no_route"),
+            // Leg 0 ok (`a_sw -> a_near`), Leg 1 `search_exhausted`, Leg 2 `no_route`.
+            ("leg0_ok_leg1_exhausted_leg2_no_route", &[a_sw, a_near, b_sw, a_sw], "search_exhausted"),
+            // Leg 0 ok (`b_sw -> b_near`), Leg 1 `no_route`, Leg 2 `search_exhausted`.
+            ("leg0_ok_leg1_no_route_leg2_exhausted", &[b_sw, b_near, a_sw, a_ne], "no_route"),
+        ];
+
+        for &(label, pts, expected_code) in cases {
+            let body: RouteBody = crate::street::read(json!({"waypoints": pts, "profile": "direct"})).unwrap();
+            let seq_err = seq_app.route_controlled(&body, &tight_ctrl()).unwrap_err();
+            assert_eq!(seq_err.code, expected_code, "{label}: sequential baseline error");
+            for run in 0..20 {
+                let ctrl = tight_ctrl();
+                let par_err = par_app.route_controlled(&body, &ctrl).unwrap_err();
+                assert_eq!(par_err.code, seq_err.code, "{label} run {run}: wrong error code");
+                assert_eq!(par_err.status, seq_err.status, "{label} run {run}: wrong status");
+                assert_eq!(par_err.message, seq_err.message, "{label} run {run}: wrong message");
+                assert!(!ctrl.cancelled.load(Ordering::Relaxed), "{label}: mutated caller cancelled");
+                assert_eq!(par_app.admission.search.available_permits(), 8, "{label}: leaked permit");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_multi_stop_respects_helper_reserve_and_zero_helper_fallback() {
+        let g = crate::test_util::fixture_graph();
+        let seq_app = App::new(g).with_workers(1);
+        let par_app = Arc::new(App::new(g).with_workers(8));
+        assert_eq!(par_app.admission.helper_reserve(), 2);
+
+        let body: RouteBody = crate::street::read(json!({
+            "waypoints": [
+                [-90.2640, 38.6095],
+                [-90.2585, 38.6076],
+                [-90.2535, 38.6062],
+                [-90.2485, 38.6050],
+                [-90.2425, 38.6032]
+            ],
+            "mode": "bike",
+            "profile": "safer"
+        }))
+        .unwrap();
+        let expected = strip_route_ms(seq_app.route(&body).unwrap());
+
+        // 1. Only reserved permits remain (6 of 8 held): 0 helpers borrowed, exact parity, reserve untouched.
+        let held_non_reserved = par_app.admission.search.clone().try_acquire_many_owned(6).unwrap();
+        assert_eq!(par_app.admission.search.available_permits(), 2);
+        let done = AtomicBool::new(false);
+        let min_permits = AtomicUsize::new(2);
+        let got = std::thread::scope(|s| {
+            let watcher = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    min_permits.fetch_min(par_app.admission.search.available_permits(), Ordering::Relaxed);
+                    std::thread::yield_now();
+                }
+            });
+            let out = strip_route_ms(par_app.route(&body).unwrap());
+            done.store(true, Ordering::Relaxed);
+            watcher.join().unwrap();
+            out
+        });
+        assert_eq!(got, expected);
+        assert_eq!(min_permits.load(Ordering::Relaxed), 2, "helper borrowing dipped into reserve");
+        drop(held_non_reserved);
+        assert_eq!(par_app.admission.search.available_permits(), 8);
+
+        // 2. All 8 permits held (0 available): falls back cleanly without deadlock.
+        let held_all = par_app.admission.search.clone().try_acquire_many_owned(8).unwrap();
+        assert_eq!(strip_route_ms(par_app.route(&body).unwrap()), expected);
+        drop(held_all);
+        assert_eq!(par_app.admission.search.available_permits(), 8);
+
+        // 3. Heavy concurrent multi-stop fan-out across 8 threads completes without deadlock or divergence.
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let app = par_app.clone();
+                    let body = &body;
+                    let expected = &expected;
+                    s.spawn(move || {
+                        let out = strip_route_ms(app.route(body).unwrap());
+                        assert_eq!(&out, expected);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(par_app.admission.search.available_permits(), 8);
     }
 
     #[test]

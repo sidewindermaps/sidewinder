@@ -12,7 +12,6 @@ use crate::{
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
-    sync::atomic::Ordering as AtomicOrdering,
 };
 
 // Bound the added work on trips where this proof cannot decide. No state is
@@ -84,7 +83,7 @@ pub(super) fn longer_than(g: &Graph, dist: Option<&DistancePotentials>, a: &Snap
     let mut settled = 0;
     let mut work = control.batch();
     while let Some(Item { bound, distance: d, node }) = heap.pop() {
-        if control.cancelled.load(AtomicOrdering::Relaxed) {
+        if control.is_cancelled() {
             return (false, settled);
         }
         if d > distances[&node] {
