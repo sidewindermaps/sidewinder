@@ -850,7 +850,19 @@ fn solve_supernode(
             let u_lo = worker.rank_buf.up_off[arc_i] as usize;
             let u_hi = worker.rank_buf.up_off[arc_i + 1] as usize;
             let bu = &worker.rank_buf.up_entries[u_lo..u_hi];
-            if !bu.is_empty() {
+            if bu.len() == 1 {
+                let e = bu[0];
+                debug_assert!(e.w.is_finite());
+                m_perf[(off_j + e.a as usize) * p_f + (off_u + e.b as usize)] = e.w;
+                let w1 = f64::from(e.w);
+                let t_row = &t_u[e.b as usize * d_u..(e.b as usize + 1) * d_u];
+                let dst_vec = &mut worker.xu_rows[e.a as usize];
+                for (q_u, &tv) in t_row.iter().enumerate() {
+                    if tv.is_finite() {
+                        dst_vec.push(((u_rel + q_u) as u32, (w1 + tv) as f32));
+                    }
+                }
+            } else if !bu.is_empty() {
                 worker.acc_f64.clear();
                 worker.acc_f64.resize(d_x * d_u, f64::INFINITY);
                 for &e in bu {
@@ -881,7 +893,24 @@ fn solve_supernode(
             let d_lo = worker.rank_buf.down_off[arc_i] as usize;
             let d_hi = worker.rank_buf.down_off[arc_i + 1] as usize;
             let bd = &worker.rank_buf.down_entries[d_lo..d_hi];
-            if !bd.is_empty() {
+            if bd.len() == 1 {
+                let e = bd[0];
+                debug_assert!(e.w.is_finite());
+                m_perf[(off_u + e.a as usize) * p_f + (off_j + e.b as usize)] = e.w;
+                let w2 = f64::from(e.w);
+                let q_u = e.a as usize;
+                let b_x = e.b as usize;
+                for p_u in 0..d_u {
+                    let tv = t_u[p_u * d_u + q_u];
+                    if tv.is_finite() {
+                        worker.active_k.push((u_rel + p_u) as u32);
+                        let val = (tv + w2) as f32;
+                        for b in 0..d_x {
+                            worker.u_in_to_x_by_k.push(if b == b_x { val } else { f32::INFINITY });
+                        }
+                    }
+                }
+            } else if !bd.is_empty() {
                 worker.acc_f64.clear();
                 worker.acc_f64.resize(d_u * d_x, f64::INFINITY);
                 for &e in bd {
@@ -1277,52 +1306,66 @@ fn filter_basic_against_perfect_block(
     if basic.is_empty() {
         return (0, 0);
     }
+    if d_u == 0 || d_v == 0 {
+        debug_assert!(basic.is_empty(), "non-empty basic entries with zero-degree endpoint");
+        return (0, 0);
+    }
     let cells = d_u * d_v;
-    let mut a_pb_stack = [f64::INFINITY; 16];
-    let mut m_perf_stack = [f64::INFINITY; 16];
+    // Zero-init stack arrays and overwrite on the first pass (`a = 0` / `b = 0`)
+    // so Darwin/ARM64 avoids two unconditional 128-byte `_memset_pattern16` calls per arc.
+    let mut a_pb_stack = [0.0f64; 16];
+    let mut m_perf_stack = [0.0f64; 16];
     let (a_pb, m_perf): (&mut [f64], &mut [f64]) = if cells <= 16 {
         (&mut a_pb_stack[..cells], &mut m_perf_stack[..cells])
     } else {
         a_pb_heap.clear();
-        a_pb_heap.resize(cells, f64::INFINITY);
+        a_pb_heap.resize(cells, 0.0);
         m_perf_heap.clear();
-        m_perf_heap.resize(cells, f64::INFINITY);
+        m_perf_heap.resize(cells, 0.0);
         (a_pb_heap.as_mut_slice(), m_perf_heap.as_mut_slice())
     };
 
-    for a in 0..d_u {
+    let row0 = &m_perf_full[row_off * p_f + col_off..row_off * p_f + col_off + d_v];
+    for p in 0..d_u {
+        let tu = t_u[p * d_u];
+        let dst = &mut a_pb[p * d_v..(p + 1) * d_v];
+        for (dc, &wf) in dst.iter_mut().zip(row0.iter()) {
+            *dc = tu + f64::from(wf);
+        }
+    }
+    for a in 1..d_u {
         let p_row = &m_perf_full[(row_off + a) * p_f + col_off..(row_off + a) * p_f + col_off + d_v];
-        for (b, &wf) in p_row.iter().enumerate() {
-            if !wf.is_finite() {
+        for p in 0..d_u {
+            let tu = t_u[p * d_u + a];
+            if !tu.is_finite() {
                 continue;
             }
-            let w = f64::from(wf);
-            for p in 0..d_u {
-                let tu = t_u[p * d_u + a];
-                if tu.is_finite() {
-                    let c = tu + w;
-                    let idx = p * d_v + b;
-                    if c < a_pb[idx] {
-                        a_pb[idx] = c;
-                    }
+            let dst = &mut a_pb[p * d_v..(p + 1) * d_v];
+            for (dc, &wf) in dst.iter_mut().zip(p_row.iter()) {
+                let c = tu + f64::from(wf);
+                if c < *dc {
+                    *dc = c;
                 }
             }
         }
     }
+    let tv0 = &t_v[..d_v];
     for p in 0..d_u {
         let a_row = &a_pb[p * d_v..(p + 1) * d_v];
         let mp_row = &mut m_perf[p * d_v..(p + 1) * d_v];
-        for (b, &apb) in a_row.iter().enumerate() {
+        let apb0 = a_row[0];
+        for (mp, &tv) in mp_row.iter_mut().zip(tv0.iter()) {
+            *mp = apb0 + tv;
+        }
+        for (b, &apb) in a_row.iter().enumerate().skip(1) {
             if !apb.is_finite() {
                 continue;
             }
             let tv_row = &t_v[b * d_v..(b + 1) * d_v];
-            for (q, &tv) in tv_row.iter().enumerate() {
-                if tv.is_finite() {
-                    let c = apb + tv;
-                    if c < mp_row[q] {
-                        mp_row[q] = c;
-                    }
+            for (mp, &tv) in mp_row.iter_mut().zip(tv_row.iter()) {
+                let c = apb + tv;
+                if c < *mp {
+                    *mp = c;
                 }
             }
         }
@@ -1366,4 +1409,200 @@ fn filter_basic_against_perfect_block(
     let dropped_entries = (basic.len() - kept) as u64;
     let dropped_dir = u64::from(kept == 0);
     (dropped_entries, dropped_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_u32(state: &mut u64) -> u32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*state >> 32) as u32
+    }
+
+    fn gen_f64_turn(state: &mut u64) -> f64 {
+        match next_u32(state) % 4 {
+            0 => f64::INFINITY,
+            1 => 0.0,
+            _ => f64::from((next_u32(state) % 40) as f32 * 0.5),
+        }
+    }
+
+    fn gen_f32_weight(state: &mut u64) -> f32 {
+        match next_u32(state) % 4 {
+            0 => f32::INFINITY,
+            1 => 0.0,
+            _ => (next_u32(state) % 60) as f32 * 0.25,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_filter_basic(
+        basic: &[WitEntry],
+        pins: Option<&[bool]>,
+        m_perf_full: &[f32],
+        p_f: usize,
+        row_off: usize,
+        col_off: usize,
+        d_u: usize,
+        d_v: usize,
+        t_u: &[f64],
+        t_v: &[f64],
+    ) -> (Vec<WitEntry>, u64, u64) {
+        let mut a_pb = vec![f64::INFINITY; d_u * d_v];
+        let mut m_perf = vec![f64::INFINITY; d_u * d_v];
+        for a in 0..d_u {
+            for b in 0..d_v {
+                let wf = m_perf_full[(row_off + a) * p_f + col_off + b];
+                if !wf.is_finite() {
+                    continue;
+                }
+                let w = f64::from(wf);
+                for p in 0..d_u {
+                    let tu = t_u[p * d_u + a];
+                    if tu.is_finite() {
+                        let c = tu + w;
+                        if c < a_pb[p * d_v + b] {
+                            a_pb[p * d_v + b] = c;
+                        }
+                    }
+                }
+            }
+        }
+        for p in 0..d_u {
+            for b in 0..d_v {
+                let apb = a_pb[p * d_v + b];
+                if !apb.is_finite() {
+                    continue;
+                }
+                for q in 0..d_v {
+                    let tv = t_v[b * d_v + q];
+                    if tv.is_finite() {
+                        let c = apb + tv;
+                        if c < m_perf[p * d_v + q] {
+                            m_perf[p * d_v + q] = c;
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (idx, &e) in basic.iter().enumerate() {
+            if pins.is_some_and(|p| p[idx]) {
+                out.push(e);
+                continue;
+            }
+            let a = e.a as usize;
+            let b = e.b as usize;
+            let w = f64::from(e.w);
+            let mut keep = false;
+            'outer: for p in 0..d_u {
+                let tu = t_u[p * d_u + a];
+                if !tu.is_finite() {
+                    continue;
+                }
+                for q in 0..d_v {
+                    let tv = t_v[b * d_v + q];
+                    if !tv.is_finite() {
+                        continue;
+                    }
+                    let mp = m_perf[p * d_v + q];
+                    let eps = PERFECT_EPS_REL * mp.max(1.0);
+                    if tu + w + tv <= mp + eps {
+                        keep = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if keep {
+                out.push(e);
+            }
+        }
+        let de = (basic.len() - out.len()) as u64;
+        let dd = u64::from(out.is_empty());
+        (out, de, dd)
+    }
+
+    #[test]
+    fn filter_basic_against_perfect_block_matches_reference_stack_and_heap() {
+        let mut rng = 0xF117_E120_u64;
+        let mut a_pb_heap = Vec::new();
+        let mut m_perf_heap = Vec::new();
+        let mut got = Vec::new();
+
+        for d_u in 1..=6 {
+            for d_v in 1..=6 {
+                let p_f = d_u + d_v + 3;
+                let row_off = 1;
+                let col_off = 2;
+                for case in 0..10 {
+                    let t_u: Vec<f64> = if case == 0 {
+                        vec![f64::INFINITY; d_u * d_u]
+                    } else {
+                        (0..d_u * d_u).map(|_| gen_f64_turn(&mut rng)).collect()
+                    };
+                    let t_v: Vec<f64> = if case == 1 {
+                        vec![f64::INFINITY; d_v * d_v]
+                    } else {
+                        (0..d_v * d_v).map(|_| gen_f64_turn(&mut rng)).collect()
+                    };
+                    let m_perf_full: Vec<f32> = if case == 2 {
+                        vec![f32::INFINITY; p_f * p_f]
+                    } else {
+                        (0..p_f * p_f).map(|_| gen_f32_weight(&mut rng)).collect()
+                    };
+                    let mut basic = Vec::new();
+                    for a in 0..d_u {
+                        for b in 0..d_v {
+                            let w = m_perf_full[(row_off + a) * p_f + col_off + b];
+                            if w.is_finite() {
+                                basic.push(WitEntry {
+                                    a: a as u16,
+                                    b: b as u16,
+                                    w: w + (next_u32(&mut rng) % 3) as f32 * 0.5,
+                                    z: (a * d_v + b) as u32,
+                                });
+                            }
+                        }
+                    }
+                    if basic.is_empty() {
+                        basic.push(WitEntry { a: 0, b: 0, w: 3.0, z: 7 });
+                    }
+                    let pin_flags: Vec<bool> = (0..basic.len()).map(|_| next_u32(&mut rng).is_multiple_of(5)).collect();
+                    let pins = (case % 2 == 0).then_some(pin_flags.as_slice());
+
+                    let (exp, exp_de, exp_dd) = ref_filter_basic(&basic, pins, &m_perf_full, p_f, row_off, col_off, d_u, d_v, &t_u, &t_v);
+                    got.clear();
+                    let (got_de, got_dd) = filter_basic_against_perfect_block(
+                        &basic,
+                        pins,
+                        &m_perf_full,
+                        p_f,
+                        row_off,
+                        col_off,
+                        d_u,
+                        d_v,
+                        &t_u,
+                        &t_v,
+                        &mut a_pb_heap,
+                        &mut m_perf_heap,
+                        &mut got,
+                    );
+                    assert_eq!((got_de, got_dd), (exp_de, exp_dd), "d_u={d_u} d_v={d_v} case={case}");
+                    assert_eq!(got.len(), exp.len(), "d_u={d_u} d_v={d_v} case={case}");
+                    for (g, e) in got.iter().zip(exp.iter()) {
+                        assert_eq!((g.a, g.b, g.w.to_bits(), g.z), (e.a, e.b, e.w.to_bits(), e.z));
+                    }
+                }
+            }
+        }
+
+        // Edge cases: empty `basic`, `d_u == 0`, `d_v == 0`
+        for (d_u, d_v) in [(0, 0), (0, 3), (3, 0), (3, 3)] {
+            got.clear();
+            let res = filter_basic_against_perfect_block(&[], None, &[], 0, 0, 0, d_u, d_v, &[], &[], &mut a_pb_heap, &mut m_perf_heap, &mut got);
+            assert_eq!(res, (0, 0));
+            assert!(got.is_empty());
+        }
+    }
 }

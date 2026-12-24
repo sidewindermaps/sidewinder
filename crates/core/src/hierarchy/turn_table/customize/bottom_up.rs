@@ -718,12 +718,11 @@ fn eliminate_supernode(
         worker.cur_loops.clear();
         let has_closed_overrides = if has_loop_ex {
             worker.l_p.clear();
-            worker.l_p.resize(d_p * d_p, f64::INFINITY);
+            worker.l_p.reserve(d_p * d_p);
             for qi in 0..d_p {
                 let row = &front_val[(off_a + qi) * p_f + off_a..(off_a + qi) * p_f + off_a + d_p];
-                let dst = &mut worker.l_p[qi * d_p..(qi + 1) * d_p];
-                for (d_cell, &v) in dst.iter_mut().zip(row.iter()) {
-                    *d_cell = f64::from(v);
+                for &v in row {
+                    worker.l_p.push(f64::from(v));
                 }
             }
 
@@ -796,30 +795,24 @@ fn eliminate_supernode(
             }
 
             worker.up_mat.clear();
-            worker.up_mat.resize(d_p * d_y, f64::INFINITY);
+            worker.up_mat.reserve(d_p * d_y);
             let mut up_fin = 0usize;
             for i_p in 0..d_p {
                 let src = &front_val[(off_a + i_p) * p_f + off_b..(off_a + i_p) * p_f + off_b + d_y];
-                let dst = &mut worker.up_mat[i_p * d_y..(i_p + 1) * d_y];
-                for (dc, &v) in dst.iter_mut().zip(src.iter()) {
-                    if v.is_finite() {
-                        *dc = f64::from(v);
-                        up_fin += 1;
-                    }
+                for &v in src {
+                    up_fin += usize::from(v.is_finite());
+                    worker.up_mat.push(f64::from(v));
                 }
             }
 
             worker.dn_mat.clear();
-            worker.dn_mat.resize(d_y * d_p, f64::INFINITY);
+            worker.dn_mat.reserve(d_y * d_p);
             let mut dn_fin = 0usize;
             for i_y in 0..d_y {
                 let src = &front_val[(off_b + i_y) * p_f + off_a..(off_b + i_y) * p_f + off_a + d_p];
-                let dst = &mut worker.dn_mat[i_y * d_p..(i_y + 1) * d_p];
-                for (dc, &v) in dst.iter_mut().zip(src.iter()) {
-                    if v.is_finite() {
-                        *dc = f64::from(v);
-                        dn_fin += 1;
-                    }
+                for &v in src {
+                    dn_fin += usize::from(v.is_finite());
+                    worker.dn_mat.push(f64::from(v));
                 }
             }
 

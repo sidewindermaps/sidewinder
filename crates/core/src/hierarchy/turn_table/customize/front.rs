@@ -780,10 +780,68 @@ pub(crate) fn scatter_contrib_block(front_val: &mut [f32], front_wit: &mut [u32]
                     let dw = &mut front_wit[dst_off..dst_off + p_u_c];
                     let sv = &cb.val[src_off..src_off + p_u_c];
                     let sw = &cb.wit[src_off..src_off + p_u_c];
-                    for (((d, d_w), &v), &w) in dv.iter_mut().zip(dw.iter_mut()).zip(sv.iter()).zip(sw.iter()) {
-                        if v < *d {
-                            *d = v;
-                            *d_w = w;
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    {
+                        use core::arch::x86_64::*;
+                        let n = p_u_c;
+                        let n_vec = n & !7;
+                        // SAFETY: All 4 slices have length `p_u_c == n`; `dv`/`dw` are disjoint
+                        // mutable borrows and `sv`/`sw` are immutable. Every AVX2/SSE/scalar
+                        // offset stays strictly within `0..n`. AVX2 is statically enabled.
+                        unsafe {
+                            let pdv = dv.as_mut_ptr();
+                            let pdw = dw.as_mut_ptr();
+                            let psv = sv.as_ptr();
+                            let psw = sw.as_ptr();
+                            let mut idx = 0usize;
+                            while idx < n_vec {
+                                let v = _mm256_loadu_ps(psv.add(idx));
+                                let cur = _mm256_loadu_ps(pdv.add(idx));
+                                let better = _mm256_cmp_ps::<_CMP_LT_OQ>(v, cur);
+                                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(v, cur));
+                                let nw = _mm256_castsi256_ps(_mm256_loadu_si256(psw.add(idx).cast()));
+                                let old_w = _mm256_castsi256_ps(_mm256_loadu_si256(pdw.add(idx).cast()));
+                                let blended = _mm256_or_ps(_mm256_and_ps(better, nw), _mm256_andnot_ps(better, old_w));
+                                _mm256_storeu_si256(pdw.add(idx).cast(), _mm256_castps_si256(blended));
+                                idx += 8;
+                            }
+                            if (n & 4) != 0 {
+                                let v = _mm_loadu_ps(psv.add(idx));
+                                let cur = _mm_loadu_ps(pdv.add(idx));
+                                let better = _mm_cmplt_ps(v, cur);
+                                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(v, cur));
+                                let nw = _mm_castsi128_ps(_mm_loadu_si128(psw.add(idx).cast()));
+                                let old_w = _mm_castsi128_ps(_mm_loadu_si128(pdw.add(idx).cast()));
+                                let blended = _mm_or_ps(_mm_and_ps(better, nw), _mm_andnot_ps(better, old_w));
+                                _mm_storeu_si128(pdw.add(idx).cast(), _mm_castps_si128(blended));
+                                idx += 4;
+                            }
+                            if (n & 2) != 0 {
+                                for o in 0..2 {
+                                    let v = *psv.add(idx + o);
+                                    if v < *pdv.add(idx + o) {
+                                        *pdv.add(idx + o) = v;
+                                        *pdw.add(idx + o) = *psw.add(idx + o);
+                                    }
+                                }
+                                idx += 2;
+                            }
+                            if (n & 1) != 0 {
+                                let v = *psv.add(idx);
+                                if v < *pdv.add(idx) {
+                                    *pdv.add(idx) = v;
+                                    *pdw.add(idx) = *psw.add(idx);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                    {
+                        for (((d, d_w), &v), &w) in dv.iter_mut().zip(dw.iter_mut()).zip(sv.iter()).zip(sw.iter()) {
+                            let cur = *d;
+                            let better = v < cur;
+                            *d = core::hint::select_unpredictable(better, v, cur);
+                            *d_w = core::hint::select_unpredictable(better, w, *d_w);
                         }
                     }
                 }
@@ -793,9 +851,44 @@ pub(crate) fn scatter_contrib_block(front_val: &mut [f32], front_wit: &mut [u32]
                     let src_off = i_c * p_u_c;
                     let dv = &mut front_val[dst_off..dst_off + p_u_c];
                     let sv = &cb.val[src_off..src_off + p_u_c];
-                    for (d, &v) in dv.iter_mut().zip(sv.iter()) {
-                        if v < *d {
-                            *d = v;
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    {
+                        use core::arch::x86_64::*;
+                        let n = p_u_c;
+                        let n_vec = n & !7;
+                        // SAFETY: Both slices have length `p_u_c == n`; every offset stays strictly
+                        // within `0..n`. AVX2 is statically enabled.
+                        unsafe {
+                            let pdv = dv.as_mut_ptr();
+                            let psv = sv.as_ptr();
+                            let mut idx = 0usize;
+                            while idx < n_vec {
+                                let v = _mm256_loadu_ps(psv.add(idx));
+                                let cur = _mm256_loadu_ps(pdv.add(idx));
+                                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(v, cur));
+                                idx += 8;
+                            }
+                            if (n & 4) != 0 {
+                                let v = _mm_loadu_ps(psv.add(idx));
+                                let cur = _mm_loadu_ps(pdv.add(idx));
+                                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(v, cur));
+                                idx += 4;
+                            }
+                            if (n & 2) != 0 {
+                                for o in 0..2 {
+                                    *pdv.add(idx + o) = min_f32(*psv.add(idx + o), *pdv.add(idx + o));
+                                }
+                                idx += 2;
+                            }
+                            if (n & 1) != 0 {
+                                *pdv.add(idx) = min_f32(*psv.add(idx), *pdv.add(idx));
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                    {
+                        for (d, &v) in dv.iter_mut().zip(sv.iter()) {
+                            *d = min_f32(v, *d);
                         }
                     }
                 }
@@ -841,16 +934,16 @@ pub(crate) fn extract_contrib_block(front_val: &[f32], front_wit: &[u32], p_s: u
     if p_u == 0 {
         return ContribBlock::empty();
     }
-    let mut val = vec![f32::INFINITY; p_u * p_u];
+    let mut val = Vec::with_capacity(p_u * p_u);
     for i in 0..p_u {
         let src = (p_s + i) * p_f + p_s;
-        val[i * p_u..(i + 1) * p_u].copy_from_slice(&front_val[src..src + p_u]);
+        val.extend_from_slice(&front_val[src..src + p_u]);
     }
     let wit = if record_wit {
-        let mut w = vec![WIT_NONE; p_u * p_u];
+        let mut w = Vec::with_capacity(p_u * p_u);
         for i in 0..p_u {
             let src = (p_s + i) * p_f + p_s;
-            w[i * p_u..(i + 1) * p_u].copy_from_slice(&front_wit[src..src + p_u]);
+            w.extend_from_slice(&front_wit[src..src + p_u]);
         }
         w
     } else {
@@ -870,10 +963,10 @@ pub(crate) fn extract_child_perf(m_perf: &[f32], layout: &FrontLayout, v_map: &C
             if p_u_c == 0 {
                 return Vec::new();
             }
-            let mut out = vec![f32::INFINITY; p_u_c * p_u_c];
+            let mut out = Vec::with_capacity(p_u_c * p_u_c);
             for i in 0..p_u_c {
                 let src = (p_base + i) * p_f + p_base;
-                out[i * p_u_c..(i + 1) * p_u_c].copy_from_slice(&m_perf[src..src + p_u_c]);
+                out.extend_from_slice(&m_perf[src..src + p_u_c]);
             }
             out
         }
@@ -888,12 +981,11 @@ pub(crate) fn extract_child_perf(m_perf: &[f32], layout: &FrontLayout, v_map: &C
             if p_u_c == 0 {
                 return Vec::new();
             }
-            let mut out = vec![f32::INFINITY; p_u_c * p_u_c];
-            for (i_c, &src_i) in map_p.iter().enumerate() {
+            let mut out = Vec::with_capacity(p_u_c * p_u_c);
+            for &src_i in &map_p {
                 let src_row = src_i as usize * p_f;
-                let dst_row = &mut out[i_c * p_u_c..(i_c + 1) * p_u_c];
-                for (j_c, &src_j) in map_p.iter().enumerate() {
-                    dst_row[j_c] = m_perf[src_row + src_j as usize];
+                for &src_j in &map_p {
+                    out.push(m_perf[src_row + src_j as usize]);
                 }
             }
             out
@@ -919,13 +1011,118 @@ pub(crate) struct SchurScratch {
     active_q_all: Vec<usize>,
 }
 
+/// Branchless IEEE minimum for non-NaN, non-negative floats
+/// (`+0.0`, positive finite, `+INF`).
+///
+/// On AArch64, `f32::min` lowers to a single `fminnm` instruction (whereas
+/// `if a < b { a } else { b }` lowers to `fcmgt` + `bit`/`bif`). On x86-64,
+/// `if a < b { a } else { b }` avoids `f32::min`'s NaN fixup blends
+/// (`vcmpunordss`/`vblendvps`) and lowers to scalar `vminss`; hot AVX2
+/// store-accumulate row loops use explicit `_mm256_min_ps` + `_mm256_storeu_ps`
+/// so LLVM never converts them into `vmaskmovps`.
+#[inline(always)]
+fn min_f32(a: f32, b: f32) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        a.min(b)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if a < b { a } else { b }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn hmin_m128(m4: core::arch::x86_64::__m128) -> f32 {
+    use core::arch::x86_64::*;
+    // SAFETY: Caller guarantees x86-64 AVX2/SSE is available.
+    unsafe {
+        let m2 = _mm_min_ps(_mm_movehl_ps(m4, m4), m4);
+        let m1 = _mm_min_ss(_mm_shuffle_ps::<0x55>(m2, m2), m2);
+        _mm_cvtss_f32(m1)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+unsafe fn hmin_m256(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::*;
+    // SAFETY: Caller guarantees AVX2 is available (guarded by `target_feature = "avx2"`).
+    unsafe {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        hmin_m128(_mm_min_ps(hi, lo))
+    }
+}
+
 #[inline(always)]
 fn relax_dense_1_wit(dst_val: &mut [f32], dst_wit: &mut [u32], c0: f32, r0: &[f32], pivot_rank: u32) {
-    for ((dv, dw), &s0) in dst_val.iter_mut().zip(dst_wit.iter_mut()).zip(r0.iter()) {
-        let cand = c0 + s0;
-        let better = cand < *dv;
-        *dv = if better { cand } else { *dv };
-        *dw = if better { pivot_rank } else { *dw };
+    let n = dst_val.len().min(dst_wit.len()).min(r0.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let n_vec = n & !7;
+        // SAFETY: `idx + 8 <= n_vec <= n`, and each bit-checked tail (`n & 4`, `n & 2`, `n & 1`)
+        // accesses strictly within `0..n`; `dst_val` and `dst_wit` are disjoint mutable borrows
+        // and `r0` is immutable. AVX2 is statically enabled by `#[cfg(target_feature = "avx2")]`.
+        unsafe {
+            let vc0 = _mm256_set1_ps(c0);
+            let vpiv = _mm256_castsi256_ps(_mm256_set1_epi32(pivot_rank as i32));
+            let pdv = dst_val.as_mut_ptr();
+            let pdw = dst_wit.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let mut idx = 0usize;
+            while idx < n_vec {
+                let cand = _mm256_add_ps(vc0, _mm256_loadu_ps(p0.add(idx)));
+                let cur = _mm256_loadu_ps(pdv.add(idx));
+                let better = _mm256_cmp_ps::<_CMP_LT_OQ>(cand, cur);
+                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(cand, cur));
+                let old_w = _mm256_castsi256_ps(_mm256_loadu_si256(pdw.add(idx).cast()));
+                let new_w = _mm256_or_ps(_mm256_and_ps(better, vpiv), _mm256_andnot_ps(better, old_w));
+                _mm256_storeu_si256(pdw.add(idx).cast(), _mm256_castps_si256(new_w));
+                idx += 8;
+            }
+            if (n & 4) != 0 {
+                let vc0_4 = _mm256_castps256_ps128(vc0);
+                let vpiv_4 = _mm256_castps256_ps128(vpiv);
+                let cand = _mm_add_ps(vc0_4, _mm_loadu_ps(p0.add(idx)));
+                let cur = _mm_loadu_ps(pdv.add(idx));
+                let better = _mm_cmplt_ps(cand, cur);
+                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(cand, cur));
+                let old_w = _mm_castsi128_ps(_mm_loadu_si128(pdw.add(idx).cast()));
+                let new_w = _mm_or_ps(_mm_and_ps(better, vpiv_4), _mm_andnot_ps(better, old_w));
+                _mm_storeu_si128(pdw.add(idx).cast(), _mm_castps_si128(new_w));
+                idx += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let cand = c0 + *p0.add(idx + o);
+                    if cand < *pdv.add(idx + o) {
+                        *pdv.add(idx + o) = cand;
+                        *pdw.add(idx + o) = pivot_rank;
+                    }
+                }
+                idx += 2;
+            }
+            if (n & 1) != 0 {
+                let cand = c0 + *p0.add(idx);
+                if cand < *pdv.add(idx) {
+                    *pdv.add(idx) = cand;
+                    *pdw.add(idx) = pivot_rank;
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        for ((dv, dw), &s0) in dst_val[..n].iter_mut().zip(dst_wit[..n].iter_mut()).zip(r0[..n].iter()) {
+            let cand = c0 + s0;
+            let cur = *dv;
+            let better = cand < cur;
+            *dv = core::hint::select_unpredictable(better, cand, cur);
+            *dw = core::hint::select_unpredictable(better, pivot_rank, *dw);
+        }
     }
 }
 
@@ -933,13 +1130,77 @@ fn relax_dense_1_wit(dst_val: &mut [f32], dst_wit: &mut [u32], c0: f32, r0: &[f3
 fn relax_dense_2_wit(dst_val: &mut [f32], dst_wit: &mut [u32], c: [f32; 2], r: [&[f32]; 2], pivot_rank: u32) {
     let [c0, c1] = c;
     let [r0, r1] = r;
-    for (((dv, dw), &s0), &s1) in dst_val.iter_mut().zip(dst_wit.iter_mut()).zip(r0.iter()).zip(r1.iter()) {
-        let a0 = c0 + s0;
-        let a1 = c1 + s1;
-        let cand = if a0 < a1 { a0 } else { a1 };
-        let better = cand < *dv;
-        *dv = if better { cand } else { *dv };
-        *dw = if better { pivot_rank } else { *dw };
+    let n = dst_val.len().min(dst_wit.len()).min(r0.len()).min(r1.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let n_vec = n & !7;
+        // SAFETY: `idx + 8 <= n_vec <= n`, and each bit-checked tail accesses strictly
+        // within `0..n`; AVX2 is statically enabled.
+        unsafe {
+            let vc0 = _mm256_set1_ps(c0);
+            let vc1 = _mm256_set1_ps(c1);
+            let vpiv = _mm256_castsi256_ps(_mm256_set1_epi32(pivot_rank as i32));
+            let pdv = dst_val.as_mut_ptr();
+            let pdw = dst_wit.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let p1 = r1.as_ptr();
+            let mut idx = 0usize;
+            while idx < n_vec {
+                let a0 = _mm256_add_ps(vc0, _mm256_loadu_ps(p0.add(idx)));
+                let a1 = _mm256_add_ps(vc1, _mm256_loadu_ps(p1.add(idx)));
+                let cand = _mm256_min_ps(a0, a1);
+                let cur = _mm256_loadu_ps(pdv.add(idx));
+                let better = _mm256_cmp_ps::<_CMP_LT_OQ>(cand, cur);
+                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(cand, cur));
+                let old_w = _mm256_castsi256_ps(_mm256_loadu_si256(pdw.add(idx).cast()));
+                let new_w = _mm256_or_ps(_mm256_and_ps(better, vpiv), _mm256_andnot_ps(better, old_w));
+                _mm256_storeu_si256(pdw.add(idx).cast(), _mm256_castps_si256(new_w));
+                idx += 8;
+            }
+            if (n & 4) != 0 {
+                let vc0_4 = _mm256_castps256_ps128(vc0);
+                let vc1_4 = _mm256_castps256_ps128(vc1);
+                let vpiv_4 = _mm256_castps256_ps128(vpiv);
+                let a0 = _mm_add_ps(vc0_4, _mm_loadu_ps(p0.add(idx)));
+                let a1 = _mm_add_ps(vc1_4, _mm_loadu_ps(p1.add(idx)));
+                let cand = _mm_min_ps(a0, a1);
+                let cur = _mm_loadu_ps(pdv.add(idx));
+                let better = _mm_cmplt_ps(cand, cur);
+                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(cand, cur));
+                let old_w = _mm_castsi128_ps(_mm_loadu_si128(pdw.add(idx).cast()));
+                let new_w = _mm_or_ps(_mm_and_ps(better, vpiv_4), _mm_andnot_ps(better, old_w));
+                _mm_storeu_si128(pdw.add(idx).cast(), _mm_castps_si128(new_w));
+                idx += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let cand = min_f32(c0 + *p0.add(idx + o), c1 + *p1.add(idx + o));
+                    if cand < *pdv.add(idx + o) {
+                        *pdv.add(idx + o) = cand;
+                        *pdw.add(idx + o) = pivot_rank;
+                    }
+                }
+                idx += 2;
+            }
+            if (n & 1) != 0 {
+                let cand = min_f32(c0 + *p0.add(idx), c1 + *p1.add(idx));
+                if cand < *pdv.add(idx) {
+                    *pdv.add(idx) = cand;
+                    *pdw.add(idx) = pivot_rank;
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        for (((dv, dw), &s0), &s1) in dst_val[..n].iter_mut().zip(dst_wit[..n].iter_mut()).zip(r0[..n].iter()).zip(r1[..n].iter()) {
+            let cand = min_f32(c0 + s0, c1 + s1);
+            let cur = *dv;
+            let better = cand < cur;
+            *dv = core::hint::select_unpredictable(better, cand, cur);
+            *dw = core::hint::select_unpredictable(better, pivot_rank, *dw);
+        }
     }
 }
 
@@ -947,60 +1208,288 @@ fn relax_dense_2_wit(dst_val: &mut [f32], dst_wit: &mut [u32], c: [f32; 2], r: [
 fn relax_dense_4_wit(dst_val: &mut [f32], dst_wit: &mut [u32], c: [f32; 4], r: [&[f32]; 4], pivot_rank: u32) {
     let [c0, c1, c2, c3] = c;
     let [r0, r1, r2, r3] = r;
-    for (((((dv, dw), &s0), &s1), &s2), &s3) in dst_val
-        .iter_mut()
-        .zip(dst_wit.iter_mut())
-        .zip(r0.iter())
-        .zip(r1.iter())
-        .zip(r2.iter())
-        .zip(r3.iter())
+    let n = dst_val.len().min(dst_wit.len()).min(r0.len()).min(r1.len()).min(r2.len()).min(r3.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
-        let a0 = c0 + s0;
-        let a1 = c1 + s1;
-        let a2 = c2 + s2;
-        let a3 = c3 + s3;
-        let m01 = if a0 < a1 { a0 } else { a1 };
-        let m23 = if a2 < a3 { a2 } else { a3 };
-        let cand = if m01 < m23 { m01 } else { m23 };
-        let better = cand < *dv;
-        *dv = if better { cand } else { *dv };
-        *dw = if better { pivot_rank } else { *dw };
+        use core::arch::x86_64::*;
+        let n_vec = n & !7;
+        // SAFETY: `idx + 8 <= n_vec <= n`, and each bit-checked tail accesses strictly
+        // within `0..n`; AVX2 is statically enabled.
+        unsafe {
+            let vc0 = _mm256_set1_ps(c0);
+            let vc1 = _mm256_set1_ps(c1);
+            let vc2 = _mm256_set1_ps(c2);
+            let vc3 = _mm256_set1_ps(c3);
+            let vpiv = _mm256_castsi256_ps(_mm256_set1_epi32(pivot_rank as i32));
+            let pdv = dst_val.as_mut_ptr();
+            let pdw = dst_wit.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let p1 = r1.as_ptr();
+            let p2 = r2.as_ptr();
+            let p3 = r3.as_ptr();
+            let mut idx = 0usize;
+            while idx < n_vec {
+                let m01 = _mm256_min_ps(
+                    _mm256_add_ps(vc0, _mm256_loadu_ps(p0.add(idx))),
+                    _mm256_add_ps(vc1, _mm256_loadu_ps(p1.add(idx))),
+                );
+                let m23 = _mm256_min_ps(
+                    _mm256_add_ps(vc2, _mm256_loadu_ps(p2.add(idx))),
+                    _mm256_add_ps(vc3, _mm256_loadu_ps(p3.add(idx))),
+                );
+                let cand = _mm256_min_ps(m01, m23);
+                let cur = _mm256_loadu_ps(pdv.add(idx));
+                let better = _mm256_cmp_ps::<_CMP_LT_OQ>(cand, cur);
+                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(cand, cur));
+                let old_w = _mm256_castsi256_ps(_mm256_loadu_si256(pdw.add(idx).cast()));
+                let new_w = _mm256_or_ps(_mm256_and_ps(better, vpiv), _mm256_andnot_ps(better, old_w));
+                _mm256_storeu_si256(pdw.add(idx).cast(), _mm256_castps_si256(new_w));
+                idx += 8;
+            }
+            if (n & 4) != 0 {
+                let vc0_4 = _mm256_castps256_ps128(vc0);
+                let vc1_4 = _mm256_castps256_ps128(vc1);
+                let vc2_4 = _mm256_castps256_ps128(vc2);
+                let vc3_4 = _mm256_castps256_ps128(vc3);
+                let vpiv_4 = _mm256_castps256_ps128(vpiv);
+                let m01 = _mm_min_ps(_mm_add_ps(vc0_4, _mm_loadu_ps(p0.add(idx))), _mm_add_ps(vc1_4, _mm_loadu_ps(p1.add(idx))));
+                let m23 = _mm_min_ps(_mm_add_ps(vc2_4, _mm_loadu_ps(p2.add(idx))), _mm_add_ps(vc3_4, _mm_loadu_ps(p3.add(idx))));
+                let cand = _mm_min_ps(m01, m23);
+                let cur = _mm_loadu_ps(pdv.add(idx));
+                let better = _mm_cmplt_ps(cand, cur);
+                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(cand, cur));
+                let old_w = _mm_castsi128_ps(_mm_loadu_si128(pdw.add(idx).cast()));
+                let new_w = _mm_or_ps(_mm_and_ps(better, vpiv_4), _mm_andnot_ps(better, old_w));
+                _mm_storeu_si128(pdw.add(idx).cast(), _mm_castps_si128(new_w));
+                idx += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let m01 = min_f32(c0 + *p0.add(idx + o), c1 + *p1.add(idx + o));
+                    let m23 = min_f32(c2 + *p2.add(idx + o), c3 + *p3.add(idx + o));
+                    let cand = min_f32(m01, m23);
+                    if cand < *pdv.add(idx + o) {
+                        *pdv.add(idx + o) = cand;
+                        *pdw.add(idx + o) = pivot_rank;
+                    }
+                }
+                idx += 2;
+            }
+            if (n & 1) != 0 {
+                let m01 = min_f32(c0 + *p0.add(idx), c1 + *p1.add(idx));
+                let m23 = min_f32(c2 + *p2.add(idx), c3 + *p3.add(idx));
+                let cand = min_f32(m01, m23);
+                if cand < *pdv.add(idx) {
+                    *pdv.add(idx) = cand;
+                    *pdw.add(idx) = pivot_rank;
+                }
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        for (((((dv, dw), &s0), &s1), &s2), &s3) in dst_val[..n]
+            .iter_mut()
+            .zip(dst_wit[..n].iter_mut())
+            .zip(r0[..n].iter())
+            .zip(r1[..n].iter())
+            .zip(r2[..n].iter())
+            .zip(r3[..n].iter())
+        {
+            let m01 = min_f32(c0 + s0, c1 + s1);
+            let m23 = min_f32(c2 + s2, c3 + s3);
+            let cand = min_f32(m01, m23);
+            let cur = *dv;
+            let better = cand < cur;
+            *dv = core::hint::select_unpredictable(better, cand, cur);
+            *dw = core::hint::select_unpredictable(better, pivot_rank, *dw);
+        }
     }
 }
 
 #[inline(always)]
-pub(crate) fn relax_dense_1_novit(dst_val: &mut [f32], c0: f32, r0: &[f32]) {
-    for (dv, &s0) in dst_val.iter_mut().zip(r0.iter()) {
-        let cand = c0 + s0;
-        *dv = if cand < *dv { cand } else { *dv };
+fn relax_dense_1_novit(dst_val: &mut [f32], c0: f32, r0: &[f32]) {
+    let n = dst_val.len().min(r0.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let n_vec = n & !7;
+        // SAFETY: `idx + 8 <= n_vec <= n`, and each bit-checked tail accesses strictly
+        // within `0..n`; AVX2 is statically enabled.
+        unsafe {
+            let vc0 = _mm256_set1_ps(c0);
+            let pdv = dst_val.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let mut idx = 0usize;
+            while idx < n_vec {
+                let cand = _mm256_add_ps(vc0, _mm256_loadu_ps(p0.add(idx)));
+                let cur = _mm256_loadu_ps(pdv.add(idx));
+                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(cand, cur));
+                idx += 8;
+            }
+            if (n & 4) != 0 {
+                let vc0_4 = _mm256_castps256_ps128(vc0);
+                let cand = _mm_add_ps(vc0_4, _mm_loadu_ps(p0.add(idx)));
+                let cur = _mm_loadu_ps(pdv.add(idx));
+                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(cand, cur));
+                idx += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    *pdv.add(idx + o) = min_f32(c0 + *p0.add(idx + o), *pdv.add(idx + o));
+                }
+                idx += 2;
+            }
+            if (n & 1) != 0 {
+                *pdv.add(idx) = min_f32(c0 + *p0.add(idx), *pdv.add(idx));
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        for (dv, &s0) in dst_val[..n].iter_mut().zip(r0[..n].iter()) {
+            *dv = min_f32(c0 + s0, *dv);
+        }
     }
 }
 
 #[inline(always)]
-pub(crate) fn relax_dense_2_novit(dst_val: &mut [f32], c: [f32; 2], r: [&[f32]; 2]) {
+fn relax_dense_2_novit(dst_val: &mut [f32], c: [f32; 2], r: [&[f32]; 2]) {
     let [c0, c1] = c;
     let [r0, r1] = r;
-    for ((dv, &s0), &s1) in dst_val.iter_mut().zip(r0.iter()).zip(r1.iter()) {
-        let a0 = c0 + s0;
-        let a1 = c1 + s1;
-        let cand = if a0 < a1 { a0 } else { a1 };
-        *dv = if cand < *dv { cand } else { *dv };
+    let n = dst_val.len().min(r0.len()).min(r1.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let n_vec = n & !7;
+        // SAFETY: `idx + 8 <= n_vec <= n`, and each bit-checked tail accesses strictly
+        // within `0..n`; AVX2 is statically enabled.
+        unsafe {
+            let vc0 = _mm256_set1_ps(c0);
+            let vc1 = _mm256_set1_ps(c1);
+            let pdv = dst_val.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let p1 = r1.as_ptr();
+            let mut idx = 0usize;
+            while idx < n_vec {
+                let a0 = _mm256_add_ps(vc0, _mm256_loadu_ps(p0.add(idx)));
+                let a1 = _mm256_add_ps(vc1, _mm256_loadu_ps(p1.add(idx)));
+                let cand = _mm256_min_ps(a0, a1);
+                let cur = _mm256_loadu_ps(pdv.add(idx));
+                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(cand, cur));
+                idx += 8;
+            }
+            if (n & 4) != 0 {
+                let vc0_4 = _mm256_castps256_ps128(vc0);
+                let vc1_4 = _mm256_castps256_ps128(vc1);
+                let a0 = _mm_add_ps(vc0_4, _mm_loadu_ps(p0.add(idx)));
+                let a1 = _mm_add_ps(vc1_4, _mm_loadu_ps(p1.add(idx)));
+                let cand = _mm_min_ps(a0, a1);
+                let cur = _mm_loadu_ps(pdv.add(idx));
+                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(cand, cur));
+                idx += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let cand = min_f32(c0 + *p0.add(idx + o), c1 + *p1.add(idx + o));
+                    *pdv.add(idx + o) = min_f32(cand, *pdv.add(idx + o));
+                }
+                idx += 2;
+            }
+            if (n & 1) != 0 {
+                let cand = min_f32(c0 + *p0.add(idx), c1 + *p1.add(idx));
+                *pdv.add(idx) = min_f32(cand, *pdv.add(idx));
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        for ((dv, &s0), &s1) in dst_val[..n].iter_mut().zip(r0[..n].iter()).zip(r1[..n].iter()) {
+            let cand = min_f32(c0 + s0, c1 + s1);
+            *dv = min_f32(cand, *dv);
+        }
     }
 }
 
 #[inline(always)]
-pub(crate) fn relax_dense_4_novit(dst_val: &mut [f32], c: [f32; 4], r: [&[f32]; 4]) {
+fn relax_dense_4_novit(dst_val: &mut [f32], c: [f32; 4], r: [&[f32]; 4]) {
     let [c0, c1, c2, c3] = c;
     let [r0, r1, r2, r3] = r;
-    for ((((dv, &s0), &s1), &s2), &s3) in dst_val.iter_mut().zip(r0.iter()).zip(r1.iter()).zip(r2.iter()).zip(r3.iter()) {
-        let a0 = c0 + s0;
-        let a1 = c1 + s1;
-        let a2 = c2 + s2;
-        let a3 = c3 + s3;
-        let m01 = if a0 < a1 { a0 } else { a1 };
-        let m23 = if a2 < a3 { a2 } else { a3 };
-        let cand = if m01 < m23 { m01 } else { m23 };
-        *dv = if cand < *dv { cand } else { *dv };
+    let n = dst_val.len().min(r0.len()).min(r1.len()).min(r2.len()).min(r3.len());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let n_vec = n & !7;
+        // SAFETY: `idx + 8 <= n_vec <= n`, and each bit-checked tail accesses strictly
+        // within `0..n`; AVX2 is statically enabled.
+        unsafe {
+            let vc0 = _mm256_set1_ps(c0);
+            let vc1 = _mm256_set1_ps(c1);
+            let vc2 = _mm256_set1_ps(c2);
+            let vc3 = _mm256_set1_ps(c3);
+            let pdv = dst_val.as_mut_ptr();
+            let p0 = r0.as_ptr();
+            let p1 = r1.as_ptr();
+            let p2 = r2.as_ptr();
+            let p3 = r3.as_ptr();
+            let mut idx = 0usize;
+            while idx < n_vec {
+                let m01 = _mm256_min_ps(
+                    _mm256_add_ps(vc0, _mm256_loadu_ps(p0.add(idx))),
+                    _mm256_add_ps(vc1, _mm256_loadu_ps(p1.add(idx))),
+                );
+                let m23 = _mm256_min_ps(
+                    _mm256_add_ps(vc2, _mm256_loadu_ps(p2.add(idx))),
+                    _mm256_add_ps(vc3, _mm256_loadu_ps(p3.add(idx))),
+                );
+                let cand = _mm256_min_ps(m01, m23);
+                let cur = _mm256_loadu_ps(pdv.add(idx));
+                _mm256_storeu_ps(pdv.add(idx), _mm256_min_ps(cand, cur));
+                idx += 8;
+            }
+            if (n & 4) != 0 {
+                let vc0_4 = _mm256_castps256_ps128(vc0);
+                let vc1_4 = _mm256_castps256_ps128(vc1);
+                let vc2_4 = _mm256_castps256_ps128(vc2);
+                let vc3_4 = _mm256_castps256_ps128(vc3);
+                let m01 = _mm_min_ps(_mm_add_ps(vc0_4, _mm_loadu_ps(p0.add(idx))), _mm_add_ps(vc1_4, _mm_loadu_ps(p1.add(idx))));
+                let m23 = _mm_min_ps(_mm_add_ps(vc2_4, _mm_loadu_ps(p2.add(idx))), _mm_add_ps(vc3_4, _mm_loadu_ps(p3.add(idx))));
+                let cand = _mm_min_ps(m01, m23);
+                let cur = _mm_loadu_ps(pdv.add(idx));
+                _mm_storeu_ps(pdv.add(idx), _mm_min_ps(cand, cur));
+                idx += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let m01 = min_f32(c0 + *p0.add(idx + o), c1 + *p1.add(idx + o));
+                    let m23 = min_f32(c2 + *p2.add(idx + o), c3 + *p3.add(idx + o));
+                    let cand = min_f32(m01, m23);
+                    *pdv.add(idx + o) = min_f32(cand, *pdv.add(idx + o));
+                }
+                idx += 2;
+            }
+            if (n & 1) != 0 {
+                let m01 = min_f32(c0 + *p0.add(idx), c1 + *p1.add(idx));
+                let m23 = min_f32(c2 + *p2.add(idx), c3 + *p3.add(idx));
+                let cand = min_f32(m01, m23);
+                *pdv.add(idx) = min_f32(cand, *pdv.add(idx));
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        for ((((dv, &s0), &s1), &s2), &s3) in dst_val[..n]
+            .iter_mut()
+            .zip(r0[..n].iter())
+            .zip(r1[..n].iter())
+            .zip(r2[..n].iter())
+            .zip(r3[..n].iter())
+        {
+            let m01 = min_f32(c0 + s0, c1 + s1);
+            let m23 = min_f32(c2 + s2, c3 + s3);
+            let cand = min_f32(m01, m23);
+            *dv = min_f32(cand, *dv);
+        }
     }
 }
 
@@ -1029,14 +1518,19 @@ fn schur_update_row(
     }
 
     // Compute `c[q] = min_r (f64(col_p[r]) + t_p_star[r, q]) as f32` for non-empty `q`.
-    let mut c_stack = [f64::INFINITY; 16];
+    // Zero-init the small stack buffer and populate only `active_q_all` with `+INF`
+    // so Darwin/ARM64 avoids an unconditional `_memset_pattern16` libc call per row.
+    let mut c_stack = [0.0f64; 16];
     let mut c_heap;
     let c_acc: &mut [f64] = if d_p <= 16 {
         &mut c_stack[..d_p]
     } else {
-        c_heap = vec![f64::INFINITY; d_p];
+        c_heap = vec![0.0f64; d_p];
         &mut c_heap
     };
+    for &q in active_q_all {
+        c_acc[q] = f64::INFINITY;
+    }
     for (r, &w1) in col_p.iter().enumerate() {
         if !w1.is_finite() {
             continue;
@@ -1394,20 +1888,221 @@ pub(crate) fn td_relax_upward(
 
 #[inline(always)]
 fn dot_min_1(a: &[f32], u0: &[f32], mut acc0: f32) -> f32 {
-    for (&mv, &v0) in a.iter().zip(u0.iter()) {
-        let s = mv + v0;
-        acc0 = if s < acc0 { s } else { acc0 };
+    let n = a.len().min(u0.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `i + 8 <= n`, `i + 4 <= n`, and bit-checked tails (`n & 2`, `n & 1`) keep all
+        // pointer reads strictly within `0..n`. NEON is statically enabled.
+        unsafe {
+            let pa = a.as_ptr();
+            let p0 = u0.as_ptr();
+            let mut i = 0usize;
+            if n >= 4 {
+                let mut m0a = vdupq_n_f32(acc0);
+                if n >= 8 {
+                    let mut m0b = m0a;
+                    while i + 8 <= n {
+                        let aa = vld1q_f32(pa.add(i));
+                        let ab = vld1q_f32(pa.add(i + 4));
+                        m0a = vminnmq_f32(m0a, vaddq_f32(aa, vld1q_f32(p0.add(i))));
+                        m0b = vminnmq_f32(m0b, vaddq_f32(ab, vld1q_f32(p0.add(i + 4))));
+                        i += 8;
+                    }
+                    m0a = vminnmq_f32(m0a, m0b);
+                }
+                if i + 4 <= n {
+                    let aa = vld1q_f32(pa.add(i));
+                    m0a = vminnmq_f32(m0a, vaddq_f32(aa, vld1q_f32(p0.add(i))));
+                    i += 4;
+                }
+                acc0 = vminnmvq_f32(m0a);
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    acc0 = min_f32(*pa.add(i + o) + *p0.add(i + o), acc0);
+                }
+                i += 2;
+            }
+            if (n & 1) != 0 {
+                acc0 = min_f32(*pa.add(i) + *p0.add(i), acc0);
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `i + 16 <= n`, `i + 8 <= n`, and bit-checked tails (`n & 4`, `n & 2`, `n & 1`)
+        // keep all pointer reads strictly within `0..n`. AVX2 is statically enabled.
+        unsafe {
+            let pa = a.as_ptr();
+            let p0 = u0.as_ptr();
+            let mut i = 0usize;
+            if n >= 8 {
+                let mut m0a = _mm256_set1_ps(acc0);
+                if n >= 16 {
+                    let mut m0b = m0a;
+                    while i + 16 <= n {
+                        let aa = _mm256_loadu_ps(pa.add(i));
+                        let ab = _mm256_loadu_ps(pa.add(i + 8));
+                        m0a = _mm256_min_ps(_mm256_add_ps(aa, _mm256_loadu_ps(p0.add(i))), m0a);
+                        m0b = _mm256_min_ps(_mm256_add_ps(ab, _mm256_loadu_ps(p0.add(i + 8))), m0b);
+                        i += 16;
+                    }
+                    m0a = _mm256_min_ps(m0b, m0a);
+                }
+                if i + 8 <= n {
+                    let aa = _mm256_loadu_ps(pa.add(i));
+                    m0a = _mm256_min_ps(_mm256_add_ps(aa, _mm256_loadu_ps(p0.add(i))), m0a);
+                    i += 8;
+                }
+                acc0 = hmin_m256(m0a);
+            }
+            if (n & 4) != 0 {
+                let aa = _mm_loadu_ps(pa.add(i));
+                let c0 = _mm_add_ps(aa, _mm_loadu_ps(p0.add(i)));
+                acc0 = hmin_m128(_mm_min_ps(c0, _mm_set1_ps(acc0)));
+                i += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    acc0 = min_f32(*pa.add(i + o) + *p0.add(i + o), acc0);
+                }
+                i += 2;
+            }
+            if (n & 1) != 0 {
+                acc0 = min_f32(*pa.add(i) + *p0.add(i), acc0);
+            }
+        }
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "avx2"))))]
+    {
+        for (&mv, &s0) in a[..n].iter().zip(u0[..n].iter()) {
+            acc0 = min_f32(mv + s0, acc0);
+        }
     }
     acc0
 }
 
 #[inline(always)]
 fn dot_min_2(a: &[f32], u0: &[f32], u1: &[f32], mut acc0: f32, mut acc1: f32) -> (f32, f32) {
-    for ((&mv, &v0), &v1) in a.iter().zip(u0.iter()).zip(u1.iter()) {
-        let s0 = mv + v0;
-        let s1 = mv + v1;
-        acc0 = if s0 < acc0 { s0 } else { acc0 };
-        acc1 = if s1 < acc1 { s1 } else { acc1 };
+    let n = a.len().min(u0.len()).min(u1.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `i + 8 <= n`, `i + 4 <= n`, and bit-checked tails (`n & 2`, `n & 1`) keep all
+        // 3 pointers strictly within `0..n`. NEON is statically enabled.
+        unsafe {
+            let pa = a.as_ptr();
+            let p0 = u0.as_ptr();
+            let p1 = u1.as_ptr();
+            let mut i = 0usize;
+            if n >= 4 {
+                let mut m0a = vdupq_n_f32(acc0);
+                let mut m1a = vdupq_n_f32(acc1);
+                if n >= 8 {
+                    let mut m0b = m0a;
+                    let mut m1b = m1a;
+                    while i + 8 <= n {
+                        let aa = vld1q_f32(pa.add(i));
+                        let ab = vld1q_f32(pa.add(i + 4));
+                        m0a = vminnmq_f32(m0a, vaddq_f32(aa, vld1q_f32(p0.add(i))));
+                        m0b = vminnmq_f32(m0b, vaddq_f32(ab, vld1q_f32(p0.add(i + 4))));
+                        m1a = vminnmq_f32(m1a, vaddq_f32(aa, vld1q_f32(p1.add(i))));
+                        m1b = vminnmq_f32(m1b, vaddq_f32(ab, vld1q_f32(p1.add(i + 4))));
+                        i += 8;
+                    }
+                    m0a = vminnmq_f32(m0a, m0b);
+                    m1a = vminnmq_f32(m1a, m1b);
+                }
+                if i + 4 <= n {
+                    let aa = vld1q_f32(pa.add(i));
+                    m0a = vminnmq_f32(m0a, vaddq_f32(aa, vld1q_f32(p0.add(i))));
+                    m1a = vminnmq_f32(m1a, vaddq_f32(aa, vld1q_f32(p1.add(i))));
+                    i += 4;
+                }
+                acc0 = vminnmvq_f32(m0a);
+                acc1 = vminnmvq_f32(m1a);
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let mv = *pa.add(i + o);
+                    acc0 = min_f32(mv + *p0.add(i + o), acc0);
+                    acc1 = min_f32(mv + *p1.add(i + o), acc1);
+                }
+                i += 2;
+            }
+            if (n & 1) != 0 {
+                let mv = *pa.add(i);
+                acc0 = min_f32(mv + *p0.add(i), acc0);
+                acc1 = min_f32(mv + *p1.add(i), acc1);
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `i + 16 <= n`, `i + 8 <= n`, and bit-checked tails (`n & 4`, `n & 2`, `n & 1`)
+        // keep all 3 pointers strictly within `0..n`. AVX2 is statically enabled.
+        unsafe {
+            let pa = a.as_ptr();
+            let p0 = u0.as_ptr();
+            let p1 = u1.as_ptr();
+            let mut i = 0usize;
+            if n >= 8 {
+                let mut m0a = _mm256_set1_ps(acc0);
+                let mut m1a = _mm256_set1_ps(acc1);
+                if n >= 16 {
+                    let mut m0b = m0a;
+                    let mut m1b = m1a;
+                    while i + 16 <= n {
+                        let aa = _mm256_loadu_ps(pa.add(i));
+                        let ab = _mm256_loadu_ps(pa.add(i + 8));
+                        m0a = _mm256_min_ps(_mm256_add_ps(aa, _mm256_loadu_ps(p0.add(i))), m0a);
+                        m0b = _mm256_min_ps(_mm256_add_ps(ab, _mm256_loadu_ps(p0.add(i + 8))), m0b);
+                        m1a = _mm256_min_ps(_mm256_add_ps(aa, _mm256_loadu_ps(p1.add(i))), m1a);
+                        m1b = _mm256_min_ps(_mm256_add_ps(ab, _mm256_loadu_ps(p1.add(i + 8))), m1b);
+                        i += 16;
+                    }
+                    m0a = _mm256_min_ps(m0b, m0a);
+                    m1a = _mm256_min_ps(m1b, m1a);
+                }
+                if i + 8 <= n {
+                    let va = _mm256_loadu_ps(pa.add(i));
+                    m0a = _mm256_min_ps(_mm256_add_ps(va, _mm256_loadu_ps(p0.add(i))), m0a);
+                    m1a = _mm256_min_ps(_mm256_add_ps(va, _mm256_loadu_ps(p1.add(i))), m1a);
+                    i += 8;
+                }
+                acc0 = hmin_m256(m0a);
+                acc1 = hmin_m256(m1a);
+            }
+            if (n & 4) != 0 {
+                let va = _mm_loadu_ps(pa.add(i));
+                acc0 = hmin_m128(_mm_min_ps(_mm_add_ps(va, _mm_loadu_ps(p0.add(i))), _mm_set1_ps(acc0)));
+                acc1 = hmin_m128(_mm_min_ps(_mm_add_ps(va, _mm_loadu_ps(p1.add(i))), _mm_set1_ps(acc1)));
+                i += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let mv = *pa.add(i + o);
+                    acc0 = min_f32(mv + *p0.add(i + o), acc0);
+                    acc1 = min_f32(mv + *p1.add(i + o), acc1);
+                }
+                i += 2;
+            }
+            if (n & 1) != 0 {
+                let mv = *pa.add(i);
+                acc0 = min_f32(mv + *p0.add(i), acc0);
+                acc1 = min_f32(mv + *p1.add(i), acc1);
+            }
+        }
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "avx2"))))]
+    {
+        for ((&mv, &s0), &s1) in a[..n].iter().zip(u0[..n].iter()).zip(u1[..n].iter()) {
+            acc0 = min_f32(mv + s0, acc0);
+            acc1 = min_f32(mv + s1, acc1);
+        }
     }
     (acc0, acc1)
 }
@@ -1415,15 +2110,144 @@ fn dot_min_2(a: &[f32], u0: &[f32], u1: &[f32], mut acc0: f32, mut acc1: f32) ->
 #[inline(always)]
 fn dot_min_4(a: &[f32], u: [&[f32]; 4], mut acc: [f32; 4]) -> [f32; 4] {
     let [u0, u1, u2, u3] = u;
-    for ((((&mv, &v0), &v1), &v2), &v3) in a.iter().zip(u0.iter()).zip(u1.iter()).zip(u2.iter()).zip(u3.iter()) {
-        let s0 = mv + v0;
-        let s1 = mv + v1;
-        let s2 = mv + v2;
-        let s3 = mv + v3;
-        acc[0] = if s0 < acc[0] { s0 } else { acc[0] };
-        acc[1] = if s1 < acc[1] { s1 } else { acc[1] };
-        acc[2] = if s2 < acc[2] { s2 } else { acc[2] };
-        acc[3] = if s3 < acc[3] { s3 } else { acc[3] };
+    let n = a.len().min(u0.len()).min(u1.len()).min(u2.len()).min(u3.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `i + 8 <= n`, `i + 4 <= n`, and bit-checked tails (`n & 2`, `n & 1`) keep all
+        // 5 pointers strictly within `0..n`. NEON is statically enabled.
+        unsafe {
+            let pa = a.as_ptr();
+            let p0 = u0.as_ptr();
+            let p1 = u1.as_ptr();
+            let p2 = u2.as_ptr();
+            let p3 = u3.as_ptr();
+            let mut i = 0usize;
+            if n >= 4 {
+                let mut m0a = vdupq_n_f32(acc[0]);
+                let mut m1a = vdupq_n_f32(acc[1]);
+                let mut m2a = vdupq_n_f32(acc[2]);
+                let mut m3a = vdupq_n_f32(acc[3]);
+                if n >= 8 {
+                    let mut m0b = m0a;
+                    let mut m1b = m1a;
+                    let mut m2b = m2a;
+                    let mut m3b = m3a;
+                    while i + 8 <= n {
+                        let aa = vld1q_f32(pa.add(i));
+                        let ab = vld1q_f32(pa.add(i + 4));
+                        m0a = vminnmq_f32(m0a, vaddq_f32(aa, vld1q_f32(p0.add(i))));
+                        m0b = vminnmq_f32(m0b, vaddq_f32(ab, vld1q_f32(p0.add(i + 4))));
+                        m1a = vminnmq_f32(m1a, vaddq_f32(aa, vld1q_f32(p1.add(i))));
+                        m1b = vminnmq_f32(m1b, vaddq_f32(ab, vld1q_f32(p1.add(i + 4))));
+                        m2a = vminnmq_f32(m2a, vaddq_f32(aa, vld1q_f32(p2.add(i))));
+                        m2b = vminnmq_f32(m2b, vaddq_f32(ab, vld1q_f32(p2.add(i + 4))));
+                        m3a = vminnmq_f32(m3a, vaddq_f32(aa, vld1q_f32(p3.add(i))));
+                        m3b = vminnmq_f32(m3b, vaddq_f32(ab, vld1q_f32(p3.add(i + 4))));
+                        i += 8;
+                    }
+                    m0a = vminnmq_f32(m0a, m0b);
+                    m1a = vminnmq_f32(m1a, m1b);
+                    m2a = vminnmq_f32(m2a, m2b);
+                    m3a = vminnmq_f32(m3a, m3b);
+                }
+                if i + 4 <= n {
+                    let aa = vld1q_f32(pa.add(i));
+                    m0a = vminnmq_f32(m0a, vaddq_f32(aa, vld1q_f32(p0.add(i))));
+                    m1a = vminnmq_f32(m1a, vaddq_f32(aa, vld1q_f32(p1.add(i))));
+                    m2a = vminnmq_f32(m2a, vaddq_f32(aa, vld1q_f32(p2.add(i))));
+                    m3a = vminnmq_f32(m3a, vaddq_f32(aa, vld1q_f32(p3.add(i))));
+                    i += 4;
+                }
+                acc[0] = vminnmvq_f32(m0a);
+                acc[1] = vminnmvq_f32(m1a);
+                acc[2] = vminnmvq_f32(m2a);
+                acc[3] = vminnmvq_f32(m3a);
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let mv = *pa.add(i + o);
+                    acc[0] = min_f32(mv + *p0.add(i + o), acc[0]);
+                    acc[1] = min_f32(mv + *p1.add(i + o), acc[1]);
+                    acc[2] = min_f32(mv + *p2.add(i + o), acc[2]);
+                    acc[3] = min_f32(mv + *p3.add(i + o), acc[3]);
+                }
+                i += 2;
+            }
+            if (n & 1) != 0 {
+                let mv = *pa.add(i);
+                acc[0] = min_f32(mv + *p0.add(i), acc[0]);
+                acc[1] = min_f32(mv + *p1.add(i), acc[1]);
+                acc[2] = min_f32(mv + *p2.add(i), acc[2]);
+                acc[3] = min_f32(mv + *p3.add(i), acc[3]);
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `i + 8 <= n` and bit-checked tails (`n & 4`, `n & 2`, `n & 1`) keep all 5
+        // pointers strictly within `0..n`. AVX2 is statically enabled.
+        unsafe {
+            let pa = a.as_ptr();
+            let p0 = u0.as_ptr();
+            let p1 = u1.as_ptr();
+            let p2 = u2.as_ptr();
+            let p3 = u3.as_ptr();
+            let mut i = 0usize;
+            if n >= 8 {
+                let mut m0 = _mm256_set1_ps(acc[0]);
+                let mut m1 = _mm256_set1_ps(acc[1]);
+                let mut m2 = _mm256_set1_ps(acc[2]);
+                let mut m3 = _mm256_set1_ps(acc[3]);
+                while i + 8 <= n {
+                    let va = _mm256_loadu_ps(pa.add(i));
+                    m0 = _mm256_min_ps(_mm256_add_ps(va, _mm256_loadu_ps(p0.add(i))), m0);
+                    m1 = _mm256_min_ps(_mm256_add_ps(va, _mm256_loadu_ps(p1.add(i))), m1);
+                    m2 = _mm256_min_ps(_mm256_add_ps(va, _mm256_loadu_ps(p2.add(i))), m2);
+                    m3 = _mm256_min_ps(_mm256_add_ps(va, _mm256_loadu_ps(p3.add(i))), m3);
+                    i += 8;
+                }
+                acc[0] = hmin_m256(m0);
+                acc[1] = hmin_m256(m1);
+                acc[2] = hmin_m256(m2);
+                acc[3] = hmin_m256(m3);
+            }
+            if (n & 4) != 0 {
+                let va = _mm_loadu_ps(pa.add(i));
+                acc[0] = hmin_m128(_mm_min_ps(_mm_add_ps(va, _mm_loadu_ps(p0.add(i))), _mm_set1_ps(acc[0])));
+                acc[1] = hmin_m128(_mm_min_ps(_mm_add_ps(va, _mm_loadu_ps(p1.add(i))), _mm_set1_ps(acc[1])));
+                acc[2] = hmin_m128(_mm_min_ps(_mm_add_ps(va, _mm_loadu_ps(p2.add(i))), _mm_set1_ps(acc[2])));
+                acc[3] = hmin_m128(_mm_min_ps(_mm_add_ps(va, _mm_loadu_ps(p3.add(i))), _mm_set1_ps(acc[3])));
+                i += 4;
+            }
+            if (n & 2) != 0 {
+                for o in 0..2 {
+                    let mv = *pa.add(i + o);
+                    acc[0] = min_f32(mv + *p0.add(i + o), acc[0]);
+                    acc[1] = min_f32(mv + *p1.add(i + o), acc[1]);
+                    acc[2] = min_f32(mv + *p2.add(i + o), acc[2]);
+                    acc[3] = min_f32(mv + *p3.add(i + o), acc[3]);
+                }
+                i += 2;
+            }
+            if (n & 1) != 0 {
+                let mv = *pa.add(i);
+                acc[0] = min_f32(mv + *p0.add(i), acc[0]);
+                acc[1] = min_f32(mv + *p1.add(i), acc[1]);
+                acc[2] = min_f32(mv + *p2.add(i), acc[2]);
+                acc[3] = min_f32(mv + *p3.add(i), acc[3]);
+            }
+        }
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "avx2"))))]
+    {
+        for ((((&mv, &s0), &s1), &s2), &s3) in a[..n].iter().zip(u0[..n].iter()).zip(u1[..n].iter()).zip(u2[..n].iter()).zip(u3[..n].iter()) {
+            acc[0] = min_f32(mv + s0, acc[0]);
+            acc[1] = min_f32(mv + s1, acc[1]);
+            acc[2] = min_f32(mv + s2, acc[2]);
+            acc[3] = min_f32(mv + s3, acc[3]);
+        }
     }
     acc
 }
@@ -1510,8 +2334,7 @@ pub(crate) fn td_relax_downward(
                 let mv = a_part[k_col as usize];
                 let u_row = &u_in_to_x_by_k[ki * d_x..(ki + 1) * d_x];
                 for (dst, &u) in dst_x.iter_mut().zip(u_row.iter()) {
-                    let cand = mv + u;
-                    *dst = if cand < *dst { cand } else { *dst };
+                    *dst = min_f32(mv + u, *dst);
                 }
             }
         };
@@ -1522,6 +2345,555 @@ pub(crate) fn td_relax_downward(
             for row in a_rows.chunks_exact_mut(p_f) {
                 relax_row(row);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_u32(state: &mut u64) -> u32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*state >> 32) as u32
+    }
+
+    fn gen_weight(state: &mut u64) -> f32 {
+        match next_u32(state) % 7 {
+            0 => f32::INFINITY,
+            1 => 0.0,
+            _ => ((next_u32(state) % 200) as f32) * 0.25,
+        }
+    }
+
+    fn scalar_dot_min(a: &[f32], u: &[f32], mut acc: f32) -> f32 {
+        for (&av, &uv) in a.iter().zip(u.iter()) {
+            let cand = av + uv;
+            if cand < acc {
+                acc = cand;
+            }
+        }
+        acc
+    }
+
+    fn scalar_relax_wit(dst_val: &mut [f32], dst_wit: &mut [u32], c: &[f32], r: &[&[f32]], pivot_rank: u32) {
+        let n = dst_val.len();
+        for j in 0..n {
+            let mut cand = f32::INFINITY;
+            for (&ck, rk) in c.iter().zip(r.iter()) {
+                let v = ck + rk[j];
+                if v < cand {
+                    cand = v;
+                }
+            }
+            if cand < dst_val[j] {
+                dst_val[j] = cand;
+                dst_wit[j] = pivot_rank;
+            }
+        }
+    }
+
+    fn scalar_relax_novit(dst_val: &mut [f32], c: &[f32], r: &[&[f32]]) {
+        let n = dst_val.len();
+        for j in 0..n {
+            let mut cand = f32::INFINITY;
+            for (&ck, rk) in c.iter().zip(r.iter()) {
+                let v = ck + rk[j];
+                if v < cand {
+                    cand = v;
+                }
+            }
+            if cand < dst_val[j] {
+                dst_val[j] = cand;
+            }
+        }
+    }
+
+    #[test]
+    fn dot_min_kernels_match_scalar_across_lengths_and_edge_cases() {
+        let mut rng = 0xD07_0001_u64;
+        for n in 0..=35 {
+            // 1) All +INF
+            let inf = vec![f32::INFINITY; n];
+            assert_eq!(dot_min_1(&inf, &inf, f32::INFINITY).to_bits(), f32::INFINITY.to_bits());
+            assert_eq!(dot_min_1(&inf, &inf, 7.5).to_bits(), 7.5f32.to_bits());
+            let (r0, r1) = dot_min_2(&inf, &inf, &inf, f32::INFINITY, 3.0);
+            assert_eq!((r0.to_bits(), r1.to_bits()), (f32::INFINITY.to_bits(), 3.0f32.to_bits()));
+            let r4 = dot_min_4(&inf, [&inf, &inf, &inf, &inf], [f32::INFINITY, 0.0, 2.5, f32::INFINITY]);
+            assert_eq!(
+                r4.map(f32::to_bits),
+                [f32::INFINITY.to_bits(), 0.0f32.to_bits(), 2.5f32.to_bits(), f32::INFINITY.to_bits()]
+            );
+
+            // 2) Single minimum planted at every lane index `pos in 0..n`
+            for pos in 0..n {
+                let a = vec![10.0f32; n];
+                let mut u0 = vec![f32::INFINITY; n];
+                let mut u1 = vec![20.0f32; n];
+                let mut u2 = vec![15.0f32; n];
+                let mut u3 = vec![f32::INFINITY; n];
+                u0[pos] = 1.25;
+                u1[pos] = 0.0;
+                u2[pos] = 2.5;
+                u3[pos] = 0.5;
+                assert_eq!(dot_min_1(&a, &u0, f32::INFINITY).to_bits(), 11.25f32.to_bits());
+                assert_eq!(dot_min_1(&a, &u0, 5.0).to_bits(), 5.0f32.to_bits());
+                let (d0, d1) = dot_min_2(&a, &u0, &u1, 100.0, 100.0);
+                assert_eq!((d0.to_bits(), d1.to_bits()), (11.25f32.to_bits(), 10.0f32.to_bits()));
+                let d4 = dot_min_4(&a, [&u0, &u1, &u2, &u3], [f32::INFINITY, 10.0, 12.0, f32::INFINITY]);
+                assert_eq!(
+                    d4.map(f32::to_bits),
+                    [11.25f32.to_bits(), 10.0f32.to_bits(), 12.0f32.to_bits(), 10.5f32.to_bits()]
+                );
+            }
+
+            // 3) Randomized mixed finite / +INF / +0.0 parity
+            for _ in 0..8 {
+                let a: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let u0: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let u1: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let u2: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let u3: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let acc = [gen_weight(&mut rng), gen_weight(&mut rng), gen_weight(&mut rng), gen_weight(&mut rng)];
+
+                assert_eq!(dot_min_1(&a, &u0, acc[0]).to_bits(), scalar_dot_min(&a, &u0, acc[0]).to_bits());
+                let (got0, got1) = dot_min_2(&a, &u0, &u1, acc[0], acc[1]);
+                assert_eq!(got0.to_bits(), scalar_dot_min(&a, &u0, acc[0]).to_bits());
+                assert_eq!(got1.to_bits(), scalar_dot_min(&a, &u1, acc[1]).to_bits());
+                let got4 = dot_min_4(&a, [&u0, &u1, &u2, &u3], acc);
+                assert_eq!(got4[0].to_bits(), scalar_dot_min(&a, &u0, acc[0]).to_bits());
+                assert_eq!(got4[1].to_bits(), scalar_dot_min(&a, &u1, acc[1]).to_bits());
+                assert_eq!(got4[2].to_bits(), scalar_dot_min(&a, &u2, acc[2]).to_bits());
+                assert_eq!(got4[3].to_bits(), scalar_dot_min(&a, &u3, acc[3]).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn relax_dense_kernels_match_scalar_and_preserve_strict_lt_witness() {
+        let mut rng = 0xBEEF_51D3_u64;
+        let pivot = 0x1234_5678_u32;
+
+        for n in 0..=35 {
+            // 1) Explicit strict-< tie-breaking test at every lane `0..n`:
+            // equal finite weight, equal +0.0, equal +INF must NEVER overwrite `dst_wit`.
+            let base_val: Vec<f32> = (0..n)
+                .map(|j| match j % 4 {
+                    0 => 0.0,
+                    1 => 5.5,
+                    2 => f32::INFINITY,
+                    _ => 12.25,
+                })
+                .collect();
+            let base_wit: Vec<u32> = (0..n).map(|j| 1000 + j as u32).collect();
+            let r_eq: Vec<f32> = base_val.clone();
+            let r_hi: Vec<f32> = base_val.iter().map(|&v| v + 1.0).collect();
+
+            {
+                let mut v = base_val.clone();
+                let mut w = base_wit.clone();
+                relax_dense_1_wit(&mut v, &mut w, 0.0, &r_eq, pivot);
+                assert_eq!(
+                    v.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    base_val.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(w, base_wit, "relax_dense_1_wit overwrote witness on equal weight (n={n})");
+            }
+            {
+                let mut v = base_val.clone();
+                let mut w = base_wit.clone();
+                relax_dense_2_wit(&mut v, &mut w, [0.0, 0.0], [&r_hi, &r_eq], pivot);
+                assert_eq!(w, base_wit, "relax_dense_2_wit overwrote witness on equal weight (n={n})");
+            }
+            {
+                let mut v = base_val.clone();
+                let mut w = base_wit.clone();
+                relax_dense_4_wit(&mut v, &mut w, [0.0, 0.0, 0.0, 0.0], [&r_hi, &r_eq, &r_hi, &r_eq], pivot);
+                assert_eq!(w, base_wit, "relax_dense_4_wit overwrote witness on equal weight (n={n})");
+            }
+
+            // 2) Strict improvement at every single lane index `pos in 0..n`
+            for pos in 0..n {
+                let mut r0 = vec![f32::INFINITY; n];
+                r0[pos] = 1.0;
+                let mut v = vec![5.0f32; n];
+                let mut w = base_wit.clone();
+                relax_dense_1_wit(&mut v, &mut w, 2.0, &r0, pivot);
+                for j in 0..n {
+                    if j == pos {
+                        assert_eq!(v[j].to_bits(), 3.0f32.to_bits());
+                        assert_eq!(w[j], pivot);
+                    } else {
+                        assert_eq!(v[j].to_bits(), 5.0f32.to_bits());
+                        assert_eq!(w[j], base_wit[j]);
+                    }
+                }
+            }
+
+            // 3) Randomized bit-exact parity for all 6 kernels (wit + novit, 1/2/4-way)
+            for _ in 0..8 {
+                let init_v: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let init_w: Vec<u32> = (0..n).map(|_| next_u32(&mut rng)).collect();
+                let c = [gen_weight(&mut rng), gen_weight(&mut rng), gen_weight(&mut rng), gen_weight(&mut rng)];
+                let r0: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let r1: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let r2: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+                let r3: Vec<f32> = (0..n).map(|_| gen_weight(&mut rng)).collect();
+
+                // 1-way wit
+                let (mut gv, mut gw) = (init_v.clone(), init_w.clone());
+                let (mut ev, mut ew) = (init_v.clone(), init_w.clone());
+                relax_dense_1_wit(&mut gv, &mut gw, c[0], &r0, pivot);
+                scalar_relax_wit(&mut ev, &mut ew, &c[..1], &[&r0], pivot);
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(gw, ew);
+
+                // 2-way wit
+                let (mut gv, mut gw) = (init_v.clone(), init_w.clone());
+                let (mut ev, mut ew) = (init_v.clone(), init_w.clone());
+                relax_dense_2_wit(&mut gv, &mut gw, [c[0], c[1]], [&r0, &r1], pivot);
+                scalar_relax_wit(&mut ev, &mut ew, &c[..2], &[&r0, &r1], pivot);
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(gw, ew);
+
+                // 4-way wit
+                let (mut gv, mut gw) = (init_v.clone(), init_w.clone());
+                let (mut ev, mut ew) = (init_v.clone(), init_w.clone());
+                relax_dense_4_wit(&mut gv, &mut gw, c, [&r0, &r1, &r2, &r3], pivot);
+                scalar_relax_wit(&mut ev, &mut ew, &c, &[&r0, &r1, &r2, &r3], pivot);
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                assert_eq!(gw, ew);
+
+                // 1-way novit
+                let (mut gv, mut ev) = (init_v.clone(), init_v.clone());
+                relax_dense_1_novit(&mut gv, c[0], &r0);
+                scalar_relax_novit(&mut ev, &c[..1], &[&r0]);
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+
+                // 2-way novit
+                let (mut gv, mut ev) = (init_v.clone(), init_v.clone());
+                relax_dense_2_novit(&mut gv, [c[0], c[1]], [&r0, &r1]);
+                scalar_relax_novit(&mut ev, &c[..2], &[&r0, &r1]);
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+
+                // 4-way novit
+                let (mut gv, mut ev) = (init_v.clone(), init_v.clone());
+                relax_dense_4_novit(&mut gv, c, [&r0, &r1, &r2, &r3]);
+                scalar_relax_novit(&mut ev, &c, &[&r0, &r1, &r2, &r3]);
+                assert_eq!(
+                    gv.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ev.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scatter_and_extract_preserve_exact_values_and_strict_lt_witnesses() {
+        let mut rng = 0x5CA7_7E12_u64;
+        for p_u in 0..=19 {
+            let p_s = 3;
+            let p_f = p_s + p_u;
+            let mut front_val: Vec<f32> = (0..p_f * p_f).map(|_| gen_weight(&mut rng)).collect();
+            let mut front_wit: Vec<u32> = (0..p_f * p_f).map(|i| i as u32).collect();
+            let cb_val: Vec<f32> = (0..p_u * p_u).map(|_| gen_weight(&mut rng)).collect();
+            let cb_wit: Vec<u32> = (0..p_u * p_u).map(|i| 10_000 + i as u32).collect();
+
+            let mut exp_val = front_val.clone();
+            let mut exp_wit = front_wit.clone();
+            for i_c in 0..p_u {
+                for j_c in 0..p_u {
+                    let dst = (p_s + i_c) * p_f + (p_s + j_c);
+                    let src = i_c * p_u + j_c;
+                    if cb_val[src] < exp_val[dst] {
+                        exp_val[dst] = cb_val[src];
+                        exp_wit[dst] = cb_wit[src];
+                    }
+                }
+            }
+
+            let cb = ContribBlock {
+                p_u,
+                val: cb_val.clone(),
+                wit: cb_wit.clone(),
+            };
+            scatter_contrib_block(&mut front_val, &mut front_wit, p_f, &cb, ChildPortMap::ExactSuffix { p_base: p_s }, true);
+            assert_eq!(
+                front_val.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                exp_val.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(front_wit, exp_wit);
+
+            // Round-trip extract_contrib_block matches exact trailing submatrix
+            let ext = extract_contrib_block(&front_val, &front_wit, p_s, p_f, true);
+            assert_eq!(ext.p_u, p_u);
+            for i in 0..p_u {
+                for j in 0..p_u {
+                    let src = (p_s + i) * p_f + (p_s + j);
+                    assert_eq!(ext.val[i * p_u + j].to_bits(), front_val[src].to_bits());
+                    assert_eq!(ext.wit[i * p_u + j], front_wit[src]);
+                }
+            }
+
+            // `record_wit = false` ExactSuffix scatter + extract
+            let mut fv_nw: Vec<f32> = (0..p_f * p_f).map(|_| gen_weight(&mut rng)).collect();
+            let mut exp_nw = fv_nw.clone();
+            for i_c in 0..p_u {
+                for j_c in 0..p_u {
+                    let dst = (p_s + i_c) * p_f + (p_s + j_c);
+                    let src = i_c * p_u + j_c;
+                    if cb_val[src] < exp_nw[dst] {
+                        exp_nw[dst] = cb_val[src];
+                    }
+                }
+            }
+            let cb_nw = ContribBlock {
+                p_u,
+                val: cb_val.clone(),
+                wit: Vec::new(),
+            };
+            scatter_contrib_block(&mut fv_nw, &mut [], p_f, &cb_nw, ChildPortMap::ExactSuffix { p_base: p_s }, false);
+            assert_eq!(
+                fv_nw.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                exp_nw.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            let ext_nw = extract_contrib_block(&fv_nw, &[], p_s, p_f, false);
+            assert!(ext_nw.wit.is_empty());
+            assert_eq!(ext_nw.p_u, p_u);
+            for i in 0..p_u {
+                for j in 0..p_u {
+                    let src = (p_s + i) * p_f + (p_s + j);
+                    assert_eq!(ext_nw.val[i * p_u + j].to_bits(), fv_nw[src].to_bits());
+                }
+            }
+        }
+
+        // `Mapped` scatter (`record_wit = true` and `false`) with non-contiguous port map
+        let p_f = 12usize;
+        let map_p = [1u32, 3, 5, 7, 10];
+        let p_u = map_p.len();
+        let cb_val: Vec<f32> = (0..p_u * p_u).map(|_| gen_weight(&mut rng)).collect();
+        let cb_wit: Vec<u32> = (0..p_u * p_u).map(|i| 20_000 + i as u32).collect();
+        let mut fv_m: Vec<f32> = (0..p_f * p_f).map(|_| gen_weight(&mut rng)).collect();
+        let mut fw_m: Vec<u32> = (0..p_f * p_f).map(|i| i as u32).collect();
+        let mut exp_fv = fv_m.clone();
+        let mut exp_fw = fw_m.clone();
+        for (i_c, &di) in map_p.iter().enumerate() {
+            for (j_c, &dj) in map_p.iter().enumerate() {
+                let dst = di as usize * p_f + dj as usize;
+                let src = i_c * p_u + j_c;
+                if cb_val[src] < exp_fv[dst] {
+                    exp_fv[dst] = cb_val[src];
+                    exp_fw[dst] = cb_wit[src];
+                }
+            }
+        }
+        let cb = ContribBlock {
+            p_u,
+            val: cb_val.clone(),
+            wit: cb_wit,
+        };
+        scatter_contrib_block(&mut fv_m, &mut fw_m, p_f, &cb, ChildPortMap::Mapped(&map_p), true);
+        assert_eq!(
+            fv_m.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            exp_fv.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(fw_m, exp_fw);
+
+        let mut fv_m2 = vec![100.0f32; p_f * p_f];
+        let mut exp_fv2 = fv_m2.clone();
+        for (i_c, &di) in map_p.iter().enumerate() {
+            for (j_c, &dj) in map_p.iter().enumerate() {
+                let dst = di as usize * p_f + dj as usize;
+                let src = i_c * p_u + j_c;
+                if cb_val[src] < exp_fv2[dst] {
+                    exp_fv2[dst] = cb_val[src];
+                }
+            }
+        }
+        let cb2 = ContribBlock {
+            p_u,
+            val: cb_val,
+            wit: Vec::new(),
+        };
+        scatter_contrib_block(&mut fv_m2, &mut [], p_f, &cb2, ChildPortMap::Mapped(&map_p), false);
+        assert_eq!(
+            fv_m2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            exp_fv2.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn extract_child_perf_covers_exact_suffix_mapped_and_empty_deg0() {
+        // 4 vertices with degrees [2, 0, 3, 2] -> off = [0, 2, 2, 5, 7], p_f = 7.
+        let layout = FrontLayout {
+            first: 10,
+            end: 12,
+            k: 2,
+            m: 2,
+            f: 4,
+            p_s: 2,
+            p_u: 5,
+            p_f: 7,
+            off: vec![0, 2, 2, 5, 7],
+            deg: vec![2, 0, 3, 2],
+            ranks: vec![10, 11, 20, 30],
+        };
+        let m_perf: Vec<f32> = (0..49).map(|i| if i % 8 == 0 { f32::INFINITY } else { i as f32 * 0.5 }).collect();
+
+        // ExactSuffix starting at v_base = 2 (ports 2..7 -> 5x5)
+        let suf = extract_child_perf(&m_perf, &layout, &ChildVertexMap::ExactSuffix { v_base: 2 });
+        assert_eq!(suf.len(), 25);
+        for i in 0..5 {
+            for j in 0..5 {
+                assert_eq!(suf[i * 5 + j].to_bits(), m_perf[(2 + i) * 7 + (2 + j)].to_bits());
+            }
+        }
+        // Empty ExactSuffix at v_base = f
+        assert!(extract_child_perf(&m_perf, &layout, &ChildVertexMap::ExactSuffix { v_base: 4 }).is_empty());
+
+        // Mapped with non-contiguous verts including a deg-0 vertex (loc 1)
+        let mapped = extract_child_perf(&m_perf, &layout, &ChildVertexMap::Mapped(vec![0, 1, 3]));
+        let ports = [0usize, 1, 5, 6];
+        assert_eq!(mapped.len(), 16);
+        for (ii, &pi) in ports.iter().enumerate() {
+            for (jj, &pj) in ports.iter().enumerate() {
+                assert_eq!(mapped[ii * 4 + jj].to_bits(), m_perf[pi * 7 + pj].to_bits());
+            }
+        }
+        // Mapped empty and deg-0-only verts
+        assert!(extract_child_perf(&m_perf, &layout, &ChildVertexMap::Mapped(Vec::new())).is_empty());
+        assert!(extract_child_perf(&m_perf, &layout, &ChildVertexMap::Mapped(vec![1])).is_empty());
+    }
+
+    #[test]
+    fn kernels_handle_unequal_lengths_sentinel_witnesses_subnormals_signed_zero_and_nan() {
+        // 1) Unequal slice lengths: only `0..min_len` is read/written; sentinel tail untouched.
+        let mut dst_v = vec![10.0f32; 25];
+        let mut dst_w = vec![99u32; 22];
+        let r0 = vec![1.0f32; 13];
+        let r1 = vec![2.0f32; 19];
+        let r2 = vec![3.0f32; 17];
+        let r3 = vec![4.0f32; 15];
+        relax_dense_4_wit(&mut dst_v, &mut dst_w, [0.5, 0.5, 0.5, 0.5], [&r0, &r1, &r2, &r3], 777);
+        for j in 0..13 {
+            assert_eq!(dst_v[j].to_bits(), 1.5f32.to_bits());
+            assert_eq!(dst_w[j], 777);
+        }
+        for &v in &dst_v[13..] {
+            assert_eq!(v.to_bits(), 10.0f32.to_bits());
+        }
+        for &w in &dst_w[13..] {
+            assert_eq!(w, 99);
+        }
+
+        let mut dst_nv = vec![10.0f32; 21];
+        relax_dense_2_novit(&mut dst_nv, [0.25, 0.5], [&r0, &r1]);
+        for &v in &dst_nv[..13] {
+            assert_eq!(v.to_bits(), 1.25f32.to_bits());
+        }
+        for &v in &dst_nv[13..] {
+            assert_eq!(v.to_bits(), 10.0f32.to_bits());
+        }
+
+        let a_long = vec![1.0f32; 20];
+        let u_short = vec![2.0f32; 11];
+        let mut u_trap = vec![2.0f32; 20];
+        u_trap[15] = 0.0; // beyond min len 11 — must never be read
+        assert_eq!(dot_min_1(&a_long, &u_short, f32::INFINITY).to_bits(), 3.0f32.to_bits());
+        assert_eq!(dot_min_2(&a_long, &u_short, &u_trap, f32::INFINITY, f32::INFINITY), (3.0, 3.0));
+        assert_eq!(dot_min_4(&a_long, [&u_short, &u_trap, &u_trap, &u_trap], [f32::INFINITY; 4]), [3.0; 4]);
+
+        // 2) Sentinel witness bit patterns (including sNaN-like u32 bits 0x7f80_0001 — must survive
+        //    bitwise FP blend without quiet-NaN bit mutation!)
+        let sentinels = [WIT_NONE, WIT_DIRECT, 0x7f80_0001u32, 0x7fc0_0000u32, 0x8000_0000u32, 0u32];
+        for &piv in &sentinels {
+            for &init_w in &sentinels {
+                let mut v = vec![5.0f32; 15];
+                let mut w = vec![init_w; 15];
+                let r: Vec<f32> = (0..15).map(|j| if j % 2 == 0 { 1.0 } else { 5.0 }).collect();
+                relax_dense_1_wit(&mut v, &mut w, 0.0, &r, piv);
+                for (j, &wj) in w.iter().enumerate() {
+                    assert_eq!(wj, if j % 2 == 0 { piv } else { init_w }, "witness bit pattern corrupted at lane {j}");
+                }
+            }
+        }
+
+        // 3) Subnormals, -0.0 / +0.0 ties, and NaN lane consistency across all lanes 0..15
+        let sub1 = f32::from_bits(1);
+        let sub2 = f32::from_bits(2);
+        let neg_zero = -0.0f32;
+        let pos_zero = 0.0f32;
+        let qnan = f32::NAN;
+
+        // Subnormals strictly compare `sub1 < sub2` across all 15 lanes (AVX2 + SSE + scalar)
+        let mut v_sub = vec![sub2; 15];
+        let mut w_sub = vec![11u32; 15];
+        let r_sub = vec![sub1; 15];
+        relax_dense_1_wit(&mut v_sub, &mut w_sub, 0.0, &r_sub, 22);
+        assert!(v_sub.iter().all(|&x| x.to_bits() == sub1.to_bits()));
+        assert!(w_sub.iter().all(|&x| x == 22));
+
+        // `-0.0` vs `+0.0` tie and `NaN` in `r0` must NEVER overwrite `dst_wit` on ANY lane 0..15,
+        // and `dst_val` must match `min_f32` / ordered-select lane-consistently across 0..15.
+        for &(init_val, cand_val) in &[(pos_zero, neg_zero), (neg_zero, pos_zero), (3.0, qnan), (qnan, 3.0)] {
+            let mut v = vec![init_val; 15];
+            let mut w = vec![42u32; 15];
+            let r = vec![cand_val; 15];
+            // Use `c0 = -0.0` when `cand_val == -0.0` so `c0 + r[j] == -0.0` instead of `+0.0`.
+            let c0 = if cand_val.to_bits() == neg_zero.to_bits() { neg_zero } else { 0.0 };
+            relax_dense_1_wit(&mut v, &mut w, c0, &r, 99);
+            assert!(w.iter().all(|&x| x == 42), "witness overwritten for init={init_val:?} cand={cand_val:?}");
+            // Every lane 0..15 (AVX2 0..7, SSE 8..11, scalar 12..14) must produce the same result!
+            let lane0_bits = v[0].to_bits();
+            for (j, &val) in v.iter().enumerate() {
+                if v[0].is_nan() {
+                    assert!(val.is_nan(), "lane {j} NaN mismatch for init={init_val:?} cand={cand_val:?}");
+                } else {
+                    assert_eq!(val.to_bits(), lane0_bits, "lane {j} bits mismatch for init={init_val:?} cand={cand_val:?}");
+                }
+            }
+        }
+
+        // `relax_dense_1_novit` lane consistency for subnormals, -0.0/+0.0, and NaN across 0..15
+        for &(init_val, cand_val) in &[(sub2, sub1), (pos_zero, neg_zero), (neg_zero, pos_zero), (3.0, qnan)] {
+            let mut v = vec![init_val; 15];
+            let r = vec![cand_val; 15];
+            let c0 = if cand_val.to_bits() == neg_zero.to_bits() { neg_zero } else { 0.0 };
+            relax_dense_1_novit(&mut v, c0, &r);
+            let exp = min_f32(c0 + cand_val, init_val);
+            for (j, &val) in v.iter().enumerate() {
+                assert_eq!(val.to_bits(), exp.to_bits(), "novit lane {j} mismatch for init={init_val:?} cand={cand_val:?}");
+            }
+        }
+
+        // `dot_min_{1,2,4}` lane consistency for subnormals and NaN planted at every lane 0..15
+        for pos in 0..15 {
+            let a = vec![0.0f32; 15];
+            let mut u = vec![sub2; 15];
+            u[pos] = sub1;
+            assert_eq!(dot_min_1(&a, &u, f32::INFINITY).to_bits(), sub1.to_bits());
+            let mut u_nan = vec![5.0f32; 15];
+            u_nan[pos] = qnan;
+            // On both AArch64 (`vminnm`) and x86-64 (`vminps(cand, acc)`), a finite `acc` beats NaN in `u`.
+            assert_eq!(dot_min_1(&a, &u_nan, 5.0).to_bits(), 5.0f32.to_bits());
+            assert_eq!(dot_min_2(&a, &u_nan, &u, 5.0, sub2), (5.0, sub1));
+            assert_eq!(dot_min_4(&a, [&u_nan, &u, &u_nan, &u], [5.0, sub2, 5.0, sub2]), [5.0, sub1, 5.0, sub1]);
         }
     }
 }
