@@ -277,6 +277,20 @@ impl Knobs {
             .into_iter()
             .all(|v| v.is_finite() && v >= 0.0)
     }
+
+    /// Parses a `Knobs` JSON object strictly, rejecting missing or unknown fields
+    /// even though `Knobs` uses `#[serde(default)]` for environment overrides.
+    pub fn from_strict_json(v: &serde_json::Value) -> anyhow::Result<Self> {
+        let raw = v.as_object().ok_or_else(|| anyhow::anyhow!("car_knobs must be a JSON object"))?;
+        let parsed: Self = serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("invalid car_knobs: {e}"))?;
+        let expected = serde_json::to_value(parsed)?;
+        let expected_obj = expected.as_object().expect("Knobs serializes as object");
+        anyhow::ensure!(
+            raw.len() == expected_obj.len() && expected_obj.keys().all(|field| raw.contains_key(field)),
+            "car_knobs has missing or unknown fields"
+        );
+        Ok(parsed)
+    }
 }
 
 impl Default for Knobs {

@@ -200,12 +200,9 @@ fn check_weights_meta(meta: &serde_json::Value) -> Result<(cost::Params, bool, b
         );
     }
     anyhow::ensure!(!least_turn || params.nonnegative_turns(), "least turns folded in under a negative turn price");
+    anyhow::ensure!(!(params.foot && least_turn), "least turns folded in for a walking profile");
     let car_knobs = if params.is_car() && least_turn {
-        anyhow::ensure!(
-            key.get("car_knobs").is_some_and(|v| v.is_object()),
-            "car least_turn weights key missing car_knobs"
-        );
-        let k: sidewinder_core::car::Knobs = serde_json::from_value(key["car_knobs"].clone()).context("car least_turn weights key has invalid car_knobs")?;
+        let k = sidewinder_core::car::Knobs::from_strict_json(&key["car_knobs"]).context("car least_turn weights key has invalid car_knobs")?;
         anyhow::ensure!(k.nonnegative(), "car least_turn weights file has negative or non-finite car_knobs");
         anyhow::ensure!(
             k == *sidewinder_core::car::knobs(),
@@ -538,13 +535,22 @@ mod tests {
         let (_, lt, ts, _, _) = check_weights_meta(&legacy_meta).unwrap();
         assert!(!lt && !ts);
 
-        // Missing / mismatched / negative car_knobs and turn_split without least_turn are rejected.
+        // Missing / partial / unknown / mismatched / negative car_knobs,
+        // turn_split without least_turn, and walking profiles with least_turn are rejected.
+        let walk = Params::builtin("walk-direct", None).unwrap();
+        let mut extra_knobs = serde_json::to_value(active).unwrap();
+        extra_knobs["future_knob"] = json!(1.0);
         for bad in [
             json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": {}}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": {"signal": active.signal}}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": extra_knobs}}),
             json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": diff}}),
             json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": neg}}),
             json!({"profile": "car", "key": {"params": car, "least_turn": false, "opened": false, "turn_split": true}}),
             json!({"profile": "car", "key": {"params": car, "least_turn": false, "opened": false, "car_knobs": active}}),
+            json!({"profile": "walk-direct", "key": {"params": walk, "least_turn": true, "opened": true}, "rider_ends": {"rules": sidewinder_core::rider_ends::RULES}}),
+            json!({"profile": "walk-direct", "key": {"params": walk, "least_turn": true, "opened": true, "turn_split": true}, "rider_ends": {"rules": sidewinder_core::rider_ends::RULES}}),
         ] {
             assert!(check_weights_meta(&bad).is_err(), "expected error for {bad}");
         }

@@ -505,7 +505,12 @@ impl<'g> Metric<'g> {
     /// hierarchy bounds still bound it.
     pub fn for_drive_leg(&self, straight_m: f64) -> Metric<'g> {
         let mut leg = self.clone();
-        let more = (f64::from(self.p.car_turn_per_km) * straight_m / 1000.0) as f32;
+        let per_km = if self.p.car_turn_per_km.is_finite() {
+            self.p.car_turn_per_km.max(0.0)
+        } else {
+            0.0
+        };
+        let more = (f64::from(per_km) * straight_m.max(0.0) / 1000.0) as f32;
         let price = self.p.car_turn_extra + more;
         leg.p.car_turn_extra = if self.p.car_turn_max > 0.0 {
             price.min(self.p.car_turn_max.max(self.p.car_turn_extra))

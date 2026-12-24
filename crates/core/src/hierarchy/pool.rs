@@ -247,12 +247,9 @@ impl Pool {
             );
         }
         anyhow::ensure!(!least_turn || params.nonnegative_turns(), "least turns folded in under a negative turn price");
+        anyhow::ensure!(!(params.foot && least_turn), "least turns folded in for a walking profile");
         let car_knobs: Option<crate::car::Knobs> = if params.is_car() && least_turn {
-            anyhow::ensure!(
-                key.get("car_knobs").is_some_and(|v| v.is_object()),
-                "car least_turn weights key missing car_knobs"
-            );
-            let k: crate::car::Knobs = serde_json::from_value(key["car_knobs"].clone()).context("car least_turn weights key has invalid car_knobs")?;
+            let k = crate::car::Knobs::from_strict_json(&key["car_knobs"]).context("car least_turn weights key has invalid car_knobs")?;
             anyhow::ensure!(k.nonnegative(), "car least_turn weights file has negative or non-finite car_knobs");
             anyhow::ensure!(
                 k == *crate::car::knobs(),
@@ -1567,10 +1564,60 @@ mod tests {
             "0000000000000005",
             json!({"params": car_prof.params, "least_turn": false, "opened": false, "car_knobs": active_knobs}),
         );
+        // Empty car_knobs object (`#[serde(default)]` must not silently fill defaults)
+        write_tampered(
+            "0000000000000006",
+            json!({"params": car_prof.params, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": {}}),
+        );
+        // Partial car_knobs object
+        write_tampered(
+            "0000000000000007",
+            json!({"params": car_prof.params, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": {"signal": active_knobs.signal}}),
+        );
+        // Unknown extra field inside car_knobs
+        let mut extra_knobs = serde_json::to_value(active_knobs).unwrap();
+        extra_knobs["future_knob"] = json!(1.0);
+        write_tampered(
+            "0000000000000008",
+            json!({"params": car_prof.params, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": extra_knobs}),
+        );
+        // Walking profile with least_turn:true (must never bound a sided walk)
+        let walk_prof = weights::Profile::of(&g, "walk-direct", &Params::builtin("walk-direct", None).unwrap());
+        let write_tampered_walk = |hex: &str, key_override: serde_json::Value| {
+            let path = dir_bad.join(format!("town.swmap.hier.{hex}"));
+            let meta = json!({
+                "format": weights::FORMAT,
+                "profile": "walk-direct",
+                "key": key_override,
+                "key_hash": hex,
+                "stamp": weights::stamp_for_profile(&g, &id, false),
+                "rider_ends": {"rules": crate::rider_ends::RULES},
+                "encoding": "u16",
+                "arcs": car_cust.up.len(),
+                "counts": car_cust.counts,
+            });
+            let meta_bytes = serde_json::to_vec(&meta).unwrap();
+            crate::sections::write_atomic(
+                &path,
+                weights::MAGIC,
+                &[
+                    ("graph_id", &g.graph_id),
+                    ("up", bytemuck::cast_slice(&car_cust.up)),
+                    ("down", bytemuck::cast_slice(&car_cust.down)),
+                    ("meta", &meta_bytes),
+                ],
+            )
+            .unwrap();
+        };
+        write_tampered_walk("0000000000000009", json!({"params": walk_prof.params, "least_turn": true, "opened": true}));
+        write_tampered_walk(
+            "000000000000000a",
+            json!({"params": walk_prof.params, "least_turn": true, "opened": true, "turn_split": true}),
+        );
 
         let bad_pool = Pool::load(&hier_bad, &g).unwrap();
-        assert!(bad_pool.profiles.is_empty(), "all 5 tampered files must be refused");
-        assert_eq!(bad_pool.refused.len(), 5, "{:?}", bad_pool.refused);
+        assert!(bad_pool.profiles.is_empty(), "all 10 tampered files must be refused");
+        assert_eq!(bad_pool.refused.len(), 10, "{:?}", bad_pool.refused);
 
         let _ = std::fs::remove_dir_all(&dir_legacy);
         let _ = std::fs::remove_dir_all(&dir_mixed);

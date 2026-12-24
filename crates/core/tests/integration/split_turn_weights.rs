@@ -904,4 +904,23 @@ fn car_lowering_with_turns_edge_cases() {
     };
     assert_eq!(cost::bound(&fewer, &half_fewer, true), Some((2.0, 0.0)));
     assert_eq!(cost::bound(&fewer, &car, true), None);
+
+    // `Metric::for_drive_leg` must never lower `car_turn_extra` even if a caller
+    // passes negative `car_turn_per_km`, `NaN`, or negative `straight_m`.
+    let mut net = Network::new(&[[0, 0], [10_000, 0]]);
+    net.edge(0, 1);
+    let g = net.build();
+    for (per_km, straight_m) in [(-5.0f32, 10_000.0f64), (f32::NAN, 10_000.0), (5.5, -500.0)] {
+        let m = Metric::lazy(
+            &g,
+            Params {
+                car_turn_extra: 10.0,
+                car_turn_per_km: per_km,
+                ..car.clone()
+            },
+        );
+        let leg = m.for_drive_leg(straight_m);
+        assert_eq!(leg.p.car_turn_extra, 10.0, "per_km={per_km}, straight_m={straight_m}");
+        assert_eq!(leg.p.car_turn_per_km, 0.0);
+    }
 }
