@@ -532,14 +532,14 @@ fn small_town_local_standout_lifts_moderate_corridor() {
     // local_step >= 2) stays out of `per_channel_pulse` (strictly intensity_step > 0)
     // while still getting a non-zero routing nibble in SWCHAR01!
     let mut modest_pts = Vec::new();
-    for i in 0..5 {
+    for i in 0..3 {
         modest_pts.push(make_point(
-            10.0 + i as f64 * 18.0,
+            15.0 + i as f64 * 35.0,
             3.0,
             Some("Main St"),
             CH_VIBRANT,
             0,
-            1.0,
+            0.85,
             Tier::Supporting,
             false,
         ));
@@ -873,12 +873,12 @@ fn long_edge_density_normalization_and_adjacent_long_edges_exchange() {
     // Two adjacent 250 m blocks sharing x=250: place venues 20 m on each side of the
     // shared junction such that each side alone has hallmark=1.5 (< indie min_hallmark=2.0),
     // plus strong companions so once the two sides exchange weight across the junction
-    // (50 m sub-segment spacing, k=0.583) both edges pass the hallmark gate and activate.
-    pts.push(make_point(230.0, 503.0, Some("Twin Corridor"), CH_INDIE, 0, 1.5, Tier::Hallmark, false));
+    // (50 m sub-segment spacing, k=0.583) both edges pass the hallmark gate (1.0) and activate.
+    pts.push(make_point(230.0, 503.0, Some("Twin Corridor"), CH_INDIE, 0, 0.75, Tier::Hallmark, false));
     for a in 1..=5u8 {
         pts.push(make_point(232.0, 503.0, Some("Twin Corridor"), CH_INDIE, a, 2.0, Tier::Strong, false));
     }
-    pts.push(make_point(270.0, 503.0, Some("Twin Corridor"), CH_INDIE, 6, 1.5, Tier::Hallmark, false));
+    pts.push(make_point(270.0, 503.0, Some("Twin Corridor"), CH_INDIE, 6, 0.75, Tier::Hallmark, false));
     for a in 7..=11u8 {
         pts.push(make_point(268.0, 503.0, Some("Twin Corridor"), CH_INDIE, a, 2.0, Tier::Strong, false));
     }
@@ -886,19 +886,19 @@ fn long_edge_density_normalization_and_adjacent_long_edges_exchange() {
     let specs = default_builtin_specs();
     let built = build_character(&g, &specs, &pts, None).unwrap();
 
-    // 1 km arterial with 1 shop/100m sees ~1.3 weight per 50m subsegment (< min_non_chain=2.0) -> 0!
+    // 1 km arterial with 1 shop/100m sees ~1.1 weight per 50m subsegment (< min_non_chain=1.2) -> 0!
     assert!(
         pulse_of(&built, CH_VIBRANT, 0).is_none(),
         "1 km arterial with sparse scattered shops must not inflate into a vibrant strip: {:?}",
         pulse_of(&built, CH_VIBRANT, 0)
     );
-    // Both 250 m edges exchanged weight across their shared junction (hallmark = 1.5 + 0.583*1.5 = 2.375 >= 2.0).
+    // Both 250 m edges exchanged weight across their shared junction (hallmark = 0.75 + 0.583*0.75 = 1.19 >= 1.0).
     assert_eq!(
         built.stats.channels[CH_INDIE].active_edges, 2,
         "adjacent 250 m edges with venues 20 m across their junction must both activate via sub-segment exchange"
     );
 
-    // Negative control: disconnect the two 250 m edges (no shared node) -> neither passes min_hallmark=2.0 alone!
+    // Negative control: disconnect the two 250 m edges (no shared node) -> neither passes min_hallmark=1.0 alone!
     let mut net_split = Network::new(&[pt_i32(0.0, 500.0), pt_i32(250.0, 500.0), pt_i32(250.0, 500.0), pt_i32(500.0, 500.0)]);
     net_split.edge(0, 1).way.name = 1;
     net_split.edge(2, 3).way.name = 1;
@@ -908,7 +908,7 @@ fn long_edge_density_normalization_and_adjacent_long_edges_exchange() {
     let built_split = build_character(&g_split, &specs, &indie_pts, None).unwrap();
     assert_eq!(
         built_split.stats.channels[CH_INDIE].active_edges, 0,
-        "disconnected 250 m edges with 1.5 hallmark each must not pass indie min_hallmark=2.0"
+        "disconnected 250 m edges with 0.75 hallmark each must not pass indie min_hallmark=1.0"
     );
 }
 

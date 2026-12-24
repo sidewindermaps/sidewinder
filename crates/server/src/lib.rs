@@ -762,7 +762,7 @@ fn keyed_routes(app: &App) -> Routes {
         .route(endpoint(paths::MATRIX).gated(Capability::MATRIX), post(matrix::matrix_handler))
         .route(endpoint(paths::ANNOTATE).gated(Capability::ANNOTATE), post(annotate::handler))
         .route(endpoint(paths::ISOCHRONE).gated(Capability::ISOCHRONE), post(isochrone::handler))
-        .route(endpoint(paths::CORRIDORS), post(corridors::handler))
+        .route(endpoint(paths::CORRIDORS).gated(Capability::ISOCHRONE), post(corridors::handler))
         .route(endpoint(paths::PREPARE), post(profiles::prepare_handler));
     // Transit: with --transit, which loads the maps' timetables.
     let keyed = if app.transit { transit::routes(keyed) } else { keyed };

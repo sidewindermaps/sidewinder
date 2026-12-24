@@ -127,18 +127,23 @@ impl ChannelSpec {
 }
 
 /// Built-in default specification for canonical channel index `0..CHAR_CHANNELS`.
+///
+/// Thresholds and gates are calibrated for the street-snapped 120 m 1D triangular
+/// smoothing kernel (~0.45x the raw sum of a flat 300 m x 300 m box), so a lone
+/// isolated venue or chain strip mall stays zero while real multi-venue urban
+/// corridors reach 0.6-0.95 normalized intensity.
 pub fn builtin_channel_spec(builtin_idx: usize) -> ChannelSpec {
     match builtin_idx {
         CH_VIBRANT => ChannelSpec {
             id: "vibrant".into(),
             builtin: Some(CH_VIBRANT as u8),
             gate: ChannelGate {
-                min_threshold: 8.0,
+                min_threshold: 4.0,
                 min_hallmark: 0.0,
                 min_strong_plus: 0.0,
                 min_archetypes: 0,
-                min_non_chain: 2.0,
-                max_chain_per_segment: 1.5,
+                min_non_chain: 1.2,
+                max_chain_per_segment: 1.2,
             },
             use_local_blend: true,
         },
@@ -146,9 +151,9 @@ pub fn builtin_channel_spec(builtin_idx: usize) -> ChannelSpec {
             id: "indie".into(),
             builtin: Some(CH_INDIE as u8),
             gate: ChannelGate {
-                min_threshold: 5.5,
-                min_hallmark: 2.0,
-                min_strong_plus: 3.0,
+                min_threshold: 3.0,
+                min_hallmark: 1.0,
+                min_strong_plus: 2.2,
                 min_archetypes: 0,
                 min_non_chain: 0.0,
                 max_chain_per_segment: 0.0,
@@ -159,8 +164,8 @@ pub fn builtin_channel_spec(builtin_idx: usize) -> ChannelSpec {
             id: "nightlife".into(),
             builtin: Some(CH_NIGHTLIFE as u8),
             gate: ChannelGate {
-                min_threshold: 5.0,
-                min_hallmark: 1.5,
+                min_threshold: 3.2,
+                min_hallmark: 1.2,
                 min_strong_plus: 0.0,
                 min_archetypes: 0,
                 min_non_chain: 0.0,
@@ -172,12 +177,12 @@ pub fn builtin_channel_spec(builtin_idx: usize) -> ChannelSpec {
             id: "food".into(),
             builtin: Some(CH_FOOD as u8),
             gate: ChannelGate {
-                min_threshold: 5.5,
+                min_threshold: 3.2,
                 min_hallmark: 0.0,
                 min_strong_plus: 0.0,
                 min_archetypes: 2,
-                min_non_chain: 1.5,
-                max_chain_per_segment: 1.0,
+                min_non_chain: 1.2,
+                max_chain_per_segment: 0.8,
             },
             use_local_blend: true,
         },
@@ -185,8 +190,8 @@ pub fn builtin_channel_spec(builtin_idx: usize) -> ChannelSpec {
             id: "culture".into(),
             builtin: Some(CH_CULTURE as u8),
             gate: ChannelGate {
-                min_threshold: 4.0,
-                min_hallmark: 1.5,
+                min_threshold: 2.6,
+                min_hallmark: 1.0,
                 min_strong_plus: 0.0,
                 min_archetypes: 0,
                 min_non_chain: 0.0,
