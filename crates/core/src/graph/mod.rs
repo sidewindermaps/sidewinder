@@ -15,6 +15,7 @@ use crate::sha256;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod areas;
+mod character;
 mod load;
 mod sections;
 mod types;
@@ -23,6 +24,12 @@ pub use areas::{
     AREA_BUSY, AREA_PARK, AREA_SIGHT, AREA_SIGHT_SHIFT, AREA_VIBRANT, AREA_VIBRANT_EXPLORE, AREAS_FORMAT, AREAS_MAGIC, AreasPayload, PathName, SIGHT_GRADES,
     SIGHT_KINDS, SIGHT_MIN_SCORE, SIGHT_REACH_M, Sight, VIBRANCE_CODE_SCALE, areas_path, grade_of_score, read_graph_id, restamp_areas, save_areas,
     save_areas_for, save_areas_with_parks, save_areas_with_sights, save_areas_with_vibrance, sight_grade, vibrance_code, vibrance_count,
+};
+pub use character::{
+    CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT, CH_WATERFRONT, CHAR_CHANNEL_NAMES, CHAR_CHANNELS, CHAR_FORMAT, CHAR_MAGIC, ChannelMeta,
+    CharacterData, CharacterPayload, MAX_CHAR_CHANNELS, RESERVED_CHANNEL_NAMES, ValidatedCharacter, build_rank_dir, builtin_channel_index, char_path,
+    compute_char_id, is_valid_channel_name, pack_sparse_nibbles, restamp_character, save_character, save_character_for, validate_channel_name,
+    validate_channels, validate_character_sections,
 };
 pub use load::{from_bytes, from_bytes_partial, load, load_verified};
 pub use sections::{
@@ -140,6 +147,9 @@ pub struct Graph {
     /// The sights worth a detour (detourScore 4 or more) the areas file was
     /// made with; empty without them.
     pub sights: &'static [Sight],
+    /// Optional street-character sidecar (`.swmap.char`, `SWCHAR01`), loaded
+    /// automatically beside the graph when present.
+    pub character: Option<CharacterData>,
 
     /// Per-graph caches for `cost::nearby_signals` and `cost::nearby_stops`
     /// (eliminates process-global raw-pointer caches and cross-region stalls).
@@ -219,6 +229,7 @@ impl Clone for Graph {
             path_names: self.path_names,
             parks: self.parks.clone(),
             sights: self.sights,
+            character: self.character.clone(),
             default_nearby_signals: OnceLock::new(),
             custom_nearby_signals: Mutex::new(Vec::new()),
             default_nearby_stops: OnceLock::new(),
@@ -298,6 +309,7 @@ impl Graph {
             path_names: &[],
             parks: None,
             sights: &[],
+            character: None,
             default_nearby_signals: OnceLock::new(),
             custom_nearby_signals: Mutex::new(Vec::new()),
             default_nearby_stops: OnceLock::new(),

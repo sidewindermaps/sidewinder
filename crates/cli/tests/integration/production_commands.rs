@@ -15,6 +15,7 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
     (&["extract-places"], &["--pbf", "--out", "--region", "--bbox", "--min-quality"]),
     (&["info"], &["--graph"]),
     (&["areas"], &["--graph", "--pbf", "--places"]),
+    (&["character"], &["--graph", "--pbf", "--from", "--out"]),
     (&["hierarchy"], &["--graph", "--customize", "--order-file", "--threads"]),
     (&["cells"], &["--graph"]),
     (&["holes"], &["--graph", "--out", "--min-km"]),
@@ -83,7 +84,7 @@ const PRODUCTION: &[(&[&str], &[&str])] = &[
     (&["clients", "list"], &["--file"]),
     (&["clients", "check"], &["--file"]),
     (&["usage"], &["--dir", "--day"]),
-    (&["upgrade"], &["--graph", "--out", "--no-areas"]),
+    (&["upgrade"], &["--graph", "--out", "--no-areas", "--no-character"]),
 ];
 
 /// The commands `sidewinder --help` lists.
@@ -92,6 +93,7 @@ const LISTED: &[&str] = &[
     "fetch-dem",
     "extract-places",
     "areas",
+    "character",
     "hierarchy",
     "route",
     "serve",

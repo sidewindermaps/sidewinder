@@ -677,6 +677,27 @@ impl Snapper {
         }
     }
 
+    /// Calls `visit(edge)` for every stretch whose leaf box lies within `radius`
+    /// metres of `p`, unfiltered by access rules.
+    pub fn visit_edges_near(&self, p: [f64; 2], radius: f64, mut visit: impl FnMut(u32)) {
+        self.visit_within(p, radius, |e, _, _, _, _| visit(e));
+    }
+
+    /// Every stretch whose geometry passes within `radius` metres of `p`,
+    /// unfiltered by access rules, sorted nearest-first (ties by stretch id).
+    pub fn edges_near(&self, g: &Graph, p: [f64; 2], radius: f64) -> Vec<(u32, f64)> {
+        let mut found = Vec::new();
+        self.visit_within(p, radius, |e, qx, qy, kx, ky| {
+            if let Some((d, _, _)) = nearest_segment(g, e, qx, qy, kx, ky)
+                && d <= radius
+            {
+                found.push((e, d));
+            }
+        });
+        found.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        found
+    }
+
     /// Every model-usable stretch whose geometry passes within `radius`
     /// metres. Unlike endpoint snapping, this includes tunnels, ferries,
     /// small islands and Alleycat-only ways. No access or snap rules change.

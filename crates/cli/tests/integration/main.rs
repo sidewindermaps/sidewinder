@@ -1,6 +1,7 @@
 mod bench_diagnostics;
 #[cfg(feature = "tools")]
 mod car_line_match;
+mod character;
 mod clients;
 mod crossings;
 mod explore_turns;

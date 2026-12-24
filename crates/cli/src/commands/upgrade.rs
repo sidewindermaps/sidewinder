@@ -1,5 +1,6 @@
 //! `sidewinder upgrade`: convert an existing v4 `.swmap` graph to the v5
-//! hot/cold layout (`SWMAP005`), optionally carrying over its `.areas` sidecar.
+//! hot/cold layout (`SWMAP005`), optionally carrying over its `.areas` and
+//! `.char` sidecars.
 use anyhow::{Result, ensure};
 use sidewinder_core::graph;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,9 @@ pub struct Args {
     /// Do not copy and re-stamp a sibling `.areas` sidecar if present.
     #[arg(long)]
     no_areas: bool,
+    /// Do not copy and re-stamp a sibling `.char` sidecar if present.
+    #[arg(long)]
+    no_character: bool,
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -41,7 +45,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let Args { graph, out, no_areas } = args;
+    let Args {
+        graph,
+        out,
+        no_areas,
+        no_character,
+    } = args;
     ensure!(!same_file(&graph, &out), "--out must differ from --graph");
     if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
@@ -76,6 +85,21 @@ pub fn run(args: Args) -> Result<()> {
                 dst_areas.display(),
                 area_bytes as f64 / 1e6,
                 t_areas.elapsed(),
+            );
+        }
+    }
+    if !no_character {
+        let src_char = graph::char_path(&graph);
+        if src_char.exists() {
+            let dst_char = graph::char_path(&out);
+            let t_char = Instant::now();
+            let char_bytes = graph::restamp_character(&src_char, &up.old_graph_id, &dst_char, up.new_graph_id, up.n_edges)?;
+            eprintln!(
+                "restamped {} -> {} ({:.1} MB) in {:.2?}",
+                src_char.display(),
+                dst_char.display(),
+                char_bytes as f64 / 1e6,
+                t_char.elapsed(),
             );
         }
     }

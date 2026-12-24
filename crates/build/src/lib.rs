@@ -4,6 +4,7 @@
 mod bridges;
 pub mod build;
 pub mod car;
+pub mod character;
 pub mod conditional;
 pub mod countries;
 pub mod dem;

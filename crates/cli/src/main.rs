@@ -25,7 +25,7 @@ enum Cmd {
     #[command(flatten)]
     Engine(Command),
     /// Serve Sidewinder's HTTP routing and transit API (docs/API.md).
-    #[command(display_order = 7)]
+    #[command(display_order = 8)]
     Serve(serve::Args),
 }
 

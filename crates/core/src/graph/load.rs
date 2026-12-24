@@ -41,7 +41,7 @@ fn load_inner(path: &Path, force_deep: bool) -> Result<Graph> {
     let found = secs.into_leaked();
     let mut g = build_from_map(&found, is_v5, true).with_context(|| format!("reading {}", path.display()))?;
     g.mincore_reliable = mincore_reliable;
-    Ok(g.with_areas(path))
+    Ok(g.with_areas(path).with_character(path, force_deep))
 }
 
 /// Read sections from a permanent mapping (as `load` does), without sidecars.
@@ -770,6 +770,7 @@ fn build_from_map(found: &HashMap<String, &'static [u8]>, is_v5: bool, require_c
         path_names: &[],
         parks: None,
         sights: &[],
+        character: None,
         default_nearby_signals: OnceLock::new(),
         custom_nearby_signals: Mutex::new(Vec::new()),
         default_nearby_stops: OnceLock::new(),
