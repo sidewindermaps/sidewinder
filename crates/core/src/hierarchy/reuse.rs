@@ -61,7 +61,7 @@ pub const FORMAT: u32 = 4;
 /// this module change which order they make (a cut, a leaf's rule, how new
 /// junctions are placed). A saved order made by another is never reused:
 /// the next build orders afresh with the new code.
-pub const ORDER_VERSION: u32 = 1;
+pub const ORDER_VERSION: u32 = 2;
 
 /// When a saved order is reused and when a fresh one is made.
 #[derive(Clone, Copy, Debug)]

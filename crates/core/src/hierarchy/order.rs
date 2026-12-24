@@ -11,11 +11,15 @@
 //! `leaf` junctions, which are ordered by minimum degree. Disconnected cells
 //! are ordered a piece at a time.
 //!
-//! On junctions alone (`junction_order`), a separator is the fewest
-//! junctions touching every cut stretch (a minimum vertex cover of the
-//! cut), and a leaf's junctions go by minimum degree. Weighing each junction
-//! by its degree instead, as the junction lift weighs it by its arriving
-//! states, made 4.6-5.8% more arcs on Missouri and California graphs.
+//! On junctions alone (`junction_order`), dead-end trees (`deg <= 1`) are
+//! peeled and maximal degree-2 chains are folded before nested dissection runs
+//! on the reduced core; each separator is the fewest junctions touching every
+//! cut stretch (a minimum vertex cover of the cut), and a leaf's junctions go
+//! by minimum degree. Folded dead ends and chains are re-attached locally
+//! before their anchor's core block (leaf cell or separator), keeping every
+//! separator supernode intact while preserving rank locality. Weighing each
+//! junction by its degree instead, as the junction lift weighs it by its
+//! arriving states, made 4.6-5.8% more arcs on Missouri and California graphs.
 //!
 //! Two ways to lift the junction graph's cuts to states (`Lift`):
 //!
@@ -98,10 +102,11 @@ impl OrderParams {
     /// As the `.hier` file's meta records a junction order.
     pub fn junction_meta(&self) -> serde_json::Value {
         serde_json::json!({
-            "method": "nested dissection of junctions by inertial flow, separators of fewest junctions, minimum degree in leaves",
+            "method": "dead-end and degree-2 chain folding with local block re-attachment, nested dissection of core junctions by inertial flow, separators of fewest junctions, minimum degree in leaves",
             "leaf": self.leaf,
             "balance": self.balance,
             "directions": 4,
+            "order_version": super::reuse::ORDER_VERSION,
         })
     }
 
@@ -131,8 +136,513 @@ pub fn order(u: &Union, p: &OrderParams) -> Vec<u32> {
 
 /// The junctions in the order they are contracted (`p.lift` aside): the
 /// node-based hierarchy's, made without any state.
+///
+/// Peels dead-end trees (`deg <= 1`) and collapses maximal degree-2 chains
+/// (preserving parallel-edge flow capacities and ordering chain interiors by
+/// nested bisection) before running nested dissection on the reduced core,
+/// then re-attaches folded dead ends and chains right before their anchor's
+/// contiguous core block (leaf cell or separator) so separator supernodes
+/// stay intact and geographic rank locality is preserved.
 pub fn junction_order(j: &Junctions, p: &OrderParams) -> Vec<u32> {
-    dissect(j, Places::Junctions, Cell::whole(j), &p.clamped())
+    let n = j.n_junctions();
+    if n == 0 {
+        return Vec::new();
+    }
+    let p = p.clamped();
+    let mut folded = fold_junctions(j);
+    let (core_order, block_lens) = if folded.core_to_orig.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let core_edges = std::mem::take(&mut folded.core_edges);
+        let n_core = folded.core_to_orig.len();
+        let core_coord: Vec<[i32; 2]> = folded.core_to_orig.iter().map(|&v| j.coord[v as usize]).collect();
+        let mut core_deg = vec![0u32; n_core];
+        let mut total_m = 0usize;
+        for &(u, w, cap) in &core_edges {
+            let cu = folded.orig_to_core[u as usize] as usize;
+            let cw = folded.orig_to_core[w as usize] as usize;
+            core_deg[cu] += cap;
+            core_deg[cw] += cap;
+            total_m += cap as usize;
+        }
+        let mut core_first_out = Vec::with_capacity(n_core + 1);
+        core_first_out.push(0u32);
+        let mut acc = 0u32;
+        for &d in &core_deg {
+            acc += d;
+            core_first_out.push(acc);
+        }
+        drop(core_deg);
+        let mut at = core_first_out[..n_core].to_vec();
+        let mut core_from = Vec::with_capacity(total_m);
+        let mut core_to = Vec::with_capacity(total_m);
+        let mut core_arc_de = vec![0u32; total_m * 2];
+        for &(u, w, cap) in &core_edges {
+            let cu = folded.orig_to_core[u as usize];
+            let cw = folded.orig_to_core[w as usize];
+            for _ in 0..cap {
+                let e = core_from.len() as u32;
+                core_from.push(cu);
+                core_to.push(cw);
+                core_arc_de[at[cu as usize] as usize] = e * 2;
+                at[cu as usize] += 1;
+                core_arc_de[at[cw as usize] as usize] = e * 2 + 1;
+                at[cw as usize] += 1;
+            }
+        }
+        drop(at);
+        drop(core_edges);
+        let core_j = Junctions {
+            coord: &core_coord,
+            first_out: &core_first_out,
+            arc_de: &core_arc_de,
+            edges: super::JunctionEdges::V4 {
+                from: &core_from,
+                to: &core_to,
+            },
+        };
+        dissect_blocks(&core_j, Cell::whole(&core_j), &p)
+    };
+    reassemble_folded(n, folded, core_order, block_lens)
+}
+
+const FOLD_ALIVE: u8 = 0;
+const FOLD_PEELED: u8 = 1;
+const FOLD_CHAIN: u8 = 2;
+const FOLD_CORE: u8 = 3;
+
+/// Result of dead-end peeling and maximal degree-2 chain folding before
+/// nested dissection of the reduced core.
+struct Folded {
+    state: Vec<u8>,
+    peel_parent: Vec<u32>,
+    peel_order: Vec<u32>,
+    chain_first: Vec<u32>,
+    chain_nodes: Vec<u32>,
+    chain_ends: Vec<(u32, u32)>,
+    chain_of: Vec<u32>,
+    core_to_orig: Vec<u32>,
+    orig_to_core: Vec<u32>,
+    core_edges: Vec<(u32, u32, u32)>,
+}
+
+/// Peels dead-end trees (`deg <= 1` by unique neighbor, ignoring self-loops)
+/// and collapses maximal degree-2 chains while preserving parallel-edge flow
+/// capacities (`min` multiplicity along each chain, and multiple chains
+/// between the same core endpoints adding separate core edges).
+fn fold_junctions(j: &Junctions) -> Folded {
+    let n = j.n_junctions();
+
+    // Build loopless unique-neighbor adjacency lists (sorted ascending per
+    // vertex) with exact parallel-edge multiplicities.
+    let mut s_first = Vec::with_capacity(n + 1);
+    s_first.push(0u32);
+    let mut s_adj = Vec::with_capacity(j.arc_de.len());
+    let mut s_cap = Vec::with_capacity(j.arc_de.len());
+    let mut scratch: Vec<u32> = Vec::with_capacity(16);
+    for v in 0..n as u32 {
+        let arcs = j.out_arcs(v);
+        match arcs.len() {
+            0 => {}
+            1 => {
+                let w = j.head(arcs[0]);
+                if w != v {
+                    s_adj.push(w);
+                    s_cap.push(1);
+                }
+            }
+            2 => {
+                let w0 = j.head(arcs[0]);
+                let w1 = j.head(arcs[1]);
+                match (w0 != v, w1 != v) {
+                    (false, false) => {}
+                    (true, false) => {
+                        s_adj.push(w0);
+                        s_cap.push(1);
+                    }
+                    (false, true) => {
+                        s_adj.push(w1);
+                        s_cap.push(1);
+                    }
+                    (true, true) => {
+                        if w0 == w1 {
+                            s_adj.push(w0);
+                            s_cap.push(2);
+                        } else if w0 < w1 {
+                            s_adj.push(w0);
+                            s_cap.push(1);
+                            s_adj.push(w1);
+                            s_cap.push(1);
+                        } else {
+                            s_adj.push(w1);
+                            s_cap.push(1);
+                            s_adj.push(w0);
+                            s_cap.push(1);
+                        }
+                    }
+                }
+            }
+            _ => {
+                scratch.clear();
+                for &de in arcs {
+                    let w = j.head(de);
+                    if w != v {
+                        scratch.push(w);
+                    }
+                }
+                scratch.sort_unstable();
+                let mut i = 0;
+                while i < scratch.len() {
+                    let w = scratch[i];
+                    let mut cnt = 1u32;
+                    i += 1;
+                    while i < scratch.len() && scratch[i] == w {
+                        cnt += 1;
+                        i += 1;
+                    }
+                    s_adj.push(w);
+                    s_cap.push(cnt);
+                }
+            }
+        }
+        s_first.push(s_adj.len() as u32);
+    }
+    drop(scratch);
+
+    // Step 1: Peel dead-end trees (unique-neighbor degree <= 1).
+    let mut deg: Vec<u32> = (0..n).map(|v| s_first[v + 1] - s_first[v]).collect();
+    let mut state = vec![FOLD_ALIVE; n];
+    let mut peel_parent = vec![NONE; n];
+    let mut peel_order: Vec<u32> = Vec::new();
+    let mut queue: Vec<u32> = Vec::new();
+    for v in 0..n as u32 {
+        if deg[v as usize] <= 1 {
+            queue.push(v);
+        }
+    }
+    let mut qhead = 0usize;
+    while qhead < queue.len() {
+        let v = queue[qhead];
+        qhead += 1;
+        if state[v as usize] != FOLD_ALIVE {
+            continue;
+        }
+        state[v as usize] = FOLD_PEELED;
+        let mut parent = NONE;
+        let lo = s_first[v as usize] as usize;
+        let hi = s_first[v as usize + 1] as usize;
+        for &w in &s_adj[lo..hi] {
+            if state[w as usize] == FOLD_ALIVE {
+                debug_assert_eq!(parent, NONE, "peeled vertex {v} had >1 live neighbor");
+                parent = w;
+            }
+        }
+        peel_parent[v as usize] = parent;
+        peel_order.push(v);
+        if parent != NONE {
+            let d = &mut deg[parent as usize];
+            *d -= 1;
+            if *d == 1 {
+                queue.push(parent);
+            }
+        }
+    }
+    drop(queue);
+
+    // Step 2: Mark core vertices (live degree >= 3) and collapse maximal
+    // degree-2 chains.
+    for v in 0..n {
+        if state[v] == FOLD_ALIVE && deg[v] >= 3 {
+            state[v] = FOLD_CORE;
+        }
+    }
+    drop(deg);
+
+    let step_deg2 = |cur: u32, prev: u32, state: &[u8]| -> (u32, u32) {
+        let lo = s_first[cur as usize] as usize;
+        let hi = s_first[cur as usize + 1] as usize;
+        for idx in lo..hi {
+            let w = s_adj[idx];
+            if w != prev && state[w as usize] != FOLD_PEELED {
+                return (w, s_cap[idx]);
+            }
+        }
+        unreachable!("degree-2 vertex {cur} missing second live neighbor from {prev}");
+    };
+
+    let mut chain_first: Vec<u32> = vec![0];
+    let mut chain_nodes: Vec<u32> = Vec::new();
+    let mut chain_ends: Vec<(u32, u32)> = Vec::new();
+    let mut chain_of: Vec<u32> = vec![NONE; n];
+    let mut core_edges: Vec<(u32, u32, u32)> = Vec::new();
+
+    // 2a: Direct core-core edges and maximal degree-2 chains between core vertices.
+    for u in 0..n as u32 {
+        if state[u as usize] != FOLD_CORE {
+            continue;
+        }
+        let lo = s_first[u as usize] as usize;
+        let hi = s_first[u as usize + 1] as usize;
+        for idx in lo..hi {
+            let w = s_adj[idx];
+            let st = state[w as usize];
+            if st == FOLD_CORE {
+                if u < w {
+                    core_edges.push((u, w, s_cap[idx]));
+                }
+            } else if st == FOLD_ALIVE {
+                let cid = chain_ends.len() as u32;
+                let mut prev = u;
+                let mut cur = w;
+                let mut min_cap = s_cap[idx];
+                loop {
+                    state[cur as usize] = FOLD_CHAIN;
+                    chain_of[cur as usize] = cid;
+                    chain_nodes.push(cur);
+                    let (next, c) = step_deg2(cur, prev, &state);
+                    min_cap = min_cap.min(c);
+                    prev = cur;
+                    cur = next;
+                    if state[cur as usize] == FOLD_CORE {
+                        break;
+                    }
+                    debug_assert_eq!(state[cur as usize], FOLD_ALIVE);
+                }
+                debug_assert!(u <= cur);
+                chain_ends.push((u, cur));
+                chain_first.push(chain_nodes.len() as u32);
+                if u != cur {
+                    core_edges.push((u, cur, min_cap));
+                }
+            }
+        }
+    }
+
+    // 2b: Isolated degree-2 rings (cycles of length >= 3): promote the
+    // lowest-ID vertex as a deterministic core anchor and fold the rest.
+    for u in 0..n as u32 {
+        if state[u as usize] != FOLD_ALIVE {
+            continue;
+        }
+        state[u as usize] = FOLD_CORE;
+        let lo = s_first[u as usize] as usize;
+        let hi = s_first[u as usize + 1] as usize;
+        let mut first_nbr = NONE;
+        for &w in &s_adj[lo..hi] {
+            if state[w as usize] == FOLD_ALIVE {
+                first_nbr = w;
+                break;
+            }
+        }
+        debug_assert_ne!(first_nbr, NONE, "isolated ring vertex {u} missing live neighbor");
+        let cid = chain_ends.len() as u32;
+        let mut prev = u;
+        let mut cur = first_nbr;
+        loop {
+            state[cur as usize] = FOLD_CHAIN;
+            chain_of[cur as usize] = cid;
+            chain_nodes.push(cur);
+            let (next, _) = step_deg2(cur, prev, &state);
+            prev = cur;
+            cur = next;
+            if cur == u {
+                break;
+            }
+            debug_assert_eq!(state[cur as usize], FOLD_ALIVE);
+        }
+        chain_ends.push((u, u));
+        chain_first.push(chain_nodes.len() as u32);
+    }
+    debug_assert!(state.iter().all(|&s| s != FOLD_ALIVE));
+    drop(s_first);
+    drop(s_adj);
+    drop(s_cap);
+
+    let mut core_to_orig: Vec<u32> = Vec::new();
+    let mut orig_to_core: Vec<u32> = vec![NONE; n];
+    for v in 0..n as u32 {
+        if state[v as usize] == FOLD_CORE {
+            orig_to_core[v as usize] = core_to_orig.len() as u32;
+            core_to_orig.push(v);
+        }
+    }
+
+    Folded {
+        state,
+        peel_parent,
+        peel_order,
+        chain_first,
+        chain_nodes,
+        chain_ends,
+        chain_of,
+        core_to_orig,
+        orig_to_core,
+        core_edges,
+    }
+}
+
+/// Emits a degree-2 chain in balanced nested-bisection order (midpoint last,
+/// recursing on left and right halves), keeping elimination-tree depth
+/// `floor(log2(L)) + 1` and upward degree at most 2.
+fn emit_chain_bisect(nodes: &[u32], out: &mut Vec<u32>) {
+    if nodes.is_empty() {
+        return;
+    }
+    let mid = nodes.len() / 2;
+    emit_chain_bisect(&nodes[..mid], out);
+    emit_chain_bisect(&nodes[mid + 1..], out);
+    out.push(nodes[mid]);
+}
+
+/// Re-attaches peeled dead-end trees and collapsed degree-2 chains right
+/// before the core block (leaf cell or separator) containing their lowest-
+/// ranked core anchor, keeping separator supernodes intact and preserving
+/// rank locality.
+fn reassemble_folded(n: usize, folded: Folded, core_order: Vec<u32>, block_lens: Vec<u32>) -> Vec<u32> {
+    let Folded {
+        state,
+        peel_parent,
+        peel_order,
+        chain_first,
+        chain_nodes,
+        chain_ends,
+        chain_of,
+        core_to_orig,
+        orig_to_core,
+        core_edges: _,
+    } = folded;
+    let n_core = core_to_orig.len();
+    let n_blocks = block_lens.len();
+    debug_assert_eq!(core_order.len(), n_core);
+
+    // Map each core vertex to its core rank and owning core block.
+    let mut core_rank = vec![0u32; n_core];
+    let mut core_block = vec![0u32; n_core];
+    let mut off = 0usize;
+    for (b, &len) in block_lens.iter().enumerate() {
+        let end = off + len as usize;
+        for (r, &cu) in core_order[off..end].iter().enumerate() {
+            core_rank[cu as usize] = (off + r) as u32;
+            core_block[cu as usize] = b as u32;
+        }
+        off = end;
+    }
+    debug_assert_eq!(off, n_core);
+
+    // Attach every chain to the core block of its lower-ranked core endpoint.
+    let n_chains = chain_ends.len();
+    let mut chain_block = vec![0u32; n_chains];
+    for (ci, &(u, w)) in chain_ends.iter().enumerate() {
+        let cu = orig_to_core[u as usize] as usize;
+        let cw = orig_to_core[w as usize] as usize;
+        let anchor = if core_rank[cu] <= core_rank[cw] { cu } else { cw };
+        chain_block[ci] = core_block[anchor];
+    }
+    drop(core_rank);
+    drop(chain_ends);
+
+    // Bucket chains by core block in deterministic chain ID order.
+    let mut ch_bucket_first = vec![0u32; n_blocks + 1];
+    for &b in &chain_block {
+        ch_bucket_first[b as usize + 1] += 1;
+    }
+    for b in 0..n_blocks {
+        ch_bucket_first[b + 1] += ch_bucket_first[b];
+    }
+    let mut ch_at = ch_bucket_first[..n_blocks].to_vec();
+    let mut ch_bucket_ids = vec![0u32; n_chains];
+    for (ci, &b) in chain_block.iter().enumerate() {
+        let idx = ch_at[b as usize] as usize;
+        ch_bucket_ids[idx] = ci as u32;
+        ch_at[b as usize] += 1;
+    }
+    drop(ch_at);
+
+    // Resolve each peeled dead-end vertex's attachment bucket in O(|peel_order|)
+    // by walking `peel_order` in reverse (peel parents always appear after
+    // their peeled children). Buckets `0..n_blocks` are core blocks;
+    // `n_blocks..n_blocks + n_iso` are isolated dead-end tree components.
+    let mut peel_bucket = vec![NONE; n];
+    let mut iso_min_id: Vec<u32> = Vec::new();
+    for &v in peel_order.iter().rev() {
+        let p = peel_parent[v as usize];
+        let b = if p == NONE {
+            let k = iso_min_id.len();
+            iso_min_id.push(v);
+            (n_blocks + k) as u32
+        } else {
+            match state[p as usize] {
+                FOLD_PEELED => {
+                    let pb = peel_bucket[p as usize];
+                    debug_assert_ne!(pb, NONE);
+                    if pb as usize >= n_blocks {
+                        let k = pb as usize - n_blocks;
+                        iso_min_id[k] = iso_min_id[k].min(v);
+                    }
+                    pb
+                }
+                FOLD_CORE => core_block[orig_to_core[p as usize] as usize],
+                FOLD_CHAIN => chain_block[chain_of[p as usize] as usize],
+                _ => unreachable!(),
+            }
+        };
+        peel_bucket[v as usize] = b;
+    }
+    drop(peel_parent);
+    drop(state);
+    drop(orig_to_core);
+    drop(core_block);
+    drop(chain_block);
+    drop(chain_of);
+
+    // Scatter peeled vertices forward into per-bucket CSR lists so every
+    // bucket keeps exact peel order (children strictly before peel parents).
+    let n_iso = iso_min_id.len();
+    let n_buckets = n_blocks + n_iso;
+    let mut peel_first = vec![0u32; n_buckets + 1];
+    for &v in &peel_order {
+        peel_first[peel_bucket[v as usize] as usize + 1] += 1;
+    }
+    for b in 0..n_buckets {
+        peel_first[b + 1] += peel_first[b];
+    }
+    let mut peel_at = peel_first[..n_buckets].to_vec();
+    let mut peel_items = vec![0u32; peel_order.len()];
+    for &v in &peel_order {
+        let b = peel_bucket[v as usize] as usize;
+        peel_items[peel_at[b] as usize] = v;
+        peel_at[b] += 1;
+    }
+    drop(peel_at);
+    drop(peel_bucket);
+    drop(peel_order);
+
+    // Order isolated dead-end tree components by ascending minimum vertex ID.
+    let mut iso_order: Vec<usize> = (0..n_iso).collect();
+    iso_order.sort_unstable_by_key(|&k| iso_min_id[k]);
+
+    let mut out = Vec::with_capacity(n);
+    for k in iso_order {
+        let b = n_blocks + k;
+        out.extend_from_slice(&peel_items[peel_first[b] as usize..peel_first[b + 1] as usize]);
+    }
+
+    let mut core_off = 0usize;
+    for (b, &len) in block_lens.iter().enumerate() {
+        out.extend_from_slice(&peel_items[peel_first[b] as usize..peel_first[b + 1] as usize]);
+        for &ci in &ch_bucket_ids[ch_bucket_first[b] as usize..ch_bucket_first[b + 1] as usize] {
+            let lo = chain_first[ci as usize] as usize;
+            let hi = chain_first[ci as usize + 1] as usize;
+            emit_chain_bisect(&chain_nodes[lo..hi], &mut out);
+        }
+        let end = core_off + len as usize;
+        for &cu in &core_order[core_off..end] {
+            out.push(core_to_orig[cu as usize]);
+        }
+        core_off = end;
+    }
+    debug_assert_eq!(out.len(), n);
+    out
 }
 
 /// Junctions a saved order doesn't know (`ids`, ascending), ordered in
@@ -329,6 +839,51 @@ fn dissect(j: &Junctions, places: Places, cell: Cell, p: &OrderParams) -> Vec<u3
     out.extend(rest);
     out.extend(separator);
     out
+}
+
+/// Nested dissection of junctions returning the core order together with the
+/// length of each natural contiguous block (each leaf cell and each separator
+/// `cut.cover`), so folded dead ends and chains can re-attach right before
+/// their anchor's block without splitting any separator supernode.
+fn dissect_blocks(j: &Junctions, cell: Cell, p: &OrderParams) -> (Vec<u32>, Vec<u32>) {
+    if cell.n() <= p.leaf {
+        let out = junction_min_degree(j, &cell);
+        let lens = if out.is_empty() { Vec::new() } else { vec![out.len() as u32] };
+        return (out, lens);
+    }
+    let (comp, count) = cell.components();
+    if count > 1 {
+        let pieces = cell.split(&comp, count);
+        drop(cell);
+        let parts: Vec<(Vec<u32>, Vec<u32>)> = pieces.into_par_iter().map(|c| dissect_blocks(j, c, p)).collect();
+        let total_nodes: usize = parts.iter().map(|(o, _)| o.len()).sum();
+        let total_blocks: usize = parts.iter().map(|(_, l)| l.len()).sum();
+        let mut out = Vec::with_capacity(total_nodes);
+        let mut lens = Vec::with_capacity(total_blocks);
+        for (o, l) in parts {
+            out.extend(o);
+            lens.extend(l);
+        }
+        return (out, lens);
+    }
+    let cut = best_cut(j, Places::Junctions, &cell, p);
+    let mut separator: Vec<u32> = cut.cover.iter().map(|&v| cell.ids[v as usize]).collect();
+    separator.sort_unstable();
+    let mut part: Vec<u32> = cut.source.iter().map(|&s| if s { 0 } else { 1 }).collect();
+    for &v in &cut.cover {
+        part[v as usize] = NONE;
+    }
+    let mut sides = cell.split(&part, 2);
+    drop(cell);
+    let (b, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+    let ((mut out, mut lens), (rest, rest_lens)) = rayon::join(|| dissect_blocks(j, a, p), || dissect_blocks(j, b, p));
+    out.extend(rest);
+    lens.extend(rest_lens);
+    if !separator.is_empty() {
+        lens.push(separator.len() as u32);
+        out.extend(separator);
+    }
+    (out, lens)
 }
 
 /// A cell's split: the junctions on the sources' side, the entries from
@@ -1444,8 +1999,21 @@ mod tests {
                 assert_eq!(got_cut.entries, want_cut.entries, "{name} t={threads}");
                 assert_eq!(got_cut.cover, want_cut.cover, "{name} t={threads}");
 
-                let got_order = pool.install(|| junction_order(&j, &p));
-                assert_eq!(got_order, want_order, "{name} order mismatch t={threads}");
+                let got_dissect = pool.install(|| dissect(&j, Places::Junctions, Cell::whole(&j), &p));
+                assert_eq!(got_dissect, want_order, "{name} dissect mismatch t={threads}");
+                let (got_blocks_order, got_block_lens) = pool.install(|| dissect_blocks(&j, Cell::whole(&j), &p));
+                assert_eq!(got_blocks_order, want_order, "{name} dissect_blocks mismatch t={threads}");
+                assert_eq!(got_block_lens.iter().map(|&l| l as usize).sum::<usize>(), coords.len());
+            }
+            let folded_one = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap()
+                .install(|| junction_order(&j, &p));
+            for threads in [2, 4, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let got = pool.install(|| junction_order(&j, &p));
+                assert_eq!(got, folded_one, "{name} folded junction_order mismatch t={threads}");
             }
         }
     }
@@ -1484,5 +2052,652 @@ mod tests {
                 assert_eq!(got, want, "lift={lift:?} t={threads}");
             }
         }
+    }
+
+    /// Asserts that `order` is a valid permutation of `0..n`, produces a valid
+    /// chordal hierarchy and `SupernodeTree`, and satisfies the exact dead-end
+    /// (up-degree <= 1, zero fill) and chain (up-degree <= 2, below both core
+    /// endpoints) invariants.
+    fn assert_folded_order_invariants(name: &str, coords: &[[i32; 2]], edges: &[(u32, u32)], p: &OrderParams) -> (Vec<u32>, super::super::Hierarchy) {
+        let n = coords.len();
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(coords, edges);
+        let j = Junctions {
+            coord: coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let folded = fold_junctions(&j);
+        let ord = junction_order(&j, p);
+        assert_eq!(ord.len(), n, "{name}: wrong order length");
+        let mut sorted = ord.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>(), "{name}: not a permutation");
+
+        let h = super::super::junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        h.validate(&down).unwrap_or_else(|e| panic!("{name}: invalid hierarchy: {e:#}"));
+        let st = super::super::SupernodeTree::new(&h);
+        assert_eq!(st.n_ranks(), n, "{name}: supernode tree rank count");
+        assert_eq!(st.max_depth(), h.depth().0, "{name}: supernode depth");
+
+        // Every peeled dead-end vertex has upward degree <= 1 (0 fill!) and
+        // strictly precedes its peel parent.
+        for v in 0..n {
+            if folded.state[v] == FOLD_PEELED {
+                let r = h.rank[v];
+                let up = h.up(r);
+                assert!(up.len() <= 1, "{name}: peeled vertex {v} had up-degree {} > 1", up.len());
+                let pp = folded.peel_parent[v];
+                if pp == NONE {
+                    assert!(up.is_empty(), "{name}: isolated root {v} should have 0 upward arcs");
+                } else {
+                    assert!(r < h.rank[pp as usize], "{name}: peeled {v} ranked above peel parent {pp}");
+                    assert_eq!(up, &[h.rank[pp as usize]], "{name}: peeled {v} up arc must be its peel parent");
+                }
+            }
+        }
+
+        // Every chain vertex has upward degree <= 2 and strictly precedes both
+        // core endpoints of its chain.
+        for (ci, &(u, w)) in folded.chain_ends.iter().enumerate() {
+            let ru = h.rank[u as usize];
+            let rw = h.rank[w as usize];
+            let lo = folded.chain_first[ci] as usize;
+            let hi = folded.chain_first[ci + 1] as usize;
+            for &c in &folded.chain_nodes[lo..hi] {
+                let rc = h.rank[c as usize];
+                assert!(rc < ru && rc < rw, "{name}: chain vertex {c} ranked above core endpoint ({u}, {w})");
+                assert!(h.up(rc).len() <= 2, "{name}: chain vertex {c} had up-degree {} > 2", h.up(rc).len());
+            }
+        }
+        (ord, h)
+    }
+
+    #[test]
+    fn fold_edge_cases_valid_permutations_and_invariants() {
+        let p = OrderParams {
+            leaf: 8,
+            ..OrderParams::default()
+        };
+
+        // 1. Empty graph.
+        assert_folded_order_invariants("empty", &[], &[], &p);
+
+        // 2. Single node (plain and with self-loop).
+        assert_folded_order_invariants("single", &[[0, 0]], &[], &p);
+        assert_folded_order_invariants("single_self_loop", &[[0, 0]], &[(0, 0)], &p);
+
+        // 3. Disconnected isolated nodes (some with self-loops).
+        let (ord, _) = assert_folded_order_invariants("isolated_nodes", &[[0, 0]; 5], &[(1, 1), (3, 3), (3, 3)], &p);
+        assert_eq!(ord, vec![0, 1, 2, 3, 4], "isolated nodes must stay in ascending ID order");
+
+        // 4. Pure forest of trees (0 core vertices): star + path + binary tree.
+        // Tree A: nodes {0, 1, 2, 3, 4} (star at 2); Tree B: nodes {5, 6, 7, 8} (path);
+        // Tree C: nodes {9, 10} (single edge). Verify contiguous grouping in min-ID order.
+        let forest_coords: Vec<[i32; 2]> = (0..11).map(|i| [i * 1000, 0]).collect();
+        let forest_edges = vec![(0, 2), (1, 2), (3, 2), (4, 2), (5, 6), (6, 7), (7, 8), (9, 10)];
+        let (ord, h) = assert_folded_order_invariants("pure_forest", &forest_coords, &forest_edges, &p);
+        assert_eq!(h.n_arcs(), forest_edges.len(), "pure forest must have 0 fill");
+        let mut c0 = ord[0..5].to_vec();
+        c0.sort_unstable();
+        assert_eq!(c0, vec![0, 1, 2, 3, 4]);
+        let mut c1 = ord[5..9].to_vec();
+        c1.sort_unstable();
+        assert_eq!(c1, vec![5, 6, 7, 8]);
+        let mut c2 = ord[9..11].to_vec();
+        c2.sort_unstable();
+        assert_eq!(c2, vec![9, 10]);
+
+        // 5. Pure 2-cycle (two vertices connected by 2 parallel edges).
+        let (_, h2) = assert_folded_order_invariants("pure_2_cycle", &[[0, 0], [1000, 0]], &[(0, 1), (0, 1)], &p);
+        assert_eq!(h2.n_arcs(), 1);
+
+        // 6. Pure rings of length 3, 4, 15, 64 -> O(log L) elimination-tree depth!
+        for len in [3usize, 4, 15, 64] {
+            let coords: Vec<[i32; 2]> = (0..len).map(|i| [i as i32 * 1000, 0]).collect();
+            let edges: Vec<(u32, u32)> = (0..len as u32).map(|i| (i, (i + 1) % len as u32)).collect();
+            let (_, h) = assert_folded_order_invariants(&format!("ring_{len}"), &coords, &edges, &p);
+            let want_depth = (len - 1).ilog2() + 2;
+            assert_eq!(h.depth().0, want_depth, "ring_{len} depth must be O(log L)");
+        }
+
+        // 7. Multiple disconnected rings + pure ring with hanging deep dead-end trees.
+        let mut coords: Vec<[i32; 2]> = (0..16).map(|i| [i * 1000, 0]).collect();
+        let mut edges = vec![
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0), // ring 1
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 8),
+            (8, 4), // ring 2
+        ];
+        // Hanging dead-end chains of depth 3 attached to ring 1 and ring 2.
+        edges.extend([(1, 9), (9, 10), (10, 11), (6, 12), (12, 13), (0, 14), (14, 15)]);
+        assert_folded_order_invariants("rings_with_dead_ends", &coords, &edges, &p);
+
+        // 8. Lollipop graph (deep tail attached to cycle) and figure-8 (two loops on one core vertex).
+        let mut lollipop_edges = vec![(0, 1), (1, 2), (2, 3), (3, 0)];
+        for i in 4..20u32 {
+            lollipop_edges.push((if i == 4 { 0 } else { i - 1 }, i));
+        }
+        let lollipop_coords: Vec<[i32; 2]> = (0..20).map(|i| [i * 1000, 0]).collect();
+        assert_folded_order_invariants("lollipop", &lollipop_coords, &lollipop_edges, &p);
+
+        let fig8_coords: Vec<[i32; 2]> = (0..9).map(|i| [i * 1000, 0]).collect();
+        let fig8_edges = vec![
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (0, 4),
+            (4, 5),
+            (5, 6),
+            (6, 0),
+            (2, 7),
+            (7, 8),
+            (0, 0), // self-loop on core hub
+        ];
+        assert_folded_order_invariants("figure_8", &fig8_coords, &fig8_edges, &p);
+
+        // 9. Deep dead-end tree (depth 50) attached to the interior of a degree-2 chain
+        // between two K4 core cliques, plus self-loops and parallel dead-ends.
+        coords.clear();
+        edges.clear();
+        // Clique A: 0..4, Clique B: 4..8.
+        for i in 0..8u32 {
+            coords.push([(i as i32) * 1000, (i as i32 % 4) * 1000]);
+        }
+        for base in [0u32, 4] {
+            for a in 0..4 {
+                for b in (a + 1)..4 {
+                    edges.push((base + a, base + b));
+                }
+            }
+        }
+        // Degree-2 chain 3 - 8 - 9 - 10 - 11 - 4.
+        for i in 8..12u32 {
+            coords.push([(i as i32) * 1000, 5000]);
+        }
+        edges.extend([(3, 8), (8, 9), (9, 10), (10, 11), (11, 4), (9, 9)]);
+        // Deep dead-end path of length 50 hanging off chain interior vertex 10,
+        // plus a parallel-edge dead end hanging off 10 and off core vertex 0.
+        let mut prev = 10u32;
+        for step in 0..50 {
+            let v = coords.len() as u32;
+            coords.push([10_000, 6000 + step * 200]);
+            edges.push((prev, v));
+            prev = v;
+        }
+        let pd1 = coords.len() as u32;
+        coords.push([10_500, 5500]);
+        edges.extend([(10, pd1), (10, pd1)]); // parallel dead-end on chain vertex
+        let pd2 = coords.len() as u32;
+        coords.push([500, -500]);
+        edges.extend([(0, pd2), (0, pd2), (pd2, pd2)]); // parallel dead-end + self-loop on core vertex
+        assert_folded_order_invariants("deep_dead_end_on_chain", &coords, &edges, &p);
+
+        // 10. Dense grid (20x20) with hanging dead-end trees, split chains, parallel edges,
+        // isolated trees, and isolated rings.
+        let (mut gc, mut ge) = grid_graph(20, 20);
+        // Split every 5th grid edge into a 3-node chain.
+        let orig_len = ge.len();
+        for idx in (0..orig_len).step_by(5) {
+            let (a, b) = ge[idx];
+            let pa = gc[a as usize];
+            let pb = gc[b as usize];
+            let m1 = gc.len() as u32;
+            gc.push([(pa[0] * 2 + pb[0]) / 3, (pa[1] * 2 + pb[1]) / 3]);
+            let m2 = gc.len() as u32;
+            gc.push([(pa[0] + pb[0] * 2) / 3, (pa[1] + pb[1] * 2) / 3]);
+            ge[idx] = (a, m1);
+            ge.push((m1, m2));
+            ge.push((m2, b));
+        }
+        // Add hanging dead-end trees of depth 1..3 across the grid.
+        for v in (0..400u32).step_by(3) {
+            let p0 = gc[v as usize];
+            let d1 = gc.len() as u32;
+            gc.push([p0[0] + 150, p0[1] + 250]);
+            ge.push((v, d1));
+            if v % 2 == 0 {
+                let d2 = gc.len() as u32;
+                gc.push([p0[0] + 300, p0[1] + 500]);
+                ge.push((d1, d2));
+                if v % 4 == 0 {
+                    let d3 = gc.len() as u32;
+                    gc.push([p0[0] + 450, p0[1] + 250]);
+                    ge.push((d1, d3));
+                }
+            }
+        }
+        // Add a parallel edge, a self-loop, an isolated tree, and an isolated ring.
+        ge.push((0, 1));
+        ge.push((42, 42));
+        let iso_base = gc.len() as u32;
+        for k in 0..4i32 {
+            gc.push([100_000 + k * 500, 0]);
+        }
+        ge.extend([(iso_base, iso_base + 1), (iso_base + 1, iso_base + 2), (iso_base + 1, iso_base + 3)]);
+        let ring_base = gc.len() as u32;
+        for k in 0..5i32 {
+            gc.push([120_000 + k * 500, 0]);
+        }
+        ge.extend([
+            (ring_base, ring_base + 1),
+            (ring_base + 1, ring_base + 2),
+            (ring_base + 2, ring_base + 3),
+            (ring_base + 3, ring_base + 4),
+            (ring_base + 4, ring_base),
+        ]);
+        assert_folded_order_invariants("dense_grid_mixed", &gc, &ge, &p);
+    }
+
+    #[test]
+    fn fold_parallel_edges_and_chains_preserve_exact_capacities() {
+        // Two K4 cliques: A = {0, 1, 2, 3}, B = {4, 5, 6, 7}.
+        // Between core 3 and core 4:
+        // - Chain 1: 3 ==(2)== 8 --(1)-- 4 -> unique deg(8) == 2, min capacity = min(2, 1) = 1.
+        // - Chain 2: 3 ==(2)== 9 ==(3)== 4 -> unique deg(9) == 2, min capacity = min(2, 3) = 2.
+        // - Parallel dead end on core 0: 0 ==(2)== 10 -> unique deg(10) == 1, peeled with 0 fill.
+        // - Direct parallel edges between core 2 and core 5: 2 ==(2)== 5 -> capacity 2.
+        let coords: Vec<[i32; 2]> = (0..11).map(|i| [i * 1000, 0]).collect();
+        let mut edges = Vec::new();
+        for base in [0u32, 4] {
+            for a in 0..4 {
+                for b in (a + 1)..4 {
+                    edges.push((base + a, base + b));
+                }
+            }
+        }
+        // Chain 1 (cap 1): 3==8--4
+        edges.extend([(3, 8), (3, 8), (8, 4)]);
+        // Chain 2 (cap 2): 3==9===4
+        edges.extend([(3, 9), (3, 9), (9, 4), (9, 4), (9, 4)]);
+        // Parallel dead-end 10 attached to 0
+        edges.extend([(0, 10), (0, 10)]);
+        // Direct parallel edges 2==5
+        edges.extend([(2, 5), (2, 5)]);
+
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let folded = fold_junctions(&j);
+        assert_eq!(folded.state[10], FOLD_PEELED, "parallel dead-end 10 must peel");
+        assert_eq!(folded.peel_parent[10], 0);
+        assert_eq!(folded.state[8], FOLD_CHAIN, "vertex 8 (2 parallel + 1 single) must be a chain vertex");
+        assert_eq!(folded.state[9], FOLD_CHAIN, "vertex 9 (2 parallel + 3 parallel) must be a chain vertex");
+        assert_eq!(folded.core_to_orig, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Verify exact core-edge capacities between (3, 4) and (2, 5).
+        let cap_3_4: u32 = folded
+            .core_edges
+            .iter()
+            .filter(|&&(u, w, _)| (u == 3 && w == 4) || (u == 4 && w == 3))
+            .map(|&(_, _, c)| c)
+            .sum();
+        assert_eq!(cap_3_4, 3, "two parallel chains (cap 1 + cap 2) must yield total capacity 3");
+        let count_3_4 = folded.core_edges.iter().filter(|&&(u, w, _)| (u == 3 && w == 4) || (u == 4 && w == 3)).count();
+        assert_eq!(count_3_4, 2, "two distinct chains must emit two core edge entries");
+
+        let cap_2_5: u32 = folded
+            .core_edges
+            .iter()
+            .filter(|&&(u, w, _)| (u == 2 && w == 5) || (u == 5 && w == 2))
+            .map(|&(_, _, c)| c)
+            .sum();
+        assert_eq!(cap_2_5, 2, "direct parallel edges must keep capacity 2");
+
+        // Also verify Dinic flow across the reduced core between A and B equals 3 + 2 = 5!
+        let n_core = folded.core_to_orig.len();
+        let mut core_edges_expanded = Vec::new();
+        for &(u, w, cap) in &folded.core_edges {
+            let cu = folded.orig_to_core[u as usize];
+            let cw = folded.orig_to_core[w as usize];
+            for _ in 0..cap {
+                core_edges_expanded.push((cu, cw));
+            }
+        }
+        let core_coords = vec![[0, 0]; n_core];
+        let (cf, ca, cef, cet) = build_graph(&core_coords, &core_edges_expanded);
+        let core_j = Junctions {
+            coord: &core_coords,
+            first_out: &cf,
+            arc_de: &ca,
+            edges: JunctionEdges::V4 { from: &cef, to: &cet },
+        };
+        let core_cell = Cell::whole(&core_j);
+        let role = vec![SOURCE, SOURCE, SOURCE, SOURCE, SINK, SINK, SINK, SINK];
+        let cut = cut_between(Places::Junctions, &core_cell, &role, None).unwrap();
+        assert_eq!(cut.entries.len(), 5, "Dinic min-cut must see full capacity 5 across parallel chains + edges");
+
+        assert_folded_order_invariants(
+            "parallel_chains",
+            &coords,
+            &edges,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+    }
+
+    #[test]
+    fn fold_local_reattachment_preserves_locality_and_supernodes() {
+        // Build a 36x36 grid (1296 core junctions) with hanging dead-end trees
+        // and degree-2 split chains (~3000 junctions total).
+        let (mut coords, mut edges) = grid_graph(36, 36);
+        let grid_n = coords.len() as u32;
+
+        // Split every 3rd grid edge into a 2-node chain.
+        let orig_edges = edges.len();
+        for idx in (0..orig_edges).step_by(3) {
+            let (a, b) = edges[idx];
+            let pa = coords[a as usize];
+            let pb = coords[b as usize];
+            let m1 = coords.len() as u32;
+            coords.push([(pa[0] * 2 + pb[0]) / 3, (pa[1] * 2 + pb[1]) / 3]);
+            let m2 = coords.len() as u32;
+            coords.push([(pa[0] + pb[0] * 2) / 3, (pa[1] + pb[1] * 2) / 3]);
+            edges[idx] = (a, m1);
+            edges.push((m1, m2));
+            edges.push((m2, b));
+        }
+
+        // Attach a 2-node dead-end tree to every 2nd grid junction.
+        for v in (0..grid_n).step_by(2) {
+            let p0 = coords[v as usize];
+            let d1 = coords.len() as u32;
+            coords.push([p0[0] + 150, p0[1] + 200]);
+            edges.push((v, d1));
+            let d2 = coords.len() as u32;
+            coords.push([p0[0] + 300, p0[1] + 400]);
+            edges.push((d1, d2));
+        }
+
+        let p = OrderParams {
+            leaf: 32,
+            ..OrderParams::default()
+        };
+        let n = coords.len();
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let folded = fold_junctions(&j);
+        assert!(folded.peel_order.len() > 1000);
+        assert!(folded.chain_nodes.len() > 1000);
+        let (ord, h_full) = assert_folded_order_invariants("grid_36x36_locality", &coords, &edges, &p);
+
+        // 1. Verify rank locality: median rank distance between folded vertices
+        //    (dead ends and chain nodes) and their elimination-tree parent is
+        //    tiny compared to n (whereas global concatenation scatters them ~n/2 apart).
+        let mut dists: Vec<u32> = Vec::new();
+        for v in 0..n {
+            if folded.state[v] == FOLD_PEELED || folded.state[v] == FOLD_CHAIN {
+                let r = h_full.rank[v];
+                let par = h_full.parent[r as usize];
+                assert_ne!(par, NONE);
+                dists.push(par - r);
+            }
+        }
+        dists.sort_unstable();
+        let median_dist = dists[dists.len() / 2];
+        assert!(
+            (median_dist as usize) < p.leaf * 4 && (median_dist as usize) < n / 20,
+            "expected tight local rank distance for dead ends/chains, got median={median_dist} (n={n}, leaf={})",
+            p.leaf
+        );
+
+        // 2. Build the core-only hierarchy and verify:
+        //    (a) Every separator/leaf block in `block_lens` stays 100% contiguous in `ord`.
+        //    (b) Every core vertex's upward neighborhood in `h_full` is identical to `h_core`.
+        //    (c) SupernodeTree separator runs are completely unsplit.
+        let n_core = folded.core_to_orig.len();
+        let core_coords: Vec<[i32; 2]> = folded.core_to_orig.iter().map(|&v| coords[v as usize]).collect();
+        let mut core_edges_expanded = Vec::new();
+        for &(u, w, cap) in &folded.core_edges {
+            let cu = folded.orig_to_core[u as usize];
+            let cw = folded.orig_to_core[w as usize];
+            for _ in 0..cap {
+                core_edges_expanded.push((cu, cw));
+            }
+        }
+        let (cf, ca, cef, cet) = build_graph(&core_coords, &core_edges_expanded);
+        let core_j = Junctions {
+            coord: &core_coords,
+            first_out: &cf,
+            arc_de: &ca,
+            edges: JunctionEdges::V4 { from: &cef, to: &cet },
+        };
+        let (core_order, block_lens) = dissect_blocks(&core_j, Cell::whole(&core_j), &p.clamped());
+        let h_core = super::super::junction_hierarchy(&core_j, &core_order).unwrap();
+
+        // Check every core block is 100% contiguous in `ord` (no dead end or
+        // chain split inside!) and every intra-block supernode merge in
+        // `h_core` is preserved verbatim in `h_full`.
+        let st_core = super::super::SupernodeTree::new(&h_core);
+        let st_full = super::super::SupernodeTree::new(&h_full);
+        let mut off = 0usize;
+        let mut intra_block_merges = 0usize;
+        for &len in &block_lens {
+            let len = len as usize;
+            let first_orig = folded.core_to_orig[core_order[off] as usize];
+            let first_full_rank = h_full.rank[first_orig as usize] as usize;
+            for k in 0..len {
+                let orig = folded.core_to_orig[core_order[off + k] as usize];
+                assert_eq!(ord[first_full_rank + k], orig, "core block of size {len} was split in final order");
+                if k + 1 < len && st_core.supernode_of((off + k) as u32) == st_core.supernode_of((off + k + 1) as u32) {
+                    assert_eq!(
+                        st_full.supernode_of((first_full_rank + k) as u32),
+                        st_full.supernode_of((first_full_rank + k + 1) as u32),
+                        "intra-block supernode merge broken at core rank {}",
+                        off + k
+                    );
+                    intra_block_merges += 1;
+                }
+            }
+            off += len;
+        }
+        assert_eq!(off, n_core);
+        assert!(intra_block_merges > 100, "expected substantial intra-block supernode merges on 36x36 grid");
+
+        // Check every core vertex's upward neighborhood matches `h_core` verbatim!
+        for cu in 0..n_core {
+            let orig_u = folded.core_to_orig[cu] as usize;
+            let r_core = h_core.rank[cu];
+            let r_full = h_full.rank[orig_u];
+            let want_up: Vec<u32> = h_core
+                .up(r_core)
+                .iter()
+                .map(|&rcw| {
+                    let cw = core_order[rcw as usize];
+                    h_full.rank[folded.core_to_orig[cw as usize] as usize]
+                })
+                .collect();
+            assert_eq!(h_full.up(r_full), want_up.as_slice(), "core vertex {cu} upward arcs altered");
+        }
+
+        // Check SupernodeTree retains full separator widths and wide-supernode coverage!
+        let stat_core = st_core.stats(&h_core);
+        let stat_full = st_full.stats(&h_full);
+        assert!(stat_core.max_width >= 36, "expected >=36 supernode width on 36x36 grid");
+        assert!(stat_full.max_width >= 36, "separator supernode width shrank below 36: {}", stat_full.max_width);
+        assert!(
+            stat_full.tris_width_ge_2 * 100 >= stat_core.tris_width_ge_2 * 98,
+            "supernode width>=2 triangle coverage shrank unexpectedly: full {} vs core {}",
+            stat_full.tris_width_ge_2,
+            stat_core.tris_width_ge_2
+        );
+
+        // 3. Verify determinism across 1, 2, 4, 8 threads.
+        for threads in [1, 2, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            assert_eq!(pool.install(|| junction_order(&j, &p)), ord, "determinism mismatch at {threads} threads");
+        }
+    }
+
+    #[test]
+    fn fold_cch_potentials_and_turn_table_parity() {
+        use crate::cost::{Metric, Params};
+        use crate::hierarchy::customize::{self, Encoding, Potentials};
+        use crate::hierarchy::{self, Pool, turn_table, weights};
+        use crate::search::Search;
+        use std::sync::Arc;
+
+        // Build a jittered 10x10 network with split chains, dead-end trees,
+        // parallel streets, a self-loop, an isolated ring, and an isolated node.
+        let side = 10i32;
+        let mut nodes: Vec<[i32; 2]> = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                nodes.push([-900_000_000 + x * 4000, 380_000_000 + y * 3000]);
+            }
+        }
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        for y in 0..side {
+            for x in 0..side {
+                let v = (y * side + x) as u32;
+                if x + 1 < side {
+                    edges.push((v, v + 1));
+                }
+                if y + 1 < side {
+                    edges.push((v, v + side as u32));
+                }
+            }
+        }
+        // Split every 4th edge into a degree-2 chain.
+        let orig = edges.len();
+        for idx in (0..orig).step_by(4) {
+            let (a, b) = edges[idx];
+            let (pa, pb) = (nodes[a as usize], nodes[b as usize]);
+            let m = nodes.len() as u32;
+            nodes.push([(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2]);
+            edges[idx] = (a, m);
+            edges.push((m, b));
+        }
+        // Hanging dead-end trees on both grid nodes and chain nodes.
+        for v in (0..nodes.len() as u32).step_by(5) {
+            let p0 = nodes[v as usize];
+            let d1 = nodes.len() as u32;
+            nodes.push([p0[0] + 600, p0[1] + 900]);
+            edges.push((v, d1));
+            let d2 = nodes.len() as u32;
+            nodes.push([p0[0] + 1200, p0[1] + 1500]);
+            edges.push((d1, d2));
+        }
+        // Parallel edge, self-loop, isolated ring, isolated node.
+        edges.push((0, 1));
+        let ring = nodes.len() as u32;
+        nodes.extend([
+            [-895_000_000, 375_000_000],
+            [-894_995_000, 375_000_000],
+            [-894_997_000, 375_005_000],
+            [-894_000_000, 375_000_000], // isolated node
+        ]);
+        edges.extend([(ring, ring + 1), (ring + 1, ring + 2), (ring + 2, ring)]);
+
+        let mut net = crate::test_support::Network::new(&nodes);
+        for &(a, b) in &edges {
+            net.edge(a, b);
+        }
+        let p0 = nodes[0];
+        net.edge(0, 0).shape = vec![p0, [p0[0] + 400, p0[1] - 400], [p0[0] - 400, p0[1] - 400], p0];
+        let g = net.build();
+        let j = Junctions::of(&g);
+        let p = OrderParams {
+            leaf: 8,
+            ..OrderParams::default()
+        };
+        let ord = junction_order(&j, &p);
+        let h = Arc::new(hierarchy::junction_hierarchy(&j, &ord).unwrap());
+        let down = h.down();
+        h.validate(&down).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("sw-fold-tt-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hier_path = dir.join("g.swmap.hier");
+        h.write_with_down(&down, &hier_path, &serde_json::json!({"graph": hierarchy::stamp_of(&g)}))
+            .unwrap();
+        let id = h.id();
+
+        for name in ["safer", "direct", "walk-direct"] {
+            let params = Params::builtin(name, None).unwrap();
+            let wp = weights::Profile::of(&g, name, &params);
+            let wc = weights::customize(&g, &h, &down, &wp);
+            weights::write(&weights::path_for(&hier_path, &wp), &g, &id, &wp, &wc, &serde_json::json!({})).unwrap();
+            let tp = turn_table::Profile::of(&g, name, &params).unwrap();
+            let tc = turn_table::customize_with(&g, &h, &down, &tp, true, &|| false).unwrap();
+            turn_table::write(&turn_table::path_for(&hier_path, &tp), &g, &id, &tp, &tc, &serde_json::json!({})).unwrap();
+        }
+        let pool = Pool::load(&hier_path, &g).unwrap();
+        assert!(pool.refused.is_empty());
+
+        // Compare plain Dijkstra vs customized Potentials vs Turn-Table CCH across 30 routes.
+        let mut rng = 0x517cc1b7u32;
+        let mut next = |m: u32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng % m
+        };
+        let ne = g.n_edges() as u32;
+        let queries: Vec<_> = (0..30)
+            .map(|_| {
+                (
+                    crate::test_support::at(&g, next(ne), next(11) as f64 / 10.0),
+                    crate::test_support::at(&g, next(ne), next(11) as f64 / 10.0),
+                )
+            })
+            .collect();
+        let (mut plain, mut pot_s, mut tt_s) = (Search::new(&g), Search::new(&g), Search::new(&g));
+        for name in ["safer", "direct", "walk-direct"] {
+            let mut params = Params::builtin(name, None).unwrap();
+            params.sides = false;
+            params.long_leg_m = 0.0;
+            params.long_leg_weight = 1.0;
+            let m_plain = Metric::cached(&g, params.clone());
+            let w = customize::direction_weights(&Metric::lazy(&g, params.clone()), !params.foot);
+            let m_pot = m_plain.clone().with_potential(Some(hierarchy::Estimate::exact(Arc::new(Potentials::customize(
+                h.clone(),
+                &j,
+                &w,
+                Encoding::F32,
+            )))));
+            let m_tt = m_plain.clone().with_turn_table(pool.turn_table_for(&g, &params));
+            assert!(m_tt.turn_table.is_some(), "{name} turn table must load");
+            for (src, dst) in &queries {
+                let want = plain.route(&g, &m_plain, src, dst);
+                let got_pot = pot_s.route(&g, &m_pot, src, dst);
+                let got_tt = tt_s.route(&g, &m_tt, src, dst);
+                assert_eq!(got_pot.is_some(), want.is_some(), "{name} potential reachability");
+                assert_eq!(got_tt.is_some(), want.is_some(), "{name} turn-table reachability");
+                if let (Some(w), Some(gp), Some(gt)) = (want, got_pot, got_tt) {
+                    crate::test_support::close(f64::from(gp.weight), f64::from(w.weight), &format!("{name} pot"));
+                    crate::test_support::close(f64::from(gt.weight), f64::from(w.weight), &format!("{name} tt"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
