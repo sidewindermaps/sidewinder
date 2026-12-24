@@ -78,3 +78,56 @@ fn a_trip_within_the_piece_stays_in_it_and_a_far_end_still_has_no_way() {
     // A stop the leg before ended at stays put: from there, no way out.
     assert_eq!(route("bike", &[WEST, INSIDE, TOWN]).unwrap_err().code, "no_route");
 }
+
+#[test]
+fn parallel_multi_stop_island_relocation_cascade_matches_sequential() {
+    let g = map().maps[0].g;
+    let seq_app = App::of(Map::new(g)).with_workers(1);
+    let par_app = App::of(Map::new(g)).with_workers(8);
+
+    let strip_ms = |mut v: Value| {
+        if let Some(meta) = v.get_mut("meta").and_then(Value::as_object_mut) {
+            meta.remove("ms");
+        }
+        v
+    };
+
+    const TOWN2: [f64; 2] = [0.005, 0.012];
+    const TOWN3: [f64; 2] = [0.009, 0.002];
+    /// Second point on the island's west side (also within 500 m of town's east edge).
+    const WEST2: [f64; 2] = [0.0175, 0.0095];
+
+    let cases: &[(&str, &str, &[[f64; 2]])] = &[
+        // Leg 0 relocates its destination `WEST` into town; leg 1 must start from the relocated snap.
+        ("bike_2leg_island_mid", "bike", &[TOWN, WEST, TOWN2]),
+        ("walk_2leg_island_mid", "walk", &[TOWN, WEST, TOWN2]),
+        // 3 legs: during parallel pass, leg 1 fails on stale `WEST` and aborts leg 2;
+        // post-join must re-run leg 1 from the relocated snap AND recover leg 2 cleanly.
+        ("bike_3leg_abort_recovery", "bike", &[TOWN, WEST, TOWN2, TOWN3]),
+        // Cascading relocation across two consecutive island waypoints.
+        ("bike_3leg_cascade", "bike", &[TOWN, WEST, WEST2, TOWN2]),
+        ("walk_3leg_cascade", "walk", &[TOWN, WEST, WEST2, TOWN2]),
+    ];
+
+    for &(label, mode, pts) in cases {
+        let body: RouteBody = crate::street::read(json!({"waypoints": pts, "mode": mode})).unwrap();
+        let seq = strip_ms(seq_app.route(&body).unwrap());
+        // Run multiple times on the 8-worker app to exercise different thread schedules.
+        for run in 0..5 {
+            let par = strip_ms(par_app.route(&body).unwrap());
+            assert_eq!(par, seq, "{label} run {run}: parallel output diverged from sequential");
+            assert!(
+                line(&par).iter().all(|c| c[0] <= 0.015 + 1e-6),
+                "{label} run {run}: route entered disconnected island"
+            );
+            assert_eq!(par_app.admission.search.available_permits(), 8, "{label}: leaked permit");
+        }
+    }
+
+    // Error case: leg 0 succeeds inside the island, leg 1 cannot leave it.
+    let err_body: RouteBody = crate::street::read(json!({"waypoints": [WEST, INSIDE, TOWN], "mode": "bike"})).unwrap();
+    let seq_err = seq_app.route(&err_body).unwrap_err();
+    let par_err = par_app.route(&err_body).unwrap_err();
+    assert_eq!((par_err.status, par_err.code, par_err.message), (seq_err.status, seq_err.code, seq_err.message));
+    assert_eq!(par_app.admission.search.available_permits(), 8);
+}

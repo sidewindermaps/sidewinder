@@ -180,8 +180,9 @@ pub fn run(a: Args) -> Result<()> {
         let (_, _, counts) = weights::encode_all(&exact);
         drop(exact);
         eprintln!(
-            "potentials: {model} customized (least turn {}, opened {}): weights {weights_s:.2} s, triangles {triangles_s:.2} s; u16 {}",
+            "potentials: {model} customized (least turn {}, turn split {}, opened {}): weights {weights_s:.2} s, triangles {triangles_s:.2} s; u16 {}",
             profile.least_turn,
+            profile.turn_split,
             profile.opened,
             from_file.as_deref().unwrap_or("rounded here")
         );
@@ -262,6 +263,7 @@ pub fn run(a: Args) -> Result<()> {
             json!({
                 "key_hash": profile.key_hash(),
                 "least_turn": profile.least_turn,
+                "turn_split": profile.turn_split,
                 "opened": profile.opened,
                 "customize_s": {"weights": weights_s, "triangles": triangles_s},
                 "u16_from": from_file,

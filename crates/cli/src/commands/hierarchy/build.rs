@@ -321,8 +321,9 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
         let write_s = t.elapsed().as_secs_f64();
         let directions = 2.0 * arcs as f64;
         eprintln!(
-            "hierarchy: {name} customized (least turn {}, opened {}): weights {:.2} s, triangles {:.2} s, rounding {:.2} s, write {write_s:.2} s; {:.4}% saturated, {:.2}% no way ({:.2}% pruned){}",
+            "hierarchy: {name} customized (least turn {}, turn split {}, opened {}): weights {:.2} s, triangles {:.2} s, rounding {:.2} s, write {write_s:.2} s; {:.4}% saturated, {:.2}% no way ({:.2}% pruned){}",
             profile.least_turn,
+            profile.turn_split,
             profile.opened,
             c.seconds[0],
             c.seconds[1],
@@ -336,6 +337,7 @@ fn run_junction(a: Args) -> Result<serde_json::Value> {
             "profile": name,
             "key_hash": profile.key_hash(),
             "least_turn": profile.least_turn,
+            "turn_split": profile.turn_split,
             "opened": profile.opened,
             "seconds": {"weights": c.seconds[0], "triangles": c.seconds[1], "rounding": c.seconds[2], "write": write_s},
             "file": bytes.map(|_| path.display().to_string()),

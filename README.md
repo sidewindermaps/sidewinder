@@ -26,7 +26,7 @@ Driving supports `fastest`, `no-highways`, and `fewer-turns` with turn restricti
 
 Sidewinder computes one profile-independent nested-dissection hierarchy (`.hier`) per graph and shares it across modes. Built-in profiles compile into port-to-port [Turn-Table CCH](crates/core/src/hierarchy/turn_table/) sidecars (`.tt`) so exact turn-aware queries search the junction hierarchy directly. Format 2 (`SWTTCH02`, opt-in via `--tt-format 2`) groups hot top-separator junctions contiguously with embedded turn tables to cut cold page faults and runs on `--no-down` hierarchies. Multi-edge via-way turn restrictions fall back to exact A\*.
 
-Every request can adjust weights between `0.2` and `5.0` across 18 bike, 16 walk, and 11 car preferences, apply one-shot modifiers (`newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`), or pass `avoid` circles without rebuilding the graph. Ad-hoc profiles run exact A\* guided by CCH potentials with certified [lowering bounds](crates/core/src/cost/lowering.rs) and a symmetric physical-distance hierarchy (`.hier.dist`). With `--customize REGION=N` or `--customize-tt REGION=N`, the server caches `.w` or `.tt` sidecars asynchronously for recurring custom profiles, or on demand via [`POST /v1/profiles/prepare`](docs/API.md#post-v1profilesprepare).
+Every request can adjust weights between `0.2` and `5.0` across 23 bike, 21 walk (including 6 street-character channels: `vibrant`, `indie`, `nightlife`, `food`, `culture`, and `waterfront`), and 11 car preferences, add up to 10 custom `.char` channels (`sidewinder character` / `SWCHAR01` sidecars with optional time-of-day `at` modulation), apply one-shot modifiers (`newRider`, `cargo`, `stepFree`, `avoidTolls`, `avoidFerries`), or pass `avoid` circles and polygons without rebuilding the graph. Ad-hoc profiles run exact A\* guided by CCH potentials with certified [lowering bounds](crates/core/src/cost/lowering.rs) and a symmetric physical-distance hierarchy (`.hier.dist`). With `--customize REGION=N` or `--customize-tt REGION=N`, the server caches `.w` or `.tt` sidecars asynchronously for recurring custom profiles, or on demand via [`POST /v1/profiles/prepare`](docs/API.md#post-v1profilesprepare).
 
 ### Public transit and HTTP `/v1` API
 
@@ -36,13 +36,15 @@ Full request and response schemas are in [`docs/API.md`](docs/API.md) and [`docs
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/route` | Bike, walk, or car directions with steps, elevation, busyness, bike infrastructure, crossings, pass-by stops, `passPlaces`, and ordinal or `--place-list` landmark turn cues |
+| `POST /v1/route` | Bike, walk, or car directions with steps, elevation, busyness, bike infrastructure, crossings, `summary` (including `summary.character` highlights), native `alternatives`, `budget` optimization, `at` time-of-day modulation, pass-by stops, `passPlaces` (with `openAt`), and ordinal or `--place-list` landmark turn cues |
+| `POST /v1/compare`, `/v1/tradeoffs` | Structured route comparison with named divergences and deltas; Pareto time-vs-objective curves (`comfort`, `scenic`, `vibrant`, `indie`, `nightlife`, `food`, `culture`, `green`, `waterfront`, `quiet`, `flat`, `no-highways`, `fewer-turns`, or custom `character` weights) |
+| `POST /v1/corridors` | Discover and rank reachable street-character corridors within a travel-time budget by bike or on foot, with optional `at` activity scoring and `includePlaces` |
 | `POST /v1/detours` | Extra time and distance for up to 200 candidate stops using shared forward and backward `.tt` searches |
-| `POST /v1/matrix` | One-to-many travel times and distances, RPHAST-accelerated when `.tt` is loaded |
-| `POST /v1/isochrone` | Multi-band reachable-area polygons with water, rail yards, and pathless parks cut out |
-| `POST /v1/loop`, `/v1/sketch`, `/v1/annotate` | Round-trip generation, hand-drawn route fitting, and GPS track matching returning `infra` and `crossings` |
+| `POST /v1/matrix` | One-to-many (`from`/`to`) and rectangular N×M (`origins`/`destinations`) travel times and distances, RPHAST-accelerated when `.tt` is loaded |
+| `POST /v1/isochrone` | Multi-band outward (`from`) and reverse (`to`) reachable-area polygons with water, rail yards, and pathless parks cut out |
+| `POST /v1/loop`, `/v1/sketch`, `/v1/annotate` | Corridor-anchored round-trip loops, hand-drawn route fitting, and GPS track matching with hotspot auditing and local calm-bypass repair |
 | `POST /v1/transit`, `/v1/journey` | Scheduled transit trips and docked bike-share journeys (standalone or combined with transit), plus `/v1/transit/board`, `/v1/transit/last-departure`, and `/v1/transit/sources` |
-| `POST /v1/snap`, `/v1/profiles/prepare` | Nearest usable street within a radius; profile status and background customization queueing |
+| `POST /v1/snap`, `/v1/profiles/prepare` | Heading-aware nearest usable street within a radius; profile status and background customization queueing |
 | `GET /v1/coverage`, `/v1/health` | Point or region coverage checks and loaded graph/timetable metadata |
 
 ## Benchmarks

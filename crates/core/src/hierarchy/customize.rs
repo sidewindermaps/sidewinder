@@ -31,9 +31,7 @@ use rayon::prelude::*;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU64;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `a + b`, rounded down to the f32 below the exact sum.
 #[inline]
@@ -53,28 +51,107 @@ pub fn f32_down(v: f64) -> f32 {
 /// Each direction's weight under `m`, worked out in parallel: what the
 /// customization takes.
 ///
-/// With `least_turn`, each direction also carries the least turn out of its
-/// far end, over every way on (a U-turn included; INF if none is allowed).
-/// Still a lower bound: every way on from a direction to the finish turns
-/// once at its far end, onto the next stretch or onto the last, and pays at
-/// least that; via clones turn as their direction does, with fewer ways
-/// open. The search's own first turn, out of the junction it estimates
-/// from, is still left out. Only for unsided metrics: a sided walk prices
-/// its corners apart from `Metric::turn`.
+/// With `least_turn`, every usable finite turn `i -> o` is decomposed as
+/// `turn(i, o) >= a[i] + b[o]` with `a[i] >= 0` and `b[o] >= 0`, folding
+/// `a[de] + b[de]` into each direction `de`'s weight:
+/// - `a[i]` is the least turn out of `i`'s far end onto any usable direction `o`
+///   (`w[o].is_finite()`).
+/// - `b[o]` is the minimum exact lower-bounded residual `turn(i, o) - a[i]`
+///   over all usable incoming directions `i` with finite `a[i]` and `turn(i, o)`
+///   (`0.0` if none exists).
+///
+/// On any remaining path `e_0 -> e_1 -> ... -> e_k` from frontier direction `e_0`
+/// to target direction `e_k`, every interior edge `e_j` (`1 <= j < k`) pays
+/// `w(e_j) + a(e_j) + b(e_j)` while the boundary pieces `a(e_0) >= 0` and
+/// `b(e_k) >= 0` are dropped, so the telescoping sum never exceeds
+/// `sum_{j=0}^{k-1} turn(e_j, e_{j+1}) + sum_{j=1}^{k-1} w(e_j)`. Via clones
+/// turn as their physical direction with fewer ways open, and target profiles
+/// bounded by `m` (`cost::bound`) keep `w_s == INF => w_t == INF` and
+/// `turn_s == INF => turn_t == INF`. Only for unsided metrics with nonnegative
+/// turn prices: a sided walk prices its corners apart from `Metric::turn`.
 pub fn direction_weights(m: &crate::cost::Metric, least_turn: bool) -> Vec<f32> {
+    direction_weights_with_split(m, least_turn, least_turn)
+}
+
+/// [`direction_weights`], with explicit control over split-turn residual (`a + b`)
+/// vs legacy `a`-only folding (`turn_split == false`).
+pub(crate) fn direction_weights_with_split(m: &crate::cost::Metric, least_turn: bool, turn_split: bool) -> Vec<f32> {
     assert!(!(least_turn && m.sided()), "a sided walk's corners aren't Metric::turn's");
-    (0..m.g.n_edges() as u32 * 2)
+    assert!(!least_turn || m.nonnegative_turns(), "least turns require nonnegative turn prices");
+    assert!(!turn_split || least_turn, "turn_split requires least_turn");
+    let g = m.g;
+    let n_dirs = g.n_edges() * 2;
+    if !least_turn {
+        return (0..n_dirs as u32).into_par_iter().map(|de| m.weight(de)).collect();
+    }
+    if !turn_split {
+        return (0..n_dirs as u32)
+            .into_par_iter()
+            .map_init(Vec::new, |turns, de| {
+                let w = m.weight(de);
+                if !w.is_finite() {
+                    return w;
+                }
+                m.turns_from(de, turns);
+                let least = turns.iter().copied().fold(INF, f32::min);
+                if least.is_finite() { add_down(w, least) } else { INF }
+            })
+            .collect();
+    }
+    // Pass 0: base stretch weights in parallel.
+    let mut w: Vec<f32> = (0..n_dirs as u32).into_par_iter().map(|de| m.weight(de)).collect();
+    // Pass 1: compute per-direction `a[de]` over usable departures and scatter
+    // exact lower-bounded residuals `b[o] = min_i (turn(i, o) - a[i])` atomically.
+    // Every `b_cand` is finite and `>= +0.0` (with `-0.0` normalized to `+0.0`),
+    // so IEEE-754 `u32` bit order matches numeric order identically (`0 <= x < INF`).
+    let b: Vec<AtomicU32> = (0..n_dirs).map(|_| AtomicU32::new(INF.to_bits())).collect();
+    let a: Vec<f32> = (0..n_dirs as u32)
         .into_par_iter()
         .map_init(Vec::new, |turns, de| {
-            let w = m.weight(de);
-            if !least_turn || !w.is_finite() {
-                return w;
+            if !w[de as usize].is_finite() {
+                return INF;
             }
-            m.turns_from(de, turns);
+            m.turns_from_allowed(de, turns, |_, o| w[o as usize].is_finite());
             let least = turns.iter().copied().fold(INF, f32::min);
-            if least.is_finite() { add_down(w, least) } else { INF }
+            if !least.is_finite() {
+                return INF;
+            }
+            let a_de = if least <= 0.0 { 0.0f32 } else { least };
+            let a64 = f64::from(a_de);
+            let arcs = g.out_arcs(g.head(de));
+            debug_assert_eq!(arcs.len(), turns.len());
+            for (&o, &t) in arcs.iter().zip(turns.iter()) {
+                if t.is_finite() {
+                    let rem = (f64::from(t) - a64).max(0.0);
+                    let b_cand = if rem > 0.0 {
+                        let c = f32_down(rem);
+                        if c <= 0.0 { 0.0f32 } else { c }
+                    } else {
+                        0.0f32
+                    };
+                    let bits = b_cand.to_bits();
+                    debug_assert!(bits < INF.to_bits(), "non-finite or negative b_cand {b_cand}");
+                    let slot = &b[o as usize];
+                    if bits < slot.load(Ordering::Relaxed) {
+                        slot.fetch_min(bits, Ordering::Relaxed);
+                    }
+                }
+            }
+            a_de
         })
-        .collect()
+        .collect();
+    // Pass 2: combine `w[de] + a[de] + b[de]` in f64 and round down once to f32.
+    w.par_iter_mut().enumerate().for_each(|(de, w_de)| {
+        let a_de = a[de];
+        if !w_de.is_finite() || !a_de.is_finite() {
+            *w_de = INF;
+        } else {
+            let b_de = f32::from_bits(b[de].load(Ordering::Relaxed));
+            let b_de = if b_de.is_finite() { b_de } else { 0.0 };
+            *w_de = f32_down(f64::from(*w_de) + f64::from(a_de) + f64::from(b_de));
+        }
+    });
+    w
 }
 
 /// The elimination tree's levels, leaves first: `items[first[l]..first[l +
@@ -1378,5 +1455,159 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn split_turn_direction_weights_are_tighter_thread_deterministic_and_nonnegative() {
+        use crate::car::CarWay;
+        use crate::cost::{Metric, Params};
+        use crate::kinds::{BUSY, N_GIVE_WAY, N_SIGNALS, N_STOP, RoadClass};
+        use crate::test_support::Network;
+
+        let side = 7u32;
+        let nodes: Vec<[i32; 2]> = (0..side * side)
+            .map(|i| {
+                let (x, y) = ((i % side) as i32, (i / side) as i32);
+                // Mix short (< 40 m) and normal blocks so `signal_cluster_m` triggers.
+                let dx = if x == 2 { 220 } else { 3_500 };
+                [-900_000_000 + x * dx, 380_000_000 + y * 3_200]
+            })
+            .collect();
+        let mut net = Network::new(&nodes);
+        for (v, flag) in net.flags.iter_mut().enumerate().take((side * side) as usize) {
+            *flag = match v % 5 {
+                0 => N_SIGNALS,
+                1 => N_STOP,
+                2 => N_GIVE_WAY,
+                _ => 0,
+            };
+        }
+        for y in 0..side {
+            for x in 0..side {
+                let a = y * side + x;
+                if x + 1 < side {
+                    let s = net.edge(a, a + 1);
+                    if y % 3 == 0 {
+                        s.way.road_class = RoadClass::Primary as u8;
+                        s.way.level = BUSY;
+                    } else if x == 3 && y % 2 == 1 {
+                        // Footway adjacent to car roads.
+                        s.way.road_class = RoadClass::Footway as u8;
+                    }
+                }
+                if y + 1 < side {
+                    let s = net.edge(a, a + side);
+                    if x % 3 == 1 {
+                        s.way.road_class = RoadClass::Secondary as u8;
+                        s.way.level = BUSY;
+                    }
+                }
+            }
+        }
+        let mut g = net.build();
+        let mut car_ways = Vec::with_capacity(g.n_ways());
+        for i in 0..g.n_ways() {
+            let rc = g.way_hot(i as u32).rc();
+            if rc == RoadClass::Footway {
+                car_ways.push(CarWay {
+                    fwd: 0,
+                    bwd: 0,
+                    flags: 0,
+                    _pad: 0,
+                });
+            } else if i % 7 == 0 {
+                // One-way car street.
+                car_ways.push(CarWay {
+                    fwd: 50,
+                    bwd: 0,
+                    flags: 0,
+                    _pad: 0,
+                });
+            } else {
+                car_ways.push(CarWay {
+                    fwd: 50,
+                    bwd: 50,
+                    flags: 0,
+                    _pad: 0,
+                });
+            }
+        }
+        g.car_ways = car_ways.leak();
+
+        let j = Junctions::of(&g);
+        let order = junction_order(
+            &j,
+            &OrderParams {
+                leaf: 4,
+                ..OrderParams::default()
+            },
+        );
+        let h = Arc::new(junction_hierarchy(&j, &order).unwrap());
+
+        for model in ["safer", "direct", "car"] {
+            let m = Metric::lazy(&g, Params::builtin(model, None).unwrap());
+            let w_base = direction_weights_with_split(&m, false, false);
+            let w_old = direction_weights_with_split(&m, true, false);
+            let w_split = direction_weights(&m, true);
+
+            // Bit-identical across 1, 2, and 8 Rayon threads.
+            let ref_bits: Vec<u32> = w_split.iter().map(|v| v.to_bits()).collect();
+            for threads in [1usize, 2, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let got = pool.install(|| direction_weights(&m, true));
+                let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got_bits, ref_bits, "{model}: non-deterministic on {threads} threads");
+            }
+
+            // Every split weight is >= old a-only weight, preserves INF on unusable
+            // directions, and never produces -0.0 or negative values.
+            let mut strictly_tighter = 0usize;
+            for de in 0..w_split.len() {
+                if !w_base[de].is_finite() {
+                    assert!(!w_split[de].is_finite(), "{model} dir {de}: unusable dir became finite");
+                    continue;
+                }
+                if w_split[de].is_finite() {
+                    assert!(w_split[de] >= 0.0 && w_split[de].to_bits() != (-0.0f32).to_bits(), "{model} dir {de}");
+                    assert!(w_split[de] >= w_old[de], "{model} dir {de}: split {} < old {}", w_split[de], w_old[de]);
+                    if w_split[de] > w_old[de] {
+                        strictly_tighter += 1;
+                    }
+                }
+            }
+            assert!(strictly_tighter > 0, "{model}: expected split-turn weights strictly tighter on some directions");
+
+            // Potentials from split-turn weights dominate old potentials at every junction.
+            let pot_old_base = if model == "car" { &w_base } else { &w_old };
+            for enc in [Encoding::F32, Encoding::U16] {
+                let p_old = Potentials::customize(h.clone(), &j, pot_old_base, enc);
+                let p_new = Potentials::customize(h.clone(), &j, &w_split, enc);
+                let mut q_old = crate::search::potential::Query::default();
+                let mut q_new = crate::search::potential::Query::default();
+                for target in [0u32, side * side - 1, side * 3 + 3] {
+                    q_old.prepare(&p_old, &[(target, 0.0)]);
+                    q_new.prepare(&p_new, &[(target, 0.0)]);
+                    for v in 0..side * side {
+                        let o = q_old.get(&p_old, v);
+                        let n = q_new.get(&p_new, v);
+                        assert!(n >= o, "{model} {enc:?} target {target} junction {v}: split pot {n} < old pot {o}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "nonnegative turn prices")]
+    fn direction_weights_rejects_negative_turns() {
+        use crate::cost::{Metric, Params};
+        use crate::test_support::Network;
+        let mut net = Network::new(&[[0, 0], [1000, 0]]);
+        net.edge(0, 1);
+        let g = net.build();
+        let mut p = Params::builtin("safer", None).unwrap();
+        p.left = -2.0;
+        let m = Metric::lazy(&g, p);
+        let _ = direction_weights(&m, true);
     }
 }
