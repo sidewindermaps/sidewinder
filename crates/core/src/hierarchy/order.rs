@@ -252,7 +252,9 @@ fn compute_core_weight(n: usize, folded: &Folded) -> Vec<u32> {
     }
 
     let mut sub = vec![1u32; n];
-    for &v in folded.peel_order.iter().rev() {
+    // `peel_order` is leaves-first (bottom-up), so forward iteration
+    // accumulates complete subtree sizes into each peel parent.
+    for &v in &folded.peel_order {
         let pp = folded.peel_parent[v as usize];
         if pp != NONE {
             sub[pp as usize] = sub[pp as usize].saturating_add(sub[v as usize]);
@@ -2788,6 +2790,53 @@ mod tests {
             dissect(&tj, Places::Junctions, Cell::whole(&tj), &tp.clamped()),
             "100%-core fast path must match raw dissect bit-for-bit"
         );
+    }
+
+    #[test]
+    fn compute_core_weight_counts_deep_dead_end_subtrees_and_chains_exactly() {
+        // Two K4 core cliques: A = {0, 1, 2, 3}, B = {4, 5, 6, 7}.
+        // - Deep branching dead-end tree of 6 vertices attached directly to core 0:
+        //   0 -- 8 -- 9 -- 10 -- 11, and 9 -- 12 -- 13 (weight[0] = 1 + 6 = 7).
+        // - Degree-2 chain 3 -- 14 -- 15 -- 4 with a depth-3 dead-end path hanging off 14:
+        //   14 -- 16 -- 17 -- 18 (total chain weight = 2 + 3 = 5 -> split 3 to core 3, 2 to core 4).
+        // - Self-looping chain 7 -- 19 -- 20 -- 7 with a depth-2 dead end off 20:
+        //   20 -- 21 -- 22 (total self-loop weight = 2 + 2 = 4 -> all 4 to core 7 -> weight[7] = 5).
+        // - Isolated dead-end tree {23, 24, 25} (3 vertices, excluded from core weights).
+        let n = 26usize;
+        let coords: Vec<[i32; 2]> = (0..n).map(|i| [i as i32 * 1000, 0]).collect();
+        let mut edges = Vec::new();
+        for base in [0u32, 4] {
+            for a in 0..4 {
+                for b in (a + 1)..4 {
+                    edges.push((base + a, base + b));
+                }
+            }
+        }
+        // Core 0 branching dead-end tree (6 nodes: 8..=13)
+        edges.extend([(0, 8), (8, 9), (9, 10), (10, 11), (9, 12), (12, 13)]);
+        // Chain 3 - 14 - 15 - 4 with depth-3 dead end 14 - 16 - 17 - 18 (total 5 nodes)
+        edges.extend([(3, 14), (14, 15), (15, 4), (14, 16), (16, 17), (17, 18)]);
+        // Self-looping chain 7 - 19 - 20 - 7 with depth-2 dead end 20 - 21 - 22 (total 4 nodes)
+        edges.extend([(7, 19), (19, 20), (20, 7), (20, 21), (21, 22)]);
+        // Isolated dead-end tree (3 nodes: 23, 24, 25)
+        edges.extend([(23, 24), (24, 25)]);
+
+        let (first_out, arc_de, edge_from, edge_to) = build_graph(&coords, &edges);
+        let j = Junctions {
+            coord: &coords,
+            first_out: &first_out,
+            arc_de: &arc_de,
+            edges: JunctionEdges::V4 {
+                from: &edge_from,
+                to: &edge_to,
+            },
+        };
+        let folded = fold_junctions(&j);
+        assert_eq!(folded.core_to_orig, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let weight = compute_core_weight(n, &folded);
+        assert_eq!(weight, vec![7, 1, 1, 4, 3, 1, 1, 5], "exact core weights including deep dead ends and chains");
+        let n_iso_peeled = 3usize;
+        assert_eq!(weight.iter().sum::<u32>() as usize, n - n_iso_peeled);
     }
 
     #[test]
