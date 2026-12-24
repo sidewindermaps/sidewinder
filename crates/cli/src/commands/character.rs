@@ -4,10 +4,11 @@
 use anyhow::{Result, ensure};
 use serde_json::json;
 use sidewinder_build::character::{
-    ChannelSpec, CharacterPoint, build_character, builtin_channel_spec, custom_channel_spec, default_builtin_specs, extract_from_pbf, parse_from_arg,
-    read_custom_geojson_with_archetypes,
+    ChannelSpec, CharacterBuilder, CharacterPoint, builtin_channel_spec, custom_channel_spec, default_builtin_specs, extract_from_pbf_for_graph,
+    parse_from_arg, read_custom_geojson_with_archetypes,
 };
 use sidewinder_core::graph;
+use sidewinder_core::snap::Snapper;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -71,9 +72,8 @@ pub fn run(args: Args) -> Result<()> {
     let t0 = Instant::now();
     let g = graph::load(&graph_path)?;
 
-    let mut points: Vec<CharacterPoint> = Vec::new();
-    let water = if let Some(ref pbf_path) = pbf {
-        let extract = extract_from_pbf(pbf_path, true, true)?;
+    let (points, mut water) = if let Some(ref pbf_path) = pbf {
+        let extract = extract_from_pbf_for_graph(pbf_path, &g, true, true)?;
         eprintln!(
             "character extract from {}: {} poi nodes, {} poi ways ({} urban points), {} water polygons, {} water lines, {} rail ways; {:.1?}",
             pbf_path.display(),
@@ -85,14 +85,26 @@ pub fn run(args: Args) -> Result<()> {
             extract.rail_ways,
             t0.elapsed()
         );
-        points = extract.urban_points;
-        Some(extract.water)
+        (extract.urban_points, Some(extract.water))
     } else {
-        None
+        (Vec::new(), None)
     };
-    points.extend(custom_points);
 
-    let built = build_character(&g, &specs, &points, water.as_ref())?;
+    let snapper = Snapper::try_new(&g)?;
+    let rail_segs = water.as_ref().map_or(&[][..], |w| w.rail_barriers.as_slice());
+    let mut builder = CharacterBuilder::new(&g, &snapper, &specs, rail_segs)?;
+    if let Some(ref mut w) = water {
+        w.rail_barriers.clear();
+        w.rail_barriers.shrink_to_fit();
+    }
+    builder.snap_batch(&points);
+    drop(points);
+    builder.snap_batch(&custom_points);
+    drop(custom_points);
+
+    let built = builder.finish(water.as_ref())?;
+    drop(water);
+    drop(snapper);
 
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let source = match (pbf.is_some(), !parsed_from.is_empty()) {

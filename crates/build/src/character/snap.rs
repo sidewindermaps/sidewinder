@@ -4,7 +4,7 @@
 use super::CharacterPoint;
 use rayon::prelude::*;
 use sidewinder_core::cost;
-use sidewinder_core::geo::{haversine, longitude_delta, to_deg};
+use sidewinder_core::geo::{haversine, longitude_delta, to_deg, wrap_longitude};
 use sidewinder_core::graph::{self, Graph, HotWay};
 use sidewinder_core::kinds::RoadClass;
 use sidewinder_core::snap::Snapper;
@@ -385,10 +385,16 @@ pub(crate) fn for_each_segment_cell(a: [f64; 2], b: [f64; 2], cell_lng: f64, cel
     }
 }
 
+#[inline]
+fn barrier_deg_to_i32(p: [f64; 2]) -> [i32; 2] {
+    [(wrap_longitude(p[0]) * 1e7).round() as i32, (p[1].clamp(-90.0, 90.0) * 1e7).round() as i32]
+}
+
 /// Spatial index over physical barriers (surface motorways, trunks, and railway
 /// ways) used to block cross-barrier POI snapping and waterfront line-of-sight.
 pub struct BarrierIndex {
-    segs: Vec<([f64; 2], [f64; 2])>,
+    /// Endpoints in OSM `1e-7` degree units (`16 B/segment`, half of `f64`).
+    segs: Vec<([i32; 2], [i32; 2])>,
     /// Sorted `(cell_key, seg_idx)` list for low-memory binary-search lookup.
     grid: Vec<(u64, u32)>,
 }
@@ -397,33 +403,53 @@ impl BarrierIndex {
     /// Builds a barrier index from all non-tunnel `Motorway` and `Trunk` edges
     /// in `g` plus any explicit railway barrier segments from OSM.
     pub fn build(g: &Graph, rail_segments: &[([f64; 2], [f64; 2])]) -> Self {
-        let mut segs: Vec<([f64; 2], [f64; 2])> = (0..g.n_edges())
+        let mut segs: Vec<([i32; 2], [i32; 2])> = (0..g.n_edges())
             .into_par_iter()
             .filter(|&e| {
                 let wi = g.way_hot_of((e * 2) as u32);
                 matches!(wi.rc(), RoadClass::Motorway | RoadClass::Trunk) && !wi.has(graph::W_TUNNEL)
             })
-            .flat_map_iter(|e| {
-                g.edge_points(e)
-                    .windows(2)
-                    .map(|w| ([to_deg(w[0][0]), to_deg(w[0][1])], [to_deg(w[1][0]), to_deg(w[1][1])]))
-            })
+            .flat_map_iter(|e| g.edge_points(e).windows(2).map(|w| (w[0], w[1])))
             .collect();
-        segs.extend_from_slice(rail_segments);
+        segs.reserve_exact(rail_segments.len());
+        for &(a, b) in rail_segments {
+            if a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite() {
+                segs.push((barrier_deg_to_i32(a), barrier_deg_to_i32(b)));
+            }
+        }
+        segs.shrink_to_fit();
 
-        let mut grid: Vec<(u64, u32)> = segs
-            .par_iter()
+        const BARRIER_CHUNK: usize = 8_192;
+        let grid_chunks: Vec<Vec<(u64, u32)>> = segs
+            .par_chunks(BARRIER_CHUNK)
             .enumerate()
-            .flat_map(|(idx, &(a, b))| {
-                let mut cells = Vec::new();
-                for_each_segment_cell(a, b, BARRIER_CELL_LNG, BARRIER_CELL_LAT, BARRIER_LNG_PERIOD, |wx, y| {
-                    cells.push((cell_key(wx, y), idx as u32));
-                });
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * BARRIER_CHUNK;
+                let mut cells = Vec::with_capacity(chunk.len() * 2);
+                for (offset, &(a, b)) in chunk.iter().enumerate() {
+                    let idx = (base + offset) as u32;
+                    for_each_segment_cell(
+                        [to_deg(a[0]), to_deg(a[1])],
+                        [to_deg(b[0]), to_deg(b[1])],
+                        BARRIER_CELL_LNG,
+                        BARRIER_CELL_LAT,
+                        BARRIER_LNG_PERIOD,
+                        |wx, y| {
+                            cells.push((cell_key(wx, y), idx));
+                        },
+                    );
+                }
                 cells
             })
             .collect();
+        let total_cells: usize = grid_chunks.iter().map(Vec::len).sum();
+        let mut grid: Vec<(u64, u32)> = Vec::with_capacity(total_cells);
+        for chunk in grid_chunks {
+            grid.extend(chunk);
+        }
         grid.par_sort_unstable();
         grid.dedup();
+        grid.shrink_to_fit();
         Self { segs, grid }
     }
 
@@ -487,7 +513,9 @@ impl BarrierIndex {
             let wx = wrap_cell(x, BARRIER_LNG_PERIOD);
             for y in (y0 - 1)..=(y1 + 1) {
                 for &(_, idx) in self.cell_entries(wx, y) {
-                    let (c, d) = self.segs[idx as usize];
+                    let (ci, di) = self.segs[idx as usize];
+                    let c = [to_deg(ci[0]), to_deg(ci[1])];
+                    let d = [to_deg(di[0]), to_deg(di[1])];
                     let q0 = [longitude_delta(a[0], c[0]) * kx, (c[1] - a[1]) * ky];
                     let q1 = [q0[0] + longitude_delta(c[0], d[0]) * kx, (d[1] - a[1]) * ky];
                     if q0[0].max(q1[0]) < min_x - 1e-6 || q0[0].min(q1[0]) > max_x + 1e-6 || q0[1].max(q1[1]) < min_y - 1e-6 || q0[1].min(q1[1]) > max_y + 1e-6

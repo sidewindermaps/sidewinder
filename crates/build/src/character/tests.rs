@@ -1224,3 +1224,317 @@ fn builder_smooths_tod_periods_propagates_to_sidewalks_and_excludes_waterfront()
     assert!(bar_nibs[3] >= 14 && bar_nibs[2] >= 12 && bar_nibs[0] <= 2, "bar prior: {bar_nibs:?}");
     assert_eq!(wf_nibs, [0, 0, 0, 0], "waterfront does not accumulate urban TOD");
 }
+
+#[test]
+fn delta_varint_and_pack_loc_roundtrip() {
+    use super::osm::{MISSING_LOC, decode_delta_varints, encode_delta_varints, pack_loc, unpack_loc};
+
+    let cases: &[&[i64]] = &[
+        &[],
+        &[0],
+        &[-1, 1, -1, 0, 12_345_678_901, 12_345_678_902, 12_345_678_800, 99],
+        &[i64::MIN, i64::MAX, i64::MIN, 0, i64::MAX, -1],
+    ];
+    for &seq in cases {
+        let mut buf = Vec::new();
+        encode_delta_varints(seq, &mut buf);
+        let mut decoded = Vec::with_capacity(seq.len());
+        decode_delta_varints(&buf, seq.len(), |id| decoded.push(id));
+        assert_eq!(decoded, seq);
+    }
+
+    // Truncated / malformed varint input never panics.
+    let mut partial = Vec::new();
+    decode_delta_varints(&[0x80, 0x80], 5, |id| partial.push(id));
+    assert!(partial.is_empty());
+    let mut overlong = Vec::new();
+    decode_delta_varints(&[0x81; 16], 1, |id| overlong.push(id));
+    assert!(overlong.is_empty());
+
+    assert_eq!(unpack_loc(MISSING_LOC), None);
+    for &(lon, lat) in &[
+        (0, 0),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (-1_800_000_000, -900_000_000),
+        (1_800_000_000, 900_000_000),
+        (-902_432_000, 386_036_000),
+    ] {
+        let packed = pack_loc(lon, lat);
+        assert_ne!(packed, MISSING_LOC);
+        assert_eq!(unpack_loc(packed), Some([lon, lat]));
+    }
+}
+
+#[test]
+fn water_filter_prunes_wilderness_and_preserves_roads_bridges_high_lat_and_antimeridian() {
+    let mut net = Network::new(&[
+        // 0-1: regular street near (0, 0)
+        pt_i32(0.0, 0.0),
+        pt_i32(100.0, 0.0),
+        // 2-3: promenade bridge at (0, 2000m)
+        pt_i32(0.0, 2000.0),
+        pt_i32(100.0, 2000.0),
+        // 4-5: high-latitude street at 82°N
+        [(15.0 * 1e7) as i32, (82.0 * 1e7) as i32],
+        [(15.005 * 1e7) as i32, (82.0 * 1e7) as i32],
+        // 6-7: antimeridian street crossing 180°
+        [(179.9995 * 1e7) as i32, (10.0 * 1e7) as i32],
+        [(-179.9995 * 1e7) as i32, (10.0 * 1e7) as i32],
+    ]);
+    net.edge(0, 1);
+    {
+        let br = net.edge(2, 3);
+        br.way.road_class = RoadClass::Footway as u8;
+        br.way.flags |= sidewinder_core::graph::W_BRIDGE;
+    }
+    net.edge(4, 5);
+    net.edge(6, 7);
+    let g = net.build();
+
+    let filter = WaterFilter::from_graph(&g);
+
+    // 1. Wilderness lake 50 km away is rejected completely.
+    let wild_ring = vec![
+        pt_deg(50_000.0, 50_000.0),
+        pt_deg(50_300.0, 50_000.0),
+        pt_deg(50_300.0, 50_300.0),
+        pt_deg(50_000.0, 50_300.0),
+    ];
+    let mut wf = WaterFeatures::default();
+    assert!(!wf.add_polygon_filtered(wild_ring, Vec::new(), 1.0, 5_000.0, Some(&filter)));
+    assert!(wf.segments.is_empty());
+    assert!(wf.polygons.is_empty());
+
+    // 2. Lake adjacent to regular street (no bridge): segments kept, polygon dropped.
+    let street_lake = vec![pt_deg(0.0, 10.0), pt_deg(150.0, 10.0), pt_deg(150.0, 160.0), pt_deg(0.0, 160.0)];
+    assert!(wf.add_polygon_filtered(street_lake, Vec::new(), 1.0, 5_000.0, Some(&filter)));
+    assert!(!wf.segments.is_empty());
+    assert!(wf.polygons.is_empty(), "polygon without promenade bridge should not be retained");
+
+    // 3. Lake overlapping promenade bridge: both segments and polygon retained.
+    let bridge_lake = vec![pt_deg(-20.0, 1950.0), pt_deg(120.0, 1950.0), pt_deg(120.0, 2100.0), pt_deg(-20.0, 2100.0)];
+    assert!(wf.add_polygon_filtered(bridge_lake, Vec::new(), 1.0, 5_000.0, Some(&filter)));
+    assert_eq!(wf.polygons.len(), 1, "polygon overlapping promenade bridge must be retained");
+
+    // 4. Long water segment starting/ending 15 km away but passing 20 m from regular street.
+    assert!(filter.segment_may_hit_road(pt_deg(-15_000.0, 20.0), pt_deg(15_000.0, 20.0)));
+
+    // 5. High-latitude (82°N) segment 30 m east of the street is preserved despite longitude compression.
+    let dlon_30m_at_82 = 30.0 / (82.0f64.to_radians().cos() * 111_320.0);
+    assert!(filter.segment_may_hit_road([15.005 + dlon_30m_at_82, 81.9999], [15.005 + dlon_30m_at_82, 82.0001]));
+
+    // 6. Antimeridian segment 20 m north of the 180°-crossing street is preserved.
+    assert!(filter.segment_may_hit_road([179.9996, 10.00018], [-179.9996, 10.00018]));
+
+    // 7. Extreme / inverted bboxes never overflow or panic.
+    assert!(!filter.bbox_may_hit_road([f64::MAX, f64::MAX, f64::MIN, f64::MIN]));
+    assert!(!filter.bbox_may_hit_bridge([f64::MAX, f64::MAX, f64::MIN, f64::MIN]));
+    assert!(filter.bbox_may_hit_road([0.0, -1e20, 1.0, 1e20]));
+    assert!(filter.bbox_may_hit_bridge([0.0, -1e20, 1.0, 1e20]));
+    assert!(filter.bbox_may_hit_road([f64::NAN, 0.0, 1.0, 1.0]));
+}
+
+#[test]
+fn extract_from_pbf_for_graph_matches_unfiltered_with_relation_bridge_rail_and_wilderness() {
+    use sidewinder_core::snap::Snapper;
+    use sidewinder_osm::test_support as osm_ts;
+
+    let mut pbf = osm_ts::Pbf::default();
+    let mut nid = 1i64;
+    let mut add_node = |pbf: &mut osm_ts::Pbf, xm: f64, ym: f64, tags: &[(&str, &str)]| -> i64 {
+        let id = nid;
+        nid += 1;
+        let [lon, lat] = pt_deg(xm, ym);
+        pbf.node(id, lon, lat, tags);
+        id
+    };
+
+    // Road network: Main Street (y=0), Riverwalk footway (y=200), promenade bridge across
+    // a multipolygon lake (y=400), and connector road.
+    let n0 = add_node(&mut pbf, 0.0, 0.0, &[]);
+    let n1 = add_node(&mut pbf, 120.0, 0.0, &[]);
+    let n2 = add_node(&mut pbf, 0.0, 200.0, &[]);
+    let n3 = add_node(&mut pbf, 120.0, 200.0, &[]);
+    let n4 = add_node(&mut pbf, 0.0, 400.0, &[]);
+    let n5 = add_node(&mut pbf, 120.0, 400.0, &[]);
+
+    // Rail barrier parallel to Main Street at y=-15m (between Main Street and POIs at y=-30m).
+    let r0 = add_node(&mut pbf, -20.0, -15.0, &[]);
+    let r1 = add_node(&mut pbf, 140.0, -15.0, &[]);
+
+    // Linear river beside Riverwalk at y=210m.
+    let rv0 = add_node(&mut pbf, -10.0, 210.0, &[]);
+    let rv1 = add_node(&mut pbf, 130.0, 210.0, &[]);
+
+    // Multipolygon lake relation (outer ring around y=350..470 with an inner island ring)
+    // crossed by the promenade bridge at y=400.
+    let lo0 = add_node(&mut pbf, -20.0, 350.0, &[]);
+    let lo1 = add_node(&mut pbf, 140.0, 350.0, &[]);
+    let lo2 = add_node(&mut pbf, 140.0, 470.0, &[]);
+    let lo3 = add_node(&mut pbf, -20.0, 470.0, &[]);
+    let li0 = add_node(&mut pbf, 40.0, 420.0, &[]);
+    let li1 = add_node(&mut pbf, 80.0, 420.0, &[]);
+    let li2 = add_node(&mut pbf, 80.0, 450.0, &[]);
+    let li3 = add_node(&mut pbf, 40.0, 450.0, &[]);
+
+    // Remote wilderness lake 60 km away (must be pruned by WaterFilter).
+    let wl0 = add_node(&mut pbf, 60_000.0, 60_000.0, &[]);
+    let wl1 = add_node(&mut pbf, 60_400.0, 60_000.0, &[]);
+    let wl2 = add_node(&mut pbf, 60_400.0, 60_400.0, &[]);
+    let wl3 = add_node(&mut pbf, 60_000.0, 60_400.0, &[]);
+
+    // Urban POIs along Main Street (y=5m) and blocked POIs behind rail barrier (y=-30m).
+    for i in 0..6 {
+        let x = 15.0 + i as f64 * 16.0;
+        add_node(
+            &mut pbf,
+            x,
+            5.0,
+            &[("amenity", "restaurant"), ("cuisine", "italian"), ("addr:street", "Main Street")],
+        );
+        add_node(&mut pbf, x + 5.0, 5.0, &[("amenity", "cafe"), ("opening_hours", "07:00-15:00")]);
+        add_node(&mut pbf, x + 3.0, -30.0, &[("amenity", "bar")]);
+    }
+
+    pbf.way(1, &[n0, n1], &[("highway", "secondary"), ("name", "Main Street")]);
+    pbf.way(2, &[n2, n3], &[("highway", "footway")]);
+    pbf.way(3, &[n4, n5], &[("highway", "footway"), ("bridge", "yes")]);
+    pbf.way(4, &[n0, n2, n4], &[("highway", "residential"), ("name", "Link Street")]);
+    pbf.way(5, &[r0, r1], &[("railway", "rail")]);
+    pbf.way(6, &[rv0, rv1], &[("waterway", "river")]);
+    pbf.way(7, &[lo0, lo1, lo2, lo3, lo0], &[]);
+    pbf.way(8, &[li0, li1, li2, li3, li0], &[]);
+    pbf.way(9, &[wl0, wl1, wl2, wl3, wl0], &[("natural", "water")]);
+    pbf.relation(10, &[(1, 7, "outer"), (1, 8, "inner")], &[("type", "multipolygon"), ("natural", "water")]);
+
+    let file = osm_ts::File::new(&pbf.blocks());
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("sw-pbf-filter-parity-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let map_path = dir.join("town.swmap");
+    let ex = crate::osm::Extract::read(&file.0, &dir).unwrap();
+    let (built_graph, _) = crate::build(ex, None).unwrap();
+    graph::save(&built_graph, &map_path).unwrap();
+    let g = graph::load(&map_path).unwrap();
+
+    let unfiltered = extract_from_pbf(&file.0, true, true).unwrap();
+    let filtered = extract_from_pbf_for_graph(&file.0, &g, true, true).unwrap();
+    assert!(
+        filtered.water.segments.len() < unfiltered.water.segments.len(),
+        "wilderness lake segments should be pruned"
+    );
+    assert!(
+        filtered.water.polygons.len() < unfiltered.water.polygons.len(),
+        "wilderness lake polygon should be pruned"
+    );
+
+    let specs = default_builtin_specs();
+    let built_unfiltered = build_character(&g, &specs, &unfiltered.urban_points, Some(&unfiltered.water)).unwrap();
+
+    let snapper = Snapper::try_new(&g).unwrap();
+    let mut builder = CharacterBuilder::new(&g, &snapper, &specs, &filtered.water.rail_barriers).unwrap();
+    for chunk in filtered.urban_points.chunks(4) {
+        builder.snap_batch(chunk);
+    }
+    let built_filtered = builder.finish(Some(&filtered.water)).unwrap();
+
+    assert_eq!(built_filtered.active_bits, built_unfiltered.active_bits);
+    assert_eq!(built_filtered.rank_dir, built_unfiltered.rank_dir);
+    assert_eq!(built_filtered.values, built_unfiltered.values);
+    assert_eq!(built_filtered.tod_periods, built_unfiltered.tod_periods);
+    assert_eq!(built_filtered.per_channel_pulse, built_unfiltered.per_channel_pulse);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filtered_pbf_and_streaming_builder_match_unfiltered_bit_for_bit() {
+    use sidewinder_core::snap::Snapper;
+
+    // Build a synthetic PBF containing a nearby commercial street + lake + rail barrier +
+    // promenade bridge over a lake + a distant wilderness lake 60 km away.
+    let mut net = Network::new(&[
+        // 0-1: Main St (0..120m, y=0)
+        pt_i32(0.0, 0.0),
+        pt_i32(120.0, 0.0),
+        // 2-3: Riverwalk promenade (0..120m, y=100m)
+        pt_i32(0.0, 100.0),
+        pt_i32(120.0, 100.0),
+        // 4-5: Promenade bridge spanning deep water (0..120m, y=260m)
+        pt_i32(0.0, 260.0),
+        pt_i32(120.0, 260.0),
+    ]);
+    net.edge(0, 1).way.name = 1;
+    {
+        let rw = net.edge(2, 3);
+        rw.way.road_class = RoadClass::Path as u8;
+        rw.way.name = 2;
+    }
+    {
+        let br = net.edge(4, 5);
+        br.way.road_class = RoadClass::Footway as u8;
+        br.way.flags |= sidewinder_core::graph::W_BRIDGE;
+    }
+    let mut g = net.build();
+    g.graph_id = [0xCD; 16];
+    set_strings(&mut g, &["", "Main Street", "Riverwalk"]);
+
+    let specs = default_builtin_specs();
+    let mut pts = Vec::new();
+    for i in 0..8 {
+        let x = 10.0 + i as f64 * 12.0;
+        pts.push(make_point(x, 3.0, Some("Main Street"), CH_VIBRANT, 0, 1.0, Tier::Supporting, false));
+        pts.push(make_point(
+            x,
+            4.0,
+            Some("Main Street"),
+            CH_FOOD,
+            if i % 2 == 0 { 0 } else { 2 },
+            1.5,
+            Tier::Hallmark,
+            false,
+        ));
+    }
+
+    // Build unfiltered vs filtered WaterFeatures with identical inputs (including wilderness lake).
+    let filter = WaterFilter::from_graph(&g);
+    let lake_riverwalk = vec![pt_deg(0.0, 108.0), pt_deg(120.0, 108.0), pt_deg(120.0, 200.0), pt_deg(0.0, 200.0)];
+    let lake_bridge = vec![pt_deg(-10.0, 220.0), pt_deg(130.0, 220.0), pt_deg(130.0, 320.0), pt_deg(-10.0, 320.0)];
+    let lake_wilderness = vec![
+        pt_deg(60_000.0, 60_000.0),
+        pt_deg(60_500.0, 60_000.0),
+        pt_deg(60_500.0, 60_500.0),
+        pt_deg(60_000.0, 60_500.0),
+    ];
+
+    let mut wf_unfiltered = WaterFeatures::default();
+    wf_unfiltered.add_polygon(lake_riverwalk.clone(), Vec::new(), 1.0, 5_000.0);
+    wf_unfiltered.add_polygon(lake_bridge.clone(), Vec::new(), 1.0, 5_000.0);
+    wf_unfiltered.add_polygon(lake_wilderness.clone(), Vec::new(), 1.0, 5_000.0);
+
+    let mut wf_filtered = WaterFeatures::default();
+    wf_filtered.add_polygon_filtered(lake_riverwalk, Vec::new(), 1.0, 5_000.0, Some(&filter));
+    wf_filtered.add_polygon_filtered(lake_bridge, Vec::new(), 1.0, 5_000.0, Some(&filter));
+    wf_filtered.add_polygon_filtered(lake_wilderness, Vec::new(), 1.0, 5_000.0, Some(&filter));
+    assert!(wf_filtered.polygons.len() < wf_unfiltered.polygons.len());
+    assert!(wf_filtered.segments.len() < wf_unfiltered.segments.len());
+
+    let built_unfiltered = build_character(&g, &specs, &pts, Some(&wf_unfiltered)).unwrap();
+
+    // Stream points in tiny uneven chunks via CharacterBuilder against filtered water.
+    let snapper = Snapper::try_new(&g).unwrap();
+    let mut builder = CharacterBuilder::new(&g, &snapper, &specs, &wf_filtered.rail_barriers).unwrap();
+    for chunk in pts.chunks(3) {
+        builder.snap_batch(chunk);
+    }
+    let built_filtered = builder.finish(Some(&wf_filtered)).unwrap();
+
+    assert_eq!(built_filtered.active_bits, built_unfiltered.active_bits);
+    assert_eq!(built_filtered.rank_dir, built_unfiltered.rank_dir);
+    assert_eq!(built_filtered.values, built_unfiltered.values);
+    assert_eq!(built_filtered.tod_periods, built_unfiltered.tod_periods);
+    assert_eq!(built_filtered.per_channel_pulse, built_unfiltered.per_channel_pulse);
+}

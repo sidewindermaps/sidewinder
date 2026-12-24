@@ -1,16 +1,17 @@
 //! Streaming OpenStreetMap PBF extractor for waterfront geometry, railway
 //! barriers, and standalone urban character fallback classification.
 
-use super::waterfront::{WaterFeatures, is_rail_barrier, water_linear_qualifies, water_polygon_qualifies};
-use super::{CharacterPoint, Tier};
+use super::waterfront::{MIN_WATER_AREA_M2, WaterFeatures, WaterFilter, is_rail_barrier, water_linear_qualifies, water_polygon_qualifies};
+use super::{CharacterPoint, Tier, trace_mem};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use sidewinder_core::geo::{unwrap_longitude, wrap_longitude};
-use sidewinder_core::graph::{CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT};
+use sidewinder_core::geo::{to_deg, unwrap_longitude, wrap_longitude};
+use sidewinder_core::graph::{CH_CULTURE, CH_FOOD, CH_INDIE, CH_NIGHTLIFE, CH_VIBRANT, Graph};
 use sidewinder_osm::area::{self, Location};
 use sidewinder_osm::pbf::{Block, Pbf, Ty};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Results from a single streaming pass over an `.osm.pbf` extract.
 #[derive(Clone, Debug, Default)]
@@ -725,9 +726,174 @@ fn centroid_of_line(pts: &[[f64; 2]]) -> Option<[f64; 2]> {
     Some([lon, lat])
 }
 
+/// Sentinel packed coordinate representing an unresolved node (`i32::MIN`
+/// is outside valid `1e-7` degree longitude/latitude bounds `[-1.8e9, 1.8e9]`).
+pub(crate) const MISSING_LOC: u64 = ((i32::MIN as u32 as u64) << 32) | (i32::MIN as u32 as u64);
+
+#[inline]
+pub(crate) fn pack_loc(lon: i32, lat: i32) -> u64 {
+    ((lon as u32 as u64) << 32) | (lat as u32 as u64)
+}
+
+#[inline]
+pub(crate) fn unpack_loc(packed: u64) -> Option<Location> {
+    if packed == MISSING_LOC {
+        None
+    } else {
+        Some([(packed >> 32) as u32 as i32, packed as u32 as i32])
+    }
+}
+
+/// Zigzag delta-varint encodes OSM node IDs into a flat byte buffer (~2 B/ref
+/// vs 8 B/ref + per-way heap allocation overhead).
+pub(crate) fn encode_delta_varints(refs: &[i64], out: &mut Vec<u8>) {
+    let mut prev = 0i64;
+    for &id in refs {
+        let delta = id.wrapping_sub(prev);
+        prev = id;
+        let mut zz = ((delta << 1) ^ (delta >> 63)) as u64;
+        while zz >= 0x80 {
+            out.push((zz as u8) | 0x80);
+            zz >>= 7;
+        }
+        out.push(zz as u8);
+    }
+}
+
+/// Decodes `n` zigzag delta-varint OSM node IDs from `bytes`.
+pub(crate) fn decode_delta_varints(bytes: &[u8], n: usize, mut visit: impl FnMut(i64)) {
+    let mut pos = 0usize;
+    let mut prev = 0i64;
+    for _ in 0..n {
+        let mut zz = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if pos >= bytes.len() || shift >= 64 {
+                return;
+            }
+            let b = bytes[pos];
+            pos += 1;
+            zz |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let delta = ((zz >> 1) as i64) ^ -((zz & 1) as i64);
+        prev = prev.wrapping_add(delta);
+        visit(prev);
+    }
+}
+
+const WAY_RAIL: u8 = 1 << 0;
+const WAY_AREA_NO: u8 = 1 << 1;
+const WAY_IS_REL_MEMBER: u8 = 1 << 2;
+
+#[inline]
+fn encode_water_poly(q: Option<(f32, f64)>) -> u8 {
+    match q {
+        None => 0,
+        Some((_, min_area)) if min_area <= 0.0 => 1,
+        Some((prom, _)) if prom < 0.95 => 3,
+        Some(_) => 2,
+    }
+}
+
+#[inline]
+fn decode_water_poly(code: u8) -> Option<(f32, f64)> {
+    match code {
+        1 => Some((1.0, 0.0)),
+        2 => Some((1.0, MIN_WATER_AREA_M2)),
+        3 => Some((0.85, MIN_WATER_AREA_M2)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn encode_water_linear(q: Option<(f32, bool)>) -> u8 {
+    match q {
+        None => 0,
+        Some((_, false)) => 1,
+        Some((prom, true)) if prom < 0.95 => 3,
+        Some((_, true)) => 2,
+    }
+}
+
+#[inline]
+fn decode_water_linear(code: u8) -> Option<(f32, bool)> {
+    match code {
+        1 => Some((1.0, false)),
+        2 => Some((1.0, true)),
+        3 => Some((0.85, true)),
+        _ => None,
+    }
+}
+
+/// Compact 32-byte way header (replacing per-way `Vec<i64>` and inline `OsmPoiTags`).
+struct WayMeta {
+    id: i64,
+    refs_offset: usize,
+    n_refs: u32,
+    poi_idx: u32,
+    water_poly_kind: u8,
+    water_linear_kind: u8,
+    flags: u8,
+}
+
+fn locs_bbox(locs: &[Location]) -> Option<[f64; 4]> {
+    let first = *locs.first()?;
+    let origin = to_deg(first[0]);
+    let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for &l in locs {
+        let lon = unwrap_longitude(origin, to_deg(l[0]));
+        let lat = to_deg(l[1]);
+        bbox[0] = bbox[0].min(lon);
+        bbox[1] = bbox[1].min(lat);
+        bbox[2] = bbox[2].max(lon);
+        bbox[3] = bbox[3].max(lat);
+    }
+    Some(bbox)
+}
+
+fn lines_bbox(lines: &[Vec<Location>]) -> Option<[f64; 4]> {
+    let first = lines.iter().find_map(|l| l.first().copied())?;
+    let origin = to_deg(first[0]);
+    let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for line in lines {
+        for &l in line {
+            let lon = unwrap_longitude(origin, to_deg(l[0]));
+            let lat = to_deg(l[1]);
+            bbox[0] = bbox[0].min(lon);
+            bbox[1] = bbox[1].min(lat);
+            bbox[2] = bbox[2].max(lon);
+            bbox[3] = bbox[3].max(lat);
+        }
+    }
+    Some(bbox)
+}
+
 /// Streams an OSM PBF extract once to collect waterfront geometry, railway
 /// barriers, and (when `include_urban` is true) standalone urban POIs.
 pub fn extract_from_pbf(pbf_path: &Path, include_urban: bool, include_water: bool) -> Result<OsmCharacterExtract> {
+    extract_from_pbf_filtered(pbf_path, include_urban, include_water, None)
+}
+
+/// Like [`extract_from_pbf`], filtering water segments, water polygons, and
+/// railway barriers against the road and promenade-bridge occupancy of `g` so
+/// continental extracts drop wilderness lakes and coastlines far from any street.
+pub fn extract_from_pbf_for_graph(pbf_path: &Path, g: &Graph, include_urban: bool, include_water: bool) -> Result<OsmCharacterExtract> {
+    let filter = WaterFilter::from_graph(g);
+    trace_mem("water_filter", filter.stats_summary());
+    extract_from_pbf_filtered(pbf_path, include_urban, include_water, Some(&filter))
+}
+
+/// Core streaming PBF extractor with optional [`WaterFilter`] pruning.
+pub(crate) fn extract_from_pbf_filtered(
+    pbf_path: &Path,
+    include_urban: bool,
+    include_water: bool,
+    filter: Option<&WaterFilter>,
+) -> Result<OsmCharacterExtract> {
     let pbf = Pbf::open(pbf_path)?;
     let ranges = pbf.ranges()?;
     ranges.cover(pbf.len()).with_context(|| pbf_path.display().to_string())?;
@@ -770,69 +936,115 @@ pub fn extract_from_pbf(pbf_path: &Path, include_urban: bool, include_water: boo
     rel_member_ways.sort_unstable();
     rel_member_ways.dedup();
 
-    struct CapturedWay {
-        id: i64,
-        refs: Vec<i64>,
-        water_poly: Option<(f32, f64)>,
-        water_linear: Option<(f32, bool)>,
-        rail: bool,
-        area_no: bool,
-        poi: Option<OsmPoiTags>,
-    }
-
-    // Pass 2: ways (water polygons, linear waterways, surface rail barriers, relation members, urban POI ways).
-    let ways: Vec<CapturedWay> = pbf
-        .each(ranges.ways.clone(), |seq, block| {
-            let mut out = Vec::new();
-            ranges.holds(seq, block).with_context(|| pbf_path.display().to_string())?;
-            block
-                .ways(|w| {
-                    let is_member = include_water && rel_member_ways.binary_search(&w.id).is_ok();
-                    let bt = borrow_tags(block, w.tags).with_context(|| format!("way {}", w.id))?;
-                    let water_poly = if include_water {
-                        water_polygon_qualifies(bt.natural, bt.waterway, bt.water)
-                    } else {
-                        None
-                    };
-                    let water_linear = if include_water {
-                        water_linear_qualifies(bt.natural, bt.waterway, bt.tunnel, bt.covered)
-                    } else {
-                        None
-                    };
-                    let rail = is_rail_barrier(bt.railway, bt.tunnel, bt.location, bt.covered, bt.layer);
-                    let poi_interest = include_urban && bt.has_urban_interest();
-                    if is_member || water_poly.is_some() || water_linear.is_some() || rail || poi_interest {
-                        let area_no = bt.area == Some("no");
-                        let poi = poi_interest.then(|| bt.into_poi_tags());
-                        out.push(CapturedWay {
-                            id: w.id,
-                            refs: sidewinder_osm::pbf::refs(w.refs)?,
-                            water_poly,
-                            water_linear,
-                            rail,
-                            area_no,
-                            poi,
-                        });
+    // Pass 2: ways — encode node refs as flat delta-varints and keep 32-byte headers.
+    type WayBlock = (Vec<u8>, Vec<WayMeta>, Vec<OsmPoiTags>);
+    let way_blocks: Vec<WayBlock> = pbf.each(ranges.ways.clone(), |seq, block| {
+        let mut refs_buf = Vec::new();
+        let mut metas = Vec::new();
+        let mut pois = Vec::new();
+        ranges.holds(seq, block).with_context(|| pbf_path.display().to_string())?;
+        block
+            .ways(|w| {
+                let is_member = include_water && rel_member_ways.binary_search(&w.id).is_ok();
+                let bt = borrow_tags(block, w.tags).with_context(|| format!("way {}", w.id))?;
+                let water_poly = if include_water {
+                    water_polygon_qualifies(bt.natural, bt.waterway, bt.water)
+                } else {
+                    None
+                };
+                let water_linear = if include_water {
+                    water_linear_qualifies(bt.natural, bt.waterway, bt.tunnel, bt.covered)
+                } else {
+                    None
+                };
+                let rail = is_rail_barrier(bt.railway, bt.tunnel, bt.location, bt.covered, bt.layer);
+                let poi_interest = include_urban && bt.has_urban_interest();
+                if is_member || water_poly.is_some() || water_linear.is_some() || rail || poi_interest {
+                    let refs = sidewinder_osm::pbf::refs(w.refs)?;
+                    let refs_offset = refs_buf.len();
+                    encode_delta_varints(&refs, &mut refs_buf);
+                    let mut flags = 0u8;
+                    if rail {
+                        flags |= WAY_RAIL;
                     }
-                    Ok(())
-                })
-                .with_context(|| format!("{}: block {seq}", pbf_path.display()))?;
-            Ok(out)
-        })?
-        .into_iter()
-        .flatten()
-        .collect();
+                    if bt.area == Some("no") {
+                        flags |= WAY_AREA_NO;
+                    }
+                    if is_member {
+                        flags |= WAY_IS_REL_MEMBER;
+                    }
+                    let poi_idx = if poi_interest {
+                        let idx = pois.len() as u32;
+                        pois.push(bt.into_poi_tags());
+                        idx
+                    } else {
+                        u32::MAX
+                    };
+                    metas.push(WayMeta {
+                        id: w.id,
+                        refs_offset,
+                        n_refs: refs.len() as u32,
+                        poi_idx,
+                        water_poly_kind: encode_water_poly(water_poly),
+                        water_linear_kind: encode_water_linear(water_linear),
+                        flags,
+                    });
+                }
+                Ok(())
+            })
+            .with_context(|| format!("{}: block {seq}", pbf_path.display()))?;
+        Ok((refs_buf, metas, pois))
+    })?;
+    drop(rel_member_ways);
 
-    // Collect every referenced node ID across captured ways.
-    let mut wanted: Vec<i64> = ways.iter().flat_map(|w| w.refs.iter().copied()).collect();
+    let total_bytes: usize = way_blocks.iter().map(|b| b.0.len()).sum();
+    let total_ways: usize = way_blocks.iter().map(|b| b.1.len()).sum();
+    let total_pois: usize = way_blocks.iter().map(|b| b.2.len()).sum();
+    let mut refs_bytes: Vec<u8> = Vec::with_capacity(total_bytes);
+    let mut ways: Vec<WayMeta> = Vec::with_capacity(total_ways);
+    let mut poi_tags: Vec<OsmPoiTags> = Vec::with_capacity(total_pois);
+    let mut total_refs: usize = 0;
+
+    for (rb, metas, pois) in way_blocks {
+        let base_bytes = refs_bytes.len();
+        let base_pois = poi_tags.len() as u32;
+        refs_bytes.extend_from_slice(&rb);
+        poi_tags.extend(pois);
+        for mut m in metas {
+            total_refs += m.n_refs as usize;
+            m.refs_offset += base_bytes;
+            if m.poi_idx != u32::MAX {
+                m.poi_idx += base_pois;
+            }
+            ways.push(m);
+        }
+    }
+    trace_mem(
+        "pbf_pass2",
+        format_args!(
+            "ways={} refs_bytes={} total_refs={} rels={}",
+            ways.len(),
+            refs_bytes.len(),
+            total_refs,
+            water_relations.len()
+        ),
+    );
+
+    // Collect every referenced node ID across captured ways with exact preallocation.
+    let mut wanted: Vec<i64> = Vec::with_capacity(total_refs);
+    for w in &ways {
+        decode_delta_varints(&refs_bytes[w.refs_offset..], w.n_refs as usize, |id| wanted.push(id));
+    }
     wanted.par_sort_unstable();
     wanted.dedup();
+    wanted.shrink_to_fit();
+    trace_mem("pbf_wanted", format_args!("unique_nodes={}", wanted.len()));
 
-    // Pass 3: nodes — resolve way node coords and classify urban POI nodes directly
-    // from borrowed tags with zero `OsmPoiTags` String allocations.
-    type NodeChunk = (Vec<(usize, Location)>, Vec<CharacterPoint>, usize);
-    let node_chunks: Vec<NodeChunk> = pbf.each(ranges.nodes.clone(), |seq, block| {
-        let (mut at, mut pts, mut poi_nodes) = (Vec::new(), Vec::new(), 0usize);
+    // Pass 3: nodes — write resolved coordinates directly into a lock-free
+    // `Vec<AtomicU64>` (8 B/node, eliminating `node_chunks` and `Option<Location>`).
+    let locations: Vec<AtomicU64> = (0..wanted.len()).map(|_| AtomicU64::new(MISSING_LOC)).collect();
+    let urban_chunks: Vec<(Vec<CharacterPoint>, usize)> = pbf.each(ranges.nodes.clone(), |seq, block| {
+        let (mut pts, mut poi_nodes) = (Vec::new(), 0usize);
         let (mut from, mut last) = (0usize, i64::MIN);
         ranges.holds(seq, block).with_context(|| pbf_path.display().to_string())?;
         block
@@ -843,7 +1055,7 @@ pub fn extract_from_pbf(pbf_path: &Path, include_urban: bool, include_water: boo
                 last = id;
                 let idx = from + wanted[from..].partition_point(|&x| x < id);
                 if wanted.get(idx) == Some(&id) {
-                    at.push((idx, [lon, lat]));
+                    locations[idx].store(pack_loc(lon, lat), AtomicOrdering::Relaxed);
                 }
                 from = idx;
                 if include_urban {
@@ -860,93 +1072,165 @@ pub fn extract_from_pbf(pbf_path: &Path, include_urban: bool, include_water: boo
                 Ok(())
             })
             .with_context(|| format!("{}: block {seq}", pbf_path.display()))?;
-        Ok((at, pts, poi_nodes))
+        Ok((pts, poi_nodes))
     })?;
 
-    let mut locations: Vec<Option<Location>> = vec![None; wanted.len()];
     let mut extract = OsmCharacterExtract::default();
-    for (at, pts, poi_nodes) in node_chunks {
-        for (i, loc) in at {
-            locations[i] = Some(loc);
-        }
+    for (pts, poi_nodes) in urban_chunks {
         extract.urban_points.extend(pts);
         extract.poi_nodes += poi_nodes;
     }
+    trace_mem(
+        "pbf_pass3",
+        format_args!("locations={} urban_pts={}", locations.len(), extract.urban_points.len()),
+    );
 
-    let line_of = |refs: &[i64]| -> Option<Vec<Location>> { refs.iter().map(|id| wanted.binary_search(id).ok().and_then(|i| locations[i])).collect() };
+    let resolve_way = |w: &WayMeta, out: &mut Vec<Location>| -> bool {
+        out.clear();
+        out.reserve(w.n_refs as usize);
+        let mut ok = true;
+        decode_delta_varints(&refs_bytes[w.refs_offset..], w.n_refs as usize, |id| {
+            if !ok {
+                return;
+            }
+            if let Ok(i) = wanted.binary_search(&id)
+                && let Some(loc) = unpack_loc(locations[i].load(AtomicOrdering::Relaxed))
+            {
+                out.push(loc);
+            } else {
+                ok = false;
+            }
+        });
+        ok
+    };
 
+    // Only index relation member ways instead of every captured way.
     let mut way_index: HashMap<i64, usize> = HashMap::new();
     if include_water && !water_relations.is_empty() {
-        way_index.reserve(ways.len());
+        let member_count = ways.iter().filter(|w| w.flags & WAY_IS_REL_MEMBER != 0).count();
+        way_index.reserve(member_count);
         for (i, w) in ways.iter().enumerate() {
-            way_index.insert(w.id, i);
+            if w.flags & WAY_IS_REL_MEMBER != 0 {
+                way_index.insert(w.id, i);
+            }
         }
     }
 
+    let mut locs: Vec<Location> = Vec::new();
+    let mut degs: Vec<[f64; 2]> = Vec::new();
+
     for w in &ways {
-        let Some(locs) = line_of(&w.refs) else {
+        let has_direct_work = w.flags & WAY_RAIL != 0 || w.water_linear_kind != 0 || w.water_poly_kind != 0 || w.poi_idx != u32::MAX;
+        if !has_direct_work {
             continue;
-        };
-        if locs.len() < 2 {
+        }
+        if !resolve_way(w, &mut locs) || locs.len() < 2 {
             continue;
         }
         let closed = locs.first() == locs.last();
-        let degs: Vec<[f64; 2]> = locs.iter().map(|&l| loc_to_deg(l)).collect();
+        let need_degs = w.flags & WAY_RAIL != 0 || w.water_linear_kind != 0 || w.poi_idx != u32::MAX;
+        if need_degs {
+            degs.clear();
+            degs.extend(locs.iter().map(|&l| loc_to_deg(l)));
+        }
 
-        if w.rail {
-            extract.water.add_rail_barrier(&degs);
+        if w.flags & WAY_RAIL != 0 && extract.water.add_rail_barrier_filtered(&degs, filter) {
             extract.rail_ways += 1;
         }
 
-        if let Some((prom, is_linear)) = w.water_linear {
-            extract.water.add_linear(&degs, prom, is_linear);
+        if let Some((prom, is_linear)) = decode_water_linear(w.water_linear_kind)
+            && extract.water.add_linear_filtered(&degs, prom, is_linear, filter)
+        {
             extract.water_lines += 1;
         }
 
-        if let Some((prom, min_area)) = w.water_poly
+        if let Some((prom, min_area)) = decode_water_poly(w.water_poly_kind)
             && closed
-            && w.refs.len() > 3
-            && !w.area_no
+            && w.n_refs > 3
+            && w.flags & WAY_AREA_NO == 0
+            && filter.is_none_or(|f| locs_bbox(&locs).is_some_and(|bb| f.bbox_may_hit_road(bb)))
             && let Ok(polys) = area::assemble([locs.as_slice()])
         {
             for p in polys {
                 let outer: Vec<[f64; 2]> = p.outer.into_iter().map(loc_to_deg).collect();
                 let holes: Vec<Vec<[f64; 2]>> = p.inners.into_iter().map(|r| r.into_iter().map(loc_to_deg).collect()).collect();
-                if extract.water.add_polygon(outer, holes, prom, min_area) {
+                if extract.water.add_polygon_filtered(outer, holes, prom, min_area, filter) {
                     extract.water_polygons += 1;
                 }
             }
         }
 
-        if let Some(ref poi_tags) = w.poi
+        if w.poi_idx != u32::MAX
             && let Some(center) = centroid_of_line(&degs)
         {
             let outline = if closed && degs.len() >= 4 && degs.len() <= 65 {
-                Some(vec![degs])
+                Some(vec![degs.clone()])
             } else {
                 None
             };
             let before = extract.urban_points.len();
-            classify_osm_poi(center[0], center[1], outline, poi_tags, &mut extract.urban_points);
+            classify_osm_poi(center[0], center[1], outline, &poi_tags[w.poi_idx as usize], &mut extract.urban_points);
             if extract.urban_points.len() > before {
                 extract.poi_ways += 1;
             }
         }
     }
+    drop(poi_tags);
+    drop(degs);
 
     for (_rel_id, prom, min_area, member_ways) in water_relations {
-        let lines: Option<Vec<Vec<Location>>> = member_ways.iter().map(|wid| way_index.get(wid).and_then(|&i| line_of(&ways[i].refs))).collect();
-        let Some(lines) = lines else { continue };
+        let mut lines: Vec<Vec<Location>> = Vec::with_capacity(member_ways.len());
+        let mut complete = true;
+        for wid in &member_ways {
+            let Some(&wi) = way_index.get(wid) else {
+                complete = false;
+                break;
+            };
+            let mut line = Vec::new();
+            if !resolve_way(&ways[wi], &mut line) {
+                complete = false;
+                break;
+            }
+            lines.push(line);
+        }
+        if !complete || lines.is_empty() {
+            continue;
+        }
+        if let Some(f) = filter
+            && !lines_bbox(&lines).is_some_and(|bb| f.bbox_may_hit_road(bb))
+        {
+            continue;
+        }
         if let Ok(polys) = area::assemble(lines.iter().map(Vec::as_slice)) {
             for p in polys {
                 let outer: Vec<[f64; 2]> = p.outer.into_iter().map(loc_to_deg).collect();
                 let holes: Vec<Vec<[f64; 2]>> = p.inners.into_iter().map(|r| r.into_iter().map(loc_to_deg).collect()).collect();
-                if extract.water.add_polygon(outer, holes, prom, min_area) {
+                if extract.water.add_polygon_filtered(outer, holes, prom, min_area, filter) {
                     extract.water_polygons += 1;
                 }
             }
         }
     }
+
+    // Explicitly release large temporary PBF buffers before returning filtered features.
+    drop(locs);
+    drop(way_index);
+    drop(ways);
+    drop(refs_bytes);
+    drop(wanted);
+    drop(locations);
+    extract.water.segments.shrink_to_fit();
+    extract.water.polygons.shrink_to_fit();
+    extract.water.rail_barriers.shrink_to_fit();
+    trace_mem(
+        "pbf_pass4",
+        format_args!(
+            "water_segs={} water_polys={} rail_segs={}",
+            extract.water.segments.len(),
+            extract.water.polygons.len(),
+            extract.water.rail_barriers.len()
+        ),
+    );
 
     Ok(extract)
 }

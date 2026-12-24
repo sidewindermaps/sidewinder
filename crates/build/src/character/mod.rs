@@ -13,10 +13,10 @@ mod tests;
 pub mod waterfront;
 
 pub use custom::{parse_from_arg, read_custom_geojson, read_custom_geojson_str, read_custom_geojson_str_with_archetypes, read_custom_geojson_with_archetypes};
-pub use osm::{OsmCharacterExtract, OsmPoiTags, classify_osm_poi, extract_from_pbf, is_late_night_hours, parse_opening_hours_tod};
+pub use osm::{OsmCharacterExtract, OsmPoiTags, classify_osm_poi, extract_from_pbf, extract_from_pbf_for_graph, is_late_night_hours, parse_opening_hours_tod};
 pub use smooth::{blend_routing_nibble, intensity_of_ratio, intensity_step, local_of, local_step};
 pub use snap::{BarrierIndex, StreetNameTable, is_character_edge, normalize_street_name};
-pub use waterfront::{WaterFeatures, WaterPolygon, WaterSegment, score_waterfront};
+pub use waterfront::{WaterFeatures, WaterFilter, WaterPolygon, WaterSegment, score_waterfront};
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -27,6 +27,25 @@ use sidewinder_core::graph::{
 use sidewinder_core::snap::Snapper;
 use smooth::SnappedContrib;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Emits a concise stderr line with current peak RSS when `SIDEWINDER_CHAR_TRACE`
+/// is set (zero cost in normal runs; used to profile continental memory peaks).
+#[inline]
+pub(crate) fn trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SIDEWINDER_CHAR_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+#[inline]
+pub(crate) fn trace_mem(stage: &str, detail: impl std::fmt::Display) {
+    if trace_enabled() {
+        eprintln!(
+            "character-trace: {stage}: {detail} (peak RSS {:.1} MB)",
+            sidewinder_core::memory::peak_rss_bytes() as f64 / 1e6
+        );
+    }
+}
 
 /// Strength tier of a character contribution, used by 1D neighborhood gates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -308,6 +327,268 @@ pub fn build_character(g: &Graph, specs: &[ChannelSpec], points: &[CharacterPoin
     build_character_with_snapper(g, &snapper, specs, points, water)
 }
 
+/// Streaming street-character builder that snaps batches of [`CharacterPoint`]s
+/// directly into compact `SnappedContrib`s so continent-scale callers do not
+/// retain millions of raw points, street strings, and building outlines in RAM.
+///
+/// Frees `StreetNameTable` before waterfront scoring and frees `BarrierIndex`
+/// before packing `SWCHAR01`.
+pub struct CharacterBuilder<'g, 's> {
+    g: &'g Graph,
+    snapper: &'s Snapper,
+    specs: Vec<ChannelSpec>,
+    channels: Vec<ChannelMeta>,
+    names: StreetNameTable,
+    barriers: BarrierIndex,
+    contribs: Vec<SnappedContrib>,
+    ch_stats: Vec<ChannelStats>,
+}
+
+impl<'g, 's> CharacterBuilder<'g, 's> {
+    /// Initializes the street-name intern table and surface barrier index
+    /// (motorways, trunks, and optional OSM rail segments).
+    pub fn new(g: &'g Graph, snapper: &'s Snapper, specs: &[ChannelSpec], rail_barriers: &[([f64; 2], [f64; 2])]) -> Result<Self> {
+        ensure!(
+            (1..=MAX_CHAR_CHANNELS).contains(&specs.len()),
+            "channel count {} out of range (expected 1..={MAX_CHAR_CHANNELS})",
+            specs.len()
+        );
+        let channels: Vec<ChannelMeta> = specs.iter().map(ChannelSpec::meta).collect();
+        let _ = validate_channels(&channels)?;
+        let names = StreetNameTable::build(g);
+        let barriers = BarrierIndex::build(g, rail_barriers);
+        trace_mem("builder_new", format_args!("barriers_rail={}", rail_barriers.len()));
+        let ch_stats: Vec<ChannelStats> = specs
+            .iter()
+            .map(|s| ChannelStats {
+                id: s.id.clone(),
+                ..ChannelStats::default()
+            })
+            .collect();
+        Ok(Self {
+            g,
+            snapper,
+            specs: specs.to_vec(),
+            channels,
+            names,
+            barriers,
+            contribs: Vec::new(),
+            ch_stats,
+        })
+    }
+
+    /// Snaps a batch of [`CharacterPoint`]s in parallel into compact snapped
+    /// edge contributions; callers can drop or reuse `points` right after.
+    pub fn snap_batch(&mut self, points: &[CharacterPoint]) {
+        if points.is_empty() {
+            return;
+        }
+        const SNAP_CHUNK: usize = 4096;
+        let n_ch = self.specs.len();
+        let g = self.g;
+        let snapper = self.snapper;
+        let names = &self.names;
+        let barriers = &self.barriers;
+        let specs = &self.specs;
+
+        let snapped_chunks: Vec<(Vec<SnappedContrib>, Vec<[usize; 3]>)> = points
+            .par_chunks(SNAP_CHUNK)
+            .map(|chunk| {
+                let mut out = Vec::with_capacity(chunk.len());
+                let mut counts = vec![[0usize; 3]; n_ch]; // [in, snapped, street_matched]
+                for pt in chunk {
+                    let ch = pt.channel as usize;
+                    if ch >= n_ch || !pt.weight.is_finite() || pt.weight <= 0.0 {
+                        continue;
+                    }
+                    counts[ch][0] += 1;
+                    if let Some(target) = snap::snap_point(g, snapper, names, barriers, pt) {
+                        counts[ch][1] += 1;
+                        if target.street_matched {
+                            counts[ch][2] += 1;
+                        }
+                        let urban_tod = specs[ch].builtin != Some(CH_WATERFRONT as u8);
+                        let tod_weights = if urban_tod {
+                            pt.tod_weights
+                                .map(|w| w.map(|x| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 }))
+                                .unwrap_or_else(|| default_tod_weights(specs[ch].builtin, pt.archetype))
+                        } else {
+                            [0.0; 4]
+                        };
+                        for &(edge, share, frac) in target.slice() {
+                            out.push(SnappedContrib {
+                                edge,
+                                frac,
+                                channel: pt.channel,
+                                archetype: pt.archetype,
+                                tier: pt.tier,
+                                chain: pt.chain,
+                                weight: pt.weight * share,
+                                cap: pt.cap,
+                                tod_weights,
+                                urban_tod,
+                            });
+                        }
+                    }
+                }
+                (out, counts)
+            })
+            .collect();
+
+        let added: usize = snapped_chunks.iter().map(|(v, _)| v.len()).sum();
+        self.contribs.reserve(added);
+        for (v, counts) in snapped_chunks {
+            self.contribs.extend(v);
+            for (c, [pin, psnap, pstreet]) in counts.into_iter().enumerate() {
+                self.ch_stats[c].points_in += pin;
+                self.ch_stats[c].points_snapped += psnap;
+                self.ch_stats[c].points_street_matched += pstreet;
+            }
+        }
+    }
+
+    /// Runs 1D network smoothing, scores optional OSM waterfront geometry
+    /// after releasing `StreetNameTable`, releases `BarrierIndex`, and packs
+    /// the sparse `SWCHAR01` sidecar payload.
+    pub fn finish(self, water: Option<&WaterFeatures>) -> Result<BuiltCharacter> {
+        let Self {
+            g,
+            snapper,
+            specs,
+            channels,
+            names,
+            barriers,
+            contribs,
+            mut ch_stats,
+        } = self;
+        let n_ch = specs.len();
+        let n_edges = g.n_edges();
+
+        // Smooth and score point-fed channels (`names` is consumed and dropped right
+        // after sidewalk propagation, before local-mean scoring and waterfront).
+        trace_mem("before_smooth", format_args!("contribs={}", contribs.len()));
+        let (scored_channels, edge_tod_nibbles) = smooth::smooth_and_score_channels(g, snapper, names, &barriers, &specs, contribs);
+        trace_mem("after_smooth", format_args!("tod_edges={}", edge_tod_nibbles.len()));
+        let mut per_channel_pulse: Vec<Vec<BuiltEdgePulse>> = Vec::with_capacity(n_ch);
+        let mut per_channel_routing: Vec<Vec<(u32, u8)>> = Vec::with_capacity(n_ch);
+        for sc in scored_channels {
+            per_channel_pulse.push(sc.pulse);
+            per_channel_routing.push(sc.routing);
+        }
+
+        // Score OSM waterfront geometry into the canonical waterfront slot if present.
+        if let Some(wf) = water
+            && let Some(wf_slot) = specs.iter().position(|s| s.builtin == Some(CH_WATERFRONT as u8))
+        {
+            trace_mem("before_waterfront", format_args!("segs={} polys={}", wf.segments.len(), wf.polygons.len()));
+            let wf_pulses = waterfront::score_waterfront(g, wf, &barriers);
+            trace_mem("after_waterfront", format_args!("wf_edges={}", wf_pulses.len()));
+            if per_channel_pulse[wf_slot].is_empty() && per_channel_routing[wf_slot].is_empty() {
+                per_channel_routing[wf_slot] = wf_pulses.iter().map(|p| (p.edge, p.routing_nibble)).collect();
+                per_channel_pulse[wf_slot] = wf_pulses;
+            } else if !wf_pulses.is_empty() {
+                // Merge any custom waterfront overlay points with OSM waterfront by per-edge max.
+                let mut merged_p: HashMap<u32, BuiltEdgePulse> = HashMap::with_capacity(per_channel_pulse[wf_slot].len() + wf_pulses.len());
+                let mut merged_r: HashMap<u32, u8> = HashMap::with_capacity(per_channel_routing[wf_slot].len() + wf_pulses.len());
+                for (e, n) in per_channel_routing[wf_slot].drain(..) {
+                    merged_r.entry(e).and_modify(|cur| *cur = (*cur).max(n)).or_insert(n);
+                }
+                for p in per_channel_pulse[wf_slot].drain(..).chain(wf_pulses) {
+                    merged_r
+                        .entry(p.edge)
+                        .and_modify(|cur| *cur = (*cur).max(p.routing_nibble))
+                        .or_insert(p.routing_nibble);
+                    if p.intensity_step > 0 {
+                        merged_p
+                            .entry(p.edge)
+                            .and_modify(|cur| {
+                                cur.intensity_step = cur.intensity_step.max(p.intensity_step);
+                                cur.local_step = cur.local_step.max(p.local_step);
+                                cur.routing_nibble = cur.routing_nibble.max(p.routing_nibble);
+                            })
+                            .or_insert(p);
+                    }
+                }
+                let mut list_p: Vec<BuiltEdgePulse> = merged_p.into_values().collect();
+                list_p.sort_unstable_by_key(|p| p.edge);
+                let mut list_r: Vec<(u32, u8)> = merged_r.into_iter().collect();
+                list_r.sort_unstable_by_key(|&(e, _)| e);
+                per_channel_pulse[wf_slot] = list_p;
+                per_channel_routing[wf_slot] = list_r;
+            }
+        }
+        drop(barriers);
+
+        // Update per-channel active stats and collect sparse `(edge, slot, nibble)` triples for SWCHAR01.
+        let mut triples: Vec<(u32, u8, u8)> = Vec::new();
+        for (slot, routing) in per_channel_routing.iter().enumerate() {
+            ch_stats[slot].active_edges = routing.len();
+            ch_stats[slot].active_km = routing.iter().map(|&(e, _)| f64::from(g.edge_len(e as usize)) / 1000.0).sum();
+            for &(edge, nibble) in routing {
+                if nibble > 0 {
+                    triples.push((edge, slot as u8, nibble.min(15)));
+                }
+            }
+        }
+        drop(per_channel_routing);
+
+        triples.par_sort_unstable_by_key(|&(e, slot, _)| (e, slot));
+
+        // Pack sparse active edges into `active_bits`, `rank_dir`, 4-bit `values`,
+        // and optional 2-byte `tod_periods` aligned 1:1 with active edges.
+        let stride = n_ch.div_ceil(2);
+        let mut active_bits = vec![0u64; n_edges.div_ceil(64)];
+        let mut values = Vec::new();
+        let mut tod_periods_raw: Vec<u8> = Vec::new();
+        let mut any_tod = false;
+        let mut active_edges = 0usize;
+
+        let mut i = 0;
+        while i < triples.len() {
+            let edge = triples[i].0;
+            let mut nibbles = [0u8; MAX_CHAR_CHANNELS];
+            while i < triples.len() && triples[i].0 == edge {
+                let slot = triples[i].1 as usize;
+                nibbles[slot] = nibbles[slot].max(triples[i].2);
+                i += 1;
+            }
+            let e = edge as usize;
+            active_bits[e >> 6] |= 1u64 << (e & 63);
+            for b in 0..stride {
+                let lo = nibbles[b * 2];
+                let hi = if b * 2 + 1 < n_ch { nibbles[b * 2 + 1] } else { 0 };
+                values.push(lo | (hi << 4));
+            }
+            if let Some(&t) = edge_tod_nibbles.get(&edge) {
+                tod_periods_raw.push(t[0] | (t[1] << 4));
+                tod_periods_raw.push(t[2] | (t[3] << 4));
+                any_tod = true;
+            } else {
+                tod_periods_raw.push(0);
+                tod_periods_raw.push(0);
+            }
+            active_edges += 1;
+        }
+
+        let tod_periods = if any_tod { tod_periods_raw } else { Vec::new() };
+        let rank_dir = build_rank_dir(&active_bits, n_edges)?;
+
+        Ok(BuiltCharacter {
+            channels,
+            active_bits,
+            rank_dir,
+            values,
+            tod_periods,
+            per_channel_pulse,
+            stats: BuildStats {
+                n_edges,
+                active_edges,
+                channels: ch_stats,
+            },
+        })
+    }
+}
+
 /// Like [`build_character`], reusing an already-constructed [`Snapper`].
 pub fn build_character_with_snapper(
     g: &Graph,
@@ -316,198 +597,8 @@ pub fn build_character_with_snapper(
     points: &[CharacterPoint],
     water: Option<&WaterFeatures>,
 ) -> Result<BuiltCharacter> {
-    ensure!(
-        (1..=MAX_CHAR_CHANNELS).contains(&specs.len()),
-        "channel count {} out of range (expected 1..={MAX_CHAR_CHANNELS})",
-        specs.len()
-    );
-    let channels: Vec<ChannelMeta> = specs.iter().map(ChannelSpec::meta).collect();
-    let _ = validate_channels(&channels)?;
-
-    let n_ch = specs.len();
-    let n_edges = g.n_edges();
-    let names = StreetNameTable::build(g);
     let rail_segs = water.map_or(&[][..], |w| w.rail_barriers.as_slice());
-    let barriers = BarrierIndex::build(g, rail_segs);
-
-    // Snap all input points in parallel (fixed chunks for deterministic stats/order).
-    let mut ch_stats: Vec<ChannelStats> = specs
-        .iter()
-        .map(|s| ChannelStats {
-            id: s.id.clone(),
-            ..ChannelStats::default()
-        })
-        .collect();
-
-    const SNAP_CHUNK: usize = 4096;
-    let snapped_chunks: Vec<(Vec<SnappedContrib>, Vec<[usize; 3]>)> = points
-        .par_chunks(SNAP_CHUNK)
-        .map(|chunk| {
-            let mut out = Vec::with_capacity(chunk.len());
-            let mut counts = vec![[0usize; 3]; n_ch]; // [in, snapped, street_matched]
-            for pt in chunk {
-                let ch = pt.channel as usize;
-                if ch >= n_ch || !pt.weight.is_finite() || pt.weight <= 0.0 {
-                    continue;
-                }
-                counts[ch][0] += 1;
-                if let Some(target) = snap::snap_point(g, snapper, &names, &barriers, pt) {
-                    counts[ch][1] += 1;
-                    if target.street_matched {
-                        counts[ch][2] += 1;
-                    }
-                    let urban_tod = specs[ch].builtin != Some(CH_WATERFRONT as u8);
-                    let tod_weights = if urban_tod {
-                        pt.tod_weights
-                            .map(|w| w.map(|x| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 }))
-                            .unwrap_or_else(|| default_tod_weights(specs[ch].builtin, pt.archetype))
-                    } else {
-                        [0.0; 4]
-                    };
-                    for &(edge, share, frac) in target.slice() {
-                        out.push(SnappedContrib {
-                            edge,
-                            frac,
-                            channel: pt.channel,
-                            archetype: pt.archetype,
-                            tier: pt.tier,
-                            chain: pt.chain,
-                            weight: pt.weight * share,
-                            cap: pt.cap,
-                            tod_weights,
-                            urban_tod,
-                        });
-                    }
-                }
-            }
-            (out, counts)
-        })
-        .collect();
-
-    let total_contribs: usize = snapped_chunks.iter().map(|(v, _)| v.len()).sum();
-    let mut contribs = Vec::with_capacity(total_contribs);
-    for (v, counts) in snapped_chunks {
-        contribs.extend(v);
-        for (c, [pin, psnap, pstreet]) in counts.into_iter().enumerate() {
-            ch_stats[c].points_in += pin;
-            ch_stats[c].points_snapped += psnap;
-            ch_stats[c].points_street_matched += pstreet;
-        }
-    }
-
-    // Smooth and score point-fed channels (`pulse` keeps intensity_step > 0; `routing` includes small-town rescues).
-    let (scored_channels, edge_tod_nibbles) = smooth::smooth_and_score_channels(g, snapper, &names, &barriers, specs, contribs);
-    let mut per_channel_pulse: Vec<Vec<BuiltEdgePulse>> = Vec::with_capacity(n_ch);
-    let mut per_channel_routing: Vec<Vec<(u32, u8)>> = Vec::with_capacity(n_ch);
-    for sc in scored_channels {
-        per_channel_pulse.push(sc.pulse);
-        per_channel_routing.push(sc.routing);
-    }
-
-    // Score OSM waterfront geometry into the canonical waterfront slot if present.
-    if let Some(wf) = water
-        && let Some(wf_slot) = specs.iter().position(|s| s.builtin == Some(CH_WATERFRONT as u8))
-    {
-        let wf_pulses = waterfront::score_waterfront(g, wf, &barriers);
-        if per_channel_pulse[wf_slot].is_empty() && per_channel_routing[wf_slot].is_empty() {
-            per_channel_routing[wf_slot] = wf_pulses.iter().map(|p| (p.edge, p.routing_nibble)).collect();
-            per_channel_pulse[wf_slot] = wf_pulses;
-        } else if !wf_pulses.is_empty() {
-            // Merge any custom waterfront overlay points with OSM waterfront by per-edge max.
-            let mut merged_p: HashMap<u32, BuiltEdgePulse> = HashMap::with_capacity(per_channel_pulse[wf_slot].len() + wf_pulses.len());
-            let mut merged_r: HashMap<u32, u8> = HashMap::with_capacity(per_channel_routing[wf_slot].len() + wf_pulses.len());
-            for (e, n) in per_channel_routing[wf_slot].drain(..) {
-                merged_r.entry(e).and_modify(|cur| *cur = (*cur).max(n)).or_insert(n);
-            }
-            for p in per_channel_pulse[wf_slot].drain(..).chain(wf_pulses) {
-                merged_r
-                    .entry(p.edge)
-                    .and_modify(|cur| *cur = (*cur).max(p.routing_nibble))
-                    .or_insert(p.routing_nibble);
-                if p.intensity_step > 0 {
-                    merged_p
-                        .entry(p.edge)
-                        .and_modify(|cur| {
-                            cur.intensity_step = cur.intensity_step.max(p.intensity_step);
-                            cur.local_step = cur.local_step.max(p.local_step);
-                            cur.routing_nibble = cur.routing_nibble.max(p.routing_nibble);
-                        })
-                        .or_insert(p);
-                }
-            }
-            let mut list_p: Vec<BuiltEdgePulse> = merged_p.into_values().collect();
-            list_p.sort_unstable_by_key(|p| p.edge);
-            let mut list_r: Vec<(u32, u8)> = merged_r.into_iter().collect();
-            list_r.sort_unstable_by_key(|&(e, _)| e);
-            per_channel_pulse[wf_slot] = list_p;
-            per_channel_routing[wf_slot] = list_r;
-        }
-    }
-
-    // Update per-channel active stats and collect sparse `(edge, slot, nibble)` triples for SWCHAR01.
-    let mut triples: Vec<(u32, u8, u8)> = Vec::new();
-    for (slot, routing) in per_channel_routing.iter().enumerate() {
-        ch_stats[slot].active_edges = routing.len();
-        ch_stats[slot].active_km = routing.iter().map(|&(e, _)| f64::from(g.edge_len(e as usize)) / 1000.0).sum();
-        for &(edge, nibble) in routing {
-            if nibble > 0 {
-                triples.push((edge, slot as u8, nibble.min(15)));
-            }
-        }
-    }
-
-    triples.par_sort_unstable_by_key(|&(e, slot, _)| (e, slot));
-
-    // Pack sparse active edges into `active_bits`, `rank_dir`, 4-bit `values`,
-    // and optional 2-byte `tod_periods` aligned 1:1 with active edges.
-    let stride = n_ch.div_ceil(2);
-    let mut active_bits = vec![0u64; n_edges.div_ceil(64)];
-    let mut values = Vec::new();
-    let mut tod_periods_raw: Vec<u8> = Vec::new();
-    let mut any_tod = false;
-    let mut active_edges = 0usize;
-
-    let mut i = 0;
-    while i < triples.len() {
-        let edge = triples[i].0;
-        let mut nibbles = [0u8; MAX_CHAR_CHANNELS];
-        while i < triples.len() && triples[i].0 == edge {
-            let slot = triples[i].1 as usize;
-            nibbles[slot] = nibbles[slot].max(triples[i].2);
-            i += 1;
-        }
-        let e = edge as usize;
-        active_bits[e >> 6] |= 1u64 << (e & 63);
-        for b in 0..stride {
-            let lo = nibbles[b * 2];
-            let hi = if b * 2 + 1 < n_ch { nibbles[b * 2 + 1] } else { 0 };
-            values.push(lo | (hi << 4));
-        }
-        if let Some(&t) = edge_tod_nibbles.get(&edge) {
-            tod_periods_raw.push(t[0] | (t[1] << 4));
-            tod_periods_raw.push(t[2] | (t[3] << 4));
-            any_tod = true;
-        } else {
-            tod_periods_raw.push(0);
-            tod_periods_raw.push(0);
-        }
-        active_edges += 1;
-    }
-
-    let tod_periods = if any_tod { tod_periods_raw } else { Vec::new() };
-    let rank_dir = build_rank_dir(&active_bits, n_edges)?;
-
-    Ok(BuiltCharacter {
-        channels,
-        active_bits,
-        rank_dir,
-        values,
-        tod_periods,
-        per_channel_pulse,
-        stats: BuildStats {
-            n_edges,
-            active_edges,
-            channels: ch_stats,
-        },
-    })
+    let mut builder = CharacterBuilder::new(g, snapper, specs, rail_segs)?;
+    builder.snap_batch(points);
+    builder.finish(water)
 }

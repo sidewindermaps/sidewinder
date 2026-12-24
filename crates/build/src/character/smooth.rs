@@ -53,7 +53,7 @@ const METRES_PER_DEG: f64 = 6_371_008.8 * std::f64::consts::PI / 180.0;
 /// Minimum `r = raw / min_threshold` for small-town routing-only rescue when `local_step >= 2`.
 const SMALL_TOWN_RESCUE_MIN_R: f64 = 0.40;
 /// Number of parallel chunks per deterministic sequential merge wave (caps transient RAM).
-const WAVE_CHUNKS: usize = 64;
+const WAVE_CHUNKS: usize = 32;
 
 /// Number of equal-length virtual sub-segments (each `<= 50 m`) for an edge of length `len_m`.
 #[inline]
@@ -822,7 +822,7 @@ fn edge_usable_for_local_mean(g: &Graph, e: usize) -> bool {
 pub(crate) fn smooth_and_score_channels(
     g: &Graph,
     snapper: &Snapper,
-    names: &StreetNameTable,
+    names: StreetNameTable,
     barriers: &BarrierIndex,
     specs: &[ChannelSpec],
     contribs: Vec<SnappedContrib>,
@@ -834,8 +834,10 @@ pub(crate) fn smooth_and_score_channels(
     }
 
     let seeds = build_sub_seeds(g, specs, contribs);
-    let (mut per_channel_raw, mut edge_tod) = smooth_network(g, names, specs, &seeds);
-    propagate_to_sidewalks(g, snapper, names, barriers, &mut per_channel_raw, &mut edge_tod);
+    let (mut per_channel_raw, mut edge_tod) = smooth_network(g, &names, specs, &seeds);
+    drop(seeds);
+    propagate_to_sidewalks(g, snapper, &names, barriers, &mut per_channel_raw, &mut edge_tod);
+    drop(names);
 
     let any_local = specs.iter().enumerate().any(|(c, s)| s.use_local_blend && !per_channel_raw[c].is_empty());
 
@@ -900,15 +902,15 @@ pub(crate) fn smooth_and_score_channels(
     };
 
     // Score each channel into `pulse` (strictly `intensity_step > 0`) and `routing`
-    // (`intensity_step > 0 || (r >= SMALL_TOWN_RESCUE_MIN_R && local_step >= 2)`).
+    // (`intensity_step > 0 || (r >= SMALL_TOWN_RESCUE_MIN_R && local_step >= 2)`),
+    // freeing each channel's raw and local-numerator maps as soon as it finishes.
     let mut out = Vec::with_capacity(n_ch);
-    for (c, spec) in specs.iter().enumerate() {
-        let raw_map = &per_channel_raw[c];
+    for (spec, (raw_map, r_map)) in specs.iter().zip(per_channel_raw.into_iter().zip(cell_r)) {
         if raw_map.is_empty() || spec.gate.min_threshold <= 0.0 {
             out.push(ScoredChannel::default());
             continue;
         }
-        let mut entries: Vec<(u32, f64)> = raw_map.iter().map(|(&e, &v)| (e, v)).collect();
+        let mut entries: Vec<(u32, f64)> = raw_map.into_iter().collect();
         entries.par_sort_unstable_by_key(|&(e, _)| e);
 
         let scored: Vec<EdgeScorePair> = if spec.use_local_blend {
@@ -924,7 +926,6 @@ pub(crate) fn smooth_and_score_channels(
             need.par_sort_unstable();
             need.dedup();
 
-            let r_map = &cell_r[c];
             let means: HashMap<(i64, i64), f64> = need
                 .par_iter()
                 .map(|&(i, j)| {
@@ -946,6 +947,7 @@ pub(crate) fn smooth_and_score_channels(
                     ((i, j), if l > 0.0 { s / l } else { 0.0 })
                 })
                 .collect();
+            drop(r_map);
 
             entries
                 .par_iter()

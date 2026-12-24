@@ -11,7 +11,38 @@ use rayon::prelude::*;
 use sidewinder_core::geo::{haversine, interpolate, longitude_delta, to_deg, unwrap_longitude, wrap_longitude};
 use sidewinder_core::graph::{self, Graph};
 use sidewinder_core::kinds::{BUSY, MODERATE, QUIET, RoadClass};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic hasher for internal packed `u64` spatial grid keys.
+#[derive(Default)]
+struct CoordHasher(u64);
+
+impl Hasher for CoordHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.rotate_left(5) ^ u64::from(b);
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.0 ^= self.0 >> 32;
+    }
+}
+
+type CoordMap<V> = HashMap<u64, V, BuildHasherDefault<CoordHasher>>;
+type CoordSet = HashSet<u64, BuildHasherDefault<CoordHasher>>;
 
 /// Minimum area (m²) for a `natural=water` polygon to qualify (excludes ponds/fountains).
 pub const MIN_WATER_AREA_M2: f64 = 5_000.0;
@@ -28,6 +59,357 @@ const SAMPLE_M: f64 = 10.0;
 const WATER_CELL_LNG: f64 = 0.00125;
 const WATER_CELL_LAT: f64 = 0.001;
 const WATER_LNG_PERIOD: i64 = (360.0 / WATER_CELL_LNG) as i64;
+
+/// Two-level road-occupancy filter grid used during PBF extraction to discard
+/// wilderness water bodies and railway segments far from any eligible street.
+///
+/// Fine resolution matches `WATER_CELL_LNG x WATER_CELL_LAT` (~110 m) and is
+/// packed as `8 x 8` bitmask tiles (`0.01° x 0.008°`, one `u64` per tile) for
+/// compact continental RAM (~150 MB on North America) and O(1) lookup.
+/// `COARSE` is an exact `5 x 5` grouping of tiles (`0.05° x 0.04°`, ~4.4 km).
+const FILTER_FINE_LNG: f64 = WATER_CELL_LNG;
+const FILTER_FINE_LAT: f64 = WATER_CELL_LAT;
+const FILTER_FINE_LNG_PERIOD: i64 = WATER_LNG_PERIOD;
+const FILTER_TILE_SHIFT: i64 = 8;
+const FILTER_TILE_LNG_PERIOD: i64 = FILTER_FINE_LNG_PERIOD / FILTER_TILE_SHIFT;
+const FILTER_COARSE_TILE_SCALE: i64 = 5;
+const FILTER_COARSE_LNG: f64 = FILTER_FINE_LNG * (FILTER_TILE_SHIFT * FILTER_COARSE_TILE_SCALE) as f64;
+const FILTER_COARSE_LAT: f64 = FILTER_FINE_LAT * (FILTER_TILE_SHIFT * FILTER_COARSE_TILE_SCALE) as f64;
+const FILTER_COARSE_LNG_PERIOD: i64 = FILTER_TILE_LNG_PERIOD / FILTER_COARSE_TILE_SCALE;
+/// Conservative safety margin (metres) covering both waterfront proximity
+/// (`35 m`) and urban POI barrier rays (`45 m`).
+const FILTER_MARGIN_M: f64 = 60.0;
+
+/// Two-level promenade-bridge occupancy grid used to keep `WaterPolygon` rings
+/// only where `score_waterfront` can actually query `in_water_polygon`.
+const BRIDGE_FINE_CELL: f64 = 0.01;
+const BRIDGE_FINE_PERIOD: i64 = (360.0 / BRIDGE_FINE_CELL) as i64;
+const BRIDGE_COARSE_SCALE: i64 = 25;
+const BRIDGE_COARSE_CELL: f64 = BRIDGE_FINE_CELL * BRIDGE_COARSE_SCALE as f64;
+const BRIDGE_COARSE_PERIOD: i64 = BRIDGE_FINE_PERIOD / BRIDGE_COARSE_SCALE;
+
+/// Graph-derived spatial occupancy mask for filtering PBF water and railway
+/// geometry before indexing. Guarantees zero false negatives for every
+/// character-eligible edge in the graph while discarding remote wilderness
+/// lakes, coastlines, and interior polygon rings far from any bridge.
+#[derive(Clone, Debug)]
+pub struct WaterFilter {
+    /// `8 x 8` bitmasks of `~110 m` (`WATER_CELL_LNG x WATER_CELL_LAT`) fine
+    /// cells keyed by `0.01° x 0.008°` tile coordinates.
+    fine_road_tiles: CoordMap<u64>,
+    /// Pre-dilated (`±1` cell) `0.05° x 0.04°` occupancy set for O(1) rejection
+    /// of remote wilderness lakes and coastlines.
+    coarse_road_cells: CoordSet,
+    /// Pre-dilated (`±1` cell) `0.01°` cells containing promenade bridges
+    /// (`is_character_edge && W_BRIDGE && promenade`).
+    bridge_fine_cells: CoordSet,
+    /// Pre-dilated (`±1` cell) `0.25°` cells covering `bridge_fine_cells` for
+    /// fast bbox checks on very large water polygons.
+    bridge_coarse_cells: CoordSet,
+}
+
+impl WaterFilter {
+    /// Builds an exact ~110 m road and promenade-bridge occupancy mask from `g`.
+    pub fn from_graph(g: &Graph) -> Self {
+        let n_edges = g.n_edges();
+        if n_edges == 0 {
+            return Self {
+                fine_road_tiles: CoordMap::default(),
+                coarse_road_cells: CoordSet::default(),
+                bridge_fine_cells: CoordSet::default(),
+                bridge_coarse_cells: CoordSet::default(),
+            };
+        }
+
+        const CHUNK: usize = 65_536;
+        const WAVE: usize = 32;
+        let n_chunks = n_edges.div_ceil(CHUNK);
+
+        let mut fine_road_tiles: CoordMap<u64> = CoordMap::default();
+        let mut bridge_raw: CoordSet = CoordSet::default();
+
+        for wave_start in (0..n_chunks).step_by(WAVE) {
+            let wave_end = (wave_start + WAVE).min(n_chunks);
+            let parts: Vec<(CoordMap<u64>, Vec<u64>)> = (wave_start..wave_end)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start = chunk_idx * CHUNK;
+                    let end = (start + CHUNK).min(n_edges);
+                    let mut local_tiles: CoordMap<u64> = CoordMap::default();
+                    let mut local_bridge = Vec::new();
+                    for e in start..end {
+                        if !is_character_edge(g, e) {
+                            continue;
+                        }
+                        let pts = g.edge_points(e);
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        let wi = g.way_hot_of((e * 2) as u32);
+                        let is_prom_bridge =
+                            wi.has(graph::W_BRIDGE) && matches!(wi.rc(), RoadClass::Pedestrian | RoadClass::Path | RoadClass::Cycleway | RoadClass::Footway);
+                        for w in pts.windows(2) {
+                            let a = [to_deg(w[0][0]), to_deg(w[0][1])];
+                            let b = [to_deg(w[1][0]), to_deg(w[1][1])];
+                            for_each_segment_cell(a, b, FILTER_FINE_LNG, FILTER_FINE_LAT, FILTER_FINE_LNG_PERIOD, |wx, y| {
+                                let tx = wx.div_euclid(FILTER_TILE_SHIFT);
+                                let lx = wx.rem_euclid(FILTER_TILE_SHIFT) as u32;
+                                let ty = y.div_euclid(FILTER_TILE_SHIFT);
+                                let ly = y.rem_euclid(FILTER_TILE_SHIFT) as u32;
+                                let bit = 1u64 << ((ly << 3) | lx);
+                                *local_tiles.entry(cell_key(tx, ty)).or_insert(0) |= bit;
+                            });
+                            if is_prom_bridge {
+                                for_each_segment_cell(a, b, BRIDGE_FINE_CELL, BRIDGE_FINE_CELL, BRIDGE_FINE_PERIOD, |wx, y| {
+                                    local_bridge.push(cell_key(wx, y));
+                                });
+                            }
+                        }
+                    }
+                    local_bridge.sort_unstable();
+                    local_bridge.dedup();
+                    (local_tiles, local_bridge)
+                })
+                .collect();
+
+            for (tiles, bridges) in parts {
+                for (k, mask) in tiles {
+                    *fine_road_tiles.entry(k).or_insert(0) |= mask;
+                }
+                bridge_raw.extend(bridges);
+            }
+        }
+        fine_road_tiles.shrink_to_fit();
+
+        let mut coarse_road_cells: CoordSet = CoordSet::default();
+        for &k in fine_road_tiles.keys() {
+            let (tx, ty) = unpack_cell_key(k);
+            let cx = tx.div_euclid(FILTER_COARSE_TILE_SCALE);
+            let cy = ty.div_euclid(FILTER_COARSE_TILE_SCALE);
+            for dx in -1..=1 {
+                let wx = wrap_cell(cx + dx, FILTER_COARSE_LNG_PERIOD);
+                for dy in -1..=1 {
+                    coarse_road_cells.insert(cell_key(wx, cy + dy));
+                }
+            }
+        }
+        coarse_road_cells.shrink_to_fit();
+
+        let mut bridge_fine_cells: CoordSet = CoordSet::default();
+        let mut bridge_coarse_cells: CoordSet = CoordSet::default();
+        for &k in &bridge_raw {
+            let (bx, by) = unpack_cell_key(k);
+            for dx in -1..=1 {
+                let wx = wrap_cell(bx + dx, BRIDGE_FINE_PERIOD);
+                for dy in -1..=1 {
+                    bridge_fine_cells.insert(cell_key(wx, by + dy));
+                }
+            }
+            let cx = bx.div_euclid(BRIDGE_COARSE_SCALE);
+            let cy = by.div_euclid(BRIDGE_COARSE_SCALE);
+            for dx in -1..=1 {
+                let wx = wrap_cell(cx + dx, BRIDGE_COARSE_PERIOD);
+                for dy in -1..=1 {
+                    bridge_coarse_cells.insert(cell_key(wx, cy + dy));
+                }
+            }
+        }
+        bridge_fine_cells.shrink_to_fit();
+        bridge_coarse_cells.shrink_to_fit();
+
+        Self {
+            fine_road_tiles,
+            coarse_road_cells,
+            bridge_fine_cells,
+            bridge_coarse_cells,
+        }
+    }
+
+    /// Concise summary of occupied cell counts for profiling logs.
+    pub(crate) fn stats_summary(&self) -> String {
+        format!(
+            "fine_tiles={} coarse_road={} bridge_fine={} bridge_coarse={}",
+            self.fine_road_tiles.len(),
+            self.coarse_road_cells.len(),
+            self.bridge_fine_cells.len(),
+            self.bridge_coarse_cells.len()
+        )
+    }
+
+    #[inline]
+    fn has_fine_road(&self, wx: i64, y: i64) -> bool {
+        let tx = wx.div_euclid(FILTER_TILE_SHIFT);
+        let lx = wx.rem_euclid(FILTER_TILE_SHIFT) as u32;
+        let ty = y.div_euclid(FILTER_TILE_SHIFT);
+        let ly = y.rem_euclid(FILTER_TILE_SHIFT) as u32;
+        self.fine_road_tiles
+            .get(&cell_key(tx, ty))
+            .is_some_and(|&mask| (mask & (1u64 << ((ly << 3) | lx))) != 0)
+    }
+
+    /// Tests if any fine cell within `(±dx_pad, ±1)` of `(wx, y)` is road-occupied,
+    /// using a single-instruction 3x3 bitmask test for interior tile cells when `dx_pad == 1`.
+    #[inline]
+    fn has_fine_road_near(&self, wx: i64, y: i64, dx_pad: i64) -> bool {
+        if dx_pad == 1 {
+            let lx = wx.rem_euclid(FILTER_TILE_SHIFT) as u32;
+            let ly = y.rem_euclid(FILTER_TILE_SHIFT) as u32;
+            if (1..=6).contains(&lx) && (1..=6).contains(&ly) {
+                let tx = wx.div_euclid(FILTER_TILE_SHIFT);
+                let ty = y.div_euclid(FILTER_TILE_SHIFT);
+                let row = 0b111u64 << (lx - 1);
+                let pat = (row << ((ly - 1) << 3)) | (row << (ly << 3)) | (row << ((ly + 1) << 3));
+                return self.fine_road_tiles.get(&cell_key(tx, ty)).is_some_and(|&m| (m & pat) != 0);
+            }
+        }
+        for dx in -dx_pad..=dx_pad {
+            let nwx = wrap_cell(wx + dx, FILTER_FINE_LNG_PERIOD);
+            for dy in -1..=1 {
+                if self.has_fine_road(nwx, y + dy) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `false` only when no point inside the unwrapped bounding box
+    /// `[min_lon, min_lat, max_lon, max_lat]` can lie within `FILTER_MARGIN_M`
+    /// of any `is_character_edge` stretch.
+    pub fn bbox_may_hit_road(&self, bbox: [f64; 4]) -> bool {
+        if self.coarse_road_cells.is_empty() {
+            return false;
+        }
+        if !bbox.iter().all(|v| v.is_finite()) {
+            return true;
+        }
+        if bbox[0] > bbox[2] || bbox[1] > bbox[3] {
+            return false;
+        }
+        if bbox[2] - bbox[0] >= 180.0 || bbox[1] < -90.0 || bbox[3] > 90.0 {
+            return true;
+        }
+        let x0 = (bbox[0] / FILTER_COARSE_LNG).floor() as i64;
+        let x1 = (bbox[2] / FILTER_COARSE_LNG).floor() as i64;
+        let y0 = (bbox[1] / FILTER_COARSE_LAT).floor() as i64;
+        let y1 = (bbox[3] / FILTER_COARSE_LAT).floor() as i64;
+        let nx = x1.saturating_sub(x0).saturating_add(1);
+        let ny = y1.saturating_sub(y0).saturating_add(1);
+        if nx <= 0 || ny <= 0 || nx.saturating_mul(ny) > 64 {
+            return true;
+        }
+        for x in x0..=x1 {
+            let wx = wrap_cell(x, FILTER_COARSE_LNG_PERIOD);
+            for y in y0..=y1 {
+                if self.coarse_road_cells.contains(&cell_key(wx, y)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `false` only when the segment `a -> b` cannot come within
+    /// `FILTER_MARGIN_M` of any `is_character_edge` stretch.
+    pub fn segment_may_hit_road(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        if self.coarse_road_cells.is_empty() {
+            return false;
+        }
+        if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+            return false;
+        }
+        // Fast O(1) coarse-cell rejection for the common case where both endpoints
+        // fall in the same ~4.4 km coarse cell.
+        let ca = (
+            wrap_cell((a[0] / FILTER_COARSE_LNG).floor() as i64, FILTER_COARSE_LNG_PERIOD),
+            (a[1] / FILTER_COARSE_LAT).floor() as i64,
+        );
+        let cb = (
+            wrap_cell((b[0] / FILTER_COARSE_LNG).floor() as i64, FILTER_COARSE_LNG_PERIOD),
+            (b[1] / FILTER_COARSE_LAT).floor() as i64,
+        );
+        if ca == cb && longitude_delta(a[0], b[0]).abs() < FILTER_COARSE_LNG {
+            if !self.coarse_road_cells.contains(&cell_key(ca.0, ca.1)) {
+                return false;
+            }
+        } else {
+            let mut coarse_hit = false;
+            for_each_segment_cell(a, b, FILTER_COARSE_LNG, FILTER_COARSE_LAT, FILTER_COARSE_LNG_PERIOD, |wx, y| {
+                if !coarse_hit && self.coarse_road_cells.contains(&cell_key(wx, y)) {
+                    coarse_hit = true;
+                }
+            });
+            if !coarse_hit {
+                return false;
+            }
+        }
+
+        // Fine check: any point on `a -> b` within FILTER_MARGIN_M of a fine road cell
+        // must visit a fine cell within `(dx_pad, 1)` of that road cell.
+        let max_abs_lat = a[1].abs().max(b[1].abs());
+        let kx = max_abs_lat.to_radians().cos().abs().max(0.05) * 111_320.0;
+        let dx_pad = (FILTER_MARGIN_M / (FILTER_FINE_LNG * kx)).ceil().max(1.0) as i64;
+        let mut fine_hit = false;
+        for_each_segment_cell(a, b, FILTER_FINE_LNG, FILTER_FINE_LAT, FILTER_FINE_LNG_PERIOD, |wx, y| {
+            if !fine_hit && self.has_fine_road_near(wx, y, dx_pad) {
+                fine_hit = true;
+            }
+        });
+        fine_hit
+    }
+
+    /// Returns `false` only when no promenade-bridge edge in the graph can
+    /// overlap the unwrapped polygon bounding box `[min_lon, min_lat, max_lon, max_lat]`.
+    pub fn bbox_may_hit_bridge(&self, bbox: [f64; 4]) -> bool {
+        if self.bridge_fine_cells.is_empty() {
+            return false;
+        }
+        if !bbox.iter().all(|v| v.is_finite()) {
+            return true;
+        }
+        if bbox[0] > bbox[2] || bbox[1] > bbox[3] {
+            return false;
+        }
+        if bbox[2] - bbox[0] >= 180.0 || bbox[1] < -90.0 || bbox[3] > 90.0 {
+            return true;
+        }
+        let fx0 = (bbox[0] / BRIDGE_FINE_CELL).floor() as i64;
+        let fx1 = (bbox[2] / BRIDGE_FINE_CELL).floor() as i64;
+        let fy0 = (bbox[1] / BRIDGE_FINE_CELL).floor() as i64;
+        let fy1 = (bbox[3] / BRIDGE_FINE_CELL).floor() as i64;
+        let fnx = fx1.saturating_sub(fx0).saturating_add(1);
+        let fny = fy1.saturating_sub(fy0).saturating_add(1);
+        if fnx > 0 && fny > 0 && fnx.saturating_mul(fny) <= 256 {
+            for x in fx0..=fx1 {
+                let wx = wrap_cell(x, BRIDGE_FINE_PERIOD);
+                for y in fy0..=fy1 {
+                    if self.bridge_fine_cells.contains(&cell_key(wx, y)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        let cx0 = (bbox[0] / BRIDGE_COARSE_CELL).floor() as i64;
+        let cx1 = (bbox[2] / BRIDGE_COARSE_CELL).floor() as i64;
+        let cy0 = (bbox[1] / BRIDGE_COARSE_CELL).floor() as i64;
+        let cy1 = (bbox[3] / BRIDGE_COARSE_CELL).floor() as i64;
+        let cnx = cx1.saturating_sub(cx0).saturating_add(1);
+        let cny = cy1.saturating_sub(cy0).saturating_add(1);
+        if cnx <= 0 || cny <= 0 || cnx.saturating_mul(cny) > 4_096 {
+            return true;
+        }
+        for x in cx0..=cx1 {
+            let wx = wrap_cell(x, BRIDGE_COARSE_PERIOD);
+            for y in cy0..=cy1 {
+                if self.bridge_coarse_cells.contains(&cell_key(wx, y)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
 
 /// Two-level polygon containment grid parameters (matching `map_areas`).
 const POLY_FINE_CELL: f64 = 0.01;
@@ -111,13 +493,36 @@ impl WaterFeatures {
     /// Adds an assembled water polygon if its net area is at least `min_area_m2`.
     /// Indexes all outer and hole boundary segments into `self.segments`.
     pub fn add_polygon(&mut self, outer: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>, prominence: f32, min_area_m2: f64) -> bool {
+        self.add_polygon_filtered(outer, holes, prominence, min_area_m2, None)
+    }
+
+    /// Like [`Self::add_polygon`], optionally discarding segments far from any
+    /// road and polygon rings that cannot overlap any promenade bridge.
+    pub fn add_polygon_filtered(
+        &mut self,
+        outer: Vec<[f64; 2]>,
+        holes: Vec<Vec<[f64; 2]>>,
+        prominence: f32,
+        min_area_m2: f64,
+        filter: Option<&WaterFilter>,
+    ) -> bool {
         let mut outer = ensure_closed(outer);
         if outer.len() < 4 {
             return false;
         }
         let origin = outer[0][0];
+        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for p in &mut outer {
             p[0] = unwrap_longitude(origin, p[0]);
+            bbox[0] = bbox[0].min(p[0]);
+            bbox[1] = bbox[1].min(p[1]);
+            bbox[2] = bbox[2].max(p[0]);
+            bbox[3] = bbox[3].max(p[1]);
+        }
+        if let Some(f) = filter
+            && !f.bbox_may_hit_road(bbox)
+        {
+            return false;
         }
         let holes: Vec<Vec<[f64; 2]>> = holes
             .into_iter()
@@ -135,15 +540,14 @@ impl WaterFeatures {
         if !area.is_finite() || area < min_area_m2 {
             return false;
         }
-        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        for p in &outer {
-            bbox[0] = bbox[0].min(p[0]);
-            bbox[1] = bbox[1].min(p[1]);
-            bbox[2] = bbox[2].max(p[0]);
-            bbox[3] = bbox[3].max(p[1]);
-        }
+        let mut kept_any_seg = false;
         for ring in std::iter::once(&outer).chain(holes.iter()) {
             for w in ring.windows(2) {
+                if let Some(f) = filter
+                    && !f.segment_may_hit_road(w[0], w[1])
+                {
+                    continue;
+                }
                 let a = deg_to_i32(w[0]);
                 let b = deg_to_i32(w[1]);
                 if a != b {
@@ -153,16 +557,31 @@ impl WaterFeatures {
                         prominence,
                         is_linear_waterway: false,
                     });
+                    kept_any_seg = true;
                 }
             }
         }
-        self.polygons.push(WaterPolygon { outer, holes, bbox });
-        true
+        let keep_poly = filter.is_none_or(|f| f.bbox_may_hit_bridge(bbox));
+        if keep_poly {
+            self.polygons.push(WaterPolygon { outer, holes, bbox });
+        }
+        kept_any_seg || keep_poly
     }
 
     /// Adds a linear waterway (`river`, `canal`) or shoreline (`coastline`).
     pub fn add_linear(&mut self, pts: &[[f64; 2]], prominence: f32, is_linear_waterway: bool) {
+        self.add_linear_filtered(pts, prominence, is_linear_waterway, None);
+    }
+
+    /// Like [`Self::add_linear`], optionally discarding segments far from any road.
+    pub fn add_linear_filtered(&mut self, pts: &[[f64; 2]], prominence: f32, is_linear_waterway: bool, filter: Option<&WaterFilter>) -> bool {
+        let mut kept = false;
         for w in pts.windows(2) {
+            if let Some(f) = filter
+                && !f.segment_may_hit_road(w[0], w[1])
+            {
+                continue;
+            }
             let a = deg_to_i32(w[0]);
             let b = deg_to_i32(w[1]);
             if a != b {
@@ -172,17 +591,27 @@ impl WaterFeatures {
                     prominence,
                     is_linear_waterway,
                 });
+                kept = true;
             }
         }
+        kept
     }
 
     /// Adds a railway barrier polyline.
     pub fn add_rail_barrier(&mut self, pts: &[[f64; 2]]) {
+        self.add_rail_barrier_filtered(pts, None);
+    }
+
+    /// Like [`Self::add_rail_barrier`], optionally discarding segments far from any road.
+    pub fn add_rail_barrier_filtered(&mut self, pts: &[[f64; 2]], filter: Option<&WaterFilter>) -> bool {
+        let mut kept = false;
         for w in pts.windows(2) {
-            if w[0] != w[1] {
+            if w[0] != w[1] && filter.is_none_or(|f| f.segment_may_hit_road(w[0], w[1])) {
                 self.rail_barriers.push((w[0], w[1]));
+                kept = true;
             }
         }
+        kept
     }
 }
 
@@ -258,6 +687,13 @@ fn cell_key(x: i64, y: i64) -> u64 {
     ((x as i32 as u32 as u64) << 32) | (y as i32 as u32 as u64)
 }
 
+#[inline]
+fn unpack_cell_key(k: u64) -> (i64, i64) {
+    let x = ((k >> 32) as u32 as i32) as i64;
+    let y = (k as u32 as i32) as i64;
+    (x, y)
+}
+
 struct WaterIndex<'a> {
     segments: &'a [WaterSegment],
     /// Sorted `(cell_key, seg_idx)` list for ~100 m cells.
@@ -270,20 +706,31 @@ struct WaterIndex<'a> {
 
 impl<'a> WaterIndex<'a> {
     fn build(water: &'a WaterFeatures) -> Self {
-        let mut seg_grid: Vec<(u64, u32)> = water
+        const SEG_CHUNK: usize = 8_192;
+        let seg_chunks: Vec<Vec<(u64, u32)>> = water
             .segments
-            .par_iter()
+            .par_chunks(SEG_CHUNK)
             .enumerate()
-            .flat_map(|(idx, seg)| {
-                let mut cells = Vec::new();
-                for_each_segment_cell(seg.a_deg(), seg.b_deg(), WATER_CELL_LNG, WATER_CELL_LAT, WATER_LNG_PERIOD, |wx, y| {
-                    cells.push((cell_key(wx, y), idx as u32));
-                });
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * SEG_CHUNK;
+                let mut cells = Vec::with_capacity(chunk.len() * 2);
+                for (offset, seg) in chunk.iter().enumerate() {
+                    let idx = (base + offset) as u32;
+                    for_each_segment_cell(seg.a_deg(), seg.b_deg(), WATER_CELL_LNG, WATER_CELL_LAT, WATER_LNG_PERIOD, |wx, y| {
+                        cells.push((cell_key(wx, y), idx));
+                    });
+                }
                 cells
             })
             .collect();
+        let total_cells: usize = seg_chunks.iter().map(Vec::len).sum();
+        let mut seg_grid: Vec<(u64, u32)> = Vec::with_capacity(total_cells);
+        for chunk in seg_chunks {
+            seg_grid.extend(chunk);
+        }
         seg_grid.par_sort_unstable();
         seg_grid.dedup();
+        seg_grid.shrink_to_fit();
 
         let mut fine_polys: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         let mut coarse_polys: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
