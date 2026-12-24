@@ -619,8 +619,9 @@ fn key_hash_of(g: &sidewinder_core::graph::Graph, name: &str) -> String {
 /// d9854e483b883208 before 1.0.1, 40d51848f3e19549 before its turns cost 6 s
 /// and its busy riding 0.8 (1.5.0), and dc04117d28049c44 before 3.5.0 upgraded
 /// Explore to graded street character (`vibrant`, `culture`, `waterfront`).
-/// Non-character models (`safer`, `direct`, `walk-direct`, `car`) keep identical
-/// hashes across 3.5.0.
+/// Split-turn (`turn_split: true`) and car `least_turn: true` (`car_knobs`)
+/// move bike and car hashes to new keys while leaving walk hashes unchanged
+/// and keeping legacy files loadable as lower bounds.
 #[test]
 fn the_pool_keys_are_the_recorded_ones() {
     let g = fixture();
@@ -628,11 +629,11 @@ fn the_pool_keys_are_the_recorded_ones() {
     assert_eq!(
         got,
         [
-            "52555668fec1f44a",
-            "570b0c85b14af7e1",
-            "e79079bd74e5c379",
+            "9c79cef3fcc7c584",
+            "a6f5f72fe8caa2c5",
+            "21b71dbde90ba0eb",
             "cb778f087f9122aa",
-            "1edf33e6ca2b9308"
+            "1395f4534b3cb8cb"
         ],
         "{got:?}"
     );

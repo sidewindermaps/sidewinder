@@ -7,7 +7,7 @@
 //! built-in, a custom profile, a modifier or a mode made later each get one
 //! the same way.
 
-use super::customize::{self, direction_weights};
+use super::customize::{self, direction_weights_with_split};
 use super::{Down, Hierarchy, Junctions};
 use crate::cost::{INF, Metric, Params};
 use crate::graph::Graph;
@@ -174,12 +174,20 @@ pub struct Profile {
     /// The profile's parameters with the search's own settings and walking
     /// sides left out, which never change a stretch's or a turn's weight.
     pub params: Params,
-    /// Each direction carries the least turn out of its far end (by bike,
-    /// with no turn priced below nothing).
+    /// Each direction carries folded turn costs (by bike and by car, with no
+    /// turn priced below nothing).
     pub least_turn: bool,
+    /// Split-turn residual (`a + b`) folding: every usable finite turn is
+    /// decomposed as `turn(i, o) >= a[i] + b[o]` with `a[i]` folded into `i`
+    /// and `b[o]` folded into `o`. Always `true` for newly customized
+    /// `least_turn` profiles; `false` when decoding legacy `a`-only files.
+    pub turn_split: bool,
     /// Private streets and gates open everywhere: a request that
     /// opens its own ends can't find a way the estimate calls dearer.
     pub opened: bool,
+    /// Car delay knobs baked into folded car turns (`Some` iff
+    /// `params.is_car() && least_turn`).
+    pub car_knobs: Option<crate::car::Knobs>,
 }
 
 impl Profile {
@@ -198,10 +206,16 @@ impl Profile {
             ..p.clone()
         };
         let car = params.is_car();
+        let knobs = crate::car::knobs();
+        let least_turn = !params.foot && params.nonnegative_turns() && (!car || knobs.nonnegative());
+        let turn_split = least_turn;
+        let car_knobs = (car && least_turn).then_some(*knobs);
         Profile {
             name: name.to_string(),
-            least_turn: !params.foot && !car && params.nonnegative_turns(),
+            least_turn,
+            turn_split,
             opened: !car,
+            car_knobs,
             params,
         }
     }
@@ -217,8 +231,23 @@ impl Profile {
     }
 
     /// What the weights are a function of, besides the map and hierarchy.
+    ///
+    /// `"turn_split"` is emitted only when `true` and `"car_knobs"` only when
+    /// `Some`, so legacy `SWWGHT04` files without those keys decode cleanly to
+    /// their exact legacy keys while new split-turn and car `least_turn` files
+    /// receive distinct keys and hashes.
     pub fn key(&self) -> Value {
-        json!({"params": self.params, "least_turn": self.least_turn, "opened": self.opened})
+        let mut map = serde_json::Map::new();
+        map.insert("params".into(), serde_json::to_value(&self.params).expect("Params serializes"));
+        map.insert("least_turn".into(), Value::Bool(self.least_turn));
+        map.insert("opened".into(), Value::Bool(self.opened));
+        if self.turn_split {
+            map.insert("turn_split".into(), Value::Bool(true));
+        }
+        if let Some(k) = self.car_knobs {
+            map.insert("car_knobs".into(), serde_json::to_value(k).expect("Knobs serializes"));
+        }
+        Value::Object(map)
     }
 
     /// Canonical SHA-256 prefix (16 lowercase hex digits) of the normalized key,
@@ -334,8 +363,13 @@ fn customize_inner(
     prep: Option<&customize::TopologyPrep>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<Customized> {
+    assert!(!profile.turn_split || profile.least_turn, "turn_split requires least_turn");
+    assert!(
+        !(profile.params.is_car() && profile.least_turn) || profile.car_knobs == Some(*crate::car::knobs()),
+        "car least_turn profile car_knobs must match active car::knobs()"
+    );
     let t = Instant::now();
-    let w = direction_weights(&profile.metric(g), profile.least_turn);
+    let w = direction_weights_with_split(&profile.metric(g), profile.least_turn, profile.turn_split);
     let weights_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let j = Junctions::of(g);

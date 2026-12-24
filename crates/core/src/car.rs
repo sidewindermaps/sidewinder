@@ -256,7 +256,7 @@ fn shut_in_capped(m: &Metric, e: u32, other: u32, forward: bool, cap: usize) -> 
 /// (car.lua); a light's wait is ours (OSRM's is 2 s).
 /// For sensitivity runs, `SIDEWINDER_CAR_KNOBS` takes a JSON object of them;
 /// the server never sets it.
-#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Knobs {
     pub signal: f32,

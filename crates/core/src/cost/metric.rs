@@ -661,7 +661,7 @@ impl<'g> Metric<'g> {
     /// folded in) can bound this model: no turn or crossing price below
     /// zero, and on a sided walk no side cheaper than its street.
     pub fn bounded_by_potential(&self) -> bool {
-        self.p.nonnegative_turns() && (!self.sided() || self.p.absent_side_factor >= 1.0)
+        self.nonnegative_turns() && (!self.sided() || self.p.absent_side_factor >= 1.0)
     }
 
     /// Every weight worked out once and kept.

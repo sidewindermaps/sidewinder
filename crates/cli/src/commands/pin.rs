@@ -181,12 +181,17 @@ struct WarmReport {
 }
 
 /// Validates weights metadata under the same admissibility rules as `Pool`,
-/// returning `(params, least_turn, key_hash, key)` if usable.
-fn check_weights_meta(meta: &serde_json::Value) -> Result<(cost::Params, bool, String, serde_json::Value)> {
+/// returning `(params, least_turn, turn_split, key_hash, key)` if usable.
+fn check_weights_meta(meta: &serde_json::Value) -> Result<(cost::Params, bool, bool, String, serde_json::Value)> {
     let key = &meta["key"];
     let params: cost::Params = serde_json::from_value(key["params"].clone()).context("weights key has no parameters")?;
     let least_turn = key["least_turn"].as_bool().context("weights key has no least_turn")?;
     let opened = key["opened"].as_bool().context("weights key has no opened")?;
+    let turn_split = match key.get("turn_split") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(v) => v.as_bool().context("weights key has non-boolean turn_split")?,
+    };
+    anyhow::ensure!(!turn_split || least_turn, "turn_split set without least_turn");
     if !params.is_car() {
         anyhow::ensure!(opened, "customized with private streets closed");
         anyhow::ensure!(
@@ -195,14 +200,35 @@ fn check_weights_meta(meta: &serde_json::Value) -> Result<(cost::Params, bool, S
         );
     }
     anyhow::ensure!(!least_turn || params.nonnegative_turns(), "least turns folded in under a negative turn price");
+    let car_knobs = if params.is_car() && least_turn {
+        anyhow::ensure!(
+            key.get("car_knobs").is_some_and(|v| v.is_object()),
+            "car least_turn weights key missing car_knobs"
+        );
+        let k: sidewinder_core::car::Knobs = serde_json::from_value(key["car_knobs"].clone()).context("car least_turn weights key has invalid car_knobs")?;
+        anyhow::ensure!(k.nonnegative(), "car least_turn weights file has negative or non-finite car_knobs");
+        anyhow::ensure!(
+            k == *sidewinder_core::car::knobs(),
+            "car least_turn weights file was customized under different car_knobs"
+        );
+        Some(k)
+    } else {
+        anyhow::ensure!(
+            key.get("car_knobs").is_none_or(|v| v.is_null()),
+            "unexpected car_knobs on non-car or non-least_turn weights file"
+        );
+        None
+    };
     let name = meta["profile"].as_str().unwrap_or_default().to_string();
     let decoded = weights::Profile {
         name,
         params: params.clone(),
         least_turn,
+        turn_split,
         opened,
+        car_knobs,
     };
-    Ok((params, least_turn, decoded.key_hash(), decoded.key()))
+    Ok((params, least_turn, turn_split, decoded.key_hash(), decoded.key()))
 }
 
 /// Loads Safer's (or the best-bounding / first valid) `.hier.<hash>` weights
@@ -214,7 +240,7 @@ fn load_weights_to_warm(hier: &Path, g: &graph::Graph, id: &str, arcs: usize) ->
     let safer_key = safer_profile.key();
     let safer_path = weights::path_for(hier, &safer_profile);
     if let Ok(loaded) = weights::load(&safer_path, g, id, arcs)
-        && let Ok((_, _, hash, key)) = check_weights_meta(&loaded.meta)
+        && let Ok((_, _, _, hash, key)) = check_weights_meta(&loaded.meta)
         && hash == safer_hash
         && key == safer_key
     {
@@ -231,23 +257,27 @@ fn load_weights_to_warm(hier: &Path, g: &graph::Graph, id: &str, arcs: usize) ->
         .collect();
     files.sort();
     let mut first: Option<weights::Loaded> = None;
-    let mut best: Option<((f32, f32), weights::Loaded)> = None;
+    let mut best: Option<((f32, f32, bool, bool), weights::Loaded)> = None;
     for file in files {
         let Ok(loaded) = weights::load(&file, g, id, arcs) else {
             continue;
         };
-        let Ok((params, least_turn, hash, key)) = check_weights_meta(&loaded.meta) else {
+        let Ok((params, least_turn, turn_split, hash, key)) = check_weights_meta(&loaded.meta) else {
             continue;
         };
         if hash == safer_hash && key == safer_key {
             return Ok(loaded);
         }
         if let Some(b) = cost::bound(&params, &safer, least_turn) {
-            let better = best
-                .as_ref()
-                .is_none_or(|(prev, _)| b.0.total_cmp(&prev.0).then(b.1.total_cmp(&prev.1)).is_lt());
+            let better = best.as_ref().is_none_or(|(prev, _)| {
+                b.0.total_cmp(&prev.0)
+                    .then(b.1.total_cmp(&prev.1))
+                    .then(prev.2.cmp(&turn_split))
+                    .then(prev.3.cmp(&least_turn))
+                    .is_lt()
+            });
             if better {
-                best = Some((b, loaded));
+                best = Some(((b.0, b.1, turn_split, least_turn), loaded));
                 continue;
             }
         }
@@ -468,5 +498,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_weights_meta_validates_turn_split_and_car_knobs() {
+        let car = Params::builtin("car", None).unwrap();
+        let active = *sidewinder_core::car::knobs();
+        let diff = sidewinder_core::car::Knobs {
+            signal_cluster_m: active.signal_cluster_m + 10.0,
+            ..active
+        };
+        let neg = sidewinder_core::car::Knobs { give_way: -0.5, ..active };
+
+        // Valid car least_turn + turn_split + matching car_knobs.
+        let ok_meta = json!({
+            "profile": "car",
+            "key": {
+                "params": car,
+                "least_turn": true,
+                "opened": false,
+                "turn_split": true,
+                "car_knobs": active,
+            },
+            "rider_ends": null,
+        });
+        let (_, lt, ts, _, _) = check_weights_meta(&ok_meta).unwrap();
+        assert!(lt && ts);
+
+        // Valid legacy car (least_turn: false, no turn_split, no car_knobs).
+        let legacy_meta = json!({
+            "profile": "car",
+            "key": {
+                "params": car,
+                "least_turn": false,
+                "opened": false,
+            },
+            "rider_ends": null,
+        });
+        let (_, lt, ts, _, _) = check_weights_meta(&legacy_meta).unwrap();
+        assert!(!lt && !ts);
+
+        // Missing / mismatched / negative car_knobs and turn_split without least_turn are rejected.
+        for bad in [
+            json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": diff}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": neg}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": false, "opened": false, "turn_split": true}}),
+            json!({"profile": "car", "key": {"params": car, "least_turn": false, "opened": false, "car_knobs": active}}),
+        ] {
+            assert!(check_weights_meta(&bad).is_err(), "expected error for {bad}");
+        }
     }
 }

@@ -812,31 +812,37 @@ fn lowering_bounds_cooccurring_sidewalk_and_unmarked_crossing() {
     }
 }
 
-/// Adding `car_toll_priority`, `car_ferry_priority`, and `car-blank` must leave
-/// every existing built-in profile's serialized JSON, `SWWGHT04` key hash, and
-/// `SWTTCH01` turn-table key bit-for-bit identical so deployed sidecars keep
-/// loading without rebuild.
+/// Built-in profile serialized JSON, legacy `SWWGHT04` hashes (for backwards-
+/// compatible loading of existing sidecars), current split-turn / car
+/// `least_turn` `SWWGHT04` hashes, and `SWTTCH01` turn-table keys stay stable.
 #[test]
 fn builtin_profile_hashes_and_turn_table_keys_are_unchanged() {
     use crate::hierarchy::{turn_table, weights};
     let g = mixed_streets();
-    for (name, expected_hash) in [
-        ("car", "1edf33e6ca2b9308"),
-        ("car-no-highways", "5c9adab13929c340"),
-        ("car-fewer-turns", "09588eeb21b936ef"),
-        ("safer", "52555668fec1f44a"),
-        ("direct", "570b0c85b14af7e1"),
-        ("explore", "e79079bd74e5c379"),
-        ("scofflaw", "86468ff63c819b39"),
-        ("walk-chill", "3e7fa765b8a7436b"),
-        ("walk-direct", "cb778f087f9122aa"),
-        ("walk-explore", "c3bc0ba93c62f950"),
+    for (name, legacy_hash, expected_hash) in [
+        ("car", "1edf33e6ca2b9308", "1395f4534b3cb8cb"),
+        ("car-no-highways", "5c9adab13929c340", "b4db7b598a900884"),
+        ("car-fewer-turns", "09588eeb21b936ef", "dc9f38f750c2a251"),
+        ("safer", "52555668fec1f44a", "9c79cef3fcc7c584"),
+        ("direct", "570b0c85b14af7e1", "a6f5f72fe8caa2c5"),
+        ("explore", "e79079bd74e5c379", "21b71dbde90ba0eb"),
+        ("scofflaw", "86468ff63c819b39", "5fb3499da0153abb"),
+        ("walk-chill", "3e7fa765b8a7436b", "3e7fa765b8a7436b"),
+        ("walk-direct", "cb778f087f9122aa", "cb778f087f9122aa"),
+        ("walk-explore", "c3bc0ba93c62f950", "c3bc0ba93c62f950"),
     ] {
         let p = builtin(name);
         let serialized = serde_json::to_value(&p).unwrap();
         assert!(serialized.get("car_toll_priority").is_none(), "{name} must omit default car_toll_priority");
         assert!(serialized.get("car_ferry_priority").is_none(), "{name} must omit default car_ferry_priority");
         let wp = weights::Profile::of(&g, name, &p);
+        let mut legacy = wp.clone();
+        legacy.turn_split = false;
+        if legacy.params.is_car() {
+            legacy.least_turn = false;
+            legacy.car_knobs = None;
+        }
+        assert_eq!(legacy.key_hash(), legacy_hash, "legacy SWWGHT04 hash drifted for {name}");
         assert_eq!(wp.key_hash(), expected_hash, "SWWGHT04 hash drifted for {name}");
     }
     // Plain `fastest` resolves to the exact `car` turn-table key, while

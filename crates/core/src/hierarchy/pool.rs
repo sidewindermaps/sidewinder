@@ -25,10 +25,13 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 pub struct Pooled {
     /// The built-in's name, as the file gives it.
     pub name: String,
-    /// What it was customized for: its lower-bound parameters, and whether
-    /// each direction carries its least turn.
+    /// What it was customized for: its lower-bound parameters, whether each
+    /// direction carries folded turns, whether split-turn (`a + b`) folding was
+    /// used, and any car delay knobs baked into car turns.
     pub params: Params,
     pub least_turn: bool,
+    pub turn_split: bool,
+    pub car_knobs: Option<crate::car::Knobs>,
     /// The key's hash under this binary (`Profile::key_hash`).
     pub key_hash: String,
     /// Complete normalized key stored in the weights metadata.
@@ -231,6 +234,11 @@ impl Pool {
         let params: Params = serde_json::from_value(key["params"].clone()).context("its key has no parameters")?;
         let least_turn = key["least_turn"].as_bool().context("its key has no least_turn")?;
         let opened = key["opened"].as_bool().context("its key has no opened")?;
+        let turn_split = match key.get("turn_split") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(v) => v.as_bool().context("its key has non-boolean turn_split")?,
+        };
+        anyhow::ensure!(!turn_split || least_turn, "turn_split set without least_turn");
         if !params.is_car() {
             anyhow::ensure!(opened, "customized with private streets closed; run `sidewinder hierarchy --customize` again");
             anyhow::ensure!(
@@ -239,6 +247,25 @@ impl Pool {
             );
         }
         anyhow::ensure!(!least_turn || params.nonnegative_turns(), "least turns folded in under a negative turn price");
+        let car_knobs: Option<crate::car::Knobs> = if params.is_car() && least_turn {
+            anyhow::ensure!(
+                key.get("car_knobs").is_some_and(|v| v.is_object()),
+                "car least_turn weights key missing car_knobs"
+            );
+            let k: crate::car::Knobs = serde_json::from_value(key["car_knobs"].clone()).context("car least_turn weights key has invalid car_knobs")?;
+            anyhow::ensure!(k.nonnegative(), "car least_turn weights file has negative or non-finite car_knobs");
+            anyhow::ensure!(
+                k == *crate::car::knobs(),
+                "car least_turn weights file was customized under different car_knobs; run `sidewinder hierarchy --customize` again"
+            );
+            Some(k)
+        } else {
+            anyhow::ensure!(
+                key.get("car_knobs").is_none_or(|v| v.is_null()),
+                "unexpected car_knobs on non-car or non-least_turn weights file"
+            );
+            None
+        };
         let name = w.meta["profile"].as_str().unwrap_or_default().to_string();
         // The key as this binary writes it, from the decoded parameters, not
         // the file's text: JSON can change a float's last digit on the way
@@ -247,7 +274,9 @@ impl Pool {
             name: name.clone(),
             params: params.clone(),
             least_turn,
+            turn_split,
             opened,
+            car_knobs,
         };
         let key_hash = decoded.key_hash();
         let key = decoded.key();
@@ -258,6 +287,8 @@ impl Pool {
             name,
             params,
             least_turn,
+            turn_split,
+            car_knobs,
             key_hash,
             key,
             path: path.to_path_buf(),
@@ -409,6 +440,8 @@ impl Pool {
                 divide
                     .total_cmp(&bd)
                     .then(per_m.total_cmp(&bp))
+                    .then_with(|| bx.turn_split.cmp(&x.turn_split))
+                    .then_with(|| bx.least_turn.cmp(&x.least_turn))
                     .then_with(|| {
                         if p.is_car() {
                             (bx.params.car_motorway_extra + bx.params.car_trunk_extra).total_cmp(&(x.params.car_motorway_extra + x.params.car_trunk_extra))
@@ -451,8 +484,19 @@ impl Pool {
         candidates
             .iter()
             .copied()
-            .filter(|&(x, divide, _)| !Arc::ptr_eq(&x.potentials, &primary.potentials) && divide <= max_divide)
-            .min_by(|&(ax, ad, ap), &(bx, bd, bp)| rank(ax, ad).total_cmp(&rank(bx, bd)).then(ad.total_cmp(&bd)).then(ap.total_cmp(&bp)))
+            .filter(|&(x, divide, _)| {
+                !Arc::ptr_eq(&x.potentials, &primary.potentials)
+                    && divide <= max_divide
+                    && !(x.params.same_serialized(&primary.params) && x.least_turn <= primary.least_turn && x.turn_split <= primary.turn_split)
+            })
+            .min_by(|&(ax, ad, ap), &(bx, bd, bp)| {
+                rank(ax, ad)
+                    .total_cmp(&rank(bx, bd))
+                    .then(ad.total_cmp(&bd))
+                    .then(ap.total_cmp(&bp))
+                    .then(bx.turn_split.cmp(&ax.turn_split))
+                    .then(bx.least_turn.cmp(&ax.least_turn))
+            })
             .map(|(x, divide, per_m)| Estimate {
                 potentials: x.potentials.clone(),
                 divide,
@@ -466,7 +510,7 @@ impl Pool {
     /// detour cap's retry, between Safer and Safer at a rung of the
     /// ladder, `plan::DETOUR_STEPS`). A stretch's weight is its time over
     /// its priority, plus its length times the distance influence, plus
-    /// (folded in) the least turn out of its far end; all three models
+    /// (folded in) its turn contribution; all three models
     /// agree on everything but the influence, so the model's weight is
     /// exactly `1 - c` times the lower one's plus `c` times the higher
     /// one's, `c` its influence's share of the way from the lower's to the
@@ -475,7 +519,16 @@ impl Pool {
     /// the higher's (the least of a sum is at least the sum of the
     /// leasts). Each part is taken a little less, for the f32 sums, as
     /// `cost::bound` does. The nearest such pair; None without one.
+    ///
+    /// Never mixes a legacy `turn_split: false` rung with a new `turn_split: true`
+    /// rung; prefers a matching `turn_split` pair and falls back to a pure legacy
+    /// pair if only legacy rungs are present.
     fn blend(profile: &Profile, profiles: &[&Pooled]) -> Option<Estimate> {
+        Self::blend_with_split(profile, profiles, profile.turn_split)
+            .or_else(|| profile.turn_split.then(|| Self::blend_with_split(profile, profiles, false)).flatten())
+    }
+
+    fn blend_with_split(profile: &Profile, profiles: &[&Pooled], want_split: bool) -> Option<Estimate> {
         let d = profile.params.distance_influence;
         if !d.is_finite() {
             return None;
@@ -484,7 +537,12 @@ impl Pool {
         let mut upper: Option<&Pooled> = None;
         for &x in profiles {
             let xd = x.params.distance_influence;
-            if x.least_turn != profile.least_turn || !xd.is_finite() || !x.params.same_except_distance_influence(&profile.params) {
+            if x.least_turn != profile.least_turn
+                || x.turn_split != want_split
+                || x.car_knobs != profile.car_knobs
+                || !xd.is_finite()
+                || !x.params.same_except_distance_influence(&profile.params)
+            {
                 continue;
             }
             if xd < d && lower.is_none_or(|cur| xd > cur.params.distance_influence) {
@@ -1310,5 +1368,212 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_weights_load_and_lose_tie_break_to_turn_split_and_car_knobs_are_enforced() {
+        use crate::car::CarWay;
+        use serde_json::json;
+
+        let mut g = mixed_town(0x51de_9876, 8);
+        let car_ways: Vec<CarWay> = (0..g.n_ways())
+            .map(|_| CarWay {
+                fwd: 50,
+                bwd: 50,
+                flags: 0,
+                _pad: 0,
+            })
+            .collect();
+        g.car_ways = car_ways.leak();
+
+        let j = Junctions::of(&g);
+        let ord = junction_order(&j, &OrderParams { leaf: 4, ..Default::default() });
+        let h = junction_hierarchy(&j, &ord).unwrap();
+        let down = h.down();
+        let id = h.id();
+
+        let safer = Params::builtin("safer", None).unwrap();
+        let safer_1600 = Params {
+            distance_influence: 1600.0,
+            ..safer.clone()
+        };
+        let safer_800 = Params {
+            distance_influence: 800.0,
+            detour_cap: 0.0,
+            ..safer.clone()
+        };
+        let car = Params::builtin("car", None).unwrap();
+        let car_no_hw = Params::builtin("car-no-highways", None).unwrap();
+        let safer_cargo = Params::builtin("safer", Some(r#"{"cargo": true}"#)).unwrap();
+
+        let legacy_profile = |name: &str, p: &Params| {
+            let mut prof = weights::Profile::of(&g, name, p);
+            prof.turn_split = false;
+            if prof.params.is_car() {
+                prof.least_turn = false;
+                prof.car_knobs = None;
+            }
+            prof
+        };
+
+        // 1. Legacy-only pool (no `"turn_split"` in key, car `least_turn: false`):
+        //    loads cleanly, stays admissible, blends legacy rungs, and matches Dijkstra.
+        let dir_legacy = std::env::temp_dir().join(format!("sidewinder-legacy-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_legacy);
+        std::fs::create_dir_all(&dir_legacy).unwrap();
+        let hier_legacy = dir_legacy.join("town.swmap.hier");
+        h.write(&hier_legacy, &json!({"graph": stamp_of(&g)})).unwrap();
+        for (name, p) in [("safer", &safer), ("safer-at-1600", &safer_1600), ("car", &car)] {
+            let lp = legacy_profile(name, p);
+            assert!(lp.key().get("turn_split").is_none());
+            assert!(lp.key().get("car_knobs").is_none());
+            let c = weights::customize(&g, &h, &down, &lp);
+            weights::write(&weights::path_for(&hier_legacy, &lp), &g, &id, &lp, &c, &json!({})).unwrap();
+        }
+        let legacy_pool = Pool::load(&hier_legacy, &g).unwrap();
+        assert!(legacy_pool.refused.is_empty(), "{:?}", legacy_pool.refused);
+        assert_eq!(legacy_pool.profiles.len(), 3);
+        assert!(legacy_pool.profiles.iter().all(|x| !x.turn_split));
+        let leg_safer_est = legacy_pool.potential_for(&g, &safer).unwrap();
+        assert_eq!((leg_safer_est.divide, leg_safer_est.per_m), (1.0, 0.0));
+        assert!(leg_safer_est.blend.is_none());
+        let leg_blend = legacy_pool.potential_for(&g, &safer_800).unwrap();
+        assert!(leg_blend.blend.is_some(), "pure legacy pool must keep blending legacy rungs");
+        let leg_car_est = legacy_pool.potential_for(&g, &car).unwrap();
+        assert_eq!((leg_car_est.divide, leg_car_est.per_m), (1.0, 0.0));
+
+        // Verify legacy pool search matches exact Dijkstra.
+        let mut search = Search::new(&g);
+        let src = snap_at(&g, 0, 0.25);
+        let dst = snap_at(&g, (g.n_edges() - 1) as u32, 0.75);
+        for (p, est) in [(&safer, leg_safer_est), (&safer_800, leg_blend), (&car, leg_car_est)] {
+            let mut plain = Metric::lazy(&g, p.clone());
+            plain.min_per_m = 0.0;
+            let guided = Metric::lazy(&g, p.clone()).with_potential(Some(est));
+            let r_plain = search.route(&g, &plain, &src, &dst).unwrap();
+            let r_guided = search.route(&g, &guided, &src, &dst).unwrap();
+            assert!((r_plain.weight - r_guided.weight).abs() <= r_plain.weight * 1e-4 + 1e-3);
+        }
+
+        // 2. Mixed pool (one legacy `turn_split: false` rung + one new `turn_split: true` rung):
+        //    `Pool::blend` must NEVER blend a legacy rung with a split-turn rung!
+        let dir_mixed = std::env::temp_dir().join(format!("sidewinder-mixed-blend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_mixed);
+        std::fs::create_dir_all(&dir_mixed).unwrap();
+        let hier_mixed = dir_mixed.join("town.swmap.hier");
+        h.write(&hier_mixed, &json!({"graph": stamp_of(&g)})).unwrap();
+        let lp_safer = legacy_profile("safer", &safer);
+        let np_1600 = weights::Profile::of(&g, "safer-at-1600", &safer_1600);
+        for prof in [&lp_safer, &np_1600] {
+            let c = weights::customize(&g, &h, &down, prof);
+            weights::write(&weights::path_for(&hier_mixed, prof), &g, &id, prof, &c, &json!({})).unwrap();
+        }
+        let mixed_pool = Pool::load(&hier_mixed, &g).unwrap();
+        assert!(mixed_pool.refused.is_empty(), "{:?}", mixed_pool.refused);
+        let mixed_est = mixed_pool.potential_for(&g, &safer_800).unwrap();
+        assert!(
+            mixed_est.blend.is_none(),
+            "must never blend legacy turn_split:false rung with turn_split:true rung"
+        );
+
+        // 3. Coexisting legacy + new files beside `.hier`: both load, and `turn_split: true`
+        //    wins exact matches, fallback tie-breaks, and blends.
+        for (name, p) in [("safer", &safer), ("safer-at-1600", &safer_1600), ("car", &car)] {
+            let np = weights::Profile::of(&g, name, p);
+            assert!(np.turn_split);
+            assert_eq!(np.car_knobs.is_some(), p.is_car());
+            let c = weights::customize(&g, &h, &down, &np);
+            weights::write(&weights::path_for(&hier_legacy, &np), &g, &id, &np, &c, &json!({})).unwrap();
+        }
+        let both_pool = Pool::load(&hier_legacy, &g).unwrap();
+        assert!(both_pool.refused.is_empty(), "{:?}", both_pool.refused);
+        assert_eq!(both_pool.profiles.len(), 6, "both legacy and split-turn files must coexist");
+
+        let find_pooled = |pot: &Arc<Potentials>| both_pool.profiles.iter().find(|x| Arc::ptr_eq(&x.potentials, pot)).unwrap();
+        // Exact matches pick turn_split: true.
+        assert!(find_pooled(&both_pool.potential_for(&g, &safer).unwrap().potentials).turn_split);
+        assert!(find_pooled(&both_pool.potential_for(&g, &car).unwrap().potentials).turn_split);
+        assert!(find_pooled(&both_pool.potential_for(&g, &car).unwrap().potentials).least_turn);
+        // Fallback tie-breaks on equal (divide, per_m) prefer turn_split: true over false.
+        assert!(find_pooled(&both_pool.potential_for(&g, &safer_cargo).unwrap().potentials).turn_split);
+        assert!(find_pooled(&both_pool.potential_for(&g, &car_no_hw).unwrap().potentials).turn_split);
+        // Blends pick the new turn_split: true pair.
+        let both_blend = both_pool.potential_for(&g, &safer_800).unwrap();
+        assert!(find_pooled(&both_blend.potentials).turn_split);
+        assert!(find_pooled(&both_blend.blend.unwrap().0).turn_split);
+
+        // 4. Malformed / mismatched `car_knobs` and invalid `turn_split` metadata are refused.
+        let dir_bad = std::env::temp_dir().join(format!("sidewinder-bad-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_bad);
+        std::fs::create_dir_all(&dir_bad).unwrap();
+        let hier_bad = dir_bad.join("town.swmap.hier");
+        h.write(&hier_bad, &json!({"graph": stamp_of(&g)})).unwrap();
+        let car_prof = weights::Profile::of(&g, "car", &car);
+        let car_cust = weights::customize(&g, &h, &down, &car_prof);
+        let write_tampered = |hex: &str, key_override: serde_json::Value| {
+            let path = dir_bad.join(format!("town.swmap.hier.{hex}"));
+            let meta = json!({
+                "format": weights::FORMAT,
+                "profile": "car",
+                "key": key_override,
+                "key_hash": hex,
+                "stamp": weights::stamp_for_profile(&g, &id, false),
+                "rider_ends": serde_json::Value::Null,
+                "encoding": "u16",
+                "arcs": car_cust.up.len(),
+                "counts": car_cust.counts,
+            });
+            let meta_bytes = serde_json::to_vec(&meta).unwrap();
+            crate::sections::write_atomic(
+                &path,
+                weights::MAGIC,
+                &[
+                    ("graph_id", &g.graph_id),
+                    ("up", bytemuck::cast_slice(&car_cust.up)),
+                    ("down", bytemuck::cast_slice(&car_cust.down)),
+                    ("meta", &meta_bytes),
+                ],
+            )
+            .unwrap();
+        };
+        let active_knobs = *crate::car::knobs();
+        let diff_knobs = crate::car::Knobs {
+            signal: active_knobs.signal + 3.0,
+            ..active_knobs
+        };
+        let neg_knobs = crate::car::Knobs { turn: -1.0, ..active_knobs };
+        // Missing car_knobs on car least_turn:true
+        write_tampered(
+            "0000000000000001",
+            json!({"params": car_prof.params, "least_turn": true, "opened": false, "turn_split": true}),
+        );
+        // Mismatched car_knobs on car least_turn:true
+        write_tampered(
+            "0000000000000002",
+            json!({"params": car_prof.params, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": diff_knobs}),
+        );
+        // Negative car_knobs on car least_turn:true
+        write_tampered(
+            "0000000000000003",
+            json!({"params": car_prof.params, "least_turn": true, "opened": false, "turn_split": true, "car_knobs": neg_knobs}),
+        );
+        // turn_split:true with least_turn:false
+        write_tampered(
+            "0000000000000004",
+            json!({"params": car_prof.params, "least_turn": false, "opened": false, "turn_split": true}),
+        );
+        // Unexpected car_knobs when least_turn:false
+        write_tampered(
+            "0000000000000005",
+            json!({"params": car_prof.params, "least_turn": false, "opened": false, "car_knobs": active_knobs}),
+        );
+
+        let bad_pool = Pool::load(&hier_bad, &g).unwrap();
+        assert!(bad_pool.profiles.is_empty(), "all 5 tampered files must be refused");
+        assert_eq!(bad_pool.refused.len(), 5, "{:?}", bad_pool.refused);
+
+        let _ = std::fs::remove_dir_all(&dir_legacy);
+        let _ = std::fs::remove_dir_all(&dir_mixed);
+        let _ = std::fs::remove_dir_all(&dir_bad);
     }
 }
